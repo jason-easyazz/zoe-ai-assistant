@@ -1409,6 +1409,18 @@ def _ask_args(spec: "_Area", area: str, uid: str, panel: bool, target, parts, ow
     return args, stamps
 
 
+def _start_door_after_this_step() -> None:
+    """The door's worker is not running: have it started, but NOT in the caller's own step. ``Thread.start()`` waits until the
+    new thread has begun, and the caller here has just silenced an alarm and is about to say so (the listener that stops the
+    clock-radio music runs right after this returns): that must never wait on a thread start. On the service's loop the start
+    is handed to the loop's next turn; off a loop (a script, a thread) there is nothing to hold up and it starts now."""
+    start = threading.Thread(target=_ensure_door, name="os-door-start", daemon=True).start
+    try:
+        asyncio.get_running_loop().call_soon(start)
+    except RuntimeError:
+        start()
+
+
 def record_door(area: str, verb: str, user_id: str, *, panel: bool = False, target: Optional[str] = None,
                 owner: Optional[str] = None, household: bool = False, stamps_at: Optional[dict] = None) -> None:
     """Tell the kernel about a change that HAS ALREADY BEEN MADE (silencing a ringing alarm; a timer change, whose path has
@@ -1428,7 +1440,7 @@ def record_door(area: str, verb: str, user_id: str, *, panel: bool = False, targ
         if any(user_erase_gate.in_progress(m) for m in stamps):
             return _door_log(verb, NOT_CHECKED, "erasing", 0.0, area)
         if _door_worker is None or not _door_worker.is_alive():
-            threading.Thread(target=_ensure_door, name="os-door-start", daemon=True).start()    # never a file read or a join here
+            _start_door_after_this_step()           # never a file read, a join, or a thread start here
         with contextlib.suppress(RuntimeError):     # (no running loop: a caller off the service's loop triggers no rewrite)
             asyncio.get_running_loop()
             _roster_wanted(tuple(stamps))           # a member the roster does not name yet: rewritten in a task of its own
