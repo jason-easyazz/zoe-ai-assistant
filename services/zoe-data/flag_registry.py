@@ -1054,6 +1054,7 @@ _ENTRIES = (
     _f('ZOE_VOICE_GREETING_ENABLED', 'bool', False, doc='docs/knowledge/voice-pipeline.md'),
     _f('ZOE_VOICE_GREETING_STATE_PATH', 'str', '', doc='services/zoe-data/AGENTS.md'),
     _f('ZOE_VOICE_HARNESS_LOCK', 'str', '/tmp/zoe-voice-harness.lock'),
+    _f('ZOE_VOICE_HEARD_ONLY', 'bool', False, doc='docs/knowledge/voice-pipeline.md', note='an interrupted spoken reply is saved as what the panel reports was played, and a whole-utterance stop over a reply ends it with no brain turn (voice_heard.py); off = no tags on the wire, the daemon report ignored'),
     _f('ZOE_VOICE_IDENT', 'str', '', doc='docs/knowledge/feature-audit-2026-09-25.md'),
     _f('ZOE_VOICE_LIST_SHARE', 'bool', True, doc='docs/knowledge/voice-list-create-share.md', note='spoken share-to-the-house / make-private for a list'),
     _f('ZOE_VOICE_LOG', 'str', '', doc='docs/research/failure-fed-proposals-2026-10-04.md'),

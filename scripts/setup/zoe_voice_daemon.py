@@ -1817,6 +1817,7 @@ def _fire_barge_in(source: str, prob: float, det: _BargeDetector, proc: "subproc
     """Log the decision (diagnosable next time), raise the flag, kill the player."""
     _log_barge_detected(source, prob, det)
     _barge_in_requested.set()
+    _note_barge(proc)
     # Kill the TTS subprocess DIRECTLY — the stream loop only polls the flag at
     # network-chunk boundaries, which can be seconds away while the brain
     # generates the next sentence.
@@ -1974,6 +1975,90 @@ class _PlayoutLedger:
 
 
 _PLAYOUT = _PlayoutLedger()
+
+
+class _HeardLedger:
+    """How much of the streamed reply has left the speaker, for the server's "save only what was heard"
+    (ZOE_VOICE_HEARD_ONLY there; without it the report is an ignored payload key).
+
+    One row per sentence chunk written to the persistent player: it starts at max(the moment its bytes were offered, the end
+    of the row before it) and lasts its PCM duration - the write itself may block for most of a long sentence, so the offer
+    time is the honest start. ``tag`` carries the server's ``rid`` / ``seq`` header keys for the chunk about to be written
+    (a filler, an ack and an old server have none). ``report`` is the body of the next turn's ``barge`` payload key."""
+
+    def __init__(self):
+        self.proc = None
+        self.rows: list = []   # (start, end, rid, seq)
+        self.tag: "tuple[str, int] | None" = None
+
+    def reset(self, proc) -> None:
+        self.proc, self.rows = proc, []
+
+    def tag_next(self, header: dict) -> None:
+        rid, seq = header.get("rid"), header.get("seq")
+        self.tag = (rid, seq) if isinstance(rid, str) and rid and isinstance(seq, int) and seq >= 0 else None
+
+    def note(self, at: float, seconds: float) -> None:
+        tag, self.tag = self.tag or ("", -1), None
+        start = max(at, self.rows[-1][1]) if self.rows else at
+        self.rows.append((start, start + seconds, tag[0], tag[1]))
+
+    def report(self, proc, at: float, latency_s: float) -> dict:
+        """What had played when ``proc`` was killed at ``at``. A player this ledger did not feed (a one-blob reply, an
+        announcement) reports no progress: the server then cuts nothing."""
+        out: dict = {"v": 1}
+        rows = list(self.rows)
+        if proc is None or proc is not self.proc or not rows:
+            return out
+        edge = at - latency_s
+        rid = next((r[2] for r in reversed(rows) if r[2]), "")
+        played_s = 0.0
+        played = 0
+        for start, end, row_rid, seq in rows:
+            if end <= edge:
+                played_s += end - start
+                played += 1 if (rid and row_rid == rid) else 0
+            elif start < edge:
+                played_s += edge - start
+                if rid and row_rid == rid:
+                    out.update(part_seq=seq, part_ms=int((edge - start) * 1000), part_total_ms=int(round((end - start) * 1000)))
+        out["played_ms"] = int(played_s * 1000)
+        if rid:
+            out.update(rid=rid, played=played)
+        return out
+
+
+_HEARD = _HeardLedger()
+_BARGE_REPORT_MAX_AGE_S = 60.0
+# The newest barge-in's report ({"at", "body"}), and the one the turn in flight carried (a held turn's merged retry repeats it).
+_barge_pending: dict = {}
+_barge_sent: dict = {}
+
+
+def _note_barge(proc) -> None:
+    """A barge-in killed ``proc``: remember how far its reply had played, for the next turn's ``barge`` key. Never raises."""
+    try:
+        now = _fs_now()
+        _barge_pending.update(at=now, body=_HEARD.report(proc, now, BARGE_PLAYOUT_LATENCY_MS / 1000.0))
+    except Exception as exc:
+        log.debug("barge report: %s", type(exc).__name__)
+
+
+def _attach_barge_report(payload: dict, *, window: str, wake_turn: bool, speculative: bool, continued: bool) -> None:
+    """Mark the turn that follows a barge-in (the seed: the words said over Zoe) with ``payload["barge"]``: an additive key
+    an old server ignores. Never a wake turn, a no-wake-word window turn or a speculative one, and never a stale report."""
+    try:
+        if not continued:
+            _barge_sent.clear()
+            pending = dict(_barge_pending)
+            _barge_pending.clear()
+            if pending and not (wake_turn or window or speculative) \
+                    and 0.0 <= _fs_now() - pending["at"] <= _BARGE_REPORT_MAX_AGE_S:
+                _barge_sent["body"] = pending["body"]
+        if _barge_sent.get("body"):
+            payload["barge"] = dict(_barge_sent["body"])
+    except Exception as exc:
+        log.debug("barge report: %s", type(exc).__name__)
 # PulseAudio's module-stream-restore persists a stream's volume per application:
 # a player that exits while ducked would leave EVERY later aplay stream (replies,
 # beeps, announcements) at -15 dB. The leaked baseline is healed on the next player.
@@ -2040,6 +2125,7 @@ class _BargeEpisode:
         heard = (-1, -1)
         if outcome == "commit":
             _barge_in_requested.set()
+            _note_barge(self.proc)
             try:
                 self.proc.terminate()
             except Exception as exc:
@@ -4245,6 +4331,7 @@ def _feed_pcm_chunk(aplay, wav_bytes: bytes):
         # and falls back to the blocking turn, instead of counting the reply as heard.
         aplay = _PLATFORM.start_pcm_stream(rate, ch, width)
         _register_tts_process(aplay)
+        _HEARD.reset(aplay)
         if BARGE_DUCK_ENABLED:
             _PLAYOUT.reset()
     t_start = t_end = None
@@ -4254,6 +4341,8 @@ def _feed_pcm_chunk(aplay, wav_bytes: bytes):
             aplay.stdin.write(pcm)
             aplay.stdin.flush()
             t_end = _fs_now()    # the whole chunk is accepted (a chunk over the pipe size blocks until then)
+            if rate and ch and width:
+                _HEARD.note(t_start, len(pcm) / float(rate * ch * width))
             if BARGE_DUCK_ENABLED and rate and ch and width:
                 _PLAYOUT.note(time.monotonic(), len(pcm) / float(rate * ch * width))
     except (BrokenPipeError, ValueError, OSError):
@@ -4459,6 +4548,8 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
     if continued:
         payload["continued"] = True
     _attach_stt_stream(payload, wav, speculation)
+    _attach_barge_report(payload, window=window, wake_turn=wake_turn, speculative=speculation is not None,
+                         continued=continued)
     if conversation:
         # Tell the server we're inside an open conversation so ender phrases
         # ("that's all", "goodbye") are honoured; outside one they never fire.
@@ -4591,6 +4682,7 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
             if "chunk" in obj:
                 expect_audio = True
                 fs.header(obj)
+                _HEARD.tag_next(obj)
                 continue
         _set_turn_response(None)
         # Hand the pooled connection back (or close it when the stream was left unfinished):
@@ -4666,6 +4758,9 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
         return False
     if _last_turn_flags.get("incomplete"):
         log.info("turn_stream: held by the server (transcript ends mid-clause) - not played")
+        return False
+    if _last_turn_flags.get("skipped") == "barge_stop":
+        log.info("turn_stream: the barge-in was a stop - reply ended, nothing said, no follow-up window")
         return False
     if _last_turn_flags.get("skipped"):
         log.info("turn_stream: not addressed to Zoe (%s) - no reply, no chime",
