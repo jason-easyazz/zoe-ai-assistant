@@ -635,10 +635,9 @@ async def add_one_off(actor: str, routine_id: str, day: date, text: str, *, kind
     async with _asking(stamps_at), _guarded_write(seen, subject=r["user_id"], actors=(actor,), texts=(text,)) as w:
         if await _load(w.db, routine_id) is None:
             raise StoreError("not_found", 404)
-        # Door off: exactly main (the day copy made, then its checks). Door on: the checks read the day as it stands (a day not
-        # made yet is open and empty: making it changes neither answer), then the kernel is asked, and only then is the day made,
-        # so a refused one-off writes nothing even where the transaction is not real.
-        did = _day_id(r["id"], day) if stamps_at is not None else await _ensure_day(w, r, day, today)
+        # Main's order with the door on or off: the day copy is made, then its checks. The kernel is asked after the checks
+        # and right before the one-off's own row; a refusal there raises out of the write gate, which rolls the day copy back.
+        did = await _ensure_day(w, r, day, today)
         closed = await _rows(w.db, "SELECT closed_at FROM routine_days WHERE id = ?", (did,))
         if closed and closed[0][0] is not None:
             raise StoreError("day_closed", 409)
@@ -647,8 +646,6 @@ async def add_one_off(actor: str, routine_id: str, day: date, text: str, *, kind
             raise StoreError("too_many_steps")
         asked = await routine_door.ask(routine_door.change(routine_door.EDIT, r), actor, routine_id, owner=r["user_id"],
                                        household=r["visibility"] == "family", stamps_at=stamps_at)   # after the store's own checks
-        if stamps_at is not None:
-            did = await _ensure_day(w, r, day, today)
         dsid = f"{did}:o{uuid.uuid4().hex[:12]}"
         async with kernel_door.reported(asked):
             await w.db.execute(
