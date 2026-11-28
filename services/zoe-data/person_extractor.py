@@ -391,6 +391,7 @@ def _stated_roles(name: str, text: str) -> set:
         return set()
     import people_roles as _pr
 
+    text = re.sub(r"['’]s\b", "", text)     # "my nephew Sam's birthday": the possessive is not part of the name
     found = {m.group(1).lower() for m in _pr._ROLE_RE.finditer(text)}
     return {r for r in found if _pr.role_assignment_supported(name, r, text)}
 
@@ -747,6 +748,34 @@ async def _authority_refused_edit(
         return False
 
 
+def _is_person_id(entity_id: Optional[str]) -> bool:
+    """A resolved ``people.id`` (not None, not a pending ``slug:<name>``)."""
+    return bool(entity_id) and not str(entity_id).startswith("slug:")
+
+
+def _same_unknown_person(row, person_name: str, source_excerpt: Optional[str]) -> bool:
+    """Strict attach: is the stored ``slug:<name>`` row about the SAME not-yet-known person as the fact being written?
+    The name alone never says so (two unknown people called Sam share one slug). The words must: the new turn is an
+    explicit correction of this name's value ("actually Sam's birthday is the 4th, not the 3rd", and the row holds the
+    old value when one is given), or both turns give the name the same role ("my nephew Sam ..."). Pure; never raises."""
+    try:
+        excerpt = source_excerpt or ""
+        meta = getattr(row, "metadata", None) or {}
+        row_text = str(getattr(row, "text", "") or "")
+        import value_correction
+
+        corr = value_correction.statement(excerpt)
+        if corr is not None and (not corr.old or corr.old.lower() in row_text.lower()):
+            subject = (value_correction.owner_noun(corr.subject) or (corr.subject,))[0]      # "Sam's birthday" -> "Sam"
+            if re.sub(r"['’]s$", "", str(subject or "")).strip().lower() == person_name.lower():
+                return True
+        new = _stated_roles(person_name, excerpt)
+        old = _stated_roles(person_name, f"{meta.get('source_excerpt') or ''}\n{row_text}")
+        return bool(new and old) and _roles_agree(new, " ".join(sorted(old)))
+    except Exception:  # noqa: BLE001 - unreadable is not "the same person"
+        return False
+
+
 async def _reconcile_same_kind_entity_row(
     svc,
     text: str,
@@ -766,6 +795,11 @@ async def _reconcile_same_kind_entity_row(
     """
     slug = f"slug:{person_name.lower().replace(' ', '_')}"
     entity_ids = [e for e in (entity_id, slug) if e]
+    strict = strict_attach_enabled()
+    known = _is_person_id(entity_id)
+    if strict and known:
+        # a KNOWN person's own rows only: the slug holds whoever was ever called that name before they were a contact
+        entity_ids = [entity_id]
     rows = await svc.list_by_entity(user_id, entity_ids)
     matches = [
         r for r in rows
@@ -791,6 +825,15 @@ async def _reconcile_same_kind_entity_row(
     if not kept:
         return None
     matches = kept
+    if strict and not known:
+        # nobody by this name is on file: every unknown "Sam" shares this slug, so a different value is another Sam's
+        # unless the words show it is the same one - only those rows may be replaced
+        same = [r for r in matches if _same_unknown_person(r, person_name, source_excerpt)]
+        if len(same) != len(matches):
+            logger.info("PERSON_SUPERSEDE_REFUSED reason=unknown_same_name kind=%s rows=%d", pattern_type, len(matches) - len(same))
+        if not same:
+            return None
+        matches = same
     if pattern_type in MULTI_VALUED_KINDS and _correction_on():
         # A multi-valued kind: a different value is ANOTHER fact, never a replacement. Fall
         # through to the text reconcile + plain ingest (which keeps both).
@@ -965,6 +1008,11 @@ async def _ingest_to_mempalace(
                     str(meta.get("entity_type") or "") in ("person", "person_pending")
                     and str(meta.get("entity_id") or "") in {e for e in (entity_id, slug) if e}
                 )
+                if acceptable and str(meta.get("entity_id") or "") == slug and strict_attach_enabled():
+                    # strict attach: a slug row belongs to whoever was called that name - never folded into a known
+                    # person, and replaced for an unknown one only when the words show it is the same person
+                    acceptable = (not _is_person_id(entity_id)) and (
+                        op == "skip" or _same_unknown_person(target, person_name, source_excerpt))
             except Exception:
                 acceptable = False
             if not acceptable:

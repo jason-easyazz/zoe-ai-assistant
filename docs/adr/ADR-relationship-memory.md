@@ -161,6 +161,14 @@ belief is safe from a wrong merge but is a silent loss until that ask exists. Th
   stored name stands in the same words; and never when the words give the name a role that DIFFERS from a role on file.
   Anything else is held. Same rule in `memory_extractor._resolve_person_link` (the template writer), where "held"
   is that writer's existing not-sure outcome: the fact stays `person_pending`.
+- **Unknown people of one name are not one person.** Every not-yet-known "Sam" is filed under `slug:sam`. The
+  same-kind reconcile (`_reconcile_same_kind_entity_row`, and the text reconcile's linkage guard) no longer reads slug
+  rows for a KNOWN person id, and replaces a slug row for an unknown one only when the words show the same person
+  (`_same_unknown_person`: an explicit correction of that name's value, or the same role said in both turns); otherwise
+  both values stay. The idle relinker (`memory_digest._resolve_pending_person_links`, itself behind
+  `ZOE_MEMORY_LINK_RESOLVER_ENABLED`) re-keys a pending row only with the same supporting context read from the row and
+  its excerpt; a slug that visibly holds two people (two values of a one-per-person kind) is never relinked on a name.
+  There is no confirmed link to read today: a bare one-word pending name stays pending (still recalled as a fact).
 
 Still open (ledger): event time vs capture time (`valid_from` is when Zoe learned it; no "since 2015" parsing), the
 `(A,B)`/`(B,A)` direction duplicate, a DB exclusion constraint over history, `memory_forget_cascade` setting

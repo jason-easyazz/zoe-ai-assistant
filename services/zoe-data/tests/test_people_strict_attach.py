@@ -319,3 +319,112 @@ async def test_the_template_writer_links_a_first_name_only_with_support(db, monk
     assert await me._resolve_person_link("Sam Jones", U, d, "") == ("person", "p-sam")
     _set(monkeypatch, False)
     assert await me._resolve_person_link("Sam", U, d, "Sam likes trains") == ("person", "p-sam")
+
+
+# ── risk 3: unknown people of one name are not one person ────────────────────────────────────────────────────────────
+
+SLUG = "slug:sam"
+
+
+async def test_two_unknown_people_of_one_name_keep_their_own_birthdays(db, store, monkeypatch):
+    """The audit's test: nobody called Sam is on file; a nephew Sam's birthday, then a boss Sam's. Both must survive (they
+    share the key ``slug:sam``; on main the second replaced the first). Flag off: one birthday per name, as on main -
+    the next one replaces a row and archives the other.
+    Control: the ``strict and not known`` filter removed from ``_reconcile_same_kind_entity_row`` -> red (one row left)."""
+    _set(monkeypatch, True)
+    await pe.process_text("my nephew Sam's birthday is 3 March", user_id=U, db=db)
+    await pe.process_text("my boss Sam's birthday is 9 June", user_id=U, db=db)
+    assert store.current(SLUG) == ["Sam's birthday is 3 March", "Sam's birthday is 9 June"]
+    _set(monkeypatch, False)
+    await pe.process_text("Sam's birthday is 1 May", user_id=U, db=db)
+    assert store.current(SLUG) == ["Sam's birthday is 1 May"]          # main: both earlier Sams' birthdays are gone
+
+
+@pytest.mark.parametrize("first,second,excerpt", [
+    ("my nephew Sam's birthday is 3 March", "Sam's birthday is 4 March", "my nephew Sam's birthday is 4 March"),
+    ("Sam's birthday is 3 March", "Sam's birthday is 4 March", "actually Sam's birthday is 4 March, not 3 March"),
+])
+async def test_the_same_unknown_person_can_still_be_corrected(db, store, monkeypatch, first, second, excerpt):
+    """The opposite case: the words show it is the SAME unknown Sam (the same role said both times, or an explicit
+    correction that names the old value), so the new value replaces the old one - one current birthday, flag on.
+    Control: ``_same_unknown_person`` made to return False always -> red (two current rows)."""
+    _set(monkeypatch, True)
+    await pe.process_text(first, user_id=U, db=db)
+    await pe._ingest_to_mempalace(second, U, "Sam", None, pattern_type="birthday", source_excerpt=excerpt)
+    assert store.current(SLUG) == [second]
+
+
+async def test_a_known_person_never_swallows_the_rows_of_the_unknown_ones(db, store, monkeypatch):
+    """A birthday was said for an unknown Sam (slug row). Later a contact "Sam" exists and gets a different birthday:
+    the slug row must stay as it was (it may be another Sam's); the contact gets its own row. Flag off: the slug row is
+    replaced and re-keyed to the contact, as on main.
+    Control: ``entity_ids = [entity_id]`` removed (the slug listed again for a known id) -> red (the slug row is gone)."""
+    _set(monkeypatch, True)
+    await pe.process_text("Sam's birthday is 3 March", user_id=U, db=db)
+    await _person(db, "p-sam", "Sam")
+    await pe.process_text("Sam's birthday is 9 June", user_id=U, db=db)
+    assert store.current(SLUG) == ["Sam's birthday is 3 March"] and store.current("p-sam") == ["Sam's birthday is 9 June"]
+    _set(monkeypatch, False)
+    await pe.process_text("Sam's birthday is 1 May", user_id=U, db=db)
+    assert store.current(SLUG) == [] and store.current("p-sam") == ["Sam's birthday is 1 May"]
+
+
+def _pending(mem_id, text, said=None, slug=SLUG, kind="birthday"):
+    return mem_id, {"user_id": U, "entity_type": "person_pending", "entity_id": slug, "pattern_type": kind,
+                    "source_excerpt": said or text}, text
+
+
+async def _relink(db, monkeypatch, rows):
+    """Run the idle relinker over ``rows`` (``_pending`` tuples); returns the ids it re-keyed to a person."""
+    import memory_digest as md
+    from test_memory_linkage_hygiene import _DB, _FakeCollection, _FakeCollectionSvc, _patch_memory_service
+
+    class Col(_FakeCollection):
+        def get(self, where=None, include=None, ids=None):
+            out = super().get(where=where, include=include, ids=ids)
+            if include and "documents" in include:
+                out["documents"] = [texts[i] for i in out["ids"]]
+            return out
+
+    texts = {mid: text for mid, _meta, text in rows}
+    svc = _FakeCollectionSvc(Col([(mid, meta) for mid, meta, _text in rows]))
+    _patch_memory_service(monkeypatch, svc)
+    monkeypatch.setenv("ZOE_MEMORY_LINK_RESOLVER_ENABLED", "1")
+    res = await md._resolve_pending_person_links(U, db=_DB(db))
+    assert res["scanned"] == len(rows) and res["relinked"] == len(svc.relinks)
+    return [(mid, pid) for mid, _type, pid in svc.relinks]
+
+
+TWO_SAMS = [_pending("m-nephew", "Sam's birthday is 3 March", "my nephew Sam's birthday is 3 March"),
+            _pending("m-boss", "Sam's birthday is 9 June", "my boss Sam's birthday is 9 June")]
+
+
+async def test_creating_one_sam_does_not_relink_every_sam(db, monkeypatch):
+    """The audit's test: two unknown Sams are pending; a contact "Sam" is created. The name alone links NEITHER. When the
+    contact is on file as the member's nephew, only the nephew's row is linked. Flag off: both rows go to whoever was
+    created first, as on main.
+    Control: the ``_relink_supported`` check removed from the relinker -> red (both rows relinked to p-sam)."""
+    _set(monkeypatch, True)
+    await _person(db, "p-sam", "Sam")
+    assert await _relink(db, monkeypatch, TWO_SAMS) == []
+    await db.execute("UPDATE people SET relationship='nephew' WHERE id='p-sam'")
+    assert await _relink(db, monkeypatch, TWO_SAMS) == [("m-nephew", "p-sam")]
+    _set(monkeypatch, False)
+    assert await _relink(db, monkeypatch, TWO_SAMS) == [("m-nephew", "p-sam"), ("m-boss", "p-sam")]
+
+
+async def test_a_full_name_pending_row_is_still_relinked(db, monkeypatch):
+    """The opposite case: a pending fact filed under a FULL name is relinked once that contact exists (flag on), and a
+    one-word slug with nothing but the name stays pending. A full-name slug that visibly holds two people (two
+    birthdays) is not relinked on the name alone.
+    Control: ``_relink_supported`` made to return False always -> red (the full-name row stays pending)."""
+    _set(monkeypatch, True)
+    await _person(db, "p-sj", "Sam Jones")
+    await _person(db, "p-mika", "Mika")
+    rows = [_pending("m-full", "Sam Jones works at the bakery", slug="slug:sam_jones", kind="work"),
+            _pending("m-bare", "Mika works at the library", slug="slug:mika", kind="work")]
+    assert await _relink(db, monkeypatch, rows) == [("m-full", "p-sj")]
+    two = [_pending("m-a", "Sam Jones's birthday is 3 March", slug="slug:sam_jones"),
+           _pending("m-b", "Sam Jones's birthday is 9 June", slug="slug:sam_jones")]
+    assert await _relink(db, monkeypatch, two) == []
+
