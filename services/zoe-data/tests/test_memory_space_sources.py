@@ -53,25 +53,44 @@ def _set_meta(svc, rid, **kw):
 
 # ── stage ──────────────────────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("cls,origin,want", [
-    (auth.CURATED, "curator", "added"),
-    (auth.OPERATOR, "admin", "added"),
-    (auth.USER_CONFIRMED, "review_ui", "confirmed"),
-    (auth.USER_STATED_DERIVED, "omi_review", "confirmed"),     # approved from the day review
-    (auth.USER_STATED, "chat_regex", "told"),
-    (auth.USER_STATED_DERIVED, "turn_digest", "noticed"),
-    (auth.USER_UNVERIFIED, "voice", "noticed"),
-    (auth.MODEL_FROM_TURN, "brain_tool", "noticed"),
-    (auth.EXTERNAL_SOURCE, "external_source", "noticed"),
-    (auth.MODEL_FROM_TRANSCRIPT, "digest", "noticed"),
-    ("", "", "noticed"),                                         # unread class: never promoted
-    ("made_up_class", "chat", "noticed"),
+@pytest.mark.parametrize("meta,want", [
+    ({"authority_class": auth.CURATED, "origin": "curator"}, "added"),
+    ({"authority_class": auth.OPERATOR}, "added"),
+    ({"authority_class": auth.USER_CONFIRMED, "source": "review_ui"}, "confirmed"),
+    ({"authority_class": auth.USER_STATED, "source": "chat_regex"}, "told"),
+    ({"authority_class": auth.USER_STATED_DERIVED, "authority_basis": auth.VERBATIM_BASIS}, "told"),   # stored basis
+    ({"authority": auth.USER_STATED}, "told"),
+    ({"authority": auth.USER_CONFIRMED}, "confirmed"),
+    ({"authority": auth.INFERRED}, "noticed"),
+    ({"authority_class": auth.USER_STATED_DERIVED, "origin": "omi_review"}, "noticed"),   # an origin never promotes
+    ({"origin": "omi_review", "source": "omi_review"}, "noticed"),                      # no stored class at all
+    ({"origin": "curator", "source": "curator"}, "noticed"),
+    ({"source": "review_ui"}, "noticed"),        # row_class() would INFER user_confirmed from this writer: not used here
+    ({"authority_class": auth.USER_UNVERIFIED, "source": "voice"}, "noticed"),
+    ({"authority_class": auth.MODEL_FROM_TRANSCRIPT}, "noticed"),
+    ({"authority_class": "made_up_class"}, "noticed"),
+    ({}, "noticed"),
+    (None, "noticed"),
 ])
-def test_stage_is_the_stored_class_only(cls, origin, want):
-    it = SimpleNamespace(cls=cls, origin=origin)
-    assert memory_space.stage_of(it) == want
+def test_stage_is_the_stored_class_only(meta, want):
+    assert memory_space.stage_of(SimpleNamespace(meta=meta, cls="user_confirmed", origin="curator")) == want
     assert memory_space.STAGE_LABELS[want]
     assert len(set(memory_space.STAGE_LABELS.values())) == 4
+
+
+@pytest.mark.parametrize("origin", ["omi_review", "curator", "review_ui"])
+def test_a_promoting_origin_with_no_stored_class_is_i_noticed_end_to_end(svc, origin):
+    """Through gather and the route: a row whose stored class is gone but whose writer/origin would promote it (row_class() infers
+    from the writer) is "I noticed". Control run: ``stage_of`` reading ``row_class(meta)`` instead of ``stored_class`` -> red."""
+    put(svc, SHED)
+    rid = row_id(svc, ME, "bike")
+    text, meta = svc._col.rows[rid]
+    for k in ("authority_class", "authority", "authority_basis"):
+        meta.pop(k, None)
+    meta.update(origin=origin, source=origin)
+    svc._col.rows[rid] = (text, meta)
+    it = _item(as_member().get("/api/memories/mine", headers=H).json(), "bike")
+    assert it["stage"] == "noticed" and it["stage_label"] == "I noticed"
 
 
 def test_a_chat_row_is_you_told_me_with_your_words(svc):
@@ -110,7 +129,6 @@ def test_a_curators_note_is_not_quoted(svc):
     _set_meta(svc, rid, source="curator", origin="curator", source_excerpt=OTHERS_WORDS)
     r = as_member().get("/api/memories/mine", headers=H)
     assert "Quillfeather" not in r.text
-    assert _item(r.json(), "bike")["stage"] == "added"
 
 
 def test_voice_channel(svc):
@@ -153,7 +171,8 @@ def _retire(svc, needle, user=ME, **meta):
 
 def test_a_replaced_row_is_let_go_with_its_reason(svc):
     put(svc, SHED)
-    _retire(svc, "bike", status="superseded", superseded_by_id="row-new")
+    put(svc, LIKE)
+    _retire(svc, "bike", status="superseded", superseded_by_id=row_id(svc, ME, "coffee"))
     data = as_member().get("/api/memories/mine", headers=H).json()
     assert not any("bike" in it["text"] for it in _items(data)), "a retired row is not a current one"
     lg = data["let_go"]
@@ -259,3 +278,86 @@ def test_a_failed_mute_read_is_unknown_not_unmuted(svc, monkeypatch):
 
     monkeypatch.setattr(restraint, "list_mutes_strict", boom)
     assert "muted" not in _item(as_member().get("/api/memories/mine", headers=H).json(), "bike")
+
+
+# ── forget takes every version (forgotten means forever) ───────────────────────────────────────
+
+def _forget_env(monkeypatch):
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    monkeypatch.setenv("ZOE_CORRECTION_APPLY", "1")
+
+
+def _status(svc, rid):
+    row = svc._col.rows.get(rid)
+    return row[1].get("status") if row else None
+
+
+def _correct(c, rid, text):
+    r = c.post(f"/api/memories/mine/{rid}/correct", json={"text": text}, headers=H)
+    assert r.status_code == 200, r.text
+
+
+TEA_1 = "I drink milky tea every afternoon."
+TEA_2 = "I drink green tea every afternoon."
+TEA_3 = "I drink mint tea every afternoon."
+
+
+def test_correct_then_forget_takes_the_earlier_version(svc, monkeypatch):
+    """The REAL routes: correct a fact, forget the corrected one -> the old value is rejected and never 'let go'.
+    Control run: the ``_forget_chain`` call in ``forget_row`` removed -> red (the old value stayed superseded and showed)."""
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    old = row_id(svc, ME, "milky")
+    c = as_member()
+    _correct(c, old, TEA_2)
+    new = row_id(svc, ME, "green")
+    assert _status(svc, old) == "superseded"
+    assert "milky" in c.get("/api/memories/mine", headers=H).text, "before the forget the old value is let go"
+    r = c.post(f"/api/memories/mine/{new}/forget", headers=H)
+    assert r.status_code == 200, r.text
+    assert _status(svc, new) == "rejected" and _status(svc, old) == "rejected"
+    body = c.get("/api/memories/mine", headers=H).text
+    assert "milky" not in body and "green tea" not in body
+
+
+def test_two_corrections_then_forget_the_newest_takes_the_whole_chain(svc, monkeypatch):
+    """Correct twice, forget the newest: both earlier versions go. Control run: ``chain_of`` walking ONE step only
+    (``frontier = []`` after the first pass) -> red (the first version stayed)."""
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    v1 = row_id(svc, ME, "milky")
+    c = as_member()
+    _correct(c, v1, TEA_2)
+    v2 = row_id(svc, ME, "green")
+    _correct(c, v2, TEA_3)
+    v3 = row_id(svc, ME, "mint")
+    assert c.post(f"/api/memories/mine/{v3}/forget", headers=H).status_code == 200
+    assert [_status(svc, v) for v in (v1, v2, v3)] == ["rejected"] * 3
+    body = c.get("/api/memories/mine", headers=H).text
+    for word in ("milky", "green tea", "mint"):
+        assert word not in body
+
+
+def test_let_go_hides_an_old_version_whose_successor_was_forgotten(svc):
+    """Belt and braces for rows forgotten BEFORE this fix (their old values are still superseded in the store): an old version
+    is never shown when what replaced it is rejected or gone. Control run: the ``_head_is_live`` check removed -> red."""
+    put(svc, SHED)
+    put(svc, LIKE)
+    old, new = row_id(svc, ME, "bike"), row_id(svc, ME, "coffee")
+    _set_meta(svc, old, status="superseded", superseded_by_id=new)
+    _set_meta(svc, new, status="rejected")
+    assert "bike" not in as_member().get("/api/memories/mine", headers=H).text
+    _set_meta(svc, old, superseded_by_id="row-that-is-gone")
+    assert "bike" not in as_member().get("/api/memories/mine", headers=H).text
+
+
+def test_the_chain_never_reaches_another_members_row(svc, monkeypatch):
+    """A row of OTHER's that claims to be superseded by mine is not mine to forget. Control run: the ``_owns`` check in
+    ``chain_of`` removed -> red (OTHER's row was rejected)."""
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    put(svc, "My neighbour keeps a parrot called Biscuit.", user=OTHER)
+    mine, theirs = row_id(svc, ME, "milky"), row_id(svc, OTHER, "Biscuit")
+    _set_meta(svc, theirs, status="superseded", superseded_by_id=mine, wing=ME)
+    assert as_member().post(f"/api/memories/mine/{mine}/forget", headers=H).status_code == 200
+    assert _status(svc, theirs) == "superseded"

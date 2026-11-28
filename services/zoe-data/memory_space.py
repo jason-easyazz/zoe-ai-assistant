@@ -143,10 +143,10 @@ def provenance_label(it: Any) -> str:
     return f"{base} ({day})" if kind == "inferred" else f"{base} on {day}"
 
 
-#: the STAGE of a row on the owner's own page, in four plain words, derived ONLY from the stored authority class / writer
-#: (``memory_authority.RANK``), never from a model's judgement:
+#: the STAGE of a row on the owner's own page, in four plain words, derived ONLY from the STORED authority class
+#: (``memory_authority.RANK``), never from the writer, the origin or a model's judgement:
 #:   added     - curated (6) or operator (6): someone else (a grown-up, an admin) put it there for the member
-#:   confirmed - user_confirmed (5): the member approved it (the review page, a day review)
+#:   confirmed - user_confirmed (5): the member approved it (the review page; a day review stamps this class when approved)
 #:   told      - user_stated (4): the member's own words, or a deterministic extractor over them
 #:   noticed   - user_stated_derived (3) and every lower class: Zoe's reading of what they said, a guess until confirmed
 STAGE_LABELS = {"added": "Added for you", "confirmed": "Confirmed", "told": "You told me", "noticed": "I noticed"}
@@ -156,19 +156,35 @@ CHANNEL_LABELS = {"voice": "By voice", "chat": "In chat", "pendant": "From your 
 _CHAT_WRITERS = frozenset({"chat", "chat_regex", "chat_regex_fallback", "conversation", "conversation_correction", "turn_digest"})
 
 
-def stage_of(it: Any) -> str:
-    """``added`` | ``confirmed`` | ``told`` | ``noticed`` for a gathered item (see :data:`STAGE_LABELS`). Pure."""
+def stored_class(meta: Optional[dict]) -> str:
+    """The authority class the row has STORED (``authority_class``, else the stored three-way ``authority``), or "" when none is
+    stored or it is not a known class. Never inferred from the writer, the origin or the text (``memory_authority.row_class``'s
+    legacy fallback is deliberately NOT used here: a page saying how sure Zoe is must not be more certain than the row). Pure."""
     import memory_authority as auth
 
-    origin = str(getattr(it, "origin", "") or "")
-    cls = str(getattr(it, "cls", "") or "")
-    if origin == CURATED_ORIGIN or cls in (auth.CURATED, auth.OPERATOR):
+    meta = meta or {}
+    c = str(meta.get("authority_class") or "").strip()
+    if c in auth.RANK:
+        if c == auth.USER_STATED_DERIVED and str(meta.get("authority_basis") or "") in auth.PROMOTED_BASES:
+            return auth.USER_STATED   # stored basis: the owner's own turn entailed it verbatim (row_class's same stored rule)
+        return c
+    a = str(meta.get("authority") or "").strip()
+    return {auth.USER_STATED: auth.USER_STATED, auth.USER_CONFIRMED: auth.USER_CONFIRMED}.get(a, "")
+
+
+def stage_of(it: Any) -> str:
+    """``added`` | ``confirmed`` | ``told`` | ``noticed`` for a gathered item (see :data:`STAGE_LABELS`), from the row's STORED
+    class only (:func:`stored_class`). No origin promotes it; an unknown or unreadable class is ``noticed``. Pure."""
+    import memory_authority as auth
+
+    cls = stored_class(getattr(it, "meta", None))
+    if cls in (auth.CURATED, auth.OPERATOR):
         return "added"
-    if cls == auth.USER_CONFIRMED or origin == "omi_review":
+    if cls == auth.USER_CONFIRMED:
         return "confirmed"
-    if cls and auth.RANK.get(cls, -1) >= auth.USER_RANK:
+    if cls == auth.USER_STATED:
         return "told"
-    return "noticed"   # an unknown or unread class is the weakest stage, never promoted
+    return "noticed"
 
 
 def channel_of(meta: Optional[dict]) -> str:
@@ -336,8 +352,11 @@ async def read_let_go(user_id: str, *, svc: Any = None) -> list:
         rows.extend(await asyncio.wait_for(svc.list_by_status(user_id=user_id, status=status, limit=pa.SCAN_LIMIT, strict=True),
                                            pa.READ_BUDGET_S))
     rows = await pa._drop_forgotten(user_id, rows, pa._row_words)
+    known = {r.id: r for r in rows}
     out = []
     for ref in rows:
+        if not await _head_is_live(user_id, ref, known, svc):
+            continue   # a later version was forgotten (or is gone): its earlier versions are forgotten with it, never "let go"
         meta = ref.metadata or {}
         text = (ref.text or "").strip()
         if not text or not pa._owns(meta, user_id) or str(meta.get("status") or "").lower() not in LET_GO_STATUSES:
@@ -360,6 +379,24 @@ async def read_let_go(user_id: str, *, svc: Any = None) -> list:
                     "reason": reason, "reason_label": LET_GO_REASONS.get(reason, "")})
     out.sort(key=lambda r: r["epoch"] or 0.0, reverse=True)
     return out[:LET_GO_MAX]
+
+
+async def _head_is_live(user_id: str, ref: Any, known: dict, svc: Any) -> bool:
+    """True when following ``superseded_by_id`` / ``duplicate_of`` from ``ref`` reaches a row that is not forgotten: every step
+    exists, is the owner's and is not ``rejected``. A missing, foreign or rejected step - or a chain longer than :data:`CHAIN_MAX`
+    - is False (fail closed: an old value is never shown when what replaced it cannot be shown to be alive)."""
+    cur = ref
+    for _ in range(CHAIN_MAX):
+        meta = cur.metadata or {}
+        if not pa._owns(meta, user_id) or str(meta.get("status") or "").lower() == "rejected":
+            return False
+        nxt = str(meta.get("superseded_by_id") or meta.get("duplicate_of") or "").strip()
+        if not nxt:
+            return True
+        cur = known.get(nxt) or await asyncio.wait_for(svc.get(nxt), pa.READ_BUDGET_S)
+        if cur is None:
+            return False
+    return False
 
 
 async def _enforced_mutes(user_id: str) -> Optional[list]:
@@ -418,12 +455,63 @@ async def curated_locked(user_id: str, meta: Optional[dict]) -> bool:
     return not adult
 
 
+#: how far a supersede chain is walked (a fact corrected more often than this is still bounded)
+CHAIN_MAX = 64
+
+
+async def chain_of(user_id: str, ref: Any, *, svc: Any) -> list:
+    """Every OTHER row of ``user_id`` in ``ref``'s history - the earlier versions a correction kept (``superseded_by_id`` forward,
+    ``supersedes_id`` back), any later version, and the duplicates consolidation archived into it (``duplicate_of``) - whatever
+    their status. A forget must take them all: forgotten means forever, and a corrected fact's old value is the same fact. Own rows
+    only. RAISES when the store cannot be read (``strict``): a forget never goes ahead on "could not look" read as "no history"."""
+    by_successor: dict = {}
+    for status, key in (("superseded", "superseded_by_id"), ("archived", "duplicate_of")):
+        listing = await asyncio.wait_for(
+            svc.list_by_status(user_id=user_id, status=status, limit=pa.SCAN_LIMIT, strict=True), pa.READ_BUDGET_S)
+        for r in listing:
+            succ = str((r.metadata or {}).get(key) or "")
+            if succ and pa._owns(r.metadata or {}, user_id):
+                by_successor.setdefault(succ, []).append(r)
+    seen = {ref.id: ref}
+    frontier = [ref]
+    while frontier and len(seen) <= CHAIN_MAX:
+        nxt = []
+        for r in frontier:
+            meta = r.metadata or {}
+            near = list(by_successor.get(r.id, ()))
+            for key in ("supersedes_id", "superseded_by_id"):
+                other = str(meta.get(key) or "").strip()
+                if other and other not in seen:
+                    got = await asyncio.wait_for(svc.get(other), pa.READ_BUDGET_S)
+                    if got is not None:
+                        near.append(got)
+            for o in near:
+                if o.id not in seen and pa._owns(o.metadata or {}, user_id):
+                    seen[o.id] = o
+                    nxt.append(o)
+        frontier = nxt
+    return [r for rid, r in seen.items() if rid != ref.id]
+
+
+async def _forget_chain(user_id: str, chain: list, svc: Any, *, actor: str, note: str, origin: Optional[str] = None) -> list:
+    """Reject every chain row not already rejected; their ids. RAISES when one is refused (the retry finishes it)."""
+    gone = []
+    for row in chain:
+        if str((row.metadata or {}).get("status") or "").lower() != "rejected":
+            kw = {"origin": origin} if origin else {}
+            if await svc.review(row.id, decision="reject", actor=actor, note=note, **kw) is None:
+                raise RuntimeError("memory store refused an earlier version's forget")
+        gone.append(row.id)
+    return gone
+
+
 async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     """Forget ONE of the caller's rows: ``'forgotten'`` | ``'gone'`` (absent, someone else's, or already forgotten - one answer)
     | ``'protected'`` (a curated row a child may not remove, :func:`curated_locked`).
 
-    The steps of ``provenance_answers.forget_it``: reject the row and its twins (one utterance leaves several), erase them for
-    real when physical erase is on, remove the owner's verbatim words. RAISES when a step could not finish (the row may already
+    The steps of ``provenance_answers.forget_it``: reject the row, its twins (one utterance leaves several) and every other version
+    in its supersede chain (:func:`chain_of`: a corrected fact's earlier values), erase them for real when physical erase is on,
+    remove the owner's verbatim words behind each. RAISES when a step could not finish (the row may already
     be hidden): calling again redoes EVERY remaining step - a row that is already rejected is finished the same way, twins and
     erase included - so the caller must not report a forget that did not hold.
     """
@@ -443,7 +531,10 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     await os_shadow.forget_for_erase(user_id)
     exp = _explained_for(rid, ref)
     twins = await pa.twins_of(user_id, ref, svc=svc, strict=True)    # a failed lookup stops us BEFORE the forget: retryable
-    plan = await pa._plan_forget(user_id, [ref.id, *(tw.id for tw in twins)], exp, ref.text or "")   # PARK FIRST (os_shadow.plan_erase)
+    chain = await chain_of(user_id, ref, svc=svc)                    # likewise: no forget on an unread history
+    chain = [c for c in chain if c.id not in {tw.id for tw in twins}]
+    plan = await pa._plan_forget(user_id, [ref.id, *(tw.id for tw in twins), *(c.id for c in chain)], exp, ref.text or "",
+                                 *_chain_words(chain))   # PARK FIRST (os_shadow.plan_erase)
     if status == "approved":
         if await svc.review(ref.id, decision="reject", actor=user_id, note="forget_memory_space") is None:
             await plan.drop()
@@ -453,6 +544,8 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
         if await svc.review(tw.id, decision="reject", actor=user_id, note="forget_memory_space") is None:
             raise RuntimeError("memory store refused a twin's forget")
         gone.append(tw.id)
+    chain_new = sum(1 for c in chain if str((c.metadata or {}).get("status") or "").lower() != "rejected")
+    gone.extend(await _forget_chain(user_id, chain, svc, actor=user_id, note="forget_memory_space"))
     physical = False
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
@@ -463,11 +556,21 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
             plan.note_erase(result=erased)
             physical = True
     erased = await pa._erase_words(user_id, exp, ref.text or "")
+    for c in chain:
+        erased += await pa._erase_words(user_id, _explained_for(c.id, c), c.text or "")
     await plan.ok()
-    logger.info("MEMORY_SPACE_FORGET user=%s rows=%d", user_id, len(gone))
-    if status == "rejected" and len(gone) == 1 and not erased and not physical:
+    logger.info("MEMORY_SPACE_FORGET user=%s rows=%d chain=%d", user_id, len(gone), len(chain))
+    if status == "rejected" and len(gone) == 1 + len(chain) and not chain_new and not erased and not physical:
         return "gone"          # already forgotten earlier and nothing was left to remove
     return "forgotten"
+
+
+def _chain_words(chain: list) -> list:
+    """The texts and quotes of the chain rows, for the parked words plan."""
+    out = []
+    for c in chain:
+        out.extend(w for w in (c.text or "", str((c.metadata or {}).get("source_excerpt") or "")) if w)
+    return out
 
 
 def _explained_for(rid: str, ref: Any) -> "mp.Explained":
@@ -503,7 +606,9 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
     import os_shadow
     await os_shadow.forget_for_erase(owner)
     twins = await pa.twins_of(owner, ref, svc=svc, strict=True)     # a failed lookup stops us BEFORE the forget
-    plan = await pa._plan_forget(owner, [ref.id, *(tw.id for tw in twins)], _explained_for(rid, ref), ref.text or "")   # PARK FIRST
+    chain = [c for c in await chain_of(owner, ref, svc=svc) if c.id not in {tw.id for tw in twins}]   # the earlier versions too
+    plan = await pa._plan_forget(owner, [ref.id, *(tw.id for tw in twins), *(c.id for c in chain)], _explained_for(rid, ref),
+                                 ref.text or "", *_chain_words(chain))   # PARK FIRST
     gone = []
     for row in (ref, *twins):
         if str((row.metadata or {}).get("status") or "").lower() == "rejected":
@@ -512,6 +617,7 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
         if await svc.review(row.id, decision="reject", actor=actor, origin="admin", note="guardian_forget") is None:
             raise RuntimeError("memory store refused the guardian's forget")
         gone.append(row.id)
+    gone.extend(await _forget_chain(owner, chain, svc, actor=actor, note="guardian_forget", origin="admin"))
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
 
@@ -519,6 +625,8 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
             erased = await svc.erase_rows(owner, gone, actor=actor, reason="forgotten by a guardian")
             plan.note_erase(result=erased)
     await pa._erase_words(owner, _explained_for(rid, ref), ref.text or "")
+    for c in chain:
+        await pa._erase_words(owner, _explained_for(c.id, c), c.text or "")
     await plan.ok()
     logger.info("MEMORY_SPACE_GUARDIAN_FORGET rows=%d", len(gone))
     return "forgotten"
