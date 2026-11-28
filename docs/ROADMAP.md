@@ -29,7 +29,8 @@ Now; (4) triage the week's new [`knowledge/open-problems.md`](knowledge/open-pro
 
 **Zoe OS migration (owner, 2026-11-18):** Move each area directly behind one fall-back flag; the kernel decides and records while data stays in its existing store. Complete the live checks, forget by record, delay measurement and cleanup for each area.
 
-- **Lists:** one door, kernel rules and `ZOE_OS_LISTS=kernel`.
+- **Lists:** live on the kernel: `ZOE_OS_LISTS=kernel` since 2026-11-19, read in the running process 2026-11-29. Left: the
+  clean house for this area.
 - **Reminders:** move after lists, carrying the parked fixes.
 - **Alarms and timers:** move after reminders.
 - **Routines:** built on the kernel (old-style store parked).
@@ -53,7 +54,8 @@ misses on household panel turns: 48 in 27 days (26 first-of-day, 22 warm); no it
    after #2458; then the timer install and the first real drill are live steps). The health check that was not running: #2457 merged,
    and read on the box 2026-11-14 its timer runs every 5 minutes and checks the night-window timer. An unconfigured forget ledger is a
    red health check and an honest reply (#2462, draft; this box is configured, it protects a fresh install). Numbers: owner alerts lost
-   9 (2026-10-28 to 11-03), to 0; restore drill passes 0 ever (last run 2026-11-08 failed), to one pass and then weekly; night windows
+   9 (2026-10-28 to 11-03), to 0; restore drill: the on-box drill passed 2026-11-22 and the installed drill timer is weekly, not
+   daily (read 2026-11-29; it was 0 passes, last run 2026-11-08 failed); night windows
    ok 22 of 30. Agent build, owner for the live installs.
 2. **Sound human, step 1: first-clause streaming with a pinned voice style.** Speak the first clause as soon as it is safe, with one
    Kokoro style and speed for the whole reply. Number: speech end to first sound p50 2.73 s / p90 4.47 s (47 panel turns); expected
@@ -84,9 +86,11 @@ misses on household panel turns: 48 in 27 days (26 first-of-day, 22 warm); no it
 
 ## Owner decisions waiting (recommendation first)
 
-- **SAFETY GAP, next safety PR (found 2026-11-14):** a present-tense self-assessment question ("am I having a heart attack?",
-  "is this a stroke?") gets no emergency floor today; it goes to the brain with no fixed "call now" reply. Fix it as its own small
-  PR with paraphrase tests and a replay: yes. Record: [open-problems](knowledge/open-problems.md) once #2491 lands.
+- **SAFETY GAP, next safety PR (found 2026-11-14; corrected, read 2026-11-29):** the present-tense self-assessment floor ("am I
+  having a heart attack?", "is this a stroke?") is built as `ZOE_MEDICAL_SELF_ASSESS`, and the running process read `enforce` on
+  2026-11-29. No record was found that the replay required before `enforce` was run: record whether it was. Still open: a seizure
+  happening now ("is she having a seizure") has no fitting reply and gets no floor. Record: [open-problems](knowledge/open-problems.md),
+  [medical safety](knowledge/medical-safety.md) "Present self-assessment".
 - **Should an unrecognised voice asking how to use a hazard be told to ask a grown-up** (#2480 covers known and possible children
   only)? Yes: a wrongly refused adult is an annoyance, a wrongly answered child is the failure the floor exists to stop.
 - **Where connected-account secrets live:** in the credential broker, after the assistant's over-privileged service account is
@@ -274,7 +278,7 @@ reproduced live. Record: [deep reads](research/deep-reads-2026-11-29.md) (faults
   energy gate first, the VAD arm second, a verifier third.
 
 **Platform and structure** (deep dive B): A1 (moved from Next 2026-11-14 to keep Next at 10; its open work continues as #2492, #2493 and #2497): Partly landed #2117 (router off the loop; `zoe_event_loop_lag_seconds` on `/metrics`). Not done: 1 s or longer stalls 4 to 16 times a day (2026-11-07 to 11-12) from blockers not yet attributed. Acceptance: the lag marker names what was running, and the 1 s stalls stop. B4 resume the `voice_tts.py` split (leaves first), then a size ratchet test, and plan the `intent_router.py` split (replay on every step; moved from Next 2026-11-14 to keep Next at 10), [B2 harness out of zoe-data](research/architecture-deep-dive-2026-10-18/lane-C-brain-ops-roadmap.md), B5 tool schemas from one registry, B6 flag registry,
-B7 observability and `turn_id`, B9 ops hygiene (track every live unit, container caps, `.env` reaping), [tech-debt plan](architecture/tech-debt-remediation-plan.md) Wave 4
+B7 observability and `turn_id`, B9 ops hygiene (track every live unit, container caps, `.env` reaping; read 2026-11-29, zoe-data's environment still carries env names with no reader in the flag inventory: `ZOE_EDGE_TTS_TIMEOUT_S`, `ZOE_WYOMING_PIPER_PORT`, seven `ZOE_WHISPER_*` names and the `ZOE_PI_*` names), [tech-debt plan](architecture/tech-debt-remediation-plan.md) Wave 4
 (chat split, typed config; plan untouched since July), [desktop UI overhaul](architecture/desktop-ui-overhaul-plan.md) (function-first waves, not started).
 Also: B1 brain lanes (`flue` as the in-code default pinned by `test_canonical_invariants`, promote the 2.x brain and the bot out of `labs/`); B3 finish the
 OpenClaw and Hermes removal; B8 memory evidence bound to commits (weekly clean-checkout bar and day-sim); A4 remainder, the lane-parity rig for LiveKit and non-stream chat.

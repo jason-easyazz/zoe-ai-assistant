@@ -458,7 +458,7 @@ Engineering work runs on:
 - **Codex** (ChatGPT subscription, flat-rate) — second implementer for narrow changes and the primary independent reviewer of Claude-implemented work.
 - **Omnigent** (the `zoe-omnigent` container) — hosts the polly orchestrator and the codex / pi workers behind cross-vendor review and the heavy lane of the Flue executor.
 - **`scripts/maintenance/cross_review.sh <PR#> "<contract>"`** — the cross-vendor review dispatcher (host codex → one lean pi pass, automatic fallback; polly opt-in; exit 2 means "unavailable", never a clean review). Routing and costs: *Review pipeline*, Tier 2, and [docs/knowledge/omnigent-cross-review.md](docs/knowledge/omnigent-cross-review.md).
-- **Multica** (currently paused) is the engineering-board workflow-state driver and the **Flue executor** (`labs/flue-executor/`) its execution seam, per the migration plan; moving the household autopilots off Multica is architecture-deep-dive task B2.
+- **Multica** (read 2026-11-29: dispatch paused by its kill-switch file; its containers, heartbeat timer and autopilot jobs are live, `ZOE_MULTICA=true`) is the engineering-board workflow-state driver and the **Flue executor** (`labs/flue-executor/`) its execution seam, per the migration plan; moving the household autopilots off Multica is architecture-deep-dive task B2.
 
 Browser work goes through Zoe's CloakBrowser tools (the Zoe MCP browser broker). Operator-level agent skills live outside the repo and are not user-facing Zoe runtime skills under `skills/`.
 

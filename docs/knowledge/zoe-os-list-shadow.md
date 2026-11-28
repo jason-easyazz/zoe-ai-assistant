@@ -8,7 +8,11 @@ timestamp: 2026-11-15T00:00:00Z
 
 # Zoe OS list-add shadow
 
-**Status 2026-11-15: built, flag-dark (`ZOE_OS_LIST_SHADOW` unset = `off`). Nothing in this page is live.** The owner asked for "list add
+**Status 2026-11-15: built, flag-dark (`ZOE_OS_LIST_SHADOW` unset = `off`). Nothing in this page is live.** **Corrected, read
+2026-11-29:** `ZOE_OS_LIST_SHADOW=shadow` and `ZOE_OS_LISTS=kernel` are set in the running process, and
+`zoe-os-shadow-kernel.service` is installed and running; its unit Description still says "lab ... never authoritative". Which process
+answers kernel-mode requests, and so what "authoritative" means under `kernel` on this box, was not checked (section 4a describes the
+designed lists door). The owner asked for "list add
 running through the kernel in shadow"; the brain-bridge lab record (`docs/architecture/zoe-os-brain-bridge.md` on the lab stack, PR #2609)
 named lists as the first live candidate: "run it flag-dark in shadow mode first, with the old tool still authoritative and receipts compared
 for a week". This is that, and no more: there is no `on`, the kernel never changes the household's list.
@@ -59,7 +63,7 @@ without the lab stack and the contract test starts running the day both are pres
 
 | Question | Answer |
 |---|---|
-| who starts it | the owner, once: `scripts/setup/systemd/zoe-os-shadow-kernel.service` (a user-unit TEMPLATE, **not installed by any PR, never auto-enabled**) |
+| who starts it | the owner, once: `scripts/setup/systemd/zoe-os-shadow-kernel.service` (a user-unit TEMPLATE, **not installed by any PR, never auto-enabled**; read 2026-11-29: installed and running on this box) |
 | as which user | the same user as zoe-data (`zoe`); the kernel is a separate PROCESS and credential boundary, not a separate OS user. The brain-bridge record's own caveat applies: a process under the same OS user can read the kernel's files; the socket is not the whole boundary [lab record] |
 | where | `~/.zoe/os-shadow/` (`ZOE_OS_SHADOW_DIR`), mode 0700, **not inside the checkout**: `k.sock`, `creds.json` (0600, re-issued at every start), `people.json` (the roster), `kernel/zoe-os.db` (the spine), `pending-forgets.json` |
 | what runs | `labs/zoe-os/shadow_daemon.py`: the lab kernel + the lab `Lists` driver + the `Keeper` that erases the driver's rows when the kernel forgets. The driver's rows are **in memory**; the durable record is the spine (events + receipts) |

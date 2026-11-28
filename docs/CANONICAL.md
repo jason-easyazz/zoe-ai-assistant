@@ -135,14 +135,17 @@ The Pi-as-brain path and the services it depends on. These are real and load-bea
 Running as containers today — **keep**:
 - `modules/omnigent` → `zoe-omnigent` (remote-coding agent).
 
-`modules/` now holds exactly one module. Everything else under it was retired; see below.
+`modules/` now holds exactly one tracked module. Everything else under it was retired; see below. (Read 2026-11-29: the live
+checkout's disk also holds untracked leftovers, `agent-zero` and `orbit` with only `__pycache__`, and a gitignored `jag-board`
+copy.)
 
 ## 🎵 Music — the name collision, stated plainly
 
 **The live music system is `zoe-music-assistant`: the UPSTREAM Music Assistant server
 container (`ghcr.io/music-assistant/server:stable`), defined in `docker-compose.modules.yml`,
 on host port `:8095`, proxied at `/modules/music-assistant/`.** Zoe drives it from
-`services/zoe-data/music_service.py` + `routers/music_setup.py`.
+`services/zoe-data/music_service.py` + `routers/music_setup.py`. The container is stopped when idle by
+`zoe-ma-idle-reap.timer` and started on the first music request, so a stopped container is normal (read 2026-11-29).
 
 **There is no in-repo `zoe-music` module.** `modules/zoe-music/` was a separate,
 first-party FastAPI bridge on `:8100` — an entirely different thing that merely shared a
