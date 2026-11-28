@@ -280,6 +280,18 @@ async def test_the_ask_names_the_person_the_reminder_is_for_and_the_shared_panel
     assert door.ops("door_ask")[2]["visibility"] == "private"
 
 
+@pytest.mark.parametrize("marker", ["voice-guest", "guest", "guest-kiosk-7", "__household__"])
+@pytest.mark.asyncio
+async def test_a_household_or_guest_marker_is_never_named_as_the_owner(door, marker):
+    """Round 5 (#2694): a reminder stored under a household or guest marker was asked about with that marker as its
+    ``owner``; the kernel refuses an owner who is not on the roster (``unknown_person``), so an adult could not edit a
+    household reminder zoe-data allows them to. The marker is stripped, as the shared gate and the calendar door do.
+    Control run: with ``owner=str(owner or "") or None`` put back in ``reminder_service._gate`` the marker is sent."""
+    await DOORS["update_reminder_record"][1](DB(owner=marker, visibility="family"), OTHER)
+    (ask,) = door.ops("door_ask")
+    assert "owner" not in ask and set(ask["stamps"]) == {OTHER} and marker not in json.dumps(door.calls)
+
+
 # ---- refused: final, nothing written, no job touched ------------------------------------------------------------------------------
 @pytest.mark.parametrize("name", sorted(DOORS))
 @pytest.mark.parametrize("reason", ["not_owner", "adults_only", "unknown_person"])
