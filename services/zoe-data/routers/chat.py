@@ -263,21 +263,23 @@ async def _broadcast_intent_nav(intent, panel_id: str | None = None) -> None:
     For all other intents, the classic panel_navigate + panel_open_form flow runs.
     A show_card is always emitted so the dashboard overlay shows intent-specific info.
 
-    panel_id is embedded in action payloads so the executor can filter events
-    belonging to a different panel (multi-panel homes, web chat alongside touch).
+    Every frame goes to the turn's OWN panel channel (``push.panel_channel``); a turn with no usable
+    panel id reaches nobody. ``panel_id`` stays in the payloads for the executor's own check.
     """
     nav = _INTENT_PANEL_NAV.get(intent.name)
     if not nav:
         return
     page, form = nav
     try:
-        from push import broadcaster
+        from push import broadcaster, panel_channel
+
+        _channel = panel_channel(panel_id)
 
         # ── Action-form intents: show a full-screen interactive overlay ─────
         if intent.name in _ACTION_FORM_INTENTS:
             form_payload = _intent_action_form_payload(intent, panel_id=panel_id)
             if form_payload:
-                await broadcaster.broadcast("all", "ui_action", {
+                await broadcaster.broadcast(_channel, "ui_action", {
                     "action": {
                         "id": f"intent_action_form_{intent.name}",
                         "action_type": "panel_show_action_form",
@@ -291,7 +293,7 @@ async def _broadcast_intent_nav(intent, panel_id: str | None = None) -> None:
                     card_payload["card"] = card["card"]
                 if panel_id:
                     card_payload["panel_id"] = panel_id
-                await broadcaster.broadcast("all", "ui_action", {
+                await broadcaster.broadcast(_channel, "ui_action", {
                     "action": {
                         "id": f"intent_card_{intent.name}",
                         "action_type": "show_card",
@@ -305,7 +307,7 @@ async def _broadcast_intent_nav(intent, panel_id: str | None = None) -> None:
             nav_payload: dict = {"url": page, "label": f"Opening {page.split('/')[-1]}"}
             if panel_id:
                 nav_payload["panel_id"] = panel_id
-            await broadcaster.broadcast("all", "ui_action", {
+            await broadcaster.broadcast(_channel, "ui_action", {
                 "action": {
                     "id": f"intent_nav_{intent.name}",
                     "action_type": "panel_navigate",
@@ -317,7 +319,7 @@ async def _broadcast_intent_nav(intent, panel_id: str | None = None) -> None:
             form_payload_nav: dict = {"form": form, "prefill": intent.slots}
             if panel_id:
                 form_payload_nav["panel_id"] = panel_id
-            await broadcaster.broadcast("all", "ui_action", {
+            await broadcaster.broadcast(_channel, "ui_action", {
                 "action": {
                     "id": f"intent_form_{intent.name}",
                     "action_type": "panel_open_form",
@@ -330,7 +332,7 @@ async def _broadcast_intent_nav(intent, panel_id: str | None = None) -> None:
             card_payload_nav["card"] = card["card"]
         if panel_id:
             card_payload_nav["panel_id"] = panel_id
-        await broadcaster.broadcast("all", "ui_action", {
+        await broadcaster.broadcast(_channel, "ui_action", {
             "action": {
                 "id": f"intent_card_{intent.name}",
                 "action_type": "show_card",

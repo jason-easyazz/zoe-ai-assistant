@@ -190,15 +190,14 @@ async def test_broadcast_to_panel_reports_dedicated_panel_delivery(bc):
 
 
 @pytest.mark.asyncio
-async def test_broadcast_to_panel_fallback_does_not_report_delivery(bc):
-    """Global fallback is not proof the target panel received the action."""
+async def test_broadcast_to_panel_without_a_subscriber_delivers_to_nobody(bc):
+    """No socket on the panel's own channel = nothing sent anywhere (the durable queue covers it).
+
+    Control run: with the old send-on-"all" branch restored, ``ws.send_json`` was awaited and this failed."""
     ws = _make_ws()
     await _connect(bc, ws, channel='all', user_id=None)
 
     delivered = await bc.broadcast_to_panel('panel-1', 'ui_action', {'panel_id': 'panel-1'})
 
     assert delivered == 0
-    ws.send_json.assert_awaited_once()
-    message = ws.send_json.await_args.args[0]
-    assert message['channel'] == 'all'
-    assert message['type'] == 'ui_action'
+    ws.send_json.assert_not_awaited()

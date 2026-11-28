@@ -40,7 +40,7 @@ def panel_channel(panel_id: Optional[str]) -> str:
     panel A showed panel B's transcripts and answers, and every signed-in desktop socket on ``"all"`` received them too.
     The turn's panel id is server-decided (``voice_tts._lane_panel_id``: a device token acts for its own panel), and only
     that panel's own socket subscribes to ``panel_<id>``. A blank / unknown id gets ``NO_PANEL_CHANNEL`` (nobody), never
-    a fan-out. Unlike ``broadcast_to_panel`` there is no fallback to ``"all"``. Household-wide events (announcements,
+    a fan-out, and ``broadcast_to_panel`` sends through here too. Household-wide events (announcements,
     notifications) keep using ``"all"`` and are not routed through here."""
     pid = str(panel_id or "").strip()
     if pid.lower() in _NO_PANEL_IDS:
@@ -235,20 +235,11 @@ class PushBroadcaster:
         return delivered, len(targets)
 
     async def broadcast_to_panel(self, panel_id: str, event_type: str, data: dict) -> int:
-        """Send an event to the named panel's dedicated channel.
+        """Send an event to the named panel's own channel ONLY; returns the sockets reached there (0 = nobody).
 
-        Returns only confirmed delivery to the panel-specific channel. A legacy
-        fallback still broadcasts to all so older clients can opportunistically
-        receive the event, but that fallback is not proof the target panel saw it.
-        """
-        panel_channel = f"panel_{panel_id}"
-        if panel_channel in self._connections and self._connections[panel_channel]:
-            return await self.broadcast(panel_channel, event_type, data)
-
-        # Fallback: broadcast to all with panel_id in data so clients can filter,
-        # but report zero dedicated panel deliveries for durable queue semantics.
-        await self.broadcast("all", event_type, data)
-        return 0
+        A panel with no live subscriber gets nothing over push: its durable action queue (``ui_orchestrator``) or the
+        page's own poll picks the work up. The send is never widened to ``"all"``."""
+        return await self.broadcast(panel_channel(panel_id), event_type, data)
 
     def panel_subscriber_count(self, panel_id: str) -> int:
         """Live sockets subscribed to this panel's dedicated channel."""
