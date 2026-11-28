@@ -48,9 +48,10 @@ def _env(monkeypatch):
         return "done"
 
     monkeypatch.setattr(intent_router, "execute_intent", fake_execute_intent)
-    turn_writes._counts.clear(); turn_writes._evictions = 0
+    # each test gets its own empty tally; monkeypatch puts the module's real one back afterwards
+    monkeypatch.setattr(turn_writes, "_counts", type(turn_writes._counts)())
+    monkeypatch.setattr(turn_writes, "_evictions", 0)
     yield
-    turn_writes._counts.clear(); turn_writes._evictions = 0
 
 
 def test_a_dispatched_write_marks_the_turn():
