@@ -168,7 +168,7 @@ ENV_READS = {
     "greploop_guard.py": 1,
     "greptile_client.py": 3,
     "intent_classifier_llm.py": 1,
-    "intent_router.py": 1,
+    "intent_router.py": 3,  # 1 via os, plus 2 MUSIC_ASSISTANT_* reads through the alias ``_os`` (found once aliases resolved)
     "kanban_phase_budget.py": 3,
     "kv_miss_alert.py": 4,
     "latent_intent_detector.py": 1,
@@ -237,25 +237,25 @@ def _parse(p: Path) -> ast.AST:
     return ast.parse(p.read_text(encoding="utf-8"))
 
 
-def _import_roots(node: ast.AST) -> list[str]:
-    """Absolute dotted module names a single import statement pulls in (``from routers import x`` -> routers.x)."""
-    if isinstance(node, ast.Import):
-        return [a.name for a in node.names]
-    if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-        return [node.module] + [f"{node.module}.{a.name}" for a in node.names]
-    return []
-
-
 def _import_sites(root: Path, matcher):
-    """-> list of (module, lineno, dotted-name): one entry per import STATEMENT that matches (first matching name)."""
+    """-> list of (module, lineno, dotted-name): one entry per imported MODULE that matches, not per statement.
+
+    ``import requests, httpx`` is two modules (two sites). ``from m import x, y`` is one module ``m`` (one site if ``m``
+    matches); only when ``m`` itself does not match are the submodule names ``m.x`` / ``m.y`` tried, one site each
+    (``from urllib import request`` -> urllib.request; ``from routers import x`` -> routers.x).
+    """
     out = []
     for rel, p in _py_files(root):
         for n in ast.walk(_parse(p)):
-            if isinstance(n, (ast.Import, ast.ImportFrom)):
-                for name in _import_roots(n):
-                    if matcher(rel, name):
-                        out.append((rel, n.lineno, name))
-                        break
+            if isinstance(n, ast.Import):
+                names = [a.name for a in n.names]
+            elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
+                names = [n.module] if matcher(rel, n.module) else [f"{n.module}.{a.name}" for a in n.names]
+            else:
+                continue
+            for name in names:
+                if matcher(rel, name):
+                    out.append((rel, n.lineno, name))
     return out
 
 
@@ -280,24 +280,53 @@ def find_http_imports(root: Path):
     return _import_sites(root, m)
 
 
+def _os_bindings(tree: ast.AST):
+    """Names this module binds to the os module, to os.environ, and to os.getenv (aliases and from-imports)."""
+    os_names, environ_names, getenv_names = set(), set(), set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                if a.name == "os":
+                    os_names.add(a.asname or "os")
+                elif a.name.startswith("os.") and not a.asname:
+                    os_names.add("os")  # ``import os.path`` binds the name ``os``
+        elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module == "os":
+            for a in n.names:
+                if a.name == "environ":
+                    environ_names.add(a.asname or "environ")
+                elif a.name == "getenv":
+                    getenv_names.add(a.asname or "getenv")
+    return os_names, environ_names, getenv_names
+
+
 def find_env_reads(root: Path):
-    """Direct os.environ/os.getenv reads whose key is not a literal ZOE_* string -> list of (module, lineno, why)."""
+    """Direct os.environ/os.getenv reads whose key is not a literal ZOE_* string -> list of (module, lineno, why).
+
+    Recognises ``import os as x``, ``from os import environ [as y]`` and ``from os import getenv [as z]`` per module.
+    """
     out = []
     for rel, p in _py_files(root):
         if rel == "typed_env.py":  # the sanctioned reader itself
             continue
-        for n in ast.walk(_parse(p)):
+        tree = _parse(p)
+        os_names, environ_names, getenv_names = _os_bindings(tree)
+
+        def is_environ(v):
+            return ((isinstance(v, ast.Name) and v.id in environ_names)
+                    or (isinstance(v, ast.Attribute) and v.attr == "environ"
+                        and isinstance(v.value, ast.Name) and v.value.id in os_names))
+
+        for n in ast.walk(tree):
             key = None
             hit = False
-            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute):
+            if isinstance(n, ast.Call):
                 f = n.func
-                if f.attr == "getenv" and isinstance(f.value, ast.Name) and f.value.id == "os":
+                if ((isinstance(f, ast.Attribute) and f.attr == "getenv" and isinstance(f.value, ast.Name)
+                     and f.value.id in os_names) or (isinstance(f, ast.Name) and f.id in getenv_names)):
                     hit, key = True, (n.args[0] if n.args else None)
-                elif (f.attr in {"get", "pop", "setdefault"} and isinstance(f.value, ast.Attribute)
-                      and f.value.attr == "environ" and isinstance(f.value.value, ast.Name) and f.value.value.id == "os"):
+                elif isinstance(f, ast.Attribute) and f.attr in {"get", "pop", "setdefault"} and is_environ(f.value):
                     hit, key = True, (n.args[0] if n.args else None)
-            elif (isinstance(n, ast.Subscript) and isinstance(n.value, ast.Attribute) and n.value.attr == "environ"
-                  and isinstance(n.value.value, ast.Name) and n.value.value.id == "os"):
+            elif isinstance(n, ast.Subscript) and is_environ(n.value):
                 hit, key = True, n.slice
             if not hit:
                 continue
@@ -406,3 +435,27 @@ def test_control_allowlist_is_exact_both_ways(tmp_path):
     assert judge(sites, {"svc.py": 1}, "w", "f") == []
     assert judge(sites, {}, "w", "f")  # a new exception fails
     assert judge(sites, {"svc.py": 2}, "w", "f")  # a stale/slack entry fails too
+
+
+def test_control_env_reads_resolve_os_aliases_and_from_imports(tmp_path):
+    """Negative control (ran for real: with the old ``os``-name-only matching this finds only line 3 and fails).
+
+    ``import os as _os``, ``from os import environ`` and ``from os import getenv as g`` must all be counted; a
+    literal ZOE_ key through an alias and an unrelated object named ``environ`` must not be.
+    """
+    src = ("import os as _os\nfrom os import environ, getenv as g\n"
+           "a = _os.getenv('DB_URL')\nb = environ['X']\nc = environ.get('Y')\nd = g('Z')\n"
+           "e = _os.environ['W']\nf = g('ZOE_OK')\nh = other.environ['Q']\n")
+    root = _tree(tmp_path, {"svc.py": src})
+    assert [s[1] for s in find_env_reads(root)] == [3, 4, 5, 6, 7]
+
+
+def test_control_http_import_counted_per_name_not_per_statement(tmp_path):
+    """Negative control (ran for real: with first-match-per-statement counting this finds 1 site and fails).
+
+    Adding ``httpx`` to an allowlisted ``import requests`` line must raise the count to 2, so the allowlist of 1 fails.
+    """
+    root = _tree(tmp_path, {"svc.py": "import requests, httpx\nfrom urllib import request, parse\n"})
+    sites = find_http_imports(root)
+    assert [s[2] for s in sites] == ["requests", "httpx", "urllib.request"]
+    assert judge(sites, {"svc.py": 1}, "w", "f")
