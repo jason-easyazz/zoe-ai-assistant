@@ -82,6 +82,10 @@ class Area:
     #: True: ``decide`` is also handed ``target=`` (the id asked about), because its table depends on WHAT the thing is and
     #: must not take the caller's verb for it (home control: the class is the entity id's, ``home_door.class_of``).
     sees_target: bool = False
+    #: ``(target, owner) -> bool``: what a REAL id of this area looks like, for an area whose ids a caller could fill with text
+    #: (memory: ``memory_door.is_row_id``). A target that is not one is DROPPED before the ask is decided or recorded (the
+    #: act is still decided and recorded, with no target), so nothing but a real id is ever written. None: any id (``_ID``).
+    target_shape: Callable | None = None
 
 
 def _id(value, *, optional: bool = True) -> str | None:
@@ -127,6 +131,8 @@ class Door:
                 or (owner is not None and not spec.owner) or (turn is not None and not spec.turn):
             raise ValueError("malformed ask")       # a field this area does not have: rejected, nothing read or written
         target, owner, turn = _id(target), _id(owner), _id(turn)
+        if target is not None and spec.target_shape is not None and not spec.target_shape(target, owner):
+            target = None                # not a real id of this area (it could be caller text): never decided on, never written
         parts = [_id(i, optional=False) for i in parts]
         visibility = visibility or PRIVATE
         stamps = _stamps(stamps)

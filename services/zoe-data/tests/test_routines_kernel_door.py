@@ -52,6 +52,7 @@ def door(monkeypatch):
     monkeypatch.setattr(os_shadow, "OP_TIMEOUT_S", 0.3)
     monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 0.3)
     os_shadow._reset_for_tests()
+    os_shadow.start_doors()                 # as main's lifespan does at start-up: a told change never starts the worker
     user_erase_gate.reset()
     yield k
     os_shadow._reset_for_tests()
@@ -144,6 +145,51 @@ async def test_creating_and_changing_a_routine_ask_first_with_ids_only_and_repor
     while time.monotonic() < end and len(door.ops("door_report")) < 6:
         await asyncio.sleep(0.02)
     assert [r["outcome"] for r in door.ops("door_report")] == ["done"] * 6
+
+
+def _open_yesterday(world, routine_id, subject):
+    """An earlier open day with one pending line: today's day copy settles it (``missed``)."""
+    day = (world.today - timedelta(days=1)).isoformat()
+    did = f"{routine_id}:{day}"
+    world.db.conn.execute("INSERT INTO routine_days (id, routine_id, user_id, day, snapshot_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                          (did, routine_id, subject, day, "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"))
+    world.db.conn.execute("INSERT INTO routine_day_steps (id, day_id, step_id, origin, text, kind, position, state, prompts, created_at, "
+                          "updated_at) VALUES (?, ?, NULL, 'one_off', 'old line', 'check', 1, 'pending', 0, ?, ?)",
+                          (f"{did}:1", did, "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"))
+    world.db.conn.commit()
+
+
+async def test_a_refused_one_off_leaves_no_missed_log_lines_for_days_it_rolled_back(door, world, caplog):
+    """#2713 round 7: for a one-off today, _ensure_day settles earlier open days and logs ``missed`` BEFORE the kernel is asked;
+    a refusal rolls those days back, so the lines must go with them. Control (in this test): the same one-off allowed logs the
+    line, and so does the door off (main's behaviour). Run against the old code (``_log`` not held): the refused leg fails."""
+    rs = world.rs
+    mine = await rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=("brush teeth",))
+    _open_yesterday(world, mine["id"], RILEY)
+
+    def missed():
+        return [r for r in caplog.records if "event=missed" in r.getMessage()]
+
+    door.door = "refuse:not_owner"
+    with caplog.at_level(logging.INFO):
+        with pytest.raises(routine_door.RoutineRefused):
+            await rs.add_one_off(RILEY, mine["id"], world.today, "take the drill")
+        assert missed() == []                                          # refused: rolled back, and nothing says it was settled
+        assert world.db.q("SELECT closed_at FROM routine_days WHERE id = ?", (f"{mine['id']}:{(world.today - timedelta(days=1)).isoformat()}",))[0][0] is None
+        door.door = "allow"
+        await rs.add_one_off(RILEY, mine["id"], world.today, "take the drill")
+        assert len(missed()) == 1                                      # control: allowed, the same settle IS logged
+
+
+async def test_with_the_door_off_the_missed_lines_are_logged_as_on_main(door, world, caplog, monkeypatch):
+    """Flag off = main: the held lines are emitted on every non-refused outcome. Control: make ``_held_logs`` drop on any exit."""
+    monkeypatch.setenv("ZOE_OS_ROUTINES", "off")
+    rs = world.rs
+    mine = await rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=("brush teeth",))
+    _open_yesterday(world, mine["id"], RILEY)
+    with caplog.at_level(logging.INFO):
+        await rs.add_one_off(RILEY, mine["id"], world.today, "take the drill")
+    assert len([r for r in caplog.records if "event=missed" in r.getMessage()]) == 1
 
 
 @pytest.mark.parametrize("reason", ["adults_only", "not_owner", "unknown_person"])

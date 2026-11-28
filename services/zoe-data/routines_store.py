@@ -37,6 +37,7 @@ step_added|one_off> kind=<k> via=<said|tapped|-> verified=<0|1> member=<hash8> r
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import kernel_door
 import routine_door
 import hashlib
@@ -166,8 +167,36 @@ def h8(value: str) -> str:
     return hashlib.sha256(str(value or "").encode()).hexdigest()[:8]
 
 
+_HELD: "contextvars.ContextVar[Optional[list]]" = contextvars.ContextVar("routines_held_logs", default=None)
+
+
 def _log(event: str, *, kind: str = "-", via: str = "-", verified: Optional[bool] = None, member: str = "", routine: str = "",
          **extra) -> None:
+    held = _HELD.get()
+    if held is not None:                                  # inside a write whose log lines wait for its outcome (add_one_off)
+        held.append((event, kind, via, verified, member, routine, extra))
+        return
+    _emit(event, kind, via, verified, member, routine, extra)
+
+
+@contextlib.asynccontextmanager
+async def _held_logs():
+    """Hold this task's ``_log`` lines until the block ends, then emit them in order. A kernel refusal rolls the block's writes
+    back, so the lines describing them are dropped with them; every other outcome emits them, exactly as main did (door off: always)."""
+    held: list = []
+    token = _HELD.set(held)
+    try:
+        yield
+    except routine_door.RoutineRefused:
+        held.clear()
+        raise
+    finally:
+        _HELD.reset(token)
+        for line in held:
+            _emit(*line)
+
+
+def _emit(event, kind, via, verified, member, routine, extra) -> None:
     tail = "".join(f" {k}={v}" for k, v in extra.items())
     logger.info("ROUTINE event=%s kind=%s via=%s verified=%s member=%s routine=%s%s", event, kind, via,
                 "-" if verified is None else int(bool(verified)), h8(member) if member else "-", h8(routine) if routine else "-", tail)
@@ -632,11 +661,12 @@ async def add_one_off(actor: str, routine_id: str, day: date, text: str, *, kind
     if not r["enabled"] or not runs_on(r, day):
         raise StoreError("not_that_day")
     stamp = _iso()
-    async with _asking(stamps_at), _guarded_write(seen, subject=r["user_id"], actors=(actor,), texts=(text,)) as w:
+    async with _held_logs(), _asking(stamps_at), _guarded_write(seen, subject=r["user_id"], actors=(actor,), texts=(text,)) as w:
         if await _load(w.db, routine_id) is None:
             raise StoreError("not_found", 404)
         # Main's order with the door on or off: the day copy is made, then its checks. The kernel is asked after the checks
-        # and right before the one-off's own row; a refusal there raises out of the write gate, which rolls the day copy back.
+        # and right before the one-off's own row; a refusal there raises out of the write gate, which rolls the day copy back
+        # (and _held_logs drops the "missed" lines that copy logged).
         did = await _ensure_day(w, r, day, today)
         closed = await _rows(w.db, "SELECT closed_at FROM routine_days WHERE id = ?", (did,))
         if closed and closed[0][0] is not None:
