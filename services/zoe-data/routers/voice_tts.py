@@ -7199,7 +7199,8 @@ async def voice_wake(payload: dict, caller: dict = Depends(_require_voice_auth))
     try:
         import brain_gate
 
-        brain_gate.note_wake()
+        if brain_gate.enabled():   # flag off: nothing is noted, so the wake path is main's
+            brain_gate.note_wake()
     except Exception as exc:  # noqa: BLE001 - never affects the wake path
         logger.debug("voice/wake brain gate note failed (non-fatal): %s", exc)
 

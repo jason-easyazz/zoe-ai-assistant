@@ -183,6 +183,7 @@ def reset() -> None:
     _queue.clear()
     _arrivals.clear()
     _unclassified_seen.clear()
+    _fault_logged.clear()
     _holder = None
     _wake_at = 0.0
     _ceiling_at = 0.0
@@ -236,18 +237,39 @@ def must_wait(now: Optional[float] = None) -> bool:
 
 # -- foreground ------------------------------------------------------------------------------------------------------
 
-def _fg_enter(label: str) -> object:
-    now = _clock()
-    if _current_holder(now) is not None:
-        _arrivals.append((label, now))
-    tok = object()
-    _fg_holds[tok] = (label, now)
-    STATS["foreground"] += 1
-    return tok
+_fault_logged: set = set()
 
 
-def _fg_exit(tok: object) -> None:
-    _fg_holds.pop(tok, None)
+def _note_fault(where: str) -> None:
+    """A fault inside the gate's own bookkeeping: counted every time, logged once per place. No labels, no content."""
+    STATS["gate_fault"] += 1
+    if where not in _fault_logged:
+        _fault_logged.add(where)
+        logger.warning("BRAIN_GATE_FAULT where=%s (the turn went through; the gate failed open)", where)
+
+
+def _fg_enter(label: str) -> Optional[object]:
+    """Note a person's turn in flight. FAILS OPEN: on any fault returns None and the turn simply goes unnoted."""
+    try:
+        now = _clock()
+        if _current_holder(now) is not None:
+            _arrivals.append((label, now))
+        tok = object()
+        _fg_holds[tok] = (label, now)
+        STATS["foreground"] += 1
+        return tok
+    except Exception:  # noqa: BLE001 - a gate fault must never break a person's turn
+        _note_fault("fg_enter")
+        return None
+
+
+def _fg_exit(tok: Optional[object]) -> None:
+    if tok is None:
+        return
+    try:
+        _fg_holds.pop(tok, None)
+    except Exception:  # noqa: BLE001
+        _note_fault("fg_exit")
 
 
 @contextmanager
@@ -370,7 +392,12 @@ def _bg_release(me: "_Waiter", label: str, *, cancelled: bool) -> None:
 
 def _on_close(resp, done: "Callable[[], None]") -> None:
     """A streamed response holds the slot until its body is closed, not until its headers arrive."""
-    orig = resp.aclose
+    try:
+        orig = resp.aclose
+    except Exception:  # noqa: BLE001 - cannot hook the close: release now rather than hold the slot or break the response
+        _note_fault("on_close")
+        done()
+        return
     fired = False
 
     async def aclose():
@@ -380,9 +407,18 @@ def _on_close(resp, done: "Callable[[], None]") -> None:
         finally:
             if not fired:
                 fired = True
-                done()
+                try:
+                    done()
+                except Exception:  # noqa: BLE001 - never break the response's close
+                    _note_fault("on_close_done")
 
-    resp.aclose = aclose
+    try:
+        resp.aclose = aclose
+    except Exception:  # noqa: BLE001
+        _note_fault("on_close")
+        if not fired:
+            fired = True
+            done()
 
 
 async def send_through(label: str, call: "Callable[[], Awaitable]", *, stream: bool = False):

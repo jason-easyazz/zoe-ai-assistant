@@ -468,3 +468,86 @@ def test_the_class_table_agrees_with_the_scheduler_and_has_no_silent_foreground(
     for label in ("person_extractor_llm", "turn_digest", "latent_intent_detector", "structural_reader", "structural_verifier",
                   "quote_retire_judge", "conversation_notes", CARD, NUDGE, PORTRAIT, FACTS):
         assert gate.classify(label).cls == gate.BACKGROUND
+
+
+# -- round 7: a fault in the gate never breaks a turn; flag off the wake handler never touches the gate ----------------------
+
+async def test_a_fault_in_the_foreground_bookkeeping_lets_the_turn_through(on, monkeypatch, caplog):
+    """Control run by hand: put the old unguarded ``_fg_enter`` / ``_fg_exit`` bodies back (no try/except) -> every
+    assertion below that expects the turn to complete fails with RuntimeError. Covers the httpx choke point (plain and
+    streamed, including a fault while hooking the close) and the core-lane ``foreground()`` bracket."""
+    def broken(*a, **k):
+        raise RuntimeError("gate bug carrying private words")
+
+    monkeypatch.setattr(gate, "_current_holder", broken)       # inside _fg_enter
+    with caplog.at_level("WARNING", logger="brain_gate"):
+        await on.run(call(on, 0.0, "turn:x", "person-1", 1.0), call(on, 5.0, "turn:x", "person-2", 1.0))
+        done = [who for _, what, who in on.events if what == "done"]
+        assert done == ["person-1", "person-2"]                 # both turns answered, neither raised
+        ran = []
+        with gate.foreground("zoe_core_turn"):                  # the core-lane bracket: enter fault, body still runs
+            ran.append(1)
+        assert ran == [1]
+    assert gate.STATS["gate_fault"] >= 3
+    lines = [r.getMessage() for r in caplog.records if "BRAIN_GATE_FAULT where=fg_enter" in r.getMessage()]
+    assert len(lines) == 1 and "private words" not in lines[0]  # logged once, never the fault's text
+
+
+async def test_a_fault_on_foreground_exit_and_stream_close_does_not_break_the_response(on, monkeypatch):
+    """Control run by hand: remove the ``try`` in ``_fg_exit`` / the guard in ``_on_close`` -> the close raises."""
+    class Resp:
+        closed = 0
+
+        async def aclose(self):
+            Resp.closed += 1
+
+    tok = gate._fg_enter("turn:x")
+    assert tok is not None
+    class BadHolds(dict):
+        def pop(self, *a, **k):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(gate, "_fg_holds", BadHolds())
+    gate._fg_exit(tok)                                          # must not raise
+    assert gate.STATS["gate_fault"] == 1
+
+    r = Resp()
+    gate._on_close(r, lambda: (_ for _ in ()).throw(RuntimeError("done failed")))
+    await r.aclose()                                            # the response still closes; the fault is counted
+    assert Resp.closed == 1 and gate.STATS["gate_fault"] == 2
+
+
+def _wake_client(monkeypatch, tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routers import voice_tts
+
+    audio = tmp_path / "wake.wav"
+    audio.write_bytes(b"RIFF")
+
+    async def noop(*a, **k):
+        return None
+
+    monkeypatch.delenv("ZOE_WAKE_ACK_PHRASES", raising=False)
+    monkeypatch.setenv("ZOE_WAKE_ACK_PHRASE", "Yes?")
+    monkeypatch.setenv("ZOE_WAKE_ACK_AUDIO_PATH", str(audio))
+    monkeypatch.setattr(voice_tts, "_prewarm_brain_for_panel", noop)
+    monkeypatch.setattr(voice_tts, "_prewarm_stt_on_wake", noop)
+    app = FastAPI()
+    app.include_router(voice_tts.router)
+    app.dependency_overrides[voice_tts._require_voice_auth] = lambda: {"source": "test", "panel_id": "p", "user_id": "u1"}
+    return TestClient(app)
+
+
+def test_flag_off_the_real_wake_endpoint_does_not_touch_the_gate(sim, monkeypatch, tmp_path):
+    """Control run by hand: drop the ``if brain_gate.enabled():`` guard in ``voice_wake`` -> ``calls`` is not empty and
+    ``_wake_at`` moves. In-test control: with the flag on the same request notes the wake."""
+    calls = []
+    real = gate.note_wake
+    monkeypatch.setattr(gate, "note_wake", lambda: (calls.append(1), real())[1])
+    with _wake_client(monkeypatch, tmp_path) as client:
+        assert client.post("/api/voice/wake", json={"panel_id": "p"}).status_code == 200
+        assert calls == [] and gate._wake_at == 0.0
+        monkeypatch.setenv(gate.ENV, "1")
+        assert client.post("/api/voice/wake", json={"panel_id": "p"}).status_code == 200
+        assert calls == [1] and gate._wake_at > 0.0
