@@ -225,19 +225,38 @@ export async function errorDetail(res: Response): Promise<string> {
  *
  * `service` is a short noun for user-facing error text ("reminder", "calendar").
  */
+// Connection errors that mean the request never left this process (undici puts the socket error on `cause.code`): the
+// intent did NOT run. Anything else after fetch() was called (a timeout, a reset socket, a body that would not parse)
+// may have landed: its outcome is unknown.
+const NOT_SENT_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'EADDRNOTAVAIL']);
+
+export function requestNotSent(err: unknown): boolean {
+  let e: unknown = err;
+  for (let depth = 0; depth < 3 && e && typeof e === 'object'; depth++) {
+    const code = (e as { code?: unknown }).code;
+    if (typeof code === 'string' && NOT_SENT_CODES.has(code)) return true;
+    e = (e as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 async function dispatchIntent(
   intent: string,
   slots: Record<string, unknown>,
   service: string,
   signal?: AbortSignal,
+  // A write's outcome matters when the answer is lost: the caller (runWrite) passes true, so "sent, no answer" is
+  // reported as UNKNOWN (do not repeat it) rather than as "couldn't reach", which invites a second, duplicate try.
+  isWrite = false,
 ): Promise<{ ok: true; text: string } | { ok: false; text: string }> {
   const userId = actingUserId(signal);
   if (!userId) {
     return { ok: false, text: "I'm not sure whose data this would touch, so I can't do that safely right now." };
   }
+  let sent = false;  // false until fetch() is called: an error before it means nothing went out
   try {
     const url = new URL('/api/system/intent-dispatch', zoeDataUrl());
-    const res = await fetch(url, {
+    const init: RequestInit = {
       method: 'POST',
       headers: internalHeaders({ 'Content-Type': 'application/json' }),
       // B1.1: echo the speculative voice turn id (bound from the seam's envelope)
@@ -249,7 +268,9 @@ async function dispatchIntent(
           : { user_id: userId, intent, slots },
       ),
       signal: fetchSignal(signal),
-    });
+    };
+    sent = true;
+    const res = await fetch(url, init);
     if (!res.ok) {
       // A 422 / 404 from the fulfilment path is a VERDICT on what the model sent, not an outage. QA 2026-11-05: "the 15th
       // of December at 10am" came back 422 twice and the brain, told only "couldn't reach … (422)", said the reminder
@@ -277,7 +298,17 @@ async function dispatchIntent(
       return { ok: false, text: `I couldn't confirm that went through with the ${service} service.` };
     }
     return { ok: true, text: (data.result ?? '').trim() };
-  } catch {
+  } catch (err) {
+    if (!sent || requestNotSent(err)) {
+      return { ok: false, text: `I couldn't reach the ${service} service right now, so it did not run.` };
+    }
+    if (isWrite) {
+      return {
+        ok: false,
+        text: `I couldn't confirm whether that was saved by the ${service} service. ` +
+          'Do not try again; tell the user to check.',
+      };
+    }
     return { ok: false, text: `I couldn't reach the ${service} service right now.` };
   }
 }
@@ -330,7 +361,7 @@ async function runWrite(
   // falls through to dispatchIntent, which fails closed on the same check BEFORE
   // its fetch: same message, still no write.
   if (isReplayTurn(signal) && actingUserId(signal)) return successFallback;
-  const out = await dispatchIntent(intent, slots, service, signal);
+  const out = await dispatchIntent(intent, slots, service, signal, !isRead);
   if (!out.ok) return out.text;
   return out.text || successFallback;
 }
