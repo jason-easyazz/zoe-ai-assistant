@@ -206,7 +206,7 @@ async def _erase_words(user_id: str, groups: list) -> tuple:
         turn_forget.retract(user_id, turn)
         # the saved transcript turn too, whether or not the exact-words index holds it: the nightly readers (digest, idle
         # consolidation) re-mine chat_messages long after the in-process wall has expired (RAISES: not confirmed if not flagged)
-        await exact_words.forget_transcript(user_id, turn.text)
+        await exact_words.forget_transcript(user_id, turn.text, **({"message_id": turn.mid} if turn.mid else {}))
         turn_forget.mark_forgotten(user_id, turn)
         retracted += 1
     erased = 0

@@ -621,17 +621,10 @@ async def finish_parked(user_id: str, turn_ids: Iterable[str], message_ids: Iter
     ids = [str(i) for i in message_ids if i]
     if ids:
         await _shadow_first(user_id)
-        for row_id, _content, metadata in await _transcript_rows(user_id, ids):
-            if OFF_RECORD_JSON_MARK in str(metadata or ""):
-                continue
-            try:
-                meta = json.loads(metadata) if isinstance(metadata, (str, bytes)) and metadata else {}
-            except ValueError:
-                meta = {}
-            meta = dict(meta) if isinstance(meta, dict) else {}
-            meta["off_record"] = True
-            await _set_transcript_metadata(str(row_id), json.dumps(meta))
-            n += 1
+        found = await _transcript_rows(user_id, ids)
+        for row_id, _content, metadata in found:
+            n += await _flag(row_id, metadata)
+        n += await _flag_replies(str(r[0]) for r in found)
     return n
 
 
@@ -667,17 +660,35 @@ async def erase_text(user_id: str, text: str) -> int:
     return int(await backend.delete(user_id, ids) or 0) if ids else 0
 
 
-async def _transcript_candidates(user_id: str, needle: str) -> list[tuple]:
-    """The owner's saved user turns (``chat_messages``) that hold ``needle``: ``(id, content, metadata)``. Postgres only; tests replace
-    this seam."""
+#: rows read per page, and the most rows one flag looks at (newest first: the OLDEST are the ones given up, and that is logged)
+TRANSCRIPT_PAGE = 200
+TRANSCRIPT_SCAN_MAX = 5000
+
+
+async def _transcript_page(user_id: str, needle: str, limit: int, offset: int) -> list[tuple]:
+    """One page of the owner's saved user turns (``chat_messages``) that hold ``needle``, NEWEST FIRST: ``(id, content, metadata)``.
+    Postgres only; tests replace this seam."""
     from db_pool import get_db_ctx  # type: ignore[import]
     from user_filters import message_owner_expr
     from memory_provenance import off_record_sql
     sql = ("SELECT cm.id, cm.content, cm.metadata FROM chat_messages cm JOIN chat_sessions cs ON cm.session_id = cs.id "
            "WHERE " + message_owner_expr() + " = ? AND cm.role = 'user' AND " + off_record_sql("cm") + " "
-           "AND LOWER(cm.content) LIKE ? LIMIT 200")
+           "AND LOWER(cm.content) LIKE ? ORDER BY cm.created_at DESC, cm.id LIMIT ? OFFSET ?")
     async with get_db_ctx() as db:
-        return [tuple(r) for r in await (await db.execute(sql, (user_id, f"%{needle}%"))).fetchall()]
+        return [tuple(r) for r in await (await db.execute(sql, (user_id, f"%{needle}%", limit, offset))).fetchall()]
+
+
+async def _transcript_candidates(user_id: str, needle: str) -> list[tuple]:
+    """EVERY saved user turn of the owner that holds ``needle`` (read in pages, newest first - one unordered page of 200 could
+    leave the turn being forgotten out when many turns share the word), up to ``TRANSCRIPT_SCAN_MAX``."""
+    out: list = []
+    while len(out) < TRANSCRIPT_SCAN_MAX:
+        page = await _transcript_page(user_id, needle, TRANSCRIPT_PAGE, len(out))
+        out += page
+        if len(page) < TRANSCRIPT_PAGE:
+            return out
+    logger.error("exact_words: transcript flag stopped at %d rows - older turns holding the word were not looked at", len(out))
+    return out
 
 
 async def _transcript_rows(user_id: str, ids: list) -> list[tuple]:
@@ -700,33 +711,83 @@ async def _set_transcript_metadata(row_id: str, metadata: str) -> None:
         await db.commit()
 
 
-async def forget_transcript(user_id: str, text: str) -> int:
+async def _flag(row_id: Any, metadata: Any) -> int:
+    """Flag one saved row ``off_record`` (1), or 0 when it already is."""
+    import json
+    from memory_provenance import OFF_RECORD_JSON_MARK
+    if OFF_RECORD_JSON_MARK in str(metadata or ""):
+        return 0
+    try:
+        meta = json.loads(metadata) if isinstance(metadata, (str, bytes)) and metadata else {}
+    except ValueError:
+        meta = {}
+    meta = dict(meta) if isinstance(meta, dict) else {}
+    meta["off_record"] = True
+    await _set_transcript_metadata(str(row_id), json.dumps(meta))
+    return 1
+
+
+async def _reply_rows(user_row_id: str) -> list[tuple]:
+    """The rows saved right after one user turn in its conversation, oldest first: ``(id, role, same words as the turn, metadata)``.
+    Postgres only; tests replace this seam. A process that never had a database has no transcript: []."""
+    from db_pool import get_db_ctx  # type: ignore[import]
+    sql = ("SELECT r.id, r.role, r.content = u.content, r.metadata FROM chat_messages u JOIN chat_messages r "
+           "ON r.session_id = u.session_id WHERE u.id = ? AND r.id <> u.id AND r.created_at >= u.created_at "
+           "ORDER BY r.created_at, r.id LIMIT 4")
+    try:
+        async with get_db_ctx() as db:
+            return [tuple(r) for r in await (await db.execute(sql, (user_row_id,))).fetchall()]
+    except Exception as exc:  # noqa: BLE001
+        from memory_forget_cascade import _store_missing
+        if _store_missing(exc):
+            return []
+        raise
+
+
+async def _flag_replies(user_row_ids: Iterable[str]) -> int:
+    """Zoe's REPLY to each flagged turn goes off the record too: it can restate the fact, and the nightly readers and the
+    fast-path context would hand it back. The reply is the first assistant row after the turn (a second save of the same turn -
+    the voice lane - is stepped over; another user turn in between means that turn had no reply). RAISES on a store failure."""
+    n = 0
+    for user_row in dict.fromkeys(str(i) for i in user_row_ids if i):
+        for row_id, role, same, metadata in await _reply_rows(user_row):
+            if role == "assistant":
+                n += await _flag(row_id, metadata)
+            if role == "assistant" or not same:
+                break
+    return n
+
+
+class TranscriptNotFlagged(RuntimeError):
+    """The saved turn is known (its id) and was not found to flag: the forget is not confirmed."""
+
+
+async def forget_transcript(user_id: str, text: str, *, message_id: str = "") -> int:
     """Flag the owner's saved turns that contain ``text`` as ``off_record`` so the nightly readers (this module's catch-up, the
     digest, idle consolidation) never rebuild a forgotten turn from the transcript: deleting the index row alone lets the catch-up
     re-index the surviving turn overnight. The history itself stays. Like ``erase_text`` a store failure is RAISED (a forget that
-    could not hold must not be confirmed). Only with the SQL index (the lab and tests have no ``chat_messages``); 0 = nothing matched."""
+    could not hold must not be confirmed). Only with the SQL index (the lab and tests have no ``chat_messages``); 0 = nothing matched.
+
+    ``message_id``: the saved turn's own row id, when the caller knows it (``turn_forget.Turn.mid``). That row is flagged BY ID -
+    however short its words, however many turns share them - and when it cannot be found ``TranscriptNotFlagged`` is raised: a
+    turn known to be saved and not flagged is never a confirmed forget. Zoe's reply to each flagged turn is flagged with it."""
     key = _squash(text or "").lower().strip(" .!?\"'")
-    if not (user_id or "").strip() or len(key) < 6 or not isinstance(get_backend(), SqlBackend):
+    mid = str(message_id or "").strip()
+    if not (user_id or "").strip() or (len(key) < 6 and not mid) or not isinstance(get_backend(), SqlBackend):
         return 0
     await _shadow_first(user_id)
-    needle = max(re.findall(r"[a-z0-9']+", key), key=len, default="")
-    if not needle:
-        return 0
-    import json
-    from memory_provenance import OFF_RECORD_JSON_MARK
-    flagged = 0
-    for row_id, content, metadata in await _transcript_candidates(user_id, needle):
-        if key not in _squash(str(content or "")).lower() or OFF_RECORD_JSON_MARK in str(metadata or ""):
-            continue
-        try:
-            meta = json.loads(metadata) if isinstance(metadata, (str, bytes)) and metadata else {}
-        except ValueError:
-            meta = {}
-        meta = dict(meta) if isinstance(meta, dict) else {}
-        meta["off_record"] = True
-        await _set_transcript_metadata(str(row_id), json.dumps(meta))
-        flagged += 1
-    return flagged
+    needle = max(re.findall(r"[a-z0-9']+", key), key=len, default="") if len(key) >= 6 else ""
+    rows = list(await _transcript_rows(user_id, [mid])) if mid else []
+    if mid and not rows:
+        raise TranscriptNotFlagged("the saved turn was not found")
+    if needle:
+        rows += [r for r in await _transcript_candidates(user_id, needle) if key in _squash(str(r[1] or "")).lower()]
+    flagged, hit = 0, {}
+    for row_id, _content, metadata in rows:
+        if str(row_id) not in hit:
+            hit[str(row_id)] = True
+            flagged += await _flag(row_id, metadata)
+    return flagged + await _flag_replies(hit)
 
 
 async def delete_user(user_id: str) -> int:

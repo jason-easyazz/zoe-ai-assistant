@@ -1237,16 +1237,21 @@ async def _save_chat_message(
     # at the yield when broken out of, so the connection isn't returned to the
     # pool until GC — under fire-and-forget concurrency that produced the
     # asyncpg "another operation is in progress" errors that dropped saves.
+    row_id = message_id or uuid.uuid4().hex
     try:
         from db_pool import get_db_ctx
         async with get_db_ctx() as db:
             await db.execute(
                 "INSERT INTO chat_messages (id, session_id, role, content, metadata) "
                 "VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                ((message_id or uuid.uuid4().hex), session_id, role, clean_content, metadata),
+                (row_id, session_id, role, clean_content, metadata),
             )
             await _touch_chat_session(db, session_id=session_id, content=clean_content)
             await db.commit()
+        if user_id and role == "user":
+            import turn_forget as _tf_saved
+
+            _tf_saved.note_saved(user_id, clean_content, row_id)     # "forget that" flags THIS row by id (never raises)
         return True
     except Exception as _sme:
         # Warning, not debug: a dropped save means the reply the user saw is

@@ -361,3 +361,72 @@ def test_erasing_a_row_takes_the_person_lines_written_beside_it(svc, monkeypatch
     assert (left["person_activities"], left["person_gift_ideas"]) == (0, 0), left
     assert (left["person_bucket_list"], left["person_important_dates"]) == (1, 1), left
 
+
+# ── the saved transcript turn: flagged by id, however many turns share its words, and Zoe's reply with it ──────────────────────────
+
+class _Transcript:
+    """``chat_messages`` in memory behind ``exact_words``' SQL seams: ``rows`` are ``(id, role, content)``, oldest first."""
+
+    def __init__(self, monkeypatch, rows):
+        self.rows, self.meta = rows, {r[0]: None for r in rows}
+
+        class _Sql(exact_words.SqlBackend):       # the production backend's TYPE (the transcript flag acts only with it)
+            def __init__(self):
+                self.mem = exact_words.MemoryBackend()
+
+            async def rows_matching(self, user_id, needle):
+                return await self.mem.rows_matching(user_id, needle)
+
+            async def delete(self, user_id, turn_ids):
+                return await self.mem.delete(user_id, turn_ids)
+        exact_words.set_backend(_Sql())
+        for seam in ("_transcript_page", "_transcript_rows", "_reply_rows", "_set_transcript_metadata"):
+            monkeypatch.setattr(exact_words, seam, getattr(self, seam))
+
+    async def _transcript_page(self, user_id, needle, limit, offset):
+        hits = [(i, c, self.meta[i]) for i, role, c in reversed(self.rows)
+                if role == "user" and needle in c.lower() and "off_record" not in str(self.meta[i])]
+        return hits[offset:offset + limit]
+
+    async def _transcript_rows(self, user_id, ids):
+        return [(i, c, self.meta[i]) for i, role, c in self.rows if i in ids and role == "user"]
+
+    async def _reply_rows(self, row_id):
+        at = next(n for n, r in enumerate(self.rows) if r[0] == row_id)
+        return [(i, role, c == self.rows[at][2], self.meta[i]) for i, role, c in self.rows[at + 1:at + 5]]
+
+    async def _set_transcript_metadata(self, row_id, value):
+        self.meta[row_id] = value
+
+    def flagged(self) -> set:
+        return {i for i, m in self.meta.items() if "off_record" in str(m)}
+
+
+def test_the_forgotten_turn_and_zoes_reply_are_flagged_however_many_turns_share_the_word(svc, monkeypatch):
+    """250 NEWER turns share the turn's longest word; the turn was saved twice (the voice lane) and Zoe's reply restated it. All
+    three rows go off the record and no other does - not the next turn's reply either. Negative control run 2026-11-29: with
+    ``_transcript_candidates`` reading one page (the old LIMIT 200) the second save ``u2`` stays unflagged (red); with
+    ``_flag_replies`` returning 0 the reply ``a1`` stays (red); both restored."""
+    rows = [("u1", "user", SHED), ("u2", "user", SHED), ("a1", "assistant", "You hate the colour of your garden shed, noted."),
+            ("u3", "user", "what is on tomorrow"), ("a3", "assistant", "Nothing yet.")]
+    rows += [(f"n{i}", "user", f"turn {i} is about how i secretly like plums") for i in range(250)]
+    tr = _Transcript(monkeypatch, rows)
+    turn_forget.note_user_turn(UID, SHED)
+    turn_forget.note_saved(UID, SHED, "u1")
+    assert forget().startswith("Done")
+    assert tr.flagged() == {"u1", "u2", "a1"}
+
+
+def test_a_short_turn_is_flagged_by_its_id_and_a_saved_turn_that_cannot_be_flagged_is_not_confirmed(svc, monkeypatch):
+    """A turn under six characters has no words to search by: it is flagged by its saved row id. A turn KNOWN to be saved whose row
+    is not found is never "Done", and the target stays for the repeat. Negative control run 2026-11-29: without the
+    ``TranscriptNotFlagged`` raise the second forget answered "Done" (red); restored."""
+    tr = _Transcript(monkeypatch, [("u1", "user", "no jam"), ("a1", "assistant", "No jam, got it.")])
+    turn_forget.note_user_turn(UID, "no jam")
+    turn_forget.note_saved(UID, "no jam", "u1")
+    assert forget().startswith("Done") and tr.flagged() == {"u1", "a1"}
+    turn_forget.note_user_turn(UID, "no tea")
+    turn_forget.note_saved(UID, "no tea", "lost-row")
+    assert not forget().startswith("Done")
+    assert turn_forget.previous_turn(UID).text == "no tea"
+

@@ -4231,6 +4231,8 @@ async def _execute_forget_last(user_id: str) -> str:
             import memory_value_registry
 
             found = await _xw_plan.words_plan(user_id, [text], night=True)
+            if turn.mid:      # the saved turn's own row, by id: a search for its words can miss it
+                found["messages"] = list(dict.fromkeys([*found.get("messages", ()), turn.mid]))
             found["notes"] = await conversation_notes.erase_for_text(user_id, text, at=ts, plan_only=True) or ()
             found["values"] = await memory_value_registry.erase_for_turn(user_id, text, row_ids=[r.id for r in rows], plan_only=True) or ()
             return found
@@ -4306,9 +4308,10 @@ async def _execute_forget_last(user_id: str) -> str:
     try:
         import exact_words
         await exact_words.erase_text(user_id, text)
-        await exact_words.forget_transcript(user_id, text)
+        await exact_words.forget_transcript(user_id, text, **({"message_id": turn.mid} if turn.mid else {}))
     except Exception as exc:  # noqa: BLE001
         plan.failed()
+        failed += 1       # the words (or the saved turn's flag) did not go: never "Done", and the target stays for the repeat
         logger.warning("memory_forget_last: words erase failed (%s)", type(exc).__name__)
         import os_shadow
         await exact_words.park_transcript(user_id, text, exc)      # the saved turn's flag, by id, for the shadow's replay (unconfirmed only)
