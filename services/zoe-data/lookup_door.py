@@ -17,6 +17,10 @@ does not copy the context, so the thread would not know who is asking).
 
 ONE refusal, made by ``check`` with no kernel call: a caller zoe-data KNOWS is not on the kernel's roster (the roster as last
 read into memory) is refused, because the lookup would leave the box in their name. A roster not read yet refuses nobody.
+A caller the roster does not name also has the roster REWRITTEN from the accounts (``os_shadow._roster_wanted``, the helper
+every asked-first area uses inside a member's first ask), in a task of its own: a member whose account was made after the
+roster was last read is refused that ONE lookup and is known from the next. ``check`` never waits, so it cannot wait for
+the rewrite; without it they stayed refused until a restart or until they used another area.
 
 There is no child rule for the web in zoe-data today (no safe-search, no per-child block), so there is none here.
 """
@@ -54,6 +58,10 @@ def check(kind: str) -> None:
     if not kernel_door.is_panel(who[0]):
         known = os_shadow._roster_seen()
         if known is not None and who[0] not in known:
+            try:      # perhaps a NEW member: have the roster rewritten from the accounts (memory only here; a task does it)
+                os_shadow._roster_wanted((who[0],))
+            except Exception:  # noqa: BLE001 - never more than the refusal below
+                pass
             os_shadow.door_unchecked(f"lookup.{kind}", "unknown_person", AREA)
             raise LookupRefused("unknown_person")
     _done(who)          # this request's set, made HERE so a sender on a carried thread adds to the same one

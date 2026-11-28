@@ -391,15 +391,19 @@ async def handle(text: str, user_id: str, *, extra_ctx: Optional[dict[str, Any]]
                 asked = await message_door.ask(message_door.PANEL, member, stamps_at=stamps_at)
             except message_door.MessageRefused as exc:
                 return req, d, exc.line()      # refused: nothing is queued, and the member hears why
-            name = await _sender_name(member or "")
-            where = origin_label(panels, origin)
-            line = spoken_line("announce" if d.action == "announce" else "ring", name, req.message, where)
-            trigger = ANNOUNCE_TRIGGER if d.action == "announce" else RING_TRIGGER
-            ttl = ANNOUNCE_TTL_S if d.action == "announce" else RING_TTL_S
-            for panel in d.targets:
-                await voice_announce.enqueue_announcement(
-                    db, user_id=member or "", message=line, panel_id=panel, trigger_type=trigger, ttl_s=ttl, commit=False)
-            await db.commit()
+            try:
+                name = await _sender_name(member or "")
+                where = origin_label(panels, origin)
+                line = spoken_line("announce" if d.action == "announce" else "ring", name, req.message, where)
+                trigger = ANNOUNCE_TRIGGER if d.action == "announce" else RING_TRIGGER
+                ttl = ANNOUNCE_TTL_S if d.action == "announce" else RING_TTL_S
+                for panel in d.targets:
+                    await voice_announce.enqueue_announcement(
+                        db, user_id=member or "", message=line, panel_id=panel, trigger_type=trigger, ttl_s=ttl, commit=False)
+                await db.commit()
+            except BaseException:      # the queue write or its commit failed: the allowed ask is closed ``failed``, never left open
+                message_door.sent(asked, False)
+                raise
             message_door.sent(asked, True)
     return req, d, reply
 
