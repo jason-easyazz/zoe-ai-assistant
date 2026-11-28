@@ -341,7 +341,7 @@ def flag_all(turns: list[Turn]) -> None:
 _LINE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{4}) +\w+ +(.*)$")
 _TIMING = re.compile(r"VOICE TIMING .*?\bsession=(\S+) path=(\S+)(.*)$")
 _CLAIM = re.compile(r"WRITE_CLAIM_BLOCKED .*?\buser=(\S+)")
-_TRAFFIC = re.compile(r"\btraffic=(\w+)")
+_TRAFFIC = re.compile(r"\btraffic(?:_class)?=(\w+)")   # the formatter suffix, or VOICE TIMING's own traffic_class= field
 
 
 def parse_log(lines: Iterable[str], since: float, until: float) -> dict:

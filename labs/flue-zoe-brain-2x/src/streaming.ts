@@ -92,6 +92,7 @@
  *
  * Part of the live Zoe brain (flue-zoe-brain-2x.service, :3579).
  */
+import { createHash } from 'node:crypto';
 import { observe } from '@flue/runtime';
 import type { Context } from '@earendil-works/pi-ai';
 import type { MiddlewareHandler } from 'hono';
@@ -449,6 +450,45 @@ export interface StreamingMiddlewareOptions {
   stallMs?: number;
 }
 
+/** Context key of the request-arrival stamp (`acceptStampMiddleware`). */
+export const ACCEPT_KEY = 'zoeAcceptedAt';
+
+/** When the request reached the app: `mono` = performance.now(), `epoch` = Date.now() (ms). */
+export interface AcceptStamp {
+  mono: number;
+  epoch: number;
+}
+
+/**
+ * Stamp the request's arrival (its headers parsed, first app middleware) for the FLUE_EARLY_TEXT line's
+ * `recv_ms` (arrival to the streaming middleware) and `accept_epoch_ms` (joins zoe-data's `dispatch_epoch_ms`).
+ * Register FIRST on the agent path space. Reads two clocks; never rejects or delays a request.
+ */
+export function acceptStampMiddleware(): MiddlewareHandler {
+  return async (c, next) => {
+    try {
+      c.set(ACCEPT_KEY as never, { mono: performance.now(), epoch: Date.now() } as never);
+    } catch {
+      /* instrumentation must never break a request */
+    }
+    return next();
+  };
+}
+
+/** The 10-hex sha256 of a session (instance) id: zoe-data logs the same hash as `sid=` on VOICE TIMING. */
+export function sessionHash(instanceId: string): string {
+  return createHash('sha256').update(instanceId, 'utf8').digest('hex').slice(0, 10);
+}
+
+function acceptStampOf(c: { get?: (key: never) => unknown }): AcceptStamp | null {
+  try {
+    const v = typeof c.get === 'function' ? (c.get(ACCEPT_KEY as never) as AcceptStamp | undefined) : undefined;
+    return v && typeof v.mono === 'number' && typeof v.epoch === 'number' ? v : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Hono middleware implementing the content-negotiated streaming mode.
  * Register AFTER the auth gate and BEFORE mounting `createAgentRouter(...)` —
@@ -478,6 +518,7 @@ export function seamAStreamingMiddleware(opts?: StreamingMiddlewareOptions): Mid
       earlyTextSubscribe: earlyTextEnabled() ? (opts?.earlyTextSubscribe ?? subscribeEarlyText) : null,
       log: opts?.log ?? ((line) => console.log(line)),
       guarded,
+      accepted: acceptStampOf(c as never),
     });
     try {
       await next(); // flue(): fail-closed route auth + payload validation + admission
@@ -531,6 +572,8 @@ interface TurnStreamOptions {
   log: (line: string) => void;
   /** A1/A5 opt-in (`x-zoe-abort-on-cancel: 1`); null = today's behaviour exactly. */
   guarded?: GuardedTurn | null;
+  /** request arrival (`acceptStampMiddleware`); null = not stamped (recv_ms / accept_epoch_ms = -1). */
+  accepted?: AcceptStamp | null;
 }
 
 /**
@@ -565,6 +608,10 @@ function openTurnStream(
   // Text-latency accounting for the per-turn FLUE_EARLY_TEXT line. The clock
   // starts when the request reaches the middleware (before admission).
   const startedAt = performance.now();
+  // Join + arrival fields for the same line: numbers and a hash only, never the id or any text.
+  const sid = sessionHash(instanceId);
+  const recvMs = opts.accepted ? Math.max(0, Math.round(startedAt - opts.accepted.mono)) : -1;
+  const acceptEpochMs = opts.accepted ? Math.round(opts.accepted.epoch) : -1;
   const earlyText = opts.earlyTextSubscribe ? new EarlyTextReconciler() : null;
   let textFrames = 0;
   let firstDeltaMs = -1;
@@ -612,6 +659,7 @@ function openTurnStream(
         + ` deltas=${textFrames} deduped=${earlyText?.deduped ?? 0}`
         + ` enabled=${earlyText ? 1 : 0}`
         + (earlyText?.diverged ? ` diverged=${earlyText.diverged}` : '')
+        + ` sid=${sid} recv_ms=${recvMs} accept_epoch_ms=${acceptEpochMs}`
         // The harness overlay this turn started under (src/harness.ts): label@overlay sha and each
         // loaded file's sha256 prefix, plus a marker if a reload landed while it ran. '' with
         // ZOE_BRAIN_HARNESS_DIR unset, so the line is byte-identical to today.

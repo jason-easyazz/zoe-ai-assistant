@@ -183,6 +183,11 @@ def waiters() -> int:
     return _waiters
 
 
+def holders() -> int:
+    """Preemptible background calls (``run_background``) holding the slot right now. Read-only (timing logs)."""
+    return len(_holders)
+
+
 def active_turns() -> int:
     """Brain turns currently in flight (a caller that holds one itself counts as one)."""
     return _active
