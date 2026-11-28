@@ -649,3 +649,50 @@ def test_every_method_a_member_reaches_has_the_door_and_the_rest_have_only_autom
     assert tuple(os_shadow.AREAS["memory"].verbs) == (memory_door.REMEMBER, memory_door.CORRECT, memory_door.APPROVE, memory_door.FORGET)
     src = (SVC / "memory_door.py").read_text("utf-8")
     assert "labs" not in src.replace("docs/knowledge", "") and "forget_for_erase(" not in src.replace("``os_shadow.forget_for_erase``", "")
+
+
+# ---- round 5 (#2700, fixed here where the call knows who is acting) ---------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_a_person_approving_a_relationship_dispute_asks_the_contacts_door_as_themselves(door, monkeypatch):
+    """Approving an ``edge:`` dispute in review replaces a relationship between two of the owner's contacts
+    (``person_extractor.apply_edge_dispute``) and never asked the contacts door: no record, and a reviewer who is not the
+    owner could not be refused. With ``ZOE_OS_PEOPLE=kernel`` a member's approval asks ``contact.edit`` as that member and
+    reports how it ended; a refusal applies nothing; an automatic approval is not asked.
+    Control run: with the ask dropped from ``MemoryService._apply_edge_dispute`` nothing is asked and this fails."""
+    import contextlib
+
+    import db_pool
+    import person_extractor
+
+    applied: list = []
+
+    async def apply(db, user_id, edge_id, **kw):
+        applied.append(edge_id)
+        return "edge-demo-new"
+
+    @contextlib.asynccontextmanager
+    async def handle():
+        yield object()
+
+    monkeypatch.setenv("ZOE_OS_PEOPLE", "kernel")
+    monkeypatch.setattr(person_extractor, "apply_edge_dispute", apply)
+    monkeypatch.setattr(db_pool, "get_db_ctx", handle)
+    w = scenarios.World()
+    meta = {"edge_new_rel": "sibling", "edge_person_a_id": "p-demo-0001", "edge_person_b_id": "p-demo-0002"}
+    import people_service
+
+    stamps_at = people_service.stamps_now()
+    assert await w.svc._apply_edge_dispute(ANN, meta, "edge:e-demo-0001", acting=memory_actor.member(BEN), stamps_at=stamps_at) == "edge-demo-new"
+    (ask,) = _wait(door, 1, "contact.edit")
+    assert (ask["area"], ask["person"], ask["owner"], ask["target"]) == ("people", BEN, ANN, "p-demo-0001")
+    end = time.monotonic() + 2.0
+    while time.monotonic() < end and not door.ops("door_report"):
+        time.sleep(0.01)
+    assert [r["outcome"] for r in door.ops("door_report")] == ["done"]
+    assert await w.svc._apply_edge_dispute(ANN, meta, "edge:e-demo-0001", acting=memory_actor.AUTOMATIC, stamps_at=stamps_at) == "edge-demo-new"
+    assert len(_asks(door, "contact.edit")) == 1 and len(applied) == 2            # automatic: applied, not asked
+    door.door = "refuse:not_owner"
+    assert await w.svc._apply_edge_dispute(ANN, meta, "edge:e-demo-0001", acting=memory_actor.member(BEN), stamps_at=stamps_at) is None
+    assert len(applied) == 2                                                      # refused: nothing applied
+    source = (Path(__file__).resolve().parents[1] / "memory_service.py").read_text("utf-8")
+    assert "self._apply_edge_dispute(user_id, current.metadata, disputed, acting=acting," in source
