@@ -32,6 +32,7 @@ import os
 import time
 from typing import Optional
 
+import brain_gate
 import brain_slot_guard
 from typed_env import env_bool, env_int
 
@@ -144,6 +145,9 @@ async def tick() -> str:
             _reset_debounce()
             return "no_speaker"
         if brain_slot_guard.is_hot() or brain_slot_guard.waiters() > 0 or brain_slot_guard.active_turns() > 0:
+            _reset_debounce()
+            return "busy"
+        if brain_gate.must_wait():   # ZOE_BRAIN_GATE (off -> always False): a turn is in flight, a wake was just heard, or a background call is queued
             _reset_debounce()
             return "busy"
         lock_fd = await asyncio.to_thread(take_window_lock)

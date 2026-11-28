@@ -7194,6 +7194,15 @@ async def voice_wake(payload: dict, caller: dict = Depends(_require_voice_auth))
 
     logger.info("voice/wake panel=%s", panel_id)
 
+    # A person is about to speak: no background brain call starts for a short grace (brain_gate, ZOE_BRAIN_GATE; off = a
+    # timestamp nothing reads).
+    try:
+        import brain_gate
+
+        brain_gate.note_wake()
+    except Exception as exc:  # noqa: BLE001 - never affects the wake path
+        logger.debug("voice/wake brain gate note failed (non-fatal): %s", exc)
+
     # Broadcast voice state so the touch UI orb shows the listening state.
     try:
         from push import broadcaster
