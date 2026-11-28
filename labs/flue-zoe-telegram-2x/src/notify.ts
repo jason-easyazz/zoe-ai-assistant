@@ -9,6 +9,13 @@
  * unset = 503, wrong = 401, constant-time); a LINKED recipient only (zoe-data's
  * resolver), so it cannot message arbitrary chats; bounded text, http(s) URL only.
  * Pure decision with injected deps, like handler.ts. Nothing here is logged.
+ *
+ * A failed send is answered by WHETHER it can have reached Telegram, because zoe-data
+ * re-sends on 502 and never on 504 (services/zoe-data/telegram_notify.py):
+ *   502 - definitely not sent: Telegram answered and refused it (incl. 429), or the
+ *         request never left (connection refused, no DNS, no route);
+ *   504 - may have been sent: a timeout, a reset or a lost response after the request
+ *         left, or anything we cannot classify. Re-sending that could deliver it twice.
  */
 import { createHash, timingSafeEqual } from 'node:crypto';
 
@@ -25,8 +32,27 @@ export interface NotifyDeps {
 }
 
 export interface NotifyResult {
-  status: 200 | 400 | 401 | 403 | 502 | 503;
+  status: 200 | 400 | 401 | 403 | 502 | 503 | 504;
   body: { ok: boolean; error?: string };
+}
+
+/** Socket errors raised BEFORE any byte of the request reached Telegram. */
+const NEVER_LEFT = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH', 'EADDRNOTAVAIL']);
+
+/**
+ * True only when a send failure PROVES the message was not delivered: Telegram itself
+ * answered with an error (grammY `GrammyError`), or the transport failed before the
+ * request left (grammY `HttpError` wrapping a NEVER_LEFT socket code; node-fetch puts
+ * it on `.code`, undici on `.cause.code`). Everything else may have been delivered.
+ * Matched by name so this module stays free of grammY, like the rest of its deps.
+ */
+export function sendDefinitelyNotSent(err: unknown): boolean {
+  const e = err as { name?: unknown; error?: { code?: unknown; cause?: { code?: unknown } } } | null;
+  if (!e || typeof e !== 'object') return false;
+  if (e.name === 'GrammyError') return true;
+  if (e.name !== 'HttpError') return false;
+  const code = e.error?.code ?? e.error?.cause?.code;
+  return typeof code === 'string' && NEVER_LEFT.has(code);
 }
 
 function digest(s: string): Buffer {
@@ -88,8 +114,9 @@ export async function handleNotify(
 
   try {
     await deps.send(telegramId, text, link);
-  } catch {
-    return { status: 502, body: { ok: false, error: 'telegram refused the message' } };
+  } catch (err) {
+    if (sendDefinitelyNotSent(err)) return { status: 502, body: { ok: false, error: 'telegram did not take the message' } };
+    return { status: 504, body: { ok: false, error: 'telegram may have received the message' } };
   }
   return { status: 200, body: { ok: true } };
 }

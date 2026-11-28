@@ -165,6 +165,18 @@ test('askZoeAs: forwards the acting user via X-Zoe-User-Id on the trusted path',
   assert.deepEqual(req.body, { message: 'hi', session_id: 'telegram-42', channel: 'telegram' });
 });
 
+/** NEGATIVE CONTROL run: without the session_busy branch the reply was zoe-data's refusal text and this failed. */
+test("askZoeAs: zoe-data's busy-session refusal is never relayed as Zoe's answer", async () => {
+  zoeData.chatBody = { error: 'Another request is already in progress for this session. Please wait.', code: 'session_busy', session_id: 'telegram-42' };
+  try {
+    const reply = await brain.askZoeAs('and the milk', 'telegram-42', 'member-a');
+    assert.equal(reply, brain.SESSION_BUSY_REPLY);
+    assert.match(reply, /still working on your last message/);
+  } finally {
+    zoeData.chatBody = undefined;
+  }
+});
+
 // ─── session epochs (/new) ───────────────────────────────────────────────────
 
 test('bumpSession rotates sessionFor; other chats are unaffected', () => {

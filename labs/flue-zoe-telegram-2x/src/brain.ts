@@ -232,6 +232,9 @@ export async function registerBotUsername(username: string): Promise<void> {
  * (loopback / valid token); a public request that sets the header is ignored, so
  * this cannot be used to impersonate a user from outside.
  */
+/** What the person sees when zoe-data refuses a turn because this chat's previous one is still running. */
+export const SESSION_BUSY_REPLY = "I'm still working on your last message. Send this one again once I've answered.";
+
 export async function askZoeAs(text: string, sessionId: string, userId: string, eraseToken?: string): Promise<string> {
   const headers = internalHeaders();
   // TRUSTED forwarded identity: run the turn as this real Zoe user.
@@ -251,7 +254,10 @@ export async function askZoeAs(text: string, sessionId: string, userId: string, 
     signal: AbortSignal.timeout(TURN_TIMEOUT_MS),
   });
   if (!res.ok) throw new Error(`brain ${res.status} ${await res.text().catch(() => '')}`);
-  const data = (await res.json()) as { response?: string; error?: string };
+  const data = (await res.json()) as { response?: string; error?: string; code?: string };
+  // zoe-data's busy-session refusal is a 200 with `error` + code `session_busy`: our earlier turn on this chat is
+  // still running. Never relay that text as Zoe's answer; say so plainly (no queue: the person sends it again).
+  if (data.response === undefined && data.code === 'session_busy') return SESSION_BUSY_REPLY;
   return data.response ?? data.error ?? "Sorry, I didn't get a reply.";
 }
 

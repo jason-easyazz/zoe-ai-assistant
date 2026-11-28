@@ -25,6 +25,7 @@ import {
   type VoiceDeps,
   type VoiceNote,
 } from '../src/voice.ts';
+import { UNCONFIRMED_REPLY, createUnlinkedReplyGate } from '../src/handler.ts';
 
 const note = (over: Partial<VoiceNote> = {}): VoiceNote => ({
   kind: 'voice',
@@ -127,6 +128,28 @@ test('unlinked sender NEGATIVE CONTROL: onboarding text, nothing downloaded, bra
   assert.equal(trace.replies.length, 1);
   assert.match(trace.replies[0]!, /not linked/i);
   assert.match(trace.replies[0]!, /77777/);
+});
+
+/** NEGATIVE CONTROL run: without the `!answer.ok` branch the sentence was synthesised as a voice note and this failed. */
+test('a brain error on a voice note: the fixed sentence as TEXT, nothing synthesised', async () => {
+  const { d, trace } = deps({
+    ask: async () => {
+      throw new DOMException('timeout', 'TimeoutError');
+    },
+  });
+  await handleVoiceNote(1, 42, note(), d, OPTS);
+  assert.deepEqual(trace.synth, []);
+  assert.deepEqual(trace.voices, []);
+  assert.deepEqual(trace.replies, [UNCONFIRMED_REPLY]);
+});
+
+/** NEGATIVE CONTROL run: without the gate check in handleVoiceNote both notes got the linking text and this failed. */
+test('an unlinked sender sending two voice notes is told once', async () => {
+  const gate = createUnlinkedReplyGate();
+  const { d, trace } = deps({ linked: false, unlinkedOnce: gate });
+  await handleVoiceNote(55503, 42, note(), d, OPTS);
+  await handleVoiceNote(55503, 42, note(), d, OPTS);
+  assert.equal(trace.replies.length, 1);
 });
 
 test('forwarded note NEGATIVE CONTROL: refused before getFile (someone else\'s words never run as the member)', async () => {
