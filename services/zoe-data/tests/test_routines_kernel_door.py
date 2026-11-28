@@ -93,41 +93,31 @@ def test_any_other_flag_value_does_exactly_what_main_did(door, monkeypatch, valu
     assert door.ops("door_ask") == []
 
 
-#: the scenarios whose statements run in ANOTHER ORDER with the door on, and only because of it: ``add_one_off`` makes the day
-#: (``_ensure_day``) after its own checks and the kernel's answer instead of before them, so nothing is made for a refused ask.
-#: Same transaction, same statements, same parameters, same commits; only the order of the statements between two other events.
-DOOR_REORDERS = {"one_off_subject", "one_off_family_any_member", "one_off_child_subject_of_adults_routine", "tier_chat_walk",
-                 "tier_one_off_and_timed_reminder", "tier_leaving_one_line", "tier_leaving_several_lines"}
-
-
-def _runs(record: list) -> list:
-    """The record with each run of consecutive SQL statements as a sorted list: every other entry (a commit, a transaction's
-    begin and end, a reply, the rows) keeps its place."""
-    out: list = []
-    for e in record:
-        if e[0] == "sql":
-            if not (out and isinstance(out[-1], tuple)):
-                out.append(())
-            out[-1] = tuple(sorted(out[-1] + (json.dumps(e),)))
-        else:
-            out.append(e)
-    return out
-
-
 def test_with_the_door_on_and_allowing_every_entry_point_does_exactly_what_main_did(door):
-    """Every scenario's record with the door on is main's: the replies, the rows after every call, the logs, every commit and
-    transaction boundary, every SQL statement with its parameters. The ONE difference is the order of the statements inside
-    ``add_one_off`` (``DOOR_REORDERS``, exact). Controls run: with ``add_step`` writing its row twice when asked, the add-step
-    scenarios gain a row; (round 4) with the door-on ``_ensure_day`` moved back before the checks, the reordered set is empty
-    and the exact-set assertion fails; with ``add_one_off``'s ``SELECT closed_at`` read sent twice with the door on, its
-    statements differ and this fails."""
+    """Every scenario's record with the door on IS main's, entry for entry and IN ORDER: the replies, the rows after every
+    call, the logs, every commit and transaction boundary, every SQL statement with its parameters. Round 5 (#2713): this
+    compared runs of statements SORTED, and required seven ``add_one_off`` records to differ, because with the door on the day
+    copy (``_ensure_day``) was made after the checks and the ask instead of before them. Main's order is restored and nothing
+    is sorted. Controls run: with the door-on ``_ensure_day`` moved back below the ask this fails naming the one-off
+    scenarios; with ``add_step`` writing its row twice when asked, the add-step scenarios gain a row."""
     here = scenarios.run_all()
     assert set(here) == set(ON_MAIN)
-    assert {n for n in here if here[n] != ON_MAIN[n]} == DOOR_REORDERS
-    for name in here:
-        assert _runs(here[name]) == _runs(ON_MAIN[name]), name
+    assert [n for n in sorted(here) if here[n] != ON_MAIN[n]] == []
     assert {a["verb"] for a in door.ops("door_ask")} == {"routine.create", "routine.edit", "routine.edit_given", "routine.tick",
                                                         "routine.skip", "routine.snooze", "routine.undo"}
+
+
+def test_nothing_is_awaited_between_a_one_offs_ask_and_the_block_that_reports_it():
+    """Round 5 (#2713): _ensure_day ran AFTER an allowed ask and outside kernel_door.reported; had it raised, the ask
+    was never closed. Nothing is awaited between the ask and the reporting block now. Control run: with
+    did = await _ensure_day(w, r, day, today) put back after the ask in add_one_off this fails."""
+    import inspect
+
+    import routines_store
+
+    src = inspect.getsource(routines_store.add_one_off)
+    between = src[src.index("asked = await routine_door.ask("):src.index("async with kernel_door.reported(asked):")]
+    assert between.count("await ") == 1, between
 
 
 # ---- asked first -----------------------------------------------------------------------------------------------------------------
