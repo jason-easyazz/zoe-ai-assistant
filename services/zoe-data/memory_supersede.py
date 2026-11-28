@@ -617,9 +617,14 @@ async def supersede_for_turn(svc, user_id: str, cue: str, written: Iterable[Any]
 def conflict_pairs(rows: list[Any]) -> list[tuple[Any, Any, str]]:
     """Pure: ``(newer, older, reason)`` for every approved pair where the newer row
     carries a change cue on the older row's topic, or asserts a different home.
-    Newest first; an older row appears once (paired with its newest retirer)."""
+    Newest first, by when each was SAID (``memory_temporal.said_order_key``: a row's ``said_at``, else its arrival),
+    so a statement that arrived late (a pendant recording approved days later) is never the "newer" of a pair with
+    one the person made after it; equal said times fall back to arrival, then the id. An older row appears once
+    (paired with its newest retirer). Authority is not decided here: ``supersede_by`` refuses an inferred successor."""
+    from memory_temporal import said_order_key
+
     live = sorted((r for r in rows if str((r.metadata or {}).get("status")) == "approved"),
-                  key=lambda r: (str((r.metadata or {}).get("added_at") or ""), r.id),
+                  key=lambda r: said_order_key(r.metadata or {}, r.id),
                   reverse=True)
     pairs: list[tuple[Any, Any, str]] = []
     retired: set[str] = set()

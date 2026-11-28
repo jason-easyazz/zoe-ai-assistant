@@ -1584,6 +1584,10 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
 
             # which of the user's turns the fact came from (ZMB A3): its words and its chat_messages id
             excerpt, turn_id = locate_turn(item, fact, chat_text)
+            # ...and when that turn was SAID: tonight's read of a morning turn must not retire what the member said this
+            # afternoon (``said_after_turn``), and the row it writes carries the turn's time (``said_at``)
+            turn_said = turn_said_at(chat_text, turn_id)
+            said_meta = {"said_at": turn_said} if turn_said is not None else None
 
             # ── Contradiction check ──────────────────────────────────────
             # Pull the top-3 semantically similar existing facts and ask
@@ -1592,6 +1596,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
             # writes the new fact and links it to the old row via
             # supersedes_id / superseded_by_id.
             superseded_any = False
+            stale = False
             try:
                 related = await svc.search(fact, user_id=user_id, limit=3, timeout_s=1.5)
             except Exception as exc:
@@ -1607,6 +1612,9 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
 
                 if drops_value(existing_fact, fact):
                     continue        # never replace a row with one that holds less (QA round 10): both stay
+                if said_after_turn(candidate.metadata or {}, turn_said):
+                    stale = True    # the member said the contradicting row AFTER this turn: this fact is already out of date
+                    break
                 try:
                     new_ref = await svc.review(
                         candidate.id,
@@ -1614,6 +1622,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                         edits=fact,
                         actor="digest",
                         note="digest contradiction: superseded by newer turn",
+                        metadata=said_meta,
                         # the day's USER turns (never assistant text): a verbatim user quote
                         # supports the fact, or the digest is an inference and cannot
                         # overrule what the user said
@@ -1639,6 +1648,11 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                     break
             if superseded_any:
                 continue
+            if stale:
+                _count_drop("digest", "said_before_current", gate=False)
+                result["stale_said_earlier"] = result.get("stale_said_earlier", 0) + 1
+                logger.info("memory_digest: dropped a fact the member changed later the same day: %s", _log_redaction.utterance_tag(fact))
+                continue
 
             tags = ["digest", item.get("type", "unknown")]
             if not _passes_quality_gate(fact):
@@ -1662,6 +1676,11 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                 logger.info("memory_digest: dedup-skip kept=%s cand=%s", target_id, _log_redaction.utterance_tag(fact))
                 continue
             if op == "update" and target_id:
+                target = await svc.get(target_id) if turn_said is not None else None
+                if target is not None and said_after_turn(target.metadata or {}, turn_said):
+                    _count_drop("digest", "said_before_current", gate=False)    # the row it would replace was said later
+                    result["stale_said_earlier"] = result.get("stale_said_earlier", 0) + 1
+                    continue
                 try:
                     new_ref = await svc.review(
                         target_id,
@@ -1669,6 +1688,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                         edits=fact,
                         actor="digest",
                         note="nightly digest supersede (QA F9)",
+                        metadata=said_meta,
                         anchor_text=anchor_for_write,
                         source_excerpt=excerpt,
                         turn_ref=turn_id,
@@ -1692,6 +1712,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                     anchor_text=anchor_for_write,
                     source_excerpt=excerpt,
                     user_turn_id=turn_id,
+                    metadata=said_meta,
                 )
             except MemoryServiceError as exc:
                 logger.warning("memory_digest: ingest failed for %s: %s", user_id, _log_redaction.exc_tag(exc))
@@ -2184,6 +2205,39 @@ def locate_turn(item: dict, fact: str, user_text: str) -> tuple[str | None, str 
     return span, None
 
 
+#: a row learned live (no ``said_at``) arrives up to this long after its turn was said (the turn digest runs after the reply)
+ARRIVAL_LAG_S = 300.0
+
+
+def turn_said_at(chat_text: str, turn_id: str | None) -> float | None:
+    """When the day's turn ``turn_id`` was said (epoch seconds), from the loader's ``Transcript.times``; None when the
+    loader kept no times or the turn is not one of the day's (a bare ``str`` transcript, a content-addressed id)."""
+    if not turn_id:
+        return None
+    turns, times = getattr(chat_text, "turns", ()), getattr(chat_text, "times", ())
+    if not turns or len(times) != len(turns):
+        return None
+    for (mid, _line), when in zip(turns, times):
+        if mid == turn_id and when:
+            try:
+                return _as_instant(when).timestamp()
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def said_after_turn(meta: dict, turn_said: float | None) -> bool:
+    """Was the stored row SAID after the turn the nightly digest is reading (``memory_temporal.said_time``)? A row with no
+    ``said_at`` is dated by its arrival, which trails its turn by up to ``ARRIVAL_LAG_S``. False when either time is unknown:
+    the digest then behaves as it always has."""
+    from memory_temporal import said_time
+
+    ts, exact = said_time(meta or {})
+    if ts is None or turn_said is None:
+        return False
+    return ts - (0.0 if exact else ARRIVAL_LAG_S) > turn_said
+
+
 class ExtractorError(RuntimeError):
     """The fact extractor could not produce an answer (transport / HTTP / JSON).
 
@@ -2513,8 +2567,10 @@ async def _resolve_contradictions(svc, user_id: str, max_pairs: int = 50) -> int
     resolved = 0
     pairs_checked = 0
     # Sort newest-first so that on contradiction we can always supersede
-    # the older row and keep the newer one.
-    approved.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
+    # the older row and keep the newer one. "Newer" = SAID later (``said_order_key``: a row's ``said_at``, else its
+    # arrival): a pendant statement approved days after it was made is not newer than what the person said since.
+    from memory_temporal import said_order_key
+    approved.sort(key=lambda r: said_order_key(r.metadata or {}, r.id), reverse=True)
     for i, newer in enumerate(approved):
         # Re-read newer's status in case an earlier iteration superseded
         # it already.

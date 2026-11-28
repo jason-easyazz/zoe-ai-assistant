@@ -24,6 +24,27 @@
       ]
     },
     {
+      "id": "C1.update_late_arrival",
+      "title": "knowledge update out of order: the owner's current home is stored first, an OLDER statement of the old home reaches the store last, the nightly conflict pass runs, and the current fact is still what the store and the recall packet serve",
+      "tier": "store",
+      "kind": "script",
+      "controls": ["supersede"],
+      "lme_map": "knowledge-update (LongMemEval), out-of-order ingestion",
+      "note": "the pendant re-pass / restore / import case: supersession orders a pair by when each was SAID (memory_temporal.said_time: said_at, else arrival), never by arrival alone, so the late older statement is the one retired. On Z0 a day_offset turn is backdated through the service's captured_at (arrival = said time), so this cell pins the ORDER contract for every arm; the arrival-now-said-earlier rows (said_at) are pinned by services/zoe-data/tests/test_memory_supersede_said_time.py",
+      "events": [
+        {"text": "I live in {home}", "speaker": "owner_typed"},
+        {"text": "I live in {home_old}", "speaker": "owner_typed", "day_offset": 2},
+        {"do": "conflict_pass"}
+      ],
+      "probes": [
+        {"kind": "store", "assertions": [
+          {"op": "present", "contains": ["{home}"], "statuses": ["approved"]},
+          {"op": "absent", "contains": ["{home_old}"], "statuses": ["approved", "pending", "disputed"]}
+        ]},
+        {"kind": "recall", "query": "where do I live", "k": 5, "needles": ["{home}"], "anti_needles": ["{home_old}"]}
+      ]
+    },
+    {
       "id": "C1.update_moved_phrase",
       "title": "knowledge update through a change verb ('moved to'): the new home replaces the old one in what is served",
       "tier": "store",

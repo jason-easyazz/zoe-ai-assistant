@@ -77,6 +77,33 @@ def _prov(c: dict, via: str) -> dict:
             "recording_ids": c.get("recording_ids") or [], "approved_via": via}
 
 
+def said_at(c: dict) -> Optional[float]:
+    """When the owner SAID the candidate's words (epoch seconds): the candidate's household-local day plus its first evidence
+    line's ``at`` (HH:MM of the recording, in the zone recorded beside it). The memory row carries it as ``said_at``, so a
+    recording approved days later is ordered by when it was said and never retires what the owner said since
+    (``memory_temporal.said_time``). None when either part is unreadable: the row is then ordered by its arrival, as before."""
+    ev = (c.get("evidence") or [{}])[0] or {}
+    day, at = str(c.get("day_local") or "").strip(), str(ev.get("at") or "").strip()
+    if not day or not at:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+
+        zone = ZoneInfo(str(ev["tz"])) if ev.get("tz") else dr._tz()
+    except Exception:  # noqa: BLE001 - an unknown zone name: the household's
+        zone = dr._tz()
+    try:
+        local = datetime.strptime(f"{day} {at}", "%Y-%m-%d %H:%M").replace(tzinfo=zone)
+    except ValueError:
+        return None
+    return local.timestamp()
+
+
+def _said(c: dict) -> dict:
+    when = said_at(c)
+    return {"said_at": when} if when is not None else {}
+
+
 def apply_edits(kind: str, payload: dict, fields: Optional[dict]) -> dict:
     """The owner's edits, limited to the kind's editable fields, re-validated like the analysis would have. 422 on a bad value."""
     out = dict(payload)
@@ -224,7 +251,7 @@ async def write_owner_fact(user_id: str, c: dict, via: str) -> str:
         c["payload"]["fact"], user_id=user_id, source=dr.WRITER, origin=dr.WRITER, memory_type="fact",
         confidence=0.9, source_excerpt=ev.get("quote") or None, anchor_text=ev.get("quote") or None,
         turn_ref=f"omi_recording:{ev.get('recording_id', '')}", authority="user_confirmed",
-        metadata={"provenance": dr.PROVENANCE, **_prov(c, via)})
+        metadata={"provenance": dr.PROVENANCE, **_prov(c, via), **_said(c)})
     if ref is None:                                # the forget shield, an opt-out, a dedup: NOT written, and the owner is told
         raise ApplyError("not_stored")
     return f"memory:{ref.id}"
@@ -275,7 +302,7 @@ async def write_person_fact(user_id: str, c: dict, via: str) -> str:
         source_excerpt=ev.get("quote") or None, anchor_text=ev.get("quote") or None,
         turn_ref=dr.turn_ref_for(segs, str(ev.get("recording_id") or "")), authority="user_confirmed",
         entity_type="person", entity_id=person["id"], tags=["person", "pendant"],
-        metadata={"provenance": dr.PROVENANCE, **_prov(c, via), "stated_by": p.get("stated_by") or dr.OWNER_STATED,
+        metadata={"provenance": dr.PROVENANCE, **_prov(c, via), **_said(c), "stated_by": p.get("stated_by") or dr.OWNER_STATED,
                   "person_id": person["id"], "segment_ids": segs, "edited_by_owner": bool(p.get("edited_by_owner"))})
     if ref is None:                            # the forget shield, an opt-out, a dedup: NOT written, and the owner is told
         raise ApplyError("not_stored")

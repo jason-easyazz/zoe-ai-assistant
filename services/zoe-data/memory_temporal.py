@@ -15,6 +15,10 @@ The record, all epoch seconds UTC, written on EVERY row (no flag):
 * ``invalid_at``   when it stopped being true: written when a newer fact replaces the row (the successor's
                    ``valid_from``) or the row is archived. The row is KEPT - invalidate, never delete.
 * ``expired_at``   when Zoe stopped believing it (the transaction time of that retirement).
+* ``said_at``      when the person SAID it, written only by a writer whose words reach the store later than they were
+                   said (a pendant recording approved days later, a nightly re-read of the day's turns). Absent, the
+                   row was learned as it was said and ``added_ts`` is that time. Supersession orders two statements by
+                   this (``said_time``): a statement that arrives late never retires one the person made after it.
 
 An interval is HALF-OPEN: ``[valid_from, end)`` with ``end = min(invalid_at, valid_until)``; at ``end`` the
 row is no longer true, so a successor's ``valid_from`` and its predecessor's ``invalid_at`` meet with no gap and
@@ -40,7 +44,8 @@ YEAR, MONTH, DAY = "year", "month", "day"
 STATED, CAPTURED = "stated", "captured"
 #: metadata keys this module owns (the row export and the backfill read them)
 KEYS = ("valid_from", "valid_from_basis", "valid_from_precision", "valid_until", "valid_until_precision",
-        "invalid_at", "invalid_at_precision", "expired_at")
+        "invalid_at", "invalid_at_precision", "expired_at", "said_at")
+SAID_AT = "said_at"
 HISTORY_MAX = 3            # superseded predecessors a history question adds to a recall packet
 _DAY = 86400.0
 
@@ -422,6 +427,42 @@ def row_end(meta: Mapping[str, Any]) -> Optional[float]:
     """When the row stopped being true (exclusive): the earlier of ``invalid_at`` and ``valid_until``; None = open."""
     ends = [e for e in (num(meta.get("invalid_at")), num(meta.get("valid_until"))) if e is not None]
     return min(ends) if ends else None
+
+
+def learned_time(meta: Mapping[str, Any]) -> Optional[float]:
+    """When Zoe learned the row (arrival): ``added_ts``, else the ISO ``added_at``; None when it carries neither."""
+    for key in ("added_ts", "added_at"):
+        got = num(meta.get(key))
+        if got is not None:
+            return got
+    return None
+
+
+def said_time(meta: Mapping[str, Any]) -> tuple[Optional[float], bool]:
+    """``(when the person said it, exact)``: the row's ``said_at`` (``exact`` True), else its arrival time
+    (``learned_time``; ``exact`` False - for a row learned live that is the moment it was said, give or take the
+    digest's lag). ``(None, False)`` when the row carries no time at all."""
+    got = num(meta.get(SAID_AT))
+    if got is not None:
+        return got, True
+    return learned_time(meta), False
+
+
+def said_order_key(meta: Mapping[str, Any], row_id: str = "") -> tuple[float, float, str]:
+    """A sort key that puts statements in the order they were SAID: said time, then arrival (two rows said at the
+    same instant: the one learned later is the newer), then the id (deterministic). A row with no time sorts oldest."""
+    said, _exact = said_time(meta)
+    learned = learned_time(meta)
+    return (said if said is not None else float("-inf"), learned if learned is not None else float("-inf"),
+            str(row_id or ""))
+
+
+def said_before(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Was row ``a`` said strictly BEFORE row ``b``? False when either carries no time (unknown is not "earlier")
+    or the two were said at the same instant."""
+    ta, _ea = said_time(a)
+    tb, _eb = said_time(b)
+    return ta is not None and tb is not None and ta < tb
 
 
 def valid_at(meta: Mapping[str, Any], ts: float, *, successor_start: Optional[float] = None) -> bool:

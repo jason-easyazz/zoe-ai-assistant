@@ -72,7 +72,7 @@ from live_store_guard import (
     assert_write_allowed,
     guard_collection,
 )
-from memory_captured_at import parse_captured_at, value_shape
+from memory_captured_at import FUTURE_SKEW, parse_captured_at, value_shape
 from memory_importance import score_importance
 from user_filters import is_unidentified as _is_unidentified
 
@@ -3762,6 +3762,11 @@ class MemoryService:
         if _kind_flips(docs.get(new_id, ""), docs.get(old_id, "")):
             logger.info("KIND_FLIP_REFUSED user=%s kept=%s op=supersede_by", user_id, old_id)
             return False            # a successor that re-types the old row's subject never retires it
+        # Time: a statement the person made BEFORE the old row's never retires it, however late it arrived (a pendant
+        # recording approved days later, a restore, an import). Ordered by when each was said (``said_time``).
+        if _temporal.said_before(new_m, old_m):
+            logger.info("SUPERSEDE_ORDER_REFUSED user=%s kept=%s op=supersede_by", user_id, old_id)
+            return False
         # Authority: an INFERRED successor can never retire a row the user said. (The
         # implicit-supersede passes pick pairs by topic; they have no user turn in hand
         # when they run nightly, so the rows' own authority decides.)
@@ -4767,6 +4772,15 @@ class MemoryService:
                 )
         now = _now_dt.isoformat() + "Z"
         extra = dict(extra_metadata or {})
+        # When the person SAID it (``memory_temporal.said_time``), from a writer whose words arrive late (a pendant
+        # recording, a nightly re-read of the day). Epoch seconds or ISO-8601; unreadable or in the future -> dropped with a
+        # WARNING naming its shape, and the row is ordered by its arrival as before.
+        said_raw = extra.pop(_temporal.SAID_AT, None)
+        said_ts = _temporal.num(said_raw) if said_raw not in (None, "") else None
+        if said_raw not in (None, "") and (said_ts is None or said_ts <= 0
+                                           or said_ts > time.time() + FUTURE_SKEW.total_seconds()):
+            logger.warning("memory_service: said_at ignored, row ordered by arrival: %s", value_shape(said_raw))
+            said_ts = None
         event_scope = scope if scope is not None else extra.get("scope")
         visibility = _scope_visibility(event_scope)
         md: dict[str, Any] = {
@@ -4799,8 +4813,13 @@ class MemoryService:
         }
         # Validity interval (audit P2.1), unconditional: valid_from = the event time the person stated, else the
         # capture time (learned_at = added_ts). invalid_at is written when the row is superseded or archived.
-        stated = _temporal.parse_validity(validity_span or "", text, now=_now_dt) if validity_span else _temporal.Validity()
-        md.update(_temporal.stamp(stated, md["added_ts"]))
+        # A late writer's row became true when it was said, not when it arrived; "last March" is read from that day.
+        said_dt = (datetime.datetime.fromtimestamp(said_ts, datetime.timezone.utc).replace(tzinfo=None)
+                   if said_ts is not None else _now_dt)
+        stated = _temporal.parse_validity(validity_span or "", text, now=said_dt) if validity_span else _temporal.Validity()
+        md.update(_temporal.stamp(stated, said_ts if said_ts is not None else md["added_ts"]))
+        if said_ts is not None:
+            md[_temporal.SAID_AT] = said_ts
         if session_id:
             md["session_id"] = session_id
         if user_turn_id:
