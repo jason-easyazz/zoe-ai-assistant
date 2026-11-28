@@ -757,6 +757,8 @@ _ENTRIES = (
     _f('ZOE_PIN_CHALLENGE_TTL_S', 'int', 120, doc='docs/guides/OPERATOR_RUNBOOK.md'),
     _f('ZOE_PIN_LOCKOUT_S', 'int', 300, doc='docs/research/identity-presence-scorecard-2026-10.md'),
     _f('ZOE_PIN_MAX_ATTEMPTS', 'int', 5, doc='docs/guides/OPERATOR_RUNBOOK.md'),
+    _f('ZOE_PIN_WINDOW_STRICT', 'bool', False, doc='docs/knowledge/voice-verified-session.md',
+       note='flag-dark (owner decision open): on = a PIN sign-in does not vouch for a voice the speaker gate did not verify'),
     _f('ZOE_PIPELINE_HARNESS_CLOSEOUT_MERGE', 'bool', True),
     _f('ZOE_PIPELINE_HARNESS_REVIEW_APPROVE', 'bool', True),
     _f('ZOE_PIPELINE_HARNESS_VERIFY_TESTS', 'bool', True),

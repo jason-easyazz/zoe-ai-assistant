@@ -85,6 +85,14 @@ the PIN-resumed replay) stays on the freshness chain. Pinned by `tests/test_voic
   `voice_session.step_up`. A check that cannot run fails CLOSED (asks for the PIN). A fresh PIN sign-in is not stepped
   up again.
 
+**Strict PIN window (`ZOE_PIN_WINDOW_STRICT`, default OFF; owner decision open).** Off = everything above, unchanged. On: a
+PIN sign-in does not vouch for a voice the speaker gate did not verify. A REFUSED voice inside a member's PIN window is an
+unidentified voice for that turn (the PIN challenge, guest level); a turn with NO verdict keeps the member; both meet the
+step-up tier above before anything runs (so one more PIN for that short list); a refused voice runs no person pass and no
+stored-note correction. A verified voice of the PIN member, and the turn replayed after a correct PIN, are unchanged. Cost
+to know before turning it on: a member with no enrolled voice is refused by the gate on every turn, so after a PIN sign-in
+their spoken private asks are challenged each time. `voice_session.pin_window_borrowed`, `tests/test_pin_window_strict.py`.
+
 **Model gate.** A session opens only when the ACTING speaker model is WeSpeaker ResNet34 (`ZOE_SPEAKER_MODEL=resnet34`,
 PR #2024; `speaker_models.acting_model()`) AND the panel's
 claim names that model (`speaker.model_id` / `voice_model_id`; a claim naming none is Resemblyzer, which is retired and never opens a session). With the flag on and

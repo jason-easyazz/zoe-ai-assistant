@@ -458,6 +458,12 @@ async def _person_half_tier(text: str, user_id: str, session_id: str, speaker_ve
     return None
 
 
+def _pin_window_strict() -> bool:
+    import voice_session
+
+    return voice_session.pin_window_strict()
+
+
 async def _conversation_quality_tier(text: str, user_id: str, session_id: str,
                                      speaker_verified: Optional[bool] = None, *, dry: bool = False):
     """Two flag-dark deterministic tiers that run BEFORE everything else (a correction or
@@ -480,7 +486,9 @@ async def _conversation_quality_tier(text: str, user_id: str, session_id: str,
         import correction_apply as _ca
 
         if _ca.enabled():
-            res = await _ca.maybe_apply(text, user_id, session_id)
+            res = None
+            if not (speaker_verified is False and _pin_window_strict()):   # ZOE_PIN_WINDOW_STRICT: a refused voice corrects no stored note
+                res = await _ca.maybe_apply(text, user_id, session_id)
             if res is None and not dry and speaker_verified is not False:
                 # the NARROW path first: "it's actually a bike shop, not a pike shop" rewrites this member's rows of THIS
                 # session (and registers the correction for a digest of an earlier turn that has not landed yet,

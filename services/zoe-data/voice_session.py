@@ -219,6 +219,19 @@ def step_up_reason(
     return None
 
 
+def pin_window_strict() -> bool:
+    """``ZOE_PIN_WINDOW_STRICT`` (default OFF, read per call): a PIN sign-in does not vouch for a voice the gate did not verify."""
+    return env_bool("ZOE_PIN_WINDOW_STRICT", default=False)
+
+
+def pin_window_borrowed(*, caller_source: Optional[str], own_identity: Optional[str], pin_user: Optional[str],
+                        verdict: Optional[bool]) -> bool:
+    """With ``ZOE_PIN_WINDOW_STRICT`` on: a panel device's turn whose only member is the panel's fresh PIN sign-in
+    (``pin_user``), from a voice the gate did not verify (``verdict`` False or None). Never a turn that named its own
+    member (an accepted claim, the PIN replay), never a non-device caller. Flag off = always False."""
+    return bool(pin_window_strict() and caller_source == "device" and pin_user and not own_identity and verdict is not True)
+
+
 def private_read_kind(*, intent_name: Optional[str] = None, skybridge: Optional[tuple] = None) -> Optional[str]:
     """``calendar`` | ``lists`` | ``reminders`` when the turn READS a member's private domain (the card kinds)."""
     pol = policy()
@@ -514,7 +527,7 @@ async def display_name(member_id: str) -> str:
 
 
 async def send_to_panel(panel_id: str, event_type: str, data: dict) -> int:
-    """Deliver to THAT panel's own push channel only - never the 'all' fallback ``broadcast_to_panel`` uses, which
+    """Deliver to THAT panel's own push channel only - never the "all" channel, which
     would put one member's private data on every screen. Returns the number of sockets reached (0 = not delivered)."""
     try:
         from push import broadcaster

@@ -3494,6 +3494,14 @@ async def _run_voice_memory_passes(
         from latent_intent_detector import detect_and_store as _detect_suggestions
         # Only a verdict is passed on: no verdict = the exact call the lane always made.
         _verdict_kw = {} if speaker_verified is None else {"speaker_verified": speaker_verified}
+        import voice_session as _vs_strict
+
+        if speaker_verified is False and _vs_strict.pin_window_strict():
+            # ZOE_PIN_WINDOW_STRICT: a refused voice files nothing about other people (the person passes take no verdict)
+            async def _no_person_pass(*_a, **_k):
+                return None
+
+            _person_extract = _person_extract_llm = _no_person_pass
         _mx_results = await asyncio.gather(
             _mi(user_text, reply, user_id=user_id, session_id=session_id,
                 source="voice_regex", auto_approve=True, **_verdict_kw),
@@ -3871,6 +3879,15 @@ async def voice_command(
             )
             effective_user = _panel_bound_user
 
+    # ZOE_PIN_WINDOW_STRICT (default OFF = ``_pin_borrowed`` is False and nothing here or below changes): a voice the gate did
+    # not verify has a member only through the panel's PIN sign-in. REFUSED (False) = an unidentified voice for this turn;
+    # no verdict keeps the member, and both meet the step-up check below.
+    _pin_borrowed = _voice_session.pin_window_borrowed(
+        caller_source=(caller or {}).get("source"), own_identity=_turn_own_identity(caller, identified_user_id),
+        pin_user=_recent_real_user, verdict=_speaker_verified)
+    if _pin_borrowed and _speaker_verified is False:
+        _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+
     if _named_guests.current() is not None:
         # A voice the server matched to a NAMED GUEST is that guest, whatever member session the panel holds (a fresh PIN, a
         # binding): never member scope, member data or a member's attribution for their turn (review #2339).
@@ -3925,9 +3942,10 @@ async def voice_command(
         return {"ok": True, "panel_id": panel_id, "reply": _lock_reply, "audio_base64": _lock_b64,
                 "content_type": _lock_ct, "intent": "voice_session_lock"}
 
-    if _vs_decision is not None and _vs_decision.by_session:
+    if (_vs_decision is not None and _vs_decision.by_session) or _pin_borrowed:
         # STEP-UP: a member known only by VOICE still needs the PIN for payments, security / admin / settings,
         # biometrics, forgetting a person and anything for another member (voice_session_policy.json + the lexicon).
+        # ZOE_PIN_WINDOW_STRICT: so does an unverified voice inside a member's PIN window (``_pin_borrowed``).
         # A check that cannot run fails CLOSED (asks for the PIN).
         try:
             from intent_router import detect_intent as _detect_su
