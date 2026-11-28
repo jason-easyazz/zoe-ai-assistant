@@ -905,3 +905,23 @@ async def test_an_intercom_send_that_could_not_be_queued_is_reported_failed(door
     while time.monotonic() < end and not door.ops("door_report"):
         time.sleep(0.01)
     assert [r["outcome"] for r in door.ops("door_report")] == ["failed"]
+
+
+def test_brain_web_search_body_carries_user_id_only_with_the_door_on():
+    """The Flue web_search tool must send ``user_id`` only when ZOE_OS_LOOKUPS=kernel, so the flag-off request body equals main's.
+
+    Source pin (the TS behaviour test is labs/flue-zoe-brain-2x/test/web_search_tool.test.ts). Negative control: drop the
+    ``lookupsDoorOn() &&`` conjunct from the body expression and the first assertion fails; the control asserts the pin
+    rejects an unconditional spelling.
+    """
+    src = (Path(__file__).resolve().parents[3] / "labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts").read_text()
+    body = src[src.index("/api/system/web-search"):]
+    body = body[: body.index("signal: fetchSignal")]
+
+    def gated(text: str) -> bool:
+        i = text.find("user_id:")
+        return i != -1 and "lookupsDoorOn()" in text[:i] and "{ query, max_results: 5 }" in text[i:]
+
+    assert gated(body)
+    assert "=== 'kernel'" in src[src.index("function lookupsDoorOn"):][:200]
+    assert not gated(body.replace("lookupsDoorOn() && ", ""))  # control: the ungated spelling is rejected

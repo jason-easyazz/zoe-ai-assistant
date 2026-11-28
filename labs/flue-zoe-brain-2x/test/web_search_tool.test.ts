@@ -196,3 +196,26 @@ test('/health reports optional_tools only when a flag-gated tool is registered',
   assert.deepEqual(on.optional_tools, ['web_search']);
   assert.equal(on.ok, true);
 });
+
+test('user_id rides on the body only when ZOE_OS_LOOKUPS=kernel (flag off = main body)', async () => {
+  // Control: revert the lookupsDoorOn() conjunct in webSearch and the flag-off case below sees user_id and fails.
+  const fake = await startFake({ status: 200, json: { status: 'no_results', provider: 'ddg', message: '', detail: '', result_count: 0, results: [] } });
+  try {
+    process.env.ZOE_DATA_URL = fake.url;
+    process.env.ZOE_BRAIN_USER_ID = 'member-x';
+    for (const off of [undefined, '', 'off', 'shadow']) {
+      if (off === undefined) delete process.env.ZOE_OS_LOOKUPS;
+      else process.env.ZOE_OS_LOOKUPS = off;
+      await theTool().run(ctx({ query: 'q' }));
+    }
+    process.env.ZOE_OS_LOOKUPS = ' Kernel ';
+    await theTool().run(ctx({ query: 'q' }));
+    assert.equal(fake.calls.length, 5);
+    for (const c of fake.calls.slice(0, 4)) assert.deepEqual(c.body, { query: 'q', max_results: 5 });
+    assert.deepEqual(fake.calls[4].body, { query: 'q', max_results: 5, user_id: 'member-x' });
+  } finally {
+    await fake.close();
+    delete process.env.ZOE_OS_LOOKUPS;
+    delete process.env.ZOE_BRAIN_USER_ID;
+  }
+});
