@@ -248,7 +248,7 @@ async function dispatchIntent(
   // A write's outcome matters when the answer is lost: the caller (runWrite) passes true, so "sent, no answer" is
   // reported as UNKNOWN (do not repeat it) rather than as "couldn't reach", which invites a second, duplicate try.
   isWrite = false,
-): Promise<{ ok: true; text: string } | { ok: false; text: string }> {
+): Promise<{ ok: true; text: string } | { ok: false; text: string; unknown?: true }> {
   const userId = actingUserId(signal);
   if (!userId) {
     return { ok: false, text: "I'm not sure whose data this would touch, so I can't do that safely right now." };
@@ -285,6 +285,9 @@ async function dispatchIntent(
             'Do NOT say it was done.',
         };
       }
+      // A 5xx on a WRITE can come after the write already happened (the endpoint answers 500 when fulfilment raises
+      // part-way): its outcome is unknown, exactly like a timeout after sending. A read keeps the plain line.
+      if (isWrite && res.status >= 500) return outcomeUnknown(service);
       return { ok: false, text: `I couldn't reach the ${service} service right now (it returned ${res.status}).` };
     }
     const data = (await res.json()) as DispatchResponse;
@@ -302,15 +305,20 @@ async function dispatchIntent(
     if (!sent || requestNotSent(err)) {
       return { ok: false, text: `I couldn't reach the ${service} service right now, so it did not run.` };
     }
-    if (isWrite) {
-      return {
-        ok: false,
-        text: `I couldn't confirm whether that was saved by the ${service} service. ` +
-          'Do not try again; tell the user to check.',
-      };
-    }
+    if (isWrite) return outcomeUnknown(service);
     return { ok: false, text: `I couldn't reach the ${service} service right now.` };
   }
+}
+
+// A write that was SENT but not answered (timeout, dropped socket, unreadable body, any 5xx): it may have landed.
+export const OUTCOME_UNKNOWN_RE = /couldn't confirm whether that was saved/;
+function outcomeUnknown(service: string): { ok: false; text: string; unknown: true } {
+  return {
+    ok: false,
+    unknown: true,
+    text: `I couldn't confirm whether that was saved by the ${service} service. ` +
+      'Do not try again; tell the user to check.',
+  };
 }
 
 // A write tool's run() body: returns a dry-run notice when writes are disabled,
@@ -635,7 +643,12 @@ const setTimer = defineTool({
       return "I can't reliably start a real timer right now, so I won't say I did. " +
         'Set it on the kitchen panel, or ask me for a reminder instead.';
     }
-    const out = await dispatchIntent('timer_create', { minutes, label }, 'timer', signal);
+    // A WRITE (isWrite=true): a timer request that was sent but not answered may have started a timer, so it is
+    // reported as UNKNOWN (do not try again) rather than "can't start one", which invites a second timer.
+    const out = await dispatchIntent('timer_create', { minutes, label }, 'timer', signal, true);
+    if (!out.ok && out.unknown) {
+      return "I couldn't confirm whether the timer was started. Do not try again; tell the user to check the panel.";
+    }
     // A genuine confirmation requires ok===true AND a non-empty result that is NOT
     // the spoken-only "Starting a … timer" fallback — never a fabricated "timer started".
     const confirmed = out.ok && out.text.length > 0 && !CANNED_TIMER_RE.test(out.text);

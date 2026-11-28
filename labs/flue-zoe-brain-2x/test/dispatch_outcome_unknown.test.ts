@@ -7,12 +7,16 @@
  *   - a write sent with no answer (timeout, reset socket, unreadable body) -> outcome UNKNOWN: do not try again, the
  *     user should check;
  *   - a read sent with no answer keeps the old "couldn't reach" line (nothing to repeat);
- *   - a real refusal (422 verdict) keeps its own wording.
+ *   - a real refusal (422 verdict) keeps its own wording;
+ *   - any 5xx on a WRITE is UNKNOWN too (the endpoint can answer 500 after the write ran); a read keeps its line;
+ *   - set_timer (the one write that does not go through runWrite) gets the same split.
  *
  * Negative controls run while writing this (each made the named test fail, then restored):
  *   - catch reverted to the single "couldn't reach" line -> "a write that timed out after sending ..." fails;
  *   - `requestNotSent` returning false always -> "connection refused before sending ..." fails (said UNKNOWN);
- *   - runWrite passing isWrite=false -> the timeout test fails (reads and writes indistinguishable).
+ *   - runWrite passing isWrite=false -> the timeout test fails (reads and writes indistinguishable);
+ *   - deleting the `isWrite && res.status >= 500` line -> "a write answered 5xx ..." fails;
+ *   - set_timer calling dispatchIntent without isWrite=true -> both set_timer tests fail (the "try the panel" line).
  *
  * Run (Node 22, type-stripping):
  *   node --experimental-strip-types --test test/dispatch_outcome_unknown.test.ts
@@ -33,6 +37,7 @@ type RunnableTool = {
 const byName = (n: string) => zoeTools.find((t) => t.name === n)! as unknown as RunnableTool;
 const addReminder = byName('add_reminder');
 const weather = byName('get_weather');
+const setTimer = byName('set_timer');
 
 const REMINDER = { title: 'water the ferns', date: 'tomorrow', time: '9am' };
 
@@ -113,4 +118,37 @@ test('requestNotSent reads the socket code on the error or its cause, and nothin
   assert.equal(requestNotSent({ cause: { code: 'ECONNRESET' } }), false);
   assert.equal(requestNotSent(new DOMException('t', 'TimeoutError')), false);
   assert.equal(requestNotSent(undefined), false);
+});
+
+test('a write answered 5xx is UNKNOWN (it may have run); a 4xx refusal and a read 5xx keep their lines', async () => {
+  for (const status of [500, 502, 503]) {
+    await withFetch(async () => ({ ok: false, status, json: async () => ({ detail: 'intent execution failed' }) }), async () => {
+      const out = (await addReminder.run({ data: REMINDER })) as string;
+      assert.match(out, /couldn't confirm whether that was saved by the reminder service\. Do not try again/);
+    });
+  }
+  await withFetch(async () => ({ ok: false, status: 403, json: async () => ({}) }), async () => {
+    assert.match((await addReminder.run({ data: REMINDER })) as string, /couldn't reach the reminder service right now \(it returned 403\)/);
+  });
+  await withFetch(async () => ({ ok: false, status: 500, json: async () => ({}) }), async () => {
+    const out = (await weather.run({ data: {} })) as string;
+    assert.doesNotMatch(out, /Do not try again/);
+  });
+});
+
+test('set_timer: a timeout or a 500 after sending is UNKNOWN, never "try the panel" (no second timer)', async () => {
+  for (const impl of [timedOut, async () => ({ ok: false, status: 500, json: async () => ({}) })]) {
+    await withFetch(impl as () => Promise<unknown>, async (calls) => {
+      const out = (await setTimer.run({ data: { minutes: 10, label: 'eggs' } })) as string;
+      assert.equal(calls.n, 1);
+      assert.match(out, /couldn't confirm whether the timer was started\. Do not try again/);
+      assert.doesNotMatch(out, /kitchen panel/);
+    });
+  }
+});
+
+test('set_timer: refused before sending keeps the honest "did not start" line', async () => {
+  await withFetch(refused, async () => {
+    assert.match((await setTimer.run({ data: { minutes: 10 } })) as string, /can't reliably start a real timer/);
+  });
 });

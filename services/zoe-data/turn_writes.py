@@ -20,6 +20,9 @@ from collections import OrderedDict
 _MAX_USERS = 512
 _lock = threading.Lock()
 _counts: "OrderedDict[str, int]" = OrderedDict()
+# Bumped whenever an entry is evicted. A snapshot records it, so a turn whose user's entry may have been evicted (and
+# perhaps re-created with a restarted count) never compares counts it cannot trust: it reads as "written" (no retry).
+_evictions = 0
 
 
 def _key(user_id: object) -> str:
@@ -37,6 +40,7 @@ def is_write_intent(intent_name: str) -> bool:
 
 def note_write(user_id: object, intent_name: str) -> None:
     """Called by the dispatch seam just before a write intent runs (whatever its outcome). Reads are ignored."""
+    global _evictions
     key = _key(user_id)
     if not key or not is_write_intent(intent_name):
         return
@@ -45,17 +49,20 @@ def note_write(user_id: object, intent_name: str) -> None:
         _counts.move_to_end(key)
         while len(_counts) > _MAX_USERS:
             _counts.popitem(last=False)
+            _evictions += 1
 
 
-def snapshot(user_id: object) -> int:
+def snapshot(user_id: object) -> tuple:
+    """An opaque token for ``written_since``: (this user's count or None when absent, the eviction counter)."""
     with _lock:
-        return _counts.get(_key(user_id), 0)
+        return (_counts.get(_key(user_id)), _evictions)
 
 
-def written_since(user_id: object, snap: int) -> bool:
-    """True when a write was dispatched for this user after ``snap`` was taken (an evicted entry reads as written)."""
+def written_since(user_id: object, snap: tuple) -> bool:
+    """True when a write was dispatched for this user after ``snap`` was taken - or when that cannot be known (any
+    entry was evicted since: unknown, so the caller must not retry)."""
+    count, evictions = snap
     with _lock:
-        now = _counts.get(_key(user_id))
-    if now is None:
-        return snap > 0
-    return now != snap
+        if _evictions != evictions:
+            return True
+        return _counts.get(_key(user_id)) != count

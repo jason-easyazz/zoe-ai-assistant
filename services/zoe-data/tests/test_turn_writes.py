@@ -48,9 +48,9 @@ def _env(monkeypatch):
         return "done"
 
     monkeypatch.setattr(intent_router, "execute_intent", fake_execute_intent)
-    turn_writes._counts.clear()
+    turn_writes._counts.clear(); turn_writes._evictions = 0
     yield
-    turn_writes._counts.clear()
+    turn_writes._counts.clear(); turn_writes._evictions = 0
 
 
 def test_a_dispatched_write_marks_the_turn():
@@ -90,6 +90,22 @@ def test_unknown_intents_count_as_writes_and_the_table_is_bounded():
     for i in range(turn_writes._MAX_USERS + 5):
         turn_writes.note_write(f"u{i}", "list_add")
     assert len(turn_writes._counts) == turn_writes._MAX_USERS
-    # an evicted user that had written reads as "written" (fail safe: no retry), one that never wrote does not
-    assert turn_writes.written_since("u0", 1)
-    assert not turn_writes.written_since("never-wrote", 0)
+
+
+def test_eviction_after_a_zero_snapshot_reads_as_written():
+    """A user absent at the turn's start (no write yet) writes, then 512 other users' writes evict that entry: the
+    answer must be "written / unknown, do not retry", never "nothing happened". Negative control run while writing this:
+    deleting the ``_evictions != evictions`` check in written_since makes this fail (the evicted entry reads absent
+    again, equal to the absent snapshot)."""
+    snap = turn_writes.snapshot("member-ev")
+    turn_writes.note_write("member-ev", "list_add")
+    for i in range(turn_writes._MAX_USERS):
+        turn_writes.note_write(f"other-{i}", "list_add")
+    assert "member-ev" not in turn_writes._counts
+    assert turn_writes.written_since("member-ev", snap)
+
+
+def test_a_user_that_never_wrote_reads_clean_without_eviction():
+    snap = turn_writes.snapshot("member-quiet")
+    turn_writes.note_write("member-busy", "list_add")
+    assert not turn_writes.written_since("member-quiet", snap)

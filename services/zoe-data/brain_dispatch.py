@@ -592,7 +592,7 @@ async def _fallback_oneshot(message: str, session_id: str, user_id: str, **kwarg
     return await run_zoe_agent(message, session_id, user_id, **kwargs)
 
 
-def _writes_snapshot(user_id: str) -> Optional[int]:
+def _writes_snapshot(user_id: str) -> Optional[tuple]:
     """turn_writes marker before a flue attempt (None = unavailable: the failover then behaves as before)."""
     try:
         import turn_writes
@@ -602,7 +602,7 @@ def _writes_snapshot(user_id: str) -> Optional[int]:
         return None
 
 
-def _written_since(user_id: str, snap: Optional[int]) -> bool:
+def _written_since(user_id: str, snap: Optional[tuple]) -> bool:
     """Did the attempt dispatch a write (turn_writes)? ``FlueTransportError`` already means the sidecar never admitted
     the turn, so this is the second, independent guard: whatever the transport says, a turn that wrote is not re-run."""
     if snap is None:
