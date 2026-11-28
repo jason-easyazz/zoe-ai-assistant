@@ -487,7 +487,9 @@ def test_what_2716_made_adults_only_is_recorded_both_ways(here, allowed):
     ``fold_turn_not_noted_by_the_route`` (``home_opening.note_turn`` dropped from the route) -> ``home_screen_scene_adult_opens``,
     ``home_screen_unlock`` and every adult's screen command that needs one; ``fold_tool_refusal_is_an_error`` (the brain's tool
     not answering ``Refused``) -> ``home_tool_script_child_unreadable``; ``fold_music_refusal_is_an_outage`` (the music
-    sender's ``except _ho.Refused`` dropped) -> ``music_house_sender_play_address_guest``."""
+    sender's ``except _ho.Refused`` dropped) -> ``music_house_sender_play_address_guest``; ``fold_spoken_refusal_raises``
+    (``smart_home_service._ha_post`` letting ``Refused`` out) -> ``home_helper_scene_bare_panel``;
+    ``fold_check_after_the_flag`` (the check moved below the flag read) -> every refused scenario."""
     path, body, refused = _ADULTS_ONLY[allowed]
     for record in (ON_MAIN, here):
         assert _commands(record[allowed]) == [[path, body]], allowed
@@ -501,8 +503,9 @@ def test_what_2716_made_adults_only_is_recorded_both_ways(here, allowed):
 def test_what_main_sends_for_anyone_is_still_sent_for_anyone_with_the_flag_off(here):
     """The two levels are the KERNEL's (``ZOE_OS_HOME=kernel``). Flag off, a child still sets the heating and starts a speaker,
     the bare panel still switches a plug, a guest still runs a scene that touches nothing secure: exactly main plus #2716.
-    Control run: ``two_levels_without_the_flag`` (``action_doors.before_home`` called above the flag read in
-    ``home_control.send``, the kernel absent) -> the heating, the plug and ``media_play`` are refused and this fails."""
+    Control run: ``heating_adults_only_at_the_backstop`` (``climate`` taken out of ``home_opening.OWN_STATE_SERVICES``, so the
+    always-on check takes the heating from a child) -> ``home_screen_heating_child`` is refused and this fails. (The door's
+    own work staying behind the flag is ``home_door_work_before_the_flag`` in ``test_actions_kernel_door.py``.)"""
     for record in (ON_MAIN, here):
         for name, (path, body) in _ANYONE_2716.items():
             assert _commands(record[name]) == [[path, body]], name

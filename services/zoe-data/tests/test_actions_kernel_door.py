@@ -209,8 +209,9 @@ def test_with_the_doors_on_and_allowing_every_entry_point_sends_exactly_what_mai
     scenario asks nothing. (A union of the verbs over the whole run was checked before, which a command mapped to the wrong
     verb passed whenever another scenario asked that verb.) Controls run: with the gate sending the command twice when allowed,
     every command scenario gains a call; ``media_pause`` read as ``set`` fails it at ``home_screen_media_pause`` and
-    ``music_house_pause``; ``home_runnables.lights_only`` answering False for everything fails it at
-    ``home_screen_scene_guest_lights_only``. (The kernel here allows whatever it is asked: WHO may do each verb is the real
+    ``music_house_pause``; ``lights_only_never`` (``home_runnables.lights_only`` answering False for everything) fails it at
+    ``home_screen_scene_guest_lights_only``; ``adult_scene_read_at_the_door`` (an adult's scene read to classify it) adds a
+    ``GET /definitions`` main never sent, at ``home_screen_scene``. (The kernel here allows whatever it is asked: WHO may do each verb is the real
     kernel's, ``test_os_shadow_contract.py`` and ``labs/zoe-os/tests/test_music_home_door.py``.)"""
     def quiet_for(span=0.15, limit=3.0):            # the door's own thread has nothing more to deliver
         end, last, since = time.monotonic() + limit, -1, time.monotonic()
@@ -1111,10 +1112,9 @@ async def test_each_command_gets_the_verb_its_kind_has_and_only_the_built_defaul
       ``mixed_classes_ignored`` (the path's class used whatever else is named) -> the lamp-and-plug row;
       ``any_safe_scene_is_lights`` (``scene.lights`` for every ``safe`` scene) -> ``scene.warm``;
       ``scene_off_is_lights`` (``scene.lights`` for any run service) -> the scene ``turn_off`` row;
-      ``every_switch_is_a_light`` (the household's list ignored: any ``switch.*`` is class ``lightswitch``) -> the pool pump,
-      the heater and the kettle plug rows; ``any_listed_id_is_a_light`` (the list not held to ``switch`` / ``input_boolean``)
-      -> the listed lock row would read ``lightswitch.on`` (it stays ``lock.on`` because a secure id is read first: the row
-      that fails is ``light.kitchen_lamp`` with the wall switch, read as one class);
+      ``every_switch_is_a_light`` (the household's list ignored: any ``switch.*`` is class ``lightswitch``) -> the kettle
+      plug, the pool pump and the heater rows; ``any_listed_id_is_a_light`` (the list not held to ``switch`` /
+      ``input_boolean`` ids: the lamp written in it becomes a "light switch") -> the wall-switch-with-a-lamp row;
       ``lights_only_ignores_the_service`` (``names_only_lights`` checking the entity only) ->
       ``test_only_a_scene_whose_every_step_names_a_light_is_lights_only`` below."""
     _reads(monkeypatch)
@@ -1229,8 +1229,7 @@ async def test_while_the_kernel_cannot_be_asked_the_two_levels_still_hold(door, 
     Named control, in the test: the same restricted person's lamp IS sent.
     Controls run: ``kernel_down_restricted_proceeds`` (the table check dropped from ``before_home``: a child's plug and heating
     are sent with the kernel gone); ``unseen_not_secure`` (``other.open`` / ``scene.open`` not secure: an adult's area command
-    and unread scene are sent unchecked); ``secure_rule_dropped`` (the adult's unlock is sent unchecked);
-    ``voice_session_ignored_at_the_door`` (the panel's adult session not looked up: her heating is refused)."""
+    and unread scene are sent unchecked); ``secure_rule_dropped`` (the adult's unlock is sent unchecked)."""
     _reads(monkeypatch)
     if how == "slow":
         door.delay = 0.5
@@ -1272,7 +1271,7 @@ async def test_an_adults_verified_voice_session_on_the_panel_is_asked_as_that_ad
 async def test_the_kernels_refusal_is_final_for_both_levels_and_turning_off_is_never_held_up(door, monkeypatch, who):
     """The kernel refusing: nothing it is asked about first is sent, for a restricted person or a full adult, table or not.
     Turning a light off stays made-first (it is in the table, so it lets nobody past it).
-    Control run: with ``HomeRefused`` not raised on a refusal in ``before_home`` the lamp is turned on."""
+    Control run: ``refusal_not_raised`` (``HomeRefused`` not raised on a refusal in ``before_home``): the lamp is turned on."""
     _reads(monkeypatch)
     door.door = "refuse:adults_only"
     person = {**RESTRICTED_PEOPLE, **FULL_PEOPLE}[who]
