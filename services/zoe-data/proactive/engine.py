@@ -339,11 +339,11 @@ async def _maybe_speak_notification(
         import proactive.presence as _presence
         tier, panel_id = await _presence.panel_presence_tier(user_id)
         if tier == _presence.TIER_BOUND_GUEST:
-            if not guest_safe_message:
+            message = _presence.message_for_tier(tier, message, guest_safe_message)
+            if not message:
                 log.info("PROACTIVE_SPOKEN trigger=%s user=%s panel=%s tier=%s "
                          "outcome=no_guest_safe_text", trigger_type, user_id, panel_id, tier)
                 return
-            message = guest_safe_message
         elif tier != _presence.TIER_OWNER or not panel_id:
             log.info("PROACTIVE_SPOKEN trigger=%s user=%s panel=none outcome=absent",
                      trigger_type, user_id)

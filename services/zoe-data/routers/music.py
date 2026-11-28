@@ -21,7 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from music_service import _first_image, _hi_res_art
 from music_jukebox import require_member_panel_or_jukebox
-from panel_principal import require_member_or_panel
+from panel_principal import is_member, require_member_or_panel
 
 logger = logging.getLogger(__name__)
 
@@ -683,11 +683,16 @@ async def music_queue_save(payload: dict) -> dict[str, Any]:
     return {"ok": await music_service.queue_save_playlist(str(b.get("queue_id") or ""), str(b.get("name") or ""))}
 
 
-@router.get("/playlists", dependencies=[Depends(require_member_or_panel)])
-async def music_playlists() -> dict[str, Any]:
-    """The user's playlist library."""
+@router.get("/playlists")
+async def music_playlists(user: dict = Depends(require_member_or_panel)) -> dict[str, Any]:
+    """The playlist library. A per-member playlist is listed for signed-in members only, never for the panel on its own."""
     import music_service
-    return {"playlists": await music_service.list_playlists()}
+    playlists = await music_service.list_playlists()
+    if not is_member(user):
+        from music_discovery import is_per_user_playlist_name
+
+        playlists = [pl for pl in playlists if not is_per_user_playlist_name(pl.get("name"))]
+    return {"playlists": playlists}
 
 
 @router.get("/playlists/tracks", dependencies=[Depends(require_member_or_panel)])

@@ -101,3 +101,93 @@ async def test_a_chat_intent_card_with_no_panel_reaches_nobody(monkeypatch):
     await chat._broadcast_intent_nav(Intent("calendar_show", {}, 1.0), panel_id=None)
     assert a.got() == [] and b.got() == [] and desk.got() == []
 
+
+# -- the announce tool follows the spoken brief's presence / content rule ------------------------------------------------
+
+import mcp_server  # noqa: E402
+import proactive.presence as presence  # noqa: E402
+
+
+def _announce_rig(monkeypatch, *, tier, at_panel):
+    queued = []
+
+    async def actor(_db, _name, args, _ctx):
+        return {"user_id": args.pop("_user_id"), "role": "member", "explicit": True, "source": "test"}
+
+    async def tier_of(user_id, within_s=None):
+        return tier, at_panel
+
+    async def enqueue(_db, *, user_id_fallback, panel_id, action_type, payload):
+        queued.append((panel_id, payload["message"]))
+        return {"action_id": "a1"}
+
+    monkeypatch.setattr(mcp_server, "_resolve_mcp_actor", actor)
+    monkeypatch.setattr(presence, "panel_presence_tier", tier_of)
+    monkeypatch.setattr(mcp_server, "_enqueue_panel_tool", enqueue)
+
+    async def call(**args):
+        return await mcp_server._execute_tool(None, "panel_announce", {"_user_id": "casey", **args})
+
+    return call, queued
+
+
+@pytest.mark.asyncio
+async def test_announce_full_text_only_where_the_member_is_signed_in(monkeypatch):
+    """Control run: with ``_announce_text_for`` returning ``message`` unconditionally, the three refusals below were queued."""
+    call, queued = _announce_rig(monkeypatch, tier=presence.TIER_OWNER, at_panel=PANEL_A)
+    assert (await call(message="your results are in", panel_id=PANEL_A))["ok"] is True
+    assert queued == [(PANEL_A, "your results are in")]
+    queued.clear()
+    for target in (PANEL_B, "all", None):                       # another panel, every panel, the default (= all)
+        res = await call(message="your results are in", **({"panel_id": target} if target else {}))
+        assert res["ok"] is False and res["error"] == "not_announced" and "message" not in res
+    assert queued == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tier", [presence.TIER_BOUND_GUEST, presence.TIER_ABSENT])
+async def test_announce_on_a_panel_the_member_is_not_at_says_only_the_household_safe_line(monkeypatch, tier):
+    """Control: the owner-tier test above (same rig) shows the full text IS announced when the tier allows it."""
+    call, queued = _announce_rig(monkeypatch, tier=tier, at_panel=PANEL_A if tier != presence.TIER_ABSENT else None)
+    assert (await call(message="your results are in", panel_id=PANEL_A))["ok"] is False
+    res = await call(message="your results are in", guest_safe_message="Dinner is ready", panel_id=PANEL_A)
+    assert res["ok"] is True and res["message"] == "Dinner is ready"
+    assert (await call(message="x", guest_safe_message="Dinner is ready"))["ok"] is True          # every panel
+    assert queued == [(PANEL_A, "Dinner is ready"), ("all", "Dinner is ready")]
+
+
+@pytest.mark.asyncio
+async def test_an_unidentified_actor_never_gets_the_owner_tier(monkeypatch):
+    """Control run: with the ``is_unidentified`` check removed, the guest's full text was queued."""
+    call, queued = _announce_rig(monkeypatch, tier=presence.TIER_OWNER, at_panel=PANEL_A)
+    res = await mcp_server._execute_tool(None, "panel_announce", {"_user_id": "guest", "message": "hello", "panel_id": PANEL_A})
+    assert res["ok"] is False and queued == []
+
+
+def test_the_content_rule_is_the_spoken_briefs():
+    assert presence.message_for_tier(presence.TIER_OWNER, "full", "safe") == "full"
+    assert presence.message_for_tier(presence.TIER_BOUND_GUEST, "full", "safe") == "safe"
+    assert presence.message_for_tier(presence.TIER_BOUND_GUEST, "full", None) is None
+    assert presence.message_for_tier(presence.TIER_ABSENT, "full", "safe") is None
+
+
+# -- a per-member playlist is not listed for the panel on its own ---------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_panel_listing_leaves_out_per_member_playlists(monkeypatch):
+    """Control: the member call in this test returns all three rows (run with the filter removed, the panel call did too)."""
+    import music_discovery
+    import music_service
+    from routers import music
+
+    rows = [{"name": "Road trip", "uri": "u1"}, {"name": music_discovery.DISCOVERY_PLAYLIST_NAME, "uri": "u2"},
+            {"name": music_discovery.playlist_name_for_user("casey"), "uri": "u3"}]
+
+    async def listing():
+        return [dict(r) for r in rows]
+
+    monkeypatch.setattr(music_service, "list_playlists", listing)
+    panel = await music.music_playlists(user={"user_id": "guest", "role": "guest", "panel_id": PANEL_A})
+    assert [p["uri"] for p in panel["playlists"]] == ["u1", "u2"]
+    member = await music.music_playlists(user={"user_id": "casey", "role": "member"})
+    assert [p["uri"] for p in member["playlists"]] == ["u1", "u2", "u3"]

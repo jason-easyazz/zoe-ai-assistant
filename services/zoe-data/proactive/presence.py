@@ -100,6 +100,18 @@ async def panel_presence_tier(
         return TIER_ABSENT, None
 
 
+def message_for_tier(tier: str, message: str, guest_safe_message: str | None = None) -> str | None:
+    """THE content rule for text put on a panel unasked (spoken brief, announce tool): what may be said at ``tier``.
+
+    ``owner`` = the full ``message``; ``bound_guest`` = only the caller's non-sensitive ``guest_safe_message`` (None when
+    it has none); ``absent`` = None."""
+    if tier == TIER_OWNER:
+        return message
+    if tier == TIER_BOUND_GUEST:
+        return guest_safe_message or None
+    return None
+
+
 async def panel_presence(user_id: str, within_s: int | None = None) -> str | None:
     """The panel_id where ``user_id`` is present as the OWNER, else None."""
     tier, panel_id = await panel_presence_tier(user_id, within_s)

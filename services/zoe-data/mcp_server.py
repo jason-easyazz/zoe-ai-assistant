@@ -768,11 +768,15 @@ TOOLS = [
     },
     {
         "name": "panel_announce",
-        "description": "Play a TTS announcement on a panel (or all panels).",
+        "description": (
+            "Play a TTS announcement on a panel (or all panels). `message` is announced only on the panel where the "
+            "acting member is signed in; anywhere else only `guest_safe_message` (text anyone in the house may hear) is."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "message": {"type": "string", "description": "Text to speak aloud"},
+                "guest_safe_message": {"type": "string", "description": "Household-safe text: no private detail about anyone"},
                 "panel_id": {"type": "string", "description": "Target panel ID, or 'all' for all panels"},
             },
             "required": ["message"],
@@ -1171,6 +1175,22 @@ async def _resolve_panel_owner(db, panel_id, fallback_user_id: str):
     if row2:
         return row2["user_id"], row2["panel_id"]
     return fallback_user_id, panel_id
+
+
+async def _announce_text_for(user_id: str, panel_id, message: str, guest_safe_message: str) -> str | None:
+    """What ``panel_announce`` may put on ``panel_id`` for the acting ``user_id``: ``proactive.presence.message_for_tier``.
+
+    Owner tier counts only for the panel the member's own session is on, and never for an unidentified actor; every
+    other target (another panel, ``all``, a guest-held panel) is the guest tier. None = announce nothing."""
+    import proactive.presence as presence
+    from user_filters import is_unidentified
+
+    tier = presence.TIER_BOUND_GUEST
+    if not is_unidentified(user_id) and str(panel_id or "") not in ("", "all"):
+        seen_tier, seen_panel = await presence.panel_presence_tier(user_id)
+        if seen_tier == presence.TIER_OWNER and str(seen_panel or "") == str(panel_id):
+            tier = presence.TIER_OWNER
+    return presence.message_for_tier(tier, message, guest_safe_message or None)
 
 
 async def _enqueue_panel_tool(db, *, user_id_fallback: str, panel_id, action_type: str, payload: dict):
@@ -2711,6 +2731,12 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         if not message:
             return {"error": "message is required"}
         panel_id = args.get("panel_id") or "all"
+        # The spoken brief's rule (proactive.presence): the full text only where the acting member's own fresh session
+        # is; any other screen gets only the caller's household-safe line, or nothing.
+        message = await _announce_text_for(user_id, panel_id, message, str(args.get("guest_safe_message") or "").strip())
+        if not message:
+            return {"ok": False, "action": "panel_announce", "panel_id": panel_id, "error": "not_announced",
+                    "reason": "the member is not signed in at that panel; pass guest_safe_message for a household-safe line"}
         msg = await _enqueue_panel_tool(
             db,
             user_id_fallback=user_id,
