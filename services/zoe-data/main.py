@@ -1171,6 +1171,11 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(asyncio.to_thread(startup_warmups.prebuild_route_tables, app), name="route_table_prebuild")
     except Exception:  # noqa: BLE001 - never raises into lifespan
         pass
+    try:  # the unclear-turn check's lexicons and modules, loaded now in a thread so the first wake turn never reads them on the loop
+        import unclear_turn
+        asyncio.create_task(asyncio.to_thread(unclear_turn.warm), name="unclear_turn_warm")
+    except Exception:  # noqa: BLE001 - never raises into lifespan
+        pass
     # One-time MemPalace migration: re-tag legacy records from wing="zoe" to wing="family-admin".
     # Gated behind a DB flag so the expensive ChromaDB scan only runs on first startup.
     try:

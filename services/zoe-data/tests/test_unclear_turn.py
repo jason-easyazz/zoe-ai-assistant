@@ -81,11 +81,15 @@ def test_three_more_wake_renderings_are_stripped(lines, want):
     ["A zoe is a crab larva"],                 # inline "a zoe": real words follow the article
     ["A zoe trope again"],
     ["Howdy, Joe.", "Open the gribble list"],  # "howdy" beside a weak homophone is a greeting to a person
+    ["Howdy, Zo, tell a joke"],                # ... "zo" is weak too: "howdy" strips only before a STRONG name, inline as well
+    ["Howdy, Zo.", "Tell a joke"],
     ["Howdy partner", "how are things"],
     ["A Zoe."],                                # a clip that is ONLY the wake phrase is left for the caller
     ["A", "Zoe shaped cake please"],           # a bare article is not a greeting half
 ])
 def test_words_that_only_look_like_the_wake_are_kept(lines):
+    """Negative control (run by hand, restored): ``_WAKE_PREFIX_RE`` back to ``(?:hey|hi|ok|okay|howdy)?`` before every wake name
+    (weak "zo" included) -> the inline "Howdy, Zo, tell a joke" case fails (it lost "Howdy, Zo,")."""
     assert _strip_wake_word(lines).lower() == " ".join(lines).lower()
 
 
@@ -392,6 +396,50 @@ def test_importing_the_module_is_light_and_reads_no_flag():
             "print('ok')\n")
     out = subprocess.run([sys.executable, "-c", code], cwd=str(Path(zc.__file__).parent), capture_output=True, text=True, timeout=60)
     assert out.returncode == 0 and out.stdout.strip() == "ok", out.stderr[-400:]
+
+
+_LOOP_PROBE = (
+    "import builtins, io, pathlib, sys\n"
+    "import unclear_turn as ut\n"
+    "if sys.argv[1] == 'warm':\n"
+    "    assert ut.warm()\n"
+    "seen = []\n"
+    "real, rt, po = io.open, pathlib.Path.read_text, pathlib.Path.open\n"
+    "def spy(f, *a, **k):\n"
+    "    seen.append(str(f)); return real(f, *a, **k)\n"
+    "before = set(sys.modules)\n"
+    "builtins.open = io.open = spy\n"
+    "pathlib.Path.read_text = lambda self, *a, **k: (seen.append(str(self)), rt(self, *a, **k))[1]\n"
+    "pathlib.Path.open = lambda self, *a, **k: (seen.append(str(self)), po(self, *a, **k))[1]\n"
+    "res = [ut.noted(t, wake=True, panel=True) for t in ('Gribble the womble.', 'Le gribble bleu', 'El womble verde', 'Tune the lamp')]\n"
+    "builtins.open = io.open = real; pathlib.Path.read_text, pathlib.Path.open = rt, po\n"
+    "print(json.dumps({'res': res, 'opened': len(seen), 'imported': sorted(set(sys.modules) - before)}))\n"
+)
+
+
+def _first_check(mode):
+    import subprocess
+    import sys
+
+    out = subprocess.run([sys.executable, "-c", "import json\n" + _LOOP_PROBE, mode], cwd=str(Path(zc.__file__).parent),
+                         capture_output=True, text=True, timeout=120)
+    assert out.returncode == 0, out.stderr[-400:]
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+def test_after_warm_the_first_check_opens_no_file_and_imports_nothing():
+    """The first eligible wake turn must not block the event loop: after ``warm()`` (run at start-up in a thread) the check opens
+    no file and imports no module, in a fresh process. The cold arm is the in-suite control (no warm -> lexicon files ARE read and
+    modules imported on the first check). Negative control by hand: ``warm()`` returning True at its first line -> red."""
+    warm = _first_check("warm")
+    assert warm["res"][0] is True and warm["opened"] == 0 and warm["imported"] == [], warm
+    cold = _first_check("cold")
+    assert cold["opened"] > 0 and cold["imported"], cold
+
+
+def test_the_service_warms_the_check_at_start_up_off_the_loop():
+    src = (Path(zc.__file__).parent / "main.py").read_text(encoding="utf-8")
+    assert 'asyncio.create_task(asyncio.to_thread(unclear_turn.warm), name="unclear_turn_warm")' in src
 
 
 def test_flag_off_decides_without_touching_the_words(monkeypatch):

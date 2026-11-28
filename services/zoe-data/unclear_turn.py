@@ -83,6 +83,32 @@ def shape(text: str) -> bool:
         return False
 
 
+def warm() -> bool:
+    """Load, once and OFF the event loop, everything ``shape`` and ``enabled`` would otherwise load on the first eligible turn: every
+    language's lexicon file, the distress packs, the affect lexicons and the modules behind them. Called at service start-up in a
+    thread (main.py, beside the route-table prebuild); after it the check opens no file and imports nothing on the loop. Reads no
+    words of any turn. Never raises; returns whether it finished."""
+    try:
+        import distress_handoff
+        import emotional_turn_guard
+        from memory_gate import extract_affect
+
+        for lang in lexicons.LANGS:
+            lexicons.load(lang)
+            emotional_turn_guard.lexicon(lang)
+        command_shapes.command_core("warm up")
+        distress_handoff.detect("warm up")
+        extract_affect("warm up")
+        for sample in ("warm up", "calentar", "réchauffer", "aufwärmen"):
+            lexicons.detect(sample)
+            emotional_turn_guard.is_emotional_turn(sample)
+        enabled()
+        return True
+    except Exception as exc:  # noqa: BLE001 - a cold cache costs one slow turn, never a failed start
+        logger.warning("unclear_turn: warm failed (%s)", type(exc).__name__)
+        return False
+
+
 def noted(text: str, *, wake: bool, panel: bool) -> bool:
     """Should the brain call for ``text`` carry the hearing note? True only for the first turn after a WAKE at the PANEL whose
     words have the ``shape``, with the flag on. Logs one text-free line when it does. Never raises."""

@@ -36,14 +36,18 @@ _MISHEARD_WAKE = r"azoi|azoie|azoe|azoey|azoy|azai|a\s+zoi|a\s+zoie|a\s+zoey|zoi
 _GREETING = r"hey|hi|ok|okay"
 _GREETING_WITH_NAME = rf"{_GREETING}|howdy"
 
+# The STRONG zoe-family names (the same set _STRONG_WAKE_LINE_RE strips bare). "howdy" is honoured only before one of these.
+_STRONG_NAME = rf"{_MISHEARD_WAKE}|zoe|zoey|zoie|zoee|sewey"
+
 _WAKE_PREFIX_RE = re.compile(
-    rf"^\s*(?:{_GREETING_WITH_NAME})?[\s,]*"
+    # "howdy" + a STRONG name, or an ordinary greeting (or none) + any wake name: "Howdy, Zo, tell a joke" is the user's own words.
+    rf"^\s*(?:howdy[\s,]*(?:{_STRONG_NAME})|(?:{_GREETING})?[\s,]*"
     # Inline strip uses ONLY unambiguous non-word wake variants. Real names/words
     # (joe, joey, josie, so) are deliberately EXCLUDED here — as an inline prefix
     # they would corrupt a real command ("Joe wants the weather", "so, add milk").
     # As a whole wake-only line they are caught ONLY with a leading greeting
     # (_GREETING_WEAK_WAKE_LINE_RE); a bare one is the user's word and is kept.
-    rf"(?:{_MISHEARD_WAKE}|zoe|zoey|zoie|zoee|zo|sewey)"
+    rf"(?:{_MISHEARD_WAKE}|zoe|zoey|zoie|zoee|zo|sewey))"
     r"[\s,.!?-]+(?=\S)",
     re.IGNORECASE,
 )
@@ -102,7 +106,7 @@ _MAX_FILLER_LOOKAHEAD = 2
 # phrase, while inline ("a zoe ...") real words can follow the article, so _WAKE_PREFIX_RE does not take it.
 _STRONG_WAKE_LINE_RE = re.compile(
     rf"^\s*(?:{_GREETING_WITH_NAME}|a)?[\s,]*"
-    rf"(?:{_MISHEARD_WAKE}|zoe|zoey|zoie|zoee|sewey)"
+    rf"(?:{_STRONG_NAME})"
     r"[\s,.!?]*$",
     re.IGNORECASE,
 )
