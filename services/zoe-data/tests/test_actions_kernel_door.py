@@ -61,6 +61,7 @@ def door(monkeypatch):
         monkeypatch.delenv(other, raising=False)
     monkeypatch.setattr(os_shadow, "OP_TIMEOUT_S", 0.3)
     os_shadow._reset_for_tests()
+    os_shadow.start_doors()                 # as main's lifespan does at start-up: a told change never starts the worker
     user_erase_gate.reset()
     token = kernel_door._ACTOR.set(None)
     k.state = state
@@ -995,6 +996,76 @@ async def test_a_command_for_several_devices_is_asked_about_all_of_them_before_t
     await _all_the_lights(log)
     assert [e[3]["entity_id"] for e in _sent(log, "house")] == ["light.kitchen_lamp", "light.hall_lamp"]
     assert asks == ["light.kitchen_lamp", "light.hall_lamp"] and reports == [(1, "done"), (2, "done")]
+
+
+async def _everything_off(log):
+    import skybridge_service as sky
+    import smart_home_service
+
+    scenarios.World(log)
+    kernel_door.note_actor(ANN)
+    return await smart_home_service.resolve_smart_home(sky.SkybridgeIntent("smart_home", "turn_off", query="everything"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refuse", [(), ("switch.kettle_plug",)])
+async def test_a_quiet_command_for_several_devices_is_sent_before_any_other_device_is_asked(door, monkeypatch, refuse):
+    """Round 7 (#2703): "turn everything off" asked the kernel about the kettle plug (an ordinary command) before the lamps'
+    off (QUIET) was sent, so a slow kernel delayed turning the lights off by the whole ask deadline. Every QUIET command is sent
+    first; only then is the kernel asked about the rest, all of them before the first of THEM is sent. A refusal of the plug
+    still sends nothing of the rest and raises; the lamps (which the kernel can never refuse) have already gone off.
+    Control run: with ``first = []`` in ``resolve_smart_home`` (every command asked ahead, the order of 5b237c28e) the lamps'
+    sends at the moment of the plug's ask are 0, not 2, and this fails."""
+    asks, reports = _scripted_kernel(monkeypatch, refuse=refuse)
+    log: list = []
+    sent_when_asked: list = []
+    ask_door = os_shadow.ask_door
+
+    async def slow_ask(area, verb, person, **ids):
+        sent_when_asked.append(sorted(e[3]["entity_id"] for e in _sent(log, "house")))
+        return await ask_door(area, verb, person, **ids)
+
+    monkeypatch.setattr(os_shadow, "ask_door", slow_ask)
+    if refuse:
+        with pytest.raises(action_doors.HomeRefused):
+            await _everything_off(log)
+    else:
+        out = await _everything_off(log)
+        assert out["controlled_entities"] == ["light.kitchen_lamp", "light.hall_lamp", "switch.kettle_plug"]
+    assert asks == ["switch.kettle_plug"] and sent_when_asked == [["light.hall_lamp", "light.kitchen_lamp"]]
+    sent = [e[3]["entity_id"] for e in _sent(log, "house")]
+    assert sent == (["light.kitchen_lamp", "light.hall_lamp"] + ([] if refuse else ["switch.kettle_plug"]))
+    assert reports == ([] if refuse else [(1, "done")])
+
+
+@pytest.mark.asyncio
+async def test_a_command_for_several_devices_with_the_home_door_off_never_touches_the_door_module(door, monkeypatch):
+    """Round 7 (#2703): with ``ZOE_OS_HOME`` off, every spoken command for several devices still called
+    ``home_control.unsent([])`` in its ``finally``, and that imported ``action_doors`` (and so did a send the service's own
+    checks stopped: ``unsent({}.values())``). With nothing to close, ``unsent`` returns before the import: the door module is
+    neither imported nor called, and the sends are main's.
+    Control run: with the ``if not pending: return`` removed from ``home_control.unsent`` the poisoned module is reached and
+    this fails (``action_doors`` reached with the home door off)."""
+    import sys
+
+    import home_control
+
+    class Untouchable:
+        def __getattr__(self, name):
+            raise AssertionError(f"action_doors reached with the home door off ({name})")
+
+    _doors_off(monkeypatch, None)
+    log: list = []
+    monkeypatch.setitem(sys.modules, "action_doors", Untouchable())
+    home_control.unsent([])
+    home_control.unsent([None, None])
+    home_control.unsent({}.values())
+    await _all_the_lights(log)
+    await _everything_off(log)
+    monkeypatch.setitem(sys.modules, "action_doors", action_doors)
+    assert [e[3]["entity_id"] for e in _sent(log, "house")] == ["light.kitchen_lamp", "light.hall_lamp",
+                                                                "light.kitchen_lamp", "light.hall_lamp", "switch.kettle_plug"]
+    assert door.calls == [] and door.connections == 0
 
 
 @pytest.mark.asyncio
