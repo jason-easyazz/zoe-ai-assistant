@@ -4230,7 +4230,7 @@ async def _execute_forget_last(user_id: str) -> str:
             import conversation_notes
             import memory_value_registry
 
-            found = await _xw_plan.words_plan(user_id, [text])
+            found = await _xw_plan.words_plan(user_id, [text], night=True)
             found["notes"] = await conversation_notes.erase_for_text(user_id, text, at=ts, plan_only=True) or ()
             found["values"] = await memory_value_registry.erase_for_turn(user_id, text, row_ids=[r.id for r in rows], plan_only=True) or ()
             return found
@@ -4333,6 +4333,15 @@ async def _execute_forget_last(user_id: str) -> str:
     except Exception as exc:  # noqa: BLE001 - not erased: the reply below says so and "forget that" again finishes it
         plan.failed()
         logger.warning("memory_forget_last: value registry erase failed (%s)", type(exc).__name__)
+        failed += 1
+    try:    # what Zoe DERIVED from the turn (summaries, loops, queued lines, promises, night notes): no ledger entry walls those
+        import memory_forget_cascade
+        if not (await memory_forget_cascade.forget_derived(user_id, [text, *(r.text or "" for r in gone)])).complete:
+            plan.failed()
+            failed += 1       # its durable marker is left inside; the reply below says it is not finished
+    except Exception as exc:  # noqa: BLE001
+        plan.failed()
+        logger.warning("memory_forget_last: derived copies not cleared (%s)", type(exc).__name__)
         failed += 1
     logger.info("memory_forget_last: user=%s rows=%d failed=%d", user_id, len(gone), failed)
     if failed:

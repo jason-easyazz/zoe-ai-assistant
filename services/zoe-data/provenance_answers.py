@@ -1445,6 +1445,11 @@ async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     import night_mind
 
     n += await night_mind.erase_words(user_id, exp.turn_id, exp.quote, exp.text, *extra)
+    # ... and what Zoe DERIVED from them (summaries, loops, queued lines, promises): a row forget writes no ledger entry to wall those
+    import memory_forget_cascade
+
+    if not (await memory_forget_cascade.forget_derived(user_id, texts, night=False)).complete:
+        raise RuntimeError("derived copies not cleared")      # its durable marker is left inside; never confirmed here
     await plan.ok()
     return n
 

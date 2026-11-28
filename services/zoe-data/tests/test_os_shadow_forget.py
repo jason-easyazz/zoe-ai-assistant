@@ -1378,6 +1378,8 @@ async def test_with_no_shadow_state_a_forget_makes_no_executor_hop_and_no_look_a
     getattr(os_shadow, "_state_probe", lambda: None)()               # start-up, off the turn
     st = callers
     await st.said()
+    import forget_session
+    monkeypatch.setattr(forget_session, "note_forget", lambda *_a: None)      # the session rotation's own small file is not the shadow's
     seen = _spy_on_the_loop(monkeypatch, tmp_path)
     if caller == "direct":
         assert [await os_shadow.forget_for_erase(MEMBER), await os_shadow.forget_user(MEMBER), await os_shadow.erase_entity(MEMBER, "Dana"),
@@ -2261,7 +2263,11 @@ PLANNED_ERASERS = {
     "memory_value_registry.erase_for_turn": "memory_value_registry.erase_ids",
     "memory_value_registry.erase_topic": "memory_value_registry.erase_ids",
     "pending_suggestions.withdraw_matching": "pending_suggestions.erase_ids",
+    "person_extractor.erase_for_rows": "memory_service.erase_rows",     # the per-person lines beside a row: inside the row eraser
 }
+# Resumed by its OWN durable marker (memory_forget_cascade.retry_pending: summaries_any / derived_words), not by the parked replay;
+# the replay reaches it again anyway through provenance_answers._erase_words.
+PLAN_MARKER_STEPS = {"memory_forget_cascade.forget_derived"}
 # These erase no durable words: the kernel is already confirmed before replay; the rest is process-local.
 PLAN_PROCESS_STEPS = {"os_shadow.forget_for_erase", "os_shadow.erase_topic", "turn_forget.retract",
                       "turn_forget.mark_forgotten", "turn_forget.clear_unerased", "value_correction.forget_turns",
@@ -2310,7 +2316,7 @@ def _sequence_erasers(source, names, owner):
 
 def _assert_plan_replay(sources):
     source = set().union(*(_sequence_erasers(sources[module], names, module) for module, names in PLAN_SEQUENCES.items()))
-    assert source - PLAN_PROCESS_STEPS == set(PLANNED_ERASERS)
+    assert source - PLAN_PROCESS_STEPS - PLAN_MARKER_STEPS == set(PLANNED_ERASERS)
     replay = _sequence_erasers(sources["turn_forget"], ("finish_parked",), "turn_forget")
     # finish_parked is the shared index + transcript eraser, so include it explicitly.
     if any(
