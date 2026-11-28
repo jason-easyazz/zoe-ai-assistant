@@ -179,9 +179,24 @@ LISTS_ASK_MS_FLAG = "ZOE_OS_LISTS_ASK_MS"
 LIST_SHADOW_VERBS = frozenset({"list_add", "list_remove"})
 
 
+#: True in a process that must never ask or record (``doors_off_in_this_process``): every area's door reads off there.
+_doors_off_here = False
+
+
+def doors_off_in_this_process() -> None:
+    """Called once by a process that is NOT zoe-data but imports its code (the stdio MCP worker, ``python mcp_server.py``).
+    The door's order against a forget rests on ONE process's erase stamps and erase gate; a second process has its own (always
+    empty), so an ask it sent could be recorded after a forget it never saw. There every door is off: it writes as main
+    does and neither asks nor records."""
+    global _doors_off_here
+    _doors_off_here = True
+
+
 def area_on(area: str) -> bool:
     """Is this area's door on (its ONE flag reads ``kernel``)? Then every change in the area ASKS the kernel first. Anything else
     is off: no kernel call. One flag read, nothing else."""
+    if _doors_off_here:
+        return False
     try:
         import typed_env
 
@@ -880,6 +895,11 @@ class _Kernel:
         ANY unavailability opens the circuit: a failed connect, unreadable credentials, a missing credential, AND a connection the
         kernel accepted then closed or timed out mid-request (else such a kernel costs a reconnect on every write). A protocol fault (a
         reply that is not v1) drops the connection but is not unavailability; the circuit's own refusal never extends it."""
+        if until is not None and until <= time.monotonic():
+            # The budget ran out BEFORE the socket was touched (the job waited in the queue behind another). That says nothing
+            # about the kernel: this one call times out (its caller's ``not_checked``; a secure command refuses), but no
+            # connection is dropped and the circuit is NOT opened, or every area would go unchecked for ``CIRCUIT_S``.
+            raise socket.timeout("deadline")
         try:
             return self.conn(skill, until).call(op, until, **args)
         except KernelProtocol:
