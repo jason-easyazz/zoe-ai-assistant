@@ -226,8 +226,8 @@ def test_a_notifications_dot_press_opens_the_list_never_the_voiceless_pull_and_c
     assert "orb.addEventListener('click',function(){orbPress();});" in html
     click = html[html.index("function orbPress(idlePrompt){"):]
     click = click[:click.index("\n  }")]
-    lst, pull = click.index("else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes)))orbList(idlePrompt);"), click.index("else if(ready)orbPull();")
-    assert lst < pull                                                                  # the list wins before any pull
+    lst, pull = click.index("else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);"), click.index("else if(ready)orbPull();")
+    assert lst < pull                                                                  # the list comes before the pull; a selector item (_dotPull) skips it and pulls aloud
     old = click.index("else if(ready&&_dotVoiceOnly)panelVoice(")                      # flag off: the old press, branch for branch
     assert lst < old < pull and "_listOn=!!(d&&d.notify_touch===true);" in html
     assert click.count("orbPull()") == 1                                               # control: a selector item still pulls
