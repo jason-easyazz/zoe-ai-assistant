@@ -154,6 +154,13 @@ belief is safe from a wrong merge but is a silent loss until that ask exists. Th
   fact writers (`process_text`, `apply_person_fact`), the edge writer (`_write_relationship`, either name, and the second
   name re-resolved after a mint) and the named owner of a list (`named_relations._apply_one`) hold a prefix hit. The
   resolver itself is unchanged and still reports `tier="prefix"`: readers and offers that only LOOK may use it.
+- **The only Sam on file is not every Sam** (basis `first_name_only`). An EXACT name attaches at once. A whole-word hit
+  that is not the whole name ("Sam" -> "Sam Jones") attaches only with supporting context the member's own words give
+  (`person_extractor.name_context_supports`; regex and the role lexicon, no model): (1) the words give that name the
+  role the matched person has on file (`people.relationship`; synonyms and kinds count), or (2) the person's full
+  stored name stands in the same words; and never when the words give the name a role that DIFFERS from a role on file.
+  Anything else is held. Same rule in `memory_extractor._resolve_person_link` (the template writer), where "held"
+  is that writer's existing not-sure outcome: the fact stays `person_pending`.
 
 Still open (ledger): event time vs capture time (`valid_from` is when Zoe learned it; no "since 2015" parsing), the
 `(A,B)`/`(B,A)` direction duplicate, a DB exclusion constraint over history, `memory_forget_cascade` setting

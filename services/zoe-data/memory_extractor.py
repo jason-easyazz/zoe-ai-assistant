@@ -669,7 +669,38 @@ async def _resolve_unique_person_uuid(name: str, user_id: str, db) -> Optional[s
     return None  # ambiguous substring set (e.g. "Sam" ⊂ {"Sam","Samantha"})
 
 
-async def _resolve_person_link(name: str, user_id: str, db) -> tuple[str, str]:
+async def _person_name_and_role(person_uuid: str, user_id: str, db) -> tuple[str, str]:
+    """``(name, relationship)`` of one of this member's people; ``("", "")`` when unreadable."""
+    for sql, args in (
+        ("SELECT name, relationship FROM people WHERE id=$1 AND user_id=$2", (person_uuid, user_id)),
+        ("SELECT name, relationship FROM people WHERE id=? AND user_id=?", (person_uuid, user_id)),
+    ):
+        try:
+            cur = await db.execute(sql, *args) if "$1" in sql else await db.execute(sql, args)
+            row = await cur.fetchone()
+            return (str(row[0] or "").strip(), str(row[1] or "").strip()) if row else ("", "")
+        except Exception:  # noqa: BLE001 - the other placeholder style
+            continue
+    return "", ""
+
+
+async def _strict_link_refused(name: str, person_uuid: str, user_id: str, db, context_text: str) -> bool:
+    """``ZOE_PEOPLE_STRICT_ATTACH``: must this unique match stay ``person_pending`` at ingest? False with the flag off.
+    The exact name is that person; a whole word of a longer name ("Katie" -> "Katie Brown") links only with the context
+    ``person_extractor.name_context_supports`` accepts. An unreadable row is not support."""
+    import person_extractor as _pe
+
+    if not _pe.strict_attach_enabled():
+        return False
+    import people_graph as _pg
+
+    stored, role = await _person_name_and_role(person_uuid, user_id, db)
+    if stored and _pg.name_tokens(stored) == _pg.name_tokens(name):
+        return False
+    return not (stored and _pe.name_context_supports(name, stored, role, context_text))
+
+
+async def _resolve_person_link(name: str, user_id: str, db, context_text: str = "") -> tuple[str, str]:
     """Map a person name to ``(entity_type, entity_id)`` — person_extractor's rule.
 
     Resolved to a real ``people`` row → ``("person", <people.id>)``; otherwise the
@@ -680,6 +711,9 @@ async def _resolve_person_link(name: str, user_id: str, db) -> tuple[str, str]:
     ``person_extractor._ingest_to_mempalace``'s convention exactly.
     """
     person_uuid = await _resolve_unique_person_uuid(name, user_id, db)
+    if person_uuid and await _strict_link_refused(name, str(person_uuid), user_id, db, context_text):
+        logger.info("PERSON_NOT_GUESSED user=%s basis=first_name_only - fact kept person_pending", user_id)
+        person_uuid = None
     if person_uuid:
         return "person", str(person_uuid)
     return "person_pending", f"slug:{_slug_body(name)}"
@@ -1195,7 +1229,7 @@ async def extract_and_ingest(
             for i in person_idx:
                 c = candidates[i]
                 name = (c.title or "").strip() or (c.entity_id or "").replace("_", " ")
-                resolved_links[i] = await _resolve_person_link(name, user_id, _db)
+                resolved_links[i] = await _resolve_person_link(name, user_id, _db, (own.text if own.changed else user_message) or "")
         finally:
             if _opened and _db is not None:
                 try:

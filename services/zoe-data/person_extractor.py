@@ -335,6 +335,7 @@ async def _resolve_person_uuid(name: str, user_id: str, db) -> Optional[str]:
 
 #: why a UNIQUE name match was still not attached to (``_attach_hold_basis``); stored as the held candidate's ``basis``
 HOLD_PREFIX = "prefix_match"
+HOLD_FIRST_NAME = "first_name_only"
 
 
 async def _attach_hold_basis(res, user_id: str, db, context_text: str = "") -> str:
@@ -344,12 +345,90 @@ async def _attach_hold_basis(res, user_id: str, db, context_text: str = "") -> s
     A PREFIX hit is never an attachment: "Ann" is not "Annabel" because Annabel happens to be the only contact that
     starts that way (the same-kind reconcile would then replace Annabel's birthday with Ann's). The writer keeps the
     belief as a pending candidate that names the person it MIGHT be (``_held_extra``), the way a name two people answer
-    to is held."""
+    to is held.
+
+    A whole-word hit that is not the whole name ("Sam" -> the only Sam on file, "Sam Jones") is attached only with
+    supporting context (``name_context_supports``); otherwise it is held too: the only Sam on file is not every Sam.
+    An EXACT name is that person and attaches at once.
+
+    ``context_text`` is the member's own words the fact was read from - never a model's paraphrase."""
     if res is None or not getattr(res, "person_id", None) or not strict_attach_enabled():
         return ""
     if res.tier == "prefix":
         return HOLD_PREFIX
+    if res.tier == "token":
+        # a first name (or any part of a longer stored name): attached only with context the words themselves give
+        try:
+            match = res.matches[0]
+            role = await _role_on_file(db, user_id, match.person_id)
+            if name_context_supports(res.handle, match.name, role, context_text):
+                return ""
+        except Exception as exc:  # noqa: BLE001 - an unreadable context is not support: held, never guessed
+            logger.debug("person_extractor: name context unreadable (%s)", type(exc).__name__)
+        return HOLD_FIRST_NAME
     return ""
+
+
+async def _role_on_file(db, user_id: str, person_id: str) -> str:
+    """The role this person has to the member (``people.relationship``), "" when blank or unreadable. Read-only."""
+    for sql, args in (
+        ("SELECT relationship FROM people WHERE id=$1 AND user_id=$2", (person_id, user_id)),
+        ("SELECT relationship FROM people WHERE id=? AND user_id=?", (person_id, user_id)),
+    ):
+        try:
+            cur = await db.execute(sql, *args) if "$1" in sql else await db.execute(sql, args)
+            row = await cur.fetchone()
+            return str(row[0] or "").strip() if row else ""
+        except Exception:  # noqa: BLE001 - the other placeholder style
+            continue
+    return ""
+
+
+def _stated_roles(name: str, text: str) -> set:
+    """The role words ``text`` itself puts on ``name`` ("my nephew Sam", "Sam is my nephew", "Sam, my nephew"): the role
+    lexicon plus ``people_roles.role_assignment_supported`` (same sentence, side by side). Pure; no model."""
+    if not (name and text):
+        return set()
+    import people_roles as _pr
+
+    found = {m.group(1).lower() for m in _pr._ROLE_RE.finditer(text)}
+    return {r for r in found if _pr.role_assignment_supported(name, r, text)}
+
+
+def _roles_agree(stated, on_file: str) -> bool:
+    """Is one of the ``stated`` role words the role ``on_file`` (everyday synonyms and kinds count: mum / mother,
+    son / child)? A blank role on file agrees with nothing."""
+    import people_roles as _pr
+
+    words = set(re.findall(r"[^\W\d_]+", (on_file or "").lower()))
+    for said in stated:
+        if {v.lower() for v in _pr._variants(said)} & words:
+            return True
+        if any(said in {v.lower() for v in _pr._variants(w)} for w in words):
+            return True
+    return False
+
+
+def name_context_supports(handle: str, person_name: str, role_on_file: str, text: str) -> bool:
+    """The supporting-context rule of strict attach: may ``handle`` (a name as said, matched to ONE stored person by a
+    whole word of their name) be taken as that person, from ``text`` (the member's own words) alone? Pure; no model.
+
+    Yes only when the words show it:
+      1. ROLE: the text gives ``handle`` the role the person has on file for this member ("my nephew Sam" and Sam Jones
+         is on file as the member's nephew); or
+      2. FULL NAME: the person's whole stored name (two words or more) stands in the text ("Sam Jones is coming. Sam's
+         birthday is 3 June").
+    And never when the text gives ``handle`` a role DIFFERENT from a role on file ("my nephew Sam" and Sam Jones is on file
+    as a coworker): that is a statement that this is somebody else, whatever else the text holds. A bare first name with
+    no role said and no full name near it is not support: the caller holds the belief."""
+    import people_graph as _pg
+
+    stated = _stated_roles(handle, text)
+    if stated and (role_on_file or "").strip():
+        return _roles_agree(stated, role_on_file)
+    full = _pg.fold_name(person_name)
+    said = _pg.fold_name(re.sub(r"['’]s\b", "", f"{handle} . {text or ''}"))
+    return len(full.split()) >= 2 and f" {full} " in f" {said} "
 
 
 def _held_extra(res, name: str, **extra) -> dict:

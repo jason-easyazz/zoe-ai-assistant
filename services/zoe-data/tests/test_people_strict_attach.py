@@ -208,3 +208,114 @@ async def test_the_full_name_still_attaches_at_once(db, store, monkeypatch, on):
     assert await pe.process_text("Annabel's birthday is 3 June", user_id=U, db=db) == 1
     assert store.current("p-annabel") == ["Annabel's birthday is 3 June"] and store.held == []
     assert [r[1:2] + r[5:7] for r in await _all(db, "SELECT * FROM person_important_dates")] == [("p-annabel", 6, 3)]
+
+
+# ── risk 2: the only Sam on file is not every Sam ────────────────────────────────────────────────────────────────────
+
+async def _dates(db):
+    return [r[1] for r in await _all(db, "SELECT * FROM person_important_dates")]
+
+
+@pytest.mark.parametrize("role_on_file", ["coworker", None])
+async def test_a_first_name_with_another_role_or_no_support_is_held_not_absorbed(db, store, monkeypatch, role_on_file):
+    """The audit's test: "Sam Jones" is on file (a coworker, or with no role at all); "my nephew Sam loves trains" must
+    not land on Sam Jones. It is held as a pending candidate that proposes him by id; nothing is written to his rows.
+    Control: the ``token`` branch of ``_attach_hold_basis`` removed -> red (the preference row carries entity_id p-sam
+    and an activity row is written on him)."""
+    _set(monkeypatch, True)
+    await _person(db, "p-sam", "Sam Jones", relationship=role_on_file)
+    assert await pe.process_text("my nephew Sam loves trains", user_id=U, db=db) == 0
+    assert store.current() == [] and await _all(db, "SELECT * FROM person_activities") == []
+    assert _bases(store) == [("first_name_only", "pending", "p-sam")]
+    assert await pe.apply_person_fact("Sam", "birthday", "3 June", user_id=U, source="conversation", db=db,
+                                      source_excerpt="my nephew Sam's birthday is 3 June") is False
+    assert store.current() == [] and await _dates(db) == []
+    assert [b for b, _s, _p in _bases(store)] == ["first_name_only", "first_name_only"]
+
+
+async def test_flag_off_a_lone_first_name_attaches_as_before(db, store, monkeypatch):
+    """Flag-off pin: on main the only Sam on file takes the fact. Control: ``strict_attach_enabled`` forced True -> red."""
+    _set(monkeypatch, False)
+    await _person(db, "p-sam", "Sam Jones", relationship="coworker")
+    assert await pe.process_text("my nephew Sam loves trains", user_id=U, db=db) == 1
+    assert len(store.current("p-sam")) == 1 and store.held == []
+
+
+@pytest.mark.parametrize("stored,role,said", [
+    ("Mika Reyes", "daughter", "my daughter Mika's birthday is 3 June"),        # the role said is the role on file
+    ("Mika Reyes", "child", "my daughter Mika's birthday is 3 June"),           # a kind of the role on file
+    ("Mika Reyes", None, "Mika Reyes is visiting. Mika's birthday is 3 June"),  # the full name stands in the same words
+    ("Mika", None, "Mika's birthday is 3 June"),                                # the exact name: no context needed
+])
+async def test_a_known_person_still_gets_their_birthday(db, store, monkeypatch, stored, role, said):
+    """The opposite case: an unambiguous known person still gets their birthday at once, flag on - by the exact name, or
+    by a first name with support the words give (the supporting-context rule, ``name_context_supports``).
+    Control: ``name_context_supports`` made to return False always -> the three first-name rows go red (held, no date
+    row); the exact-name row stays green, as it must."""
+    _set(monkeypatch, True)
+    await _person(db, "p-mika", stored, relationship=role)
+    await pe.process_text(said, user_id=U, db=db)
+    assert await _dates(db) == ["p-mika"] and store.held == []
+    assert any("3 June" in t for t in store.current("p-mika"))
+
+
+@pytest.mark.parametrize("handle,stored,role,text,ok", [
+    ("Sam", "Sam Jones", "nephew", "my nephew Sam likes trains", True),
+    ("Sam", "Sam Jones", "nephew", "Sam, my nephew, likes trains", True),
+    ("Lena", "Lena Park", "Mum", "Lena is my mother", True),                    # everyday synonyms of the role on file
+    ("Sam", "Sam Jones", "coworker", "my nephew Sam likes trains", False),      # a different role: somebody else
+    ("Sam", "Sam Jones", "", "my nephew Sam likes trains", False),              # no role on file to agree with
+    ("Sam", "Sam Jones", "nephew", "Sam likes trains", False),                  # nothing said about who Sam is
+    ("Sam", "Sam Jones", "nephew", "Sam and my nephew went out", False),        # the role is not put on this name
+    ("Sam", "Sam Jones", "", "Sam Jones's birthday is soon. Sam likes trains", True),
+    ("Sam", "Sam Jones", "", "Sam met Tomas Jones", False),                     # the words are there, the name is not
+    ("Sam", "Sam Jones", "coworker", "Sam Jones is here. my nephew Sam likes trains", False),   # a conflict outranks the full name
+    ("Sam", "Sam", "", "Sam likes trains", False),                              # one word is never a "full name" (the idle relinker)
+])
+def test_the_supporting_context_rule(handle, stored, role, text, ok):
+    """The rule itself, pure: the role on file said about this name, or the full stored name in the same words; never
+    across a stated role that differs. Control: the conflict line (``if stated and role_on_file``) removed -> the
+    "conflict outranks the full name" row goes red."""
+    assert pe.name_context_supports(handle, stored, role, text) is ok
+
+
+async def test_a_first_name_edge_is_held_and_a_full_name_edge_lands(db, store, monkeypatch):
+    """"Sam is Tomas Reyes's brother" with only Sam Jones on file: held (no edge on Sam Jones, no Tomas stub). The full
+    name writes the edge at once. Control: the ``token`` branch removed -> red (an edge lands on p-sam from "Sam")."""
+    _set(monkeypatch, True)
+    await _person(db, "p-sam", "Sam Jones")
+    await pe._write_relationship(U, "Sam", "Tomas Reyes", "sibling", "family", db, context_text="Sam is Tomas Reyes's brother")
+    assert await _all(db, "SELECT id FROM person_relationships") == [] and await _all(db, "SELECT name FROM people") == [("Sam Jones",)]
+    assert _bases(store) == [("first_name_only", "pending", "p-sam")]
+    await pe._write_relationship(U, "Sam Jones", "Tomas Reyes", "sibling", "family", db,
+                                 context_text="Sam Jones is Tomas Reyes's brother")
+    assert [r[0] for r in await _all(db, "SELECT person_a_id FROM person_relationships")] == ["p-sam"]
+
+
+class _Dollar:
+    """The asyncpg-style face ``memory_extractor`` talks to, over aiosqlite."""
+
+    def __init__(self, db):
+        self._db = db
+
+    async def execute(self, sql, *args):
+        import re as _re
+
+        return await self._db.execute(_re.sub(r"\$\d+", "?", sql), args[0] if len(args) == 1 and isinstance(args[0], tuple) else args)
+
+
+async def test_the_template_writer_links_a_first_name_only_with_support(db, monkeypatch):
+    """The third writer (``memory_extractor._resolve_person_link``, the "remember ..." templates) hard-linked a fact on a
+    whole-word hit too. Strict: the exact name links; a first name links only with support; otherwise the fact stays
+    ``person_pending`` (kept, recallable, not on anybody). Flag off: the first name links, as on main.
+    Control: ``_strict_link_refused`` made to return False -> red (the unsupported first name links to p-sam)."""
+    import memory_extractor as me
+
+    await _person(db, "p-sam", "Sam Jones", relationship="nephew")
+    d = _Dollar(db)
+    _set(monkeypatch, True)
+    assert await me._resolve_person_link("Sam", U, d, "Sam likes trains") == ("person_pending", "slug:sam")
+    assert await me._resolve_person_link("Sam", U, d, "my nephew Sam likes trains") == ("person", "p-sam")
+    assert await me._resolve_person_link("Sam Jones", U, d, "") == ("person", "p-sam")
+    _set(monkeypatch, False)
+    assert await me._resolve_person_link("Sam", U, d, "Sam likes trains") == ("person", "p-sam")
