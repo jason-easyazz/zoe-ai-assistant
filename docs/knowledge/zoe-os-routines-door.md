@@ -1,7 +1,7 @@
 ---
 type: Reference
 title: Zoe OS routines door - a routine's changes ask the kernel, its ticks are told afterwards
-description: ZOE_OS_ROUTINES=kernel (default off; needs ZOE_ROUTINES=on to matter). Where routines live and their one writer, what asks first (create, add a step, a one-off), what is made first and told afterwards (tick, skip, snooze, undo), the table with its two switches (a child does not change a routine set up for them, as the owner's acceptance words say), what crosses the socket, the card API, and the switch-on steps.
+description: ZOE_OS_ROUTINES=kernel (default off; needs ZOE_ROUTINES=on to matter). Where routines live and their one writer, what asks first (create, add a step, a one-off), what is made first and told afterwards (tick, skip, snooze, undo), the table with its two permission cells (a child does not change a routine set up for them, as the owner's acceptance words say), what crosses the socket, the card API, and the switch-on steps.
 tags: [zoe-os, kernel, routines, door, children, flag-dark]
 timestamp: 2026-11-22T00:00:00Z
 ---
@@ -55,9 +55,11 @@ allowing: the same record.
 **A child and a routine an adult set up for them.** The kernel rule is ON as shipped: the child ticks, skips and snoozes it
 and does not edit or delete it. This follows the owner's acceptance words ([routines.md](routines.md), acceptance line 10:
 "Riley's routine can be ticked by Riley. Only a parent (admin) can change who is told or what the how-to says"), NOT the
-store's looser code, which lets the subject edit their own routine whoever made it. One line restores the looser rule
-(`CHILD_MAY_CHANGE_GIVEN = True`). A second switch, off, is the stricter household rule (`HOUSEHOLD_CHANGE_STRICT`: only a
-household routine's subject or an adult edits or deletes it).
+store's looser code, which lets the subject edit their own routine whoever made it. The rule is the built default of the
+cell `routines.change_given` in the kernel's permission record ([zoe-os-permissions.md](zoe-os-permissions.md)): an admin
+of the house can allow it for a child. A second cell, `routines.change`, allowed for everyone as built, is who may edit or
+delete a household routine that is not their own. (The two cells replaced the module switches `CHILD_MAY_CHANGE_GIVEN` and
+`HOUSEHOLD_CHANGE_STRICT` on 2026-11-28; nothing can set a cell in production yet.)
 
 ## 4. What crosses the socket and reaches the log [code]
 

@@ -112,6 +112,19 @@ class Client:
     def revoke(self, person: str, skill: str) -> dict:
         return self.call("revoke", person=person, skill=skill)
 
+    def policy_get(self, **entry) -> dict:
+        """``person=`` a roster member, or ``via="panel"``: that entry's cells (``policy_store.Store.get``)."""
+        return self.call("policy_get", **entry)
+
+    def policy_set(self, person: str, surface: str, changes, **more) -> dict:
+        return self.call("policy_set", person=person, surface=surface, changes=list(changes), **more)
+
+    def policy_restore(self, person: str, surface: str, **more) -> dict:
+        return self.call("policy_restore", person=person, surface=surface, **more)
+
+    def policy_history(self, person: str, **more) -> dict:
+        return self.call("policy_history", person=person, **more)
+
     def describe(self) -> list[dict]:
         return self.call("describe")["actions"]
 

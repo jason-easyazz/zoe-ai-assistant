@@ -68,6 +68,16 @@ OPS: dict[str, dict[str, tuple[tuple[type, ...], bool]]] = {
                  "target": (_OPT_STR, False), "parts": ((list,), False), "owner": (_OPT_STR, False),
                  "visibility": (_OPT_STR, False), "turn": (_OPT_STR, False), "stamps": ((dict,), False)},
     "door_report": {"ask": ((int,), True), "outcome": ((str,), True), "stamps": ((dict,), False)},
+    # the permission record (``policy.py``, ``policy_store.py``): cells and values, never a name. ``policy_get`` is the
+    # projection for ONE entry (a person, or ``via: "panel"``); the other three are an ADMIN's (``person``), relayed by a
+    # surface credential, with the surface the change came by (``panel`` | ``phone`` | ``voice``). ``mode: "preview"``
+    # answers the impact and writes nothing; ``expect`` is the version the admin was shown.
+    "policy_get": {"person": (_OPT_STR, False), "via": (_OPT_STR, False)},
+    "policy_set": {"person": ((str,), True), "surface": ((str,), True), "changes": ((list,), True), "mode": ((str,), False),
+                   "expect": ((int,), False)},
+    "policy_restore": {"person": ((str,), True), "surface": ((str,), True), "version": ((int,), False),
+                       "mode": ((str,), False), "expect": ((int,), False)},
+    "policy_history": {"person": ((str,), True), "limit": ((int,), False)},
 }
 
 # error codes (closed)

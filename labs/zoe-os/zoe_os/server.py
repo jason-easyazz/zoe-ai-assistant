@@ -283,6 +283,26 @@ class KernelServer:
     def _op_door_report(self, conn: _Conn, a: dict) -> dict:
         return self.kernel.door.report(conn.name, a["ask"], a["outcome"], stamps=a.get("stamps"))
 
+    def _op_policy_get(self, conn: _Conn, a: dict) -> dict:
+        """What one entry (a roster member, or the panel) may do: every cell, its value and what decided it."""
+        return self.kernel.policy.get(conn.name, person=a.get("person"), via=a.get("via"))
+
+    def _op_policy_set(self, conn: _Conn, a: dict) -> dict:
+        """An ADMIN changes the permission record: a person's decision, so only a surface relays it (never a skill)."""
+        self._person_op(conn, "policy.set")
+        return self.kernel.policy.set(conn.name, a["person"], a["surface"], a["changes"], mode=a.get("mode", "commit"),
+                                      expect=a.get("expect"))
+
+    def _op_policy_restore(self, conn: _Conn, a: dict) -> dict:
+        """An admin puts an earlier version back (an undo), or the newest one that still reads (after damage)."""
+        self._person_op(conn, "policy.set")
+        return self.kernel.policy.restore(conn.name, a["person"], a["surface"], version=a.get("version"),
+                                          mode=a.get("mode", "commit"), expect=a.get("expect"))
+
+    def _op_policy_history(self, conn: _Conn, a: dict) -> dict:
+        self._person_op(conn, "policy.set")
+        return self.kernel.policy.history(conn.name, a["person"], limit=a.get("limit", 20))
+
     def _op_describe(self, conn: _Conn, a: dict) -> dict:
         """The actions this caller's manifest names that declared their arguments: name, doc,
         params. The brain's tool list is derived from this, never written by hand."""

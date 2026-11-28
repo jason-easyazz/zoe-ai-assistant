@@ -1,0 +1,131 @@
+{
+"alarms": {
+"alarm.create": "AoAAAoAAAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"alarm.delete": "AoAAAoAAAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"alarm.edit": "AoAAAoAAAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"alarm.snooze": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu",
+"alarm.stop": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu"
+},
+"calendar": {
+"event.create": "AoAAAoAAAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"event.delete": "AoAAAoAAaoAAaoaoaoAAaoaoAoaoaoaouuuuuuuu",
+"event.edit": "AoAAAoAAaoAAaoaoaoAAaoaoAoaoaoaouuuuuuuu"
+},
+"home": {
+"climate.close": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"climate.off": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"climate.on": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"climate.open": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"climate.set": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"cover.close": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"cover.off": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"cover.on": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"cover.open": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"cover.set": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"level.set": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"light.close": "AAAAAAAAAAAAAAAAAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"light.off": "AAAAAAAAAAAAAAAAAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"light.on": "AAAAAAAAAAAAAAAAAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"light.open": "AAAAAAAAAAAAAAAAAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"light.set": "AAAAAAAAAAAAAAAAAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"lock.close": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"lock.off": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"lock.on": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"lock.open": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"lock.set": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"media.close": "AAAAAAAAAAAAAAAAAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"media.off": "AAAAAAAAAAAAAAAAAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"media.on": "AAAAAAAAAAAAAAAAAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"media.open": "AAAAAAAAAAAAAAAAAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"media.set": "AAAAAAAAAAAAAAAAAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"other.close": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"other.off": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"other.on": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"other.open": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"other.set": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaauuuuuuuuuuuuuuuu",
+"scene.close": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"scene.off": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"scene.on": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"scene.open": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"scene.set": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"switch.close": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"switch.off": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"switch.on": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"switch.open": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu",
+"switch.set": "AAAAAAAAAAAAAAAAaaaaaaaaaaaaaaaaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAauuuuuuuuuuuuuuuu"
+},
+"journal": {
+"journal.create": "ooAAooooooAAooooooAAoooooooooooouuuuuuuu",
+"journal.delete": "ooAAooooooAAooooooAAoooooooooooouuuuuuuu",
+"journal.edit": "ooAAooooooAAooooooAAoooooooooooouuuuuuuu"
+},
+"lists": {
+"item.add": "AoAAAoAoAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"item.edit": "AoAAAoAoAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"item.remove": "AoAAAoAoAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"item.tick": "AoAAAoAoAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"list.create": "AoAAAoAoAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"list.delete": "AoAAAoAoaoAAaoaoaoAAaoaoaoaoaoaouuuuuuuu",
+"list.rename": "AoAAAoAoaoAAaoaoaoAAaoaoaoaoaoaouuuuuuuu",
+"list.share": "AoAAAoAoaoAAaoaoaoAAaoaoaoaoaoaouuuuuuuu"
+},
+"lookups": {
+"lookup.weather": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu",
+"lookup.web_fetch": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu",
+"lookup.web_search": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu"
+},
+"memory": {
+"memory.approve": "AAAAAAAAAoAAAoAoAoAAAoAooooooooouuuuuuuu",
+"memory.correct": "AAAAAAAAAoAAAoAoAoAAAoAooooooooouuuuuuuu",
+"memory.forget": "AAAAAAAAAoAAAoAoAoAAAoAooooooooouuuuuuuu",
+"memory.remember": "AAAAAAAAAoAAAoAoAoAAAoAooooooooouuuuuuuu"
+},
+"messages": {
+"send.external": "AAAAAAAAaaaaaaaaaaaaaaaaoooooooouuuuuuuu",
+"send.panel": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu",
+"send.push": "AAAAAAAAaaAAaaaaaaAAaaaaoooooooouuuuuuuu",
+"send.telegram": "AAAAAAAAaaAAaaaaaaAAaaaaoooooooouuuuuuuu"
+},
+"music": {
+"music.library": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu",
+"music.louder": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu",
+"music.play": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu",
+"music.queue": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu",
+"music.quieter": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu",
+"music.stop": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu"
+},
+"notes": {
+"note.create": "ooAAooooooAAooooooAAoooooooooooouuuuuuuu",
+"note.delete": "AoAAAoAoaoAAaoaoaoAAaoaooooooooouuuuuuuu",
+"note.edit": "AoAAAoAoaoAAaoaoaoAAaoaooooooooouuuuuuuu"
+},
+"people": {
+"contact.create": "AoAAAoAoAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"contact.delete": "AoAAAoAoAoAAAoAoAoAAAoAooooooooouuuuuuuu",
+"contact.edit": "AoAAAoAoAoAAAoAoAoAAAoAooooooooouuuuuuuu"
+},
+"reminders": {
+"reminder.create": "AoAAAoAAaoAAaoaoaoAAaoaoaoaoaoaouuuuuuuu",
+"reminder.delete": "AoAAAoAAaoAAaoaoaoAAaoaoaoaoaoaouuuuuuuu",
+"reminder.done": "AoAAAoAAAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"reminder.edit": "AoAAAoAAaoAAaoaoaoAAaoaoaoaoaoaouuuuuuuu",
+"reminder.snooze": "AoAAAoAAAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu"
+},
+"routines": {
+"routine.create": "AoAAAoAAAoAAAoAoAoAAAoAooooooooouuuuuuuu",
+"routine.delete": "AoAAAoAAAoAAAoAoAoAAAoAooooooooouuuuuuuu",
+"routine.delete_given": "AoAAAoAAAoaaAoAoAoAAAoAooooooooouuuuuuuu",
+"routine.edit": "AoAAAoAAAoAAAoAoAoAAAoAooooooooouuuuuuuu",
+"routine.edit_given": "AoAAAoAAAoaaAoAoAoAAAoAooooooooouuuuuuuu",
+"routine.skip": "AoAAAoAoAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"routine.snooze": "AoAAAoAoAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"routine.tick": "AoAAAoAoAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"routine.undo": "AoAAAoAoAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu"
+},
+"timers": {
+"timer.cancel": "AoAAAoAAAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"timer.create": "AoAAAoAAAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"timer.edit": "AoAAAoAAAoAAAoAoAoAAAoAoAoAoAoAouuuuuuuu",
+"timer.stop": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAuuuuuuuu"
+}
+}
