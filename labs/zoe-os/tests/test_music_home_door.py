@@ -74,7 +74,7 @@ def test_someone_not_on_the_roster_may_not_control_the_music(verb):
 # ---- home control: two levels, one table, and the household's word on each device ----------------------------------------------
 #: the table as the owner's brief states it, written out here a second time ON PURPOSE: a change to ``RESTRICTED_MAY`` must be
 #: made in the door and then agreed to here
-_RESTRICTED_MAY = {"light.on.everyone", "light.off.everyone", "light.set.everyone",      # a light: on, off, toggled, brightness / colour
+_RESTRICTED_MAY = {"light.on", "light.off", "light.set",      # a light: on, off, toggled, brightness / colour (when it is for everyone)
                    "media.off", "media.quieter",              # quiet stops: off / pause / stop; volume down / mute
                    "scene.lights"}                            # a scene or script PROVED to touch lights only
 #: ... and every VERB that makes allowed: a light only when the household says it is for everyone; a speaker's quiet stops

@@ -516,13 +516,14 @@ def _harness(src: Path | None = None) -> subprocess.CompletedProcess:
 def test_the_phone_page_harness_passes():
     proc = _harness()
     assert proc.returncode == 0, f"harness failed:\n{proc.stdout}\n{proc.stderr}"
-    assert "9 checks passed" in proc.stdout
+    assert "10 checks passed" in proc.stdout
 
 
 @pytest.mark.parametrize("old,new", [
     ("if (text !== undefined && text !== null) n.textContent = String(text);",
      "if (text !== undefined && text !== null) n.innerHTML = String(text);"),                      # string-built DOM
-    ("if (busy || !state || !state.can_edit) return;", "if (busy || !state) return;"),              # a viewer's tap is sent
+    ("if (busy || !state || !state.can_edit) return;\n            busy = true;\n            try {\n                var out",
+     "if (busy || !state) return;\n            busy = true;\n            try {\n                var out"),              # a viewer's tap is sent
     ("b.disabled = !edit || (d.who_choices || []).indexOf(w[0]) < 0;", "b.disabled = !edit;"),     # Everyone offered on a lock
     ("edit && !d.kind_fixed", "edit"),                                                             # a lock can be renamed
     ("if (d.who !== w[0]) return save(d, { who: w[0] });", "if (d.who !== w[0]) return save(d, { who: w[0], kind: d.kind });"),  # more than the field
@@ -531,6 +532,9 @@ def test_the_phone_page_harness_passes():
     ("toast(e.message || 'Not saved');", "toast('Saved');"),                                       # "Saved" for a refusal
     ("'/api/rooms/devices/' + encodeURIComponent(d.entity_id)", "'/api/rooms/' + encodeURIComponent(d.entity_id)"),  # the wrong route
     ("if (!state.enforced) note.appendChild", "if (false) note.appendChild"),                      # silent while it restricts nobody
+    ("await api('PUT', '/api/rooms/' + encodeURIComponent(room.id), { name: name });",
+     "await api('PUT', '/api/rooms/' + encodeURIComponent(room.id), { name: name, id: room.id });"),  # rename sends more than the name
+    ("if (busy || !state || !state.can_edit) return;\n            name = String", "if (busy || !state) return;\n            name = String"),  # a viewer renames
     ("(d.who_default === w[0] ? ' (default)' : '')", "''"),                                        # the default is not said
 ])
 def test_negative_controls_turn_the_page_harness_red(tmp_path, old, new):
@@ -540,6 +544,46 @@ def test_negative_controls_turn_the_page_harness_red(tmp_path, old, new):
     mutated.write_text(src.replace(old, new), encoding="utf-8")
     proc = _harness(mutated)
     assert proc.returncode != 0, f"the harness stayed green on a mutation: {new!r}\n{proc.stdout}"
+
+
+# ---- the panel's own set-up screen (touch/home.html HOMEDEV block, run for real by a node harness) ----------------------------
+PANEL_HARNESS, PANEL_PAGE = DIST / "test_touch_home_devices.js", DIST / "touch" / "home.html"
+
+
+def _panel_harness(src: Path | None = None) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    if src is not None:
+        env["SRC"] = str(src)
+    return subprocess.run([_node(), str(PANEL_HARNESS)], capture_output=True, text=True, timeout=60, env=env)
+
+
+def test_the_panel_harness_passes():
+    """What a restricted viewer sees on the panel (every pick disabled, the server's one line, nothing sent), one field per
+    adult write, the redraw from the server's answer, the always-adults kinds, a write refused after the session closed.
+    Controls: the mutations below, each run and each red."""
+    proc = _panel_harness()
+    assert proc.returncode == 0, f"panel harness failed:\n{proc.stdout}\n{proc.stderr}"
+    assert "9 checks passed" in proc.stdout
+
+
+@pytest.mark.parametrize("old,new", [
+    ("((ok&&o[2]!==false)?'':' disabled')", "((o[2]!==false)?'':' disabled')"),                     # a viewer gets live picks
+    ("if(!b||b.disabled||b.classList.contains('on')||_dvBusy)return;", "if(!b||_dvBusy)return;"),    # a disabled pick is sent
+    ("_dvBusy=false;_devs=out;_rooms=null;_dvOne(eid);", "_dvBusy=false;_rooms=null;_dvOne(eid);"),  # drawn from the tap
+    ("change[f]=(f==='room_id'&&v==='')?null:v;", "change[f]=v;change.kind=d.kind;"),                 # more than one field
+    ("var locked=!_devs||!_devs.can_edit;", "var locked=true;"),                                     # every refusal blamed on the viewer
+    ("function _dvNeed(){return (_devs&&!_devs.can_edit)?", "function _dvNeed(){return false?"),      # read-only says nothing
+    ("[w,DV_WHO[w]+(d.who_default===w?' (default)':''),(d.who_choices||[]).indexOf(w)>=0]",
+     "[w,DV_WHO[w]+(d.who_default===w?' (default)':''),true]"),                                     # Everyone offered on a lock
+    ("return (_devWho&&_devWho.enforced&&!_devWho.full&&", "return (_devWho&&_devWho.enforced&&"),    # the mark for an adult too
+])
+def test_negative_controls_turn_the_panel_harness_red(tmp_path, old, new):
+    src = PANEL_PAGE.read_text(encoding="utf-8")
+    assert src.count(old) == 1, f"mutation anchor drifted: {old!r}"
+    mutated = tmp_path / "home.html"
+    mutated.write_text(src.replace(old, new), encoding="utf-8")
+    proc = _panel_harness(mutated)
+    assert proc.returncode != 0, f"the panel harness stayed green on a mutation: {new!r}\n{proc.stdout}"
 
 
 def test_every_route_the_page_and_the_panel_call_is_served_and_the_page_is_not_precached():

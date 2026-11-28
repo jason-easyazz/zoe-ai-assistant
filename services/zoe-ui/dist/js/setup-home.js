@@ -2,7 +2,7 @@
  * Rooms & devices, on the phone (setup-home.html; reached by the QR on the panel's Rooms screen).
  * Global `ZoeSetupHome` ({ init, KIND_LABELS }). Loaded AFTER js/auth.js, so `fetch` carries the member's session.
  *
- * For every device: its name, the room it is in (pick), what it IS (pick) and WHO may use it (Everyone / Adults only; the
+ * Each room's name (rename it: the one typed thing, so it is here and not on the panel). For every device: its name, the room it is in (pick), what it IS (pick) and WHO may use it (Everyone / Adults only; the
  * kind's own default is marked "(default)": this is the device's default, and a later setting per person can sit in front of it).
  * GET /api/rooms/devices draws it; each change is ONE `PUT /api/rooms/devices/<entity id>` with just that field, and the page
  * redraws from what the server answered (never from what was tapped). Only a signed-in adult may change anything
@@ -113,9 +113,50 @@
             return c;
         }
 
+        // Renaming a room is the one typed thing in the set-up, so it is done here on the phone (the panel picks a room's name
+        // from chips when it is made). ONE `PUT /api/rooms/<room id>` with just the name; then the page re-reads the server.
+        async function rename(room, name) {
+            if (busy || !state || !state.can_edit) return;
+            name = String(name || '').trim();
+            if (!name || name === room.name) return;
+            busy = true;
+            try {
+                await api('PUT', '/api/rooms/' + encodeURIComponent(room.id), { name: name });
+                state = await api('GET', '/api/rooms/devices');
+                draw();
+                toast('Saved');
+            } catch (e) {
+                draw();
+                toast(e.message || 'Not renamed');
+            } finally { busy = false; }
+        }
+
+        function roomsCard() {
+            var c = el(doc, 'section', 'dev rooms');
+            c.appendChild(el(doc, 'h3', '', 'Rooms'));
+            (state.rooms || []).forEach(function (r) {
+                var row = el(doc, 'div', 'row');
+                row.setAttribute('data-room', r.id);
+                var box = el(doc, 'input', 'pick');
+                box.setAttribute('type', 'text');
+                box.setAttribute('aria-label', 'Name of the room');
+                box.value = r.name;
+                box.disabled = !state.can_edit;
+                var b = el(doc, 'button', 'who', 'Rename');
+                b.setAttribute('type', 'button');
+                b.disabled = !state.can_edit;
+                b.addEventListener('click', function () { return rename(r, box.value); });
+                row.appendChild(box);
+                row.appendChild(b);
+                c.appendChild(row);
+            });
+            return c;
+        }
+
         function draw() {
             clear(host);
             clear(note);
+            if ((state.rooms || []).length) host.appendChild(roomsCard());
             if (!state.can_edit) note.appendChild(el(doc, 'p', 'warn', 'Only a signed-in adult can change these. You can look, but not change.'));
             if (!state.enforced) note.appendChild(el(doc, 'p', 'hint', 'Not switched on yet: today everyone the house allows can still use every device. What you set here is kept for when it is.'));
             if (!state.ha_available) note.appendChild(el(doc, 'p', 'warn', 'Zoe cannot reach the home hub right now, so names may be missing.'));

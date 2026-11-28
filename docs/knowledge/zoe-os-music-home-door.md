@@ -132,8 +132,11 @@ which device), and is never made while the kernel cannot be asked.
 `touch/home.html`, touch-sized chips for room, what it is, who may use it). The PHONE page `setup-home.html` is the second way
 in (the code on that screen, "Use my phone"; sign in as an adult). Both redraw from the server's answer and send one field per
 write. A room's rows on the panel carry a small "adults" mark on an adults-only device when the viewer is restricted and the
-levels are on. Room NAMES are picked from the panel's list when a room is created, as before; free-text renaming has no
-screen (the `PUT /api/rooms/{id}` route is unchanged).
+levels are on. Room NAMES are picked from the panel's list when a room is created, as before; RENAMING a room (typed) is on
+the phone page (one `PUT /api/rooms/{id}` with the name, offered only when `can_edit`; the route itself is unchanged and still
+members-only, not adults-only). There is no voice "rename the room" intent yet. A refused write on the panel reloads the
+screen: read-only with the server's line when the viewer can no longer change anything, else "nothing was changed" (the
+kernel could not be asked).
 
 **`who` is the device's DEFAULT, not the last word.** Whether a device is open to someone is answered by ONE function,
 `open_to(actor, kind, who)` (in `home_door.py` and, the same lines, `action_doors.py`), which the rule calls with the acting

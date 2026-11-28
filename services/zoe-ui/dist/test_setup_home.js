@@ -157,6 +157,25 @@ const whoButtons = (n) => n.all(x => x.tagName === 'BUTTON' && x.getAttribute('d
         const [everyone, adults] = whoButtons(card(doc, 'light.bed_lamp'));
         assert(everyone.className.includes('on') && !adults.className.includes('on'));
     });
+    await check('an adult renames a room on the phone: ONE PUT with just the name, then the page re-reads the server', async () => {
+        const { doc, win, sent } = setup();
+        await win.ZoeSetupHome.init(doc);
+        const row = doc.ids.homeDevices.all(x => x.getAttribute('data-room') === 'r-bed')[0];
+        const box = row.all(x => x.tagName === 'INPUT')[0], btn = row.all(x => x.tagName === 'BUTTON')[0];
+        assert.strictEqual(box.value, 'Bedroom');
+        box.value = '  Spare room ';
+        await btn.click();
+        const puts = sent.filter(s => s.method === 'PUT');
+        assert.deepStrictEqual(puts, [{ url: '/api/rooms/r-bed', method: 'PUT', body: { name: 'Spare room' } }]);
+        assert.strictEqual(sent[sent.length - 1].url, '/api/rooms/devices', 'redrawn from a fresh read');
+        const ro = setup({ can_edit: false });
+        await ro.win.ZoeSetupHome.init(ro.doc);
+        const r2 = ro.doc.ids.homeDevices.all(x => x.getAttribute('data-room') === 'r-bed')[0];
+        assert(r2.all(x => x.tagName === 'INPUT' || x.tagName === 'BUTTON').every(c => c.disabled));
+        r2.all(x => x.tagName === 'INPUT')[0].value = 'Spare room';
+        await r2.all(x => x.tagName === 'BUTTON')[0].fire('click');      // even an event a disabled control should never get
+        assert.strictEqual(ro.sent.filter(s => s.method === 'PUT').length, 0, 'a viewer renames nothing');
+    });
     await check('it says so plainly when the two levels are not switched on yet', async () => {
         const off = setup({ enforced: false });
         await off.win.ZoeSetupHome.init(off.doc);
@@ -191,7 +210,7 @@ const whoButtons = (n) => n.all(x => x.tagName === 'BUTTON' && x.getAttribute('d
         assert(block.includes("esc(_devs.needs_adult||'Sign in to change these.')"));
         assert(block.includes("if(!b||b.disabled||b.classList.contains('on')||_dvBusy)return;"), 'a disabled pick sends nothing');
         assert(block.includes("[k,DV_KINDS[k]||k,!d.kind_fixed]") && block.includes("(d.who_choices||[]).indexOf(w)>=0]"), 'a lock cannot be renamed or opened');
-        assert(block.includes("_dvLoad(function(){_dvOne(eid);});"), 'a refused write reloads what the server says now');
+        assert(block.includes("_dvLoad(function(){") && block.includes('var locked=!_devs||!_devs.can_edit;'), 'a refused write reloads what the server says now');
         assert(!/voice_session|full_adult|is_adult|role\s*===/.test(block), 'the panel never works out who is looking');
         // the phone stays the second way in; the small mark is only for a restricted viewer while the levels are on
         assert(block.includes("phoneQrHtml('/setup-home.html'") && block.includes('Use my phone'));

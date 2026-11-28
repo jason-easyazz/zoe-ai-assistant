@@ -3996,6 +3996,7 @@
   // need a session — the same posture as panel config, so the same `apiJson`
   // 'auth' error path applies and surfaces the same "sign in" toast.
   var _rooms=null;
+  // HOMEDEV-BEGIN (run for real by dist/test_touch_home_devices.js)
   // What each device IS and WHO may use it (/api/rooms/devices), for the small "adults" mark on a room's rows (the Devices
   // screen below is where it is set). null = not known: no mark is drawn.
   var _devWho=null;
@@ -4081,8 +4082,10 @@
       change[f]=(f==='room_id'&&v==='')?null:v;
       _dvSave(eid,change);};});
   }
-  // ONE field per write; the screen is redrawn from what the SERVER answered, never from the tap. A refusal (the voice
-  // session closed since the screen was drawn, say) reloads it read-only and says the server's line.
+  // ONE field per write; the screen is redrawn from what the SERVER answered, never from the tap. A refusal reloads what the
+  // server says NOW: if the viewer can no longer change anything (the voice session closed since the screen was drawn, say)
+  // the screen is read-only with the server's line; if they still can, it was not about who they are (Zoe could not check
+  // it just now) and the toast says nothing was changed.
   function _dvSave(eid,change){
     _dvBusy=true;
     apiJson('PUT','/api/rooms/devices/'+encodeURIComponent(eid),change).then(function(out){
@@ -4090,8 +4093,11 @@
     }).catch(function(e){
       _dvBusy=false;
       var auth=String(e&&e.message)==='auth';
-      toast(auth?((_devs&&_devs.needs_adult)||'Sign in to change these.'):'Couldn’t save that');
-      _dvLoad(function(){_dvOne(eid);});
+      _dvLoad(function(){
+        var locked=!_devs||!_devs.can_edit;
+        toast(auth&&locked?((_devs&&_devs.needs_adult)||'Sign in to change these.'):'Couldn’t save that — nothing was changed.');
+        _dvOne(eid);
+      });
     });
   }
   // The second way in: the same set-up on a phone (a members-only page; the code is not a secret).
@@ -4103,6 +4109,7 @@
     m.querySelector('[data-x="back"]').onclick=_dvList;
     phoneQrDraw(m);
   }
+  // HOMEDEV-END
 
   function _rmSave(method,path,body,then){
     return apiJson(method,path,body)
