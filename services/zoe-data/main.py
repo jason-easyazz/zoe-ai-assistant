@@ -2371,6 +2371,8 @@ from routers.handoff import router as handoff_router
 app.include_router(handoff_router)
 from routers.routines import router as routines_router      # flag-dark (ZOE_ROUTINES): every route 404 while off
 app.include_router(routines_router)
+from routers.routines import follow_flag_in_openapi
+follow_flag_in_openapi(app)          # the cached /openapi.json follows ZOE_ROUTINES when it flips
 from routers.smart_home_setup import router as smart_home_setup_router
 app.include_router(smart_home_setup_router)
 app.include_router(skybridge_router)

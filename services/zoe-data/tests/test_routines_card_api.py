@@ -332,3 +332,22 @@ def test_flag_off_the_apps_openapi_document_is_the_same_as_with_nothing_mounted(
     assert "routines" not in json.dumps(document(True)).lower()
     monkeypatch.setenv("ZOE_ROUTINES", "on")
     assert {"/api/routines/today", "/api/routines/steps/act"} <= set(document(True)["paths"])
+
+
+def test_openapi_document_follows_the_flag_when_it_flips_both_ways(monkeypatch):
+    """FLAG FLIP (#2714 round 7): FastAPI caches app.openapi_schema, so a flip after the first /openapi.json left a stale
+    document (on->off still listed the routes; off->on never did). The same app is asked across flips in both directions; flag
+    off equals an app with nothing mounted. Control run: remove the follow_flag_in_openapi(app) call below and both
+    post-flip assertions fail."""
+    bare = FastAPI().openapi()
+    for first, second in (("on", "off"), ("off", "on")):
+        app = FastAPI()
+        app.include_router(rr.router)
+        rr.follow_flag_in_openapi(app)
+        monkeypatch.setenv("ZOE_ROUTINES", first)
+        a = app.openapi()
+        monkeypatch.setenv("ZOE_ROUTINES", second)
+        b = app.openapi()
+        on, off = (a, b) if first == "on" else (b, a)
+        assert {"/api/routines/today", "/api/routines/steps/act"} <= set(on["paths"])
+        assert off == bare

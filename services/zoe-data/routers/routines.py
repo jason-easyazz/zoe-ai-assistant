@@ -63,6 +63,23 @@ class _Gated(APIRoute):
 router = APIRouter(prefix="/api/routines", tags=["routines"], route_class=_Gated)
 
 
+def follow_flag_in_openapi(app) -> None:
+    """FastAPI caches the generated document in ``app.openapi_schema``; ``_Gated.include_in_schema`` reads the flag only when
+    the document is built, so a flip would leave a stale document. Remember the flag the cached document was built under and
+    drop the cache when it differs. Call once on the app the router is mounted on."""
+    build = app.openapi
+    built_under: list = [None]
+
+    def openapi():
+        now = rs.enabled()
+        if built_under[0] is not None and built_under[0] != now:
+            app.openapi_schema = None
+        built_under[0] = now
+        return build()
+
+    app.openapi = openapi
+
+
 async def _caller(request: Request) -> Optional[dict]:
     try:
         return await get_current_user(request)
