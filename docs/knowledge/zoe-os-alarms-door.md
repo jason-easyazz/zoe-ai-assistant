@@ -36,6 +36,10 @@ Both already had one writer. `tests/test_alarms_timers_one_door.py` pins it over
 "Told afterwards" (`os_shadow.record_door`) never blocks, never raises and never refuses. The write is finished before the
 kernel hears of it; the door's own thread then asks and, when the table allows it, closes the ask `done` at once. The log line
 says `decision=recorded`, `decision=objected` (the table says no; **the change stands**) or `decision=not_checked`.
+The door's thread is started once at service start-up (`os_shadow.start_doors`, from main's lifespan, in a thread; nothing is
+started when every door flag is off), so a told change never starts a thread. If the thread is down when a change is told, that
+change is not told (`not_checked reason=worker`, counted, one warning per process); the next start-up or asked change starts it
+again, off the event loop.
 
 **What this means for timers:** the kernel records and judges timer changes but cannot stop one. Making a timer set or cancel
 refusable needs the timer path made asynchronous first; that is a separate change, not part of the move.

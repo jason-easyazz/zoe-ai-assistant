@@ -911,3 +911,23 @@ def test_the_stdio_mcp_worker_treats_every_door_as_off(door, monkeypatch):
     served = [ast.unparse(stmt) for stmt in mains[-1].body]
     assert "os_shadow.doors_off_in_this_process()" in served
     assert served.index("os_shadow.doors_off_in_this_process()") < served.index("asyncio.run(run_stdio_server())")
+
+
+def test_a_process_with_its_doors_off_does_not_fall_back_to_the_watch_only_hook(monkeypatch):
+    """With the lists door live and the watch-only switch on, the stdio worker's door reads off. That must not switch the
+    watch-only hook back on there: it would send the added words with no erase stamp, and a queued one could land after a
+    forget. In such a process no verb is wanted and a noted add records nothing.
+    Control run: with ``_doors_off_here or`` dropped from ``os_shadow.wants`` this fails."""
+    monkeypatch.setattr(os_shadow, "_doors_off_here", False)
+    monkeypatch.setenv("ZOE_OS_LISTS", "kernel")
+    monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "shadow")
+    monkeypatch.setenv("ZOE_OS_SHADOW_VERBS", "list_add,list_remove,reminder_create,alarm_create")
+    assert not os_shadow.wants("list_add")          # zoe-data itself: the door is the one record
+    os_shadow.doors_off_in_this_process()
+    assert not os_shadow.area_on("lists")
+    for verb in ("list_add", "list_remove", "reminder_create", "alarm_create"):
+        assert not os_shadow.wants(verb), verb
+    built = []
+    decision, _cls = os_shadow._door("list_add", "member-one", "single", True,
+                                     lambda: built.append(1) or ("shopping", {"item": "invented item", "list": "Shopping"}))
+    assert decision == os_shadow._OFF and built == []      # nothing read, nothing queued

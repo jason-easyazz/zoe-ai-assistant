@@ -193,6 +193,38 @@ def test_an_ask_made_before_a_forget_that_arrives_after_it_writes_nothing_that_n
 
 
 # ---- the same verbs on the daemon's wire -----------------------------------------------------------------------------------------
+def test_a_target_that_is_not_a_real_row_id_of_the_owner_is_never_decided_on_or_written(tmp_path):
+    """Review round 6 (#2707): the area took the door's generic id check, which any single word passes, so a memory's text could
+    be sent as its "id" and land in a receipt or a refusal. Now only ``zoe_<owner>_<24 lowercase hex>`` (what production's
+    ``_memory_id`` mints) is kept; anything else is DROPPED and the act is decided and recorded without a target (an allowed
+    ask, a told forget, a refusal: each still answers as before). A real row id of the owner is still recorded (control row).
+
+    Negative control: ``target_shape=is_row_id`` removed from ``memory_door.AREA`` -> the invented word reaches the receipt and
+    the database, and this fails."""
+    k = kernel(tmp_path)
+    hexes = "0123456789abcdef01234567"
+    words = ["fakeillnessword", "zoe_fakeillnessword_" + hexes, f"zoe_{OWNER}_{hexes}",      # a word; a word in the id's shape;
+             f"zoe_{KID}_{hexes.upper()}", f"zoe_{KID}_{hexes}0", f"zoe_{KID}_{hexes}".replace("zoe_", "zo_")]   # another's row; off-shape
+    for word in words:
+        a = k.door.ask("door", "memory", "memory.correct", KID, target=word, owner=KID, visibility="private")
+        assert "memory" not in k.spine._get(a["seq"]).payload, word                               # allowed, no target
+        told = k.door.ask("door", "memory", "memory.forget", OWNER, target=word, owner=KID, visibility="private")
+        assert "memory" not in k.spine._get(told["seq"]).payload, word                            # a told forget, no target
+        with pytest.raises(Refused) as exc:                                                       # a refusal of a KNOWN asker
+            k.door.ask("door", "memory", "memory.correct", VISITOR, target=word, owner=KID, visibility="private")
+        assert exc.value.wire == door.NOT_OWNER
+        assert k.door.ask("door", "memory", "memory.remember", KID, target=word, visibility="household")["ask"]   # no owner
+    assert memory_door.is_row_id(ROW, KID) and not memory_door.is_row_id(ROW, None)
+    kept = k.door.ask("door", "memory", "memory.correct", KID, target=ROW, owner=KID, visibility="private")   # control: a real id
+    assert k.spine._get(kept["seq"]).payload["memory"] == ROW
+    with pytest.raises(Refused):
+        k.door.ask("door", "memory", "memory.correct", VISITOR, target=ROW, owner=KID, visibility="private")
+    k.close()
+    assert naming(tmp_path, "fakeillnessword") == {}
+    assert naming(tmp_path, hexes.upper()) == {} and naming(tmp_path, f"zoe_{OWNER}_{hexes}") == {}
+    assert naming(tmp_path, ROW)                                                                  # the real one was recorded
+
+
 def test_the_daemon_serves_memory_on_its_existing_socket_and_has_no_field_for_words(tmp_path):
     """Control run: with the memory verbs left out of the daemon's brain manifest every ask is ``not_in_manifest``."""
     from test_shadow_daemon import Shadow, settled
