@@ -14,9 +14,13 @@ authority wall still decides above time. Synthetic rows only; fake collection, n
 Negative controls run (break the code, see the named test fail, restore):
 
 * conflict_pairs keyed on ``added_at`` again -> ``test_late_ingested_older_statement_does_not_retire_the_current_fact``
-  and ``test_equal_said_times_fall_back_to_arrival_then_id`` fail (the late row is paired as the retirer).
+  and ``test_nightly_pass_keeps_the_current_fact_against_a_late_arrival`` fail (the late row is paired as the retirer).
+* arrival dropped from ``said_order_key`` (said time, then id) -> ``test_equal_said_times_fall_back_to_arrival_then_id``
+  fails (the tie goes to the higher id, not the later arrival).
 * the ``said_before`` refusal deleted from ``_supersede_by_sync`` -> ``test_supersede_by_refuses_a_successor_said_earlier``
   fails (the late row retires the current one).
+* the same refusal deleted -> ``test_write_time_retire_paths_go_through_the_said_time_gate`` fails (the turn path
+  ``supersede_for_turn`` retires the later-said row; ``retire_by_claims`` uses the same ``supersede_by``).
 * ``memory_authority.may_override`` forced True -> ``test_authority_still_beats_recency`` fails (the later-said inferred
   row retires the stated one); that control is also run inline in the test.
 * the ``said_at`` pop removed from ``_build_metadata`` -> ``test_build_metadata_stamps_said_at_and_valid_from`` fails
@@ -69,12 +73,12 @@ def test_late_ingested_older_statement_does_not_retire_the_current_fact():
 def test_equal_said_times_fall_back_to_arrival_then_id():
     """Two rows said at the same instant: the one learned later is the newer; same arrival too: the id decides. The
     answer never depends on the order the store listed them in."""
-    a = _row(1, "User lives in Hobart.", arrived_days_ago=5, said_days_ago=6)
-    b = _row(2, "User lives in Dunedin.", arrived_days_ago=2, said_days_ago=6)
+    a = _row(1, "User lives in Hobart.", arrived_days_ago=2, said_days_ago=6)       # learned later, lower id
+    b = _row(2, "User lives in Dunedin.", arrived_days_ago=5, said_days_ago=6)
     for _ in range(5):
         rows = [a, b]
         random.shuffle(rows)
-        assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs(rows)] == [("r2", "r1")]
+        assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs(rows)] == [("r1", "r2")]
     c = _row(3, "User lives in Hobart.", arrived_days_ago=2, said_days_ago=6)
     d = _row(4, "User lives in Dunedin.", arrived_days_ago=2, said_days_ago=6)
     for _ in range(5):
@@ -226,3 +230,29 @@ def test_nightly_digest_said_after_turn():
     assert memory_digest.said_after_turn(same_turn, turn) is False
     assert memory_digest.said_after_turn(stamped_earlier, turn) is False
     assert memory_digest.said_after_turn(afternoon, None) is False and memory_digest.said_after_turn({}, turn) is False
+
+
+def test_two_undated_facts_are_still_resolved():
+    """Rows with no time at all are not skipped: the pair is still made (the id decides), and the store gate does not
+    refuse it (unknown is not "earlier")."""
+    a = MemoryRef(id="r1", text="User lives in Hobart.", metadata={"status": "approved", "memory_type": "fact"})
+    b = MemoryRef(id="r2", text="User lives in Dunedin.", metadata={"status": "approved", "memory_type": "fact"})
+    assert [(n.id, o.id) for n, o, _w in ms.conflict_pairs([a, b])] == [("r2", "r1")]
+    assert mt.said_before(a.metadata, b.metadata) is False and mt.said_before(b.metadata, a.metadata) is False
+
+
+def test_write_time_retire_paths_go_through_the_said_time_gate(monkeypatch):
+    """The write-time path retires any approved row on the topic and compares no dates itself; it acts only through
+    ``supersede_by``, so a turn row said BEFORE a stored one (a late arrival handed to the turn path) retires nothing.
+    Control: delete the ``said_before`` refusal and the current row is retired."""
+    svc, col = _svc(monkeypatch)
+
+    async def go():
+        current = await _seed(svc, col, "User lives in Hobart.", days_ago=2)
+        late = await _late(svc, col, "User moved to Dunedin.", said_days_ago=3)
+        ref = MemoryRef(id=late, text=col.rows[late][0], metadata=dict(col.rows[late][1]))
+        out = await ms.supersede_for_turn(svc, UID, "moved to", [ref])
+        return current, out
+
+    current, out = asyncio.run(go())
+    assert out["superseded"] == 0 and col.rows[current][1]["status"] == "approved"

@@ -1612,7 +1612,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
 
                 if drops_value(existing_fact, fact):
                     continue        # never replace a row with one that holds less (QA round 10): both stay
-                if said_after_turn(candidate.metadata or {}, turn_said):
+                if said_after_turn(getattr(candidate, "metadata", None) or {}, turn_said):
                     stale = True    # the member said the contradicting row AFTER this turn: this fact is already out of date
                     break
                 try:
@@ -1677,7 +1677,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                 continue
             if op == "update" and target_id:
                 target = await svc.get(target_id) if turn_said is not None else None
-                if target is not None and said_after_turn(target.metadata or {}, turn_said):
+                if target is not None and said_after_turn(getattr(target, "metadata", None) or {}, turn_said):
                     _count_drop("digest", "said_before_current", gate=False)    # the row it would replace was said later
                     result["stale_said_earlier"] = result.get("stale_said_earlier", 0) + 1
                     continue
