@@ -175,7 +175,7 @@ async def test_chat_turns_through_the_real_generator_land_and_the_report_cluster
     async def empty(*_a, **_k):
         return ""
 
-    for name in ("_ensure_user_and_chat_session", "_record_run_state", "_persist_ag_ui_run"):
+    for name in ("_ensure_user_and_chat_session", "_persist_ag_ui_run"):
         monkeypatch.setattr(chat_router, name, anoop)
     monkeypatch.setattr(chat_router, "_check_frustration", lambda *a, **k: None)
     monkeypatch.setattr(chat_router, "_INTENT_FAST_PATH_ENABLED", False)

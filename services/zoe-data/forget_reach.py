@@ -204,7 +204,7 @@ TABLES: tuple[Store, ...] = (
     _t("ui_action_ledger", METADATA, OUT_OF_SCOPE, "Event ledger for UI actions: type and ids."),
     _t("engineering_tasks", METADATA, OUT_OF_SCOPE, "The household's engineering pipeline (tickets about the code, owner-authored), not member memory."),
     _t("openclaw_approvals", WORDS, GAP, "Dead since OpenClaw was retired but may hold old request text; goes with the table drop in the OpenClaw removal PR."),
-    _t("openclaw_run_state", WORDS, GAP, "Dead since OpenClaw was retired but may hold old request/response text; goes with the table drop in the OpenClaw removal PR."),
+    _t("openclaw_run_state", WORDS, GAP, "Old chat request/reply text: chat wrote it every turn until 2026-11-29 and nothing writes or reads it now; alembic 0082 drops the table and its rows, and until that is applied neither forget path reaches them."),
 )
 
 # -- everything that is not a Postgres table -----------------------------------------------------------------------------------------
