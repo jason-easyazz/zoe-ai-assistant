@@ -155,6 +155,18 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   pins the omnigent session-id shell guard (`assertSafeSessionId` — the third call
   site of the docker-exec kick, agreeing with `omnigent_issue_executor.py` and
   `cross_review.sh`) with a behavioural negative control.
+  **Errand lane, first slice (lab only, offline only):** one household errand
+  kind, "research a purchase", as a ticket type on this same executor (a queue
+  row with `context.kind = 'errand'` and lane `errand:cloud`; no second queue or
+  executor). Shared code takes a per-kind worker profile (`src/profiles.ts`,
+  consulted by `src/tick.ts`, `failOrRequeue` and the reaper); the errand code is
+  `src/errand/` and its acceptance tests are `src/errand.acceptance.test.ts` in
+  the same unit lane, with a fake web, a scripted worker and an in-memory queue.
+  Record of what is and is NOT proven, and the prerequisites for anything beyond
+  read-only (vendor-terms check, kernel approval record, vault):
+  [`flue-executor/ERRANDS.md`](flue-executor/ERRANDS.md). Forbidden in that
+  slice: a real cloud worker run, a real web fetch, any errand runner registered
+  in `live-runner.ts`, and real names or places in its fixtures (public repo).
 - `flue-zoe-brain-2x/` — **THE LIVE BRAIN.** Flue 2.1.1-hosted Pi `Agent` on the
   local Gemma brain (the `flue` lane behind the `run_zoe_core` seam, per
   `docs/architecture/zoe-flue-integration.md`), cut over 2026-08-09 from the
