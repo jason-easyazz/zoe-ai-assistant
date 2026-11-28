@@ -7677,6 +7677,26 @@ async def voice_guest_forget(guest_id: str, owner_user_id: Optional[str] = None,
     return dict(ok=True)
 
 
+@router.post("/guests/{guest_id}/expiry")
+async def voice_guest_expiry(guest_id: str, payload: dict, owner_user_id: Optional[str] = None,
+                             caller: dict = Depends(_require_voice_auth)):
+    """An ADULT's answer to an expired guest's prompt (``ZOE_NAMED_GUEST_EXPIRY``): ``{"keep": "renew"}`` (``EXPIRY_DAYS`` from now)
+    or ``{"keep": "forever"}`` (recognised until removed: never a default). A member answers for their own guest; an admin may name
+    another member's with ``owner_user_id``. Removing stays ``DELETE /api/voice/guests/{id}``. 404 when off or no such guest."""
+    import enrollment_state as _es
+    import named_guest_memory as _ngm
+    from biometric_scope import require_person_scope
+
+    caller_id, is_admin = require_person_scope(caller)
+    if await _es.audience_of(caller_id) != "adult":
+        raise HTTPException(status_code=403, detail="only an adult member can renew a guest or keep them forever")
+    owner = owner_user_id if (is_admin and owner_user_id) else caller_id
+    try:
+        return await _ngm.set_expiry(owner, guest_id, str((payload or {}).get("keep") or ""))
+    except _ngm.ExpiryError as exc:
+        raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+
 @router.post("/clip-playback")
 async def voice_clip_playback(payload: dict, caller: dict = Depends(_require_voice_auth)):
     """The panel daemon redeems a ``voice_clip_play`` token for the few seconds of audio it plays (named_guest_clips.py): device token on

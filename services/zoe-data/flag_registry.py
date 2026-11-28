@@ -599,6 +599,7 @@ _ENTRIES = (
     _f('ZOE_MUSIC_SETUP_TTL_S', 'int', 900, doc='docs/research/zoe-abilities-connectors-2026-10.md'),
     _f('ZOE_NAMED_GUESTS', 'str', 'off', allowed=('off', 'shadow', 'on'), doc='docs/knowledge/named-guests.md'),
     _f('ZOE_NAMED_GUEST_CLIPS', 'bool', False, doc='docs/knowledge/named-guests.md', note='a verified adult member may hear a saved unknown-voice clip and name it'),
+    _f('ZOE_NAMED_GUEST_EXPIRY', 'bool', False, doc='docs/knowledge/named-guests.md', note='a named guest is recognised until 30 days after their last recognised visit (sliding); NULL = forever, an adult choice; expired = unknown voice, nothing deleted'),
     _f('ZOE_NAMED_GUEST_MEMORY', 'bool', False, doc='docs/knowledge/named-guests.md'),
     _f('ZOE_NAMED_GUEST_RECALL_TURNS', 'int', 6, doc='docs/knowledge/named-guests.md'),
     _f('ZOE_NIGHT_BUSY', 'str', '~/.zoe/agent-tools/night_busy.sh'),

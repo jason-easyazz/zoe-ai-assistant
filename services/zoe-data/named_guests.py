@@ -29,6 +29,12 @@ FLAGS (registered in ``flag_registry``)
                               shadow: guests are served and scored, the server LOGS who it would greet, nothing changes.
   ``ZOE_NAMED_GUEST_MEMORY``  remember a guest's conversations (default off; only meaningful with ``ZOE_NAMED_GUESTS=on``).
   ``ZOE_NAMED_GUEST_RECALL_TURNS`` how many past exchanges ride into a guest turn (default 6).
+  ``ZOE_NAMED_GUEST_EXPIRY``  a guest's recognition ENDS (default off = byte-identical to before: no guest ever expires). On: each
+                              panel print carries ``guest_expires_at`` (migration 0082; NULL = forever, an adult's explicit choice,
+                              and every guest enrolled before 0082). A NEW guest gets ``EXPIRY_DAYS`` after enrolment, and every
+                              recognised visit slides it to ``EXPIRY_DAYS`` after that visit. An expired guest is an UNKNOWN voice
+                              (not fed to a panel, not matched: the plain guest turn) and NOTHING is deleted: the adult who lists
+                              guests (``GET /api/voice/guests``) sees a one-line renew-or-remove prompt; removal stays the forget path.
 """
 from __future__ import annotations
 
@@ -38,6 +44,7 @@ import logging
 import math
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
 import speaker_models
@@ -50,6 +57,56 @@ CHANNEL = "panel"
 
 def mode() -> str:
     return str(flag("ZOE_NAMED_GUESTS"))
+
+
+# ── expiry (ZOE_NAMED_GUEST_EXPIRY) ───────────────────────────────────────────────────────────────────────────────────────
+
+#: Days a guest stays recognised after enrolment and after each recognised visit (sliding). 30: a friend who visits at least
+#: monthly is never asked about; one who stopped coming is no longer matched a month after their last visit. Owner question open.
+EXPIRY_DAYS = 30
+_SLIDE_MIN_S = 3600          # a visit moves the date only when it gains more than an hour: one write per visit, not per turn
+_LIVE_SQL = " AND (v.guest_expires_at IS NULL OR v.guest_expires_at >= ?)"
+
+
+def expiry_on() -> bool:
+    return bool(flag("ZOE_NAMED_GUEST_EXPIRY"))
+
+
+def _iso(dt: datetime) -> str:
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def now_iso(now: Optional[datetime] = None) -> str:
+    return _iso(now or datetime.now(timezone.utc))
+
+
+def default_expiry(now: Optional[datetime] = None) -> str:
+    """``EXPIRY_DAYS`` from now: a new guest's end date, and where a recognised visit or an adult's renewal moves it."""
+    return _iso((now or datetime.now(timezone.utc)) + timedelta(days=EXPIRY_DAYS))
+
+
+def is_expired(expires_at: Any, now: Optional[datetime] = None) -> bool:
+    """NULL is forever; any stored date before now is expired (the same comparison the SQL makes)."""
+    return expires_at is not None and str(expires_at) < now_iso(now)
+
+
+async def _slide(guest: "Guest") -> None:
+    """A recognised visit: this guest's dated prints move to ``EXPIRY_DAYS`` from now. Forever (NULL) stays forever. Never raises."""
+    if not expiry_on():
+        return
+    try:
+        from db_compat import get_compat_db
+
+        now = datetime.now(timezone.utc)
+        async with get_compat_db() as db:
+            await db.execute(
+                "UPDATE learned_voiceprints SET guest_expires_at = ? WHERE owner_user_id = ? AND people_id = ? AND channel = ? "
+                "AND guest_expires_at IS NOT NULL AND guest_expires_at < ?",
+                (default_expiry(now), guest.owner_user_id, guest.person_id, CHANNEL, _iso(now + timedelta(days=EXPIRY_DAYS,
+                                                                                                     seconds=-_SLIDE_MIN_S))))
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001 - a missed slide only brings the end date nearer; the turn goes on
+        logger.warning("named_guests: expiry slide failed: %s", type(exc).__name__)
 
 
 @dataclass(frozen=True)
@@ -156,6 +213,7 @@ async def accept(payload: dict, caller: dict, *, member_identified: bool) -> Opt
             logger.info("NAMED_GUEST mode=shadow would_greet=1 score=%.3f", g[1])
             return None
         logger.info("NAMED_GUEST mode=on matched=1 score=%.3f", g[1])
+        await _slide(guest)
         return guest
     except Exception as exc:  # noqa: BLE001
         logger.warning("named_guests: accept failed (plain guest turn): %s", type(exc).__name__)
@@ -184,10 +242,13 @@ async def _lookup(person_id: str, model_id: str, score: float) -> Optional[Guest
     from person_age import person_may_be_child
 
     async with get_compat_db() as db:
-        async with db.execute(
-            "SELECT v.owner_user_id, p.name, p.relationship, p.birthday FROM learned_voiceprints v JOIN people p ON p.id = v.people_id "
-            "WHERE v.people_id = ? AND v.channel = ? AND v.model_id = ? AND v.learning_enabled = 1 AND p.user_id = v.owner_user_id "
-            "AND (p.deleted = 0 OR p.deleted IS NULL) LIMIT 1", (person_id, CHANNEL, model_id)) as cur:
+        sql = ("SELECT v.owner_user_id, p.name, p.relationship, p.birthday FROM learned_voiceprints v JOIN people p ON p.id = v.people_id "
+               "WHERE v.people_id = ? AND v.channel = ? AND v.model_id = ? AND v.learning_enabled = 1 AND p.user_id = v.owner_user_id "
+               "AND (p.deleted = 0 OR p.deleted IS NULL)")
+        params: tuple = (person_id, CHANNEL, model_id)
+        if expiry_on():                                  # an expired guest is an unknown voice: never matched
+            sql, params = sql + _LIVE_SQL, params + (now_iso(),)
+        async with db.execute(sql + " LIMIT 1", params) as cur:
             row = await cur.fetchone()
     if row is None:
         return None
@@ -217,10 +278,13 @@ async def sync_entries(served_models: Iterable[str]) -> list[dict]:
 
     served = set(served_models)
     async with get_compat_db() as db:
-        async with db.execute(
-            "SELECT v.people_id, p.name, v.embedding, v.model_id, p.relationship, p.birthday, v.owner_user_id FROM learned_voiceprints v "
-            "JOIN people p ON p.id = v.people_id WHERE v.channel = ? AND v.learning_enabled = 1 AND p.user_id = v.owner_user_id "
-            "AND (p.deleted = 0 OR p.deleted IS NULL) ORDER BY v.people_id", (CHANNEL,)) as cur:
+        sql = ("SELECT v.people_id, p.name, v.embedding, v.model_id, p.relationship, p.birthday, v.owner_user_id FROM learned_voiceprints v "
+               "JOIN people p ON p.id = v.people_id WHERE v.channel = ? AND v.learning_enabled = 1 AND p.user_id = v.owner_user_id "
+               "AND (p.deleted = 0 OR p.deleted IS NULL)")
+        params: tuple = (CHANNEL,)
+        if expiry_on():                                  # an expired guest is not scored by any panel
+            sql, params = sql + _LIVE_SQL, params + (now_iso(),)
+        async with db.execute(sql + " ORDER BY v.people_id", params) as cur:
             rows = await cur.fetchall()
     out = []
     for r in rows:

@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Optional
 
 import speaker_models
-from named_guests import CHANNEL, mode
+from named_guests import CHANNEL, default_expiry, expiry_on, mode
 
 logger = logging.getLogger(__name__)
 
@@ -141,6 +141,18 @@ async def store_profile(payload: dict, caller: dict) -> dict:
                              forgotten_at_issue=t.forgotten_at_issue, ref="named_guest_enrol")
 
 
+async def _enrol_expiry(db, owner: str, person_id: str) -> Optional[str]:
+    """The end date of an enrolment (``ZOE_NAMED_GUEST_EXPIRY`` on): a NEW guest, or a re-enrolment of a dated one (an adult's
+    explicit re-teach renews it), gets ``EXPIRY_DAYS`` from now; a re-enrolment of a guest an adult kept FOREVER (NULL) stays
+    forever. Forever is never the default for a new guest."""
+    async with db.execute("SELECT guest_expires_at FROM learned_voiceprints WHERE owner_user_id = ? AND people_id = ? AND channel = ?",
+                          (owner, person_id, CHANNEL)) as cur:
+        rows = await cur.fetchall()
+    if rows and any(r[0] is None for r in rows):
+        return None
+    return default_expiry()
+
+
 async def store_print(owner: str, name: str, vec, model_id: str, *, sample_count, forgotten_at_issue: bool, ref: str) -> dict:
     """THE one write of a named guest's panel print, shared by the panel's ticketed upload (``store_profile``) and the owner's
     backfill from saved clips (``named_guest_backfill``): the same refusals (a member's name, a profile within the FAR-1 % bar of a
@@ -171,14 +183,21 @@ async def store_print(owner: str, name: str, vec, model_id: str, *, sample_count
         except omi_voices.VoiceError as exc:
             raise GuestError(str(exc), exc.status) from exc
         now = cs.now_iso()
+        until = await _enrol_expiry(db, owner, person["id"]) if expiry_on() else None
         await db.execute("DELETE FROM learned_voiceprints WHERE owner_user_id = ? AND people_id = ? AND model_id = ? AND channel = ?",
                          (owner, person["id"], model_id, CHANNEL))
-        await db.execute(
-            "INSERT INTO learned_voiceprints (id, owner_user_id, people_id, model_id, channel, embedding, n_segments, n_recordings, "
-            "status, learning_enabled, created_at, updated_at, last_confirmed_at, expires_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'confirmed', 1, ?, ?, ?, ?)",
-            (str(uuid.uuid4()), owner, person["id"], model_id, CHANNEL, blob,
-             max(1, min(int(sample_count or 1), 16)), now, now, now, omi_voices.KEEP_UNTIL_FORGOTTEN))
+        values = (str(uuid.uuid4()), owner, person["id"], model_id, CHANNEL, blob,
+                  max(1, min(int(sample_count or 1), 16)), now, now, now, omi_voices.KEEP_UNTIL_FORGOTTEN)
+        if expiry_on():
+            await db.execute(
+                "INSERT INTO learned_voiceprints (id, owner_user_id, people_id, model_id, channel, embedding, n_segments, n_recordings, "
+                "status, learning_enabled, created_at, updated_at, last_confirmed_at, expires_at, guest_expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'confirmed', 1, ?, ?, ?, ?, ?)", values + (until,))
+        else:
+            await db.execute(
+                "INSERT INTO learned_voiceprints (id, owner_user_id, people_id, model_id, channel, embedding, n_segments, n_recordings, "
+                "status, learning_enabled, created_at, updated_at, last_confirmed_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'confirmed', 1, ?, ?, ?, ?)", values)
         await db.commit()
     if forgotten_at_issue:
         try:
