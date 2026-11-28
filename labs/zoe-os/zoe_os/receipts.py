@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .events import Event, Kind, Visibility
+from .door import READ_ONLY, settle
 from .provenance import subject_of
 from .spine import KERNEL, Spine, Refused
 
@@ -352,10 +353,14 @@ class Dispatcher:
             " VALUES (?,?,?,?,?,?,?,?)", (self.spine._clock(), skill, action, person, grant_id, accept,
                                           json.dumps(list(caused_by)), undoes)).lastrowid
 
-    def _close_intent(self, intent: int, receipt: Event) -> Event:
-        """The receipt and the closing of its intent are one transaction."""
-        return self.spine._kernel_append(receipt, lambda seq: self.spine._db.execute(
-            "UPDATE intents SET receipt_seq = ? WHERE id = ?", (seq, intent)))
+    def _close_intent(self, intent: int, receipt: Event, state: str | None = None) -> Event:
+        """The receipt and the closing of its intent are one transaction. ``state``: the end, in that same transaction, of
+        the confirmation row (if any) whose action this intent was (``door.settle``)."""
+        def close(seq: int) -> None:
+            self.spine._db.execute("UPDATE intents SET receipt_seq = ? WHERE id = ?", (seq, intent))
+            if state is not None:
+                settle(self.spine._db, intent, state, self.spine._clock)
+        return self.spine._kernel_append(receipt, close)
 
     def _accept_used(self, seq: int) -> bool:
         return self.spine._db.execute(
@@ -380,8 +385,9 @@ class Dispatcher:
                 payload = self._uncertain(action, skill, grant_id) | {"reversible": False}
                 if undoes is not None:          # an undo in flight: just as uncertain, and spent
                     payload["undoes"] = undoes
-                ev = self._close_intent(intent, Event(
-                    Kind.ACTION_RECEIPT, KERNEL, subject=person, caused_by=causes, payload=payload))
+                ev = self._close_intent(intent, Event(      # a confirmation left ``executing`` ends ``uncertain`` here too
+                    Kind.ACTION_RECEIPT, KERNEL, subject=person, caused_by=causes, payload=payload),
+                    "did_not_run" if action in READ_ONLY else "uncertain")
                 self.spine._kernel_append(Event(
                     Kind.AUDIT_FINDING, KERNEL, subject=person, caused_by=(ev.seq,),
                     visibility=Visibility.KERNEL,

@@ -158,4 +158,5 @@ def decide(people: dict, verb: str, actor: str, *, via: str | None = None, owner
     return Decision(True) if restricted_may(verb, None if panel else actor, target, level) else Decision(False, ADULTS_ONLY)
 
 
-AREA = Area("home", VERBS, decide, target="entity", sees_target=True)
+AREA = Area("home", VERBS, decide, target="entity", sees_target=True, fenced=True, guarded=tuple(
+    v for v in VERBS if v.partition(".")[0] in SECURE_KINDS or v.startswith(SET_DEVICE + ".")))   # nobody-started work: never these

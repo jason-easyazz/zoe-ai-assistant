@@ -10,6 +10,7 @@ from .capability import Enforcer, Grant, GrantStore, Person
 from .events import Event, Kind, Visibility
 from .explain import Explainer
 from . import alarm_door, calendar_door, home_door, lists, lookups_door, memory_door, messages_door, music_door, notes_door, people_door, remind_door, routines_door
+from .confirmations import Confirmations
 from .door import Door
 from .provenance import subject_of
 from .retention import POLICY, Retention
@@ -68,6 +69,7 @@ class Kernel:
         self.spine._area_records = self.door.records         # what an AREA forget erases (``spine.forget(area=...)``)
         self.spine._door_verbs = frozenset(self.door.verbs)  # ... and what a door record is (``Spine._beyond_doors``)
         self.lists = lists.ListDoor(self.door)
+        self.confirmations = Confirmations(self.door)      # the approval-and-outcome record: asked, approved, run once
         self.auditor = ClaimAuditor(self.spine, self.enforcer)
         self.attention = Attention(self.spine, self.grants.people)
         self.explainer = Explainer(self.spine, self.grants.people)
