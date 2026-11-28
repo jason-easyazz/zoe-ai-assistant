@@ -188,7 +188,9 @@ async def _create_person(db, user_id: str, name: str, *, now: str, actor: Option
                          stamps_at: Optional[dict] = None) -> str:
     """A new PERSONAL contact in ``user_id``'s own book. ``actor``: the member whose action this is (the day review's approval,
     a voice tag, a settled review): the Zoe OS contacts door is asked first (``people_service.ask_contact``; a refusal raises
-    ``ContactRefused``, nothing written). The automatic callers (a card import, voice learning) name nobody and are not asked."""
+    ``ContactRefused``, nothing written). AUTOMATIC callers name nobody and are not asked: a voice introducing itself with no
+    member naming it (``named_guest_learning``). A member's own card upload and a member naming a voice DO name them.
+    Inside a caller's transaction the caller wraps it in ``kernel_door.reports_after()``: ``done`` follows the commit."""
     import kernel_door
     import people_service
 
@@ -219,9 +221,13 @@ async def ensure_person(db, user_id: str, name: str, *, relationship: Optional[s
         if actor and not created:      # (a contact made just now was asked about as it was made)
             asked = await people_service.ask_contact("contact.edit", actor=actor, person_id=pid, owner=user_id, visibility="personal",
                                                      stamps_at=stamps_at)
-        async with kernel_door.reported(asked):
-            await _run(db, "UPDATE people SET relationship = ? WHERE id = ? AND user_id = ? AND relationship IS NULL",
-                       (relationship[:60], pid, user_id))
+        try:      # the statement fills an EMPTY relationship only: one already set changes no row, and that is not "done"
+            filled = await _run(db, "UPDATE people SET relationship = ? WHERE id = ? AND user_id = ? AND relationship IS NULL",
+                                (relationship[:60], pid, user_id))
+        except BaseException:
+            kernel_door.wrote(asked, "failed")
+            raise
+        kernel_door.wrote(asked, "done" if filled else "failed")
     return pid, created
 
 
@@ -505,11 +511,15 @@ async def _tombstone_incoming(db, user_id: str, source_id: str, external_id: str
 
 
 async def import_card(db, user_id: str, source: dict, card: dict, *, external_id: str, etag: Optional[str] = None,
-                      relations: bool = True, forgotten: Any = _UNSET) -> ImportOutcome:
+                      relations: bool = True, forgotten: Any = _UNSET, actor: Optional[str] = None,
+                      stamps_at: Optional[dict] = None) -> ImportOutcome:
     """Bring one external card in for ``user_id`` (the merge model; see the module doc). Atomic per card. ``relations=False`` defers
     the RELATED lines to the caller (a batch resolves them after every card is in, so the order of a file does not matter).
     ``forgotten`` is the member's forget-ledger matcher (fetched when not given): a card that IS a forgotten person is refused and
-    tombstoned; any other card loses the entries that name one (a note, a RELATED line) before anything is stored."""
+    tombstoned; any other card loses the entries that name one (a note, a RELATED line) before anything is stored.
+    ``actor``: the member whose upload this is (the Zoe OS contacts door is asked about each contact it MAKES); None: a sync."""
+    import kernel_door
+
     now = now_iso()
     sid = source["id"]
     if await is_forgotten_external(db, user_id, sid, external_id):
@@ -527,7 +537,7 @@ async def import_card(db, user_id: str, source: dict, card: dict, *, external_id
                            ensure_ascii=False, sort_keys=True)
     read_only = bool(source.get("read_only"))
     provider = source["provider"]
-    async with _atomic(db):
+    async with kernel_door.reports_after(), _atomic(db):      # a made contact is reported ``done`` only once this card committed
         rows = await _all(db, "SELECT id, card_json, etag, state FROM source_contacts WHERE source_id = ? AND external_id = ?",
                           (sid, external_id))
         if rows:
@@ -576,7 +586,7 @@ async def import_card(db, user_id: str, source: dict, card: dict, *, external_id
             reason = "name_only" if len(by_name) == 1 else "several_candidates"
             rid = await _open_review(db, user_id, kind="link", reason=reason, source_contact_id=sc_id, candidates=by_name, now=now)
             return ImportOutcome("review", source_contact_id=sc_id, review_id=rid, reason=reason)
-        pid = await _create_person(db, user_id, full, now=now)
+        pid = await _create_person(db, user_id, full, now=now, actor=actor, stamps_at=stamps_at)
         await _link(db, user_id, pid, sc_id, method="created_from", linked_by="zoe", evidence={}, now=now)
         await _apply_source_card(db, user_id, pid, sc_id, card, source=provider, read_only=read_only, now=now)
         edges, rrev = (await _import_relations(db, user_id, pid, sc_id, card, live + [{"id": pid, "name": full}], now=now)
@@ -603,6 +613,9 @@ async def import_vcf(db, user_id: str, text: str, *, provider: str = "phone", so
     """Import every card of a .vcf for the member; a per-action count plus the review ids. Inline photos are dropped (counted).
     A file is ``phone`` or ``local`` (provenance ``file_import``): it is never labelled as synced from an account it did not come
     through."""
+    import people_service
+
+    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door (the member's upload makes contacts): before any await
     if provider not in FILE_PROVIDERS:
         raise ContactsError("a file import is provider phone or local")
     source = await ensure_source(db, user_id, provider, source_account_id=source_account_id, label="vCard file")
@@ -618,7 +631,8 @@ async def import_vcf(db, user_id: str, text: str, *, provider: str = "phone", so
         report["photos_inline_dropped"] += card.get("photos_inline_dropped", 0)
         report["unmapped"] += card.get("unmapped", 0)
         report["cards_skipped"] += card.get("cards_skipped", 0)
-        out = await import_card(db, user_id, source, card, external_id=vcard_external_id(card), relations=False, forgotten=rx)
+        out = await import_card(db, user_id, source, card, external_id=vcard_external_id(card), relations=False, forgotten=rx,
+                                actor=user_id, stamps_at=stamps_at)
         if rx is not None and out.action not in ("forgotten", "skipped"):
             card = _redact(card, rx)
         report[out.action] += 1
@@ -678,7 +692,9 @@ async def resolve_review(db, user_id: str, review_id: str, action: str, *, perso
         raise ContactsError("action must be link, new or dismiss")
     now = now_iso()
     resolved_pid = None
-    async with _atomic(db):
+    import kernel_door
+
+    async with kernel_door.reports_after(), _atomic(db):      # ``new``: the made contact is ``done`` only once all of this committed
         if action == "dismiss":
             status = "dismissed"
         elif rv["kind"] == "relation":

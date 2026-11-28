@@ -92,8 +92,10 @@ async def _gate(verb: str, *, actor: Mapping[str, object], reminder_id: str, own
         os_shadow.door_unchecked(verb, "no_actor", "reminders")
         return None
     panel = kernel_door.is_panel(user_id)
+    whose = str(owner or "")      # a household or guest marker is not a person: not named (as ``kernel_door.gate`` and the calendar)
     decision, reason, ask, stamps = await os_shadow.ask_door(
-        "reminders", verb, "" if panel else user_id, panel=panel, target=str(reminder_id), owner=str(owner or "") or None,
+        "reminders", verb, "" if panel else user_id, panel=panel, target=str(reminder_id),
+        owner=None if (not whose or kernel_door.is_panel(whose)) else whose,
         household=str(visibility or "") == "family", stamps_at=stamps_at)
     if decision == "refuse":
         raise ReminderRefused(reason)

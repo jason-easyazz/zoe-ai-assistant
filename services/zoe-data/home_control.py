@@ -20,6 +20,7 @@ household's two levels, and both must agree before anything is sent. Flag off: a
 """
 from __future__ import annotations
 
+import asyncio
 from typing import Any, Optional
 
 import httpx
@@ -37,17 +38,59 @@ def command_of(path: str, body: dict) -> tuple:
     return body.get("entity_id"), body.get("action"), body.get("data")
 
 
+_ASK_HERE = object()      # ``send(asked=...)`` not given: this send asks for itself
+
+
+async def ask_all(bodies, *, user: Any = "turn", request: Any = None, via: str = "") -> list:
+    """Ask about EVERY device command (its body) of one spoken command before any of them is sent (a command that names
+    several devices). First the adults-only check for each (``home_opening.Refused``), then, with the door on, the kernel for
+    each: one refusal raises it and nothing is sent, and the asks already allowed are closed ``failed``. Each answer is then
+    handed to that command's ``send(asked=...)``. Flag off: no kernel call, each answer is None."""
+    import home_opening
+    import os_shadow
+
+    bodies = list(bodies)
+    for body in bodies:
+        entity_id, action, data = command_of(DEVICE, body)
+        if await home_opening.refused(entity_id, action, data, user=user, request=request, via=via):
+            raise home_opening.Refused()
+    if not os_shadow.area_on("home"):
+        return [None for _ in bodies]
+    import action_doors
+
+    asked: list = []
+    try:
+        for body in bodies:
+            asked.append(await action_doors.before_home(DEVICE, body, user=user, request=request))
+    except BaseException:
+        unsent(asked)
+        raise
+    return asked
+
+
+def unsent(asked) -> None:
+    """Asks made ahead (``ask_all``) whose command was never sent: closed ``failed``."""
+    import action_doors
+
+    for one in asked:
+        if one is not None:
+            action_doors.after(one, False)
+
+
 async def send(base_url: str, path: str, body: dict, *, timeout: Any = None, client: Optional[Any] = None,
-               user: Any = "turn", request: Any = None, via: str = ""):
+               user: Any = "turn", request: Any = None, via: str = "", asked: Any = _ASK_HERE):
     """POST one command to the bridge and hand back the ``httpx`` response. Raises ``home_opening.Refused`` (adults only: nothing
     sent), ``kernel_door.Refused`` (the kernel's door, when on: nothing sent) and what ``httpx`` raises (a caller that must
-    never raise catches it, as it always did). ``client``: the caller's own open client (music through the house keeps one)."""
+    never raise catches it, as it always did). ``client``: the caller's own open client (music through the house keeps one).
+    ``asked``: this command's answer from ``ask_all`` (the kernel is not asked again; the adults-only check still runs)."""
     if path not in PATHS:
         raise ValueError("not a Home Assistant command path")
     import home_opening
 
     entity_id, action, data = command_of(path, body)
     if await home_opening.refused(entity_id, action, data, user=user, request=request, via=via):
+        if asked is not _ASK_HERE:
+            unsent([asked])
         raise home_opening.Refused()
     import os_shadow
 
@@ -58,15 +101,19 @@ async def send(base_url: str, path: str, body: dict, *, timeout: Any = None, cli
             return await c.post(f"{base_url}{path}", json=body)
     import action_doors
 
-    asked = await action_doors.before_home(path, body, user=user, request=request)
+    if asked is _ASK_HERE:
+        asked = await action_doors.before_home(path, body, user=user, request=request)
     try:
         if client is not None:
             r = await client.post(f"{base_url}{path}", json=body)
         else:
             async with httpx.AsyncClient(timeout=timeout) as c:
                 r = await c.post(f"{base_url}{path}", json=body)
-    except BaseException:
-        action_doors.after(asked, False)
+    except BaseException as exc:
+        # A send that timed out after the request left, or was cancelled mid-flight, MAY have landed: it is not reported
+        # ``failed``. The ask stays open and the kernel closes it ``uncertain`` (its word for "never told", at its next start).
+        if not isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, asyncio.CancelledError)):
+            action_doors.after(asked, False)
         raise
     action_doors.after(asked, getattr(r, "status_code", 500) < 400)
     return r

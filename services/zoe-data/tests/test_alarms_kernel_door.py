@@ -724,3 +724,65 @@ def test_the_silencing_writers_never_await_the_kernel_and_the_asking_ones_ask_be
     told = {m.name for m in store.body if isinstance(m, ast.FunctionDef)
             and any(isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "_note" for n in ast.walk(m))}
     assert told == {"create", "adjust", "cancel_by_id"}
+
+
+# ---- round 5 (#2689) -------------------------------------------------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_telling_the_kernel_never_starts_a_thread_in_the_step_that_silences(door, monkeypatch):
+    """``record_door`` started the door's worker thread itself when it was not running; ``Thread.start()`` waits for the new
+    thread to begin, and the alarm writers call it BEFORE the listener that stops the clock-radio music. On the service's
+    loop the start is handed to the loop's next turn: nothing is started until the caller's own step has ended, and the told
+    change is still recorded. Control run: with ``_start_door_after_this_step`` calling ``start()`` at once, the thread is
+    started before ``record_door`` returns and the first assertion fails."""
+    import threading
+
+    order: list = []
+    real = threading.Thread.start
+
+    def start(self):
+        if self.name == "os-door-start":
+            order.append("thread started")
+        return real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    assert os_shadow._door_worker is None
+    os_shadow.record_door("alarms", "alarm.stop", ANN, target="a00000000001", owner=ANN)
+    order.append("the stop went on")                       # what the alarm writer does next: ``_emit`` -> the music stops
+    assert order == ["the stop went on"]
+    await asyncio.sleep(0)
+    assert order == ["the stop went on", "thread started"]
+    assert [x["verb"] for x in _wait(door, "door_ask", 1)] == ["alarm.stop"]
+
+
+@pytest.mark.parametrize("change, status", [({"repeat": "once", "once_date": "2020-01-01"}, 400)])
+@pytest.mark.asyncio
+async def test_an_edit_zoe_data_refuses_writes_nothing_to_a_ringing_alarm_and_a_deleted_one_is_409(door, monkeypatch, change, status):
+    """With the door on, an edit of a ringing alarm is made in two halves (silence, then the rest). The split sat ABOVE
+    zoe-data's own checks, so a request those refuse (a one-off in the past) had already silenced and rewritten the alarm
+    when it answered 400; main writes nothing and the alarm keeps ringing. And an alarm deleted between the halves was a
+    ``None`` row: a TypeError (500) where main answers 409. Control runs: with the split moved back above the checks the
+    alarm is ``idle`` after the 400; with the ``fresh is None`` guard removed the deleted alarm raises TypeError."""
+    w = _world()
+    a = await _create(w, repeat="daily")
+    await _ring(w)
+    before = (await w.rows())["alarms"][0]
+    async with w.db() as db:
+        with pytest.raises(w.alarms.AlarmError) as exc:
+            await w.alarms.update_alarm(db, await w.alarms.get_alarm(db, a["id"]), dict(change), now=w.clock["now"], actor=w.alarms.Viewer(user_id=ANN))
+    assert exc.value.status == status and (await w.rows())["alarms"][0] == before and before[scenarios_col("state")] == "ringing"
+
+    real = w.alarms.get_alarm
+    seen: list = []
+
+    async def gone_on_the_reread(db, alarm_id):
+        seen.append(alarm_id)
+        return None if len(seen) > 1 else await real(db, alarm_id)
+
+    async with w.db() as db:
+        ringing = await w.alarms.get_alarm(db, a["id"])
+        monkeypatch.setattr(w.alarms, "get_alarm", gone_on_the_reread)
+        seen.clear()
+        seen.append("first read done")
+        with pytest.raises(w.alarms.AlarmError) as exc:
+            await w.alarms.update_alarm(db, ringing, {"label": WORD}, now=w.clock["now"], actor=w.alarms.Viewer(user_id=ANN))
+    assert exc.value.status == 409

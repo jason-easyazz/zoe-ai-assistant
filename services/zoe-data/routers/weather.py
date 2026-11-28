@@ -571,6 +571,7 @@ async def _get_forecast(lat, lon):
 @router.get("/", response_model=dict)
 @router.get("/current", response_model=dict)
 async def get_current_weather(user: dict = Depends(get_current_user), db=Depends(get_db)):
+    panel_principal._note_actor(user)      # a signed-in caller's weather is THEIR lookup (the Zoe OS lookups door: refused off the roster, recorded)
     cursor = await db.execute("SELECT * FROM weather_preferences WHERE user_id = ?", [user["user_id"]])
     prefs  = _row_to_prefs(await cursor.fetchone())
     fallback = await _get_system_default_location(db)
@@ -582,6 +583,7 @@ async def get_current_weather(user: dict = Depends(get_current_user), db=Depends
 
 @router.get("/forecast", response_model=dict)
 async def get_forecast(user: dict = Depends(get_current_user), db=Depends(get_db)):
+    panel_principal._note_actor(user)      # as the current reading above
     cursor = await db.execute("SELECT * FROM weather_preferences WHERE user_id = ?", [user["user_id"]])
     prefs  = _row_to_prefs(await cursor.fetchone())
     fallback = await _get_system_default_location(db)

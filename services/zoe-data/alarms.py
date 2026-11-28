@@ -474,12 +474,6 @@ async def update_alarm(db: Any, alarm: dict, changes: dict, *, now: Optional[flo
                 or (kind, sid, sname) != (alarm["sound_kind"], alarm["sound_id"], alarm["sound_name"])
                 or snooze != alarm["snooze_minutes"] or ramp != alarm["ramp_seconds"]
                 or ("once_date" in ch and ch["once_date"] != alarm["once_date"]))
-    if was_sounding and ordinary and os_shadow.area_on("alarms"):
-        # ONLY THE SILENCING PART of an edit skips the ask. Made first and told afterwards: the ring stops (an edit with no change
-        # of its own lands the alarm idle). Then the rest of the edit, on the now idle row, is an ordinary edit: it asks first and
-        # a refusal is final for it. (Flag off: one edit, as on main.)
-        await update_alarm(db, alarm, {}, now=now, actor=actor)
-        return await update_alarm(db, await get_alarm(db, alarm["id"]), changes, now=now, actor=actor)
     if on and rule == "once" and once_date and "once_date" not in ch and next_occurrence(hhmm, rule, once_date, now) is None:
         once_date = None  # a spent one-off turned back on rings at the NEXT such time, not on its (past) old date
     # A day's exception belongs to the rule it was made for: a changed rule (or a one-off) drops them; otherwise they stay in force.
@@ -495,6 +489,17 @@ async def update_alarm(db: Any, alarm: dict, changes: dict, *, now: Optional[flo
             stored_date = date.fromisoformat(str(ch["once_date"])).isoformat()
         except ValueError:
             raise AlarmError("That is not a date I can use.") from None
+    if was_sounding and ordinary and os_shadow.area_on("alarms"):
+        # ONLY THE SILENCING PART of an edit skips the ask. Made first and told afterwards: the ring stops (an edit with no change
+        # of its own lands the alarm idle). Then the rest of the edit, on the now idle row, is an ordinary edit: it asks first and
+        # a refusal is final for it. (Flag off: one edit, as on main.) The split sits BELOW zoe-data's own checks of the edit
+        # (above): a request those refuse writes nothing and the alarm keeps ringing, as on main. An alarm deleted between the
+        # two halves is main's 409, never a ``None`` row.
+        await update_alarm(db, alarm, {}, now=now, actor=actor)
+        fresh = await get_alarm(db, alarm["id"])
+        if fresh is None:
+            raise AlarmError("That alarm just changed. Try again.", 409)
+        return await update_alarm(db, fresh, changes, now=now, actor=actor)
     # An edit that only SILENCES is never held up by the kernel: every edit lands the alarm idle, so one made while it rings or is
     # snoozed stops it. That is made first and told afterwards, as snooze and dismiss are (``_note``); the kernel can neither delay
     # nor refuse it. Every other edit asks first, turning an idle alarm off included, and a refusal is final.

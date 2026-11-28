@@ -1057,3 +1057,38 @@ async def test_spoken_words_at_two_panels_are_detected_and_carried_out_and_each_
     assert await say("kitchen", "cancel that") == ("reminder_cancel", rs.SPOKEN["cancelled"].format(title="take pills"))
     assert store.rows[made["kitchen"]]["deleted"] == 1
     intent_router._JUST_SET_REMINDER.clear()
+
+
+# ── round 5: a turn a fast tier answered ends "that" ─────────────────────────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_a_turn_answered_by_a_fast_tier_ends_the_cancel_that_binding(monkeypatch):
+    """REAL (#2693 round 5; main's streaming route has the same fault through its conversation context, for two minutes): both
+    chat routes run ``fast_tiers.resolve`` first and return when it answers, so intent detection, where a turn about
+    something else ends the binding, never ran. Set a reminder, ask the time (a tier answers), say "cancel that": the
+    reminder set before was deleted. A tier's answer now ends the binding by the same rule; a tier that itself set or
+    cancelled a reminder keeps it, and so does a turn no tier answered.
+    Control run: with the ``_that_has_moved_on`` call dropped from ``fast_tiers.resolve`` the first assertion fails."""
+    import expert_dispatch
+    import fast_tiers
+    import intent_router as ir
+
+    answers: list = []
+
+    async def tiers(text, user_id, session_id, **kw):
+        return answers.pop(0)
+
+    monkeypatch.setattr(fast_tiers, "_WARM", True)
+    monkeypatch.setattr(fast_tiers, "_resolve_tiers", tiers)
+    monkeypatch.setattr(ir, "_JUST_SET_REMINDER", {})
+    for answer, kept in ((expert_dispatch.DispatchResult("time", "It is ten past three.", intent="time_query"), False),
+                         (expert_dispatch.DispatchResult("reminders", "Reminder set.", intent="reminder_create"), True),
+                         (None, True)):
+        ir._note_reminder_just_set(A, "rem_demo_0001", "", "chat-demo-1")
+        ir._note_reminder_just_set(A, "rem_demo_0002", "", "chat-demo-2")            # another conversation: never touched
+        answers.append(answer)
+        await fast_tiers.resolve("what time is it", A, "chat-demo-1")
+        assert ir._conversation_spoke_of_a_reminder(A, "chat-demo-1") is kept, answer
+        assert ir._reminder_just_set(A, "", "chat-demo-1") == ("rem_demo_0001" if kept else None)
+        assert ir._reminder_just_set(A, "", "chat-demo-2") == "rem_demo_0002"
+    intent = await ir.detect_and_extract_intent("cancel that", A, session_id="chat-demo-3")
+    assert intent is None or intent.name != "reminder_cancel"                       # nothing bound there: not a reminder cancel

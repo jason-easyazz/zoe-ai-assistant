@@ -82,6 +82,10 @@ Anyone on the roster and the shared panel may control the music. Not on the rost
 ## 4. Home control: TWO LEVELS, one table, and the household's word on each device [code; `labs/zoe-os/zoe_os/home_door.py`, `services/zoe-data/action_doors.py`, `home_devices.py`]
 
 Owner's rule (2026-11-23): "treat kids and guests the same and fully logged in adults as full control".
+The kernel never takes the verb's word for what a thing is: for everyone but an adult the target id must be able to BE the
+verb's kind (its own domain says so, or it is a `switch.*` / `input_boolean.*`, which the household may call anything).
+`light.on.everyone` aimed at a lock id, an id with a domain neither table knows, or no id, is adults only (`fits`, the same
+in `home_door.py` and `action_doors.py`). A scene's, script's or automation's target crosses as `<domain>.any`.
 
 | Level | Who | May control |
 |---|---|---|
@@ -157,7 +161,9 @@ and is not part of the levels.
 
 One ask per command: `door_ask` with `area=music` or `home`, the verb (a closed code), the acting member's id (or
 `via=panel`), the speaker's or entity's id, `household`, and the actor's erase stamp. Never a track, an artist, a search, a
-device's friendly name, a room, a scene's name or a brightness. One log line:
+device's friendly name, a room, a scene's name or a brightness. A scene's, a script's and an automation's id IS the name
+someone typed for it, so for that class the target is the closed code `scene.any` / `script.any` / `automation.any`: the
+record says who ran a scene, not which. One log line:
 `ZOE_OS_ACT area=music|home verb=... decision=... reason=... ask_ms=...`.
 
 ## 6. Switch-on (owner steps; nothing here is done by the PR)
@@ -176,8 +182,10 @@ Turn off: remove the flag (or set `off`), restart zoe-data.
 ## 7. Not done, not proven
 
 * Not run live; the voice replay gate has not been run (the spoken music and home paths are touched).
-* A spoken command that names several devices ("all the lights") is asked per device: a refusal part-way leaves the earlier
-  ones done.
+* A spoken command that names several devices ("all the lights") is asked about every device BEFORE the first is sent: one
+  refusal sends nothing. An ask that times out in that pass still proceeds unchecked, as any single command does.
+* A send to the house that timed out after the request left, or was cancelled mid-flight, may have landed: it is not
+  reported `failed`. The ask is left open and the kernel closes it `uncertain` at its next start.
 * Some music functions catch every error and answer "failed": a refusal there is said as a failure, not as the sentence
   (the command is still not sent).
 * No settings screen for levels (section 4).

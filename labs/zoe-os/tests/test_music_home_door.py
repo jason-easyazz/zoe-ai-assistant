@@ -35,7 +35,20 @@ def music(verb, actor, **kw):
     return music_door.decide(PEOPLE, verb, actor, **kw)
 
 
+#: an invented entity id per class: the id a command of that class is really aimed at (``other`` has no domain the kernel knows)
+AIMED = {"light": "light.demo_lamp_0001", "fan": "fan.demo_0001", "plug": "switch.demo_plug_0001", "heating": "climate.demo_0001",
+         "cover": "cover.demo_0001", "lock": "lock.demo_0001", "scene": "scene.any", "media": "media_player.demo_0001",
+         "other": "switch.demo_pump_0001", "unseen": "vacuum.demo_0001", "mixed": "light.demo_lamp_0001", "device": "switch.demo_plug_0001"}
+
+
+def aimed(verb):
+    """The entity id a verb is really aimed at in production (its kind's own domain; a switch for plug / other)."""
+    return AIMED.get(verb.partition(".")[0])
+
+
 def home(verb, actor, **kw):
+    """The table, asked as production asks it: the verb with the entity id it is aimed at (``target=`` overrides)."""
+    kw.setdefault("target", aimed(verb))
     return home_door.decide(PEOPLE, verb, actor, **kw)
 
 
@@ -88,7 +101,7 @@ def test_the_restricted_table_is_exactly_the_built_default_and_the_verbs_are_clo
     """Controls run: ``restricted_table_widened`` (``heating.set`` added to ``RESTRICTED_MAY``) fails this;
     ``secure_everyone_is_a_verb`` (the secure kinds given ``everyone`` verbs) fails the last two lines."""
     assert home_door.RESTRICTED_MAY == _RESTRICTED_MAY and home_door.WHO_FREE == ("media",)
-    assert {v for v in home_door.VERBS if home_door.restricted_may(v)} == _ALLOWED
+    assert {v for v in home_door.VERBS if home_door.restricted_may(v, target=aimed(v))} == _ALLOWED
     assert len(home_door.VERBS) == len(set(home_door.VERBS)) == 72 + 8 + 14
     for verb in home_door.VERBS:
         parts = verb.split(".")
@@ -131,7 +144,7 @@ def test_nothing_secure_no_heating_no_plug_and_no_unproved_scene_is_open_to_the_
         assert kind in ("light", "media", "scene") and not home_door.opens(verb), verb
     assert home_door.opens("cover.set.adults") and home_door.opens("lock.on.adults") and home_door.opens("unseen.open") and home_door.opens("scene.open")
     assert not home_door.opens("lock.close.adults") and not home_door.opens("light.on.everyone") and not home_door.opens("scene.lights")
-    assert not any(home_door.restricted_may(v) for v in home_door.SET_VERBS)
+    assert not any(home_door.restricted_may(v, target=aimed(v)) for v in home_door.SET_VERBS)
 
 
 def test_who_a_device_is_open_to_is_answered_in_one_place_that_is_told_the_actor(monkeypatch):
@@ -163,6 +176,40 @@ def _off_the_roster(tmp_path, roster=frozenset(PEOPLE) - {ADULT2, VISITOR}):
     k = kernel(tmp_path)
     k.door.roster = None if roster is None else (lambda: roster)
     return k
+
+
+@pytest.mark.parametrize("who, via", [(KID, None), (VISITOR, None), ("kiosk", "panel")])
+def test_the_kind_is_never_taken_on_the_callers_word_alone(who, via):
+    """SECURITY (#2702 round 5, carried into the two levels): ``light.on.everyone`` aimed at a lock id must not open it to a
+    child, a guest or the bare panel. The target must be able to BE the verb's kind: its own domain says so, or it is a
+    ``switch.*`` / ``input_boolean.*`` (which the household may call a light). An id whose domain neither table holds, and no
+    id at all, are an adult's only. Named control in the test: the same verb at a real light, and at a switch the household
+    calls a light, is allowed. Control run: ``fits`` answering True always fails the first loop."""
+    for target in ("lock.demo_0001", "cover.demo_0001", "alarm_control_panel.demo_0001", "valve.demo_0001",
+                   "media_player.demo_0001", "climate.demo_0001", "vacuum.demo_0001", "demo_0001", None):
+        for verb in ("light.on.everyone", "light.off.everyone", "light.set.everyone"):
+            assert home(verb, who, via=via, target=target) == refused(door.ADULTS_ONLY), (verb, target)
+    assert home("media.off.adults", who, via=via, target="light.demo_lamp_0001") == refused(door.ADULTS_ONLY)
+    assert home("scene.lights", who, via=via, target="lock.demo_0001") == refused(door.ADULTS_ONLY)
+    for target in ("light.demo_lamp_0001", "switch.demo_wall_0001", "input_boolean.demo_0001"):      # the controls
+        assert home("light.on.everyone", who, via=via, target=target) == ALLOW, target
+    assert home("scene.lights", who, via=via, target="script.any") == ALLOW
+    for target in ("lock.demo_0001", "vacuum.demo_0001", None):
+        assert home("light.on.everyone", OWNER, target=target) == ALLOW                          # an adult: everything
+
+
+def test_the_door_hands_the_home_table_the_target_it_was_asked_about(tmp_path):
+    """The same rule through ``Door.ask`` (``Area.sees_target``). Control run: with ``sees_target=True`` dropped from
+    ``home_door.AREA`` the table sees no target and the child's MATCHING ``light.on.everyone`` is refused too (the last
+    assertion fails)."""
+    k = kernel(tmp_path)
+    try:
+        assert _answer(k, "home", "light.on.everyone", KID2, target="lock.demo_0001") == door.ADULTS_ONLY
+        assert _answer(k, "home", "light.on.everyone", "kiosk-1", via="panel", target="lock.demo_0001") == door.ADULTS_ONLY
+        assert _answer(k, "home", "light.on.everyone", OWNER, target="lock.demo_0001") == "ok"
+        assert _answer(k, "home", "light.on.everyone", KID2, target="light.demo_lamp_0001") == "ok"
+    finally:
+        k.close()
 
 
 def _answer(k, area, verb, person, **kw) -> str:
@@ -205,9 +252,10 @@ def test_a_member_taken_off_the_roster_controls_nothing_in_the_house_and_is_not_
     owner = {}
     k = _off_the_roster(tmp_path)
     try:
-        assert _answer(k, "home", verb, ADULT2, target="light.hall_lamp", **owner) == door.UNKNOWN_PERSON
-        assert _answer(k, "home", verb, VISITOR, target="light.hall_lamp", **owner) == door.UNKNOWN_PERSON
-        assert _answer(k, "home", verb, OWNER, target="light.hall_lamp", **owner) == "ok"
+        aimed = AIMED[verb.partition(".")[0]] or "light.hall_lamp"
+        assert _answer(k, "home", verb, ADULT2, target=aimed, **owner) == door.UNKNOWN_PERSON
+        assert _answer(k, "home", verb, VISITOR, target=aimed, **owner) == door.UNKNOWN_PERSON
+        assert _answer(k, "home", verb, OWNER, target=aimed, **owner) == "ok"
     finally:
         k.close()
     (tmp_path / "control").mkdir()
@@ -267,14 +315,15 @@ def test_an_ask_made_before_a_forget_that_arrives_after_it_writes_nothing_that_n
     """Control run: with ``stale`` forced False in ``Door.ask`` both cases are recorded and this fails."""
     k = kernel(tmp_path)
     k.spine.forget(KID, actor=KID, stamp=AT)
+    target = "light.x00000000001" if area == "home" else "x00000000001"
     for stamp in (OLD, AT):
         with pytest.raises(Refused) as exc:
-            k.door.ask("door", area, verb, KID, target="x00000000001", visibility="household", stamps={KID: stamp})
+            k.door.ask("door", area, verb, KID, target=target, visibility="household", stamps={KID: stamp})
         assert exc.value.wire == door.ERASED
     k.close()
     assert naming(tmp_path, KID) == {}
     k = kernel(tmp_path)
-    assert k.door.ask("door", area, verb, KID, target="x00000000001", visibility="household", stamps={KID: NEW})["ask"]
+    assert k.door.ask("door", area, verb, KID, target=target, visibility="household", stamps={KID: NEW})["ask"]
     k.close()
 
 

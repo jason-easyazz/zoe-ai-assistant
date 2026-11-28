@@ -52,6 +52,9 @@ WHAT HAPPENS, in order, for a command somebody is acting for:
 With nobody acting the command is automatic: the kernel is not asked (step 1 still ran, and refuses anything adult-only).
 
 Only ids and closed codes cross: the verb, the acting member's id (or the panel), the speaker's or entity's id. Never a name.
+A SCENE's id (and a script's, an automation's) IS its name as someone in the house typed it (``scene.<the name>``), so it never
+crosses: the target of that class is the closed code ``<domain>.any`` (``NAMED_BY_A_PERSON``). The record says who ran a
+scene, not which.
 """
 from __future__ import annotations
 
@@ -144,19 +147,47 @@ def open_to(actor: Optional[str], kind: str, who: str) -> bool:
     return who == "everyone" or kind in WHO_FREE
 
 
-def restricted_may(verb: str, actor: Optional[str] = None) -> bool:
-    """May someone who is not a full adult do this? THE ONE RULE (the same as the kernel's ``home_door.restricted_may``)."""
+#: an entity id's own domain -> the kind it IS whatever anyone says (the same table as the kernel's ``home_door.DOMAIN_KIND``).
+#: A ``switch`` / ``input_boolean`` is absent on purpose: it is whatever the household says it is (``home_devices``).
+DOMAIN_KIND = {"light": "light", "fan": "fan", "climate": "heating", "water_heater": "heating", "humidifier": "heating",
+               "media_player": "media", "cover": "cover", "valve": "cover", "lock": "lock", "alarm_control_panel": "lock",
+               "scene": "scene", "script": "scene", "automation": "scene"}
+#: domains the household may call any kind (a wall light on a smart switch is a ``switch.*``)
+ASSIGNABLE_DOMAINS = ("switch", "input_boolean")
+#: the class whose ids are a person's words (a scene's id IS its name): never the kernel's target, ``<domain>.any`` instead
+NAMED_BY_A_PERSON = "scene"
+
+
+def fits(kind: str, target: Any) -> bool:
+    """Can the thing this id names BE of this kind? Its own domain says (``DOMAIN_KIND``), or the household may call it any
+    kind (``ASSIGNABLE_DOMAINS``). No id, or a domain neither table holds: no (the strictest case, adults only). The same as
+    the kernel's ``home_door.fits``: the kind is never taken on the caller's word alone."""
+    if not isinstance(target, str) or "." not in target:
+        return False
+    domain = target.partition(".")[0].strip().lower()
+    return domain in ASSIGNABLE_DOMAINS or DOMAIN_KIND.get(domain) == kind
+
+
+def _closed(entity_id: str) -> str:
+    """The target sent for a scene, a script or an automation: its domain and a closed word, nothing of its id."""
+    domain = str(entity_id or "").partition(".")[0].strip().lower()
+    return f"{domain if DOMAIN_KIND.get(domain) == NAMED_BY_A_PERSON else 'scene'}.any"
+
+
+def restricted_may(verb: str, actor: Optional[str] = None, target: Any = None) -> bool:
+    """May someone who is not a full adult do this, to this target? THE ONE RULE (the same as the kernel's
+    ``home_door.restricted_may``): the table, the target can be that kind (``fits``), and the device is open to the actor."""
     kind, _, rest = verb.partition(".")
     act, _, who = rest.partition(".")
-    if f"{kind}.{act}" not in RESTRICTED_MAY:
+    if f"{kind}.{act}" not in RESTRICTED_MAY or not fits(kind, target):
         return False
     return not who or open_to(actor, kind, who)
 
 
-def home_quiet(verb: str) -> bool:
+def home_quiet(verb: str, target: Any = None) -> bool:
     """Made first, told afterwards: turning OFF a light or a media player that a restricted person may turn off."""
     kind, _, rest = verb.partition(".")
-    return rest.partition(".")[0] == "off" and kind in ("light", "media") and restricted_may(verb)
+    return rest.partition(".")[0] == "off" and kind in ("light", "media") and restricted_may(verb, None, target)
 
 
 def home_secure(verb: str) -> bool:
@@ -212,15 +243,15 @@ async def home_command(path: str, body: dict, *, full: Any = None) -> tuple[str,
     kind = kinds.pop()
     if kind == "scene":
         if action not in home_runnables.RUN_SERVICES or (full is not None and await full()):
-            return SCENE_OPENS, entity
+            return SCENE_OPENS, _closed(entity)
         lights = True
         for i in ids:
             if await home_runnables.verdict(i) != home_runnables.SAFE:
-                return SCENE_OPENS, entity
+                return SCENE_OPENS, _closed(entity)
             lights = lights and await home_runnables.lights_only(i)
         if lights and action == "turn_on":
-            return SCENE_LIGHTS, entity
-        return f"scene.{_ACT_OF.get(action, 'set')}", entity
+            return SCENE_LIGHTS, _closed(entity)
+        return f"scene.{_ACT_OF.get(action, 'set')}", _closed(entity)
     who = "everyone" if all(known[i][1] == "everyone" for i in ids) else "adults"
     if kind == "media" and _quieter(action, data):
         return f"media.quieter.{who}", entity
@@ -278,7 +309,7 @@ async def before_home(path: str, body: dict, *, user: Any = "turn", request: Any
     ids = {"panel": panel, "target": target if isinstance(target, str) and _ID.match(target) else None, "owner": None,
            "household": True, "stamps_at": stamps_at if stamps_at is not None else os_shadow.stamp_snapshot()}
     person = "" if panel else str(actor)
-    if home_quiet(verb):
+    if home_quiet(verb, target):
         return (TOLD, "home", verb, person, ids)
     decision, reason, ask, stamps = await os_shadow.ask_door("home", verb, person, **ids)
     if decision == "refuse":
@@ -286,7 +317,7 @@ async def before_home(path: str, body: dict, *, user: Any = "turn", request: Any
     if decision != "allow":                 # the kernel could not be asked
         if home_secure(verb):
             raise HomeRefused("unavailable")
-        if not restricted_may(verb, None if panel else str(actor)) and not await full():
+        if not restricted_may(verb, None if panel else str(actor), target) and not await full():
             raise HomeRefused("adults_only")
     return kernel_door.Decision(decision, reason, ask, stamps=stamps, area="home")
 

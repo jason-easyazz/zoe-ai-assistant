@@ -3523,4 +3523,7 @@ async def run_stdio_server():
 
 
 if __name__ == "__main__":
+    import os_shadow
+
+    os_shadow.doors_off_in_this_process()      # a second process: its asks could not be ordered against a forget (os_shadow)
     asyncio.run(run_stdio_server())

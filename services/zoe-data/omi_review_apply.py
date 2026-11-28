@@ -317,7 +317,8 @@ async def write_person_relation(user_id: str, c: dict, via: str) -> str:
         await db.execute("UPDATE omi_day_candidates SET written_ref = ? WHERE id = ? AND user_id = ? AND status = 'approving'",
                          (ref, c["id"], user_id))
         cur = await people_service.write_contact(db, "reviewed_relation", (rel, person["id"], user_id), actor=user_id,
-                                                 person_id=person["id"], owner=user_id, visibility="personal", stamps_at=stamps_at)
+                                                 person_id=person["id"], owner=user_id, visibility="personal", stamps_at=stamps_at,
+                                                 guarded=True)      # 0 rows (set meanwhile) is reported failed, not done
         await db.commit()
     if not getattr(cur, "rowcount", 0):
         raise ApplyError("held_conflict")      # set (or removed) between the read and the write: the owner looks again

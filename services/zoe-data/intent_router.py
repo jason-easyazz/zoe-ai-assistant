@@ -3653,17 +3653,20 @@ async def _execute_note_create_direct(intent: Intent, user_id: str) -> Optional[
     title = slots.get("title")
     title = str(title).strip() if title else None
     category = str(slots.get("category") or "general").strip() or "general"
+    cannot_load = None
     try:
         import note_service
-    except Exception as exc:      # the door cannot load: main's answer (the generic handler below, None) - never an unbound name
-        logger.warning("note_create direct execution unavailable: %s", exc)
-        return None
+    except Exception as exc:      # the door cannot load. Not answered HERE: with the door's module loaded inside the store's
+        note_service, cannot_load = None, exc      # context (as before this door asked the kernel) the store was opened first
     try:
         from database import get_db_ctx
 
-        stamps_at = note_service.stamps_now()      # the Zoe OS notes door: stamped before anything is awaited
+        if cannot_load is None:
+            stamps_at = note_service.stamps_now()      # the Zoe OS notes door: stamped before anything is awaited
         note_id = str(uuid.uuid4())
         async with get_db_ctx() as db:
+            if cannot_load is not None:      # the same order as before: the store is opened, THEN the failed load ends it (None)
+                raise cannot_load
             await note_service.said_note_record(db, note_id=note_id, user_id=user_id, title=title, content=content, category=category,
                                                 stamps_at=stamps_at)
             # Mirror mcp_server: best-effort MemPalace write inside the same
@@ -3685,7 +3688,7 @@ async def _execute_note_create_direct(intent: Intent, user_id: str) -> Optional[
             "notes", "note_created", {"id": note_id, "title": title, "category": category},
         )
         return "Saved your note."
-    except note_service.NoteRefused as exc:      # the Zoe OS kernel said no (ZOE_OS_NOTES=kernel): final, nothing was written
+    except (note_service.NoteRefused if note_service is not None else ()) as exc:      # the Zoe OS kernel said no (ZOE_OS_NOTES=kernel): final, nothing was written
         return exc.line()
     except Exception as exc:
         logger.warning("note_create direct execution unavailable: %s", exc)
@@ -3710,17 +3713,20 @@ async def _execute_journal_create_direct(intent: Intent, user_id: str) -> Option
     tags_json = (
         json.dumps([t.strip() for t in str(tags_str).split(",")]) if tags_str else None
     )
+    cannot_load = None
     try:
         import journal_service
-    except Exception as exc:      # the door cannot load: main's answer (the generic handler below, None) - never an unbound name
-        logger.warning("journal_create direct execution unavailable: %s", exc)
-        return None
+    except Exception as exc:      # the door cannot load. Not answered HERE: with the door's module loaded inside the store's
+        journal_service, cannot_load = None, exc      # context (as before this door asked the kernel) the store was opened first
     try:
         from database import get_db_ctx
 
-        stamps_at = journal_service.stamps_now()      # the Zoe OS journal door: stamped before anything is awaited
+        if cannot_load is None:
+            stamps_at = journal_service.stamps_now()      # the Zoe OS journal door: stamped before anything is awaited
         entry_id = str(uuid.uuid4())
         async with get_db_ctx() as db:
+            if cannot_load is not None:      # the same order as before: the store is opened, THEN the failed load ends it (None)
+                raise cannot_load
             await journal_service.said_entry_record(db, entry_id=entry_id, user_id=user_id, content=content, title=title, mood=mood,
                                                     mood_score=mood_score, tags_json=tags_json, stamps_at=stamps_at)
             try:
@@ -3738,7 +3744,7 @@ async def _execute_journal_create_direct(intent: Intent, user_id: str) -> Option
             "journal", "entry_created", {"id": entry_id, "title": title, "mood": mood},
         )
         return "Saved your journal entry."
-    except journal_service.JournalRefused as exc:      # the Zoe OS kernel said no (ZOE_OS_JOURNAL=kernel): final, nothing was written
+    except (journal_service.JournalRefused if journal_service is not None else ()) as exc:      # the Zoe OS kernel said no (ZOE_OS_JOURNAL=kernel): final, nothing was written
         return exc.line()
     except Exception as exc:
         logger.warning("journal_create direct execution unavailable: %s", exc)
@@ -6955,6 +6961,8 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
         # stops this path from inventing a success it did not verify.
         spoken = (result or {}).get("spoken_summary") or ""
         return spoken or None
+    except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): its own line, never "the bridge is down"
+        return exc.line()
     except Exception as exc:
         logger.warning("smart_home intent failed: %s", exc)
         # An HTTPStatusError means the bridge WAS reachable but rejected the

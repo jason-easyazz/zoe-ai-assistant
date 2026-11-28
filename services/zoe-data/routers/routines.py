@@ -43,6 +43,16 @@ class _Gated(APIRoute):
     did before the router was mounted: its own 404 ``{"detail": "Not Found"}`` for every method, body and parameter. A gate in a
     dependency runs too late: FastAPI parses the body (a malformed one is 422) before it solves any dependency."""
 
+    @property
+    def include_in_schema(self) -> bool:
+        """Off = not in the app's OpenAPI document or its docs page either (they would otherwise list both operations and the
+        tap's body schema with the flag off, where main lists neither). Read when the document is built."""
+        return rs.enabled()
+
+    @include_in_schema.setter
+    def include_in_schema(self, value) -> None:      # (APIRoute.__init__ assigns it: the flag decides, not the mount)
+        pass
+
     def matches(self, scope):
         match, child_scope = super().matches(scope)
         if match is not Match.NONE and not rs.enabled():

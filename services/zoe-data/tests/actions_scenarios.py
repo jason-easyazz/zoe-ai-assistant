@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -78,6 +79,8 @@ HA_ANSWERS = {
     "/switches": {"switches": [{"entity_id": "switch.kettle_plug", "state": "off", "attributes": {"friendly_name": "Kettle plug"}}]},
     "/entities": {"entities": []},
     "/scenes": {"scenes": [{"entity_id": "scene.movie_time", "attributes": {"friendly_name": "Movie time"}}]},
+    # what the scene DOES, read by home_runnables before it runs (main 4523da0b7, #2716): lights only, so anyone may run it
+    "/definitions/scene.movie_time": {"readable": True, "actions": [{"entity_id": "light.kitchen_lamp", "service": "", "state": "on"}]},
 }
 
 
@@ -165,8 +168,14 @@ class World:
 
         _set(music_history, "record_play", journal)
         _set(write_receipts, "record", receipt)
+        import ma_ondemand
         import music_service
 
+        # The idle reaper (ZOE_MA_IDLE_REAP, read from the environment) is OFF in this world whatever the environment says, and
+        # its state directory is a scratch one: with it on, a music scenario would write activity stamps under the live
+        # ~/.cache/zoe/ma-reap and could START the real music server. Faking the HTTP client does not stop either.
+        _set(ma_ondemand, "enabled", lambda: False)
+        _set(ma_ondemand, "state_dir", lambda: Path(tempfile.gettempdir()) / "zoe-test-ma-reap-never-used")
         self.preferred = ""                     # the household's default speaker: the world's, never data/music_prefs.json
 
         def set_preferred(player_id):

@@ -181,9 +181,24 @@ LISTS_ASK_MS_FLAG = "ZOE_OS_LISTS_ASK_MS"
 LIST_SHADOW_VERBS = frozenset({"list_add", "list_remove"})
 
 
+#: True in a process that must never ask or record (``doors_off_in_this_process``): every area's door reads off there.
+_doors_off_here = False
+
+
+def doors_off_in_this_process() -> None:
+    """Called once by a process that is NOT zoe-data but imports its code (the stdio MCP worker, ``python mcp_server.py``).
+    The door's order against a forget rests on ONE process's erase stamps and erase gate; a second process has its own (always
+    empty), so an ask it sent could be recorded after a forget it never saw. There every door is off: it writes as main
+    does and neither asks nor records."""
+    global _doors_off_here
+    _doors_off_here = True
+
+
 def area_on(area: str) -> bool:
     """Is this area's door on (its ONE flag reads ``kernel``)? Then every change in the area ASKS the kernel first. Anything else
     is off: no kernel call. One flag read, nothing else."""
+    if _doors_off_here:
+        return False
     try:
         import typed_env
 
@@ -882,6 +897,11 @@ class _Kernel:
         ANY unavailability opens the circuit: a failed connect, unreadable credentials, a missing credential, AND a connection the
         kernel accepted then closed or timed out mid-request (else such a kernel costs a reconnect on every write). A protocol fault (a
         reply that is not v1) drops the connection but is not unavailability; the circuit's own refusal never extends it."""
+        if until is not None and until <= time.monotonic():
+            # The budget ran out BEFORE the socket was touched (the job waited in the queue behind another). That says nothing
+            # about the kernel: this one call times out (its caller's ``not_checked``; a secure command refuses), but no
+            # connection is dropped and the circuit is NOT opened, or every area would go unchecked for ``CIRCUIT_S``.
+            raise socket.timeout("deadline")
         try:
             return self.conn(skill, until).call(op, until, **args)
         except KernelProtocol:
@@ -1457,6 +1477,18 @@ def _ask_args(spec: "_Area", area: str, uid: str, panel: bool, target, parts, ow
     return args, stamps
 
 
+def _start_door_after_this_step() -> None:
+    """The door's worker is not running: have it started, but NOT in the caller's own step. ``Thread.start()`` waits until the
+    new thread has begun, and the caller here has just silenced an alarm and is about to say so (the listener that stops the
+    clock-radio music runs right after this returns): that must never wait on a thread start. On the service's loop the start
+    is handed to the loop's next turn; off a loop (a script, a thread) there is nothing to hold up and it starts now."""
+    start = threading.Thread(target=_ensure_door, name="os-door-start", daemon=True).start
+    try:
+        asyncio.get_running_loop().call_soon(start)
+    except RuntimeError:
+        start()
+
+
 def record_door(area: str, verb: str, user_id: str, *, panel: bool = False, target: Optional[str] = None,
                 owner: Optional[str] = None, household: bool = False, stamps_at: Optional[dict] = None) -> None:
     """Tell the kernel about a change that HAS ALREADY BEEN MADE (silencing a ringing alarm; a timer change, whose path has
@@ -1476,7 +1508,7 @@ def record_door(area: str, verb: str, user_id: str, *, panel: bool = False, targ
         if any(user_erase_gate.in_progress(m) for m in stamps):
             return _door_log(verb, NOT_CHECKED, "erasing", 0.0, area)
         if _door_worker is None or not _door_worker.is_alive():
-            threading.Thread(target=_ensure_door, name="os-door-start", daemon=True).start()    # never a file read or a join here
+            _start_door_after_this_step()           # never a file read, a join, or a thread start here
         with contextlib.suppress(RuntimeError):     # (no running loop: a caller off the service's loop triggers no rewrite)
             asyncio.get_running_loop()
             _roster_wanted(tuple(stamps))           # a member the roster does not name yet: rewritten in a task of its own

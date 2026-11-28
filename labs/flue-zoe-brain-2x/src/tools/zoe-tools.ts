@@ -1294,7 +1294,11 @@ const webSearch = defineTool({
       const res = await fetch(new URL('/api/system/web-search', zoeDataUrl()), {
         method: 'POST',
         headers: internalHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ query, max_results: 5 }),
+        // the turn's member, when known, so zoe-data's lookups door can refuse or record the search as theirs; unknown: the
+        // body is byte-identical to before
+        body: JSON.stringify(
+          actingUserId(signal) ? { query, max_results: 5, user_id: actingUserId(signal) } : { query, max_results: 5 },
+        ),
         signal: fetchSignal(signal, Math.max(httpTimeoutMs(), WEB_SEARCH_TIMEOUT_FLOOR_MS)),
       });
       if (res.status === 404) return 'Web search is switched off on this box (ZOE_WEB_SEARCH_TOOL), so I can\'t look that up.';

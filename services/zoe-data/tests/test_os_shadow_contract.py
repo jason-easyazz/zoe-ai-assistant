@@ -738,10 +738,16 @@ def test_the_action_doors_and_the_real_kernel_agree_on_verbs_the_two_levels_and_
     assert tuple(home_devices.KINDS) == tuple(home_door.KINDS) and tuple(home_devices.WHOS) == tuple(home_door.WHOS)
     assert set(home_devices.SECURE_KINDS) == set(action_doors.SECURE_KINDS) == set(home_door.SECURE_KINDS)
     kid_person = type("P", (), {"role": "child"})()
+    assert action_doors.DOMAIN_KIND == home_door.DOMAIN_KIND and tuple(action_doors.ASSIGNABLE_DOMAINS) == tuple(home_door.ASSIGNABLE_DOMAINS)
+    aimed = {"light": "light.demo_lamp", "fan": "fan.demo", "plug": "switch.demo_plug", "heating": "climate.demo", "media": "media_player.demo",
+             "cover": "cover.demo", "lock": "lock.demo", "other": "switch.demo_pump", "scene": "scene.any", "unseen": "vacuum.demo",
+             "mixed": "light.demo_lamp", "device": "switch.demo_plug"}
     for verb in home_door.VERBS:
-        assert action_doors.restricted_may(verb) == home_door.restricted_may(verb) == home_door.decide({"k": kid_person}, verb, "k").allowed, verb
+        for target in {aimed[verb.partition(".")[0]], "lock.demo", "switch.demo_wall", None}:
+            assert action_doors.restricted_may(verb, None, target) == home_door.restricted_may(verb, None, target) == \
+                home_door.decide({"k": kid_person}, verb, "k", target=target).allowed, (verb, target)
+            assert not action_doors.home_quiet(verb, target) or home_door.restricted_may(verb, None, target), (verb, target)
         assert action_doors.home_secure(verb) == home_door.opens(verb) or verb.startswith("device.set."), verb
-        assert not action_doors.home_quiet(verb) or home_door.restricted_may(verb), verb      # told afterwards = nothing the table stops
     assert {action_doors.UNSEEN, action_doors.MIXED, action_doors.SCENE_OPENS, action_doors.SCENE_LIGHTS} <= set(home_door.VERBS)
     assert not any(v.split(".")[-2] in home_door.SECURE_KINDS and v.endswith(".everyone") for v in home_door.VERBS)
     kid = "member-kid"

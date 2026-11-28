@@ -369,6 +369,46 @@ async def test_a_forget_that_removed_no_row_is_not_told(door, ids_of):
     assert len(_wait(door, 1, "memory.forget")) == 1
 
 
+def _orders_against_a_forget(door) -> None:
+    """Make the fake kernel keep the REAL kernel's order (``labs/zoe-os/zoe_os/door.py``): a whole-member forget leaves that
+    member's erase mark, and an ask naming them whose stamp is not strictly newer is answered ``erased``, nothing written."""
+    real, marks = door._answer, {}
+
+    def answer(conn, skill, req):
+        args = req["args"]
+        if req["op"] == "forget" and "stamp" in args:
+            marks[args["subject"]] = list(args["stamp"])
+        if req["op"] == "door_ask" and any(m in marks and list(st) <= marks[m] for m, st in (args.get("stamps") or {}).items()):
+            return door._refuse(conn, req, "erased")
+        return real(conn, skill, req)
+
+    door._answer = answer
+
+
+@pytest.mark.asyncio
+async def test_a_members_row_forget_is_logged_not_checked_erased_never_recorded(door, caplog):
+    """What is LOGGED for a member's forget of a row, against a kernel that keeps the real order (doc section 4 and switch-on
+    step 4 said ``recorded``): the erase forgets the member whole in the kernel BEFORE the kernel is told, so the told forget
+    carries a stamp no newer than their erase mark and the one line is ``decision=not_checked reason=erased``. Nothing
+    naming the member is written straight after their record was wiped: kept on purpose. The same for someone else's forget
+    of that member's row (a curator: the member is forgotten in the kernel first, then the reject is told).
+    Control run: with ``stamps_at`` dropped from ``memory_door._ids`` (the told forget stamped when it is told, not when the
+    entry point began) both lines say ``recorded`` and this fails."""
+    _orders_against_a_forget(door)
+    w = scenarios.World()
+    mine, theirs = await w.said(OLD), await w.said(OTHER)
+    with caplog.at_level(logging.INFO, logger="os_shadow"):
+        curator = memory_actor.member(BEN)                       # built at the entry point, before the member is forgotten
+        await os_shadow.forget_for_erase(ANN)
+        assert await w.svc.review(theirs.id, decision="reject", actor=BEN, origin="curator", acting=curator) is not None
+        await w.svc.erase_rows(ANN, [mine.id], actor=ANN, acting=memory_actor.member(ANN))
+        lines = [l for l in await _settled(caplog, 2) if "verb=memory.forget" in l]
+    told = _wait(door, 2, "memory.forget")
+    assert [(a["person"], a["owner"]) for a in told] == [(BEN, ANN), (ANN, ANN)]
+    assert len(lines) == 2 and all("decision=not_checked reason=erased" in l for l in lines), lines
+    assert mine.id not in w.col.rows                              # the forget itself happened
+
+
 @pytest.mark.asyncio
 async def test_an_admins_whole_member_forget_names_whose_memory_was_erased(door):
     """An administrator erasing ANOTHER member (``delete_user``, as the route lets an admin) is told with that member as the
@@ -459,6 +499,23 @@ async def test_an_automatic_writer_is_neither_asked_nor_told(door):
 
 
 # ---- what crosses ------------------------------------------------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_the_kernel_is_told_the_scope_the_row_is_stored_with_wherever_it_was_stated(door):
+    """PRIVACY (#2708 round 5): with no ``scope`` argument the store takes ``metadata["scope"]`` as the row's scope, but the
+    door read the argument alone and told the kernel ``private`` for a row then stored for the whole house. Both read one
+    field (``memory_service._event_scope``); the argument still wins when both are given.
+    Control run: with the door's ``_event_scope(scope, metadata)`` put back to ``scope`` the first ask says ``private``."""
+    w = scenarios.World()
+    by_meta = await w.call("ingest", "The bins go out on Tuesday.", member=ANN, user_id=ANN, source="voice_fact", confidence=0.9,
+                           metadata={"scope": "shared"}, source_excerpt="the bins go out on Tuesday")
+    both = await w.call("ingest", "User's dog is named Womble.", member=ANN, user_id=ANN, source="voice_fact", confidence=0.9,
+                        scope="personal", metadata={"scope": "shared"}, source_excerpt="my dog is named Womble")
+    asks = _wait(door, 2)
+    assert [a.get("visibility") for a in asks] == ["household", "private"]
+    stored = [w.col.rows[r.id][1].get("visibility") for r in (by_meta, both)]
+    assert stored == ["family", "personal"]                       # what the kernel was told IS what was stored
+
+
 @pytest.mark.asyncio
 async def test_an_ask_carries_ids_and_closed_codes_only_never_the_memory(door, caplog):
     """Control run: with the row's text sent as the target (``_ids`` not filtering to an id) the words assertion fails."""
@@ -592,3 +649,50 @@ def test_every_method_a_member_reaches_has_the_door_and_the_rest_have_only_autom
     assert tuple(os_shadow.AREAS["memory"].verbs) == (memory_door.REMEMBER, memory_door.CORRECT, memory_door.APPROVE, memory_door.FORGET)
     src = (SVC / "memory_door.py").read_text("utf-8")
     assert "labs" not in src.replace("docs/knowledge", "") and "forget_for_erase(" not in src.replace("``os_shadow.forget_for_erase``", "")
+
+
+# ---- round 5 (#2700, fixed here where the call knows who is acting) ---------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_a_person_approving_a_relationship_dispute_asks_the_contacts_door_as_themselves(door, monkeypatch):
+    """Approving an ``edge:`` dispute in review replaces a relationship between two of the owner's contacts
+    (``person_extractor.apply_edge_dispute``) and never asked the contacts door: no record, and a reviewer who is not the
+    owner could not be refused. With ``ZOE_OS_PEOPLE=kernel`` a member's approval asks ``contact.edit`` as that member and
+    reports how it ended; a refusal applies nothing; an automatic approval is not asked.
+    Control run: with the ask dropped from ``MemoryService._apply_edge_dispute`` nothing is asked and this fails."""
+    import contextlib
+
+    import db_pool
+    import person_extractor
+
+    applied: list = []
+
+    async def apply(db, user_id, edge_id, **kw):
+        applied.append(edge_id)
+        return "edge-demo-new"
+
+    @contextlib.asynccontextmanager
+    async def handle():
+        yield object()
+
+    monkeypatch.setenv("ZOE_OS_PEOPLE", "kernel")
+    monkeypatch.setattr(person_extractor, "apply_edge_dispute", apply)
+    monkeypatch.setattr(db_pool, "get_db_ctx", handle)
+    w = scenarios.World()
+    meta = {"edge_new_rel": "sibling", "edge_person_a_id": "p-demo-0001", "edge_person_b_id": "p-demo-0002"}
+    import people_service
+
+    stamps_at = people_service.stamps_now()
+    assert await w.svc._apply_edge_dispute(ANN, meta, "edge:e-demo-0001", acting=memory_actor.member(BEN), stamps_at=stamps_at) == "edge-demo-new"
+    (ask,) = _wait(door, 1, "contact.edit")
+    assert (ask["area"], ask["person"], ask["owner"], ask["target"]) == ("people", BEN, ANN, "p-demo-0001")
+    end = time.monotonic() + 2.0
+    while time.monotonic() < end and not door.ops("door_report"):
+        time.sleep(0.01)
+    assert [r["outcome"] for r in door.ops("door_report")] == ["done"]
+    assert await w.svc._apply_edge_dispute(ANN, meta, "edge:e-demo-0001", acting=memory_actor.AUTOMATIC, stamps_at=stamps_at) == "edge-demo-new"
+    assert len(_asks(door, "contact.edit")) == 1 and len(applied) == 2            # automatic: applied, not asked
+    door.door = "refuse:not_owner"
+    assert await w.svc._apply_edge_dispute(ANN, meta, "edge:e-demo-0001", acting=memory_actor.member(BEN), stamps_at=stamps_at) is None
+    assert len(applied) == 2                                                      # refused: nothing applied
+    source = (Path(__file__).resolve().parents[1] / "memory_service.py").read_text("utf-8")
+    assert "self._apply_edge_dispute(user_id, current.metadata, disputed, acting=acting," in source

@@ -88,14 +88,16 @@ async def _ha_get(path: str) -> Any:
         return None
 
 
-async def _ha_post(path: str, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
+async def _ha_post(path: str, payload: dict[str, Any], **asked: Any) -> Optional[dict[str, Any]]:
     """POST a bridge command. Returns parsed JSON on success, None on any failure.
-    A timeout is also noted in ``_TIMED_OUT``: the command may still have landed."""
+    A timeout is also noted in ``_TIMED_OUT``: the command may still have landed.
+    ``asked=``: the home door's answer when it was asked ahead (``home_control.ask_all``); absent, the send asks."""
     if _turn_refused(f"POST {path}"):
+        home_control.unsent(asked.values())
         return None
     try:
         # ``send`` asks the adults-only check itself (home_opening.py), for the caller of this turn: nothing here can skip it
-        r = await home_control.send(_ha_url(), path, payload, timeout=_call_timeout_s(), via="spoken")
+        r = await home_control.send(_ha_url(), path, payload, timeout=_call_timeout_s(), via="spoken", **asked)
         if r.status_code != 200:
             logger.debug("HA POST %s -> HTTP %s", path, r.status_code)
             return None
@@ -363,8 +365,8 @@ async def list_scenes() -> list[dict[str, Any]]:
 
 # ── Write: control primitives (never raise) ──────────────────────────────────
 
-async def set_device(entity_id: str, on: bool, *, brightness_pct: int | None = None) -> bool:
-    """Turn a light/switch on or off (optionally with brightness). True on success."""
+async def set_device(entity_id: str, on: bool, *, brightness_pct: int | None = None, **asked: Any) -> bool:
+    """Turn a light/switch on or off (optionally with brightness). True on success. ``asked=``: as ``_ha_post``."""
     data: dict[str, Any] = {}
     if on and brightness_pct is not None:
         data["brightness_pct"] = max(1, min(100, int(brightness_pct)))
@@ -375,8 +377,8 @@ async def set_device(entity_id: str, on: bool, *, brightness_pct: int | None = N
     if data:
         payload["data"] = data
     # Unlocking or opening needs an adult member or a verified voice session: ``home_control.send`` asks, and sends nothing
-    # otherwise (``_ha_post`` then answers None, so this is False).
-    result = await _ha_post(home_control.DEVICE, payload)
+    # otherwise (``_ha_post`` then answers None, so this is False; an ask made ahead is closed by ``send``).
+    result = await _ha_post(home_control.DEVICE, payload, **asked)
     return _control_ok(result, entity_id)
 
 
@@ -861,10 +863,24 @@ async def resolve_smart_home(
         controlled: list[str] = []
         timed_out: list = []
         _TIMED_OUT.set(timed_out)
-        for d in targets:
-            if await set_device(str(d.get("entity_id")), on, brightness_pct=pct if on else None):
-                ok_any = True
-                controlled.append(str(d.get("entity_id")))
+        # Several devices with the Zoe OS home door on: the kernel is asked about ALL of them before the first is sent, so a
+        # refusal of one (raised here) leaves none switched. One device, or the door off: the send asks for itself, as before.
+        import os_shadow
+
+        ahead: list = []
+        if len(targets) > 1 and os_shadow.area_on("home"):
+            ahead = await home_control.ask_all(
+                [{"entity_id": str(d.get("entity_id")), "action": "turn_on" if on else "turn_off"} for d in targets], via="spoken")
+        try:
+            for n, d in enumerate(targets):
+                asked = {"asked": ahead[n]} if ahead else {}
+                if ahead:
+                    ahead[n] = None            # handed to its send: that send closes it
+                if await set_device(str(d.get("entity_id")), on, brightness_pct=pct if on else None, **asked):
+                    ok_any = True
+                    controlled.append(str(d.get("entity_id")))
+        finally:
+            home_control.unsent(ahead)         # asked ahead and never sent (the turn was cancelled part-way)
         try:
             refreshed = await asyncio.wait_for(list_devices(), _REFRESH_BUDGET_S) or devices
         except asyncio.TimeoutError:

@@ -313,3 +313,22 @@ def test_an_auth_outage_is_nobodys_evidence_even_at_a_registered_panel_address(r
     assert _seen(real) == ((200, {"Feed the dog"}) if registered else (403, None))
     real.state["auth"] = {"user_id": "guest", "role": "guest"}                           # no credentials at all
     assert _seen(real) == ((200, {"Feed the dog"}) if registered else (403, None))
+
+
+def test_flag_off_the_apps_openapi_document_is_the_same_as_with_nothing_mounted(monkeypatch):
+    """FLAG OFF (#2714 round 5): the router is mounted whatever the flag says and only its matching was gated, so
+    /openapi.json (and the docs page) listed both operations and the tap's body schema with ZOE_ROUTINES off; main
+    lists neither. With the flag off an app with the router mounted has exactly the document of an app without it; with it
+    on, both paths are there. Control run: with the include_in_schema property dropped from routers/routines._Gated
+    the flag-off documents differ."""
+    def document(mounted: bool) -> dict:
+        app = FastAPI()
+        if mounted:
+            app.include_router(rr.router)
+        return app.openapi()
+
+    monkeypatch.setenv("ZOE_ROUTINES", "off")
+    assert document(True) == document(False)
+    assert "routines" not in json.dumps(document(True)).lower()
+    monkeypatch.setenv("ZOE_ROUTINES", "on")
+    assert {"/api/routines/today", "/api/routines/steps/act"} <= set(document(True)["paths"])

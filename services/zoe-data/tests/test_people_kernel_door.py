@@ -504,7 +504,9 @@ async def test_a_fault_in_the_doors_own_lookup_raises_and_nothing_is_changed(doo
 DOOR_FNS = ("write_contact", "ask_contact", "ask_about")
 #: the shared mechanics a member's action can reach, and the callers that are automatic (no ``actor``): by (path, function)
 MECHANICS = ("_create_person", "ensure_person")
-AUTOMATIC = {("contacts_store.py", "import_card"), ("named_guest_learning.py", "_name_cluster")}
+AUTOMATIC: set = set()      # none left: a card import is the member's upload, and a member naming a voice is that member's act
+#: functions that hand on the ``actor`` and ``stamps_at`` THEY were given (their caller took the stamps first)
+HANDS_ON = {("contacts_store.py", "ensure_person"), ("contacts_store.py", "import_card")}
 
 
 def _modules() -> dict:
@@ -617,7 +619,7 @@ def test_the_shared_mechanics_are_reached_with_an_actor_or_from_a_named_automati
                          and getattr(n.func, "id", getattr(n.func, "attr", "")) in MECHANICS]:
                 kw = {k.arg: k.value for k in call.keywords}
                 if {"actor", "stamps_at"} <= set(kw):
-                    passes_on = rel == "contacts_store.py" and fn.name in MECHANICS         # ensure_person -> _create_person
+                    passes_on = (rel, fn.name) in HANDS_ON                  # ensure_person, import_card -> _create_person
                     if getattr(kw["stamps_at"], "id", "") != "stamps_at" or not (passes_on or _takes_first(fn)):
                         offenders.append((rel, fn.name, "stamps not taken first"))
                     continue
@@ -640,3 +642,29 @@ def test_the_door_asks_before_it_writes():
     assert len(asks) == 1 and len(writes) == 1 and asks[0] < writes[0]
     assert set(people_service.SQL) | set(people_service._BUILT) >= people_service._CREATES | people_service._DELETES
     assert {people_service.verb_of(e) for e in (*people_service.SQL, *people_service._BUILT)} == set(os_shadow.PEOPLE_DOOR_VERBS)
+
+
+# ---- round 5 (#2700) -------------------------------------------------------------------------------------------------------------------
+def _reports(door, n):
+    end = time.monotonic() + 3.0
+    while time.monotonic() < end and len(door.ops("door_report")) < n:
+        time.sleep(0.01)
+    return [r["outcome"] for r in door.ops("door_report")]
+
+
+@pytest.mark.asyncio
+async def test_an_edit_that_changed_no_row_is_reported_failed_never_done(door):
+    """``ensure_person`` fills an EMPTY relationship only and the day review's relation write is guarded the same way; both
+    told the kernel ``done`` when the statement returned, row changed or not. Control run: with ``"done" if filled else
+    "failed"`` made ``"done"`` in ``contacts_store.ensure_person`` the second report says ``done``."""
+    import contacts_store
+
+    w = scenarios.World([])
+    w.con.execute("UPDATE people SET relationship = NULL WHERE id = 'p-ann-stub'")
+    w.con.commit()
+    name = _people(w)["p-ann-stub"]["name"]
+    for rel in ("cousin", "neighbour"):
+        await contacts_store.ensure_person(w.db, ANN, name, relationship=rel, actor=ANN, stamps_at=people_service.stamps_now())
+    assert _reports(door, 2) == ["done", "failed"] and _people(w)["p-ann-stub"]["relationship"] == "cousin"
+    assert people_service.changed_a_row("UPDATE 1") and not people_service.changed_a_row("UPDATE 0") and not people_service.changed_a_row(0)
+    assert "guarded=True" in (SVC / "omi_review_apply.py").read_text("utf-8")

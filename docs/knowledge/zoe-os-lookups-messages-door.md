@@ -43,7 +43,9 @@ new sender anywhere fails until it is listed, and a listed lookup must record af
 * **Who** is the request's or turn's caller (`kernel_door.acting`). Nobody noted = automatic: the wall panel's weather card
   (its routes are not signed in), a background refresh. Not recorded.
 * **One refusal:** a caller zoe-data KNOWS is off the kernel's roster is refused before anything is sent (it would leave the
-  box in their name). Decided from the roster already in memory, with no kernel call.
+  box in their name). Decided from the roster already in memory, with no kernel call. The same refusal asks for the
+  roster to be rewritten from the accounts (the helper the asked-first areas use), so a member whose account is newer than
+  the roster is refused ONE lookup and is known from the next; the check never waits, so it cannot wait for the rewrite.
 * **Finding: there is no child rule for the web today.** No safe-search setting, no per-child block, in any sender. So a
   child's lookup is recorded like anyone's and is not asked first. If a rule is wanted it must be built in zoe-data first.
 
@@ -113,5 +115,8 @@ person. Never the words, a phone number, a chat id or an address.
   plans or navigates. The place search route (`routers/weather.search_locations`) notes its signed-in caller itself.
 * Every request a lookup makes has a record of its own (`test_every_outbound_sender...`: a record after each request and
   before the next one), so a fallback branch cannot send unrecorded behind the first branch's record.
-* NOT changed, to decide: `GET /api/weather/current` and `/forecast` take a signed-in caller and note nobody, so a member's
-  weather read through them is automatic (not recorded, nobody refused), like the wall panel's card.
+* `GET /api/weather/current` and `/forecast` note their signed-in caller (as the place search does): a member's weather
+  read through them is that member's lookup, refused off the roster and recorded. The wall panel's card is still automatic.
+* The brain's `web_search` tool (`POST /api/system/web-search`) sends the turn's member when it knows one, and the endpoint
+  notes them before the thread hop. A call with no member (the tool could not tell whose turn it is) is automatic, as
+  before. A refusal there reaches the tool as a 403, which it says as "couldn't reach web search" (not the door's sentence).

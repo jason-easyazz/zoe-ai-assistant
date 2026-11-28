@@ -869,3 +869,45 @@ async def test_with_lists_off_an_accepted_suggestion_enters_nothing_of_the_door(
     conn = _Conn()
     monkeypatch.setattr(pending_suggestions, "get_pool", lambda: _Pool(conn))
     assert (await pending_suggestions.execute_suggestion("s1", MEMBER))["ok"] and "INSERT INTO list_items" in conn.writes
+
+
+# ---- round 5: a budget spent in the queue, and the stdio worker ---------------------------------------------------------------------
+def test_a_budget_spent_before_the_socket_is_touched_times_out_that_call_alone_and_never_opens_the_circuit(door):
+    """SECURITY (#2693 round 5; this changes the LIVE lists door): an ask whose 150 ms ran out while it waited in the queue
+    raised its timeout before any socket work, and ``_Kernel.call`` counted that as the kernel being down: the 5 s circuit
+    opened and every area went ``not_checked`` with a healthy kernel. Now that one call times out (still ``not_checked`` for
+    its caller) and nothing else changes: no connection made or dropped, no circuit, and the very next call is answered.
+    Named control, in the test: a kernel that really is gone still opens the circuit.
+    Control run: with the ``until <= time.monotonic()`` guard removed from ``_Kernel.call`` the ``down_until`` assertion fails."""
+    import socket
+
+    kernel = os_shadow._Kernel()
+    try:
+        with pytest.raises(socket.timeout):
+            kernel.call(os_shadow.SKILL_BRAIN, "list_ask", time.monotonic() - 0.001, verb="item.add", person=OWNER)
+        assert kernel.down_until == 0.0 and door.connections == 0 and door.calls == []
+        out = kernel.call(os_shadow.SKILL_BRAIN, "list_ask", time.monotonic() + 2.0, verb="item.add", person=OWNER)
+        assert type(out["ask"]) is int and kernel.down_until == 0.0
+        door.door = "close"                                    # the control: the kernel drops the connection mid-request
+        with pytest.raises((os_shadow.KernelUnavailable, OSError)):
+            kernel.call(os_shadow.SKILL_BRAIN, "list_ask", time.monotonic() + 2.0, verb="item.add", person=OWNER)
+        assert kernel.down_until > time.monotonic()
+    finally:
+        for skill in list(kernel.conns):
+            kernel.drop(skill)
+
+
+def test_the_stdio_mcp_worker_treats_every_door_as_off(door, monkeypatch):
+    """ORDERING (#2693 round 5): ``python mcp_server.py`` is a second process with its own (empty) erase stamps, so an ask it
+    sent could be recorded after a forget zoe-data had confirmed. In that process every door reads off: it asks nothing and
+    records nothing, whatever the flags say; and the worker says so before it serves anything.
+    Control run: with ``if _doors_off_here: return False`` dropped from ``os_shadow.area_on`` this fails."""
+    monkeypatch.setattr(os_shadow, "_doors_off_here", False)
+    assert os_shadow.area_on("lists") and os_shadow.doors_on()
+    os_shadow.doors_off_in_this_process()
+    assert not os_shadow.area_on("lists") and not os_shadow.lists_on() and not os_shadow.doors_on()
+    tree = ast.parse((SVC / "mcp_server.py").read_text("utf-8"))
+    mains = [n for n in tree.body if isinstance(n, ast.If) and ast.unparse(n.test) == "__name__ == '__main__'"]
+    served = [ast.unparse(stmt) for stmt in mains[-1].body]
+    assert "os_shadow.doors_off_in_this_process()" in served
+    assert served.index("os_shadow.doors_off_in_this_process()") < served.index("asyncio.run(run_stdio_server())")

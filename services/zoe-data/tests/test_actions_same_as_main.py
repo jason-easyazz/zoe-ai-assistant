@@ -536,3 +536,27 @@ def test_each_music_command_scenario_actually_sends_its_command(here, name):
     for record in (ON_MAIN[name], here[name]):
         sent = [e[3] for e in record if e[0] == "http" and e[2] == "/api" and (e[3] or {}).get("command") == _MUSIC_COMMANDS[name]["command"]]
         assert sent == [_MUSIC_COMMANDS[name]], (name, sent)
+
+
+def test_the_music_idle_reaper_is_off_in_the_scenario_world_whatever_the_environment_says(monkeypatch, tmp_path):
+    """Round 5 (#2701): the runner did not isolate ``ZOE_MA_IDLE_REAP``. With it set in the environment a music scenario
+    called the real ``ma_ondemand.ensure_running`` / ``note_activity``: stamps written under the live ``~/.cache/zoe/ma-reap``
+    and the real music server possibly started. The world forces the reaper off and its directory to a scratch one, so the
+    record is main's whatever the environment says. Control run: with the two ``_set(ma_ondemand, ...)`` lines dropped from
+    ``actions_scenarios.World`` the planted ``ensure_running`` is reached and this fails."""
+    import ma_ondemand
+
+    reached: list = []
+
+    async def started(*a, **k):
+        reached.append("ensure_running")
+        return True
+
+    live = tmp_path / "would-be-live"
+    monkeypatch.setenv("ZOE_MA_IDLE_REAP", "1")
+    monkeypatch.setenv("ZOE_MA_REAP_STATE_DIR", str(live))
+    monkeypatch.setattr(ma_ondemand, "ensure_running", started)
+    monkeypatch.setattr(ma_ondemand, "note_activity", lambda: reached.append("note_activity"))
+    for name in ("music_screen_play", "music_screen_pause"):
+        assert scenarios.run_one(name) == ON_MAIN[name], name
+    assert reached == [] and not live.exists()
