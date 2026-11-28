@@ -171,8 +171,8 @@ def wants(verb: str) -> bool:
     """The switch is ``shadow`` AND the verb is listed: what a call site checks before any extra read it does only for the shadow.
     A LIST verb is never wanted while ``ZOE_OS_LISTS=kernel``: the lists door (``ask_list``) is then the kernel's one record of a list
     change, and the watch-only hook would record it a second time. The same holds for every area of the door (``AREAS``)."""
-    if mode() != "shadow" or verb not in verbs():
-        return False
+    if _doors_off_here or mode() != "shadow" or verb not in verbs():
+        return False      # a process with its doors off records nothing at all: it has no erase stamps to order a forget against
     return not any(verb in area.shadow_verbs and area_on(name) for name, area in AREAS.items())
 
 
@@ -189,7 +189,8 @@ def doors_off_in_this_process() -> None:
     """Called once by a process that is NOT zoe-data but imports its code (the stdio MCP worker, ``python mcp_server.py``).
     The door's order against a forget rests on ONE process's erase stamps and erase gate; a second process has its own (always
     empty), so an ask it sent could be recorded after a forget it never saw. There every door is off: it writes as main
-    does and neither asks nor records."""
+    does and neither asks nor records. The watch-only hook is off there too (``wants``): with the door off it would otherwise
+    switch itself back on and send the same words with no erase stamp."""
     global _doors_off_here
     _doors_off_here = True
 
