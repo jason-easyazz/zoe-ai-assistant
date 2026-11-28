@@ -3554,7 +3554,8 @@ async def _run_voice_memory_passes(
         # answers (see routers/chat.py::_persist_memory_candidates).
         try:
             from memory_tombstones import clear_matching as _tomb_clear, is_explicit_teach
-            if is_explicit_teach(user_text):
+            import memory_forgotten as _mf_rel
+            if is_explicit_teach(user_text) and not _mf_rel.release_unproven(speaker_verified):
                 _tomb_clear(user_id, user_text)
         except Exception:
             pass

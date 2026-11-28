@@ -379,6 +379,21 @@ async def test_a_voice_turn_the_speaker_gate_rejected_cannot_re_teach(svc, no_of
 
 
 @pytest.mark.asyncio
+async def test_with_the_verified_flag_on_a_panel_turn_with_no_speaker_verdict_cannot_re_teach(svc, no_offers, monkeypatch):
+    """The real ingest: flag on, a turn from the shared panel carrying no speaker block re-teaches the forgotten name - nothing
+    is stored and the ledger entry stays; the same teach with a verified voice lifts it. Negative control run 2026-11-29: with the
+    flag unset the unverified panel teach was stored (red, = the pin above); restored."""
+    import panel_principal
+
+    monkeypatch.setenv("ZOE_FORGET_RETEACH_VERIFIED", "1")
+    await _forget()
+    panel_principal.mark_panel_turn()
+    assert await svc.ingest(RETEACH_FACT, user_id=USER, source="voice_fact", speaker_verified=None) is None
+    assert await mf.matches(USER, TRANSCRIPT) and not rows_naming(svc, FRIEND)
+    assert await svc.ingest(RETEACH_FACT, user_id=USER, source="voice_fact", speaker_verified=True) is not None
+
+
+@pytest.mark.asyncio
 async def test_a_failed_reteach_keeps_the_shield(svc, no_offers):
     await _forget()
     # PII the scrubber rejects: the store fails, so the shield must stay
