@@ -1211,6 +1211,12 @@ def _memory_status_visible(metadata: Mapping[str, Any]) -> bool:
     return status not in _BLOCKED_READ_STATUSES
 
 
+def _event_scope(scope: Any | None, metadata: Optional[Mapping[str, Any]]) -> Any | None:
+    """The scope a row is STORED with: the ``scope`` argument, or, when it is None, ``metadata["scope"]``. The ONE reading:
+    the store's visibility and what the Zoe OS door tells the kernel (household / private) both come from here."""
+    return scope if scope is not None else (metadata or {}).get("scope")
+
+
 def _scope_visibility(scope: Any | None) -> str:
     if scope is None:
         return "personal"
@@ -2368,7 +2374,7 @@ class MemoryService:
         # In-session context (the conversation history) is not this store and is untouched.
         try:      # ZOE_OS_MEMORY=kernel and a member acting: may they remember this? (off / automatic: nothing)
             await _memory_door.ask(acting, _memory_door.REMEMBER, owner=user_id,
-                                   household=_MEMORY_SCOPE_TO_VISIBILITY.get(str(scope)) == "family")
+                                   household=_MEMORY_SCOPE_TO_VISIBILITY.get(str(_event_scope(scope, metadata))) == "family")
         except _memory_door.MemoryRefused:
             if not _is_unidentified(user_id):
                 raise          # (nobody identified: refused there too, and dropped below exactly as it always was)
@@ -4817,7 +4823,7 @@ class MemoryService:
                 )
         now = _now_dt.isoformat() + "Z"
         extra = dict(extra_metadata or {})
-        event_scope = scope if scope is not None else extra.get("scope")
+        event_scope = _event_scope(scope, extra)
         visibility = _scope_visibility(event_scope)
         md: dict[str, Any] = {
             "user_id": user_id,

@@ -28,6 +28,11 @@ never read each other's, and nothing in this module is state.
 
 Locks and covers (a garage door is a cover) are in no named level: an adult has to list them for a child on purpose.
 
+THE CLASS IS THE TARGET'S, NOT THE CALLER'S WORD FOR IT. For everyone but an adult the kernel reads the class off the entity
+id's DOMAIN (``DOMAINS``, ``class_of``) and the verb must name that same class: ``light.on`` aimed at ``lock.<id>`` is refused
+``adults_only``, whoever built the verb. An id whose domain is not in the table, or no id at all, cannot be classed and is
+the STRICTEST case: an adult only (so the ``other`` class is in practice an adult's; a child is never given it by a list).
+
 SETTING A LEVEL is a change like any other (``level.set``; the child is the ``owner`` of the ask): an adult only.
 
 TWO SAFETY RULES LIVE IN PRODUCTION, and the verbs are shaped so it can keep them without knowing a device's name:
@@ -48,6 +53,11 @@ ACTS = ("on", "off", "set", "open", "close")
 SET_LEVEL = "level.set"
 VERBS = (*(f"{c}.{a}" for c in CLASSES for a in ACTS), SET_LEVEL)
 SECURE_CLASSES = ("lock", "cover")
+#: an entity id's domain -> its class. The same table production builds its verb from (``action_doors._CLASS_OF``, pinned
+#: equal by ``services/zoe-data/tests/test_actions_kernel_door.py``). A domain not here has NO class: adults only.
+DOMAINS = {"light": "light", "switch": "switch", "input_boolean": "switch", "fan": "switch", "climate": "climate",
+           "water_heater": "climate", "humidifier": "climate", "cover": "cover", "valve": "cover", "lock": "lock",
+           "alarm_control_panel": "lock", "scene": "scene", "script": "scene", "automation": "scene", "media_player": "media"}
 LEVELS = {
     "none": frozenset(),
     "lights": frozenset({"light", "media"}),
@@ -99,6 +109,12 @@ def opens(verb: str) -> bool:
     return cls in SECURE_CLASSES and act != "close"
 
 
+def class_of(target) -> str | None:
+    """The class of the thing an entity id names, read off its domain; None when it cannot be classed (no id, or a domain
+    the table does not hold): the strictest case, an adult only."""
+    return DOMAINS.get(target.partition(".")[0]) if isinstance(target, str) else None
+
+
 def allowed_classes(stated) -> frozenset:
     """A child's classes from what was stated for them: a level's name, a list of classes, or nothing (the default level).
     Anything else (an unknown name, a list holding an unknown class, another type) is the DEFAULT, never more."""
@@ -110,7 +126,7 @@ def allowed_classes(stated) -> frozenset:
 
 
 def decide(people: dict, verb: str, actor: str, *, via: str | None = None, owner: str | None = None,
-           visibility: str = PRIVATE, levels: Callable[[], dict] = dict) -> Decision:
+           visibility: str = PRIVATE, levels: Callable[[], dict] = dict, target: str | None = None) -> Decision:
     """The whole permission table (module docstring), one rule per line. ``people``: those on the CURRENT roster (the door
     hands only them, ``Door._acting``). ``levels``: ``() -> {child id: level name | list of classes}``, the deciding kernel's."""
     panel = via == PANEL
@@ -121,8 +137,10 @@ def decide(people: dict, verb: str, actor: str, *, via: str | None = None, owner
         return Decision(True)
     if verb == SET_LEVEL:                                          # only an adult states what a child may control
         return Decision(False, ADULTS_ONLY)
+    cls = verb.partition(".")[0]
+    if class_of(target) != cls:                                    # the verb's class is not the target's (or it has none):
+        return Decision(False, ADULTS_ONLY)                        # never decided on the caller's word for it
     if who is not None and who.role == CHILD:                      # a child: the classes their level allows
-        cls = verb.partition(".")[0]
         return Decision(True) if cls in allowed_classes(levels().get(actor)) else Decision(False, ADULTS_ONLY)
     return Decision(False, ADULTS_ONLY) if opens(verb) else Decision(True)      # the panel, a guest: anything but opening
 
@@ -134,7 +152,7 @@ class Home:
 
     def __init__(self, levels: Callable[[], dict] = dict) -> None:
         self.levels = levels
-        self.area = Area("home", VERBS, self.decide, target="entity")
+        self.area = Area("home", VERBS, self.decide, target="entity", sees_target=True)
 
     def decide(self, people: dict, verb: str, actor: str, **kw) -> Decision:
         return decide(people, verb, actor, levels=self.levels, **kw)

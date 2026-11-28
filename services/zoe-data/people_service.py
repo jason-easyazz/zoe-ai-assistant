@@ -142,17 +142,35 @@ def verb_of(entry: str) -> str:
 
 async def write_contact(db, entry: str, params, *, sets=None, raw: bool = False, actor: Optional[str] = None,
                         person_id: Optional[str] = None, owner: object = None, visibility: object = None,
-                        stamps_at: Optional[dict] = None, under: bool = False):
+                        stamps_at: Optional[dict] = None, under: bool = False, guarded: bool = False):
     """Issue ``entry``'s statement with ``params`` and hand back what the handle returned (a cursor, or asyncpg's command tag).
 
     The door: unless ``under`` (this statement is part of a change its caller already asked about), the kernel is asked first
-    about ``person_id`` in ``owner``'s book, and told how the write ended."""
+    about ``person_id`` in ``owner``'s book, and told how the write ended. ``guarded``: the statement carries a guard that can
+    match no row (it lost a race): it is then reported ``failed``, never ``done``."""
     sql = statement(entry, sets, len(params))
     if under:
         return await (db.execute(sql, *params) if raw else db.execute(sql, params))
     asked = await ask_contact(verb_of(entry), actor=actor, person_id=str(person_id or ""), owner=owner, visibility=visibility,
                               stamps_at=stamps_at)
-    return await kernel_door.write(asked, db.execute(sql, *params) if raw else db.execute(sql, params))
+    if not guarded:
+        return await kernel_door.write(asked, db.execute(sql, *params) if raw else db.execute(sql, params))
+    try:
+        out = await (db.execute(sql, *params) if raw else db.execute(sql, params))
+    except BaseException:
+        kernel_door.wrote(asked, "failed")
+        raise
+    kernel_door.wrote(asked, "done" if changed_a_row(out) else "failed")
+    return out
+
+
+def changed_a_row(out) -> bool:
+    """Did a write's statement change a row? ``out``: a count, a cursor (``rowcount``) or asyncpg's command tag ("UPDATE 0")."""
+    if isinstance(out, int):
+        return out > 0
+    if isinstance(out, str):
+        return not out.strip().endswith(" 0")
+    return bool(getattr(out, "rowcount", 0))
 
 
 async def write_contact_either(db, pg_entry: str, entry: str, args: tuple, *, under: bool = True) -> bool:
