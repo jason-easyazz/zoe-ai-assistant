@@ -41,6 +41,7 @@ from test_kernel_door import AreaKernel
 pytestmark = pytest.mark.ci_safe
 SVC = Path(__file__).resolve().parents[1]
 ANN, STRANGER = "member-ann", "member-zzz"
+LINKED = "member-linked"          # the member whose phone the sign-in link goes to (an invented id)
 
 
 @pytest.fixture
@@ -48,7 +49,7 @@ def door(monkeypatch):
     k = AreaKernel()
     state = Path(tempfile.mkdtemp(prefix="osd"))
     (state / "creds.json").write_text(json.dumps({"socket": k.path, "creds": {s: c.hex() for s, c in k.creds.items()}}))
-    (state / "people.json").write_text(json.dumps({"people": [ANN, ADULT, "jason"]}))
+    (state / "people.json").write_text(json.dumps({"people": [ANN, ADULT, LINKED]}))
     monkeypatch.setenv("ZOE_OS_SHADOW_DIR", str(state))
     monkeypatch.setenv("ZOE_OS_LOOKUPS", "kernel")
     monkeypatch.setenv("ZOE_OS_MESSAGES", "kernel")
@@ -695,7 +696,7 @@ async def test_the_intercom_asks_before_it_queues_and_a_refusal_queues_nothing(d
 async def test_the_sign_in_link_asks_before_it_is_sent_to_the_members_own_phone(door, hdb, monkeypatch):  # noqa: F811
     """Control run: with the ask dropped from ``auth_handoff.send_to_phone`` the refused link is sent."""
     monkeypatch.setenv("ZOE_TELEGRAM_BOT_TOKEN", "123:abc")
-    _link_telegram(hdb.path)
+    _link_telegram(hdb.path, user=LINKED)
     calls = []
 
     async def fake_send(chat_id, text, url):
@@ -703,13 +704,13 @@ async def test_the_sign_in_link_asks_before_it_is_sent_to_the_members_own_phone(
         return True
 
     monkeypatch.setattr(auth_handoff, "_telegram_send", fake_send)
-    h = await _start()
+    h = await _start(user={"user_id": LINKED, "role": "member"})
     assert (await auth_handoff.send_to_phone(h["id"]))["status"] == "sent" and len(calls) == 1
     ask = _asks(door, 1)[0]
-    assert (ask["verb"], ask["person"], ask["owner"]) == ("send.telegram", "jason", "jason")
+    assert (ask["verb"], ask["person"], ask["owner"]) == ("send.telegram", LINKED, LINKED)
     assert calls[0] not in json.dumps(door.calls, default=str)                          # the chat id never crosses
     door.door = "refuse:adults_only"
-    h2 = await _start()
+    h2 = await _start(user={"user_id": LINKED, "role": "member"})
     r = await auth_handoff.send_to_phone(h2["id"])
     assert r == {"ok": False, "status": "unavailable", "detail": message_door.MessageRefused("adults_only").line()} and len(calls) == 1
 
