@@ -326,7 +326,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     const ctx = {
       orb: { classList, addEventListener: (t, fn) => { orbL[t] = fn; } },
       cmdbar: { classList: { add() {}, remove() {} } }, cmdin: null, _convLive: false, _orbBusy: false,
-      FULL: { reminder: {}, settings: {} }, CARD: {}, show: (id) => log.shown.push(id), toast() {}, sid: () => 'sess-guest',
+      FULL: { reminder: {}, settings: {} }, CARD: {}, show: (id) => log.shown.push(id), toast() {}, sid: () => 'sess-guest', sessKey: () => 'sess-guest|g', sessLive: (k) => k === 'sess-guest|g',   // SESSCHECK: tested in test_touch_home_honest_panel.js
       _panelDevId: () => 'p1', reqSig: () => undefined, AbortSignal: { timeout: () => undefined },
       panelVoice: (m) => log.voice.push(m || ''), setInterval: () => 1, setTimeout: () => 1, clearTimeout() {}, JSON, String,
       document: { hidden: false, addEventListener() {} },

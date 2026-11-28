@@ -60,6 +60,10 @@ device notices past the card's read cannot hide it.
 (`notifications_store.shown_ids`: each item's row, and a folded kind BY KIND - every unread row of it, as its Clear takes them), not every unread row: the ones past
 the card's eight were never seen, so the spoken tail still mentions them.
 
+**The list belongs to the session that asked.** `orbList` (`dist/touch/home.html`) captures `sessKey()` before `/open` and draws
+the answer only while `sessLive(s0)` (the page's SESSCHECK pattern), so a late answer never appears after a sign-out or in another
+member's session; `clearPrivate()` closes an open notifications list on every session change.
+
 **The flag.** `ZOE_NOTIFICATIONS_PANEL_TOUCH` = `on` (default) | `off`, read per call. Off = the press is exactly the old one:
 `/api/panel/notifications/open` answers 404 for every caller (a member's own session included), the inbox poll carries no
 `notify_touch`, and the page - which learns the flag only from that poll it already makes - never asks `/open`, so the mic opens

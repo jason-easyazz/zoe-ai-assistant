@@ -497,6 +497,54 @@ const run = (box, code) => vm.runInContext(code, box);
     check('control: a calendar row keyed by series id is seen', () => assert(calText(plant(`return '<div class="cwe" data-eid="'+esc(ekey(e))+'"`, `return '<div class="cwe" data-eid="'+esc(String(e.id))+'"`)).length > 0));
     check('control: a read-only Day row with Edit / Delete is seen', () => assert(calText(plant("(eRO(e)?'':'<span class=\"lact\">", "(false?'':'<span class=\"lact\">")).length > 0));
   }
+  // ── the orb press's notifications list is a member's: bound to the session that asked, closed on a session change ──
+  // orbList (home.html) for real, inside the real SESSCHECK block: the /open answer arrives AFTER the session changed.
+  function orbBox(text) {
+    const b = scBox(text, 'home');
+    const fn = /\n  function orbList\(idlePrompt\)\{[\s\S]*?\n  \}\n/.exec(text);
+    assert(fn, 'orbList missing');
+    Object.assign(b, { drawn: [], spoke: [], polls: 0, closedCards: 0, kind: '', pending: null, _convLive: false, _orbBusy: false,
+      orb: { classList: { add() {}, remove() {} } }, _panelDevId: () => 'panel-x', panelVoice(t) { b.spoke.push(t); }, _orbPoll() { b.polls++; },
+      CustomEvent: function (type, init) { this.type = type; this.detail = init.detail; },
+      zfetch() { return new Promise((res) => { b.pending = res; }); } });
+    b.window = { dispatchEvent(e) { b.drawn.push(e.detail); b.kind = 'notifications'; },
+      ZoeVoiceSession: { cardKind: () => b.kind, closeCard() { b.closedCards++; b.kind = ''; } } };
+    vm.runInContext(fn[0], b);
+    return b;
+  }
+  const CARD = { card_token: 't1', items: [{ id: 'n1', text: 'MemberA private note' }] };
+  async function pressThen(text, change) {
+    const b = orbBox(text);
+    vm.runInContext('orbList()', b);
+    if (change) change(b);
+    b.pending({ ok: true, json: () => CARD });
+    await flush(); await flush(); await flush();
+    return b;
+  }
+  const orbRace = {
+    async signOut(text) { const b = await pressThen(text, (x) => { x.live = ''; x.meta = null; });
+      return b.drawn.length ? ['the list drew after the member signed out'] : []; },
+    async otherMember(text) { const b = await pressThen(text, (x) => { x.live = 'M2'; x.meta = Object.assign({}, MEMBER, { session_id: 'M2', user_id: 'member-b', username: 'member-b' }); });
+      return b.drawn.length ? ["member A's list drew in member B's session"] : []; },
+    async sameSession(text) { const b = await pressThen(text, null);           // in-test control: no change, the list is drawn
+      return b.drawn.length === 1 ? [] : ['the list is not drawn for the session that asked']; },
+    async clearOnChange(text) { const b = await pressThen(text, null), bad = [];
+      b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 1 || b.kind) bad.push('an open notifications list stays after the session changed');
+      b.kind = 'voice-other'; b.live = 'M1'; b.meta = MEMBER; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 1) bad.push('a card that is not the notifications list was closed');
+      return bad; },
+  };
+  for (const k of Object.keys(orbRace)) { const bad = await orbRace[k](HOME); check('orb list session: ' + k, () => assert.deepStrictEqual(bad, [])); }
+  // controls, run for real on planted copies of the page
+  {
+    const noGuard = plant("        if(!sessLive(s0))return;\n        if(d&&d.card_token", "        if(d&&d.card_token");
+    const a = await orbRace.signOut(noGuard), b = await orbRace.otherMember(noGuard);
+    check('control: an orb list answer drawn without the session check is seen (sign-out and other member)', () => assert(a.length > 0 && b.length > 0));
+    const noClose = plant("if(vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications')vs.closeCard();}", '}');
+    const c = await orbRace.clearOnChange(noClose);
+    check('control: a session change that leaves the notifications list open is seen', () => assert(c.length > 0));
+  }
   check('page: no member-vs-guest decision outside sessionMember', () => {
     const s = mainScript(HOME);
     const reads = (s.match(/JSON\.parse\(localStorage\.getItem\('zoe_session'\)/g) || []).length;

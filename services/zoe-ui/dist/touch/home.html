@@ -2119,7 +2119,10 @@
     Object.keys(PRIVATE_BOXES).forEach(function(s){PRIVATE_BOXES[s].forEach(function(id){var el=document.getElementById(id);if(el){el.innerHTML='';el.onclick=null;}});});
     if(typeof _evd!=='undefined')_evd=null;
     estClose();
-    if(typeof dbody!=='undefined'&&dbody)dbody.querySelectorAll('.pc.tchip').forEach(function(c){c.remove();});}
+    if(typeof dbody!=='undefined'&&dbody)dbody.querySelectorAll('.pc.tchip').forEach(function(c){c.remove();});
+    // the notifications list an orb press drew (a member's own card, js/touch-voice-session.js) belongs to the session it was asked for
+    var vs=typeof window!=='undefined'?window.ZoeVoiceSession:null;
+    if(vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications')vs.closeCard();}
   function sessKey(){return String(sid()||'')+(sessionMember()?'|m':'|g');}   // the ACTUAL session (a guest's too): a newly provisioned guest is a change, so its screen loads
   function sessLive(s0){return sessKey()===s0;}   // identity = the session AND whether it is a member: the same id dropping to guest is a change
   function sessionCheck(){var k=sessKey();if(k===_paintFor)return;
@@ -5311,13 +5314,15 @@
     if(_convLive||_orbBusy)return;
     _orbBusy=true;orb.classList.add('busy');
     function listen(refused){panelVoice(refused?'Say "what\'s up?" - I\'ll check it\'s you':(idlePrompt||'Nothing new — ask Zoe anything'));}
+    var s0=sessKey();   // the list is a member's: painted only for the session that asked (SESSCHECK), a late answer is dropped
     zfetch('/api/panel/notifications/open',{method:'POST',headers:{'Content-Type':'application/json','X-Session-ID':sid()},credentials:'include',body:JSON.stringify({panel_id:_panelDevId()})},8000)
       .then(function(r){return r.ok?r.json():null;})
       .then(function(d){orb.classList.remove('busy');_orbBusy=false;
+        if(!sessLive(s0))return;
         if(d&&d.card_token&&d.items&&d.items.length){window.dispatchEvent(new CustomEvent('zoe:voice-card',{detail:d}));return;}
         if(d)_orbPoll();
         listen(!d);})
-      .catch(function(){orb.classList.remove('busy');_orbBusy=false;listen(true);});
+      .catch(function(){orb.classList.remove('busy');_orbBusy=false;if(sessLive(s0))listen(true);});
   }
   function listOpen(){return !!(window.ZoeVoiceSession&&window.ZoeVoiceSession.cardKind&&window.ZoeVoiceSession.cardKind()==='notifications');}
   // A tap on a row of the list: open its screen (the list closes so the screen is seen), or the mic when only a voice can open it.
