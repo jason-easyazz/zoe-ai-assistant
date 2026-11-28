@@ -2207,3 +2207,4 @@ longer loaded; feature extraction ~7–14 ms.
   `ZOE_HA_TURN_BUDGET_S` (default 9 s, `resolve_smart_home_bounded`). A timed-out command is spoken as "taking longer than usual, so I
   can't tell yet whether it changed" - never "done", never a proven failure. The success check is unchanged (the bridge acknowledges).
 - **Window bar + media skip:** see `voice-verified-session.md` section 3b.
+- **Per-speaker panel sessions (`ZOE_VOICE_SESSION_PER_SPEAKER`, default off):** one conversation per speaker instead of per panel, chosen after the speaker is final; the wake warm never creates or extends a session. See `voice-speaker-sessions.md` (replay sequence A, A, B, A before turning on).
