@@ -31,6 +31,23 @@ from urllib.parse import urlsplit
 
 from calendar_scenarios import _plain, _restore, _set
 
+_runnables = _REAL_READ = None
+
+
+def _find_the_scene_reader() -> None:
+    """The reader of what a scene does (``home_runnables._read``, main 4523da0b7), as the tree has it. Taken when this module is
+    imported (in a test run, before the test configuration replaces it per test) or, run as a script, once the tree is on the
+    path. A tree from before scenes were read has none."""
+    global _runnables, _REAL_READ
+    try:
+        import home_runnables
+    except ImportError:
+        return
+    _runnables, _REAL_READ = home_runnables, home_runnables._read
+
+
+_find_the_scene_reader()
+
 ANN = "ann-0001"                 # an ADULT by the (faked) account record: unlocking or opening is hers to ask (home_opening.py)
 KIP = "member-kip"               # a child
 GUEST = {"user_id": "guest", "role": "guest"}
@@ -57,6 +74,8 @@ HA_ANSWERS = {
     "/switches": {"switches": [{"entity_id": "switch.kettle_plug", "state": "off", "attributes": {"friendly_name": "Kettle plug"}}]},
     "/entities": {"entities": []},
     "/scenes": {"scenes": [{"entity_id": "scene.movie_time", "attributes": {"friendly_name": "Movie time"}}]},
+    # what the scene DOES, read by home_runnables before it runs (main 4523da0b7, #2716): lights only, so anyone may run it
+    "/definitions/scene.movie_time": {"readable": True, "actions": [{"entity_id": "light.kitchen_lamp", "service": "", "state": "on"}]},
 }
 
 
@@ -118,6 +137,10 @@ class World:
                 return world.answer("POST", url, k.get("json"), self.timeout, {**self.headers, **(k.get("headers") or {})})
 
         _set(httpx, "AsyncClient", Client)
+        if _runnables is not None:              # scenes are read through the fake bridge, by the tree's own reader, uncached
+            assert _REAL_READ.__name__ == "_read", "the scene reader was already replaced when this module was imported"
+            _set(_runnables, "_read", _REAL_READ)
+            _set(_runnables, "_CACHE", {})
         import music_history
         import write_receipts
 
@@ -429,6 +452,7 @@ def run_all() -> dict:
 if __name__ == "__main__":
     sys.path[:0] = [sys.argv[1], sys.argv[1].rstrip("/") + "/tests"]
     import conftest  # noqa: F401 - that tree's test configuration: every live store path pinned to a temporary directory
+    _find_the_scene_reader()
     record = run_all()
     text = "{\n" + ",\n".join(f" {json.dumps(k)}: {json.dumps(record[k], sort_keys=True)}" for k in sorted(record)) + "\n}\n"
     Path(sys.argv[2]).write_text(text, "utf-8")
