@@ -430,3 +430,49 @@ def test_a_short_turn_is_flagged_by_its_id_and_a_saved_turn_that_cannot_be_flagg
     assert not forget().startswith("Done")
     assert turn_forget.previous_turn(UID).text == "no tea"
 
+
+# ── the brain's own session copy: rotated by every forget entry point, not only the intents that remembered to ─────────────────────
+
+@pytest.mark.parametrize("entry", ["explained", "page", "late_retraction", "member_erase"])
+def test_every_forget_entry_point_rotates_the_brains_own_session(entry, svc):
+    """ "forget it" after an explanation, the Memories-page forget, the late retraction (``routers.chat`` calls
+    ``_execute_forget_last`` directly) and the member erase each start a fresh sidecar session. Negative control run 2026-11-29:
+    with ``forget_session.note_forget`` called only from ``intent_router.execute_intent`` (main) all four stayed on the old
+    session (red); restored."""
+    import forget_session
+    import memory_provenance as mp
+    import memory_space
+    import provenance_answers as pa
+
+    async def go():
+        ref = await svc.ingest(SHED_ROW, user_id=UID, source="turn_digest", status="approved", source_excerpt=SHED)
+        if entry == "explained":
+            await pa.forget_it(UID, mp.Explained(seq=0, row_id=ref.id, ts=0.0, text=ref.text, quote=SHED), svc=svc)
+        elif entry == "page":
+            await memory_space.forget_row(UID, ref.id, svc=svc)
+        elif entry == "late_retraction":
+            turn_forget.note_user_turn(UID, SHED)
+            await intent_router._execute_forget_last(UID)
+        else:
+            with contextlib.suppress(Exception):      # this fixture has no palace to delete from; the rotation comes first
+                await svc.delete_user(UID, actor="admin")
+
+    assert forget_session.sidecar_session(UID, "s1") == "s1"
+    run(go())
+    assert forget_session.sidecar_session(UID, "s1") != "s1"
+
+
+@pytest.mark.skip(reason="depends on #2732 (memory_space.chain_of): enable when provenance_answers.forget_it follows the supersede chain")
+def test_forget_it_after_a_correction_also_forgets_the_earlier_value(svc):
+    """PIN, not yet run: correct a fact, then "forget it" about the corrected row - the earlier value (kept as superseded history)
+    must be gone too. The Memories-page forget does this through ``memory_space.chain_of`` (#2732); the spoken path must reuse it."""
+    import memory_provenance as mp
+    import provenance_answers as pa
+
+    async def go():
+        old = await svc.ingest("User's shed is painted teal.", user_id=UID, source="voice_fact", status="approved")
+        new = await svc.review(old.id, decision="edit", edits="User's shed is painted grey.", actor=UID)
+        await pa.forget_it(UID, mp.Explained(seq=0, row_id=new.id, ts=0.0, text=new.text), svc=svc)
+        return [r.text for st in ("approved", "superseded") for r in await svc.list_by_status(user_id=UID, status=st)]
+
+    assert run(go()) == []

@@ -2961,6 +2961,11 @@ class MemoryService:
         self._drop_pending_ticks(user_id=user_id)
         self._require(user_id, "user_id is required")
         assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "delete_user")
+        try:    # the brain's own session history of this member's conversations is not reused either (forget_session; never raises)
+            import forget_session
+            forget_session.note_forget(user_id)
+        except Exception:  # noqa: BLE001
+            pass
         # The durable erase WATERMARK before anything is erased (erase_watermark: memory_forgotten, no text): every transcript miner,
         # in this process or another, skips the member's turns at or before it. Fail closed: no mark, nothing erased (caller retries).
         try:

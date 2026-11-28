@@ -4207,6 +4207,7 @@ async def _execute_forget_last(user_id: str) -> str:
     readers). Rows from any OTHER turn are never touched; with no turn to bind to, ask which thing. Never raises."""
     import turn_forget
 
+    _note_forget_session(user_id)      # HERE, not at one caller: the late retraction (routers.chat) runs this too
     turn = turn_forget.previous_turn(user_id)
     if turn is None:
         logger.info("memory_forget_last: user=%s no previous turn - asking", user_id)
@@ -4528,7 +4529,6 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
     # capture runs minutes behind a chat, so the newest write is usually another turn's (QA round 3b, 2026-11-07: a
     # "forget that" after a remark about the kitchen erased an unrelated, important row). No turn to bind to -> ask.
     if intent.name == "memory_forget_last":
-        _note_forget_session(user_id)
         return await _execute_forget_last(user_id)
 
     if intent.name == "memory_forget_entity" and intent.slots.get("topic"):
