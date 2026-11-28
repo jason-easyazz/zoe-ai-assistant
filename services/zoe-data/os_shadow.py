@@ -171,8 +171,8 @@ def wants(verb: str) -> bool:
     """The switch is ``shadow`` AND the verb is listed: what a call site checks before any extra read it does only for the shadow.
     A LIST verb is never wanted while ``ZOE_OS_LISTS=kernel``: the lists door (``ask_list``) is then the kernel's one record of a list
     change, and the watch-only hook would record it a second time. The same holds for every area of the door (``AREAS``)."""
-    if mode() != "shadow" or verb not in verbs():
-        return False
+    if _doors_off_here or mode() != "shadow" or verb not in verbs():
+        return False      # a process with its doors off records nothing at all: it has no erase stamps to order a forget against
     return not any(verb in area.shadow_verbs and area_on(name) for name, area in AREAS.items())
 
 
@@ -189,7 +189,8 @@ def doors_off_in_this_process() -> None:
     """Called once by a process that is NOT zoe-data but imports its code (the stdio MCP worker, ``python mcp_server.py``).
     The door's order against a forget rests on ONE process's erase stamps and erase gate; a second process has its own (always
     empty), so an ask it sent could be recorded after a forget it never saw. There every door is off: it writes as main
-    does and neither asks nor records."""
+    does and neither asks nor records. The watch-only hook is off there too (``wants``): with the door off it would otherwise
+    switch itself back on and send the same words with no erase stamp."""
     global _doors_off_here
     _doors_off_here = True
 
@@ -1467,16 +1468,29 @@ def _ask_args(spec: "_Area", area: str, uid: str, panel: bool, target, parts, ow
     return args, stamps
 
 
-def _start_door_after_this_step() -> None:
-    """The door's worker is not running: have it started, but NOT in the caller's own step. ``Thread.start()`` waits until the
-    new thread has begun, and the caller here has just silenced an alarm and is about to say so (the listener that stops the
-    clock-radio music runs right after this returns): that must never wait on a thread start. On the service's loop the start
-    is handed to the loop's next turn; off a loop (a script, a thread) there is nothing to hold up and it starts now."""
-    start = threading.Thread(target=_ensure_door, name="os-door-start", daemon=True).start
+def start_doors() -> bool:
+    """Service start-up only (main's lifespan, in a thread; never a turn): start the door's worker if ANY area's door is on, so
+    that ``record_door`` (silencing a ringing alarm, a timer change) never has a thread to start. With every door off nothing is
+    started (as on main, where no door asks and no door thread exists). Never raises. True if a door worker is running after."""
     try:
-        asyncio.get_running_loop().call_soon(start)
-    except RuntimeError:
-        start()
+        if not doors_on():
+            return False
+        return _ensure_door()
+    except Exception:  # noqa: BLE001 - start-up must never fail on the door; the next asked change starts it, off the loop
+        return False
+
+
+_door_down_logged = False
+
+
+def _door_down() -> None:
+    """``record_door`` found no live door worker: the told change is dropped (one ``not_checked reason=worker`` line, counted);
+    the turn never starts a thread. The worker comes back at the next start-up or the next asked change (``_ask`` starts it in a
+    thread, off the loop). The warning is said ONCE per process."""
+    global _door_down_logged
+    if not _door_down_logged:
+        _door_down_logged = True
+        logger.warning("ZOE_OS door worker down: told-afterwards changes dropped (reason=worker) until a start-up or an asked change revives it")
 
 
 def record_door(area: str, verb: str, user_id: str, *, panel: bool = False, target: Optional[str] = None,
@@ -1498,7 +1512,8 @@ def record_door(area: str, verb: str, user_id: str, *, panel: bool = False, targ
         if any(user_erase_gate.in_progress(m) for m in stamps):
             return _door_log(verb, NOT_CHECKED, "erasing", 0.0, area)
         if _door_worker is None or not _door_worker.is_alive():
-            _start_door_after_this_step()           # never a file read, a join, or a thread start here
+            _door_down()                            # never a file read, a join, or a thread start here: drop, count, revive off the turn
+            return _door_log(verb, NOT_CHECKED, "worker", 0.0, area)
         with contextlib.suppress(RuntimeError):     # (no running loop: a caller off the service's loop triggers no rewrite)
             asyncio.get_running_loop()
             _roster_wanted(tuple(stamps))           # a member the roster does not name yet: rewritten in a task of its own
@@ -2535,7 +2550,8 @@ def main(argv: Optional[list] = None) -> int:
 def _reset_for_tests() -> None:
     """Stop the worker (it drops its connections) and clear every counter, the roster cache and the queue."""
     global _roster_cache, _worker, _down_logged, _pending_members, _erase_members, _loop, _finishing, _state_known, _state_poller
-    global _door_worker, _roster_task, _roster_started, _roster_synced
+    global _door_worker, _roster_task, _roster_started, _roster_synced, _door_down_logged
+    _door_down_logged = False
     _roster_task, _roster_started, _roster_synced = None, float("-inf"), time.monotonic()
     _roster_asked.clear()
     with _lock:

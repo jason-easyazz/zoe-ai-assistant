@@ -3990,7 +3990,7 @@ class MemoryService:
         edge data, the pair is gone, or the write failed). Never raises.
 
         ``acting``: a MEMBER approving it changes a relationship between two of ``user_id``'s contacts, so the Zoe OS contacts
-        door (``ZOE_OS_PEOPLE=kernel``) is asked first, as that member; a refusal applies nothing (None: the candidate stays
+        door (``ZOE_OS_PEOPLE=kernel``) is asked first, as that member, only while the memory door (``ZOE_OS_MEMORY=kernel``) is on too; a refusal applies nothing (None: the candidate stays
         disputed). An automatic approval names nobody and is not asked. ``stamps_at``: ``review``'s, taken as it began."""
         try:
             new_rel = str(meta.get("edge_new_rel") or "")
@@ -4000,7 +4000,7 @@ class MemoryService:
             from person_extractor import apply_edge_dispute
 
             asked = None
-            if isinstance(acting, memory_actor.Member) and acting.user_id:
+            if _memory_door.on(acting) and acting.user_id:      # the MEMORY door's flag too: off, this is main's code path
                 import people_service
 
                 asked = await people_service.ask_contact(
