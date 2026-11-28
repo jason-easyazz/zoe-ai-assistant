@@ -55,6 +55,7 @@ def door(monkeypatch):
     monkeypatch.setattr(os_shadow, "OP_TIMEOUT_S", 0.3)
     monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 0.3)
     os_shadow._reset_for_tests()
+    os_shadow.start_doors()                 # as main's lifespan does at start-up: a told change never starts the worker
     user_erase_gate.reset()
     token, done = kernel_door._ACTOR.set(None), lookup_door._DONE.set(None)
     yield k
