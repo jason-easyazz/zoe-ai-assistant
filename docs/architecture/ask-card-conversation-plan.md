@@ -118,6 +118,14 @@ Key properties:
   (the standing rule).
 - **PR-2c — lab-prove, then flip `ZOE_COMPOSE_UI`.** Operator flip after a panel check.
 
+**Phase 2, voice path: built 2026-11-28, flag-dark** (`ZOE_PANEL_COMPOSE`, record
+[panel-composed-cards.md](../knowledge/panel-composed-cards.md)). Three departures from the text above, each for a
+reason found while building: the estate draws with its own `js/touch-composed-card.js` (DOM + `textContent`, whole-card
+rejection, panel bounds) instead of loading `zoe-compose.js`; the panel has its own flag, since `ZOE_COMPOSE_UI` is
+already ON live for desktop chat; and the panel never composes on the voice brain (`compose_card` there takes the
+conversation's one slot): it composes in-process from the reply's words, or on a separate server named by
+`ZOE_PANEL_COMPOSE_URL`, which refuses the brain's own.
+
 ---
 
 ## 5. Guardrails

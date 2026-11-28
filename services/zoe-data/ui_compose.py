@@ -28,7 +28,8 @@ import httpx
 
 import ui_layouts
 from card_contract import CardContractError
-from ui_catalog import catalog_doc, llm_schema, validate_component_tree
+from gemma_endpoint import normalize_gemma_base
+from ui_catalog import DECLINE, catalog_doc, llm_schema, validate_component_tree
 
 logger = logging.getLogger(__name__)
 
@@ -87,9 +88,15 @@ def compose_enabled() -> bool:
     return os.environ.get("ZOE_COMPOSE_UI", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-async def compose_card(user_message: str, answer_text: str, *, user_id: str = "") -> Optional[dict[str, Any]]:
+async def compose_card(user_message: str, answer_text: str, *, user_id: str = "",
+                       may_decline: bool = False, base_url: str = "") -> Optional[dict[str, Any]]:
     """Compose a card for an answered turn. Returns a ``compose`` card dict
     (``{"component": "compose", "props": {"tree": ...}}``) or ``None``.
+
+    ``may_decline`` (the panel path) adds ``{"component": "None"}`` to the grammar and tells the model it may
+    answer with it; that answer is ``None`` here. Off, the request is byte-for-byte what it was (desktop chat).
+    ``base_url`` (the panel path, ``ZOE_PANEL_COMPOSE_URL``) is the llama-server to post to instead of
+    ``GEMMA_SERVER_URL``; either ``/v1`` convention is accepted. Empty keeps the desktop behaviour.
 
     Never raises. Callers must treat ``None`` as "no card" and move on.
     """
@@ -123,6 +130,8 @@ async def compose_card(user_message: str, answer_text: str, *, user_id: str = ""
         "User asked: " + (user_message or "")[:_MAX_CONTEXT_CHARS]
         + "\nZoe answered: " + (answer_text or "")[:_MAX_CONTEXT_CHARS]
         + layout_hint
+        + ("\nIf the answer is plain conversation with nothing worth showing, reply with exactly "
+           '{"component":"None"} instead.' if may_decline else "")
         + "\nCompose the card now."
     )
     body = {
@@ -135,16 +144,21 @@ async def compose_card(user_message: str, answer_text: str, *, user_id: str = ""
         "temperature": 0.4,
         "response_format": {
             "type": "json_schema",
-            "json_schema": {"name": "zoe_card", "schema": llm_schema()},
+            "json_schema": {"name": "zoe_card", "schema": llm_schema(allow_none=may_decline)},
         },
     }
     try:
         async with httpx.AsyncClient(timeout=_TIMEOUT_S) as client:
-            resp = await client.post(f"{_GEMMA_URL}/chat/completions", json=body)
+            url = (f"{normalize_gemma_base(base_url)}/v1/chat/completions" if base_url
+                   else f"{_GEMMA_URL}/chat/completions")
+            resp = await client.post(url, json=body)
             resp.raise_for_status()
             data = resp.json()
         content = data["choices"][0]["message"]["content"]
-        tree = validate_component_tree(json.loads(content))
+        parsed = json.loads(content)
+        if may_decline and isinstance(parsed, dict) and parsed.get("component") == DECLINE:
+            return None
+        tree = validate_component_tree(parsed)
     except (httpx.HTTPError, KeyError, IndexError, ValueError, CardContractError) as exc:
         # ValueError covers json.JSONDecodeError; composition is best-effort by design.
         logger.info("compose_card skipped (non-fatal): %s: %s", type(exc).__name__, str(exc)[:160])

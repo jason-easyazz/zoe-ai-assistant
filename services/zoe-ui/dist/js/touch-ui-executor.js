@@ -1283,6 +1283,19 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
                             } catch (_vsErr) { /* ignore */ }
                         }
                     }
+                    // A composed card for a spoken answer that has no built screen (server flag ZOE_PANEL_COMPOSE,
+                    // zoe-data panel_compose.py). It belongs to ONE turn on ONE panel: a frame that does not NAME this
+                    // panel is dropped. Relayed for touch/home.html (ZoeEstateVoice.card), which decides whether the
+                    // turn it belongs to is still the one on screen; a page without that handler ignores it.
+                    if (msg.type === 'panel_card') {
+                        const _pcData = msg.data || {};
+                        const _pcPanel = String(_pcData.panel_id || '').trim();
+                        if (_pcPanel && panelMatches(_pcPanel)) {
+                            try {
+                                window.dispatchEvent(new CustomEvent('zoe:panel-card', { detail: _pcData }));
+                            } catch (_pcErr) { /* ignore */ }
+                        }
+                    }
                     // Voice enrolment on the talk screen ("Zoe, learn my voice"): the phrase to say, the step counter and a tick,
                     // pushed only to the panel whose daemon is running the enrolment. Like voice_session, a frame that does not NAME
                     // this panel is dropped (absent is not "any panel"). Relayed for js/touch-voice-enroll.js; a page without that

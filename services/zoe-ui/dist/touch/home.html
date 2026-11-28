@@ -997,6 +997,7 @@
   .askf .aa{font-size:46px;line-height:1.4;font-weight:300;max-width:920px}
   .askf .aa em{font-style:normal;font-weight:500;color:#fff}
   /* A long answer is never cut: smaller type, and the box scrolls rather than overflowing the screen. */
+  .askf .aa.card{font-size:inherit;line-height:inherit;width:100%;display:flex;justify-content:center}
   .askf .aa.long{font-size:30px;line-height:1.45;max-height:400px;overflow-y:auto;overscroll-behavior:contain}
   /* Live conversation is a STATE of the Ask card — the dock, home button and orb
      all stay put (inline, never fullscreen). The talk control sits bottom-centre,
@@ -5177,13 +5178,19 @@
   function askShowAnswer(q,a){
     FULL.ask.html=askShell('<div class="aa" id="askOut"></div>');
     if(_cur!=='ask')show('ask');   // show() clears the drift flags…
-    var o=document.getElementById('askOut');if(o){o.textContent=a||'';o.classList.toggle('long',(a||'').length>220);}
+    var o=document.getElementById('askOut');if(o){o.textContent=a||'';o.classList.remove('card');o.classList.toggle('long',(a||'').length>220);}
     if(q)dockHeard(q);
     // …so re-arm here. Only the VOICE paths call askShowAnswer (a typed ask
     // renders via askZoe and never drifts), so arm unconditionally — an answer
     // whose transcript came through empty must still drift home.
     _voiceScreen=true;armAutoHome();
+    _ansTurn=_turnSeq;                       // the answer now on screen belongs to this turn
+    if(_pendCard){var pc=_pendCard;_pendCard=null;window.ZoeEstateVoice.card(pc);}
   }
+  // A composed card (server flag ZOE_PANEL_COMPOSE, js/touch-composed-card.js) may only REPLACE the text of the answer
+  // that is already on the Ask surface for the SAME turn. _turnSeq moves on every new utterance; _ansTurn is the turn
+  // whose answer is showing; a card that arrives in the 1.2 s before the answer lands waits in _pendCard.
+  var _turnSeq=0,_ansTurn=-1,_pendCard=null;
   // Live voice state → estate surfaces. touch-ui-executor.js checks for this
   // object and routes its voice events here INSTEAD of building the legacy
   // skybridge overlay box (which never auto-dismissed on the estate).
@@ -5208,13 +5215,14 @@
       armAutoHome(VOICE_HOLD_MS);
       if(_lisT)clearTimeout(_lisT);_lisT=setTimeout(function(){orb.classList.remove('listening');},20000);},
     transcript:function(t){if(window.__evdVoiceClose&&window.__evdVoiceClose(t))return;orb.classList.remove('listening');if(_lisT)clearTimeout(_lisT);_turnTxt='';
+      _turnSeq++;_pendCard=null;   // a new utterance: a card still on its way for the previous turn is not for this one
       window.__voiceArrivedAt=0;   // new turn — see listening()
       _userTookOver=false;
       voiceConvTouch();
       cancelAutoHome();
       if(t){window.__lastHeard=t;dockHeard(t);}},
     thinking:function(){orb.classList.remove('listening');orb.classList.add('busy');_turnTxt='';voiceConvTouch();cancelAutoHome();
-      var o=document.getElementById('askOut');if(o&&_cur==='ask')o.textContent='…';},
+      var o=document.getElementById('askOut');if(o&&_cur==='ask'){o.textContent='…';o.classList.remove('card');}},
     responding:function(t,d){orb.classList.remove('listening');orb.classList.add('busy');
       voiceConvTouch();
       if(!t)return;
@@ -5236,6 +5244,22 @@
       var heardNow=window.__lastHeard||'';   // capture at schedule time — a newer
       // transcript arriving during the defer must not pair with this answer
       _askFallT=setTimeout(function(){_askFallT=null;askShowAnswer(heardNow,t);},1200);},
+    // A late composed card for the answer on screen. Never wakes the panel, never navigates, never lights a dark
+    // room: it is drawn only over the answer text of the same turn, and anything else leaves the text as it is.
+    card:function(d){
+      try{
+        if(!d||!d.tree||!window.ZoePanelCard||_convLive)return false;
+        if(_askFallT){_pendCard=d;return true;}                 // the answer is about to land: wait for it
+        if(_cur!=='ask'||_ansTurn!==_turnSeq||_userTookOver)return false;
+        var o=document.getElementById('askOut');if(!o||!o.textContent||o.querySelector('[data-panel-card]'))return false;
+        var el=window.ZoePanelCard.build(d.tree,document,{say:sendCmd});
+        if(!el)return false;                                     // not drawable: the text stays, nothing is said
+        window.ZoePanelCard.injectStyle(document);
+        o.textContent='';o.classList.remove('long');o.classList.add('card');o.appendChild(el);
+        _voiceScreen=true;armAutoHome();
+        return true;
+      }catch(e){return false;}
+    },
     // Zoe finished speaking: THIS is when the dwell clock should start.
     // d = the voice:done payload; "let's talk" opens/closes a conversation here.
     done:function(d){orb.classList.remove('listening');orb.classList.remove('busy');if(_lisT)clearTimeout(_lisT);
@@ -5243,6 +5267,8 @@
       else if(d&&d.conversation_mode)_voiceConvUntil=Date.now()+VOICE_CONV_HOLD_MS;
       if(_cur!=='home'&&_cur!=='sleep'){_voiceScreen=true;armAutoHome();}}
   };
+
+  window.addEventListener('zoe:panel-card',function(e){window.ZoeEstateVoice.card(e&&e.detail);});
 
   // Tapping the orb hands the mic to Zoe exactly as "Hey Zoe" does — the panel
   // daemon plays the wake beep and opens the mic. It used to just toggle a TEXT
@@ -5523,6 +5549,7 @@
 <script src="/js/touch-voice-session.js?v=vs-2"></script>
 <script src="/js/touch-review-cards.js?v=rc-2"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
-<script src="/js/touch-ui-executor.js?v=estate-11-panel-target"></script>
+<script src="/js/touch-composed-card.js?v=pc-1"></script>
+<script src="/js/touch-ui-executor.js?v=estate-12-panel-card"></script>
 </body>
 </html>

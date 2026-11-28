@@ -138,21 +138,32 @@ def _node_schema(depth: int) -> dict[str, Any]:
     return {"anyOf": branches}
 
 
-def llm_schema() -> dict[str, Any]:
-    """The JSON Schema handed to llama-server as ``response_format.json_schema.schema``."""
+DECLINE = "None"  # the root a composer emits to say "nothing worth a card" (only when the caller allows it)
+
+
+def llm_schema(allow_none: bool = False) -> dict[str, Any]:
+    """The JSON Schema handed to llama-server as ``response_format.json_schema.schema``.
+
+    ``allow_none`` adds a second legal root, ``{"component": "None"}``, so the composer can decline. It is never a
+    renderable component: ``validate_component_tree`` rejects it like any unknown name.
+    """
     defs = {f"node{d}": _node_schema(d) for d in range(2, LLM_TREE_DEPTH + 1)}
     root_props: dict[str, Any] = {
         "component": {"enum": list(_ROOTS)},
         "children": {"type": "array", "minItems": 1, "maxItems": 12,
                       "items": {"$ref": "#/$defs/node2"}},
     }
-    return {
+    root = {
         "type": "object",
         "additionalProperties": False,
         "properties": root_props,
         "required": ["component", "children"],
-        "$defs": defs,
     }
+    if allow_none:
+        decline = {"type": "object", "additionalProperties": False,
+                   "properties": {"component": {"const": DECLINE}}, "required": ["component"]}
+        return {"anyOf": [root, decline], "$defs": defs}
+    return {**root, "$defs": defs}
 
 
 # ── 2) Server-side tree validation (defence in depth) ────────────────────────
