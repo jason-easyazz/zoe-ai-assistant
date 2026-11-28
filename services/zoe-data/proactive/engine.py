@@ -52,6 +52,30 @@ _REMINDER_JOB_PREFIX = "reminder-"
 # reminder can't re-fire on every restart forever.
 _MAX_FIRE_ATTEMPTS = int(os.environ.get("ZOE_REMINDER_MAX_ATTEMPTS", "5"))
 
+# Catch-up pacing. After a restart every reminder missed while zoe-data was down is recovered at once (the missed-job
+# listener and start-up reconcile each re-register theirs to fire NOW), so twenty missed reminders used to land in the same
+# second. At most _CATCH_UP_IMMEDIATE fire at once; each later one is _CATCH_UP_SPACING after the one before, in the order
+# they are recovered (due-time order: APScheduler hands over its due jobs sorted by run time, reconcile sorts by send_at).
+# A burst ends once its last slot is more than one spacing in the past. Numbers from OpenClaw's boundedCatchup (5 at once,
+# 5 s apart). A reminder still inside APScheduler's own misfire grace (scheduler.py, 300 s) is run by APScheduler directly
+# and is not paced: only what came due in that 5-minute window can be in that set.
+_CATCH_UP_IMMEDIATE = 5
+_CATCH_UP_SPACING = timedelta(seconds=5)
+_catch_up_burst: dict[str, Any] = {"count": 0, "last": None}
+
+
+def _catch_up_slot(now: datetime) -> datetime:
+    """The run time for the next catch-up fire: ``now`` for the first five of a burst, then one spacing after the last."""
+    last = _catch_up_burst["last"]
+    if last is None or now - last > _CATCH_UP_SPACING:
+        _catch_up_burst["count"], last = 0, None          # idle long enough: a fresh burst
+    n = _catch_up_burst["count"]
+    _catch_up_burst["count"] = n + 1
+    # spaced from the previous slot (never more than one spacing in the past here, so the slot is never before now)
+    slot = now if n < _CATCH_UP_IMMEDIATE else (last or now) + _CATCH_UP_SPACING
+    _catch_up_burst["last"] = max(slot, last or slot)
+    return slot
+
 
 def register_trigger(trigger: ProactiveTrigger) -> None:
     """Register a Tier 2 slow-loop trigger.
@@ -175,30 +199,9 @@ async def fire_notification(
     # notification so the reminder appears in the notification centre when the
     # user next opens the app.
     if subscribers_reached == 0 and trigger_type == "reminder":
-        try:
-            import uuid as _uuid
-            import datetime as _dt
-            from push import broadcaster as _broadcaster  # deferred to avoid circular imports
-            _new_id = str(_uuid.uuid4())
-            async with _get_compat_db() as db:
-                await db.execute(
-                    """INSERT INTO notifications
-                       (id, user_id, type, title, message, delivered, created_at)
-                       VALUES (?, ?, 'reminder', ?, ?, 0, ?)""",
-                    (
-                        _new_id,
-                        user_id,
-                        "Reminder",
-                        message,
-                        _dt.datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                    ),
-                )
-                await db.commit()
-            await _broadcaster.broadcast("all", "notification_created", {"id": _new_id, "type": "reminder", "title": "Reminder", "message": message, "delivered": False}, user_id=user_id)
-            in_app_fallback_ok = True
+        in_app_fallback_ok = await insert_in_app_notification(user_id, "Reminder", message)
+        if in_app_fallback_ok:
             log.info("reminder fallback: in-app notification created for user %s (no WS subscribers)", user_id)
-        except Exception as _fe:
-            log.warning("reminder fallback: in-app insert failed: %s", _fe)
 
     delivered = subscribers_reached > 0 or in_app_fallback_ok
     if pending_id:
@@ -213,6 +216,29 @@ async def fire_notification(
                 pending_id,
                 user_id,
             )
+
+
+async def insert_in_app_notification(user_id: str, title: str, message: str) -> bool:
+    """One row in the notification centre (``notifications``) plus the live ``notification_created`` nudge that makes an open
+    panel reload it. Shown, never spoken and never pushed to a phone. Used by the no-subscriber reminder fallback above and by a
+    stale missed reminder (``triggers/reminders._show_missed``). Returns False (logged) when the insert failed; never raises."""
+    try:
+        import uuid as _uuid
+        from push import broadcaster as _broadcaster  # deferred to avoid circular imports
+        _new_id = str(_uuid.uuid4())
+        async with _get_compat_db() as db:
+            await db.execute(
+                """INSERT INTO notifications
+                   (id, user_id, type, title, message, delivered, created_at)
+                   VALUES (?, ?, 'reminder', ?, ?, 0, ?)""",
+                (_new_id, user_id, title, message, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            )
+            await db.commit()
+        await _broadcaster.broadcast("all", "notification_created", {"id": _new_id, "type": "reminder", "title": title, "message": message, "delivered": False}, user_id=user_id)
+        return True
+    except Exception as _fe:
+        log.warning("reminder fallback: in-app insert failed: %s", _fe)
+        return False
 
 
 def _spoken_enabled() -> bool:
@@ -646,8 +672,11 @@ def _on_job_missed(event) -> None:
     job_id = getattr(event, "job_id", "") or ""
     if not job_id.startswith(_REMINDER_JOB_PREFIX):
         return
-    log.warning("reminder job %s MISSED — scheduling catch-up fire", job_id)
-    _run_on_engine_loop(_recover_missed_reminder(job_id))
+    # The pacing slot is taken HERE, synchronously and in the order APScheduler reports its missed jobs (run-time order),
+    # so the row read the recovery awaits first cannot reorder the burst.
+    run_at = _catch_up_slot(datetime.now(timezone.utc))
+    log.warning("reminder job %s MISSED — scheduling catch-up fire at %s", job_id, run_at.isoformat())
+    _run_on_engine_loop(_recover_missed_reminder(job_id, run_at=run_at))
 
 
 def _on_job_error(event) -> None:
@@ -690,7 +719,8 @@ async def _load_scheduled_row(scheduled_id: str):
             return await cur.fetchone()
 
 
-async def _ensure_reminder_job(row, *, catch_up: bool, delay: timedelta | None = None) -> bool:
+async def _ensure_reminder_job(row, *, catch_up: bool, delay: timedelta | None = None,
+                               run_at: datetime | None = None) -> bool:
     """(Re)register the APScheduler job for an unfired reminder row.
 
     Idempotent: the job id is deterministic and register_job uses
@@ -699,7 +729,10 @@ async def _ensure_reminder_job(row, *, catch_up: bool, delay: timedelta | None =
     more than one job runs. Returns True if a job was (re)registered.
 
     catch_up fires immediately (missed/error recovery); otherwise the row's
-    send_at is honoured. delay adds a backoff (used for error retries).
+    send_at is honoured. delay adds a backoff (used for error retries). Any
+    fire that would be "now" (a catch-up, or a send_at already past) takes a
+    pacing slot (``_catch_up_slot``) unless the caller already holds one
+    (``run_at``); a future send_at and an error backoff are never paced.
     """
     if row is None or row["fired"]:
         return False
@@ -712,17 +745,21 @@ async def _ensure_reminder_job(row, *, catch_up: bool, delay: timedelta | None =
     from proactive.triggers.reminders import _fire_reminder
 
     now = datetime.now(timezone.utc)
-    run_at = now
+    future_send_at = None
     if not catch_up:
         try:
             send_at = datetime.fromisoformat(str(row["send_at"]).replace("Z", "+00:00"))
             if send_at.tzinfo is None:
                 send_at = send_at.replace(tzinfo=timezone.utc)
-            run_at = send_at if send_at > now else now
+            future_send_at = send_at if send_at > now else None
         except Exception:
-            run_at = now
+            future_send_at = None
     if delay:
         run_at = now + delay
+    elif future_send_at is not None:
+        run_at = future_send_at
+    elif run_at is None:
+        run_at = _catch_up_slot(now)
 
     job_id = row["apscheduler_job_id"] or f"{_REMINDER_JOB_PREFIX}{row['id']}"
     await run_blocking(
@@ -736,11 +773,11 @@ async def _ensure_reminder_job(row, *, catch_up: bool, delay: timedelta | None =
     return True
 
 
-async def _recover_missed_reminder(job_id: str) -> None:
+async def _recover_missed_reminder(job_id: str, *, run_at: datetime | None = None) -> None:
     scheduled_id = job_id[len(_REMINDER_JOB_PREFIX):]
     try:
         row = await _load_scheduled_row(scheduled_id)
-        await _ensure_reminder_job(row, catch_up=True)
+        await _ensure_reminder_job(row, catch_up=True, run_at=run_at)
     except Exception as exc:
         log.warning("failed to recover missed reminder %s: %s", scheduled_id, exc)
 
@@ -780,6 +817,9 @@ async def reconcile_scheduled_jobs() -> int:
         log.warning("reconcile_scheduled_jobs: query failed: %s", exc)
         return 0
 
+    # Oldest due first, so the paced catch-up (``_catch_up_slot``) fires them in due-time order. send_at is stored as
+    # "%Y-%m-%dT%H:%M:%SZ" by every writer, which sorts as text.
+    rows = sorted(rows, key=lambda r: str(r["send_at"] or ""))
     recovered = 0
     for row in rows:
         job_id = row["apscheduler_job_id"] or f"{_REMINDER_JOB_PREFIX}{row['id']}"
