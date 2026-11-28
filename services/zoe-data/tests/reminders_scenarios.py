@@ -20,6 +20,8 @@ import sys
 import uuid
 from datetime import datetime, timezone
 
+import pytest
+
 OWNER, OTHER = "member-ova", "member-adu"
 RID, WORD = "rem_bar_0001", "womble"
 FROZEN = datetime(2026, 6, 10, 4, 0, 0, 123456, tzinfo=timezone.utc)      # 12:00 in a +08:00 household
@@ -150,19 +152,16 @@ class DB:
         return out
 
 
-_UNDO: list = []
+_PATCH = pytest.MonkeyPatch()      # every module attribute a scenario replaces goes through this, so one ``undo`` puts all back
 
 
 def _set(obj, name, value) -> None:
     """Replace an attribute for one scenario (``_restore`` puts every one back, so a test run leaves nothing behind)."""
-    _UNDO.append((obj, name, getattr(obj, name)))
-    setattr(obj, name, value)
+    _PATCH.setattr(obj, name, value)
 
 
 def _restore() -> None:
-    while _UNDO:
-        obj, name, value = _UNDO.pop()
-        setattr(obj, name, value)
+    _PATCH.undo()
 
 
 def _wire(log):
@@ -374,7 +373,11 @@ def run_one(name: str) -> list:
     _isolated()
     row, call = scenarios()[name]
     log: list = []
-    rest, mcp = _wire(log)
+    try:
+        rest, mcp = _wire(log)
+    except BaseException:      # a wiring that failed part-way: what it had already replaced is put back before the error leaves
+        _restore()
+        raise
     db = DB(log, **row)
     _DB_OF[0] = db
     try:
