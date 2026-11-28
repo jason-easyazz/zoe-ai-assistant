@@ -111,3 +111,24 @@ def test_the_record_holds_values_and_rows_and_each_scenario_writes():
             continue
         assert writes and all(e[3] for e in writes), name
         assert rec["rows"] != start, name
+
+
+def test_a_wiring_that_fails_part_way_puts_back_what_it_had_replaced(monkeypatch):
+    """Round 5 (#2693): ``run_one`` wired the fakes BEFORE its ``try``, so a wiring that raised part-way left its replacements
+    in the modules for every later test. Control run: with the ``_restore()`` dropped from the wiring's ``except`` in
+    ``lists_entry_scenarios.run_one`` the last assertion fails (``database.get_db_ctx`` is still the fake)."""
+    import database
+    import lists_entry_scenarios as entry
+
+    real, real_set, calls = database.get_db_ctx, entry._set, []
+
+    def failing_set(obj, name, value):
+        calls.append(name)
+        if len(calls) == 3:
+            raise RuntimeError("wiring failed")
+        real_set(obj, name, value)
+
+    monkeypatch.setattr(entry, "_set", failing_set)
+    with pytest.raises(RuntimeError):
+        entry.run_one(next(iter(entry.scenarios())))
+    assert len(calls) == 3 and entry._UNDO == [] and database.get_db_ctx is real
