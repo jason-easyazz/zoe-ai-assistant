@@ -3400,6 +3400,9 @@ class MemoryService:
         "supersede failed" and falls through to ``ingest``, which drops.
         """
         memory_actor.check(acting)
+        import people_service      # an approved ``edge:`` dispute changes a contact's relationship (the Zoe OS contacts door)
+
+        stamps_at = people_service.stamps_now()      # that door's stamps, before anything is awaited (None unless it is on)
         decision = decision.lower().strip()
         if decision not in {"approve", "reject", "archive", "edit"}:
             raise MemoryServiceError(
@@ -3569,7 +3572,8 @@ class MemoryService:
                     # .apply_edge_dispute), or the candidate becomes an approved memory that
                     # contradicts the graph. If the edge cannot be changed the candidate stays
                     # disputed - nothing is approved.
-                    new_edge = await self._apply_edge_dispute(user_id, current.metadata, disputed)
+                    new_edge = await self._apply_edge_dispute(user_id, current.metadata, disputed, acting=acting,
+                                                                  stamps_at=stamps_at)
                     if new_edge is None:
                         self._bump("edge_dispute_unapplied", actor)
                         logger.warning("EDGE_DISPUTE_NOT_APPLIED user=%s", user_id)
@@ -3977,12 +3981,17 @@ class MemoryService:
 
     # ── authority (memory_authority.py) ───────────────────────────────────────
 
-    async def _apply_edge_dispute(self, user_id: str, meta: Mapping[str, Any], ref: str) -> Optional[str]:
+    async def _apply_edge_dispute(self, user_id: str, meta: Mapping[str, Any], ref: str, *, acting: Any,
+                                  stamps_at: Optional[dict]) -> Optional[str]:
         """Apply an approved ``edge:<id>`` dispute candidate to ``person_relationships``: the
         candidate's stored edge change (``edge_new_rel`` / person ids / group, written by
         ``person_extractor._edge_may_change``) closes the current edge and opens the new one,
         stamped ``user_confirmed``. Returns the new current edge id, or None (candidate lacks the
-        edge data, the pair is gone, or the write failed). Never raises."""
+        edge data, the pair is gone, or the write failed). Never raises.
+
+        ``acting``: a MEMBER approving it changes a relationship between two of ``user_id``'s contacts, so the Zoe OS contacts
+        door (``ZOE_OS_PEOPLE=kernel``) is asked first, as that member; a refusal applies nothing (None: the candidate stays
+        disputed). An automatic approval names nobody and is not asked. ``stamps_at``: ``review``'s, taken as it began."""
         try:
             new_rel = str(meta.get("edge_new_rel") or "")
             if not new_rel:
@@ -3990,13 +3999,26 @@ class MemoryService:
             from db_pool import get_db_ctx
             from person_extractor import apply_edge_dispute
 
-            async with get_db_ctx() as db:
-                return await apply_edge_dispute(
-                    db, user_id, ref[len(_EDGE_REF):], new_rel_type=new_rel,
-                    rel_group=str(meta.get("edge_rel_group") or "personal"),
-                    person_a_id=str(meta.get("edge_person_a_id") or ""),
-                    person_b_id=str(meta.get("edge_person_b_id") or ""),
-                )
+            asked = None
+            if isinstance(acting, memory_actor.Member) and acting.user_id:
+                import people_service
+
+                asked = await people_service.ask_contact(
+                    "contact.edit", actor=acting.user_id, person_id=str(meta.get("edge_person_a_id") or ""), owner=user_id,
+                    visibility=None, stamps_at=stamps_at)
+            try:
+                async with get_db_ctx() as db:
+                    new_edge = await apply_edge_dispute(
+                        db, user_id, ref[len(_EDGE_REF):], new_rel_type=new_rel,
+                        rel_group=str(meta.get("edge_rel_group") or "personal"),
+                        person_a_id=str(meta.get("edge_person_a_id") or ""),
+                        person_b_id=str(meta.get("edge_person_b_id") or ""),
+                    )
+            except BaseException:
+                _memory_door.kernel_door.wrote(asked, "failed")
+                raise
+            _memory_door.kernel_door.wrote(asked, "done" if new_edge else "failed")
+            return new_edge
         except Exception as exc:  # noqa: BLE001
             logger.warning("memory_service: edge dispute not applied (%s)", type(exc).__name__)
             return None
