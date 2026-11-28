@@ -394,3 +394,66 @@ def test_the_default_wait_is_fixed_and_not_the_slot_guard_quiet_window(monkeypat
     r = asyncio.run(mcf.measure("jason", None, 0.0))
     assert r["status"] == "ok" and r["wait_s"] == mcf.DEFAULT_WAIT_S == 47.0
     assert 47.0 in slept and 182.0 not in slept
+
+
+# ---- the timer covers only what a household turn pays: imports the live service already holds are loaded first ----
+
+def _slow_lazy_service(tmp_path, tag: str, delay_s: float) -> None:
+    """A service dir whose turn module imports ``lazy_<tag>`` inside a function; that module has a slow TOP-LEVEL import."""
+    (tmp_path / "zoe_flue_client.py").write_text(
+        "import json\n"
+        "def turn():\n"
+        f"    from lazy_{tag} import VALUE\n"
+        "    import json, not_installed_anywhere_xyz\n"
+        "    return VALUE\n")
+    (tmp_path / f"lazy_{tag}.py").write_text(f"import slow_{tag}\nVALUE = slow_{tag}.VALUE\n")
+    (tmp_path / f"slow_{tag}.py").write_text(f"import time\ntime.sleep({delay_s})\nVALUE = 7\n")
+
+
+def _timed_lazy_import(tag: str) -> float:
+    import time
+
+    t0 = time.perf_counter()
+    __import__(f"lazy_{tag}")
+    return time.perf_counter() - t0
+
+
+def test_a_top_level_import_in_a_lazily_loaded_turn_module_does_not_move_the_cold_figure(tmp_path, monkeypatch):
+    """2026-11-20: one new top-level import in a module the turn loads on first use moved the cold figure by ~250 ms, though
+    no household turn got slower (the live process had that import loaded already). ``preimport`` loads such modules before
+    the timer, so the turn's own import of them costs nothing. Control (in the test): the same slow module WITHOUT
+    ``preimport`` costs its full import time inside the timed step; and with the ``preimport(...)`` call removed from
+    ``main`` the wiring assertion below fails."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for tag in ("cold_a", "cold_b"):
+        for name in (f"lazy_{tag}", f"slow_{tag}"):
+            monkeypatch.delitem(sys.modules, name, raising=False)
+    _slow_lazy_service(tmp_path, "cold_a", 0.3)
+    assert _timed_lazy_import("cold_a") >= 0.3                      # control: a fresh process pays it inside the timer
+    (tmp_path / "zoe_flue_client.py").unlink()
+    _slow_lazy_service(tmp_path, "cold_b", 0.3)
+    monkeypatch.setattr(mcf, "ALWAYS_LOADED", ())
+    loaded = mcf.preimport(str(tmp_path))
+    assert loaded == ["lazy_cold_b"]                                # the service's own lazy module; not json, not the missing one
+    assert "slow_cold_b" in sys.modules                             # ... and with it the top-level import that used to be timed
+    assert _timed_lazy_import("cold_b") < 0.05
+    for name in ("lazy_cold_a", "slow_cold_a", "lazy_cold_b", "slow_cold_b"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+
+    import ast                                                      # wiring: main loads them BEFORE the measured run starts
+
+    main_fn = next(n for n in ast.parse((REPO / "scripts/perf/measure_cold_first_turn.py").read_text()).body
+                   if isinstance(n, ast.FunctionDef) and n.name == "main")
+    calls = [(n.lineno, ast.unparse(n.func)) for n in ast.walk(main_fn) if isinstance(n, ast.Call)]
+    pre = min(line for line, name in calls if name == "preimport")
+    run = min(line for line, name in calls if name == "asyncio.run")
+    assert pre < run
+
+
+def test_preimport_reads_only_function_level_imports_and_survives_a_missing_turn_module(tmp_path, monkeypatch):
+    """Top-level imports are not "lazy" (the probe's own import of the module already paid them); a relative import and a
+    turn module that is not there are skipped. Control: make ``lazy_imports`` walk the module body and ``top_only`` appears."""
+    assert mcf.lazy_imports("import top_only\ndef f():\n    import a.b, c\n    from d import e\n    from . import g\n"
+                            "async def h():\n    from d import z\n") == ["a.b", "c", "d"]
+    monkeypatch.setattr(mcf, "ALWAYS_LOADED", ())
+    assert mcf.preimport(str(tmp_path)) == []                       # no turn modules here: nothing loaded, nothing raised

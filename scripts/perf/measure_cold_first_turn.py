@@ -17,8 +17,11 @@ longer matching the real first turn: ~6 s cold vs ~1.2 s warm). This measures th
                 as the same member, replay-isolated (tool writes reported, never committed), traffic class ``probe``
                 (so it never reaches the household alarms or the owner alert).
 
+Before any of that, ``preimport`` loads what the long-running live service already holds (its web framework and the modules a
+turn imports on first use), so the timed turn pays only what a household turn pays.
+
 Prints ONE JSON object on stdout: {status: ok|skip|error, reason, member, warm, memo_restart, wait_s, first_prompt_n, first_cache_n,
-cache_frac, ttft_ms}. ``prompt_n`` is the tokens RE-PREFILLED and ``cache_n`` the tokens reused, so cache_frac is
+cache_frac, ttft_ms, preimported}. ``prompt_n`` is the tokens RE-PREFILLED and ``cache_n`` the tokens reused, so cache_frac is
 cache_n / (cache_n + prompt_n). One extra brain turn plus ~2 tiny requests; run it under the voice harness lock
 (``scripts/maintenance/voice_regression_probe.py`` does). Needs the live service env and the Flue brain.
 """
@@ -66,6 +69,58 @@ def _load_env(service_dir: str) -> None:
         if line and not line.startswith("#") and "=" in line:
             k, v = line.split("=", 1)
             os.environ.setdefault(k, v.strip().strip('"').strip("'"))
+
+
+#: the modules the timed turn runs through; every module one of their FUNCTIONS imports is loaded before the timer starts
+TURN_MODULES = ("zoe_flue_client", "brain_dispatch")
+#: what the live service holds from its first line (it is a FastAPI app), whatever the turn imports
+ALWAYS_LOADED = ("fastapi",)
+
+
+def lazy_imports(source: str) -> "list[str]":
+    """Module names imported INSIDE a function of ``source`` (absolute imports only), in first-seen order."""
+    import ast
+
+    seen: "list[str]" = []
+    for fn in ast.walk(ast.parse(source)):
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for node in ast.walk(fn):
+            names = ([a.name for a in node.names] if isinstance(node, ast.Import)
+                     else [node.module] if isinstance(node, ast.ImportFrom) and node.module and not node.level else [])
+            seen += [n for n in names if n not in seen]
+    return seen
+
+
+def preimport(service_dir: str) -> "list[str]":
+    """Load, BEFORE anything is timed, what the live service already has loaded when a household turn arrives.
+
+    The live process is long-running: its web framework and every module a turn imports on first use were loaded long ago.
+    This process is fresh, so without this the one timed turn paid those imports inside its first-token time (on 2026-11-20
+    one new top-level ``import`` in a lazily loaded turn module moved the cold figure by about 250 ms, and no household turn
+    got slower). Loads ``ALWAYS_LOADED``, then every module of the service's own that a function of ``TURN_MODULES`` imports.
+    A module that will not import here is skipped (the turn meets it as it always did). Returns the names loaded."""
+    import importlib
+
+    wanted = list(ALWAYS_LOADED)
+    for name in TURN_MODULES:
+        try:
+            source = open(os.path.join(service_dir, name + ".py"), encoding="utf-8").read()
+        except OSError:
+            continue
+        for mod in lazy_imports(source):
+            top = mod.split(".", 1)[0]
+            local = os.path.exists(os.path.join(service_dir, top + ".py")) or os.path.isdir(os.path.join(service_dir, top))
+            if local and mod not in wanted:
+                wanted.append(mod)
+    loaded = []
+    for mod in wanted:
+        try:
+            importlib.import_module(mod)
+        except Exception:  # noqa: BLE001 - an optional or host-only module: the turn handles its absence itself
+            continue
+        loaded.append(mod)
+    return loaded
 
 
 async def measure(member: str, wait_s: float | None, gap_s: float) -> dict:
@@ -241,10 +296,12 @@ def main() -> int:
     sys.path.insert(0, args.service_dir)
     os.chdir(args.service_dir)
     _load_env(args.service_dir)
+    loaded = preimport(args.service_dir)      # untimed: the timer below covers only work a household turn pays
     try:
         result = asyncio.run(measure(args.user, args.wait_s, args.gap_s))
     except Exception as exc:  # noqa: BLE001
         result = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
+    result["preimported"] = len(loaded)
     print(json.dumps(result))
     return 0
 
