@@ -361,3 +361,30 @@ def test_the_chain_never_reaches_another_members_row(svc, monkeypatch):
     _set_meta(svc, theirs, status="superseded", superseded_by_id=mine, wing=ME)
     assert as_member().post(f"/api/memories/mine/{mine}/forget", headers=H).status_code == 200
     assert _status(svc, theirs) == "superseded"
+
+
+def test_every_version_is_parked_before_the_first_reject(svc, monkeypatch):
+    """The replay of an interrupted forget: the earlier versions' row ids and words are in the PARK-FIRST plan
+    (``os_shadow.plan_erase`` via ``pa._plan_forget``), so the shadow replay (``memory_service.erase_rows`` for rows,
+    ``exact_words.finish_parked`` for words) finishes them even if the forget stops after it started. Rejecting the versions is a
+    status write like the twin rejects, not a new eraser. Control run: ``*(c.id for c in chain)`` removed from ``forget_row``'s
+    plan call -> red."""
+    import provenance_answers as pa
+
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    old = row_id(svc, ME, "milky")
+    c = as_member()
+    _correct(c, old, TEA_2)
+    new = row_id(svc, ME, "green")
+    seen = {}
+    real = pa._plan_forget
+
+    async def spy(user_id, row_ids, exp, *extra):
+        seen["rows"], seen["words"] = list(row_ids), list(extra)
+        return await real(user_id, row_ids, exp, *extra)
+
+    monkeypatch.setattr(pa, "_plan_forget", spy)
+    assert c.post(f"/api/memories/mine/{new}/forget", headers=H).status_code == 200
+    assert new in seen["rows"] and old in seen["rows"]
+    assert any("milky" in w for w in seen["words"])
