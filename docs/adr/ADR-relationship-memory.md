@@ -169,6 +169,9 @@ belief is safe from a wrong merge but is a silent loss until that ask exists. Th
   `ZOE_MEMORY_LINK_RESOLVER_ENABLED`) re-keys a pending row only with the same supporting context read from the row and
   its excerpt; a slug that visibly holds two people (two values of a one-per-person kind) is never relinked on a name.
   There is no confirmed link to read today: a bare one-word pending name stays pending (still recalled as a fact).
+- **A list stamps a role only on the exact name** (`named_relations._mint_owned_people`): "my kids are Sam and Mika"
+  no longer makes the contact "Sam Jones" the member's child because he shares one word; no second Sam is minted
+  either, and the list is kept as the member's fact as before.
 
 Still open (ledger): event time vs capture time (`valid_from` is when Zoe learned it; no "since 2015" parsing), the
 `(A,B)`/`(B,A)` direction duplicate, a DB exclusion constraint over history, `memory_forget_cascade` setting

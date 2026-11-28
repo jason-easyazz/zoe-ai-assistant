@@ -428,3 +428,38 @@ async def test_a_full_name_pending_row_is_still_relinked(db, monkeypatch):
            _pending("m-b", "Sam Jones's birthday is 9 June", slug="slug:sam_jones")]
     assert await _relink(db, monkeypatch, two) == []
 
+
+# ── risk 4: a list does not stamp a role on a contact who shares one word ────────────────────────────────────────────
+
+async def _roles(db):
+    return dict(await _all(db, "SELECT name, relationship FROM people ORDER BY name"))
+
+
+async def test_my_kids_are_does_not_make_a_shared_first_name_a_child(db, store, monkeypatch):
+    """The audit's test: "Sam Jones" is on file with no role; "my kids are Sam and Mika" must not make Sam Jones the
+    member's child. Mika (nobody yet) is still created as a child, the list is still kept as a fact, and no second Sam
+    is minted. Flag off: Sam Jones is stamped "child", as on main.
+    Control: the ``res.tier != "exact"`` guard removed from ``_mint_owned_people`` -> red (Sam Jones: child)."""
+    import named_relations as nr
+
+    _set(monkeypatch, True)
+    await _person(db, "p-sam", "Sam Jones")
+    assert await nr.apply_named_relations("my kids are Sam and Mika", user_id=U, db=db) == 1
+    assert await _roles(db) == {"Mika": "child", "Sam Jones": None}
+    assert store.current() == ["User has two kids, Sam and Mika."]
+    _set(monkeypatch, False)
+    await nr.apply_named_relations("my kids are Sam and Mika", user_id=U, db=db)
+    assert (await _roles(db))["Sam Jones"] == "child"
+
+
+async def test_my_kids_are_still_gives_the_exact_name_its_role(db, store, monkeypatch):
+    """The opposite case: a contact whose whole name is the listed name gets the role (when it has none), flag on; a role
+    already on file is never overwritten.
+    Control: the guard changed to refuse EVERY existing row -> red (Sam keeps no role)."""
+    import named_relations as nr
+
+    _set(monkeypatch, True)
+    await _person(db, "p-sam", "Sam")
+    await _person(db, "p-mika", "Mika", relationship="niece")
+    await nr.apply_named_relations("my kids are Sam and Mika", user_id=U, db=db)
+    assert await _roles(db) == {"Mika": "niece", "Sam": "child"}

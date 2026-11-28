@@ -397,7 +397,9 @@ async def _mint_owned_people(db, user_id: str, rel: NamedRelation) -> int:
     and may be only an id. The owner link is therefore the row's own ``user_id`` plus the
     ``relationship`` column, which is also what the contact UI and the people recall read. A
     listed name that already resolves to someone with a different name is left alone (the fact
-    keeps it); an existing row of the same name only gains the role when it has none. Never
+    keeps it); an existing row of the same name only gains the role when it has none (with
+    ``ZOE_PEOPLE_STRICT_ATTACH``: only a row whose WHOLE name is the listed name - a contact
+    matched by one shared word gets no role and no second row is minted). Never
     raises; returns the number of rows created."""
     import uuid
 
@@ -415,6 +417,13 @@ async def _mint_owned_people(db, user_id: str, rel: NamedRelation) -> int:
             existing = res.person_id
             if existing:
                 if await _name_clash(db, user_id, name):
+                    continue
+                if res.tier != "exact" and pe.strict_attach_enabled():
+                    # ZOE_PEOPLE_STRICT_ATTACH: "my kids are Sam and Mika" is about A Sam - the one contact who shares
+                    # that word ("Sam Jones") is not thereby the member's child. Only the exact name takes the role; the
+                    # list itself is already kept, names and all, as the member's fact.
+                    logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=first_name_only - listed role not stamped",
+                                user_id, res.tier)
                     continue
                 await _set_role_if_blank(db, user_id, existing, role)
                 continue
