@@ -26,10 +26,20 @@ PATHS = (DEVICE, SCENE)
 _ASK_HERE = object()      # ``send(asked=...)`` not given: this send asks for itself
 
 
+def quiet(body: dict) -> bool:
+    """Is this device command QUIET (``action_doors.HOME_QUIET``: turning a light or a media player off)? A spoken command for
+    several devices sends these FIRST, before any other device is asked about: the kernel can neither delay nor refuse them.
+    Only called with the door on."""
+    import action_doors
+
+    return action_doors.home_verb(DEVICE, body)[0] in action_doors.HOME_QUIET
+
+
 async def ask_all(bodies) -> list:
     """Ask the home door about EVERY device command (its body) of one spoken command before any of them is sent (a command
-    that names several devices): one refusal raises it and nothing is sent, and the asks already allowed are closed
-    ``failed``. Each answer is then handed to that command's ``send(asked=...)``. Only called with the door on."""
+    that names several devices; its QUIET commands are not among them, they have already gone): one refusal raises it and
+    nothing of these is sent, and the asks already allowed are closed ``failed``. Each answer is then handed to that
+    command's ``send(asked=...)``. Only called with the door on."""
     import action_doors
 
     asked: list = []
@@ -45,10 +55,14 @@ async def ask_all(bodies) -> list:
 
 
 def unsent(asked) -> None:
-    """Asks made ahead (``ask_all``) whose command was never sent: closed ``failed``."""
+    """Asks made ahead (``ask_all``) whose command was never sent: closed ``failed``. Nothing to close (the door off: no ask was
+    ever made, or each was handed to its send): returns at once and touches nothing of the door, not even its import."""
+    pending = [one for one in asked if one is not None]
+    if not pending:
+        return
     import action_doors
 
-    for one in asked:
+    for one in pending:
         action_doors.after(one, False)
 
 

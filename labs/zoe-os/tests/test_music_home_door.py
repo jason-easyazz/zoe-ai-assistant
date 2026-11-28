@@ -196,6 +196,20 @@ def test_the_levels_file_is_followed_without_a_restart_and_states_nothing_unless
     assert read() == {}
 
 
+def test_a_levels_file_that_is_not_valid_utf8_states_nothing(tmp_path):
+    """Bytes that do not decode (a stray 0xff, a truncated multi-byte character, inside or outside a string) are a file that
+    states nothing, so the child keeps the default level and the ask is decided, never raised. ``UnicodeDecodeError`` is a
+    ``ValueError``, which ``file_levels`` already catches. Control run: dropping ``ValueError`` from its ``except`` fails this."""
+    path = tmp_path / home_door.LEVELS_FILE
+    read = home_door.file_levels(path)
+    for raw in (b'\xff\xfe\xfa{"levels": {}}', b'{"levels": {"a": "\xff"}}', b'\x80\x81', b'{"levels": {"a": "\xc3('):
+        path.write_bytes(raw)
+        os.chmod(path, 0o600)
+        assert read() == {}, raw
+        assert home("light.on", KID, levels=read, target="light.demo_lamp_0001") == ALLOW      # the default level, no error
+        assert home("switch.on", KID, levels=read, target="switch.demo_plug_0001") == refused(door.ADULTS_ONLY)
+
+
 def test_a_permission_change_alone_drops_the_levels_at_once(tmp_path):
     """``chmod`` changes neither the inode, the size nor the modification time: a valid private file that raised a child to
     ``most`` and is then opened to others (no rewrite) must state nothing at the very next read, and state it again once it is
