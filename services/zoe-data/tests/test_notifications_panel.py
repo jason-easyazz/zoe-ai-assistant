@@ -1039,3 +1039,19 @@ def test_a_press_announces_a_folded_kind_by_kind_past_any_read_window_and_contro
     told = ns.ANNOUNCED[MEMBER]
     assert {f"s{i:04d}" for i in range(600)} <= told
     assert {f"n{i}" for i in range(9)} - told                                          # control: a note past the cap is still untold
+
+
+def test_panel_clear_all_leaves_a_guest_principal_whose_role_is_not_guest_and_control(env, monkeypatch):
+    """The panel's Clear all uses the card's own owner test (a real account, never a guest sentinel or ``guest-*``), not
+    ``users.role`` alone: a device notice owned by ``guest-x1`` (database role 'member') cannot show on the card, so it must
+    not be cleared. NEGATIVE CONTROL: drop the ``owner_ok`` argument in ``clear_all`` and the guest-principal row is cleared."""
+    env.conn.execute("INSERT INTO users VALUES ('guest-x1', 'G', 'member')")
+    env.conn.commit()
+    _raw(env, "d1", MEMBER, "omi_health", "Pendant", "The pendant battery is low.")
+    _raw(env, "d2", "guest-x1", "omi_health", "Pendant", "The pendant battery is low.")
+    k = _client(monkeypatch, GUEST, at_panel=True)
+    kf = k.post("/api/panel/notifications/open", json={}).json()
+    out = k.post("/api/panel/notifications/act", json={"item": "*", "action": "clear_all"}, headers={"X-Panel-Card": kf["card_token"]}).json()
+    assert out == {"ok": True, "cleared": 1}
+    left = {r[0] for r in env.rows("SELECT id FROM notifications WHERE delivered = 0")}
+    assert left == {"d2"}                                  # the real member's notice went; the guest principal's stayed

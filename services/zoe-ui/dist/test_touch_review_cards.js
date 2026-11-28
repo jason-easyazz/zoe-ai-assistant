@@ -416,12 +416,23 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     await flush();
     assert.strictEqual(polls(), before, 'flag off: a card action never triggers an inbox poll');
   }
-  for (const fn of [pressShowsTheList, pressFallsBack, listEventsReachTheEstate, flagOffIsTheOldPress]) await fn(homeHtml);
-  await red(flagOffIsTheOldPress, plant(homeHtml, "else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes)))orbList(idlePrompt);",
-    "else if(free&&(idlePrompt||(ready&&_dotNotes)))orbList(idlePrompt);"), 'a flag-off press that still asks the server');
+  async function selectorItemAndNotesPullsAloud(html) {   // BOTH light the dot: the selector item is pulled aloud (the list does not win); notes alone still list
+    const o = orbBoot(html, { enabled: true, count: 1, notify: 2, notify_touch: true }, FRAME, () => false);
+    await flush(); await flush(); o.press(); await flush(); await flush();
+    assert(opens(o).length === 0 && o.log.fetched[0] === 'http://localhost:7777/pull', 'a selector item plus notifications still pulls aloud');
+    assert.deepStrictEqual(o.log.voice, [], 'and does not open the mic');
+    const n = orbBoot(html, { enabled: true, count: 0, notify: 2, notify_touch: true }, FRAME, () => false);   // in-test control: notes alone list
+    await flush(); await flush(); n.press(); await flush(); await flush(); await flush();
+    assert(opens(n).length === 1 && n.log.fetched.length === 0, 'notifications alone still open the list');
+  }
+  for (const fn of [pressShowsTheList, pressFallsBack, listEventsReachTheEstate, flagOffIsTheOldPress, selectorItemAndNotesPullsAloud]) await fn(homeHtml);
+  // negative control: revert the fix (the list wins over a selector item) and the combined case is seen
+  await red(selectorItemAndNotesPullsAloud, plant(homeHtml, "(ready&&_dotNotes&&!_dotPull)", "(ready&&_dotNotes)")); 
+  await red(flagOffIsTheOldPress, plant(homeHtml, "else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);",
+    "else if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);"), 'a flag-off press that still asks the server');
   await red(flagOffIsTheOldPress, plant(homeHtml, "_listOn=!!(d&&d.notify_touch===true);", "_listOn=true;"), 'a page that does not read the flag');
   await red(pressShowsTheList, plant(homeHtml, "_listOn=!!(d&&d.notify_touch===true);", "_listOn=false;"), 'control: flag on but the page never learns it');
-  await red(pressShowsTheList, plant(homeHtml, "else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes)))orbList(idlePrompt);", ''),
+  await red(pressShowsTheList, plant(homeHtml, "else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);", ''),
     'the old press (a dot lit by notifications opens the mic)');
   await red(pressShowsTheList, plant(homeHtml, "if(_listOn&&listOpen())panelVoice();\n    else if(_listOn&&free", "if(_listOn&&free"),
     'a list that swallows the mic for good');

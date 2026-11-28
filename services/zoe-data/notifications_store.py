@@ -709,11 +709,12 @@ async def _any_private(is_member) -> bool:
     return False
 
 
-async def _clear_plain(db, where: str, params: tuple, how: str) -> int:
+async def _clear_plain(db, where: str, params: tuple, how: str, owner_ok=None) -> int:
     """The PANEL's clear: every unread row matching ``where`` that is plain - ``_PLAIN`` in SQL, then each payload re-read by
-    ``_sealed`` - with no read window. Only the ids that passed are updated, so a row that is or may be sensitive is never cleared."""
-    cur = await db.execute(f"SELECT id, data FROM notifications WHERE delivered = 0 AND {_PLAIN} AND {where}", params)
-    ids = [r[0] for r in await cur.fetchall() if not _sealed(r[1])]
+    ``_sealed`` - with no read window. Only the ids that passed are updated, so a row that is or may be sensitive is never cleared.
+    ``owner_ok(user_id)``, when given, must also pass (the panel card's own owner test)."""
+    cur = await db.execute(f"SELECT id, data, user_id FROM notifications WHERE delivered = 0 AND {_PLAIN} AND {where}", params)
+    ids = [r[0] for r in await cur.fetchall() if not _sealed(r[1]) and (owner_ok is None or owner_ok(str(r[2])))]
     n = 0
     for i in range(0, len(ids), 400):
         part = ids[i:i + 400]
@@ -731,7 +732,11 @@ async def clear_all(member: str) -> int:
     async with _db() as db:
         if member == PANEL_MEMBER:
             kinds = ", ".join("?" for _ in PANEL_DEVICE_TYPES)
-            n = await _clear_plain(db, f"type IN ({kinds}) AND {_OF_A_MEMBER}", tuple(PANEL_DEVICE_TYPES), "cleared_panel")
+            from proactive.pull import _member
+
+            # the SAME owner test the card's rows pass (a real account, never a guest sentinel or ``guest-*``), not the role alone
+            n = await _clear_plain(db, f"type IN ({kinds}) AND {_OF_A_MEMBER}", tuple(PANEL_DEVICE_TYPES), "cleared_panel",
+                                   lambda u: bool(_account(u)) and _member(u))
         else:
             cur = await db.execute("UPDATE notifications SET delivered = 1, action_taken = 'cleared' WHERE user_id = ? AND delivered = 0 "
                                    "AND type <> ?", (member, WEARER_TYPE))

@@ -534,6 +534,12 @@ const run = (box, code) => vm.runInContext(code, box);
       b.kind = 'voice-other'; b.live = 'M1'; b.meta = MEMBER; vm.runInContext('sessionCheck()', b);
       if (b.closedCards !== 1) bad.push('a card that is not the notifications list was closed');
       return bad; },
+    async voicePushedCardStays(text) {   // flag off / a spoken turn: a notifications card the VOICE path pushed is not the press's - as on main, a session change leaves it
+      const b = orbBox(text), bad = [];
+      b.kind = 'notifications';           // pushed by the voice path: orbList never drew it
+      b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 0 || b.kind !== 'notifications') bad.push('a voice-pushed notifications card was closed by a session change');
+      return bad; },
   };
   for (const k of Object.keys(orbRace)) { const bad = await orbRace[k](HOME); check('orb list session: ' + k, () => assert.deepStrictEqual(bad, [])); }
   // controls, run for real on planted copies of the page
@@ -541,9 +547,13 @@ const run = (box, code) => vm.runInContext(code, box);
     const noGuard = plant("        if(!sessLive(s0))return;\n        if(d&&d.card_token", "        if(d&&d.card_token");
     const a = await orbRace.signOut(noGuard), b = await orbRace.otherMember(noGuard);
     check('control: an orb list answer drawn without the session check is seen (sign-out and other member)', () => assert(a.length > 0 && b.length > 0));
-    const noClose = plant("if(vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications')vs.closeCard();}", '}');
+    const noClose = plant("if(typeof _touchList!=='undefined'&&_touchList&&vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications'){_touchList=false;vs.closeCard();}}", '}');
     const c = await orbRace.clearOnChange(noClose);
     check('control: a session change that leaves the notifications list open is seen', () => assert(c.length > 0));
+    // negative control for the voice-pushed card: drop the "the press drew it" gate and the voice card is closed too
+    const anyCard = plant("if(typeof _touchList!=='undefined'&&_touchList&&vs&&", "if(vs&&");
+    const d = await orbRace.voicePushedCardStays(anyCard);
+    check('control: closing every notifications card (not just the press\'s) is seen', () => assert(d.length > 0));
   }
   check('page: no member-vs-guest decision outside sessionMember', () => {
     const s = mainScript(HOME);
