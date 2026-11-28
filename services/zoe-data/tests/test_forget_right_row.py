@@ -12,6 +12,7 @@ Neutral synthetic fixtures, fake Chroma (``ci_safe``).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 
 import pytest
@@ -270,3 +271,208 @@ def test_turn_notes_keep_no_words_once_forgotten(svc):
     with turn_forget._LOCK:
         held = [t.text for t in turn_forget._turns[UID]]
     assert held == [""], "the retracted turn's words stayed in the notes"
+
+
+# ── the people tables are part of the capture: a retracted turn writes none of them, and an erased row takes its lines along ──
+
+PEOPLE_TURN = "Mira is Tobin's sister and Mira loves sailing"
+_SATELLITES = ("person_activities", "person_important_dates", "person_gift_ideas", "person_bucket_list")
+
+
+async def _people_db():
+    from test_memory_authority_people import _db_with_0037
+
+    db = await _db_with_0037()
+    await db.execute("ALTER TABLE person_important_dates ADD COLUMN mem_id TEXT")      # the helper's table predates the column
+    for table in _SATELLITES:
+        await db.execute(f"CREATE TABLE IF NOT EXISTS {table} (id TEXT, person_id TEXT, user_id TEXT, activity_type TEXT, description TEXT, "
+                         "source TEXT, venue TEXT, session_id TEXT, label TEXT, date_type TEXT, month INTEGER, day INTEGER, "
+                         "year INTEGER, status TEXT, mem_id TEXT)")
+    await db.commit()
+    return db
+
+
+async def _counts(db) -> dict:
+    out = {}
+    for table in ("people", "person_relationships", *_SATELLITES):
+        async with db.execute(f"SELECT count(*) FROM {table}") as cur:
+            out[table] = (await cur.fetchone())[0]
+    return out
+
+
+def _person_pass(retracted: bool) -> dict:
+    """The capture's two person passes for PEOPLE_TURN (the regex pass, then the model's structured fact), inside its scope."""
+    import person_extractor
+
+    async def go():
+        db = await _people_db()
+        try:
+            turn_forget.reset()
+            turn_forget.note_user_turn(UID, PEOPLE_TURN)
+            if retracted:
+                turn_forget.retract(UID, turn_forget.previous_turn(UID))
+            with turn_forget.capture_scope(UID, PEOPLE_TURN):
+                await person_extractor.process_text(PEOPLE_TURN, user_id=UID, db=db)
+                await person_extractor.apply_person_fact("Mira", "preference", "Mira loves sailing", user_id=UID,
+                                                         source="person_extractor_llm", db=db, source_excerpt=PEOPLE_TURN)
+            return await _counts(db)
+        finally:
+            await db.close()
+    return run(go())
+
+
+def test_a_retracted_turns_person_pass_writes_no_person_no_edge_and_no_satellite_row(svc):
+    """ "forget that", then the turn's capture lands late: nothing reaches the people graph or its satellite tables. The same pass
+    for a turn that was NOT retracted writes all three (the instrument sees a write). Negative control run 2026-11-29: with
+    ``person_extractor._retracted`` returning False the retracted pass left people, an edge and an activity (red); restored."""
+    wrote = _person_pass(retracted=False)
+    assert wrote["people"] and wrote["person_relationships"] and wrote["person_activities"], wrote
+    assert not any(_person_pass(retracted=True).values())
+
+
+def test_erasing_a_row_takes_the_person_lines_written_beside_it(svc, monkeypatch):
+    """``erase_rows`` follows the memory id into the satellite tables (another row's line, and another member's, stay). Negative
+    control run 2026-11-29: with the ``person_extractor.erase_for_rows`` call removed from ``erase_rows`` all three lines stayed
+    (red); restored."""
+    import db_pool
+
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
+
+    async def go():
+        db = await _people_db()
+
+        @contextlib.asynccontextmanager
+        async def ctx():
+            yield db
+        monkeypatch.setattr(db_pool, "get_db_ctx", ctx)
+        try:
+            gone = await svc.ingest("Mira loves sailing", user_id=UID, source="voice_fact", status="approved")
+            for table, user, mem in (("person_activities", UID, gone.id), ("person_gift_ideas", UID, gone.id),
+                                     ("person_bucket_list", UID, "another-row"), ("person_important_dates", OTHER, gone.id)):
+                await db.execute(f"INSERT INTO {table} (id, user_id, mem_id) VALUES (?, ?, ?)", (table, user, mem))
+            await db.commit()
+            with contextlib.suppress(memory_service.MemoryServiceError):   # no audit store in this fixture: the lines go FIRST
+                await svc.erase_rows(UID, [gone.id], actor=UID)
+            return await _counts(db)
+        finally:
+            await db.close()
+
+    left = run(go())
+    assert (left["person_activities"], left["person_gift_ideas"]) == (0, 0), left
+    assert (left["person_bucket_list"], left["person_important_dates"]) == (1, 1), left
+
+
+# ── the saved transcript turn: flagged by id, however many turns share its words, and Zoe's reply with it ──────────────────────────
+
+class _Transcript:
+    """``chat_messages`` in memory behind ``exact_words``' SQL seams: ``rows`` are ``(id, role, content)``, oldest first."""
+
+    def __init__(self, monkeypatch, rows):
+        self.rows, self.meta = rows, {r[0]: None for r in rows}
+
+        class _Sql(exact_words.SqlBackend):       # the production backend's TYPE (the transcript flag acts only with it)
+            def __init__(self):
+                self.mem = exact_words.MemoryBackend()
+
+            async def rows_matching(self, user_id, needle):
+                return await self.mem.rows_matching(user_id, needle)
+
+            async def delete(self, user_id, turn_ids):
+                return await self.mem.delete(user_id, turn_ids)
+        exact_words.set_backend(_Sql())
+        for seam in ("_transcript_page", "_transcript_rows", "_reply_rows", "_set_transcript_metadata"):
+            monkeypatch.setattr(exact_words, seam, getattr(self, seam))
+
+    async def _transcript_page(self, user_id, needle, limit, offset):
+        hits = [(i, c, self.meta[i]) for i, role, c in reversed(self.rows)
+                if role == "user" and needle in c.lower() and "off_record" not in str(self.meta[i])]
+        return hits[offset:offset + limit]
+
+    async def _transcript_rows(self, user_id, ids):
+        return [(i, c, self.meta[i]) for i, role, c in self.rows if i in ids and role == "user"]
+
+    async def _reply_rows(self, row_id):
+        at = next(n for n, r in enumerate(self.rows) if r[0] == row_id)
+        return [(i, role, c == self.rows[at][2], self.meta[i]) for i, role, c in self.rows[at + 1:at + 5]]
+
+    async def _set_transcript_metadata(self, row_id, value):
+        self.meta[row_id] = value
+
+    def flagged(self) -> set:
+        return {i for i, m in self.meta.items() if "off_record" in str(m)}
+
+
+def test_the_forgotten_turn_and_zoes_reply_are_flagged_however_many_turns_share_the_word(svc, monkeypatch):
+    """250 NEWER turns share the turn's longest word; the turn was saved twice (the voice lane) and Zoe's reply restated it. All
+    three rows go off the record and no other does - not the next turn's reply either. Negative control run 2026-11-29: with
+    ``_transcript_candidates`` reading one page (the old LIMIT 200) the second save ``u2`` stays unflagged (red); with
+    ``_flag_replies`` returning 0 the reply ``a1`` stays (red); both restored."""
+    rows = [("u1", "user", SHED), ("u2", "user", SHED), ("a1", "assistant", "You hate the colour of your garden shed, noted."),
+            ("u3", "user", "what is on tomorrow"), ("a3", "assistant", "Nothing yet.")]
+    rows += [(f"n{i}", "user", f"turn {i} is about how i secretly like plums") for i in range(250)]
+    tr = _Transcript(monkeypatch, rows)
+    turn_forget.note_user_turn(UID, SHED)
+    turn_forget.note_saved(UID, SHED, "u1")
+    assert forget().startswith("Done")
+    assert tr.flagged() == {"u1", "u2", "a1"}
+
+
+def test_a_short_turn_is_flagged_by_its_id_and_a_saved_turn_that_cannot_be_flagged_is_not_confirmed(svc, monkeypatch):
+    """A turn under six characters has no words to search by: it is flagged by its saved row id. A turn KNOWN to be saved whose row
+    is not found is never "Done", and the target stays for the repeat. Negative control run 2026-11-29: without the
+    ``TranscriptNotFlagged`` raise the second forget answered "Done" (red); restored."""
+    tr = _Transcript(monkeypatch, [("u1", "user", "no jam"), ("a1", "assistant", "No jam, got it.")])
+    turn_forget.note_user_turn(UID, "no jam")
+    turn_forget.note_saved(UID, "no jam", "u1")
+    assert forget().startswith("Done") and tr.flagged() == {"u1", "a1"}
+    turn_forget.note_user_turn(UID, "no tea")
+    turn_forget.note_saved(UID, "no tea", "lost-row")
+    assert not forget().startswith("Done")
+    assert turn_forget.previous_turn(UID).text == "no tea"
+
+
+# ── the brain's own session copy: rotated by every forget entry point, not only the intents that remembered to ─────────────────────
+
+@pytest.mark.parametrize("entry", ["explained", "page", "late_retraction", "member_erase"])
+def test_every_forget_entry_point_rotates_the_brains_own_session(entry, svc):
+    """ "forget it" after an explanation, the Memories-page forget, the late retraction (``routers.chat`` calls
+    ``_execute_forget_last`` directly) and the member erase each start a fresh sidecar session. Negative control run 2026-11-29:
+    with ``forget_session.note_forget`` called only from ``intent_router.execute_intent`` (main) all four stayed on the old
+    session (red); restored."""
+    import forget_session
+    import memory_provenance as mp
+    import memory_space
+    import provenance_answers as pa
+
+    async def go():
+        ref = await svc.ingest(SHED_ROW, user_id=UID, source="turn_digest", status="approved", source_excerpt=SHED)
+        if entry == "explained":
+            await pa.forget_it(UID, mp.Explained(seq=0, row_id=ref.id, ts=0.0, text=ref.text, quote=SHED), svc=svc)
+        elif entry == "page":
+            await memory_space.forget_row(UID, ref.id, svc=svc)
+        elif entry == "late_retraction":
+            turn_forget.note_user_turn(UID, SHED)
+            await intent_router._execute_forget_last(UID)
+        else:
+            with contextlib.suppress(Exception):      # this fixture has no palace to delete from; the rotation comes first
+                await svc.delete_user(UID, actor="admin")
+
+    assert forget_session.sidecar_session(UID, "s1") == "s1"
+    run(go())
+    assert forget_session.sidecar_session(UID, "s1") != "s1"
+
+
+@pytest.mark.skip(reason="depends on #2732 (memory_space.chain_of): enable when provenance_answers.forget_it follows the supersede chain")
+def test_forget_it_after_a_correction_also_forgets_the_earlier_value(svc):
+    """PIN, not yet run: correct a fact, then "forget it" about the corrected row - the earlier value (kept as superseded history)
+    must be gone too. The Memories-page forget does this through ``memory_space.chain_of`` (#2732); the spoken path must reuse it."""
+    import memory_provenance as mp
+    import provenance_answers as pa
+
+    async def go():
+        old = await svc.ingest("User's shed is painted teal.", user_id=UID, source="voice_fact", status="approved")
+        new = await svc.review(old.id, decision="edit", edits="User's shed is painted grey.", actor=UID)
+        await pa.forget_it(UID, mp.Explained(seq=0, row_id=new.id, ts=0.0, text=new.text), svc=svc)
+        return [r.text for st in ("approved", "superseded") for r in await svc.list_by_status(user_id=UID, status=st)]
+
+    assert run(go()) == []

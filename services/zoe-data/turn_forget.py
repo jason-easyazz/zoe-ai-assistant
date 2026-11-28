@@ -66,6 +66,7 @@ class Turn:
     ts: float
     h: str
     tid: int = 0
+    mid: str = ""        # the turn's saved ``chat_messages`` row id, once that row is committed (``note_saved``); "" = not known saved
 
 
 @dataclass(frozen=True)
@@ -205,6 +206,21 @@ def note_user_turn(user_id: Optional[str], text: str, *, now: Optional[float] = 
         logger.debug("turn_forget.note_user_turn failed", exc_info=True)
 
 
+def note_saved(user_id: Optional[str], text: str, message_id: str) -> None:
+    """The noted turn's transcript row is COMMITTED under ``message_id``: a forget of that turn flags that row by id
+    (``exact_words.forget_transcript``) - not by a search for its words, which can miss - and is not confirmed unless it did.
+    The newest noted turn with those words that has no id yet. Never raises."""
+    try:
+        h = turn_hash((text or "").strip())
+        with _LOCK:
+            for turn in reversed(list(_turns.get(user_id or "") or ())):
+                if turn.h == h and turn.text:
+                    turn.mid = turn.mid or str(message_id or "")
+                    return
+    except Exception:  # noqa: BLE001
+        logger.debug("turn_forget.note_saved failed", exc_info=True)
+
+
 def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Optional[Turn]:
     """The owner's newest saved turn that is not itself a forget command (within ``TURN_TTL_S``), or None. A turn already fully
     forgotten comes back with ``text == ""`` - a second "forget that" must answer "already forgotten", never walk on to the
@@ -217,7 +233,7 @@ def previous_turn(user_id: Optional[str], *, now: Optional[float] = None) -> Opt
             return None
         if turn.text and is_forget_turn(turn.text):
             continue
-        return Turn(turn.text, turn.ts, turn.h, turn.tid)
+        return Turn(turn.text, turn.ts, turn.h, turn.tid, turn.mid)
     return None
 
 
@@ -228,7 +244,7 @@ def turns_matching(user_id: Optional[str], predicate, *, now: Optional[float] = 
         t = _now(now)
         with _LOCK:
             turns = list(_turns.get(user_id or "") or ())
-        return [Turn(x.text, x.ts, x.h, x.tid) for x in turns
+        return [Turn(x.text, x.ts, x.h, x.tid, x.mid) for x in turns
                 if x.text and t - x.ts <= TURN_TTL_S and not is_forget_turn(x.text) and predicate(x.text)]
     except Exception:  # noqa: BLE001
         return []
@@ -498,6 +514,6 @@ def reset() -> None:  # tests
 
 
 __all__ = [
-    "Turn", "note_user_turn", "previous_turn", "retract", "mark_forgotten", "capture_scope", "blocks_write",
+    "Turn", "note_user_turn", "note_saved", "previous_turn", "retract", "mark_forgotten", "capture_scope", "blocks_write",
     "rows_from_turn", "row_is_from_turn", "is_forget_turn", "unerased", "keep_unerased", "clear_unerased", "finish_parked", "reset",
 ]

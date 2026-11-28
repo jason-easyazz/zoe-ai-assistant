@@ -257,6 +257,25 @@ def test_only_an_explicit_reteach_by_a_verified_speaker_bypasses(writer, verifie
     assert mf.is_explicit_reteach(writer, user_id=USER, speaker_verified=verified) is expected
 
 
+@pytest.mark.parametrize("flag,verified,expected", [("1", True, True), ("1", None, False), ("1", False, False), ("0", None, True)])
+def test_with_the_flag_on_only_a_verified_voice_lifts_a_forget_shield_on_the_shared_panel(flag, verified, expected, monkeypatch):
+    """``ZOE_FORGET_RETEACH_VERIFIED`` on: a panel turn with no speaker verdict is anyone in the room, so its explicit teach
+    releases nothing; a verified voice does, and so does a signed-in member (not a panel turn). Off (the default): today's rule,
+    pinned above and in ``test_forget_durable_ledger``. Negative control run 2026-11-29: with ``release_unproven`` returning False
+    the flag-on ``None`` case returned True (red); restored."""
+    import contextvars
+    import panel_principal
+
+    monkeypatch.setenv("ZOE_FORGET_RETEACH_VERIFIED", flag)
+
+    def on_panel():
+        panel_principal.mark_panel_turn()
+        return mf.is_explicit_reteach("voice_fact", user_id=USER, speaker_verified=verified), mf.release_unproven(verified)
+
+    assert contextvars.copy_context().run(on_panel) == (expected, not expected)
+    assert mf.is_explicit_reteach("voice_fact", user_id=USER, speaker_verified=None) is True      # signed in, off the panel
+
+
 # ── the migration ────────────────────────────────────────────────────────────
 
 def test_migration_0038_is_schema_only_idempotent_and_reversible():

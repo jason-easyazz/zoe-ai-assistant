@@ -1413,6 +1413,56 @@ async def _names_forgotten(user_id: str, text: str, source: str) -> bool:
     return False
 
 
+def _retracted(user_id: str, excerpt: str) -> bool:
+    """Is this the capture of a turn the member took back ("forget that": ``turn_forget.blocks_write``)? The people rows, edges
+    and the dates / activities / gifts / bucket-list rows are written here in SQL, OUTSIDE ``MemoryService.ingest`` (whose wall
+    refuses the memory row), so both entry points ask before their first write. Never raises."""
+    try:
+        import turn_forget
+
+        if turn_forget.blocks_write(user_id, excerpt or ""):
+            logger.info("person_extractor: skipped - the turn was retracted (user=%s)", user_id)
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+#: the per-person tables whose rows carry the ``mem_id`` of the memory row they were written beside
+SATELLITES = ("person_activities", "person_important_dates", "person_gift_ideas", "person_bucket_list")
+
+
+async def erase_for_rows(user_id: str, row_ids, *, db=None) -> int:
+    """The row erase (``MemoryService.erase_rows``) follows each memory id into ``SATELLITES``: the activity, date, gift idea or
+    bucket-list line written beside a forgotten row goes with it. RAISES on a store failure (the erase is then not done and is
+    retried); a table that is not migrated, or a process that never had a database, holds nothing to clear. Returns rows removed."""
+    ids = [str(i) for i in dict.fromkeys(row_ids or ()) if i]
+    if not ids or not (user_id or "").strip():
+        return 0
+    from memory_forget_cascade import _store_missing, _with_db
+
+    async def go(conn) -> int:
+        n = 0
+        for table in SATELLITES:
+            try:
+                cur = await conn.execute(f"DELETE FROM {table} WHERE user_id = ? AND mem_id IN ({', '.join('?' for _ in ids)})",
+                                         (user_id, *ids))
+            except Exception as exc:  # noqa: BLE001
+                if _store_missing(exc):
+                    continue
+                raise
+            n += max(0, int(getattr(cur, "rowcount", 0) or 0))
+        await conn.commit()
+        return n
+
+    try:
+        return await _with_db(db, go)
+    except Exception as exc:  # noqa: BLE001
+        if _store_missing(exc):
+            return 0
+        raise
+
+
 async def _opted_out(user_id: str, source: str, origin: str | None = None) -> bool:
     """True when ``user_id`` opted out of automatic memory capture AND this writer is automatic (``user_prefs.MEMORY_OPT_OUT_SOURCES``).
     The people / relationship / birthday / activity / gift rows are written here BEFORE any MemoryService ingest (whose chokepoint
@@ -1455,7 +1505,7 @@ async def apply_person_fact(
         logger.info("person_extractor: skipped non-name from the model (%s)", pattern_label(fact_type))
         _count_guard_drop("non_name")
         return False
-    if await _opted_out(user_id, source, origin):
+    if await _opted_out(user_id, source, origin) or _retracted(user_id, source_excerpt or ""):
         return False
     # the value too: "Tove visits Dana every week" must not land as Tove's activity once Dana is forgotten (the excerpt it was mined
     # from is the third place the name can ride in)
@@ -1613,7 +1663,7 @@ async def process_text(
             return 0
     except Exception:  # noqa: BLE001
         pass
-    if await _opted_out(user_id, source):
+    if await _opted_out(user_id, source) or _retracted(user_id, text):
         return 0
     if await _names_forgotten(user_id, text, source):
         return 0

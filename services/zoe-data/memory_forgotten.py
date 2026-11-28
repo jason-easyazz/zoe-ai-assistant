@@ -693,10 +693,28 @@ async def ledger_pattern(user_id: str) -> "Optional[LedgerPattern]":
     return LedgerPattern(user_id, wanted) if wanted else None
 
 
+def release_unproven(speaker_verified: Optional[bool]) -> bool:
+    """``ZOE_FORGET_RETEACH_VERIFIED`` (default OFF = today's rule: any speaker the lane did not refuse). ON: a forgotten name is
+    released only by a verified speaker (``True``) or a signed-in member (no verdict, and NOT a panel turn); a turn from the shared
+    panel with no verdict - the speaker gate off or in shadow, no claim - is anyone in the room, so True (not proven). Owner rule
+    2026-10-06: only the user's own VERIFIED re-teach releases an entry. Per-call read."""
+    import typed_env
+
+    if not typed_env.flag("ZOE_FORGET_RETEACH_VERIFIED") or speaker_verified is True:
+        return False
+    try:
+        import panel_principal
+
+        return speaker_verified is False or panel_principal.in_panel_turn()
+    except Exception:  # noqa: BLE001 - cannot tell whose turn it is: not proven
+        return True
+
+
 def is_explicit_reteach(writer: str, *, user_id: str = "", speaker_verified: Optional[bool] = None) -> bool:
-    """May this write bypass the ledger? Only the person's own explicit teach (an explicit writer, in the user
-    classes) from a speaker the lane did not reject (``speaker_verified`` is not False)."""
-    if speaker_verified is False:
+    """May this write bypass the ledger (and so lift a forget shield)? Only the person's own explicit teach (an explicit writer, in
+    the user classes) from a speaker the lane did not reject (``speaker_verified`` is not False) - and, with
+    ``ZOE_FORGET_RETEACH_VERIFIED`` on, one the lane KNOWS is that person (``release_unproven``)."""
+    if speaker_verified is False or release_unproven(speaker_verified):
         return False
     w = (writer or "").strip()
     if w not in EXPLICIT_RETEACH_WRITERS:

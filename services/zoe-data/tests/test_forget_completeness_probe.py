@@ -1078,3 +1078,133 @@ def test_the_cached_night_mind_snapshot_rechecks_a_forget(monkeypatch, request):
             await probe.teardown()
     served = run(go())
     assert not _names(served, FRIEND) and _names(served, KEEP)
+
+
+# ── a forget with NO NAME: a turn, a topic, a row ────────────────────────────
+# "forget that", "forget what I said about ...", "forget it" after an explanation and the Memories-page forget write NO ledger
+# entry, so a serve wall cannot help: the derived copy itself must go (``memory_forget_cascade.forget_derived``). Each arm below
+# drives the REAL entry point; the forgotten words are the sentence each layer's FRIEND line was derived from.
+
+SAID = {
+    "portrait": f"{FRIEND} visits often and we are close",
+    "user_model_card": f"my friend {FRIEND} visits on Sundays",
+    "now_card": f"{FRIEND}'s birthday is on Sunday",
+    "open_loops": f"I need to ring {FRIEND} back about the weekend",
+    "proactive_candidates": f"{FRIEND} is visiting on Saturday",
+    "night_mind": f"{FRIEND} is moving to the coast next month and I will miss her",
+}
+PATHS = ("turn", "topic", "row_explained", "row_page")
+#: reached on that path before ``forget_derived`` existed (``provenance_answers._erase_words`` erases the night mind's words itself)
+ALREADY_REACHED = {("row_explained", "night_mind"), ("row_page", "night_mind")}
+
+
+async def _nameless_forget(path: str, said: str, svc) -> None:
+    import exact_words
+    import intent_router
+    import turn_forget
+
+    exact_words.set_backend(exact_words.MemoryBackend())
+    turn_forget.reset()
+    try:
+        if path in ("turn", "topic"):
+            turn_forget.note_user_turn(USER, said)
+            if path == "turn":
+                out = await intent_router.execute_intent(intent_router.Intent("memory_forget_last", {}), USER)
+            else:
+                import forget_topic
+                out = await forget_topic.execute(USER, FRIEND)
+            assert out.startswith("Done"), out
+            return
+        ref = await svc.ingest(f"User says {said}", user_id=USER, source="turn_digest", status="approved", source_excerpt=said)
+        if path == "row_explained":
+            import memory_provenance as mp
+            import provenance_answers as pa
+            out = await pa.forget_it(USER, mp.Explained(seq=0, row_id=ref.id, ts=0.0, text=ref.text, quote=said), svc=svc)
+            assert out.startswith("Done"), out
+        else:
+            import memory_space
+            assert await memory_space.forget_row(USER, ref.id, svc=svc) == "forgotten"
+    finally:
+        turn_forget.reset()
+        exact_words.set_backend(None)
+
+
+async def _drive_nameless(layer: str, path: str, svc, monkeypatch, request, *, control: bool) -> str:
+    probe = PROBES[layer]()
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
+    await probe.setup(monkeypatch, request)
+    try:
+        await probe.seed()
+        assert _names(await probe.served(), FRIEND), "the seed never reached the layer"
+        if control:
+            async def nothing(*_a, **_k):
+                return memory_forget_cascade.CascadeResult()
+            monkeypatch.setattr(memory_forget_cascade, "forget_derived", nothing)
+        await _nameless_forget(path, SAID[layer], svc)
+        return await probe.served()
+    finally:
+        await probe.teardown()
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("layer", sorted(SAID))
+def test_a_turn_topic_or_row_forget_leaves_no_derived_copy(layer, path, svc, monkeypatch, request):
+    """No name, no ledger entry: after the REAL entry point ran, the layer no longer serves what was derived from the forgotten
+    words, and still serves the other line. Negative control: ``test_control_without_the_derived_clear_...`` below (the same drive
+    with ``forget_derived`` stubbed out serves the line again), run red-then-green on 2026-11-29."""
+    served = run(_drive_nameless(layer, path, svc, monkeypatch, request, control=False))
+    assert not _names(served, FRIEND), f"{layer} still serves a derived copy after a {path} forget: {served!r}"
+    assert _names(served, KEEP), f"{layer} serves nothing at all after a {path} forget: {served!r}"
+
+
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("layer", sorted(SAID))
+def test_control_without_the_derived_clear_the_copy_is_still_served(layer, path, svc, monkeypatch, request):
+    """Negative control for the test above: with ``forget_derived`` switched off the probe must SEE the derived copy (it is what
+    main did before 2026-11-29). The pairs in ``ALREADY_REACHED`` had their own eraser before, so they stay clean."""
+    served = run(_drive_nameless(layer, path, svc, monkeypatch, request, control=True))
+    assert _names(served, FRIEND) is ((path, layer) not in ALREADY_REACHED), f"{layer}/{path}: {served!r}"
+
+
+def test_words_pattern_matches_a_restating_line_and_not_an_unrelated_one():
+    """Control run 2026-11-29: with ``SHARE`` set to 0 the unrelated line matched (red); restored."""
+    rx = memory_forget_cascade.WordsPattern([f"I need to ring {FRIEND} back about the weekend"])
+    assert rx.search(f"Ring {FRIEND} back about the weekend") and rx.search(f"ring {FRIEND} about weekend plans")
+    assert not rx.search(f"Return {KEEP}'s drill") and not rx.search("Book the weekend ferry") and not rx.search("")
+    assert not rx.search(f"Book the weekend ferry with {FRIEND}, pack the tent, the stove and the lantern")   # two words, a small share
+    assert not memory_forget_cascade.WordsPattern([]).search("anything at all")
+
+
+def test_a_failed_derived_clear_is_not_confirmed_and_is_finished_later_from_its_marker(svc, monkeypatch, request):
+    """A half-failed turn forget is never "Done" and never silently partial: the failed half leaves a nameless marker, and the next
+    healthy ``retry_pending`` finishes it with no name and no words. Control run 2026-11-29: with the ``_mark_pending`` call in
+    ``forget_derived`` removed, the retry finds nothing pending and the portrait stays (red); restored."""
+    import intent_router
+    import turn_forget
+
+    async def go():
+        probe = Portrait()
+        monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
+        monkeypatch.setattr(memory_forget_cascade, "RETRY_DELAY_S", 0)
+        await probe.setup(monkeypatch, request)
+        try:
+            await probe.seed()
+            await probe.db.execute("ALTER TABLE user_portraits RENAME TO moved")       # the store is unreachable ...
+            real_missing = memory_forget_cascade._store_missing
+            monkeypatch.setattr(memory_forget_cascade, "_store_missing",        # ... and THAT is a failure here
+                                lambda exc: "user_portraits" not in str(exc) and real_missing(exc))
+            turn_forget.reset()
+            turn_forget.note_user_turn(USER, SAID["portrait"])
+            out = await intent_router.execute_intent(intent_router.Intent("memory_forget_last", {}), USER)
+            assert not out.startswith("Done"), out
+            assert await mf.pending_labels(USER, memory_forget_cascade.NAMELESS) == [memory_forget_cascade.SUMMARIES_ANY]
+            await probe.db.execute("ALTER TABLE moved RENAME TO user_portraits")       # the store is back
+            monkeypatch.setattr(memory_forget_cascade, "_store_missing", real_missing)
+            await memory_forget_cascade.retry_pending(USER, db=probe.db)
+            assert await mf.pending_labels(USER, memory_forget_cascade.NAMELESS) == []
+            return await probe.served()
+        finally:
+            turn_forget.reset()
+            await probe.teardown()
+
+    assert not _names(run(go()), FRIEND)

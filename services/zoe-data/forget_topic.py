@@ -206,7 +206,7 @@ async def _erase_words(user_id: str, groups: list) -> tuple:
         turn_forget.retract(user_id, turn)
         # the saved transcript turn too, whether or not the exact-words index holds it: the nightly readers (digest, idle
         # consolidation) re-mine chat_messages long after the in-process wall has expired (RAISES: not confirmed if not flagged)
-        await exact_words.forget_transcript(user_id, turn.text)
+        await exact_words.forget_transcript(user_id, turn.text, **({"message_id": turn.mid} if turn.mid else {}))
         turn_forget.mark_forgotten(user_id, turn)
         retracted += 1
     erased = 0
@@ -333,7 +333,7 @@ async def _forget(svc: Any, user_id: str, topic: str) -> Result:
         import value_correction
 
         indexed = list(hits.values())
-        found = await exact_words.words_plan(user_id, [*said, *indexed], list(hits))
+        found = await exact_words.words_plan(user_id, [*said, *indexed], list(hits), night=True)
         found["notes"] = await conversation_notes.erase_topic(user_id, lambda text: row_matches(groups, text), plan_only=True) or ()
         found["offers"] = await _withdraw_offers(user_id, groups, said + indexed + [r.text or "" for r in rows], plan_only=True) or ()
         found["values"] = await memory_value_registry.erase_topic(
@@ -427,6 +427,16 @@ async def _forget(svc: Any, user_id: str, topic: str) -> Result:
     except Exception as exc:  # noqa: BLE001
         plan.failed()
         logger.warning("forget_topic: conversation notes erase failed (%s)", type(exc).__name__)
+        res.store_down = True
+        return res
+    # what Zoe DERIVED from those turns and rows (summaries, loops, queued lines, promises, night notes): a topic forget writes no
+    # ledger entry, so nothing walls them at serve time. Before the archive, so the member's repeat still finds the rows; a half
+    # that failed has left its own durable marker (memory_forget_cascade.forget_derived).
+    import memory_forget_cascade
+
+    if not (await memory_forget_cascade.forget_derived(user_id, turn_texts + row_texts,
+                                                       also=lambda text: row_matches(groups, text))).complete:
+        plan.failed()
         res.store_down = True
         return res
     archived: list = []

@@ -1419,6 +1419,19 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
         return []
 
 
+def _rotate_session(user_id: str) -> None:
+    """A row forget is running: the brain's own session history still holds the words, so the member's next brain turn starts a
+    fresh sidecar session (``forget_session``). In the two shared steps every row forget goes through (``_plan_forget`` before the
+    first reject, ``_erase_words``), so "forget it", the Memories page, a guardian's forget and the parked replay all rotate it -
+    not only the intents that remembered to. Never raises."""
+    try:
+        import forget_session
+
+        forget_session.note_forget(user_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     """Erase the owner's words behind an explained answer: the quoted ``exact_words`` turn (by id when known - a displayed quote can
     be shortened), every indexed turn holding those words, and flag the saved transcript turn ``off_record`` so the nightly catch-up
@@ -1427,6 +1440,7 @@ async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     import exact_words
     import os_shadow
 
+    _rotate_session(user_id)
     texts = [w for w in dict.fromkeys((exp.quote, exp.text, *extra)) if w]
     # PARK FIRST (os_shadow.plan_erase): the index turn goes by id below, and with it the only lead to the saved transcript turn - so
     # every id this erase will touch is durable before its first step; cleared when all have confirmed, else finished by the replay
@@ -1445,6 +1459,11 @@ async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     import night_mind
 
     n += await night_mind.erase_words(user_id, exp.turn_id, exp.quote, exp.text, *extra)
+    # ... and what Zoe DERIVED from them (summaries, loops, queued lines, promises): a row forget writes no ledger entry to wall those
+    import memory_forget_cascade
+
+    if not (await memory_forget_cascade.forget_derived(user_id, texts, night=False)).complete:
+        raise RuntimeError("derived copies not cleared")      # its durable marker is left inside; never confirmed here
     await plan.ok()
     return n
 
@@ -1456,6 +1475,7 @@ async def _plan_forget(user_id: str, row_ids: list, exp: "mp.Explained", *extra:
     import exact_words
     import os_shadow
 
+    _rotate_session(user_id)
     texts = [w for w in dict.fromkeys((exp.quote, exp.text, *extra)) if w]
     return await os_shadow.plan_erase(user_id, rows=row_ids, words=lambda: exact_words.words_plan(
         user_id, texts, [exp.turn_id] if exp.turn_id else (), night=True))

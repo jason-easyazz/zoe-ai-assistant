@@ -4207,6 +4207,7 @@ async def _execute_forget_last(user_id: str) -> str:
     readers). Rows from any OTHER turn are never touched; with no turn to bind to, ask which thing. Never raises."""
     import turn_forget
 
+    _note_forget_session(user_id)      # HERE, not at one caller: the late retraction (routers.chat) runs this too
     turn = turn_forget.previous_turn(user_id)
     if turn is None:
         logger.info("memory_forget_last: user=%s no previous turn - asking", user_id)
@@ -4230,7 +4231,9 @@ async def _execute_forget_last(user_id: str) -> str:
             import conversation_notes
             import memory_value_registry
 
-            found = await _xw_plan.words_plan(user_id, [text])
+            found = await _xw_plan.words_plan(user_id, [text], night=True)
+            if turn.mid:      # the saved turn's own row, by id: a search for its words can miss it
+                found["messages"] = list(dict.fromkeys([*found.get("messages", ()), turn.mid]))
             found["notes"] = await conversation_notes.erase_for_text(user_id, text, at=ts, plan_only=True) or ()
             found["values"] = await memory_value_registry.erase_for_turn(user_id, text, row_ids=[r.id for r in rows], plan_only=True) or ()
             return found
@@ -4306,9 +4309,10 @@ async def _execute_forget_last(user_id: str) -> str:
     try:
         import exact_words
         await exact_words.erase_text(user_id, text)
-        await exact_words.forget_transcript(user_id, text)
+        await exact_words.forget_transcript(user_id, text, **({"message_id": turn.mid} if turn.mid else {}))
     except Exception as exc:  # noqa: BLE001
         plan.failed()
+        failed += 1       # the words (or the saved turn's flag) did not go: never "Done", and the target stays for the repeat
         logger.warning("memory_forget_last: words erase failed (%s)", type(exc).__name__)
         import os_shadow
         await exact_words.park_transcript(user_id, text, exc)      # the saved turn's flag, by id, for the shadow's replay (unconfirmed only)
@@ -4333,6 +4337,15 @@ async def _execute_forget_last(user_id: str) -> str:
     except Exception as exc:  # noqa: BLE001 - not erased: the reply below says so and "forget that" again finishes it
         plan.failed()
         logger.warning("memory_forget_last: value registry erase failed (%s)", type(exc).__name__)
+        failed += 1
+    try:    # what Zoe DERIVED from the turn (summaries, loops, queued lines, promises, night notes): no ledger entry walls those
+        import memory_forget_cascade
+        if not (await memory_forget_cascade.forget_derived(user_id, [text, *(r.text or "" for r in gone)])).complete:
+            plan.failed()
+            failed += 1       # its durable marker is left inside; the reply below says it is not finished
+    except Exception as exc:  # noqa: BLE001
+        plan.failed()
+        logger.warning("memory_forget_last: derived copies not cleared (%s)", type(exc).__name__)
         failed += 1
     logger.info("memory_forget_last: user=%s rows=%d failed=%d", user_id, len(gone), failed)
     if failed:
@@ -4516,7 +4529,6 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
     # capture runs minutes behind a chat, so the newest write is usually another turn's (QA round 3b, 2026-11-07: a
     # "forget that" after a remark about the kitchen erased an unrelated, important row). No turn to bind to -> ask.
     if intent.name == "memory_forget_last":
-        _note_forget_session(user_id)
         return await _execute_forget_last(user_id)
 
     if intent.name == "memory_forget_entity" and intent.slots.get("topic"):
