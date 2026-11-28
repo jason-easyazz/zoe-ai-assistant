@@ -12,6 +12,7 @@ Neutral synthetic fixtures, fake Chroma (``ci_safe``).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 
 import pytest
@@ -270,3 +271,93 @@ def test_turn_notes_keep_no_words_once_forgotten(svc):
     with turn_forget._LOCK:
         held = [t.text for t in turn_forget._turns[UID]]
     assert held == [""], "the retracted turn's words stayed in the notes"
+
+
+# ── the people tables are part of the capture: a retracted turn writes none of them, and an erased row takes its lines along ──
+
+PEOPLE_TURN = "Mira is Tobin's sister and Mira loves sailing"
+_SATELLITES = ("person_activities", "person_important_dates", "person_gift_ideas", "person_bucket_list")
+
+
+async def _people_db():
+    from test_memory_authority_people import _db_with_0037
+
+    db = await _db_with_0037()
+    await db.execute("ALTER TABLE person_important_dates ADD COLUMN mem_id TEXT")      # the helper's table predates the column
+    for table in _SATELLITES:
+        await db.execute(f"CREATE TABLE IF NOT EXISTS {table} (id TEXT, person_id TEXT, user_id TEXT, activity_type TEXT, description TEXT, "
+                         "source TEXT, venue TEXT, session_id TEXT, label TEXT, date_type TEXT, month INTEGER, day INTEGER, "
+                         "year INTEGER, status TEXT, mem_id TEXT)")
+    await db.commit()
+    return db
+
+
+async def _counts(db) -> dict:
+    out = {}
+    for table in ("people", "person_relationships", *_SATELLITES):
+        async with db.execute(f"SELECT count(*) FROM {table}") as cur:
+            out[table] = (await cur.fetchone())[0]
+    return out
+
+
+def _person_pass(retracted: bool) -> dict:
+    """The capture's two person passes for PEOPLE_TURN (the regex pass, then the model's structured fact), inside its scope."""
+    import person_extractor
+
+    async def go():
+        db = await _people_db()
+        try:
+            turn_forget.reset()
+            turn_forget.note_user_turn(UID, PEOPLE_TURN)
+            if retracted:
+                turn_forget.retract(UID, turn_forget.previous_turn(UID))
+            with turn_forget.capture_scope(UID, PEOPLE_TURN):
+                await person_extractor.process_text(PEOPLE_TURN, user_id=UID, db=db)
+                await person_extractor.apply_person_fact("Mira", "preference", "Mira loves sailing", user_id=UID,
+                                                         source="person_extractor_llm", db=db, source_excerpt=PEOPLE_TURN)
+            return await _counts(db)
+        finally:
+            await db.close()
+    return run(go())
+
+
+def test_a_retracted_turns_person_pass_writes_no_person_no_edge_and_no_satellite_row(svc):
+    """ "forget that", then the turn's capture lands late: nothing reaches the people graph or its satellite tables. The same pass
+    for a turn that was NOT retracted writes all three (the instrument sees a write). Negative control run 2026-11-29: with
+    ``person_extractor._retracted`` returning False the retracted pass left people, an edge and an activity (red); restored."""
+    wrote = _person_pass(retracted=False)
+    assert wrote["people"] and wrote["person_relationships"] and wrote["person_activities"], wrote
+    assert not any(_person_pass(retracted=True).values())
+
+
+def test_erasing_a_row_takes_the_person_lines_written_beside_it(svc, monkeypatch):
+    """``erase_rows`` follows the memory id into the satellite tables (another row's line, and another member's, stay). Negative
+    control run 2026-11-29: with the ``person_extractor.erase_for_rows`` call removed from ``erase_rows`` all three lines stayed
+    (red); restored."""
+    import db_pool
+
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
+
+    async def go():
+        db = await _people_db()
+
+        @contextlib.asynccontextmanager
+        async def ctx():
+            yield db
+        monkeypatch.setattr(db_pool, "get_db_ctx", ctx)
+        try:
+            gone = await svc.ingest("Mira loves sailing", user_id=UID, source="voice_fact", status="approved")
+            for table, user, mem in (("person_activities", UID, gone.id), ("person_gift_ideas", UID, gone.id),
+                                     ("person_bucket_list", UID, "another-row"), ("person_important_dates", OTHER, gone.id)):
+                await db.execute(f"INSERT INTO {table} (id, user_id, mem_id) VALUES (?, ?, ?)", (table, user, mem))
+            await db.commit()
+            with contextlib.suppress(memory_service.MemoryServiceError):   # no audit store in this fixture: the lines go FIRST
+                await svc.erase_rows(UID, [gone.id], actor=UID)
+            return await _counts(db)
+        finally:
+            await db.close()
+
+    left = run(go())
+    assert (left["person_activities"], left["person_gift_ideas"]) == (0, 0), left
+    assert (left["person_bucket_list"], left["person_important_dates"]) == (1, 1), left
+

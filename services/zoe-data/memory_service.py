@@ -4626,6 +4626,9 @@ class MemoryService:
                 # via omi_review_apply.unwrite) says so - the gate is not reentrant, and taking it again here would hang that forget
                 import memory_value_registry
                 await memory_value_registry.erase_for_rows(user_id, want, gate_held=gate_held)
+                # ... and the per-person lines written beside these rows (activities, dates, gift ideas, bucket list: by mem_id)
+                import person_extractor
+                await person_extractor.erase_for_rows(user_id, want)
             except Exception as exc:
                 raise MemoryServiceError(f"erase_rows failed: {exc}") from exc
         lock = contextlib.nullcontext() if lock_held else self._user_locks.setdefault(user_id, asyncio.Lock())
