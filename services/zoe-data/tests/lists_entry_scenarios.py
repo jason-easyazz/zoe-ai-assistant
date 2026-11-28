@@ -411,8 +411,12 @@ def _set(obj, name, value) -> None:
 
 def _restore() -> None:
     while _UNDO:
-        obj, name, value = _UNDO.pop()
-        setattr(obj, name, value)
+        obj, attr, value = _UNDO.pop()
+        if attr == "__restore__":
+            obj.clear()
+            obj.update(value)
+        else:
+            setattr(obj, attr, value)
 
 
 def _wire(log, store):
@@ -593,7 +597,11 @@ def run_one(name: str) -> dict:
     call = scenarios()[name]
     log: list = []
     store = Store(log)
-    rest = _wire(log, store)
+    try:
+        rest = _wire(log, store)
+    except BaseException:      # a wiring that failed part-way: what it had already replaced is put back before the error leaves
+        _restore()
+        raise
     try:
         result = asyncio.run(call(rest, store))
         log.append(["returned", _mask(json.loads(json.dumps(result, default=str)))])
@@ -605,13 +613,7 @@ def run_one(name: str) -> dict:
         detail = _mask(str(exc.detail)) if hasattr(exc, "detail") else type(exc).__name__
         log.append(["raised", getattr(exc, "status_code", None), detail])
     finally:
-        while _UNDO:
-            obj, attr, value = _UNDO.pop()
-            if attr == "__restore__":
-                obj.clear()
-                obj.update(value)
-            else:
-                setattr(obj, attr, value)
+        _restore()
     ids: dict = {}
     log = _number(json.loads(json.dumps(log, default=str)), ids)
     unapplied = _number(store.unapplied, ids)
