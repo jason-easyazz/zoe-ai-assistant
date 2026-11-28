@@ -54,6 +54,7 @@ def door(monkeypatch):
     monkeypatch.setattr(os_shadow, "OP_TIMEOUT_S", 0.3)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
+    assert os_shadow.start_doors()                 # as main's lifespan does at start-up: the door's worker runs before any change
     yield k
     scenarios._restore()
     os_shadow._reset_for_tests()
@@ -105,6 +106,8 @@ def test_any_other_flag_value_is_main_exactly_for_every_entry_point(door, monkey
         monkeypatch.delenv("ZOE_OS_ALARMS")
     else:
         monkeypatch.setenv("ZOE_OS_ALARMS", value)
+    os_shadow._reset_for_tests()                   # the fixture started the door with the flag on; start up again with it off
+    assert os_shadow.start_doors() is False         # start-up with every door off starts nothing (as on main)
     for name in ("ask_door", "record_door", "report_door", "door_unchecked", "stamp_snapshot"):
         monkeypatch.setattr(os_shadow, name, never)
     assert scenarios.run_all() == ON_MAIN
@@ -728,30 +731,47 @@ def test_the_silencing_writers_never_await_the_kernel_and_the_asking_ones_ask_be
 
 # ---- round 5 (#2689) -------------------------------------------------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_telling_the_kernel_never_starts_a_thread_in_the_step_that_silences(door, monkeypatch):
-    """``record_door`` started the door's worker thread itself when it was not running; ``Thread.start()`` waits for the new
-    thread to begin, and the alarm writers call it BEFORE the listener that stops the clock-radio music. On the service's
-    loop the start is handed to the loop's next turn: nothing is started until the caller's own step has ended, and the told
-    change is still recorded. Control run: with ``_start_door_after_this_step`` calling ``start()`` at once, the thread is
-    started before ``record_door`` returns and the first assertion fails."""
+async def test_telling_the_kernel_never_starts_a_thread_on_the_loop(door, monkeypatch, caplog):
+    """``record_door`` handed a ``Thread.start()`` to the loop's next turn when the door's worker was not running, and that turn
+    could come before the listener that stops the clock-radio music. The worker now starts at start-up (``start_doors``, from
+    main's lifespan); a told change that finds it down is dropped and counted (``not_checked reason=worker``), and no thread is
+    started on the loop then or on its next turns. The next ASKED change brings it back, in a thread. Control run: restore
+    ``_start_door_after_this_step()`` in ``record_door`` (or call ``_ensure_door`` there) and a thread start is seen on the loop."""
     import threading
 
-    order: list = []
+    os_shadow._reset_for_tests()                                # the worker is down (it died, or start-up could not start it)
+    loop_thread = threading.get_ident()
+    on_loop: list = []
     real = threading.Thread.start
 
     def start(self):
-        if self.name == "os-door-start":
-            order.append("thread started")
+        if threading.get_ident() == loop_thread:
+            on_loop.append(self.name)
         return real(self)
 
     monkeypatch.setattr(threading.Thread, "start", start)
-    assert os_shadow._door_worker is None
+    caplog.set_level(logging.INFO, logger=os_shadow.logger.name)
     os_shadow.record_door("alarms", "alarm.stop", ANN, target="a00000000001", owner=ANN)
-    order.append("the stop went on")                       # what the alarm writer does next: ``_emit`` -> the music stops
-    assert order == ["the stop went on"]
-    await asyncio.sleep(0)
-    assert order == ["the stop went on", "thread started"]
+    for _ in range(5):
+        await asyncio.sleep(0)                                  # the loop's next turns: still nothing started
+    assert on_loop == [] and os_shadow._door_worker is None
+    assert os_shadow.door_counters().get(os_shadow.NOT_CHECKED) == 1
+    assert any("verb=alarm.stop decision=not_checked reason=worker" in line for line in _lines(caplog))
+    time.sleep(0.2)
+    assert door.ops("door_ask") == []                           # dropped: the change itself already stood
+    assert os_shadow.start_doors()                              # start-up (or the next asked change) revives it, off the loop
+    os_shadow.record_door("alarms", "alarm.stop", ANN, target="a00000000001", owner=ANN)
     assert [x["verb"] for x in _wait(door, "door_ask", 1)] == ["alarm.stop"]
+
+
+def test_main_starts_the_door_at_start_up_in_a_thread():
+    """main's lifespan starts the door's worker once, through ``asyncio.to_thread(os_shadow.start_doors)`` (never on the loop
+    itself), so ``record_door`` never has a thread to start. Control run: delete that call from ``main.lifespan`` and this fails."""
+    tree = ast.parse((Path(__file__).parents[1] / "main.py").read_text("utf-8"))
+    life = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "lifespan")
+    calls = [n for n in ast.walk(life) if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "to_thread"]
+    assert any(isinstance(c.args[0], ast.Attribute) and c.args[0].attr == "start_doors"
+               and getattr(c.args[0].value, "id", "") == "os_shadow" for c in calls if c.args)
 
 
 @pytest.mark.parametrize("change, status", [({"repeat": "once", "once_date": "2020-01-01"}, 400)])
