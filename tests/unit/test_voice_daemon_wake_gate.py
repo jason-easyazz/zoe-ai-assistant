@@ -176,14 +176,23 @@ def test_unreadable_levels_never_block_a_wake(daemon, monkeypatch, caplog):
     assert "gate=pass" in _fire_lines(caplog)[0]
 
 
-def test_flags_default_on_and_parse(monkeypatch):
-    for name, value, expect in (("WAKE_ENERGY_GATE", None, True), ("WAKE_ENERGY_GATE", "0", False),
-                                ("WAKE_SILENT_DROP", None, True), ("WAKE_SILENT_DROP", "false", False)):
+def test_flags_default_off_and_parse(monkeypatch):
+    """The gate DEFAULTS OFF (six unlabelled quiet wakes are unreviewed; the owner turns it on). Negative control: set
+    the WAKE_ENERGY_GATE default back to "true" -> the first row fails."""
+    for name, value, expect in (("WAKE_ENERGY_GATE", None, False), ("WAKE_ENERGY_GATE", "1", True),
+                                ("WAKE_ENERGY_GATE", "0", False),
+                                ("WAKE_SILENT_DROP", None, False), ("WAKE_SILENT_DROP", "true", True),
+                                ("WAKE_SILENT_DROP", "false", False)):
         monkeypatch.delenv("WAKE_ENERGY_GATE", raising=False)
         monkeypatch.delenv("WAKE_SILENT_DROP", raising=False)
         if value is not None:
             monkeypatch.setenv(name, value)
         assert getattr(_load("zoe_voice_daemon_wake_gate_flags"), name) is expect
+    monkeypatch.delenv("WAKE_ENERGY_GATE", raising=False)
+    monkeypatch.delenv("WAKE_SILENT_DROP", raising=False)
+    monkeypatch.setenv("WAKE_ENERGY_GATE", "1")
+    assert _load("zoe_voice_daemon_wake_gate_dep").WAKE_SILENT_DROP is True     # silent drop follows an ON gate
+    monkeypatch.delenv("WAKE_ENERGY_GATE", raising=False)
     monkeypatch.setenv("WAKE_ENERGY_FLOOR", "nan")
     assert _load("zoe_voice_daemon_wake_gate_floor").WAKE_ENERGY_FLOOR == 550.0
 
@@ -216,13 +225,13 @@ def test_main_loop_gates_the_wake_word_and_not_the_orb_tap():
     assert _gated(source)
     assert "on_wake" in branches["orb_tap"] and "_wake_fire_allowed" not in branches["orb_tap"]
     # a blocked wake must not start the minimum interval between wakes
-    block = source[source.index("if not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):"):]
+    block = source[source.index("if WAKE_ENERGY_GATE and not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):"):]
     assert block.index("continue") < block.index("_last_wake_at = now")
 
 
 def test_removing_the_gate_call_is_seen():
     source = DAEMON.read_text()
-    call = ("                if not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):\n"
+    call = ("                if WAKE_ENERGY_GATE and not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):\n"
             "                    _keep_blocked_wake(_WAKE_GATE_RING)\n                    continue\n")
     assert source.count(call) == 1
     assert not _gated(source.replace(call, ""))
@@ -325,7 +334,7 @@ def test_the_audio_loop_side_only_enqueues_and_a_full_queue_drops_without_blocki
     monkeypatch.setattr(daemon, "_BLOCKED_WAKE_QUEUE", q)
     monkeypatch.setattr(daemon, "WAKE_GATE_KEEP", 50)
     started = []
-    monkeypatch.setattr(daemon, "_ensure_blocked_wake_writer", lambda: started.append(1))
+    monkeypatch.setattr(daemon, "_ensure_blocked_wake_writer", lambda: started.append(1))   # must never be called here
     trap = _NoFiles()
     for mod, name in ((builtins, "open"), (daemon.os, "open"), (daemon.os, "makedirs"), (daemon.os, "listdir"),
                       (daemon.os, "unlink"), (daemon.wave, "open")):
@@ -337,7 +346,7 @@ def test_the_audio_loop_side_only_enqueues_and_a_full_queue_drops_without_blocki
     assert daemon._keep_blocked_wake(window) is False           # full: dropped, not waited on
     assert _t.monotonic() - t0 < 0.05
     monkeypatch.undo()
-    assert q.qsize() == 2 and len(started) == 2
+    assert q.qsize() == 2 and started == []   # no thread start on the mic loop
     assert q.get_nowait() == b"".join(window[-20:])
 
 
@@ -362,7 +371,7 @@ def test_the_gate_ring_is_independent_of_the_preroll():
     import re
     source = DAEMON.read_text()
     loop = source[source.index("audio_chunk = stream.read(CHUNK_SIZE"):]
-    gate_src = re.search(r"if not _wake_fire_allowed\((\w+),", loop).group(1)
+    gate_src = re.search(r"if WAKE_ENERGY_GATE and not _wake_fire_allowed\((\w+),", loop).group(1)
     import os
     old = os.environ.get("PREROLL_CHUNKS")
     os.environ["PREROLL_CHUNKS"] = "4"
@@ -396,8 +405,7 @@ def test_gate_off_alone_restores_mains_behaviour(monkeypatch, caplog):
     d = _load("zoe_voice_daemon_wake_gate_off")
     assert d.WAKE_ENERGY_GATE is False and d.WAKE_SILENT_DROP is False
     caplog.set_level(logging.INFO)
-    assert d._wake_fire_allowed(_chunks(_noise(30.0)), 0.6, 0.7) is True
-    assert d._wake_window_quiet is True
+    assert d._wake_window_quiet is False   # the main loop never measures with the gate off
     seen = _run_wake_turn(d, monkeypatch, wake_stream=_Stream())
     assert seen == {"wake_turn": True, "prompt_on_empty": True}
     for fn in (d._do_single_turn, d._do_single_turn_stream):
@@ -408,5 +416,52 @@ def test_gate_off_alone_restores_mains_behaviour(monkeypatch, caplog):
 def test_the_main_loop_keeps_only_blocked_wakes():
     """Negative control run: the _keep_blocked_wake call deleted from main() -> this and the call-site test failed."""
     source = DAEMON.read_text()
-    block = source[source.index("if not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):"):]
+    block = source[source.index("if WAKE_ENERGY_GATE and not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):"):]
     assert block.index("_keep_blocked_wake(_WAKE_GATE_RING)") < block.index("continue") < block.index("on_wake()")
+
+
+# ── gate off runs none of the gate's work; the writer starts once at daemon start ──
+
+def _main_fn(source: str):
+    return next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "main")
+
+
+def _guards(source: str) -> dict:
+    """For each gate-side statement in main(), the unparsed test of the `if` that directly guards it (None = unguarded)."""
+    out: dict = {}
+    for node in ast.walk(_main_fn(source)):
+        if isinstance(node, ast.If):
+            for stmt in node.body:
+                text = ast.unparse(stmt)
+                for key in ("_WAKE_GATE_RING.append", "_WAKE_GATE_RING.clear", "_ensure_blocked_wake_writer"):
+                    if text.startswith(key):
+                        out[key] = ast.unparse(node.test)
+    return out
+
+
+def test_gate_off_skips_the_ring_the_levels_and_the_thread():
+    """With WAKE_ENERGY_GATE off the mic loop must not append to the ring, call _wake_fire_allowed (level maths + log)
+    or clear the ring, and main() must not start the writer thread: each is guarded by the flag. Negative control run:
+    the `if WAKE_ENERGY_GATE:` guard around the ring append removed -> this test failed."""
+    source = DAEMON.read_text()
+    guards = _guards(source)
+    assert guards["_WAKE_GATE_RING.append"] == "WAKE_ENERGY_GATE"
+    assert guards["_WAKE_GATE_RING.clear"] == "WAKE_ENERGY_GATE"
+    assert guards["_ensure_blocked_wake_writer"].startswith("WAKE_ENERGY_GATE and")
+    wake_if = next(n for n in ast.walk(_main_fn(source)) if isinstance(n, ast.If)
+                   and ast.unparse(n.test) == "wake_hits >= WAKE_CONFIRM_COUNT")
+    gate_if = next(n for n in ast.walk(wake_if) if isinstance(n, ast.If) and "_wake_fire_allowed" in ast.unparse(n.test))
+    assert isinstance(gate_if.test, ast.BoolOp) and ast.unparse(gate_if.test.values[0]) == "WAKE_ENERGY_GATE"
+    # control: the same checks fail on a source with the ring guard stripped
+    stripped = source.replace("            if WAKE_ENERGY_GATE:\n                _WAKE_GATE_RING.append(audio_chunk)\n",
+                              "            _WAKE_GATE_RING.append(audio_chunk)\n")
+    assert stripped != source and "_WAKE_GATE_RING.append" not in _guards(stripped)
+
+
+def test_the_blocked_wake_writer_is_started_at_daemon_start_not_on_the_mic_loop():
+    """_keep_blocked_wake (mic loop) never references the thread starter; main() starts it once. Negative control run:
+    `_ensure_blocked_wake_writer()` put back inside _keep_blocked_wake -> this test failed."""
+    source = DAEMON.read_text()
+    keep = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "_keep_blocked_wake")
+    assert "_ensure_blocked_wake_writer" not in ast.unparse(keep)
+    assert "_ensure_blocked_wake_writer" in ast.unparse(_main_fn(source))

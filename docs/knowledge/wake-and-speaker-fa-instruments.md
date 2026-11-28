@@ -185,11 +185,11 @@ looks enough like the phrase to the model. Which physical sound it is has not be
 
 | setting | default | does |
 |---|---|---|
-| (none) | always on, even with the gate off (log only) | every confirmed wake logs `WAKE_FIRE score= score_max= peak= rms= loud_rms= floor= quiet= gate=` |
-| `WAKE_ENERGY_GATE` | on | a wake whose `loud_rms` (loudest 80 ms chunk of the last 1.6 s, int16 RMS, mean removed) is under the floor goes no further: `gate=block`, no screen, no recording, no sound. Orb taps are never gated. A blocked wake does not start the 5 s minimum interval |
+| (none) | only with the gate on (gate off runs none of this code) | every confirmed wake logs `WAKE_FIRE score= score_max= peak= rms= loud_rms= floor= quiet= gate=` |
+| `WAKE_ENERGY_GATE` | OFF (owner turns it on after labelling the six quiet wakes below) | a wake whose `loud_rms` (loudest 80 ms chunk of the last 1.6 s, int16 RMS, mean removed) is under the floor goes no further: `gate=block`, no screen, no recording, no sound. Orb taps are never gated. A blocked wake does not start the 5 s minimum interval |
 | `WAKE_ENERGY_FLOOR` | 550 | the floor |
-| `WAKE_SILENT_DROP` | = the gate | defaults to `WAKE_ENERGY_GATE`, so `WAKE_ENERGY_GATE=0` alone is main's behaviour (every wake runs, the retry chime plays). Set to 1 with the gate off for a softer mode: a quiet-window wake runs its turn, but an empty transcript plays no retry chime and logs `false_wake:` (the clip is uploaded and kept as before) |
-| `WAKE_GATE_KEEP` / `WAKE_GATE_KEEP_DIR` | 50 / `~/.zoe-voice/false-wakes` | a blocked wake's 1.6 s window is kept on the panel only (never uploaded), newest 50, mode 600, so the floor can be re-checked; 0 keeps nothing; written by a background thread through a 4-deep queue (a full queue drops the evidence, the mic loop never touches the disk) |
+| `WAKE_SILENT_DROP` | = the gate | defaults to `WAKE_ENERGY_GATE`, so `WAKE_ENERGY_GATE=0` alone is main's behaviour (every wake runs, the retry chime plays). It only does anything with the gate on (the gate off measures nothing, so there is no softer mode) |
+| `WAKE_GATE_KEEP` / `WAKE_GATE_KEEP_DIR` | 50 / `~/.zoe-voice/false-wakes` | a blocked wake's 1.6 s window is kept on the panel only (never uploaded), newest 50, mode 600, so the floor can be re-checked; 0 keeps nothing; written by a background thread (started once at daemon start, gate on only) through a 4-deep queue (a full queue drops the evidence, the mic loop never touches the disk) |
 
 **The gate's window.** The gate reads its own ring of the last 20 chunks (1.6 s), never the pre-roll, so a smaller `PREROLL_CHUNKS` cannot drop the loud part of a wake before the gate decides; the ring is cleared after a wake goes ahead.
 
@@ -201,7 +201,7 @@ television or speech at 600-3600 and are out of an energy gate's reach.
 
 **What the margin does not cover.** Only those 49 are labelled real, 9 of them since the speakerphone moved
 (quietest 2196). Over every heard wake-word turn since 2026-07-16 (336, unlabelled: real wakes, television and
-bystanders together) 6 are under 550 (lowest 81) and 16 under 800. Before switching the gate on for good, label those
+bystanders together) 6 are under 550 (lowest 81) and 16 under 800. The gate is therefore OFF by default; before switching it on, label those
 6 (`measure_wake.py gate --wakes-since 2026-07-16 --json ...` lists them): any real one among them means the floor is
 too high.
 

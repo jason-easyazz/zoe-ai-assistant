@@ -581,7 +581,7 @@ WAKE_CONFIRM_WINDOW_S = float(os.environ.get("WAKE_CONFIRM_WINDOW_S", "0.8"))
 # The wake model sometimes confirms on a room where nothing was said (measured on the panel's saved
 # wake recordings: the 1.6 s it had just scored held nothing above the room's noise floor). Each such
 # wake lit the screen, recorded 4.6 s of silence and played the retry chime. Three parts:
-#   1. WAKE_FIRE (always on, log-only): the score at the fire, the highest score of the confirming
+#   1. WAKE_FIRE (only with the gate on; gate off runs none of this code): the score at the fire, the highest score of the confirming
 #      chunks, and the level of the audio the detector just scored (peak, RMS, loudest 80 ms chunk).
 #   2. WAKE_ENERGY_GATE: the wake goes ahead only when the LOUDEST 80 ms chunk of that audio is at
 #      or above WAKE_ENERGY_FLOOR (int16 RMS, mean removed). A blocked wake logs its WAKE_FIRE
@@ -590,11 +590,13 @@ WAKE_CONFIRM_WINDOW_S = float(os.environ.get("WAKE_CONFIRM_WINDOW_S", "0.8"))
 #   3. WAKE_SILENT_DROP: a wake whose scored audio was that quiet and that still runs its turn (only possible
 #      with the gate off) plays NO retry chime on an empty transcript (logged as false_wake). It DEFAULTS TO
 #      THE GATE'S VALUE, so WAKE_ENERGY_GATE=0 alone gives main's behaviour back: every wake runs and the
-#      retry chime plays as before. Only WAKE_FIRE stays on with the gate off (a log line, nothing audible).
+#      retry chime plays as before. With the gate off NONE of it runs: no ring, no level maths, no log line, no thread.
+#      The gate DEFAULTS OFF until the six unlabelled quiet wakes (docs/knowledge/wake-and-speaker-fa-instruments.md)
+#      are labelled; the owner turns it on with WAKE_ENERGY_GATE=1. WAKE_SILENT_DROP needs the gate on to do anything.
 #   The gate reads its own 20-chunk ring (_WAKE_GATE_RING), never the pre-roll, so PREROLL_CHUNKS cannot shrink
 #   the window it decides on; a blocked wake's evidence is written off the audio loop (_BLOCKED_WAKE_QUEUE).
 # Unprefixed names, like WAKE_CHIME_ON_WAKE: they are panel-only settings read from .env.voice.
-WAKE_ENERGY_GATE = os.environ.get("WAKE_ENERGY_GATE", "true").strip().lower() in ("1", "true", "yes", "on")
+WAKE_ENERGY_GATE = os.environ.get("WAKE_ENERGY_GATE", "false").strip().lower() in ("1", "true", "yes", "on")
 WAKE_ENERGY_FLOOR = max(0.0, _float_env("WAKE_ENERGY_FLOOR", 550.0))
 WAKE_SILENT_DROP = os.environ.get("WAKE_SILENT_DROP", "true" if WAKE_ENERGY_GATE else "false").strip().lower() in (
     "1", "true", "yes", "on")
@@ -1209,8 +1211,7 @@ def _keep_blocked_wake(chunks) -> bool:
     except _queue_module.Full:
         log.debug("blocked wake evidence dropped: writer queue full")
         return False
-    _ensure_blocked_wake_writer()
-    return True
+    return True   # the writer thread is started once at daemon start (main), never here on the mic loop
 
 
 # ── Silero VAD loader (lazy) ─────────────────────────────────────────────────
@@ -6131,6 +6132,8 @@ def main():
              _CODE_SHA256[:12] or "?")
     _HTTP_SESSION = _make_http_session()
     _start_health_server()
+    if WAKE_ENERGY_GATE and WAKE_GATE_KEEP > 0:
+        _ensure_blocked_wake_writer()   # once, here: the mic loop never starts a thread
     try:
         from openwakeword.model import Model as OWWModel
     except ImportError:
@@ -6354,7 +6357,8 @@ def main():
 
             audio_chunk = stream.read(CHUNK_SIZE, exception_on_overflow=False)
             _PREROLL.append(audio_chunk)
-            _WAKE_GATE_RING.append(audio_chunk)
+            if WAKE_ENERGY_GATE:
+                _WAKE_GATE_RING.append(audio_chunk)
             # OpenWakeWord expects int16 PCM at 16 kHz (not float32 [-1,1] — that yields ~0 scores forever).
             audio_pcm = np.frombuffer(audio_chunk, dtype=np.int16)
 
@@ -6422,11 +6426,12 @@ def main():
                 # Energy gate: a wake the model confirmed on a silent room stops here (one WAKE_FIRE
                 # line, nothing else). It does not start the minimum interval, so a real wake a
                 # moment later is not refused for following a blocked one.
-                if not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):
+                if WAKE_ENERGY_GATE and not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):
                     _keep_blocked_wake(_WAKE_GATE_RING)
                     continue
                 _last_wake_at = now
-                _WAKE_GATE_RING.clear()   # the next gate decision never reads this wake's audio
+                if WAKE_ENERGY_GATE:
+                    _WAKE_GATE_RING.clear()   # the next gate decision never reads this wake's audio
                 # Keep the wake stream OPEN and record the command straight from it.
                 # Closing it here (then chiming, then opening a fresh stream) left a
                 # several-hundred-ms hole in which the user was already speaking, so
