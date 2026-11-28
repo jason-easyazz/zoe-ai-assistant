@@ -304,7 +304,7 @@ TEA_3 = "I drink mint tea every afternoon."
 
 def test_correct_then_forget_takes_the_earlier_version(svc, monkeypatch):
     """The REAL routes: correct a fact, forget the corrected one -> the old value is rejected and never 'let go'.
-    Control run: the ``_forget_chain`` call in ``forget_row`` removed -> red (the old value stayed superseded and showed)."""
+    Control run: the ``_reject_versions`` call in ``forget_row`` removed -> red (the old value stayed superseded and showed)."""
     _forget_env(monkeypatch)
     put(svc, TEA_1)
     old = row_id(svc, ME, "milky")

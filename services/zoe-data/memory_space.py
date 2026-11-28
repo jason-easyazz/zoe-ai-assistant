@@ -493,7 +493,7 @@ async def chain_of(user_id: str, ref: Any, *, svc: Any) -> list:
     return [r for rid, r in seen.items() if rid != ref.id]
 
 
-async def _forget_chain(user_id: str, chain: list, svc: Any, *, actor: str, note: str, origin: Optional[str] = None) -> list:
+async def _reject_versions(user_id: str, chain: list, svc: Any, *, actor: str, note: str, origin: Optional[str] = None) -> list:
     """Reject every chain row not already rejected; their ids. RAISES when one is refused (the retry finishes it)."""
     gone = []
     for row in chain:
@@ -545,7 +545,7 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
             raise RuntimeError("memory store refused a twin's forget")
         gone.append(tw.id)
     chain_new = sum(1 for c in chain if str((c.metadata or {}).get("status") or "").lower() != "rejected")
-    gone.extend(await _forget_chain(user_id, chain, svc, actor=user_id, note="forget_memory_space"))
+    gone.extend(await _reject_versions(user_id, chain, svc, actor=user_id, note="forget_memory_space"))
     physical = False
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
@@ -617,7 +617,7 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
         if await svc.review(row.id, decision="reject", actor=actor, origin="admin", note="guardian_forget") is None:
             raise RuntimeError("memory store refused the guardian's forget")
         gone.append(row.id)
-    gone.extend(await _forget_chain(owner, chain, svc, actor=actor, note="guardian_forget", origin="admin"))
+    gone.extend(await _reject_versions(owner, chain, svc, actor=actor, note="guardian_forget", origin="admin"))
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
 
