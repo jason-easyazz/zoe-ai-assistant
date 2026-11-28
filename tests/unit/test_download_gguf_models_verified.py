@@ -67,7 +67,8 @@ def env(tmp_path):
         ]}, indent=2))
     write_lock()
     e = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", FAKE_SERVER=str(server), FAKE_LOG=str(tmp_path / "log"),
-             FAKE_FREE_KB="1257000000"  # ~1.2 TB: bytes*1024 prints in scientific notation unless formatted as an integer, ZOE_MODELS_LOCK=str(lock), ZOE_MODEL_BASE_URL="https://example.invalid/r", HOME=str(tmp_path))
+             # ~1.2 TB: bytes*1024 prints in scientific notation unless formatted as an integer
+             FAKE_FREE_KB="1257000000", ZOE_MODELS_LOCK=str(lock), ZOE_MODEL_BASE_URL="https://example.invalid/r", HOME=str(tmp_path))
     (tmp_path / "log").write_text("")
 
     def run():
