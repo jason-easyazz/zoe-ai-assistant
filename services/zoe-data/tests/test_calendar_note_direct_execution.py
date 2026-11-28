@@ -402,15 +402,15 @@ def _opened(db, events):
     ("note_service", _execute_note_create_direct, {"content": "feed the womble"}),
     ("journal_service", _execute_journal_create_direct, {"content": "the womble slept"}),
 ])
-async def test_a_door_that_cannot_be_imported_gives_mains_none_before_the_store_is_opened(monkeypatch, module, run, slots):
-    """With ``ZOE_OS_NOTES`` / ``ZOE_OS_JOURNAL`` off and the door module failing to import, the executor answers ``None``
-    (main's answer), raises nothing, and never opens the store: this PR loads the door before the store is opened, with its
-    own guard. Fails on the PR's base (``feature/zoe-os-notes-2-kernel-area`` 4240fa8a9, where the module is imported inside
-    ``async with get_db_ctx()``): the store is opened first (``events == ["store"]``). Fails on this PR's head before the
-    guard, bd13bdd54: ``UnboundLocalError`` (the ``except note_service.NoteRefused`` / ``journal_service.JournalRefused``
-    clause names the module the failed import never bound). Both runs: the new test file in a scratch checkout of each commit,
-    recorded in ``~/.zoe/agent-tools/stack-round4/calnotes/PROGRESS.md``. Control run: the separate import guard removed (the
-    import back as the first statement of the write's ``try``) raises ``UnboundLocalError`` for each."""
+async def test_a_door_that_cannot_be_imported_gives_none_after_the_store_is_opened_as_before(monkeypatch, module, run, slots):
+    """With ``ZOE_OS_NOTES`` / ``ZOE_OS_JOURNAL`` off and the door module failing to import, the executor answers ``None``,
+    raises nothing and writes nothing, and the store is opened FIRST: the same order as before this PR (its base imports the
+    module inside ``async with get_db_ctx()``, so the store was opened and then the failed import ended the turn). Round 5
+    (#2697): this PR had moved the load in front of the store with a guard that returned before the store was opened, a
+    flag-off fault path that differed from its base. The load still happens first (the door's stamps need it), but its
+    failure is only raised once the store is open. No ``UnboundLocalError`` either (the refusal clause names the module only
+    when it loaded). Control run: with ``raise cannot_load`` moved in front of ``async with get_db_ctx()`` the store is never
+    opened (``events == []``) and this fails for each."""
     import sys
 
     for flag in ("ZOE_OS_NOTES", "ZOE_OS_JOURNAL"):
@@ -421,7 +421,7 @@ async def test_a_door_that_cannot_be_imported_gives_mains_none_before_the_store_
     monkeypatch.setitem(sys.modules, module, None)          # ``import <module>`` now raises ImportError
 
     assert await run(Intent("note_create" if module == "note_service" else "journal_create", slots), "member-ova") is None
-    assert events == [] and db.calls == []
+    assert events == ["store"] and db.calls == []
 
 
 @pytest.mark.asyncio
