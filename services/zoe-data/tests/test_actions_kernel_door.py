@@ -349,6 +349,7 @@ async def test_stopping_and_turning_off_are_sent_at_once_whatever_the_kernel_doe
         took = time.monotonic() - started
         assert len(_sent(log, what)) == 1 and took < 0.4, took
         assert out == ON_MAIN[name][-1][1]
+        await asyncio.sleep(0)      # the door's worker is started on the loop's NEXT turn (never in the step that sent the stop)
         if kernel in ("allow", "refuse:unknown_person"):
             (ask,) = _wait(door, "door_ask", 1)
             assert (ask["verb"], ask["person"], ask["visibility"]) == (verb, ANN, "household")
@@ -1192,3 +1193,17 @@ def test_the_graph_reaches_the_entry_points_it_must(code):
                 ("routers/ui_actions.py", "confirm_action_form"), ("routers/proactive.py", "accept_pending_suggestion")):
         assert key in routes and key in reach, key
     assert len(routes) > 300 and len(reach) > 100
+
+
+def test_the_kernel_classes_an_entity_id_exactly_as_the_sender_does():
+    """The kernel reads the class off the target id's domain itself (``home_door.DOMAINS``) and refuses a verb that names
+    another class; the sender builds its verb from ``action_doors._CLASS_OF``. The two tables must be the same table, or a
+    command the sender classes one way is refused for everyone but an adult. Read from the lab's source (zoe-data never
+    imports it); skipped when the lab is not in this tree. Control run: with ``"fan": "switch"`` dropped from
+    ``action_doors._CLASS_OF`` this fails."""
+    lab = SVC.parents[1] / "labs" / "zoe-os" / "zoe_os" / "home_door.py"
+    if not lab.exists():
+        pytest.skip("labs/zoe-os is not in this tree")
+    (table,) = [n.value for n in ast.parse(lab.read_text("utf-8")).body
+                if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", "") == "DOMAINS"]
+    assert ast.literal_eval(table) == action_doors._CLASS_OF
