@@ -1492,7 +1492,7 @@ async def _broadcast_calendar_ui(
     summary: str = "Opening your calendar...",
     turn_key: Optional[str] = None,
 ) -> None:
-    """Mirror calendar intents on voice path with durable delivery."""
+    """Mirror calendar intents on the voice path. A scoped read-out: this panel's own channel only, never the durable queue."""
     if _skybridge_only():
         return
     delivery_key = turn_key or str(time.monotonic_ns())
@@ -1527,42 +1527,6 @@ async def _broadcast_calendar_ui(
         await broadcaster.broadcast(_panel_channel(panel_id), "ui_action", {"action": card_action})
     except Exception as exc:
         logger.debug("voice calendar ui broadcast failed (non-fatal): %s", exc)
-    try:
-        from database import get_db as _get_db
-        from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
-        async for _db in _get_db():
-            _panel_user_id = "family-admin"
-            try:
-                _cur = await _db.execute(
-                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-                    (panel_id,),
-                )
-                _row = await _cur.fetchone()
-                if _row and _row["user_id"]:
-                    _panel_user_id = str(_row["user_id"])
-            except Exception:
-                pass
-            await _enqueue_ui_action(
-                _db,
-                user_id=_panel_user_id,
-                panel_id=panel_id,
-                action_type="panel_navigate",
-                payload=nav_action["payload"],
-                requested_by="voice",
-                idempotency_key=f"voice_calendar_nav_{panel_id}_{delivery_key}",
-            )
-            await _enqueue_ui_action(
-                _db,
-                user_id=_panel_user_id,
-                panel_id=panel_id,
-                action_type="show_card",
-                payload=card_action["payload"],
-                requested_by="voice",
-                idempotency_key=f"voice_calendar_card_{panel_id}_{delivery_key}",
-            )
-            break
-    except Exception as exc:
-        logger.debug("voice calendar ui enqueue failed (non-fatal): %s", exc)
 
 
 async def _broadcast_skybridge_ui(
@@ -1851,6 +1815,7 @@ async def _broadcast_reminder_ui(
     summary: str,
     turn_key: Optional[str] = None,
 ) -> None:
+    """A scoped read-out, like the calendar one: this panel's own channel only, never the durable queue."""
     if _skybridge_only():
         return
     delivery_key = turn_key or str(time.monotonic_ns())
@@ -1885,42 +1850,6 @@ async def _broadcast_reminder_ui(
         await broadcaster.broadcast(_panel_channel(panel_id), "ui_action", {"action": card_action})
     except Exception as exc:
         logger.debug("voice reminder ui broadcast failed (non-fatal): %s", exc)
-    try:
-        from database import get_db as _get_db
-        from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
-        async for _db in _get_db():
-            _panel_user_id = "family-admin"
-            try:
-                _cur = await _db.execute(
-                    "SELECT user_id FROM ui_panel_sessions WHERE panel_id = ? ORDER BY last_seen_at DESC LIMIT 1",
-                    (panel_id,),
-                )
-                _row = await _cur.fetchone()
-                if _row and _row["user_id"]:
-                    _panel_user_id = str(_row["user_id"])
-            except Exception:
-                pass
-            await _enqueue_ui_action(
-                _db,
-                user_id=_panel_user_id,
-                panel_id=panel_id,
-                action_type="panel_navigate",
-                payload=nav_action["payload"],
-                requested_by="voice",
-                idempotency_key=f"voice_reminder_nav_{panel_id}_{delivery_key}",
-            )
-            await _enqueue_ui_action(
-                _db,
-                user_id=_panel_user_id,
-                panel_id=panel_id,
-                action_type="show_card",
-                payload=card_action["payload"],
-                requested_by="voice",
-                idempotency_key=f"voice_reminder_card_{panel_id}_{delivery_key}",
-            )
-            break
-    except Exception as exc:
-        logger.debug("voice reminder ui enqueue failed (non-fatal): %s", exc)
 
 
 async def _request_auth_ui(panel_id: str, challenge_id: str, reason: str) -> bool:
@@ -4690,8 +4619,8 @@ async def voice_command(
             # its real rows on THIS panel (a private voice_card on the panel's own channel) - flag or no flag: "if I ask
             # what is on my calendar I want to see the results as well as hear them" (owner, 2026-10-13/14). The events
             # are spoken by the Skybridge answer itself. Delivered = no page-reloading navigate (it would wipe the card);
-            # not delivered (no live socket) = today's Skybridge broadcast. A guest has no real user here: no card.
-            _vs_card_sent = 0
+            # not delivered (no live socket) = nothing shown for a member's read. A guest has no real user here: no card.
+            _vs_card_sent, _vs_scoped_read = 0, False
             if _real_user_or_none(_skybridge_user):
                 try:
                     import voice_cards as _voice_cards
@@ -4700,11 +4629,13 @@ async def voice_command(
                     _sky_kind = _voice_session.private_read_kind(
                         skybridge=(_sky_rd.get("domain"), _sky_rd.get("action")))
                     if _sky_kind:
+                        _vs_scoped_read = True
                         _vs_card_sent = await _voice_cards.push(
                             _voice_cards.from_skybridge(panel_id, str(_skybridge_user), _skybridge_result))
                 except Exception as _vs_card_exc:
                     logger.debug("voice/command private card failed (falls back to Skybridge UI): %s", _vs_card_exc)
-            if not _vs_card_sent:
+            # a member's scoped read is shown panel-direct or not at all: its rows never wait in the durable queue
+            if not _vs_card_sent and not _vs_scoped_read:
                 await _broadcast_skybridge_ui(
                     panel_id,
                     _skybridge_result,
