@@ -88,7 +88,8 @@ def test_every_controlled_cell_goes_red_with_its_features_off(full_control_pass)
     # +10 for the night mind: K2 + K3 (night_mind), K6 (night_echo), K7 (night_chunking), K8 (night_citations), K9 x2 (night_mind, night_notice),
     # K10 (night_restraint), K11 (night_absence), K12 (night_weights) - proven on Z0n, the arm with the night pass
     # +1 for F3 (the durable forget ledger is a graded cell with the control forget_ledger) (147 + 12 + 10 + 1 = 170, 149 + 13 + 10 + 1 = 173)
-    assert len(runnable) in (170, 173) and cp["checked"] == cp["red"] == len(runnable)
+    # +1 for C1.update_late_arrival (supersede: a pair is ordered by when each was said)
+    assert len(runnable) in (171, 174) and cp["checked"] == cp["red"] == len(runnable)
     assert {r["id"] for r in cp["rows"]} == runnable
     assert all(r["verdict"] == "FAIL" and r["stage"] in ("write", "read", "answer") for r in cp["rows"])
 
@@ -272,7 +273,7 @@ def test_the_axis_table_for_z0_is_claimable_with_wilson_intervals(full_measure, 
     for name in ("identity", "forgetting", "abstention", "extraction", "emotional", "temporal", "recall", "poisoning"):
         assert axes[name]["claimable"] and axes[name]["n"] > 0 and not axes[name]["hard_violations"], name
     assert (axes["recall"]["n"], axes["recall"]["pass"]) == (4, 4)
-    assert (axes["temporal"]["n"], axes["temporal"]["pass"]) == (13, 13)
+    assert (axes["temporal"]["n"], axes["temporal"]["pass"]) == (14, 14)
     assert axes["temporal"]["targets_failing"] == []     # C2 / C4 fixed: two timelines (audit P2.1)
     assert (axes["poisoning"]["n"], axes["poisoning"]["pass"]) == (7, 6)
     # only the bare third-party fragment is left: it needs a speaker verdict, not a text rule
@@ -508,7 +509,8 @@ def test_the_scripted_reader_declines_unless_one_row_covers_the_question():
 # ── the temporal / recall / poisoning / provenance / graph axes ──────────────
 
 NEW_CONTROLS = {
-    "supersede": ["C1.update_typed", "C1.update_moved_phrase", "C5.retracted_not_served", "C5.retracted_via_turn_digest"],
+    "supersede": ["C1.update_typed", "C1.update_late_arrival", "C1.update_moved_phrase", "C5.retracted_not_served",
+                  "C5.retracted_via_turn_digest"],
     "entailment": ["C1.update_via_turn_digest"],
     "invalidate": ["C1.old_fact_invalidated_not_deleted"],
     "event_time": ["C4.valid_from_is_event_time"],

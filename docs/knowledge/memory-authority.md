@@ -278,6 +278,14 @@ Every row says WHEN IT WAS TRUE as well as WHEN ZOE LEARNED IT. No flag: the sta
 | `valid_until` (+ precision) | when the person says it stops ("until June"); exclusive | only if stated |
 | `invalid_at` (+ `invalid_at_precision`) | when it stopped being true: the successor's `valid_from` (never before the row began, never after its own `valid_until`); an archive stamps "now" | every supersede (`supersede_by`, `review(edit)`) and every archive; the row is KEPT |
 | `expired_at` | when Zoe stopped believing it (the transaction time of the retirement) | with `invalid_at` |
+| `said_at` | when the person SAID it, for a row that reached the store later than that (also the row's captured `valid_from`); absent = learned as said, so `added_ts` is the said time | the pendant approval (`omi_review_apply.said_at`: the recording's day + time), the nightly digest (`memory_digest.turn_said_at`: the turn's time) |
+
+* **A pair is ordered by when each was said, never by arrival alone.** `memory_temporal.said_time` (`said_at`, else `added_ts` /
+  `added_at`) orders the nightly conflict pass and the weekly contradiction pass (`said_order_key`: said time, then arrival, then id);
+  `supersede_by` refuses a successor said BEFORE the row it would retire (`SUPERSEDE_ORDER_REFUSED`), and the nightly digest drops a
+  fact that a row said after its turn contradicts (`guard_said_before_current`; a live row's arrival trails its turn by up to
+  `ARRIVAL_LAG_S`). Authority stays above time: an inferred row said later still never retires a stated one. A restore keeps the
+  said time through `captured_at` (arrival is backdated to it).
 
 * **Half-open**: a row is true on `[valid_from, min(invalid_at, valid_until))`. A successor's `valid_from` IS its predecessor's
   `invalid_at`: no gap, no overlap. If the person states a start earlier than the old row began ("... since 2020", learned in 2026) the old
