@@ -41,7 +41,10 @@ src="$FAKE_SERVER/${url#https://example.invalid/r/}"
 [ -f "$src" ] || exit 22
 if [ "$resume" = 1 ] && [ -f "$out" ]; then tail -c +$(( $(stat -c %s "$out") + 1 )) "$src" >> "$out"; else cp "$src" "$out"; fi
 """
-FAKE_DF = '#!/usr/bin/env bash\nprintf "Filesystem 1024-blocks Used Available Capacity Mounted\\nfake 1 1 %s 1%% /\\n" "${FAKE_FREE_KB}"\n'
+# Honours `df --output=avail -B1 <dir>` (the real call): FAKE_FREE_BYTES bytes, header line first.
+FAKE_DF = '#!/usr/bin/env bash\nprintf "Avail\\n%s\\n" "${FAKE_FREE_BYTES}"\n'
+FAKE_MV = '#!/usr/bin/env bash\nr=0; for a in "$@"; do [ -e "${a%.part}.ready" ] && r=1; done\necho "mv ready_exists=$r" >> "$FAKE_LOG"\nexec /bin/mv "$@"\n'
+FAKE_SHA = '#!/usr/bin/env bash\necho "hash" >> "$FAKE_LOG"\nexec /usr/bin/sha256sum "$@"\n'
 
 
 def _sha(b: bytes) -> str:
@@ -55,7 +58,7 @@ def env(tmp_path):
         d.mkdir()
     (server / BRAIN).write_bytes(BRAIN_BYTES)
     (server / MTP).write_bytes(MTP_BYTES)
-    for n, body in (("curl", FAKE_CURL), ("df", FAKE_DF)):
+    for n, body in (("curl", FAKE_CURL), ("df", FAKE_DF), ("mv", FAKE_MV), ("sha256sum", FAKE_SHA)):
         (bindir / n).write_text(body)
         (bindir / n).chmod(0o755)
     lock = tmp_path / "models.lock"
@@ -67,8 +70,7 @@ def env(tmp_path):
         ]}, indent=2))
     write_lock()
     e = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", FAKE_SERVER=str(server), FAKE_LOG=str(tmp_path / "log"),
-             # ~1.2 TB: bytes*1024 prints in scientific notation unless formatted as an integer
-             FAKE_FREE_KB="1257000000", ZOE_MODELS_LOCK=str(lock), ZOE_MODEL_BASE_URL="https://example.invalid/r", HOME=str(tmp_path))
+             FAKE_FREE_BYTES="1287168000000", ZOE_MODELS_LOCK=str(lock), ZOE_MODEL_BASE_URL="https://example.invalid/r", HOME=str(tmp_path))
     (tmp_path / "log").write_text("")
 
     def run():
@@ -87,6 +89,17 @@ def test_good_download_passes_and_writes_ready_last(env):
     assert not (env.models / f"{BRAIN}.part").exists()
     assert (env.models / f"{BRAIN}.ready").read_text().split()[0] == _sha(BRAIN_BYTES)
     assert (env.models / f"{MTP}.ready").exists()
+
+
+def test_ready_is_written_last_after_hash_and_rename(env):
+    """Order proof via fake mv/sha256sum logging. Control: write .ready before the mv (or before the hash) in
+    verified_download and this fails (mv sees ready_exists=1 / no hash line first)."""
+    assert env.run().returncode == 0
+    log = [c for c in calls(env) if c.startswith(("hash", "mv "))]
+    assert log and log[0] == "hash" and "mv ready_exists=0" in log
+    assert log.index("hash") < log.index("mv ready_exists=0")
+    assert all(c != "mv ready_exists=1" for c in log)
+    assert (env.models / f"{BRAIN}.ready").exists()
 
 
 def test_corrupt_download_is_refused(env):
@@ -119,7 +132,7 @@ def test_partial_is_resumed(env):
 
 
 def test_too_little_space_refused_before_download(env):
-    env.env["FAKE_FREE_KB"] = "1"
+    env.env["FAKE_FREE_BYTES"] = "1024"
     r = env.run()
     assert r.returncode != 0
     assert "Not enough disk space" in r.stderr and "needs" in r.stderr and "free" in r.stderr
@@ -199,3 +212,45 @@ def test_drafter_url_path_is_the_published_root_file(env):
     """The fake server keys on the FULL url path: a wrong directory (e.g. MTP/) would 404 and fail every test above."""
     assert env.run().returncode == 0
     assert any(c.endswith(f"/r/{MTP}") for c in calls(env))
+
+
+def test_free_space_over_2gib_is_not_saturated(env, tmp_path):
+    """The real brain needs ~4.2 GB; mawk's printf %d saturates at 2^31 and refused it. Fake df reports 5e9 free,
+    the pin asks for 4215695776 bytes: the space check must pass (curl is reached; the later size mismatch is expected).
+    Control: restore `awk '{printf "%d"}'` in _vd_free_bytes; under mawk the first assertion fails. The awk shim
+    forces mawk when installed."""
+    import shutil
+    if shutil.which("mawk"):
+        shim = tmp_path / "awkshim"; shim.mkdir(); (shim / "awk").symlink_to(shutil.which("mawk"))
+        env.env["PATH"] = f"{shim}:{env.env['PATH']}"
+    env.env["FAKE_FREE_BYTES"] = "5000000000"
+    env.write_lock(brain_bytes=4215695776)
+    r = env.run()
+    assert "Not enough disk space" not in r.stderr
+    assert any(BRAIN in c for c in calls(env))
+    out = subprocess.run(["bash", "-c", f'err(){{ :; }}; source {REPO}/scripts/setup/lib/verified_download.sh; _vd_free_bytes /'],
+                         env=env.env, capture_output=True, text=True).stdout.strip()
+    assert out == "5000000000"
+
+
+def test_ready_marker_does_not_bypass_hashing(env):
+    """Same-length corrupted file plus a marker claiming it is good must be re-verified and replaced.
+    Control: restore the .ready short-circuit before the hash in verified_download; the file stays corrupt."""
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(b"x" * len(BRAIN_BYTES))
+    (env.models / f"{BRAIN}.ready").write_text(f"{_sha(BRAIN_BYTES)}  {len(BRAIN_BYTES)}\n")
+    r = env.run()
+    assert r.returncode == 0, r.stderr
+    assert (env.models / BRAIN).read_bytes() == BRAIN_BYTES
+    assert any(BRAIN in c for c in calls(env))
+
+
+def test_marker_write_failure_is_loud(env):
+    """A directory squatting on the .ready path makes the marker write fail: non-zero and a plain sentence.
+    Control: drop the `|| return 1` / write check in _vd_mark_ready; the run then exits 0."""
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(BRAIN_BYTES)
+    (env.models / f"{BRAIN}.ready").mkdir()
+    r = env.run()
+    assert r.returncode != 0
+    assert "could not write its marker" in r.stderr

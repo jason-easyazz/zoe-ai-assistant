@@ -25,10 +25,19 @@ print(sha, "-" if n is None else n)
 PY
 }
 
-_vd_free_bytes() { df -Pk "$1" | awk 'NR==2 {printf "%d\n", $4 * 1024}'; }
+# Free bytes as a plain integer. No awk integer formatting: mawk's printf %d saturates at 2^31 (a ~4.2 GB need would be refused).
+_vd_free_bytes() { df --output=avail -B1 "$1" | tail -n 1 | tr -d '[:space:]'; }
 _vd_size() { stat -c %s "$1"; }
 _vd_hash() { sha256sum "$1" | awk '{print $1}'; }
 _vd_human() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
+
+# _vd_mark_ready <ready> <sha> <final> <name>: write the marker; a failed write is a loud failure, never a silent success.
+_vd_mark_ready() {
+  printf '%s  %s\n' "$2" "$(_vd_size "$3")" > "$1" 2>/dev/null || {
+    err "$4 is in place and verified, but I could not write its marker file ($1), so I am reporting a failure. Remove whatever is at that path and run this again."
+    return 1
+  }
+}
 
 # verified_download <dir> <file-name> <url> <lock>   (returns 0 = file present and good, 1 = refused/failed)
 verified_download() {
@@ -52,11 +61,10 @@ verified_download() {
     warn "$name has no pinned checksum yet, so I cannot prove it is the right file; it is used as it is."
     [[ -s "$final" ]] && { ok "$name already present, skipping"; return 0; }
   elif [[ -s "$final" ]]; then
-    if [[ -f "$ready" && "$(cat "$ready" 2>/dev/null)" == "$sha  ${bytes:-$(_vd_size "$final")}" && ( -z "$bytes" || "$(_vd_size "$final")" == "$bytes" ) ]]; then
-      ok "$name already verified, skipping"; return 0
-    fi
+    # A .ready marker is only a note of a past check: it does not prove the bytes still match, so always re-hash.
     if [[ -z "$bytes" || "$(_vd_size "$final")" == "$bytes" ]] && [[ "$(_vd_hash "$final")" == "$sha" ]]; then
-      printf '%s  %s\n' "$sha" "$(_vd_size "$final")" > "$ready"; ok "$name already present and verified, skipping"; return 0
+      _vd_mark_ready "$ready" "$sha" "$final" "$name" || return 1
+      ok "$name already verified, skipping"; return 0
     fi
     warn "The existing $name does not match its checksum, so I will download a fresh copy and keep the old one until it is proven good."
   fi
@@ -88,7 +96,7 @@ verified_download() {
     fi
   fi
   mv -f "$part" "$final" || { err "I could not move the finished $name into place in $dir."; return 1; }
-  [[ -n "$sha" ]] && printf '%s  %s\n' "$sha" "$(_vd_size "$final")" > "$ready"
+  if [[ -n "$sha" ]]; then _vd_mark_ready "$ready" "$sha" "$final" "$name" || return 1; fi
   ok "$name downloaded${sha:+ and verified}"
   return 0
 }
