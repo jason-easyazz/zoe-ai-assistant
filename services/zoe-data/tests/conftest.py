@@ -383,8 +383,16 @@ def _forget_session_epochs_are_per_test(tmp_path, monkeypatch):
 def _memory_tests_act_as_nobody(cls) -> None:
     import functools
 
+    try:
+        # ``memory_writers`` lives in THIS tests folder. A test that copies this conftest ALONE into a scratch folder
+        # (tests/unit/test_capture_erase_isolation.py) has no memory tests to protect and no such module: nothing to wrap.
+        # Only that module being absent is tolerated; an error inside it still fails the run.
+        from memory_writers import MUTATING
+    except ModuleNotFoundError as exc:
+        if exc.name != "memory_writers":
+            raise
+        return
     import memory_actor
-    from memory_writers import MUTATING
 
     for name in MUTATING:
         real = cls.__dict__.get(name)
