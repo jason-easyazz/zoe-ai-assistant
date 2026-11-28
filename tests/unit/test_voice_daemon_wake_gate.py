@@ -2,7 +2,9 @@
 
 A confirmed wake logs WAKE_FIRE (score + the level of the 1.6 s the detector just scored). With
 WAKE_ENERGY_GATE on, a wake whose loudest 80 ms chunk is under WAKE_ENERGY_FLOOR goes no further. With the
-gate off, such a wake still runs its turn but an empty transcript plays no retry chime (WAKE_SILENT_DROP).
+gate off (WAKE_ENERGY_GATE=0) every wake runs exactly as on main and the retry chime plays: WAKE_SILENT_DROP
+defaults to the gate's value. The gate reads its own 20-chunk ring, and blocked-wake evidence is written off the
+audio loop through a bounded queue.
 
 Synthetic audio only. Named controls:
 
@@ -214,14 +216,14 @@ def test_main_loop_gates_the_wake_word_and_not_the_orb_tap():
     assert _gated(source)
     assert "on_wake" in branches["orb_tap"] and "_wake_fire_allowed" not in branches["orb_tap"]
     # a blocked wake must not start the minimum interval between wakes
-    block = source[source.index("if not _wake_fire_allowed(_PREROLL, mx, wake_score_max):"):]
+    block = source[source.index("if not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):"):]
     assert block.index("continue") < block.index("_last_wake_at = now")
 
 
 def test_removing_the_gate_call_is_seen():
     source = DAEMON.read_text()
-    call = ("                if not _wake_fire_allowed(_PREROLL, mx, wake_score_max):\n"
-            "                    _keep_blocked_wake(_PREROLL)\n                    continue\n")
+    call = ("                if not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):\n"
+            "                    _keep_blocked_wake(_WAKE_GATE_RING)\n                    continue\n")
     assert source.count(call) == 1
     assert not _gated(source.replace(call, ""))
 
@@ -285,33 +287,126 @@ def test_a_quiet_wake_that_did_play_is_not_logged_as_false(daemon, monkeypatch, 
 
 # ── a blocked wake keeps its window on the panel ───────────────────────────
 
-def test_a_blocked_wake_keeps_its_window_bounded_and_private(daemon, monkeypatch, tmp_path):
-    """The 1.6 s the blocked wake fired on is kept (mode 600, newest WAKE_GATE_KEEP only) so the floor can be
-    re-checked. Controls: WAKE_GATE_KEEP=0 keeps nothing; an unwritable directory never raises. Negative control run:
-    the pruning loop deleted from the daemon -> the count assertion failed."""
+def test_the_evidence_writer_keeps_the_window_bounded_and_private(daemon, monkeypatch, tmp_path):
+    """The evidence thread's writer: mode 600, newest WAKE_GATE_KEEP only; an unwritable directory never raises.
+    Negative control run: the pruning loop deleted from the daemon -> the count assertion failed."""
     import os
     import wave
     keep = tmp_path / "false-wakes"
     monkeypatch.setattr(daemon, "WAKE_GATE_KEEP_DIR", str(keep))
     monkeypatch.setattr(daemon, "WAKE_GATE_KEEP", 3)
-    window = _chunks(_noise(30.0, seconds=2.4))                 # 30 chunks: only the last 20 are the scored window
-    paths = [daemon._keep_blocked_wake(window) for _ in range(5)]
-    assert all(paths)
+    pcm = b"".join(_chunks(_noise(30.0)))
+    assert all(daemon._write_blocked_wake(pcm) for _ in range(5))
     left = sorted(keep.iterdir())
     assert len(left) == 3
     with wave.open(str(left[-1]), "rb") as w:
         assert (w.getnchannels(), w.getframerate(), w.getnframes()) == (1, SR, daemon._WAKE_GATE_CHUNKS * CHUNK)
     assert os.stat(left[-1]).st_mode & 0o777 == 0o600
-    monkeypatch.setattr(daemon, "WAKE_GATE_KEEP", 0)
-    assert daemon._keep_blocked_wake(window) is None
-    monkeypatch.setattr(daemon, "WAKE_GATE_KEEP", 3)
     (tmp_path / "file").write_text("x")
     monkeypatch.setattr(daemon, "WAKE_GATE_KEEP_DIR", str(tmp_path / "file" / "sub"))
-    assert daemon._keep_blocked_wake(window) is None
+    assert daemon._write_blocked_wake(pcm) is None
+
+
+class _NoFiles:
+    """Fails the test on any file call the audio-loop side might make."""
+    def __call__(self, *a, **k):
+        raise AssertionError("file I/O on the audio loop: %r" % (a,))
+
+
+def test_the_audio_loop_side_only_enqueues_and_a_full_queue_drops_without_blocking(daemon, monkeypatch):
+    """_keep_blocked_wake (called on the mic-reading loop) makes NO file call: open/os.open/makedirs/listdir/unlink
+    and wave.open are all booby-trapped and the writer thread is faked. It enqueues the last 20 chunks; a full queue
+    drops at once. Negative control run: _keep_blocked_wake changed back to call _write_blocked_wake inline -> the
+    booby trap fired and this test failed."""
+    import builtins
+    import queue
+    import time as _t
+    q = queue.Queue(maxsize=2)
+    monkeypatch.setattr(daemon, "_BLOCKED_WAKE_QUEUE", q)
+    monkeypatch.setattr(daemon, "WAKE_GATE_KEEP", 50)
+    started = []
+    monkeypatch.setattr(daemon, "_ensure_blocked_wake_writer", lambda: started.append(1))
+    trap = _NoFiles()
+    for mod, name in ((builtins, "open"), (daemon.os, "open"), (daemon.os, "makedirs"), (daemon.os, "listdir"),
+                      (daemon.os, "unlink"), (daemon.wave, "open")):
+        monkeypatch.setattr(mod, name, trap)
+    window = _chunks(_noise(30.0, seconds=2.4))                 # 30 chunks: the evidence is the last 20
+    assert daemon._keep_blocked_wake(window) is True
+    assert daemon._keep_blocked_wake(window) is True
+    t0 = _t.monotonic()
+    assert daemon._keep_blocked_wake(window) is False           # full: dropped, not waited on
+    assert _t.monotonic() - t0 < 0.05
+    monkeypatch.undo()
+    assert q.qsize() == 2 and len(started) == 2
+    assert q.get_nowait() == b"".join(window[-20:])
+
+
+def test_the_evidence_thread_writes_what_was_queued(daemon, monkeypatch, tmp_path):
+    """End to end through the real thread: a queued window lands on disk. Control: WAKE_GATE_KEEP=0 queues nothing."""
+    import queue
+    monkeypatch.setattr(daemon, "_BLOCKED_WAKE_QUEUE", queue.Queue(maxsize=4))
+    monkeypatch.setattr(daemon, "_blocked_wake_writer", None)
+    monkeypatch.setattr(daemon, "WAKE_GATE_KEEP_DIR", str(tmp_path / "fw"))
+    monkeypatch.setattr(daemon, "WAKE_GATE_KEEP", 5)
+    assert daemon._keep_blocked_wake(_chunks(_noise(30.0))) is True
+    daemon._BLOCKED_WAKE_QUEUE.join()
+    assert len(list((tmp_path / "fw").iterdir())) == 1
+    monkeypatch.setattr(daemon, "WAKE_GATE_KEEP", 0)
+    assert daemon._keep_blocked_wake(_chunks(_noise(30.0))) is False
+
+
+def test_the_gate_ring_is_independent_of_the_preroll():
+    """A small PREROLL_CHUNKS must not shrink the window the gate decides on: the phrase sits 0.55-1.25 s into the
+    1.6 s, so a 4-chunk pre-roll alone would hold only its quiet tail. Negative control run: the main loop's gate call
+    pointed back at _PREROLL -> the loud wake was blocked and this test failed."""
+    import re
+    source = DAEMON.read_text()
+    loop = source[source.index("audio_chunk = stream.read(CHUNK_SIZE"):]
+    gate_src = re.search(r"if not _wake_fire_allowed\((\w+),", loop).group(1)
+    import os
+    old = os.environ.get("PREROLL_CHUNKS")
+    os.environ["PREROLL_CHUNKS"] = "4"
+    try:
+        d = _load("zoe_voice_daemon_wake_gate_small_preroll")
+    finally:
+        if old is None:
+            os.environ.pop("PREROLL_CHUNKS", None)
+        else:
+            os.environ["PREROLL_CHUNKS"] = old
+    assert d._PREROLL.maxlen == 4 and d._WAKE_GATE_RING.maxlen == 20
+    phrase = _chunks(np.concatenate([_phrase(2196.0), _noise(30.0, seconds=0.32, seed=9)]))   # 24 chunks
+    for c in phrase:                                            # what the main loop does per chunk
+        d._PREROLL.append(c)
+        d._WAKE_GATE_RING.append(c)
+    d.WAKE_ENERGY_GATE = True
+    assert d._wake_fire_allowed(getattr(d, gate_src), 0.97, 0.99) is True
+    assert d._wake_fire_allowed(d._PREROLL, 0.97, 0.99) is False   # control: the pre-roll alone would block it
+
+
+# ── gate off == main ───────────────────────────────────────────────────────
+
+def test_gate_off_alone_restores_mains_behaviour(monkeypatch, caplog):
+    """WAKE_ENERGY_GATE=0 and nothing else: the silent drop is off with it, a silent wake goes ahead, and the wake
+    turn is called with exactly main's arguments (prompt_on_empty=True, the turn functions' own default, so the
+    retry chime plays on an empty transcript as on main). Negative control run: WAKE_SILENT_DROP's default set back
+    to "true" -> prompt_on_empty was False and this test failed."""
+    import inspect
+    monkeypatch.setenv("WAKE_ENERGY_GATE", "0")
+    monkeypatch.delenv("WAKE_SILENT_DROP", raising=False)
+    d = _load("zoe_voice_daemon_wake_gate_off")
+    assert d.WAKE_ENERGY_GATE is False and d.WAKE_SILENT_DROP is False
+    caplog.set_level(logging.INFO)
+    assert d._wake_fire_allowed(_chunks(_noise(30.0)), 0.6, 0.7) is True
+    assert d._wake_window_quiet is True
+    seen = _run_wake_turn(d, monkeypatch, wake_stream=_Stream())
+    assert seen == {"wake_turn": True, "prompt_on_empty": True}
+    for fn in (d._do_single_turn, d._do_single_turn_stream):
+        assert inspect.signature(fn).parameters["prompt_on_empty"].default is True
+    assert not any(r.getMessage().startswith("false_wake:") for r in caplog.records)
 
 
 def test_the_main_loop_keeps_only_blocked_wakes():
     """Negative control run: the _keep_blocked_wake call deleted from main() -> this and the call-site test failed."""
     source = DAEMON.read_text()
-    block = source[source.index("if not _wake_fire_allowed(_PREROLL, mx, wake_score_max):"):]
-    assert block.index("_keep_blocked_wake(_PREROLL)") < block.index("continue") < block.index("on_wake()")
+    block = source[source.index("if not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):"):]
+    assert block.index("_keep_blocked_wake(_WAKE_GATE_RING)") < block.index("continue") < block.index("on_wake()")

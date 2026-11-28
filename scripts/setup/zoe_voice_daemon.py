@@ -587,12 +587,17 @@ WAKE_CONFIRM_WINDOW_S = float(os.environ.get("WAKE_CONFIRM_WINDOW_S", "0.8"))
 #      or above WAKE_ENERGY_FLOOR (int16 RMS, mean removed). A blocked wake logs its WAKE_FIRE
 #      line with gate=block and does nothing else: no screen, no recording, no sound. Orb taps are
 #      never gated. Numbers behind the floor: docs/knowledge/wake-and-speaker-fa-instruments.md.
-#   3. WAKE_SILENT_DROP: with the gate off, a wake whose scored audio was that quiet still runs
-#      the turn, but an empty transcript then plays NO retry chime (logged as false_wake).
+#   3. WAKE_SILENT_DROP: a wake whose scored audio was that quiet and that still runs its turn (only possible
+#      with the gate off) plays NO retry chime on an empty transcript (logged as false_wake). It DEFAULTS TO
+#      THE GATE'S VALUE, so WAKE_ENERGY_GATE=0 alone gives main's behaviour back: every wake runs and the
+#      retry chime plays as before. Only WAKE_FIRE stays on with the gate off (a log line, nothing audible).
+#   The gate reads its own 20-chunk ring (_WAKE_GATE_RING), never the pre-roll, so PREROLL_CHUNKS cannot shrink
+#   the window it decides on; a blocked wake's evidence is written off the audio loop (_BLOCKED_WAKE_QUEUE).
 # Unprefixed names, like WAKE_CHIME_ON_WAKE: they are panel-only settings read from .env.voice.
 WAKE_ENERGY_GATE = os.environ.get("WAKE_ENERGY_GATE", "true").strip().lower() in ("1", "true", "yes", "on")
 WAKE_ENERGY_FLOOR = max(0.0, _float_env("WAKE_ENERGY_FLOOR", 550.0))
-WAKE_SILENT_DROP = os.environ.get("WAKE_SILENT_DROP", "true").strip().lower() in ("1", "true", "yes", "on")
+WAKE_SILENT_DROP = os.environ.get("WAKE_SILENT_DROP", "true" if WAKE_ENERGY_GATE else "false").strip().lower() in (
+    "1", "true", "yes", "on")
 _WAKE_GATE_CHUNKS = 20   # 1.6 s at 1280/16 k: the wake model's whole input window, whatever PREROLL_CHUNKS says
 # A blocked wake keeps the 1.6 s it fired on, on the panel only (never uploaded), so the floor can be re-checked
 # later: the newest WAKE_GATE_KEEP files in WAKE_GATE_KEEP_DIR, mode 600. 0 keeps nothing.
@@ -1100,6 +1105,8 @@ _AMBIENT_QUEUE: "queue.Queue[bytes]" = None  # type: ignore  # set in main()
 # the capture opens mid-phrase: at 12 chunks (960ms) it landed inside the wake word
 # and real captures began on "Zoe", losing the command onset behind it.
 _PREROLL: deque = deque(maxlen=int(os.environ.get("PREROLL_CHUNKS", "20")))
+# The energy gate's own history: the last 1.6 s the wake model scored, whatever PREROLL_CHUNKS says.
+_WAKE_GATE_RING: deque = deque(maxlen=_WAKE_GATE_CHUNKS)
 import queue as _queue_module
 
 
@@ -1144,11 +1151,9 @@ def _wake_fire_allowed(chunks, score: float, score_max: float) -> bool:
     return not blocked
 
 
-def _keep_blocked_wake(chunks) -> "str | None":
-    """Save the window a blocked wake fired on (the newest WAKE_GATE_KEEP, panel-local, mode 600) -> path or None.
-    Never raises: keeping evidence must not break the wake loop."""
-    if WAKE_GATE_KEEP <= 0:
-        return None
+def _write_blocked_wake(pcm: bytes) -> "str | None":
+    """Write one blocked wake's window (int16 mono) to WAKE_GATE_KEEP_DIR and prune to the newest WAKE_GATE_KEEP,
+    mode 600. Runs on the evidence thread only, never on the audio loop. Never raises."""
     try:
         os.makedirs(WAKE_GATE_KEEP_DIR, mode=0o700, exist_ok=True)
         name = "blocked_%s_%09d.wav" % (time.strftime("%Y%m%d-%H%M%S"), time.time_ns() % 1_000_000_000)
@@ -1158,7 +1163,7 @@ def _keep_blocked_wake(chunks) -> "str | None":
             wf.setnchannels(1)
             wf.setsampwidth(2)
             wf.setframerate(SAMPLE_RATE)
-            wf.writeframes(b"".join(list(chunks)[-_WAKE_GATE_CHUNKS:]))
+            wf.writeframes(pcm)
         kept = sorted(n for n in os.listdir(WAKE_GATE_KEEP_DIR) if n.startswith("blocked_") and n.endswith(".wav"))
         for old in kept[:-WAKE_GATE_KEEP]:
             os.unlink(os.path.join(WAKE_GATE_KEEP_DIR, old))
@@ -1166,6 +1171,46 @@ def _keep_blocked_wake(chunks) -> "str | None":
     except Exception as exc:
         log.warning("blocked wake not kept (%s)", exc)
         return None
+
+
+# Blocked-wake evidence goes through a small bounded queue to one daemon thread: the audio loop only copies the
+# window into memory and put_nowait()s it. A full queue DROPS the evidence; the loop never waits on the disk.
+_BLOCKED_WAKE_QUEUE: "_queue_module.Queue" = _queue_module.Queue(maxsize=4)
+_blocked_wake_writer: "threading.Thread | None" = None
+_blocked_wake_writer_lock = threading.Lock()
+
+
+def _blocked_wake_writer_loop() -> None:
+    while True:
+        pcm = _BLOCKED_WAKE_QUEUE.get()
+        try:
+            _write_blocked_wake(pcm)
+        finally:
+            _BLOCKED_WAKE_QUEUE.task_done()
+
+
+def _ensure_blocked_wake_writer() -> None:
+    global _blocked_wake_writer
+    with _blocked_wake_writer_lock:
+        if _blocked_wake_writer is None or not _blocked_wake_writer.is_alive():
+            _blocked_wake_writer = threading.Thread(target=_blocked_wake_writer_loop, name="blocked-wake-writer",
+                                                    daemon=True)
+            _blocked_wake_writer.start()
+
+
+def _keep_blocked_wake(chunks) -> bool:
+    """Audio-loop side: queue the blocked wake's 1.6 s for the evidence thread -> True if queued. No file I/O here;
+    a full queue (or WAKE_GATE_KEEP=0) drops it at once."""
+    if WAKE_GATE_KEEP <= 0:
+        return False
+    pcm = b"".join(list(chunks)[-_WAKE_GATE_CHUNKS:])
+    try:
+        _BLOCKED_WAKE_QUEUE.put_nowait(pcm)
+    except _queue_module.Full:
+        log.debug("blocked wake evidence dropped: writer queue full")
+        return False
+    _ensure_blocked_wake_writer()
+    return True
 
 
 # ── Silero VAD loader (lazy) ─────────────────────────────────────────────────
@@ -6309,6 +6354,7 @@ def main():
 
             audio_chunk = stream.read(CHUNK_SIZE, exception_on_overflow=False)
             _PREROLL.append(audio_chunk)
+            _WAKE_GATE_RING.append(audio_chunk)
             # OpenWakeWord expects int16 PCM at 16 kHz (not float32 [-1,1] — that yields ~0 scores forever).
             audio_pcm = np.frombuffer(audio_chunk, dtype=np.int16)
 
@@ -6376,10 +6422,11 @@ def main():
                 # Energy gate: a wake the model confirmed on a silent room stops here (one WAKE_FIRE
                 # line, nothing else). It does not start the minimum interval, so a real wake a
                 # moment later is not refused for following a blocked one.
-                if not _wake_fire_allowed(_PREROLL, mx, wake_score_max):
-                    _keep_blocked_wake(_PREROLL)
+                if not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):
+                    _keep_blocked_wake(_WAKE_GATE_RING)
                     continue
                 _last_wake_at = now
+                _WAKE_GATE_RING.clear()   # the next gate decision never reads this wake's audio
                 # Keep the wake stream OPEN and record the command straight from it.
                 # Closing it here (then chiming, then opening a fresh stream) left a
                 # several-hundred-ms hole in which the user was already speaking, so
