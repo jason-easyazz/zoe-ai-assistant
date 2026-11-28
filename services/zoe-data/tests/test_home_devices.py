@@ -1,0 +1,557 @@
+"""What each device IS and WHO may use it (``home_devices.py``, alembic 0082, ``routers/rooms.py`` ``/api/rooms/devices``, the
+phone page ``zoe-ui/dist/setup-home.html``).
+
+The household sets two facts per device, on the phone, as a signed-in adult: ``kind`` and ``who``. Pinned here: the defaults
+(a switch is never a light by its name), the three rules nobody can set away (a lock or a cover is always that and always
+adults; ``everyone`` only where it opens something), who may read and who may set (API auth), the kernel's door around a
+change (asked first as ``device.set.<kind>.<who>``, never changed unchecked, flag off = no kernel call), that the routes that
+existed before answer exactly as they did, the migration, and the page (a node harness with mutation controls).
+Real sqlite3 behind the router's async db surface, as ``test_rooms.py``. Invented rooms, devices and members only.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+
+import action_doors
+import home_devices
+import kernel_door
+import manner_block
+import os_shadow
+import user_erase_gate
+from routers import rooms
+from test_kernel_door import AreaKernel
+
+import voice_session as _voice_session
+
+pytestmark = pytest.mark.ci_safe
+REAL_ACTIVE_MEMBER = _voice_session.active_member      # taken at import, before any fixture replaces it
+
+SVC = Path(__file__).resolve().parents[1]
+DIST = SVC.parent / "zoe-ui" / "dist"
+ANN, KIP = "ann-0001", "member-kip"
+ADULT, CHILD = {"user_id": ANN, "role": "user"}, {"user_id": KIP, "role": "user"}
+GUEST = {"user_id": "guest", "role": "guest"}
+PANEL = "panel-demo-0001"
+BARE_PANEL = {"user_id": "guest", "role": "guest", "panel_id": PANEL}
+PANEL_TOKEN = {"user_id": ANN, "role": "user", "device_token_role": "panel", "panel_id": PANEL}      # a device token bound to an adult: still the panel
+HOUSE = {
+    "light.kitchen_lamp": {"state": "on", "attributes": {"friendly_name": "Kitchen lamp"}},
+    "switch.bedroom_light": {"state": "off", "attributes": {"friendly_name": "Bedroom Light"}},      # a light by its NAME only
+    "switch.kettle_plug": {"state": "off", "attributes": {"friendly_name": "Kettle plug"}},
+    "lock.front_door": {"state": "locked", "attributes": {"friendly_name": "Front door"}},
+    "cover.garage_door": {"state": "closed", "attributes": {"friendly_name": "Garage door"}},
+    "media_player.lounge": {"state": "idle", "attributes": {"friendly_name": "Lounge speaker"}},
+    "scene.movie_time": {"state": "scening", "attributes": {"friendly_name": "Movie time"}},
+    "sensor.backup_state": {"state": "idle", "attributes": {}},
+}
+
+
+class _Cur:
+    def __init__(self, cursor):
+        self._c = cursor
+
+    async def fetchone(self):
+        return self._c.fetchone()
+
+    async def fetchall(self):
+        return self._c.fetchall()
+
+
+class _Db:
+    def __init__(self, path):
+        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self.statements: list = []
+
+    async def execute(self, sql, params=()):
+        self.statements.append(sql.split()[0].upper() + " " + (sql.split("FROM")[-1].split()[0] if "FROM" in sql else sql.split()[2]))
+        return _Cur(self._conn.execute(sql, params))
+
+    async def commit(self):
+        self._conn.commit()
+
+
+class _Request:
+    method, client, headers = "PUT", None, {}
+
+    class url:
+        path = "/api/rooms/devices/x"
+
+    def __init__(self, body=None):
+        self._body = body
+
+    async def json(self):
+        return self._body
+
+
+@pytest.fixture
+def db(tmp_path, monkeypatch):
+    d = _Db(str(tmp_path / "home.db"))
+    d._conn.executescript(
+        """
+        CREATE TABLE rooms (id TEXT PRIMARY KEY, name TEXT NOT NULL, slug TEXT NOT NULL UNIQUE, ha_area_id TEXT, sort INTEGER DEFAULT 0,
+                            created_at TIMESTAMP, updated_at TIMESTAMP);
+        CREATE TABLE room_devices (room_id TEXT NOT NULL, entity_id TEXT NOT NULL UNIQUE, sort INTEGER DEFAULT 0, created_at TIMESTAMP,
+                                   PRIMARY KEY (room_id, entity_id));
+        CREATE TABLE home_devices (entity_id TEXT PRIMARY KEY, kind TEXT NOT NULL, who TEXT NOT NULL, updated_at TEXT NOT NULL);
+        INSERT INTO rooms (id, name, slug) VALUES ('r-bed', 'Bedroom', 'bedroom'), ('r-kit', 'Kitchen', 'kitchen');
+        INSERT INTO room_devices (room_id, entity_id, sort) VALUES ('r-bed', 'switch.bedroom_light', 0), ('r-kit', 'light.kitchen_lamp', 0);
+        """)
+
+    async def index():
+        return dict(HOUSE)
+
+    async def account_is_adult(user_id, db=None):
+        return user_id == ANN
+
+    import panel_principal
+    import voice_session
+
+    async def panel_of(request, user):      # which panel a caller is: the record's own (the real resolver has its own tests)
+        return str((user or {}).get("panel_id") or "")
+
+    d.sessions = {}                         # panel id -> the member whose VERIFIED VOICE SESSION is open on it now
+    monkeypatch.setattr(panel_principal, "panel_of", panel_of)
+    monkeypatch.setattr(voice_session, "active_member", lambda panel: d.sessions.get(panel))
+    monkeypatch.setattr(rooms, "_entity_index", index)
+    monkeypatch.setattr(manner_block, "_account_is_adult", account_is_adult)
+    monkeypatch.delenv("ZOE_OS_HOME", raising=False)
+    return d
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _put(db, entity_id, body, user=ADULT):
+    async def go():      # the route's own dependency, as FastAPI resolves it on EVERY request
+        import panel_principal
+
+        assert rooms.set_device.__defaults__[0].dependency is rooms.require_adult
+        assert rooms.require_adult.__defaults__[0].dependency is panel_principal.require_member_or_panel
+        caller = await rooms.require_adult(_Request(), dict(user))
+        return await rooms.set_device(entity_id, _Request(body), user=caller, db=db)
+    return _run(go())
+
+
+def _get(db, user=ADULT):
+    return _run(rooms.list_devices(_Request(), db=db, caller=dict(user)))
+
+
+def _row(db, entity_id):
+    r = db._conn.execute("SELECT kind, who FROM home_devices WHERE entity_id = ?", (entity_id,)).fetchone()
+    return None if r is None else (r["kind"], r["who"])
+
+
+# ---- the defaults, and the three rules nobody can set away -----------------------------------------------------------------------
+def test_a_device_nobody_set_has_its_domains_kind_and_a_switch_is_never_a_light_by_its_name():
+    """Control run: ``switch_named_light_is_a_light`` (``default_kind`` reading "light" in the id) fails the first line."""
+    assert home_devices.default_kind("switch.bedroom_light") == "other" == home_devices.default_kind("input_boolean.porch_light")
+    assert [home_devices.default_kind(e) for e in ("light.a", "fan.a", "climate.a", "water_heater.a", "media_player.a", "cover.a",
+                                                   "valve.a", "lock.a", "alarm_control_panel.a", "vacuum.a", "sensor.light", "")] == [
+        "light", "fan", "heating", "heating", "media", "cover", "cover", "lock", "lock", "other", "other", "other"]
+    assert home_devices.settle("light.a") == ("light", "everyone")                    # a light is for everyone until someone says not
+    for entity in ("switch.a", "fan.a", "climate.a", "media_player.a", "cover.a", "lock.a", "vacuum.a"):
+        assert home_devices.settle(entity)[1] == "adults", entity                     # everything else: adults
+
+
+def test_the_three_rules_hold_whatever_is_stored():
+    """A row no screen could have written still cannot open anything. Controls run: ``stored_kind_beats_the_domain`` (a lock
+    stored as a light is a light); ``marked_lock_can_be_for_everyone`` (the always-adults rule dropped from ``settle``);
+    ``everyone_kept_on_any_kind`` (``everyone`` kept for a fan); ``unknown_stored_code_is_trusted``."""
+    assert home_devices.settle("lock.front_door", "light", "everyone") == ("lock", "adults")
+    assert home_devices.settle("cover.garage_door", "other", "everyone") == ("cover", "adults")
+    assert home_devices.settle("alarm_control_panel.house", "light", "everyone") == ("lock", "adults")
+    assert home_devices.settle("switch.gate_relay", "lock", "everyone") == ("lock", "adults")
+    assert home_devices.settle("switch.garage_relay", "cover", "everyone") == ("cover", "adults")
+    assert home_devices.settle("fan.hall", "fan", "everyone") == ("fan", "adults")
+    assert home_devices.settle("switch.kettle_plug", "plug", "everyone") == ("plug", "adults")
+    assert home_devices.settle("media_player.lounge", "media", "everyone") == ("media", "adults")
+    assert home_devices.settle("switch.odd", "rocket", "everybody") == ("other", "adults")
+    assert home_devices.settle("switch.bedroom_light", "light", "everyone") == ("light", "everyone")
+    assert home_devices.settle("switch.bedroom_light", "light", "nonsense") == ("light", "everyone")      # the kind's default
+    assert home_devices.settle("light.study_lamp", "light", "adults") == ("light", "adults")
+
+
+def test_everyone_means_something_only_for_the_kinds_the_one_table_opens():
+    """``everyone_kinds`` is READ from ``action_doors.RESTRICTED_MAY`` (less the kinds open whoever the device is for), so
+    widening the one table widens this with it. Control run: ``everyone_kinds_hand_written`` (a fixed ``{"light", "fan"}``)
+    fails the first line; planted below: with ``fan.on`` in the table a fan can be for everyone, and a lock still cannot."""
+    assert home_devices.everyone_kinds() == {"light"}
+    assert home_devices.who_choices("light") == ("everyone", "adults") and home_devices.who_choices("plug") == ("adults",)
+    mp = pytest.MonkeyPatch()
+    try:
+        mp.setattr(action_doors, "RESTRICTED_MAY", action_doors.RESTRICTED_MAY | {"fan.on", "lock.close", "cover.close"})
+        assert home_devices.everyone_kinds() == {"light", "fan"}
+        assert home_devices.settle("fan.hall", "fan", "everyone") == ("fan", "everyone")
+        assert home_devices.settle("lock.front_door", "lock", "everyone") == ("lock", "adults")
+    finally:
+        mp.undo()
+
+
+@pytest.mark.parametrize("entity, now, kind, who, want", [
+    ("switch.bedroom_light", ("other", "adults"), "light", None, ("light", "everyone")),       # called a light: its default who
+    ("switch.bedroom_light", ("light", "everyone"), None, "adults", ("light", "adults")),
+    ("light.kitchen_lamp", ("light", "adults"), None, "everyone", ("light", "everyone")),
+    ("light.kitchen_lamp", ("light", "everyone"), "plug", None, ("plug", "adults")),            # no longer a light: adults
+    ("switch.garage_relay", ("other", "adults"), "cover", None, ("cover", "adults")),          # a relay marked as a door
+    ("switch.kettle_plug", ("other", "adults"), "plug", "adults", ("plug", "adults")),
+    ("lock.front_door", ("lock", "adults"), "lock", "adults", ("lock", "adults")),
+    ("lock.front_door", ("lock", "adults"), None, "everyone", "always_adults"),
+    ("cover.garage_door", ("cover", "adults"), None, "everyone", "always_adults"),
+    ("switch.garage_relay", ("cover", "adults"), None, "everyone", "always_adults"),
+    ("switch.garage_relay", ("other", "adults"), "lock", "everyone", "always_adults"),
+    ("lock.front_door", ("lock", "adults"), "light", None, "fixed_kind"),
+    ("cover.garage_door", ("cover", "adults"), "other", "adults", "fixed_kind"),
+    ("switch.kettle_plug", ("plug", "adults"), None, "everyone", "nothing_for_everyone"),
+    ("fan.hall", ("fan", "adults"), "fan", "everyone", "nothing_for_everyone"),
+    ("media_player.lounge", ("media", "adults"), None, "everyone", "nothing_for_everyone"),
+    ("light.kitchen_lamp", ("light", "everyone"), "rocket", None, "bad_kind"),
+    ("light.kitchen_lamp", ("light", "everyone"), None, "kids", "bad_who"),
+])
+def test_what_may_be_set_and_what_is_refused(entity, now, kind, who, want):
+    """Controls run: ``secure_kind_can_be_everyone`` (the ``always_adults`` refusal dropped from ``wanted``) -> the four
+    always-adults rows store ``adults`` silently instead of refusing; ``lock_can_be_renamed`` (``fixed_kind`` refusal dropped)."""
+    if isinstance(want, tuple):
+        assert home_devices.wanted(entity, now, kind, who) == want
+    else:
+        with pytest.raises(home_devices.DeviceError) as exc:
+            home_devices.wanted(entity, now, kind, who)
+        assert exc.value.code == want
+
+
+# ---- the API: who reads, who sets ---------------------------------------------------------------------------------------------
+def test_the_list_gives_every_device_its_room_kind_and_who_and_says_who_is_looking(db):
+    out = _get(db)
+    by = {d["entity_id"]: d for d in out["devices"]}
+    assert set(by) == {"light.kitchen_lamp", "switch.bedroom_light", "switch.kettle_plug", "lock.front_door", "cover.garage_door",
+                       "media_player.lounge"}                                                    # no scene, no sensor
+    assert (by["light.kitchen_lamp"]["room_name"], by["light.kitchen_lamp"]["kind"], by["light.kitchen_lamp"]["who"]) == ("Kitchen", "light", "everyone")
+    assert (by["switch.bedroom_light"]["room_id"], by["switch.bedroom_light"]["kind"], by["switch.bedroom_light"]["who"]) == ("r-bed", "other", "adults")
+    assert by["switch.kettle_plug"]["room_id"] is None and by["switch.kettle_plug"]["name"] == "Kettle plug"
+    assert by["lock.front_door"]["kind_fixed"] is True and by["lock.front_door"]["who_choices"] == ["adults"]
+    assert (by["light.kitchen_lamp"]["who_default"], by["switch.kettle_plug"]["who_default"], by["lock.front_door"]["who_default"]) == ("everyone", "adults", "adults")
+    assert by["light.kitchen_lamp"]["who_choices"] == ["everyone", "adults"] and by["media_player.lounge"]["who_choices"] == ["adults"]
+    assert out["kinds"] == list(home_devices.KINDS) and out["rooms"] == [{"id": "r-bed", "name": "Bedroom"}, {"id": "r-kit", "name": "Kitchen"}]
+    assert (out["can_edit"], out["viewer_full"], out["enforced"]) == (True, True, False)
+    for user in (CHILD, GUEST, BARE_PANEL, PANEL_TOKEN):
+        seen = _get(db, user)
+        assert (seen["can_edit"], len(seen["devices"])) == (False, 6), user                       # they may look; never change
+        assert seen["needs_adult"] == "Say “Zoe, it’s me” or sign in to change these."
+    db.sessions[PANEL] = ANN                                                                      # an adult's verified voice session opens
+    assert _get(db, BARE_PANEL)["can_edit"] is True and _get(db, PANEL_TOKEN)["can_edit"] is True
+    db.sessions[PANEL] = KIP
+    assert _get(db, BARE_PANEL)["can_edit"] is False
+
+
+@pytest.mark.parametrize("user, session", [(CHILD, None), (GUEST, None), (BARE_PANEL, None), (PANEL_TOKEN, None), ({}, None),
+                                           ({"user_id": "member-zzz", "role": "user"}, None), (BARE_PANEL, KIP), (CHILD, ANN)],
+                         ids=["child", "guest", "bare-panel", "device-token-of-an-adult", "nobody", "unknown-account",
+                              "panel-childs-voice-session", "child-signed-in-while-an-adult-speaks-elsewhere"])
+def test_only_an_adult_identified_on_the_request_sets_what_a_device_is_or_who_may_use_it(db, user, session):
+    """A child, a guest, the bare panel, a device token (even one bound to an adult), nobody, an unknown account and the panel
+    inside a CHILD's voice session are all refused 403 with the one line, before anything is read or written. Named control,
+    in the test: the adult's same change is stored.
+    Controls run: ``adult_check_dropped`` (``require_adult`` letting everyone through: the child's change is stored);
+    ``panel_token_counts_as_its_member`` (``acting_adult`` not treating a principal with panel identity as the panel: the
+    device token bound to an adult sets it with no voice session); ``panel_is_always_an_adult`` (the bare panel sets it)."""
+    if session:
+        db.sessions[PANEL] = session
+    before = len(db.statements)
+    for body in ({"who": "adults"}, {"kind": "plug"}, {"room_id": "r-bed"}):
+        with pytest.raises(HTTPException) as exc:
+            _put(db, "light.kitchen_lamp", body, user)
+        assert exc.value.status_code == 403 and exc.value.detail == rooms.NEEDS_ADULT
+    assert len(db.statements) == before and _row(db, "light.kitchen_lamp") is None
+    assert _put(db, "light.kitchen_lamp", {"who": "adults"})["device"]["who"] == "adults"         # the control
+    assert _row(db, "light.kitchen_lamp") == ("light", "adults")
+
+
+@pytest.mark.parametrize("panel", [BARE_PANEL, PANEL_TOKEN], ids=["kiosk", "device-token"])
+def test_at_the_panel_an_adults_verified_voice_session_may_set_it_and_every_write_asks_again(db, panel):
+    """THE PANEL can do the whole set-up (it is all picks), for an adult identified as strongly as for opening the house: an
+    adult's VERIFIED VOICE SESSION open on that panel (``home_opening.full_adult``). The check is the route's dependency, so
+    it runs on EVERY write: the first change is stored; the session then closes (it lasts ``ZOE_VOICE_SESSION_TTL_S`` after
+    the last verified turn) and the very next write from the same screen is refused and stores nothing; a child's session
+    opening on the panel does not bring it back.
+    Controls run: ``voice_session_ignored_for_settings`` (``acting_adult`` never reading the session: the first write is
+    refused); ``expired_session_still_counts`` (the adult remembered from an earlier request: the write after expiry is
+    stored); ``panel_is_always_an_adult``."""
+    db.sessions[PANEL] = ANN
+    out = _put(db, "switch.bedroom_light", {"kind": "light"}, panel)
+    assert (out["device"]["kind"], out["can_edit"]) == ("light", True) and _row(db, "switch.bedroom_light") == ("light", "everyone")
+    db.sessions.pop(PANEL)                                                       # the session expired
+    with pytest.raises(HTTPException) as exc:
+        _put(db, "switch.bedroom_light", {"who": "adults"}, panel)
+    assert exc.value.status_code == 403 and exc.value.detail == rooms.NEEDS_ADULT
+    db.sessions[PANEL] = KIP
+    with pytest.raises(HTTPException):
+        _put(db, "switch.bedroom_light", {"room_id": "r-kit"}, panel)
+    assert _row(db, "switch.bedroom_light") == ("light", "everyone") and _get(db, panel)["can_edit"] is False
+    assert db._conn.execute("SELECT room_id FROM room_devices WHERE entity_id = 'switch.bedroom_light'").fetchone()[0] == "r-bed"
+
+
+def test_the_real_voice_session_closes_the_panels_way_in_when_its_time_is_up(db, monkeypatch):
+    """The seam is ``voice_session.active_member`` itself: with the REAL module (its clock driven here), an adult's session
+    opened on the panel lets the panel set a device until ``ZOE_VOICE_SESSION_TTL_S`` (default 120 s) has passed since the
+    last verified turn, and not one write after; and with the voice-session feature off (``ZOE_VOICE_SESSION``, default off)
+    the panel never can. Named control, in the test: one second before the limit the write is stored.
+    Control run: ``expired_session_still_counts``."""
+    import voice_session
+
+    now = [1000.0]
+    monkeypatch.setattr(voice_session, "active_member", REAL_ACTIVE_MEMBER)
+    monkeypatch.setattr(voice_session, "_clock", lambda: now[0])
+    monkeypatch.setattr(voice_session, "_arm_timer", lambda panel, generation: None)
+    monkeypatch.setenv("ZOE_VOICE_SESSION", "1")
+    monkeypatch.delenv("ZOE_VOICE_SESSION_TTL_S", raising=False)
+    voice_session.reset()
+    try:
+        voice_session._open_or_renew(PANEL, ANN, now[0], "test")
+        assert voice_session.ttl_s() == 120
+        now[0] += 119
+        assert _put(db, "switch.bedroom_light", {"kind": "light"}, BARE_PANEL)["device"]["kind"] == "light"      # the control
+        now[0] += 1
+        with pytest.raises(HTTPException) as exc:
+            _put(db, "switch.bedroom_light", {"who": "adults"}, BARE_PANEL)
+        assert exc.value.status_code == 403 and _row(db, "switch.bedroom_light") == ("light", "everyone")
+        voice_session._open_or_renew(PANEL, ANN, now[0], "test")
+        monkeypatch.setenv("ZOE_VOICE_SESSION", "0")                             # the feature off: no session is ever open
+        with pytest.raises(HTTPException):
+            _put(db, "switch.bedroom_light", {"who": "adults"}, BARE_PANEL)
+    finally:
+        voice_session.reset()
+
+
+def test_an_adult_calls_a_switch_a_light_opens_it_to_everyone_and_moves_it(db):
+    """Control run: ``kind_not_stored`` (``set_facts`` writing the old kind) fails the first assertion."""
+    out = _put(db, "switch.bedroom_light", {"kind": "light"})
+    assert (out["device"]["kind"], out["device"]["who"], out["device"]["who_choices"]) == ("light", "everyone", ["everyone", "adults"])
+    assert _row(db, "switch.bedroom_light") == ("light", "everyone")
+    assert _put(db, "switch.bedroom_light", {"who": "adults"})["device"]["who"] == "adults"
+    assert _put(db, "switch.bedroom_light", {"who": "everyone", "room_id": "r-kit"})["device"]["room_name"] == "Kitchen"
+    assert _put(db, "switch.kettle_plug", {"kind": "plug", "room_id": "r-kit"})["device"]["kind"] == "plug"
+    kitchen = [r["entity_id"] for r in db._conn.execute("SELECT entity_id FROM room_devices WHERE room_id = 'r-kit' ORDER BY sort")]
+    assert kitchen == ["light.kitchen_lamp", "switch.bedroom_light", "switch.kettle_plug"]
+    assert _put(db, "switch.bedroom_light", {"room_id": None})["device"]["room_id"] is None        # out of every room, still settable
+    assert _put(db, "switch.bedroom_light", {"kind": "fan"})["device"]["who"] == "adults"           # no longer a light: adults
+    assert _row(db, "switch.bedroom_light") == ("fan", "adults")
+
+
+@pytest.mark.parametrize("entity, body, sentence", [
+    ("lock.front_door", {"who": "everyone"}, "always for adults"),
+    ("cover.garage_door", {"who": "everyone"}, "always for adults"),
+    ("switch.kettle_plug", {"kind": "lock", "who": "everyone"}, "always for adults"),
+    ("lock.front_door", {"kind": "light"}, "cannot be called something else"),
+    ("switch.kettle_plug", {"who": "everyone"}, "Only a light can be for everyone"),
+    ("light.kitchen_lamp", {"kind": "rocket"}, "kind must be one of"),
+    ("light.kitchen_lamp", {"who": "kids"}, "who must be everyone or adults"),
+    ("scene.movie_time", {"who": "everyone"}, "not a device"),
+    ("light.kitchen_lamp", {"room_id": "r-nowhere"}, "room not found"),
+])
+def test_the_api_refuses_what_cannot_be_set_and_stores_nothing(db, entity, body, sentence):
+    """The always-adults kinds, by the adult herself. Control run: ``secure_kind_can_be_everyone`` -> the first three rows
+    answer 200."""
+    with pytest.raises(HTTPException) as exc:
+        _put(db, entity, body)
+    assert exc.value.status_code in (400, 404) and sentence in exc.value.detail
+    assert db._conn.execute("SELECT COUNT(*) FROM home_devices").fetchone()[0] == 0
+    assert db._conn.execute("SELECT COUNT(*) FROM room_devices").fetchone()[0] == 2
+
+
+def test_the_routes_that_were_there_before_answer_exactly_as_they_did(db):
+    """``GET /api/rooms`` and ``/unassigned`` carry no kind or who and read nothing of the new table, whatever was set.
+    Control run: ``facts_added_to_the_room_payload`` (``resolve_device`` given the device's kind) fails this."""
+    _put(db, "switch.bedroom_light", {"kind": "light"})
+    db.statements.clear()
+    out = _run(rooms.list_rooms(db=db, caller=dict(ADULT)))
+    free = _run(rooms.unassigned_devices(db=db, caller=dict(ADULT)))
+    assert not [s for s in db.statements if "home_devices" in s]
+    for device in [d for r in out["rooms"] for d in r["devices"]] + free["devices"]:
+        assert set(device) == {"entity_id", "name", "state", "icon", "available"}
+    assert [r["name"] for r in out["rooms"]] == ["Bedroom", "Kitchen"] and set(out) == {"rooms", "ha_available"}
+
+
+# ---- the kernel's door around a change -----------------------------------------------------------------------------------------
+@pytest.fixture
+def door(monkeypatch):
+    k = AreaKernel()
+    state = Path(tempfile.mkdtemp(prefix="osd"))
+    (state / "creds.json").write_text(json.dumps({"socket": k.path, "creds": {s: c.hex() for s, c in k.creds.items()}}))
+    (state / "people.json").write_text(json.dumps({"people": [ANN]}))
+    monkeypatch.setenv("ZOE_OS_SHADOW_DIR", str(state))
+    monkeypatch.setattr(os_shadow, "OP_TIMEOUT_S", 0.3)
+    os_shadow._reset_for_tests()
+    user_erase_gate.reset()
+    yield k
+    os_shadow._reset_for_tests()
+    user_erase_gate.reset()
+    k.close()
+    shutil.rmtree(state, ignore_errors=True)
+
+
+def test_with_the_flag_off_a_change_never_reaches_the_kernel(db, door, monkeypatch):
+    """Control run: ``setting_asks_whatever_the_flag_says`` (the flag read dropped from ``set_facts``) raises here."""
+    def never(*a, **k):
+        raise AssertionError("the kernel was reached with the flag off")
+
+    for name in ("ask_door", "record_door", "report_door", "stamp_snapshot"):
+        monkeypatch.setattr(os_shadow, name, never)
+    assert _put(db, "switch.bedroom_light", {"kind": "light"})["device"]["kind"] == "light"
+    assert door.calls == [] and _get(db)["enforced"] is False
+
+
+def test_with_the_door_on_a_change_is_asked_first_as_closed_codes_and_reported(db, door, monkeypatch):
+    """The kernel records WHO changed WHAT: the adult's id, the device's id, and the new kind and who as closed codes in the
+    verb. Never the device's name or its room. Control run: ``setting_not_asked`` (the ask dropped: stored with nothing asked)."""
+    monkeypatch.setenv("ZOE_OS_HOME", "kernel")
+    assert _put(db, "switch.bedroom_light", {"kind": "light", "room_id": "r-kit"})["enforced"] is True
+    (ask,) = door.ops("door_ask")
+    assert (ask["area"], ask["verb"], ask["person"], ask["target"]) == ("home", "device.set.light.everyone", ANN, "switch.bedroom_light")
+    # ... and from THE PANEL inside her verified voice session the kernel is asked as HER (never as the bare panel, which it refuses)
+    door.calls.clear()
+    db.sessions[PANEL] = ANN
+    assert _put(db, "light.kitchen_lamp", {"who": "adults"}, BARE_PANEL)["device"]["who"] == "adults"
+    (ask,) = door.ops("door_ask")
+    assert (ask["verb"], ask["person"], ask.get("via"), ask["target"]) == ("device.set.light.adults", ANN, None, "light.kitchen_lamp")
+    sent = json.dumps(door.calls)
+    assert "Bedroom" not in sent and "Kitchen" not in sent and "r-kit" not in sent
+    end = __import__("time").monotonic() + 3
+    while __import__("time").monotonic() < end and not door.ops("door_report"):
+        __import__("time").sleep(0.01)
+    assert door.ops("door_report") and {r["outcome"] for r in door.ops("door_report")} == {"done"}
+
+
+@pytest.mark.parametrize("how, reason", [("refuse:adults_only", "adults_only"), ("close", "unavailable"), ("slow", "unavailable")])
+def test_a_kernel_that_refuses_or_cannot_be_asked_changes_nothing(db, door, monkeypatch, how, reason):
+    """Who may use a device is never changed unchecked. Control run: ``setting_proceeds_unchecked`` (a kernel that is down
+    treated as allow) stores the change with the kernel gone."""
+    monkeypatch.setenv("ZOE_OS_HOME", "kernel")
+    if how == "slow":
+        door.delay = 0.8
+        monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 0.2)
+    else:
+        door.door = how
+    with pytest.raises(action_doors.HomeRefused) as exc:
+        _put(db, "light.kitchen_lamp", {"who": "adults", "room_id": "r-bed"})
+    assert exc.value.reason == reason and isinstance(exc.value, kernel_door.Refused)
+    assert _row(db, "light.kitchen_lamp") is None
+    assert db._conn.execute("SELECT room_id FROM room_devices WHERE entity_id = 'light.kitchen_lamp'").fetchone()[0] == "r-kit"
+
+
+def test_the_two_levels_read_what_was_set_through_the_api(db, monkeypatch):
+    """ONE SOURCE: what the adult set on the phone is what ``action_doors.home_command`` reads (no environment list).
+    Control run: ``door_reads_no_table`` (``home_command`` using the domain's defaults) fails the second line."""
+    async def read(ids, conn=None):
+        return await home_devices.stored(db, ids)
+
+    monkeypatch.setattr(home_devices, "_read", read)
+    cmd = {"entity_id": "switch.bedroom_light", "action": "turn_on"}
+    assert _run(action_doors.home_command("/devices/control", cmd))[0] == "other.on.adults"
+    _put(db, "switch.bedroom_light", {"kind": "light"})
+    assert _run(action_doors.home_command("/devices/control", cmd))[0] == "light.on.everyone"
+    _put(db, "light.kitchen_lamp", {"who": "adults"})
+    assert _run(action_doors.home_command("/devices/control", {"entity_id": "light.kitchen_lamp", "action": "turn_off"}))[0] == "light.off.adults"
+    _put(db, "switch.kettle_plug", {"kind": "cover"})
+    verb = _run(action_doors.home_command("/devices/control", {"entity_id": "switch.kettle_plug", "action": "turn_on"}))[0]
+    assert verb == "cover.on.adults" and action_doors.home_secure(verb)
+    assert "ZOE_HOME_LIGHT_SWITCHES" not in (SVC / "action_doors.py").read_text("utf-8") + (SVC / "flag_registry.py").read_text("utf-8")
+
+
+# ---- the migration ---------------------------------------------------------------------------------------------------------------
+def test_the_migration_makes_the_table_the_code_reads_and_stores_no_member():
+    """Control run: a ``updated_by`` column added to the migration fails the column assertion (a member id would need a
+    forget path)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("m0082", SVC / "alembic" / "versions" / "0082_home_devices.py")
+    mod = importlib.util.module_from_spec(spec)
+    statements: list = []
+    import alembic
+
+    real = alembic.op
+    try:
+        alembic.op = type("Op", (), {"execute": staticmethod(statements.append)})
+        spec.loader.exec_module(mod)
+        mod.upgrade()
+    finally:
+        alembic.op = real
+    assert (mod.revision, mod.down_revision) == ("0082", "0081") and len(statements) == 1
+    conn = sqlite3.connect(":memory:")
+    conn.execute(statements[0])
+    conn.execute(statements[0])                                                   # guarded: a rerun is a no-op
+    assert [r[1] for r in conn.execute("PRAGMA table_info(home_devices)")] == ["entity_id", "kind", "who", "updated_at"]
+
+
+# ---- the phone page (node harness, with mutation controls) -------------------------------------------------------------------
+HARNESS, MODULE = DIST / "test_setup_home.js", DIST / "js" / "setup-home.js"
+
+
+def _node() -> str:
+    node = shutil.which("node") or shutil.which("nodejs")
+    if not node:
+        if os.environ.get("CI"):
+            pytest.fail("node is required on CI to run the Rooms & devices page harness")
+        pytest.skip("Node.js is not installed on this host")
+    return node
+
+
+def _harness(src: Path | None = None) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    if src is not None:
+        env["SETUP_HOME_SRC"] = str(src)
+    return subprocess.run([_node(), str(HARNESS)], capture_output=True, text=True, timeout=60, env=env)
+
+
+def test_the_phone_page_harness_passes():
+    proc = _harness()
+    assert proc.returncode == 0, f"harness failed:\n{proc.stdout}\n{proc.stderr}"
+    assert "9 checks passed" in proc.stdout
+
+
+@pytest.mark.parametrize("old,new", [
+    ("if (text !== undefined && text !== null) n.textContent = String(text);",
+     "if (text !== undefined && text !== null) n.innerHTML = String(text);"),                      # string-built DOM
+    ("if (busy || !state || !state.can_edit) return;", "if (busy || !state) return;"),              # a viewer's tap is sent
+    ("b.disabled = !edit || (d.who_choices || []).indexOf(w[0]) < 0;", "b.disabled = !edit;"),     # Everyone offered on a lock
+    ("edit && !d.kind_fixed", "edit"),                                                             # a lock can be renamed
+    ("if (d.who !== w[0]) return save(d, { who: w[0] });", "if (d.who !== w[0]) return save(d, { who: w[0], kind: d.kind });"),  # more than the field
+    ("save(d, { room_id: v === NO_ROOM ? null : v })", "save(d, { room_id: v })"),                 # "no room" sends an empty id
+    ("state = out;\n                draw();\n                toast('Saved');", "draw();\n                toast('Saved');"),  # drawn from the tap
+    ("toast(e.message || 'Not saved');", "toast('Saved');"),                                       # "Saved" for a refusal
+    ("'/api/rooms/devices/' + encodeURIComponent(d.entity_id)", "'/api/rooms/' + encodeURIComponent(d.entity_id)"),  # the wrong route
+    ("if (!state.enforced) note.appendChild", "if (false) note.appendChild"),                      # silent while it restricts nobody
+    ("(d.who_default === w[0] ? ' (default)' : '')", "''"),                                        # the default is not said
+])
+def test_negative_controls_turn_the_page_harness_red(tmp_path, old, new):
+    src = MODULE.read_text(encoding="utf-8")
+    assert src.count(old) == 1, f"mutation anchor drifted: {old!r}"
+    mutated = tmp_path / "setup-home.js"
+    mutated.write_text(src.replace(old, new), encoding="utf-8")
+    proc = _harness(mutated)
+    assert proc.returncode != 0, f"the harness stayed green on a mutation: {new!r}\n{proc.stdout}"
+
+
+def test_every_route_the_page_and_the_panel_call_is_served_and_the_page_is_not_precached():
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.include_router(rooms.router)
+    served = {(m.upper(), p) for p, ops in app.openapi()["paths"].items() for m in ops}
+    assert {("GET", "/api/rooms/devices"), ("PUT", "/api/rooms/devices/{entity_id}")} <= served
+    src = MODULE.read_text("utf-8")
+    assert "api('GET', '/api/rooms/devices')" in src and "api('PUT', '/api/rooms/devices/' + encodeURIComponent(d.entity_id), change)" in src
+    assert "setup-home" not in (DIST / "sw.js").read_text("utf-8")
+    # the older, exact routes still win over the new ones (``/devices`` is not read as a room id)
+    paths = [r.path for r in rooms.router.routes]
+    assert paths.index("/api/rooms/devices/{entity_id}") < paths.index("/api/rooms/{room_id}/devices")

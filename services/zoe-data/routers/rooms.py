@@ -31,6 +31,12 @@ Auth mirrors ``panel_config.py`` (security follow-up 2026-10-18):
     here" on the panel and the voice path. ``get_current_user`` alone resolved
     an anonymous LAN caller to ``guest`` and let it through. The estate answers a
     refusal with "Sign in to manage rooms".
+  - WHAT A DEVICE IS AND WHO MAY USE IT (``GET /api/rooms/devices``, ``PUT /api/rooms/devices/{entity_id}``; ``home_devices.py``)
+    is read by a member or the panel and SET ONLY BY AN ADULT identified as strongly as for opening the house
+    (``require_adult`` -> ``acting_adult`` -> ``home_opening.full_adult``, asked on every write): an adult signed in on their
+    own device, or the panel inside an adult's verified voice session. The bare panel, a guest, a child and an expired voice
+    session cannot change who may use what. Two interfaces, one API: the panel's Rooms screen and the phone page
+    ``setup-home.html``.
 """
 
 from __future__ import annotations
@@ -42,6 +48,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 
+import home_devices
 from database import get_db
 from panel_principal import require_member, require_member_or_panel
 
@@ -230,6 +237,114 @@ async def _device_ids(db, room_id: str) -> list[str]:
 
 
 # ── routes ────────────────────────────────────────────────────────────────────
+
+# ── what a device IS and WHO may use it (home_devices.py) ──────────────────────────────────────────────────────────────────────
+#: entities that RUN other things are not devices with a kind: who may run one is decided by what it does (home_runnables.py)
+_NOT_DEVICES = {"scene", "script", "automation"}
+NEEDS_ADULT = "Say “Zoe, it’s me” or sign in to change these."
+_DEVICE_ERRORS = {
+    "bad_entity": "That is not a device id.",
+    "bad_kind": "kind must be one of: " + ", ".join(home_devices.KINDS),
+    "bad_who": "who must be everyone or adults",
+    "fixed_kind": "A lock or a cover is always that: it cannot be called something else.",
+    "always_adults": "A lock or a cover is always for adults only.",
+    "nothing_for_everyone": "Only a light can be for everyone today.",
+}
+
+
+async def acting_adult(request: Any, user: dict | None) -> str | None:
+    """The id of the ADULT acting on this request, identified as strongly as for opening the house (``home_opening.full_adult``),
+    or None. Two ways and no other: a member signed in on their own device who is positively an adult by the account record;
+    or THE PANEL while an adult's VERIFIED VOICE SESSION is open on it (``voice_session.active_member``: it closes
+    ``ZOE_VOICE_SESSION_TTL_S``, default 120 s, after the last verified turn). A principal that carries panel identity (a
+    device token, even one bound to an adult member; a kiosk credential; a registered address) is the panel and nothing more:
+    only its voice session counts. The bare panel, a guest, a child and an expired session are None."""
+    import home_opening
+    from panel_principal import is_member
+
+    u = dict(user or {})
+    if "device_token_role" in u or u.get("panel_id") or not is_member(u):
+        u = {**u, "user_id": "guest", "role": "guest"}
+    return await home_opening.full_adult(u, request)
+
+
+async def require_adult(request: Request, user: dict = Depends(require_member_or_panel)) -> dict:
+    """An adult identified on THIS request (``acting_adult``): 403 otherwise. Asked on EVERY write, never once on entering a
+    screen, so a voice session that has closed since the screen was opened changes nothing. Returns the caller's record with
+    ``acting_adult`` set to who it is (the kernel is asked as that adult)."""
+    adult = await acting_adult(request, user)
+    if adult is None:
+        raise HTTPException(status_code=403, detail=NEEDS_ADULT)
+    return {**(user or {}), "acting_adult": adult}
+
+
+async def _devices_payload(db, caller: dict, request: Any) -> dict[str, Any]:
+    import os_shadow
+
+    entity_index = await _entity_index()
+    cursor = await db.execute("SELECT id, name FROM rooms ORDER BY sort, name")
+    rooms = [{"id": r["id"], "name": r["name"]} for r in await cursor.fetchall()]
+    names = {r["id"]: r["name"] for r in rooms}
+    cursor = await db.execute("SELECT room_id, entity_id FROM room_devices ORDER BY sort, entity_id")
+    room_of = {str(r["entity_id"]): str(r["room_id"]) for r in await cursor.fetchall()}
+    ids = list(room_of) + [e for e in (entity_index or {}) if e not in room_of and is_pickable(e)]
+    ids = [e for e in ids if e.partition(".")[0] not in _NOT_DEVICES]
+    facts = await home_devices.facts(ids, db)
+    devices = []
+    for entity_id in ids:
+        fact = facts.get(entity_id.strip().lower()) or home_devices.settle(entity_id, None, home_devices.ADULTS)
+        devices.append({**resolve_device(entity_id, entity_index), "room_id": room_of.get(entity_id),
+                        "room_name": names.get(room_of.get(entity_id, "")), **home_devices.describe(entity_id, fact)})
+    devices.sort(key=lambda d: (d["room_name"] is None, (d["room_name"] or "").lower(), (d.get("name") or d["entity_id"]).lower()))
+    adult = await acting_adult(request, caller)
+    return {"devices": devices, "rooms": rooms, "kinds": list(home_devices.KINDS), "ha_available": entity_index is not None,
+            # who is looking, NOW: an adult identified as strongly as for opening the house (signed in on their own device, or
+            # the panel inside an adult's verified voice session) may change these. Every write asks again.
+            "can_edit": adult is not None, "viewer_full": adult is not None, "needs_adult": NEEDS_ADULT,
+            # the two levels are the Zoe OS kernel's (ZOE_OS_HOME=kernel): until it is on, nothing here restricts anyone
+            "enforced": bool(os_shadow.area_on("home"))}
+
+
+@router.get("/devices")
+async def list_devices(request: Request, db=Depends(get_db), caller: dict = Depends(require_member_or_panel)) -> dict[str, Any]:
+    """Every device (in a room or not) with its room, what it IS (``kind``) and WHO may use it (``who``). A member or the panel."""
+    return await _devices_payload(db, caller, request)
+
+
+@router.put("/devices/{entity_id}")
+async def set_device(entity_id: str, request: Request, user: dict = Depends(require_adult), db=Depends(get_db)) -> dict[str, Any]:
+    """Say what a device is, who may use it, and / or which room it is in. AN ADULT ONLY, identified on this request
+    (``require_adult``: signed in, or at the panel inside their verified voice session). Partial: an absent key is
+    untouched. ``kind`` / ``who`` go through the Zoe OS kernel's door when it is on (``home_devices.set_facts``: asked first,
+    never changed unchecked); ``room_id`` (null = no room) moves the device as ``PUT /{room_id}/devices`` does."""
+    body = await request.json()
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object")
+    try:
+        entity_id = normalize_entity_id(entity_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if entity_id.partition(".")[0] in _NOT_DEVICES:
+        raise HTTPException(status_code=400, detail="A scene or a script is not a device: who may run one depends on what it does")
+    room_id = body.get("room_id") if "room_id" in body else False
+    if room_id not in (False, None) and (not isinstance(room_id, str) or await _room_row(db, room_id) is None):
+        raise HTTPException(status_code=404, detail="room not found")
+    if "kind" in body or "who" in body:
+        try:
+            await home_devices.set_facts(db, entity_id, actor=str(user["acting_adult"]), kind=body.get("kind"), who=body.get("who"))
+        except home_devices.DeviceError as exc:
+            raise HTTPException(status_code=400, detail=_DEVICE_ERRORS.get(exc.code, "That cannot be set."))
+    if room_id is not False:
+        await db.execute("DELETE FROM room_devices WHERE entity_id = ?", (entity_id,))
+        if room_id is not None:
+            cursor = await db.execute("SELECT COALESCE(MAX(sort), -1) + 1 AS next FROM room_devices WHERE room_id = ?", (room_id,))
+            row = await cursor.fetchone()
+            await db.execute("INSERT INTO room_devices (room_id, entity_id, sort, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
+                             (room_id, entity_id, int(row["next"] or 0)))
+        await db.commit()
+    payload = await _devices_payload(db, user, request)
+    return {"device": next((d for d in payload["devices"] if d["entity_id"] == entity_id), None), **payload}
+
 
 @router.get("")
 async def list_rooms(

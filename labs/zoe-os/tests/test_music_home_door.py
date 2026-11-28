@@ -71,55 +71,87 @@ def test_someone_not_on_the_roster_may_not_control_the_music(verb):
     assert set(music_door.QUIET_VERBS) == {"music.stop", "music.quieter"} <= set(music_door.VERBS)
 
 
-# ---- home control: two levels, one table --------------------------------------------------------------------------------------
+# ---- home control: two levels, one table, and the household's word on each device ----------------------------------------------
 #: the table as the owner's brief states it, written out here a second time ON PURPOSE: a change to ``RESTRICTED_MAY`` must be
 #: made in the door and then agreed to here
-_RESTRICTED_MAY = {"light.on", "light.off", "light.set",      # lights: on, off, brightness / colour
-                   "lightswitch.on", "lightswitch.off", "lightswitch.set",      # a switch the household LISTED as a light
+_RESTRICTED_MAY = {"light.on.everyone", "light.off.everyone", "light.set.everyone",      # a light: on, off, toggled, brightness / colour
                    "media.off", "media.quieter",              # quiet stops: off / pause / stop; volume down / mute
                    "scene.lights"}                            # a scene or script PROVED to touch lights only
+#: ... and every VERB that makes allowed: a light only when the household says it is for everyone; a speaker's quiet stops
+#: whoever it is for
+_ALLOWED = {"light.on.everyone", "light.off.everyone", "light.set.everyone", "media.off.everyone", "media.off.adults",
+            "media.quieter.everyone", "media.quieter.adults", "scene.lights"}
 RESTRICTED = [(KID, None), (KID2, None), (VISITOR, None), ("kiosk", "panel")]      # two children, a guest, the bare panel
 
 
-def test_the_restricted_table_is_exactly_the_built_default():
-    """Control run (``restricted_table_widened``): ``climate.set`` added to ``RESTRICTED_MAY`` fails this."""
-    assert home_door.RESTRICTED_MAY == _RESTRICTED_MAY <= set(home_door.VERBS)
-    assert len(home_door.VERBS) == len(home_door.CLASSES) * len(home_door.ACTS) + 2 == len(set(home_door.VERBS))
+def test_the_restricted_table_is_exactly_the_built_default_and_the_verbs_are_closed():
+    """Controls run: ``restricted_table_widened`` (``heating.set`` added to ``RESTRICTED_MAY``) fails this;
+    ``secure_everyone_is_a_verb`` (the secure kinds given ``everyone`` verbs) fails the last two lines."""
+    assert home_door.RESTRICTED_MAY == _RESTRICTED_MAY and home_door.WHO_FREE == ("media",)
+    assert {v for v in home_door.VERBS if home_door.restricted_may(v)} == _ALLOWED
+    assert len(home_door.VERBS) == len(set(home_door.VERBS)) == 72 + 8 + 14
+    for verb in home_door.VERBS:
+        parts = verb.split(".")
+        if verb.startswith("device.set."):
+            assert parts[2] in home_door.KINDS and parts[3] in home_door.WHOS and len(parts) == 4, verb
+        elif len(parts) == 3:
+            assert parts[0] in home_door.KINDS and parts[2] in home_door.WHOS, verb
+        else:
+            assert parts[0] in ("scene", "unseen", "mixed") and len(parts) == 2, verb
+    assert not [v for v in home_door.VERBS if v.split(".")[-2] in home_door.SECURE_KINDS and v.endswith(".everyone")]
+    assert not [v for v in home_door.VERBS if v.split(".")[0] in home_door.SECURE_KINDS and v.endswith(".everyone")]
 
 
 @pytest.mark.parametrize("verb", home_door.VERBS)
 @pytest.mark.parametrize("who", [OWNER, ADULT2])
-def test_an_adult_has_full_control(verb, who):
-    """FULL. Control run (``adult_rule_dropped``): with the adult rule dropped an adult's ``lock.open`` falls to the restricted
-    table and is refused."""
+def test_an_adult_has_full_control_and_says_what_a_device_is(verb, who):
+    """FULL. Control run (``adult_rule_dropped``): with the adult rule dropped an adult's ``lock.open.adults`` falls to the
+    restricted rule and is refused."""
     assert home(verb, who) == ALLOW
 
 
 @pytest.mark.parametrize("verb", home_door.VERBS)
 @pytest.mark.parametrize("who, via", RESTRICTED)
-def test_a_child_a_guest_and_the_bare_panel_are_one_level_held_to_the_one_table(verb, who, via):
-    """RESTRICTED: every verb, for each of them, is allowed exactly when it is in the table; every other is ``adults_only``.
-    Control runs: ``restricted_table_widened`` (``climate.set`` added to the table: a child sets the heating);
+def test_a_child_a_guest_and_the_bare_panel_are_one_level_held_to_the_one_rule(verb, who, via):
+    """RESTRICTED: every verb, for each of them, is allowed exactly when the one rule allows it; every other is
+    ``adults_only``, saying what a device is or who may use it included.
+    Controls run: ``restricted_table_widened`` (``heating.set`` added to the table: a child sets the heating);
+    ``who_not_checked_by_the_kernel`` (the who test dropped from ``restricted_may``: a child turns on a light kept for adults);
     ``guest_rule_put_back`` (the old "a guest and the panel may do anything but open" rule restored: the panel's
-    ``switch.on`` is allowed); ``child_level_put_back`` (a child given media players whole, as the old default level did: a
-    child's ``media.on`` is allowed)."""
-    want = ALLOW if verb in _RESTRICTED_MAY else refused(door.ADULTS_ONLY)
+    ``plug.on.adults`` is allowed); ``child_level_put_back`` (a child given media players whole, as the old default level did:
+    a child's ``media.on.adults`` is allowed); ``anyone_sets_a_device`` (``device.set.*`` allowed to the restricted level)."""
+    want = ALLOW if verb in _ALLOWED else refused(door.ADULTS_ONLY)
     assert home(verb, who, via=via) == want, (verb, who)
 
 
-def test_nothing_secure_no_heating_no_plug_and_no_unproved_scene_is_in_the_restricted_table():
-    """What the brief rules out, said by class. Control run: ``restricted_table_widened``."""
-    for verb in home_door.RESTRICTED_MAY:
-        cls, _, act = verb.partition(".")
-        assert cls in ("light", "lightswitch", "media", "scene") and not home_door.opens(verb), verb
-    assert not any(v.startswith("switch.") for v in home_door.RESTRICTED_MAY)      # an unlisted switch can be a heater or a pump
-    assert {v for v in home_door.RESTRICTED_MAY if v.startswith("scene.")} == {"scene.lights"}
-    assert {v for v in home_door.RESTRICTED_MAY if v.startswith("media.")} == {"media.off", "media.quieter"}      # never on / set
-    assert home_door.opens("cover.set") and home_door.opens("lock.on") and home_door.opens("other.open") and home_door.opens("scene.open")
-    assert not home_door.opens("lock.close") and not home_door.opens("light.on") and not home_door.opens("scene.lights")
+def test_nothing_secure_no_heating_no_plug_and_no_unproved_scene_is_open_to_the_restricted_level():
+    """What the brief rules out, said by kind. Control run: ``restricted_table_widened``."""
+    for verb in _ALLOWED:
+        kind = verb.split(".")[0]
+        assert kind in ("light", "media", "scene") and not home_door.opens(verb), verb
+    assert home_door.opens("cover.set.adults") and home_door.opens("lock.on.adults") and home_door.opens("unseen.open") and home_door.opens("scene.open")
+    assert not home_door.opens("lock.close.adults") and not home_door.opens("light.on.everyone") and not home_door.opens("scene.lights")
+    assert not any(home_door.restricted_may(v) for v in home_door.SET_VERBS)
 
 
-@pytest.mark.parametrize("verb", ["light.on", "light.off", "lock.open", "scene.lights"])
+def test_who_a_device_is_open_to_is_answered_in_one_place_that_is_told_the_actor(monkeypatch):
+    """A device's ``who`` is its DEFAULT: ``open_to(actor, kind, who)`` is the ONE function that says whether a device is open
+    to someone, and ``decide`` hands it the acting person (None for the shared panel). Planted: a denial for one child takes
+    the everyone-lamp from that child only and leaves the other child, the panel and an adult as they were.
+    Control run: ``who_not_checked_by_the_kernel`` (``restricted_may`` not calling ``open_to``) fails this."""
+    seen: list = []
+
+    def planted(actor, kind, who):
+        seen.append((actor, kind, who))
+        return actor != KID and who == "everyone"
+
+    monkeypatch.setattr(home_door, "open_to", planted)
+    assert home("light.on.everyone", KID) == refused(door.ADULTS_ONLY) and home("light.on.everyone", KID2) == ALLOW
+    assert home("light.on.everyone", "kiosk", via="panel") == ALLOW and home("lock.open.adults", OWNER) == ALLOW
+    assert seen == [(KID, "light", "everyone"), (KID2, "light", "everyone"), (None, "light", "everyone")]
+
+
+@pytest.mark.parametrize("verb", ["light.on.everyone", "light.off.everyone", "lock.open.adults", "scene.lights", "device.set.light.everyone"])
 def test_someone_not_on_the_roster_controls_nothing(verb):
     """Control run: with the roster check dropped a stranger falls to the restricted rule and may turn a light on."""
     assert home(verb, STRANGER) == refused(door.UNKNOWN_PERSON)
@@ -164,7 +196,7 @@ def test_a_member_taken_off_the_roster_may_not_control_the_music(tmp_path, verb)
         k.close()
 
 
-@pytest.mark.parametrize("verb", ["light.on", "media.off", "scene.lights", "media.quieter"])
+@pytest.mark.parametrize("verb", ["light.on.everyone", "media.off.adults", "scene.lights", "media.quieter.adults"])
 def test_a_member_taken_off_the_roster_controls_nothing_in_the_house_and_is_not_a_guest(tmp_path, verb):
     """A removed member is kept as a least-access person, which is the GUEST role: read as a guest they could still turn a light
     on. They are not on the roster, so they control nothing. Named control, in the test: with no roster installed the removed
@@ -211,26 +243,26 @@ def test_an_ask_records_ids_and_closed_codes_only_and_a_verb_belongs_to_its_own_
     """Control run: with the home area given ``target="player"`` the entity assertion fails."""
     k = kernel(tmp_path)
     m = k.door.ask("door", "music", "music.play", KID, target="ply0001", visibility="household")
-    h = k.door.ask("door", "home", "light.on", KID, target="light.kitchen_lamp", visibility="household")
+    h = k.door.ask("door", "home", "light.on.everyone", KID, target="light.kitchen_lamp", visibility="household")
     assert k.spine._get(m["seq"]).payload["player"] == "ply0001" and k.spine._get(m["seq"]).payload["action"] == "music.play"
     kept = k.spine._get(h["seq"]).payload
-    assert kept == {"action": "light.on", "skill": "door", "grant_id": None, "proof": None, "verified": False, "outcome": "allowed",
+    assert kept == {"action": "light.on.everyone", "skill": "door", "grant_id": None, "proof": None, "verified": False, "outcome": "allowed",
                     "reversible": False, "vis": "household", "entity": "light.kitchen_lamp"}
     assert k.door.report("door", h["ask"], "done")["outcome"] == "done"
-    for area, verb in (("music", "light.on"), ("home", "music.play"), ("people", "light.on")):
+    for area, verb in (("music", "light.on.everyone"), ("home", "music.play"), ("people", "light.on.everyone")):
         with pytest.raises(ValueError):
             k.door.ask("door", area, verb, OWNER, target="x1")
     with pytest.raises(Refused) as exc:
-        k.door.ask("door", "home", "lock.open", KID, target="lock.front_door", visibility="household")
+        k.door.ask("door", "home", "lock.open.adults", KID, target="lock.front_door", visibility="household")
     assert exc.value.wire == door.ADULTS_ONLY
     with pytest.raises(Refused) as exc:
-        k.door.ask("door", "home", "light.on", STRANGER, target="light.kitchen_lamp", visibility="household")
+        k.door.ask("door", "home", "light.on.everyone", STRANGER, target="light.kitchen_lamp", visibility="household")
     assert exc.value.wire == door.UNKNOWN_PERSON
     k.close()
     assert naming(tmp_path, STRANGER) == {}
 
 
-@pytest.mark.parametrize("area, verb", [("music", "music.stop"), ("home", "light.off")])
+@pytest.mark.parametrize("area, verb", [("music", "music.stop"), ("home", "light.off.everyone")])
 def test_an_ask_made_before_a_forget_that_arrives_after_it_writes_nothing_that_names_anyone(tmp_path, area, verb):
     """Control run: with ``stale`` forced False in ``Door.ask`` both cases are recorded and this fails."""
     k = kernel(tmp_path)
@@ -249,8 +281,9 @@ def test_an_ask_made_before_a_forget_that_arrives_after_it_writes_nothing_that_n
 # ---- the same verbs on the daemon's wire -----------------------------------------------------------------------------------------
 def test_the_daemon_serves_music_and_home_control_by_the_two_levels(tmp_path, monkeypatch):
     """Control run: with the music and home verbs left out of the daemon's brain manifest every ask is ``not_in_manifest``;
-    ``restricted_table_widened`` (``climate.set`` added to the table) allows the child's heating here too. A levels file left
-    beside the roster by an older install states nothing any more: the child it names gets no plug."""
+    ``restricted_table_widened`` (``heating.set`` added to the table) allows the child's heating here too;
+    ``secure_everyone_is_a_verb`` makes the lock fault an ordinary ask. A levels file left beside the roster by an older install
+    states nothing any more: the child it names gets no plug."""
     from test_shadow_daemon import Shadow, settled
     from zoe_os import wire
 
@@ -269,26 +302,34 @@ def test_the_daemon_serves_music_and_home_control_by_the_two_levels(tmp_path, mo
 
         out = call("music", "music.play", "kiosk-1", via="panel", target="ply0001")
         assert d.brain.call("door_report", ask=out["ask"], outcome="done")["outcome"] == "done"
-        assert call("home", "light.set", KID, target="light.hall_lamp")["ask"]
-        assert call("home", "media.quieter", VISITOR, target="media_player.lounge")["ask"]
+        assert call("home", "light.set.everyone", KID, target="light.hall_lamp")["ask"]
+        assert call("home", "media.quieter.adults", VISITOR, target="media_player.lounge")["ask"]
         assert call("home", "scene.lights", "kiosk-1", via="panel", target="scene.movie_time")["ask"]
-        assert call("home", "lock.open", OWNER, target="lock.front_door")["ask"]
-        assert call("home", "other.open", OWNER)["ask"]
+        assert call("home", "lock.open.adults", OWNER, target="lock.front_door")["ask"]
+        assert call("home", "unseen.open", OWNER)["ask"]
+        assert call("home", "device.set.light.everyone", OWNER, target="switch.bedroom_wall")["ask"]      # an adult says what it is
         for area, verb, person, kw, reason in (
-                ("home", "climate.set", KID, {"target": "climate.hall"}, door.ADULTS_ONLY),
-                ("home", "switch.on", KID, {"target": "switch.kettle_plug"}, door.ADULTS_ONLY),
+                ("home", "heating.set.adults", KID, {"target": "climate.hall"}, door.ADULTS_ONLY),
+                ("home", "light.on.adults", KID, {"target": "light.study_lamp"}, door.ADULTS_ONLY),
+                ("home", "plug.on.adults", KID, {"target": "switch.kettle_plug"}, door.ADULTS_ONLY),
                 ("home", "scene.on", VISITOR, {"target": "scene.movie_time"}, door.ADULTS_ONLY),
-                ("home", "media.on", KID, {"target": "media_player.lounge"}, door.ADULTS_ONLY),
-                ("home", "other.open", "kiosk-1", {"via": "panel"}, door.ADULTS_ONLY),
-                ("home", "lock.open", "kiosk-1", {"via": "panel", "target": "lock.front_door"}, door.ADULTS_ONLY),
+                ("home", "media.on.everyone", KID, {"target": "media_player.lounge"}, door.ADULTS_ONLY),
+                ("home", "unseen.open", "kiosk-1", {"via": "panel"}, door.ADULTS_ONLY),
+                ("home", "lock.open.adults", "kiosk-1", {"via": "panel", "target": "lock.front_door"}, door.ADULTS_ONLY),
+                ("home", "device.set.light.everyone", KID, {"target": "switch.bedroom_wall"}, door.ADULTS_ONLY),
+                ("home", "device.set.light.adults", "kiosk-1", {"via": "panel", "target": "light.hall_lamp"}, door.ADULTS_ONLY),
                 ("music", "music.play", STRANGER, {"target": "ply0001"}, door.UNKNOWN_PERSON)):
             with pytest.raises(Refused) as exc:
                 call(area, verb, person, **kw)
             assert str(exc.value) == reason
+        # "everyone" on a lock or a cover is not a verb: a protocol fault, even from an adult, and nothing is recorded for it
+        for fault in ("lock.open.everyone", "cover.on.everyone", "device.set.lock.everyone", "device.set.cover.everyone"):
+            with pytest.raises(wire.WireError):
+                call("home", fault, OWNER, target="lock.front_door")
         with pytest.raises(wire.WireError):
             call("home", "level.set", OWNER, owner=KID)                                             # the retired verb: not one
         with pytest.raises(wire.WireError):
-            call("home", "light.on", OWNER, target="light.kitchen_lamp", name="Kitchen lamp")      # no field for a device's name
+            call("home", "light.on.everyone", OWNER, target="light.kitchen_lamp", name="Kitchen lamp")      # no field for a device's name
     finally:
         d.stop()
     assert b"kiosk-1" not in (state / "kernel" / "zoe-os.db").read_bytes()
@@ -314,12 +355,12 @@ def test_the_daemon_refuses_a_member_it_still_knows_once_they_are_off_the_roster
 
         for who in (ADULT2, VISITOR):
             assert d.brain.call("door_report", ask=call("music", "music.play", who, target="ply0001")["ask"], outcome="done")
-            assert call("home", "light.on", who, target="light.hall_lamp")["ask"]
+            assert call("home", "light.on.everyone", who, target="light.hall_lamp")["ask"]
         (state / "people.json").write_text(json.dumps({"people": roster[:1]}))
         assert call("music", "music.play", OWNER, target="ply0001")["ask"]                   # the re-read; the owner unaffected
         assert {ADULT2, VISITOR} <= set(json.loads((state / "known-people.json").read_text())["people"])   # still known
         for area, verb, who in (("music", "music.play", ADULT2), ("music", "music.library", VISITOR),
-                                ("home", "light.on", ADULT2), ("home", "light.on", VISITOR), ("home", "scene.on", VISITOR)):
+                                ("home", "light.on.everyone", ADULT2), ("home", "light.on.everyone", VISITOR), ("home", "scene.on", VISITOR)):
             with pytest.raises(Refused) as exc:
                 call(area, verb, who, target="ply0001" if area == "music" else "light.hall_lamp")
             assert str(exc.value) == door.UNKNOWN_PERSON, (area, verb, who)
@@ -367,13 +408,13 @@ def test_two_daemons_built_in_one_process_each_decide_from_their_own_roster():
         assert _over_the_wire(a, "music", "music.play", ADULT2, "ply0001") == "ok"           # A's record names the adult
         (a_state / "people.json.new").write_text(json.dumps({"people": [roster[0], roster[2]]}))  # then A takes them off
         os.replace(a_state / "people.json.new", a_state / "people.json")
-        assert _over_the_wire(a, "home", "light.on", OWNER, "light.hall_lamp") == "ok"        # (the re-read)
+        assert _over_the_wire(a, "home", "light.on.everyone", OWNER, "light.hall_lamp") == "ok"        # (the re-read)
         k2, b, _ = shadow_daemon.build(_household(roster))
         for area, verb, person, target, want_a, want_b in (
-                ("home", "lock.open", KID, "lock.front_door", door.ADULTS_ONLY, door.ADULTS_ONLY),
-                ("home", "light.on", KID, "light.hall_lamp", "ok", "ok"),
+                ("home", "lock.open.adults", KID, "lock.front_door", door.ADULTS_ONLY, door.ADULTS_ONLY),
+                ("home", "light.on.everyone", KID, "light.hall_lamp", "ok", "ok"),
                 ("music", "music.play", ADULT2, "ply0001", door.UNKNOWN_PERSON, "ok"),
-                ("home", "climate.set", ADULT2, "climate.hall", door.UNKNOWN_PERSON, "ok")):
+                ("home", "heating.set.adults", ADULT2, "climate.hall", door.UNKNOWN_PERSON, "ok")):
             assert _over_the_wire(a, area, verb, person, target) == want_a, ("A", area, verb, person)
             assert _over_the_wire(b, area, verb, person, target) == want_b, ("B", area, verb, person)
         assert k1.door.roster is not k2.door.roster

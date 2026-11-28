@@ -713,13 +713,19 @@ def test_the_contacts_door_and_the_real_kernel_agree_on_verbs_codes_and_the_deci
 
 # ---- the music and home-control doors (ZOE_OS_MUSIC / ZOE_OS_HOME = kernel) against the real kernel ---------------------------------------
 def test_the_action_doors_and_the_real_kernel_agree_on_verbs_the_two_levels_and_the_decision(state, monkeypatch):
-    """``action_doors`` asks the REAL daemon. Home control has TWO LEVELS and ONE table: the copy production keeps
-    (``action_doors.RESTRICTED_MAY``, used only while the kernel cannot be asked) is the kernel's own line
-    (``home_door.RESTRICTED_MAY``). A child turns a light on, dims it, and turns a speaker down; a plug, the heating, an
-    unproved scene and a lock are refused; an adult does all of them; a stranger plays nothing.
-    Controls run: ``restricted_copy_drifts`` (``switch.on`` added to production's copy only: the equality fails);
-    ``restricted_table_widened`` (``climate.set`` added to the kernel's table: the child's heating is allowed here)."""
+    """``action_doors`` asks the REAL daemon. Home control has TWO LEVELS and ONE rule: production's copy
+    (``action_doors.RESTRICTED_MAY`` / ``WHO_FREE`` / ``restricted_may``, used only while the kernel cannot be asked) is the
+    kernel's own (``home_door``), compared VERB BY VERB over every home verb, so the two cannot disagree on anything. A device's
+    kind and who cross as closed codes in the verb: a child turns on a light that is for everyone, not one that is for adults,
+    turns a speaker down, and is refused a plug, the heating, an unproved scene and a lock; an adult does all of them and sets
+    what a device is; nobody else sets it; ``everyone`` on a lock or a cover is not a verb (a protocol fault, nothing recorded).
+    Controls run: ``restricted_copy_drifts`` (``plug.on`` added to production's copy only: the verb-by-verb comparison fails);
+    ``restricted_table_widened`` (``heating.set`` added to the kernel's table: the comparison fails, and the child's heating is
+    allowed here); ``who_not_checked_by_the_kernel`` (the who test dropped from ``home_door.restricted_may``: the child's
+    adults-only light is allowed); ``secure_everyone_is_a_verb`` (``lock.open.everyone`` added to the kernel's verbs: the
+    kernel answers it instead of rejecting it)."""
     import action_doors
+    import home_devices
     import kernel_door
 
     sys.path.insert(0, str(LAB))
@@ -728,11 +734,16 @@ def test_the_action_doors_and_the_real_kernel_agree_on_verbs_the_two_levels_and_
     finally:
         sys.path.remove(str(LAB))
     assert tuple(os_shadow.AREAS["music"].verbs) == tuple(music_door.VERBS) and tuple(os_shadow.AREAS["home"].verbs) == tuple(home_door.VERBS)
-    assert action_doors.RESTRICTED_MAY == home_door.RESTRICTED_MAY <= set(home_door.VERBS)
-    assert set(action_doors.HOME_QUIET) <= home_door.RESTRICTED_MAY          # what is told afterwards is nothing the table would stop
-    assert action_doors.SECURE_CLASSES == home_door.SECURE_CLASSES
-    assert all(action_doors.home_secure(v) == home_door.opens(v) for v in home_door.VERBS)
-    assert {action_doors.UNSEEN, action_doors.SCENE_OPENS, action_doors.SCENE_LIGHTS, action_doors.QUIETER} <= set(home_door.VERBS)
+    assert action_doors.RESTRICTED_MAY == home_door.RESTRICTED_MAY and tuple(action_doors.WHO_FREE) == tuple(home_door.WHO_FREE)
+    assert tuple(home_devices.KINDS) == tuple(home_door.KINDS) and tuple(home_devices.WHOS) == tuple(home_door.WHOS)
+    assert set(home_devices.SECURE_KINDS) == set(action_doors.SECURE_KINDS) == set(home_door.SECURE_KINDS)
+    kid_person = type("P", (), {"role": "child"})()
+    for verb in home_door.VERBS:
+        assert action_doors.restricted_may(verb) == home_door.restricted_may(verb) == home_door.decide({"k": kid_person}, verb, "k").allowed, verb
+        assert action_doors.home_secure(verb) == home_door.opens(verb) or verb.startswith("device.set."), verb
+        assert not action_doors.home_quiet(verb) or home_door.restricted_may(verb), verb      # told afterwards = nothing the table stops
+    assert {action_doors.UNSEEN, action_doors.MIXED, action_doors.SCENE_OPENS, action_doors.SCENE_LIGHTS} <= set(home_door.VERBS)
+    assert not any(v.split(".")[-2] in home_door.SECURE_KINDS and v.endswith(".everyone") for v in home_door.VERBS)
     kid = "member-kid"
     proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": kid, "role": "child", "guardians": [MEMBER]}], monkeypatch)
     try:
@@ -753,16 +764,26 @@ def test_the_action_doors_and_the_real_kernel_agree_on_verbs_the_two_levels_and_
 
         async def run():
             out = [await may(kid, "home", verb, target) for verb, target in (
-                ("light.on", "light.kitchen_lamp"), ("light.set", "light.kitchen_lamp"), ("media.quieter", "media_player.lounge"),
-                ("lightswitch.on", "switch.bedroom_wall"), ("switch.on", "switch.kettle_plug"), ("climate.set", "climate.hall"),
-                ("scene.on", "scene.movie_time"), ("media.on", "media_player.lounge"), ("other.open", None))]
-            out += [await may(kid, "home", "lock.open", "lock.front_door", True), await may("guest", "home", "switch.on", "switch.kettle_plug"),
-                    await may("guest", "home", "light.on", "light.kitchen_lamp")]
+                ("light.on.everyone", "light.kitchen_lamp"), ("light.set.everyone", "switch.bedroom_wall"),
+                ("media.quieter.adults", "media_player.lounge"), ("scene.lights", "scene.movie_time"),
+                ("light.on.adults", "light.study_lamp"), ("plug.on.adults", "switch.kettle_plug"), ("heating.set.adults", "climate.hall"),
+                ("scene.on", "scene.movie_time"), ("media.on.everyone", "media_player.lounge"), ("unseen.open", None),
+                ("device.set.light.everyone", "switch.bedroom_wall"))]
+            out += [await may(kid, "home", "lock.open.adults", "lock.front_door", True),
+                    await may("guest", "home", "other.on.adults", "switch.kettle_plug"),
+                    await may("guest", "home", "device.set.light.adults", "light.kitchen_lamp"),
+                    await may("guest", "home", "light.on.everyone", "light.kitchen_lamp")]
             out += [await may(MEMBER, "home", verb, target, True) for verb, target in (
-                ("lock.open", "lock.front_door"), ("climate.set", "climate.hall"), ("scene.open", "scene.movie_time"), ("other.open", None))]
-            return out + [await may(kid, "music", "music.play", "ply0001"), await may("member-nobody", "music", "music.play", "ply0001")]
+                ("lock.open.adults", "lock.front_door"), ("heating.set.adults", "climate.hall"), ("scene.open", "scene.movie_time"),
+                ("unseen.open", None), ("device.set.light.everyone", "switch.bedroom_wall"))]
+            # "everyone" on a secure kind is not a verb: the kernel rejects the ask (so does this client, before the wire)
+            faults = [await may(MEMBER, "home", verb, "lock.front_door", True) for verb in (
+                "lock.open.everyone", "cover.on.everyone", "device.set.lock.everyone")]
+            return out + [await may(kid, "music", "music.play", "ply0001"), await may("member-nobody", "music", "music.play", "ply0001")], faults
 
-        assert asyncio.run(run()) == ["allow"] * 4 + ["adults_only"] * 7 + ["allow"] * 6 + ["unknown_person"]
+        got, faults = asyncio.run(run())
+        assert got == ["allow"] * 4 + ["adults_only"] * 10 + ["allow"] * 7 + ["unknown_person"]
+        assert all(f not in ("allow", "not_checked") for f in faults), faults
         assert holds(state, "kettle", kernel=False) == [] and holds(state, "member-nobody") == []
     finally:
         kernel_door._ACTOR.set(None)

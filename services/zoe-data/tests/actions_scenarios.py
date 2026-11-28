@@ -139,6 +139,16 @@ class World:
                 return world.answer("POST", url, k.get("json"), self.timeout, {**self.headers, **(k.get("headers") or {})})
 
         _set(httpx, "AsyncClient", Client)
+        self.devices: dict = {}                 # entity id -> (kind, who) as the household set it (nothing set: the defaults)
+        try:                                    # what each device IS and who may use it (a tree that has the table)
+            import home_devices
+
+            async def rows(ids, db=None):
+                return {i: world.devices[i] for i in ids if i in world.devices}
+
+            _set(home_devices, "_read", rows)
+        except ImportError:
+            pass
         if _runnables is not None:              # scenes are read through the fake bridge, by the tree's own reader, uncached
             assert _REAL_READ.__name__ == "_read", "the scene reader was already replaced when this module was imported"
             _set(_runnables, "_read", _REAL_READ)

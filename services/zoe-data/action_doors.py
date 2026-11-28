@@ -17,36 +17,36 @@ full control"):
   * FULL        a signed-in adult member, or the panel while an adult's verified voice session is open on it
                 (``home_opening.full_adult``; the kernel is asked as THAT adult): everything.
   * RESTRICTED  everyone else who may control the house at all: a child, a guest, the bare shared panel, a voice nobody
-                recognised. ONLY the verbs in ``RESTRICTED_MAY``.
+                recognised. ONLY what ``restricted_may`` allows.
 
-``RESTRICTED_MAY`` IS THE ONE TABLE. The kernel decides with it (``labs/zoe-os/zoe_os/home_door.py`` ``RESTRICTED_MAY``); the
-copy here is the same line (``tests/test_os_shadow_contract.py`` fails if they differ) and is used for one thing only: what a
-restricted person may still do while the kernel cannot be reached. To change what children and guests may do, change that
-one line in both files.
+WHAT A DEVICE IS AND WHO IT IS FOR is the household's to say, per device (``home_devices``; set by an adult on the phone
+page): ``kind`` (light | fan | plug | heating | media | cover | lock | other) and ``who`` (everyone | adults). Both cross to
+the kernel as CLOSED CODES inside the verb, ``<kind>.<act>.<who>`` (``light.on.everyone``); nothing else about the device does.
 
-A SWITCH THAT IS A LIGHT. Home Assistant's ``switch`` domain is a wiring fact: a wall light on a smart switch is a ``switch.*``
-entity, and so are a heater, a pump and a kettle plug. So a switch is restricted-level ONLY when the household has LISTED it
-as a light: ``ZOE_HOME_LIGHT_SWITCHES``, a comma-separated list of ``switch.*`` / ``input_boolean.*`` entity ids in zoe-data's
-environment (empty by default; ids of any other domain in it are ignored, so a lock can never be listed in). A listed one is
-class ``lightswitch`` (on / off / toggle), in the table; an unlisted switch stays class ``switch``, a full adult's. It is an
-explicit list on purpose: Zoe's own guess from a device's NAME (``smart_home_service._entity_domain``) decides what she CALLS
-a thing, never who may switch it.
+``RESTRICTED_MAY`` IS THE ONE TABLE of ``<kind>.<act>`` a restricted person may do, and ``restricted_may`` the one rule: the
+verb's ``<kind>.<act>`` is in the table AND the device is open to the actor, ``open_to(actor, kind, who)``: today, the device is
+for ``everyone`` (a media player's quiet stops do not depend on who it is for, ``WHO_FREE``: anyone may make a speaker
+quieter). A device's ``who`` is its DEFAULT, not the last word: a later grant or denial for one person or profile plugs in at
+``open_to`` (here and in the kernel) and nowhere else. The kernel decides with its own copy of both
+(``labs/zoe-os/zoe_os/home_door.py``); the copy here is the same lines (``tests/test_os_shadow_contract.py`` fails if they
+differ, verb by verb) and is used for one thing only: what a restricted person may still do while the kernel cannot be reached.
 
 A command becomes a verb by what it IS (``home_command``), never by a device's name, and only a command that is exactly a
-restricted kind gets a restricted verb: every entity it names is a light (or every one a listed light switch, or every one a media player), it names them one by
-one (no area, no "all"), and its (domain, service) pair is a listed one (``home_opening.OWN_STATE_SERVICES``). A scene or a
-script gets ``scene.lights`` only when Zoe has READ it and every step names a light (``home_runnables.lights_only``).
+restricted kind gets a restricted verb: every device it names has the same kind, it names them one by one (no area, no
+"all"), and its (domain, service) pair is a listed one (``home_opening.OWN_STATE_SERVICES``). Several devices in one command
+are for ``everyone`` only when every one of them is. A scene or a script gets ``scene.lights`` only when Zoe has READ it and
+every step names a light (``home_runnables.lights_only``).
 
 WHAT HAPPENS, in order, for a command somebody is acting for:
   1. ``home_opening.refused`` (in ``home_control.send``, on whatever this flag says) has already let it through.
-  2. QUIET (``HOME_QUIET``: a light's or a listed light switch's ``turn_off``; a media player's ``turn_off``, pause or stop): made first, told afterwards.
-     Turning something off is never held up or refused. Both are in the restricted table, so nobody is let through by this
-     who the table would stop.
+  2. QUIET (``home_quiet``: turning OFF a light that is for everyone; a media player's ``turn_off``, pause or stop): made
+     first, told afterwards. Every quiet verb is one a restricted person may do, so nobody is let through by this whom the
+     table would stop (an adults-only light's turn-off is asked first).
   3. Everything else is ASKED FIRST. The kernel's refusal is FINAL (``HomeRefused``).
   4. The kernel could not be reached (down or slow):
        * a SECURE verb (``home_secure``: a lock or a cover that is not being closed, a command that names no target or is not
          a listed pair, a scene that opens something or cannot be read): NO, for everyone (``unavailable``);
-       * a restricted person: only ``RESTRICTED_MAY`` proceeds, the rest is NO (``adults_only``);
+       * a restricted person: only what ``restricted_may`` allows proceeds, the rest is NO (``adults_only``);
        * a full adult, anything not secure: proceeds, logged ``not_checked``.
 
 With nobody acting the command is automatic: the kernel is not asked (step 1 still ran, and refuses anything adult-only).
@@ -118,48 +118,52 @@ def music_verb(command: str, args: dict) -> Optional[str]:
 
 
 # ── home: bridge command -> verb ───────────────────────────────────────────────────────────────────────────────────────────
-_CLASS_OF = {"light": "light", "switch": "switch", "input_boolean": "switch", "fan": "switch", "climate": "climate",
-             "water_heater": "climate", "humidifier": "climate", "cover": "cover", "valve": "cover", "lock": "lock",
-             "alarm_control_panel": "lock", "scene": "scene", "script": "scene", "automation": "scene", "media_player": "media"}
-#: a service -> its act. ``off`` is QUIET for a light and a media player (``HOME_QUIET``), so it is only what turns a thing OFF;
-#: pausing or stopping is off for a MEDIA PLAYER only (``_MEDIA_OFF``). Anything not listed is ``set``.
+#: a service -> its act. Pausing or stopping is ``off`` for a MEDIA PLAYER only (``_MEDIA_OFF``). Anything not listed is ``set``.
 _ACT_OF = {"turn_on": "on", "media_play": "on", "turn_off": "off", "media_pause": "off",
            "media_stop": "off", "open_cover": "open", "open": "open", "unlock": "open",
            "open_valve": "open", "alarm_disarm": "open", "close_cover": "close", "close": "close", "lock": "close",
            "close_valve": "close", "alarm_arm_away": "close", "alarm_arm_home": "close", "alarm_arm_night": "close"}
-_MEDIA_OFF = ("media_pause", "media_stop")                 # "off" for a media player only; for any other class: ``set``
-HOME_QUIET = ("light.off", "lightswitch.off", "media.off")
-SECURE_CLASSES = ("lock", "cover")
-#: THE ONE TABLE: what the household's RESTRICTED level (children, guests, the bare panel, an unrecognised voice) may do in the
-#: house. The same line as ``labs/zoe-os/zoe_os/home_door.py`` ``RESTRICTED_MAY`` (the kernel's, which decides). Lights on / off /
-#: brightness / colour; quiet stops of a media player (off, pause, stop; volume down, mute); a scene PROVED to be lights only.
-RESTRICTED_MAY = frozenset({"light.on", "light.off", "light.set", "lightswitch.on", "lightswitch.off", "lightswitch.set",
-                            "media.off", "media.quieter", "scene.lights"})
-#: the only domains whose entities the household can list as lights (``ZOE_HOME_LIGHT_SWITCHES``)
-LIGHT_SWITCH_DOMAINS = ("switch", "input_boolean")
-_LISTED_ID = re.compile(r"(?:%s)\.[a-z0-9_]+\Z" % "|".join(LIGHT_SWITCH_DOMAINS))
-
-
-def light_switches() -> frozenset:
-    """The switches the household has listed as lights (read per call: a flag read; nothing cached). Anything in the list that
-    is not one plain ``switch.*`` / ``input_boolean.*`` id is ignored."""
-    from typed_env import env_list
-
-    return frozenset(i for i in (str(x).strip().lower() for x in env_list("ZOE_HOME_LIGHT_SWITCHES")) if _LISTED_ID.match(i))
-
-
+_MEDIA_OFF = ("media_pause", "media_stop")                 # "off" for a media player only; for any other kind: ``set``
+SECURE_KINDS = ("lock", "cover")
+#: THE ONE TABLE: the ``<kind>.<act>`` the household's RESTRICTED level (children, guests, the bare panel, an unrecognised voice)
+#: may do. The same line as ``labs/zoe-os/zoe_os/home_door.py`` ``RESTRICTED_MAY`` (the kernel's, which decides). A light (a
+#: device the household calls one, a wall light on a switch included) on / off / toggled / brightness / colour, WHEN IT IS FOR
+#: EVERYONE; quiet stops of a media player (off, pause, stop; volume down, mute); a scene PROVED to be lights only.
+RESTRICTED_MAY = frozenset({"light.on", "light.off", "light.set", "media.off", "media.quieter", "scene.lights"})
+#: kinds whose restricted verbs do not depend on who the device is for (the same line as the kernel's ``WHO_FREE``)
+WHO_FREE = ("media",)
 #: could not tell what it reaches, or it could open something: never sent while the kernel cannot be asked (``home_secure``)
-UNSEEN, SCENE_OPENS, SCENE_LIGHTS, QUIETER = "other.open", "scene.open", "scene.lights", "media.quieter"
+UNSEEN, MIXED, SCENE_OPENS, SCENE_LIGHTS = "unseen.open", "mixed.set", "scene.open", "scene.lights"
 
 
-def _class_of(entity_id: str) -> str:
-    return _CLASS_OF.get(entity_id.partition(".")[0].strip().lower(), "other")
+def open_to(actor: Optional[str], kind: str, who: str) -> bool:
+    """Is a device of this ``kind``, which the household says is for ``who``, open to this actor (someone who is not a full
+    adult)? THE ONE PLACE that answers it (the same as the kernel's ``home_door.open_to``). ``who`` is the device's DEFAULT:
+    today it is the whole answer and ``actor`` is not consulted. A per-person or per-profile grant or denial belongs HERE, in
+    front of the default, and nowhere else."""
+    return who == "everyone" or kind in WHO_FREE
+
+
+def restricted_may(verb: str, actor: Optional[str] = None) -> bool:
+    """May someone who is not a full adult do this? THE ONE RULE (the same as the kernel's ``home_door.restricted_may``)."""
+    kind, _, rest = verb.partition(".")
+    act, _, who = rest.partition(".")
+    if f"{kind}.{act}" not in RESTRICTED_MAY:
+        return False
+    return not who or open_to(actor, kind, who)
+
+
+def home_quiet(verb: str) -> bool:
+    """Made first, told afterwards: turning OFF a light or a media player that a restricted person may turn off."""
+    kind, _, rest = verb.partition(".")
+    return rest.partition(".")[0] == "off" and kind in ("light", "media") and restricted_may(verb)
 
 
 def home_secure(verb: str) -> bool:
     """Could this open the house, or reach something unseen? A lock or a cover and any act but closing it; any ``open``."""
-    cls, _, act = verb.partition(".")
-    return act == "open" or (cls in SECURE_CLASSES and act != "close")
+    kind, _, rest = verb.partition(".")
+    act = rest.partition(".")[0]
+    return act == "open" or (kind in SECURE_KINDS and act != "close")
 
 
 def _quieter(action: str, data: Any) -> bool:
@@ -174,34 +178,39 @@ async def home_command(path: str, body: dict, *, full: Any = None) -> tuple[str,
     """``(verb, entity id)`` of a bridge command, by what it IS. Never raises. ``full``: ``async () -> bool``, is the caller a
     full adult (asked only for a scene or script; None: nobody is, every scene is read).
 
-    A lock or a cover ANYWHERE in it (the path's entity or the service's own ``data.entity_id``, one id or several) makes it
-    that lock's or cover's command, as ``home_opening.opens`` reads it: never the lamp in the path. Otherwise, in this order:
-    a command that names no target one by one (an area, "all", a group; ``home_opening.reaches_unnamed``) or whose (domain,
-    service) pair is not a listed one, or that carries a payload (``home_opening.unlisted``), is ``other.open``: what it reaches
-    is not known. One that names entities of more than one class is ``other.set``. A scene, script or automation is read
-    (``home_runnables``): ``scene.open`` when it opens something, cannot be read, or is asked for anything but a plain run;
-    ``scene.lights`` when it is turned on and proved lights-only; else ``scene.<act>``. A FULL ADULT's scene is NOT read (the
-    adults-only check reads none for an adult either; no extra call to the bridge): it is ``scene.open``, "may open, not
-    read", so it is asked first and never run while the kernel cannot be asked. The rest is ``<class>.<act>``."""
+    Each device's kind and who are the household's (``home_devices.facts``; an entity whose domain is a lock, an alarm panel, a
+    cover or a valve is always that). A lock or a cover ANYWHERE in the command (the path's entity or the service's own
+    ``data.entity_id``, one id or several) makes it that lock's or cover's command, as ``home_opening.opens`` reads it: never
+    the lamp in the path. Otherwise, in this order: a command that names no target one by one (an area, "all", a group;
+    ``home_opening.reaches_unnamed``) or whose (domain, service) pair is not a listed one, or that carries a payload
+    (``home_opening.unlisted``), is ``unseen.open``: what it reaches is not known. One that names devices of more than one kind
+    is ``mixed.set``. A scene, script or automation is read (``home_runnables``): ``scene.open`` when it opens something, cannot
+    be read, or is asked for anything but a plain run; ``scene.lights`` when it is turned on and proved lights-only; else
+    ``scene.<act>``. A FULL ADULT's scene is NOT read (the adults-only check reads none for an adult either; no extra call to
+    the bridge): it is ``scene.open``, "may open, not read", so it is asked first and never run while the kernel cannot be
+    asked. The rest is ``<kind>.<act>.<who>``, for ``everyone`` only when every device named is."""
     import home_control
+    import home_devices
     import home_opening
     import home_runnables
 
     entity, action, data = home_control.command_of(path, body)
     entity, action = str(entity or ""), str(action or "").strip().lower()
     ids = home_opening._ids(entity, data)
-    listed = light_switches() if any(i.partition(".")[0] in LIGHT_SWITCH_DOMAINS for i in ids) else frozenset()
-    classes = {"lightswitch" if i in listed else _class_of(i) for i in ids}
-    secure = [i for i in ids if _class_of(i) in SECURE_CLASSES]
+    runnable = [i for i in ids if i.partition(".")[0] in home_opening.RUNNABLE_DOMAINS]
+    known = await home_devices.facts([i for i in ids if i not in runnable]) if len(runnable) < len(ids) else {}
+    kinds = {"scene" if i in runnable else known[i][0] for i in ids}
+    secure = [i for i in ids if i in known and known[i][0] in SECURE_KINDS]
     if secure:
-        target = entity if _class_of(entity) in SECURE_CLASSES else secure[0]
-        return f"{_class_of(target)}.{_ACT_OF.get(action, 'set') if action not in _MEDIA_OFF else 'set'}", target
+        target = entity if entity.strip().lower() in secure else secure[0]
+        act = _ACT_OF.get(action, "set") if action not in _MEDIA_OFF else "set"
+        return f"{known[target.strip().lower()][0]}.{act}.adults", target
     if home_opening.reaches_unnamed(entity, data) or home_opening.unlisted(entity, action, data):
         return UNSEEN, entity
-    if len(classes) != 1:
-        return "other.set", entity
-    cls = classes.pop()
-    if cls == "scene":
+    if len(kinds) != 1:
+        return MIXED, entity
+    kind = kinds.pop()
+    if kind == "scene":
         if action not in home_runnables.RUN_SERVICES or (full is not None and await full()):
             return SCENE_OPENS, entity
         lights = True
@@ -212,12 +221,13 @@ async def home_command(path: str, body: dict, *, full: Any = None) -> tuple[str,
         if lights and action == "turn_on":
             return SCENE_LIGHTS, entity
         return f"scene.{_ACT_OF.get(action, 'set')}", entity
-    if cls == "media" and _quieter(action, data):
-        return QUIETER, entity
+    who = "everyone" if all(known[i][1] == "everyone" for i in ids) else "adults"
+    if kind == "media" and _quieter(action, data):
+        return f"media.quieter.{who}", entity
     act = _ACT_OF.get(action, "set")
-    if action in _MEDIA_OFF and cls != "media":
+    if action in _MEDIA_OFF and kind != "media":
         act = "set"
-    return f"{cls}.{act}", entity
+    return f"{kind}.{act}.{who}", entity
 
 
 # ── the gate both senders use ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -268,7 +278,7 @@ async def before_home(path: str, body: dict, *, user: Any = "turn", request: Any
     ids = {"panel": panel, "target": target if isinstance(target, str) and _ID.match(target) else None, "owner": None,
            "household": True, "stamps_at": stamps_at if stamps_at is not None else os_shadow.stamp_snapshot()}
     person = "" if panel else str(actor)
-    if verb in HOME_QUIET:
+    if home_quiet(verb):
         return (TOLD, "home", verb, person, ids)
     decision, reason, ask, stamps = await os_shadow.ask_door("home", verb, person, **ids)
     if decision == "refuse":
@@ -276,7 +286,7 @@ async def before_home(path: str, body: dict, *, user: Any = "turn", request: Any
     if decision != "allow":                 # the kernel could not be asked
         if home_secure(verb):
             raise HomeRefused("unavailable")
-        if verb not in RESTRICTED_MAY and not await full():
+        if not restricted_may(verb, None if panel else str(actor)) and not await full():
             raise HomeRefused("adults_only")
     return kernel_door.Decision(decision, reason, ask, stamps=stamps, area="home")
 
