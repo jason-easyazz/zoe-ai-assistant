@@ -6943,6 +6943,8 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
         # stops this path from inventing a success it did not verify.
         spoken = (result or {}).get("spoken_summary") or ""
         return spoken or None
+    except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): its own line, never "the bridge is down"
+        return exc.line()
     except Exception as exc:
         logger.warning("smart_home intent failed: %s", exc)
         # An HTTPStatusError means the bridge WAS reachable but rejected the
