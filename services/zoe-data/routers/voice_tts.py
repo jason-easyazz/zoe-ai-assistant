@@ -31,6 +31,7 @@ from log_redaction import utterance_tag as _utt_tag
 from typed_env import env_bool, env_float, env_int, env_list, env_str
 from user_filters import is_unidentified as _is_unidentified
 import voice_first_sound as _first_sound
+import voice_speaker_sessions as _speaker_sessions
 import voice_speculation as _speculation
 import voice_phrases as _vp
 import voice_stt_stream as _stt_stream
@@ -3898,7 +3899,13 @@ async def voice_command(
     # Session continuity: reuse the same session for follow-up commands within 5 min.
     # Caller can override with an explicit session_id (e.g. for HA bridge routing).
     explicit_session = str((payload or {}).get("session_id", "")).strip()
-    session_id = explicit_session if explicit_session else _get_or_create_voice_session(panel_id)
+    # ZOE_VOICE_SESSION_PER_SPEAKER (default OFF = the line in the else, as it always was): the conversation is the SPEAKER's, so
+    # it is chosen further down, once this turn's speaker is final. Nothing between here and there reads ``session_id``.
+    _per_speaker = _speaker_sessions.takes_turn(_VOICE_SESSIONS, panel_id, explicit_session, (caller or {}).get("source"))
+    if _per_speaker:
+        session_id = ""
+    else:
+        session_id = explicit_session if explicit_session else _get_or_create_voice_session(panel_id)
 
     # PRIVACY (2026-10-13, default on): a voice turn's member identity never outlives its source. It comes ONLY from
     #   * THIS turn's identification (`identified_user_id`: an accepted voice claim, the daemon's VID, a PIN replay),
@@ -4035,6 +4042,13 @@ async def voice_command(
         # A voice the server matched to a NAMED GUEST is that guest, whatever member session the panel holds (a fresh PIN, a
         # binding): never member scope, member data or a member's attribution for their turn (review #2339).
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+    # ZOE_VOICE_SESSION_PER_SPEAKER: the speaker is final here, so the turn is keyed ONCE (it never migrates) and this is the
+    # one place a committed utterance touches a conversation's idle clock - its own speaker's, nobody else's.
+    _slot_key: Optional[str] = None
+    if _per_speaker:
+        _slot_key = _speaker_sessions.speaker_key(scope_user=_scope_identity_user, guest=_named_guests.current(),
+                                                  verdict=_speaker_verified, attributed_user=effective_user)
+        session_id = await _speaker_sessions.session_for_turn(_VOICE_SESSIONS, panel_id, _slot_key, spawn=_spawn_bg)
     # Home control: a turn whose member the server verified is a member's turn whatever the caller verdict said (a relayed panel).
     if _scope_identity_user and panel_principal.home_control_verdict() is False:
         panel_principal.record_home_control(True)
@@ -4094,7 +4108,7 @@ async def voice_command(
             from skybridge_service import classify_skybridge_intent as _sky_su
 
             _su_intent = _detect_su(text, log_miss=False)
-            _su_sky = _sky_su(text, (_VOICE_SESSIONS.get(panel_id) or {}).get("skybridge_context") or None)
+            _su_sky = _sky_su(text, _speaker_sessions.sky_context(_VOICE_SESSIONS, panel_id, _slot_key) or None)
             _su_reason = _voice_session.step_up_reason(
                 text,
                 intent_name=_su_intent.name if _su_intent else None,
@@ -4512,7 +4526,7 @@ async def voice_command(
         _snap_mode = _stt_snap.mode()
         if _snap_mode != "off" and not _stt_snap.expert_may_claim(_router_decision):
             _snap = _stt_snap.decide(
-                text, context=(_VOICE_SESSIONS.get(panel_id) or {}).get("skybridge_context") or None).snap
+                text, context=_speaker_sessions.sky_context(_VOICE_SESSIONS, panel_id, _slot_key) or None).snap
             if _snap is not None:
                 _snap_guest = effective_user in _GUEST_SENTINEL_USERS or _speaker_verified is False
                 if _snap_mode == "on" and _speculation.bound_gate() is not None:
@@ -4567,7 +4581,7 @@ async def voice_command(
 
         if _dc.at_the_panel(caller) and _dc.enabled() and panel_id not in _PENDING_CONFIRMATIONS:
             _dc_ask = _dc.decide(text, router_decision=_router_decision, panel_key=panel_id,
-                                 context=(_VOICE_SESSIONS.get(panel_id) or {}).get("skybridge_context") or None)
+                                 context=_speaker_sessions.sky_context(_VOICE_SESSIONS, panel_id, _slot_key) or None)
             if _dc_ask is not None:
                 _dc_guest = effective_user in _GUEST_SENTINEL_USERS or _speaker_verified is False
                 from panel_principal import home_control_refused as _dc_refused
@@ -4703,7 +4717,7 @@ async def voice_command(
         from skybridge_service import resolve_skybridge_request
 
         _voice_entry = _VOICE_SESSIONS.get(panel_id, {})
-        _skybridge_context = _voice_entry.get("skybridge_context") or {}
+        _skybridge_context = _speaker_sessions.sky_context(_VOICE_SESSIONS, panel_id, _slot_key) or {}
         _skybridge_user = _scope_identity_user or "guest"
         _sky_t0 = time.monotonic()
         # No db= here: voice_command runs as a detached task on the turn_stream
@@ -4770,9 +4784,8 @@ async def voice_command(
                     _wf_note.note(effective_user, session_id, text)
             except Exception:  # noqa: BLE001 - the note never breaks a turn
                 pass
-            _VOICE_SESSIONS.setdefault(panel_id, {})["skybridge_context"] = (
-                _skybridge_result.get("skybridge_context") or {}
-            )
+            _speaker_sessions.set_sky_context(_VOICE_SESSIONS, panel_id, _slot_key,
+                                              _skybridge_result.get("skybridge_context") or {})
             _skybridge_reply = str(_skybridge_result.get("spoken_summary") or "Showing that in Skybridge.")
             _bcast_t0 = time.monotonic()
             # An AUTHORISED calendar / list read (a fresh PIN sign-in, the member's voice session, a named speaker) shows
@@ -4830,7 +4843,7 @@ async def voice_command(
                 "intent": f"skybridge:{(_skybridge_result.get('intent') or {}).get('domain', 'unknown')}",
                 "skybridge": True,
             }
-        _VOICE_SESSIONS.setdefault(panel_id, {})["skybridge_context"] = {}
+        _speaker_sessions.set_sky_context(_VOICE_SESSIONS, panel_id, _slot_key, {})
     except Exception as _skybridge_exc:
         # Surfaced at warning (was debug): when this fires the turn falls through to
         # the legacy intent path, which is the silent bounce-to-domain-page behavior.
@@ -4873,11 +4886,15 @@ async def voice_command(
         from intent_router import detect_and_extract_intent as _detect_async
         from conversation_context import ConversationContext as _CC
         _t_scope_start = time.monotonic()
-        _voice_entry = _VOICE_SESSIONS.get(panel_id, {})
-        _ctx = _voice_entry.get("context") or _CC()
-        _voice_entry["context"] = _ctx
-        if panel_id not in _VOICE_SESSIONS:
-            _VOICE_SESSIONS[panel_id] = _voice_entry
+        if _slot_key is not None:
+            # per-speaker: this speaker's own "it / that", plus the panel's household just-now item for the resolver only
+            _ctx = _speaker_sessions.turn_context(_VOICE_SESSIONS, panel_id, _slot_key)
+        else:
+            _voice_entry = _VOICE_SESSIONS.get(panel_id, {})
+            _ctx = _voice_entry.get("context") or _CC()
+            _voice_entry["context"] = _ctx
+            if panel_id not in _VOICE_SESSIONS:
+                _VOICE_SESSIONS[panel_id] = _voice_entry
         _quick_intent = await _detect_async(text, effective_user, context=_ctx)
         if _quick_intent:
             _ctx.activate(_quick_intent.name, getattr(_quick_intent, "slots", {}), text)
@@ -7190,12 +7207,17 @@ async def _prewarm_brain_for_panel(panel_id: str) -> None:
         if flue_lane:
             import zoe_flue_client
             kv_task = asyncio.ensure_future(zoe_flue_client.warm_kv_prefix(likely))
-        session_id = _get_or_create_voice_session(panel_id)
+        # ZOE_VOICE_SESSION_PER_SPEAKER: a wake is not an utterance, so it only PEEKS (the session is settled below, once the
+        # member is known); off = the panel session, created / extended here as it always was.
+        _per_speaker_warm = _speaker_sessions.enabled()
+        session_id = "" if _per_speaker_warm else _get_or_create_voice_session(panel_id)
         member = member or _real_user_or_none(
             (_VOICE_SESSIONS.get(panel_id) or {}).get("bound_user_id")
         ) or ""
         if not member:
             member = await _resolve_fresh_panel_member(panel_id) or ""
+        if _per_speaker_warm:
+            session_id = _speaker_sessions.warm_session(_VOICE_SESSIONS, panel_id, member)
         jobs: dict[str, Any] = {}
         if kv_task is not None:
             jobs["kv"] = kv_task

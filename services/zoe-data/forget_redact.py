@@ -169,6 +169,11 @@ def clear_turn_caches(user_id: str) -> int:
                     n += 1
         except Exception:  # noqa: BLE001
             continue
+    try:    # ZOE_VOICE_SESSION_PER_SPEAKER: the member's own panel conversation slots (their last words sit in the slot context)
+        import voice_speaker_sessions
+        n += voice_speaker_sessions.drop_member(user_id)
+    except Exception:  # noqa: BLE001
+        pass
     return n
 
 
