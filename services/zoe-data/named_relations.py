@@ -487,6 +487,13 @@ async def _apply_one(rel: NamedRelation, *, user_id: str, source: str, session_i
         await pe._hold_fact_belief(user_id, rel.owner, fact, origin=source, basis="ambiguous_name",
                                    extra={"ambiguous_name": rel.owner, "fact_type": "named_relations"})
         return 0
+    basis = await pe._attach_hold_basis(owner_res, user_id, db, excerpt)
+    if basis:
+        # one person answers to the owner's name, but not surely THIS person (ZOE_PEOPLE_STRICT_ATTACH): held, like the above
+        logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - named relations held", user_id, owner_res.tier, basis)
+        await pe._hold_fact_belief(user_id, rel.owner, fact, origin=source, basis=basis,
+                                   extra=pe._held_extra(owner_res, rel.owner, fact_type="named_relations"))
+        return 0
     owner_id = owner_res.person_id
     mem_id = await pe._ingest_to_mempalace(
         fact, user_id, rel.owner, owner_id, memory_type="person", source=source,
@@ -503,7 +510,8 @@ async def _apply_one(rel: NamedRelation, *, user_id: str, source: str, session_i
             if await _name_clash(db, user_id, name) or await _kept_pet(db, user_id, rel, name):
                 logger.debug("named_relations: edge for a listed name withheld (clash/pet)")
                 continue
-            await pe._write_relationship(user_id, *edge, db, evidence=_evidence(pe, user_id, source, turn_text if turn_text is not None else excerpt, name))
+            await pe._write_relationship(user_id, *edge, db, evidence=_evidence(pe, user_id, source, turn_text if turn_text is not None else excerpt, name),
+                                         context_text=excerpt)
             wrote = 1
         except Exception as exc:  # noqa: BLE001 - one bad name never costs the others
             logger.debug("named_relations: edge write failed (%s)", type(exc).__name__)

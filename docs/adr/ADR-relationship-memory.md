@@ -139,6 +139,22 @@ gate, verify on a demo user, and roll back with the flags (a `0015` downgrade is
    pointer - no words) and `speaker_rank` (`memory_authority.RANK`); the regex extractor, named relations, the pet
    correction and the REST paths fill them. NULL on older rows.
 
+### Strict attach (`ZOE_PEOPLE_STRICT_ATTACH`, default OFF; person-merge audit 2026-11-28)
+
+Invariant 1 says a write attaches only to a `unique` result. Unique is not the same as *sure*: the only contact a short
+form happens to be a prefix of is unique too. With the flag ON the person writers go further (OFF is byte-identical; every
+rule returns before it reads anything). Each held belief is a `pending` candidate (`_hold_fact_belief` /
+`_hold_edge_belief`) whose metadata names the name as said (`ambiguous_name`), the one person it might be
+(`proposed_person_id`, an id) and the tier that matched (`match_tier`); it is listed in `GET /api/memories/review`.
+**Nothing asks the member about it by voice or chat yet** (`memory_disputes` only asks about `disputed` rows that
+contradict a stored row), and approving one makes it an approved memory row, not a link to the proposed person: a held
+belief is safe from a wrong merge but is a silent loss until that ask exists. That gap is why the flag ships off.
+
+- **A prefix is never an attachment** (`person_extractor._attach_hold_basis`, basis `prefix_match`): the regex and model
+  fact writers (`process_text`, `apply_person_fact`), the edge writer (`_write_relationship`, either name, and the second
+  name re-resolved after a mint) and the named owner of a list (`named_relations._apply_one`) hold a prefix hit. The
+  resolver itself is unchanged and still reports `tier="prefix"`: readers and offers that only LOOK may use it.
+
 Still open (ledger): event time vs capture time (`valid_from` is when Zoe learned it; no "since 2015" parsing), the
 `(A,B)`/`(B,A)` direction duplicate, a DB exclusion constraint over history, `memory_forget_cascade` setting
 `close_reason='forgotten'`, and the operator backfill in `docs/knowledge/people-graph-invariants.md`.

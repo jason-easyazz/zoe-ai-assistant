@@ -73,6 +73,18 @@ def birthday_capture_enabled() -> bool:
         in _TEMPORAL_TRUTHY
     )
 
+
+def strict_attach_enabled() -> bool:
+    """``ZOE_PEOPLE_STRICT_ATTACH`` (default OFF, read per call): a person fact or edge is attached to an existing person
+    only when the name is that person's and nobody else's - never to a guess. OFF is byte-identical to before: every
+    strict rule below returns before it reads anything. An unreadable flag is OFF."""
+    try:
+        from typed_env import flag
+
+        return bool(flag("ZOE_PEOPLE_STRICT_ATTACH"))
+    except Exception:  # noqa: BLE001 - a flag read never stops a write
+        return False
+
 # ── Regex patterns ────────────────────────────────────────────────────────────
 
 # Case-SENSITIVE by construction: every pattern below compiles with re.IGNORECASE,
@@ -319,6 +331,34 @@ async def _resolve_person_uuid(name: str, user_id: str, db) -> Optional[str]:
     if res.ambiguous:
         logger.info("PERSON_AMBIGUOUS user=%s tier=%s candidates=%d - not guessed", user_id, res.tier, len(res.matches))
     return res.person_id
+
+
+#: why a UNIQUE name match was still not attached to (``_attach_hold_basis``); stored as the held candidate's ``basis``
+HOLD_PREFIX = "prefix_match"
+
+
+async def _attach_hold_basis(res, user_id: str, db, context_text: str = "") -> str:
+    """Why this UNIQUE resolution must be HELD instead of attached to, or ``""`` (attach). ``ZOE_PEOPLE_STRICT_ATTACH``
+    only: with the flag off this is ``""`` before anything is read.
+
+    A PREFIX hit is never an attachment: "Ann" is not "Annabel" because Annabel happens to be the only contact that
+    starts that way (the same-kind reconcile would then replace Annabel's birthday with Ann's). The writer keeps the
+    belief as a pending candidate that names the person it MIGHT be (``_held_extra``), the way a name two people answer
+    to is held."""
+    if res is None or not getattr(res, "person_id", None) or not strict_attach_enabled():
+        return ""
+    if res.tier == "prefix":
+        return HOLD_PREFIX
+    return ""
+
+
+def _held_extra(res, name: str, **extra) -> dict:
+    """The scalar payload of a held belief: the name as said, and (an id, never a name) the one person it might be."""
+    out = {"ambiguous_name": name, **extra}
+    pid = getattr(res, "person_id", None)
+    if pid:
+        out.update(proposed_person_id=str(pid), match_tier=str(getattr(res, "tier", "") or ""))
+    return out
 
 
 async def _create_partial_person(name: str, user_id: str, db) -> Optional[str]:
@@ -1237,6 +1277,19 @@ async def _hold_fact_belief(user_id: str, name: str, fact_text: str, *, origin: 
         logger.debug("person_extractor: held fact not recorded (%s)", type(exc).__name__)
 
 
+async def _held_edge(res, name: str, user_id: str, name_a: str, name_b: str, rel_type: str, rel_group: str, db,
+                     origin: str, authority: str, context_text: str) -> bool:
+    """Strict attach (``_attach_hold_basis``): True when ``name`` matched ONE person but not surely THAT person - the edge
+    is kept as a pending candidate and nothing is written or minted. Always False with the flag off."""
+    basis = await _attach_hold_basis(res, user_id, db, context_text)
+    if not basis:
+        return False
+    logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - edge %r held", user_id, res.tier, basis, rel_type)
+    await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority, basis=basis,
+                            extra=_held_extra(res, name, edge_rel_group=rel_group))
+    return True
+
+
 async def _write_relationship(
     user_id: str,
     name_a: str,
@@ -1248,6 +1301,7 @@ async def _write_relationship(
     authority: str = "user_stated",
     origin: str = "person_extractor",
     evidence=None,
+    context_text: str = "",
 ) -> None:
     """Upsert a relationship edge, creating partial stubs for unknown people.
 
@@ -1261,7 +1315,8 @@ async def _write_relationship(
     guessed - the belief is held as a pending candidate; closing the old edge and opening the new one is one
     transaction under the pair's advisory lock; with the temporal flag OFF a changed relationship is no longer dropped
     silently - it is kept as a pending candidate; ``evidence`` (``people_graph.Evidence``: turn id, quote span, speaker
-    rank) is stored on the edge."""
+    rank) is stored on the edge. ``context_text``: the words the edge was read from, for the strict-attach rule
+    (``_attach_hold_basis``, ``ZOE_PEOPLE_STRICT_ATTACH``); unread with the flag off."""
     import people_graph as _pg
     from routers.people import _WORK_GROUPS
 
@@ -1278,6 +1333,9 @@ async def _write_relationship(
                         user_id, res.tier, len(res.matches), rel_type)
             await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority,
                                     basis="ambiguous_name", extra={"edge_rel_group": rel_group, "ambiguous_name": name})
+            return
+    for res, name in zip(resolved, (name_a, name_b)):
+        if await _held_edge(res, name, user_id, name_a, name_b, rel_type, rel_group, db, origin, authority, context_text):
             return
     # Neither name is a person yet and one name stands inside the other ("Sarah Smith is Sarah's sister"): they may be ONE
     # person or two, and minting both would make "Sarah" a second contact for the same Sarah (or link the wrong pair).
@@ -1297,6 +1355,9 @@ async def _write_relationship(
                     user_id, res_b.tier, len(res_b.matches), rel_type)
         await _hold_edge_belief(user_id, name_a, name_b, rel_type, origin=origin, authority=authority,
                                 basis="ambiguous_name", extra={"edge_rel_group": rel_group, "ambiguous_name": name_b})
+        return
+    if res_b is not resolved[1] and await _held_edge(res_b, name_b, user_id, name_a, name_b, rel_type, rel_group, db, origin,
+                                                     authority, context_text):
         return
     pid_b = res_b.person_id or (await _mint_stub(db, user_id, name_b, inferred_ctx) if pid_a else None)
     pids = []
@@ -1533,6 +1594,13 @@ async def apply_person_fact(
             await _hold_fact_belief(user_id, name, fact_text, origin=origin or source, basis="ambiguous_name",
                                     extra={"ambiguous_name": name, "fact_type": pattern_type})
             return False
+        _basis = await _attach_hold_basis(res, user_id, _db, source_excerpt or "")
+        if _basis:
+            # one person answers to this name, but not surely THIS person (strict attach): held, never filed on a guess
+            logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, pattern_type)
+            await _hold_fact_belief(user_id, name, fact_text, origin=origin or source, basis=_basis,
+                                    extra=_held_extra(res, name, fact_type=pattern_type))
+            return False
         person_uuid = res.person_id if res is not None else None
         entity_id = person_uuid
 
@@ -1701,7 +1769,8 @@ async def process_text(
                     edge_authority, edge_rank = _edge_authority_and_rank(source, text)
                     await _write_relationship(user_id, name_a, name_b, rel_type, rel_group, _db,
                                               authority=edge_authority, origin=source,
-                                              evidence=_pg.evidence_for(user_id, original_turn, m.group(0), rank=edge_rank))
+                                              evidence=_pg.evidence_for(user_id, original_turn, m.group(0), rank=edge_rank),
+                                              context_text=text)
                     written += 1
                 except Exception as exc:
                     logger.debug("person_extractor: relationship write failed: %s", exc)
@@ -1757,6 +1826,13 @@ async def process_text(
                             user_id, res.tier, len(res.matches), pattern_type, _utag(name))
                 await _hold_fact_belief(user_id, name, fact_text, origin=source, basis="ambiguous_name",
                                         extra={"ambiguous_name": name, "fact_type": pattern_type})
+                continue
+            _basis = await _attach_hold_basis(res, user_id, _db, text)
+            if _basis:
+                # one person answers to this name, but not surely THIS person (strict attach): held, never filed on a guess
+                logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - %s held", user_id, res.tier, _basis, pattern_type)
+                await _hold_fact_belief(user_id, name, fact_text, origin=source, basis=_basis,
+                                        extra=_held_extra(res, name, fact_type=pattern_type))
                 continue
 
             # Birthday capture (Phase 3, flag-gated dark): a birthday mentioned for
