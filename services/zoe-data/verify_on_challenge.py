@@ -37,6 +37,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+import untrusted_content
+
 logger = logging.getLogger(__name__)
 
 ENV_FLAG = "ZOE_VERIFY_ON_CHALLENGE"
@@ -216,8 +218,11 @@ def _clip(text: str, n: int) -> str:
 
 def _safe_line(text: str) -> str:
     """A single-line, bracket-free rendering so web text can never forge a
-    block delimiter or a new instruction line."""
-    return re.sub(r"[\[\]\r\n]+", " ", text or "")
+    block delimiter or a new instruction line. Compatibility look-alikes of the
+    checked ASCII are folded first (the shared fence step,
+    ``untrusted_content.fold_compat_lookalikes``), so a look-alike cannot pass
+    a check written for ASCII."""
+    return re.sub(r"[\[\]\r\n]+", " ", untrusted_content.fold_compat_lookalikes(text or ""))
 
 
 # Web text is UNTRUSTED. A sentence that reads as an instruction to the model is

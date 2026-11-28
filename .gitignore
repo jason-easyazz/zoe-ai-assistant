@@ -213,6 +213,8 @@ credentials/
 !scripts/perf/zmb/arms/mpa_snapshot.json
 # The self-heal lab's example config (paths and flags only, no secrets): setup copies it from a clean clone.
 !labs/self-heal/self-heal.example.json
+# The untrusted-content fence's shared test vectors (invented text only): every copy of the fence is tested against it.
+!labs/flue-zoe-brain-2x/test/fixtures/untrusted-fence-vectors.json
 !services/zoe-ui/dist/js/widgets/widget-manifest.json
 # zoe-core's Pi project settings: compaction sized for ONE 8192-token llama-server
 # slot (Pi 0.82.1 defaults reserve 16384 / keep 20000 assume a 128k+ window).
