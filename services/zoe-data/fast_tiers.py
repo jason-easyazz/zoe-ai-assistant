@@ -986,7 +986,6 @@ def _calc_tier(text: str, user_id: str, session_id: str):
         return None
 
 
-@_functools.wraps(_resolve_core)
 def _that_has_moved_on(user_id: str, session_id: str, res) -> None:
     """A tier answered this turn, so the caller never reaches ``intent_router.detect_and_extract_intent``, which is where a
     turn about something else ends the reminder "cancel that" binding. End it here by the same rule: a later "cancel that" in
@@ -1002,6 +1001,7 @@ def _that_has_moved_on(user_id: str, session_id: str, res) -> None:
         pass
 
 
+@_functools.wraps(_resolve_core)
 async def resolve(text: str, user_id: str, session_id: str, **kwargs):  # noqa: F811 - the documented wrapper
     if not _WARM:
         await asyncio.to_thread(warm)  # cold: the tiers' first imports run off the loop (A6 step 2)
