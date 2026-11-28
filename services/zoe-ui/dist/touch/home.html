@@ -213,6 +213,22 @@
   .tcchip:active{background:var(--accent);border-color:transparent;color:#fff;transform:scale(.97)}
   .tcbtn{min-width:150px;height:64px;border-radius:20px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.06);color:var(--ink-soft);font:inherit;font-size:21px;padding:0 26px;cursor:pointer}
   .tcbtn.primary{background:var(--accent);border-color:transparent;color:#fff}
+  /* Check Zoe (js/touch-check-zoe.js): sections of rows, one status dot + the server's sentence each; big type, no input. */
+  .czf{position:absolute;left:0;right:0;top:0;bottom:116px;padding:120px 110px 24px;overflow-y:auto;scrollbar-width:none;overscroll-behavior:contain}
+  .czf::-webkit-scrollbar{width:0}
+  .czwrap{display:flex;flex-direction:column;gap:22px;max-width:1040px}
+  .czsum{display:flex;align-items:center;gap:24px}
+  .czsum-t{font-size:30px;font-weight:600;flex:1}
+  .czsec-t{font-size:18px;letter-spacing:.06em;text-transform:uppercase;color:var(--ink-faint);margin-bottom:6px}
+  .czrow{display:flex;align-items:center;gap:18px;min-height:72px;padding:12px 4px;border-top:1px solid var(--line);font-size:23px;line-height:1.35;color:var(--ink)}
+  .czrow.ok{color:var(--ink-soft)}
+  .czdot{width:16px;height:16px;border-radius:50%;flex:none}
+  .czdot.ok{background:#66d6a3;box-shadow:0 0 10px rgba(102,214,163,.6)}
+  .czdot.warn{background:var(--amber);box-shadow:0 0 10px rgba(255,191,94,.55)}
+  .czs{flex:1}
+  .cztag{flex:none;font-size:17px;color:var(--amber);border:1px solid rgba(255,191,94,.5);border-radius:999px;padding:6px 14px}
+  .czstate{margin:auto;max-width:720px;text-align:center;padding-top:80px}
+  .czstate-t{font-size:26px;color:var(--ink-soft);line-height:1.4}
   .tcq{font-size:16px;letter-spacing:.14em;text-transform:uppercase;color:var(--ink-faint);font-weight:600}
   .tcchip.new{border-style:dashed;color:var(--ink-soft)}
   .tcchip.unnamed{font-style:italic}
@@ -1272,6 +1288,7 @@
 <!-- before the estate script: a ?domain=memories arrival calls into it during boot -->
 <script src="/js/touch-memories-space.js?v=mem-1"></script>
 <script src="/js/touch-transcript-check.js?v=tc-1"></script>
+<script src="/js/touch-check-zoe.js?v=cz-1"></script>
 <script src="/js/touch-alarm-sound.js?v=as-1"></script>
 <script src="/js/touch-alarms.js?v=al-4"></script>
 <script>
@@ -1360,6 +1377,10 @@
     // session and nothing else; a guest gets the sign-in prompt and no sentence.
     checks:{home:true, bg:GROUND, canvas:false,
       html:'<div class="chttl">Transcript check</div><div class="chmeta" id="tcMeta"></div><div class="tcf" id="tcBody"></div>'},
+    // Check Zoe (ZOE_CHECK_PAGE): plain-words health, opened from Settings > System. js/touch-check-zoe.js renders the server's fixed
+    // sentences and nothing else; no private data, no fix buttons yet.
+    zoecheck:{home:true, bg:GROUND, canvas:false,
+      html:'<div class="chttl">Check Zoe</div><div class="chmeta" id="czMeta"></div><div class="czf" id="czBody"></div>'},
     weather:{home:true, bg:DUSK, canvas:true,
       html:'<div class="wloc" id="wxLoc"></div><div class="wbig"><div class="t" id="wxTemp">—°</div><div class="c" id="wxCond"></div></div><div class="whours" id="wxHours"></div>'},
     music:{home:true, bg:'radial-gradient(120% 115% at 22% 14%,#4a4a93,#0b0e1c 60%)', canvas:false,
@@ -1604,6 +1625,7 @@
     // Leaving (or re-entering) Memories drops its privacy timer and any in-flight read: private rows never outlive the screen.
     if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();
     if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();   // the sentences never outlive the screen
+    if(window.ZoeCheckZoe)window.ZoeCheckZoe.unmount();
     var _tn=document.getElementById('tcNote');if(_tn)_tn.classList.remove('on');
     _cur=id; clearScreenTimers(); armIdleSleep();
     var _orb=document.getElementById('orb');if(_orb)_orb.classList.toggle('hide',id==='sleep');  // the orb is distracting on the sleep clock
@@ -1629,6 +1651,7 @@
       if(id==='person')wireContacts();
       if(id==='memories')wireMemories();
       if(id==='checks')wireChecks();
+      if(id==='zoecheck')wireCheckZoe();
       if(id==='settings')wireSettings();
       if(id==='work')wireWork();
       if(id==='reminder')wireReminder();
@@ -4377,9 +4400,11 @@
     var host=document.getElementById('setSecs');if(!host)return;
     var u=sessionMember(),who=(u&&(u.username||u.user_id))||'Guest',guest=!u,s0=sessKey();
     var LOAD='<div class="srow2"><span class="lderr">Loading…</span></div>';
+    // Check Zoe: hidden until GET /api/check-zoe answers 200 (404 = ZOE_CHECK_PAGE off, 403 = not an admin or the panel).
+    var CZROW='<div class="srow2" data-act="checkzoe" id="setCheckZoe" style="display:none"><span>Check Zoe</span><span class="sv" style="min-width:0;margin-left:auto"></span><span class="chev2">›</span></div>';
     var secs=guest?[
       {t:'This panel',b:'<div id="setPanel">'+LOAD+'</div>'},
-      {t:'System',b:'<div id="setSys">'+LOAD+'</div><div class="srow2" id="setVer"><span>Software</span><span class="sv" style="min-width:0">…</span></div>'},
+      {t:'System',b:'<div id="setSys">'+LOAD+'</div>'+CZROW+'<div class="srow2" id="setVer"><span>Software</span><span class="sv" style="min-width:0">…</span></div>'},
       {t:'Everything else',b:'<div class="srow2"><span>Say “what’s up?” or sign in for the rest</span><button class="sbtn" data-act="switch">Sign in</button></div>'}
     ]:[
       {t:'Account',b:'<div class="srow2"><span>Signed in as <b>'+esc(who)+'</b></span></div><div class="srow2"><span>Log out when idle</span><select id="setIdleLogout" class="sset"><option value="">…</option></select></div><div class="srow2" data-act="switch"><span>Switch user</span><span class="chev2">›</span></div><button class="sout" id="setOut">Sign out</button>'},
@@ -4389,7 +4414,7 @@
       {t:'Voice ID',b:'<div id="setVid">'+LOAD+'</div>'},
       {t:'Pendant',b:'<div id="setPend">'+LOAD+'</div>'},
       {t:'Notifications',b:'<div id="setNote">'+LOAD+'</div>'},
-      {t:'System',b:'<div id="setSys">'+LOAD+'</div><div class="srow2" id="setVer"><span>Software</span><span class="sv" style="min-width:0">…</span></div>'},
+      {t:'System',b:'<div id="setSys">'+LOAD+'</div>'+CZROW+'<div class="srow2" id="setVer"><span>Software</span><span class="sv" style="min-width:0">…</span></div>'},
       {t:'Household',b:'<div class="srow2" data-act="contacts"><span>Contacts</span><span class="chev2">›</span></div><div class="srow2" data-act="rooms"><span>Rooms & devices</span><span class="chev2">›</span></div>'}
     ];
     host.innerHTML=secs.map(function(sec,i){return '<div class="setsec"><div class="sh">'+esc(sec.t)+'<span class="caret">›</span></div><div class="sbody"><div class="inner">'+sec.b+'</div></div></div>';}).join('');
@@ -4489,12 +4514,32 @@
       var rows=[['Zoe brain',st.llama_server],['Home Assistant',st.ha_bridge],['Database',st.database]];
       _setLine('setSys',rows.map(function(r){return '<div class="srow2"><span>'+esc(r[0])+'</span><span style="display:flex;align-items:center;gap:10px"><span class="stat '+(ok(r[1])?'ok':'bad')+'"></span><span style="color:var(--ink-soft);font-size:17px">'+esc(String(r[1]||'unreachable'))+'</span></span></div>';}).join(''));
     }).catch(function(e){_setErr('setSys','system status',e);});
+    wireSetCheckZoe();
   }
+  // CHECKZOE-BEGIN - the Settings entry and the stage. zfetch directly (not apiGet): a 403 here only means "not for this caller",
+  // never an expired session, so it must not raise the who+PIN card.
+  function czRequest(path){return zfetch(path,{headers:{'X-Session-ID':sid()},credentials:'include',signal:reqSig(12000)})
+    .then(function(r){return r.json().then(function(j){return {status:r.status,json:j};},function(){return {status:r.status,json:null};});});}
+  function czMod(){return (typeof window!=='undefined'&&window.ZoeCheckZoe)||null;}
+  function wireSetCheckZoe(){
+    var row=document.getElementById('setCheckZoe'),CZ=czMod();if(!row||!CZ)return;
+    czRequest(CZ.PATH).then(function(res){
+      if(_cur!=='settings')return;var r2=document.getElementById('setCheckZoe');if(!r2)return;
+      if(res.status!==200||!res.json){r2.style.display='none';return;}
+      var sv=r2.querySelector('.sv');if(sv)sv.textContent=CZ.summary(res.json);r2.style.display='';
+    }).catch(function(){var r2=document.getElementById('setCheckZoe');if(r2)r2.style.display='none';});
+  }
+  function wireCheckZoe(){
+    var host=document.getElementById('czBody'),meta=document.getElementById('czMeta');
+    var CZ=czMod();if(!host||!CZ)return;
+    CZ.mount(host,{request:czRequest,setMeta:function(t){if(meta)meta.textContent=t||'';}});
+  }
+  // CHECKZOE-END
   function setClick(e){
       var sh=e.target.closest('.sh');
       if(sh){var sec=sh.parentElement;sec.classList.toggle('open');return;}
       var act=e.target.closest('[data-act]');
-      if(act){var a=act.getAttribute('data-act');if(a==='contacts')show('person');if(a==='rooms')show('rooms');if(a==='switch'&&window.__showAuthCard)window.__showAuthCard();
+      if(act){var a=act.getAttribute('data-act');if(a==='contacts')show('person');if(a==='rooms')show('rooms');if(a==='checkzoe')show('zoecheck');if(a==='switch'&&window.__showAuthCard)window.__showAuthCard();
         if(a==='pendlink')panelVoice('Say “Zoe, link my pendant” with it in your hand');
         if(a==='notecard')orbPress('Say “what’s up?” and I’ll show them here');
         return;}
