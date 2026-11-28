@@ -1018,6 +1018,7 @@ _ENTRIES = (
     _f('ZOE_TTS_MODE', 'str', 'kokoro', allowed=('kokoro', 'hybrid', 'local', 'offline'), doc='docs/knowledge/voice-pipeline.md', note='live: kokoro (default); cloud/edge retired with Edge TTS 2026-11-16, tts_mode() reads an unknown value as kokoro'),
     _f('ZOE_TTS_TRIM_SILENCE', 'bool', True),
     _f('ZOE_TURN_CONTINUATION_TTL_S', 'float', 60.0, doc='services/zoe-data/AGENTS.md'),
+    _f('ZOE_TURN_HONEST_FALLBACK', 'bool', False, doc='docs/knowledge/write-claim-guard.md', note='flag-dark, replay-gated: a brain turn that ends empty or as brain_unreachable after a write receipt says what was done (honest_fallback.py), never "try again"'),
     _f('ZOE_UNAUTHENTICATED_ROLE', 'str', 'guest', doc='docs/architecture/panel-anywhere.md'),
     _f('ZOE_UPDATE_CHECK_ENABLED', 'bool', True),
     _f('ZOE_URL', 'str', 'https://zoe.local', doc='docs/knowledge/mac-virtual-panel.md', note='live: unset (code default in force)', divergent_ok={'scripts/maintenance/zoe_latency_probe.py': 'the probe runs on the host itself and defaults to loopback', 'scripts/setup/mac_panel/preflight.py': "reads the Mac daemon's own env mapping and REQUIRES ZOE_URL (fails when unset); it hard-codes no fallback"}),

@@ -279,3 +279,27 @@ unrecognised voice (no durable memory pass runs), an off-the-record turn, a forg
 ("did you save ...", which asks about earlier writes) or words shorter than the digest reads (4). It never vouches for a list,
 calendar, reminder or forget claim. If the capture then fails it is counted and logged (`memory pass ... FAILED`), as before.
 Pinned by `tests/test_qa6a_memory_fixes.py`.
+
+## A write that happened is never followed by "try again" (2026-11-29) - `honest_fallback.py`, `ZOE_TURN_HONEST_FALLBACK`
+
+The mirror image of a false claim: a brain tool really wrote (a list add, a reminder, a switch), then the lane died or returned
+no text, and the person heard "... Can you try that again?" - so they asked again and the write happened twice. Flag-dark
+(default off: nothing is wrapped and the stream object is main's).
+
+* **Where**: after the write-claim guard, at the same seam (`brain_dispatch._claim_guarded` -> `_honest_guarded`;
+  `brain_oneshot` -> `_honest_text`), and once more where the voice route would speak its own `turn_failed` line on an empty or
+  timed-out non-streamed brain reply (`routers/voice_tts.py`, via `honest_fallback.voice_line`, which finds the turn's
+  `TurnStart` and tool sentinels by user + session). The replay harness is never wrapped (`replay_isolation`, `replay-` panels).
+* **When**: only when the reply ends EMPTY or is exactly the `brain_unreachable` sentinel (equality; the Flue outcome sink is not
+  reachable from this seam). Text is held only while the reply is still a prefix of that sentinel, so a real reply passes in its
+  own pieces; sentinels are never held.
+* **What**: this turn's receipts (`write_receipts.since` with the turn's `TurnStart` - its own plus unstamped tool-dispatch
+  ones; `pending_capture` is not a write) become one line from `voice_phrases.json` (`honest_*`, one sentence per kind, then
+  `honest_lost_rest`). The item is named only when a read of EVERY row of that kind for that user (list item on the user's own
+  or a `family` list, the user's own event / reminder / note) returns within 200 ms (`NAME_READ_BUDGET_S`, failure branch
+  only); else the kind-only line. A device receipt names the entity ("the porch lamp"). No receipt but a write-shaped tool
+  ran (`WRITE_TOOLS`; `journal` / `people` only for `action=create`): `turn_maybe_partial` ("I may have done part of that.
+  Please check before asking again."). Neither: unchanged. Logged `TURN_HONEST_FALLBACK action=receipts|maybe_partial`
+  (kinds and counts only). Never re-runs the brain or the write.
+* Not covered yet: the voice route's EXCEPTION fallback (a raised brain call), the streamed voice path's error frames, and
+  the chat / LiveKit `turn_failed` lines. Pinned by `tests/test_honest_fallback.py`. Voice path: replay-gate before deploy.
