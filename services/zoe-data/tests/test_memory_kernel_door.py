@@ -90,11 +90,17 @@ def _lines(caplog) -> list:
     return [r.getMessage() for r in caplog.records if "ZOE_OS_ACT" in r.getMessage() and "area=memory" in r.getMessage()]
 
 
-async def _settled(caplog, n, timeout=3.0):
+async def _settled(caplog, n, timeout=3.0, verb=None):
+    """Wait for ``n`` memory lines (of ``verb`` only, when given: then only those are returned). A wait for one verb must
+    count that verb: lines of another verb captured earlier (a remember logged while the os_shadow logger already let INFO
+    through, as it does once any test has raised the root level) would otherwise end the wait before the told lines arrive."""
+    def mine():
+        return [l for l in _lines(caplog) if verb is None or f"verb={verb} " in l]
+
     end = time.monotonic() + timeout
-    while time.monotonic() < end and len(_lines(caplog)) < n:
+    while time.monotonic() < end and len(mine()) < n:
         await asyncio.sleep(0.02)
-    return _lines(caplog)
+    return mine()
 
 
 def _rows(w) -> dict:
@@ -320,7 +326,7 @@ async def test_a_forget_happens_exactly_as_with_the_door_off_whatever_the_kernel
     with caplog.at_level(logging.INFO, logger="os_shadow"):
         row, ended, rows, at_write, took, told_before, keep = await forget("kernel")
         told = _wait(door, told_before + ended.count("made"), "memory.forget", timeout=2.0)[told_before:] if kernel != "gone" else []
-        lines = [l for l in await _settled(caplog, 2 + len(told)) if "verb=memory.forget" in l]
+        lines = await _settled(caplog, len(told), verb="memory.forget")
     _row, ended_off, rows_off, _w, took_off, _t, _k = await forget("off")
     assert ended == ended_off and [st for _i, st in rows] == [st for _i, st in rows_off]      # exactly as with the door off
     assert ended[0] == "made" and (keep.id, "approved") in rows                         # the reject always happens
@@ -393,7 +399,12 @@ async def test_a_members_row_forget_is_logged_not_checked_erased_never_recorded(
     naming the member is written straight after their record was wiped: kept on purpose. The same for someone else's forget
     of that member's row (a curator: the member is forgotten in the kernel first, then the reject is told).
     Control run: with ``stamps_at`` dropped from ``memory_door._ids`` (the told forget stamped when it is told, not when the
-    entry point began) both lines say ``recorded`` and this fails."""
+    entry point began) both lines say ``recorded`` and this fails.
+    The two remembers before it are CAPTURED on purpose (the os_shadow logger lets INFO through from the start, as it does in
+    a CI shard once another test has raised the root level). Control run: with the wait counting memory lines of any verb
+    (the old ``_settled(caplog, 2)`` then filtering) the two remember lines end the wait at once and only the first told
+    forget has arrived: ``len(lines) == 2`` fails on every run, as it did on GitHub."""
+    caplog.set_level(logging.INFO, logger="os_shadow")
     _orders_against_a_forget(door)
     w = scenarios.World()
     mine, theirs = await w.said(OLD), await w.said(OTHER)
@@ -402,7 +413,7 @@ async def test_a_members_row_forget_is_logged_not_checked_erased_never_recorded(
         await os_shadow.forget_for_erase(ANN)
         assert await w.svc.review(theirs.id, decision="reject", actor=BEN, origin="curator", acting=curator) is not None
         await w.svc.erase_rows(ANN, [mine.id], actor=ANN, acting=memory_actor.member(ANN))
-        lines = [l for l in await _settled(caplog, 2) if "verb=memory.forget" in l]
+        lines = await _settled(caplog, 2, verb="memory.forget")
     told = _wait(door, 2, "memory.forget")
     assert [(a["person"], a["owner"]) for a in told] == [(BEN, ANN), (ANN, ANN)]
     assert len(lines) == 2 and all("decision=not_checked reason=erased" in l for l in lines), lines
