@@ -25,6 +25,8 @@ import re
 import sys
 from datetime import datetime, timezone
 
+import pytest
+
 OWNER, OTHER = "member-ova", "member-adu"
 WORD, NAME = "womble", "Vellum"
 FROZEN = datetime(2026, 6, 10, 4, 0, 0, 123456, tzinfo=timezone.utc)
@@ -400,23 +402,21 @@ class Store:
                 for t in ("lists", "list_items")}
 
 
-_UNDO: list = []
+_UNDO: list = []          # caches emptied for one scenario: (cache, what it held), put back by ``_restore``
+_PATCH = pytest.MonkeyPatch()      # every module attribute a scenario replaces goes through this, so one ``undo`` puts all back
 DEBUG = False
 
 
 def _set(obj, name, value) -> None:
-    _UNDO.append((obj, name, getattr(obj, name)))
-    setattr(obj, name, value)
+    _PATCH.setattr(obj, name, value)
 
 
 def _restore() -> None:
+    _PATCH.undo()
     while _UNDO:
-        obj, attr, value = _UNDO.pop()
-        if attr == "__restore__":
-            obj.clear()
-            obj.update(value)
-        else:
-            setattr(obj, attr, value)
+        cache, saved = _UNDO.pop()
+        cache.clear()
+        cache.update(saved)
 
 
 def _wire(log, store):
@@ -485,7 +485,7 @@ def _wire(log, store):
         if isinstance(cache, dict):
             saved = dict(cache)
             cache.clear()
-            _UNDO.append((cache, "__restore__", saved))
+            _UNDO.append((cache, saved))
     return rest
 
 
