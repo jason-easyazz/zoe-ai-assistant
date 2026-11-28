@@ -230,9 +230,9 @@ async def test_stale_recurring_reminder_gets_one_late_catch_up(store, delivered,
 def test_due_words_name_the_day_when_it_was_not_today(monkeypatch):
     monkeypatch.setattr(scan, "_ZOE_TZ", UTC)
     now = datetime(2026, 3, 11, 10, 0, tzinfo=UTC)       # a Wednesday
-    assert reminders._due_words(datetime(2026, 3, 11, 9, 30, tzinfo=UTC), now) == "9:30 AM"
-    assert reminders._due_words(datetime(2026, 3, 10, 21, 0, tzinfo=UTC), now) == "9 PM yesterday"
-    assert reminders._due_words(datetime(2026, 3, 9, 12, 0, tzinfo=UTC), now) == "12 PM on Monday"
+    assert reminders._due_words(datetime(2026, 3, 11, 9, 30, tzinfo=UTC), now_utc=now) == "9:30 AM"
+    assert reminders._due_words(datetime(2026, 3, 10, 21, 0, tzinfo=UTC), now_utc=now) == "9 PM yesterday"
+    assert reminders._due_words(datetime(2026, 3, 9, 12, 0, tzinfo=UTC), now_utc=now) == "12 PM on Monday"
 
 
 # ── paced catch-up ────────────────────────────────────────────────────────────
