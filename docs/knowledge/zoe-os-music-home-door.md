@@ -81,6 +81,8 @@ Anyone on the roster and the shared panel may control the music. Not on the rost
 
 The ask carries the CLASS of thing and what is done to it as closed codes (`light.on`, `lock.open`, ...): the class is the
 entity id's domain, so the kernel decides by class and never learns a device's name.
+The kernel does not take the verb's word for the class: for everyone but an adult it reads the class off the target id's
+domain itself, and a verb naming another class, an id with a domain it does not know, or no id is adults only.
 
 | Who | May control |
 |---|---|
@@ -124,7 +126,9 @@ and is not part of the level.
 
 One ask per command: `door_ask` with `area=music` or `home`, the verb (a closed code), the acting member's id (or
 `via=panel`), the speaker's or entity's id, `household`, and the actor's erase stamp. Never a track, an artist, a search, a
-device's friendly name, a room, a scene's name or a brightness. One log line:
+device's friendly name, a room, a scene's name or a brightness. A scene's, a script's and an automation's id IS the name
+someone typed for it, so for that class the target is the closed code `scene.any` / `script.any` / `automation.any`: the
+record says who ran a scene, not which. One log line:
 `ZOE_OS_ACT area=music|home verb=... decision=... reason=... ask_ms=...`.
 
 ## 6. Switch-on (owner steps; nothing here is done by the PR)
@@ -142,8 +146,10 @@ Turn off: remove the flag (or set `off`), restart zoe-data.
 ## 7. Not done, not proven
 
 * Not run live; the voice replay gate has not been run (the spoken music and home paths are touched).
-* A spoken command that names several devices ("all the lights") is asked per device: a refusal part-way leaves the earlier
-  ones done.
+* A spoken command that names several devices ("all the lights") is asked about every device BEFORE the first is sent: one
+  refusal sends nothing. An ask that times out in that pass still proceeds unchecked, as any single command does.
+* A send to the house that timed out after the request left, or was cancelled mid-flight, may have landed: it is not
+  reported `failed`. The ask is left open and the kernel closes it `uncertain` at its next start.
 * Some music functions catch every error and answer "failed": a refusal there is said as a failure, not as the sentence
   (the command is still not sent).
 * No settings screen for levels (section 4).
