@@ -382,6 +382,107 @@ def test_the_routes_that_were_there_before_answer_exactly_as_they_did(db):
     assert [r["name"] for r in out["rooms"]] == ["Bedroom", "Kitchen"] and set(out) == {"rooms", "ha_available"}
 
 
+# ---- the older ROOM writes: adults only while the two levels are on, main's rule while they are off ------------------------------
+ROOM_WRITES = ["create", "rename", "delete", "set_devices", "remove_device"]
+
+
+def _room_write(db, which, user, *, request_user_check=True):
+    """One room write as FastAPI runs it: the route's OWN dependency (``require_room_editor``, asked on every request), then the
+    handler with what it returned. Invented rooms and devices only."""
+    async def go():
+        handler = {"create": rooms.create_room, "rename": rooms.update_room, "delete": rooms.delete_room,
+                   "set_devices": rooms.set_room_devices, "remove_device": rooms.unlink_device}[which]
+        deps = [d.dependency for d in handler.__defaults__ if hasattr(d, "dependency")]
+        assert rooms.require_room_editor in deps, which
+        caller = await rooms.require_room_editor(_Request(), dict(user))
+        if which == "create":
+            return await rooms.create_room(_Request({"name": "Den"}), user=caller, db=db)
+        if which == "rename":
+            return await rooms.update_room("r-bed", _Request({"name": "Spare room"}), user=caller, db=db)
+        if which == "delete":
+            return await rooms.delete_room("r-bed", user=caller, db=db)
+        if which == "set_devices":
+            return await rooms.set_room_devices("r-bed", _Request({"devices": ["switch.kettle_plug"]}), user=caller, db=db)
+        return await rooms.unlink_device("r-kit", "light.kitchen_lamp", user=caller, db=db)
+    return _run(go())
+
+
+def _rooms_now(db):
+    return (sorted(tuple(r) for r in db._conn.execute("SELECT id, name FROM rooms")),
+            sorted(tuple(r) for r in db._conn.execute("SELECT room_id, entity_id FROM room_devices")))
+
+
+@pytest.fixture
+def levels_on(db, monkeypatch):
+    """``ZOE_OS_HOME=kernel`` with no kernel to ask (room writes never ask it), and ``require_member_or_panel`` admitting a member
+    or a principal carrying panel identity (its own resolution has its own tests)."""
+    from fastapi import HTTPException as _H
+    from panel_principal import is_member
+
+    async def member_or_panel(request, user):
+        if is_member(user) or (user or {}).get("panel_id"):
+            return user
+        raise _H(status_code=403, detail="Sign in, or use the wall panel")
+
+    monkeypatch.setenv("ZOE_OS_HOME", "kernel")
+    monkeypatch.setattr(rooms, "require_member_or_panel", member_or_panel)
+    return db
+
+
+@pytest.mark.parametrize("which", ROOM_WRITES)
+def test_with_the_levels_on_a_child_is_refused_every_room_write_and_an_adult_is_not(levels_on, which):
+    """A signed-in CHILD (a member, not an adult) is refused each room write 403 with the one sentence and nothing changes;
+    the adult's same write goes through (the control in the test).
+    Control run: ``room_writes_stay_members_only`` (``require_room_editor`` returning ``require_member`` whatever the flag):
+    the child's write is stored, red on every row."""
+    db = levels_on
+    before = _rooms_now(db)
+    with pytest.raises(HTTPException) as exc:
+        _room_write(db, which, CHILD)
+    assert exc.value.status_code == 403 and exc.value.detail == rooms.NEEDS_ADULT
+    assert _rooms_now(db) == before
+    _room_write(db, which, ADULT)                                                               # the control
+    assert _rooms_now(db) != before
+
+
+@pytest.mark.parametrize("which", ROOM_WRITES)
+def test_with_the_levels_on_the_panel_writes_rooms_only_inside_an_adults_voice_session(levels_on, which):
+    """The bare panel, and the panel after the adult's voice session has closed, are refused with the one sentence; inside
+    the adult's session the write goes through (the control in the test: the same caller, the same route, allowed while the
+    session is open). Control run: ``room_writes_stay_members_only`` (the panel then gets main's sentence, not this one)."""
+    db = levels_on
+    before = _rooms_now(db)
+    for session in (None, KIP):
+        db.sessions.pop(PANEL, None)
+        if session:
+            db.sessions[PANEL] = session
+        with pytest.raises(HTTPException) as exc:
+            _room_write(db, which, BARE_PANEL)
+        assert exc.value.status_code == 403 and exc.value.detail == rooms.NEEDS_ADULT
+    db.sessions[PANEL] = ANN
+    _room_write(db, "rename", BARE_PANEL)                                                     # inside her session: allowed
+    db.sessions.pop(PANEL)                                                                     # ... and then it expires
+    with pytest.raises(HTTPException) as exc:
+        _room_write(db, which, BARE_PANEL)
+    assert exc.value.status_code == 403 and exc.value.detail == rooms.NEEDS_ADULT
+
+
+@pytest.mark.parametrize("which", ROOM_WRITES)
+def test_with_the_levels_off_room_writes_are_mains_rule_any_member_never_the_panel(db, which):
+    """``ZOE_OS_HOME`` unset (the default, as on main): ANY signed-in member may write rooms, a child included, exactly as
+    ``require_member`` on main; the panel (bare, or a device token bound to an adult, even inside an adult's voice session)
+    and a guest are refused with main's own sentence. Control run: ``room_writes_adult_only_always`` (the flag read dropped
+    from ``require_room_editor``) refuses the child here."""
+    for user in (GUEST, BARE_PANEL, PANEL_TOKEN):
+        db.sessions[PANEL] = ANN
+        with pytest.raises(HTTPException) as exc:
+            _room_write(db, which, user)
+        assert exc.value.status_code == 403 and exc.value.detail == "Sign in to change this"
+    before = _rooms_now(db)
+    _room_write(db, which, CHILD)
+    assert _rooms_now(db) != before
+
+
 # ---- the kernel's door around a change -----------------------------------------------------------------------------------------
 @pytest.fixture
 def door(monkeypatch):

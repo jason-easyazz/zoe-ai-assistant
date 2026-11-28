@@ -133,8 +133,11 @@ which device), and is never made while the kernel cannot be asked.
 in (the code on that screen, "Use my phone"; sign in as an adult). Both redraw from the server's answer and send one field per
 write. A room's rows on the panel carry a small "adults" mark on an adults-only device when the viewer is restricted and the
 levels are on. Room NAMES are picked from the panel's list when a room is created, as before; RENAMING a room (typed) is on
-the phone page (one `PUT /api/rooms/{id}` with the name, offered only when `can_edit`; the route itself is unchanged and still
-members-only, not adults-only). There is no voice "rename the room" intent yet. A refused write on the panel reloads the
+the phone page (one `PUT /api/rooms/{id}` with the name, offered only when `can_edit`). There is no voice "rename the room"
+intent. EVERY ROOM WRITE (create, rename, delete, set or remove a room's devices) goes through ONE dependency,
+`routers/rooms.require_room_editor`, asked on every write: with the two levels ON (`ZOE_OS_HOME=kernel`) the same adult check
+as the device PUT (a child, a guest, the bare panel or an expired voice session: 403 with the one sentence); with them OFF,
+main's rule exactly (any signed-in member, never the panel). Reads are unchanged. A refused write on the panel reloads the
 screen: read-only with the server's line when the viewer can no longer change anything, else "nothing was changed" (the
 kernel could not be asked).
 
