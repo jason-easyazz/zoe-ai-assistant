@@ -383,8 +383,10 @@ def test_the_old_brain_value_is_off(monkeypatch):
 
 _STEP_SENTENCES = ["Sure.", "First, crease the sheet in half.", "Then fold both corners to the middle.",
                    "Finally, tuck the tail under."]
-# What a streamed brain turn tells the panel on main (75046b677), in order: captured by running this same wiring in a
-# checkout of main. The full event list (channels and payloads) was also compared byte for byte, flag off: identical.
+# What a streamed brain turn tells the panel on main, in order: captured 2026-11-28 by running this same wiring in a
+# `git archive` export of main 4523da0b7. The full event list (channel, event, payload with timestamps zeroed) was
+# compared byte for byte against this branch: flag off identical; flag on identical plus ONE trailing panel_card frame on
+# panel_<id>.
 _MAIN_FRAMES = ["voice:transcript", "voice:thinking", "voice:responding", "voice:responding", "voice:responding", "voice:responding",
                 "voice:responding", "ui_action", "voice:done"]
 
