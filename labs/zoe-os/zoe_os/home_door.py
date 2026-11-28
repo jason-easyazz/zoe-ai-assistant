@@ -3,138 +3,69 @@ heating, a cover, a lock, a scene, a media player). Nothing is stored for it: th
 production. No device name, room name or scene name reaches this process: the verb, who asked, and the entity id.
 
 THE VERB CARRIES THE CLASS OF THING AND WHAT IS DONE TO IT, both closed codes: ``<class>.<act>`` with class one of ``light``,
-``switch``, ``climate``, ``cover``, ``lock``, ``scene``, ``media``, ``other`` and act one of ``on``, ``off``, ``set``, ``open``,
-``close``. The kernel decides by class, never by device.
+``lightswitch`` (a switch the household has LISTED as a light; production says which, from its own explicit list), ``switch``,
+``climate``, ``cover``, ``lock``, ``scene``, ``media``, ``other`` and act one of ``on``, ``off``, ``set``, ``open``,
+``close``; and two more, ``media.quieter`` (a speaker turned down or muted) and ``scene.lights`` (a scene or script production
+has READ and proved to touch lights only). ``other.open`` is a command whose reach production could not tell (it names no
+target, or is not a known kind); ``scene.open`` a scene that opens something or could not be read. The kernel decides by verb,
+never by device.
 
-    who                                  what
-    an adult                             everything
-    a child                              only the classes their LEVEL allows (below); else refuse adults_only
-    a guest on the roster                as the shared panel
-    the shared panel (nobody identified) everything EXCEPT opening: a lock or a cover that is not being closed -> adults_only
-    not on the roster                    refuse unknown_person (a member TAKEN OFF it too: never a guest; the door hands this
-                                         table only THAT kernel's current roster, ``Door._acting``)
+THE HOUSEHOLD HAS TWO LEVELS (owner's rule 2026-11-23: "treat kids and guests the same and fully logged in adults as full
+control"):
 
-A CHILD'S LEVEL is a set of classes. It is stated per child, beside the roster (``home-levels.json``, read by ``file_levels``), as
-a level's name or as a plain list of classes; a child with nothing stated has ``DEFAULT_LEVEL``. The reader belongs to ONE
-kernel (``Home.levels``, ``Kernel.home``; the shadow daemon installs the file beside ITS roster): two kernels in one process
-never read each other's, and nothing in this module is state.
+    who                                                      what
+    an adult on the roster (FULL)                            everything
+    a child, a guest, the shared panel (RESTRICTED)          only the verbs in ``RESTRICTED_MAY``; else refuse adults_only
+    not on the roster                                        refuse unknown_person (a member TAKEN OFF it too: never a guest;
+                                                             the door hands this table only THAT kernel's current roster)
 
-    level      a child may control
-    none       nothing
-    lights     lights, and media players (music is open to everyone)            <- the default
-    comfort    lights, media players, switches and plugs, scenes
-    most       all of ``comfort``, and the heating / cooling
-    (a list)   exactly the classes listed: the only way a child is given covers or locks
+``RESTRICTED_MAY`` IS THE ONE TABLE, one line, easy to change: lights on / off / brightness / colour (a listed light switch: on / off / toggle), quiet stops of a media
+player (off, pause, stop, volume down, mute), and a scene proved lights-only. Nothing secure (locks, covers, alarm panels),
+no heating or cooling, no plug or switch that is not listed as a light, no other scene or script, nothing that names no target. There is no per-child setting: every
+child, every guest and the bare panel have the same reach. Production keeps the same line (``services/zoe-data/action_doors.py``
+``RESTRICTED_MAY``; a contract test fails if the two differ) for one purpose: what a restricted person may still do while this
+kernel cannot be reached.
 
-Locks and covers (a garage door is a cover) are in no named level: an adult has to list them for a child on purpose.
-
-SETTING A LEVEL is a change like any other (``level.set``; the child is the ``owner`` of the ask): an adult only.
+An adult's verified voice session on the panel is asked AS THAT ADULT (production says who; the kernel checks the roster).
 
 TWO SAFETY RULES LIVE IN PRODUCTION, and the verbs are shaped so it can keep them without knowing a device's name:
-  * turning a light or a media player OFF (``light.off``, ``media.off``) is never held up: it is made first and told afterwards;
-  * anything that could OPEN the house (class ``lock`` or ``cover`` with any act but ``close``) is ALWAYS asked first, and a
-    kernel that cannot be reached means NO. It is the one place where "kernel down" refuses instead of proceeding.
+  * turning a light or a media player OFF (``light.off``, ``lightswitch.off``, ``media.off``) is never held up: it is made first and told afterwards;
+  * anything that could OPEN the house or reach something unseen (``opens``) is ALWAYS asked first, and a kernel that cannot
+    be reached means NO. It is the one place where "kernel down" refuses a full adult instead of proceeding.
 """
 from __future__ import annotations
 
-from typing import Callable
-
-from .capability import ADULT, CHILD
+from .capability import ADULT
 from .door import ADULTS_ONLY, PANEL, PRIVATE, UNKNOWN_PERSON, Area
 from .spine import Decision
 
-CLASSES = ("light", "switch", "climate", "cover", "lock", "scene", "media", "other")
+CLASSES = ("light", "lightswitch", "switch", "climate", "cover", "lock", "scene", "media", "other")
 ACTS = ("on", "off", "set", "open", "close")
-SET_LEVEL = "level.set"
-VERBS = (*(f"{c}.{a}" for c in CLASSES for a in ACTS), SET_LEVEL)
+VERBS = (*(f"{c}.{a}" for c in CLASSES for a in ACTS), "media.quieter", "scene.lights")
 SECURE_CLASSES = ("lock", "cover")
-LEVELS = {
-    "none": frozenset(),
-    "lights": frozenset({"light", "media"}),
-    "comfort": frozenset({"light", "media", "switch", "scene"}),
-    "most": frozenset({"light", "media", "switch", "scene", "climate"}),
-}
-DEFAULT_LEVEL = "lights"
-
-
-LEVELS_FILE = "home-levels.json"      # beside people.json, 0600: {"levels": {"<child id>": "<level name>" | [classes]}}
-
-
-def file_levels(path) -> Callable[[], dict]:
-    """A reader of the levels file that follows the file with no restart (read again when its inode, size, time or MODE
-    changes: a ``chmod`` changes none of the others, and a file opened to others must stop stating anything at once).
-    A file that is missing, cannot be read, is not that shape, or that anyone but its owner can read or write, states NOTHING:
-    every child then has the default level, never more."""
-    import json
-    import os
-
-    seen: list = [None, {}]
-
-    def read() -> dict:
-        try:
-            st = os.stat(path)
-        except OSError:
-            seen[:] = [None, {}]
-            return seen[1]
-        ident = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_mode, st.st_uid)
-        if ident != seen[0]:
-            stated: dict = {}
-            try:
-                if st.st_mode & 0o077 == 0:
-                    with open(path, "rb") as fh:
-                        raw = json.loads(fh.read(65536)).get("levels")
-                    if isinstance(raw, dict):
-                        stated = {k: v for k, v in raw.items() if isinstance(k, str)}
-            except (OSError, ValueError, AttributeError):
-                stated = {}
-            seen[:] = [ident, stated]
-        return seen[1]
-
-    return read
+#: THE ONE TABLE: what the RESTRICTED level (a child, a guest, the shared panel with nobody identified) may do in the house.
+#: The same line as ``services/zoe-data/action_doors.py`` ``RESTRICTED_MAY``. Change both to change what children and guests may do.
+RESTRICTED_MAY = frozenset({"light.on", "light.off", "light.set", "lightswitch.on", "lightswitch.off", "lightswitch.set",
+                            "media.off", "media.quieter", "scene.lights"})
 
 
 def opens(verb: str) -> bool:
-    """Could this open the house? A lock or a cover, and anything but closing it."""
+    """Could this open the house, or reach something unseen? A lock or a cover and anything but closing it; any ``open``."""
     cls, _, act = verb.partition(".")
-    return cls in SECURE_CLASSES and act != "close"
-
-
-def allowed_classes(stated) -> frozenset:
-    """A child's classes from what was stated for them: a level's name, a list of classes, or nothing (the default level).
-    Anything else (an unknown name, a list holding an unknown class, another type) is the DEFAULT, never more."""
-    if isinstance(stated, str) and stated in LEVELS:
-        return LEVELS[stated]
-    if isinstance(stated, (list, tuple)) and all(isinstance(c, str) and c in CLASSES for c in stated):
-        return frozenset(stated)
-    return LEVELS[DEFAULT_LEVEL]
+    return act == "open" or (cls in SECURE_CLASSES and act != "close")
 
 
 def decide(people: dict, verb: str, actor: str, *, via: str | None = None, owner: str | None = None,
-           visibility: str = PRIVATE, levels: Callable[[], dict] = dict) -> Decision:
+           visibility: str = PRIVATE) -> Decision:
     """The whole permission table (module docstring), one rule per line. ``people``: those on the CURRENT roster (the door
-    hands only them, ``Door._acting``). ``levels``: ``() -> {child id: level name | list of classes}``, the deciding kernel's."""
+    hands only them, ``Door._acting``)."""
     panel = via == PANEL
     who = None if panel else people.get(actor)
     if not panel and who is None:
         return Decision(False, UNKNOWN_PERSON)
-    if who is not None and who.role == ADULT:                      # an adult: everything, a child's level included
+    if who is not None and who.role == ADULT:                      # FULL: an adult on the roster
         return Decision(True)
-    if verb == SET_LEVEL:                                          # only an adult states what a child may control
-        return Decision(False, ADULTS_ONLY)
-    if who is not None and who.role == CHILD:                      # a child: the classes their level allows
-        cls = verb.partition(".")[0]
-        return Decision(True) if cls in allowed_classes(levels().get(actor)) else Decision(False, ADULTS_ONLY)
-    return Decision(False, ADULTS_ONLY) if opens(verb) else Decision(True)      # the panel, a guest: anything but opening
+    return Decision(True) if verb in RESTRICTED_MAY else Decision(False, ADULTS_ONLY)      # RESTRICTED: everyone else
 
 
-class Home:
-    """ONE kernel's home-control area: the table above with that kernel's own levels reader (``levels``; nothing stated until
-    the owner installs one, so every child has the default). Built by ``Kernel.__init__`` (``Kernel.home``), its ``area`` is
-    the door's "home"."""
-
-    def __init__(self, levels: Callable[[], dict] = dict) -> None:
-        self.levels = levels
-        self.area = Area("home", VERBS, self.decide, target="entity")
-
-    def decide(self, people: dict, verb: str, actor: str, **kw) -> Decision:
-        return decide(people, verb, actor, levels=self.levels, **kw)
+AREA = Area("home", VERBS, decide, target="entity")

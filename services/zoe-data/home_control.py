@@ -5,11 +5,18 @@ Nothing about the house is stored in Zoe. A command is a POST to the Home Assist
 command path with ``{"entity_id", "action", "data"}``, or the scene path with ``{"scene_id"}``. Four entry points send one: the
 spoken / Skybridge resolver (``smart_home_service``), the panel's control route (``routers/ha_control``), the brain's
 ``ha_control`` tool (``zoe_agent``) and music played through a house media player (``intent_router``). Each keeps its own
-checks, its own timeout and its own handling of a failure: this function only sends, exactly as each of them sent it.
+timeout and its own handling of a failure.
+
+WHO MAY SEND WHAT IS DECIDED HERE, so no sender can skip it. Before anything else, on whatever any flag says, ``send`` asks the
+adults-only check (``home_opening.refused``: unlocking and opening, a command that names no target, a (domain, service) pair
+that is not listed, a scene or script that opens something or cannot be read) and raises ``home_opening.Refused`` when it says
+no: nothing is sent. Each sender says who its caller is (``user`` / ``request``; default: the caller of this turn) and which
+lane it is (``via``, for the log), and answers that refusal in its own words.
 
 READS of the house (entity lists, states) are not commands and do not come through here.
 
-The Zoe OS home door (``ZOE_OS_HOME=kernel``; ``action_doors``) sits here: the one place a command leaves. Flag off: a flag read.
+The Zoe OS home door (``ZOE_OS_HOME=kernel``; ``action_doors``) sits here too, AFTER that check: the kernel decides by the
+household's two levels, and both must agree before anything is sent. Flag off: a flag read.
 """
 from __future__ import annotations
 
@@ -22,11 +29,26 @@ DEVICE, SCENE = "/devices/control", "/scenes/activate"
 PATHS = (DEVICE, SCENE)
 
 
-async def send(base_url: str, path: str, body: dict, *, timeout: Any = None, client: Optional[Any] = None):
-    """POST one command to the bridge and hand back the ``httpx`` response. Raises what ``httpx`` raises (a caller that must
+def command_of(path: str, body: dict) -> tuple:
+    """``(entity id, service, data)`` of a bridge command, as the adults-only check and the door read it: the scene path runs
+    its scene."""
+    if path == SCENE:
+        return body.get("scene_id"), "turn_on", None
+    return body.get("entity_id"), body.get("action"), body.get("data")
+
+
+async def send(base_url: str, path: str, body: dict, *, timeout: Any = None, client: Optional[Any] = None,
+               user: Any = "turn", request: Any = None, via: str = ""):
+    """POST one command to the bridge and hand back the ``httpx`` response. Raises ``home_opening.Refused`` (adults only: nothing
+    sent), ``kernel_door.Refused`` (the kernel's door, when on: nothing sent) and what ``httpx`` raises (a caller that must
     never raise catches it, as it always did). ``client``: the caller's own open client (music through the house keeps one)."""
     if path not in PATHS:
         raise ValueError("not a Home Assistant command path")
+    import home_opening
+
+    entity_id, action, data = command_of(path, body)
+    if await home_opening.refused(entity_id, action, data, user=user, request=request, via=via):
+        raise home_opening.Refused()
     import os_shadow
 
     if not os_shadow.area_on("home"):      # the door off (the default): the flag read, then main's send exactly; nothing classified
@@ -36,9 +58,7 @@ async def send(base_url: str, path: str, body: dict, *, timeout: Any = None, cli
             return await c.post(f"{base_url}{path}", json=body)
     import action_doors
 
-    verb, entity = action_doors.home_verb(path, body)
-    asked = await action_doors.before("home", verb, entity, quiet=verb in action_doors.HOME_QUIET,
-                                      secure=action_doors.home_secure(verb), refused=action_doors.HomeRefused)
+    asked = await action_doors.before_home(path, body, user=user, request=request)
     try:
         if client is not None:
             r = await client.post(f"{base_url}{path}", json=body)

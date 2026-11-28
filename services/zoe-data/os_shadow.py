@@ -1198,9 +1198,9 @@ PEOPLE_DOOR_VERBS = ("contact.create", "contact.edit", "contact.delete")
 MUSIC_FLAG = "ZOE_OS_MUSIC"
 MUSIC_DOOR_VERBS = ("music.play", "music.stop", "music.louder", "music.quieter", "music.queue", "music.library")
 HOME_FLAG = "ZOE_OS_HOME"
-HOME_CLASSES = ("light", "switch", "climate", "cover", "lock", "scene", "media", "other")
+HOME_CLASSES = ("light", "lightswitch", "switch", "climate", "cover", "lock", "scene", "media", "other")
 HOME_ACTS = ("on", "off", "set", "open", "close")
-HOME_DOOR_VERBS = (*(f"{c}.{a}" for c in HOME_CLASSES for a in HOME_ACTS), "level.set")
+HOME_DOOR_VERBS = (*(f"{c}.{a}" for c in HOME_CLASSES for a in HOME_ACTS), "media.quieter", "scene.lights")
 AREAS = {"lists": _Area(LISTS_FLAG, LISTS_ASK_MS_FLAG, DOOR_VERBS, LIST_SHADOW_VERBS, "list_ask", "list_report", "list", "items", False),
          "reminders": _Area(REMINDERS_FLAG, None, REMINDER_DOOR_VERBS, REMINDER_SHADOW_VERBS, "door_ask", "door_report", "target",
                             None, True),

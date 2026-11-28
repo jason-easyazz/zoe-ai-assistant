@@ -1,8 +1,8 @@
 """The music and home-control areas of the door (``zoe_os/music_door.py``, ``zoe_os/home_door.py``): the kernel decides and
 records a member's ACTION by ids and closed codes. Nothing is stored for either; no track, device, room or scene name reaches it.
 
-One test per row of each table; a child's level (named, listed, defaulted, mis-stated); the levels file; the record; the rules
-every area shares; and the same verbs over the daemon's wire. Each test names the control that was run against it (the code
+One test per row of each table; the household's two home-control levels and the one table the restricted level is held to; the
+record; the rules every area shares; and the same verbs over the daemon's wire. Each test names the control that was run against it (the code
 broken, the test seen to fail, the code restored). Invented people and ids only.
 """
 from __future__ import annotations
@@ -40,9 +40,9 @@ def home(verb, actor, **kw):
 
 
 def test_neither_area_keeps_any_state_of_its_own():
-    """The roster and the levels are each KERNEL's (``Door.roster``, ``Kernel.home``): neither area's module binds a name a
-    ``build`` could assign and a second kernel would then read. Every lower-case name of either module is a function, a class
-    of ``zoe_os`` or a module; ``roster``, ``on_roster``, ``levels`` and a stateful ``home_door.AREA`` are gone.
+    """The roster is each KERNEL's (``Door.roster``): neither area's module binds a name a ``build`` could assign and a second
+    kernel would then read. Every lower-case name of either module is a function, a class of ``zoe_os`` or a module; ``roster``,
+    ``on_roster`` and the per-child ``levels`` are gone (home control has two levels, the same in every kernel).
     Control run: ``levels = dict`` put back as a module attribute of ``home_door`` fails this."""
     import types
 
@@ -52,7 +52,8 @@ def test_neither_area_keeps_any_state_of_its_own():
                 continue
             ours = isinstance(value, type) and value.__module__.startswith("zoe_os")
             assert isinstance(value, (types.FunctionType, types.ModuleType)) or ours, (module.__name__, name)
-    assert not {"roster", "on_roster"} & set(vars(music_door)) and not {"levels", "AREA"} & set(vars(home_door))
+    assert not {"roster", "on_roster"} & set(vars(music_door))
+    assert not {"levels", "LEVELS", "SET_LEVEL", "file_levels", "Home", "allowed_classes"} & set(vars(home_door))
 
 
 # ---- music -----------------------------------------------------------------------------------------------------------------------
@@ -70,106 +71,58 @@ def test_someone_not_on_the_roster_may_not_control_the_music(verb):
     assert set(music_door.QUIET_VERBS) == {"music.stop", "music.quieter"} <= set(music_door.VERBS)
 
 
-# ---- home control: the table ---------------------------------------------------------------------------------------------------
+# ---- home control: two levels, one table --------------------------------------------------------------------------------------
+#: the table as the owner's brief states it, written out here a second time ON PURPOSE: a change to ``RESTRICTED_MAY`` must be
+#: made in the door and then agreed to here
+_RESTRICTED_MAY = {"light.on", "light.off", "light.set",      # lights: on, off, brightness / colour
+                   "lightswitch.on", "lightswitch.off", "lightswitch.set",      # a switch the household LISTED as a light
+                   "media.off", "media.quieter",              # quiet stops: off / pause / stop; volume down / mute
+                   "scene.lights"}                            # a scene or script PROVED to touch lights only
+RESTRICTED = [(KID, None), (KID2, None), (VISITOR, None), ("kiosk", "panel")]      # two children, a guest, the bare panel
+
+
+def test_the_restricted_table_is_exactly_the_built_default():
+    """Control run (``restricted_table_widened``): ``climate.set`` added to ``RESTRICTED_MAY`` fails this."""
+    assert home_door.RESTRICTED_MAY == _RESTRICTED_MAY <= set(home_door.VERBS)
+    assert len(home_door.VERBS) == len(home_door.CLASSES) * len(home_door.ACTS) + 2 == len(set(home_door.VERBS))
+
+
 @pytest.mark.parametrize("verb", home_door.VERBS)
 @pytest.mark.parametrize("who", [OWNER, ADULT2])
-def test_an_adult_may_control_everything_and_set_a_childs_level(verb, who):
-    """Control run: with the adult rule dropped an adult's ``lock.open`` falls to the guest rule and is refused."""
-    assert home(verb, who, owner=KID if verb == home_door.SET_LEVEL else None) == ALLOW
+def test_an_adult_has_full_control(verb, who):
+    """FULL. Control run (``adult_rule_dropped``): with the adult rule dropped an adult's ``lock.open`` falls to the restricted
+    table and is refused."""
+    assert home(verb, who) == ALLOW
 
 
-def test_a_child_with_nothing_stated_has_lights_and_media_only():
-    """The default. Control run: with ``DEFAULT_LEVEL`` made ``most`` a child with nothing stated may set the heating."""
-    assert home_door.DEFAULT_LEVEL == "lights"
-    for act in home_door.ACTS:
-        assert home(f"light.{act}", KID) == ALLOW and home(f"media.{act}", KID) == ALLOW
-        for cls in ("switch", "climate", "cover", "lock", "scene", "other"):
-            assert home(f"{cls}.{act}", KID) == refused(door.ADULTS_ONLY), (cls, act)
+@pytest.mark.parametrize("verb", home_door.VERBS)
+@pytest.mark.parametrize("who, via", RESTRICTED)
+def test_a_child_a_guest_and_the_bare_panel_are_one_level_held_to_the_one_table(verb, who, via):
+    """RESTRICTED: every verb, for each of them, is allowed exactly when it is in the table; every other is ``adults_only``.
+    Control runs: ``restricted_table_widened`` (``climate.set`` added to the table: a child sets the heating);
+    ``guest_rule_put_back`` (the old "a guest and the panel may do anything but open" rule restored: the panel's
+    ``switch.on`` is allowed); ``child_level_put_back`` (a child given media players whole, as the old default level did: a
+    child's ``media.on`` is allowed)."""
+    want = ALLOW if verb in _RESTRICTED_MAY else refused(door.ADULTS_ONLY)
+    assert home(verb, who, via=via) == want, (verb, who)
 
 
-@pytest.mark.parametrize("level, may", [("none", set()), ("lights", {"light", "media"}), ("comfort", {"light", "media", "switch", "scene"}),
-                                        ("most", {"light", "media", "switch", "scene", "climate"})])
-def test_a_named_level_is_exactly_its_set_of_classes(level, may):
-    """No named level holds a lock or a cover. Control run: with ``cover`` added to ``most`` this fails."""
-    lv = lambda: {KID: level}  # noqa: E731
-    for cls in home_door.CLASSES:
-        for act in home_door.ACTS:
-            assert home(f"{cls}.{act}", KID, levels=lv).allowed is (cls in may), (level, cls, act)
-    assert home("light.on", KID2, levels=lv) == ALLOW and home("switch.on", KID2, levels=lv) == refused(door.ADULTS_ONLY)  # the default
-    assert not ({"lock", "cover"} & set().union(*home_door.LEVELS.values()))
+def test_nothing_secure_no_heating_no_plug_and_no_unproved_scene_is_in_the_restricted_table():
+    """What the brief rules out, said by class. Control run: ``restricted_table_widened``."""
+    for verb in home_door.RESTRICTED_MAY:
+        cls, _, act = verb.partition(".")
+        assert cls in ("light", "lightswitch", "media", "scene") and not home_door.opens(verb), verb
+    assert not any(v.startswith("switch.") for v in home_door.RESTRICTED_MAY)      # an unlisted switch can be a heater or a pump
+    assert {v for v in home_door.RESTRICTED_MAY if v.startswith("scene.")} == {"scene.lights"}
+    assert {v for v in home_door.RESTRICTED_MAY if v.startswith("media.")} == {"media.off", "media.quieter"}      # never on / set
+    assert home_door.opens("cover.set") and home_door.opens("lock.on") and home_door.opens("other.open") and home_door.opens("scene.open")
+    assert not home_door.opens("lock.close") and not home_door.opens("light.on") and not home_door.opens("scene.lights")
 
 
-def test_a_listed_level_is_the_only_way_a_child_gets_a_cover_or_a_lock_and_a_bad_statement_is_the_default():
-    """Control run: with ``allowed_classes`` answering every class for an unknown level name, the mis-stated child may unlock."""
-    lv = lambda: {KID: ["light", "cover"], KID2: "everything"}  # noqa: E731
-    assert home("cover.open", KID, levels=lv) == ALLOW and home("light.off", KID, levels=lv) == ALLOW
-    assert home("media.on", KID, levels=lv) == refused(door.ADULTS_ONLY) and home("lock.open", KID, levels=lv) == refused(door.ADULTS_ONLY)
-    assert home("light.on", KID2, levels=lv) == ALLOW and home("lock.open", KID2, levels=lv) == refused(door.ADULTS_ONLY)  # unknown: default
-    for bad in (["light", "rocket"], 7, {"light": True}, None):
-        assert home_door.allowed_classes(bad) == home_door.LEVELS["lights"]
-
-
-@pytest.mark.parametrize("who, via", [("kiosk", "panel"), (VISITOR, None)])
-def test_the_panel_and_a_guest_may_do_anything_but_open_the_house(who, via):
-    """Today the panel drives the house; opening it needs a person the kernel knows as an adult. Control run: with ``opens``
-    answering False the panel's ``lock.open`` is allowed."""
-    for cls in home_door.CLASSES:
-        for act in home_door.ACTS:
-            want = refused(door.ADULTS_ONLY) if cls in ("lock", "cover") and act != "close" else ALLOW
-            assert home(f"{cls}.{act}", who, via=via) == want, (cls, act)
-    assert home_door.opens("cover.set") and home_door.opens("lock.on") and not home_door.opens("lock.close") and not home_door.opens("light.on")
-
-
-@pytest.mark.parametrize("who, via", [(KID, None), (VISITOR, None), ("kiosk", "panel")])
-def test_only_an_adult_sets_a_childs_level(who, via):
-    """Control run: with the ``SET_LEVEL`` rule dropped a child with a level that... sets their own (the verb has no class)."""
-    assert home(home_door.SET_LEVEL, who, via=via, owner=KID) == refused(door.ADULTS_ONLY)
-
-
-@pytest.mark.parametrize("verb", ["light.on", "lock.open", home_door.SET_LEVEL])
+@pytest.mark.parametrize("verb", ["light.on", "light.off", "lock.open", "scene.lights"])
 def test_someone_not_on_the_roster_controls_nothing(verb):
-    """Control run: with the roster check dropped a stranger falls to the guest rule and may turn a light on."""
+    """Control run: with the roster check dropped a stranger falls to the restricted rule and may turn a light on."""
     assert home(verb, STRANGER) == refused(door.UNKNOWN_PERSON)
-    assert len(home_door.VERBS) == len(home_door.CLASSES) * len(home_door.ACTS) + 1
-
-
-# ---- the levels file ---------------------------------------------------------------------------------------------------------------
-def test_the_levels_file_is_followed_without_a_restart_and_states_nothing_unless_it_is_private_and_well_formed(tmp_path):
-    """Control run: with the mode check dropped, a file others can write gives the child ``most``."""
-    path = tmp_path / home_door.LEVELS_FILE
-    read = home_door.file_levels(path)
-    assert read() == {}                                         # no file: nothing stated
-    path.write_text(json.dumps({"levels": {KID: "comfort", KID2: ["light"]}}))
-    os.chmod(path, 0o600)
-    assert read() == {KID: "comfort", KID2: ["light"]}
-    path.write_text(json.dumps({"levels": {KID: "most"}}))      # rewritten: read again
-    os.chmod(path, 0o600)
-    assert read() == {KID: "most"}
-    os.chmod(path, 0o644)
-    path.write_text(json.dumps({"levels": {KID: "most", "x": 1}}))
-    assert read() == {}                                         # others can read it: it states nothing
-    os.chmod(path, 0o600)
-    path.write_text("not json at all")
-    assert read() == {}
-
-
-def test_a_permission_change_alone_drops_the_levels_at_once(tmp_path):
-    """``chmod`` changes neither the inode, the size nor the modification time: a valid private file that raised a child to
-    ``most`` and is then opened to others (no rewrite) must state nothing at the very next read, and state it again once it is
-    private again. Control run: with the mode left out of the cache's identity in ``file_levels`` the child keeps ``most``."""
-    path = tmp_path / home_door.LEVELS_FILE
-    path.write_text(json.dumps({"levels": {KID: "most", KID2: ["lock"]}}))
-    os.chmod(path, 0o600)
-    read = home_door.file_levels(path)
-    assert read() == {KID: "most", KID2: ["lock"]}
-    before = os.stat(path)
-    os.chmod(path, 0o644)
-    after = os.stat(path)
-    assert (before.st_ino, before.st_size, before.st_mtime_ns) == (after.st_ino, after.st_size, after.st_mtime_ns)
-    assert read() == {}                                                     # opened to others: nothing stated, at once
-    assert home("climate.set", KID, levels=read) == refused(door.ADULTS_ONLY) and home("lock.open", KID2, levels=read) == refused(door.ADULTS_ONLY)
-    os.chmod(path, 0o600)
-    assert read() == {KID: "most", KID2: ["lock"]}
 
 
 def _off_the_roster(tmp_path, roster=frozenset(PEOPLE) - {ADULT2, VISITOR}):
@@ -211,13 +164,13 @@ def test_a_member_taken_off_the_roster_may_not_control_the_music(tmp_path, verb)
         k.close()
 
 
-@pytest.mark.parametrize("verb", ["light.on", "media.on", "scene.on", "lock.close", "level.set"])
+@pytest.mark.parametrize("verb", ["light.on", "media.off", "scene.lights", "media.quieter"])
 def test_a_member_taken_off_the_roster_controls_nothing_in_the_house_and_is_not_a_guest(tmp_path, verb):
     """A removed member is kept as a least-access person, which is the GUEST role: read as a guest they could still turn a light
     on. They are not on the roster, so they control nothing. Named control, in the test: with no roster installed the removed
-    guest's command falls to the guest rule (allowed, but ``level.set``). Control run: with ``Door._acting`` returning
-    ``people`` whatever the area says, the removed adult's ``light.on`` is allowed."""
-    owner = {"owner": KID} if verb == home_door.SET_LEVEL else {}
+    guest's command falls to the restricted rule (allowed: these verbs are in its table). Control run: with ``Door._acting``
+    returning ``people`` whatever the area says, the removed adult's ``light.on`` is allowed."""
+    owner = {}
     k = _off_the_roster(tmp_path)
     try:
         assert _answer(k, "home", verb, ADULT2, target="light.hall_lamp", **owner) == door.UNKNOWN_PERSON
@@ -228,8 +181,7 @@ def test_a_member_taken_off_the_roster_controls_nothing_in_the_house_and_is_not_
     (tmp_path / "control").mkdir()
     k = _off_the_roster(tmp_path / "control", roster=None)
     try:
-        want = door.ADULTS_ONLY if verb == home_door.SET_LEVEL else "ok"
-        assert _answer(k, "home", verb, VISITOR, target="light.hall_lamp", **owner) == want    # the control: a guest again
+        assert _answer(k, "home", verb, VISITOR, target="light.hall_lamp", **owner) == "ok"    # the control: a guest again
     finally:
         k.close()
 
@@ -294,10 +246,11 @@ def test_an_ask_made_before_a_forget_that_arrives_after_it_writes_nothing_that_n
     k.close()
 
 
-# ---- the same verbs on the daemon's wire, with a level stated beside the roster ----------------------------------------------------
-def test_the_daemon_serves_music_and_home_control_and_reads_the_levels_beside_its_roster(tmp_path, monkeypatch):
+# ---- the same verbs on the daemon's wire -----------------------------------------------------------------------------------------
+def test_the_daemon_serves_music_and_home_control_by_the_two_levels(tmp_path, monkeypatch):
     """Control run: with the music and home verbs left out of the daemon's brain manifest every ask is ``not_in_manifest``;
-    with the levels reader not installed by ``build`` (``k.home.levels``) the child's switch is refused."""
+    ``restricted_table_widened`` (``climate.set`` added to the table) allows the child's heating here too. A levels file left
+    beside the roster by an older install states nothing any more: the child it names gets no plug."""
     from test_shadow_daemon import Shadow, settled
     from zoe_os import wire
 
@@ -306,8 +259,8 @@ def test_the_daemon_serves_music_and_home_control_and_reads_the_levels_beside_it
     settled(state)
     (state / "people.json").write_text(json.dumps({"people": [{"id": OWNER, "role": "adult"}, {"id": KID, "role": "child",
                                                                                                 "guardians": [OWNER]}, VISITOR]}))
-    levels = state / home_door.LEVELS_FILE
-    levels.write_text(json.dumps({"levels": {KID: "comfort"}}))
+    levels = state / "home-levels.json"                       # the retired per-child file: read by nothing
+    levels.write_text(json.dumps({"levels": {KID: "most"}}))
     os.chmod(levels, 0o600)
     d = Shadow(state)
     try:
@@ -316,17 +269,24 @@ def test_the_daemon_serves_music_and_home_control_and_reads_the_levels_beside_it
 
         out = call("music", "music.play", "kiosk-1", via="panel", target="ply0001")
         assert d.brain.call("door_report", ask=out["ask"], outcome="done")["outcome"] == "done"
-        assert call("home", "switch.on", KID, target="switch.kettle_plug")["ask"]             # the level stated beside the roster
+        assert call("home", "light.set", KID, target="light.hall_lamp")["ask"]
+        assert call("home", "media.quieter", VISITOR, target="media_player.lounge")["ask"]
+        assert call("home", "scene.lights", "kiosk-1", via="panel", target="scene.movie_time")["ask"]
         assert call("home", "lock.open", OWNER, target="lock.front_door")["ask"]
-        assert call("home", "level.set", OWNER, owner=KID)["ask"]
+        assert call("home", "other.open", OWNER)["ask"]
         for area, verb, person, kw, reason in (
                 ("home", "climate.set", KID, {"target": "climate.hall"}, door.ADULTS_ONLY),
+                ("home", "switch.on", KID, {"target": "switch.kettle_plug"}, door.ADULTS_ONLY),
+                ("home", "scene.on", VISITOR, {"target": "scene.movie_time"}, door.ADULTS_ONLY),
+                ("home", "media.on", KID, {"target": "media_player.lounge"}, door.ADULTS_ONLY),
+                ("home", "other.open", "kiosk-1", {"via": "panel"}, door.ADULTS_ONLY),
                 ("home", "lock.open", "kiosk-1", {"via": "panel", "target": "lock.front_door"}, door.ADULTS_ONLY),
-                ("home", "level.set", KID, {"owner": KID}, door.ADULTS_ONLY),
                 ("music", "music.play", STRANGER, {"target": "ply0001"}, door.UNKNOWN_PERSON)):
             with pytest.raises(Refused) as exc:
                 call(area, verb, person, **kw)
             assert str(exc.value) == reason
+        with pytest.raises(wire.WireError):
+            call("home", "level.set", OWNER, owner=KID)                                             # the retired verb: not one
         with pytest.raises(wire.WireError):
             call("home", "light.on", OWNER, target="light.kitchen_lamp", name="Kitchen lamp")      # no field for a device's name
     finally:
@@ -367,17 +327,14 @@ def test_the_daemon_refuses_a_member_it_still_knows_once_they_are_off_the_roster
         d.stop()
 
 
-# ---- two households in one process: each kernel decides from its OWN levels and roster ------------------------------------------
-def _household(people: list, levels: dict) -> Path:
+# ---- two households in one process: each kernel decides from its OWN roster ------------------------------------------------------
+def _household(people: list) -> Path:
     from test_shadow_daemon import settled
 
     state = Path(tempfile.mkdtemp(prefix="zh"))
     state.chmod(0o700)
     settled(state)
     (state / "people.json").write_text(json.dumps({"people": people}))
-    path = state / home_door.LEVELS_FILE
-    path.write_text(json.dumps({"levels": levels}))
-    os.chmod(path, 0o600)
     return state
 
 
@@ -394,19 +351,16 @@ def _over_the_wire(srv, area: str, verb: str, person: str, target: str) -> str:
         return exc.wire
 
 
-def test_two_daemons_built_in_one_process_each_decide_from_their_own_levels_and_roster():
-    """Two households' daemons built in ONE process, the same child (``member-kip``) and the same second adult in both. House A
-    states level ``none`` for the child and then takes the adult off its roster (kept: a record names them); house B states a
-    list holding ``lock`` for the child and keeps the adult. B is built AFTER A. Each decides from its own: in A the child may
-    not turn a light on or unlock and the removed adult plays no music and switches nothing; in B the child may unlock and the
-    adult may play music. Named control, in the test: A's child, ruled by A's file, is refused exactly what B's file allows.
-    Control run (the old code): the levels reader installed by ``build`` as a module global (``home_door.levels``, read by
-    ``decide``) -> A's child is allowed ``lock.open`` and ``light.on`` by B's file, and this fails at the first A line after B
-    is built."""
+def test_two_daemons_built_in_one_process_each_decide_from_their_own_roster():
+    """Two households' daemons built in ONE process, the same second adult in both. House A takes the adult off its roster
+    (kept: a record names them); house B, built AFTER A, keeps them. Each decides from its own: in A the removed adult plays no
+    music and switches nothing, in B they do; and the same child is held to the same table in both (the table is the door's,
+    not a household's). Named control, in the test: A's removed adult is refused exactly what B allows.
+    Control run: with ``build`` not installing ``k.door.roster`` A's removed adult is allowed and this fails."""
     import shadow_daemon
 
     roster = [{"id": OWNER, "role": "adult"}, {"id": ADULT2, "role": "adult"}, {"id": KID, "role": "child", "guardians": [OWNER]}]
-    a_state = _household(roster, {KID: "none"})
+    a_state = _household(roster)
     k1, a, _ = shadow_daemon.build(a_state)
     k2 = None
     try:
@@ -414,16 +368,15 @@ def test_two_daemons_built_in_one_process_each_decide_from_their_own_levels_and_
         (a_state / "people.json.new").write_text(json.dumps({"people": [roster[0], roster[2]]}))  # then A takes them off
         os.replace(a_state / "people.json.new", a_state / "people.json")
         assert _over_the_wire(a, "home", "light.on", OWNER, "light.hall_lamp") == "ok"        # (the re-read)
-        k2, b, _ = shadow_daemon.build(_household(roster, {KID: ["light", "lock"]}))
+        k2, b, _ = shadow_daemon.build(_household(roster))
         for area, verb, person, target, want_a, want_b in (
-                ("home", "lock.open", KID, "lock.front_door", door.ADULTS_ONLY, "ok"),
-                ("home", "light.on", KID, "light.hall_lamp", door.ADULTS_ONLY, "ok"),
+                ("home", "lock.open", KID, "lock.front_door", door.ADULTS_ONLY, door.ADULTS_ONLY),
+                ("home", "light.on", KID, "light.hall_lamp", "ok", "ok"),
                 ("music", "music.play", ADULT2, "ply0001", door.UNKNOWN_PERSON, "ok"),
-                ("home", "light.on", ADULT2, "light.hall_lamp", door.UNKNOWN_PERSON, "ok")):
+                ("home", "climate.set", ADULT2, "climate.hall", door.UNKNOWN_PERSON, "ok")):
             assert _over_the_wire(a, area, verb, person, target) == want_a, ("A", area, verb, person)
             assert _over_the_wire(b, area, verb, person, target) == want_b, ("B", area, verb, person)
-        assert k1.home is not k2.home and k1.home.levels() == {KID: "none"} and k2.home.levels() == {KID: ["light", "lock"]}
-        assert k1.door.areas["home"] is k1.home.area and k2.door.areas["home"] is k2.home.area
+        assert k1.door.roster is not k2.door.roster
     finally:
         k1.close()
         if k2 is not None:

@@ -12,6 +12,7 @@ to a friendly "couldn't reach the home hub" card, never a broken turn.
 from __future__ import annotations
 
 import home_control
+import home_opening
 import kernel_door
 import asyncio
 import contextvars
@@ -93,13 +94,16 @@ async def _ha_post(path: str, payload: dict[str, Any]) -> Optional[dict[str, Any
     if _turn_refused(f"POST {path}"):
         return None
     try:
-        r = await home_control.send(_ha_url(), path, payload, timeout=_call_timeout_s())
+        # ``send`` asks the adults-only check itself (home_opening.py), for the caller of this turn: nothing here can skip it
+        r = await home_control.send(_ha_url(), path, payload, timeout=_call_timeout_s(), via="spoken")
         if r.status_code != 200:
             logger.debug("HA POST %s -> HTTP %s", path, r.status_code)
             return None
         return r.json()
     except kernel_door.Refused:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): not "the bridge is down": the caller says so
         raise
+    except home_opening.Refused:     # adults only (unlocking, opening, a scene Zoe cannot read ...): nothing was sent
+        return None
     except httpx.TimeoutException as exc:
         marks = _TIMED_OUT.get()
         if marks is not None:
@@ -370,23 +374,14 @@ async def set_device(entity_id: str, on: bool, *, brightness_pct: int | None = N
     }
     if data:
         payload["data"] = data
-    import home_opening
-
-    # Backstop: unlocking or opening needs an adult member or a verified voice session; nothing is sent otherwise. It stays
-    # on whatever ZOE_OS_HOME says: with the kernel's home door on (it sits in ``home_control.send``, so it is asked only
-    # AFTER this check has passed) BOTH must agree before anything is sent. The door adds to this check; it never replaces it.
-    if await home_opening.refused(entity_id, payload["action"], via="spoken"):
-        return False
+    # Unlocking or opening needs an adult member or a verified voice session: ``home_control.send`` asks, and sends nothing
+    # otherwise (``_ha_post`` then answers None, so this is False).
     result = await _ha_post(home_control.DEVICE, payload)
     return _control_ok(result, entity_id)
 
 
 async def activate_scene(scene_id: str) -> bool:
-    import home_opening
-
-    # Backstop: a scene that unlocks or opens anything, or that Zoe cannot read, is adult-only (home_opening.py).
-    if await home_opening.refused(scene_id, "turn_on", via="spoken"):
-        return False
+    # A scene that unlocks or opens anything, or that Zoe cannot read, is adult-only: ``home_control.send`` asks (home_opening.py).
     result = await _ha_post(home_control.SCENE, {"scene_id": scene_id})
     return isinstance(result, dict)
 

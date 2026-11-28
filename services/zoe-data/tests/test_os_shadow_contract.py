@@ -712,13 +712,14 @@ def test_the_contacts_door_and_the_real_kernel_agree_on_verbs_codes_and_the_deci
 
 
 # ---- the music and home-control doors (ZOE_OS_MUSIC / ZOE_OS_HOME = kernel) against the real kernel ---------------------------------------
-def test_the_action_doors_and_the_real_kernel_agree_on_verbs_levels_and_the_decision(state, monkeypatch):
-    """``action_doors`` asks the REAL daemon, with a child's level stated beside its roster through ``home_level``: the child
-    turns a light and (at level ``comfort``) a plug on; the heating, a lock and setting their own level are refused; an adult
-    unlocks; a stranger plays nothing. Control run: with the levels reader not installed by the daemon's ``build`` the child's
-    plug is refused and this fails."""
+def test_the_action_doors_and_the_real_kernel_agree_on_verbs_the_two_levels_and_the_decision(state, monkeypatch):
+    """``action_doors`` asks the REAL daemon. Home control has TWO LEVELS and ONE table: the copy production keeps
+    (``action_doors.RESTRICTED_MAY``, used only while the kernel cannot be asked) is the kernel's own line
+    (``home_door.RESTRICTED_MAY``). A child turns a light on, dims it, and turns a speaker down; a plug, the heating, an
+    unproved scene and a lock are refused; an adult does all of them; a stranger plays nothing.
+    Controls run: ``restricted_copy_drifts`` (``switch.on`` added to production's copy only: the equality fails);
+    ``restricted_table_widened`` (``climate.set`` added to the kernel's table: the child's heating is allowed here)."""
     import action_doors
-    import home_level
     import kernel_door
 
     sys.path.insert(0, str(LAB))
@@ -727,8 +728,11 @@ def test_the_action_doors_and_the_real_kernel_agree_on_verbs_levels_and_the_deci
     finally:
         sys.path.remove(str(LAB))
     assert tuple(os_shadow.AREAS["music"].verbs) == tuple(music_door.VERBS) and tuple(os_shadow.AREAS["home"].verbs) == tuple(home_door.VERBS)
-    assert home_level.CLASSES == home_door.CLASSES and set(home_level.NAMED) == set(home_door.LEVELS) and home_level.FILE == home_door.LEVELS_FILE
-    assert set(action_doors.HOME_QUIET) <= set(home_door.VERBS) and action_doors.SECURE_CLASSES == home_door.SECURE_CLASSES
+    assert action_doors.RESTRICTED_MAY == home_door.RESTRICTED_MAY <= set(home_door.VERBS)
+    assert set(action_doors.HOME_QUIET) <= home_door.RESTRICTED_MAY          # what is told afterwards is nothing the table would stop
+    assert action_doors.SECURE_CLASSES == home_door.SECURE_CLASSES
+    assert all(action_doors.home_secure(v) == home_door.opens(v) for v in home_door.VERBS)
+    assert {action_doors.UNSEEN, action_doors.SCENE_OPENS, action_doors.SCENE_LIGHTS, action_doors.QUIETER} <= set(home_door.VERBS)
     kid = "member-kid"
     proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": kid, "role": "child", "guardians": [MEMBER]}], monkeypatch)
     try:
@@ -748,20 +752,17 @@ def test_the_action_doors_and_the_real_kernel_agree_on_verbs_levels_and_the_deci
             return asked.decision
 
         async def run():
-            out = [await may(kid, "home", "switch.on", "switch.kettle_plug")]                 # nothing stated yet: lights only
-            await home_level.set_level(MEMBER, kid, "comfort", where=state / home_level.FILE)
-            try:
-                await home_level.set_level(kid, kid, "most", where=state / home_level.FILE)
-            except action_doors.HomeRefused as exc:
-                out.append("level:" + exc.reason)
-            out += [await may(kid, "home", "light.on", "light.kitchen_lamp"), await may(kid, "home", "switch.on", "switch.kettle_plug"),
-                    await may(kid, "home", "climate.set", "climate.hall"), await may(kid, "home", "lock.open", "lock.front_door", True),
-                    await may(MEMBER, "home", "lock.open", "lock.front_door", True), await may(kid, "music", "music.play", "ply0001"),
-                    await may("member-nobody", "music", "music.play", "ply0001")]
-            return out
+            out = [await may(kid, "home", verb, target) for verb, target in (
+                ("light.on", "light.kitchen_lamp"), ("light.set", "light.kitchen_lamp"), ("media.quieter", "media_player.lounge"),
+                ("lightswitch.on", "switch.bedroom_wall"), ("switch.on", "switch.kettle_plug"), ("climate.set", "climate.hall"),
+                ("scene.on", "scene.movie_time"), ("media.on", "media_player.lounge"), ("other.open", None))]
+            out += [await may(kid, "home", "lock.open", "lock.front_door", True), await may("guest", "home", "switch.on", "switch.kettle_plug"),
+                    await may("guest", "home", "light.on", "light.kitchen_lamp")]
+            out += [await may(MEMBER, "home", verb, target, True) for verb, target in (
+                ("lock.open", "lock.front_door"), ("climate.set", "climate.hall"), ("scene.open", "scene.movie_time"), ("other.open", None))]
+            return out + [await may(kid, "music", "music.play", "ply0001"), await may("member-nobody", "music", "music.play", "ply0001")]
 
-        assert asyncio.run(run()) == ["adults_only", "level:adults_only", "allow", "allow", "adults_only", "adults_only", "allow",
-                                      "allow", "unknown_person"]
+        assert asyncio.run(run()) == ["allow"] * 4 + ["adults_only"] * 7 + ["allow"] * 6 + ["unknown_person"]
         assert holds(state, "kettle", kernel=False) == [] and holds(state, "member-nobody") == []
     finally:
         kernel_door._ACTOR.set(None)

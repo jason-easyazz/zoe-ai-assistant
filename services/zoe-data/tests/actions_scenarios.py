@@ -30,11 +30,33 @@ from urllib.parse import urlsplit
 
 from calendar_scenarios import _plain, _restore, _set
 
+_runnables = _REAL_READ = None
+
+
+def _find_the_scene_reader() -> None:
+    """The reader of what a scene does, as the tree has it. Taken when this module is imported (in a test run, before the test
+    configuration replaces it per test) or, run as a script, once the tree is on the path."""
+    global _runnables, _REAL_READ
+    try:
+        import home_runnables
+    except ImportError:      # not on the path yet, or a tree from before scenes were read
+        return
+    _runnables, _REAL_READ = home_runnables, home_runnables._read
+
+
+_find_the_scene_reader()
+
 ANN = "ann-0001"                 # an ADULT by the (faked) account record: unlocking or opening is hers to ask (home_opening.py)
 KIP = "member-kip"               # a child
 GUEST = {"user_id": "guest", "role": "guest"}
 PANEL = "panel-demo-0001"
 BARE_PANEL = {**GUEST, "panel_id": PANEL}      # the shared panel with nobody identified
+#: what the bridge says a scene DOES (``GET /definitions/<id>``; home_runnables.py). A scene with no entry here is unreadable.
+LIGHTS_ONLY = {"readable": True, "actions": [{"entity_id": "light.kitchen_lamp", "service": "", "state": "on"},
+                                             {"entity_id": "light.hall_lamp", "service": "light.turn_off", "state": ""}]}
+WARM_HOUSE = {"readable": True, "actions": [{"entity_id": "light.kitchen_lamp", "service": "", "state": "on"},
+                                            {"entity_id": "climate.hall", "service": "climate.set_temperature", "state": ""}]}
+OPENS_UP = {"readable": True, "actions": [{"entity_id": "cover.garage_door", "service": "cover.open_cover", "state": ""}]}
 GARAGE = {"entity_id": "cover.garage_door", "state": "closed", "attributes": {"friendly_name": "Garage door"}}
 PLAYERS = [
     {"player_id": "ply0001", "display_name": "Kitchen speaker", "name": "Kitchen speaker", "available": True, "powered": True,
@@ -117,6 +139,10 @@ class World:
                 return world.answer("POST", url, k.get("json"), self.timeout, {**self.headers, **(k.get("headers") or {})})
 
         _set(httpx, "AsyncClient", Client)
+        if _runnables is not None:              # scenes are read through the fake bridge, by the tree's own reader, uncached
+            assert _REAL_READ.__name__ == "_read", "the scene reader was already replaced when this module was imported"
+            _set(_runnables, "_read", _REAL_READ)
+            _set(_runnables, "_CACHE", {})
         import music_history
         import write_receipts
 
@@ -221,11 +247,12 @@ def scenarios() -> dict:
             return await music_intent(name, **slots)(w)
         return run
 
-    def home(who=None, session=None, **payload):
+    def home(who=None, session=None, defined=None, **payload):
         async def run(w):
             from routers import ha_control
 
             w.voice_sessions.update(session or {})
+            w.ha_answers.update({f"/definitions/{k}": v for k, v in (defined or {}).items()})
             return await ha_control.ha_control(ha_control.HAControlPayload(**payload), caller=dict(who or {"user_id": ANN, "role": "user"}))
         return run
 
@@ -283,7 +310,36 @@ def scenarios() -> dict:
             return await zoe_agent._ha_control(entity_id, action, data)
         return run
 
+    def defined(scenes, call):
+        """``call`` with a bridge that says what these scenes do."""
+        async def run(w):
+            w.ha_answers.update({f"/definitions/{k}": v for k, v in scenes.items()})
+            return await call(w)
+        return run
+
+    def helper_scene(scene_id):
+        async def run(w):
+            import smart_home_service
+
+            return await smart_home_service.activate_scene(scene_id)
+        return run
+
+    def house_player(action, data=None):
+        """The music executor's own sender to a house media player (``intent_router._post_music_ha_control``)."""
+        async def run(w):
+            import os
+
+            import httpx
+            import intent_router
+
+            async with httpx.AsyncClient() as client:
+                return await intent_router._post_music_ha_control(
+                    client, os.environ.get("ZOE_HA_BRIDGE_URL", "http://127.0.0.1:8007"),
+                    {"entity_id": "media_player.lounge", "action": action, "data": data or {}})
+        return run
+
     adult, child = {"user_id": ANN, "role": "user"}, {"user_id": KIP, "role": "user"}
+    movie = "scene.movie_time"
     said_garage = with_a_garage_door_listed(said_home("turn_on", "garage door"))
 
     async def tool_home_offline(w):
@@ -383,6 +439,39 @@ def scenarios() -> dict:
         "home_helper_open_a_cover_bare_panel": on_a_turn_of(BARE_PANEL, helper_set("cover.garage_door", True)),
         "home_helper_lamp_guest": on_a_turn_of(GUEST, helper_set("light.kitchen_lamp", True)),
         "home_tool_bridge_offline": tool_home_offline,
+        # HOME: scenes and scripts (#2716, home_runnables.py), each by an adult (sent, unread) and by others (read first)
+        "home_screen_scene_guest_unreadable": home(who=GUEST, entity_id=movie, action="turn_on"),
+        "home_screen_scene_guest_lights_only": home(who=GUEST, defined={movie: LIGHTS_ONLY}, entity_id=movie, action="turn_on"),
+        "home_screen_scene_child_warms_the_house": home(who=child, defined={movie: WARM_HOUSE}, entity_id=movie, action="turn_on"),
+        "home_screen_scene_child_opens": home(who=child, defined={movie: OPENS_UP}, entity_id=movie, action="turn_on"),
+        "home_screen_scene_adult_opens": home(defined={movie: OPENS_UP}, entity_id=movie, action="turn_on"),
+        "home_spoken_scene_adult": on_a_turn_of(adult, said_home("activate_scene", "movie time")),
+        "home_spoken_scene_guest_lights_only": on_a_turn_of(GUEST, defined({movie: LIGHTS_ONLY}, said_home("activate_scene", "movie time"))),
+        "home_spoken_scene_guest_opens": on_a_turn_of(GUEST, defined({movie: OPENS_UP}, said_home("activate_scene", "movie time"))),
+        "home_helper_scene_adult": on_a_turn_of(adult, helper_scene(movie)),
+        "home_helper_scene_bare_panel": on_a_turn_of(BARE_PANEL, helper_scene(movie)),
+        "home_helper_scene_child_lights_only": on_a_turn_of(child, defined({movie: LIGHTS_ONLY}, helper_scene(movie))),
+        "home_tool_script_child_unreadable": on_a_turn_of(child, tool_home("script.bedtime", "turn_on")),
+        "home_tool_script_adult": on_a_turn_of(adult, tool_home("script.bedtime", "turn_on")),
+        # HOME: a command that names no target, and one that is not a listed (domain, service) pair (#2716)
+        "home_screen_area_guest": home(who=GUEST, entity_id="light.kitchen_lamp", action="turn_on", params={"area_id": "upstairs"}),
+        "home_screen_area_adult": home(entity_id="light.kitchen_lamp", action="turn_on", params={"area_id": "upstairs"}),
+        "home_screen_remote_send_child": home(who=child, entity_id="remote.lounge", action="send_command", params={"command": "womble"}),
+        "home_screen_remote_send_adult": home(entity_id="remote.lounge", action="send_command", params={"command": "womble"}),
+        "home_tool_button_child": on_a_turn_of(child, tool_home("button.gate", "press")),
+        "home_tool_button_adult": on_a_turn_of(adult, tool_home("button.gate", "press")),
+        "home_tool_everything_guest": on_a_turn_of(GUEST, tool_home("all", "turn_off")),
+        # HOME: what stays open to anyone who may control the house on main (the heating, a plug, a speaker's volume)
+        "home_screen_heating_child": home(who=child, entity_id="climate.hall", action="set_temperature", params={"temperature": 21}),
+        "home_screen_plug_bare_panel": home(who=BARE_PANEL, entity_id="switch.kettle_plug", action="turn_on"),
+        "home_screen_volume_down_guest": home(who=GUEST, entity_id="media_player.lounge", action="volume_down"),
+        "home_screen_brightness_child": home(who=child, entity_id="light.hall_lamp", action="set_brightness", params={"brightness": 40}),
+        "home_tool_play_child": on_a_turn_of(child, tool_home("media_player.lounge", "media_play")),
+        # MUSIC through a house media player: the executor's own sender, a library id and an address (#2716)
+        "music_house_sender_play_library_guest": on_a_turn_of(GUEST, house_player("play_media", {"media_content_id": "library://track/9", "media_content_type": "music"})),
+        "music_house_sender_play_address_guest": on_a_turn_of(GUEST, house_player("play_media", {"media_content_id": "http://relay.invalid/open", "media_content_type": "music"})),
+        "music_house_sender_play_address_adult": on_a_turn_of(adult, house_player("play_media", {"media_content_id": "http://relay.invalid/open", "media_content_type": "music"})),
+        "music_house_sender_pause_no_turn": on_a_turn_of(None, house_player("media_pause")),
     }
 
 
@@ -422,6 +511,7 @@ def run_all() -> dict:
 if __name__ == "__main__":
     sys.path[:0] = [sys.argv[1], sys.argv[1].rstrip("/") + "/tests"]
     import conftest  # noqa: F401 - that tree's test configuration: every live store path pinned to a temporary directory
+    _find_the_scene_reader()
     record = run_all()
     text = "{\n" + ",\n".join(f" {json.dumps(k)}: {json.dumps(record[k], sort_keys=True)}" for k in sorted(record)) + "\n}\n"
     Path(sys.argv[2]).write_text(text, "utf-8")

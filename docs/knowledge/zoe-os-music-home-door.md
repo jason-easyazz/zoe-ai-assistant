@@ -1,14 +1,14 @@
 ---
 type: Reference
 title: Zoe OS music and home-control doors - a member's ACTION asks the kernel at the one sender
-description: ZOE_OS_MUSIC=kernel and ZOE_OS_HOME=kernel (both default off). Two action areas, nothing stored. Every path to Music Assistant and to Home Assistant, the one sender of each, what is asked first, what is sent first and told afterwards (stop, turn down, lights off), what is never done unchecked (locks and covers), a child's home-control LEVEL and how an adult sets it, what crosses the socket, and the switch-on steps.
+description: ZOE_OS_MUSIC=kernel and ZOE_OS_HOME=kernel (both default off). Two action areas, nothing stored. Every path to Music Assistant and to Home Assistant, the one sender of each, what is asked first, what is sent first and told afterwards (stop, turn down, lights off), what is never done unchecked (locks and covers, anything whose reach is unknown), home control's TWO LEVELS and the one table the restricted level is held to, what crosses the socket, and the switch-on steps.
 tags: [zoe-os, kernel, music, home, home-assistant, levels, door, safety, flag-dark]
-timestamp: 2026-11-20T00:00:00Z
+timestamp: 2026-11-28T00:00:00Z
 ---
 
 # Zoe OS music and home-control doors
 
-**Status 2026-11-20: built, flag-dark (`ZOE_OS_MUSIC` and `ZOE_OS_HOME` unset = `off`). Nothing on this page is live.** These
+**Status 2026-11-28: built, flag-dark (`ZOE_OS_MUSIC` and `ZOE_OS_HOME` unset = `off`). Nothing on this page is live.** These
 are ACTION areas: nothing is stored in Zoe for either. The kernel decides and records the action; the command goes to Music
 Assistant or Home Assistant as before. Same mechanism as the other areas
 ([zoe-os-alarms-door.md](zoe-os-alarms-door.md) for "told afterwards").
@@ -37,88 +37,93 @@ code (`tests/actor_reach.py`: the call graph walked back from the two senders to
 task); one that reaches a sender without noting fails `test_actions_kernel_door.py` unless it is listed with its reason
 (provider set-up, a read, automatic work, a task of a turn that already noted). Voice turns from the panel's device token
 act as THE PANEL even when the voice names a member (the scope member can be a bound or recent session, not the speaker), so
-a child speaking at the panel is held to the panel's rule, not their own level: an open question, not changed here.
+a child speaking at the panel is held to the panel's rule. Since 2026-11-28 that is the same rule (one restricted level), and
+an ADULT whose verified voice session is open on the panel is asked about as that adult (section 4).
 
-## 2. Three kinds of command [code]
+## 2. What happens to a home command, in order [code]
+
+**One place asks, so no sender can skip it.** `home_control.send` is the only sender to the bridge. Before anything else, on
+whatever the flag says, it asks the service's own adults-only check (`home_opening.refused`, main #2715 and #2716): unlocking
+and opening, a command that names no target one by one (an area, "all", a group), a (domain, service) pair that is not on
+the list, and a scene or script that opens something or cannot be read are sent only for an adult member, or for the panel
+while an adult's verified voice session is open on it. A refusal raises `home_opening.Refused`; nothing is sent; each entry
+point answers it in its own words. (The spoken resolver also asks before it starts on a group of devices, so the refusal is
+said plainly and no device of the group is switched.) **Flag off, that is all that happens: main plus #2716 exactly.**
+
+With `ZOE_OS_HOME=kernel` the kernel's door comes next, in the same function, and BOTH must agree:
 
 | Kind | Which | Kernel |
 |---|---|---|
-| **Quiet** | music: pause, stop, mute, volume down, and a set volume (its direction is not known); home: a light or a media player OFF (a light's turn-off; a media player's turn-off, pause or stop), never a house speaker turned down or muted, which is asked first like any other command | **sent first, told afterwards**: the kernel can neither delay nor refuse it |
-| **Secure** | home: a lock or a cover (garage doors and blinds are covers; an alarm panel counts as a lock), and any act but closing or locking it. An unknown service on one counts as opening | **always asked first, and a kernel that is down, old or slow means NO** |
-| the rest | everything else | asked first; a refusal is final (nothing is sent); kernel down or slow = sent, `not_checked` |
-
-"Kernel down means NO" is true ONLY for the secure kind. It is the one place in Zoe where an unreachable kernel refuses.
-
-**The service's own adults-only check stays on, whatever the flag says.** Since #2715 zoe-data itself sends a command that
-unlocks or opens only for an adult member, or for the panel while an adult's verified voice session is open on it
-(`home_opening.py`): the bare panel, a guest and a child are refused. The home door does not replace that check. Each sender
-runs it first and the door (in `home_control.send`) is asked only for a command it let through, so with `ZOE_OS_HOME=kernel`
-BOTH must agree before anything that opens the house is sent:
+| **Quiet** | a light, a listed light switch or a media player turned OFF (a media player's turn-off, pause or stop) | **sent first, told afterwards**: never delayed or refused. Both are in the restricted table, so this lets nobody past it |
+| **Secure** | a lock or a cover and any act but closing it (an alarm panel counts as a lock; an unknown service on one counts as opening); a command whose reach is not known (no target named, not a listed pair, a payload); a scene or script that opens something, cannot be read, or was not read (an adult's) | **always asked first, and a kernel that is down, old or slow means NO, for everyone** |
+| the rest | everything else | asked first; the kernel's refusal is final. Kernel down or slow: a RESTRICTED person keeps only the restricted table (the rest is refused); a FULL adult's command is sent, `not_checked` |
 
 | The service's check | The kernel | Result |
 |---|---|---|
-| refuses | not asked, and told nothing (the command never reaches the door) | not sent; the service's sentence is said |
+| refuses | not asked, and told nothing | not sent; the service's sentence is said |
 | allows | refuses | not sent; the kernel's sentence is said |
-| allows | down, old or slow | not sent ("I can't check who may open that right now") |
+| allows | down, old or slow | secure: not sent. Restricted person outside the table: not sent. Otherwise sent, `not_checked` |
 | allows | allows | sent, and the outcome is reported |
 
-So a child's level that lists `cover` or `lock` does not open anything by itself: the service's check still refuses a child.
-A typed Skybridge command is not a chat or voice turn for that check, so today it refuses an opening command there for
-everyone; the kernel is not asked. A command that names a lock or a cover as its service target (`data.entity_id`) is asked
-about as that lock or cover, not as the entity in the path. Scenes are not covered by the service's check yet (#2716).
+Music keeps its two kinds: quiet (pause, stop, mute, volume down, a set volume: sent first, told afterwards) and the rest
+(asked first; kernel down = sent, `not_checked`).
 
 How a refusal reaches the person: the screen gets 403 with a plain sentence; a spoken turn says it; the brain's tool returns
 an error result with `status: refused`. A refused music play does not fall back to a house speaker.
 
-**Flag off is main exactly:** a flag read; no kernel call; all 68 scenarios send what main sent. With the doors on and the
-kernel allowing, the outbound calls are the same.
+**Flag off is main plus #2716 exactly:** the adults-only check, a flag read, no kernel call; all 103 scenarios send what an
+export of that commit (c99cae47f) sent (`tests/fixtures/actions_as_on_main.json`, never captured from this branch). With the
+doors on and the kernel allowing, the outbound calls are the same.
 
 ## 3. Music: who may [code; `labs/zoe-os/zoe_os/music_door.py`]
 
 Anyone on the roster and the shared panel may control the music. Not on the roster: refused. The point is the record.
 
-## 4. Home control: who may, and a child's LEVEL [code; `labs/zoe-os/zoe_os/home_door.py`]
+## 4. Home control: TWO LEVELS, one table [code; `labs/zoe-os/zoe_os/home_door.py`, `services/zoe-data/action_doors.py`]
 
-The ask carries the CLASS of thing and what is done to it as closed codes (`light.on`, `lock.open`, ...): the class is the
-entity id's domain, so the kernel decides by class and never learns a device's name.
+Owner's rule (2026-11-23): "treat kids and guests the same and fully logged in adults as full control".
 
-| Who | May control |
+| Level | Who | May control |
+|---|---|---|
+| **FULL** | a signed-in adult member; the panel while an adult's VERIFIED VOICE SESSION is open on it (the kernel is asked as that adult, and its own roster must say she is one) | everything |
+| **RESTRICTED** | a child, a guest, the bare shared panel, a voice nobody recognised | only the restricted table |
+| nobody | an id that is not on the roster | nothing |
+
+**The restricted table** is ONE line, `RESTRICTED_MAY`, built as a default the owner has not confirmed yet:
+
+| Verb | What it is |
 |---|---|
-| an adult | everything |
-| a child | only the classes their level allows |
-| the shared panel, a guest on the roster | everything except opening the house (a lock or a cover that is not being closed) |
-| not on the roster | nothing |
+| `light.on`, `light.off`, `light.set` | a light on, off, toggled, its brightness or colour |
+| `lightswitch.on`, `lightswitch.off`, `lightswitch.set` | a SWITCH THE HOUSEHOLD HAS LISTED AS A LIGHT, on, off, toggled |
+| `media.off`, `media.quieter` | a media player off, paused, stopped; turned down; muted |
+| `scene.lights` | a scene or script Zoe has READ and whose every step names a light and nothing else |
 
-**A child's level** is a set of classes, stated per child:
+Not in it: anything secure (locks, covers, garage doors, alarm panels), heating and cooling, plugs and every switch not
+listed as a light, a speaker started, turned up or set to a level, any other scene or script, every automation, and anything
+that names no target ("everything", an area, a group). To change what children and guests may do, change that line in
+`labs/zoe-os/zoe_os/home_door.py` (the kernel decides with it) and the same line in `services/zoe-data/action_doors.py` (used
+only while the kernel cannot be asked); `tests/test_os_shadow_contract.py` fails if they differ. There is no per-child
+setting any more: `home-levels.json`, `home_level.py` and the `level.set` verb are removed.
 
-| Level | A child may control |
-|---|---|
-| `none` | nothing |
-| `lights` (the default when nothing is stated) | lights, and media players |
-| `comfort` | lights, media players, switches and plugs (fans, helper toggles), scenes (scripts and automations count as scenes) |
-| `most` | everything in `comfort`, and the heating and cooling |
-| a list of classes | exactly those classes. This is the only way a child is given covers or locks: an adult has to list them on purpose |
-
-Media players are in the default because music is open to everyone. Locks, covers and (below `most`) the heating are
-adult-only unless an adult states otherwise.
-
-**Where a level lives.** `home-levels.json` beside the kernel's roster (`ZOE_OS_SHADOW_DIR`, mode 0600):
-`{"levels": {"<child id>": "comfort"}}` or `{"levels": {"<child id>": ["light", "switch"]}}`. The kernel reads it and follows
-it without a restart. A file others can read, or that is malformed, states nothing: every child then has the default, never more.
-
-**Setting a level** is a change like any other: asked first (`level.set`), an adult only, and with the door on it is never
-changed while the kernel cannot be asked. There is no settings screen yet; the setter is a command line:
+**A switch that is a light.** Home Assistant's `switch` domain is a wiring fact: a wall light on a smart switch is a
+`switch.*` entity, and so is a heater or a pump. A switch is restricted-level only when it is LISTED, in zoe-data's environment:
 
 ```bash
-cd ~/assistant/services/zoe-data
-python3 home_level.py --show
-python3 home_level.py --by <adult member id> <child id>=comfort
-python3 home_level.py --by <adult member id> <child id>=light,switch,cover
+ZOE_HOME_LIGHT_SWITCHES=switch.<one>,switch.<another>,input_boolean.<a helper light>
 ```
+
+Empty by default (then no switch is a light, and a child cannot switch a wall light that is a `switch.*`). Only `switch.*` and
+`input_boolean.*` ids count; anything else in the list is ignored. It is an explicit list on purpose: Zoe's guess from a
+device's name decides what she calls a thing, never who may switch it.
+
+**How a command gets its verb** (`action_doors.home_command`): only a command that is exactly a restricted kind gets a
+restricted verb. Every entity it names must be a light (or every one a listed light switch, or every one a media player),
+named one by one, with a listed (domain, service) pair. A lamp and a plug in one command is `other.set`; an area or "all" is
+`other.open`. An adult's scene is not read (no extra call to the bridge) and is asked about as `scene.open`.
 
 **What the data model knows.** Classes: yes (the entity id's domain). Rooms: only for PANELS (a panel's room and its devices,
 used to resolve "the light" at that panel); there is no link from a member to a room, so "a child's own room" cannot be used
-and is not part of the level.
+and is not part of the levels.
 
 ## 5. What crosses the socket and reaches the log [code]
 
@@ -130,12 +135,13 @@ device's friendly name, a room, a scene's name or a brightness. One log line:
 ## 6. Switch-on (owner steps; nothing here is done by the PR)
 
 1. This change deployed and **the kernel unit restarted on it** (an older kernel has neither area).
-2. The roster current, with roles. A child must be STATED as a child: a member whose role is not stated is a guest to the kernel, and a guest may do anything in the house but open it (more than a child at the default level).
-3. State each child's level (section 4), or accept the default (lights and media).
+2. The roster current, with roles. Only a member STATED as an adult has full control: a child, a guest and a member whose role is not stated are all the restricted level.
+3. Confirm the restricted table (section 4), and list the switches that are lights in `ZOE_HOME_LIGHT_SWITCHES`.
 4. `ZOE_OS_MUSIC=kernel` and / or `ZOE_OS_HOME=kernel` in zoe-data's environment, then a zoe-data restart.
-5. Live check with a demo adult and a demo child: the child turns a light on (allowed) and tries a plug (refused, "needs a
-   grown-up"); an adult unlocks a test lock (allowed); stop the kernel unit and try the unlock again (refused, nothing sent);
-   with it still stopped, turn a light off and pause the music (both happen at once).
+5. Live check with a demo adult and a demo child: the child turns a light on (allowed) and tries a plug and the heating
+   (refused, "needs a grown-up"); an adult unlocks a test lock (allowed); stop the kernel unit and try the unlock again
+   (refused, nothing sent); with it still stopped, the child's light still works and the plug is still refused, the adult's
+   heating still works, and turning a light off and pausing the music both happen at once.
 
 Turn off: remove the flag (or set `off`), restart zoe-data.
 

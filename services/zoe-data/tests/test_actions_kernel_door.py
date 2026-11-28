@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -32,7 +33,6 @@ import pytest
 
 import action_doors
 import actions_scenarios as scenarios
-import home_level
 import home_opening
 import kernel_door
 import os_shadow
@@ -158,7 +158,7 @@ ASKS = {
     "home_screen_turn_on": ("light.on", "light.kitchen_lamp"),
     "home_screen_off": ("light.off", "light.hall_lamp"),
     "home_screen_toggle_a_switch": ("switch.set", "switch.kettle_plug"),
-    "home_screen_scene": ("scene.on", "scene.movie_time"),
+    "home_screen_scene": ("scene.open", "scene.movie_time"),          # an adult's scene Zoe cannot read: asked as one that may open
     "home_screen_open_a_cover": ("cover.open", "cover.garage_door"),
     "home_screen_unlock": ("lock.open", "lock.front_door"),
     "home_screen_unlock_panel_adult_voice_session": ("lock.open", "lock.front_door"),
@@ -170,7 +170,6 @@ ASKS = {
     "home_spoken_turn_on": ("light.on", "light.kitchen_lamp"),
     "home_spoken_turn_off": ("light.off", "light.hall_lamp"),
     "home_spoken_brightness": ("light.on", "light.hall_lamp"),
-    "home_spoken_scene": ("scene.on", "scene.movie_time"),
     "home_said_turn_on": ("light.on", "light.kitchen_lamp"),
     "home_said_open_a_cover": ("cover.on", "cover.garage_door"),
     "home_tool_turn_on": ("light.on", "light.kitchen_lamp"),
@@ -180,6 +179,27 @@ ASKS = {
     "home_helper_open_a_cover": ("cover.on", "cover.garage_door"),
     "home_helper_lamp_guest": ("light.on", "light.kitchen_lamp"),
     "home_tool_bridge_offline": ("light.on", "light.kitchen_lamp"),
+    # scenes and scripts: read, and asked by what they DO
+    "home_screen_scene_guest_lights_only": ("scene.lights", "scene.movie_time"),
+    "home_screen_scene_child_warms_the_house": ("scene.on", "scene.movie_time"),
+    "home_screen_scene_adult_opens": ("scene.open", "scene.movie_time"),
+    "home_spoken_scene_adult": ("scene.open", "scene.movie_time"),
+    "home_spoken_scene_guest_lights_only": ("scene.lights", "scene.movie_time"),
+    "home_helper_scene_adult": ("scene.open", "scene.movie_time"),
+    "home_helper_scene_child_lights_only": ("scene.lights", "scene.movie_time"),
+    "home_tool_script_adult": ("scene.open", "script.bedtime"),
+    # no target named one by one, or not a listed pair: reach unknown
+    "home_screen_area_adult": ("other.open", "light.kitchen_lamp"),
+    "home_screen_remote_send_adult": ("other.open", "remote.lounge"),
+    "home_tool_button_adult": ("other.open", "button.gate"),
+    "music_house_sender_play_address_adult": ("other.open", "media_player.lounge"),
+    "home_screen_heating_child": ("climate.set", "climate.hall"),
+    "home_screen_plug_bare_panel": ("switch.on", "switch.kettle_plug"),
+    "home_screen_volume_down_guest": ("media.quieter", "media_player.lounge"),
+    "home_screen_brightness_child": ("light.set", "light.hall_lamp"),
+    "home_tool_play_child": ("media.on", "media_player.lounge"),
+    "music_house_sender_play_library_guest": ("media.set", "media_player.lounge"),
+    "music_house_sender_pause_no_turn": ("media.off", "media_player.lounge"),
 }
 
 
@@ -188,9 +208,10 @@ def test_with_the_doors_on_and_allowing_every_entry_point_sends_exactly_what_mai
     listed in ``ASKS`` (its verb and target, as the acting member, once) and closes it with one report, and every other
     scenario asks nothing. (A union of the verbs over the whole run was checked before, which a command mapped to the wrong
     verb passed whenever another scenario asked that verb.) Controls run: with the gate sending the command twice when allowed,
-    every command scenario gains a call; ``"volume_down": "off"`` back in ``_ACT_OF`` leaves this table unchanged (no scenario
-    turns a house speaker down: that is ``test_a_child_at_level_none_turning_a_speaker_down_reaches_no_sender``), and
-    ``media_pause`` read as ``set`` fails it at ``home_screen_media_pause`` and ``music_house_pause``."""
+    every command scenario gains a call; ``media_pause`` read as ``set`` fails it at ``home_screen_media_pause`` and
+    ``music_house_pause``; ``home_runnables.lights_only`` answering False for everything fails it at
+    ``home_screen_scene_guest_lights_only``. (The kernel here allows whatever it is asked: WHO may do each verb is the real
+    kernel's, ``test_os_shadow_contract.py`` and ``labs/zoe-os/tests/test_music_home_door.py``.)"""
     def quiet_for(span=0.15, limit=3.0):            # the door's own thread has nothing more to deliver
         end, last, since = time.monotonic() + limit, -1, time.monotonic()
         while time.monotonic() < end:
@@ -229,7 +250,7 @@ def test_a_command_nobody_is_acting_for_is_never_asked_or_told(door):
 def _count_door_work(monkeypatch) -> list:
     """Every classifier and gate of ``action_doors`` wrapped to count its calls (each still does what it did)."""
     seen: list = []
-    for name in ("home_verb", "home_secure", "music_verb", "before", "after"):
+    for name in ("home_command", "home_secure", "before_home", "music_verb", "before", "after"):
         real = getattr(action_doors, name)
         if asyncio.iscoroutinefunction(real):
             async def wrap(*a, _real=real, _name=name, **k):
@@ -253,8 +274,9 @@ def _doors_off(monkeypatch, value) -> None:
         monkeypatch.setattr(os_shadow, name, never)
 
 
-async def _main_send(base_url, path, body, *, timeout=None, client=None):
-    """Main's ``home_control.send`` (and actions-2's), verbatim: the outbound call a flag-off command must make."""
+async def _main_send(base_url, path, body, *, timeout=None, client=None, **who):
+    """Main's ``home_control.send`` (and actions-2's), verbatim: the outbound call a flag-off command must make. (``who``: the
+    caller and lane each sender now hands the one adults-only check in ``send``; main's sender made that check itself.)"""
     import httpx
     import home_control
 
@@ -271,8 +293,8 @@ def test_with_the_home_door_off_a_command_is_never_classified_or_gated_and_is_se
     """``ZOE_OS_HOME`` off: ``home_control.send`` reads the flag and nothing else of the door: no verb, no target list, no
     ``before`` / ``after``, for every home scenario (each entry point: the panel's route, Skybridge, the spoken resolver, the
     brain's tool, the device helper, music through the house) and for a command whose own target is a LIST; and each sends
-    exactly main's call. Control run (``home_door_work_before_the_flag``): the classification and ``before`` moved back ahead of
-    the flag check (the order of 7534c3473) fails this with ``home_verb`` counted; the test also fails on 7534c3473 itself."""
+    exactly main's call. Control run (``home_door_work_before_the_flag``): ``action_doors.before_home`` (and with it the
+    classification) moved ahead of the flag check in ``home_control.send`` fails this with ``before_home`` counted."""
     import home_control
 
     _doors_off(monkeypatch, value)
@@ -360,7 +382,7 @@ async def test_stopping_and_turning_off_are_sent_at_once_whatever_the_kernel_doe
 
 
 # ---- turning a house speaker DOWN is not "off": asked first, a refusal is final (review #2703) -----------------------------------------
-KID_AT_NONE = "member-kip"                        # a child whose level is ``none``: the kernel refuses them every home command
+KID_AT_NONE = "member-kip"                        # a child the (scripted) kernel refuses
 
 
 async def _turn_down_through(sender: str, log: list):
@@ -389,9 +411,9 @@ async def _turn_down_through(sender: str, log: list):
 
 @pytest.mark.parametrize("sender, entity", [("screen", "media_player.lounge"), ("tool", "media_player.lounge"), ("house_music", "media_player.all")])
 @pytest.mark.asyncio
-async def test_a_child_at_level_none_turning_a_speaker_down_reaches_no_sender(door, sender, entity):
-    """``volume_down`` was mapped to ``off``, so it was ``media.off``: QUIET, sent before the kernel was asked, and a child the
-    kernel refuses every home command (level ``none``) could turn a house speaker down. Now it is ``media.set``: asked first,
+async def test_turning_a_speaker_down_is_asked_first_and_a_refusal_reaches_no_sender(door, sender, entity):
+    """``volume_down`` was once mapped to ``off``, so it was ``media.off``: QUIET, sent before the kernel was asked, and someone
+    the kernel refuses could turn a house speaker down. It is ``media.quieter``: in the restricted table, but asked first,
     as the child, and the refusal is final: nothing reaches the bridge and the caller says the kernel's sentence.
     Named control, in the test: the same child pausing the same speaker (``media_pause``: a media player OFF, quiet by the
     contract) is still sent first and only told. Control run (the old mapping): ``"volume_down": "off"`` put back in ``action_doors._ACT_OF`` ->
@@ -401,7 +423,7 @@ async def test_a_child_at_level_none_turning_a_speaker_down_reaches_no_sender(do
     told = await _turn_down_through(sender, log)
     assert _sent(log, "house") == [] and told == action_doors.HomeRefused("adults_only").line(), (sender, told)
     asks = _wait(door, "door_ask", 1)
-    assert [(a["area"], a["verb"], a["person"], a["target"]) for a in asks] == [("home", "media.set", KID_AT_NONE, entity)]
+    assert [(a["area"], a["verb"], a["person"], a["target"]) for a in asks] == [("home", "media.quieter", KID_AT_NONE, entity)]
     door.calls.clear()
     log = []
     scenarios.World(log)
@@ -415,8 +437,12 @@ async def test_a_child_at_level_none_turning_a_speaker_down_reaches_no_sender(do
     assert [(a["verb"], a["person"]) for a in told_after] == [("media.off", KID_AT_NONE)]
 
 
+def _verb(body, path="/devices/control") -> tuple:
+    return asyncio.run(action_doors.home_command(path, body))
+
+
 #: every (domain, service) the house treats as QUIET (sent first, told afterwards): turning a light or a media player OFF
-_HOME_QUIET_PAIRS = {("light", "turn_off"), ("light", "off"), ("media_player", "turn_off"), ("media_player", "off"),
+_HOME_QUIET_PAIRS = {("light", "turn_off"), ("media_player", "turn_off"),      # (and a LISTED light switch's turn_off: the two-level table)
                      ("media_player", "media_pause"), ("media_player", "media_stop")}
 #: every Music Assistant command (with its arguments) the music door treats as QUIET: stopping or turning down, as documented
 _MUSIC_QUIET_COMMANDS = {("player_queues/pause", "{}"), ("player_queues/stop", "{}"), ("players/cmd/volume_down", "{}"),
@@ -436,12 +462,12 @@ def test_only_turning_off_is_quiet_in_the_house_and_only_stopping_or_turning_dow
     quiet = set()
     for domain in (*action_doors._CLASS_OF, "vacuum"):
         for action in {*action_doors._ACT_OF, *bridge}:
-            verb, _ = action_doors.home_verb("/devices/control", {"entity_id": f"{domain}.thing", "action": action})
+            verb, _ = _verb({"entity_id": f"{domain}.thing", "action": action})
             if verb in action_doors.HOME_QUIET:
                 quiet.add((domain, action.strip().lower()))
     assert quiet == _HOME_QUIET_PAIRS
-    assert action_doors.home_verb("/devices/control", {"entity_id": "media_player.x", "action": "volume_down"})[0] == "media.set"
-    assert action_doors.home_verb("/scenes/activate", {"scene_id": "scene.movie_time"})[0] not in action_doors.HOME_QUIET
+    assert _verb({"entity_id": "media_player.x", "action": "volume_down"})[0] == "media.quieter"
+    assert _verb({"scene_id": "scene.movie_time"}, "/scenes/activate")[0] not in action_doors.HOME_QUIET
     commands = {(c, "{}") for c in action_doors._MUSIC_EXACT} | {("players/cmd/volume_mute", '{"muted": true}'),
                 ("players/cmd/volume_mute", '{"muted": false}'), ("players/cmd/power", '{"powered": false}'),
                 ("players/cmd/power", '{"powered": true}'), ("players/cmd/some_new_thing", "{}")}
@@ -690,7 +716,7 @@ async def test_a_lock_or_cover_named_as_the_services_own_target_is_asked_about_a
     is sent with the kernel gone."""
     from routers import ha_control
 
-    verb, entity = action_doors.home_verb("/devices/control", {"entity_id": "light.kitchen_lamp", "action": "turn_on", "data": data})
+    verb, entity = await action_doors.home_command("/devices/control", {"entity_id": "light.kitchen_lamp", "action": "turn_on", "data": data})
     assert action_doors.home_secure(verb) and verb in ("lock.on", "cover.on") and entity.lower() in ("lock.front_door", "cover.garage_door")
     door.door = "close"
     log: list = []
@@ -699,8 +725,10 @@ async def test_a_lock_or_cover_named_as_the_services_own_target_is_asked_about_a
     with pytest.raises(action_doors.HomeRefused) as exc:
         await ha_control.ha_control(ha_control.HAControlPayload(entity_id="light.kitchen_lamp", action="turn_on", params=data), caller=dict(GROWN_UP))
     assert exc.value.reason == "unavailable" and _sent(log, "house") == []
-    for odd in (None, "x", ["lock.front_door"], {"entity_id": None}, {"entity_id": 7}):      # never raises; a lamp stays a lamp
-        assert action_doors.home_verb("/devices/control", {"entity_id": "light.kitchen_lamp", "action": "turn_on", "data": odd}) == ("light.on", "light.kitchen_lamp")
+    for odd in (None, "x", ["lock.front_door"], {"entity_id": None}):      # never raises; a lamp stays a lamp
+        assert await action_doors.home_command("/devices/control", {"entity_id": "light.kitchen_lamp", "action": "turn_on", "data": odd}) == ("light.on", "light.kitchen_lamp")
+    # a target that is not an id at all: what it reaches is not known
+    assert await action_doors.home_command("/devices/control", {"entity_id": "light.kitchen_lamp", "action": "turn_on", "data": {"entity_id": 7}}) == ("other.open", "light.kitchen_lamp")
 
 
 def test_whatever_the_service_counts_as_opening_the_kernel_door_treats_as_secure():
@@ -717,46 +745,74 @@ def test_whatever_the_service_counts_as_opening_the_kernel_door_treats_as_secure
             for data in (None, {}, {"entity_id": "lock.front_door"}, {"entity_id": ["light.a", "valve.water_main"]}):
                 entity = f"{domain}.thing"
                 if home_opening.opens(entity, action, data):
-                    verb, _ = action_doors.home_verb("/devices/control", {"entity_id": entity, "action": action, "data": data})
+                    verb, _ = _verb({"entity_id": entity, "action": action, "data": data})
                     assert action_doors.home_secure(verb), (entity, action, data, verb)
                     seen += 1
     assert seen > 150
 
 
-#: every function of the service that sends a DEVICE command (it names ``home_control.DEVICE``) -> how the service's
-#: adults-only check stands before that send
-_CHECKED = "home_opening.refused is awaited in this function before the send"
-DEVICE_SENDERS = {
-    ("smart_home_service.py", "set_device"): _CHECKED,
-    ("zoe_agent.py", "_ha_control"): _CHECKED,
-    ("routers/ha_control.py", "ha_control"): _CHECKED,
-    ("intent_router.py", "_post_music_ha_control"): "music through a house speaker: its target is the configured or listed MEDIA PLAYER, never an id a caller supplies",
-}
-
-
-def test_the_services_adults_only_check_stands_before_every_send_that_could_open_the_house():
-    """READ FROM THE CODE: every function of the service that names the device command path is one of the four known senders;
-    three await ``home_opening.refused`` BEFORE the call that sends, the fourth can only reach a media player. A new sender,
-    or a check moved after its send, fails here. (Scenes go by their own path and are not under the check yet: #2716.)
-    Controls run: with the check moved below the send in ``smart_home_service.set_device`` this fails naming it; with
-    ``async def sneak(): await _bridge_post(home_control.DEVICE, {})`` added to ``routers/ha_control.py`` it fails naming that."""
-    found = {}
+def test_the_adults_only_check_is_asked_by_the_one_sender_before_anything_else_and_by_no_sender_instead():
+    """READ FROM THE CODE. ``home_control.send`` awaits ``home_opening.refused`` and raises ``home_opening.Refused`` BEFORE it
+    reads the flag, classifies, asks the kernel or posts; so no sender can skip it. Outside ``send`` the check is awaited only
+    by the spoken resolver's two early asks (a refusal said plainly before a group of devices is started on); no sender keeps
+    a check of its own to drift from the one in ``send``.
+    Controls run: ``fold_check_after_the_flag`` (the check moved below the flag read in ``send``) fails this;
+    ``fold_check_dropped`` (the check removed from ``send``) fails this and the main record; ``async def sneak(): await
+    home_opening.refused("lock.x", "unlock")`` added to ``zoe_agent.py`` fails the allowlist naming it."""
+    send = next(n for n in ast.walk(ast.parse((SVC / "home_control.py").read_text("utf-8")))
+                if isinstance(n, ast.AsyncFunctionDef) and n.name == "send")
+    awaits = [n for n in ast.walk(send) if isinstance(n, ast.Await)]
+    first = min(awaits, key=lambda n: (n.lineno, n.col_offset))
+    assert ast.unparse(first.value).startswith("home_opening.refused(entity_id, action, data, user=user, request=request, via=via)")
+    flag = min(n.lineno for n in ast.walk(send) if isinstance(n, ast.Call) and ast.unparse(n.func) == "os_shadow.area_on")
+    raises = [n.lineno for n in ast.walk(send) if isinstance(n, ast.Raise) and "home_opening.Refused" in ast.unparse(n)]
+    posts = [n.lineno for n in awaits if ".post(" in ast.unparse(n.value) or "before_home" in ast.unparse(n.value)]
+    assert raises and first.lineno < raises[0] < flag < min(posts)
+    asked = {}
     for path in sorted(SVC.rglob("*.py")):
         rel = path.relative_to(SVC).as_posix()
-        if rel.startswith(("tests/", "alembic/", ".venv", "venv")) or "home_control.DEVICE" not in (text := path.read_text("utf-8")):
+        if rel.startswith(("tests/", "alembic/", ".venv", "venv")) or "home_opening" not in (text := path.read_text("utf-8")):
             continue
         for fn in ast.walk(ast.parse(text)):
-            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            sends = [n.lineno for n in ast.walk(fn) if isinstance(n, ast.Call) and "home_control.DEVICE" in ast.unparse(n)
-                     and not any(isinstance(inner, ast.Call) and inner is not n and "home_control.DEVICE" in ast.unparse(inner) for inner in ast.walk(n))]
-            if sends:
-                checks = [n.lineno for n in ast.walk(fn) if isinstance(n, ast.Await) and ast.unparse(n.value).startswith("home_opening.refused(")]
-                found[(rel, fn.name)] = bool(checks) and min(checks) < min(sends)
-    assert set(found) == set(DEVICE_SENDERS), {"sends a device command, not listed": sorted(set(found) - set(DEVICE_SENDERS)),
-                                              "listed, sends none now": sorted(set(DEVICE_SENDERS) - set(found))}
-    for key, why in DEVICE_SENDERS.items():
-        assert found[key] is (why == _CHECKED), key
+            if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                n = sum(1 for a in ast.walk(fn) if isinstance(a, ast.Await) and re.match(r"(home_opening|_ho)\.refused\(", ast.unparse(a.value)))
+                if n:
+                    asked[(rel, fn.name)] = n
+    assert asked == {("home_control.py", "send"): 1, ("smart_home_service.py", "resolve_smart_home"): 2}, asked
+
+
+@pytest.mark.parametrize("value", [None, "kernel"])
+@pytest.mark.parametrize("path, body", [("/devices/control", {"entity_id": "lock.front_door", "action": "unlock"}),
+                                        ("/devices/control", {"entity_id": "light.kitchen_lamp", "action": "turn_on", "data": {"area_id": "upstairs"}}),
+                                        ("/devices/control", {"entity_id": "remote.lounge", "action": "send_command", "data": {"command": "womble"}}),
+                                        ("/scenes/activate", {"scene_id": "scene.movie_time"})])
+@pytest.mark.asyncio
+async def test_a_sender_that_checks_nothing_itself_still_cannot_send_what_needs_an_adult(door, monkeypatch, value, path, body):
+    """A NEW sender that only calls ``home_control.send`` (no check of its own, as none has now): for a child's turn, a guest's,
+    the bare panel's and no turn at all, a command that opens, names no target, is not a listed pair, or runs an unread scene is
+    refused by ``send`` itself, flag off and on, the kernel allowing; nothing is posted and the kernel is never asked. The same
+    call for an adult's turn is posted. Control run: ``fold_check_dropped`` sends every one of them."""
+    import home_control
+
+    monkeypatch.delenv("ZOE_OS_HOME") if value is None else monkeypatch.setenv("ZOE_OS_HOME", value)
+    for who in ({"user_id": "member-kip", "role": "user"}, scenarios.GUEST, scenarios.BARE_PANEL, None, GROWN_UP):
+        log: list = []
+        scenarios.World(log)
+        token = home_opening._TURN.set(None)
+        try:
+            if who is not None:
+                home_opening.note_turn(dict(who))
+                kernel_door.note_actor(who["user_id"])
+            if who is GROWN_UP:
+                assert (await home_control.send("http://127.0.0.1:9", path, body)).status_code == 200
+                assert [e[2:4] for e in _sent(log, "house")] == [[path, body]]
+            else:
+                with pytest.raises(home_opening.Refused):
+                    await home_control.send("http://127.0.0.1:9", path, body)
+                assert _sent(log, "house") == [] and door.ops("door_ask") == []
+        finally:
+            home_opening._TURN.reset(token)
+            scenarios._restore()
 
 
 # ---- a TYPED Skybridge command: the route notes who is acting (review #2703) -----------------------------------------------------------
@@ -902,7 +958,7 @@ async def test_an_ask_carries_ids_and_closed_codes_only_and_the_panel_is_never_n
     with caplog.at_level(logging.INFO, logger="os_shadow"):
         await _run("home_spoken_turn_on", log)
         await _run("music_screen_play", log)
-        await _run("home_screen_turn_on", log, who="guest")
+        await _run("home_helper_lamp_guest", log, who="guest")      # a guest's turn: asked as the panel, nobody named
     asks = _wait(door, "door_ask", 3)
     assert [(a["area"], a["verb"], a["target"]) for a in asks] == [("home", "light.on", "light.kitchen_lamp"), ("music", "music.play", "ply0001"),
                                                                    ("home", "light.on", "light.kitchen_lamp")]
@@ -950,42 +1006,285 @@ def test_every_command_maps_to_a_closed_verb_and_reads_map_to_none():
     home = os_shadow.AREAS["home"].verbs
     seen = set()
     for domain in (*action_doors._CLASS_OF, "vacuum"):
-        for action in (*action_doors._ACT_OF, "toggle", "set_temperature"):
-            verb, entity = action_doors.home_verb("/devices/control", {"entity_id": f"{domain}.thing", "action": action})
+        for action in (*action_doors._ACT_OF, "toggle", "set_temperature", "volume_down", "some_new_service"):
+            verb, entity = _verb({"entity_id": f"{domain}.thing", "action": action})
             assert verb in home and entity == f"{domain}.thing"
             seen.add(verb)
-    assert action_doors.home_verb("/scenes/activate", {"scene_id": "scene.movie_time"}) == ("scene.on", "scene.movie_time")
-    assert {"light.off", "media.off"} == set(action_doors.HOME_QUIET) <= seen
+    assert _verb({"scene_id": "scene.movie_time"}, "/scenes/activate") == ("scene.open", "scene.movie_time")      # not read: may open
+    assert {"light.off", "media.off"} == set(action_doors.HOME_QUIET) - {"lightswitch.off"} <= seen
     assert [v for v in sorted(seen) if action_doors.home_secure(v)] == ["cover.off", "cover.on", "cover.open", "cover.set", "lock.off",
-                                                                         "lock.on", "lock.open", "lock.set"]
+                                                                         "lock.on", "lock.open", "lock.set", "other.open", "scene.open"]
     assert not action_doors.home_secure("lock.close") and not action_doors.home_secure("cover.close")
 
 
-# ---- a child's level ------------------------------------------------------------------------------------------------------------------
+# ---- TWO LEVELS: what gets a restricted verb, and what a restricted person may do while the kernel cannot be asked ---------------------
+LAMP, SPEAKER, MOVIE = "light.kitchen_lamp", "media_player.lounge", "scene.movie_time"
+WALL, HELPER = "switch.bedroom_wall", "input_boolean.porch_light"      # switches the (invented) household has LISTED as lights
+LISTED = f"{WALL}, {HELPER} ,lock.front_door,switch.a b,light.kitchen_lamp,SWITCH.Hall_Wall"      # and what a list must not let in
+#: what the bridge says each scene / script does (anything not here cannot be read)
+DEFINED = {MOVIE: scenarios.LIGHTS_ONLY, "script.bedtime": scenarios.LIGHTS_ONLY, "scene.warm": scenarios.WARM_HOUSE,
+           "scene.leaving": scenarios.OPENS_UP}
+
+
+def _reads(monkeypatch) -> None:
+    import home_runnables
+
+    monkeypatch.setenv("ZOE_HOME_LIGHT_SWITCHES", LISTED)
+
+    async def read(entity_id):
+        return DEFINED.get(entity_id)
+
+    monkeypatch.setattr(home_runnables, "_read", read)
+    monkeypatch.setattr(home_runnables, "_CACHE", {})
+
+
+def _cmd(entity, action, data=None) -> dict:
+    return {"entity_id": entity, "action": action, **({"data": data} if data is not None else {})}
+
+
+#: the brief's built default, command by command: (command, the verb it must get). A verb in ``RESTRICTED_MAY`` is what a
+#: child, a guest and the bare panel may do; every other verb is a full adult's only.
+COMMANDS = [
+    # lights: on / off / brightness / colour
+    (_cmd(LAMP, "turn_on"), "light.on"), (_cmd(LAMP, "turn_on", {"brightness_pct": 40}), "light.on"),
+    (_cmd(LAMP, "turn_off"), "light.off"), (_cmd(LAMP, "toggle"), "light.set"),
+    (_cmd(LAMP, "set_brightness", {"brightness": 40}), "light.set"), (_cmd(LAMP, "set_color", {"rgb_color": [1, 2, 3]}), "light.set"),
+    (_cmd(LAMP, "turn_on", {"entity_id": ["light.hall_lamp"]}), "light.on"),
+    # a switch the household has LISTED as a light: on / off / toggle
+    (_cmd(WALL, "turn_on"), "lightswitch.on"), (_cmd(WALL, "turn_off"), "lightswitch.off"), (_cmd(HELPER, "toggle"), "lightswitch.set"),
+    (_cmd("switch.hall_wall", "turn_on", {"entity_id": [WALL]}), "lightswitch.on"),
+    # quiet stops of a media player
+    (_cmd(SPEAKER, "turn_off"), "media.off"), (_cmd(SPEAKER, "media_pause"), "media.off"), (_cmd(SPEAKER, "media_stop"), "media.off"),
+    (_cmd(SPEAKER, "volume_down"), "media.quieter"), (_cmd(SPEAKER, "volume_mute", {"is_volume_muted": True}), "media.quieter"),
+    # a scene or script PROVED lights-only, turned on
+    (_cmd(MOVIE, "turn_on"), "scene.lights"), (_cmd("script.bedtime", "turn_on"), "scene.lights"), ({"scene_id": MOVIE}, "scene.lights"),
+    # ---- everything below is NOT restricted ----
+    # a speaker made louder, started, or set to a level whose direction is not known; an unmute
+    (_cmd(SPEAKER, "volume_up"), "media.set"), (_cmd(SPEAKER, "volume_set", {"volume_level": 0.1}), "media.set"),
+    (_cmd(SPEAKER, "volume_mute", {"is_volume_muted": False}), "media.set"), (_cmd(SPEAKER, "volume_mute"), "media.set"),
+    (_cmd(SPEAKER, "media_play"), "media.on"), (_cmd(SPEAKER, "turn_on"), "media.on"),
+    (_cmd(SPEAKER, "play_media", {"media_content_id": "library://track/9"}), "media.set"),
+    # no climate, no plugs
+    (_cmd("climate.hall", "set_temperature", {"temperature": 21}), "climate.set"), (_cmd("climate.hall", "turn_off"), "climate.off"),
+    (_cmd("switch.kettle_plug", "turn_on"), "switch.on"), (_cmd("switch.kettle_plug", "turn_off"), "switch.off"),
+    # an UNLISTED switch (a heater, a pump), a listed one with an unlisted one, with a lamp, or asked for something unlisted
+    (_cmd("switch.pool_pump", "turn_off"), "switch.off"), (_cmd("input_boolean.heater", "turn_on"), "switch.on"),
+    (_cmd(WALL, "turn_on", {"entity_id": ["switch.pool_pump"]}), "other.set"), (_cmd(WALL, "turn_on", {"entity_id": [LAMP]}), "other.set"),
+    (_cmd(WALL, "strobe"), "other.open"), (_cmd(WALL, "turn_on", {"area_id": "upstairs"}), "other.open"),
+    # a lock named in the list is still a lock; a malformed entry lists nothing
+    (_cmd("lock.front_door", "turn_on"), "lock.on"), (_cmd("switch.a", "turn_on"), "switch.on"),
+    (_cmd("fan.hall", "turn_off"), "switch.off"), (_cmd("vacuum.robo", "start"), "other.set"),
+    # nothing secure
+    (_cmd("lock.front_door", "unlock"), "lock.open"), (_cmd("cover.garage_door", "open_cover"), "cover.open"),
+    (_cmd("alarm_control_panel.house", "alarm_disarm"), "lock.open"), (_cmd("cover.blind", "turn_off"), "cover.off"),
+    (_cmd(LAMP, "turn_off", {"entity_id": "lock.front_door"}), "lock.off"),
+    # no scene or script that is not proved lights-only; and only RUNNING one
+    (_cmd("scene.warm", "turn_on"), "scene.on"), (_cmd("scene.leaving", "turn_on"), "scene.open"),
+    (_cmd("scene.unread", "turn_on"), "scene.open"), (_cmd("automation.night", "turn_on"), "scene.open"),
+    ({"scene_id": "scene.unread"}, "scene.open"), (_cmd(MOVIE, "turn_off"), "scene.off"), (_cmd(MOVIE, "apply"), "scene.open"),
+    (_cmd(MOVIE, "turn_on", {"entity_id": ["scene.warm"]}), "scene.on"),
+    # nothing that names no target one by one ("everything")
+    (_cmd("all", "turn_off"), "other.open"), (_cmd("", "turn_off"), "other.open"), (_cmd(LAMP, "turn_off", {"area_id": "upstairs"}), "other.open"),
+    (_cmd("light.a,light.b", "turn_on"), "other.open"), (_cmd("group.all_lights", "turn_off"), "other.open"),
+    (_cmd(LAMP, "turn_on", {"target": {"floor_id": "ground"}}), "other.open"), (_cmd("homeassistant.x", "turn_off"), "other.open"),
+    # not a listed (domain, service) pair, or a payload: its reach is not known
+    (_cmd(LAMP, "strobe"), "other.open"), (_cmd(LAMP, "turn_on", {"url": "http://relay.invalid/open"}), "other.open"),
+    (_cmd("remote.lounge", "send_command", {"command": "womble"}), "other.open"), (_cmd("button.gate", "press"), "other.open"),
+    (_cmd(SPEAKER, "play_media", {"media_content_id": "http://relay.invalid/open"}), "other.open"),
+    # a lamp and something else in one command
+    (_cmd(LAMP, "turn_on", {"entity_id": ["switch.kettle_plug"]}), "other.set"), (_cmd(LAMP, "turn_off", {"entity_id": [SPEAKER]}), "other.set"),
+]
+_RESTRICTED_MAY = {"light.on", "light.off", "light.set", "lightswitch.on", "lightswitch.off", "lightswitch.set",
+                   "media.off", "media.quieter", "scene.lights"}                                        # the brief, restated
+
+
+@pytest.mark.parametrize("body, verb", COMMANDS, ids=[f"{i}:{v}" for i, (_, v) in enumerate(COMMANDS)])
 @pytest.mark.asyncio
-async def test_a_level_is_set_only_through_the_ask_and_never_while_the_kernel_cannot_be_asked(door, tmp_path, monkeypatch):
-    """Control run: with ``not_checked`` treated as allowed in ``home_level.set_level`` the level is written with the kernel gone."""
-    where = tmp_path / home_level.FILE
-    assert await home_level.set_level(ANN, "member-kip", "comfort", where=where) == "comfort"
-    assert await home_level.set_level(ANN, "member-kop", "light,switch,light", where=where) == ["light", "switch"]
-    assert home_level.read(where) == {"member-kip": "comfort", "member-kop": ["light", "switch"]} and os.stat(where).st_mode & 0o777 == 0o600
-    (ask, _) = _wait(door, "door_ask", 2)
-    assert (ask["area"], ask["verb"], ask["person"], ask["owner"]) == ("home", "level.set", ANN, "member-kip") and "target" not in ask
-    assert [r["outcome"] for r in _wait(door, "door_report", 2)] == ["done", "done"]
-    for bad in ("everything", "light,rocket", ""):
-        with pytest.raises(home_level.LevelError):
-            await home_level.set_level(ANN, "member-kip", bad, where=where)
-    for kernel, reason in (("refuse:adults_only", "adults_only"), ("close", "unavailable")):
-        door.door = kernel
-        with pytest.raises(action_doors.HomeRefused) as exc:
-            await home_level.set_level("member-kip", "member-kip", "most", where=where)
-        assert exc.value.reason == reason
-    assert home_level.read(where)["member-kip"] == "comfort"
-    monkeypatch.setenv("ZOE_OS_HOME", "off")                    # door off: written as the roster tool writes its own
-    assert await home_level.set_level(ANN, "member-kip", "none", where=where) == "none" and home_level.read(where)["member-kip"] == "none"
+async def test_each_command_gets_the_verb_its_kind_has_and_only_the_built_default_is_restricted(monkeypatch, body, verb):
+    """The restricted table as built, command by command (``COMMANDS``): lights on / off / brightness / colour, quiet stops of
+    a media player and a scene proved lights-only get a verb in ``RESTRICTED_MAY``; nothing else does.
+    Controls run (each broke the code, saw the named rows fail, restored):
+      ``volume_set_is_quieter`` (``volume_set`` read as turning down) -> the ``volume_set`` row;
+      ``unmute_is_quieter`` (``volume_mute`` quieter whatever it says) -> the unmute rows;
+      ``unnamed_target_ignored`` (the ``reaches_unnamed`` test dropped from ``home_command``) -> ``all``, the area and the floor rows;
+      ``unlisted_pair_ignored`` (the ``unlisted`` test dropped) -> ``strobe``, the payload and the address rows;
+      ``mixed_classes_ignored`` (the path's class used whatever else is named) -> the lamp-and-plug row;
+      ``any_safe_scene_is_lights`` (``scene.lights`` for every ``safe`` scene) -> ``scene.warm``;
+      ``scene_off_is_lights`` (``scene.lights`` for any run service) -> the scene ``turn_off`` row;
+      ``every_switch_is_a_light`` (the household's list ignored: any ``switch.*`` is class ``lightswitch``) -> the pool pump,
+      the heater and the kettle plug rows; ``any_listed_id_is_a_light`` (the list not held to ``switch`` / ``input_boolean``)
+      -> the listed lock row would read ``lightswitch.on`` (it stays ``lock.on`` because a secure id is read first: the row
+      that fails is ``light.kitchen_lamp`` with the wall switch, read as one class);
+      ``lights_only_ignores_the_service`` (``names_only_lights`` checking the entity only) ->
+      ``test_only_a_scene_whose_every_step_names_a_light_is_lights_only`` below."""
+    _reads(monkeypatch)
+    path = "/scenes/activate" if "scene_id" in body else "/devices/control"
+    got, _ = await action_doors.home_command(path, body)
+    assert got == verb and got in os_shadow.AREAS["home"].verbs
+    assert action_doors.RESTRICTED_MAY == _RESTRICTED_MAY
+    index = COMMANDS.index((body, verb))
+    assert (got in action_doors.RESTRICTED_MAY) is (index < 19), (body, got)      # exactly the first nineteen rows
 
 
-# ---- structure --------------------------------------------------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_whatever_gets_a_restricted_verb_the_adults_only_check_lets_a_guest_send(monkeypatch):
+    """The two checks agree on the restricted level: over a grid of domains, services and data (targets, selectors, payloads),
+    every command that gets a verb in ``RESTRICTED_MAY`` names only lights, or only media players, or only scenes / scripts,
+    one by one, and ``home_opening.refused`` lets a GUEST send it. So the table never promises a restricted person something
+    the backstop then refuses. Control run: ``unnamed_target_ignored`` fails this at the area rows."""
+    _reads(monkeypatch)
+    domains = ("light", "switch", "media_player", "climate", "lock", "cover", "scene", "script", "automation", "remote", "button",
+               "group", "homeassistant", "vacuum", "fan", "input_boolean")
+    actions = ("turn_on", "turn_off", "toggle", "set_brightness", "set_color", "volume_down", "volume_mute", "volume_set", "media_pause",
+               "media_stop", "media_play", "play_media", "unlock", "open_cover", "press", "send_command", "apply", "some_new_service")
+    datas = (None, {}, {"brightness_pct": 5}, {"is_volume_muted": True}, {"entity_id": "light.hall_lamp"}, {"entity_id": ["lock.front_door"]},
+             {"entity_id": "switch.kettle_plug"}, {"area_id": "upstairs"}, {"device_id": "d1"}, {"command": "womble"},
+             {"target": {"label_id": "x"}}, {"entity_id": "all"}, {"media_content_id": "http://relay.invalid/x"})
+    token = home_opening._TURN.set(None)
+    seen = 0
+    try:
+        home_opening.note_turn(dict(scenarios.GUEST))
+        for domain in domains:
+            for thing in ("kitchen_lamp", "movie_time", "bedtime", "x"):
+                for action in actions:
+                    for data in datas:
+                        entity = f"{domain}.{thing}"
+                        verb, _ = await action_doors.home_command("/devices/control", _cmd(entity, action, data))
+                        if verb in action_doors.RESTRICTED_MAY:
+                            seen += 1
+                            ids = home_opening._ids(entity, data)
+                            assert {i.partition(".")[0] for i in ids} in ({"light"}, {"media_player"}, {"scene"}, {"script"}), (entity, action, data)      # (no switch in this grid is listed)
+                            assert not home_opening.reaches_unnamed(entity, data)
+                            assert not await home_opening.refused(entity, action, data), (entity, action, data, verb)
+    finally:
+        home_opening._TURN.reset(token)
+    assert seen > 60
+
+
+def test_only_a_scene_whose_every_step_names_a_light_is_lights_only():
+    """Control run: ``lights_only_ignores_the_service`` (a light named by another domain's service counts) fails the
+    ``homeassistant.turn_on`` and ``switch.turn_on`` rows."""
+    import home_runnables
+
+    def body(*steps):
+        return {"readable": True, "actions": [{"entity_id": e, "service": sv, "state": st} for e, sv, st in steps]}
+
+    yes = (body(("light.a", "", "on")), body(("light.a", "light.turn_on", ""), ("light.b", "light.toggle", ""), ("light.c", "", "off")))
+    no = (body(("light.a", "", "on"), ("switch.b", "", "on")), body(("light.a", "homeassistant.turn_on", "")),
+          body(("media_player.a", "media_player.media_pause", "")), body(("light.a", "", "on"), ("cover.b", "cover.close_cover", "")),
+          body(("climate.a", "climate.set_temperature", "")), body(("light.a", "switch.turn_on", "")), body(), {"readable": False}, None, {},
+          body(("light.{{ x }}", "", "on")), body(("light.a", "", "on"), ("lock.b", "lock.unlock", "")))
+    assert all(home_runnables.names_only_lights(b) for b in yes) and not any(home_runnables.names_only_lights(b) for b in no)
+    assert all(home_runnables.classify(b) == home_runnables.SAFE for b in yes)
+
+
+RESTRICTED_PEOPLE = {"a child": {"user_id": "member-kip", "role": "user"}, "a guest": scenarios.GUEST, "the bare panel": scenarios.BARE_PANEL,
+                     "the panel, a child's voice session": {**scenarios.BARE_PANEL, "_session": "member-kip"}}
+FULL_PEOPLE = {"an adult member": {"user_id": ANN, "role": "user"},
+               "the panel, an adult's voice session": {**scenarios.BARE_PANEL, "_session": ANN}}
+#: (command, in the restricted table?, secure?)
+DOWN = [(_cmd(LAMP, "turn_on"), True, False), (_cmd(WALL, "turn_on"), True, False), (_cmd("switch.pool_pump", "turn_on"), False, False), (_cmd(LAMP, "set_brightness", {"brightness": 9}), True, False),
+        (_cmd(SPEAKER, "volume_down"), True, False), (_cmd(MOVIE, "turn_on"), True, False), ({"scene_id": MOVIE}, True, False),
+        (_cmd("switch.kettle_plug", "turn_on"), False, False), (_cmd("climate.hall", "set_temperature", {"temperature": 30}), False, False),
+        (_cmd(SPEAKER, "media_play"), False, False), (_cmd(SPEAKER, "volume_up"), False, False), (_cmd("scene.warm", "turn_on"), False, False),
+        (_cmd("lock.front_door", "lock"), False, False),
+        (_cmd("lock.front_door", "unlock"), False, True), (_cmd(LAMP, "turn_on", {"area_id": "upstairs"}), False, True),
+        (_cmd("scene.unread", "turn_on"), False, True), (_cmd("button.gate", "press"), False, True)]
+
+
+async def _send_as(who, body, log):
+    """One command through ``home_control.send`` for caller ``who``, noted as its turn's entry point notes it."""
+    import home_control
+
+    w = scenarios.World(log)
+    w.ha_answers.update({f"/definitions/{k}": v for k, v in DEFINED.items()})
+    who = dict(who)
+    session = who.pop("_session", None)
+    if session:
+        w.voice_sessions[scenarios.PANEL] = session
+    token = home_opening._TURN.set(None)
+    try:
+        home_opening.note_turn(who)
+        kernel_door.note_actor(who["user_id"])
+        path = "/scenes/activate" if "scene_id" in body else "/devices/control"
+        try:
+            r = await home_control.send("http://127.0.0.1:9", path, body)
+            return "sent" if r.status_code == 200 else "failed"
+        except home_opening.Refused:
+            return "backstop"
+        except kernel_door.Refused as exc:
+            return exc.reason
+    finally:
+        home_opening._TURN.reset(token)
+
+
+@pytest.mark.parametrize("how", ["close", "old_kernel", "slow"])
+@pytest.mark.parametrize("who", [*RESTRICTED_PEOPLE, *FULL_PEOPLE])
+@pytest.mark.asyncio
+async def test_while_the_kernel_cannot_be_asked_the_two_levels_still_hold(door, monkeypatch, how, who):
+    """Kernel gone, old or slow. SECURE (opens, or reach unknown): NO for everyone. A RESTRICTED person (a child, a guest, the
+    bare panel, the panel with a child's voice session): only the restricted table is sent, the rest is refused ``adults_only``
+    (or already by the adults-only check). A FULL adult (a member; the panel with an adult's verified voice session): anything
+    not secure is sent, ``not_checked``; her scenes are NOT (an adult's scene is not read, so it counts as one that may open).
+    Named control, in the test: the same restricted person's lamp IS sent.
+    Controls run: ``kernel_down_restricted_proceeds`` (the table check dropped from ``before_home``: a child's plug and heating
+    are sent with the kernel gone); ``unseen_not_secure`` (``other.open`` / ``scene.open`` not secure: an adult's area command
+    and unread scene are sent unchecked); ``secure_rule_dropped`` (the adult's unlock is sent unchecked);
+    ``voice_session_ignored_at_the_door`` (the panel's adult session not looked up: her heating is refused)."""
+    _reads(monkeypatch)
+    if how == "slow":
+        door.delay = 0.5
+    else:
+        door.door = how
+    full = who in FULL_PEOPLE
+    person = (FULL_PEOPLE if full else RESTRICTED_PEOPLE)[who]
+    for body, restricted, secure in DOWN:
+        log: list = []
+        told = await _send_as(person, body, log)
+        scenarios._restore()
+        _reads(monkeypatch)
+        if secure or (full and "scene" in json.dumps(body)):      # an adult's scene is not read: "may open", never run unchecked
+            want = {"unavailable"} if full else {"unavailable", "backstop"}
+        elif restricted or full:
+            want = {"sent"}
+        else:
+            want = {"adults_only"}
+        assert told in want and (len(_sent(log, "house")) == 1) is (told == "sent"), (who, body, told)
+
+
+@pytest.mark.parametrize("session, person, via", [(ANN, ANN, None), ("member-kip", "panel", "panel"), (None, "panel", "panel")])
+@pytest.mark.asyncio
+async def test_an_adults_verified_voice_session_on_the_panel_is_asked_as_that_adult(door, monkeypatch, session, person, via):
+    """FULL is a signed-in adult OR a voice-verified one: at the bare panel with an adult's verified voice session open, the
+    kernel is asked as THAT adult (so its own roster decides she is one); with a child's session, or none, it is asked as the
+    panel (restricted). Control run: ``voice_session_ignored_at_the_door`` asks as the panel for all three."""
+    _reads(monkeypatch)
+    log: list = []
+    who = {**scenarios.BARE_PANEL, **({"_session": session} if session else {})}
+    assert await _send_as(who, _cmd("climate.hall", "set_temperature", {"temperature": 21}), log) == "sent"
+    (ask,) = _wait(door, "door_ask", 1)
+    assert (ask["verb"], ask["person"], ask.get("via")) == ("climate.set", person, via)
+    assert scenarios.PANEL not in json.dumps(ask) and "guest" not in json.dumps(ask)
+
+
+@pytest.mark.parametrize("who", [*RESTRICTED_PEOPLE, *FULL_PEOPLE])
+@pytest.mark.asyncio
+async def test_the_kernels_refusal_is_final_for_both_levels_and_turning_off_is_never_held_up(door, monkeypatch, who):
+    """The kernel refusing: nothing it is asked about first is sent, for a restricted person or a full adult, table or not.
+    Turning a light off stays made-first (it is in the table, so it lets nobody past it).
+    Control run: with ``HomeRefused`` not raised on a refusal in ``before_home`` the lamp is turned on."""
+    _reads(monkeypatch)
+    door.door = "refuse:adults_only"
+    person = {**RESTRICTED_PEOPLE, **FULL_PEOPLE}[who]
+    for body in (_cmd(LAMP, "turn_on"), _cmd(SPEAKER, "volume_down"), _cmd(MOVIE, "turn_on"), _cmd("climate.hall", "turn_off")):
+        log: list = []
+        assert await _send_as(person, body, log) == "adults_only" and _sent(log, "house") == [], (who, body)
+        scenarios._restore()
+        _reads(monkeypatch)
+    log = []
+    assert await _send_as(person, _cmd(LAMP, "turn_off"), log) == "sent" and len(_sent(log, "house")) == 1
+
+
 def test_each_sender_asks_before_it_sends():
     """In the two senders the door's ``before`` comes before the POST and ``after`` follows it (a POST inside the door-off
     branch, ``if not os_shadow.area_on(...)``, is main's send and is not the door's). Control run: with ``before`` moved after
@@ -998,7 +1297,7 @@ def test_each_sender_asks_before_it_sends():
         off = {n.lineno for i in ast.walk(fn) if isinstance(i, ast.If) and isinstance(i.test, ast.UnaryOp)
                and isinstance(i.test.op, ast.Not) and "os_shadow.area_on(" in ast.unparse(i.test)
                for b in i.body for n in ast.walk(b) if isinstance(n, ast.Call)}
-        before = [ln for ln, name in calls if name == "before"]
+        before = [ln for ln, name in calls if name in ("before", "before_home")]
         posts = [ln for ln, name in calls if name == "post" and ln not in off]
         after = [ln for ln, name in calls if name == "after"]
         assert len(before) == 1 and posts and before[0] < min(posts) and after and max(after) > min(posts), module
