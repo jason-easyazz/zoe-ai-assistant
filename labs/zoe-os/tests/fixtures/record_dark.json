@@ -1,0 +1,1121 @@
+{
+ "events": [
+  [
+   1,
+   1000.0,
+   "action_receipt",
+   "",
+   null,
+   "private",
+   null,
+   null,
+   null,
+   1
+  ],
+  [
+   2,
+   1002.0,
+   "action_receipt",
+   "",
+   null,
+   "private",
+   null,
+   null,
+   null,
+   1
+  ],
+  [
+   3,
+   1003.0,
+   "action_receipt",
+   "kernel",
+   "member-ova",
+   "private",
+   "{\"action\": \"item.tick\", \"grant_id\": null, \"items\": [\"item-1\"], \"list\": \"list-qov\", \"outcome\": \"allowed\", \"owner\": \"member-ova\", \"proof\": null, \"reversible\": false, \"skill\": \"door\", \"verified\": false, \"vis\": \"household\"}",
+   null,
+   null,
+   0
+  ],
+  [
+   4,
+   1005.0,
+   "action_receipt",
+   "kernel",
+   "member-ova",
+   "private",
+   "{\"action\": \"item.tick\", \"grant_id\": null, \"outcome\": \"failed\", \"proof\": null, \"reversible\": false, \"skill\": \"door\", \"told_by\": \"door\", \"verified\": false}",
+   null,
+   "[3]",
+   0
+  ],
+  [
+   5,
+   1006.0,
+   "refusal",
+   "",
+   null,
+   "kernel",
+   null,
+   null,
+   null,
+   1
+  ],
+  [
+   6,
+   1007.0,
+   "action_receipt",
+   "kernel",
+   "member-ova",
+   "private",
+   "{\"action\": \"lock.open\", \"entity\": \"lock.demo_0001\", \"grant_id\": null, \"outcome\": \"allowed\", \"proof\": null, \"reversible\": false, \"skill\": \"door\", \"turn\": \"turn-2\", \"verified\": false, \"vis\": \"private\"}",
+   null,
+   null,
+   0
+  ],
+  [
+   7,
+   1009.0,
+   "action_receipt",
+   "kernel",
+   "member-ova",
+   "private",
+   "{\"action\": \"lock.open\", \"grant_id\": null, \"outcome\": \"failed\", \"proof\": null, \"reversible\": false, \"skill\": \"door\", \"told_by\": \"door\", \"verified\": false}",
+   null,
+   "[6]",
+   0
+  ],
+  [
+   8,
+   1010.0,
+   "action_receipt",
+   "kernel",
+   "member-ova",
+   "private",
+   "{\"action\": \"lock.open\", \"entity\": \"lock.demo_0001\", \"grant_id\": null, \"outcome\": \"allowed\", \"proof\": null, \"reversible\": false, \"skill\": \"door\", \"verified\": false, \"vis\": \"private\"}",
+   null,
+   null,
+   0
+  ],
+  [
+   9,
+   1012.0,
+   "action_receipt",
+   "kernel",
+   "member-ova",
+   "private",
+   "{\"action\": \"lock.open\", \"grant_id\": null, \"outcome\": \"done\", \"proof\": null, \"reversible\": false, \"skill\": \"door\", \"told_by\": \"door\", \"verified\": false}",
+   null,
+   "[8]",
+   0
+  ],
+  [
+   10,
+   1013.0,
+   "action_receipt",
+   "kernel",
+   "member-ova",
+   "private",
+   "{\"action\": \"send.telegram\", \"grant_id\": null, \"outcome\": \"allowed\", \"owner\": \"member-ova\", \"proof\": null, \"reversible\": false, \"skill\": \"door\", \"verified\": false, \"vis\": \"private\"}",
+   null,
+   null,
+   0
+  ],
+  [
+   11,
+   1015.0,
+   "action_receipt",
+   "kernel",
+   "member-ova",
+   "private",
+   "{\"action\": \"send.telegram\", \"grant_id\": null, \"outcome\": \"done\", \"proof\": null, \"reversible\": false, \"skill\": \"door\", \"told_by\": \"door\", \"verified\": false}",
+   null,
+   "[10]",
+   0
+  ],
+  [
+   12,
+   1016.0,
+   "refusal",
+   "",
+   null,
+   "kernel",
+   null,
+   null,
+   null,
+   1
+  ],
+  [
+   13,
+   1017.0,
+   "action_receipt",
+   "kernel",
+   null,
+   "household",
+   "{\"action\": \"item.add\", \"grant_id\": null, \"items\": [\"item-2\"], \"list\": \"list-hov\", \"outcome\": \"allowed\", \"proof\": null, \"reversible\": false, \"skill\": \"door\", \"verified\": false, \"via\": \"panel\", \"vis\": \"household\"}",
+   null,
+   null,
+   0
+  ],
+  [
+   14,
+   1019.0,
+   "action_receipt",
+   "kernel",
+   "member-ova",
+   "private",
+   "{\"action\": \"reminder.create\", \"grant_id\": null, \"outcome\": \"allowed\", \"owner\": \"member-ova\", \"proof\": null, \"reminder\": \"rem-1\", \"reversible\": false, \"skill\": \"door\", \"verified\": false, \"vis\": \"private\"}",
+   null,
+   null,
+   0
+  ],
+  [
+   15,
+   1021.0,
+   "refusal",
+   "kernel",
+   null,
+   "kernel",
+   "{\"attempted\": \"request door_report\", \"reason\": \"malformed request\", \"who\": \"door\"}",
+   null,
+   null,
+   0
+  ],
+  [
+   16,
+   1022.0,
+   "refusal",
+   "kernel",
+   null,
+   "kernel",
+   "{\"attempted\": \"request door_report\", \"reason\": \"unknown argument\", \"who\": \"door\"}",
+   null,
+   null,
+   0
+  ],
+  [
+   17,
+   1023.0,
+   "refusal",
+   "kernel",
+   null,
+   "kernel",
+   "{\"attempted\": \"request door_ask\", \"reason\": \"unknown argument\", \"who\": \"door\"}",
+   null,
+   null,
+   0
+  ],
+  [
+   18,
+   1024.0,
+   "action_receipt",
+   "",
+   null,
+   "private",
+   null,
+   null,
+   null,
+   1
+  ],
+  [
+   19,
+   1026.0,
+   "action_receipt",
+   "kernel",
+   "panel",
+   "private",
+   "{\"action\": \"item.add\", \"error\": \"the kernel stopped between sending the write and storing the receipt\", \"grant_id\": null, \"outcome\": \"uncertain\", \"proof\": null, \"reversible\": false, \"skill\": \"door\", \"verified\": false}",
+   null,
+   "[13]",
+   0
+  ],
+  [
+   20,
+   1027.0,
+   "audit_finding",
+   "kernel",
+   "panel",
+   "kernel",
+   "{\"action\": \"item.add\", \"finding\": \"action_outcome_uncertain\", \"receipt_seq\": 19, \"who\": \"door\"}",
+   null,
+   "[19]",
+   0
+  ],
+  [
+   21,
+   1028.0,
+   "action_receipt",
+   "kernel",
+   "member-ova",
+   "private",
+   "{\"action\": \"reminder.create\", \"error\": \"the kernel stopped between sending the write and storing the receipt\", \"grant_id\": null, \"outcome\": \"uncertain\", \"proof\": null, \"reversible\": false, \"skill\": \"door\", \"verified\": false}",
+   null,
+   "[14]",
+   0
+  ],
+  [
+   22,
+   1029.0,
+   "audit_finding",
+   "kernel",
+   "member-ova",
+   "kernel",
+   "{\"action\": \"reminder.create\", \"finding\": \"action_outcome_uncertain\", \"receipt_seq\": 21, \"who\": \"door\"}",
+   null,
+   "[21]",
+   0
+  ],
+  [
+   23,
+   1030.0,
+   "action_receipt",
+   "",
+   null,
+   "private",
+   null,
+   null,
+   null,
+   1
+  ],
+  [
+   24,
+   1031.0,
+   "audit_finding",
+   "",
+   null,
+   "kernel",
+   null,
+   null,
+   null,
+   1
+  ],
+  [
+   25,
+   1032.0,
+   "action_receipt",
+   "",
+   null,
+   "private",
+   null,
+   null,
+   null,
+   1
+  ],
+  [
+   26,
+   1034.0,
+   "action_receipt",
+   "",
+   null,
+   "private",
+   null,
+   null,
+   null,
+   1
+  ],
+  [
+   27,
+   1035.0,
+   "refusal",
+   "kernel",
+   null,
+   "kernel",
+   "{\"attempted\": \"request door_report\", \"reason\": \"malformed request\", \"who\": \"door\"}",
+   null,
+   null,
+   0
+  ],
+  [
+   28,
+   1036.0,
+   "forget",
+   "kernel",
+   null,
+   "kernel",
+   "{\"count\": 9, \"scope\": \"person\", \"seqs\": [1, 2, 5, 12, 18, 23, 24, 25, 26], \"subject_hash\": \"<keyed>\", \"upto\": 27}",
+   null,
+   null,
+   0
+  ],
+  [
+   29,
+   1038.0,
+   "action_receipt",
+   "kernel",
+   "member-kip",
+   "private",
+   "{\"action\": \"light.on\", \"entity\": \"light.demo_lamp_0001\", \"grant_id\": null, \"outcome\": \"allowed\", \"proof\": null, \"reversible\": false, \"skill\": \"door\", \"verified\": false, \"vis\": \"private\"}",
+   null,
+   null,
+   0
+  ]
+ ],
+ "intents": [
+  [
+   2,
+   1004.0,
+   "door",
+   "item.tick",
+   "member-ova",
+   null,
+   null,
+   "[3]",
+   4,
+   null
+  ],
+  [
+   3,
+   1008.0,
+   "door",
+   "lock.open",
+   "member-ova",
+   null,
+   null,
+   "[6]",
+   7,
+   null
+  ],
+  [
+   4,
+   1011.0,
+   "door",
+   "lock.open",
+   "member-ova",
+   null,
+   null,
+   "[8]",
+   9,
+   null
+  ],
+  [
+   5,
+   1014.0,
+   "door",
+   "send.telegram",
+   "member-ova",
+   null,
+   null,
+   "[10]",
+   11,
+   null
+  ],
+  [
+   6,
+   1018.0,
+   "door",
+   "item.add",
+   "panel",
+   null,
+   null,
+   "[13]",
+   19,
+   null
+  ],
+  [
+   7,
+   1020.0,
+   "door",
+   "reminder.create",
+   "member-ova",
+   null,
+   null,
+   "[14]",
+   21,
+   null
+  ],
+  [
+   10,
+   1039.0,
+   "door",
+   "light.on",
+   "member-kip",
+   null,
+   null,
+   "[29]",
+   null,
+   null
+  ]
+ ],
+ "ops": {
+  "act": {
+   "action": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "args": [
+    [
+     "dict"
+    ],
+    true
+   ],
+   "caused_by": [
+    [
+     "list"
+    ],
+    true
+   ],
+   "on_behalf_of": [
+    [
+     "str"
+    ],
+    true
+   ]
+  },
+  "describe": {},
+  "door_ask": {
+   "area": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "owner": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ],
+   "parts": [
+    [
+     "list"
+    ],
+    false
+   ],
+   "person": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "stamps": [
+    [
+     "dict"
+    ],
+    false
+   ],
+   "target": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ],
+   "turn": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ],
+   "verb": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "via": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ],
+   "visibility": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ]
+  },
+  "door_report": {
+   "ask": [
+    [
+     "int"
+    ],
+    true
+   ],
+   "outcome": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "stamps": [
+    [
+     "dict"
+    ],
+    false
+   ]
+  },
+  "explain": {
+   "last": [
+    [
+     "str"
+    ],
+    false
+   ],
+   "person": [
+    [
+     "str"
+    ],
+    false
+   ],
+   "seq": [
+    [
+     "int"
+    ],
+    false
+   ]
+  },
+  "forget": {
+   "actor": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "entity": [
+    [
+     "str"
+    ],
+    false
+   ],
+   "seqs": [
+    [
+     "list"
+    ],
+    false
+   ],
+   "stamp": [
+    [
+     "list"
+    ],
+    false
+   ],
+   "subject": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "topic": [
+    [
+     "str"
+    ],
+    false
+   ]
+  },
+  "grant": {
+   "acts": [
+    [
+     "list"
+    ],
+    false
+   ],
+   "guardian": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ],
+   "person": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "reads": [
+    [
+     "dict"
+    ],
+    false
+   ],
+   "skill": [
+    [
+     "str"
+    ],
+    true
+   ]
+  },
+  "list_ask": {
+   "items": [
+    [
+     "list"
+    ],
+    false
+   ],
+   "list": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ],
+   "owner": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ],
+   "person": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "stamps": [
+    [
+     "dict"
+    ],
+    false
+   ],
+   "turn": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ],
+   "verb": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "via": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ],
+   "visibility": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ]
+  },
+  "list_report": {
+   "ask": [
+    [
+     "int"
+    ],
+    true
+   ],
+   "outcome": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "stamps": [
+    [
+     "dict"
+    ],
+    false
+   ]
+  },
+  "poll": {
+   "ack": [
+    [
+     "int"
+    ],
+    false
+   ],
+   "max": [
+    [
+     "int"
+    ],
+    false
+   ],
+   "sub": [
+    [
+     "int"
+    ],
+    true
+   ],
+   "wait_ms": [
+    [
+     "int"
+    ],
+    false
+   ]
+  },
+  "publish": {
+   "caused_by": [
+    [
+     "list"
+    ],
+    false
+   ],
+   "kind": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "mentions": [
+    [
+     "list"
+    ],
+    false
+   ],
+   "payload": [
+    [
+     "dict"
+    ],
+    true
+   ],
+   "subject": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ],
+   "visibility": [
+    [
+     "str"
+    ],
+    false
+   ]
+  },
+  "revoke": {
+   "person": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "skill": [
+    [
+     "str"
+    ],
+    true
+   ]
+  },
+  "subscribe": {
+   "from_seq": [
+    [
+     "int"
+    ],
+    false
+   ],
+   "kinds": [
+    [
+     "list"
+    ],
+    false
+   ],
+   "subject": [
+    [
+     "str",
+     "NoneType"
+    ],
+    false
+   ]
+  },
+  "undo": {
+   "actor": [
+    [
+     "str"
+    ],
+    true
+   ],
+   "person": [
+    [
+     "str"
+    ],
+    true
+   ]
+  }
+ },
+ "people": [
+  [
+   3,
+   "member-ova"
+  ],
+  [
+   4,
+   "member-ova"
+  ],
+  [
+   6,
+   "member-ova"
+  ],
+  [
+   7,
+   "member-ova"
+  ],
+  [
+   8,
+   "member-ova"
+  ],
+  [
+   9,
+   "member-ova"
+  ],
+  [
+   10,
+   "member-ova"
+  ],
+  [
+   11,
+   "member-ova"
+  ],
+  [
+   14,
+   "member-ova"
+  ],
+  [
+   15,
+   "door"
+  ],
+  [
+   16,
+   "door"
+  ],
+  [
+   17,
+   "door"
+  ],
+  [
+   19,
+   "panel"
+  ],
+  [
+   20,
+   "panel"
+  ],
+  [
+   21,
+   "member-ova"
+  ],
+  [
+   22,
+   "member-ova"
+  ],
+  [
+   27,
+   "door"
+  ],
+  [
+   29,
+   "member-kip"
+  ]
+ ],
+ "refusals": 1,
+ "replies": [
+  {
+   "id": 0,
+   "ok": true,
+   "result": {
+    "ask": 1,
+    "seq": 1
+   },
+   "v": 1
+  },
+  {
+   "id": 1,
+   "ok": true,
+   "result": {
+    "outcome": "done",
+    "seq": 2
+   },
+   "v": 1
+  },
+  {
+   "id": 2,
+   "ok": true,
+   "result": {
+    "ask": 2,
+    "seq": 3
+   },
+   "v": 1
+  },
+  {
+   "id": 3,
+   "ok": true,
+   "result": {
+    "outcome": "failed",
+    "seq": 4
+   },
+   "v": 1
+  },
+  {
+   "error": {
+    "code": "refused",
+    "reason": "adults_only"
+   },
+   "id": 4,
+   "ok": false,
+   "v": 1
+  },
+  {
+   "id": 5,
+   "ok": true,
+   "result": {
+    "ask": 3,
+    "seq": 6
+   },
+   "v": 1
+  },
+  {
+   "id": 6,
+   "ok": true,
+   "result": {
+    "outcome": "failed",
+    "seq": 7
+   },
+   "v": 1
+  },
+  {
+   "id": 7,
+   "ok": true,
+   "result": {
+    "ask": 4,
+    "seq": 8
+   },
+   "v": 1
+  },
+  {
+   "id": 8,
+   "ok": true,
+   "result": {
+    "outcome": "done",
+    "seq": 9
+   },
+   "v": 1
+  },
+  {
+   "id": 9,
+   "ok": true,
+   "result": {
+    "ask": 5,
+    "seq": 10
+   },
+   "v": 1
+  },
+  {
+   "id": 10,
+   "ok": true,
+   "result": {
+    "outcome": "done",
+    "seq": 11
+   },
+   "v": 1
+  },
+  {
+   "error": {
+    "code": "refused",
+    "reason": "adults_only"
+   },
+   "id": 11,
+   "ok": false,
+   "v": 1
+  },
+  {
+   "id": 12,
+   "ok": true,
+   "result": {
+    "ask": 6,
+    "seq": 13
+   },
+   "v": 1
+  },
+  {
+   "id": 13,
+   "ok": true,
+   "result": {
+    "ask": 7,
+    "seq": 14
+   },
+   "v": 1
+  },
+  {
+   "error": {
+    "code": "bad_request",
+    "reason": "malformed request"
+   },
+   "id": 14,
+   "ok": false,
+   "v": 1
+  },
+  {
+   "error": {
+    "code": "bad_request",
+    "reason": "unknown argument"
+   },
+   "id": 15,
+   "ok": false,
+   "v": 1
+  },
+  {
+   "error": {
+    "code": "bad_request",
+    "reason": "unknown argument"
+   },
+   "id": 16,
+   "ok": false,
+   "v": 1
+  },
+  {
+   "id": 17,
+   "ok": true,
+   "result": {
+    "ask": 8,
+    "seq": 18
+   },
+   "v": 1
+  },
+  {
+   "recovered": 3
+  },
+  {
+   "id": 19,
+   "ok": true,
+   "result": {
+    "ask": 9,
+    "seq": 25
+   },
+   "v": 1
+  },
+  {
+   "id": 20,
+   "ok": true,
+   "result": {
+    "outcome": "done",
+    "seq": 26
+   },
+   "v": 1
+  },
+  {
+   "error": {
+    "code": "bad_request",
+    "reason": "malformed request"
+   },
+   "id": 21,
+   "ok": false,
+   "v": 1
+  },
+  {
+   "forgot": 9
+  },
+  {
+   "id": 23,
+   "ok": true,
+   "result": {
+    "ask": 10,
+    "seq": 29
+   },
+   "v": 1
+  }
+ ]
+}

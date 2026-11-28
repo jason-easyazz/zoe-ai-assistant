@@ -51,4 +51,4 @@ def decide(people: dict, verb: str, actor: str, *, via: str | None = None, owner
     return Decision(False, ADULTS_ONLY)
 
 
-AREA = Area("messages", VERBS, decide, target=None, turn=False)
+AREA = Area("messages", VERBS, decide, target=None, turn=False, guarded=VERBS)      # work nobody started sends nothing

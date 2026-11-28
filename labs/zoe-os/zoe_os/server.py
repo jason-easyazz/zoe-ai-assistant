@@ -283,6 +283,44 @@ class KernelServer:
     def _op_door_report(self, conn: _Conn, a: dict) -> dict:
         return self.kernel.door.report(conn.name, a["ask"], a["outcome"], stamps=a.get("stamps"))
 
+    # ---- the approval-and-outcome record (``confirmations.py``): new ops only, the two above are served as before ----
+    @staticmethod
+    def _told(a: dict) -> dict:
+        """The door's own arguments of an ask, as ``door_ask`` names them."""
+        return {"via": a.get("via"), "target": a.get("target"), "parts": a.get("parts", ()), "owner": a.get("owner"),
+                "visibility": a.get("visibility"), "turn": a.get("turn"), "stamps": a.get("stamps")}
+
+    def _op_door_ask_by(self, conn: _Conn, a: dict) -> dict:
+        return self.kernel.door.ask(conn.name, a["area"], a["verb"], a["person"], started_by=a["started_by"], **self._told(a))
+
+    def _op_door_outcome(self, conn: _Conn, a: dict) -> dict:
+        return self.kernel.door.report(conn.name, a["ask"], a.get("answer"), stamps=a.get("stamps"), sent=a["sent"])
+
+    def _op_confirm_ask(self, conn: _Conn, a: dict) -> dict:
+        return self.kernel.confirmations.ask(
+            conn.name, a["area"], a["verb"], a["person"], surface=a["surface"], args_hash=a["args_hash"], utterance=a["utterance"],
+            question=a["question"], started_by=a["started_by"], **({"ttl_s": a["ttl_s"]} if "ttl_s" in a else {}), **self._told(a))
+
+    def _op_confirm_answer(self, conn: _Conn, a: dict) -> dict:
+        return self.kernel.confirmations.answer(
+            conn.name, a["answer"], a["answer_id"], a["person"], surface=a["surface"], question=a["question"],
+            confirmation=a.get("confirmation"), via=a.get("via"), newest_utterance=a.get("newest_utterance"), stamps=a.get("stamps"))
+
+    def _op_confirm_run(self, conn: _Conn, a: dict) -> dict:
+        return self.kernel.confirmations.run(conn.name, a["confirmation"], a["args_hash"], stamps=a.get("stamps"))
+
+    def _op_confirm_withdraw(self, conn: _Conn, a: dict) -> dict:
+        return self.kernel.confirmations.withdraw(conn.name, a["turn"])
+
+    def _op_confirm_withdraw_pending(self, conn: _Conn, a: dict) -> dict:
+        return self.kernel.confirmations.withdraw_pending(a["person"], a.get("area"))
+
+    def _op_confirm_state(self, conn: _Conn, a: dict) -> dict:
+        return self.kernel.confirmations.state(conn.name, a["confirmation"])
+
+    def _op_target_read(self, conn: _Conn, a: dict) -> dict:
+        return self.kernel.confirmations.read(conn.name, a["area"], a["target"])
+
     def _op_describe(self, conn: _Conn, a: dict) -> dict:
         """The actions this caller's manifest names that declared their arguments: name, doc,
         params. The brain's tool list is derived from this, never written by hand."""

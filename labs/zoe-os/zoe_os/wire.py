@@ -69,6 +69,27 @@ OPS: dict[str, dict[str, tuple[tuple[type, ...], bool]]] = {
                  "visibility": (_OPT_STR, False), "turn": (_OPT_STR, False), "stamps": ((dict,), False)},
     "door_report": {"ask": ((int,), True), "outcome": ((str,), True), "stamps": ((dict,), False)},
 }
+# THE APPROVAL-AND-OUTCOME RECORD (``confirmations.py``, record version ``confirmations.RECORD``). All NEW ops: ``door_ask`` and
+# ``door_report`` above are untouched, so a caller that knows only those is answered exactly as before, and a newer caller
+# that meets an older kernel is refused these cleanly as unknown ops.
+_ID_STR = ((str,), True)
+OPS.update({
+    # ``door_ask`` plus WHO STARTED THE WORK (``door.STARTED_BY``, a closed code)
+    "door_ask_by": {**OPS["door_ask"], "started_by": _ID_STR},
+    # ``door_report`` with the FACT of whether the request left (``sent`` 0 | 1) and the device's answer, if there was one
+    "door_outcome": {"ask": ((int,), True), "sent": ((int,), True), "answer": (_OPT_STR, False), "stamps": ((dict,), False)},
+    "confirm_ask": {**OPS["door_ask"], "turn": _ID_STR, "started_by": _ID_STR, "surface": _ID_STR, "args_hash": _ID_STR,
+                    "utterance": _ID_STR, "question": _ID_STR, "ttl_s": ((int,), False)},
+    "confirm_answer": {"answer": _ID_STR, "answer_id": _ID_STR, "person": _ID_STR, "surface": _ID_STR, "question": _ID_STR,
+                       "confirmation": ((int,), False), "via": (_OPT_STR, False), "newest_utterance": (_OPT_STR, False),
+                       "stamps": ((dict,), False)},
+    "confirm_run": {"confirmation": ((int,), True), "args_hash": _ID_STR, "stamps": ((dict,), False)},
+    "confirm_withdraw": {"turn": _ID_STR},
+    # a person's access was narrowed: their open rows end now (``area``: only that area's)
+    "confirm_withdraw_pending": {"person": _ID_STR, "area": (_OPT_STR, False)},
+    "confirm_state": {"confirmation": ((int,), True)},
+    "target_read": {"area": _ID_STR, "target": _ID_STR},
+})
 
 # error codes (closed)
 REFUSED, BAD_REQUEST, UNAUTHENTICATED, TOO_LARGE, BAD_VERSION, INTERNAL = (

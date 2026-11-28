@@ -152,7 +152,8 @@ class Home:
 
     def __init__(self, levels: Callable[[], dict] = dict) -> None:
         self.levels = levels
-        self.area = Area("home", VERBS, self.decide, target="entity", sees_target=True)
+        self.area = Area("home", VERBS, self.decide, target="entity", sees_target=True, fenced=True, guarded=tuple(
+            v for v in VERBS if v == SET_LEVEL or v.partition(".")[0] in SECURE_CLASSES))    # nobody-started work: never these
 
     def decide(self, people: dict, verb: str, actor: str, **kw) -> Decision:
         return decide(people, verb, actor, levels=self.levels, **kw)
