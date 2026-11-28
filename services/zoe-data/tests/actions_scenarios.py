@@ -79,8 +79,6 @@ HA_ANSWERS = {
     "/switches": {"switches": [{"entity_id": "switch.kettle_plug", "state": "off", "attributes": {"friendly_name": "Kettle plug"}}]},
     "/entities": {"entities": []},
     "/scenes": {"scenes": [{"entity_id": "scene.movie_time", "attributes": {"friendly_name": "Movie time"}}]},
-    # what the scene DOES, read by home_runnables before it runs (main 4523da0b7, #2716): lights only, so anyone may run it
-    "/definitions/scene.movie_time": {"readable": True, "actions": [{"entity_id": "light.kitchen_lamp", "service": "", "state": "on"}]},
 }
 
 

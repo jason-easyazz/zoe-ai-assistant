@@ -205,7 +205,7 @@ def _quieter(action: str, data: Any) -> bool:
     return action == "volume_mute" and isinstance(data, dict) and data.get("is_volume_muted") is True
 
 
-async def home_command(path: str, body: dict, *, full: Any = None) -> tuple[str, str]:
+async def _home_command(path: str, body: dict, *, full: Any = None) -> tuple[str, str]:
     """``(verb, entity id)`` of a bridge command, by what it IS. Never raises. ``full``: ``async () -> bool``, is the caller a
     full adult (asked only for a scene or script; None: nobody is, every scene is read).
 
@@ -259,6 +259,18 @@ async def home_command(path: str, body: dict, *, full: Any = None) -> tuple[str,
     if action in _MEDIA_OFF and kind != "media":
         act = "set"
     return f"{kind}.{act}.{who}", entity
+
+
+async def home_command(path: str, body: dict, *, full: Any = None) -> tuple[str, str]:
+    """``(verb, target)`` of a bridge command (``_home_command``). Whatever the verb, a command on the SCENE path, or one
+    whose target is a scene, a script or an automation, crosses with the closed code ``<domain>.any`` as its target: such an
+    id is the name someone typed for it, and it never reaches the kernel (``_closed``). Never raises."""
+    import home_control
+
+    verb, target = await _home_command(path, body, full=full)
+    if path == home_control.SCENE or DOMAIN_KIND.get(str(target or "").partition(".")[0].strip().lower()) == NAMED_BY_A_PERSON:
+        target = _closed(target)
+    return verb, target
 
 
 # ── the gate both senders use ────────────────────────────────────────────────────────────────────────────────────────────────

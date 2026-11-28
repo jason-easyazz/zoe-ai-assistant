@@ -261,7 +261,7 @@ def test_a_member_taken_off_the_roster_controls_nothing_in_the_house_and_is_not_
     (tmp_path / "control").mkdir()
     k = _off_the_roster(tmp_path / "control", roster=None)
     try:
-        assert _answer(k, "home", verb, VISITOR, target="light.hall_lamp", **owner) == "ok"    # the control: a guest again
+        assert _answer(k, "home", verb, VISITOR, target=aimed, **owner) == "ok"    # the control: a guest again
     finally:
         k.close()
 

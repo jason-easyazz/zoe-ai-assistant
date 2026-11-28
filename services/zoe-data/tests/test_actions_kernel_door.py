@@ -817,7 +817,10 @@ def test_the_adults_only_check_is_asked_by_the_one_sender_before_anything_else_a
                 n = sum(1 for a in ast.walk(fn) if isinstance(a, ast.Await) and re.match(r"(home_opening|_ho)\.refused\(", ast.unparse(a.value)))
                 if n:
                     asked[(rel, fn.name)] = n
-    assert asked == {("home_control.py", "send"): 1, ("smart_home_service.py", "resolve_smart_home"): 2}, asked
+    # ``ask_all`` (several devices of one spoken command, asked about in full before any is sent) runs the same check for each
+    # body first; ``send`` then runs it again for each, so nothing it lets through skips the one in ``send``
+    assert asked == {("home_control.py", "send"): 1, ("home_control.py", "ask_all"): 1,
+                     ("smart_home_service.py", "resolve_smart_home"): 2}, asked
 
 
 @pytest.mark.parametrize("value", [None, "kernel"])
