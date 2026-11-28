@@ -214,6 +214,7 @@ SENDERS = {
     ("greptile_client.py", "_mcp_call"): (1, _ENG),
     ("hindsight_memory.py", "HindsightMemoryClient._request"): (1, _LOCAL),
     ("home_control.py", "send"): (2, _HA),              # the door off: main's send verbatim; the door on: the same send, asked first
+    ("home_runnables.py", "_read"): (1, _HA),           # what a scene or script does, read from the bridge (a read, never a send)
     ("intent_classifier_llm.py", "classify_intent_with_context"): (1, _MODEL),
     ("intent_router.py", "_execute_music_intent_asked"): (4, _MA),
     ("intent_router.py", "_execute_music_intent_asked._log_play_event"): (2, _MA),
