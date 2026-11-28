@@ -266,6 +266,7 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     await os_shadow.forget_for_erase(user_id)
     exp = _explained_for(rid, ref)
     twins = await pa.twins_of(user_id, ref, svc=svc, strict=True)    # a failed lookup stops us BEFORE the forget: retryable
+    twins += await pa.earlier_versions(user_id, ref, svc=svc)         # the versions it replaced go with it (raises: retryable)
     plan = await pa._plan_forget(user_id, [ref.id, *(tw.id for tw in twins)], exp, ref.text or "")   # PARK FIRST (os_shadow.plan_erase)
     if status == "approved":
         if await svc.review(ref.id, decision="reject", actor=user_id, note="forget_memory_space") is None:
@@ -326,6 +327,7 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
     import os_shadow
     await os_shadow.forget_for_erase(owner)
     twins = await pa.twins_of(owner, ref, svc=svc, strict=True)     # a failed lookup stops us BEFORE the forget
+    twins += await pa.earlier_versions(owner, ref, svc=svc)
     plan = await pa._plan_forget(owner, [ref.id, *(tw.id for tw in twins)], _explained_for(rid, ref), ref.text or "")   # PARK FIRST
     gone = []
     for row in (ref, *twins):

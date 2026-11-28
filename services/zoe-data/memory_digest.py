@@ -403,16 +403,18 @@ def _message_owner_users_sql(*, today_only: bool, lookback_hours: int | None = N
         """
 
 def _shared_rules() -> str:
-    """The date-order + no-guessed-roles lines every fact-extraction prompt carries
-    (date_locale.PROMPT_RULE, people_roles.PROMPT_RULES) — one source, so the turn digest,
+    """The date-order + no-guessed-roles + reading-rule lines every fact-extraction prompt carries
+    (date_locale.PROMPT_RULE, people_roles.PROMPT_RULES, memory_extraction_rules.FACT_RULES) — one source, so the turn digest,
     the nightly digest and the idle consolidation cannot drift apart."""
     from date_locale import PROMPT_RULE
+    from memory_extraction_rules import FACT_RULES
     from people_roles import PROMPT_RULES
 
-    return f"{PROMPT_RULE}\n{PROMPT_RULES}\n"
+    return f"{PROMPT_RULE}\n{PROMPT_RULES}\n{FACT_RULES}\n"
 
 
 _SHARED_RULES = _shared_rules()
+from memory_extraction_rules import FEELING_RULES as _FEELING_RULES  # noqa: E402 - beside the shared rules it extends
 
 _EXTRACTION_PROMPT = """\
 You are extracting personal facts from a chat transcript. Only extract facts the user explicitly stated about themselves, their family, preferences, or life. Do NOT infer, assume, or add anything not stated directly.
@@ -468,6 +470,7 @@ Return ONLY a JSON array (or [] if nothing qualifies):
   "significance": integer 1-3  (1=minor, 2=notable, 3=major life moment)
 
 Only include moments with significance >= 2. If nothing qualifies, return [].
+Only a feeling the person said counts. """ + _FEELING_RULES + """
 
 Conversation (user turns only):
 {chat_text}

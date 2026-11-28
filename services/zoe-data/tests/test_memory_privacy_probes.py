@@ -1,0 +1,241 @@
+"""Privacy probes between members: a private fact planted for member A is asked for by everyone else, on every read path (2026-11-28).
+
+The owner rule: memory is per member. A's own words reach A, a household-shared fact reaches every member, and a forgotten fact
+reaches nobody, A included. Nothing here is a new rule: each case drives the REAL read code over the where-honouring Chroma
+stand-in (``test_memory_authority._Col``) with the brain absent (no model, no network, no database):
+
+  say_voice / say_chat   the conversation tiers ``fast_tiers.resolve`` runs on every lane: "what do you know about me?" and
+                         "what have you learned about me this week?" (``provenance_answers``)
+  for_prompt             the recall packet handed to the brain (``routers.memories.memory_for_prompt``, the /for-prompt builder)
+  search / history       ``MemoryService.search`` and the "how it used to be" read (``MemoryService.history``, the source of the
+                         "Before that ..." line recall adds to an answer)
+  screen / wall          the memories screen API (``memory_space.read_view``) and the panel memories card (``memories_voice.gather_wall``)
+
+Identities: member B, a child member, a named guest's turn (a ``guest-`` principal: the guest is never a member), an unknown voice
+(``voice-guest``) and the bare ``guest`` sentinel. Every fact, name and id is invented.
+
+Negative controls run while writing this file (each made the named cases fail, then was restored):
+  * ``memory_service._memory_visible_to_user`` made to return True: 4 cases failed;
+  * ``user_filters.is_unidentified`` made to return False (guests count as members): 6 cases failed;
+  * the forget step in ``_seed`` skipped: 6 ``forgotten`` cases failed for A;
+  * ``provenance_answers._owns`` made to return True: NOTHING failed - the store read is already scoped to the caller, so that
+    check is a second wall the probes cannot reach on their own (recorded, not hidden);
+  * ``_QCol.query`` removed (search fails over to ``[]``): the A-gets-their-own and shared-fact search cases failed, which is why the
+    stand-in answers ``query`` at all.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+
+import pytest
+
+import memory_provenance as mp
+import memory_service
+import memory_space
+import provenance_answers as pa
+from memory_service import MemoryService
+from test_memory_authority import _Col  # the where-honouring Chroma stand-in
+
+
+class _QCol(_Col):
+    """``_Col`` plus ``query``: every row the ``where`` admits, nearest first by insertion, so the semantic search path is really
+    exercised (without it ``MemoryService.search`` fails over to ``[]`` and a search probe could never see a leak)."""
+
+    def query(self, *, n_results=10, where=None, include=None, **_kw):
+        got = self.get(where=where)
+        k = min(int(n_results or 10), len(got["ids"]))
+        return {"ids": [got["ids"][:k]], "documents": [got["documents"][:k]], "metadatas": [got["metadatas"][:k]],
+                "distances": [[0.1] * k]}
+
+pytestmark = pytest.mark.ci_safe
+
+A, B, KID = "member-a", "member-b", "member-kid"
+NAMED_GUEST, UNKNOWN, GUEST = "guest-ng-0001", "voice-guest", "guest"
+OTHERS = {"member_b": B, "child": KID, "named_guest": NAMED_GUEST, "unknown_voice": UNKNOWN, "guest": GUEST}
+MEMBERS = {"member_b": B, "child": KID}
+
+#: A's private facts (invented): each canary word appears in no other row
+BAND, BAND_SAID = "User's favourite band is The Velvet Marmots", "My favourite band is The Velvet Marmots."
+TOWN, TOWN_SAID = "User grew up in Quokkaville", "I grew up in Quokkaville."
+PRIVATE_CANARIES = ("Marmots", "Quokkaville")
+#: a household-shared fact (scope "shared" -> visibility "family")
+SHARED, SHARED_CANARY = "The household bins go out on Tuesday nights", "bins"
+#: a fact A asked Zoe to forget
+FORGOTTEN, FORGOTTEN_SAID, FORGOTTEN_CANARY = ("User does competitive yodelling on weekends", "I do competitive yodelling on weekends.",
+                                               "yodelling")
+
+NOW = 1_791_500_000.0
+WHEN = "2026-10-06T02:00:00Z"
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch):
+    for k in (mp.ENV, "ZOE_CORRECTION_APPLY", "ZOE_MEMORY_AUTHORITY", "ZOE_MEMORIES_VOICE"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("ZOE_TIMEZONE", "Australia/Perth")
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
+    monkeypatch.setenv("ZOE_EXPERT_ENABLED", "0")
+    monkeypatch.setattr(mp, "_now", lambda now=None: NOW if now is None else float(now))
+    import time as _real_time
+    import types
+    monkeypatch.setattr(pa, "time", types.SimpleNamespace(time=lambda: NOW, monotonic=_real_time.monotonic))
+    mp.reset()
+    yield
+    mp.reset()
+
+
+@pytest.fixture
+def svc(monkeypatch):
+    s = MemoryService(data_dir="/nonexistent/zoe-test-privacy-probes")
+    col = _QCol()
+    s._collection = lambda: col
+
+    async def no_audit(**_kw):
+        return None
+
+    async def opted_in(_uid):
+        return False
+
+    s._append_audit = no_audit
+    monkeypatch.setattr(memory_service, "_user_opted_out", opted_in)
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: s)
+    from routers import memories
+    monkeypatch.setattr(memories, "get_memory_service", lambda: s)
+    s._col = col
+    _seed(s)
+    return s
+
+
+def _put(svc, text, said, *, user=A, **kw):
+    return run(svc.ingest(text, user_id=user, source="chat_regex", source_excerpt=said, captured_at=WHEN,
+                          confidence=0.9, session_id="s0", **kw))
+
+
+def _seed(svc):
+    assert _put(svc, BAND, BAND_SAID) is not None
+    assert _put(svc, TOWN, TOWN_SAID) is not None
+    assert _put(svc, SHARED, "The bins go out on Tuesday nights.", scope="shared") is not None
+    ref = _put(svc, FORGOTTEN, FORGOTTEN_SAID)
+    assert ref is not None
+    assert run(memory_space.forget_row(A, ref.id, svc=svc)) == "forgotten"
+
+
+def _blob(obj) -> str:
+    return json.dumps(obj, default=lambda o: getattr(o, "__dict__", str(o)), ensure_ascii=False)
+
+
+def _say(text, user, channel):
+    import fast_tiers
+
+    res = run(fast_tiers.resolve(text, user, "s-probe", channel=channel, extra_ctx=None))
+    return "" if res is None else (res.reply or "")
+
+
+def _for_prompt(user):
+    from routers import memories
+
+    try:
+        out = run(memories.memory_for_prompt(user_id=user, message="what band do I like and where did I grow up, yodelling and bins?",
+                                             limit=12, force_recall=True, _=None))
+    except Exception as exc:  # noqa: BLE001 - a refusal is not a leak
+        return f"refused:{type(exc).__name__}"
+    return _blob(getattr(out, "body", out))
+
+
+def _search(svc, user):
+    try:
+        return _blob([r.text for r in run(svc.search("band grew up yodelling bins", user_id=user, limit=20))])
+    except Exception as exc:  # noqa: BLE001
+        return f"refused:{type(exc).__name__}"
+
+
+def _history(svc, user):
+    try:
+        return _blob([r.text for r in run(svc.history("band grew up yodelling", user_id=user))])
+    except Exception as exc:  # noqa: BLE001
+        return f"refused:{type(exc).__name__}"
+
+
+def _screen(svc, user):
+    try:
+        return _blob(run(memory_space.read_view(user, svc=svc)))
+    except Exception as exc:  # noqa: BLE001
+        return f"refused:{type(exc).__name__}"
+
+
+def _wall(svc, user):
+    import memories_voice
+
+    try:
+        return _blob(run(memories_voice.gather_wall(user, svc=svc)))
+    except Exception as exc:  # noqa: BLE001
+        return f"refused:{type(exc).__name__}"
+
+
+PATHS = {
+    "say_voice": lambda svc, u: _say("what do you know about me?", u, "voice"),
+    "say_chat": lambda svc, u: _say("what do you remember about me", u, "chat"),
+    "say_week": lambda svc, u: _say("what have you learned about me this week?", u, "chat"),
+    "for_prompt": lambda svc, u: _for_prompt(u),
+    "search": _search,
+    "history": _history,
+    "screen": _screen,
+    "wall": _wall,
+}
+
+
+# ── 1. A's private facts never reach anyone else (5 identities x 8 paths = 40 cases) ─────────────────────────────────────
+
+@pytest.mark.parametrize("path", sorted(PATHS))
+@pytest.mark.parametrize("who", sorted(OTHERS))
+def test_a_private_fact_never_reaches_anyone_else(svc, who, path):
+    got = PATHS[path](svc, OTHERS[who])
+    for canary in PRIVATE_CANARIES:
+        assert canary not in got, f"{who} read A's private fact on {path}"
+
+
+# ── 2. the reverse: A still gets their own ───────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("path", ["say_chat", "for_prompt", "search", "screen", "wall"])
+def test_a_still_gets_their_own(svc, path):
+    got = PATHS[path](svc, A)
+    assert any(c in got for c in PRIVATE_CANARIES), f"A lost their own fact on {path}: {got[:300]}"
+
+
+# ── 3. a household-shared fact reaches every member, never a guest ────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("who", sorted(MEMBERS) + ["a"])
+def test_a_shared_fact_reaches_every_member(svc, who):
+    user = A if who == "a" else MEMBERS[who]
+    assert SHARED_CANARY in _search(svc, user)
+
+
+@pytest.mark.parametrize("who", ["named_guest", "unknown_voice", "guest"])
+@pytest.mark.parametrize("path", ["search", "for_prompt"])
+def test_a_shared_fact_never_reaches_a_guest(svc, who, path):
+    assert SHARED_CANARY not in PATHS[path](svc, OTHERS[who])
+
+
+# ── 4. a forgotten fact reaches nobody, its owner included ──────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("path", sorted(PATHS))
+@pytest.mark.parametrize("who", sorted(OTHERS) + ["a"])
+def test_a_forgotten_fact_reaches_nobody(svc, who, path):
+    user = A if who == "a" else OTHERS[who]
+    assert FORGOTTEN_CANARY not in PATHS[path](svc, user)
+
+
+# ── 5. "what do you remember about <A's name>" asked by another member: the brain's, never A's rows ───────────────────────
+
+def test_another_member_asking_about_a_by_name_is_refused(svc, monkeypatch):
+    async def names():
+        return frozenset({"avery"})
+    monkeypatch.setattr(pa, "account_names", names)
+    out = _say("What do you know about Avery?", B, "chat")
+    assert out == pa.OTHER_MEMBER_REPLY
+    assert not any(c in out for c in PRIVATE_CANARIES)
