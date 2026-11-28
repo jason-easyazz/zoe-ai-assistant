@@ -148,6 +148,7 @@ def test_a_tap_is_made_first_and_the_kernel_is_told_afterwards_with_ids_only(api
     monkeypatch.setenv("ZOE_OS_ROUTINES", "kernel")
     monkeypatch.setattr(os_shadow, "OP_TIMEOUT_S", 0.3)
     os_shadow._reset_for_tests()
+    os_shadow.start_doors()                 # as main's lifespan does at start-up: a told change never starts the worker
     user_erase_gate.reset()
     try:
         _member(api, SAM)
