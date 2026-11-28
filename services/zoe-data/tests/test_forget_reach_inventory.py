@@ -276,6 +276,21 @@ def test_reached_stores_name_a_real_eraser_that_the_forget_path_calls():
     assert not problems, problems
 
 
+# where a forget with no name is wired: "forget that", a topic forget, "forget it" / the Memories page, and what they share
+NAMELESS_SITES = (SVC / "intent_router.py", SVC / "forget_topic.py", SVC / "provenance_answers.py",
+                  SVC / "memory_forget_cascade.py", SVC / "memory_service.py")
+
+
+def test_a_store_a_turn_topic_or_row_forget_reaches_names_a_real_eraser_that_such_a_forget_calls():
+    """The ``nameless`` column is checked like the other two. Negative control run 2026-11-29: with ``_DERIVED_N`` naming
+    a function that does not exist the derived stores fail here (red); restored."""
+    named = [s for s in fr.STORES if s.nameless]
+    assert len(named) >= 12
+    problems = [f"{s.key}: {s.nameless}" for s in named
+                if not (fr.function_defined(_module_file(s.nameless.split(".")[0]), s.nameless) and _called_from(s.nameless, NAMELESS_SITES))]
+    assert not problems, problems
+
+
 def test_gap_stores_that_name_an_entity_eraser_really_have_one():
     """A gap may be 'reached by the entity forget only'; the eraser it names must still exist and be called."""
     problems = [f"{s.key}: {s.entity}" for s in fr.STORES if s.status == fr.GAP and s.entity

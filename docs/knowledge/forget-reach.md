@@ -19,14 +19,37 @@ and `services/zoe-data/tests/test_forget_reach_inventory.py` (`ci_safe`) fails w
 - a known gap is missing from [open-problems.md](open-problems.md) (`forget-reach gaps:`), or the ledger lists one that has been closed;
 - the backup scripts no longer match the retention below, or this page is stale (`python3 services/zoe-data/forget_reach.py --write docs/knowledge/forget-reach.md`).
 
-## The two forget paths
+## The three forget paths
 
 | path | trigger | entry point | reaches |
 |---|---|---|---|
 | **member** | admin `POST /api/users/{id}/forget` (right to be forgotten) | `MemoryService.delete_user` | the palace + audit trail (physically erased), exact words, night mind, struggle rows, restraint, reply sources, commitments, pendant recordings/voices/devices, day reviews, the contact model and learned voiceprints, connected accounts with their secrets and sync runs, the member's own email addresses / phone numbers, their calendars and synced events (feed plumbing Stage 0, 2026-11-13; calendar-less local events are an owner decision), and (since A6) the text layer of the local utterance logs |
 | **entity** | "forget Dana" | `intent_router.memory_forget_entity` -> `memory_forget_cascade.cascade_forget` (+ `forget_redact.on_forget`) | the same stores by name, plus the derived rows (portrait, card, loops, candidates, people + edges, attendees), the verbatim transcript (redacted in place), the contact model, and the local text logs (cascade step `text_logs`) |
+| **turn / topic / row** | "forget that" (the previous turn), "forget what I said about ..." (a topic), "forget it" after an explanation, the Memories-page forget | `intent_router._execute_forget_last`, `forget_topic.execute`, `provenance_answers.forget_it`, `memory_space.forget_row` -> the shared word erasers + `memory_forget_cascade.forget_derived` | the palace rows written from those words (and the per-person lines written beside them, by memory id), the exact-words index, the saved transcript turn AND Zoe's reply to it (flagged off the record, by row id when the turn's save is known), conversation notes, the value registry, the night mind's notes of those words, and Zoe's derived copies: the member's portrait, model card and now card are deleted whole (rebuilt from what remains), and open loops, queued proactive lines and commitments that restate the words are removed |
 
-A store can be reached by one path and not the other; that asymmetry is what `status: gap` records.
+A store can be reached by one path and not another; that asymmetry is what `status: gap` records, and the table's "erased by"
+column names each path separately (`member:` / `entity:` / `turn/topic/row:` - a store with no `turn/topic/row:` entry is not
+reached by that path).
+
+**A turn / topic / row forget has no name, so it writes no ledger entry and nothing can wall a derived copy at serve time: the copy
+itself has to go.** What that means in practice:
+
+- Derived summaries are deleted, not edited: absent until the next rebuild, never stale.
+- Derived lines are matched by WORDS (`memory_forget_cascade.WordsPattern`: the forgotten words sit in the line, or most of the
+  line's content words are theirs; a topic forget also takes any line holding the whole topic). A loose paraphrase that shares
+  few words is not matched - there is no provenance link from a derived line back to its turn.
+- It is resumable: a half that fails leaves a marker with no name and no words (`summaries_any` / `derived_words`) and the forget
+  is not reported as done; the next healthy `retry_pending` deletes the summaries, or - because the words were never stored -
+  over-forgets the member's open loops, queued lines and commitments (the safe error).
+- A retracted turn's late capture writes nothing to the people graph or its satellite tables (`person_extractor._retracted`).
+- Not reached by this path, by class: people-graph rows and free text about a person that already existed, pendant recordings and
+  their day review, the private review / extract files and local text logs, the brain's own on-disk stores, exports and backups.
+  The brain's SESSION copy is rotated on every forget entry point (`forget_session`).
+
+**Who may lift a forget (`ZOE_FORGET_RETEACH_VERIFIED`, default OFF).** A forgotten name is released only by the person's own
+explicit re-teach. Off = today's rule: any speaker the lane did not refuse, so a turn from the shared panel with NO speaker verdict
+releases it. On: only a verified voice (`speaker_verified is True`) or a signed-in member off the panel
+(`memory_forgotten.release_unproven`); the voice lane's 300 s tombstone clear follows the same rule. Turning it on is an owner decision.
 
 ## Local utterance-text logs (A6)
 
@@ -142,18 +165,18 @@ Generated from `forget_reach.py`; do not edit by hand.
 
 | store | kind | holds | status | erased by | note |
 |---|---|---|---|---|---|
-| `exact_turns` | pg_table | words | reached | member: `exact_words.delete_user` / entity: `exact_words.erase_entity` | - |
-| `night_observations` | pg_table | words | reached | member: `night_mind.delete_user` / entity: `night_mind.erase_entity` | - |
-| `night_threads` | pg_table | words | reached | member: `night_mind.delete_user` / entity: `night_mind.erase_entity` | - |
+| `exact_turns` | pg_table | words | reached | member: `exact_words.delete_user` / entity: `exact_words.erase_entity` / turn/topic/row: `exact_words.erase_text` | - |
+| `night_observations` | pg_table | words | reached | member: `night_mind.delete_user` / entity: `night_mind.erase_entity` / turn/topic/row: `night_mind.erase_words` | - |
+| `night_threads` | pg_table | words | reached | member: `night_mind.delete_user` / entity: `night_mind.erase_entity` / turn/topic/row: `night_mind.erase_words` | - |
 | `night_runs` | pg_table | metadata | reached | member: `night_mind.delete_user` | - |
-| `now_cards` | pg_table | derived | reached | member: `now_card.forget_user` / entity: `now_card.erase_entity` | - |
+| `now_cards` | pg_table | derived | reached | member: `now_card.forget_user` / entity: `now_card.erase_entity` / turn/topic/row: `memory_forget_cascade.forget_derived` | - |
 | `struggle_events` | pg_table | derived | reached | member: `struggle_detector.delete_user` / entity: `struggle_detector.erase_entity` | - |
 | `struggle_proposal_events` | pg_table | derived | reached | member: `struggle_detector.delete_user` / entity: `struggle_detector.erase_entity` | - |
 | `turn_outcomes` | pg_table | derived | reached | member: `struggle_detector.delete_user` / entity: `struggle_detector.erase_entity` | - |
 | `restraint_mutes` | pg_table | derived | reached | member: `restraint.erase_user` / entity: `restraint.erase_entity` | - |
 | `restraint_classes` | pg_table | derived | reached | member: `restraint.erase_user` / entity: `restraint.erase_entity` | - |
 | `reply_sources` | pg_table | derived | reached | member: `reply_ledger.forget_user` | - |
-| `commitments` | pg_table | words | reached | member: `commitments.forget_user` / entity: `commitments.erase_entity` | - |
+| `commitments` | pg_table | words | reached | member: `commitments.forget_user` / entity: `commitments.erase_entity` / turn/topic/row: `memory_forget_cascade.forget_derived` | - |
 | `omi_recordings` | pg_table | words | reached | member: `omi_recordings.forget_user` / entity: `omi_recordings.erase_entity` | - |
 | `omi_segments` | pg_table | words | reached | member: `omi_recordings.forget_user` / entity: `omi_recordings.erase_entity` | - |
 | `omi_segment_embeddings` | pg_table | biometric | reached | member: `omi_recordings.forget_user` | - |
@@ -167,12 +190,12 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `omi_device_health` | pg_table | metadata | reached | member: `omi_recordings.forget_user` | - |
 | `omi_day_reviews` | pg_table | words | reached | member: `omi_day_review.forget_user` / entity: `omi_day_review.erase_entity` | - |
 | `omi_day_candidates` | pg_table | words | reached | member: `omi_day_review.forget_user` / entity: `omi_day_review.erase_entity` | - |
-| `conversation_notes` | pg_table | words | reached | member: `conversation_notes.forget_user` / entity: `conversation_notes.erase_entity` | - |
+| `conversation_notes` | pg_table | words | reached | member: `conversation_notes.forget_user` / entity: `conversation_notes.erase_entity` / turn/topic/row: `conversation_notes.erase_for_text` | - |
 | `routines` | pg_table | words | reached | member: `routines_store.forget_user` / entity: `routines_store.erase_entity` | - |
 | `routine_steps` | pg_table | words | reached | member: `routines_store.forget_user` / entity: `routines_store.erase_entity` | - |
 | `routine_days` | pg_table | metadata | reached | member: `routines_store.forget_user` | - |
 | `routine_day_steps` | pg_table | words | reached | member: `routines_store.forget_user` / entity: `routines_store.erase_entity` | - |
-| `memory_value_registry` | pg_table | words | reached | member: `memory_value_registry.forget_user` / entity: `memory_value_registry.erase_entity` | - |
+| `memory_value_registry` | pg_table | words | reached | member: `memory_value_registry.forget_user` / entity: `memory_value_registry.erase_entity` / turn/topic/row: `memory_value_registry.erase_for_turn` | - |
 | `contact_fields` | pg_table | words | reached | member: `contacts_store.forget_user` / entity: `contacts_store.forget_entity` | - |
 | `contact_sources` | pg_table | metadata | reached | member: `contacts_store.forget_user` / entity: `contacts_store.forget_entity` | - |
 | `source_contacts` | pg_table | words | reached | member: `contacts_store.forget_user` / entity: `contacts_store.forget_entity` | - |
@@ -184,32 +207,32 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `panel_voice_clusters` | pg_table | biometric | gap | - | Passive named guests (0073): unknown panel voices held for the household owner. Erased by expiry (14 days, hourly sweep), by naming (the voice becomes a guest's print), and by the owner's DELETE /api/voice/unknown-voices; a member erase does not reach them and they hold no name an entity forget could match. Never in the dumps (BIOMETRIC_TABLES). |
 | `panel_voice_samples` | pg_table | biometric | gap | - | The embeddings behind panel_voice_clusters (never audio), erased with their voice. Never in the dumps (BIOMETRIC_TABLES). |
 | `learned_voiceprints_0071` | pg_table | metadata | out_of_scope | - | Not a store: the SQLite-only (lab / unit test) rebuild table of migration 0071, renamed to learned_voiceprints inside the same migration; it never exists on the Postgres box the dumps read. |
-| `user_portraits` | pg_table | derived | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` | - |
-| `user_model_cards` | pg_table | derived | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` | - |
-| `open_loops` | pg_table | words | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` | - |
-| `proactive_candidates` | pg_table | derived | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` | - |
+| `user_portraits` | pg_table | derived | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` / turn/topic/row: `memory_forget_cascade.forget_derived` | - |
+| `user_model_cards` | pg_table | derived | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` / turn/topic/row: `memory_forget_cascade.forget_derived` | - |
+| `open_loops` | pg_table | words | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` / turn/topic/row: `memory_forget_cascade.forget_derived` | - |
+| `proactive_candidates` | pg_table | derived | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` / turn/topic/row: `memory_forget_cascade.forget_derived` | - |
 | `people` | pg_table | words | gap | entity: `memory_forget_cascade._run` | Entity forget soft-deletes the person row (kept with deleted=1); delete_user does not touch people. |
 | `person_relationships` | pg_table | derived | gap | entity: `memory_forget_cascade._run` | Entity forget closes the edges (valid_to); delete_user does not. |
 | `event_attendees` | pg_table | words | gap | member: `calendar_forget.forget_user` / entity: `memory_forget_cascade._run` | Entity forget anonymises the attendee row; delete_user removes the attendees of the member's synced and in-calendar events (calendar_forget.forget_user), not of their calendar-less local events (owner decision: household-visible items). |
 | `events` | pg_table | words | gap | member: `calendar_forget.forget_user` / entity: `memory_forget_cascade._run` | delete_user removes the member's synced events and every event in their calendars (calendar_forget.forget_user); their calendar-less local events (household-visible by default) stay until the owner decides delete vs keep for the household. The entity forget scrubs only legacy metadata.attendees. |
 | `memory_forgotten` | pg_table | metadata | out_of_scope | - | The forget LEDGER itself: salted hashes, no names, plus one erase WATERMARK per erased member (erase_watermark: an id and a time). It must survive a forget to keep the forget enforced. |
-| `chat_sessions` | pg_table | words | gap | entity: `forget_redact.on_forget` | Entity forget redacts titles in place (forget_redact.on_forget); delete_user does not delete sessions. |
-| `chat_messages` | pg_table | words | gap | entity: `forget_redact.on_forget` | Entity forget redacts the span in place (forget_redact.on_forget); delete_user does not delete messages (owner decision pending), but every background transcript miner skips the member's turns at or before their erase watermark (erase_watermark.keep_after). |
+| `chat_sessions` | pg_table | words | gap | entity: `forget_redact.on_forget` | Entity forget redacts titles in place (forget_redact.on_forget); delete_user does not delete sessions. A title is made from the person's own words and a turn / topic / row forget does not reach it. |
+| `chat_messages` | pg_table | words | gap | entity: `forget_redact.on_forget` / turn/topic/row: `exact_words.forget_transcript` | Entity forget redacts the span in place (forget_redact.on_forget); delete_user does not delete messages (owner decision pending), but every background transcript miner skips the member's turns at or before their erase watermark (erase_watermark.keep_after). |
 | `chat_feedback` | pg_table | words | gap | - | Holds a corrected_response (words); neither path reaches it. |
 | `background_tasks` | pg_table | words | gap | - | Holds the task text and its result; neither path reaches it. |
-| `pending_suggestions` | pg_table | words | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` | - |
+| `pending_suggestions` | pg_table | words | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` / turn/topic/row: `forget_topic._withdraw_offers` | - |
 | `notes` | pg_table | words | gap | - | Member-owned product data; the member edits and deletes it in the app. Not erased by delete_user. Holds free text. |
 | `journal_entries` | pg_table | words | gap | - | Member-owned product data; the member edits and deletes it in the app. Not erased by delete_user. Holds free text. |
 | `lists` | pg_table | words | gap | - | Member-owned product data; the member edits and deletes it in the app. Not erased by delete_user. List items name people and places. |
 | `list_items` | pg_table | words | gap | - | Member-owned product data; the member edits and deletes it in the app. Not erased by delete_user. The items themselves; the household shopping list etc. |
 | `people_field_values` | pg_table | words | gap | - | Per-person custom field values (routers/people.py); the entity cascade soft-deletes the person row only. |
-| `chat_ag_ui_runs` | pg_table | words | gap | - | Persisted AG-UI event streams of a chat run (the reply text); neither path reaches them. |
+| `chat_ag_ui_runs` | pg_table | words | gap | - | Persisted AG-UI event streams of a chat run: the person's REQUEST words and the reply text; no forget path reaches them. |
 | `reminders` | pg_table | words | gap | - | Member-owned product data; the member edits and deletes it in the app. Not erased by delete_user. |
 | `transactions` | pg_table | words | gap | - | Member-owned product data; the member edits and deletes it in the app. Not erased by delete_user. Descriptions can name people. |
-| `person_activities` | pg_table | words | gap | - | Per-person activity text; not reached by the entity cascade (only the people row is). |
-| `person_bucket_list` | pg_table | words | gap | - | Per-person text; not reached by the entity cascade. |
-| `person_gift_ideas` | pg_table | words | gap | - | Per-person text; not reached by the entity cascade. |
-| `person_important_dates` | pg_table | metadata | gap | - | Dates and labels for a person; not reached by the entity cascade. |
+| `person_activities` | pg_table | words | gap | turn/topic/row: `person_extractor.erase_for_rows` | Per-person activity text; not reached by the entity cascade (only the people row is). A row forget takes the lines written beside the forgotten row. |
+| `person_bucket_list` | pg_table | words | gap | turn/topic/row: `person_extractor.erase_for_rows` | Per-person text; not reached by the entity cascade. |
+| `person_gift_ideas` | pg_table | words | gap | turn/topic/row: `person_extractor.erase_for_rows` | Per-person text; not reached by the entity cascade. |
+| `person_important_dates` | pg_table | metadata | gap | turn/topic/row: `person_extractor.erase_for_rows` | Dates and labels for a person; not reached by the entity cascade. |
 | `calendars` | pg_table | words | reached | member: `calendar_forget.forget_user` | - |
 | `connected_accounts` | pg_table | metadata | reached | member: `connected_accounts.forget_user` | - |
 | `sync_runs` | pg_table | metadata | reached | member: `connected_accounts.forget_user` | - |
