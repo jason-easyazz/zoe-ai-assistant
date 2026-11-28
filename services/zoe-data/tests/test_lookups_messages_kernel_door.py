@@ -808,3 +808,99 @@ async def test_a_place_search_is_its_signed_in_callers_lookup(door, monkeypatch)
     with pytest.raises(lookup_door.LookupRefused):
         await weather.search_locations(query="womble town", limit=3, user={"user_id": STRANGER})
     assert seen == [STRANGER]
+
+
+# ---- round 5 (#2710) -------------------------------------------------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["get_current_weather", "get_forecast"])
+async def test_the_signed_in_weather_routes_are_their_callers_lookup(door, monkeypatch, route):
+    """The current reading and the forecast took the signed-in caller and noted nobody, so the lookup was automatic to the
+    door: someone known to be off the roster could send it, and it was never recorded. Each notes its caller as its first
+    statement, as the place search does. Control run: with ``panel_principal._note_actor(user)`` dropped from either route
+    nobody is acting when its lookup is checked."""
+    from routers import weather
+
+    seen = _noting(monkeypatch)
+
+    class Db:
+        async def execute(self, *a, **k):
+            class Cur:
+                async def fetchone(self):
+                    return None
+            return Cur()
+
+    async def nowhere(db):
+        return {"lat": -1.0, "lon": 1.0, "city": "Wombleton", "country": "ZZ"}
+
+    monkeypatch.setattr(weather, "_get_system_default_location", nowhere)
+    monkeypatch.setattr(weather, "_cache_get", lambda *a, **k: None)
+    with pytest.raises(lookup_door.LookupRefused):
+        await getattr(weather, route)(user={"user_id": STRANGER}, db=Db())
+    assert seen == [STRANGER]
+
+
+@pytest.mark.asyncio
+async def test_the_brains_web_search_is_the_turns_members_lookup(door, monkeypatch):
+    """``POST /api/system/web-search`` took only a query, so the brain's web_search tool was automatic to the door: no refusal
+    for someone off the roster, no record. The tool sends the turn's member (when it knows one) and the endpoint notes them
+    BEFORE the thread hop, so the lookup on that thread is theirs. No id sent = nobody noted, as before.
+    Control run: with the ``_note_actor`` call dropped from ``routers/system.web_search`` the thread sees nobody acting."""
+    from routers import system
+
+    seen: list = []
+
+    def lookup(query, *a, **k):
+        seen.append((kernel_door.acting() or (None,))[0])
+        return system.WebFallbackOutcome(system.WEB_LOOKUP_ERROR, "none", [], "stub")
+
+    monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "1")
+    monkeypatch.setattr(system, "fetch_web_fallback", lookup)
+    await system.web_search(system._WebSearchBody(query="womble prices today", user_id=ANN), None)
+    kernel_door._ACTOR.set(None)
+    await system.web_search(system._WebSearchBody(query="womble prices today"), None)
+    assert seen == [ANN, None]
+    tool = (SVC.parents[1] / "labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts").read_text("utf-8")
+    assert "{ query, max_results: 5, user_id: actingUserId(signal) }" in tool
+
+
+def test_a_member_the_roster_does_not_name_yet_has_it_rewritten_by_their_first_lookup(door, monkeypatch):
+    """REAL (found by the switch-on rehearsal): the lookups door refused a caller the roster in memory does not name and
+    never asked for the roster to be rewritten from the accounts, so a member whose account was made after zoe-data read
+    its roster was refused every lookup until a restart (or until they used another area). The refusal now also asks for
+    the rewrite, with the helper every asked-first area uses; once the roster names them they are not refused. ``check``
+    never waits, so that first lookup is still refused. Control run: with the ``_roster_wanted`` call dropped from
+    ``lookup_door.check`` nothing asks for a rewrite and the first assertion fails."""
+    wanted: list = []
+    os_shadow.roster()
+    monkeypatch.setattr(os_shadow, "_roster_wanted", lambda members: wanted.append(tuple(members)))
+    kernel_door.note_actor("member-new")
+    with pytest.raises(lookup_door.LookupRefused):
+        lookup_door.check(lookup_door.WEATHER)
+    assert wanted == [("member-new",)]
+    monkeypatch.setattr(os_shadow, "_roster_seen", lambda: frozenset({ANN, "member-new"}))
+    lookup_door.check(lookup_door.WEATHER)                                              # named now: not refused
+    kernel_door.note_actor(ANN)
+    lookup_door.check(lookup_door.WEATHER)
+    assert wanted == [("member-new",)]                                                  # a member the roster names asks for nothing
+
+
+@pytest.mark.asyncio
+async def test_an_intercom_send_that_could_not_be_queued_is_reported_failed(door, house, monkeypatch):  # noqa: F811
+    """``intercom.handle`` asked, then queued; when the queue write (or its commit) raised, the allowed ask was never
+    reported and stayed open in the kernel. It is closed ``failed``. Control run: with the ``except BaseException`` clause
+    dropped from ``intercom.handle`` no report is made and this fails."""
+    import voice_announce
+
+    async def breaks(*a, **k):
+        raise RuntimeError("the queue is down")
+
+    monkeypatch.setattr(voice_announce, "enqueue_announcement", breaks)
+    try:
+        await _say("tell the kitchen dinner's ready")
+    except Exception:  # noqa: BLE001 - how the caller handles the failure is not this test's subject
+        pass
+    _asks(door, 1)
+    end = time.monotonic() + 2.0
+    while time.monotonic() < end and not door.ops("door_report"):
+        time.sleep(0.01)
+    assert [r["outcome"] for r in door.ops("door_report")] == ["failed"]

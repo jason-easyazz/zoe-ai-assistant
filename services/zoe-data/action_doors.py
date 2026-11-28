@@ -20,6 +20,9 @@ THREE KINDS OF COMMAND, by the closed verb it maps to (never by a device's or a 
   * the rest  asked first; a refusal is final; kernel down or slow = the command proceeds, logged ``not_checked``.
 
 Only ids and closed codes cross: the verb, the acting member's id (or the panel), the speaker's or entity's id. Never a name.
+A SCENE's id (and a script's, an automation's) IS its name as someone in the house typed it (``scene.<the name>``), so it never
+crosses: the target of that class is the closed code ``<domain>.any`` (``NAMED_BY_A_PERSON``). The record says who ran a
+scene, not which.
 """
 from __future__ import annotations
 
@@ -98,6 +101,7 @@ _ACT_OF = {"turn_on": "on", "on": "on", "media_play": "on", "turn_off": "off", "
            "close_valve": "close", "alarm_arm_away": "close", "alarm_arm_home": "close", "alarm_arm_night": "close"}
 _MEDIA_OFF = ("media_pause", "media_stop")                 # "off" for a media player only; for any other class: ``set``
 HOME_QUIET = ("light.off", "media.off")
+NAMED_BY_A_PERSON = "scene"                               # the class whose ids are a person's words: never the kernel's target
 SECURE_CLASSES = ("lock", "cover")
 
 
@@ -110,7 +114,7 @@ def home_verb(path: str, body: dict) -> tuple[str, str]:
     import home_control
 
     if path == home_control.SCENE:
-        return "scene.on", str(body.get("scene_id") or "")
+        return "scene.on", _closed("scene")
     entity = str(body.get("entity_id") or "")
     cls = _class_of(entity)
     data = body.get("data")
@@ -122,7 +126,13 @@ def home_verb(path: str, body: dict) -> tuple[str, str]:
     act = _ACT_OF.get(action, "set")
     if action in _MEDIA_OFF and cls != "media":
         act = "set"
-    return f"{cls}.{act}", entity
+    return f"{cls}.{act}", _closed(entity) if cls == NAMED_BY_A_PERSON else entity
+
+
+def _closed(entity_id: str) -> str:
+    """The target sent for a scene, a script or an automation: its domain and a closed word, nothing of its id."""
+    domain = entity_id.partition(".")[0].strip().lower()
+    return f"{domain if _CLASS_OF.get(domain) == NAMED_BY_A_PERSON else 'scene'}.any"
 
 
 def _class_of(entity_id: str) -> str:
