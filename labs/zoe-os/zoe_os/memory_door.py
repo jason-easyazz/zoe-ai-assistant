@@ -1,8 +1,10 @@
 """The memory area of the door: the permission table for a change a MEMBER asks for to a memory row (a fact Zoe keeps about
 them). The mechanism (what is recorded, ids only, the order against a forget, ask and report) is ``door.py`` and is shared with
 every other area. NOTHING here holds a memory: no text, no name, no excerpt, no tag and no reason ever reaches this process.
-The target is the row's id (production's ids are already hashes) and the rest is who asked, whose row it is, and whether the
-house shares it.
+The target is the row's id and the rest is who asked, whose row it is, and whether the house shares it. A row id is exactly
+what production's one minter makes (``memory_service._memory_id``: ``zoe_<owner id>_<24 lowercase hex>``) for the OWNER the
+ask names (``is_row_id``); anything else (a word, a phrase, another member's row id) is dropped by the door before the ask is
+decided or recorded, so the act is recorded without a target and no caller text can reach a receipt or a refusal.
 
 A row belongs to the member it is about (``owner``: production's ``user_id`` on the row). ``visibility`` ``household`` means
 the whole house sees it (production's ``family``); anything else is private to its owner.
@@ -32,6 +34,8 @@ its author (``owner``) or an adult may correct or approve it (anyone else ``adul
 decided here.
 """
 from __future__ import annotations
+
+import re
 
 from .capability import ADULT
 from .door import ADULTS_ONLY, HOUSEHOLD, NOT_OWNER, PANEL, PRIVATE, UNKNOWN_PERSON, Area
@@ -63,4 +67,9 @@ def decide(people: dict, verb: str, actor: str, *, via: str | None = None, owner
     return Decision(True)                                         # a household row: anyone in the house
 
 
-AREA = Area("memory", VERBS, decide, target="memory")
+def is_row_id(target: str, owner: str | None) -> bool:
+    """Is ``target`` a memory row id of ``owner`` as production mints it (``zoe_<owner>_<sha256[:24]>``)? No owner: never."""
+    return owner is not None and re.fullmatch(rf"zoe_{re.escape(owner)}_[0-9a-f]{{24}}", target) is not None
+
+
+AREA = Area("memory", VERBS, decide, target="memory", target_shape=is_row_id)

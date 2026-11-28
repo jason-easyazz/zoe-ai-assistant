@@ -58,6 +58,7 @@ def door(monkeypatch):
         monkeypatch.delenv(other, raising=False)
     monkeypatch.setattr(os_shadow, "OP_TIMEOUT_S", 0.3)
     os_shadow._reset_for_tests()
+    os_shadow.start_doors()                 # as main's lifespan does at start-up: a told change never starts the worker
     user_erase_gate.reset()
     k.state = state
     yield k
@@ -707,3 +708,33 @@ async def test_a_person_approving_a_relationship_dispute_asks_the_contacts_door_
     assert len(applied) == 2                                                      # refused: nothing applied
     source = (Path(__file__).resolve().parents[1] / "memory_service.py").read_text("utf-8")
     assert "self._apply_edge_dispute(user_id, current.metadata, disputed, acting=acting," in source
+
+
+@pytest.mark.asyncio
+async def test_edge_dispute_does_not_ask_contacts_door_with_memory_flag_off(door, monkeypatch):
+    """With ``ZOE_OS_MEMORY`` off a member's approval of an ``edge:`` dispute behaves as on main: the contacts door is not
+    asked (no ask, no latency, no refusal path) even though ``ZOE_OS_PEOPLE=kernel``; the edge is applied.
+    Control run: change ``_memory_door.on(acting)`` in ``MemoryService._apply_edge_dispute`` back to an
+    ``isinstance(acting, memory_actor.Member)`` test and the refusing door below blocks the edge, so this fails."""
+    import contextlib
+
+    import db_pool
+    import person_extractor
+
+    async def apply(db, user_id, edge_id, **kw):
+        return "edge-demo-new"
+
+    @contextlib.asynccontextmanager
+    async def handle():
+        yield object()
+
+    monkeypatch.setenv("ZOE_OS_PEOPLE", "kernel")
+    monkeypatch.delenv("ZOE_OS_MEMORY", raising=False)
+    monkeypatch.setattr(person_extractor, "apply_edge_dispute", apply)
+    monkeypatch.setattr(db_pool, "get_db_ctx", handle)
+    w = scenarios.World()
+    meta = {"edge_new_rel": "sibling", "edge_person_a_id": "p-demo-0001", "edge_person_b_id": "p-demo-0002"}
+    door.door = "refuse:not_owner"
+    out = await w.svc._apply_edge_dispute(ANN, meta, "edge:e-demo-0001", acting=memory_actor.member(BEN), stamps_at=None)
+    assert out == "edge-demo-new"
+    assert _asks(door, "contact.edit") == []
