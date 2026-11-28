@@ -255,6 +255,7 @@ _ENTRIES = (
     _f('ZOE_DAY_REVIEW_RAISE_SNOOZE_DAYS', 'int', 3, doc='docs/knowledge/day-review-raise.md'),
     _f('ZOE_DB_ACQUIRE_TIMEOUT_S', 'str', '', doc='services/zoe-data/AGENTS.md'),
     _f('ZOE_DB_CONTAINER', 'str', 'zoe-database'),
+    _f('ZOE_DECLINE_LADDER', 'str', 'off', allowed=('off', 'on'), doc='services/zoe-data/AGENTS.md', note='flag-dark: unset = off; needs ZOE_OUTCOME_EDGES=on'),
     _f('ZOE_DEFAULT_MEDIA_PLAYER', 'str', 'media_player.all', doc='docs/knowledge/feature-audit-2026-09-25.md'),
     _f('ZOE_DELIVERY_LEDGER', 'str', 'shadow', allowed=('off', 'shadow', 'on'), doc='docs/knowledge/synthetic-users-and-proactive-recipients.md', note='live: unset (code default in force)'),
     _f('ZOE_DEPLOY_STATE_DIR', 'str', ''),

@@ -307,10 +307,15 @@ async def _due_today(db, uid: str, now: datetime) -> list[Due]:
 
 
 async def _prior(db, uid: str, now: datetime) -> dict[str, tuple[int, int]]:
+    from proactive import decline_ladder
+
     since = _day(now - timedelta(days=LOOKBACK_DAYS))
+    # Silence is never feedback (ZOE_DECLINE_LADDER=on): an unanswered delivery ("ignored": no turn, or a turn about something
+    # else) no longer lowers the item. Off: exactly as before (x0.85 per ignore).
+    counted = "('dismissed')" if decline_ladder.enabled() else "('dismissed', 'ignored')"
     async with db.execute(
         "SELECT item_id, outcome, COUNT(*) FROM proactive_outcome_edges WHERE user_id = ? "
-        "AND touch_point IN ('raise', 'pull') AND outcome IN ('dismissed', 'ignored') AND local_day >= ? "
+        f"AND touch_point IN ('raise', 'pull') AND outcome IN {counted} AND local_day >= ? "
         "GROUP BY item_id, outcome", (uid, since)) as cur:
         rows = await cur.fetchall()
     out: dict[str, tuple[int, int]] = {}
