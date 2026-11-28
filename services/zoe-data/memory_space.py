@@ -157,17 +157,17 @@ _CHAT_WRITERS = frozenset({"chat", "chat_regex", "chat_regex_fallback", "convers
 
 
 def stored_class(meta: Optional[dict]) -> str:
-    """The authority class the row has STORED (``authority_class``, else the stored three-way ``authority``), or "" when none is
-    stored or it is not a known class. Never inferred from the writer, the origin or the text (``memory_authority.row_class``'s
-    legacy fallback is deliberately NOT used here: a page saying how sure Zoe is must not be more certain than the row). Pure."""
+    """The authority class the row has STORED (``authority_class``, else - only when NO class is stored - the stored three-way
+    ``authority``), or "" when none is stored or it is not a known class. Never inferred from the writer, the origin, the text or
+    the ``authority_basis`` (``memory_authority.row_class``'s basis promotion and legacy fallback are deliberately NOT used here: a
+    page saying how sure Zoe is must not be more certain than the stored class). A stored class this code does not know is ""
+    (the weakest stage), never a fall-back to ``authority``. Pure."""
     import memory_authority as auth
 
     meta = meta or {}
     c = str(meta.get("authority_class") or "").strip()
-    if c in auth.RANK:
-        if c == auth.USER_STATED_DERIVED and str(meta.get("authority_basis") or "") in auth.PROMOTED_BASES:
-            return auth.USER_STATED   # stored basis: the owner's own turn entailed it verbatim (row_class's same stored rule)
-        return c
+    if c:
+        return c if c in auth.RANK else ""
     a = str(meta.get("authority") or "").strip()
     return {auth.USER_STATED: auth.USER_STATED, auth.USER_CONFIRMED: auth.USER_CONFIRMED}.get(a, "")
 
@@ -455,26 +455,45 @@ async def curated_locked(user_id: str, meta: Optional[dict]) -> bool:
     return not adult
 
 
-#: how far a supersede chain is walked (a fact corrected more often than this is still bounded)
+#: how far ``_head_is_live`` follows a let-go row's successors before it hides the row (a display check: fail closed = not shown)
 CHAIN_MAX = 64
+#: a forget's history walk that finds more rows than this is REFUSED (:class:`ChainIncomplete`), never cut short: a safety bound
+#: far above any real correction history, so a corrupt store cannot make a forget run without end
+CHAIN_WALK_LIMIT = 10_000
+
+
+class ChainIncomplete(RuntimeError):
+    """The whole history of a row could not be read, so the forget did not start (nothing was changed). Calling again retries."""
 
 
 async def chain_of(user_id: str, ref: Any, *, svc: Any) -> list:
     """Every OTHER row of ``user_id`` in ``ref``'s history - the earlier versions a correction kept (``superseded_by_id`` forward,
     ``supersedes_id`` back), any later version, and the duplicates consolidation archived into it (``duplicate_of``) - whatever
     their status. A forget must take them all: forgotten means forever, and a corrected fact's old value is the same fact. Own rows
-    only. RAISES when the store cannot be read (``strict``): a forget never goes ahead on "could not look" read as "no history"."""
+    only.
+
+    COMPLETE or it RAISES (:class:`ChainIncomplete`): the retired rows come from the store's UNBOUNDED strict listing
+    (``list_all_by_status_strict``: every superseded and archived row, not the newest page), the walk has no depth limit (a cycle
+    ends it because no row is visited twice), and a store without that listing, a failed or timed-out read, or a history larger
+    than :data:`CHAIN_WALK_LIMIT` raises BEFORE the caller changes anything - a forget never takes part of a history and says it
+    took it all."""
+    lister = getattr(svc, "list_all_by_status_strict", None)
+    if lister is None:
+        raise ChainIncomplete("this memory store cannot list every earlier version, so the forget did not start")
     by_successor: dict = {}
     for status, key in (("superseded", "superseded_by_id"), ("archived", "duplicate_of")):
-        listing = await asyncio.wait_for(
-            svc.list_by_status(user_id=user_id, status=status, limit=pa.SCAN_LIMIT, strict=True), pa.READ_BUDGET_S)
+        try:
+            listing = await asyncio.wait_for(lister(user_id=user_id, status=status), pa.READ_BUDGET_S)
+        except Exception as exc:  # noqa: BLE001 - "could not look" is never "no history"
+            raise ChainIncomplete(
+                f"the earlier versions could not be read ({type(exc).__name__}), so the forget did not start") from exc
         for r in listing:
             succ = str((r.metadata or {}).get(key) or "")
             if succ and pa._owns(r.metadata or {}, user_id):
                 by_successor.setdefault(succ, []).append(r)
     seen = {ref.id: ref}
     frontier = [ref]
-    while frontier and len(seen) <= CHAIN_MAX:
+    while frontier:
         nxt = []
         for r in frontier:
             meta = r.metadata or {}
@@ -482,13 +501,19 @@ async def chain_of(user_id: str, ref: Any, *, svc: Any) -> list:
             for key in ("supersedes_id", "superseded_by_id"):
                 other = str(meta.get(key) or "").strip()
                 if other and other not in seen:
-                    got = await asyncio.wait_for(svc.get(other), pa.READ_BUDGET_S)
+                    try:
+                        got = await asyncio.wait_for(svc.get(other), pa.READ_BUDGET_S)
+                    except Exception as exc:  # noqa: BLE001
+                        raise ChainIncomplete(
+                            f"a version could not be read ({type(exc).__name__}), so the forget did not start") from exc
                     if got is not None:
                         near.append(got)
             for o in near:
                 if o.id not in seen and pa._owns(o.metadata or {}, user_id):
                     seen[o.id] = o
                     nxt.append(o)
+                    if len(seen) > CHAIN_WALK_LIMIT:
+                        raise ChainIncomplete("this fact has more versions than a forget can check, so the forget did not start")
         frontier = nxt
     return [r for rid, r in seen.items() if rid != ref.id]
 
@@ -527,11 +552,11 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
         return "gone"          # pending / disputed / archived rows are not on the screen: nothing here to forget
     if await curated_locked(user_id, ref.metadata):
         return "protected"
+    chain = await chain_of(user_id, ref, svc=svc)   # the WHOLE history, read before anything changes (raises ChainIncomplete)
     import os_shadow
     await os_shadow.forget_for_erase(user_id)
     exp = _explained_for(rid, ref)
     twins = await pa.twins_of(user_id, ref, svc=svc, strict=True)    # a failed lookup stops us BEFORE the forget: retryable
-    chain = await chain_of(user_id, ref, svc=svc)                    # likewise: no forget on an unread history
     chain = [c for c in chain if c.id not in {tw.id for tw in twins}]
     plan = await pa._plan_forget(user_id, [ref.id, *(tw.id for tw in twins), *(c.id for c in chain)], exp, ref.text or "",
                                  *_chain_words(chain))   # PARK FIRST (os_shadow.plan_erase)
@@ -603,10 +628,11 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
         return "gone"
     if not guardian_forget_open(ref.metadata or {}):
         return "gone"
+    chain = await chain_of(owner, ref, svc=svc)     # the WHOLE history, read before anything changes (raises ChainIncomplete)
     import os_shadow
     await os_shadow.forget_for_erase(owner)
     twins = await pa.twins_of(owner, ref, svc=svc, strict=True)     # a failed lookup stops us BEFORE the forget
-    chain = [c for c in await chain_of(owner, ref, svc=svc) if c.id not in {tw.id for tw in twins}]   # the earlier versions too
+    chain = [c for c in chain if c.id not in {tw.id for tw in twins}]   # the earlier versions too
     plan = await pa._plan_forget(owner, [ref.id, *(tw.id for tw in twins), *(c.id for c in chain)], _explained_for(rid, ref),
                                  ref.text or "", *_chain_words(chain))   # PARK FIRST
     gone = []

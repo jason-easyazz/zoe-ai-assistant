@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 
 import memory_authority as auth
+import memory_service
 import memory_space
 from test_memory_space import GUEST, H, ME, ME_USER, OTHER, as_member, put, row_id, run, svc, _env  # noqa: F401
 
@@ -58,7 +59,9 @@ def _set_meta(svc, rid, **kw):
     ({"authority_class": auth.OPERATOR}, "added"),
     ({"authority_class": auth.USER_CONFIRMED, "source": "review_ui"}, "confirmed"),
     ({"authority_class": auth.USER_STATED, "source": "chat_regex"}, "told"),
-    ({"authority_class": auth.USER_STATED_DERIVED, "authority_basis": auth.VERBATIM_BASIS}, "told"),   # stored basis
+    # a stored basis never promotes: the page says what the CLASS says (a derived row is "I noticed" whatever its basis)
+    ({"authority_class": auth.USER_STATED_DERIVED, "authority_basis": auth.VERBATIM_BASIS}, "noticed"),
+    ({"authority_class": auth.USER_STATED_DERIVED, "authority_basis": auth.CORRECTION_BASIS}, "noticed"),
     ({"authority": auth.USER_STATED}, "told"),
     ({"authority": auth.USER_CONFIRMED}, "confirmed"),
     ({"authority": auth.INFERRED}, "noticed"),
@@ -69,10 +72,15 @@ def _set_meta(svc, rid, **kw):
     ({"authority_class": auth.USER_UNVERIFIED, "source": "voice"}, "noticed"),
     ({"authority_class": auth.MODEL_FROM_TRANSCRIPT}, "noticed"),
     ({"authority_class": "made_up_class"}, "noticed"),
+    # an unknown stored class is the weakest stage, never a fall-back to a stronger stored ``authority``
+    ({"authority_class": "made_up_class", "authority": auth.USER_STATED}, "noticed"),
+    ({"authority_class": "made_up_class", "authority": auth.USER_CONFIRMED}, "noticed"),
     ({}, "noticed"),
     (None, "noticed"),
 ])
 def test_stage_is_the_stored_class_only(meta, want):
+    """Controls run: ``stored_class`` promoting ``user_stated_derived`` on a ``PROMOTED_BASES`` basis -> the two basis rows red;
+    ``stored_class`` falling through to ``authority`` for an unknown ``authority_class`` -> the two made_up_class rows red."""
     assert memory_space.stage_of(SimpleNamespace(meta=meta, cls="user_confirmed", origin="curator")) == want
     assert memory_space.STAGE_LABELS[want]
     assert len(set(memory_space.STAGE_LABELS.values())) == 4
@@ -388,3 +396,139 @@ def test_every_version_is_parked_before_the_first_reject(svc, monkeypatch):
     assert c.post(f"/api/memories/mine/{new}/forget", headers=H).status_code == 200
     assert new in seen["rows"] and old in seen["rows"]
     assert any("milky" in w for w in seen["words"])
+
+
+# ── the forget's history walk is COMPLETE or nothing changes ───────────────────────────────────
+
+def _clone(svc, src, new_id, **kw):
+    """A row with ``src``'s owner metadata under ``new_id`` (written straight to the fake store: no ingest, no dedup)."""
+    text, meta = svc._col.rows[src]
+    svc._col.rows[new_id] = (f"{text} ({new_id})", {**meta, **kw})
+
+
+def _versions(svc, n):
+    """A head (approved) and ``n`` earlier versions linked both ways (v0 oldest). Returns (head id, [earlier ids])."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    ids = [f"demo-ver-{i:03d}" for i in range(n)]
+    for i, vid in enumerate(ids):
+        succ = ids[i + 1] if i + 1 < n else head
+        _clone(svc, head, vid, status="superseded", superseded_by_id=succ,
+               supersedes_id=ids[i - 1] if i else "", added_at=f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z")
+    _set_meta(svc, head, supersedes_id=ids[-1])
+    return head, ids
+
+
+def _forgetters():
+    return [
+        pytest.param(lambda svc, rid: memory_space.forget_row(ME, rid, svc=svc), id="member"),
+        pytest.param(lambda svc, rid: memory_space.guardian_forget(ME, rid, actor="demo_bar_admin0001", svc=svc), id="guardian"),
+    ]
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_history_deeper_than_64_is_taken_whole(svc, forget):
+    """70 versions of one fact: every one is rejected. Control: the old walk bound (``while frontier and len(seen) <= 64``) put
+    back in ``chain_of`` -> red (the oldest versions stayed superseded while the forget answered "forgotten")."""
+    head, ids = _versions(svc, 70)
+    assert run(forget(svc, head)) == "forgotten"
+    assert [_status(svc, v) for v in [head, *ids]] == ["rejected"] * 71
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_an_old_duplicate_past_the_newest_1000_retired_rows_is_found(svc, forget):
+    """An archived duplicate of the fact, OLDER than 1,001 unrelated retired rows (so not in a newest-1000 page), pointing at the
+    head only by ``duplicate_of``: it is rejected too. Control: ``chain_of`` listing with ``list_by_status(limit=pa.SCAN_LIMIT)``
+    instead of ``list_all_by_status_strict`` -> red (the duplicate stayed archived)."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    for i in range(1001):
+        _clone(svc, head, f"demo-noise-{i:04d}", status="archived", duplicate_of=f"demo-elsewhere-{i:04d}",
+               added_at=f"2026-09-01T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}Z")
+    _clone(svc, head, "demo-old-dup", status="archived", duplicate_of=head, added_at="2020-01-01T00:00:00Z")
+    assert run(forget(svc, head)) == "forgotten"
+    assert _status(svc, "demo-old-dup") == "rejected" and _status(svc, head) == "rejected"
+    assert _status(svc, "demo-noise-0000") == "archived", "an unrelated row is never taken"
+
+
+def test_a_cycle_in_the_history_ends_and_takes_every_row(svc):
+    """Two retired versions pointing at each other (a corrupt store): the walk ends (no row is visited twice) and both go.
+    Control: the ``o.id not in seen`` check removed from ``chain_of`` -> the test hangs / red."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _clone(svc, head, "demo-cyc-a", status="superseded", superseded_by_id="demo-cyc-b", supersedes_id="demo-cyc-b")
+    _clone(svc, head, "demo-cyc-b", status="superseded", superseded_by_id="demo-cyc-a", supersedes_id="demo-cyc-a")
+    _set_meta(svc, head, supersedes_id="demo-cyc-a")
+    assert run(memory_space.forget_row(ME, head, svc=svc)) == "forgotten"
+    assert [_status(svc, r) for r in (head, "demo-cyc-a", "demo-cyc-b")] == ["rejected"] * 3
+
+
+def _break_listing(svc, monkeypatch, how):
+    if how == "listing_fails":
+        async def down(**_kw):
+            raise memory_service.MemoryServiceError("store down")
+        monkeypatch.setattr(svc, "list_all_by_status_strict", down)
+    elif how == "no_full_listing":
+        monkeypatch.setattr(svc, "list_all_by_status_strict", None)
+    elif how == "version_read_fails":
+        real = svc.get
+
+        async def flaky(mid):
+            if str(mid).startswith("demo-ver-"):
+                raise memory_service.MemoryServiceError("store down")
+            return await real(mid)
+        monkeypatch.setattr(svc, "get", flaky)
+    else:
+        monkeypatch.setattr(memory_space, "CHAIN_WALK_LIMIT", 2)
+
+
+@pytest.mark.parametrize("how", ["listing_fails", "no_full_listing", "version_read_fails", "limit_hit"])
+def test_an_incomplete_history_walk_changes_nothing_and_says_so(svc, monkeypatch, how):
+    """The member's screen forget, when the whole history cannot be read: 503 with the plain reason, and NOTHING changed - no
+    row rejected, no shadow forget, no words erased. Controls: the ``len(seen) > CHAIN_WALK_LIMIT`` raise replaced by ``break``
+    -> limit_hit red (a partial forget answered 200); the listing ``except`` in ``chain_of`` returning ``[]`` -> listing_fails red;
+    ``chain_of`` called after ``os_shadow.forget_for_erase`` again -> every case red (the shadow forget ran)."""
+    import os_shadow
+    import provenance_answers as pa
+    from routers import memories
+
+    _forget_env(monkeypatch)
+    head, ids = _versions(svc, 3)
+    calls = []
+
+    async def spy(*_a, **_k):
+        calls.append("change")
+        return 0
+    monkeypatch.setattr(os_shadow, "forget_for_erase", spy)
+    monkeypatch.setattr(pa, "_erase_words", spy)
+    real_review = svc.review
+
+    async def review_spy(*a, **k):
+        calls.append("review")
+        return await real_review(*a, **k)
+    monkeypatch.setattr(svc, "review", review_spy)
+    _break_listing(svc, monkeypatch, how)
+    r = as_member().post(f"/api/memories/mine/{head}/forget", headers=H)
+    assert r.status_code == 503 and r.json()["detail"] == memories.CHAIN_UNREAD_DETAIL
+    assert calls == []
+    assert _status(svc, head) == "approved" and [_status(svc, v) for v in ids] == ["superseded"] * 3
+
+
+@pytest.mark.parametrize("how", ["listing_fails", "limit_hit"])
+def test_a_guardians_forget_on_an_incomplete_history_changes_nothing(svc, monkeypatch, how):
+    """The guardian path raises ``ChainIncomplete`` before any change. Control: ``chain_of`` moved back after
+    ``os_shadow.forget_for_erase`` / the limit raise replaced by ``break`` -> red."""
+    import os_shadow
+
+    head, ids = _versions(svc, 3)
+    calls = []
+
+    async def spy(*_a, **_k):
+        calls.append("change")
+        return 0
+    monkeypatch.setattr(os_shadow, "forget_for_erase", spy)
+    _break_listing(svc, monkeypatch, how)
+    with pytest.raises(memory_space.ChainIncomplete):
+        run(memory_space.guardian_forget(ME, head, actor="demo_bar_admin0001", svc=svc))
+    assert calls == []
+    assert _status(svc, head) == "approved" and [_status(svc, v) for v in ids] == ["superseded"] * 3

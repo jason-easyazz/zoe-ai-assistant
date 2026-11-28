@@ -48,6 +48,9 @@ import provenance_speech
 
 logger = logging.getLogger(__name__)
 
+#: a forget refused BEFORE it changed anything because a row's earlier versions could not all be read (memory_space.ChainIncomplete)
+CHAIN_UNREAD_DETAIL = "I couldn't check every earlier version of that, so I haven't forgotten any of it yet. Try again in a moment."
+
 router = APIRouter(prefix="/api/memories", tags=["memories"])
 
 _MAX_SEARCH_QUERY_LENGTH = 500
@@ -256,6 +259,9 @@ async def review_memory(
         # A row an earlier guardian forget rejected but did not finish resumes here too (guardian_forget_open).
         try:
             outcome = await memory_space.guardian_forget(owner, memory_id, actor=user["user_id"], svc=svc)
+        except memory_space.ChainIncomplete:   # nothing was changed: say so plainly
+            logger.warning("memories review: guardian forget refused, history unreadable")
+            raise HTTPException(status_code=503, detail=CHAIN_UNREAD_DETAIL)
         except Exception as exc:  # noqa: BLE001 - half done: say so, the retry finishes it
             logger.warning("memories review: guardian forget failed (%s)", type(exc).__name__)
             raise HTTPException(status_code=503, detail="That forget did not finish. Try again in a moment.")
@@ -356,6 +362,9 @@ async def forget_my_memory(
 
     try:
         outcome = await memory_space.forget_row(uid, memory_id, svc=_svc())
+    except memory_space.ChainIncomplete:   # nothing was changed: say so plainly
+        logger.warning("memories/mine forget refused, history unreadable")
+        raise HTTPException(status_code=503, detail=CHAIN_UNREAD_DETAIL)
     except Exception as exc:  # noqa: BLE001 - the forget may be half done: say so, the retry finishes it
         logger.warning("memories/mine forget failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="I couldn't finish forgetting that. Try again in a moment.")
