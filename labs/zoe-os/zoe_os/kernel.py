@@ -10,6 +10,7 @@ from .capability import Enforcer, Grant, GrantStore, Person
 from .events import Event, Kind, Visibility
 from .explain import Explainer
 from . import alarm_door, calendar_door, home_door, lists, lookups_door, memory_door, messages_door, music_door, notes_door, people_door, remind_door, routines_door
+from . import policy_store
 from .door import Door
 from .provenance import subject_of
 from .retention import POLICY, Retention
@@ -74,6 +75,11 @@ class Kernel:
         self._skills: list[tuple[object, object, Context]] = []
         self._store_purges: dict[str, tuple[Callable, Callable]] = {}
         self.spine._before_forget = self._purge_stores
+        # the permission record an admin of the house sets (``policy.py``): THIS kernel's own; the door reads the one in force
+        # at each ask, and a whole-person forget deletes that person's cells from it (a store purge like any other)
+        self.policy = policy_store.Store(self.spine, self.enforcer, self.door)
+        self.door.policy = self.policy.current
+        self.register_store_purge("policy", self.policy.purge, self.policy.purged)
 
     def register_store_purge(self, name: str, purge: Callable, empty: Callable) -> None:
         """Trusted bootstrap only: idempotent erasure and independent read-back.

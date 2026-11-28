@@ -1,4 +1,5 @@
-"""The routines area of the door (``zoe_os/routines_door.py``): one test per row of the table, both switches both ways, the
+"""The routines area of the door (``zoe_os/routines_door.py``): one test per row of the table, both cells of the permission
+record both ways (they replaced the module's two switches when the record arrived, ``zoe_os/policy.py``), the
 record (ids only, under the ``routine`` key), and the same verbs over the daemon's wire. Each test names the control that was
 run against it. Invented people and ids only.
 """
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from zoe_os import door
+from zoe_os import door, policy
 from zoe_os import routines_door as R
 from zoe_os.capability import ADULT, CHILD, GUEST, Person
 from zoe_os.kernel import Kernel
@@ -22,7 +23,13 @@ PEOPLE = {p.id: p for p in (Person(OWNER, ADULT), Person(ADULT2, ADULT), Person(
 ALLOW = R.Decision(True)
 ASKED = (R.CREATE, R.EDIT, R.DELETE, R.EDIT_GIVEN, R.DELETE_GIVEN)
 OWN = (R.CREATE, R.EDIT, R.DELETE)
-SHIPPED = (R.CHILD_MAY_CHANGE_GIVEN, R.HOUSEHOLD_CHANGE_STRICT)          # read before any test touches them
+#: the two cells as built: for an adult, a child, a guest, the panel
+SHIPPED = (policy.CELLS[R.CHANGE_GIVEN].built, policy.CELLS[R.HOUSEHOLD_CHANGE].built)
+
+
+def setting(section: str, of: str, cell: str, value: str) -> policy.Policy:
+    """A permission record with ONE cell set, as the door hands it to the table."""
+    return policy.parse({"v": 1, section: {of: {cell: value}}})
 ROUTINE = "0f0e0d0c-0b0a-4908-8706-050403020100"
 
 
@@ -34,12 +41,6 @@ def refused(reason):
     return (False, reason, None)
 
 
-@pytest.fixture(autouse=True)
-def as_shipped(monkeypatch):
-    monkeypatch.setattr(R, "CHILD_MAY_CHANGE_GIVEN", False)
-    monkeypatch.setattr(R, "HOUSEHOLD_CHANGE_STRICT", False)
-
-
 @pytest.mark.parametrize("verb", OWN + R.TOLD_VERBS)
 @pytest.mark.parametrize("who", [OWNER, KID, VISITOR])
 @pytest.mark.parametrize("visibility", ["private", "household"])
@@ -48,19 +49,23 @@ def test_a_member_does_everything_to_their_own_routine(verb, who, visibility):
     assert decided(verb, who, owner=who, visibility=visibility) == ALLOW
 
 
-def test_a_child_ticks_a_routine_set_up_for_them_and_does_not_change_it_and_the_switch_restores_the_looser_rule(monkeypatch):
-    """The owner's acceptance words (routines.md line 10), ON as shipped. Control run: with ``CHILD_MAY_CHANGE_GIVEN`` True
-    by default, or ``HOUSEHOLD_CHANGE_STRICT`` True by default, the shipped-values assertion fails; with the switch ignored
-    in ``decide`` the second half fails."""
-    assert SHIPPED == (False, False)
+def test_a_child_ticks_a_routine_set_up_for_them_and_does_not_change_it_and_the_cell_restores_the_looser_rule():
+    """The owner's acceptance words (routines.md line 10), ON as shipped. The switch this test used to flip
+    (``CHILD_MAY_CHANGE_GIVEN``) is now the cell ``routines.change_given`` of the permission record (owner, 2026-11-28: an
+    admin chooses, per profile); the rule as shipped is the cell's built default and is asserted here unchanged. Control
+    run: with the child's built default ``allow``, or the household cell's ``refuse`` for a child, the shipped-values
+    assertion fails; with the lookup dropped from ``decide`` (always allowed) the first loop fails, and with the policy
+    handed in ignored (``policy = DEFAULT``) the last loop fails."""
+    assert SHIPPED == (("allow", "refuse", "allow", "refuse"), ("allow", "allow", "allow", "refuse"))
     for verb in R.GIVEN:
         assert decided(verb, KID, owner=KID) == refused(door.ADULTS_ONLY)
         assert decided(verb, OWNER, owner=OWNER) == ALLOW and decided(verb, VISITOR, owner=VISITOR) == ALLOW      # not a child
     for verb in R.TOLD_VERBS:
         assert decided(verb, KID, owner=KID) == ALLOW
-    monkeypatch.setattr(R, "CHILD_MAY_CHANGE_GIVEN", True)
+    looser = setting("templates", "child", R.CHANGE_GIVEN, "allow")
     for verb in R.GIVEN:
-        assert decided(verb, KID, owner=KID) == ALLOW
+        assert decided(verb, KID, owner=KID, policy=looser) == ALLOW
+        assert decided(verb, KID, owner=KID, policy=setting("profiles", KID2, R.CHANGE_GIVEN, "allow")) == refused(door.ADULTS_ONLY)
 
 
 @pytest.mark.parametrize("verb", ASKED)
@@ -83,22 +88,28 @@ def test_nobody_else_touches_a_private_routine(verb, who, owner):
 @pytest.mark.parametrize("verb", R.VERBS)
 @pytest.mark.parametrize("who", [ADULT2, KID2, VISITOR])
 def test_anyone_in_the_house_changes_and_ticks_a_household_routine(verb, who):
-    """Today's rule, kept (that it is the SHIPPED value is asserted with the other switch above). Control run: with the
+    """Today's rule, kept (that it is the SHIPPED value is asserted with the other cell above). Control run: with the
     household rule answering ``not_owner`` this fails."""
     assert decided(verb, who, owner=OWNER, visibility="household") == ALLOW
 
 
-def test_the_strict_switch_leaves_a_household_routine_to_its_subject_or_an_adult(monkeypatch):
-    """Control run: with the switch ignored in ``decide`` a child still edits the house's routine."""
-    monkeypatch.setattr(R, "HOUSEHOLD_CHANGE_STRICT", True)
+def test_the_household_cell_refused_leaves_a_household_routine_to_its_subject_or_an_adult():
+    """What ``HOUSEHOLD_CHANGE_STRICT`` did, now the cell ``routines.change`` refused for children and guests (a refusal a
+    setting makes names its step: ``off_for_role``). Control run: with the lookup dropped from the household branch of ``decide`` a
+    child still edits the house's routine."""
+    strict = policy.parse({"v": 1, "templates": {"child": {R.HOUSEHOLD_CHANGE: "refuse"}, "guest": {R.HOUSEHOLD_CHANGE: "refuse"}}})
+
+    def strictly(verb, who, **kw):
+        return decided(verb, who, policy=strict, **kw)
+
     for verb in (R.EDIT, R.DELETE, R.EDIT_GIVEN, R.DELETE_GIVEN):
-        assert decided(verb, KID2, owner=OWNER, visibility="household") == refused(door.ADULTS_ONLY)
-        assert decided(verb, VISITOR, owner=OWNER, visibility="household") == refused(door.ADULTS_ONLY)
-        assert decided(verb, ADULT2, owner=OWNER, visibility="household") == ALLOW
-    assert decided(R.EDIT, KID, owner=KID, visibility="household") == ALLOW                 # its subject
-    assert decided(R.CREATE, KID2, owner=OWNER, visibility="household") == ALLOW            # anyone still makes one
+        assert strictly(verb, KID2, owner=OWNER, visibility="household") == refused(policy.OFF_ROLE)
+        assert strictly(verb, VISITOR, owner=OWNER, visibility="household") == refused(policy.OFF_ROLE)
+        assert strictly(verb, ADULT2, owner=OWNER, visibility="household") == ALLOW
+    assert strictly(R.EDIT, KID, owner=KID, visibility="household") == ALLOW                 # its subject
+    assert strictly(R.CREATE, KID2, owner=OWNER, visibility="household") == ALLOW            # anyone still makes one
     for told in R.TOLD_VERBS:
-        assert decided(told, KID2, owner=OWNER, visibility="household") == ALLOW            # and ticks it
+        assert strictly(told, KID2, owner=OWNER, visibility="household") == ALLOW            # and ticks it
 
 
 def test_the_panel_ticks_a_household_routine_and_nothing_else():

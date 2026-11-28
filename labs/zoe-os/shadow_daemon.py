@@ -8,14 +8,16 @@ receipt beside it, in its OWN store. Read ``docs/knowledge/zoe-os-list-shadow.md
 
 State directory (``--dir``, else ``$OSLAB_SHADOW_DIR`` (a lab process reads no ``ZOE_`` name), else ``~/.zoe/os-shadow``; mode 0700, never inside a repo checkout):
 
-    people.json   {"people": [entries]}   REQUIRED (an entry: {"id", "role": "adult"|"child"|"guest", "guardians": [ids]}; a
+    people.json   {"people": [entries], "admins": [ids]}   "people" REQUIRED; "admins" (optional: who may change the house's
+                  permissions; each must be an adult in "people", anyone else named is ignored; ``zoe_os/policy_store.py``).
+                  "people": (an entry: {"id", "role": "adult"|"child"|"guest", "guardians": [ids]}; a
                   plain id, a missing or unknown role, or anything the loader cannot fully read is LEAST access: say "adult"), written by zoe-data (``os_shadow.py``); read at start. Missing:
                   the start is refused. EMPTY (the last member removed) or unreadable: the daemon starts, nobody is granted
                   anything, and the recorded people can still be forgotten (``read_roster``). Read AGAIN, with no restart,
                   whenever the file itself changes (``ShadowServer.sync_roster``, looked at before each ``list_ask``, ``publish`` and ``act``)
     known-people.json  the roster plus every id the kernel still holds a record for: who it can still FORGET. Derived from the
                   kernel's own record at each start, and rewritten (atomic, mode kept) after a whole-person forget succeeds
-    creds.json    {"socket": path, "creds": {"voice": hex, "brain": hex, "panel": hex}}   written here, 0600, on every start
+    creds.json    {"socket": path, "creds": {"voice": hex, "brain": hex, "panel": hex, "settings": hex}}   written here, 0600, on every start
     k.sock        the Unix socket (0600)
     kernel/       the kernel's SQLite spine (events, receipts, intents), 0600
 
@@ -37,6 +39,11 @@ Roles come from the roster as stated; an entry with no stated or an unknown role
 A member taken off the roster stays known (forgettable, never granted) while the kernel holds a record for them, and no longer: once a
 whole-person forget of theirs succeeds their id leaves ``known-people.json`` and the kernel's people. A forget does not shield the
 PERSON: a member still on the roster who acts again is recorded afresh, and that record makes them forgettable again.
+
+It ALSO keeps the house's permission record (``zoe_os/policy.py``, ``zoe_os/policy_store.py``): ``policy_get`` /
+``policy_set`` / ``policy_restore`` / ``policy_history``, served to the ``settings`` credential only (a surface: an admin's
+change is a person's decision; the ``brain`` manifest does not name ``policy.set``, so a change a model proposes is refused).
+With no record every door answers exactly as it did before the record existed.
 
 Stdlib only. The list rows live in memory (the lab ``Lists`` driver); the durable record is the spine.
 """
@@ -70,6 +77,7 @@ from zoe_os.lookups_door import VERBS as LOOKUP_DOOR_VERBS  # noqa: E402
 from zoe_os.messages_door import VERBS as MESSAGE_DOOR_VERBS  # noqa: E402
 from zoe_os.routines_door import VERBS as ROUTINE_DOOR_VERBS  # noqa: E402
 from zoe_os.remind_door import VERBS as REMINDER_DOOR_VERBS  # noqa: E402
+from zoe_os.policy_store import DAMAGED, GET as POLICY_GET, SET as POLICY_SET  # noqa: E402
 from zoe_os.server import KernelServer  # noqa: E402
 from zoe_os import shadow_state  # noqa: E402
 
@@ -77,6 +85,9 @@ from zoe_os import shadow_state  # noqa: E402
 # relays a person's forget. Same manifests the lab tests use (tests/world.py ADAPTERS).
 ADAPTERS = ({"skill": "voice", "emits": ["utterance"], "origin": True},
             {"skill": "panel", "emits": ["offer_response"], "origin": True})
+#: the settings surface (the panel's settings screen, an admin's phone, an admin's verified voice, all through zoe-data):
+#: the ONLY manifest that names the permission record's verbs. Never the brain's.
+SETTINGS = {"skill": "settings", "acts": [POLICY_SET, POLICY_GET]}
 PUMP_S = 0.5
 #: the brain manifest's ceiling plus the shadow-only ``list.remove``
 ACTS = (*BRAIN["acts"], "list.remove")       # the acts every roster member is given record-only, and the brain may propose
@@ -123,7 +134,7 @@ KNOWN = "known-people.json"
 #: identities that are never people: the daemon's own credentials, the kernel, an unverified peer. The kernel's record links them in
 #: its bookkeeping (a refusal names ``who`` asked; a grant change names the skill ``with``), and they must not become "people".
 IDENTITIES = frozenset({"kernel", "unverified-peer", "voice", "panel", "brain", "presence", "routines", "calendar", "audit",
-                        "eraser", "reconciler"})
+                        "eraser", "reconciler", "settings"})
 
 
 def recorded_people(db: Path, identities=IDENTITIES) -> set:
@@ -222,6 +233,23 @@ class ShadowServer(KernelServer):
         self.sync_roster()
         return super()._op_door_report(conn, a)
 
+    # the permission record decides and records by person: the roster (and its admins) is looked at first, as for the door
+    def _op_policy_get(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_policy_get(conn, a)
+
+    def _op_policy_set(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_policy_set(conn, a)
+
+    def _op_policy_restore(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_policy_restore(conn, a)
+
+    def _op_policy_history(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_policy_history(conn, a)
+
     def sync_roster(self) -> str:
         """The roster follows ``people.json`` with no restart. Called under the kernel lock (``KernelServer._answer``) before an
         ask, a publish or an act is decided: one ``stat``; the file is read only when it is a different file than the one last read
@@ -238,6 +266,7 @@ class ShadowServer(KernelServer):
             self.roster_seen = seen
             return "kept"
         self.apply_roster(entries)
+        self.kernel.policy.set_admins(load_admins(self.state))    # after the roster: an admin is an adult ON it
         self.roster_seen = seen          # last: a re-read that failed half way is tried again at the next ask
         return "changed"
 
@@ -353,6 +382,17 @@ def load_roster(state: Path):
     return people if isinstance(people, list) and all(entry_id(p) for p in people) else None
 
 
+def load_admins(state: Path) -> list:
+    """The ids people.json names as admins (its top-level ``admins``, beside ``people``; an older writer has no such key and
+    an older kernel never reads it). Anything unreadable is NOBODY: who they are allowed to be is the kernel's to say
+    (``policy.admins_after``: adults on the current roster, and the last one is never removed by a file that names none)."""
+    try:
+        admins = json.loads((state / "people.json").read_text("utf-8")).get("admins", [])
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [a for a in admins if isinstance(a, str)] if isinstance(admins, list) else []
+
+
 def read_roster(state: Path) -> tuple[list, str]:
     """The CURRENT roster and how it read: ``ok``, ``empty`` or ``unreadable``. Forget never depends on it: the kernel loads every
     id its record names whatever this says, and only roster members are granted anything.
@@ -388,7 +428,7 @@ def build(state: Path):
     lists = Lists().register(k)
     register_list_remove(k, lists)
     reminders, alarms = Reminders(time.time).register(k), Alarms().register(k)
-    for manifest in (*ADAPTERS, SHADOW_BRAIN):
+    for manifest in (*ADAPTERS, SHADOW_BRAIN, SETTINGS):
         k.grants.install(manifest)
     k.install(Keeper(lists, reminders, alarms))
     k.grants.shadow = True                                     # this store records; it decides nothing (see the module docstring)
@@ -402,7 +442,12 @@ def build(state: Path):
     k.door.roster = lambda: srv.roster
     # each child's home-control level, beside THIS roster: this kernel's reader (``Kernel.home``), never another daemon's
     k.home.levels = home_door.file_levels(state / home_door.LEVELS_FILE)
-    creds = {"voice": srv.issue("voice"), "brain": srv.issue("brain"), "panel": srv.issue("panel", surface=True)}
+    k.policy.set_admins(load_admins(state))                    # after the roster is installed: an admin is an adult ON it
+    if k.policy.status == DAMAGED:
+        print("zoe-os shadow kernel: the permission record is unreadable: every setting is refused until an admin restores it",
+              file=sys.stderr, flush=True)
+    creds = {"voice": srv.issue("voice"), "brain": srv.issue("brain"), "panel": srv.issue("panel", surface=True),
+             "settings": srv.issue("settings", surface=True)}
     return k, srv, creds
 
 

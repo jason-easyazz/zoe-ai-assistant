@@ -24,15 +24,20 @@ record says OBJECTED.
 
 (1) EXCEPT a CHILD editing or deleting a routine someone else set up for them (the ``_given`` verbs): ``adults_only``. This
     follows the owner's acceptance words (docs/knowledge/routines.md line 10: the child ticks their routine; only a parent
-    changes it), not production's looser code. ONE LINE restores the looser rule: ``CHILD_MAY_CHANGE_GIVEN = True``.
+    changes it), not production's looser code. It is the built default of the CELL ``routines.change_given``
+    (``policy.py``: allow for an adult and a guest, refuse for a child), which an admin of the house can set per profile.
 (2) An adult who set a child's routine up does not tick it for them: nothing is ticked that the person did not tick.
-(3) Today's rule, kept. ONE LINE makes it stricter: ``HOUSEHOLD_CHANGE_STRICT = True`` (only its subject or an adult edits or
-    deletes a household routine; anyone still creates one).
+(3) Today's rule, kept: the built default of the CELL ``routines.change`` (allow for everyone on the roster). Refused for
+    someone, they no longer edit or delete a household routine that is not their own; anyone still creates and ticks one.
+
+The two cells are the only values read from the permission record here; a refusal a setting makes names the step that made it
+(``policy.REFUSALS``: ``off_for_profile``, ``off_for_role``, ...), one the built default makes keeps ``adults_only``. Everything else in the table is ownership and stays code.
 """
 from __future__ import annotations
 
 from .capability import ADULT, CHILD
-from .door import ADULTS_ONLY, HOUSEHOLD, NOT_OWNER, PANEL, PRIVATE, UNKNOWN_PERSON, Area
+from .door import HOUSEHOLD, NOT_OWNER, PANEL, PRIVATE, UNKNOWN_PERSON, Area
+from .policy import DEFAULT
 from .spine import Decision
 
 CREATE, EDIT, DELETE, EDIT_GIVEN, DELETE_GIVEN = ("routine.create", "routine.edit", "routine.delete", "routine.edit_given",
@@ -40,15 +45,15 @@ CREATE, EDIT, DELETE, EDIT_GIVEN, DELETE_GIVEN = ("routine.create", "routine.edi
 TOLD_VERBS = ("routine.tick", "routine.skip", "routine.snooze", "routine.undo")
 GIVEN = (EDIT_GIVEN, DELETE_GIVEN)
 VERBS = (CREATE, EDIT, DELETE, EDIT_GIVEN, DELETE_GIVEN, *TOLD_VERBS)
-#: False = the owner's acceptance words (a child does not change a routine set up for them). True = production's looser rule.
-CHILD_MAY_CHANGE_GIVEN = False
-#: False = today's rule (anyone in the house changes a household routine). True = only its subject or an adult does.
-HOUSEHOLD_CHANGE_STRICT = False
+#: the two cells of the permission record this table reads (``policy.py``; their built defaults are the rules as shipped)
+CHANGE_GIVEN, HOUSEHOLD_CHANGE = "routines.change_given", "routines.change"
 
 
 def decide(people: dict, verb: str, actor: str, *, via: str | None = None, owner: str | None = None,
-           visibility: str = PRIVATE) -> Decision:
-    """The whole permission table (module docstring), one rule per line. ``people`` is the kernel's roster."""
+           visibility: str = PRIVATE, policy=None) -> Decision:
+    """The whole permission table (module docstring), one rule per line. ``people`` is the kernel's roster. ``policy``: the
+    permission record in force (``Door.policy``); None is the built defaults."""
+    policy = policy or DEFAULT
     panel = via == PANEL
     who = None if panel else people.get(actor)
     told = verb in TOLD_VERBS
@@ -57,17 +62,15 @@ def decide(people: dict, verb: str, actor: str, *, via: str | None = None, owner
     if panel:                                                     # nobody identified: ticks a household routine, nothing else
         return Decision(True) if told and visibility == HOUSEHOLD else Decision(False, NOT_OWNER)
     if owner == actor:                                            # their own routine
-        if verb in GIVEN and who.role == CHILD and not CHILD_MAY_CHANGE_GIVEN:
-            return Decision(False, ADULTS_ONLY)                   # ... set up for a child by someone else: the child ticks, a parent changes
-        return Decision(True)
+        no = policy.refusal(CHANGE_GIVEN, who) if verb in GIVEN else None
+        return Decision(True) if no is None else Decision(False, no)   # ... set up for a child by someone else: the child ticks, a parent changes
     if visibility == HOUSEHOLD:                                   # the house's routine: anyone in the house
-        if HOUSEHOLD_CHANGE_STRICT and not told and verb != CREATE and who.role != ADULT:
-            return Decision(False, ADULTS_ONLY)
-        return Decision(True)
+        no = policy.refusal(HOUSEHOLD_CHANGE, who) if not told and verb != CREATE else None
+        return Decision(True) if no is None else Decision(False, no)
     subject = people.get(owner) if owner else None
     if not told and who.role == ADULT and subject is not None and subject.role == CHILD:
         return Decision(True)                                     # an adult sets up and changes a child's routine (never ticks it)
     return Decision(False, NOT_OWNER)
 
 
-AREA = Area("routines", VERBS, decide, target="routine")
+AREA = Area("routines", VERBS, decide, target="routine", settings=(CHANGE_GIVEN, HOUSEHOLD_CHANGE))

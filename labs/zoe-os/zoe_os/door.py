@@ -82,6 +82,9 @@ class Area:
     #: True: ``decide`` is also handed ``target=`` (the id asked about), because its table depends on WHAT the thing is and
     #: must not take the caller's verb for it (home control: the class is the entity id's, ``home_door.class_of``).
     sees_target: bool = False
+    #: the cells of the permission record (``policy.py``) this area's table looks up. Not empty: ``decide`` is also handed
+    #: ``policy=`` (the policy in force, ``Door.policy``); an area that declares none keeps its signature and its constants.
+    settings: tuple = ()
 
 
 def _id(value, *, optional: bool = True) -> str | None:
@@ -110,6 +113,8 @@ class Door:
         #: module global: two kernels in one process must not read each other's). The shadow daemon installs its own
         #: (``build``): it keeps a member taken off people.json in the kernel's people while a record names them.
         self.roster: Callable[[], frozenset] | None = None
+        #: ``() -> the policy in force`` (``policy_store.Store.current``, THIS kernel's own), or None: the built defaults.
+        self.policy: Callable[[], object] | None = None
         self.areas = {area.name: area for area in areas}
         self.verbs = {verb: area for area in areas for verb in area.verbs}
         if len(self.verbs) != sum(len(area.verbs) for area in areas):
@@ -139,7 +144,8 @@ class Door:
             acting = self._acting(people, spec)
             verdict = Decision(False, NOT_IN_MANIFEST) if manifest is None or verb not in manifest.acts else \
                 spec.decide(acting, verb, person, via=via, owner=owner, visibility=visibility,
-                            **({"target": target} if spec.sees_target else {}))
+                            **({"target": target} if spec.sees_target else {}),
+                            **({"policy": self.policy()} if spec.settings and self.policy is not None else {}))
             if verdict.allowed and owner is not None and owner not in acting:
                 # Not on the roster = refused, for an OWNER as for an actor, and by the SAME roster (``_acting``: the current
                 # one, unless the area is ``former``): a member taken off it, kept only so their records can be forgotten, owns
