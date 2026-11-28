@@ -28,8 +28,12 @@ def ok(sock, op, **args):
 def test_the_op_table_is_the_whole_surface():
     # ``list_ask`` / ``list_report``: the lists door (owner decision 2026-11-18, the cut-over plan: the kernel decides and records
     # a list change). Additive: a new op an older kernel refuses as unknown; no existing op changed.
-    assert sorted(wire.OPS) == ["act", "describe", "door_ask", "door_report", "explain", "forget", "grant", "list_ask", "list_report", "poll", "publish",
-                                "revoke", "subscribe", "undo"]
+    # The approval-and-outcome record (owner direction 2026-11-28, ``confirmations.py``) is likewise additive: nine NEW ops, and
+    # ``tests/test_record_dark.py`` pins that every op above them is answered and recorded exactly as before.
+    record = ["confirm_answer", "confirm_ask", "confirm_run", "confirm_state", "confirm_withdraw", "confirm_withdraw_pending", "door_ask_by", "door_outcome", "target_read"]
+    assert sorted(set(wire.OPS) - set(record)) == ["act", "describe", "door_ask", "door_report", "explain", "forget", "grant", "list_ask",
+                                                   "list_report", "poll", "publish", "revoke", "subscribe", "undo"]
+    assert sorted(set(wire.OPS) & set(record)) == record
     assert wire.VERSION == 1 and wire.MAX_FRAME == 64 * 1024
 
 

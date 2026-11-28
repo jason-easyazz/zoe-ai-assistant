@@ -222,6 +222,27 @@ class ShadowServer(KernelServer):
         self.sync_roster()
         return super()._op_door_report(conn, a)
 
+    # the approval-and-outcome record's ops decide or record by person too: the same re-read first
+    def _op_door_ask_by(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_door_ask_by(conn, a)
+
+    def _op_door_outcome(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_door_outcome(conn, a)
+
+    def _op_confirm_ask(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_confirm_ask(conn, a)
+
+    def _op_confirm_answer(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_confirm_answer(conn, a)
+
+    def _op_confirm_run(self, conn, a: dict) -> dict:
+        self.sync_roster()
+        return super()._op_confirm_run(conn, a)
+
     def sync_roster(self) -> str:
         """The roster follows ``people.json`` with no restart. Called under the kernel lock (``KernelServer._answer``) before an
         ask, a publish or an act is decided: one ``stat``; the file is read only when it is a different file than the one last read

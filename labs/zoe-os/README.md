@@ -27,7 +27,7 @@ is invented.
 | `zoe_os/receipts.py` | the action dispatcher, read-back receipts, the write-ahead intent and crash recovery, the claim-without-receipt detector |
 | `zoe_os/attention.py` | per-person routing of offers: card by default, spoken only if that person turned it on |
 | `zoe_os/kernel.py` | the services wired together and the loop that feeds events to skills |
-| `zoe_os/wire.py` | the socket protocol: frames, version 1, the closed table of nine ops and their arguments |
+| `zoe_os/wire.py` | the socket protocol: frames, version 1, the closed table of ops and their arguments |
 | `zoe_os/server.py` | the kernel behind a Unix socket: handshake, per-connection identity, size cap, frame deadline |
 | `zoe_os/client.py` | the skill's side of the socket, and `RemoteKernel` so an in-process skill runs unchanged |
 | `zoe_os/skills/` | three toy skills: leaving catch, calendar heads-up, and a deliberately malicious one |

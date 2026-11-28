@@ -119,6 +119,34 @@ class Client:
         """``person=`` (a surface asking for a person) and ``last=`` go through as given."""
         return self.call("explain", **({} if seq is None else {"seq": seq}), **more)
 
+    # ---- the approval-and-outcome record (``confirmations.py``). Optional arguments go through as given. ----
+    def door_ask_by(self, area: str, verb: str, person: str, started_by: str, **more) -> dict:
+        return self.call("door_ask_by", area=area, verb=verb, person=person, started_by=started_by, **more)
+
+    def door_outcome(self, ask: int, *, sent: bool, answer: str | None = None, **more) -> dict:
+        return self.call("door_outcome", ask=ask, sent=int(sent), **({} if answer is None else {"answer": answer}), **more)
+
+    def confirm_ask(self, area: str, verb: str, person: str, **more) -> dict:
+        return self.call("confirm_ask", area=area, verb=verb, person=person, **more)
+
+    def confirm_answer(self, answer: str, answer_id: str, person: str, **more) -> dict:
+        return self.call("confirm_answer", answer=answer, answer_id=answer_id, person=person, **more)
+
+    def confirm_run(self, confirmation: int, args_hash: str, **more) -> dict:
+        return self.call("confirm_run", confirmation=confirmation, args_hash=args_hash, **more)
+
+    def confirm_withdraw(self, turn: str) -> dict:
+        return self.call("confirm_withdraw", turn=turn)
+
+    def confirm_withdraw_pending(self, person: str, area: str | None = None) -> dict:
+        return self.call("confirm_withdraw_pending", person=person, **({} if area is None else {"area": area}))
+
+    def confirm_state(self, confirmation: int) -> dict:
+        return self.call("confirm_state", confirmation=confirmation)
+
+    def target_read(self, area: str, target: str) -> dict:
+        return self.call("target_read", area=area, target=target)
+
     # the Context shape a skill's ``on_event(ev, ctx)`` expects
     now = staticmethod(time.time)
 

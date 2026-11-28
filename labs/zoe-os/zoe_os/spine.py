@@ -105,6 +105,18 @@ CREATE INDEX IF NOT EXISTS intent_receipt ON intents(receipt_seq);
 CREATE INDEX IF NOT EXISTS intent_person ON intents(person);
 CREATE INDEX IF NOT EXISTS intent_accept ON intents(accept_seq) WHERE accept_seq IS NOT NULL;
 CREATE INDEX IF NOT EXISTS intent_undo ON intents(undoes) WHERE undoes IS NOT NULL;
+CREATE TABLE IF NOT EXISTS confirmations (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, expires REAL NOT NULL, state TEXT NOT NULL, skill TEXT NOT NULL,
+  person TEXT NOT NULL, via TEXT, surface TEXT NOT NULL, area TEXT NOT NULL, verb TEXT NOT NULL, target TEXT, parts TEXT NOT NULL,
+  owner TEXT, visibility TEXT, args_hash TEXT NOT NULL, turn TEXT NOT NULL, utterance TEXT NOT NULL, question TEXT NOT NULL,
+  started_by TEXT NOT NULL, fence TEXT, answer TEXT, answer_id TEXT, intent INTEGER, ended TEXT
+);
+CREATE INDEX IF NOT EXISTS confirmation_intent ON confirmations(intent) WHERE intent IS NOT NULL;
+CREATE INDEX IF NOT EXISTS confirmation_turn ON confirmations(turn);
+CREATE INDEX IF NOT EXISTS confirmation_person ON confirmations(person);
+CREATE INDEX IF NOT EXISTS confirmation_open ON confirmations(surface, person) WHERE state = 'asked';
+CREATE INDEX IF NOT EXISTS confirmation_answer ON confirmations(answer_id) WHERE answer_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS uncertain_targets (target TEXT PRIMARY KEY, ts REAL NOT NULL) WITHOUT ROWID;
 """
 
 
@@ -584,6 +596,7 @@ class Spine:
                     self._tombstone(sorted(records))
                 if whole:
                     self._db.execute('DELETE FROM intents WHERE person=?', (subject,))
+                    self._db.execute('DELETE FROM confirmations WHERE person=? OR owner=?', (subject, subject))
                     self._db.execute('DELETE FROM cursors WHERE reader=?', (subject,))
                     self._db.execute('DELETE FROM forget_ledger WHERE subject=?', (subject,))
                     self._anonymize_legacy_entities(subject)

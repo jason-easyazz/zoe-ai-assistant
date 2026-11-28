@@ -53,6 +53,16 @@ MAX_PARTS = 16
 UNKNOWN_PERSON, NOT_OWNER, ADULTS_ONLY, NOT_IN_MANIFEST = "unknown_person", "not_owner", "adults_only", "not_in_manifest"
 ERASED = "erased"                       # the ask or report was made before a forget of a member it names: nothing is recorded
 MAX_STAMPS = 4
+#: WHO STARTED THE WORK an ask belongs to (``started_by``, a closed code; ``door_ask_by`` and the confirmation ops carry it, the
+#: older ``door_ask`` does not and is decided exactly as before). Work NOBODY started may read and draft: it never performs a
+#: verb its area lists as ``guarded`` and it never ASKS a person anything: the answer is the refusal ``nobody_asked``, recorded.
+STARTED_BY = ("member_spoken", "member_touch", "routine", "night_job", "notice", "inbound_message", "transcript", "system")
+NOBODY = frozenset({"night_job", "notice", "inbound_message", "transcript"})
+NOBODY_ASKED, UNCERTAIN_TARGET = "nobody_asked", "uncertain_target"
+#: READ-ONLY IS A CLOSED LIST. A confirmation's action that a dead kernel left running ends ``did_not_run`` (safe to ask
+#: again) only when its verb is here; every other verb, a new or unknown one included, counts as having changed something
+#: and ends ``uncertain``. (The lookups area's verbs; ``tests/test_confirmations.py`` pins the two equal.)
+READ_ONLY = frozenset({"lookup.weather", "lookup.web_search", "lookup.web_fetch"})
 _ID = re.compile(r"[A-Za-z0-9._:@_-]{1,80}\Z")   # the id shapes Zoe uses: uuids, and ids such as ``member_ova`` / ``demo_bar_0001``
 
 
@@ -82,6 +92,11 @@ class Area:
     #: True: ``decide`` is also handed ``target=`` (the id asked about), because its table depends on WHAT the thing is and
     #: must not take the caller's verb for it (home control: the class is the entity id's, ``home_door.class_of``).
     sees_target: bool = False
+    #: the verbs work nobody started never performs (``NOBODY``): the secure class of home control, every send.
+    guarded: tuple = ()
+    #: True: a target whose last write ended ``uncertain`` takes no further write until production reports it READ its state
+    #: (``uncertain_targets``, ``confirmations.Confirmations.read``): the kernel does not guess what a device did.
+    fenced: bool = False
 
 
 def _id(value, *, optional: bool = True) -> str | None:
@@ -101,6 +116,17 @@ def _stamps(value) -> dict:
     return {_id(member, optional=False): erase_stamp(stamp) for member, stamp in value.items()}
 
 
+def settle(db, intent: int, state: str, clock) -> None:
+    """The confirmation row (if any) whose action ran under ``intent`` takes its final state, INSIDE the transaction that
+    closes the intent; an uncertain end fences the row's target. ``receipts.Dispatcher.recover`` calls this for every ask a
+    dead kernel left open, so a row left ``executing`` becomes ``uncertain`` by the same pass and is never run again.
+    ``clock`` is read only when a fence is really written: an ask with no row costs an older caller nothing, not even a tick."""
+    db.execute("UPDATE confirmations SET state = ? WHERE intent = ? AND state = 'executing'", (state, intent))
+    if state == "uncertain":
+        for (target,) in db.execute("SELECT fence FROM confirmations WHERE intent = ? AND fence IS NOT NULL", (intent,)).fetchall():
+            db.execute("INSERT OR REPLACE INTO uncertain_targets VALUES (?, ?)", (target, clock()))
+
+
 class Door:
     """``ask`` then ``report``, for every area. Both run under the spine lock (the server takes it; direct callers get it here)."""
 
@@ -116,9 +142,15 @@ class Door:
             raise ValueError("a verb belongs to one area")       # a report finds its ask's area by the verb
 
     def ask(self, skill: str, area: str, verb: str, person: str, *, via: str | None = None, target: str | None = None, parts=(),
-            owner: str | None = None, visibility: str | None = None, turn: str | None = None, stamps=None) -> dict:
+            owner: str | None = None, visibility: str | None = None, turn: str | None = None, stamps=None,
+            started_by: str | None = None, question: bool = False, more: dict | None = None, then=None) -> dict:
         """Allowed: ``{"ask": intent id, "seq": the record}``. Refused: raises ``Refused`` whose wire text is the reason code.
-        ``stamps``: the caller's erase stamp per member named (module docstring, "ORDER AGAINST A FORGET")."""
+        ``stamps``: the caller's erase stamp per member named (module docstring, "ORDER AGAINST A FORGET").
+        ``started_by``: who started the work (``STARTED_BY``); None (every older caller) is decided and recorded as before.
+        ``question``: decide only, for a question to a person (``confirmations``): a refusal is recorded, nothing is opened.
+        ``more`` joins the receipt; ``then(intent, seq)`` runs inside the transaction that stores it."""
+        if started_by is not None and started_by not in STARTED_BY:
+            raise ValueError("unknown origin")
         spec = self.areas.get(area) if isinstance(area, str) else None
         if spec is None or verb not in spec.verbs or via not in (None, PANEL) or visibility not in (None, HOUSEHOLD, PRIVATE):
             raise ValueError("unknown area, verb, surface or visibility")
@@ -146,16 +178,26 @@ class Door:
                 # nothing anyone may change here, whoever asks and whatever the area's table says (no table has to remember
                 # it). An owner the kernel does not know at all is besides not a person it could later FORGET: never written.
                 verdict = Decision(False, UNKNOWN_PERSON)
+            if verdict.allowed and started_by in NOBODY and (question or verb in spec.guarded):
+                verdict = Decision(False, NOBODY_ASKED)      # nobody started this: it does not run and nobody is asked
+            if verdict.allowed and spec.fenced and target is not None and self.spine._db.execute(
+                    "SELECT 1 FROM uncertain_targets WHERE target = ?", (target,)).fetchone():
+                verdict = Decision(False, UNCERTAIN_TARGET)  # its last write may or may not have landed: read it first
             if not verdict.allowed:
                 self._refuse(skill, verb, verdict.reason, person if known else None, spec.target, target)
             if stale:
                 self._refuse(skill, verb, ERASED, None, spec.target, None)
+            if question:
+                return {"known": known}
             grant = self.enforcer.store.of(skill, person) if known else None
             payload = {"action": verb, "skill": skill, "grant_id": grant.id if grant else None, "proof": None, "verified": False,
                        "outcome": "allowed", "reversible": False, "vis": visibility}
             for key, value in ((spec.target, target), (spec.parts, parts), ("owner", owner), ("turn", turn), ("via", via)):
                 if key and value:
                     payload[key] = value
+            if started_by is not None:
+                payload["started_by"] = started_by
+            payload.update(more or {})
             opened: list = []
 
             def open_ask(seq: int) -> None:      # INSIDE the receipt's transaction: an allowed receipt never exists without its
@@ -163,6 +205,8 @@ class Door:
                     "INSERT INTO intents (ts, skill, action, person, grant_id, accept_seq, caused_by, undoes) VALUES (?,?,?,?,?,?,?,?)",
                     (self.spine._clock(), skill, verb, person if known else PANEL, payload["grant_id"], None,
                      json.dumps([seq]), None)).lastrowid)
+                if then is not None:
+                    then(opened[0], seq)
 
             record = self.spine._kernel_append(self._event(person if known else None, payload), open_ask)
             return {"ask": opened[0], "seq": record.seq}
@@ -176,11 +220,17 @@ class Door:
         current = self.roster()
         return {member: person for member, person in people.items() if member in current}
 
-    def report(self, skill: str, ask: int, outcome: str, *, stamps=None) -> dict:
+    def report(self, skill: str, ask: int, outcome: str | None, *, stamps=None, sent: int | None = None) -> dict:
         """Close one open ask of this skill's with what production says happened. Told, never verified: ``verified`` stays False.
-        ``stamps``: the stamps the ask carried; a stale one refuses the report (``erased``) before anything is read or written."""
-        if outcome not in OUTCOMES or type(ask) is not int:
+        ``stamps``: the stamps the ask carried; a stale one refuses the report (``erased``) before anything is read or written.
+        ``sent`` (``door_outcome``; None = the older ``door_report``, recorded as before): the FACT of whether the request left.
+        0: it did not, the record says ``did_not_run`` (asking again is safe). 1 and the answer ``done``: ``done``. 1 and
+        anything else (no answer, or a failure after it left): ``uncertain``, and a fenced area's target takes no further
+        write until it is read."""
+        if type(ask) is not int or (outcome not in OUTCOMES if sent is None else
+                                    type(sent) is not int or sent not in (0, 1) or outcome not in ((None, *OUTCOMES) if sent else (None,))):
             raise ValueError("malformed report")
+        told = outcome if sent is None else "did_not_run" if not sent else "done" if outcome == "done" else "uncertain"
         stamps = _stamps(stamps)
         with self.spine._lock:
             if any(self.spine.erased_after(member, stamp) for member, stamp in stamps.items()):
@@ -191,12 +241,23 @@ class Door:
             if row is None or row[0] not in self.verbs:
                 raise ValueError("no such open ask")
             verb, person, causes = row[0], row[1], tuple(c for c in json.loads(row[2] or "[]") if self.spine._get(c))
-            payload = {"action": verb, "skill": skill, "grant_id": None, "proof": None, "verified": False, "outcome": outcome,
+            payload = {"action": verb, "skill": skill, "grant_id": None, "proof": None, "verified": False, "outcome": told,
                        "reversible": False, "told_by": skill}
-            ev = self.spine._kernel_append(
-                self._event(person if person in self.enforcer.store.people else None, payload, causes),
-                lambda seq: self.spine._db.execute("UPDATE intents SET receipt_seq = ? WHERE id = ?", (seq, ask)))
-            return {"seq": ev.seq, "outcome": outcome}
+            if sent is not None:
+                payload["sent"] = sent
+            spec, first = self.verbs[verb], self.spine._get(causes[0]) if causes else None
+            fence = first.payload.get(spec.target) if told == "uncertain" and spec.fenced and first else None
+
+            def close(seq: int) -> None:
+                db = self.spine._db
+                db.execute("UPDATE intents SET receipt_seq = ? WHERE id = ?", (seq, ask))
+                # a confirmation's action: its row ends with it; without the sent fact only ``done`` is known to be done
+                settle(db, ask, told if told in ("done", "did_not_run") else "uncertain", self.spine._clock)
+                if fence:
+                    db.execute("INSERT OR REPLACE INTO uncertain_targets VALUES (?, ?)", (fence, self.spine._clock()))
+
+            ev = self.spine._kernel_append(self._event(person if person in self.enforcer.store.people else None, payload, causes), close)
+            return {"seq": ev.seq, "outcome": told}
 
     @staticmethod
     def _event(person: str | None, payload: dict, causes: tuple = ()) -> Event:
