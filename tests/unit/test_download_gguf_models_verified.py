@@ -8,7 +8,9 @@ and still downloads.
 
 Negative controls run (break the code, see it fail, restore): (a) skipping the hash comparison in verified_download
 made test_corrupt_download_is_refused fail; (b) removing the free-space check made test_too_little_space_refused_before_download
-fail; (c) dropping the .ready short-circuit/hash match made test_already_verified_is_not_fetched_again fail.
+fail; (c) dropping the .ready short-circuit/hash match made test_already_verified_is_not_fetched_again fail;
+(d) reverting df to unformatted awk output made the large-free-space tests fail; (e) making lock_pin return an empty pin on a
+missing/malformed lock made the fail-closed tests fail; (f) pointing the drafter URL at MTP/ made the good-download test fail.
 """
 from __future__ import annotations
 
@@ -35,7 +37,7 @@ while [ $# -gt 0 ]; do
   case "$1" in -o) out="$2"; shift 2;; -C) resume=1; shift 2;; -*) shift;; *) url="$1"; shift;; esac
 done
 echo "curl resume=$resume url=$url" >> "$FAKE_LOG"
-src="$FAKE_SERVER/$(basename "$url")"
+src="$FAKE_SERVER/${url#https://example.invalid/r/}"
 [ -f "$src" ] || exit 22
 if [ "$resume" = 1 ] && [ -f "$out" ]; then tail -c +$(( $(stat -c %s "$out") + 1 )) "$src" >> "$out"; else cp "$src" "$out"; fi
 """
@@ -65,7 +67,7 @@ def env(tmp_path):
         ]}, indent=2))
     write_lock()
     e = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", FAKE_SERVER=str(server), FAKE_LOG=str(tmp_path / "log"),
-             FAKE_FREE_KB="100000000", ZOE_MODELS_LOCK=str(lock), ZOE_MODEL_BASE_URL="https://example.invalid/r", HOME=str(tmp_path))
+             FAKE_FREE_KB="1257000000"  # ~1.2 TB: bytes*1024 prints in scientific notation unless formatted as an integer, ZOE_MODELS_LOCK=str(lock), ZOE_MODEL_BASE_URL="https://example.invalid/r", HOME=str(tmp_path))
     (tmp_path / "log").write_text("")
 
     def run():
@@ -142,11 +144,57 @@ def test_existing_good_file_without_ready_is_adopted_not_refetched(env):
     assert (env.models / f"{BRAIN}.ready").exists()
 
 
-def test_unset_pin_warns_and_still_downloads(env):
-    lock = json.loads(Path(env.env["ZOE_MODELS_LOCK"]).read_text())
-    lock["models"][0]["sha256"] = "UNSET"
-    Path(env.env["ZOE_MODELS_LOCK"]).write_text(json.dumps(lock))
+def _edit_lock(env, fn):
+    p = Path(env.env["ZOE_MODELS_LOCK"])
+    d = json.loads(p.read_text())
+    fn(d)
+    p.write_text(json.dumps(d))  # single line on purpose: the parser must not depend on layout
+
+
+def test_unset_pin_warns_and_still_downloads_only_that_file(env):
+    _edit_lock(env, lambda d: d["models"][0].update(sha256="UNSET"))
     r = env.run()
     assert r.returncode == 0, r.stderr
     assert "no pinned checksum yet" in r.stderr
     assert (env.models / BRAIN).exists() and not (env.models / f"{BRAIN}.ready").exists()
+    assert (env.models / f"{MTP}.ready").exists()  # the other entry was still verified
+
+
+def test_minified_valid_lock_still_verifies(env):
+    _edit_lock(env, lambda d: None)
+    assert env.run().returncode == 0
+    assert (env.models / f"{BRAIN}.ready").exists()
+
+
+def test_missing_lock_fails_closed(env):
+    Path(env.env["ZOE_MODELS_LOCK"]).unlink()
+    r = env.run()
+    assert r.returncode != 0 and "cannot read the model checksum list" in r.stderr
+    assert calls(env) == [] and not (env.models / BRAIN).exists()
+
+
+def test_malformed_lock_fails_closed(env):
+    Path(env.env["ZOE_MODELS_LOCK"]).write_text('{"models": [ {"path": ')
+    r = env.run()
+    assert r.returncode != 0 and "cannot read the model checksum list" in r.stderr
+    assert calls(env) == [] and not (env.models / BRAIN).exists()
+
+
+def test_absent_entry_fails_closed(env):
+    _edit_lock(env, lambda d: d["models"].pop(0))
+    r = env.run()
+    assert r.returncode != 0 and "has no entry" in r.stderr
+    assert calls(env) == [] and not (env.models / BRAIN).exists()
+
+
+def test_bad_sha_entry_fails_closed(env):
+    _edit_lock(env, lambda d: d["models"][0].update(sha256="nothex"))
+    r = env.run()
+    assert r.returncode != 0 and "damaged entry" in r.stderr
+    assert calls(env) == []
+
+
+def test_drafter_url_path_is_the_published_root_file(env):
+    """The fake server keys on the FULL url path: a wrong directory (e.g. MTP/) would 404 and fail every test above."""
+    assert env.run().returncode == 0
+    assert any(c.endswith(f"/r/{MTP}") for c in calls(env))

@@ -3,14 +3,29 @@
 # Source it (needs common.sh for ok/warn/err). Pins come from the ONE manifest, models.lock (repo root), by file name.
 # Every failure is a single plain sentence on stderr and a non-zero return; an existing good file is never deleted.
 
-# lock_field <lock> <file-name> <sha256|bytes> -> prints the pinned value, nothing if no entry
-lock_field() {
-  awk -v want="/$2\"" -v field="$3" '
-    /"path":/ { hit = (index($0, want) > 0); next }
-    hit && $0 ~ "\"" field "\":" { v = $0; sub(/^[^:]*:[ \t]*/, "", v); gsub(/[",[:space:]]/, "", v); print v; exit }'  "$1"
+# lock_pin <lock> <file-name>  -> prints "<sha256|UNSET> <bytes|->" ; return 2 = lock missing/unreadable, 3 = no entry, 4 = bad pin
+lock_pin() {
+  python3 -I - "$1" "$2" <<'PY'
+import json, re, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        models = json.load(fh)["models"]
+    assert isinstance(models, list)
+except Exception:
+    sys.exit(2)
+hits = [m for m in models if isinstance(m, dict) and str(m.get("path", "")).rsplit("/", 1)[-1] == sys.argv[2]]
+if not hits:
+    sys.exit(3)
+m = hits[0]; sha = m.get("sha256"); n = m.get("bytes")
+if not (sha == "UNSET" or (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha))):
+    sys.exit(4)
+if n is not None and not (isinstance(n, int) and not isinstance(n, bool) and n > 0):
+    sys.exit(4)
+print(sha, "-" if n is None else n)
+PY
 }
 
-_vd_free_bytes() { df -Pk "$1" | awk 'NR==2 {print $4 * 1024}'; }
+_vd_free_bytes() { df -Pk "$1" | awk 'NR==2 {printf "%d\n", $4 * 1024}'; }
 _vd_size() { stat -c %s "$1"; }
 _vd_hash() { sha256sum "$1" | awk '{print $1}'; }
 _vd_human() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
@@ -20,9 +35,17 @@ verified_download() {
   local dir="$1" name="$2" url="$3" lock="$4"
   local final="$dir/$name" part="$dir/$name.part" ready="$dir/$name.ready"
   local sha bytes got need free have
-  sha="$(lock_field "$lock" "$name" sha256)"; bytes="$(lock_field "$lock" "$name" bytes)"
-  [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || sha=""
-  [[ "$bytes" =~ ^[0-9]+$ ]] || bytes=""
+  local pin rc=0
+  pin="$(lock_pin "$lock" "$name")" || rc=$?
+  case "$rc" in
+    0) ;;
+    2) err "I cannot read the model checksum list ($lock), so I will not install $name without proof it is the right file."; return 1 ;;
+    3) err "The model checksum list has no entry for $name, so I will not install it without proof it is the right file."; return 1 ;;
+    *) err "The model checksum list has a damaged entry for $name, so I will not install it without proof it is the right file."; return 1 ;;
+  esac
+  sha="${pin%% *}"; bytes="${pin##* }"
+  [[ "$sha" == "UNSET" ]] && sha=""
+  [[ "$bytes" == "-" ]] && bytes=""
   mkdir -p "$dir" || { err "I could not create the folder $dir, so $name was not downloaded."; return 1; }
 
   if [[ -z "$sha" ]]; then
