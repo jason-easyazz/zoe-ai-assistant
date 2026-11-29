@@ -1333,17 +1333,24 @@ def _door_call(kernel: "_Kernel", verb: str, user_id: str, args: dict, until: fl
         if (exc.reason or "").strip() == KERNEL_ERASED:      # made before a forget of a member it names: nothing was recorded
             return NOT_CHECKED, "erased", None
         return REFUSE, _refusal_code(exc.reason), None
-    except (socket.timeout, TimeoutError):
-        return NOT_CHECKED, "timeout", None
-    except KernelUnavailable as exc:
+    except Exception as exc:  # noqa: BLE001 - the door thread never dies and never raises into a turn
+        return NOT_CHECKED, _door_fault(exc), None
+
+
+def _door_fault(exc: BaseException) -> str:
+    """The closed reason code for a kernel call that did not answer (an ask, or the report of a told change): never its text."""
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, KernelRefused):
+        return "erased" if (exc.reason or "").strip() == KERNEL_ERASED else _refusal_code(exc.reason)
+    if isinstance(exc, KernelUnavailable):
         reason = str(exc)[:24].replace(" ", "_")
-        return NOT_CHECKED, reason if reason in DOOR_REASONS else "unavailable", None
-    except KernelProtocol:
-        return NOT_CHECKED, "protocol", None
-    except OSError as exc:
-        return NOT_CHECKED, "timeout" if isinstance(exc, socket.timeout) else "unavailable", None
-    except Exception:  # noqa: BLE001 - the door thread never dies and never raises into a turn
-        return NOT_CHECKED, "worker", None
+        return reason if reason in DOOR_REASONS else "unavailable"
+    if isinstance(exc, KernelProtocol):
+        return "protocol"
+    if isinstance(exc, OSError):
+        return "unavailable"
+    return "worker"
 
 
 def _door_run() -> None:
@@ -1366,8 +1373,13 @@ def _door_run() -> None:
                 spec = AREAS[area]
                 decision, reason, ask = _door_ask(kernel, verb, user_id, args, time.monotonic() + OP_TIMEOUT_S, spec.ask_op)
                 if decision == ALLOW:
-                    kernel.call(SKILL_BRAIN, spec.report_op, time.monotonic() + OP_TIMEOUT_S, ask=ask, outcome="done",
-                                **({"stamps": args["stamps"]} if args.get("stamps") else {}))
+                    try:
+                        kernel.call(SKILL_BRAIN, spec.report_op, time.monotonic() + OP_TIMEOUT_S, ask=ask, outcome="done",
+                                    **({"stamps": args["stamps"]} if args.get("stamps") else {}))
+                    except Exception as exc:  # noqa: BLE001 - the ask was accepted but its ``done`` did not land: the change is
+                        # NOT recorded as far as this process knows. It still gets its ONE line and its count (the counters are
+                        # the area's switch-on evidence), as ``not_checked`` with why.
+                        decision, reason = NOT_CHECKED, _door_fault(exc)
                 _door_log(verb, {ALLOW: RECORDED, REFUSE: OBJECTED}.get(decision, NOT_CHECKED), reason,
                           (time.perf_counter() - queued) * 1000, area)
             else:                     # a report: best effort, bounded; an ask left open is "uncertain" at the kernel's next start.
