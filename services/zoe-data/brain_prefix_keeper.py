@@ -192,6 +192,9 @@ async def _decide_and_warm(member: str, zoe_flue_client) -> str:
         warms.popleft()
     if len(warms) >= MAX_PER_HOUR:
         return "rate_cap"
+    if brain_gate.must_wait():   # again, after the lock and the slot read were awaited: a wake or a turn may have arrived
+        _reset_debounce()
+        return "busy"
     settled_s = now - _state["displaced_since"]
     # yield_to_helpers: re-checks, inside the warm and just before it takes the slot, that no helper queued meanwhile.
     outcome = await zoe_flue_client.warm_kv_prefix(member, yield_to_helpers=True)
