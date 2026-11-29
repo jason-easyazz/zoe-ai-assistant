@@ -1368,6 +1368,29 @@ def test_a_change_is_refused_at_the_lock_when_the_member_was_forgotten_since_it_
     assert home_level._change(where, "member-zed", "lights", seen + 1) is True and home_level.read(where) == {"member-zed": "lights"}
 
 
+@pytest.mark.parametrize("file_first", [True, False])
+@pytest.mark.asyncio
+async def test_a_forget_also_removes_an_orphaned_temp_copy_of_the_levels(tmp_path, monkeypatch, file_first):
+    """The file is replaced through a temp file beside it. A process that died between writing that temp file and renaming it
+    leaves a copy holding children's ids and levels that nothing reads again. A forget removes every such leftover, with or
+    without a levels file, so the forgotten child's id is in NO file in the directory; a later change sweeps them too.
+    Control run: with ``_sweep`` not called from the forget in ``_change`` the orphan still names the child."""
+    where = tmp_path / home_level.FILE
+    monkeypatch.delenv("ZOE_OS_HOME", raising=False)
+    if file_first:
+        await home_level.set_level(ANN, "member-kip", "comfort", where=where)
+        await home_level.set_level(ANN, "member-kop", "lights", where=where)
+    orphan = tmp_path / (home_level._TMP + "died00")
+    orphan.write_text(json.dumps({"levels": {"member-kip": "most", "member-kop": "lights"}}), encoding="utf-8")
+    assert await home_level.forget_user("member-kip", where=where) == (1 if file_first else 0)
+    left = {p.name: p.read_text("utf-8") for p in tmp_path.iterdir() if p.is_file()}
+    assert not orphan.exists() and not any("member-kip" in text for text in left.values()), sorted(left)
+    assert home_level.read(where) == ({"member-kop": "lights"} if file_first else {})
+    orphan.write_text("{}", encoding="utf-8")                     # and a change leaves no stale temp behind either
+    await home_level.set_level(ANN, "member-kop", "comfort", where=where)
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(home_level._TMP)] == []
+
+
 def test_the_levels_file_has_one_writer_and_the_command_line_is_not_it(tmp_path, capsys):
     """zoe-data is the file's only writer, through ``set_level`` and ``forget_user``, each under the member's erase gate: that
     order (one lock and a forget count) lives in one process, so a second process writing the file could put a forgotten
