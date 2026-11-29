@@ -121,11 +121,18 @@
         d = d || {};
         if (d.state === 'open' || d.state === 'renewed') {
             if (state.open && state.member_id && state.member_id !== d.member_id) clearCard();
+            var wasOpen = state.open;
             state.open = true;
             state.member_id = String(d.member_id || '');
             state.display_name = String(d.display_name || '');
             state.badge = String(d.badge || 'voice');
             if (cardEl && cardEl.getAttribute('data-private') === '0') clearCard();
+            // A private card that landed a moment BEFORE this open frame was given the longer no-session lifetime: now that its
+            // session is open it gets the session lifetime, counted from here. Only on the OPEN itself: a renew never extends a card.
+            if (!wasOpen && cardEl && cardEl.getAttribute('data-private') === '1') {
+                clearTimeout(cardTimer);
+                cardTimer = setTimeout(clearCard, SESSION_CARD_MS);
+            }
         } else if (d.state === 'closed') {
             state.open = false;
             state.member_id = '';

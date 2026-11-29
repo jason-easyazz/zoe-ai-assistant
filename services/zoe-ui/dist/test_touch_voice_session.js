@@ -202,6 +202,10 @@ function bootVs() {
   s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'casey', display_name: 'Casey' });
   s.clock.advance(20000);
   assert(s.byId('zvs-card'), 'an early card is not cut short by its own session frame');
+  s.fire('zoe:voice-session', { panel_id: P, state: 'renewed', member_id: 'casey', display_name: 'Casey' });
+  s.clock.advance(26001);                                // 46 s after the open: the session lifetime, not the 90 s PIN one, and a renew did not extend it
+  assert.strictEqual(s.byId('zvs-card'), null, 'an early card takes the 45 s session lifetime once its session opens');
+  s.fire('zoe:voice-card', { panel_id: P, member_id: 'casey', kind: 'reminders', private: true, title: 'c', items: [{ text: 'Dentist' }] });
   s.fire('zoe:voice-session', { panel_id: P, state: 'closed', member_id: 'casey', reason: 'timeout' });
   assert.strictEqual(s.byId('zvs-card'), null);
   // A locked card is cleared when the member's session opens.
