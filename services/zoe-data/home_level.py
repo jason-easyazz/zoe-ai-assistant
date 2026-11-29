@@ -9,10 +9,13 @@ SETTING a level is a change like any other: asked first (``level.set``), an adul
 be asked means the level is NOT changed.
 
 ONE WRITER: the zoe-data process, through :func:`set_level` and :func:`forget_user`, and nothing else. A change is ordered
-against a forget of the same member by the member's erase gate (``user_erase_gate``), which lives in that one process: a
-second process writing the file could put a forgotten child's entry back, and no mark in a file can order two processes
-without leaving a trace of the forgotten member. So the command line only SHOWS what is stated; it does not write. The setter
-is the settings path (panel, phone, a verified adult's voice), which calls :func:`set_level` inside zoe-data.
+against a forget of the same member WHERE THE WRITE HAPPENS: one lock (``_guard``) around every read-edit-write, and a
+per-member count of forgets (``_erased``) that a forget bumps under that lock and a change re-checks under it. That order
+holds whatever becomes of any task (a cancelled caller, a shutdown): a write that reaches the lock after a forget is refused
+there. It lives in this one process, so a second process writing the file could put a forgotten child's entry back, and no
+mark in a file can order two processes without leaving a trace of the forgotten member. So the command line only SHOWS what
+is stated; it does not write. The setter is the settings path (panel, phone, a verified adult's voice), which calls
+:func:`set_level` inside zoe-data.
 
     python3 home_level.py --show
 """
@@ -21,12 +24,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import fcntl
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
@@ -56,10 +60,31 @@ def path() -> Path:
     return Path(os_shadow.state_dir()) / FILE
 
 
-def read(where: Optional[Path] = None) -> dict:
-    """What is stated now (empty when there is no file, or it cannot be read)."""
+def _text(where: Path) -> Optional[str]:
+    """The file's text, or None when there is no file. Opened WITHOUT BLOCKING and never through a link, then checked on the
+    open file itself to be a plain file: a pipe or a device put at the path is refused at once (``ValueError``), never read
+    (a plain read of a pipe waits for a writer for ever). Any other failure raises ``OSError``."""
     try:
-        raw = json.loads((where or path()).read_text("utf-8")).get("levels")
+        fd = os.open(where, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("the levels file is not a plain file")
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return b"".join(chunks).decode("utf-8")
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+
+
+def read(where: Optional[Path] = None) -> dict:
+    """What is stated now (empty when there is no file, or it cannot be read). For SHOWING only."""
+    try:
+        raw = json.loads(_text(where or path()) or "{}").get("levels")
         return {k: v for k, v in raw.items() if isinstance(k, str)} if isinstance(raw, dict) else {}
     except (OSError, ValueError, AttributeError):
         return {}
@@ -82,6 +107,11 @@ def _write(levels: dict, where: Path) -> None:
 
 
 _GONE = object()
+#: ONE read-edit-write at a time in this process (its only writer), and the place a change is ordered against a forget
+_guard = threading.Lock()
+#: how many times each member has been forgotten in this process. Bumped under ``_guard`` by a forget; a change notes it
+#: before it first waits and is refused under ``_guard`` if it moved. Counts only: never written anywhere.
+_erased: dict = {}
 
 
 class Forgotten(LevelError):
@@ -89,14 +119,13 @@ class Forgotten(LevelError):
 
 
 def _read_strict(where: Path) -> dict:
-    """What is stated, for a WRITER: a missing file is empty; a file that cannot be read or is not the stored shape RAISES.
-    A writer must never take "could not read" for "nothing stated": it would then replace everyone's levels with a fresh file
-    (a change), or report a forgotten member's entry as already gone while it is still on disk (a forget). The lenient
-    :func:`read` is for showing what is stated only; the kernel's own reader (``home_door.file_levels``) states NOTHING for an
-    unreadable file, so every child then has the default level, never more."""
-    try:
-        text = where.read_text("utf-8")
-    except FileNotFoundError:
+    """What is stated, for a WRITER: a missing file is empty; a file that cannot be read, is not a plain file or is not the
+    stored shape RAISES. A writer must never take "could not read" for "nothing stated": it would then replace everyone's
+    levels with a fresh file (a change), or report a forgotten member's entry as already gone while it is still on disk (a
+    forget). The lenient :func:`read` is for showing what is stated only; the kernel's own reader (``home_door.file_levels``)
+    states NOTHING for an unreadable file, so every child then has the default level, never more."""
+    text = _text(where)
+    if text is None:
         return {}
     raw = json.loads(text).get("levels")              # a JSON error, or not an object: raises (ValueError / AttributeError)
     if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw):
@@ -104,58 +133,42 @@ def _read_strict(where: Path) -> dict:
     return dict(raw)
 
 
-def _change(where: Path, member: str, value: Any) -> bool:
-    """IN A THREAD: every filesystem call here (the existence check, the lock, the read, the write and its fsync) stays off the
-    event loop. Called ONLY by :func:`set_level` and :func:`forget_user`, each under the member's erase gate. The file lock
-    keeps the read, the edit and the replacement together (two changes for different children started together would
-    otherwise both read the same file and the later replacement would drop the other's; the atomic rename only prevents a torn
-    file). ``value`` = the level to store, or ``_GONE`` to remove the member's entry. True when the file was changed. RAISES
-    when the file is there but cannot be read (``_read_strict``): nothing is written. A forget with no file at all has nothing
-    to remove and makes nothing (no lock file, no directory)."""
-    if value is _GONE and not where.exists():
-        return False
-    with open(where.with_name(where.name + ".lock"), "a", encoding="utf-8") as held:
-        fcntl.flock(held, fcntl.LOCK_EX)
-        levels = _read_strict(where)
+def _change(where: Path, member: str, value: Any, seen: Optional[int] = None) -> bool:
+    """IN A THREAD: every filesystem call here stays off the event loop, and none of them can wait on a pipe (``_text``).
+    Called ONLY by :func:`set_level` and :func:`forget_user`. Everything is done under ``_guard``:
+
+    - a FORGET (``value`` is ``_GONE``) bumps the member's count FIRST, file or no file, then removes their entry;
+    - a CHANGE is refused (:class:`Forgotten`) when the member's count is not the one ``seen`` when the change began.
+
+    So a change that reaches the lock after a forget of that member never writes, whatever happened to the task that started
+    it. True when the file was changed. RAISES when the file is there but cannot be read (``_read_strict``): nothing is
+    written. A forget with no file removes nothing and makes nothing."""
+    with _guard:
         if value is _GONE:
+            _erased[member] = _erased.get(member, 0) + 1
+            if not where.exists():
+                return False
+            levels = _read_strict(where)
             if member not in levels:
                 return False
             del levels[member]
         else:
+            if _erased.get(member, 0) != seen:
+                raise Forgotten("that member was forgotten while this was being set")
+            levels = _read_strict(where)
             levels[member] = value
         _write(levels, where)
         return True
 
 
-async def _in_thread(fn, *args):
-    """Run ``fn`` in a thread and do not come back, by a result OR by a cancellation, until that thread has finished.
-
-    ``asyncio.to_thread`` alone returns to a cancelled caller at once while its thread keeps running: the caller would leave
-    the member's erase gate with a write still on its way, and a forget could then run, find nothing, and have the entry
-    written after it. So a cancellation waits here, still inside the caller's gate, for the thread to end, and is raised only
-    then."""
-    work = asyncio.ensure_future(asyncio.to_thread(fn, *args))
-    try:
-        return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        while not work.done():
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await asyncio.shield(work)
-        if not work.cancelled():
-            work.exception()                # its outcome is known and deliberately dropped: the cancellation is what is raised
-        raise
-
-
 async def forget_user(member: str, *, where: Optional[Path] = None) -> int:
-    """A member is forgotten or deleted: their entry (their id and their level) is removed from the levels file, under the
-    same lock a change takes. Returns entries removed (0 or 1; 0 when there is no file). RAISES on a file it cannot read or
-    rewrite: ``delete_user`` fails closed on it, as on every other store. No filesystem call is made on the event loop."""
+    """A member is forgotten or deleted: their entry (their id and their level) is removed from the levels file, and every
+    change of theirs that began before now is refused when it reaches the file. Returns entries removed (0 or 1; 0 when there
+    is no file). RAISES on a file it cannot read or rewrite: ``delete_user`` fails closed on it, as on every other store. No
+    filesystem call is made on the event loop, and none can wait on a pipe."""
     if not (isinstance(member, str) and member):
         return 0
-    import user_erase_gate
-
-    async with user_erase_gate.erasing(member):                  # bumps the member's erase generation before it waits its turn
-        return int(await _in_thread(_change, where or path(), member, _GONE))
+    return int(await asyncio.to_thread(_change, where or path(), member, _GONE))
 
 
 async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path] = None) -> Any:
@@ -167,13 +180,14 @@ async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path]
     import os_shadow
     import user_erase_gate
 
-    # BEFORE THE FIRST AWAIT: the child's erase generation as this change began. A forget of the child that lands while this
-    # waits (for the kernel's answer, for its turn) bumps it, and the write below is then refused: a forgotten member's entry
-    # is never put back. (This process is the file's only writer, so this gate is the whole order.)
-    erased_at = user_erase_gate.generation(child) if isinstance(child, str) else 0
+    # BEFORE THE FIRST AWAIT: how many times the child had been forgotten when this change began. A forget that lands while
+    # this waits (for the kernel's answer, for a thread) bumps it, and the write is then refused under the file's lock.
+    seen = _erased.get(child, 0) if isinstance(child, str) else 0
     stamps_at = kernel_door.stamps_now("home")
     if not (isinstance(child, str) and _ID.match(child)) or not (isinstance(actor, str) and _ID.match(actor)):
         raise LevelError("not a member id")
+    if user_erase_gate.in_progress(child):
+        raise Forgotten("that member is being forgotten")       # a whole-member erase is running: nothing new about them
     stored = parse(level)
     asked = None
     if stamps_at is not None:
@@ -184,10 +198,9 @@ async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path]
         asked = kernel_door.Decision(decision, reason, ask, stamps=stamps, area="home")
     where = where or path()
     try:
-        async with user_erase_gate.writing(child, erased_at) as may:        # held through the write: a forget waits for it
-            if not may:
-                raise Forgotten("that member was forgotten while this was being set")
-            await _in_thread(_change, where, child, stored)     # off the loop; a cancellation waits for it, inside the gate
+        await asyncio.to_thread(_change, where, child, stored, seen)      # the file work never runs on the event loop
+    except asyncio.CancelledError:
+        raise           # the thread may still write (or be refused): not reported, so the kernel closes the ask ``uncertain``
     except BaseException:
         kernel_door.wrote(asked, "failed")
         raise
