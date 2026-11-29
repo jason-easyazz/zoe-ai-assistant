@@ -1429,7 +1429,7 @@ async def _calendar_writable_row(db, event_id: str, user_id: str) -> "tuple[dict
 
 
 async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = None):
-    stamps_at = kernel_door.stamps_now("reminders", "calendar", "notes", "journal")      # for a Zoe OS door that is TOLD who a thing is for (the reminder tools): before any await
+    stamps_at = kernel_door.stamps_now("reminders", "calendar", "notes", "journal", "people")      # for a Zoe OS door that is TOLD who a thing is for (the reminder tools): before any await
     actor = await _resolve_mcp_actor(db, name, args, actor_context)
     user_id = actor["user_id"]
 
@@ -1661,12 +1661,18 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
 
     elif name == "people_create":
         pid = str(uuid.uuid4())
-        await db.execute(
-            "INSERT INTO people (id, user_id, name, relationship, birthday, phone, email, notes, visibility, circle, context) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (pid, user_id, args["name"], args.get("relationship"), args.get("birthday"),
-             args.get("phone"), args.get("email"), args.get("notes"), "family",
-             args.get("circle", "circle"), args.get("context", "personal")),
-        )
+        import people_service
+
+        try:
+            await people_service.write_contact(
+                db, "tool_create",
+                (pid, user_id, args["name"], args.get("relationship"), args.get("birthday"),
+                 args.get("phone"), args.get("email"), args.get("notes"), "family",
+                 args.get("circle", "circle"), args.get("context", "personal")),
+                actor=user_id, person_id=pid, owner=user_id, visibility="family", stamps_at=stamps_at,
+            )
+        except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_PEOPLE=kernel): nothing was saved
+            return {"error": exc.line() + " Nothing was saved.", "status": "refused"}
         result = {"id": pid, "name": args["name"], "relationship": args.get("relationship")}
         await _notify_ui("all", "people:created", result)
         # Mirror to MemPalace so OpenClaw-authored contacts show up in
@@ -2509,7 +2515,13 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
             return {"error": "No fields to update"}
         updates.append("updated_at=NOW()")
         params.extend([pid, user_id])
-        await db.execute(f"UPDATE people SET {','.join(updates)} WHERE id=? AND user_id=?", params)
+        import people_service
+
+        try:      # the tool found the contact as the member's own; it reads only the id, so the ask says private
+            await people_service.write_contact(db, "tool_update", params, sets=updates, actor=user_id, person_id=pid, owner=user_id,
+                                               stamps_at=stamps_at)
+        except kernel_door.Refused as exc:
+            return {"error": exc.line() + " Nothing was changed.", "status": "refused"}
         await _notify_ui("all", "people:updated", {"id": pid})
         return {"id": pid, "status": "updated"}
 
@@ -2518,7 +2530,13 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         cursor = await db.execute("SELECT id FROM people WHERE id=? AND user_id=? AND deleted=0", (pid, user_id))
         if not await cursor.fetchone():
             return {"error": f"Person {pid} not found"}
-        await db.execute("UPDATE people SET deleted=1, updated_at=NOW() WHERE id=? AND user_id=?", (pid, user_id))
+        import people_service
+
+        try:
+            await people_service.write_contact(db, "tool_delete", (pid, user_id), actor=user_id, person_id=pid, owner=user_id,
+                                               stamps_at=stamps_at)
+        except kernel_door.Refused as exc:
+            return {"error": exc.line() + " Nothing was deleted.", "status": "refused"}
         await _notify_ui("all", "people:deleted", {"id": pid})
         return {"id": pid, "status": "deleted"}
 

@@ -1017,7 +1017,7 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str, after_co
     import list_service
 
     if stamps_at is ...:           # "the caller took no snapshot" (``...``, not None: None means every door is off)
-        stamps_at = kernel_door.stamps_now("lists", "calendar", "notes")  # one snapshot for the doors an accepted suggestion can reach here
+        stamps_at = kernel_door.stamps_now("lists", "calendar", "notes", "people")  # one snapshot for the doors an accepted suggestion can reach here
     if action == "list_add":
         lt = slots.get("list_type", "shopping")
         text = slots.get("item") or slots.get("description", "")
@@ -1075,6 +1075,7 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str, after_co
         if not person_suggestions_enabled():
             raise ValueError("unsupported_action:person_create")
         name = (slots.get("name") or "").strip()
+        import people_service
         from person_extractor import _looks_like_person_name  # tiny pure guard; lazy import
         if not name or not _looks_like_person_name(name):
             raise ValueError("invalid_person_name")
@@ -1097,16 +1098,11 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str, after_co
                 # lacks it — never overwrite a relationship already on the row.
                 fill_rel = slot_rel if (slot_rel and not existing["relationship"]) else None
                 if fill_rel is not None:
-                    await conn.execute(
-                        "UPDATE people SET is_partial=0, relationship=$1 WHERE id=$2",
-                        fill_rel,
-                        existing["id"],
-                    )
+                    await people_service.write_contact(conn, "offer_promote_with_relation", (fill_rel, existing["id"]), raw=True,
+                                                       actor=user_id, person_id=existing["id"], owner=user_id, stamps_at=stamps_at)
                 else:
-                    await conn.execute(
-                        "UPDATE people SET is_partial=0 WHERE id=$1",
-                        existing["id"],
-                    )
+                    await people_service.write_contact(conn, "offer_promote", (existing["id"],), raw=True, actor=user_id,
+                                                       person_id=existing["id"], owner=user_id, stamps_at=stamps_at)
                 return {
                     "person_id": existing["id"],
                     "name": name,
@@ -1140,10 +1136,10 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str, after_co
                 return {"name": name, "created": False, "relationship": relationship,
                         "ask_same_person": {"id": hits[0]["id"], "name": hits[0]["name"]}}
             if verdict == "upgrade":
-                await conn.execute(
-                    "UPDATE people SET name=$1, relationship=COALESCE($2, relationship), is_partial=0,"
-                    " updated_at=$3 WHERE id=$4 AND user_id=$5",
-                    name, relationship, datetime.now(timezone.utc).isoformat(), hits[0]["id"], user_id)
+                await people_service.write_contact(
+                    conn, "offer_upgrade",
+                    (name, relationship, datetime.now(timezone.utc).isoformat(), hits[0]["id"], user_id), raw=True,
+                    actor=user_id, person_id=hits[0]["id"], owner=user_id, stamps_at=stamps_at)
                 await _cc.refresh_person_mirror(user_id, hits[0]["id"], name, relationship)
                 return {"person_id": hits[0]["id"], "name": name, "created": False,
                         "upgraded_from": hits[0]["name"], "relationship": relationship}
@@ -1158,17 +1154,8 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str, after_co
         # may be personal (a therapist, a work colleague); don't auto-share it
         # with the whole family. Owner still sees it (people query is OR user_id).
         visibility = (slots.get("visibility") or "").strip() or "personal"
-        await conn.execute(
-            "INSERT INTO people (id, user_id, name, relationship, circle, context, visibility, is_partial)"
-            " VALUES ($1,$2,$3,$4,$5,$6,$7,0)",
-            pid,
-            user_id,
-            name,
-            relationship,
-            circle,
-            "suggested",
-            visibility,
-        )
+        await people_service.write_contact(conn, "offer_create", (pid, user_id, name, relationship, circle, "suggested", visibility), raw=True,
+                                           actor=user_id, person_id=pid, owner=user_id, visibility=visibility, stamps_at=stamps_at)
         return {"person_id": pid, "name": name, "relationship": relationship, "created": True}
 
     if action == "memory_dispute":
@@ -1200,7 +1187,7 @@ async def execute_suggestion(suggestion_id: str, user_id: str) -> dict:
     # BEFORE THE FIRST AWAIT. Accepting an offer reads the offer and only then writes; a member's forget confirmed while that
     # read waits would otherwise be behind the snapshot, and the accept would recreate a record that names them. (None with
     # every door this can reach off: a flag read per area, nothing copied.)
-    stamps_at = kernel_door.stamps_now("lists", "calendar", "notes")
+    stamps_at = kernel_door.stamps_now("lists", "calendar", "notes", "people")
     if anticipation.mode() != "off":  # an anticipation offer runs its own tool (alarm / reminder / private list); off = no I/O
         mine = await anticipation.execute_if_ours(suggestion_id, user_id)
         if mine is not None:
