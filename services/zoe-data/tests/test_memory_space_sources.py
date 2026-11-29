@@ -288,6 +288,21 @@ def test_a_failed_mute_read_is_unknown_not_unmuted(svc, monkeypatch):
     assert "muted" not in _item(as_member().get("/api/memories/mine", headers=H).json(), "bike")
 
 
+# ── let go never shows an old value whose successor is gone ──────────────────────────────────────
+
+def test_let_go_hides_an_old_version_whose_successor_was_forgotten(svc):
+    """Belt and braces for rows forgotten BEFORE this fix (their old values are still superseded in the store): an old version
+    is never shown when what replaced it is rejected or gone. Control run: the ``_head_is_live`` check removed -> red."""
+    put(svc, SHED)
+    put(svc, LIKE)
+    old, new = row_id(svc, ME, "bike"), row_id(svc, ME, "coffee")
+    _set_meta(svc, old, status="superseded", superseded_by_id=new)
+    _set_meta(svc, new, status="rejected")
+    assert "bike" not in as_member().get("/api/memories/mine", headers=H).text
+    _set_meta(svc, old, superseded_by_id="row-that-is-gone")
+    assert "bike" not in as_member().get("/api/memories/mine", headers=H).text
+
+
 # ── forget takes every version (forgotten means forever) ───────────────────────────────────────
 
 def _forget_env(monkeypatch):
@@ -344,19 +359,6 @@ def test_two_corrections_then_forget_the_newest_takes_the_whole_chain(svc, monke
     body = c.get("/api/memories/mine", headers=H).text
     for word in ("milky", "green tea", "mint"):
         assert word not in body
-
-
-def test_let_go_hides_an_old_version_whose_successor_was_forgotten(svc):
-    """Belt and braces for rows forgotten BEFORE this fix (their old values are still superseded in the store): an old version
-    is never shown when what replaced it is rejected or gone. Control run: the ``_head_is_live`` check removed -> red."""
-    put(svc, SHED)
-    put(svc, LIKE)
-    old, new = row_id(svc, ME, "bike"), row_id(svc, ME, "coffee")
-    _set_meta(svc, old, status="superseded", superseded_by_id=new)
-    _set_meta(svc, new, status="rejected")
-    assert "bike" not in as_member().get("/api/memories/mine", headers=H).text
-    _set_meta(svc, old, superseded_by_id="row-that-is-gone")
-    assert "bike" not in as_member().get("/api/memories/mine", headers=H).text
 
 
 def test_the_chain_never_reaches_another_members_row(svc, monkeypatch):
