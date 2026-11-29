@@ -26,6 +26,7 @@ from types import SimpleNamespace
 import pytest
 
 import memory_authority as auth
+import memory_service
 import memory_space
 from test_memory_space import GUEST, H, ME, ME_USER, OTHER, as_member, put, row_id, run, svc, _env  # noqa: F401
 
@@ -372,6 +373,518 @@ def test_let_go_hides_an_old_version_whose_successor_was_forgotten(svc):
     assert "bike" not in as_member().get("/api/memories/mine", headers=H).text
 
 
+# ── forget takes every version (forgotten means forever) ───────────────────────────────────────
+
+def _forget_env(monkeypatch):
+    monkeypatch.setenv("ZOE_MEMORIES_VOICE", "1")
+    monkeypatch.setenv("ZOE_CORRECTION_APPLY", "1")
+
+
+def _status(svc, rid):
+    row = svc._col.rows.get(rid)
+    return row[1].get("status") if row else None
+
+
+def _correct(c, rid, text):
+    r = c.post(f"/api/memories/mine/{rid}/correct", json={"text": text}, headers=H)
+    assert r.status_code == 200, r.text
+
+
+TEA_1 = "I drink milky tea every afternoon."
+TEA_2 = "I drink green tea every afternoon."
+TEA_3 = "I drink mint tea every afternoon."
+
+
+def test_correct_then_forget_takes_the_earlier_version(svc, monkeypatch):
+    """The REAL routes: correct a fact, forget the corrected one -> the old value is rejected and never 'let go'.
+    Control run: the ``_reject_versions`` call in ``forget_row`` removed -> red (the old value stayed superseded and showed)."""
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    old = row_id(svc, ME, "milky")
+    c = as_member()
+    _correct(c, old, TEA_2)
+    new = row_id(svc, ME, "green")
+    assert _status(svc, old) == "superseded"
+    assert "milky" in c.get("/api/memories/mine", headers=H).text, "before the forget the old value is let go"
+    r = c.post(f"/api/memories/mine/{new}/forget", headers=H)
+    assert r.status_code == 200, r.text
+    assert _status(svc, new) == "rejected" and _status(svc, old) == "rejected"
+    body = c.get("/api/memories/mine", headers=H).text
+    assert "milky" not in body and "green tea" not in body
+
+
+def test_two_corrections_then_forget_the_newest_takes_the_whole_chain(svc, monkeypatch):
+    """Correct twice, forget the newest: both earlier versions go. Control run: ``chain_of`` walking ONE step only
+    (``frontier = []`` after the first pass) -> red (the first version stayed)."""
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    v1 = row_id(svc, ME, "milky")
+    c = as_member()
+    _correct(c, v1, TEA_2)
+    v2 = row_id(svc, ME, "green")
+    _correct(c, v2, TEA_3)
+    v3 = row_id(svc, ME, "mint")
+    assert c.post(f"/api/memories/mine/{v3}/forget", headers=H).status_code == 200
+    assert [_status(svc, v) for v in (v1, v2, v3)] == ["rejected"] * 3
+    body = c.get("/api/memories/mine", headers=H).text
+    for word in ("milky", "green tea", "mint"):
+        assert word not in body
+
+
+def test_the_chain_never_reaches_another_members_row(svc, monkeypatch):
+    """A row of OTHER's that claims to be superseded by mine is not mine to forget. Control run: the ``_owns`` check in
+    ``chain_of`` removed -> red (OTHER's row was rejected)."""
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    put(svc, "My neighbour keeps a parrot called Biscuit.", user=OTHER)
+    mine, theirs = row_id(svc, ME, "milky"), row_id(svc, OTHER, "Biscuit")
+    _set_meta(svc, theirs, status="superseded", superseded_by_id=mine, wing=ME)
+    assert as_member().post(f"/api/memories/mine/{mine}/forget", headers=H).status_code == 200
+    assert _status(svc, theirs) == "superseded"
+
+
+def test_every_version_is_parked_before_the_first_reject(svc, monkeypatch):
+    """The replay of an interrupted forget: the earlier versions' row ids and words are in the PARK-FIRST plan
+    (``os_shadow.plan_erase`` via ``pa._plan_forget``), so the shadow replay (``memory_service.erase_rows`` for rows,
+    ``exact_words.finish_parked`` for words) finishes them even if the forget stops after it started. Rejecting the versions is a
+    status write like the twin rejects, not a new eraser. Control run: ``*(c.id for c in chain)`` removed from ``forget_row``'s
+    plan call -> red."""
+    import provenance_answers as pa
+
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    old = row_id(svc, ME, "milky")
+    c = as_member()
+    _correct(c, old, TEA_2)
+    new = row_id(svc, ME, "green")
+    seen = {}
+    real = pa._plan_forget
+
+    async def spy(user_id, row_ids, exp, *extra, **kw):
+        seen["rows"], seen["words"] = list(row_ids), list(extra)
+        return await real(user_id, row_ids, exp, *extra, **kw)
+
+    monkeypatch.setattr(pa, "_plan_forget", spy)
+    assert c.post(f"/api/memories/mine/{new}/forget", headers=H).status_code == 200
+    assert new in seen["rows"] and old in seen["rows"]
+    assert any("milky" in w for w in seen["words"])
+
+
+# ── the forget's history walk is COMPLETE or nothing changes ───────────────────────────────────
+
+def _clone(svc, src, new_id, **kw):
+    """A row with ``src``'s owner metadata under ``new_id`` (written straight to the fake store: no ingest, no dedup)."""
+    text, meta = svc._col.rows[src]
+    svc._col.rows[new_id] = (f"{text} ({new_id})", {**meta, **kw})
+
+
+def _versions(svc, n):
+    """A head (approved) and ``n`` earlier versions linked both ways (v0 oldest). Returns (head id, [earlier ids])."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    ids = [f"demo-ver-{i:03d}" for i in range(n)]
+    for i, vid in enumerate(ids):
+        succ = ids[i + 1] if i + 1 < n else head
+        _clone(svc, head, vid, status="superseded", superseded_by_id=succ,
+               supersedes_id=ids[i - 1] if i else "", added_at=f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z")
+    _set_meta(svc, head, supersedes_id=ids[-1])
+    return head, ids
+
+
+def _forgetters():
+    return [
+        pytest.param(lambda svc, rid: memory_space.forget_row(ME, rid, svc=svc), id="member"),
+        pytest.param(lambda svc, rid: memory_space.guardian_forget(ME, rid, actor="demo_bar_admin0001", svc=svc), id="guardian"),
+    ]
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_history_deeper_than_64_is_taken_whole(svc, forget):
+    """70 versions of one fact: every one is rejected. Control: the old walk bound (``while frontier and len(seen) <= 64``) put
+    back in ``chain_of`` -> red (the oldest versions stayed superseded while the forget answered "forgotten")."""
+    head, ids = _versions(svc, 70)
+    assert run(forget(svc, head)) == "forgotten"
+    assert [_status(svc, v) for v in [head, *ids]] == ["rejected"] * 71
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_an_old_duplicate_past_the_newest_1000_retired_rows_is_found(svc, forget):
+    """An archived duplicate of the fact, OLDER than 1,001 unrelated retired rows (so not in a newest-1000 page), pointing at the
+    head only by ``duplicate_of``: it is rejected too. Control: ``chain_of`` listing with ``list_by_status(limit=pa.SCAN_LIMIT)``
+    instead of ``list_all_by_status_strict`` -> red (the duplicate stayed archived)."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    for i in range(1001):
+        _clone(svc, head, f"demo-noise-{i:04d}", status="archived", duplicate_of=f"demo-elsewhere-{i:04d}",
+               added_at=f"2026-09-01T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}Z")
+    _clone(svc, head, "demo-old-dup", status="archived", duplicate_of=head, added_at="2020-01-01T00:00:00Z")
+    assert run(forget(svc, head)) == "forgotten"
+    assert _status(svc, "demo-old-dup") == "rejected" and _status(svc, head) == "rejected"
+    assert _status(svc, "demo-noise-0000") == "archived", "an unrelated row is never taken"
+
+
+def test_a_cycle_in_the_history_ends_and_takes_every_row(svc):
+    """Two retired versions pointing at each other (a corrupt store): the walk ends (no row is visited twice) and both go.
+    Control: the ``o.id not in seen`` check removed from ``chain_of`` -> the test hangs / red."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _clone(svc, head, "demo-cyc-a", status="superseded", superseded_by_id="demo-cyc-b", supersedes_id="demo-cyc-b")
+    _clone(svc, head, "demo-cyc-b", status="superseded", superseded_by_id="demo-cyc-a", supersedes_id="demo-cyc-a")
+    _set_meta(svc, head, supersedes_id="demo-cyc-a")
+    assert run(memory_space.forget_row(ME, head, svc=svc)) == "forgotten"
+    assert [_status(svc, r) for r in (head, "demo-cyc-a", "demo-cyc-b")] == ["rejected"] * 3
+
+
+def _break_listing(svc, monkeypatch, how):
+    if how == "listing_fails":
+        async def down(**_kw):
+            raise memory_service.MemoryServiceError("store down")
+        monkeypatch.setattr(svc, "list_all_by_status_strict", down)
+    elif how == "no_full_listing":
+        monkeypatch.setattr(svc, "list_all_by_status_strict", None)
+    elif how == "version_read_fails":
+        real = svc.get
+
+        async def flaky(mid, **kw):
+            if str(mid).startswith("demo-ver-"):
+                raise memory_service.MemoryServiceError("store down")
+            return await real(mid, **kw)
+        monkeypatch.setattr(svc, "get", flaky)
+    else:
+        monkeypatch.setattr(memory_space, "CHAIN_WALK_LIMIT", 2)
+
+
+@pytest.mark.parametrize("how", ["listing_fails", "no_full_listing", "version_read_fails", "limit_hit"])
+def test_an_incomplete_history_walk_changes_nothing_and_says_so(svc, monkeypatch, how):
+    """The member's screen forget, when the whole history cannot be read: 503 with the plain reason, and NOTHING changed - no
+    row rejected, no shadow forget, no words erased. Controls: the ``len(seen) > CHAIN_WALK_LIMIT`` raise replaced by ``break``
+    -> limit_hit red (a partial forget answered 200); the listing ``except`` in ``chain_of`` returning ``[]`` -> listing_fails red;
+    ``chain_of`` called after ``os_shadow.forget_for_erase`` again -> every case red (the shadow forget ran)."""
+    import os_shadow
+    import provenance_answers as pa
+    from routers import memories
+
+    _forget_env(monkeypatch)
+    head, ids = _versions(svc, 3)
+    calls = []
+
+    async def spy(*_a, **_k):
+        calls.append("change")
+        return 0
+    monkeypatch.setattr(os_shadow, "forget_for_erase", spy)
+    monkeypatch.setattr(pa, "_erase_words", spy)
+    real_review = svc.review
+
+    async def review_spy(*a, **k):
+        calls.append("review")
+        return await real_review(*a, **k)
+    monkeypatch.setattr(svc, "review", review_spy)
+    _break_listing(svc, monkeypatch, how)
+    r = as_member().post(f"/api/memories/mine/{head}/forget", headers=H)
+    assert r.status_code == 503 and r.json()["detail"] == memories.CHAIN_UNREAD_DETAIL
+    assert calls == []
+    assert _status(svc, head) == "approved" and [_status(svc, v) for v in ids] == ["superseded"] * 3
+
+
+@pytest.mark.parametrize("how", ["listing_fails", "limit_hit"])
+def test_a_guardians_forget_on_an_incomplete_history_changes_nothing(svc, monkeypatch, how):
+    """The guardian path raises ``ChainIncomplete`` before any change. Control: ``chain_of`` moved back after
+    ``os_shadow.forget_for_erase`` / the limit raise replaced by ``break`` -> red."""
+    import os_shadow
+
+    head, ids = _versions(svc, 3)
+    calls = []
+
+    async def spy(*_a, **_k):
+        calls.append("change")
+        return 0
+    monkeypatch.setattr(os_shadow, "forget_for_erase", spy)
+    _break_listing(svc, monkeypatch, how)
+    with pytest.raises(memory_space.ChainIncomplete):
+        run(memory_space.guardian_forget(ME, head, actor="demo_bar_admin0001", svc=svc))
+    assert calls == []
+    assert _status(svc, head) == "approved" and [_status(svc, v) for v in ids] == ["superseded"] * 3
+
+
+def _spy_changes(svc, monkeypatch):
+    import os_shadow
+    import provenance_answers as pa
+
+    calls = []
+
+    async def spy(*_a, **_k):
+        calls.append("change")
+        return 0
+    monkeypatch.setattr(os_shadow, "forget_for_erase", spy)
+    monkeypatch.setattr(pa, "_erase_words", spy)
+    real_review = svc.review
+
+    async def review_spy(*a, **k):
+        calls.append("review")
+        return await real_review(*a, **k)
+    monkeypatch.setattr(svc, "review", review_spy)
+    return calls
+
+
+def test_a_failed_strict_version_read_mid_walk_changes_nothing_and_is_the_plain_503(svc, monkeypatch):
+    """An earlier version reachable ONLY by its id (``supersedes_id``; no back link the retired listing would find) whose read
+    FAILS in the store: the walk's strict read raises, so the forget answers the plain 503 and nothing changed. A plain ``get``
+    would answer None for the failure and the forget would go on and say "forgotten" while that version stayed.
+    Control run: ``strict=True`` dropped from the ``svc.get`` in ``memory_space._walk`` -> red (200, the version stayed
+    superseded)."""
+    from routers import memories
+
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _clone(svc, head, "demo-only-by-id", status="superseded", superseded_by_id="")
+    _set_meta(svc, head, supersedes_id="demo-only-by-id")
+    real_sync = svc._get_sync
+
+    def failing(mid):
+        if mid == "demo-only-by-id":
+            raise RuntimeError("store down")
+        return real_sync(mid)
+    monkeypatch.setattr(svc, "_get_sync", failing)
+    calls = _spy_changes(svc, monkeypatch)
+    r = as_member().post(f"/api/memories/mine/{head}/forget", headers=H)
+    assert r.status_code == 503 and r.json()["detail"] == memories.CHAIN_UNREAD_DETAIL
+    assert calls == []
+    assert _status(svc, head) == "approved" and _status(svc, "demo-only-by-id") == "superseded"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_twins_own_earlier_versions_are_all_forgotten(svc, monkeypatch, forget):
+    """A twin of the row (one utterance left two) that has its OWN history: an earlier version linked both ways, one reachable
+    only by the twin's ``supersedes_id``, and an archived duplicate of the twin. Every one is rejected, in both paths.
+    Control run: the ``await _walk(user_id, found, ...)`` call in ``memory_space.history_of`` removed -> red for both
+    forgetters (the twin's versions stayed superseded / archived while the forget answered "forgotten")."""
+    import provenance_answers as pa
+
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _clone(svc, head, "demo-twin", supersedes_id="demo-twin-v1")
+    _clone(svc, head, "demo-twin-v0", status="superseded", superseded_by_id="demo-twin-v1")
+    _clone(svc, head, "demo-twin-v1", status="superseded", superseded_by_id="demo-twin", supersedes_id="demo-twin-v0")
+    _clone(svc, head, "demo-twin-v-only-by-id", status="superseded", superseded_by_id="")
+    _set_meta(svc, "demo-twin-v0", supersedes_id="demo-twin-v-only-by-id")
+    _clone(svc, head, "demo-twin-dup", status="archived", duplicate_of="demo-twin")
+    _clone(svc, head, "demo-unrelated", status="superseded", superseded_by_id="demo-elsewhere")
+
+    async def twins(_uid, ref, svc=None, **_kw):
+        return [await svc.get("demo-twin")] if ref.id == head else []
+    monkeypatch.setattr(pa, "twins_of", twins)
+    assert run(forget(svc, head)) == "forgotten"
+    took = [head, "demo-twin", "demo-twin-v0", "demo-twin-v1", "demo-twin-v-only-by-id", "demo-twin-dup"]
+    assert [_status(svc, r) for r in took] == ["rejected"] * len(took)
+    assert _status(svc, "demo-unrelated") == "superseded", "an unrelated row is never taken"
+
+
+# ── every row taken, its words too; the target read is strict ──────────────────────────────────
+
+ADMIN_USER = {"user_id": "demo_bar_admin0001", "role": "admin", "username": "demo-admin"}
+
+
+class _Transcript:
+    """A stand-in for the saved ``chat_messages`` turns behind ``exact_words``'s three SQL seams (by words, by id, the write)."""
+
+    def __init__(self):
+        self.rows = {}
+
+    async def candidates(self, _user_id, needle):
+        return [(rid, c, m) for rid, (c, m) in self.rows.items() if needle in c.lower()]
+
+    async def by_id(self, _user_id, ids):
+        return [(rid, self.rows[rid][0], self.rows[rid][1]) for rid in ids if rid in self.rows]
+
+    async def setmeta(self, rid, meta):
+        self.rows[rid][1] = meta
+
+
+@pytest.fixture
+def words(monkeypatch):
+    """The exact-words index (the in-process backend conftest installs) and a fake saved transcript, both observable."""
+    import exact_words as xw
+
+    t = _Transcript()
+    monkeypatch.setattr(xw, "_transcript_candidates", t.candidates)
+    monkeypatch.setattr(xw, "_transcript_rows", t.by_id)                 # a parked words erase finishes its saved turns by id
+    monkeypatch.setattr(xw, "_set_transcript_metadata", t.setmeta)
+    monkeypatch.setattr(xw, "SqlBackend", type(xw.get_backend()))      # the in-process index stands in for the SQL one
+    return t
+
+
+def _said(svc, words, rid, text, n, **meta):
+    """Row ``rid`` (cloned from the owner's head row) with its OWN turn id and excerpt, and those words saved in the exact-words
+    index and the transcript - so a forget that skips this row's words leaves them readable."""
+    import exact_words as xw
+
+    turn, said = f"demo-turn-{n}", f"honestly {text.lower().rstrip('.')} for sure"
+    if rid in svc._col.rows:
+        _set_meta(svc, rid, user_turn_id=turn, source_excerpt=said, **meta)
+    else:
+        _, base = svc._col.rows[next(iter(svc._col.rows))]
+        # the owner fields only: a history link copied from the head would tie the row in by a path the test did not draw
+        base = {k: v for k, v in base.items() if k not in memory_space.HISTORY_LINKS}
+        svc._col.rows[rid] = (text, {**base, "user_turn_id": turn, "source_excerpt": said, **meta})
+    run(xw.get_backend().add(ME, turn, 1_790_000_000.0 + n, said, xw.tokens_column(said), "chat"))
+    words.rows[f"demo-msg-{n}"] = [said, None]
+
+
+def _nothing_readable(svc, words, ids):
+    """No row of ``ids`` is anything but rejected, no saved turn of the owner is left in the index, every saved transcript turn
+    is off the record."""
+    import exact_words as xw
+    from memory_provenance import OFF_RECORD_JSON_MARK
+
+    assert {rid: _status(svc, rid) for rid in ids} == {rid: "rejected" for rid in ids}
+    assert run(xw.get_backend().count(ME)) == 0, "a row's own words are still in the exact-words index"
+    assert all(OFF_RECORD_JSON_MARK in str(m or "") for _c, m in words.rows.values()), "a saved turn is still on the record"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_forward_duplicate_reached_through_a_version_is_taken_with_its_history(svc, words, forget):
+    """The history is ONE graph: the head's earlier version (reached by ``supersedes_id``) is an archived duplicate of another
+    row (``duplicate_of`` FORWARD), and that row has its own earlier version, linked only forward from it. All four go, words
+    and all, in both paths. Control run: ``"duplicate_of"`` removed from ``memory_space.HISTORY_LINKS`` -> red for both
+    forgetters (the duplicated row and its version stayed readable)."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _said(svc, words, head, TEA_1, 1, supersedes_id="demo-g-ver")
+    _said(svc, words, "demo-g-ver", "I drink sweet chai every afternoon.", 2, status="archived", duplicate_of="demo-g-dup",
+          superseded_by_id="")
+    _said(svc, words, "demo-g-dup", "I drink spiced chai every afternoon.", 3, status="approved",
+          supersedes_id="demo-g-dup-v0")
+    _said(svc, words, "demo-g-dup-v0", "I drink cardamom chai every afternoon.", 4, status="superseded", superseded_by_id="")
+    assert run(forget(svc, head)) == "forgotten"
+    _nothing_readable(svc, words, [head, "demo-g-ver", "demo-g-dup", "demo-g-dup-v0"])
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_twins_own_words_are_erased_too(svc, words, monkeypatch, forget):
+    """A twin of the row with its OWN turn id and excerpt (and its own earlier version): rejected AND its words gone from the
+    exact-words index and the transcript, in both paths. Control run: the words loop in ``forget_row`` / ``guardian_forget``
+    put back to ``for c in chain:`` -> red for the matching forgetter (the twin's turn stayed in the index and on the record)."""
+    import provenance_answers as pa
+
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _said(svc, words, head, TEA_1, 1)
+    _said(svc, words, "demo-tw", "I have milky tea each afternoon.", 2, status="approved", supersedes_id="demo-tw-v0")
+    _said(svc, words, "demo-tw-v0", "I have builder's tea each afternoon.", 3, status="superseded", superseded_by_id="demo-tw")
+
+    async def twins(_uid, ref, svc=None, **_kw):
+        return [await svc.get("demo-tw")] if ref.id == head else []
+    monkeypatch.setattr(pa, "twins_of", twins)
+    assert run(forget(svc, head)) == "forgotten"
+    _nothing_readable(svc, words, [head, "demo-tw", "demo-tw-v0"])
+
+
+def _target_read_fails(svc, monkeypatch, rid):
+    real_sync = svc._get_sync
+
+    def failing(mid):
+        if mid == rid:
+            raise RuntimeError("store down")
+        return real_sync(mid)
+    monkeypatch.setattr(svc, "_get_sync", failing)
+
+
+@pytest.mark.parametrize("path", ["member", "guardian"])
+def test_a_failed_read_of_the_target_is_the_plain_503_and_changes_nothing(svc, monkeypatch, path):
+    """The row asked for cannot be read: the plain 503 (never 404 / "gone", which would say it was forgotten while it is still
+    there), and nothing changed. Member: ``POST /api/memories/mine/{id}/forget``; guardian: an admin's reject through
+    ``POST /api/memories/{id}/review``, and ``guardian_forget`` itself raises ``ChainIncomplete``. Controls run: ``_read_target``
+    reading with a plain ``svc.get(rid)`` -> member red (404) and the direct guardian call red (no raise); the review route's
+    ``strict=True`` dropped -> guardian route red (404)."""
+    from test_memory_space import make_client
+
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    calls = _spy_changes(svc, monkeypatch)
+    _target_read_fails(svc, monkeypatch, head)
+    if path == "member":
+        r = as_member().post(f"/api/memories/mine/{head}/forget", headers=H)
+    else:
+        r = make_client(lambda _r: dict(ADMIN_USER)).post(f"/api/memories/{head}/review", json={"action": "reject"})
+        with pytest.raises(memory_space.ChainIncomplete):
+            run(memory_space.guardian_forget(ME, head, actor=ADMIN_USER["user_id"], svc=svc))
+    assert r.status_code == 503, r.text
+    assert calls == []
+    assert _status(svc, head) == "approved"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_an_expired_archived_duplicate_is_forgotten_too(svc, forget):
+    """An archived duplicate of the row whose ``expires_at`` has passed, linked ONLY by ``duplicate_of``: hidden from every read,
+    still the member's words, so the forget takes it (both paths). Control run: ``include_expired=True`` dropped from the listing
+    call in ``memory_space._retired_index`` -> red for both forgetters (the expired duplicate stayed archived)."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _clone(svc, head, "demo-expired-dup", status="archived", duplicate_of=head, expires_at="2020-01-01T00:00:00+00:00")
+    assert run(forget(svc, head)) == "forgotten"
+    assert _status(svc, "demo-expired-dup") == "rejected" and _status(svc, head) == "rejected"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_crash_before_a_versions_words_is_finished_by_the_replay(svc, words, monkeypatch, forget):
+    """Physical erase on; the forget stops AFTER the rows are erased but BEFORE an earlier version's words go (a crash injected
+    into that version's words step). The version's saved turn is worded unlike its quote and text, so only its turn id leads to
+    it - and with the row erased, only the PARKED plan holds that id. The replay of the parked plan
+    (``turn_forget.finish_parked``) then leaves nothing of the version readable: no row, no index turn, the saved transcript turn
+    off the record. Control run: ``_chain_turns`` returning ``[]`` (only the target's turn id parked) -> red for both forgetters
+    (the version's turn stayed in the index and on the record)."""
+    import exact_words as xw
+    import os_shadow
+    import provenance_answers as pa
+    import turn_forget
+    from memory_provenance import OFF_RECORD_JSON_MARK
+
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "1")
+
+    async def scrubbed(_needles):
+        return {}
+    # the REAL erase_rows over the stand-in store: WHICH rows go is what this test reads. The audit collection and the byte scrub
+    # need the real store library (absent from this lane) and are test_memory_physical_erase's.
+    monkeypatch.setattr(svc, "_physical_erase", scrubbed)
+    monkeypatch.setattr(svc, "_append_audit_sync", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "_delete_audit_for_rows_sync", lambda *a, **k: 0)
+    monkeypatch.setattr(svc, "_delete_ids", lambda ids: [svc._col.rows.pop(i, None) for i in ids])   # the stand-in has no delete
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _said(svc, words, head, TEA_1, 1, supersedes_id="demo-crash-ver")
+    _clone(svc, head, "demo-crash-ver", status="superseded", superseded_by_id=head, supersedes_id="",
+           user_turn_id="demo-turn-crash", source_excerpt="I drink rooibos tea daily")
+    turn_text = "um so yeah rooibos is what I have most days honestly"
+    run(xw.get_backend().add(ME, "demo-turn-crash", 1_790_000_100.0, turn_text, xw.tokens_column(turn_text), "chat"))
+    words.rows["demo-msg-crash"] = [turn_text, None]
+    parked = []
+    real_plan = os_shadow.plan_erase
+
+    async def plan(user_id, *, rows=(), words=None):
+        if rows:                                    # the forget's own plan (the words erasers park theirs with no rows)
+            parked.append({"rows": list(rows), **((await words()) if words else {})})
+        return os_shadow.Plan(user_id, None)
+    monkeypatch.setattr(os_shadow, "plan_erase", plan)
+    real_words = pa._erase_words
+
+    async def crash(user_id, exp, *extra):
+        if exp.row_id == "demo-crash-ver":
+            raise RuntimeError("process stopped")
+        return await real_words(user_id, exp, *extra)
+    monkeypatch.setattr(pa, "_erase_words", crash)
+    with pytest.raises(RuntimeError):
+        run(forget(svc, head))
+    assert _status(svc, "demo-crash-ver") is None, "the row erase ran before the crash"
+    assert run(xw.get_backend().get(ME, ["demo-turn-crash"])), "the crash left the version's turn behind"
+    monkeypatch.setattr(os_shadow, "plan_erase", real_plan)
+    monkeypatch.setattr(pa, "_erase_words", real_words)
+    assert len(parked) == 1
+    run(turn_forget.finish_parked(ME, parked[0]))
+    assert run(xw.get_backend().get(ME, ["demo-turn-crash"])) == [], "the replay did not find the version's turn"
+    assert OFF_RECORD_JSON_MARK in str(words.rows["demo-msg-crash"][1] or ""), "the version's saved turn is still on the record"
+
 # ── round 9: a sensitive excerpt is never quoted; the let-go scan reads the store a fixed number of times ──────────
 
 def test_a_public_row_never_quotes_a_sensitive_excerpt(svc):
@@ -426,6 +939,110 @@ def test_let_go_makes_no_per_row_store_reads(svc, monkeypatch):
     assert any("bike" in t for t in texts) and not any("kite" in t for t in texts)
 
 
+# ── twins: the complete lookup; words by the saved turn's id; the replay rejects ───────────────
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_an_old_and_an_expired_twin_are_both_forgotten(svc, forget):
+    """Two twins of the row (the same saved turn and quote): one OLDER than 1,001 newer approved rows (so outside a newest-1000
+    page) and one whose ``expires_at`` has passed (hidden from every read). Both are found and rejected, in both paths; an
+    unrelated row stays. Control run: ``candidates=approved`` dropped from the ``pa.twins_of`` call in
+    ``memory_space.history_of`` (back to the newest-1000, unexpired lookup) -> red for both forgetters (both twins stayed)."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _set_meta(svc, head, user_turn_id="demo-turn-tw", source_excerpt="honestly I drink milky tea every afternoon",
+              added_at="2025-01-01T00:00:00Z")
+    _clone(svc, head, "demo-twin-old", added_at="2025-01-01T00:00:01Z")
+    _clone(svc, head, "demo-twin-expired", expires_at="2020-01-01T00:00:00+00:00")
+    for i in range(1001):
+        _clone(svc, head, f"demo-newer-{i:04d}", user_turn_id=f"demo-turn-n{i:04d}", source_excerpt=f"unrelated words {i}",
+               added_at=f"2026-09-01T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}Z")
+    assert run(forget(svc, head)) == "forgotten"
+    assert [_status(svc, r) for r in (head, "demo-twin-old", "demo-twin-expired")] == ["rejected"] * 3
+    assert _status(svc, "demo-newer-0000") == "approved", "an unrelated row is never taken"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_an_incomplete_twin_lookup_fails_the_forget_and_changes_nothing(svc, monkeypatch, forget):
+    """The twin lookup cannot finish: the forget raises ``ChainIncomplete`` (the plain 503) BEFORE anything changes, in both paths.
+    Control run: the ``raise ChainIncomplete`` around ``pa.twins_of`` in ``memory_space.history_of`` replaced by
+    ``found_twins = []`` -> red for both forgetters (the forget went on and changed the row)."""
+    import provenance_answers as pa
+
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    calls = _spy_changes(svc, monkeypatch)
+
+    async def down(*_a, **_k):
+        raise memory_service.MemoryServiceError("store down")
+    monkeypatch.setattr(pa, "twins_of", down)
+    with pytest.raises(memory_space.ChainIncomplete):
+        run(forget(svc, head))
+    assert calls == [] and _status(svc, head) == "approved"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_saved_turn_worded_unlike_the_row_has_its_transcript_line_erased_by_id(svc, words, forget):
+    """The row's saved turn holds words that differ from both the row's text and its quote: the transcript line is found BY THE
+    TURN ID (from the index entry's own words) and taken off the record, and the index entry goes, in both paths.
+    Control run: ``exact_words.finish_parked(user_id, [exp.turn_id], ())`` in ``pa._erase_words`` put back to
+    ``exact_words.erase_turn(user_id, exp.turn_id)`` -> red for both forgetters (the transcript line stayed on the record)."""
+    import exact_words as xw
+    from memory_provenance import OFF_RECORD_JSON_MARK
+
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _set_meta(svc, head, user_turn_id="demo-turn-unlike", source_excerpt="I drink milky tea every afternoon")
+    said = "right so in the afternoons it is always the milky one for me"
+    run(xw.get_backend().add(ME, "demo-turn-unlike", 1_790_000_200.0, said, xw.tokens_column(said), "chat"))
+    words.rows["demo-msg-unlike"] = [said, None]
+    assert run(forget(svc, head)) == "forgotten"
+    assert run(xw.get_backend().get(ME, ["demo-turn-unlike"])) == []
+    assert OFF_RECORD_JSON_MARK in str(words.rows["demo-msg-unlike"][1] or ""), "the saved turn is still on the record"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_crash_with_physical_erase_off_is_finished_by_the_replay_every_row_rejected(svc, monkeypatch, forget):
+    """Physical erase OFF; the forget stops after the target's reject, before a twin and an earlier version are rejected (the
+    store refuses the twin's reject). The replay of the parked plan (``turn_forget.finish_parked``) rejects EVERY parked row, so
+    nothing stays readable. Control run: the reject block in ``turn_forget.finish_parked`` removed -> red for both forgetters
+    (the twin and the version stayed approved / superseded)."""
+    import os_shadow
+    import provenance_answers as pa
+    import turn_forget
+
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _set_meta(svc, head, supersedes_id="demo-off-ver")
+    _clone(svc, head, "demo-off-twin", supersedes_id="")
+    _clone(svc, head, "demo-off-ver", status="superseded", superseded_by_id=head, supersedes_id="")
+    parked = []
+
+    async def plan(user_id, *, rows=(), words=None):
+        if rows:
+            parked.append({"rows": list(rows), **((await words()) if words else {})})
+        return os_shadow.Plan(user_id, None)
+    monkeypatch.setattr(os_shadow, "plan_erase", plan)
+
+    async def twins(_uid, ref, svc=None, **_kw):
+        return [await svc.get("demo-off-twin")] if ref.id == head else []
+    monkeypatch.setattr(pa, "twins_of", twins)
+    real_review = svc.review
+
+    async def refusing(mem_id, **kw):
+        if mem_id == "demo-off-twin":
+            return None                                   # the interrupted forget never got past this row
+        return await real_review(mem_id, **kw)
+    monkeypatch.setattr(svc, "review", refusing)
+    with pytest.raises(RuntimeError):
+        run(forget(svc, head))
+    assert _status(svc, "demo-off-twin") == "approved" and _status(svc, "demo-off-ver") == "superseded"
+    monkeypatch.setattr(svc, "review", real_review)
+    monkeypatch.setattr(os_shadow, "plan_erase", plan)
+    assert len(parked) == 1
+    run(turn_forget.finish_parked(ME, parked[0]))
+    assert [_status(svc, r) for r in (head, "demo-off-twin", "demo-off-ver")] == ["rejected"] * 3
+
+
 def test_let_go_reads_the_store_exactly_three_times(svc, monkeypatch):
     """The Let go scan is THREE list reads however many rows there are: one per retired status (superseded, archived) and one
     for the live successors (approved). No fourth list read, no ``svc.get``. Control: add "rejected" to the statuses read in
@@ -440,3 +1057,77 @@ def test_let_go_reads_the_store_exactly_three_times(svc, monkeypatch):
     assert len(rows) == 12
     assert sorted(calls["statuses"]) == ["approved", "archived", "superseded"] and calls["list"] == 3
     assert calls["get"] == 0
+
+
+# ── cross-review round: twins of retired versions; ownership before any read; the twin search is bounded ───────────
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_retired_versions_live_twin_is_forgotten_too(svc, forget):
+    """An earlier (superseded) version has a LIVE twin from the utterance that made it - a different saved turn from the head's,
+    so only the earlier version can reach it. Forgetting the head takes it. Control: the status filter put back on ``todo`` in
+    ``memory_space.history_of`` (twins looked up for approved rows only) -> red for both forgetters (the twin stayed approved)."""
+    put(svc, TEA_2)
+    head = row_id(svc, ME, "green")
+    _set_meta(svc, head, user_turn_id="demo-turn-new", source_excerpt="actually I drink green tea every afternoon")
+    _clone(svc, head, "demo-old", status="superseded", superseded_by_id=head, user_turn_id="demo-turn-old",
+           source_excerpt="honestly I drink milky tea every afternoon", added_at="2025-03-01T00:00:00Z")
+    _clone(svc, "demo-old", "demo-old-twin", status="approved", superseded_by_id="", added_at="2025-03-01T00:00:01Z")
+    put(svc, SHED)
+    assert run(forget(svc, head)) == "forgotten"
+    assert [_status(svc, r) for r in (head, "demo-old", "demo-old-twin")] == ["rejected"] * 3
+    assert _status(svc, row_id(svc, ME, "bike")) == "approved", "an unrelated row is never taken"
+
+
+@pytest.mark.parametrize("key", list(memory_space.HISTORY_LINKS))
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_link_to_another_members_row_is_never_read(svc, monkeypatch, forget, key):
+    """My row names OTHER's row in a history link. The forget finishes and OTHER's row is never LOADED (no ``svc.get`` of its id)
+    and never changed. Control: the ``other in own_ids`` check removed from ``memory_space._walk`` -> red (the id was read)."""
+    put(svc, TEA_1)
+    put(svc, "My neighbour keeps a parrot called Biscuit.", user=OTHER)
+    mine, theirs = row_id(svc, ME, "milky"), row_id(svc, OTHER, "Biscuit")
+    _set_meta(svc, mine, **{key: theirs})
+    read = []
+    real_get = svc.get
+
+    async def get(mem_id, *a, **k):
+        read.append(mem_id)
+        return await real_get(mem_id, *a, **k)
+    monkeypatch.setattr(svc, "get", get)
+    assert run(forget(svc, mine)) == "forgotten"
+    assert theirs not in read
+    assert _status(svc, theirs) == "approved" and _status(svc, mine) == "rejected"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_twin_search_past_its_bound_fails_the_forget_and_changes_nothing(svc, monkeypatch, forget):
+    """More twin comparisons than ``TWIN_WORK_LIMIT``: ``ChainIncomplete`` (the plain 503) BEFORE anything changes.
+    Control: the ``TWIN_WORK_LIMIT`` check removed from ``memory_space.history_of`` -> red (the forget went on)."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    calls = _spy_changes(svc, monkeypatch)
+    monkeypatch.setattr(memory_space, "TWIN_WORK_LIMIT", 0)
+    with pytest.raises(memory_space.ChainIncomplete):
+        run(forget(svc, head))
+    assert calls == [] and _status(svc, head) == "approved"
+
+
+def test_the_twin_scan_of_a_complete_listing_runs_off_the_event_loop(svc, monkeypatch):
+    """With ``candidates`` given, ``pa.twins_of`` hands the scan to a worker thread. Control: the ``asyncio.to_thread`` call in
+    ``provenance_answers.twins_of`` replaced by a direct ``scan(...)`` -> red (no hand-off recorded)."""
+    import asyncio
+    import provenance_answers as pa
+
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _clone(svc, head, "demo-tw-thread")
+    ref, twin = run(svc.get(head)), run(svc.get("demo-tw-thread"))
+    handed = []
+    real = asyncio.to_thread
+
+    async def spy(fn, *a, **k):
+        handed.append(getattr(fn, "__name__", ""))
+        return await real(fn, *a, **k)
+    monkeypatch.setattr(pa.asyncio, "to_thread", spy)
+    got = run(pa.twins_of(ME, ref, svc=svc, strict=True, candidates=[ref, twin]))
+    assert [r.id for r in got] == ["demo-tw-thread"] and handed == ["scan"]

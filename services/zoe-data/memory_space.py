@@ -496,14 +496,178 @@ async def curated_locked(user_id: str, meta: Optional[dict]) -> bool:
 
 #: how far ``_head_is_live`` follows a let-go row's successors before it hides the row (a display check: fail closed = not shown)
 CHAIN_MAX = 64
+#: a forget's history walk that finds more rows than this is REFUSED (:class:`ChainIncomplete`), never cut short: a safety bound
+#: far above any real correction history, so a corrupt store cannot make a forget run without end
+CHAIN_WALK_LIMIT = 10_000
+#: a forget's twin search compares each row of the history with each approved row of the owner; more comparisons than this
+#: is REFUSED the same way (nothing changed), so no forget can hold a worker thread without end
+TWIN_WORK_LIMIT = 20_000_000
+
+
+class ChainIncomplete(RuntimeError):
+    """The whole history of a row could not be read, so the forget did not start (nothing was changed). Calling again retries."""
+
+
+#: the links that tie one fact's rows together: a correction (``supersedes_id`` back, ``superseded_by_id`` forward) and a
+#: consolidation duplicate (``duplicate_of``, pointing at the row it duplicates). The walk follows each FORWARD (read the row it
+#: names) and in REVERSE (the rows that name this one), so the history is walked as one graph.
+HISTORY_LINKS = ("supersedes_id", "superseded_by_id", "duplicate_of")
+#: every status a row can hold: the reverse index covers them all (a link may sit on a row of any status)
+HISTORY_STATUSES = ("approved", "rejected", "superseded", "archived", "pending", "disputed")
+
+
+async def _retired_index(user_id: str, svc: Any) -> tuple:
+    """``(by_successor, approved, own_ids)``: the owner's rows by every row they link to (any :data:`HISTORY_LINKS` key, any
+    :data:`HISTORY_STATUSES` status) - the REVERSE edges of the history graph - every approved row (the complete twin
+    candidates), and the id of EVERY row that is the owner's (the only ids a history walk may read: a link naming any other id
+    is another member's row or no row, and is never loaded), from the store's UNBOUNDED strict listing, expired rows included.
+    RAISES :class:`ChainIncomplete` when it cannot be read in full."""
+    lister = getattr(svc, "list_all_by_status_strict", None)
+    if lister is None:
+        raise ChainIncomplete("this memory store cannot list every earlier version, so the forget did not start")
+    by_successor: dict = {}
+    approved: list = []
+    own_ids: set = set()
+    for status in HISTORY_STATUSES:
+        try:
+            # expired rows too: hidden from every read, but still the member's words (a forget must reach them)
+            listing = await asyncio.wait_for(lister(user_id=user_id, status=status, include_expired=True), pa.READ_BUDGET_S)
+        except Exception as exc:  # noqa: BLE001 - "could not look" is never "no history"
+            raise ChainIncomplete(
+                f"the earlier versions could not be read ({type(exc).__name__}), so the forget did not start") from exc
+        for r in listing:
+            if not pa._owns(r.metadata or {}, user_id):
+                continue
+            own_ids.add(r.id)
+            if status == "approved":
+                approved.append(r)
+            for key in HISTORY_LINKS:
+                target = str((r.metadata or {}).get(key) or "").strip()
+                if target and target != r.id:
+                    by_successor.setdefault(target, []).append(r)
+    return by_successor, approved, own_ids
+
+
+def _admit(seen: dict, row: Any) -> None:
+    seen[row.id] = row
+    if len(seen) > CHAIN_WALK_LIMIT:
+        raise ChainIncomplete("this fact has more versions than a forget can check, so the forget did not start")
+
+
+async def _walk(user_id: str, start: list, by_successor: dict, seen: dict, svc: Any, own_ids: set) -> None:
+    """Add to ``seen`` every own row reachable from ``start`` through the history links, as ONE graph: from every row reached,
+    each :data:`HISTORY_LINKS` key forward (the row it names) and every row naming it (``by_successor``), until nothing new is
+    found. OWNERSHIP IS CHECKED BEFORE ANY READ: a forward link is followed only when the id it names is in ``own_ids`` (the
+    owner's complete listing) - a link naming another member's row never loads that row into this request. Each forward step
+    that is followed is read with the STRICT
+    ``get``: a failed read RAISES :class:`ChainIncomplete` (a read failure is never "that version is absent"); None from a
+    strict read means only that the store holds no such row."""
+    frontier = list(start)
+    while frontier:
+        nxt = []
+        for r in frontier:
+            meta = r.metadata or {}
+            near = list(by_successor.get(r.id, ()))
+            for key in HISTORY_LINKS:
+                other = str(meta.get(key) or "").strip()
+                if other and other not in seen and other in own_ids:      # not the owner's id: never read, never followed
+                    try:
+                        got = await asyncio.wait_for(svc.get(other, strict=True), pa.READ_BUDGET_S)
+                    except Exception as exc:  # noqa: BLE001
+                        raise ChainIncomplete(
+                            f"a version could not be read ({type(exc).__name__}), so the forget did not start") from exc
+                    if got is not None:
+                        near.append(got)
+            for o in near:
+                if o.id not in seen and pa._owns(o.metadata or {}, user_id):
+                    _admit(seen, o)
+                    nxt.append(o)
+        frontier = nxt
+
+
+async def chain_of(user_id: str, ref: Any, *, svc: Any) -> list:
+    """Every OTHER row of ``user_id`` in ``ref``'s history - the earlier versions a correction kept (``superseded_by_id`` forward,
+    ``supersedes_id`` back), any later version, and the duplicates consolidation archived into it (``duplicate_of``) - whatever
+    their status. A forget must take them all: forgotten means forever, and a corrected fact's old value is the same fact. Own rows
+    only.
+
+    COMPLETE or it RAISES (:class:`ChainIncomplete`): the retired rows come from the store's UNBOUNDED strict listing
+    (``list_all_by_status_strict``: every superseded and archived row, not the newest page), every version is read strictly, the
+    walk has no depth limit (a cycle ends it because no row is visited twice), and a store without that listing, a failed or
+    timed-out read, or a history larger than :data:`CHAIN_WALK_LIMIT` raises BEFORE the caller changes anything - a forget never
+    takes part of a history and says it took it all."""
+    seen = {ref.id: ref}
+    by_successor, _approved, own_ids = await _retired_index(user_id, svc)
+    await _walk(user_id, [ref], by_successor, seen, svc, own_ids)
+    return [r for rid, r in seen.items() if rid != ref.id]
+
+
+async def history_of(user_id: str, ref: Any, *, svc: Any) -> tuple:
+    """``(twins, chain)``: everything a forget of ``ref`` must take, to a FIXED POINT - ``ref``'s history (:func:`chain_of`'s
+    walk), the twins one utterance left (``pa.twins_of`` over EVERY approved row of the owner, expired included - the complete
+    strict listing :func:`_retired_index` already read, not the newest page) of ``ref`` and of EVERY row found WHATEVER ITS
+    STATUS (a superseded or archived earlier version can have a live twin from the utterance that made it: those words must go
+    too), and each twin's own history in turn, until a pass finds nothing new. Complete or it RAISES :class:`ChainIncomplete`,
+    with ONE :data:`CHAIN_WALK_LIMIT` over the whole set and ONE :data:`TWIN_WORK_LIMIT` over the twin comparisons (each row's
+    scan runs off the event loop, ``pa.twins_of``), all before anything changes."""
+    # approved = the COMPLETE twin candidates (expired included); own_ids = the only ids the walk may read
+    by_successor, approved, own_ids = await _retired_index(user_id, svc)
+    seen = {ref.id: ref}
+    await _walk(user_id, [ref], by_successor, seen, svc, own_ids)
+    twins: dict = {}
+    looked = set()
+    while True:
+        todo = [r for rid, r in seen.items() if rid not in looked]
+        if not todo:
+            break
+        found = []
+        for r in todo:
+            looked.add(r.id)
+            if len(looked) * len(approved) > TWIN_WORK_LIMIT:
+                raise ChainIncomplete("this fact's history is too large for a forget to check for twins, so the forget did not start")
+            try:
+                found_twins = await pa.twins_of(user_id, r, svc=svc, strict=True, candidates=approved)
+            except Exception as exc:  # noqa: BLE001 - "could not look" is never "no twins"
+                raise ChainIncomplete(
+                    f"the twins could not all be read ({type(exc).__name__}), so the forget did not start") from exc
+            for tw in found_twins:
+                if tw.id not in seen and pa._owns(tw.metadata or {}, user_id):
+                    _admit(seen, tw)
+                    twins[tw.id] = tw
+                    found.append(tw)
+        await _walk(user_id, found, by_successor, seen, svc, own_ids)
+    chain = [r for rid, r in seen.items() if rid != ref.id and rid not in twins]
+    return list(twins.values()), chain
+
+
+async def _reject_versions(user_id: str, chain: list, svc: Any, *, actor: str, note: str, origin: Optional[str] = None) -> list:
+    """Reject every chain row not already rejected; their ids. RAISES when one is refused (the retry finishes it)."""
+    gone = []
+    for row in chain:
+        if str((row.metadata or {}).get("status") or "").lower() != "rejected":
+            kw = {"origin": origin} if origin else {}
+            if await svc.review(row.id, decision="reject", actor=actor, note=note, **kw) is None:
+                raise RuntimeError("memory store refused an earlier version's forget")
+        gone.append(row.id)
+    return gone
+
+
+async def _read_target(svc: Any, rid: str) -> Any:
+    """The row a forget was asked for, read STRICTLY: a failed read RAISES :class:`ChainIncomplete` (nothing changed, plain 503),
+    never "gone" - which would tell the person it was forgotten while it is still there. None = the store really holds no such row."""
+    try:
+        return await asyncio.wait_for(svc.get(rid, strict=True), pa.READ_BUDGET_S)
+    except Exception as exc:  # noqa: BLE001
+        raise ChainIncomplete(f"the row could not be read ({type(exc).__name__}), so the forget did not start") from exc
 
 
 async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     """Forget ONE of the caller's rows: ``'forgotten'`` | ``'gone'`` (absent, someone else's, or already forgotten - one answer)
     | ``'protected'`` (a curated row a child may not remove, :func:`curated_locked`).
 
-    The steps of ``provenance_answers.forget_it``: reject the row and its twins (one utterance leaves several), erase them for
-    real when physical erase is on, remove the owner's verbatim words. RAISES when a step could not finish (the row may already
+    The steps of ``provenance_answers.forget_it``: reject the row, its twins (one utterance leaves several) and every other version
+    in its supersede chain (:func:`chain_of`: a corrected fact's earlier values), erase them for real when physical erase is on,
+    remove the owner's verbatim words behind each. RAISES when a step could not finish (the row may already
     be hidden): calling again redoes EVERY remaining step - a row that is already rejected is finished the same way, twins and
     erase included - so the caller must not report a forget that did not hold.
     """
@@ -511,7 +675,7 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     rid = str(row_id or "").strip()
     if not rid:
         return "gone"
-    ref = await asyncio.wait_for(svc.get(rid), pa.READ_BUDGET_S)
+    ref = await _read_target(svc, rid)
     if ref is None or not pa._owns(ref.metadata or {}, user_id):
         return "gone"
     status = str((ref.metadata or {}).get("status") or "approved").lower()
@@ -519,11 +683,14 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
         return "gone"          # pending / disputed / archived rows are not on the screen: nothing here to forget
     if await curated_locked(user_id, ref.metadata):
         return "protected"
+    # the WHOLE history and every twin's history, read before anything changes (raises: retryable, nothing changed)
+    twins, chain = await history_of(user_id, ref, svc=svc)
     import os_shadow
     await os_shadow.forget_for_erase(user_id)
     exp = _explained_for(rid, ref)
-    twins = await pa.twins_of(user_id, ref, svc=svc, strict=True)    # a failed lookup stops us BEFORE the forget: retryable
-    plan = await pa._plan_forget(user_id, [ref.id, *(tw.id for tw in twins)], exp, ref.text or "")   # PARK FIRST (os_shadow.plan_erase)
+    plan = await pa._plan_forget(user_id, [ref.id, *(tw.id for tw in twins), *(c.id for c in chain)], exp, ref.text or "",
+                                 *_chain_words([*twins, *chain]),
+                                 turn_ids=_chain_turns([*twins, *chain]))   # PARK FIRST (os_shadow.plan_erase)
     if status == "approved":
         if await svc.review(ref.id, decision="reject", actor=user_id, note="forget_memory_space") is None:
             await plan.drop()
@@ -533,6 +700,8 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
         if await svc.review(tw.id, decision="reject", actor=user_id, note="forget_memory_space") is None:
             raise RuntimeError("memory store refused a twin's forget")
         gone.append(tw.id)
+    chain_new = sum(1 for c in chain if str((c.metadata or {}).get("status") or "").lower() != "rejected")
+    gone.extend(await _reject_versions(user_id, chain, svc, actor=user_id, note="forget_memory_space"))
     physical = False
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
@@ -543,11 +712,28 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
             plan.note_erase(result=erased)
             physical = True
     erased = await pa._erase_words(user_id, exp, ref.text or "")
+    for c in (*twins, *chain):      # EVERY row taken: its own turn id, quote and text leave the index and the transcript too
+        erased += await pa._erase_words(user_id, _explained_for(c.id, c), c.text or "")
+    erased += await pa._apply_parked_words(user_id, plan)    # every parked words id applied before the plan is cleared
     await plan.ok()
-    logger.info("MEMORY_SPACE_FORGET user=%s rows=%d", user_id, len(gone))
-    if status == "rejected" and len(gone) == 1 and not erased and not physical:
+    logger.info("MEMORY_SPACE_FORGET user=%s rows=%d chain=%d", user_id, len(gone), len(chain))
+    if status == "rejected" and len(gone) == 1 + len(chain) and not chain_new and not erased and not physical:
         return "gone"          # already forgotten earlier and nothing was left to remove
     return "forgotten"
+
+
+def _chain_words(chain: list) -> list:
+    """The texts and quotes of the other rows taken (twins and history), for the parked words plan."""
+    out = []
+    for c in chain:
+        out.extend(w for w in (c.text or "", str((c.metadata or {}).get("source_excerpt") or "")) if w)
+    return out
+
+
+def _chain_turns(rows: list) -> list:
+    """The saved turn id of every other row taken, for the parked words plan: the replay erases each by id even when its row
+    (and with it the only lead to that turn) is already gone."""
+    return [t for t in (str((r.metadata or {}).get("user_turn_id") or "") for r in rows) if t]
 
 
 def _explained_for(rid: str, ref: Any) -> "mp.Explained":
@@ -575,15 +761,17 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
     docs/governance/emotional-safety-note.md section 4.1: a feeling must not survive the guardian's forget in a twin."""
     svc = svc or pa._svc_default()
     rid = str(row_id or "").strip()
-    ref = await asyncio.wait_for(svc.get(rid), pa.READ_BUDGET_S) if rid else None
+    ref = await _read_target(svc, rid) if rid else None
     if ref is None or not pa._owns(ref.metadata or {}, owner):
         return "gone"
     if not guardian_forget_open(ref.metadata or {}):
         return "gone"
+    twins, chain = await history_of(owner, ref, svc=svc)   # every row and every twin's history, before anything changes
     import os_shadow
     await os_shadow.forget_for_erase(owner)
-    twins = await pa.twins_of(owner, ref, svc=svc, strict=True)     # a failed lookup stops us BEFORE the forget
-    plan = await pa._plan_forget(owner, [ref.id, *(tw.id for tw in twins)], _explained_for(rid, ref), ref.text or "")   # PARK FIRST
+    plan = await pa._plan_forget(owner, [ref.id, *(tw.id for tw in twins), *(c.id for c in chain)], _explained_for(rid, ref),
+                                 ref.text or "", *_chain_words([*twins, *chain]),
+                                 turn_ids=_chain_turns([*twins, *chain]))   # PARK FIRST
     gone = []
     for row in (ref, *twins):
         if str((row.metadata or {}).get("status") or "").lower() == "rejected":
@@ -592,6 +780,7 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
         if await svc.review(row.id, decision="reject", actor=actor, origin="admin", note="guardian_forget") is None:
             raise RuntimeError("memory store refused the guardian's forget")
         gone.append(row.id)
+    gone.extend(await _reject_versions(owner, chain, svc, actor=actor, note="guardian_forget", origin="admin"))
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
 
@@ -599,6 +788,9 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
             erased = await svc.erase_rows(owner, gone, actor=actor, reason="forgotten by a guardian")
             plan.note_erase(result=erased)
     await pa._erase_words(owner, _explained_for(rid, ref), ref.text or "")
+    for c in (*twins, *chain):      # EVERY row taken: its own turn id, quote and text leave the index and the transcript too
+        await pa._erase_words(owner, _explained_for(c.id, c), c.text or "")
+    await pa._apply_parked_words(owner, plan)               # every parked words id applied before the plan is cleared
     await plan.ok()
     logger.info("MEMORY_SPACE_GUARDIAN_FORGET rows=%d", len(gone))
     return "forgotten"
