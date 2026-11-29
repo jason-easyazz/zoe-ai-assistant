@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import fcntl
 import json
 import os
 import re
@@ -99,9 +100,14 @@ async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path]
         asked = kernel_door.Decision(decision, reason, ask, stamps=stamps, area="home")
     where = where or path()
     try:
-        levels = read(where)
-        levels[child] = stored
-        _write(levels, where)
+        # ONE WRITER AT A TIME, across the read, the edit and the replacement: two changes for different children started
+        # together would otherwise both read the same file and the later replacement would drop the other's level. (The
+        # atomic rename only prevents a torn file.) The lock file sits beside the levels file; it is held for a few ms.
+        with open(where.with_name(where.name + ".lock"), "a", encoding="utf-8") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            levels = read(where)
+            levels[child] = stored
+            _write(levels, where)
     except BaseException:
         kernel_door.wrote(asked, "failed")
         raise
