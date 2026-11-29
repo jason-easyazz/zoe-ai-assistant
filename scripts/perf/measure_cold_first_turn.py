@@ -17,8 +17,9 @@ longer matching the real first turn: ~6 s cold vs ~1.2 s warm). This measures th
                 as the same member, replay-isolated (tool writes reported, never committed), traffic class ``probe``
                 (so it never reaches the household alarms or the owner alert).
 
-Before any of that, ``preimport`` loads what the long-running live service already holds (its web framework and the modules a
-turn imports on first use), so the timed turn pays only what a household turn pays.
+Before any of that, ``preimport`` loads the modules the turn can reach that the long-running live service provably holds already
+(the top-level import closure of ``main``), so the timed turn pays only what a household turn pays; a module a turn imports for
+the first time itself stays inside the timer.
 
 Prints ONE JSON object on stdout: {status: ok|skip|error, reason, member, warm, memo_restart, wait_s, first_prompt_n, first_cache_n,
 cache_frac, ttft_ms, preimported}. ``prompt_n`` is the tokens RE-PREFILLED and ``cache_n`` the tokens reused, so cache_frac is
@@ -71,50 +72,102 @@ def _load_env(service_dir: str) -> None:
             os.environ.setdefault(k, v.strip().strip('"').strip("'"))
 
 
-#: the modules the timed turn runs through; every module one of their FUNCTIONS imports is loaded before the timer starts
+#: the modules the timed turn runs through (what it can reach from here is read from their source, never from a hand list)
 TURN_MODULES = ("zoe_flue_client", "brain_dispatch")
-#: what the live service holds from its first line (it is a FastAPI app), whatever the turn imports
-ALWAYS_LOADED = ("fastapi",)
+#: the module the live service starts from: what it imports at the top level, transitively, is loaded before any turn arrives
+SERVICE_ENTRY = "main"
 
 
-def lazy_imports(source: str) -> "list[str]":
-    """Module names imported INSIDE a function of ``source`` (absolute imports only), in first-seen order."""
+def imports_of(source: str) -> "tuple[list[str], list[str]]":
+    """``(top, lazy)``: absolute module names imported when the module itself is imported (module and class bodies, and the
+    ``try`` / ``if`` blocks in them), and those imported only when a FUNCTION runs. ``from a import b`` names ``a`` and ``a.b``
+    (``b`` may be a submodule); a name that is no module simply resolves to nothing later."""
     import ast
 
-    seen: "list[str]" = []
-    for fn in ast.walk(ast.parse(source)):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    top: "list[str]" = []
+    lazy: "list[str]" = []
+
+    def names(node) -> "list[str]":
+        if isinstance(node, ast.Import):
+            return [a.name for a in node.names]
+        if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+            return [node.module] + [f"{node.module}.{a.name}" for a in node.names if a.name != "*"]
+        return []
+
+    def walk(node, into) -> None:
+        for child in ast.iter_child_nodes(node):
+            inner = lazy if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) else into
+            into_here = [n for n in names(child) if n not in inner]
+            inner += into_here
+            walk(child, inner)
+
+    walk(ast.parse(source), top)
+    return top, lazy
+
+
+def _local_source(service_dir: str, mod: str) -> "str | None":
+    """The source of ``mod`` when it is one of the service's own modules (a file or package under ``service_dir``), else None."""
+    base = os.path.join(service_dir, *mod.split("."))
+    for path in (base + ".py", os.path.join(base, "__init__.py")):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                return fh.read()
+        except OSError:
             continue
-        for node in ast.walk(fn):
-            names = ([a.name for a in node.names] if isinstance(node, ast.Import)
-                     else [node.module] if isinstance(node, ast.ImportFrom) and node.module and not node.level else [])
-            seen += [n for n in names if n not in seen]
-    return seen
+    return None
+
+
+def _closure(service_dir: str, roots, *, lazy_too: bool) -> "tuple[list[str], list[str]]":
+    """``(own, other)`` reached from ``roots`` through imports, in first-reached order: the service's own modules (followed
+    further) and everything else by the name it was imported under (never followed). ``lazy_too`` False follows only what
+    importing a module imports (what a started process HOLDS); True also follows what its functions import (what a turn can
+    REACH)."""
+    own: "list[str]" = []
+    other: "list[str]" = []
+    queue = list(roots)
+    while queue:
+        mod = queue.pop(0)
+        if mod in own or mod in other:
+            continue
+        source = _local_source(service_dir, mod)
+        if source is None:
+            other.append(mod)
+            continue
+        own.append(mod)
+        try:
+            top, lazy = imports_of(source)
+        except SyntaxError:
+            continue
+        queue += top + (lazy if lazy_too else [])
+    return own, other
+
+
+def preimport_plan(service_dir: str) -> "list[str]":
+    """What to load before the timer: every module the turn can REACH that the live service provably HOLDS.
+
+    HOLDS = the top-level import closure of ``SERVICE_ENTRY`` (what a started zoe-data has loaded before its first request),
+    read from source. REACH = everything ``TURN_MODULES`` import, at the top level or inside a function, transitively through
+    the service's own modules. A module a turn imports for the first time itself (reached, not held) is a real cost the
+    household pays on the first turn after a restart: it is NOT in the plan and stays inside the timer."""
+    held_own, held_other = _closure(service_dir, [SERVICE_ENTRY], lazy_too=False)
+    if not held_own:                      # no service entry here: nothing is provably held, so nothing is loaded
+        return []
+    reach_own, reach_other = _closure(service_dir, list(TURN_MODULES), lazy_too=True)
+    held = set(held_own) | set(held_other)
+    return [m for m in reach_other if m in held] + [m for m in reach_own if m in held and m != SERVICE_ENTRY]
 
 
 def preimport(service_dir: str) -> "list[str]":
-    """Load, BEFORE anything is timed, what the live service already has loaded when a household turn arrives.
+    """Load, BEFORE anything is timed, what the live service already has loaded when a household turn arrives (the plan above).
 
-    The live process is long-running: its web framework and every module a turn imports on first use were loaded long ago.
-    This process is fresh, so without this the one timed turn paid those imports inside its first-token time (on 2026-11-20
-    one new top-level ``import`` in a lazily loaded turn module moved the cold figure by about 250 ms, and no household turn
-    got slower). Loads ``ALWAYS_LOADED``, then every module of the service's own that a function of ``TURN_MODULES`` imports.
-    A module that will not import here is skipped (the turn meets it as it always did). Returns the names loaded."""
+    The live process is long-running; this one is fresh, so without this the one timed turn paid, inside its first-token
+    time, imports the household never pays (on 2026-11-20 one new top-level ``import fastapi`` line in a lazily loaded turn
+    module moved the cold figure by about 250 ms and no household turn got slower). A module that will not import here is
+    skipped (the turn meets it as it always did). Returns the names loaded."""
     import importlib
 
-    wanted = list(ALWAYS_LOADED)
-    for name in TURN_MODULES:
-        try:
-            source = open(os.path.join(service_dir, name + ".py"), encoding="utf-8").read()
-        except OSError:
-            continue
-        for mod in lazy_imports(source):
-            top = mod.split(".", 1)[0]
-            local = os.path.exists(os.path.join(service_dir, top + ".py")) or os.path.isdir(os.path.join(service_dir, top))
-            if local and mod not in wanted:
-                wanted.append(mod)
     loaded = []
-    for mod in wanted:
+    for mod in preimport_plan(service_dir):
         try:
             importlib.import_module(mod)
         except Exception:  # noqa: BLE001 - an optional or host-only module: the turn handles its absence itself

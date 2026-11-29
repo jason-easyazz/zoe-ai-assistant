@@ -396,18 +396,21 @@ def test_the_default_wait_is_fixed_and_not_the_slot_guard_quiet_window(monkeypat
     assert 47.0 in slept and 182.0 not in slept
 
 
-# ---- the timer covers only what a household turn pays: imports the live service already holds are loaded first ----
+# ---- the timer covers only what a household turn pays: what the live service provably holds is loaded first ----
 
-def _slow_lazy_service(tmp_path, tag: str, delay_s: float) -> None:
-    """A service dir whose turn module imports ``lazy_<tag>`` inside a function; that module has a slow TOP-LEVEL import."""
+def _slow_lazy_service(tmp_path, tag: str, delay_s: float, *, held: bool) -> None:
+    """A service dir. The turn module imports ``lazy_<tag>`` inside a function; that module has a slow TOP-LEVEL import,
+    ``slow_<tag>``. ``held``: the service entry (``main``) imports ``slow_<tag>`` at its top level, as a started service would."""
     (tmp_path / "zoe_flue_client.py").write_text(
         "import json\n"
         "def turn():\n"
         f"    from lazy_{tag} import VALUE\n"
-        "    import json, not_installed_anywhere_xyz\n"
+        "    import not_installed_anywhere_xyz\n"
         "    return VALUE\n")
     (tmp_path / f"lazy_{tag}.py").write_text(f"import slow_{tag}\nVALUE = slow_{tag}.VALUE\n")
     (tmp_path / f"slow_{tag}.py").write_text(f"import time\ntime.sleep({delay_s})\nVALUE = 7\n")
+    (tmp_path / "main.py").write_text("import json\n" + (f"try:\n    import slow_{tag}\nexcept ImportError:\n    pass\n" if held else "")
+                                      + f"def handler():\n    import lazy_{tag}\n")
 
 
 def _timed_lazy_import(tag: str) -> float:
@@ -418,27 +421,28 @@ def _timed_lazy_import(tag: str) -> float:
     return time.perf_counter() - t0
 
 
-def test_a_top_level_import_in_a_lazily_loaded_turn_module_does_not_move_the_cold_figure(tmp_path, monkeypatch):
-    """2026-11-20: one new top-level import in a module the turn loads on first use moved the cold figure by ~250 ms, though
-    no household turn got slower (the live process had that import loaded already). ``preimport`` loads such modules before
-    the timer, so the turn's own import of them costs nothing. Control (in the test): the same slow module WITHOUT
-    ``preimport`` costs its full import time inside the timed step; and with the ``preimport(...)`` call removed from
-    ``main`` the wiring assertion below fails."""
-    monkeypatch.syspath_prepend(str(tmp_path))
-    for tag in ("cold_a", "cold_b"):
+def _forget(monkeypatch, *tags) -> None:
+    for tag in tags:
         for name in (f"lazy_{tag}", f"slow_{tag}"):
             monkeypatch.delitem(sys.modules, name, raising=False)
-    _slow_lazy_service(tmp_path, "cold_a", 0.3)
+
+
+def test_an_import_the_live_service_already_holds_does_not_move_the_cold_figure(tmp_path, monkeypatch):
+    """2026-11-20: one new top-level import, in a module the turn loads on first use, of something the live service had
+    loaded since start-up, moved the cold figure by ~250 ms though no household turn got slower. ``preimport`` loads what
+    the turn can reach AND the service entry's top-level imports hold, so that import costs nothing inside the timer.
+    Controls (in the test): the same service WITHOUT ``preimport`` pays the full import; and with the ``preimport(...)``
+    call removed from ``main`` the wiring assertion at the end fails."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    _forget(monkeypatch, "cold_a", "cold_b")
+    _slow_lazy_service(tmp_path, "cold_a", 0.3, held=True)
     assert _timed_lazy_import("cold_a") >= 0.3                      # control: a fresh process pays it inside the timer
-    (tmp_path / "zoe_flue_client.py").unlink()
-    _slow_lazy_service(tmp_path, "cold_b", 0.3)
-    monkeypatch.setattr(mcf, "ALWAYS_LOADED", ())
-    loaded = mcf.preimport(str(tmp_path))
-    assert loaded == ["lazy_cold_b"]                                # the service's own lazy module; not json, not the missing one
-    assert "slow_cold_b" in sys.modules                             # ... and with it the top-level import that used to be timed
-    assert _timed_lazy_import("cold_b") < 0.05
-    for name in ("lazy_cold_a", "slow_cold_a", "lazy_cold_b", "slow_cold_b"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
+    _slow_lazy_service(tmp_path, "cold_b", 0.3, held=True)
+    assert mcf.preimport_plan(str(tmp_path)) == ["json", "time", "slow_cold_b"]     # reached AND held; never the missing module
+    assert mcf.preimport(str(tmp_path)) == ["json", "time", "slow_cold_b"]
+    assert "lazy_cold_b" not in sys.modules                         # the turn's own first import of its module stays timed ...
+    assert _timed_lazy_import("cold_b") < 0.05                      # ... but no longer pays for what the service held already
+    _forget(monkeypatch, "cold_a", "cold_b")
 
     import ast                                                      # wiring: main loads them BEFORE the measured run starts
 
@@ -450,10 +454,23 @@ def test_a_top_level_import_in_a_lazily_loaded_turn_module_does_not_move_the_col
     assert pre < run
 
 
-def test_preimport_reads_only_function_level_imports_and_survives_a_missing_turn_module(tmp_path, monkeypatch):
-    """Top-level imports are not "lazy" (the probe's own import of the module already paid them); a relative import and a
-    turn module that is not there are skipped. Control: make ``lazy_imports`` walk the module body and ``top_only`` appears."""
-    assert mcf.lazy_imports("import top_only\ndef f():\n    import a.b, c\n    from d import e\n    from . import g\n"
-                            "async def h():\n    from d import z\n") == ["a.b", "c", "d"]
-    monkeypatch.setattr(mcf, "ALWAYS_LOADED", ())
-    assert mcf.preimport(str(tmp_path)) == []                       # no turn modules here: nothing loaded, nothing raised
+def test_a_cost_the_household_really_pays_after_a_restart_stays_inside_the_timer(tmp_path, monkeypatch):
+    """A module the turn imports for the first time itself, which the service entry does NOT import at its top level (only
+    inside a function, or not at all), is a real first-turn cost: it is not preloaded, however slow. Control: follow
+    function-level imports when computing what the service holds (``lazy_too=True`` for the entry) and it is preloaded."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    _forget(monkeypatch, "cold_c")
+    _slow_lazy_service(tmp_path, "cold_c", 0.3, held=False)        # main imports lazy_cold_c only inside a function
+    assert mcf.preimport(str(tmp_path)) == ["json"]
+    assert "slow_cold_c" not in sys.modules and "lazy_cold_c" not in sys.modules
+    assert _timed_lazy_import("cold_c") >= 0.3                      # still timed
+    _forget(monkeypatch, "cold_c")
+    (tmp_path / "main.py").unlink()
+    assert mcf.preimport(str(tmp_path)) == []                       # no service entry: nothing is provably held, nothing loaded
+
+
+def test_imports_of_separates_what_importing_a_module_imports_from_what_its_functions_import():
+    top, lazy = mcf.imports_of("import a\ntry:\n    from b import c\nexcept ImportError:\n    pass\n"
+                               "class K:\n    import d\n    def m(self):\n        import e.f\n"
+                               "def g():\n    from h import i\n    from . import rel\nasync def j():\n    import a\n")
+    assert top == ["a", "b", "b.c", "d"] and lazy == ["e.f", "h", "h.i", "a"]
