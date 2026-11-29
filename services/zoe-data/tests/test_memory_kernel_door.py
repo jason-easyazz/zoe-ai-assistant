@@ -738,3 +738,28 @@ async def test_edge_dispute_does_not_ask_contacts_door_with_memory_flag_off(door
     out = await w.svc._apply_edge_dispute(ANN, meta, "edge:e-demo-0001", acting=memory_actor.member(BEN), stamps_at=None)
     assert out == "edge-demo-new"
     assert _asks(door, "contact.edit") == []
+
+
+@pytest.mark.asyncio
+async def test_review_with_the_memory_door_off_neither_imports_nor_calls_the_contacts_door(door, monkeypatch):
+    """Round 8 (#2708): ``review`` imported ``people_service`` and called ``stamps_now()`` on every call, whatever
+    ``ZOE_OS_MEMORY`` said. With the memory flag off (the contacts flag on or off) it now touches neither: main's path.
+    Control run: with the ``if _memory_door.on(acting):`` guard in ``MemoryService.review`` removed (the import and
+    ``stamps_now()`` back at the top of the method) the poisoned module is reached and this fails."""
+    import sys
+
+    class Untouchable:
+        def __getattr__(self, name):
+            raise AssertionError(f"people_service reached with the memory door off ({name})")
+
+    for contacts in ("kernel", None):
+        if contacts:
+            monkeypatch.setenv("ZOE_OS_PEOPLE", contacts)
+        else:
+            monkeypatch.delenv("ZOE_OS_PEOPLE", raising=False)
+        monkeypatch.delenv("ZOE_OS_MEMORY", raising=False)
+        w = scenarios.World()
+        row = await w.said(OLD)
+        monkeypatch.setitem(sys.modules, "people_service", Untouchable())
+        await w.svc.review(row.id, decision="reject", actor=ANN, acting=memory_actor.member(ANN))
+    assert _asks(door, "memory.forget") == []
