@@ -294,6 +294,19 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     assert.strictEqual(s.btn('clear_all'), undefined, 'nothing left to clear: the button goes');
     assert.strictEqual(acted(s), 2);
   }
+  async function lastRowAsksForMore(src) {              // every shown clearable row cleared one by one, more waiting: the card asks for them
+    const s = boot(() => ({ status: 200, json: { ok: true } }), src);
+    s.fire('zoe:voice-card', LIST);
+    const more = () => s.emitted.filter((e) => e.type === 'zoe:card-more');
+    s.btn('done', 'n1').click(); await flush(); await flush();
+    assert.strictEqual(more().length, 0, 'rows still shown: nothing is asked');
+    s.btn('done', 'n2').click(); await flush(); await flush();
+    assert.deepStrictEqual(more().map((e) => e.detail.kind), ['notifications'], 'the shown batch ran out: the next rows are asked for');
+    const t = boot(() => ({ status: 200, json: { ok: true } }), src);
+    t.fire('zoe:voice-card', Object.assign({}, LIST, { more: 0, more_label: '' }));
+    t.btn('done', 'n1').click(); await flush(); await flush(); t.btn('done', 'n2').click(); await flush(); await flush();
+    assert.strictEqual(t.emitted.filter((e) => e.type === 'zoe:card-more').length, 0, 'nothing waiting: nothing is asked');
+  }
   async function listRefusal(src) {                     // a refused clear keeps everything and says how to get the list back
     const s = boot(() => ({ status: 403, json: { detail: 'not_your_card' } }), src);
     s.fire('zoe:voice-card', LIST);
@@ -303,7 +316,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     assert(s.card().textContent.includes('Press the orb to open the list again.'));
     assert.strictEqual(acted(s), 0);
   }
-  for (const fn of [listDraws, listTaps, listClears, listRefusal]) await fn();
+  for (const fn of [listDraws, listTaps, listClears, listRefusal, lastRowAsksForMore]) await fn();
   const red = async (fn, src, what) => {
     let failed = false;
     try { await fn(src); } catch (_) { failed = true; }
@@ -315,6 +328,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   await red(listClears, { rc: plant(rcSrc, "rows.filter(clearable).forEach(function (row) { if (row.parentNode) row.parentNode.removeChild(row); });", '') }, 'clear all that leaves the rows');
   await red(listClears, { rc: plant(rcSrc, "if (j && j.note) say(j.note);\n                        emit('zoe:card-acted'", "if (j && j.note) say(j.note);\n                        (function () {})('zoe:card-acted'") }, 'a cleared row that leaves the dot lit');
   await red(listRefusal, { rc: plant(rcSrc, 'if (!r.ok) return refused(r);\n                    rows.filter(clearable)', 'rows.filter(clearable)') }, 'rows removed before the yes');
+  await red(lastRowAsksForMore, { rc: plant(rcSrc, "if (moreEl && !rows.some(clearable)) emit('zoe:card-more'", "if (false) emit('zoe:card-more'") }, 'an exhausted list that never asks for more');
 
   // "Not now" on a wearer ask clears its ONE shared notification: the server names every row of the ask (`gone`), and the card drops them all
   async function askSiblingsGoTogether(src) {
@@ -359,8 +373,8 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
       },
     };
     ctx.window = { __kiosk: true, addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); },
-      dispatchEvent: (ev) => { if (ev.type === 'zoe:voice-card') log.cards.push(ev.detail); (listeners[ev.type] || []).forEach((fn) => fn(ev)); },
-      ZoeVoiceSession: { cardKind: () => (listIsOpen() ? 'notifications' : ''), closeCard: () => { log.closed += 1; } } };
+      dispatchEvent: (ev) => { if (ev.type === 'zoe:voice-card') { log.cards.push(ev.detail); if (!log.rejects) log.drawn = true; } (listeners[ev.type] || []).forEach((fn) => fn(ev)); },
+      ZoeVoiceSession: { cardKind: () => ((listIsOpen() || log.drawn) ? 'notifications' : ''), closeCard: () => { log.closed += 1; } } };
     vm.createContext(ctx);
     vm.runInContext(html.slice(a, b), ctx);
     const emit = (type, detail) => (listeners[type] || []).forEach((fn) => fn({ detail }));
@@ -460,6 +474,36 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     await flush(); await flush(); n.press(); await flush(); await flush(); await flush();
     assert(opens(n).length === 1 && n.log.fetched.length === 0, 'notifications alone still open the list');
   }
+  async function aRejectedCardOpensTheMic(html) {       // the card is one member's, another member's voice session is open: not drawn
+    const o = orbBoot(html, { notify_any: true, notify_touch: true }, FRAME, () => false);
+    o.log.rejects = true;
+    await flush(); await flush(); o.press(); await flush(); await flush(); await flush();
+    assert.strictEqual(o.log.cards.length, 1, 'the card was sent');
+    assert(o.log.voice.length === 1 && /what's up/.test(o.log.voice[0]), 'a card that was not drawn falls back to the checked mic');
+    assert(!o.cls.has('busy'), 'and the orb is free again');
+  }
+  async function moreRowsAreFetched(html) {             // the shown rows ran out with more waiting: the next ones are fetched, no mic
+    const o = orbBoot(html, { notify_any: true, notify_touch: true }, FRAME, () => true);
+    await flush(); await flush();
+    o.emit('zoe:card-more', { kind: 'notifications' });
+    await flush(); await flush(); await flush();
+    assert.strictEqual(opens(o).length, 1, 'the list is asked for again');
+    assert.deepStrictEqual(o.log.cards, [LIST], 'and drawn');
+    assert.deepStrictEqual(o.log.voice, [], 'the mic stays shut');
+    o.emit('zoe:card-more', { kind: 'open_loops' });
+    await flush();
+    assert.strictEqual(opens(o).length, 1, 'another card kind is not this list');
+    const e = orbBoot(html, { notify_any: true, notify_touch: true }, { status: 200, json: { empty: true } }, () => true);
+    await flush(); await flush(); e.emit('zoe:card-more', { kind: 'notifications' }); await flush(); await flush(); await flush();
+    assert(opens(e).length === 1 && e.log.voice.length === 0, 'nothing more after all: still no mic');
+    const off = orbBoot(html, { notify_any: true }, FRAME, () => true);
+    await flush(); await flush(); off.emit('zoe:card-more', { kind: 'notifications' }); await flush();
+    assert.strictEqual(opens(off).length, 0, 'flag off: nothing is fetched');
+  }
+  for (const fn of [aRejectedCardOpensTheMic, moreRowsAreFetched]) await fn(homeHtml);
+  await red(aRejectedCardOpensTheMic, plant(homeHtml, "if(listOpen()){_touchEl=document.getElementById('zvs-card');return;}\n          if(!more)listen(true);return;}", "_touchEl=document.getElementById('zvs-card');return;}"), 'a press that does nothing');
+  await red(moreRowsAreFetched, plant(homeHtml, "==='notifications')orbList('',true);", "==='notifications'){}"), 'an "And N more" that is a dead end');
+  await red(moreRowsAreFetched, plant(homeHtml, "if(_listOn&&listOpen()&&String((e&&e.detail&&e.detail.kind)", "if(listOpen()&&String((e&&e.detail&&e.detail.kind)"), 'a flag-off page that fetches');
   for (const fn of [pressShowsTheList, pressFallsBack, listEventsReachTheEstate, flagOffIsTheOldPress, selectorItemAndNotesPullsAloud, checksNeedAMemberSession]) await fn(homeHtml);
   // negative control: take the member-session guard out and the kiosk is navigated into the screen
   await red(checksNeedAMemberSession, plant(homeHtml, "if(t==='checks'&&!sessionMember())", "if(false)"));

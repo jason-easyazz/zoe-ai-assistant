@@ -5364,7 +5364,7 @@
   // `_touchEl`: the card ELEMENT the orb press drew. A session change closes the notifications card only while that same node is still
   // the one on screen: a card another source rendered replaces the node (showCard builds a new one), a card the session rejects does not.
   var _touchEl=null;
-  function orbList(idlePrompt){
+  function orbList(idlePrompt,more){   // `more`: the list on screen ran out of rows and asks for the next ones - never opens the mic
     if(_convLive||_orbBusy)return;
     _orbBusy=true;orb.classList.add('busy');
     function listen(refused){panelVoice(refused?'Say "what\'s up?" - I\'ll check it\'s you':(idlePrompt||'Nothing new — ask Zoe anything'));}
@@ -5373,10 +5373,14 @@
       .then(function(r){return r.ok?r.json():null;})
       .then(function(d){orb.classList.remove('busy');_orbBusy=false;
         if(!sessLive(s0))return;
-        if(d&&d.card_token&&d.items&&d.items.length){window.dispatchEvent(new CustomEvent('zoe:voice-card',{detail:d}));_touchEl=document.getElementById('zvs-card');return;}
+        if(d&&d.card_token&&d.items&&d.items.length){window.dispatchEvent(new CustomEvent('zoe:voice-card',{detail:d}));
+          // DRAWN, not just sent: the card is refused when it is one member's and another member's voice session is open. Then the
+          // press must not do nothing - it opens the mic, which checks who is speaking.
+          if(listOpen()){_touchEl=document.getElementById('zvs-card');return;}
+          if(!more)listen(true);return;}
         if(d)_orbPoll();
-        listen(!d);})
-      .catch(function(){orb.classList.remove('busy');_orbBusy=false;if(sessLive(s0))listen(true);});
+        if(!more)listen(!d);})
+      .catch(function(){orb.classList.remove('busy');_orbBusy=false;if(sessLive(s0)&&!more)listen(true);});
   }
   function listOpen(){return !!(window.ZoeVoiceSession&&window.ZoeVoiceSession.cardKind&&window.ZoeVoiceSession.cardKind()==='notifications');}
   // A tap on a row of the list: open its screen (the list closes so the screen is seen), or the mic when only a voice can open it.
@@ -5390,6 +5394,8 @@
     show(t);});
   // A row cleared (or answered): the dot is re-read now, not at the next minute's poll. Flag off (no `notify_touch`): no extra poll.
   window.addEventListener('zoe:card-acted',function(){if(_listOn)_orbPoll();});
+  // The list ran out of shown rows with more waiting ("And N more"): fetch the next ones into the same card. Flag off: nothing.
+  window.addEventListener('zoe:card-more',function(e){if(_listOn&&listOpen()&&String((e&&e.detail&&e.detail.kind)||'')==='notifications')orbList('',true);});
   function orbPull(){
     if(_convLive||_orbBusy)return;
     _orbBusy=true;

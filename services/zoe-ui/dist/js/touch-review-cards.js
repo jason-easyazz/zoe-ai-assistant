@@ -157,6 +157,9 @@
             if (!rows.length) note.textContent = 'All done.';
             // Clear all stays while rows beyond the ones drawn are still waiting (`more`): it clears those too.
             if (allBtn && allBtn.parentNode && !rows.some(clearable) && !moreEl) { allBtn.parentNode.removeChild(allBtn); allBtn = null; }
+            // The shown batch is used up but the server said there are more: ask the page for the next rows, so "And N more"
+            // is never a dead end (the page that drew the card re-fetches; a page that does not listen changes nothing).
+            if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || '') });
         }
         function clearable(row) {
             var bar = row.children[1];

@@ -507,10 +507,10 @@ const run = (box, code) => vm.runInContext(code, box);
   // orbList (home.html) for real, inside the real SESSCHECK block: the /open answer arrives AFTER the session changed.
   function orbBox(text) {
     const b = scBox(text, 'home');
-    const fn = /\n  function orbList\(idlePrompt\)\{[\s\S]*?\n  \}\n/.exec(text);
+    const fn = /\n  function orbList\(idlePrompt,more\)\{[\s\S]*?\n  \}\n/.exec(text);
     assert(fn, 'orbList missing');
     Object.assign(b, { drawn: [], spoke: [], polls: 0, closedCards: 0, kind: '', pending: null, _convLive: false, _orbBusy: false,
-      orb: { classList: { add() {}, remove() {} } }, _panelDevId: () => 'panel-x', panelVoice(t) { b.spoke.push(t); }, _orbPoll() { b.polls++; },
+      orb: { classList: { add() {}, remove() {} } }, _panelDevId: () => 'panel-x', listOpen: () => b.kind === 'notifications', panelVoice(t) { b.spoke.push(t); }, _orbPoll() { b.polls++; },
       CustomEvent: function (type, init) { this.type = type; this.detail = init.detail; },
       zfetch() { return new Promise((res) => { b.pending = res; }); } });
     // the card node: a rendered card builds a NEW element (showCard), closing removes it; a rejected card touches neither
