@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -1123,6 +1124,70 @@ async def test_a_send_that_may_have_landed_is_never_reported_failed(door, monkey
         await home_control.send("http://bridge.invalid", home_control.DEVICE, {"entity_id": "light.kitchen_lamp", "action": "turn_on"},
                                 client=Client())
     assert reports == told
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault, told", [("ReadTimeout", []), ("WriteTimeout", []), ("ConnectError", [(1, "failed")]),
+                                         ("ConnectTimeout", [(1, "failed")])])
+async def test_a_music_command_that_may_have_been_taken_is_never_reported_failed(door, monkeypatch, fault, told):
+    """A command to the music engine that timed out after it left may already be playing: it is left unreported (the kernel
+    closes an ask it was never told about ``uncertain``), as a house command is. One that never connected is ``failed``.
+    (Review of #2703.) Control run: with the ``isinstance`` test dropped from ``music_service._ma_response`` the two timeout
+    cases report ``failed``."""
+    import httpx
+
+    import music_service
+
+    _, reports = _scripted_kernel(monkeypatch)
+
+    class Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, **k):
+            raise getattr(httpx, fault)("x")
+
+    monkeypatch.setattr(music_service.httpx, "AsyncClient", Client)
+    kernel_door.note_actor(ANN)
+    assert await music_service._ma_response("player_queues/play_media", queue_id="queue-1", media="track-1") is None
+    assert reports == told
+
+
+def test_two_level_changes_made_together_both_land(tmp_path, monkeypatch):
+    """Two changes for different children started together: each reads, edits and replaces the whole file, so without one
+    lock across those steps the later one drops the other's level. Control run: with the ``flock`` dropped from
+    ``home_level.set_level`` one of the two levels is missing."""
+    import threading
+
+    where = tmp_path / home_level.FILE
+    monkeypatch.delenv("ZOE_OS_HOME", raising=False)           # the door off: this is about the file alone
+    real_read, gate = home_level.read, threading.Barrier(2, timeout=5)
+
+    def read(path=None):
+        out = real_read(path)
+        with contextlib.suppress(threading.BrokenBarrierError):
+            gate.wait(timeout=0.5)                              # unlocked, both writers would be here with the same file
+        return out
+
+    monkeypatch.setattr(home_level, "read", read)
+    done = []
+
+    def change(child, level):
+        done.append(asyncio.run(home_level.set_level(ANN, child, level, where=where)))
+
+    threads = [threading.Thread(target=change, args=a) for a in (("member-kip", "comfort"), ("member-kop", "none"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    monkeypatch.setattr(home_level, "read", real_read)
+    assert len(done) == 2 and set(home_level.read(where)) == {"member-kip", "member-kop"}
 
 
 @pytest.mark.asyncio
