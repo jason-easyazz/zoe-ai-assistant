@@ -179,8 +179,13 @@ def _log(event: str, *, kind: str = "-", via: str = "-", verified: Optional[bool
     _emit(event, kind, via, verified, member, routine, extra)
 
 
+def _held_logs(stamps_at: Optional[dict]):
+    """Door off (``stamps_at`` None): nothing, so the lines are logged at once, mid-write, exactly as ``main``. Door on: ``_hold``."""
+    return _hold() if stamps_at is not None else contextlib.nullcontext()
+
+
 @contextlib.asynccontextmanager
-async def _held_logs():
+async def _hold():
     """Hold this task's ``_log`` lines until the block ends, then emit them in order. A kernel refusal rolls the block's writes
     back, so the lines describing them are dropped with them; every other outcome emits them, exactly as main did (door off: always)."""
     held: list = []
@@ -661,7 +666,7 @@ async def add_one_off(actor: str, routine_id: str, day: date, text: str, *, kind
     if not r["enabled"] or not runs_on(r, day):
         raise StoreError("not_that_day")
     stamp = _iso()
-    async with _held_logs(), _asking(stamps_at), _guarded_write(seen, subject=r["user_id"], actors=(actor,), texts=(text,)) as w:
+    async with _held_logs(stamps_at), _asking(stamps_at), _guarded_write(seen, subject=r["user_id"], actors=(actor,), texts=(text,)) as w:
         if await _load(w.db, routine_id) is None:
             raise StoreError("not_found", 404)
         # Main's order with the door on or off: the day copy is made, then its checks. The kernel is asked after the checks
