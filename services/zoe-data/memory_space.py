@@ -492,14 +492,16 @@ HISTORY_LINKS = ("supersedes_id", "superseded_by_id", "duplicate_of")
 HISTORY_STATUSES = ("approved", "rejected", "superseded", "archived", "pending", "disputed")
 
 
-async def _retired_index(user_id: str, svc: Any) -> dict:
-    """The owner's rows by every row they link to (any :data:`HISTORY_LINKS` key, any :data:`HISTORY_STATUSES` status), from the
-    store's UNBOUNDED strict listing - the REVERSE edges of the history graph. RAISES :class:`ChainIncomplete` when it cannot be
-    read in full."""
+async def _retired_index(user_id: str, svc: Any) -> tuple:
+    """``(by_successor, approved)``: the owner's rows by every row they link to (any :data:`HISTORY_LINKS` key, any
+    :data:`HISTORY_STATUSES` status) - the REVERSE edges of the history graph - and every approved row (the complete twin
+    candidates), from the store's UNBOUNDED strict listing, expired rows included. RAISES :class:`ChainIncomplete` when it cannot
+    be read in full."""
     lister = getattr(svc, "list_all_by_status_strict", None)
     if lister is None:
         raise ChainIncomplete("this memory store cannot list every earlier version, so the forget did not start")
     by_successor: dict = {}
+    approved: list = []
     for status in HISTORY_STATUSES:
         try:
             # expired rows too: hidden from every read, but still the member's words (a forget must reach them)
@@ -510,11 +512,13 @@ async def _retired_index(user_id: str, svc: Any) -> dict:
         for r in listing:
             if not pa._owns(r.metadata or {}, user_id):
                 continue
+            if status == "approved":
+                approved.append(r)
             for key in HISTORY_LINKS:
                 target = str((r.metadata or {}).get(key) or "").strip()
                 if target and target != r.id:
                     by_successor.setdefault(target, []).append(r)
-    return by_successor
+    return by_successor, approved
 
 
 def _admit(seen: dict, row: Any) -> None:
@@ -564,16 +568,17 @@ async def chain_of(user_id: str, ref: Any, *, svc: Any) -> list:
     timed-out read, or a history larger than :data:`CHAIN_WALK_LIMIT` raises BEFORE the caller changes anything - a forget never
     takes part of a history and says it took it all."""
     seen = {ref.id: ref}
-    await _walk(user_id, [ref], await _retired_index(user_id, svc), seen, svc)
+    await _walk(user_id, [ref], (await _retired_index(user_id, svc))[0], seen, svc)
     return [r for rid, r in seen.items() if rid != ref.id]
 
 
 async def history_of(user_id: str, ref: Any, *, svc: Any) -> tuple:
     """``(twins, chain)``: everything a forget of ``ref`` must take, to a FIXED POINT - ``ref``'s history (:func:`chain_of`'s
-    walk), the twins one utterance left (``pa.twins_of``, strict) of ``ref`` and of every approved row found, and each twin's own
-    history in turn, until a pass finds nothing new. Complete or it RAISES (:class:`ChainIncomplete` for the walk, the strict twin
-    lookup's own error for a failed listing), with ONE :data:`CHAIN_WALK_LIMIT` over the whole set, all before anything changes."""
-    by_successor = await _retired_index(user_id, svc)
+    walk), the twins one utterance left (``pa.twins_of`` over EVERY approved row of the owner, expired included - the complete
+    strict listing :func:`_retired_index` already read, not the newest page) of ``ref`` and of every approved row found, and each
+    twin's own history in turn, until a pass finds nothing new. Complete or it RAISES :class:`ChainIncomplete`, with ONE
+    :data:`CHAIN_WALK_LIMIT` over the whole set, all before anything changes."""
+    by_successor, approved = await _retired_index(user_id, svc)    # approved = the COMPLETE twin candidates (expired included)
     seen = {ref.id: ref}
     await _walk(user_id, [ref], by_successor, seen, svc)
     twins: dict = {}
@@ -586,7 +591,12 @@ async def history_of(user_id: str, ref: Any, *, svc: Any) -> tuple:
         found = []
         for r in todo:
             looked.add(r.id)
-            for tw in await pa.twins_of(user_id, r, svc=svc, strict=True):
+            try:
+                found_twins = await pa.twins_of(user_id, r, svc=svc, strict=True, candidates=approved)
+            except Exception as exc:  # noqa: BLE001 - "could not look" is never "no twins"
+                raise ChainIncomplete(
+                    f"the twins could not all be read ({type(exc).__name__}), so the forget did not start") from exc
+            for tw in found_twins:
                 if tw.id not in seen and pa._owns(tw.metadata or {}, user_id):
                     _admit(seen, tw)
                     twins[tw.id] = tw
@@ -670,6 +680,7 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     erased = await pa._erase_words(user_id, exp, ref.text or "")
     for c in (*twins, *chain):      # EVERY row taken: its own turn id, quote and text leave the index and the transcript too
         erased += await pa._erase_words(user_id, _explained_for(c.id, c), c.text or "")
+    erased += await pa._apply_parked_words(user_id, plan)    # every parked words id applied before the plan is cleared
     await plan.ok()
     logger.info("MEMORY_SPACE_FORGET user=%s rows=%d chain=%d", user_id, len(gone), len(chain))
     if status == "rejected" and len(gone) == 1 + len(chain) and not chain_new and not erased and not physical:
@@ -745,6 +756,7 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
     await pa._erase_words(owner, _explained_for(rid, ref), ref.text or "")
     for c in (*twins, *chain):      # EVERY row taken: its own turn id, quote and text leave the index and the transcript too
         await pa._erase_words(owner, _explained_for(c.id, c), c.text or "")
+    await pa._apply_parked_words(owner, plan)               # every parked words id applied before the plan is cleared
     await plan.ok()
     logger.info("MEMORY_SPACE_GUARDIAN_FORGET rows=%d", len(gone))
     return "forgotten"

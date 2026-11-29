@@ -853,3 +853,107 @@ def test_let_go_makes_no_per_row_store_reads(svc, monkeypatch):
     assert calls["get"] == 0
     texts = [r["text"] for r in data["let_go"]]
     assert any("bike" in t for t in texts) and not any("kite" in t for t in texts)
+
+
+# ── twins: the complete lookup; words by the saved turn's id; the replay rejects ───────────────
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_an_old_and_an_expired_twin_are_both_forgotten(svc, forget):
+    """Two twins of the row (the same saved turn and quote): one OLDER than 1,001 newer approved rows (so outside a newest-1000
+    page) and one whose ``expires_at`` has passed (hidden from every read). Both are found and rejected, in both paths; an
+    unrelated row stays. Control run: ``candidates=approved`` dropped from the ``pa.twins_of`` call in
+    ``memory_space.history_of`` (back to the newest-1000, unexpired lookup) -> red for both forgetters (both twins stayed)."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _set_meta(svc, head, user_turn_id="demo-turn-tw", source_excerpt="honestly I drink milky tea every afternoon",
+              added_at="2025-01-01T00:00:00Z")
+    _clone(svc, head, "demo-twin-old", added_at="2025-01-01T00:00:01Z")
+    _clone(svc, head, "demo-twin-expired", expires_at="2020-01-01T00:00:00+00:00")
+    for i in range(1001):
+        _clone(svc, head, f"demo-newer-{i:04d}", user_turn_id=f"demo-turn-n{i:04d}", source_excerpt=f"unrelated words {i}",
+               added_at=f"2026-09-01T{i // 3600:02d}:{(i // 60) % 60:02d}:{i % 60:02d}Z")
+    assert run(forget(svc, head)) == "forgotten"
+    assert [_status(svc, r) for r in (head, "demo-twin-old", "demo-twin-expired")] == ["rejected"] * 3
+    assert _status(svc, "demo-newer-0000") == "approved", "an unrelated row is never taken"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_an_incomplete_twin_lookup_fails_the_forget_and_changes_nothing(svc, monkeypatch, forget):
+    """The twin lookup cannot finish: the forget raises ``ChainIncomplete`` (the plain 503) BEFORE anything changes, in both paths.
+    Control run: the ``raise ChainIncomplete`` around ``pa.twins_of`` in ``memory_space.history_of`` replaced by
+    ``found_twins = []`` -> red for both forgetters (the forget went on and changed the row)."""
+    import provenance_answers as pa
+
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    calls = _spy_changes(svc, monkeypatch)
+
+    async def down(*_a, **_k):
+        raise memory_service.MemoryServiceError("store down")
+    monkeypatch.setattr(pa, "twins_of", down)
+    with pytest.raises(memory_space.ChainIncomplete):
+        run(forget(svc, head))
+    assert calls == [] and _status(svc, head) == "approved"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_saved_turn_worded_unlike_the_row_has_its_transcript_line_erased_by_id(svc, words, forget):
+    """The row's saved turn holds words that differ from both the row's text and its quote: the transcript line is found BY THE
+    TURN ID (from the index entry's own words) and taken off the record, and the index entry goes, in both paths.
+    Control run: ``exact_words.finish_parked(user_id, [exp.turn_id], ())`` in ``pa._erase_words`` put back to
+    ``exact_words.erase_turn(user_id, exp.turn_id)`` -> red for both forgetters (the transcript line stayed on the record)."""
+    import exact_words as xw
+    from memory_provenance import OFF_RECORD_JSON_MARK
+
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _set_meta(svc, head, user_turn_id="demo-turn-unlike", source_excerpt="I drink milky tea every afternoon")
+    said = "right so in the afternoons it is always the milky one for me"
+    run(xw.get_backend().add(ME, "demo-turn-unlike", 1_790_000_200.0, said, xw.tokens_column(said), "chat"))
+    words.rows["demo-msg-unlike"] = [said, None]
+    assert run(forget(svc, head)) == "forgotten"
+    assert run(xw.get_backend().get(ME, ["demo-turn-unlike"])) == []
+    assert OFF_RECORD_JSON_MARK in str(words.rows["demo-msg-unlike"][1] or ""), "the saved turn is still on the record"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_crash_with_physical_erase_off_is_finished_by_the_replay_every_row_rejected(svc, monkeypatch, forget):
+    """Physical erase OFF; the forget stops after the target's reject, before a twin and an earlier version are rejected (the
+    store refuses the twin's reject). The replay of the parked plan (``turn_forget.finish_parked``) rejects EVERY parked row, so
+    nothing stays readable. Control run: the reject block in ``turn_forget.finish_parked`` removed -> red for both forgetters
+    (the twin and the version stayed approved / superseded)."""
+    import os_shadow
+    import provenance_answers as pa
+    import turn_forget
+
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _set_meta(svc, head, supersedes_id="demo-off-ver")
+    _clone(svc, head, "demo-off-twin", supersedes_id="")
+    _clone(svc, head, "demo-off-ver", status="superseded", superseded_by_id=head, supersedes_id="")
+    parked = []
+
+    async def plan(user_id, *, rows=(), words=None):
+        if rows:
+            parked.append({"rows": list(rows), **((await words()) if words else {})})
+        return os_shadow.Plan(user_id, None)
+    monkeypatch.setattr(os_shadow, "plan_erase", plan)
+
+    async def twins(_uid, ref, svc=None, **_kw):
+        return [await svc.get("demo-off-twin")] if ref.id == head else []
+    monkeypatch.setattr(pa, "twins_of", twins)
+    real_review = svc.review
+
+    async def refusing(mem_id, **kw):
+        if mem_id == "demo-off-twin":
+            return None                                   # the interrupted forget never got past this row
+        return await real_review(mem_id, **kw)
+    monkeypatch.setattr(svc, "review", refusing)
+    with pytest.raises(RuntimeError):
+        run(forget(svc, head))
+    assert _status(svc, "demo-off-twin") == "approved" and _status(svc, "demo-off-ver") == "superseded"
+    monkeypatch.setattr(svc, "review", real_review)
+    monkeypatch.setattr(os_shadow, "plan_erase", plan)
+    assert len(parked) == 1
+    run(turn_forget.finish_parked(ME, parked[0]))
+    assert [_status(svc, r) for r in (head, "demo-off-twin", "demo-off-ver")] == ["rejected"] * 3

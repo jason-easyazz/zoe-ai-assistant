@@ -1369,11 +1369,17 @@ _TWIN_WINDOW_S = 300.0
 _TWIN_OVERLAP = 0.5
 
 
-async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = False) -> list:
+async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = False, candidates: Optional[list] = None) -> list:
     """The other approved rows ONE utterance left behind (the extractor's twin and the digest's): same owner, same evidence
     excerpt or turn id, or captured within five minutes of it with most of the same content words - so "forget it" does not leave
     the fact standing in a sibling. Never raises - unless ``strict`` (a write that must not go ahead blind: forget / correct), which
-    lets a failed lookup propagate so the caller can stop BEFORE the write instead of leaving a twin behind an empty list."""
+    lets a failed lookup propagate so the caller can stop BEFORE the write instead of leaving a twin behind an empty list.
+
+    ``candidates`` (a forget of a whole history, ``memory_space.history_of``): the rows to test, given by the caller - there, EVERY
+    approved row of the owner, expired ones included, from the store's complete strict listing - instead of the newest
+    :data:`SCAN_LIMIT` approved rows: an old or expired twin is still the member's words. The twin rule matches a turn id, an
+    excerpt CONTAINED in another and a five-minute clock window, none of which a metadata ``where`` can express, so a complete
+    listing is the lookup. Default None: every other caller is unchanged."""
     try:
         svc = svc or _svc_default()
         meta = ref.metadata or {}
@@ -1383,8 +1389,12 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
         turn = str(meta.get("user_turn_id") or "")
         out = []
         # ``strict`` (a forget deciding what else to erase): a store failure RAISES instead of reading as "no twins"
-        listing = svc.list_by_status(user_id=user_id, status="approved", limit=SCAN_LIMIT, **({"strict": True} if strict else {}))
-        for r in await asyncio.wait_for(listing, READ_BUDGET_S):
+        if candidates is not None:
+            rows = list(candidates)
+        else:
+            listing = svc.list_by_status(user_id=user_id, status="approved", limit=SCAN_LIMIT, **({"strict": True} if strict else {}))
+            rows = await asyncio.wait_for(listing, READ_BUDGET_S)
+        for r in rows:
             if r.id == ref.id or not _owns(r.metadata or {}, user_id):
                 continue
             m = r.metadata or {}
@@ -1435,7 +1445,9 @@ async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     plan = await os_shadow.plan_erase(user_id, words=lambda: exact_words.words_plan(user_id, texts, [exp.turn_id] if exp.turn_id else (), night=True))
     n = 0
     if exp.turn_id:
-        n += await exact_words.erase_turn(user_id, exp.turn_id)
+        # BY ID FIRST: the saved transcript turn is found from the index entry's OWN words (they can differ from the row's text and
+        # quote), then the index entry goes (``exact_words.finish_parked``); the text search below is the fallback
+        n += await exact_words.finish_parked(user_id, [exp.turn_id], ())
     for words in {w for w in (exp.quote, exp.text, *extra) if w}:
         n += await exact_words.erase_text(user_id, words)
         try:
@@ -1447,7 +1459,24 @@ async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     import night_mind
 
     n += await night_mind.erase_words(user_id, exp.turn_id, exp.quote, exp.text, *extra)
+    n += await _apply_parked_words(user_id, plan)
     await plan.ok()
+    return n
+
+
+async def _apply_parked_words(user_id: str, plan: Any) -> int:
+    """Apply EVERY words id a parked plan holds (index turns, saved transcript rows, night observations / threads) by id, so
+    ``plan.ok()`` never drops an id that the text search did not reach. No plan (no shadow state) = nothing parked = 0. RAISES on a
+    store failure (the plan stays parked)."""
+    entry = getattr(plan, "entry", None) or {}
+    if not any(entry.get(k) for k in ("turns", "messages", "observations", "threads")):
+        return 0
+    import exact_words
+    import night_mind
+
+    n = await exact_words.finish_parked(user_id, entry.get("turns") or (), entry.get("messages") or ())
+    if entry.get("observations") or entry.get("threads"):
+        n += int(await night_mind.erase_ids(user_id, entry.get("observations") or (), entry.get("threads") or ()) or 0)
     return n
 
 
