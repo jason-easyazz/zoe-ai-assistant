@@ -79,6 +79,37 @@ def _write(levels: dict, where: Path) -> None:
         raise
 
 
+_GONE = object()
+
+
+def _change(where: Path, member: str, value: Any) -> bool:
+    """IN A THREAD (a file lock, file reads and an fsync must not run on the event loop). ONE WRITER AT A TIME across the read,
+    the edit and the replacement: two changes started together would otherwise both read the same file and the later
+    replacement would drop the other's. (The atomic rename only prevents a torn file.) ``value`` = the level to store, or
+    ``_GONE`` to remove the member's entry. True when the file was changed. The lock file sits beside the levels file."""
+    with open(where.with_name(where.name + ".lock"), "a", encoding="utf-8") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        levels = read(where)
+        if value is _GONE:
+            if member not in levels:
+                return False
+            del levels[member]
+        else:
+            levels[member] = value
+        _write(levels, where)
+        return True
+
+
+async def forget_user(member: str, *, where: Optional[Path] = None) -> int:
+    """A member is forgotten or deleted: their entry (their id and their level) is removed from the levels file, under the
+    same lock a change takes. Returns entries removed (0 or 1; 0 when there is no file). RAISES on a file it cannot rewrite:
+    ``delete_user`` fails closed on it, as on every other store."""
+    where = where or path()
+    if not (isinstance(member, str) and member) or not where.exists():
+        return 0
+    return int(await asyncio.to_thread(_change, where, member, _GONE))
+
+
 async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path] = None) -> Any:
     """State ``child``'s level, as ``actor``. Asked first when the home door is on: a refusal raises
     ``action_doors.HomeRefused`` (``adults_only``: only an adult sets a level), and a kernel that could not be asked raises it
@@ -100,14 +131,7 @@ async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path]
         asked = kernel_door.Decision(decision, reason, ask, stamps=stamps, area="home")
     where = where or path()
     try:
-        # ONE WRITER AT A TIME, across the read, the edit and the replacement: two changes for different children started
-        # together would otherwise both read the same file and the later replacement would drop the other's level. (The
-        # atomic rename only prevents a torn file.) The lock file sits beside the levels file; it is held for a few ms.
-        with open(where.with_name(where.name + ".lock"), "a", encoding="utf-8") as held:
-            fcntl.flock(held, fcntl.LOCK_EX)
-            levels = read(where)
-            levels[child] = stored
-            _write(levels, where)
+        await asyncio.to_thread(_change, where, child, stored)      # the lock and the file work never run on the event loop
     except BaseException:
         kernel_door.wrote(asked, "failed")
         raise

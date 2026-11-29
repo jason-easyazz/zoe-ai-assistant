@@ -1101,7 +1101,8 @@ async def test_a_command_for_several_devices_with_the_home_door_off_takes_mains_
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault, told", [("ReadTimeout", []), ("CancelledError", []), ("ConnectError", [(1, "failed")]),
+@pytest.mark.parametrize("fault, told", [("ReadTimeout", []), ("CancelledError", []), ("ReadError", []),
+                                         ("RemoteProtocolError", []), ("ConnectError", [(1, "failed")]),
                                          ("ConnectTimeout", [(1, "failed")])])
 async def test_a_send_that_may_have_landed_is_never_reported_failed(door, monkeypatch, fault, told):
     """Round 5 (#2703): a send that timed out after the request left (or was cancelled mid-flight) may have switched the
@@ -1127,13 +1128,15 @@ async def test_a_send_that_may_have_landed_is_never_reported_failed(door, monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault, told", [("ReadTimeout", []), ("WriteTimeout", []), ("ConnectError", [(1, "failed")]),
-                                         ("ConnectTimeout", [(1, "failed")])])
+@pytest.mark.parametrize("fault, told", [("ReadTimeout", []), ("WriteTimeout", []), ("ReadError", []), ("WriteError", []),
+                                         ("RemoteProtocolError", []), ("ConnectError", [(1, "failed")]),
+                                         ("ConnectTimeout", [(1, "failed")]), ("PoolTimeout", [(1, "failed")])])
 async def test_a_music_command_that_may_have_been_taken_is_never_reported_failed(door, monkeypatch, fault, told):
     """A command to the music engine that timed out after it left may already be playing: it is left unreported (the kernel
     closes an ask it was never told about ``uncertain``), as a house command is. One that never connected is ``failed``.
-    (Review of #2703.) Control run: with the ``isinstance`` test dropped from ``music_service._ma_response`` the two timeout
-    cases report ``failed``."""
+    BY PHASE, not by kind: any error after the request left (a timeout OR a dropped connection while writing it or reading
+    the reply, or a malformed reply) is left unreported; only an error before anything was sent is ``failed``. (Review of
+    #2703.) Control run: with ``action_doors.may_have_landed`` answering False the five after-send cases report ``failed``."""
     import httpx
 
     import music_service
@@ -1188,6 +1191,38 @@ def test_two_level_changes_made_together_both_land(tmp_path, monkeypatch):
         t.join(timeout=10)
     monkeypatch.setattr(home_level, "read", real_read)
     assert len(done) == 2 and set(home_level.read(where)) == {"member-kip", "member-kop"}
+
+
+@pytest.mark.asyncio
+async def test_a_forgotten_members_level_is_removed_and_the_file_work_is_off_the_loop(tmp_path, monkeypatch):
+    """The levels file holds a child's member id and level: forgetting (or deleting) the member removes their entry, under
+    the same lock a change takes, and leaves everyone else's. ``delete_user`` calls it and fails closed on it. The lock, the
+    reads and the fsync run in a thread, never on the event loop. Control runs: with ``home_level.forget_user`` returning 0
+    without changing the file the forgotten entry is still there; with ``set_level`` calling ``_change`` directly the
+    recorded thread is the loop's own."""
+    import threading
+
+    where = tmp_path / home_level.FILE
+    monkeypatch.delenv("ZOE_OS_HOME", raising=False)
+    ran_in = []
+    real = home_level._change
+
+    def change(*a):
+        ran_in.append(threading.current_thread() is threading.main_thread())
+        return real(*a)
+
+    monkeypatch.setattr(home_level, "_change", change)
+    await home_level.set_level(ANN, "member-kip", "comfort", where=where)
+    await home_level.set_level(ANN, "member-kop", "lights", where=where)
+    assert await home_level.forget_user("member-kip", where=where) == 1
+    assert home_level.read(where) == {"member-kop": "lights"} and "member-kip" not in where.read_text("utf-8")
+    assert await home_level.forget_user("member-kip", where=where) == 0                 # already gone: nothing to do
+    assert await home_level.forget_user("member-kip", where=tmp_path / "none.json") == 0  # no file: nothing made
+    assert not (tmp_path / "none.json").exists() and not (tmp_path / "none.json.lock").exists()
+    assert ran_in and not any(ran_in), "the lock and the file work ran on the event loop"
+    src = (SVC / "memory_service.py").read_text("utf-8")
+    step = src[src.index("import home_level"):][:400]
+    assert "await home_level.forget_user(user_id)" in step and "raise MemoryServiceError" in step      # fail closed
 
 
 @pytest.mark.asyncio
