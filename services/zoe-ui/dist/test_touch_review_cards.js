@@ -395,7 +395,9 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     };
     ctx.window = { __kiosk: true, addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); },
       dispatchEvent: (ev) => { if (ev.type === 'zoe:voice-card') { log.cards.push(ev.detail); if (!log.rejects) log.drawn = true; } (listeners[ev.type] || []).forEach((fn) => fn(ev)); },
-      ZoeVoiceSession: { cardKind: () => ((listIsOpen() || log.drawn) ? 'notifications' : ''), closeCard: () => { log.closed += 1; } } };
+      ZoeVoiceSession: { cardKind: () => ((listIsOpen() || log.drawn) ? 'notifications' : ''), closeCard: () => { log.closed += 1; },
+        state: () => ({ open: !!ctx._voiceMember, member_id: ctx._voiceMember }) } };
+    ctx._voiceMember = 'Member-A';                        // whose verified voice opened the card (ids are compared without case)
     vm.createContext(ctx);
     vm.runInContext(html.slice(a, b), ctx);
     const emit = (type, detail) => (listeners[type] || []).forEach((fn) => fn({ detail }));
@@ -470,7 +472,17 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     assert.strictEqual(k.log.closed, 1, 'and the member\'s card stays up');
     assert.strictEqual(k.log.toasts.length, 2, 'with the reason said');
     m.emit('zoe:card-open', { target: 'reminder', voice: true });
-    assert.deepStrictEqual(m.log.shown, ['checks', 'reminder'], 'a member page opens it as before');
+    assert.deepStrictEqual(m.log.shown, ['checks', 'reminder'], 'the card\'s own member opens it as before (ids compared without case)');
+    // the page is still signed in as member A; member B's voice opened the card: B's row must not open A's screen
+    m.ctx._voiceMember = 'member-b';
+    m.emit('zoe:card-open', { target: 'reminder', voice: true });
+    assert.deepStrictEqual(m.log.shown, ['checks', 'reminder'], 'another member\'s session never opens this member\'s row');
+    assert.strictEqual(m.log.toasts.length, 1, 'the card stays up and says why');
+    m.ctx._voiceMember = '';                              // no voice session known: not shown to be the same member
+    m.emit('zoe:card-open', { target: 'reminder', voice: true });
+    assert.deepStrictEqual(m.log.shown, ['checks', 'reminder']);
+    m.emit('zoe:card-open', { target: 'reminder' });      // a card the page itself opened by a press is unchanged
+    assert.deepStrictEqual(m.log.shown, ['checks', 'reminder', 'reminder']);
   }
   async function flagOffIsTheOldPress(html) {           // ZOE_NOTIFICATIONS_PANEL_TOUCH off: the inbox has no notify_touch
     for (const inbox of [{ notify_any: true }, { enabled: false, count: 0, notify: 2 }]) {
@@ -543,7 +555,9 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   for (const fn of [pressShowsTheList, pressFallsBack, listEventsReachTheEstate, flagOffIsTheOldPress, selectorItemAndNotesPullsAloud, checksNeedAMemberSession]) await fn(homeHtml);
   // negative control: take the member-session guard out and the kiosk is navigated into the screen
   await red(checksNeedAMemberSession, plant(homeHtml, "if(t==='checks'&&!sessionMember())", "if(false)"));
-  await red(checksNeedAMemberSession, plant(homeHtml, "if(e.detail.voice===true&&!sessionMember())", "if(false)"), 'a voice card row walked into the guest view');
+  await red(checksNeedAMemberSession, plant(homeHtml, "if(e.detail.voice===true&&!voiceCardIsMine())", "if(false)"), 'a voice card row walked into the guest view');
+  await red(checksNeedAMemberSession, plant(homeHtml, "if(e.detail.voice===true&&!voiceCardIsMine())", "if(e.detail.voice===true&&!sessionMember())"),
+    'a voice card row opened with another member\'s session');
   await red(moreRowsAreFetched, plant(homeHtml, "if(!(e&&e.detail&&e.detail.touch===true))return;", ""), 'a voice card swapped for the page list');
   // negative control: revert the fix (the list wins over a selector item) and the combined case is seen
   await red(selectorItemAndNotesPullsAloud, plant(homeHtml, "(ready&&_dotNotes&&!_dotPull)", "(ready&&_dotNotes)")); 
