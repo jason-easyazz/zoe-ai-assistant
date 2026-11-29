@@ -49,6 +49,13 @@ def on(acting: Any) -> bool:
     return isinstance(acting, memory_actor.Member) and os_shadow.area_on(AREA)
 
 
+def contacts_too(acting: Any) -> bool:
+    """This door is on for ``acting`` AND the contacts door (``ZOE_OS_PEOPLE``) is on too: the only case in which memory
+    review reaches into the contacts area (its stamps, and the ask before an ``edge:`` dispute is applied). With either
+    flag off nothing of the contacts area is imported or called."""
+    return on(acting) and os_shadow.area_on("people")
+
+
 def _ids(acting: memory_actor.Member, row: Any, owner: Any, household: bool) -> tuple:
     actor = acting.user_id
     panel = not actor or kernel_door.is_panel(actor)        # nobody identified: an unverified panel, a guest

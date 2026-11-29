@@ -763,3 +763,26 @@ async def test_review_with_the_memory_door_off_neither_imports_nor_calls_the_con
         monkeypatch.setitem(sys.modules, "people_service", Untouchable())
         await w.svc.review(row.id, decision="reject", actor=ANN, acting=memory_actor.member(ANN))
     assert _asks(door, "memory.forget") == []
+
+
+async def test_review_with_the_memory_door_on_and_the_contacts_door_off_touches_no_contacts_code(door, monkeypatch):
+    """Round 9 (#2708): the contract says with EITHER flag off nothing of the contacts area is imported or called. With
+    ``ZOE_OS_MEMORY=kernel`` (the fixture) and ``ZOE_OS_PEOPLE`` off, ``review`` still imported ``people_service`` and
+    called ``stamps_now()``. Control run: put ``_memory_door.on(acting)`` back in place of ``contacts_too(acting)`` in
+    ``MemoryService.review`` and the poisoned module is reached. In-test control: with the contacts flag on it IS reached."""
+    import sys
+
+    class Untouchable:
+        def __getattr__(self, name):
+            raise AssertionError(f"people_service reached with the contacts door off ({name})")
+
+    monkeypatch.delenv("ZOE_OS_PEOPLE", raising=False)
+    w = scenarios.World()
+    row = await w.said(OLD)
+    monkeypatch.setitem(sys.modules, "people_service", Untouchable())
+    await w.svc.review(row.id, decision="reject", actor=ANN, acting=memory_actor.member(ANN))      # must not raise
+
+    monkeypatch.setenv("ZOE_OS_PEOPLE", "kernel")
+    assert memory_door.contacts_too(memory_actor.member(ANN))
+    monkeypatch.delenv("ZOE_OS_PEOPLE", raising=False)
+    assert not memory_door.contacts_too(memory_actor.member(ANN))
