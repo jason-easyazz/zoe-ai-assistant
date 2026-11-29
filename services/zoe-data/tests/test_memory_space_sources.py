@@ -616,13 +616,16 @@ ADMIN_USER = {"user_id": "demo_bar_admin0001", "role": "admin", "username": "dem
 
 
 class _Transcript:
-    """A stand-in for the saved ``chat_messages`` turns behind ``exact_words.forget_transcript``'s two SQL seams."""
+    """A stand-in for the saved ``chat_messages`` turns behind ``exact_words``'s three SQL seams (by words, by id, the write)."""
 
     def __init__(self):
         self.rows = {}
 
     async def candidates(self, _user_id, needle):
         return [(rid, c, m) for rid, (c, m) in self.rows.items() if needle in c.lower()]
+
+    async def by_id(self, _user_id, ids):
+        return [(rid, self.rows[rid][0], self.rows[rid][1]) for rid in ids if rid in self.rows]
 
     async def setmeta(self, rid, meta):
         self.rows[rid][1] = meta
@@ -635,6 +638,7 @@ def words(monkeypatch):
 
     t = _Transcript()
     monkeypatch.setattr(xw, "_transcript_candidates", t.candidates)
+    monkeypatch.setattr(xw, "_transcript_rows", t.by_id)                 # a parked words erase finishes its saved turns by id
     monkeypatch.setattr(xw, "_set_transcript_metadata", t.setmeta)
     monkeypatch.setattr(xw, "SqlBackend", type(xw.get_backend()))      # the in-process index stands in for the SQL one
     return t
