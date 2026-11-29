@@ -5384,9 +5384,13 @@
       .catch(function(){orb.classList.remove('busy');_orbBusy=false;if(sessLive(s0)&&!more)listen(true);});
   }
   function listOpen(){return !!(window.ZoeVoiceSession&&window.ZoeVoiceSession.cardKind&&window.ZoeVoiceSession.cardKind()==='notifications');}
-  // True only when this page's member session IS the member whose verified voice opened the card (unknown either side = no).
-  function voiceCardIsMine(){var u=sessionMember(),v=window.ZoeVoiceSession,s=(v&&v.state)?v.state():null,
-    m=String((s&&s.member_id)||'').toLowerCase();return !!(u&&m&&String(u.user_id||'').toLowerCase()===m);}
+  // A row of a member's card opens a screen that reads with THIS page's session, so the card must be this page's member's:
+  // the card's own member (not merely whoever's voice session is open now) is this page's member, and an open voice session
+  // is that member's too. Unknown on any side = no.
+  function voiceCardIsMine(){var u=sessionMember(),v=window.ZoeVoiceSession,low=function(x){return String(x||'').toLowerCase();},
+    own=low(v&&v.cardMember&&v.cardMember()),s=(v&&v.state)?v.state():null,me=low(u&&u.user_id);
+    if(!me||!own||own!==me)return false;
+    return !(s&&s.open)||low(s.member_id)===me;}
   // A tap on a row of the list: open its screen (the list closes so the screen is seen), or the mic when only a voice can open it.
   window.addEventListener('zoe:card-open',function(e){var t=String((e&&e.detail&&e.detail.target)||'');
     if(t==='voice'){panelVoice('Say "what\'s up?" - I\'ll check it\'s you');return;}
@@ -5396,7 +5400,7 @@
     if(t==='checks'&&!sessionMember()){toast('Sign in to open the transcript check');return;}
     // A card a verified VOICE opened is that member's; a screen opened from it reads with this page's own session. With no member
     // session here that is the guest view, where the row just tapped is not shown: the card stays up and says why instead.
-    // "A member session" is not enough: the page may still be signed in as ANOTHER member, and the row would open that one's screen.
+    // "A member session" is not enough: the page may be signed in as ANOTHER member than the card's, and the row would open that one's screen.
     if(e.detail.voice===true&&!voiceCardIsMine()){toast('Sign in on this panel to open that');return;}
     if(window.ZoeVoiceSession&&window.ZoeVoiceSession.closeCard)window.ZoeVoiceSession.closeCard();
     show(t);});

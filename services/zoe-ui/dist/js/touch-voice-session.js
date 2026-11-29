@@ -128,6 +128,9 @@
             state.display_name = String(d.display_name || '');
             state.badge = String(d.badge || 'voice');
             if (cardEl && cardEl.getAttribute('data-private') === '0') clearCard();
+            // A private card is one member's. One that is NOT this session's member (it arrived while no session was open,
+            // by PIN or just before another member spoke) goes now: it must never sit under someone else's session.
+            if (cardEl && cardEl.getAttribute('data-private') === '1' && cardEl.getAttribute('data-member') !== state.member_id) clearCard();
             // A card that arrived a moment before its session frame now lives as long as the session.
             if (cardEl && cardEl.getAttribute('data-member') === state.member_id && cardTimer) {
                 clearTimeout(cardTimer); cardTimer = null;
@@ -159,6 +162,8 @@
         state: function () { return { open: state.open, member_id: state.member_id, display_name: state.display_name }; },
         clear: function () { state.open = false; state.member_id = ''; clearCard(); renderBadge(); },
         cardKind: function () { return cardEl ? String(cardEl.getAttribute('data-kind') || '') : ''; },
+        // The member a shown PRIVATE card belongs to ('' for no card, or one that is no member's).
+        cardMember: function () { return (cardEl && cardEl.getAttribute('data-private') === '1') ? String(cardEl.getAttribute('data-member') || '') : ''; },
         closeCard: clearCard,
     };
 })();
