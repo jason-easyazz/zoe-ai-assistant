@@ -29,6 +29,16 @@
     var AGAIN = 'Say it again so I know it’s you.';
     var CLEAR_ALL_DEADLINE_MS = 10000;   // panel requests carry a deadline of 8-15 s (services/zoe-ui/AGENTS.md)
     var FAILED = 'That didn’t work. Try again.';
+    var NOT_YOURS = 'Say it again so I know it\'s you.';
+    // A row's full words are shown only while the card is still its member's to read: the wall list the page opened by a press
+    // (rows the server judged safe), or a member's card while THAT member's voice session is open, or on that member's own
+    // signed-in page (the estate's ``ZoeCardMine``). A card left up after its session, or under someone else's, opens nothing out.
+    function mayExpand(d) {
+        if (d.touch || !d.private) return true;
+        var own = String(d.member_id || '').toLowerCase(), v = window.ZoeVoiceSession, s = (v && v.state) ? v.state() : null;
+        if (own && s && s.open && String(s.member_id || '').toLowerCase() === own) return true;
+        return !!(window.ZoeCardMine && window.ZoeCardMine());
+    }
     var PIN_FIRST = 'Unlock with your PIN first, then tap it again.';
     var CURATED = 'A grown-up added that one, so only they can change it.';
     var PHONE_DEFAULT = 'Scan with your phone to name them on the Pendant page.';
@@ -120,6 +130,7 @@
                 main.setAttribute('data-open', String(it.open || 'detail'));
                 main.addEventListener('click', function () {
                     if (it.open) { emit('zoe:card-open', { target: String(it.open), kind: String(d.kind || ''), voice: !d.touch }); return; }
+                    if (!mayExpand(d)) { note.textContent = NOT_YOURS; return; }
                     if (!metaEl) { metaEl = el('span', 'zrc-m', ''); main.appendChild(metaEl); }
                     metaEl.textContent = String(it.detail);
                     metaEl.className = 'zrc-m zrc-full';

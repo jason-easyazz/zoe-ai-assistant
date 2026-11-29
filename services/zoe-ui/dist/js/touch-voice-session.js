@@ -128,9 +128,6 @@
             state.display_name = String(d.display_name || '');
             state.badge = String(d.badge || 'voice');
             if (cardEl && cardEl.getAttribute('data-private') === '0') clearCard();
-            // A private card is one member's. One that is NOT this session's member (it arrived while no session was open,
-            // by PIN or just before another member spoke) goes now: it must never sit under someone else's session.
-            if (cardEl && cardEl.getAttribute('data-private') === '1' && cardEl.getAttribute('data-member') !== state.member_id) clearCard();
             // A card that arrived a moment before its session frame now lives as long as the session.
             if (cardEl && cardEl.getAttribute('data-member') === state.member_id && cardTimer) {
                 clearTimeout(cardTimer); cardTimer = null;

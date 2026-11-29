@@ -5391,6 +5391,12 @@
     own=low(v&&v.cardMember&&v.cardMember()),s=(v&&v.state)?v.state():null,me=low(u&&u.user_id);
     if(!me||!own||own!==me)return false;
     return !(s&&s.open)||low(s.member_id)===me;}
+  window.ZoeCardMine=voiceCardIsMine;   // js/touch-review-cards.js asks it before it opens a member's row out to its full words
+  // A private card is one member's: when a voice session opens for SOMEONE ELSE the card goes (it arrived with no session open,
+  // by PIN or a moment before the other member spoke). Flag off (no `notify_touch`): the card is left as it was, as before.
+  window.addEventListener('zoe:voice-session',function(e){var d=(e&&e.detail)||{},v=window.ZoeVoiceSession,
+    own=String((v&&v.cardMember&&v.cardMember())||'');
+    if(_listOn&&(d.state==='open'||d.state==='renewed')&&own&&own!==String(d.member_id||'')&&v.closeCard)v.closeCard();});
   // A tap on a row of the list: open its screen (the list closes so the screen is seen), or the mic when only a voice can open it.
   window.addEventListener('zoe:card-open',function(e){var t=String((e&&e.detail&&e.detail.target)||'');
     if(t==='voice'){panelVoice('Say "what\'s up?" - I\'ll check it\'s you');return;}

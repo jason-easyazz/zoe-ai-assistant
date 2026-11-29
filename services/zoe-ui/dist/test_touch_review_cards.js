@@ -312,6 +312,26 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     words(t, 'n1').click();
     assert.deepStrictEqual(t.emitted.filter((e) => e.type === 'zoe:card-open').map((e) => e.detail.voice), [false], 'a row tap on a pressed-open card is not a voice card');
   }
+  async function fullWordsOnlyForTheCardsOwnMember(src) {   // a row's full words open out only while the card is still its member's to read
+    const MINE = Object.assign({}, LIST, { touch: false, private: true, member_id: 'casey' });
+    const full = (s) => s.find((e) => String(e.className || '').includes('zrc-full')).length;
+    const session = (s, who) => s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: who, display_name: who });
+    const a = boot(null, src);                            // casey's own voice session is open: casey reads the full words
+    session(a, 'casey'); a.fire('zoe:voice-card', MINE); words(a, 'n2').click();
+    assert.strictEqual(full(a), 1, 'the card\'s member, voice session open');
+    const b = boot(null, src);                            // casey's card arrived with no session; someone else's session opens
+    b.fire('zoe:voice-card', MINE); session(b, 'dana'); words(b, 'n2').click();
+    assert.strictEqual(full(b), 0, 'another member\'s session never opens casey\'s row out');
+    const c = boot(null, src);                            // no session at all, and the page does not say the card is its member's
+    c.fire('zoe:voice-card', MINE); words(c, 'n2').click();
+    assert.strictEqual(full(c), 0, 'a card left up with no session opens nothing out');
+    c.window.ZoeCardMine = () => true;                    // the estate says this page IS the card's member (a PIN card on their own page)
+    words(c, 'n2').click();
+    assert.strictEqual(full(c), 1, 'the member\'s own signed-in page');
+    const t = boot(null, src);                            // the wall list the page opened by a press: rows the server judged safe
+    t.fire('zoe:voice-card', LIST); words(t, 'n2').click();
+    assert.strictEqual(full(t), 1, 'the pressed-open list opens out as before');
+  }
   async function lastRowAsksForMore(src) {              // every shown clearable row cleared one by one, more waiting: the card asks for them
     const s = boot(() => ({ status: 200, json: { ok: true } }), src);
     s.fire('zoe:voice-card', LIST);
@@ -350,6 +370,9 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   await red(lastRowAsksForMore, { rc: plant(rcSrc, "if (moreEl && !rows.some(clearable)) emit('zoe:card-more'", "if (false) emit('zoe:card-more'") }, 'an exhausted list that never asks for more');
   await red(aVoiceCardSaysItIsOne, { rc: plant(rcSrc, "if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || ''), touch: !!d.touch });", "if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || ''), touch: true });") }, 'a voice card that says the page opened it');
   await red(aVoiceCardSaysItIsOne, { rc: plant(rcSrc, "voice: !d.touch }", "voice: false }") }, 'a voice card whose row tap does not say so');
+  await fullWordsOnlyForTheCardsOwnMember();
+  await red(fullWordsOnlyForTheCardsOwnMember, { rc: plant(rcSrc, "if (!mayExpand(d)) { note.textContent = NOT_YOURS; return; }", "") }, 'full words opened out on a card that is not the reader\'s');
+  await red(fullWordsOnlyForTheCardsOwnMember, { rc: plant(rcSrc, "String(s.member_id || '').toLowerCase() === own) return true;", "true) return true;") }, 'any open voice session opens the row out');
 
   // "Not now" on a wearer ask clears its ONE shared notification: the server names every row of the ask (`gone`), and the card drops them all
   async function askSiblingsGoTogether(src) {
@@ -499,6 +522,25 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     m.emit('zoe:card-open', { target: 'reminder' });      // a card the page itself opened by a press is unchanged
     assert.deepStrictEqual(m.log.shown, ['checks', 'reminder', 'reminder', 'reminder']);
   }
+  async function anotherMembersCardGoesWhenASessionOpens(html) {   // flag on: a private card is dropped when SOMEONE ELSE's voice session opens
+    const on = orbBoot(html, { notify_any: true, notify_touch: true }, FRAME, () => true);
+    await flush(); await flush();
+    const open = (o, who, state) => o.emit('zoe:voice-session', { state: state || 'open', member_id: who });
+    on.ctx._cardMember = 'member-a';
+    open(on, 'member-a'); open(on, 'member-a', 'renewed'); open(on, 'member-b', 'closed');
+    assert.strictEqual(on.log.closed, 0, 'the card\'s own member\'s session (and a closing one) leaves it');
+    open(on, 'member-b');
+    assert.strictEqual(on.log.closed, 1, 'another member\'s session opening drops the card');
+    on.ctx._cardMember = '';
+    open(on, 'member-b');
+    assert.strictEqual(on.log.closed, 1, 'no member\'s card on screen: nothing to drop');
+    // flag off (no `notify_touch`): the card is left exactly as it was before this work
+    const off = orbBoot(html, { notify_any: true }, FRAME, () => true);
+    await flush(); await flush();
+    off.ctx._cardMember = 'member-a';
+    open(off, 'member-b');
+    assert.strictEqual(off.log.closed, 0, 'flag off: another member\'s session leaves the card up, as on main');
+  }
   async function flagOffIsTheOldPress(html) {           // ZOE_NOTIFICATIONS_PANEL_TOUCH off: the inbox has no notify_touch
     for (const inbox of [{ notify_any: true }, { enabled: false, count: 0, notify: 2 }]) {
       const o = orbBoot(html, inbox, FRAME, () => false);
@@ -569,6 +611,9 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   await red(moreRowsAreFetched, plant(homeHtml, "if(_listOn&&listOpen()&&String((e&&e.detail&&e.detail.kind)", "if(listOpen()&&String((e&&e.detail&&e.detail.kind)"), 'a flag-off page that fetches');
   for (const fn of [pressShowsTheList, pressFallsBack, listEventsReachTheEstate, flagOffIsTheOldPress, selectorItemAndNotesPullsAloud, checksNeedAMemberSession]) await fn(homeHtml);
   // negative control: take the member-session guard out and the kiosk is navigated into the screen
+  await anotherMembersCardGoesWhenASessionOpens(homeHtml);
+  await red(anotherMembersCardGoesWhenASessionOpens, plant(homeHtml, "if(_listOn&&(d.state==='open'||d.state==='renewed')&&own", "if((d.state==='open'||d.state==='renewed')&&own"), 'a flag-off page that drops the card');
+  await red(anotherMembersCardGoesWhenASessionOpens, plant(homeHtml, "&&own!==String(d.member_id||'')&&v.closeCard)v.closeCard();});", "&&false)v.closeCard();});"), 'another member\'s card left under a new session');
   await red(checksNeedAMemberSession, plant(homeHtml, "if(t==='checks'&&!sessionMember())", "if(false)"));
   await red(checksNeedAMemberSession, plant(homeHtml, "if(e.detail.voice===true&&!voiceCardIsMine())", "if(false)"), 'a voice card row walked into the guest view');
   await red(checksNeedAMemberSession, plant(homeHtml, "if(e.detail.voice===true&&!voiceCardIsMine())", "if(e.detail.voice===true&&!sessionMember())"),

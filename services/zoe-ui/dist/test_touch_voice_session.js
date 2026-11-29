@@ -202,23 +202,18 @@ function bootVs(src) {
   assert.strictEqual(s.byId('zvs-card'), null);
 }
 
-// A private card that arrived with NO session open (PIN, or just before someone else spoke) is dropped when ANOTHER member's
-// voice session opens; its own member's session keeps it. The second run is the control: the drop removed -> the card stays.
+// The card's member is readable (the estate drops another member's card when a voice session opens, behind its flag); THIS
+// script leaves such a card alone, exactly as before - flag off, nothing here changes what stays on screen.
 {
   const P = 'zoe-touch-pi';
-  const DROP = "if (cardEl && cardEl.getAttribute('data-private') === '1' && cardEl.getAttribute('data-member') !== state.member_id) clearCard();";
-  assert(vsSrc.includes(DROP));
-  for (const [src, kept] of [[vsSrc, false], [vsSrc.replace(DROP, ''), true]]) {
-    const s = bootVs(src);
-    s.fire('zoe:voice-card', { panel_id: P, member_id: 'casey', kind: 'reminders', private: true, title: 'r', items: [{ text: 'Dentist' }] });
-    assert.strictEqual(s.window.ZoeVoiceSession.cardMember(), 'casey');
-    s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'dana', display_name: 'Dana' });
-    assert.strictEqual(!!s.byId('zvs-card'), kept, kept ? 'control: without the drop the other member\'s card stays' : 'another member\'s card goes when this session opens');
-    assert.strictEqual(s.window.ZoeVoiceSession.cardMember(), kept ? 'casey' : '');
-  }
   const s = bootVs();
-  s.fire('zoe:voice-card', { panel_id: P, kind: 'locked', private: false, title: 't', body: 'b' });
-  assert.strictEqual(s.window.ZoeVoiceSession.cardMember(), '', 'a card that is no member\'s has no member');
+  s.fire('zoe:voice-card', { panel_id: P, member_id: 'casey', kind: 'reminders', private: true, title: 'r', items: [{ text: 'Dentist' }] });
+  assert.strictEqual(s.window.ZoeVoiceSession.cardMember(), 'casey');
+  s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'dana', display_name: 'Dana' });
+  assert(s.byId('zvs-card'), 'this script itself never drops the card (flag-off behaviour is unchanged)');
+  const t = bootVs();
+  t.fire('zoe:voice-card', { panel_id: P, kind: 'locked', private: false, title: 't', body: 'b' });
+  assert.strictEqual(t.window.ZoeVoiceSession.cardMember(), '', 'a card that is no member\'s has no member');
 }
 
 // The estate loads the script, before the executor that relays to it.
