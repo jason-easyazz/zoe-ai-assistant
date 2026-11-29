@@ -3039,6 +3039,11 @@ class MemoryService:
             await reminder_delivery.forget_user(user_id)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: reminder delivery ledger erasure failed ({type(exc).__name__})") from exc
+        try:   # a child's stated home-control level (home_level.py: home-levels.json, the member's id + a level). Fail closed.
+            import home_level
+            await home_level.forget_user(user_id)
+        except Exception as exc:
+            raise MemoryServiceError(f"delete_user failed: home level erasure failed ({type(exc).__name__})") from exc
         try:   # routines (alembic 0081, routines_store.py): the member's checklists, their steps, day copies and lines. Fail closed;
             import routines_store   # outside the memory lock: it takes the member's erase gate.
 
