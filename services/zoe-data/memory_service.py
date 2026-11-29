@@ -3400,9 +3400,11 @@ class MemoryService:
         "supersede failed" and falls through to ``ingest``, which drops.
         """
         memory_actor.check(acting)
-        import people_service      # an approved ``edge:`` dispute changes a contact's relationship (the Zoe OS contacts door)
+        stamps_at = None      # the contacts door's stamps (an approved ``edge:`` dispute changes a contact's relationship)
+        if _memory_door.on(acting):      # memory door off: nothing imported, nothing called: main's code path
+            import people_service
 
-        stamps_at = people_service.stamps_now()      # that door's stamps, before anything is awaited (None unless it is on)
+            stamps_at = people_service.stamps_now()      # taken before anything is awaited (None unless that door is on too)
         decision = decision.lower().strip()
         if decision not in {"approve", "reject", "archive", "edit"}:
             raise MemoryServiceError(
