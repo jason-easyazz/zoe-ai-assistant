@@ -1164,8 +1164,8 @@ async def test_a_music_command_that_may_have_been_taken_is_never_reported_failed
 
 def test_two_level_changes_made_together_both_land(tmp_path, monkeypatch):
     """Two changes for different children started together: each reads, edits and replaces the whole file, so without one
-    lock across those steps the later one drops the other's level. Control run: with the ``flock`` dropped from
-    ``home_level.set_level`` one of the two levels is missing."""
+    lock across those steps the later one drops the other's level. Control run: with ``_guard`` not taken in
+    ``home_level._change`` one of the two levels is missing."""
     import threading
 
     where = tmp_path / home_level.FILE
@@ -1265,8 +1265,8 @@ async def test_a_forgotten_members_level_is_removed_and_the_file_work_is_off_the
 async def test_a_forget_that_lands_while_a_level_is_being_set_is_never_undone(tmp_path, monkeypatch):
     """A level change asks the kernel and waits. A forget of that child which lands during the wait removes their entry; when
     the change resumes it must NOT put the entry back. Refused (``home_level.Forgotten``), nothing recreated, and the kernel is
-    told the change ``failed``. Control run: with the ``writing`` gate's answer ignored in ``set_level`` the forgotten child's
-    id and level are back in the file."""
+    told the change ``failed``. Control run: with the count re-check dropped from ``_change`` the forgotten child's id and
+    level are back in the file."""
     where = tmp_path / home_level.FILE
     monkeypatch.delenv("ZOE_OS_HOME", raising=False)
     await home_level.set_level(ANN, "member-kip", "lights", where=where)
@@ -1289,47 +1289,104 @@ async def test_a_forget_that_lands_while_a_level_is_being_set_is_never_undone(tm
 @pytest.mark.parametrize("file_first", [True, False])
 @pytest.mark.asyncio
 async def test_a_cancelled_level_change_cannot_write_after_a_forget(tmp_path, monkeypatch, file_first):
-    """A level change is CANCELLED while its file work is still in its thread (not yet at the file lock). The thread cannot be
-    stopped, so the change must keep the member's erase gate until that thread has ended: a forget then runs AFTER the late
-    write and removes it, with or without a levels file beforehand. Control run: with ``_in_thread`` returning to a cancelled
-    caller at once (a plain ``asyncio.to_thread``) the forget finishes first and the child's entry is written after it."""
+    """A level change is CANCELLED while its file work is still in its thread (not yet at the lock). The thread cannot be
+    stopped and nothing waits for it: the forget runs at once, and when the late worker reaches the lock it finds the child's
+    forget count moved and writes nothing, with or without a levels file beforehand. The order is made where the write
+    happens, so it does not depend on any task surviving. Control run: with the count re-check dropped from ``_change`` the
+    late worker writes the forgotten child's entry."""
     import threading
 
     where = tmp_path / home_level.FILE
     monkeypatch.delenv("ZOE_OS_HOME", raising=False)
     if file_first:
         await home_level.set_level(ANN, "member-kop", "lights", where=where)
-    real, entered, go, calls = home_level._change, threading.Event(), threading.Event(), []
+    real, entered, go, ended, calls = home_level._change, threading.Event(), threading.Event(), threading.Event(), []
 
     def change(*a):
         calls.append(a[2])
-        if len(calls) == 1:                                       # the level change's worker: held before it reaches the lock
-            entered.set()
-            go.wait(timeout=5)
-        return real(*a)
+        if len(calls) > 1:
+            return real(*a)
+        entered.set()                                             # the level change's worker: held before it reaches the lock
+        go.wait(timeout=5)
+        try:
+            return real(*a)
+        finally:
+            ended.set()
 
     monkeypatch.setattr(home_level, "_change", change)
     setting = asyncio.create_task(home_level.set_level(ANN, "member-kip", "most", where=where))
     assert await asyncio.to_thread(entered.wait, 5)
     setting.cancel()
-    await asyncio.sleep(0.05)
-    forgetting = asyncio.create_task(home_level.forget_user("member-kip", where=where))
-    await asyncio.sleep(0.2)
-    assert not forgetting.done(), "the forget ran while the cancelled change's write was still on its way"
-    go.set()
     with pytest.raises(asyncio.CancelledError):
-        await setting
-    await forgetting
+        await setting                                             # the caller is gone at once; its thread is still held
+    assert await asyncio.wait_for(home_level.forget_user("member-kip", where=where), 2) == 0     # the forget does not wait
+    go.set()
+    assert await asyncio.to_thread(ended.wait, 5)                 # the late worker has now been to the lock
     assert "member-kip" not in home_level.read(where) and (not where.exists() or "member-kip" not in where.read_text("utf-8"))
     assert home_level.read(where) == ({"member-kop": "lights"} if file_first else {})
+    assert await home_level.set_level(ANN, "member-kip", "comfort", where=where) == "comfort"      # a change begun AFTER it is ordinary
+    assert home_level.read(where)["member-kip"] == "comfort"
+
+
+def test_a_pipe_at_the_levels_path_is_refused_at_once_by_every_reader_and_writer(tmp_path):
+    """A pipe put where the file should be would hold a plain read for ever, and ``delete_user`` always reaches the forget
+    (with home control off too). Every open here is non-blocking and checks the open file is a plain one: the forget RAISES
+    (the member delete fails closed), a change is refused, and showing states nothing, each at once. Control run: with
+    ``O_NONBLOCK`` dropped from ``home_level._text`` none of these return (the test's own timer fails it)."""
+    import threading
+
+    where = tmp_path / home_level.FILE
+    os.mkfifo(where, 0o600)
+    out = {}
+
+    def all_three():
+        for name, call in (("forget", lambda: asyncio.run(home_level.forget_user("member-kip", where=where))),
+                           ("set", lambda: asyncio.run(home_level.set_level(ANN, "member-kip", "most", where=where))),
+                           ("show", lambda: home_level.read(where))):
+            try:
+                out[name] = call()
+            except Exception as exc:  # noqa: BLE001
+                out[name] = type(exc).__name__
+
+    t = threading.Thread(target=all_three, daemon=True)
+    t.start()
+    t.join(timeout=5)
+    if t.is_alive():                                              # held in an open: let it go, then fail
+        fd = os.open(where, os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+        t.join(timeout=5)
+        raise AssertionError("a pipe at the levels path held a reader or a writer")
+    assert out == {"forget": "ValueError", "set": "ValueError", "show": {}}
+    assert stat_is_fifo(where)                                    # nothing replaced it
+
+
+def stat_is_fifo(where) -> bool:
+    import stat as _stat
+
+    return _stat.S_ISFIFO(os.stat(where).st_mode)
+
+
+def test_a_change_is_refused_at_the_lock_when_the_member_was_forgotten_since_it_began(tmp_path):
+    """The re-check itself, with no task involved: the count a change saw when it began is compared under the lock; a forget
+    in between (file or no file) moves it. Control run: with ``!= seen`` made ``is None`` in ``_change`` the stale change
+    writes."""
+    where = tmp_path / home_level.FILE
+    seen = home_level._erased.get("member-zed", 0)
+    assert home_level._change(where, "member-zed", home_level._GONE) is False          # no file: nothing made, the count moves
+    assert not where.exists() and home_level._erased["member-zed"] == seen + 1
+    with pytest.raises(home_level.Forgotten):
+        home_level._change(where, "member-zed", "most", seen)
+    assert not where.exists()
+    assert home_level._change(where, "member-zed", "lights", seen + 1) is True and home_level.read(where) == {"member-zed": "lights"}
 
 
 def test_the_levels_file_has_one_writer_and_the_command_line_is_not_it(tmp_path, capsys):
     """zoe-data is the file's only writer, through ``set_level`` and ``forget_user``, each under the member's erase gate: that
-    gate lives in one process, so a second process writing the file could put a forgotten child's entry back. The command line
+    order (one lock and a forget count) lives in one process, so a second process writing the file could put a forgotten
+    child's entry back. The command line
     shows; it refuses to set. No trace of a forgotten member is kept in the file. Structure: ``_write`` is called only by
-    ``_change``; ``_change`` is handed only to ``asyncio.to_thread`` inside those two functions, each inside its gate; ``main``
-    reaches neither. Control (planted below): a third caller of ``_change`` is seen."""
+    ``_change``; ``_change`` is named only in those two functions and does everything under the one lock; ``main`` reaches
+    neither. Control (planted below): a third caller of ``_change`` is seen."""
     where = tmp_path / "os-shadow" / home_level.FILE
     where.parent.mkdir(parents=True)
     where.write_text(json.dumps({"levels": {"member-kop": "lights"}}), encoding="utf-8")
@@ -1346,13 +1403,11 @@ def test_the_levels_file_has_one_writer_and_the_command_line_is_not_it(tmp_path,
                        for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)})
 
     assert users(src, "_write") == ["_change"] and users(src, "_change") == ["forget_user", "set_level"]
-    tree = ast.parse(src)
-    for fn in (n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name in ("set_level", "forget_user")):
-        gates = [w for w in ast.walk(fn) if isinstance(w, ast.AsyncWith)
-                 and any(getattr(getattr(i.context_expr, "func", None), "attr", "") in ("writing", "erasing") for i in w.items)]
-        inside = {id(n) for g in gates for n in ast.walk(g)}
-        uses = [n for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == "_change"]
-        assert gates and uses and all(id(n) in inside for n in uses), fn.name
+    change = next(n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef) and n.name == "_change")
+    body = [n for n in change.body if not (isinstance(n, ast.Expr) and isinstance(getattr(n, "value", None), ast.Constant))]
+    assert len(body) == 1 and isinstance(body[0], ast.With) and getattr(body[0].items[0].context_expr, "id", "") == "_guard", \
+        "everything _change does is under the one lock"
+    assert "fcntl" not in src and "shield" not in src            # no file lock between processes, no wait on a task
     assert users(src + "\ndef other(w):\n    return _change(w, 'm', 'most')\n", "_change") == ["forget_user", "other", "set_level"]
 
 
@@ -1369,14 +1424,14 @@ async def test_a_levels_file_that_cannot_be_read_is_never_taken_for_an_empty_one
     await home_level.set_level(ANN, "member-kop", "lights", where=where)
     good = where.read_bytes()
     if damage == "unreadable":
-        real = home_level.Path.read_text
+        real = os.open
 
-        def read_text(self, *a, **k):
-            if self == where:
+        def cannot(p, flags, *a, **k):                             # the levels file itself cannot be opened for reading
+            if str(p) == str(where) and not flags & (os.O_WRONLY | os.O_RDWR):
                 raise PermissionError("not now")
-            return real(self, *a, **k)
+            return real(p, flags, *a, **k)
 
-        monkeypatch.setattr(home_level.Path, "read_text", read_text)
+        monkeypatch.setattr(home_level.os, "open", cannot)
     else:
         where.write_text("{not json" if damage == "corrupt" else json.dumps({"levels": ["member-kip"]}), encoding="utf-8")
     before = where.read_bytes()
