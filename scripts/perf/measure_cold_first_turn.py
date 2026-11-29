@@ -17,12 +17,12 @@ longer matching the real first turn: ~6 s cold vs ~1.2 s warm). This measures th
                 as the same member, replay-isolated (tool writes reported, never committed), traffic class ``probe``
                 (so it never reaches the household alarms or the owner alert).
 
-Before any of that, ``preimport`` loads the modules the turn can reach that the long-running live service provably holds already
-(the top-level import closure of ``main``), so the timed turn pays only what a household turn pays; a module a turn imports for
-the first time itself stays inside the timer.
+Before any of that, ``preimport`` loads the third-party packages the turn can reach that the long-running live service provably
+holds already (named by unconditional module-level imports in ``main``'s closure), so the timed turn does not pay for the web
+framework and its like. Every module of the service's own, and every submodule, stays inside the timer.
 
 Prints ONE JSON object on stdout: {status: ok|skip|error, reason, member, warm, memo_restart, wait_s, first_prompt_n, first_cache_n,
-cache_frac, ttft_ms, preimported, preimport_skipped}. ``preimport_skipped`` names the service's own modules the preload could not
+cache_frac, ttft_ms, preimported, preimport_skipped}. ``preimport_skipped`` names the packages the preload could not
 import (and ``plan:<error>`` when no plan could be built); the probe measures regardless. ``prompt_n`` is the tokens RE-PREFILLED and ``cache_n`` the tokens reused, so cache_frac is
 cache_n / (cache_n + prompt_n). One extra brain turn plus ~2 tiny requests; run it under the voice harness lock
 (``scripts/maintenance/voice_regression_probe.py`` does). Needs the live service env and the Flue brain.
@@ -147,18 +147,26 @@ def _closure(service_dir: str, roots, *, lazy_too: bool) -> "tuple[list[str], li
 
 
 def preimport_plan(service_dir: str) -> "list[str]":
-    """What to load before the timer: every module the turn can REACH that the live service provably HOLDS.
+    """What to load before the timer: the third-party (and standard library) top-level PACKAGES the turn can reach that the
+    live service provably holds. Never one of the service's own modules, never a submodule.
 
-    HOLDS = the closure of ``SERVICE_ENTRY`` over UNCONDITIONAL module-level imports only (what a started zoe-data has
-    certainly loaded before its first request), read from source; an import under ``if`` / ``try`` / ``with`` proves nothing. REACH = everything ``TURN_MODULES`` import, at the top level or inside a function, transitively through
-    the service's own modules. A module a turn imports for the first time itself (reached, not held) is a real cost the
-    household pays on the first turn after a restart: it is NOT in the plan and stays inside the timer."""
+    HOLDS = the packages named by UNCONDITIONAL module-level imports in the closure of ``SERVICE_ENTRY`` through the
+    service's own modules (what a started zoe-data has certainly loaded before its first request); an import under ``if`` /
+    ``try`` / ``with`` proves nothing. REACH = the packages ``TURN_MODULES`` import anywhere, transitively through the
+    service's own modules. Only the package's top-level name is loaded (``fastapi``, never ``fastapi.responses``: ``from a
+    import b`` does not prove ``a.b`` is a loaded submodule). Every module of the service's own stays inside the timer, held
+    or not, so a first-import cost on Zoe's side can never be hidden; the figure errs high, never low."""
     held_own, held_other = _closure(service_dir, [SERVICE_ENTRY], lazy_too=False)
     if not held_own:                      # no service entry here: nothing is provably held, so nothing is loaded
         return []
-    reach_own, reach_other = _closure(service_dir, list(TURN_MODULES), lazy_too=True)
-    held = set(held_own) | set(held_other)
-    return [m for m in reach_other if m in held] + [m for m in reach_own if m in held and m != SERVICE_ENTRY]
+    _reach_own, reach_other = _closure(service_dir, list(TURN_MODULES), lazy_too=True)
+    held = {m.split(".", 1)[0] for m in held_other}
+    plan: "list[str]" = []
+    for mod in reach_other:
+        top = mod.split(".", 1)[0]
+        if top in held and top not in plan and _local_source(service_dir, top) is None:
+            plan.append(top)
+    return plan
 
 
 def preimport_report(service_dir: str) -> "tuple[list[str], list[str]]":
@@ -375,7 +383,7 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         result = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
     result["preimported"] = len(loaded)
-    result["preimport_skipped"] = [m for m in skipped if _local_source(args.service_dir, m) is not None or m.startswith("plan:")]
+    result["preimport_skipped"] = skipped
     print(json.dumps(result))
     return 0
 

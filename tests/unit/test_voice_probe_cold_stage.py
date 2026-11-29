@@ -396,21 +396,20 @@ def test_the_default_wait_is_fixed_and_not_the_slot_guard_quiet_window(monkeypat
     assert 47.0 in slept and 182.0 not in slept
 
 
-# ---- the timer covers only what a household turn pays: what the live service provably holds is loaded first ----
+# ---- the timer does not pay for packages the live service already holds; everything of Zoe's own stays timed ----
 
-def _slow_lazy_service(tmp_path, tag: str, delay_s: float, *, held: bool) -> None:
-    """A service dir. The turn module imports ``lazy_<tag>`` inside a function; that module has a slow TOP-LEVEL import,
-    ``slow_<tag>``. ``held``: the service entry (``main``) imports ``slow_<tag>`` at its top level, as a started service would."""
-    (tmp_path / "zoe_flue_client.py").write_text(
-        "import json\n"
-        "def turn():\n"
-        f"    from lazy_{tag} import VALUE\n"
-        "    import not_installed_anywhere_xyz\n"
-        "    return VALUE\n")
-    (tmp_path / f"lazy_{tag}.py").write_text(f"import slow_{tag}\nVALUE = slow_{tag}.VALUE\n")
-    (tmp_path / f"slow_{tag}.py").write_text(f"import time\ntime.sleep({delay_s})\nVALUE = 7\n")
-    (tmp_path / "main.py").write_text("import json\n" + (f"import slow_{tag}\n" if held else "")
-                                      + f"def handler():\n    import lazy_{tag}\n")
+def _service(tmp_path, tag: str, *, main_src: str, delay_s: float = 0.3):
+    """``(service dir, package dir)``. The turn module imports the service's own ``lazy_<tag>`` inside a function; that module
+    imports, at its top, a slow THIRD-PARTY package ``slow_<tag>`` (it lives outside the service dir). ``main_src`` is the
+    service entry's source."""
+    svc, lib = tmp_path / "svc", tmp_path / "lib"
+    svc.mkdir(exist_ok=True)
+    lib.mkdir(exist_ok=True)
+    (svc / "zoe_flue_client.py").write_text(f"import json\ndef turn():\n    from lazy_{tag} import VALUE\n    return VALUE\n")
+    (svc / f"lazy_{tag}.py").write_text(f"import slow_{tag}\nVALUE = slow_{tag}.VALUE\n")
+    (lib / f"slow_{tag}.py").write_text(f"import time\ntime.sleep({delay_s})\nVALUE = 7\n")
+    (svc / "main.py").write_text(main_src)
+    return svc, lib
 
 
 def _timed_lazy_import(tag: str) -> float:
@@ -421,42 +420,67 @@ def _timed_lazy_import(tag: str) -> float:
     return time.perf_counter() - t0
 
 
-def _forget(monkeypatch, *tags) -> None:
-    for tag in tags:
-        for name in (f"lazy_{tag}", f"slow_{tag}"):
-            monkeypatch.delitem(sys.modules, name, raising=False)
+def _fresh(monkeypatch, tmp_path, *names) -> None:
+    monkeypatch.syspath_prepend(str(tmp_path / "svc"))
+    monkeypatch.syspath_prepend(str(tmp_path / "lib"))
+    for name in names:
+        monkeypatch.delitem(sys.modules, name, raising=False)
 
 
-def test_an_import_the_live_service_already_holds_does_not_move_the_cold_figure(tmp_path, monkeypatch):
-    """2026-11-20: one new top-level import, in a module the turn loads on first use, of something the live service had
-    loaded since start-up, moved the cold figure by ~250 ms though no household turn got slower. ``preimport`` loads what
-    the turn can reach AND the service entry's top-level imports hold, so that import costs nothing inside the timer.
-    Control (in the test): the same service WITHOUT ``preimport`` pays the full import."""
-    monkeypatch.syspath_prepend(str(tmp_path))
-    _forget(monkeypatch, "cold_a", "cold_b")
-    _slow_lazy_service(tmp_path, "cold_a", 0.3, held=True)
+def test_a_package_the_live_service_already_holds_does_not_move_the_cold_figure(tmp_path, monkeypatch):
+    """2026-11-20: one new top-level import of the web framework, in a module the turn loads on first use, moved the cold
+    figure by ~250 ms though no household turn got slower (the live service had the framework loaded since start-up).
+    ``preimport`` loads the third-party packages the turn can reach that the service entry imports unconditionally, so that
+    import costs nothing inside the timer. Control (in the test): the same service WITHOUT ``preimport`` pays it in full."""
+    _fresh(monkeypatch, tmp_path, "lazy_cold_a", "slow_cold_a")
+    svc, _lib = _service(tmp_path, "cold_a", main_src="import json\nimport slow_cold_a\n")
     assert _timed_lazy_import("cold_a") >= 0.3                      # control: a fresh process pays it inside the timer
-    _slow_lazy_service(tmp_path, "cold_b", 0.3, held=True)
-    assert mcf.preimport_plan(str(tmp_path)) == ["json", "time", "slow_cold_b"]     # reached AND held; never the missing module
-    assert mcf.preimport(str(tmp_path)) == ["json", "time", "slow_cold_b"]
-    assert "lazy_cold_b" not in sys.modules                         # the turn's own first import of its module stays timed ...
-    assert _timed_lazy_import("cold_b") < 0.05                      # ... but no longer pays for what the service held already
-    _forget(monkeypatch, "cold_a", "cold_b")
+    _fresh(monkeypatch, tmp_path, "lazy_cold_a", "slow_cold_a")
+    assert mcf.preimport_plan(str(svc)) == ["json", "slow_cold_a"]
+    assert mcf.preimport(str(svc)) == ["json", "slow_cold_a"]
+    assert "lazy_cold_a" not in sys.modules                         # Zoe's own module: its first import stays timed ...
+    assert _timed_lazy_import("cold_a") < 0.05                      # ... but no longer pays for the package the service held
+    _fresh(monkeypatch, tmp_path, "lazy_cold_a", "slow_cold_a")
 
 
-def test_a_cost_the_household_really_pays_after_a_restart_stays_inside_the_timer(tmp_path, monkeypatch):
-    """A module the turn imports for the first time itself, which the service entry does NOT import at its top level (only
-    inside a function, or not at all), is a real first-turn cost: it is not preloaded, however slow. Control: follow
-    function-level imports when computing what the service holds (``lazy_too=True`` for the entry) and it is preloaded."""
-    monkeypatch.syspath_prepend(str(tmp_path))
-    _forget(monkeypatch, "cold_c")
-    _slow_lazy_service(tmp_path, "cold_c", 0.3, held=False)        # main imports lazy_cold_c only inside a function
-    assert mcf.preimport(str(tmp_path)) == ["json"]
-    assert "slow_cold_c" not in sys.modules and "lazy_cold_c" not in sys.modules
-    assert _timed_lazy_import("cold_c") >= 0.3                      # still timed
-    _forget(monkeypatch, "cold_c")
-    (tmp_path / "main.py").unlink()
-    assert mcf.preimport(str(tmp_path)) == []                       # no service entry: nothing is provably held, nothing loaded
+@pytest.mark.parametrize("main_src", [
+    "import json\ndef handler():\n    import slow_cold_c\n",                                   # only inside a function
+    "import json\nfrom typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import slow_cold_c\n",
+    "import json\nimport os\nif os.environ.get('SOME_FLAG') == '1':\n    import slow_cold_c\n",    # behind a flag
+    "import json\ntry:\n    import slow_cold_c\nexcept ImportError:\n    pass\n",              # an optional dependency
+    "import json\n",                                                                           # not at all
+])
+def test_a_package_the_service_does_not_certainly_hold_stays_inside_the_timer(tmp_path, monkeypatch, main_src):
+    """Nothing proves the live process holds the package (imported in a function, under ``if TYPE_CHECKING:``, behind a flag,
+    inside ``try``, or never), so it is NOT preloaded and its cost stays timed: the check errs strict.
+    Control run: let ``imports_of`` count imports inside ``If`` / ``Try`` / function bodies as top-level and these go red."""
+    _fresh(monkeypatch, tmp_path, "lazy_cold_c", "slow_cold_c")
+    svc, _lib = _service(tmp_path, "cold_c", main_src=main_src)
+    assert mcf.preimport(str(svc)) == ["json"]
+    assert "slow_cold_c" not in sys.modules
+    assert _timed_lazy_import("cold_c") >= 0.3
+    _fresh(monkeypatch, tmp_path, "lazy_cold_c", "slow_cold_c")
+
+
+def test_zoes_own_modules_and_submodules_are_never_preloaded(tmp_path, monkeypatch):
+    """Even held beyond doubt (the entry imports them unconditionally at its top), a module of the service's own is never
+    preloaded, and of a third-party package only the top-level name is: ``from pkg import sub`` does not prove ``pkg.sub`` is
+    a loaded submodule. So a first-import cost on Zoe's side, or in a submodule, always stays inside the timer.
+    Control run: add the held own modules (or the dotted names) to the plan in ``preimport_plan`` and this fails."""
+    _fresh(monkeypatch, tmp_path, "lazy_cold_d", "slow_cold_d", "own_d", "pkg_d", "pkg_d.sub")
+    svc, lib = _service(tmp_path, "cold_d", main_src="import own_d\nimport lazy_cold_d\nfrom pkg_d import sub\nimport pkg_d.sub\n")
+    (svc / "own_d.py").write_text("VALUE = 1\n")
+    (svc / "zoe_flue_client.py").write_text("def turn():\n    import own_d, lazy_cold_d\n    from pkg_d import sub\n    import pkg_d.sub\n")
+    (lib / "pkg_d").mkdir()
+    (lib / "pkg_d" / "__init__.py").write_text("")
+    (lib / "pkg_d" / "sub.py").write_text("VALUE = 2\n")
+    assert mcf.preimport_plan(str(svc)) == ["pkg_d", "slow_cold_d"]
+    assert mcf.preimport(str(svc)) == ["pkg_d", "slow_cold_d"]
+    for name in ("own_d", "lazy_cold_d", "pkg_d.sub"):
+        assert name not in sys.modules, name
+    (svc / "main.py").unlink()
+    assert mcf.preimport(str(svc)) == []                            # no service entry: nothing is provably held, nothing loaded
+    _fresh(monkeypatch, tmp_path, "lazy_cold_d", "slow_cold_d", "own_d", "pkg_d", "pkg_d.sub")
 
 
 def test_imports_of_counts_only_unconditional_module_level_imports_as_top():
@@ -467,21 +491,15 @@ def test_imports_of_counts_only_unconditional_module_level_imports_as_top():
     assert sorted(other) == ["a", "d", "e.f", "h", "h.i", "o", "t", "w"]
 
 
-@pytest.mark.parametrize("guard", ["if TYPE_CHECKING:", "if os.environ.get('SOME_FLAG') == '1':", "try:"])
-def test_an_import_the_service_only_makes_under_a_condition_stays_inside_the_timer(tmp_path, monkeypatch, guard):
-    """The service entry imports the slow module only under ``if TYPE_CHECKING:``, behind a flag, or inside ``try``: nothing
-    proves the live process holds it, so it is NOT preloaded and its cost stays timed (the check errs strict).
-    Control run: let ``imports_of`` count imports inside ``If`` / ``Try`` bodies as top-level and all three go red."""
-    monkeypatch.syspath_prepend(str(tmp_path))
-    _forget(monkeypatch, "cold_d")
-    _slow_lazy_service(tmp_path, "cold_d", 0.3, held=False)
-    tail = "\nexcept ImportError:\n    pass\n" if guard == "try:" else "\n"
-    (tmp_path / "main.py").write_text(f"import os\nfrom typing import TYPE_CHECKING\n{guard}\n    import slow_cold_d{tail}")
-    assert "slow_cold_d" not in mcf.preimport_plan(str(tmp_path))
-    mcf.preimport(str(tmp_path))
-    assert "slow_cold_d" not in sys.modules
-    assert _timed_lazy_import("cold_d") >= 0.3
-    _forget(monkeypatch, "cold_d")
+def _drive_main(monkeypatch, tmp_path, measure):
+    monkeypatch.setattr(mcf, "measure", measure)
+    monkeypatch.setattr(mcf, "_quiet_gate", lambda: SimpleNamespace(allowed=True, reason=""))
+    monkeypatch.setenv("ZOE_PERF", "1")
+    monkeypatch.setenv("ZOE_TRAFFIC_CLASS", os.environ.get("ZOE_TRAFFIC_CLASS", ""))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "argv", ["measure_cold_first_turn.py", "--service-dir", str(tmp_path)])
+    monkeypatch.chdir(tmp_path)
+    return mcf.main()
 
 
 def test_main_preloads_before_the_measured_run_starts(tmp_path, monkeypatch):
@@ -494,44 +512,32 @@ def test_main_preloads_before_the_measured_run_starts(tmp_path, monkeypatch):
         return {"status": "ok"}
 
     monkeypatch.setattr(mcf, "preimport_report", lambda service_dir: order.append("preimport") or (["x"], []))
-    monkeypatch.setattr(mcf, "measure", fake_measure)
-    monkeypatch.setattr(mcf, "_quiet_gate", lambda: SimpleNamespace(allowed=True, reason=""))
-    monkeypatch.setenv("ZOE_PERF", "1")
-    monkeypatch.setenv("ZOE_TRAFFIC_CLASS", os.environ.get("ZOE_TRAFFIC_CLASS", ""))
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    monkeypatch.setattr(sys, "argv", ["measure_cold_first_turn.py", "--service-dir", str(tmp_path)])
-    monkeypatch.chdir(tmp_path)
-    assert mcf.main() == 0
+    assert _drive_main(monkeypatch, tmp_path, fake_measure) == 0
     assert order == ["preimport", "measure"]
 
 
 def test_nothing_in_the_preload_can_stop_the_probe(tmp_path, monkeypatch, capsys):
-    """A module that EXITS on import, and one whose source is not UTF-8, are skipped by name and the probe still measures and
-    prints its one JSON line; a plan that cannot be built at all loads nothing and says so.
-    Control run: narrow the import handler in ``preimport_report`` to ``except Exception`` and the SystemExit leaves ``main``."""
-    monkeypatch.syspath_prepend(str(tmp_path))
-    for name in ("exits_e", "garbled_e", "fine_e"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
-    (tmp_path / "main.py").write_text("import exits_e\nimport garbled_e\nimport fine_e\n")
-    (tmp_path / "zoe_flue_client.py").write_text("def turn():\n    import exits_e, garbled_e, fine_e\n")
-    (tmp_path / "exits_e.py").write_text("raise SystemExit(3)\n")
-    (tmp_path / "garbled_e.py").write_bytes(b"VALUE = '\xff\xfe'\n")
-    (tmp_path / "fine_e.py").write_text("VALUE = 1\n")
-    loaded, skipped = mcf.preimport_report(str(tmp_path))
-    assert loaded == ["fine_e"] and skipped == ["exits_e", "garbled_e"]
+    """A package that EXITS on import and one whose source is not UTF-8 are skipped by name, a service file that is not UTF-8
+    is passed over, and the probe still measures and prints its one JSON line; a plan that cannot be built at all loads
+    nothing and says so. Control run: narrow the import handler in ``preimport_report`` to ``except Exception`` and the
+    SystemExit leaves ``main``."""
+    svc, lib = tmp_path / "svc", tmp_path / "lib"
+    svc.mkdir()
+    lib.mkdir()
+    _fresh(monkeypatch, tmp_path, "exits_e", "garbled_e", "fine_e")
+    (svc / "main.py").write_text("import exits_e\nimport garbled_e\nimport fine_e\nimport own_garbled_e\n")
+    (svc / "zoe_flue_client.py").write_text("def turn():\n    import exits_e, garbled_e, fine_e, own_garbled_e\n")
+    (svc / "own_garbled_e.py").write_bytes(b"VALUE = '\xff\xfe'\n")
+    (lib / "exits_e.py").write_text("raise SystemExit(3)\n")
+    (lib / "garbled_e.py").write_bytes(b"VALUE = '\xff\xfe'\n")
+    (lib / "fine_e.py").write_text("VALUE = 1\n")
+    assert mcf.preimport_report(str(svc)) == (["fine_e"], ["exits_e", "garbled_e"])
 
     async def fake_measure(member, wait_s, gap_s):
         return {"status": "ok", "ttft_ms": 1.0}
 
     monkeypatch.delitem(sys.modules, "fine_e", raising=False)
-    monkeypatch.setattr(mcf, "measure", fake_measure)
-    monkeypatch.setattr(mcf, "_quiet_gate", lambda: SimpleNamespace(allowed=True, reason=""))
-    monkeypatch.setenv("ZOE_PERF", "1")
-    monkeypatch.setenv("ZOE_TRAFFIC_CLASS", os.environ.get("ZOE_TRAFFIC_CLASS", ""))
-    monkeypatch.setattr(sys, "path", list(sys.path))
-    monkeypatch.setattr(sys, "argv", ["measure_cold_first_turn.py", "--service-dir", str(tmp_path)])
-    monkeypatch.chdir(tmp_path)
-    assert mcf.main() == 0
+    assert _drive_main(monkeypatch, svc, fake_measure) == 0
     out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
     assert out["status"] == "ok" and out["preimported"] == 1 and out["preimport_skipped"] == ["exits_e", "garbled_e"]
 
@@ -539,6 +545,5 @@ def test_nothing_in_the_preload_can_stop_the_probe(tmp_path, monkeypatch, capsys
         raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
 
     monkeypatch.setattr(mcf, "preimport_plan", broken_plan)
-    assert mcf.preimport_report(str(tmp_path)) == ([], ["plan:UnicodeDecodeError"])
-    for name in ("exits_e", "garbled_e", "fine_e"):
-        monkeypatch.delitem(sys.modules, name, raising=False)
+    assert mcf.preimport_report(str(svc)) == ([], ["plan:UnicodeDecodeError"])
+    _fresh(monkeypatch, tmp_path, "exits_e", "garbled_e", "fine_e")
