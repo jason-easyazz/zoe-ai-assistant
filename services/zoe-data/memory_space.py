@@ -364,14 +364,19 @@ async def read_let_go(user_id: str, *, svc: Any = None) -> list:
     svc = svc or pa._svc_default()
     rows: list = []
     for status in LET_GO_STATUSES:
-        rows.extend(await asyncio.wait_for(svc.list_by_status(user_id=user_id, status=status, limit=pa.SCAN_LIMIT, strict=True),
-                                           pa.READ_BUDGET_S))
+        # RETIRED rows only: a row retired because it expired is one of the things this list is for, and every other read
+        # leaves expired rows out (``include_expired``). The live successors below are read the ordinary way.
+        rows.extend(await asyncio.wait_for(svc.list_by_status(user_id=user_id, status=status, limit=pa.SCAN_LIMIT, strict=True,
+                                                              include_expired=True), pa.READ_BUDGET_S))
     rows = await pa._drop_forgotten(user_id, rows, pa._row_words)
     known = {r.id: r for r in rows}
     # the third and last list read: the live successors in one batch (never one store read per row): a successor that is in neither this set nor the
-    # retired rows above is not shown to be alive, so the old value is not shown either (fail closed)
-    for live in await asyncio.wait_for(svc.list_by_status(user_id=user_id, status="approved", limit=pa.SCAN_LIMIT, strict=True),
-                                       pa.READ_BUDGET_S):
+    # retired rows above is not shown to be alive, so the old value is not shown either (fail closed).
+    # THE SAME FORGOTTEN-ROW WALL AS THE RETIRED ROWS: an approved successor the forget cascade missed (the ledger or a tombstone
+    # hides it from every read) is not "alive" - without this it would vouch for its older versions and bring them back.
+    live_rows = await asyncio.wait_for(svc.list_by_status(user_id=user_id, status="approved", limit=pa.SCAN_LIMIT, strict=True),
+                                       pa.READ_BUDGET_S)
+    for live in await pa._drop_forgotten(user_id, live_rows, pa._row_words):
         known.setdefault(live.id, live)
     out = []
     for ref in rows:
