@@ -460,7 +460,7 @@ def test_gate_off_skips_the_ring_the_levels_and_the_thread():
     guards = _guards(source)
     assert guards["_WAKE_GATE_RING.append"] == "WAKE_ENERGY_GATE"
     assert guards["_WAKE_GATE_RING.clear"] == "WAKE_ENERGY_GATE"
-    assert guards["_ensure_blocked_wake_writer"].startswith("WAKE_ENERGY_GATE and")
+    assert guards["_ensure_blocked_wake_writer"] == "WAKE_ENERGY_GATE"   # not tied to WAKE_GATE_KEEP: keep=0 keeps the WAKE_FIRE lines
     wake_if = next(n for n in ast.walk(_main_fn(source)) if isinstance(n, ast.If)
                    and ast.unparse(n.test) == "wake_hits >= WAKE_CONFIRM_COUNT")
     gate_if = next(n for n in ast.walk(wake_if) if isinstance(n, ast.If) and "_wake_fire_allowed" in ast.unparse(n.test))
@@ -497,3 +497,40 @@ def test_wake_fire_logging_never_touches_the_log_on_the_mic_loop(daemon, monkeyp
     assert _t.monotonic() - t0 < 0.05
     assert daemon._wake_fire_log_dropped == before + 1
     assert len(_fire_lines(caplog, daemon)) == 1   # the queued line surfaces once the writer runs
+
+
+def test_gate_off_does_not_compute_the_confirmation_score_max():
+    """Every `wake_score_max = ...` assignment in main() sits under `if WAKE_ENERGY_GATE:` (gate off == main). Negative
+    control: strip that guard from one assignment in a copy of the source -> the unguarded assignment is found."""
+    def unguarded(source: str) -> int:
+        main = _main_fn(source)
+        guarded = {id(st) for n in ast.walk(main) if isinstance(n, ast.If) and ast.unparse(n.test) == "WAKE_ENERGY_GATE"
+                   for st in n.body}
+        return sum(1 for n in ast.walk(main) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "wake_score_max"
+                   and id(n) not in guarded and ast.unparse(n.value) != "0.0")
+    source = DAEMON.read_text()
+    assert unguarded(source) == 0
+    stripped = source.replace("                    if WAKE_ENERGY_GATE:\n                        wake_score_max = max(wake_score_max, mx)\n",
+                              "                    wake_score_max = max(wake_score_max, mx)\n")
+    assert stripped != source and unguarded(stripped) == 1
+
+
+def test_a_full_evidence_queue_is_counted_not_logged_on_the_audio_loop(daemon, monkeypatch):
+    """_keep_blocked_wake has no log call at all; a drop bumps _blocked_wake_dropped and the writer thread reports it.
+    Negative control: put log.debug back in the Full branch -> the AST check fails."""
+    import queue
+    source = DAEMON.read_text()
+    keep = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "_keep_blocked_wake")
+    assert "log." not in ast.unparse(keep)
+    monkeypatch.setattr(daemon, "_BLOCKED_WAKE_QUEUE", queue.Queue(maxsize=1))
+    monkeypatch.setattr(daemon, "WAKE_GATE_KEEP", 5)
+    w = _chunks(_noise(30.0))
+    assert daemon._keep_blocked_wake(w) is True and daemon._blocked_wake_dropped == 0
+    assert daemon._keep_blocked_wake(w) is False and daemon._blocked_wake_dropped == 1
+
+
+def test_writer_starts_whenever_the_gate_is_on_even_with_keep_zero():
+    """main() starts the writer under `if WAKE_ENERGY_GATE:` only (it carries the WAKE_FIRE lines; WAKE_GATE_KEEP=0
+    just keeps no audio). Negative control: restore `and WAKE_GATE_KEEP > 0` -> this test failed."""
+    source = DAEMON.read_text()
+    assert _guards(source)["_ensure_blocked_wake_writer"] == "WAKE_ENERGY_GATE"

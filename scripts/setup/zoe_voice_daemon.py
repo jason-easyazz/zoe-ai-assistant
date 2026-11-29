@@ -1194,6 +1194,7 @@ def _write_blocked_wake(pcm: bytes) -> "str | None":
 # The same queue carries WAKE_FIRE log lines (tuples ("log", level, msg)) so the mic loop never does log I/O.
 _BLOCKED_WAKE_QUEUE: "_queue_module.Queue" = _queue_module.Queue(maxsize=8)
 _blocked_wake_writer: "threading.Thread | None" = None
+_blocked_wake_dropped = 0
 _blocked_wake_writer_lock = threading.Lock()
 
 
@@ -1201,6 +1202,8 @@ def _blocked_wake_writer_loop() -> None:
     while True:
         item = _BLOCKED_WAKE_QUEUE.get()
         try:
+            if _blocked_wake_dropped:
+                log.debug("blocked wake evidence dropped so far: %d (writer queue was full)", _blocked_wake_dropped)
             if isinstance(item, tuple):
                 log.log(item[1], "%s", item[2])
             else:
@@ -1227,7 +1230,8 @@ def _keep_blocked_wake(chunks) -> bool:
     try:
         _BLOCKED_WAKE_QUEUE.put_nowait(pcm)
     except _queue_module.Full:
-        log.debug("blocked wake evidence dropped: writer queue full")
+        global _blocked_wake_dropped
+        _blocked_wake_dropped += 1   # counted here, logged by the writer thread; no log I/O on the audio loop
         return False
     return True   # the writer thread is started once at daemon start (main), never here on the mic loop
 
@@ -6150,7 +6154,7 @@ def main():
              _CODE_SHA256[:12] or "?")
     _HTTP_SESSION = _make_http_session()
     _start_health_server()
-    if WAKE_ENERGY_GATE and WAKE_GATE_KEEP > 0:
+    if WAKE_ENERGY_GATE:   # also with WAKE_GATE_KEEP=0: the thread carries the WAKE_FIRE lines, keep=0 only keeps no audio
         _ensure_blocked_wake_writer()   # once, here: the mic loop never starts a thread
     try:
         from openwakeword.model import Model as OWWModel
@@ -6423,14 +6427,17 @@ def main():
                 if wake_hits == 0:
                     wake_hits = 1
                     wake_first_hit_at = now
-                    wake_score_max = mx
+                    if WAKE_ENERGY_GATE:
+                        wake_score_max = mx
                 elif (now - wake_first_hit_at) <= WAKE_CONFIRM_WINDOW_S:
                     wake_hits += 1
-                    wake_score_max = max(wake_score_max, mx)
+                    if WAKE_ENERGY_GATE:
+                        wake_score_max = max(wake_score_max, mx)
                 else:
                     wake_hits = 1
                     wake_first_hit_at = now
-                    wake_score_max = mx
+                    if WAKE_ENERGY_GATE:
+                        wake_score_max = mx
             else:
                 # Expire stale partial confirmations.
                 if wake_hits and (now - wake_first_hit_at) > WAKE_CONFIRM_WINDOW_S:
