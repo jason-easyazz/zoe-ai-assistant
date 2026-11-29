@@ -495,11 +495,17 @@ async def update_alarm(db: Any, alarm: dict, changes: dict, *, now: Optional[flo
         # a refusal is final for it. (Flag off: one edit, as on main.) The split sits BELOW zoe-data's own checks of the edit
         # (above): a request those refuse writes nothing and the alarm keeps ringing, as on main. An alarm deleted between the
         # two halves is main's 409, never a ``None`` row.
+        #
+        # THE VERSION GUARD HOLDS ACROSS THE TWO HALVES. The silencing write stamps the row with ``now``; the silencing half then
+        # awaits (its broadcast) before it returns, and another request can edit the alarm in that gap. The rest of THIS edit
+        # was worked out against the alarm as it rang, so it is made only on the row the silencing write left: any other version
+        # is main's 409, never a silent overwrite of the edit that got in between. The second half takes a later clock reading
+        # than the first, so ``updated_at`` only ever moves forward.
         await update_alarm(db, alarm, {}, now=now, actor=actor)
         fresh = await get_alarm(db, alarm["id"])
-        if fresh is None:
+        if fresh is None or fresh["updated_at"] != now:
             raise AlarmError("That alarm just changed. Try again.", 409)
-        return await update_alarm(db, fresh, changes, now=now, actor=actor)
+        return await update_alarm(db, fresh, changes, now=max(time.time(), now + 0.001), actor=actor)
     # An edit that only SILENCES is never held up by the kernel: every edit lands the alarm idle, so one made while it rings or is
     # snoozed stops it. That is made first and told afterwards, as snooze and dismiss are (``_note``); the kernel can neither delay
     # nor refuse it. Every other edit asks first, turning an idle alarm off included, and a refusal is final.
