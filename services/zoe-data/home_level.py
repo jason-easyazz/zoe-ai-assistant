@@ -127,6 +127,25 @@ def _change(where: Path, member: str, value: Any) -> bool:
         return True
 
 
+async def _in_thread(fn, *args):
+    """Run ``fn`` in a thread and do not come back, by a result OR by a cancellation, until that thread has finished.
+
+    ``asyncio.to_thread`` alone returns to a cancelled caller at once while its thread keeps running: the caller would leave
+    the member's erase gate with a write still on its way, and a forget could then run, find nothing, and have the entry
+    written after it. So a cancellation waits here, still inside the caller's gate, for the thread to end, and is raised only
+    then."""
+    work = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.shield(work)
+        if not work.cancelled():
+            work.exception()                # its outcome is known and deliberately dropped: the cancellation is what is raised
+        raise
+
+
 async def forget_user(member: str, *, where: Optional[Path] = None) -> int:
     """A member is forgotten or deleted: their entry (their id and their level) is removed from the levels file, under the
     same lock a change takes. Returns entries removed (0 or 1; 0 when there is no file). RAISES on a file it cannot read or
@@ -136,7 +155,7 @@ async def forget_user(member: str, *, where: Optional[Path] = None) -> int:
     import user_erase_gate
 
     async with user_erase_gate.erasing(member):                  # bumps the member's erase generation before it waits its turn
-        return int(await asyncio.to_thread(_change, where or path(), member, _GONE))
+        return int(await _in_thread(_change, where or path(), member, _GONE))
 
 
 async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path] = None) -> Any:
@@ -168,7 +187,7 @@ async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path]
         async with user_erase_gate.writing(child, erased_at) as may:        # held through the write: a forget waits for it
             if not may:
                 raise Forgotten("that member was forgotten while this was being set")
-            await asyncio.to_thread(_change, where, child, stored)     # the lock and the file work never run on the loop
+            await _in_thread(_change, where, child, stored)     # off the loop; a cancellation waits for it, inside the gate
     except BaseException:
         kernel_door.wrote(asked, "failed")
         raise
