@@ -2440,14 +2440,22 @@ async def detect_and_extract_intent(
 
 def in_conversation(intent: Optional[Intent], user_id: str, session_id: Optional[str]) -> Optional[Intent]:
     """Put a newly found intent into its conversation: it carries the conversation's id (``Intent.conversation``), and any
-    intent other than a reminder create / cancel ENDS the "cancel that" binding ("that" is no longer the reminder). The ONE
+    intent other than a reminder create / cancel ENDS the "cancel that" binding ("that" is no longer the reminder); a new
+    reminder create unbinds the EARLIER reminder at once (the binding to the new one is made when it exists). The ONE
     rule for every way an intent is found in a conversation: the detector above, and the chat route's short-utterance
     classifier (which finds intents the detector missed). Without the second, "remind me ..., set a timer, cancel that"
     deleted the reminder and left the timer running."""
     conversation = str(session_id or "")
     if intent is None or not conversation:
         return intent
-    if intent.name not in ("reminder_create", "reminder_cancel"):
+    if intent.name == "reminder_create":
+        # A NEW create is being asked for here: "that" is no longer the reminder made earlier in this conversation, whatever
+        # happens to this request next (it may come back as a form to fill in, be refused, or fail, and never reach the
+        # executor). The conversation is still about a reminder, so the note stays with NO id: a "cancel that" before the new
+        # one exists is told there is nothing to cancel. The executor files the new reminder's id when it has made it.
+        if _conversation_spoke_of_a_reminder(user_id, conversation):
+            _note_reminder_just_set(user_id, "", "", conversation)
+    elif intent.name != "reminder_cancel":
         _forget_reminder_just_set(user_id, "", conversation)
     intent.conversation = conversation
     return intent
