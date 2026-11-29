@@ -119,7 +119,7 @@
                 main.setAttribute('role', 'button');
                 main.setAttribute('data-open', String(it.open || 'detail'));
                 main.addEventListener('click', function () {
-                    if (it.open) { emit('zoe:card-open', { target: String(it.open), kind: String(d.kind || '') }); return; }
+                    if (it.open) { emit('zoe:card-open', { target: String(it.open), kind: String(d.kind || ''), voice: !d.touch }); return; }
                     if (!metaEl) { metaEl = el('span', 'zrc-m', ''); main.appendChild(metaEl); }
                     metaEl.textContent = String(it.detail);
                     metaEl.className = 'zrc-m zrc-full';
@@ -159,7 +159,9 @@
             if (allBtn && allBtn.parentNode && !rows.some(clearable) && !moreEl) { allBtn.parentNode.removeChild(allBtn); allBtn = null; }
             // The shown batch is used up but the server said there are more: ask the page for the next rows, so "And N more"
             // is never a dead end (the page that drew the card re-fetches; a page that does not listen changes nothing).
-            if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || '') });
+            // `touch` says who opened this card: only a card the PAGE opened is re-fetched by the page. A card a verified voice
+            // opened is that member's; the page's own session may be a guest's, and its list must never replace this one.
+            if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || ''), touch: !!d.touch });
         }
         function clearable(row) {
             var bar = row.children[1];
@@ -187,7 +189,7 @@
                     if (allBtn && allBtn.parentNode) { allBtn.parentNode.removeChild(allBtn); allBtn = null; }
                     say(rows.length ? 'Cleared.' : 'All cleared.');
                     emit('zoe:card-acted', { kind: String(d.kind || '') });
-                    if (hadMore) emit('zoe:card-more', { kind: String(d.kind || '') });
+                    if (hadMore) emit('zoe:card-more', { kind: String(d.kind || ''), touch: !!d.touch });
                 })
                 .catch(function () { clearTimeout(timer); if (allBtn) allBtn.removeAttribute('disabled'); say(FAILED); });
         }

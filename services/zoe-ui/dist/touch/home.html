@@ -5391,12 +5391,17 @@
     // The transcript check reads with the member's own session or a transcript-check card token; this list's token is neither (the
     // voice card that carries one does its own hand-off, zoe:voice-card above). A page with no member session must not be walked into it.
     if(t==='checks'&&!sessionMember()){toast('Sign in to open the transcript check');return;}
+    // A card a verified VOICE opened is that member's; a screen opened from it reads with this page's own session. With no member
+    // session here that is the guest view, where the row just tapped is not shown: the card stays up and says why instead.
+    if(e.detail.voice===true&&!sessionMember()){toast('Sign in on this panel to open that');return;}
     if(window.ZoeVoiceSession&&window.ZoeVoiceSession.closeCard)window.ZoeVoiceSession.closeCard();
     show(t);});
   // A row cleared (or answered): the dot is re-read now, not at the next minute's poll. Flag off (no `notify_touch`): no extra poll.
   window.addEventListener('zoe:card-acted',function(){if(_listOn)_orbPoll();});
   // The list ran out of shown rows with more waiting ("And N more"): fetch the next ones into the same card. Flag off: nothing.
-  window.addEventListener('zoe:card-more',function(e){if(_listOn&&listOpen()&&String((e&&e.detail&&e.detail.kind)||'')==='notifications')orbList('',true);});
+  // Only for a card this page opened by a press (`touch`): a card a verified voice opened is never swapped for this page's list.
+  window.addEventListener('zoe:card-more',function(e){if(!(e&&e.detail&&e.detail.touch===true))return;
+    if(_listOn&&listOpen()&&String((e&&e.detail&&e.detail.kind)||'')==='notifications')orbList('',true);});
   function orbPull(){
     if(_convLive||_orbBusy)return;
     _orbBusy=true;

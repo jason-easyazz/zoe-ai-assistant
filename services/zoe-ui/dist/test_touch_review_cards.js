@@ -294,6 +294,23 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     assert.strictEqual(s.btn('clear_all'), undefined, 'nothing left to clear: the button goes');
     assert.strictEqual(acted(s), 2);
     assert.deepStrictEqual(s.emitted.filter((e) => e.type === 'zoe:card-more').map((e) => e.detail.kind), ['notifications'], 'more were waiting: Clear all asks for what it could not clear');
+    assert.strictEqual(s.emitted.filter((e) => e.type === 'zoe:card-more')[0].detail.touch, true, 'a card the page opened says so');
+  }
+  async function aVoiceCardSaysItIsOne(src) {           // a card a verified voice opened (private, no `touch`): its events say so, so the page never swaps it
+    const MINE = Object.assign({}, LIST, { touch: false, private: true, member_id: 'casey' });
+    const open = (s) => { s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'casey', display_name: 'Casey' }); s.fire('zoe:voice-card', MINE); };
+    const v = boot(() => ({ status: 200, json: { ok: true } }), src);
+    open(v);
+    v.btn('done', 'n1').click(); await flush(); await flush(); v.btn('done', 'n2').click(); await flush(); await flush();
+    assert.deepStrictEqual(v.emitted.filter((e) => e.type === 'zoe:card-more').map((e) => e.detail.touch), [false], 'a voice card is not the page\'s to reload');
+    const o = boot(null, src);
+    open(o);
+    words(o, 'n1').click();
+    assert.deepStrictEqual(o.emitted.filter((e) => e.type === 'zoe:card-open').map((e) => e.detail.voice), [true], 'a row tap on a voice card says it is one');
+    const t = boot(null, src);
+    t.fire('zoe:voice-card', LIST);
+    words(t, 'n1').click();
+    assert.deepStrictEqual(t.emitted.filter((e) => e.type === 'zoe:card-open').map((e) => e.detail.voice), [false], 'a row tap on a pressed-open card is not a voice card');
   }
   async function lastRowAsksForMore(src) {              // every shown clearable row cleared one by one, more waiting: the card asks for them
     const s = boot(() => ({ status: 200, json: { ok: true } }), src);
@@ -317,7 +334,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     assert(s.card().textContent.includes('Press the orb to open the list again.'));
     assert.strictEqual(acted(s), 0);
   }
-  for (const fn of [listDraws, listTaps, listClears, listRefusal, lastRowAsksForMore]) await fn();
+  for (const fn of [listDraws, listTaps, listClears, listRefusal, lastRowAsksForMore, aVoiceCardSaysItIsOne]) await fn();
   const red = async (fn, src, what) => {
     let failed = false;
     try { await fn(src); } catch (_) { failed = true; }
@@ -331,6 +348,8 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   await red(listRefusal, { rc: plant(rcSrc, 'if (!r.ok) return refused(r);\n                    rows.filter(clearable)', 'rows.filter(clearable)') }, 'rows removed before the yes');
   await red(listClears, { rc: plant(rcSrc, "if (hadMore) emit('zoe:card-more'", "if (false) emit('zoe:card-more'") }, 'a Clear all that never reloads the rows it left');
   await red(lastRowAsksForMore, { rc: plant(rcSrc, "if (moreEl && !rows.some(clearable)) emit('zoe:card-more'", "if (false) emit('zoe:card-more'") }, 'an exhausted list that never asks for more');
+  await red(aVoiceCardSaysItIsOne, { rc: plant(rcSrc, "if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || ''), touch: !!d.touch });", "if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || ''), touch: true });") }, 'a voice card that says the page opened it');
+  await red(aVoiceCardSaysItIsOne, { rc: plant(rcSrc, "voice: !d.touch }", "voice: false }") }, 'a voice card whose row tap does not say so');
 
   // "Not now" on a wearer ask clears its ONE shared notification: the server names every row of the ask (`gone`), and the card drops them all
   async function askSiblingsGoTogether(src) {
@@ -445,6 +464,13 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     assert.strictEqual(k.log.toasts.length, 1);
     k.emit('zoe:card-open', { target: 'reminder' });
     assert.deepStrictEqual(k.log.shown, ['reminder'], 'other rows keep their taps');
+    // a VOICE-opened card is one member's: with no member session here its row must not walk into the guest view of that screen
+    k.emit('zoe:card-open', { target: 'reminder', voice: true });
+    assert.deepStrictEqual(k.log.shown, ['reminder'], 'a voice card\'s row is not opened into the guest view');
+    assert.strictEqual(k.log.closed, 1, 'and the member\'s card stays up');
+    assert.strictEqual(k.log.toasts.length, 2, 'with the reason said');
+    m.emit('zoe:card-open', { target: 'reminder', voice: true });
+    assert.deepStrictEqual(m.log.shown, ['checks', 'reminder'], 'a member page opens it as before');
   }
   async function flagOffIsTheOldPress(html) {           // ZOE_NOTIFICATIONS_PANEL_TOUCH off: the inbox has no notify_touch
     for (const inbox of [{ notify_any: true }, { enabled: false, count: 0, notify: 2 }]) {
@@ -489,21 +515,24 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     await flush(); await flush();
     o.emit('zoe:card-more', { kind: 'notifications' });
     await flush(); await flush(); await flush();
+    assert.strictEqual(opens(o).length, 0, 'a card a voice opened (no touch) is never swapped for this page\'s list');
+    o.emit('zoe:card-more', { kind: 'notifications', touch: true });
+    await flush(); await flush(); await flush();
     assert.strictEqual(opens(o).length, 1, 'the list is asked for again');
     assert.deepStrictEqual(o.log.cards, [LIST], 'and drawn');
     assert.deepStrictEqual(o.log.voice, [], 'the mic stays shut');
-    o.emit('zoe:card-more', { kind: 'open_loops' });
+    o.emit('zoe:card-more', { kind: 'open_loops', touch: true });
     await flush();
     assert.strictEqual(opens(o).length, 1, 'another card kind is not this list');
     const e = orbBoot(html, { notify_any: true, notify_touch: true }, { status: 200, json: { empty: true } }, () => true);
-    await flush(); await flush(); e.emit('zoe:card-more', { kind: 'notifications' }); await flush(); await flush(); await flush();
+    await flush(); await flush(); e.emit('zoe:card-more', { kind: 'notifications', touch: true }); await flush(); await flush(); await flush();
     assert(opens(e).length === 1 && e.log.voice.length === 0, 'nothing more after all: still no mic');
     let shown = true;                                  // Close is tapped while the next rows are on their way
     const c = orbBoot(html, { notify_any: true, notify_touch: true }, FRAME, () => shown);
-    await flush(); await flush(); c.emit('zoe:card-more', { kind: 'notifications' }); shown = false; await flush(); await flush(); await flush();
+    await flush(); await flush(); c.emit('zoe:card-more', { kind: 'notifications', touch: true }); shown = false; await flush(); await flush(); await flush();
     assert(opens(c).length === 1 && c.log.cards.length === 0 && c.log.voice.length === 0, 'a list closed meanwhile is not re-opened');
     const off = orbBoot(html, { notify_any: true }, FRAME, () => true);
-    await flush(); await flush(); off.emit('zoe:card-more', { kind: 'notifications' }); await flush();
+    await flush(); await flush(); off.emit('zoe:card-more', { kind: 'notifications', touch: true }); await flush();
     assert.strictEqual(opens(off).length, 0, 'flag off: nothing is fetched');
   }
   for (const fn of [aRejectedCardOpensTheMic, moreRowsAreFetched]) await fn(homeHtml);
@@ -514,6 +543,8 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   for (const fn of [pressShowsTheList, pressFallsBack, listEventsReachTheEstate, flagOffIsTheOldPress, selectorItemAndNotesPullsAloud, checksNeedAMemberSession]) await fn(homeHtml);
   // negative control: take the member-session guard out and the kiosk is navigated into the screen
   await red(checksNeedAMemberSession, plant(homeHtml, "if(t==='checks'&&!sessionMember())", "if(false)"));
+  await red(checksNeedAMemberSession, plant(homeHtml, "if(e.detail.voice===true&&!sessionMember())", "if(false)"), 'a voice card row walked into the guest view');
+  await red(moreRowsAreFetched, plant(homeHtml, "if(!(e&&e.detail&&e.detail.touch===true))return;", ""), 'a voice card swapped for the page list');
   // negative control: revert the fix (the list wins over a selector item) and the combined case is seen
   await red(selectorItemAndNotesPullsAloud, plant(homeHtml, "(ready&&_dotNotes&&!_dotPull)", "(ready&&_dotNotes)")); 
   await red(flagOffIsTheOldPress, plant(homeHtml, "else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);",
