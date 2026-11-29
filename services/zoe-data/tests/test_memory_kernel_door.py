@@ -159,13 +159,25 @@ def test_with_the_door_on_and_allowing_the_store_is_made_to_do_exactly_what_main
     on (``World.record`` adding a key to every row under ``ZOE_OS_MEMORY=kernel``) fails this (it passed while ``writes_only``
     dropped the rows), and with
     ``not_checked`` read as a refusal in ``memory_door.ask`` the ``gone`` case fails."""
-    off = _off(monkeypatch)
     if kernel == "gone":
+        # DOWN FOR BOTH RECORDS: a kernel that is gone also cannot confirm a forget's own erase (main's behaviour, with or without
+        # this door: the forget says it could not finish), so the flag-off record is taken with the kernel down too. What is
+        # compared is the door alone. (The stand-in's ``close`` used to leave open connections served, so the flag-off run's
+        # connection kept answering forgets after "gone"; it now closes them, as a dead kernel does.)
         monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 0.2)
         door.close()
+    off = _off(monkeypatch)
     here = scenarios.run_all()
     assert here == off
-    assert _as_main(here) == ON_MAIN
+    if kernel == "allow":
+        assert _as_main(here) == ON_MAIN
+    else:
+        # main's record was captured with its kernel up. With the kernel down the only scenarios that may differ from it are
+        # the forgets (a forget whose erase the kernel cannot confirm says it could not finish - with the flag off too, which
+        # is what ``here == off`` above pins). Everything else is main's, to the row.
+        as_main = _as_main(here)
+        differs = sorted(k for k in set(ON_MAIN) | set(as_main) if as_main.get(k) != ON_MAIN.get(k))
+        assert differs and all("forget" in k or "unwrite" in k for k in differs), differs
     if kernel == "allow":
         verbs = {a["verb"] for a in door.ops("door_ask")}
         assert verbs == set(os_shadow.AREAS["memory"].verbs)
