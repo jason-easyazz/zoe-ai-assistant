@@ -174,7 +174,7 @@ const run = (box, code) => vm.runInContext(code, box);
       if (/<input(?![^>]*type="range")|<textarea|contenteditable|createElement\('input'\)/.test(blk)) bad.push('a text field in Settings');
       if (/(?<![\w.])fetch\(/.test(blk)) bad.push('a fetch in Settings that skips zfetch');
       if (/location\.(href|assign|replace)|window\.open|data-go|\.html['"?#]/.test(blk)) bad.push('Settings routes off the estate');
-      ["apiGet('/api/enrollment/state')", "apiGet('/api/omi/my-pendant')", "apiGet('/api/omi/health')", "apiGet('/api/notifications/pending?panel=1')",
+      ["apiGet('/api/enrollment/state')", "apiGet('/api/omi/my-pendant')", "apiGet('/api/omi/health')", "apiGet('/api/notifications/pending'+((typeof _listOn!=='undefined'&&_listOn)?'?panel=1':''))",
         "zfetch('/sw.js'", "if(a==='pendlink')panelVoice(", "if(a==='notecard')orbPress(", "Pendant sync isn’t switched on.",
         "Say: “Zoe, learn my voice”"].forEach((x) => { if (!blk.includes(x)) bad.push('missing: ' + x); });
       if (!/if\(guest\)\{wireSetSys\(\);return host\.onclick=setClick;\}\s*wireSetVoiceId\(\);/.test(blk)) bad.push('a guest is not stopped before the member rows');
@@ -292,6 +292,12 @@ const run = (box, code) => vm.runInContext(code, box);
       vm.runInContext('wireSettings()', b);
       await answerAll(b);
       if (!/Your voice is enrolled/.test(shown(b))) bad.push('setup: member rows never shown');
+      // flag off (no _listOn here): the notifications read is main's URL exactly; flag on: the panel-filtered read
+      const pend = (box) => box.urls.filter((u) => u.indexOf('/api/notifications/pending') === 0);
+      if (pend(b).join() !== '/api/notifications/pending') bad.push('flag off must ask the plain pending URL, asked: ' + pend(b).join());
+      const on = settingsBox(text, 'M1', MEMBER); on._listOn = true;
+      vm.runInContext('wireSettings()', on);
+      if (pend(on).join() !== '/api/notifications/pending?panel=1') bad.push('flag on must ask the panel read, asked: ' + pend(on).join());
       b.live = 'G1'; b.meta = GUEST;
       vm.runInContext('sessionCheck()', b);
       if (/enrolled|PendantX|NoteX|id="set(Vid|Pend|Note)"/.test(shown(b))) bad.push('private rows stay after the member -> guest change');

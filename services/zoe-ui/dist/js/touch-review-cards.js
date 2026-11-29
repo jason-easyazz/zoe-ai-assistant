@@ -155,7 +155,8 @@
             if (row.parentNode) row.parentNode.removeChild(row);
             rows = rows.filter(function (r) { return r !== row; });
             if (!rows.length) note.textContent = 'All done.';
-            if (allBtn && allBtn.parentNode && !rows.some(clearable)) { allBtn.parentNode.removeChild(allBtn); allBtn = null; }
+            // Clear all stays while rows beyond the ones drawn are still waiting (`more`): it clears those too.
+            if (allBtn && allBtn.parentNode && !rows.some(clearable) && !moreEl) { allBtn.parentNode.removeChild(allBtn); allBtn = null; }
         }
         function clearable(row) {
             var bar = row.children[1];
