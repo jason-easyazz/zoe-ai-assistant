@@ -1086,3 +1086,21 @@ def test_the_panels_pending_read_leaves_receipts_out_before_the_ten_row_limit_an
     assert len(plain) == 10 and "old-1" not in plain                                   # control: other callers are unchanged
     monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "off")
     assert ids(panel=True) == plain                                                    # flag off: main's read, whatever is asked
+
+
+def test_a_device_notice_is_not_hidden_by_500_newer_rows_of_other_kinds_and_control(env, monkeypatch):
+    """The panel's card shows only device notices, so the device kinds are picked in the query's WHERE, before its 500-row
+    limit: 600 newer notes of another kind cannot push one older device notice out of the read. Control run: move the kind
+    filter back after the read (drop ``AND type IN (...)`` from ``panel_card``'s query) -> the device notice is missing, red.
+    In-test control: with the device notice cleared, the card shows no device row."""
+    _raw(env, "dev-old", MEMBER, "omi_health", "Pendant", "x")
+    env.conn.executemany("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
+                         "VALUES (?, ?, 'note', 'Note', 'x', '{}', 0, ?)",
+                         [(f"p{i:04d}", MEMBER, f"2999-01-01T00:{i // 60:02d}:{i % 60:02d}") for i in range(600)])
+    env.conn.commit()
+    shown = [it["id"] for it in run(ns.panel_card(PANEL))["items"]]
+    assert any(i != "locked" for i in shown), shown                                    # the device notice is there
+    env.conn.execute("UPDATE notifications SET delivered = 1 WHERE id = 'dev-old'")
+    env.conn.commit()
+    card = run(ns.panel_card(PANEL))
+    assert card is None or all(it["id"] == "locked" for it in card["items"])           # control

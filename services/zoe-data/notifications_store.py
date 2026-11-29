@@ -661,7 +661,10 @@ async def panel_card(panel_id: str) -> Optional[dict]:
         return None
     try:
         async with _db() as db:
-            rows = await _folded(db, f"{_PLAIN} AND {_OF_A_MEMBER}", (), 500, plain=True)
+            # the device kinds are picked in the WHERE, before the row limit: only they are shown here, and 500 newer rows of
+            # other kinds must not push a device notice out of the read
+            kinds = ", ".join(f"'{t}'" for t in PANEL_DEVICE_TYPES)
+            rows = await _folded(db, f"{_PLAIN} AND {_OF_A_MEMBER} AND type IN ({kinds})", (), 500, plain=True)
     except Exception as exc:  # noqa: BLE001
         logger.debug("notifications: panel card unavailable (%s)", exc.__class__.__name__)
         return None
