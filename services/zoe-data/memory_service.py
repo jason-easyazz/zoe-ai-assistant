@@ -3238,13 +3238,18 @@ class MemoryService:
         limit: int = 100,
         offset: int = 0,
         strict: bool = False,
+        include_expired: bool = False,
     ) -> list[MemoryRef]:
         """List rows for a user by status, newest first. A store failure is logged and reads as an empty list - unless
         ``strict``: then it RAISES (``MemoryServiceError``). A forget that decides WHAT to erase from this listing must pass
-        ``strict=True``: "could not look" must never read as "nothing there"."""
+        ``strict=True``: "could not look" must never read as "nothing there".
+
+        ``include_expired``: rows whose ``expires_at`` has passed are left out of every read by default. A caller that lists
+        RETIRED rows to say why each was retired (the memories page's "Let go" list) asks for them; nothing that serves live
+        memory does."""
         self._require(user_id, "user_id is required")
         try:
-            rows = await self._run_sync(self._list_by_status_sync, user_id, status)
+            rows = await self._run_sync(self._list_by_status_sync, user_id, status, include_expired)
         except Exception as exc:
             logger.warning("memory_service: list_by_status failed: %s", exc)
             if strict:
@@ -5421,7 +5426,7 @@ class MemoryService:
             col.delete(ids=ids)
         return len(ids)
 
-    def _list_by_status_sync(self, user_id: str, status: str) -> list[MemoryRef]:
+    def _list_by_status_sync(self, user_id: str, status: str, include_expired: bool = False) -> list[MemoryRef]:
         col = self._collection()
         result = col.get(
             where={
@@ -5440,7 +5445,7 @@ class MemoryService:
         for rid, doc, meta in zip(ids, docs, metas):
             md = dict(meta) if isinstance(meta, dict) else {}
             expires = md.get("expires_at")
-            if expires and _memory_expired(expires, now):
+            if expires and not include_expired and _memory_expired(expires, now):
                 continue
             keep.append((rid, doc, md))
         ids = [r[0] for r in keep]

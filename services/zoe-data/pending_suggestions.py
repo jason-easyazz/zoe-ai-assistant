@@ -1008,11 +1008,19 @@ async def _create_suggested_reminder(conn, slots: dict, user_id: str, after_comm
             "due_date": reminder.get("due_date"), "due_time": reminder.get("due_time")}
 
 
-async def _execute_action(conn, action: str, slots: dict, user_id: str, after_commit: list | None = None) -> dict:
+_NO_STAMPS = object()      # "the caller took no snapshot": ``_execute_action`` then takes its own, as its first act
+
+
+async def _execute_action(conn, action: str, slots: dict, user_id: str, after_commit: list | None = None, *,
+                          stamps_at=_NO_STAMPS) -> dict:
+    """``stamps_at``: the erase-stamp snapshot the CALLER took before its own first await (``execute_suggestion`` reads the
+    offer first: a forget confirmed during that read must not be stamped as if the accept came after it). A caller that awaits
+    nothing before this call may leave it out."""
     import kernel_door
     import list_service
 
-    stamps_at = kernel_door.stamps_now("lists", "calendar", "notes", "people")      # one snapshot for the doors an accepted suggestion can reach here
+    if stamps_at is _NO_STAMPS:
+        stamps_at = kernel_door.stamps_now("lists", "calendar", "notes", "people")  # one snapshot for the doors an accepted suggestion can reach here
     if action == "list_add":
         lt = slots.get("list_type", "shopping")
         text = slots.get("item") or slots.get("description", "")
@@ -1177,7 +1185,12 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str, after_co
 
 async def execute_suggestion(suggestion_id: str, user_id: str) -> dict:
     import anticipation
+    import kernel_door
 
+    # BEFORE THE FIRST AWAIT. Accepting an offer reads the offer and only then writes; a member's forget confirmed while that
+    # read waits would otherwise be behind the snapshot, and the accept would recreate a record that names them. (None with
+    # every door this can reach off: a flag read per area, nothing copied.)
+    stamps_at = kernel_door.stamps_now("lists", "calendar", "notes", "people")
     if anticipation.mode() != "off":  # an anticipation offer runs its own tool (alarm / reminder / private list); off = no I/O
         mine = await anticipation.execute_if_ours(suggestion_id, user_id)
         if mine is not None:
@@ -1206,7 +1219,7 @@ async def execute_suggestion(suggestion_id: str, user_id: str) -> dict:
                     return {"ok": False, "error": "not_found"}
                 action = row["action_type"]
                 slots = json.loads(row["pre_filled_slots"] or "{}")
-                result = await _execute_action(conn, action, slots, user_id, after_commit)
+                result = await _execute_action(conn, action, slots, user_id, after_commit, stamps_at=stamps_at)
                 await conn.execute(
                     "UPDATE pending_suggestions SET resolved = 1 WHERE id = $1 AND user_id = $2",
                     suggestion_id,
