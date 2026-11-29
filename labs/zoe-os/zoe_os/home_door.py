@@ -71,41 +71,42 @@ LEVELS_FILE = "home-levels.json"      # beside people.json, 0600: {"levels": {"<
 
 
 def file_levels(path) -> Callable[[], dict]:
-    """A reader of the levels file that follows the file with no restart (read again when its inode, size, times or MODE
-    changes: a ``chmod`` changes none of the first three, and a file opened to others must stop stating anything at once;
-    and its readability is checked on EVERY use, cache or no cache).
-    A file that is missing, cannot be read, is not that shape, or that anyone but its owner can read or write, states NOTHING:
-    every child then has the default level, never more."""
+    """A reader of the levels file that follows the file with no restart, and reads on every use from the ONE file it has
+    just opened: the file is opened first, then everything asked of it (its owner-only mode, that it is a plain file, its
+    identity for the cache, its bytes) is asked of that open file, never of the path again. So a file swapped in between a
+    check and a read cannot be accepted on the old file's permissions, and a file that can no longer be opened states nothing
+    at once, cache or no cache.
+
+    A file that is missing, cannot be opened or read, is not that shape, is not a plain file, or that anyone but its owner
+    can read or write, states NOTHING: every child then has the default level, never more."""
     import json
     import os
+    import stat
 
     seen: list = [None, {}]
 
+    def nothing() -> dict:
+        seen[:] = [None, {}]
+        return seen[1]
+
     def read() -> dict:
         try:
-            st = os.stat(path)
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
         except OSError:
-            seen[:] = [None, {}]
+            return nothing()
+        try:
+            st = os.fstat(fd)                                  # THIS file: the one the bytes below come from
+            if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077:
+                return nothing()
+            ident = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_uid)
+            if ident != seen[0]:
+                raw = json.loads(os.read(fd, 65536)).get("levels")
+                seen[:] = [ident, {k: v for k, v in raw.items() if isinstance(k, str)} if isinstance(raw, dict) else {}]
             return seen[1]
-        # READABLE NOW, checked on every use: the cache below is keyed on what ``stat`` shows, and a file can stop being readable
-        # with none of that changed (an access rule, a mount gone read-denied). A file that cannot be read states nothing, so
-        # the cache is dropped and every child has the default level until it can be read again.
-        if not os.access(path, os.R_OK):
-            seen[:] = [None, {}]
-            return seen[1]
-        ident = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_uid)
-        if ident != seen[0]:
-            stated: dict = {}
-            try:
-                if st.st_mode & 0o077 == 0:
-                    with open(path, "rb") as fh:
-                        raw = json.loads(fh.read(65536)).get("levels")
-                    if isinstance(raw, dict):
-                        stated = {k: v for k, v in raw.items() if isinstance(k, str)}
-            except (OSError, ValueError, AttributeError):
-                stated = {}
-            seen[:] = [ident, stated]
-        return seen[1]
+        except (OSError, ValueError, AttributeError):
+            return nothing()
+        finally:
+            os.close(fd)
 
     return read
 

@@ -1261,6 +1261,55 @@ async def test_a_forgotten_members_level_is_removed_and_the_file_work_is_off_the
     assert "await home_level.forget_user(user_id)" in step and "raise MemoryServiceError" in step      # fail closed
 
 
+@pytest.mark.asyncio
+async def test_a_forget_that_lands_while_a_level_is_being_set_is_never_undone(tmp_path, monkeypatch):
+    """A level change asks the kernel and waits. A forget of that child which lands during the wait removes their entry; when
+    the change resumes it must NOT put the entry back. Refused (``home_level.Forgotten``), nothing recreated, and the kernel is
+    told the change ``failed``. Control run: with the ``writing`` gate dropped from ``set_level`` AND the mark check dropped
+    from ``_change``, the forgotten child's id and level are back in the file."""
+    where = tmp_path / home_level.FILE
+    monkeypatch.delenv("ZOE_OS_HOME", raising=False)
+    await home_level.set_level(ANN, "member-kip", "lights", where=where)
+    await home_level.set_level(ANN, "member-kop", "lights", where=where)
+    monkeypatch.setenv("ZOE_OS_HOME", "kernel")
+    reports = []
+
+    async def ask_door(area, verb, person, **ids):                # the kernel answers "allow" only after the forget has landed
+        assert await home_level.forget_user("member-kip", where=where) == 1
+        return ("allow", "-", 1, {})
+
+    monkeypatch.setattr(os_shadow, "ask_door", ask_door)
+    monkeypatch.setattr(os_shadow, "report_door", lambda area, ask, outcome, stamps=None: reports.append((ask, outcome)))
+    with pytest.raises(home_level.Forgotten):
+        await home_level.set_level(ANN, "member-kip", "most", where=where)
+    assert home_level.read(where) == {"member-kop": "lights"} and "member-kip" not in where.read_text("utf-8")
+    assert reports == [(1, "failed")]
+
+
+def test_a_change_begun_before_a_forget_is_refused_by_the_file_itself_and_one_begun_after_is_not(tmp_path):
+    """The same order held ACROSS PROCESSES (the command-line setter is another process, and shares no gate with the
+    service): a forget leaves a mark in the file, a digest and a time, never the id; a change that began before the mark is
+    refused under the file's own lock, and a change begun afterwards is an ordinary one (a member who stays is not locked out).
+    Old marks are dropped. Control run: with the mark check dropped from ``_change`` the earlier-started change writes the entry
+    back."""
+    where = tmp_path / home_level.FILE
+    began = time.time() - 5
+    assert home_level._change(where, "member-kip", "lights") is True
+    assert home_level._change(where, "member-kip", home_level._GONE) is True
+    text = where.read_text("utf-8")
+    assert "member-kip" not in text and home_level._tag("member-kip") in text
+    with pytest.raises(home_level.Forgotten):
+        home_level._change(where, "member-kip", "most", began)          # it began before the forget
+    assert home_level.read(where) == {}
+    assert home_level._change(where, "member-kip", "comfort", time.time() + 1) is True       # begun after it: allowed
+    assert home_level.read(where) == {"member-kip": "comfort"}
+    doc = json.loads(where.read_text("utf-8"))
+    doc["forgotten"] = {"old-mark": time.time() - home_level.FORGOTTEN_KEEP_S - 60}
+    where.write_text(json.dumps(doc), encoding="utf-8")
+    assert home_level._change(where, "member-kop", "lights") is True
+    assert "old-mark" not in where.read_text("utf-8")                    # a mark past its keep time goes at the next write
+
+
 @pytest.mark.parametrize("damage", ["corrupt", "wrong_shape", "unreadable"])
 @pytest.mark.asyncio
 async def test_a_levels_file_that_cannot_be_read_is_never_taken_for_an_empty_one(tmp_path, monkeypatch, damage):
