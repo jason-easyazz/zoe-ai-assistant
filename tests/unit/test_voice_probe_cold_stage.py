@@ -485,15 +485,15 @@ def test_an_import_the_service_only_makes_under_a_condition_stays_inside_the_tim
 
 
 def test_main_preloads_before_the_measured_run_starts(tmp_path, monkeypatch):
-    """Driven, not read: ``main()`` calls ``preimport`` and only then starts the measured run. Control run: move the
-    ``preimport(...)`` call below ``asyncio.run(...)`` in ``main`` and the order assertion fails."""
+    """Driven, not read: ``main()`` calls ``preimport_report`` and only then starts the measured run. Control run: move the
+    ``preimport_report(...)`` call below ``asyncio.run(...)`` in ``main`` and the order assertion fails."""
     order = []
 
     async def fake_measure(member, wait_s, gap_s):
         order.append("measure")
         return {"status": "ok"}
 
-    monkeypatch.setattr(mcf, "preimport", lambda service_dir: order.append("preimport") or ["x"])
+    monkeypatch.setattr(mcf, "preimport_report", lambda service_dir: order.append("preimport") or (["x"], []))
     monkeypatch.setattr(mcf, "measure", fake_measure)
     monkeypatch.setattr(mcf, "_quiet_gate", lambda: SimpleNamespace(allowed=True, reason=""))
     monkeypatch.setenv("ZOE_PERF", "1")
@@ -503,3 +503,42 @@ def test_main_preloads_before_the_measured_run_starts(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert mcf.main() == 0
     assert order == ["preimport", "measure"]
+
+
+def test_nothing_in_the_preload_can_stop_the_probe(tmp_path, monkeypatch, capsys):
+    """A module that EXITS on import, and one whose source is not UTF-8, are skipped by name and the probe still measures and
+    prints its one JSON line; a plan that cannot be built at all loads nothing and says so.
+    Control run: narrow the import handler in ``preimport_report`` to ``except Exception`` and the SystemExit leaves ``main``."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name in ("exits_e", "garbled_e", "fine_e"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    (tmp_path / "main.py").write_text("import exits_e\nimport garbled_e\nimport fine_e\n")
+    (tmp_path / "zoe_flue_client.py").write_text("def turn():\n    import exits_e, garbled_e, fine_e\n")
+    (tmp_path / "exits_e.py").write_text("raise SystemExit(3)\n")
+    (tmp_path / "garbled_e.py").write_bytes(b"VALUE = '\xff\xfe'\n")
+    (tmp_path / "fine_e.py").write_text("VALUE = 1\n")
+    loaded, skipped = mcf.preimport_report(str(tmp_path))
+    assert loaded == ["fine_e"] and skipped == ["exits_e", "garbled_e"]
+
+    async def fake_measure(member, wait_s, gap_s):
+        return {"status": "ok", "ttft_ms": 1.0}
+
+    monkeypatch.delitem(sys.modules, "fine_e", raising=False)
+    monkeypatch.setattr(mcf, "measure", fake_measure)
+    monkeypatch.setattr(mcf, "_quiet_gate", lambda: SimpleNamespace(allowed=True, reason=""))
+    monkeypatch.setenv("ZOE_PERF", "1")
+    monkeypatch.setenv("ZOE_TRAFFIC_CLASS", os.environ.get("ZOE_TRAFFIC_CLASS", ""))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "argv", ["measure_cold_first_turn.py", "--service-dir", str(tmp_path)])
+    monkeypatch.chdir(tmp_path)
+    assert mcf.main() == 0
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out["status"] == "ok" and out["preimported"] == 1 and out["preimport_skipped"] == ["exits_e", "garbled_e"]
+
+    def broken_plan(_service_dir):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")
+
+    monkeypatch.setattr(mcf, "preimport_plan", broken_plan)
+    assert mcf.preimport_report(str(tmp_path)) == ([], ["plan:UnicodeDecodeError"])
+    for name in ("exits_e", "garbled_e", "fine_e"):
+        monkeypatch.delitem(sys.modules, name, raising=False)

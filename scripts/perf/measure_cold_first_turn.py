@@ -22,7 +22,8 @@ Before any of that, ``preimport`` loads the modules the turn can reach that the 
 the first time itself stays inside the timer.
 
 Prints ONE JSON object on stdout: {status: ok|skip|error, reason, member, warm, memo_restart, wait_s, first_prompt_n, first_cache_n,
-cache_frac, ttft_ms, preimported}. ``prompt_n`` is the tokens RE-PREFILLED and ``cache_n`` the tokens reused, so cache_frac is
+cache_frac, ttft_ms, preimported, preimport_skipped}. ``preimport_skipped`` names the service's own modules the preload could not
+import (and ``plan:<error>`` when no plan could be built); the probe measures regardless. ``prompt_n`` is the tokens RE-PREFILLED and ``cache_n`` the tokens reused, so cache_frac is
 cache_n / (cache_n + prompt_n). One extra brain turn plus ~2 tiny requests; run it under the voice harness lock
 (``scripts/maintenance/voice_regression_probe.py`` does). Needs the live service env and the Flue brain.
 """
@@ -115,6 +116,8 @@ def _local_source(service_dir: str, mod: str) -> "str | None":
                 return fh.read()
         except OSError:
             continue
+        except ValueError:          # the file is there but is not UTF-8: the service's own, with nothing readable to follow
+            return ""
     return None
 
 
@@ -158,23 +161,39 @@ def preimport_plan(service_dir: str) -> "list[str]":
     return [m for m in reach_other if m in held] + [m for m in reach_own if m in held and m != SERVICE_ENTRY]
 
 
-def preimport(service_dir: str) -> "list[str]":
+def preimport_report(service_dir: str) -> "tuple[list[str], list[str]]":
     """Load, BEFORE anything is timed, what the live service already has loaded when a household turn arrives (the plan above).
+    Returns ``(loaded, skipped)``.
 
     The live process is long-running; this one is fresh, so without this the one timed turn paid, inside its first-token
     time, imports the household never pays (on 2026-11-20 one new top-level ``import fastapi`` line in a lazily loaded turn
-    module moved the cold figure by about 250 ms and no household turn got slower). A module that will not import here is
-    skipped (the turn meets it as it always did). Returns the names loaded."""
+    module moved the cold figure by about 250 ms and no household turn got slower). NOTHING here may stop the probe: a plan
+    that cannot be built (``skipped == ["plan:<error type>"]``) loads nothing, and a module that will not import, whatever it
+    raises (``SystemExit`` included), is skipped by name; the turn then meets it as it always did. Only Ctrl-C passes through."""
     import importlib
 
-    loaded = []
-    for mod in preimport_plan(service_dir):
+    try:
+        plan = preimport_plan(service_dir)
+    except KeyboardInterrupt:
+        raise
+    except BaseException as exc:  # noqa: BLE001 - an unreadable tree: measure without a preload, and say so
+        return [], [f"plan:{type(exc).__name__}"]
+    loaded, skipped = [], []
+    for mod in plan:
         try:
             importlib.import_module(mod)
-        except Exception:  # noqa: BLE001 - an optional or host-only module: the turn handles its absence itself
+        except KeyboardInterrupt:
+            raise
+        except BaseException:  # noqa: BLE001 - an optional or host-only module, or one that exits on import
+            skipped.append(mod)
             continue
         loaded.append(mod)
-    return loaded
+    return loaded, skipped
+
+
+def preimport(service_dir: str) -> "list[str]":
+    """The names ``preimport_report`` loaded."""
+    return preimport_report(service_dir)[0]
 
 
 async def measure(member: str, wait_s: float | None, gap_s: float) -> dict:
@@ -350,12 +369,13 @@ def main() -> int:
     sys.path.insert(0, args.service_dir)
     os.chdir(args.service_dir)
     _load_env(args.service_dir)
-    loaded = preimport(args.service_dir)      # untimed: the timer below covers only work a household turn pays
+    loaded, skipped = preimport_report(args.service_dir)      # untimed: the timer below covers only work a household turn pays
     try:
         result = asyncio.run(measure(args.user, args.wait_s, args.gap_s))
     except Exception as exc:  # noqa: BLE001
         result = {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
     result["preimported"] = len(loaded)
+    result["preimport_skipped"] = [m for m in skipped if _local_source(args.service_dir, m) is not None or m.startswith("plan:")]
     print(json.dumps(result))
     return 0
 
