@@ -874,32 +874,39 @@ async def resolve_smart_home(
         # (raised here) leaves none of the rest switched. One device, or the door off: the send asks for itself, as before.
         import os_shadow
 
-        bodies = [{"entity_id": str(d.get("entity_id")), "action": "turn_on" if on else "turn_off"} for d in targets]
-        asking = len(targets) > 1 and os_shadow.area_on("home")
-        first = [n for n, body in enumerate(bodies) if home_control.quiet(body)] if asking else []     # the QUIET ones
-        rest = [n for n in range(len(targets)) if n not in first]
-        done: set = set()
+        if not os_shadow.area_on("home"):
+            # The home door is off: main's loop, exactly (each send asks for itself, which is a flag read when off).
+            for d in targets:
+                if await set_device(str(d.get("entity_id")), on, brightness_pct=pct if on else None):
+                    ok_any = True
+                    controlled.append(str(d.get("entity_id")))
+        else:
+            bodies = [{"entity_id": str(d.get("entity_id")), "action": "turn_on" if on else "turn_off"} for d in targets]
+            asking = len(targets) > 1
+            first = [n for n, body in enumerate(bodies) if home_control.quiet(body)] if asking else []     # the QUIET ones
+            rest = [n for n in range(len(targets)) if n not in first]
+            done: set = set()
 
-        async def _switch(n: int, **asked: Any) -> None:
-            nonlocal ok_any
-            if await set_device(bodies[n]["entity_id"], on, brightness_pct=pct if on else None, **asked):
-                ok_any = True
-                done.add(n)
+            async def _switch(n: int, **asked: Any) -> None:
+                nonlocal ok_any
+                if await set_device(bodies[n]["entity_id"], on, brightness_pct=pct if on else None, **asked):
+                    ok_any = True
+                    done.add(n)
 
-        ahead: list = []
-        try:
-            for n in first:
-                await _switch(n)               # QUIET: this send is told, never asked
-            if asking and rest:
-                ahead = await home_control.ask_all([bodies[n] for n in rest])
-            for i, n in enumerate(rest):
-                asked = {"asked": ahead[i]} if ahead else {}
-                if ahead:
-                    ahead[i] = None            # handed to its send: that send closes it
-                await _switch(n, **asked)
-        finally:
-            home_control.unsent(ahead)         # asked ahead and never sent (the turn was cancelled part-way)
-        controlled.extend(bodies[n]["entity_id"] for n in sorted(done))      # in the targets' order, whatever went first
+            ahead: list = []
+            try:
+                for n in first:
+                    await _switch(n)               # QUIET: this send is told, never asked
+                if asking and rest:
+                    ahead = await home_control.ask_all([bodies[n] for n in rest])
+                for i, n in enumerate(rest):
+                    asked = {"asked": ahead[i]} if ahead else {}
+                    if ahead:
+                        ahead[i] = None            # handed to its send: that send closes it
+                    await _switch(n, **asked)
+            finally:
+                home_control.unsent(ahead)         # asked ahead and never sent (the turn was cancelled part-way)
+            controlled.extend(bodies[n]["entity_id"] for n in sorted(done))      # in the targets' order, whatever went first
         try:
             refreshed = await asyncio.wait_for(list_devices(), _REFRESH_BUDGET_S) or devices
         except asyncio.TimeoutError:
