@@ -461,6 +461,31 @@ def test_a_turn_before_warm_finishes_is_not_noted_and_loads_nothing(monkeypatch)
     assert loads == [] and imports == []
 
 
+def test_a_wake_turn_before_warm_finishes_imports_nothing_through_the_voice_lane(monkeypatch):
+    """The voice lane's own call (``voice_tts._hearing_note_kwargs``) on a first wake turn at the panel, flag on, before
+    ``warm()`` has finished: no note, and NO import statement runs at all (the flag read uses a module already imported at the
+    top of ``unclear_turn``; the lane stops before its own lazy import). Controls (run): put ``from typed_env import flag``
+    back inside ``enabled`` -> "typed_env" is seen; drop ``not unclear_turn.ready()`` from the lane's check -> "device_confirm"
+    is seen."""
+    import builtins
+
+    from routers import voice_tts
+
+    monkeypatch.setenv(ut.FLAG, "1")
+    monkeypatch.setattr(ut, "_READY", False)
+    seen = []
+    real_import = builtins.__import__
+
+    def spy(name, *a, **k):
+        seen.append(name)
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", spy)
+    out = voice_tts._hearing_note_kwargs("Gribble the womble.", {}, {"role": "guest", "user_id": "guest"})
+    monkeypatch.setattr(builtins, "__import__", real_import)
+    assert out == {} and seen == []
+
+
 def test_warm_marks_the_check_ready_only_when_it_finishes(monkeypatch):
     """``warm()`` success sets the marker; a failed ``warm()`` leaves it down. Control: set it at the top of ``warm`` -> the failed
     case goes red."""

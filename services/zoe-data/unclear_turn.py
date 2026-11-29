@@ -26,6 +26,7 @@ from typing import Optional
 
 import command_shapes
 import lexicons
+import typed_env        # at the top, not inside ``enabled``: the flag read on a turn must import nothing on the event loop
 from log_redaction import utterance_tag as _utag  # logs carry a tag, never turn text
 
 logger = logging.getLogger(__name__)
@@ -55,9 +56,7 @@ BLOCK = (
 
 def enabled() -> bool:
     try:
-        from typed_env import flag
-
-        return bool(flag(FLAG))
+        return bool(typed_env.flag(FLAG))
     except Exception:  # noqa: BLE001 - an unreadable flag keeps the declared default (on)
         return True
 
