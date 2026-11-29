@@ -1170,15 +1170,17 @@ def test_two_level_changes_made_together_both_land(tmp_path, monkeypatch):
 
     where = tmp_path / home_level.FILE
     monkeypatch.delenv("ZOE_OS_HOME", raising=False)           # the door off: this is about the file alone
-    real_read, gate = home_level.read, threading.Barrier(2, timeout=5)
+    real_read, gate = home_level._read_strict, threading.Barrier(2, timeout=5)
+    reached = []
 
-    def read(path=None):
+    def read(path):                                             # the WRITER's read (``_change`` calls ``_read_strict``)
         out = real_read(path)
+        reached.append(1)
         with contextlib.suppress(threading.BrokenBarrierError):
             gate.wait(timeout=0.5)                              # unlocked, both writers would be here with the same file
         return out
 
-    monkeypatch.setattr(home_level, "read", read)
+    monkeypatch.setattr(home_level, "_read_strict", read)
     done = []
 
     def change(child, level):
@@ -1189,7 +1191,8 @@ def test_two_level_changes_made_together_both_land(tmp_path, monkeypatch):
         t.start()
     for t in threads:
         t.join(timeout=10)
-    monkeypatch.setattr(home_level, "read", real_read)
+    monkeypatch.setattr(home_level, "_read_strict", real_read)
+    assert len(reached) == 2, "the test's hold point was never reached: it would prove nothing"
     assert len(done) == 2 and set(home_level.read(where)) == {"member-kip", "member-kop"}
 
 
