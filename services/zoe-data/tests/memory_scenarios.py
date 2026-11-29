@@ -21,12 +21,13 @@ import json
 import re
 from typing import Any
 
+import pytest
+
 ANN, BEN = "member-ann", "member-ben"
 _STAMP = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?")
 #: an epoch second inside a string (the audit writer stores before / after as JSON text: its ``added_ts`` is such a number)
 _TOMB = re.compile(r"delete_user:[0-9a-f]{16}")
 _EPOCH = re.compile(r"(?<![\w.])1\d{9}(?:\.\d+)?(?![\w.])")
-_UNDO: list = []
 #: stamps of WHICH BUILD of a derived classifier judged the row (a version, a digest of its word lists): they follow what the
 #: process has loaded, not what a writer did. The judgement itself (``sensitivity``, ``gate_t``) stays in the record.
 _VERSIONS = ("sensitivity_v", "sensitivity_h", "gate_v", "gate_h")
@@ -164,33 +165,22 @@ def _plain(value):
     return json.loads(json.dumps(_mask(value), default=str))
 
 
+# Every module global and flag a scenario replaces goes through ONE ``pytest.MonkeyPatch`` (the repo's rule: never a bare
+# ``setattr`` on a module), which works the same inside a test and in the standalone recorder.
+_PATCH = pytest.MonkeyPatch()
+
+
 def _set(obj, name, value) -> None:
-    _UNDO.append((obj, name, getattr(obj, name, _UNDO)))
-    setattr(obj, name, value)
+    _PATCH.setattr(obj, name, value, raising=False)      # a name the module does not have yet is removed again on restore
 
 
 def _setenv(name: str, value: str) -> None:
     """A flag for one scenario: set in the environment, restored (or removed) when the scenario ends."""
-    import os
-
-    _UNDO.append((os.environ, name, os.environ.get(name, _UNDO)))
-    os.environ[name] = value
+    _PATCH.setenv(name, value)
 
 
 def _restore() -> None:
-    import os
-
-    while _UNDO:
-        obj, name, value = _UNDO.pop()
-        if obj is os.environ:
-            if value is _UNDO:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-        elif value is _UNDO:
-            delattr(obj, name)
-        else:
-            setattr(obj, name, value)
+    _PATCH.undo()
 
 
 class Model:
