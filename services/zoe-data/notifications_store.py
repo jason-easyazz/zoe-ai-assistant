@@ -355,17 +355,24 @@ async def _unread_of_type(uid: str, type_: str) -> list[dict]:
     return [{"id": r[0], "type": r[1], "data": _parse(r[2])} for r in rows]
 
 
-async def _asked_proposals(uid: str) -> set:
-    """Every proposal id a READ "confirm this voice" row of the member named. Unreadable = none (the ask is made)."""
+async def _asked_proposals(uid: str, ids) -> set:
+    """Which of ``ids`` a READ "confirm this voice" row of the member already named - over ALL their read asks, however many newer
+    ones there are. The ids live inside the JSON ``data``, so each is looked up with a ``LIKE`` on its quoted form (a prefilter,
+    bounded by member + type + read) and then confirmed by parsing the payload, so a substring of another id never counts.
+    Unreadable = none (the ask is made)."""
+    found: set = set()
     try:
         async with _db() as db:
-            cur = await db.execute("SELECT data FROM notifications WHERE user_id = ? AND delivered = 1 AND type = ? "
-                                   "ORDER BY created_at DESC LIMIT 50", (uid, WEARER_TYPE))
-            rows = await cur.fetchall()
+            for pid in {str(x) for x in ids}:
+                like = '%"' + json.dumps(pid)[1:-1].replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + '"%'
+                cur = await db.execute("SELECT data FROM notifications WHERE user_id = ? AND delivered = 1 AND type = ? "
+                                       "AND data LIKE ? ESCAPE '\\'", (uid, WEARER_TYPE, like))
+                if any(pid in {str(x) for x in (_parse(r[0]).get("proposals") or [])} for r in await cur.fetchall()):
+                    found.add(pid)
     except Exception as exc:  # noqa: BLE001
         logger.debug("notifications: asked proposals unavailable (%s)", exc.__class__.__name__)
         return set()
-    return {str(x) for r in rows for x in (_parse(r[0]).get("proposals") or [])}
+    return found
 
 
 async def notify_wearer_proposals(user_id: str) -> Optional[str]:
@@ -395,7 +402,7 @@ async def notify_wearer_proposals(user_id: str) -> Optional[str]:
         return None
     # cleared stays cleared: an ask the member already cleared or answered covered these proposals. A batch that only SHRANK since
     # (one expired, one decided) hashes differently but asks nothing new, so it is not asked again; a proposal never asked about is.
-    if touch_enabled() and set(ids) <= await _asked_proposals(uid):
+    if touch_enabled() and set(ids) <= await _asked_proposals(uid, ids):
         return None
     batch = hashlib.sha256("|".join(ids).encode()).hexdigest()[:16]
     return await create(uid, WEARER_TYPE, WEARER_TITLE, WEARER_MESSAGE, {"proposals": ids}, dedupe_id=batch, scheduled_at=gen)

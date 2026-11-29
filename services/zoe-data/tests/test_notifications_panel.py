@@ -665,6 +665,42 @@ def test_a_cleared_voice_ask_is_not_asked_again_when_the_batch_only_shrinks_and_
     assert run(ns.notify_wearer_proposals(MEMBER)) and run(ns.unread_count(MEMBER)) == 1
 
 
+def test_an_old_cleared_ask_is_remembered_past_fifty_newer_cleared_batches_and_control(env, monkeypatch):
+    """The asked-proposals lookup is by proposal id over ALL the member's read asks, not the newest 50: an old cleared batch
+    (p1, p2) that has since shrunk to (p2) is not asked again after 51 newer cleared batches of other voices. NEGATIVE CONTROL
+    (in the test): the old newest-50 scan, swapped back in, asks it again."""
+    state = _fake_repass(monkeypatch, props=("p1", "p2"))
+
+    def read_ask(nid, proposals, day):
+        _raw(env, nid, MEMBER, ns.WEARER_TYPE, "T", "M", json.dumps({"proposals": proposals}), delivered=1)
+        env.conn.execute("UPDATE notifications SET created_at = ? WHERE id = ?", (f"2026-01-{day:02d}T00:00:00", nid))
+        env.conn.commit()
+
+    read_ask("old", ["p1", "p2"], 1)
+    for i in range(51):
+        env.conn.execute("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) VALUES (?,?,?,?,?,?,1,?)",
+                         (f"new{i}", MEMBER, ns.WEARER_TYPE, "T", "M", json.dumps({"proposals": [f"q{i}"]}), f"2026-03-{i % 28 + 1:02d}T00:00:{i:02d}"))
+    env.conn.commit()
+    state["props"].remove("p1")                                                        # the old batch shrank: a different hash
+    assert run(ns.notify_wearer_proposals(MEMBER)) is None and run(ns.unread_count(MEMBER)) == 0
+    state["props"].append("p9")                                                        # control: a voice never asked about IS asked
+    assert run(ns.notify_wearer_proposals(MEMBER)) and run(ns.unread_count(MEMBER)) == 1
+    env.conn.execute("UPDATE notifications SET delivered = 1 WHERE delivered = 0")
+    env.conn.commit()
+
+    async def newest_fifty(uid, ids):                                                  # control: the old scan of the newest 50
+        async with ns._db() as db:
+            cur = await db.execute("SELECT data FROM notifications WHERE user_id = ? AND delivered = 1 AND type = ? "
+                                   "ORDER BY created_at DESC LIMIT 50", (uid, ns.WEARER_TYPE))
+            return {str(x) for r in await cur.fetchall() for x in (json.loads(r[0]).get("proposals") or [])}
+
+    env.conn.execute("DELETE FROM notifications WHERE id NOT LIKE 'new%' AND id <> 'old'")
+    env.conn.commit()
+    state["props"][:] = ["p2"]
+    monkeypatch.setattr(ns, "_asked_proposals", newest_fifty)
+    assert run(ns.notify_wearer_proposals(MEMBER))                                     # the limit back: p2's old ask is forgotten, it is asked again
+
+
 def test_not_now_clears_the_voice_ask_and_leaves_the_proposals_undecided(env, monkeypatch):
     state = _fake_repass(monkeypatch)
     run(ns.notify_wearer_proposals(MEMBER))
