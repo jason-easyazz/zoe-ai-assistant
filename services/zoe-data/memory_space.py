@@ -202,6 +202,16 @@ def channel_of(meta: Optional[dict]) -> str:
     return ""
 
 
+def _excerpt_is_sensitive(meta: dict, quote: str) -> bool:
+    """True when the owner's source excerpt (what would be quoted) or the stored excerpt it was cut from falls in any sensitive
+    class, by the same check a row gets (``provenance_answers.sensitive_classes``). Unreadable = sensitive (nothing quoted)."""
+    try:
+        full = str((meta or {}).get("source_excerpt") or "")
+        return bool(pa.sensitive_classes(quote) or (full and pa.sensitive_classes(full)))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def came_from(it: Any) -> dict:
     """Where a row came from, for its OWNER's page: ``{quote, channel, channel_label, day, kept}``. Pure.
 
@@ -215,6 +225,8 @@ def came_from(it: Any) -> dict:
         quote = pa.owner_quote(meta, getattr(it, "text", "") or "") if meta else ""
     except Exception:  # noqa: BLE001 - a quote that cannot be checked is not shown
         quote = ""
+    if quote and _excerpt_is_sensitive(meta, quote):
+        quote = ""   # a public row's quote may carry a sensitive clause of the same sentence: classes are counts, never words
     channel = channel_of(meta)
     kept = bool(quote or str(meta.get("source_excerpt") or "").strip() or str(meta.get("user_turn_id") or "").strip())
     return {"quote": quote, "channel": channel, "channel_label": CHANNEL_LABELS.get(channel, ""),
@@ -353,6 +365,11 @@ async def read_let_go(user_id: str, *, svc: Any = None) -> list:
                                            pa.READ_BUDGET_S))
     rows = await pa._drop_forgotten(user_id, rows, pa._row_words)
     known = {r.id: r for r in rows}
+    # ONE batched read for the live successors (never one store read per row): a successor that is in neither this set nor the
+    # retired rows above is not shown to be alive, so the old value is not shown either (fail closed)
+    for live in await asyncio.wait_for(svc.list_by_status(user_id=user_id, status="approved", limit=pa.SCAN_LIMIT, strict=True),
+                                       pa.READ_BUDGET_S):
+        known.setdefault(live.id, live)
     out = []
     for ref in rows:
         if not await _head_is_live(user_id, ref, known, svc):
@@ -384,7 +401,8 @@ async def read_let_go(user_id: str, *, svc: Any = None) -> list:
 async def _head_is_live(user_id: str, ref: Any, known: dict, svc: Any) -> bool:
     """True when following ``superseded_by_id`` / ``duplicate_of`` from ``ref`` reaches a row that is not forgotten: every step
     exists, is the owner's and is not ``rejected``. A missing, foreign or rejected step - or a chain longer than :data:`CHAIN_MAX`
-    - is False (fail closed: an old value is never shown when what replaced it cannot be shown to be alive)."""
+    - is False (fail closed: an old value is never shown when what replaced it cannot be shown to be alive). Pure: it reads only
+    ``known`` (the retired rows plus the owner's approved rows, loaded once by :func:`read_let_go`)."""
     cur = ref
     for _ in range(CHAIN_MAX):
         meta = cur.metadata or {}
@@ -393,7 +411,7 @@ async def _head_is_live(user_id: str, ref: Any, known: dict, svc: Any) -> bool:
         nxt = str(meta.get("superseded_by_id") or meta.get("duplicate_of") or "").strip()
         if not nxt:
             return True
-        cur = known.get(nxt) or await asyncio.wait_for(svc.get(nxt), pa.READ_BUDGET_S)
+        cur = known.get(nxt)   # no per-row store read: whatever was not loaded is not alive
         if cur is None:
             return False
     return False
