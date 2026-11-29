@@ -274,6 +274,9 @@ class _Session:
     # unchanged on renew, gone the instant this record is dropped (every close goes through ``_close``). Never persisted.
     grant: str = ""
     grant_generation: int = 0
+    # This session's own id (the generation it OPENED at; not the grant). Sent as ``session`` on its frames only with
+    # ``ZOE_VOICE_SESSION_SCREENS`` on, so the page can ignore a ``closed`` for a session it is not showing.
+    sid: int = 0
 
 
 @dataclass
@@ -298,6 +301,8 @@ _GEN = [0]
 def reset() -> None:
     """Tests only: forget every session."""
     _SESSIONS.clear()
+    _PANEL_LOCKS.clear()
+    _OUTBOX.clear()
     _NAMES_CACHE.update(at=-1e9, rows=())
 
 
@@ -306,30 +311,45 @@ def _audit(event: str, member: str, panel: str, reason: str, **extra: Any) -> No
     audit.info("VOICE_SESSION event=%s member=%s panel=%s reason=%s%s", event, member or "-", panel or "-", reason, tail)
 
 
+def _screens_on() -> bool:
+    """``ZOE_VOICE_SESSION_SCREENS`` (``voice_grant.enabled``). Off = every line it guards here is main's behaviour."""
+    try:
+        import voice_grant
+
+        return voice_grant.enabled()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _close(panel_id: str, reason: str) -> Optional[dict]:
     s = _SESSIONS.pop(panel_id, None)
     if s is None:
         return None
     _audit("close", s.member_id, panel_id, reason)
-    return {"panel_id": panel_id, "state": "closed", "member_id": s.member_id, "reason": reason}
+    ev = {"panel_id": panel_id, "state": "closed", "member_id": s.member_id, "reason": reason}
+    if _screens_on():
+        ev["session"] = s.sid
+    return ev
 
 
 def _expired(s: _Session, now: float) -> bool:
     return now - s.last_verified_at >= ttl_s()
 
 
-def _expire(panel_id: str, now: float) -> Optional[dict]:
-    """Close a session past its TTL AND tell its panel, whoever noticed (a turn, a read, a scan of every panel by a voice grant
-    check, the timer). Exactly one ``closed`` frame per session: the record is popped once (``_close``), and the event is marked
-    ``_published`` when the frame was scheduled here, so ``publish`` never sends it twice. With no running loop (a sync caller)
-    it is not marked and the caller's own ``publish`` sends it."""
+def _expire(panel_id: str, now: float, *, announce: bool = True) -> Optional[dict]:
     s = _SESSIONS.get(panel_id)
     if s is not None and _expired(s, now):
         ev = _close(panel_id, "timeout")
-        if ev is not None:
+        if ev is not None and announce and _screens_on():
+            # ZOE_VOICE_SESSION_SCREENS: whoever noticed the expiry (a grant read, a scan of every panel, a status read, the
+            # timer), the panel is told, so the page drops the grant and the private screen. Exactly once per session: the
+            # record is popped once, and the queued event is marked so ``publish`` never sends it again. ORDER: the close is put
+            # in the panel's outbox right here, synchronously, and every later frame queues behind it (``_drain``), so it
+            # leaves before any later open. A turn passes ``announce=False``: its own events go out in order with its open.
             try:
                 asyncio.get_running_loop()
-                asyncio.ensure_future(publish([dict(ev)]))
+                _OUTBOX.setdefault(panel_id, []).append(dict(ev))   # queued NOW, so it leaves before anything queued later
+                asyncio.ensure_future(_drain(panel_id))
                 ev["_published"] = True
             except RuntimeError:
                 pass
@@ -345,12 +365,15 @@ def _open_or_renew(panel_id: str, member: str, now: float, model_reason: str) ->
         _audit("renew", member, panel_id, "verified_voice", ttl_s=ttl_s())
         state = "renewed"
     else:
-        s = _Session(member_id=member, panel_id=panel_id, opened_at=now, last_verified_at=now, generation=_GEN[0])
+        s = _Session(member_id=member, panel_id=panel_id, opened_at=now, last_verified_at=now, generation=_GEN[0], sid=_GEN[0])
         _SESSIONS[panel_id] = s
         _audit("open", member, panel_id, "verified_voice", model=model_reason, ttl_s=ttl_s())
         state = "open"
     _arm_timer(panel_id, s.generation)
-    return {"panel_id": panel_id, "state": state, "member_id": member, "ttl_s": ttl_s()}
+    ev = {"panel_id": panel_id, "state": state, "member_id": member, "ttl_s": ttl_s()}
+    if _screens_on():
+        ev["session"] = s.sid
+    return ev
 
 
 def _arm_timer(panel_id: str, generation: int) -> None:
@@ -366,7 +389,15 @@ def _on_timer(panel_id: str, generation: int) -> None:
     s = _SESSIONS.get(panel_id)
     if s is None or s.generation != generation:
         return
-    _expire(panel_id, _clock())          # publishes the closed frame itself (exactly once per session)
+    if _screens_on():
+        _expire(panel_id, _clock())      # ZOE_VOICE_SESSION_SCREENS: ``_expire`` publishes the close itself, in order
+        return
+    ev = _expire(panel_id, _clock())
+    if ev is not None:
+        try:
+            asyncio.ensure_future(publish([ev]))
+        except Exception:  # pragma: no cover
+            pass
 
 
 def seconds_left(panel_id: str) -> Optional[float]:
@@ -444,7 +475,7 @@ def observe_turn(
     panel_id = str(panel_id or "")
     now = _clock()
     d = TurnDecision()
-    ev = _expire(panel_id, now)
+    ev = _expire(panel_id, now, announce=False)    # the turn publishes it, in order, before its own open
     if ev:
         d.events.append(ev)
     cur = _SESSIONS.get(panel_id)
@@ -582,19 +613,47 @@ async def _screens_grant(panel_id: str, member_id: str) -> str:
         return ""
 
 
+_PANEL_LOCKS: dict = {}
+_OUTBOX: dict = {}
+
+
+async def _drain(panel_id: str) -> None:
+    """Send ``panel_id``'s queued frames, oldest first, one sender at a time (ZOE_VOICE_SESSION_SCREENS only)."""
+    lock = _PANEL_LOCKS.get(panel_id)
+    if lock is None:
+        lock = _PANEL_LOCKS[panel_id] = asyncio.Lock()
+    async with lock:
+        q = _OUTBOX.get(panel_id) or []
+        while q:
+            await _publish_one(q.pop(0))
+
+
 async def publish(events: list) -> None:
-    """Tell each event's panel (``voice_session`` frames: open / renewed / closed). Never raises."""
+    """Tell each event's panel (``voice_session`` frames: open / renewed / closed). Never raises.
+
+    With ``ZOE_VOICE_SESSION_SCREENS`` on, each panel's frames go through a per-panel outbox and leave oldest first, one sender
+    at a time, so a close noticed by a read (queued synchronously by ``_expire``) can never arrive after the next session's open.
+    Off = main's loop."""
     for ev in events or []:
         if not ev or ev.get("_published"):
-            continue                      # already sent by ``_expire`` (one closed frame per session)
-        try:
-            data = dict(ev)
-            if data.get("state") in {"open", "renewed"}:
-                data["display_name"] = await display_name(str(data.get("member_id") or ""))
-                data["badge"] = text_for("badge_suffix", default="voice")
-                grant = await _screens_grant(str(data.get("panel_id") or ""), str(data.get("member_id") or ""))
-                if grant:
-                    data["grant"] = grant
-            await send_to_panel(str(data.get("panel_id") or ""), "voice_session", data)
-        except Exception as exc:  # pragma: no cover
-            logger.debug("voice_session publish failed: %s", exc)
+            continue                      # already sent by ``_expire`` (flag on only: one closed frame per session)
+        if _screens_on():
+            pid = str(ev.get("panel_id") or "")
+            _OUTBOX.setdefault(pid, []).append(ev)       # behind anything already queued for this panel (an expiry close)
+            await _drain(pid)
+        else:
+            await _publish_one(ev)
+
+
+async def _publish_one(ev: dict) -> None:
+    try:
+        data = dict(ev)
+        if data.get("state") in {"open", "renewed"}:
+            data["display_name"] = await display_name(str(data.get("member_id") or ""))
+            data["badge"] = text_for("badge_suffix", default="voice")
+            grant = await _screens_grant(str(data.get("panel_id") or ""), str(data.get("member_id") or ""))
+            if grant:
+                data["grant"] = grant
+        await send_to_panel(str(data.get("panel_id") or ""), "voice_session", data)
+    except Exception as exc:  # pragma: no cover
+        logger.debug("voice_session publish failed: %s", exc)

@@ -5272,6 +5272,9 @@ async def voice_command(
                             _NS(reply=_people_reply, ui=None, domain="people", intent="search"), intent="people_search")
                         await _open_contacts_screen(panel_id, text, turn_key=_turn_key)   # flag-dark; navigation phrases only
                         return _people_out
+                    # An empty book (or a declined lookup) still OPENS the screen for "show me my contacts"; the turn then takes
+                    # its ordinary path for the words. Flag-dark and navigation phrases only, like above.
+                    await _open_contacts_screen(panel_id, text, turn_key=_turn_key)
             except Exception as _people_exc:
                 logger.warning("voice/command people_search failed: %s", _people_exc)
         if _quick_intent and _quick_intent.name in _CONFIRM_INTENTS:

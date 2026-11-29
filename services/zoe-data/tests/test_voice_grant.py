@@ -445,3 +445,95 @@ def test_the_people_navigation_carries_the_flag_channel_only_when_on(monkeypatch
     assert v._screens_nav_param("people") == "screens=1"
     assert v._screens_nav_param("calendar") == ""                            # only the people navigation carries it
     assert "_screens_nav_param(domain)" in inspect.getsource(v._broadcast_skybridge_ui)
+
+
+# -- 7. review round 2: frame order, session tags, flag-off = main ---------------------------------------------------------
+
+def _recorder(monkeypatch):
+    sent = []
+
+    async def _send(panel_id, event_type, data):
+        await asyncio.sleep(0)                      # a real socket yields: order must not depend on luck
+        sent.append((panel_id, event_type, dict(data)))
+        return 1
+
+    async def _name(member_id):
+        await asyncio.sleep(0)
+        return "Someone"
+
+    monkeypatch.setattr(vs, "send_to_panel", _send)
+    monkeypatch.setattr(vs, "display_name", _name)
+    return sent
+
+
+async def test_a_turn_that_notices_the_expiry_sends_the_old_close_before_the_new_open(monkeypatch, _env):
+    """The page must end up showing the NEW session: the expired session's close leaves before the new open, once, each frame
+    tagged with its own session. Control: take the close out of the turn's events and send it from a separately scheduled
+    ``publish`` task (the round-1 shape): with a yielding send the turn's open overtakes it and the LAST frame is a ``closed``."""
+    sent = _recorder(monkeypatch)
+    await vs.publish(_open("member-a").events)
+    _env["now"][0] += 121
+    d = _open("member-b")                                  # the verified turn notices A's expiry, then opens B
+    await vs.publish(d.events)
+    await _settle()
+    frames = [(f[2]["state"], f[2]["member_id"], f[2].get("session")) for f in sent]
+    assert [x[:2] for x in frames] == [("open", "member-a"), ("closed", "member-a"), ("open", "member-b")]
+    assert frames[1][2] == frames[0][2] != frames[2][2]    # each frame names its own session
+
+
+async def test_a_close_noticed_by_a_read_leaves_before_a_later_open(monkeypatch, _env):
+    """A grant read expires A (its close is queued at once); a verified turn for B right after publishes its open.
+    Control: revert ``_expire`` to ``asyncio.ensure_future(publish(...))`` and B's open overtakes A's close."""
+    sent = _recorder(monkeypatch)
+    await vs.publish(_open("member-a").events)
+    g_a = [f[2]["grant"] for f in sent if f[2].get("grant")][0]
+    _env["now"][0] += 121
+    assert vs.member_for_grant(g_a) is None                # the read expires A and queues its close
+    await vs.publish(_open("member-b").events)             # B's open, published at once
+    await _settle()
+    assert [(f[2]["state"], f[2]["member_id"]) for f in sent] == [
+        ("open", "member-a"), ("closed", "member-a"), ("open", "member-b")]
+
+
+async def test_flag_off_frames_and_timer_are_mains(monkeypatch, _env):
+    """Flag off: the same sequence gives main's frames (no ``session`` tag, no grant), a read never publishes the expiry,
+    and the timer publishes the close exactly as main. Control: flag on tags the frames (asserted at the end)."""
+    monkeypatch.setenv("ZOE_VOICE_SESSION_SCREENS", "0")
+    sent = _recorder(monkeypatch)
+    d = _open("member-a")
+    await vs.publish(d.events)
+    assert sent == [(PANEL_A, "voice_session", {"panel_id": PANEL_A, "state": "open", "member_id": "member-a",
+                                                 "ttl_s": vs.ttl_s(), "display_name": "Someone",
+                                                 "badge": vs.text_for("badge_suffix", default="voice")})]
+    gen = vs._SESSIONS[PANEL_A].generation
+    _env["now"][0] += 121
+    assert vs.active_member(PANEL_A) is None               # main: a read expires the session silently
+    await _settle()
+    assert len(sent) == 1
+    vs._on_timer(PANEL_A, gen)                             # main: the record is gone, the timer sends nothing
+    await _settle()
+    assert len(sent) == 1
+    await vs.publish(_open("member-a").events)
+    gen = vs._SESSIONS[PANEL_A].generation
+    _env["now"][0] += 121
+    vs._on_timer(PANEL_A, gen)                             # main: the timer closes it and publishes the close
+    await _settle()
+    assert sent[-1] == (PANEL_A, "voice_session", {"panel_id": PANEL_A, "state": "closed", "member_id": "member-a",
+                                                    "reason": "timeout"})
+    assert vs._OUTBOX == {} and vs._PANEL_LOCKS == {}       # the ordering machinery never ran
+    monkeypatch.setenv("ZOE_VOICE_SESSION_SCREENS", "1")   # control
+    assert "session" in _open("member-b").events[-1]
+
+
+async def test_an_empty_contacts_book_still_opens_the_screen_for_navigation():
+    """Control: deleting the second ``_open_contacts_screen`` call (the declined / empty-book path) turns this red."""
+    import inspect
+
+    import routers.voice_tts as v
+
+    src = inspect.getsource(v)
+    i = src.index('_quick_intent.name == "people_search" and _scope_identity_user')
+    branch = src[i:i + 3600]
+    first = branch.index("await _open_contacts_screen(panel_id, text")
+    after = branch.index("return _people_out")
+    assert branch.index("await _open_contacts_screen(panel_id, text", after) > after > first

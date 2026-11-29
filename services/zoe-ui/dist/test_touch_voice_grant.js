@@ -65,16 +65,28 @@ function relayRun(src) {
   send('voice_screen', { screen: 'person' });
   send('voice_screen', { panel_id: 'panel-b', screen: 'person' });
   send('voice_screen', { panel_id: 'panel-a', screen: 'person' });
+  // Session tags (flag on): A's late close after B opened is dropped; B's own close passes; untagged frames pass (flag off).
+  send('voice_session', { panel_id: 'panel-a', state: 'open', member_id: 'member-a', session: 5 });
+  send('voice_session', { panel_id: 'panel-a', state: 'open', member_id: 'member-b', session: 6 });
+  send('voice_session', { panel_id: 'panel-a', state: 'closed', member_id: 'member-a', session: 5 });
+  send('voice_session', { panel_id: 'panel-a', state: 'closed', member_id: 'member-b', session: 6 });
+  send('voice_session', { panel_id: 'panel-a', state: 'open', member_id: 'member-a' });
+  send('voice_session', { panel_id: 'panel-a', state: 'closed', member_id: 'member-a' });
   return relayed;
 }
 function relayChecks(src) {
   const r = relayRun(src);
-  assert.strictEqual(r.length, 1, 'only the frame naming THIS panel is relayed');
-  assert.strictEqual(r[0].type, 'zoe:voice-screen');
-  assert.strictEqual(r[0].detail.screen, 'person');
+  const screens = r.filter((e) => e.type === 'zoe:voice-screen');
+  assert.strictEqual(screens.length, 1, 'only the frame naming THIS panel is relayed');
+  assert.strictEqual(screens[0].detail.screen, 'person');
+  const vs = r.filter((e) => e.type === 'zoe:voice-session').map((e) => e.detail.state + ':' + e.detail.member_id + ':' + (e.detail.session == null ? '-' : e.detail.session));
+  assert.deepStrictEqual(vs, ['open:member-a:5', 'open:member-b:6', 'closed:member-b:6', 'open:member-a:-', 'closed:member-a:-'],
+    'a late close for an older session is dropped; the current one and untagged frames pass');
 }
 check('A: a voice_screen frame is relayed as zoe:voice-screen only when it names THIS panel (absent / another panel dropped)', () => relayChecks(execSrc));
 red('A: the executor without the voice_screen relay', () => relayChecks(plant(execSrc, " || msg.type === 'voice_screen')", ')')));
+red('A: a late close for an older session relayed (it would take down the newer session)', () => relayChecks(plant(execSrc,
+  'if (state.voiceSessionId != null && state.voiceSessionId !== _sess) _vsStale = true;', 'if (false) _vsStale = true;')));
 
 // ── Part B: the grant holder ─────────────────────────────────────────────────────────────────────────────────────────────
 function grantBox(src) {
@@ -98,8 +110,13 @@ function grantChecks(src) {
   assert.strictEqual(b.events.length, 1); assert.strictEqual(b.events[0].header, 'g-one', 'announced after the state moved');
   b.frame({ panel_id: 'panel-a', state: 'renewed', member_id: 'member-a', grant: 'g-one' });
   assert.strictEqual(b.events.length, 1, 'a renew with the same grant is not a change');
-  b.frame({ panel_id: 'panel-a', state: 'open', member_id: 'member-b', grant: 'g-two' });
+  b.frame({ panel_id: 'panel-a', state: 'open', member_id: 'member-b', grant: 'g-two', session: 6 });
   assert.strictEqual(b.G.header(), 'g-two'); assert.strictEqual(b.events[1].detail.changed_member, true);
+  b.frame({ panel_id: 'panel-a', state: 'closed', member_id: 'member-a', reason: 'timeout', session: 5 });
+  assert.strictEqual(b.G.header(), 'g-two', 'a late close for another session keeps the new grant');
+  b.frame({ panel_id: 'panel-a', state: 'closed', member_id: 'member-b', reason: 'lock', session: 6 });
+  assert.strictEqual(b.G.header(), '');
+  b.frame({ panel_id: 'panel-a', state: 'open', member_id: 'member-b', grant: 'g-two' });
   b.frame({ panel_id: 'panel-a', state: 'closed', member_id: 'member-b', reason: 'lock' });
   assert.strictEqual(b.G.header(), ''); assert.strictEqual(b.G.member(), ''); assert(!b.G.live());
   assert.strictEqual(b.events[2].detail.closed, true);
@@ -107,6 +124,8 @@ function grantChecks(src) {
   assert.strictEqual(b.G.header(), '', 'a frame without a grant carries none');
 }
 check('B: the grant is held in memory only, replaced for another member, gone on close; storage is never touched', () => grantChecks(grantSrc));
+red('B: a late close for another session dropping the new grant', () => grantChecks(plant(grantSrc,
+  "if (d.state === 'closed' && d.session != null && st.session != null && String(d.session) !== st.session) return;", '')));
 red('B: a grant kept after the session closed', () => grantChecks(plant(grantSrc, "            st.grant = ''; st.member = '';", '')));
 red('B: a grant written to localStorage', () => grantChecks(plant(grantSrc, 'st.grant = d.grant; st.member = String(d.member_id);',
   "st.grant = d.grant; st.member = String(d.member_id); window.localStorage.setItem('g', d.grant);")));
@@ -260,5 +279,39 @@ async function padChecks(text) {
   red('E: the people mapping without the flag channel (flag off would land on Contacts)', () => textChecks(plant(HOME, "(dom==='people'&&sp.get('screens')==='1')", "(dom==='people')")));
   red('E: no people mapping at all', () => textChecks(plant(HOME, "(dom==='people'&&sp.get('screens')==='1')", "(false)")));
   red('E: the grant written to storage', () => textChecks(plant(HOME, "function vgKey(){", "function vgStore(g){localStorage.setItem('vgrant',g);}\n  function vgKey(){")));
+  // ── Part F: a late Contacts answer after a session change paints nothing ──
+  const contactsChecks = async (t) => {
+    const fn = extractFn(t, 'wireContacts');
+    const mk = (id) => { const a = {}; return { id, innerHTML: '', onclick: null, classList: (() => { const c = new Set(); return { add: (x) => c.add(x), remove: (x) => c.delete(x), contains: (x) => c.has(x) }; })(),
+      setAttribute: (k, v) => { a[k] = String(v); }, getAttribute: (k) => (k in a ? a[k] : null), querySelector: () => null, querySelectorAll: () => [] }; };
+    const els = { ctGrid: mk('ctGrid'), ctDetail: mk('ctDetail'), ctAZ: mk('ctAZ'), ctRels: mk('ctRels') };
+    const pending = {};
+    let key = 'K1';
+    const box = { document: { getElementById: (id) => els[id] || null }, esc: (x) => String(x == null ? '' : x), PAVC: ['#000'], _openPerson: null,
+      _cur: 'person', sessKey: () => key, sessLive: (k0) => k0 === key, toast() {}, actFail() {}, estConfirm() {}, editContact() {}, String, Object,
+      encodeURIComponent, errHtml: () => '', apiJson: (m, url) => new Promise((res) => { pending[url] = res; }) };
+    vm.createContext(box); vm.runInContext(fn + '\nwireContacts();', box);
+    pending['/api/people/']({ people: [{ id: 'p1', name: 'Ann' }] });
+    await new Promise((r) => setImmediate(r));
+    const tile = { getAttribute: () => '0' };
+    els.ctGrid.onclick({ target: { closest: (sel) => (sel === '.cttile' ? tile : null) } });
+    els.ctRels.innerHTML = 'Loading';
+    key = 'K2';                                                       // the grant closed / another member signed in
+    pending['/api/people/p1/relationships']({ relationships: { friend: [{ person_id: 'p9', name: 'Previous member link', rel_id: 'r1' }] } });
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(els.ctRels.innerHTML, 'Loading', 'a late links answer after a session change paints nothing');
+    // control inside: the same answer for the SAME session paints
+    key = 'K1';
+    els.ctGrid.onclick({ target: { closest: (sel) => (sel === '.cttile' ? tile : null) } });
+    pending['/api/people/p1/relationships']({ relationships: { friend: [{ person_id: 'p9', name: 'Link', rel_id: 'r1' }] } });
+    await new Promise((r) => setImmediate(r));
+    assert(/Link/.test(els.ctRels.innerHTML), 'same session: the links paint');
+  };
+  await contactsChecks(HOME); n++; console.log('ok  F: a late Contacts links answer after a session change paints nothing (same session paints)');
+  threw = false;
+  try { await contactsChecks(plant(HOME, "          if(!stillShown())return;\n", '')); } catch (_e) { threw = true; }
+  assert(threw, 'negative control stayed green: F guard removed'); n++; console.log('ok  control: F: the links read without the session-and-selection guard');
+  const listGuard = /apiJson\('GET','\/api\/lists\/'\+sel\.list_type\+'\/'\+sel\.id\+'\/items'\)\.then\(function\(d\)\{if\(_cur!=='list'\|\|_lst\.sel!==sel\.id\|\|!sessLive\(s0\)\)return;/;
+  check('F: the list items read is session-guarded too', () => assert(listGuard.test(HOME)));
   console.log(n + ' checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });

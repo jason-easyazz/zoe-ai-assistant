@@ -1275,7 +1275,20 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
                     if (msg.type === 'voice_session' || msg.type === 'voice_card' || msg.type === 'voice_screen') {
                         const _vsd = msg.data || {};
                         const _vsPanel = String(_vsd.panel_id || '').trim();
-                        if (_vsPanel && panelMatches(_vsPanel)) {
+                        // ZOE_VOICE_SESSION_SCREENS tags each voice_session frame with its session's id (`session`): a `closed` for a
+                        // session this page is not showing (an older one, arriving late) is dropped, so it can never take down the newer
+                        // session. Untagged frames (flag off) pass exactly as before.
+                        let _vsStale = false;
+                        if (msg.type === 'voice_session' && _vsd.session != null && _vsPanel && panelMatches(_vsPanel)) {
+                            const _sess = String(_vsd.session);
+                            if (_vsd.state === 'closed') {
+                                if (state.voiceSessionId != null && state.voiceSessionId !== _sess) _vsStale = true;
+                                else state.voiceSessionId = null;
+                            } else if (_vsd.state === 'open' || _vsd.state === 'renewed') {
+                                state.voiceSessionId = _sess;
+                            }
+                        }
+                        if (!_vsStale && _vsPanel && panelMatches(_vsPanel)) {
                             try {
                                 window.dispatchEvent(new CustomEvent(
                                     msg.type === 'voice_session' ? 'zoe:voice-session'

@@ -58,8 +58,14 @@ when he tapped Contacts, with no PIN pad in sight. Builds on [the voice-verified
   Contacts ONLY when the navigation carries `screens=1`, which the server adds only with the flag on
   (`voice_tts._screens_nav_param`, also on the Skybridge `people` navigate): the page's flag channel. Flag off = no param =
   Home, as main.
-- **Expiry always reaches the panel.** Whoever notices a session past its TTL (a turn, a grant read, a scan of every panel,
-  the timer) closes it in `_expire`, which also sends the panel its `closed` frame: exactly one per session.
+- **Expiry always reaches the panel, in order (flag on only).** Whoever notices a session past its TTL (a grant read, a scan
+  of every panel, a status read, the timer) closes it in `_expire`, which puts its `closed` frame in that panel's outbox at
+  once; every later frame queues behind it and one sender drains it (`_drain`), so an old close never lands after a new
+  open. A turn that notices it sends the close itself, before its own open. Each frame carries `session` (the session's
+  own id, not the grant), and the executor and the grant holder drop a `closed` for a session the page is not showing.
+  Flag off: `_expire`, the timer and the frames are main's (no outbox, no `session` field).
+- **Late answers.** Every read the grant newly authorises paints only for the session it started under: Contacts links and
+  linked-person opens also check the contact is still the one shown; list items check the session too.
 - **Logs.** A refused grant logs a closed reason code only (`VOICE_SESSION event=grant_refused reason=<code>`): never the
   member, the panel, the grant or a score.
 

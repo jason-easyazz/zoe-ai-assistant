@@ -3774,8 +3774,8 @@
   function paintListBody(){
     var sel=_lst.lists.filter(function(l){return l.id===_lst.sel;})[0];
     var items=document.getElementById('lstItems'),meta=document.getElementById('lstMeta');
-    if(!sel||!items)return;
-    apiJson('GET','/api/lists/'+sel.list_type+'/'+sel.id+'/items').then(function(d){if(_cur!=='list'||_lst.sel!==sel.id)return;
+    if(!sel||!items)return;var s0=sessKey();
+    apiJson('GET','/api/lists/'+sel.list_type+'/'+sel.id+'/items').then(function(d){if(_cur!=='list'||_lst.sel!==sel.id||!sessLive(s0))return;
       var its=d.items||[],done=its.filter(function(i){return i.completed;}).length;
       if(meta)meta.textContent=sel.name||sel.list_type;
       var cnt=document.getElementById('lstCount');
@@ -3797,7 +3797,7 @@
         row.classList.toggle('done',now);row.setAttribute('data-done',now?1:0);row.querySelector('.bx').innerHTML=now?CHK:'';
         apiJson('PUT',base+iid,{completed:now?1:0})
           .catch(function(e2){row.classList.toggle('done');row.setAttribute('data-done',now?0:1);row.querySelector('.bx').innerHTML=now?'':CHK;if(String(e2&&e2.message)==='auth'){toast('Sign in to change lists');if(window.ZoeVoiceGrant&&window.ZoeVoiceGrant.live())askSignIn('Sign in to change lists');}});};
-    }).catch(function(e){if(_cur==='list')items.innerHTML='<div class="lderr">'+errHtml('list',e)+'</div>';});
+    }).catch(function(e){if(_cur==='list'&&sessLive(s0))items.innerHTML='<div class="lderr">'+errHtml('list',e)+'</div>';});
   }
 
   // ---- Timers: live countdowns + cancel (server-authoritative) ----
@@ -3867,11 +3867,15 @@
         det.innerHTML='<div class="ctcard"><div class="cthead"><div class="pav" style="background:'+PAVC[(idx||0)%PAVC.length]+'">'+esc((pn.name||'?').charAt(0).toUpperCase())+'</div><div><h2>'+esc(pn.name||'')+'</h2>'+(pn.relationship?'<div class="ctrel">'+esc(pn.relationship)+'</div>':'')+'</div></div>'+rows
           +'<div class="ctfam"><div class="cl" style="margin:14px 0 8px">Family &amp; links</div><div class="ctchips" id="ctRels"><span style="color:var(--ink-faint);font-size:16px">Loading…</span></div></div>'
           +'<div class="ctacts"><button data-x="link">＋ Link person</button><button data-x="edit">Edit</button><button class="del" data-x="del">Delete</button><button data-x="close">Close</button></div></div>';
-        det.classList.add('on');
+        det.classList.add('on');det.setAttribute('data-pid',String(pn.id||''));
+        // A late answer paints only for the SAME session and the contact still on screen (a closed voice grant or another member's
+        // sign-in in between must never receive the previous member's links).
+        var c0=sessKey();function stillShown(){return _cur==='person'&&sessLive(c0)&&det.classList.contains('on')&&det.getAttribute('data-pid')===String(pn.id||'');}
         // Linked people: the person_relationships graph (spouse/parent/child/…).
         // A "sub-contact" (a friend's kid) is a partial contact created by name
         // and linked here — it's a real person row, so search finds it too.
         apiJson('GET','/api/people/'+encodeURIComponent(pn.id)+'/relationships').then(function(rd){
+          if(!stillShown())return;
           var host=document.getElementById('ctRels');if(!host)return;
           // Response is grouped by circle: {love:[…],family:[…],friend:[…],work:[…]}
           var g=(rd&&rd.relationships)||{},rels=[];
@@ -3886,9 +3890,9 @@
                 .then(function(){openContact(pn,idx);}).catch(function(){toast('Couldn’t unlink');});});return;}
             var oid=chip.getAttribute('data-oid');var other=ps.filter(function(x){return String(x.id)===oid;})[0];
             if(other)openContact(other,ps.indexOf(other));
-            else apiJson('GET','/api/people/'+encodeURIComponent(oid)).then(function(pp){openContact(pp.person||pp,0);}).catch(function(){actFail('Couldn’t open that person');});
+            else apiJson('GET','/api/people/'+encodeURIComponent(oid)).then(function(pp){if(stillShown())openContact(pp.person||pp,0);}).catch(function(){actFail('Couldn’t open that person');});
           };
-        }).catch(function(){var host=document.getElementById('ctRels');if(host)host.innerHTML='<span class="lderr">Couldn’t load links.</span>';});
+        }).catch(function(){if(!stillShown())return;var host=document.getElementById('ctRels');if(host)host.innerHTML='<span class="lderr">Couldn’t load links.</span>';});
         det.onclick=function(ev){if(ev.target===det||ev.target.closest('[data-x="close"]'))det.classList.remove('on');
           if(ev.target.closest('[data-x="del"]')){det.classList.remove('on');estConfirm('Delete '+(pn.name||'this contact')+'?',function(){
             apiJson('DELETE','/api/people/'+encodeURIComponent(pn.id)).then(function(){wireContacts();}).catch(function(){toast('Couldn’t delete');});});}
@@ -3897,7 +3901,7 @@
       }
       if(want){var wi=-1;ps.forEach(function(x,i){if(String(x.id)===want.id)wi=i;});
         if(wi>=0)openContact(ps[wi],wi);
-        else apiJson('GET','/api/people/'+encodeURIComponent(want.id)).then(function(pp){if(_cur==='person')openContact(pp.person||pp,0);}).catch(function(){});}   // not in the list: the grid stays, as before
+        else apiJson('GET','/api/people/'+encodeURIComponent(want.id)).then(function(pp){if(_cur==='person'&&sessLive(s0))openContact(pp.person||pp,0);}).catch(function(){});}   // not in the list: the grid stays, as before
       grid.onclick=function(e){var t=e.target.closest('.cttile');if(!t)return;var i=+t.getAttribute('data-i');var pn=ps[i];if(pn)openContact(pn,i);};
       // "＋ Link person": link an existing contact OR create a new (sub-)contact
       // by name — create_partial makes the person row + the typed edge in one call.

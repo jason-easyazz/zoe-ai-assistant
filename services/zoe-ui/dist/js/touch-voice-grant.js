@@ -14,7 +14,7 @@
 (function () {
     'use strict';
     if (window.ZoeVoiceGrant) return;
-    var st = { grant: '', member: '' };
+    var st = { grant: '', member: '', session: null };
 
     function announce(prevMember, closed) {
         try {
@@ -26,6 +26,9 @@
 
     function onSession(d) {
         d = d || {};
+        // A `closed` tagged with ANOTHER session's id than the one this grant belongs to is a late frame: ignore it.
+        if (d.state === 'closed' && d.session != null && st.session != null && String(d.session) !== st.session) return;
+        st.session = (d.state === 'open' || d.state === 'renewed') && d.session != null ? String(d.session) : null;
         var prevGrant = st.grant, prevMember = st.member;
         if ((d.state === 'open' || d.state === 'renewed') && typeof d.grant === 'string' && d.grant && d.member_id) {
             st.grant = d.grant; st.member = String(d.member_id);
