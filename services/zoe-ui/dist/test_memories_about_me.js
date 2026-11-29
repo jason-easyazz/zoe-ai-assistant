@@ -106,7 +106,13 @@ function makeEnv(opts = {}) {
             view.groups[1].items[0].text = 'You like oat milk';
             return opts.correctStatus ? reply(opts.correctStatus, { detail: 'I couldn’t change that one.' }) : reply(200, { corrected: true });
         }
-        if (/\/forget$/.test(url)) return reply(200, { forgotten: true });
+        if (/\/forget$/.test(url)) {
+            // the real forget takes the row AND its earlier versions: the server's next view lists neither
+            const gone = decodeURIComponent(url.split('/')[4]);
+            view.groups.forEach((g) => { if (g.items) g.items = g.items.filter((it) => it.id !== gone); });
+            if (gone === 'row/1') view.let_go = view.let_go.filter((r) => r.id !== 'old-1');
+            return reply(200, { forgotten: true });
+        }
         return reply(404, { detail: 'not found' });
     };
     const listeners = [];
@@ -267,6 +273,18 @@ async function check(label, fn) {
         assert.strictEqual(p.length, 1);
         assert.strictEqual(p[0].url, '/api/memories/mine/row%2F1/forget');
         assert(!e.ids.aboutMe.textContent.includes('dark roast'), 'row removed');
+    });
+
+    await check('after a forget the view is read again, so an earlier version already on screen goes too', async () => {
+        const e = makeEnv({ hash: '#about-me' });
+        await e.Z.init(e.doc);
+        assert(e.ids.aboutMe.textContent.includes('You like milky tea'), 'the earlier version is on screen before the forget');
+        await byText(e.ids.aboutMe, 'Forget')[0].click();
+        await byText(e.ids.aboutMe, 'Yes, forget it')[0].click();
+        const i = e.calls.findIndex(c => c.method === 'POST');
+        assert(e.calls.slice(i + 1).some(c => c.method === 'GET' && c.url === '/api/memories/mine'), 'the view is re-read');
+        assert(!e.ids.aboutMe.textContent.includes('You like milky tea'), 'the superseded row left the screen');
+        assert(e.ids.aboutMe.textContent.includes('You walk at six'), 'an unrelated let-go row stays');
     });
 
     await check('Keep it sends nothing and closes the question', async () => {

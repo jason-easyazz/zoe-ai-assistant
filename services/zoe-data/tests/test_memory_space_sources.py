@@ -473,10 +473,10 @@ def _break_listing(svc, monkeypatch, how):
     elif how == "version_read_fails":
         real = svc.get
 
-        async def flaky(mid):
+        async def flaky(mid, **kw):
             if str(mid).startswith("demo-ver-"):
                 raise memory_service.MemoryServiceError("store down")
-            return await real(mid)
+            return await real(mid, **kw)
         monkeypatch.setattr(svc, "get", flaky)
     else:
         monkeypatch.setattr(memory_space, "CHAIN_WALK_LIMIT", 2)
@@ -532,3 +532,77 @@ def test_a_guardians_forget_on_an_incomplete_history_changes_nothing(svc, monkey
         run(memory_space.guardian_forget(ME, head, actor="demo_bar_admin0001", svc=svc))
     assert calls == []
     assert _status(svc, head) == "approved" and [_status(svc, v) for v in ids] == ["superseded"] * 3
+
+
+def _spy_changes(svc, monkeypatch):
+    import os_shadow
+    import provenance_answers as pa
+
+    calls = []
+
+    async def spy(*_a, **_k):
+        calls.append("change")
+        return 0
+    monkeypatch.setattr(os_shadow, "forget_for_erase", spy)
+    monkeypatch.setattr(pa, "_erase_words", spy)
+    real_review = svc.review
+
+    async def review_spy(*a, **k):
+        calls.append("review")
+        return await real_review(*a, **k)
+    monkeypatch.setattr(svc, "review", review_spy)
+    return calls
+
+
+def test_a_failed_strict_version_read_mid_walk_changes_nothing_and_is_the_plain_503(svc, monkeypatch):
+    """An earlier version reachable ONLY by its id (``supersedes_id``; no back link the retired listing would find) whose read
+    FAILS in the store: the walk's strict read raises, so the forget answers the plain 503 and nothing changed. A plain ``get``
+    would answer None for the failure and the forget would go on and say "forgotten" while that version stayed.
+    Control run: ``strict=True`` dropped from the ``svc.get`` in ``memory_space._walk`` -> red (200, the version stayed
+    superseded)."""
+    from routers import memories
+
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _clone(svc, head, "demo-only-by-id", status="superseded", superseded_by_id="")
+    _set_meta(svc, head, supersedes_id="demo-only-by-id")
+    real_sync = svc._get_sync
+
+    def failing(mid):
+        if mid == "demo-only-by-id":
+            raise RuntimeError("store down")
+        return real_sync(mid)
+    monkeypatch.setattr(svc, "_get_sync", failing)
+    calls = _spy_changes(svc, monkeypatch)
+    r = as_member().post(f"/api/memories/mine/{head}/forget", headers=H)
+    assert r.status_code == 503 and r.json()["detail"] == memories.CHAIN_UNREAD_DETAIL
+    assert calls == []
+    assert _status(svc, head) == "approved" and _status(svc, "demo-only-by-id") == "superseded"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_twins_own_earlier_versions_are_all_forgotten(svc, monkeypatch, forget):
+    """A twin of the row (one utterance left two) that has its OWN history: an earlier version linked both ways, one reachable
+    only by the twin's ``supersedes_id``, and an archived duplicate of the twin. Every one is rejected, in both paths.
+    Control run: the ``await _walk(user_id, found, ...)`` call in ``memory_space.history_of`` removed -> red for both
+    forgetters (the twin's versions stayed superseded / archived while the forget answered "forgotten")."""
+    import provenance_answers as pa
+
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _clone(svc, head, "demo-twin", supersedes_id="demo-twin-v1")
+    _clone(svc, head, "demo-twin-v0", status="superseded", superseded_by_id="demo-twin-v1")
+    _clone(svc, head, "demo-twin-v1", status="superseded", superseded_by_id="demo-twin", supersedes_id="demo-twin-v0")
+    _clone(svc, head, "demo-twin-v-only-by-id", status="superseded", superseded_by_id="")
+    _set_meta(svc, "demo-twin-v0", supersedes_id="demo-twin-v-only-by-id")
+    _clone(svc, head, "demo-twin-dup", status="archived", duplicate_of="demo-twin")
+    _clone(svc, head, "demo-unrelated", status="superseded", superseded_by_id="demo-elsewhere")
+
+    async def twins(_uid, ref, svc=None, **_kw):
+        return [await svc.get("demo-twin")] if ref.id == head else []
+    monkeypatch.setattr(pa, "twins_of", twins)
+    assert run(forget(svc, head)) == "forgotten"
+    took = [head, "demo-twin", "demo-twin-v0", "demo-twin-v1", "demo-twin-v-only-by-id", "demo-twin-dup"]
+    assert [_status(svc, r) for r in took] == ["rejected"] * len(took)
+    assert _status(svc, "demo-unrelated") == "superseded", "an unrelated row is never taken"
