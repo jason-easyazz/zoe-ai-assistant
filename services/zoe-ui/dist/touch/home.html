@@ -4941,13 +4941,18 @@
   // identically; voice-pushed server actions are handled by touch-ui-executor.js.
   var DOMAIN_SCREEN={smart_home:'rooms',calendar:'day',lists:'list',weather:'weather',music:'music',reminders:'reminder',timers:'timer',chat:'ask'};
   // A private lists / calendar read opens the hand-built screen (list / day), never the generic overlay card. The screen paints from THIS
-  // panel's own signed-in session, so it is opened only when that session's member IS the verified speaker; a guest panel, a different
-  // member, or a missing screen declines and the overlay card (session-bound, with a lifetime) shows as before. The card names no list id.
+  // page's own session, so this only navigates (and selects a list the screen already shows): it is opened when (a) the page's signed-in
+  // member IS the verified speaker, or (b) a LISTS card says the list is household (visibility 'family': the fridge rule, which the lists
+  // API shows to a guest/kiosk page session too) and the page has a session. A personal list on a kiosk, and calendar on a kiosk (the guest
+  // day screen has only household/busy events, never the member's own), keep the overlay card (session-bound, with a lifetime).
   window.__zoeVoiceCardScreen=function(d){
     if(!d||!d.private||(d.kind!=='lists'&&d.kind!=='calendar'))return false;
     var dest=DOMAIN_SCREEN[d.kind],m=sessionMember();
-    if(!dest||!(FULL[dest]||CARD[dest])||!m||!d.member_id)return false;
-    if(String(m.user_id||'').toLowerCase()!==String(d.member_id).toLowerCase())return false;
+    if(!dest||!(FULL[dest]||CARD[dest])||!d.member_id)return false;
+    var mine=!!m&&String(m.user_id||'').toLowerCase()===String(d.member_id).toLowerCase();
+    var house=d.kind==='lists'&&d.household===true&&!!sid();
+    if(!mine&&!house)return false;
+    if(d.kind==='lists'&&d.list_id)_lst.sel=String(d.list_id);   // the list the card is about; the screen revalidates it against what it loads
     show(dest);return true;};
   // The typed "Ask Zoe" bar is a DESKTOP-BROWSER fallback only (voice needs the panel's own daemon). On the kiosk the field is never
   // built: the wall panel has no keyboard, so its page holds no text field at all - a failed voice pull says so instead.

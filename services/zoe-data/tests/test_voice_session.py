@@ -286,6 +286,30 @@ def test_card_from_a_skybridge_read_carries_the_real_rows():
     assert voice_cards.spoken_calendar(CAL_RESULT) == "You have 2 events today: Dentist at 9 AM and Dinner at 6:30 PM."
 
 
+def _list_result(list_id, visibility):
+    return {"handled": True, "cards": [{"card_type": "generic", "content": {
+        "source": "list_show", "list_id": list_id, "list_name": "Groceries", "list_type": "shopping",
+        "lists": [{"id": "l-house", "visibility": "family", "name": "Groceries"},
+                  {"id": "l-mine", "visibility": "personal", "name": "Mine"}],
+        "items": [{"text": "Eggs", "completed": False}]}}]}
+
+
+def test_lists_card_names_the_list_and_whether_it_is_household():
+    """Negative control: drop `frame.update(_list_identity(content))` in voice_cards.from_skybridge -> no list_id/household."""
+    house = voice_cards.from_skybridge(PANEL_ID, "casey", _list_result("l-house", "family"))
+    mine = voice_cards.from_skybridge(PANEL_ID, "casey", _list_result("l-mine", "personal"))
+    assert (house["list_id"], house["household"]) == ("l-house", True)
+    assert (mine["list_id"], mine["household"]) == ("l-mine", False)      # control: a personal list is never household
+    over = voice_cards.from_skybridge(PANEL_ID, "casey", _list_result("lists-overview", "family"))
+    assert (over["list_id"], over["household"]) == ("", False)            # an overview names no list
+    unknown = voice_cards.from_skybridge(PANEL_ID, "casey", _list_result("l-gone", "family"))
+    assert unknown["household"] is False                                  # not in the catalog -> not claimed household
+    # nothing but ids and a boolean was added: same words and rows as before
+    assert [i["text"] for i in house["items"]] == ["Eggs"] and house["subtitle"] == "Groceries"
+    assert set(house) - {"list_id", "household"} == set(voice_cards.from_skybridge(PANEL_ID, "casey", CAL_RESULT))
+    assert "list_id" not in voice_cards.from_skybridge(PANEL_ID, "casey", CAL_RESULT)    # calendar frames are unchanged
+
+
 def test_the_locked_card_has_no_member_and_no_rows(monkeypatch):
     monkeypatch.setenv("ZOE_SPEAKER_MODEL", "resnet34")
     card = voice_cards.locked(PANEL_ID)

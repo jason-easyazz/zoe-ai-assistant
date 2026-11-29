@@ -224,10 +224,11 @@ function bootHook(over) {
     window: {}, shown,
     DOMAIN_SCREEN: { calendar: 'day', lists: 'list' }, FULL: { day: {}, list: {} }, CARD: {},
     sessionMember: () => ({ user_id: 'Casey', role: 'user' }),
+    sid: () => 'page-session', _lst: { sel: null },
     show: (id) => shown.push(id),
   }, over || {});
   new Function(...Object.keys(env), m[0])(...Object.values(env));
-  return { hook: env.window.__zoeVoiceCardScreen, shown };
+  return { hook: env.window.__zoeVoiceCardScreen, shown, lst: env._lst };
 }
 
 { // C1: a private lists card opens the list screen and draws NO overlay (control: drop the hook call in onCard).
@@ -249,7 +250,7 @@ function bootHook(over) {
 { // C4: fallbacks keep today's card: no hook (not home.html), screen missing, guest panel, a different signed-in member.
   const s0 = bootVs(); openSession(s0); s0.fire('zoe:voice-card', privCard('lists'));
   assert(s0.byId('zvs-card'), 'no page hook -> the card');
-  for (const over of [{ FULL: {} }, { sessionMember: () => null }, { sessionMember: () => ({ user_id: 'dana' }) }]) {
+  for (const over of [{ FULL: {} }, { sessionMember: () => null }, { sessionMember: () => ({ user_id: 'dana' }) }]) {   // none of these cards is household
     const s = bootVs(); const h = bootHook(over); s.window.__zoeVoiceCardScreen = h.hook;
     openSession(s); s.fire('zoe:voice-card', privCard('lists'));
     assert.deepStrictEqual(h.shown, []); assert(s.byId('zvs-card'), 'declined -> the overlay card, as before');
@@ -287,6 +288,38 @@ function bootHook(over) {
   s.fire('zoe:voice-card', Object.assign(privCard('reminders'), { member_id: 'dana' }));
   s.fire('zoe:voice-session', { panel_id: P2, state: 'closed', member_id: 'dana' });
   assert.strictEqual(s.byId('zvs-card'), null, 'session close clears private rows');
+}
+
+{ // C10: KIOSK (guest page session) + a HOUSEHOLD list: opens the list screen, selects that list, no overlay.
+  // Control: drop `house` from the `!mine&&!house` test in home.html -> the card is drawn.
+  const s = bootVs(); const h = bootHook({ sessionMember: () => null }); s.window.__zoeVoiceCardScreen = h.hook;
+  openSession(s); s.fire('zoe:voice-card', Object.assign(privCard('lists'), { list_id: 'l-house', household: true }));
+  assert.deepStrictEqual(h.shown, ['list']); assert.strictEqual(h.lst.sel, 'l-house', 'lands on that list');
+  assert.strictEqual(s.byId('zvs-card'), null);
+}
+{ // C11: KIOSK + a PERSONAL list: the card (with its lifetime), nothing selected or opened.
+  const s = bootVs(); const h = bootHook({ sessionMember: () => null }); s.window.__zoeVoiceCardScreen = h.hook;
+  openSession(s); s.fire('zoe:voice-card', Object.assign(privCard('lists'), { list_id: 'l-mine', household: false }));
+  assert.deepStrictEqual(h.shown, []); assert.strictEqual(h.lst.sel, null); assert(s.byId('zvs-card'));
+  s.clock.advance(45001); assert.strictEqual(s.byId('zvs-card'), null, 'and it expires');
+  // a card with no household field (an older server) is treated as personal
+  const s2 = bootVs(); const h2 = bootHook({ sessionMember: () => null }); s2.window.__zoeVoiceCardScreen = h2.hook;
+  openSession(s2); s2.fire('zoe:voice-card', privCard('lists')); assert.deepStrictEqual(h2.shown, []); assert(s2.byId('zvs-card'));
+}
+{ // C12: KIOSK + calendar: always the card (the guest day screen would not show the member's own events), even if marked household.
+  const s = bootVs(); const h = bootHook({ sessionMember: () => null }); s.window.__zoeVoiceCardScreen = h.hook;
+  openSession(s); s.fire('zoe:voice-card', Object.assign(privCard('calendar'), { household: true }));
+  assert.deepStrictEqual(h.shown, []); assert(s.byId('zvs-card'));
+}
+{ // C13: household card but the page has NO session at all: the card (the screen would only ask to sign in).
+  const s = bootVs(); const h = bootHook({ sessionMember: () => null, sid: () => '' }); s.window.__zoeVoiceCardScreen = h.hook;
+  openSession(s); s.fire('zoe:voice-card', Object.assign(privCard('lists'), { list_id: 'l-house', household: true }));
+  assert.deepStrictEqual(h.shown, []); assert(s.byId('zvs-card'));
+}
+{ // C14: MEMBER page (as before): a personal list opens the screen and selects it.
+  const s = bootVs(); const h = bootHook(); s.window.__zoeVoiceCardScreen = h.hook;
+  openSession(s); s.fire('zoe:voice-card', Object.assign(privCard('lists'), { list_id: 'l-mine', household: false }));
+  assert.deepStrictEqual(h.shown, ['list']); assert.strictEqual(h.lst.sel, 'l-mine'); assert.strictEqual(s.byId('zvs-card'), null);
 }
 
 // The estate loads the script, before the executor that relays to it.
