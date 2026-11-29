@@ -348,3 +348,100 @@ def test_the_contacts_branch_opens_the_screen_after_speaking():
     branch = src[i:i + 3000]
     a, b = branch.index("await _answer_from_tier("), branch.index("await _open_contacts_screen(panel_id, text")
     assert a < b < branch.index("return _people_out")
+
+
+# -- 6. review round 1 --------------------------------------------------------------------------------------------------
+
+async def _settle():
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+def _closed(sent, panel):
+    return [f for f in sent if f[0] == panel and f[1] == "voice_session" and f[2].get("state") == "closed"]
+
+
+async def test_a_read_after_the_ttl_still_tells_the_panel_exactly_once(monkeypatch, _env):
+    """A grant read that lands after the TTL (before the TTL+250 ms timer) must still send the panel its ``closed`` frame, so the
+    page drops the grant and the private screen; the timer firing afterwards sends nothing more.
+    Control: revert ``_expire`` to plain ``return _close(panel_id, "timeout")`` and no closed frame is sent (the read discarded it)."""
+    sent = []
+
+    async def _send(panel_id, event_type, data):
+        sent.append((panel_id, event_type, dict(data)))
+        return 1
+
+    async def _name(member_id):
+        return "Someone"
+
+    monkeypatch.setattr(vs, "display_name", _name)
+    d = _open("member-a")
+    monkeypatch.setattr(vs, "send_to_panel", _send)
+    await vs.publish(d.events)
+    g = [f[2]["grant"] for f in sent if f[2].get("grant")][0]
+    gen = vs._SESSIONS[PANEL_A].generation
+    _env["now"][0] += 121
+    assert (await voice_grant.upgrade(_Req(g), {"user_id": "guest", "role": "guest"}))["user_id"] == "guest"
+    await _settle()
+    assert len(_closed(sent, PANEL_A)) == 1 and _closed(sent, PANEL_A)[0][2]["reason"] == "timeout"
+    assert "grant" not in _closed(sent, PANEL_A)[0][2]
+    vs._on_timer(PANEL_A, gen)                                               # the late timer: nothing to close, nothing sent
+    await vs.publish([vs._expire(PANEL_A, _env["now"][0])])
+    await _settle()
+    assert len(_closed(sent, PANEL_A)) == 1, "exactly one closed frame per session"
+
+
+async def test_a_scan_that_expires_another_panels_session_tells_that_panel(monkeypatch, _env):
+    """A grant check on panel B scans every session; when it expires panel A's, panel A gets its ``closed`` frame.
+    Control: the same scan with panel A's session still inside its TTL sends panel A nothing."""
+    sent = []
+
+    async def _send(panel_id, event_type, data):
+        sent.append((panel_id, event_type, dict(data)))
+        return 1
+
+    async def _name(member_id):
+        return "Someone"
+
+    monkeypatch.setattr(vs, "display_name", _name)
+    monkeypatch.setattr(vs, "send_to_panel", _send)
+    await vs.publish(_open("member-a", PANEL_A).events)
+    _env["now"][0] += 60
+    await vs.publish(_open("member-b", PANEL_B).events)
+    g_b = [f[2]["grant"] for f in sent if f[0] == PANEL_B and f[2].get("grant")][0]
+    _env["at"]["panel"] = PANEL_B
+    assert vs.member_for_grant(g_b) == (PANEL_B, "member-b")                 # control: A still open, nothing sent to A
+    await _settle()
+    assert _closed(sent, PANEL_A) == []
+    _env["now"][0] += 61                                                     # A is 121 s old, B 61 s
+    assert (await voice_grant.upgrade(_Req(g_b), {"user_id": "guest", "role": "guest"}))["user_id"] == "member-b"
+    await _settle()
+    assert len(_closed(sent, PANEL_A)) == 1 and _closed(sent, PANEL_B) == []
+
+
+async def test_a_refusal_logs_a_reason_code_only(monkeypatch, caplog, _env):
+    """Control: the refusal IS logged (a reason code); reverting ``_refused`` to log member / panel puts them in the line."""
+    import logging
+
+    g = await _grant(monkeypatch, "member-a")
+    _env["at"]["panel"] = PANEL_B
+    with caplog.at_level(logging.INFO, logger="zoe.voice_session"):
+        assert (await voice_grant.upgrade(_Req(g), {"user_id": "guest", "role": "guest"}))["user_id"] == "guest"
+    lines = [r.getMessage() for r in caplog.records if "grant_refused" in r.getMessage()]
+    assert lines and "reason=not_this_panel" in lines[0]
+    for secret in ("member-a", PANEL_A, PANEL_B, g):
+        assert secret not in lines[0]
+
+
+def test_the_people_navigation_carries_the_flag_channel_only_when_on(monkeypatch):
+    """Flag off: no ``screens=1``, so the page lands on Home for ?domain=people exactly as main. Control: flag on adds it."""
+    import inspect
+
+    import routers.voice_tts as v
+
+    monkeypatch.setenv("ZOE_VOICE_SESSION_SCREENS", "0")
+    assert v._screens_nav_param("people") == ""
+    monkeypatch.setenv("ZOE_VOICE_SESSION_SCREENS", "1")                     # control
+    assert v._screens_nav_param("people") == "screens=1"
+    assert v._screens_nav_param("calendar") == ""                            # only the people navigation carries it
+    assert "_screens_nav_param(domain)" in inspect.getsource(v._broadcast_skybridge_ui)

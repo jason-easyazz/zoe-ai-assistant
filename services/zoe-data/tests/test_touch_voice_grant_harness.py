@@ -25,4 +25,4 @@ def test_touch_voice_grant_node_harness():
     harness = ROOT / "zoe-ui" / "dist" / "test_touch_voice_grant.js"
     proc = subprocess.run([node, str(harness)], capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, f"harness failed:\n{proc.stdout}\n{proc.stderr}"
-    assert "19 checks passed" in proc.stdout
+    assert "21 checks passed" in proc.stdout

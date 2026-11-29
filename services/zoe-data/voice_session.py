@@ -319,9 +319,21 @@ def _expired(s: _Session, now: float) -> bool:
 
 
 def _expire(panel_id: str, now: float) -> Optional[dict]:
+    """Close a session past its TTL AND tell its panel, whoever noticed (a turn, a read, a scan of every panel by a voice grant
+    check, the timer). Exactly one ``closed`` frame per session: the record is popped once (``_close``), and the event is marked
+    ``_published`` when the frame was scheduled here, so ``publish`` never sends it twice. With no running loop (a sync caller)
+    it is not marked and the caller's own ``publish`` sends it."""
     s = _SESSIONS.get(panel_id)
     if s is not None and _expired(s, now):
-        return _close(panel_id, "timeout")
+        ev = _close(panel_id, "timeout")
+        if ev is not None:
+            try:
+                asyncio.get_running_loop()
+                asyncio.ensure_future(publish([dict(ev)]))
+                ev["_published"] = True
+            except RuntimeError:
+                pass
+        return ev
     return None
 
 
@@ -354,12 +366,7 @@ def _on_timer(panel_id: str, generation: int) -> None:
     s = _SESSIONS.get(panel_id)
     if s is None or s.generation != generation:
         return
-    ev = _expire(panel_id, _clock())
-    if ev is not None:
-        try:
-            asyncio.ensure_future(publish([ev]))
-        except Exception:  # pragma: no cover
-            pass
+    _expire(panel_id, _clock())          # publishes the closed frame itself (exactly once per session)
 
 
 def seconds_left(panel_id: str) -> Optional[float]:
@@ -578,8 +585,8 @@ async def _screens_grant(panel_id: str, member_id: str) -> str:
 async def publish(events: list) -> None:
     """Tell each event's panel (``voice_session`` frames: open / renewed / closed). Never raises."""
     for ev in events or []:
-        if not ev:
-            continue
+        if not ev or ev.get("_published"):
+            continue                      # already sent by ``_expire`` (one closed frame per session)
         try:
             data = dict(ev)
             if data.get("state") in {"open", "renewed"}:

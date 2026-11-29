@@ -15,7 +15,7 @@ when he tapped Contacts, with no PIN pad in sight. Builds on [the voice-verified
 
 1. I say something to Zoe, she knows it's me, and then I tap Contacts: I see my contacts. No sign-in.
 2. The same for Lists, Calendar / Day and Reminders, for as long as my voice session lasts (it does not get longer because I tap).
-3. I can look but not change things by tapping in that window. Changing something by tap asks for my PIN.
+3. In that window I can look by tapping. Changing something by tap needs my PIN, except ticking or editing items on a household list, which anyone at the panel can already do (the fridge rule).
 4. When Zoe does ask me to sign in, the PIN pad is right there with my name already picked. I type my PIN and I'm in.
 5. "Show me my contacts" opens the Contacts screen (and reads them, as before). "Who is ..." just answers.
 6. My child, a guest, a friend Zoe knows by voice, or a voice she does not know: tapping still shows "Sign in". Never my things.
@@ -54,8 +54,14 @@ when he tapped Contacts, with no PIN pad in sight. Builds on [the voice-verified
 - **"Show me my contacts".** For the navigation phrases only (`intent_router.is_contacts_navigation`: open / show /
   go to / bring up / take me to my contacts), after the spoken answer the panel gets a `voice_screen` frame
   (`{panel_id, screen: "person"}`) on its own channel and switches screen in-page (a reload would drop the grant); if
-  no socket took it, a `panel_navigate` to `?domain=people` is the fallback. The page also maps the Skybridge `people`
-  domain to Contacts.
+  no socket took it, a `panel_navigate` to `?domain=people&screens=1` is the fallback. The page maps `?domain=people` to
+  Contacts ONLY when the navigation carries `screens=1`, which the server adds only with the flag on
+  (`voice_tts._screens_nav_param`, also on the Skybridge `people` navigate): the page's flag channel. Flag off = no param =
+  Home, as main.
+- **Expiry always reaches the panel.** Whoever notices a session past its TTL (a turn, a grant read, a scan of every panel,
+  the timer) closes it in `_expire`, which also sends the panel its `closed` frame: exactly one per session.
+- **Logs.** A refused grant logs a closed reason code only (`VOICE_SESSION event=grant_refused reason=<code>`): never the
+  member, the panel, the grant or a score.
 
 ## The allowlist (GET only, exact FastAPI route templates)
 
@@ -92,6 +98,6 @@ time: the member no longer counting as an adult, the flag going off.
 
 ## Left for later
 
-Writes by tap inside the window (they still ask for the PIN); other screens (Memories, Timers/Alarms, Settings, Zoe's
+Writes by tap inside the window (they still ask for the PIN, except household list items under the fridge rule, unchanged from main); other screens (Memories, Timers/Alarms, Settings, Zoe's
 work, Music); keeping the grant across a page reload; a crowded-room check (the server still has no signal for a second
 person in the room, the same open problem as the voice cards).

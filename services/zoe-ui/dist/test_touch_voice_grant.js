@@ -11,7 +11,7 @@
  *         private screen for Home; a refused read is a sign-in BUTTON that opens the card with the likely member.
  * Part D  the REAL initAuthCard: with a preselect the PIN pad is up at once with that name picked; without one the names show
  *         and the pad waits for a tap (unchanged).
- * Part E  the page text: the people domain lands on Contacts, a voice_screen frame opens Contacts, the grant script loads.
+ * Part E  the page text: the people domain lands on Contacts only with the server's screens=1 (flag on), a voice_screen frame opens Contacts, the grant script loads.
  * Every part ends with NEGATIVE CONTROLS: the fault is planted into a copy of the source and the same check must go red.
  * Run: node services/zoe-ui/dist/test_touch_voice_grant.js
  */
@@ -228,7 +228,8 @@ async function padChecks(text) {
   const b = authBox(text);
   b.box.window.__showAuthCard();
   await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r));
-  assert(!b.els.auPin.classList.contains('on'), 'with no likely name the pad waits for a name tap (unchanged)');
+  assert(!b.els.auPin.classList.contains('on'), 'with no likely name the pad takes digits only once a name is tapped');
+  assert(b.els.auPin.classList.contains('ready'), 'with no likely name the pad is still SHOWN beside the names');
   assert.strictEqual(b.els.auLead.textContent, 'Pick your name');
 }
 
@@ -237,17 +238,27 @@ async function padChecks(text) {
   let threw = false;
   try { await padChecks(plant(HOME, "if(want&&!_au.sel)", 'if(false)')); } catch (_e) { threw = true; }
   assert(threw, 'negative control stayed green: D preselect removed'); n++; console.log('ok  control: D: the card without the preselect');
+  threw = false;
+  try { await padChecks(plant(HOME, "pin.classList.remove('on','err');pin.classList.add('ready');", "pin.classList.remove('on','err');")); } catch (_e) { threw = true; }
+  assert(threw, 'negative control stayed green: D pad hidden'); n++; console.log('ok  control: D: names with the pad hidden (dimmed) until a tap');
 
   // ── Part E: the page text ──
   const textChecks = (t) => {
-    const i = t.indexOf("var DOMAIN_SCREEN={"); const j = t.indexOf("DOMAIN_SCREEN.people='person';");
-    assert(i > 0 && j > i, 'the people domain must land on Contacts');
+    // The REAL arrival line, run twice: flag on (the server added screens=1) lands on Contacts; flag off (no param) lands on Home, as main.
+    const line = /\n(\s*var dest=\(dom==='people'[^\n]*)/.exec(t);
+    assert(line, 'arrival dest line missing');
+    const dest = (q) => { const sp = new URLSearchParams(q); const box = { sp, dom: sp.get('domain'), DOMAIN_SCREEN: { calendar: 'day' }, FULL: { person: 1, home: 1 } };
+      vm.createContext(box); vm.runInContext(line[1] + '\nthis.out=dest;', box); return box.out; };
+    assert.strictEqual(dest('domain=people&screens=1'), 'person', 'flag on: people lands on Contacts');
+    assert.strictEqual(dest('domain=people'), 'home', 'flag off: people lands on Home, exactly as main');
+    assert.strictEqual(dest('domain=calendar'), 'day', 'other domains unchanged');
     assert(/addEventListener\('zoe:voice-screen',function\(e\)\{var d=e&&e\.detail\|\|\{\};if\(d\.screen==='person'\)show\('person'\);\}\)/.test(t), 'a voice_screen frame opens Contacts');
     assert(/<script src="\/js\/touch-voice-grant\.js\?v=[^"]+"><\/script>/.test(t), 'the grant holder loads');
     assert(!/localStorage\.setItem\([^)]*[Gg]rant/.test(t), 'the grant is never stored');
   };
-  check('E: people lands on Contacts, voice_screen opens it, the grant script loads, the grant is never stored', () => textChecks(HOME));
-  red('E: no people mapping', () => textChecks(plant(HOME, "DOMAIN_SCREEN.people='person';", '')));
+  check('E: people lands on Contacts only with the server\'s screens=1 (flag on), on Home without it; voice_screen opens it, the grant script loads, the grant is never stored', () => textChecks(HOME));
+  red('E: the people mapping without the flag channel (flag off would land on Contacts)', () => textChecks(plant(HOME, "(dom==='people'&&sp.get('screens')==='1')", "(dom==='people')")));
+  red('E: no people mapping at all', () => textChecks(plant(HOME, "(dom==='people'&&sp.get('screens')==='1')", "(false)")));
   red('E: the grant written to storage', () => textChecks(plant(HOME, "function vgKey(){", "function vgStore(g){localStorage.setItem('vgrant',g);}\n  function vgKey(){")));
   console.log(n + ' checks passed');
 })().catch((e) => { console.error(e); process.exit(1); });

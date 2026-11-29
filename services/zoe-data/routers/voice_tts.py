@@ -1669,7 +1669,8 @@ async def _broadcast_skybridge_ui(
     query = quote_plus(str(utterance or "")[:200])
     say = quote_plus(str(skybridge_result.get("spoken_summary") or "")[:300])
     domain = quote_plus(str((skybridge_result.get("intent") or {}).get("domain") or ""))
-    params = "&".join(p for p in (f"heard={query}" if query else "", f"say={say}" if say else "", f"domain={domain}" if domain else "") if p)
+    params = "&".join(p for p in (f"heard={query}" if query else "", f"say={say}" if say else "", f"domain={domain}" if domain else "",
+                                  _screens_nav_param(domain)) if p)
     url = "/touch/home.html" + (f"?{params}" if params else "")
     cards = skybridge_result.get("cards") if isinstance(skybridge_result.get("cards"), list) else []
     summary = str(skybridge_result.get("spoken_summary") or "Showing this in Skybridge.")
@@ -2013,6 +2014,17 @@ async def _broadcast_reminder_ui(
         logger.debug("voice reminder ui enqueue failed (non-fatal): %s", exc)
 
 
+def _screens_nav_param(domain: str) -> str:
+    """The page's flag channel for ``ZOE_VOICE_SESSION_SCREENS``: ``screens=1`` rides on a ``people`` navigation ONLY when the flag
+    is on, and the page maps ``people`` to Contacts only when it sees it (flag off = no param = main: the page lands on Home)."""
+    try:
+        import voice_grant as _vg_p
+
+        return "screens=1" if str(domain or "") == "people" and _vg_p.enabled() else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 async def _open_contacts_screen(panel_id: str, text: str, *, turn_key: Optional[str] = None) -> bool:
     """"Show me my contacts" OPENS the Contacts screen (owner decision 2026-11-29; ``docs/knowledge/voice-unlocks-screens.md``).
 
@@ -2041,7 +2053,7 @@ async def _open_contacts_screen(panel_id: str, text: str, *, turn_key: Optional[
                 user_id="family-admin",
                 panel_id=panel_id,
                 action_type="panel_navigate",
-                payload={"url": "/touch/home.html?domain=people", "label": "Opening contacts", "panel_id": panel_id},
+                payload={"url": "/touch/home.html?domain=people&screens=1", "label": "Opening contacts", "panel_id": panel_id},
                 requested_by="voice",
                 idempotency_key=f"voice_contacts_nav_{panel_id}_{delivery_key}",
             )

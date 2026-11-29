@@ -89,11 +89,13 @@ def _route_template(request: Any) -> str:
 
 
 def _refused(reason: str, panel: str = "", member: str = "") -> None:
+    """One throttled audit line with a CLOSED reason code only: never the member id, the panel id, the grant or a score.
+    (``panel`` / ``member`` are accepted so call sites read plainly, and deliberately not logged.)"""
     try:
         from log_throttle import log_throttled
 
-        log_throttled(logging.getLogger("zoe.voice_session"), logging.INFO, f"voice-grant:{reason}:{panel}",
-                      "VOICE_SESSION event=grant_refused member=%s panel=%s reason=%s", member or "-", panel or "-", reason)
+        log_throttled(logging.getLogger("zoe.voice_session"), logging.INFO, f"voice-grant:{reason}",
+                      "VOICE_SESSION event=grant_refused reason=%s", reason)
     except Exception:  # noqa: BLE001
         pass
 
