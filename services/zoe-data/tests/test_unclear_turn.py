@@ -463,10 +463,9 @@ def test_a_turn_before_warm_finishes_is_not_noted_and_loads_nothing(monkeypatch)
 
 def test_a_wake_turn_before_warm_finishes_imports_nothing_through_the_voice_lane(monkeypatch):
     """The voice lane's own call (``voice_tts._hearing_note_kwargs``) on a first wake turn at the panel, flag on, before
-    ``warm()`` has finished: no note, and NO import statement runs at all (the flag read uses a module already imported at the
-    top of ``unclear_turn``; the lane stops before its own lazy import). Controls (run): put ``from typed_env import flag``
-    back inside ``enabled`` -> "typed_env" is seen; drop ``not unclear_turn.ready()`` from the lane's check -> "device_confirm"
-    is seen."""
+    ``warm()`` has finished: no note, and the only import statement that runs is the flag read's own (``typed_env``, long
+    loaded by the service: a cached lookup, no file read); the lane stops before its lazy import and before any detection.
+    Control (run): drop ``not unclear_turn.ready()`` from the lane's check -> "device_confirm" is seen."""
     import builtins
 
     from routers import voice_tts
@@ -483,7 +482,9 @@ def test_a_wake_turn_before_warm_finishes_imports_nothing_through_the_voice_lane
     monkeypatch.setattr(builtins, "__import__", spy)
     out = voice_tts._hearing_note_kwargs("Gribble the womble.", {}, {"role": "guest", "user_id": "guest"})
     monkeypatch.setattr(builtins, "__import__", real_import)
-    assert out == {} and seen == []
+    # the flag read does its own cached lookups (typed_env and what it uses); nothing of the check or the lane is imported
+    assert out == {} and not {"device_confirm", "distress_handoff", "emotional_turn_guard", "memory_gate", "lexicons",
+                              "command_shapes"} & set(seen), seen
 
 
 def test_warm_marks_the_check_ready_only_when_it_finishes(monkeypatch):
@@ -494,6 +495,22 @@ def test_warm_marks_the_check_ready_only_when_it_finishes(monkeypatch):
     monkeypatch.setattr(ut, "_READY", False)
     monkeypatch.setattr(ut.lexicons, "load", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
     assert ut.warm() is False and ut.ready() is False
+
+
+def test_a_failed_distress_pack_build_leaves_the_check_not_ready(monkeypatch):
+    """``distress_handoff.detect`` swallows a failed pack build and answers "none", so a warm-up that only called ``detect``
+    would mark the check ready with the packs unbuilt, and the next turn would redo that cold build on the event loop. The
+    warm-up builds the packs itself: a failure there leaves the check declining. Control (run): put
+    ``distress_handoff.detect("warm up")`` back in place of the pack build in ``warm`` -> ready is True -> red."""
+    import distress_handoff
+
+    def broken(_lang):
+        raise RuntimeError("pack build failed")
+
+    monkeypatch.setattr(ut, "_READY", False)
+    monkeypatch.setattr(distress_handoff, "_pack", broken)
+    assert ut.warm() is False and ut.ready() is False
+    assert ut.shape("Gribble the womble.") is False
 
 
 def test_flag_off_decides_without_touching_the_words(monkeypatch):

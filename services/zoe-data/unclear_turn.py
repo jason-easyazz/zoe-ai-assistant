@@ -26,7 +26,6 @@ from typing import Optional
 
 import command_shapes
 import lexicons
-import typed_env        # at the top, not inside ``enabled``: the flag read on a turn must import nothing on the event loop
 from log_redaction import utterance_tag as _utag  # logs carry a tag, never turn text
 
 logger = logging.getLogger(__name__)
@@ -56,7 +55,9 @@ BLOCK = (
 
 def enabled() -> bool:
     try:
-        return bool(typed_env.flag(FLAG))
+        from typed_env import flag      # (already imported by the service: a cached lookup, no file read)
+
+        return bool(flag(FLAG))
     except Exception:  # noqa: BLE001 - an unreadable flag keeps the declared default (on)
         return True
 
@@ -107,7 +108,9 @@ def warm() -> bool:
             lexicons.load(lang)
             emotional_turn_guard.lexicon(lang)
         command_shapes.command_core("warm up")
-        distress_handoff.detect("warm up")
+        for lang in lexicons.LANGS:          # built HERE, unguarded: ``detect`` swallows a failed build and answers "none",
+            distress_handoff._pack(lang)     # and the next turn would then redo the cold build on the event loop
+        distress_handoff._detect("warm up")
         extract_affect("warm up")
         for sample in ("warm up", "calentar", "réchauffer", "aufwärmen"):
             lexicons.detect(sample)
