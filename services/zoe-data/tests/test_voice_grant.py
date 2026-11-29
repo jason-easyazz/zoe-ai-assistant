@@ -537,3 +537,26 @@ async def test_an_empty_contacts_book_still_opens_the_screen_for_navigation():
     first = branch.index("await _open_contacts_screen(panel_id, text")
     after = branch.index("return _people_out")
     assert branch.index("await _open_contacts_screen(panel_id, text", after) > after > first
+
+
+# -- 8. review round 3: the page's own deadline ------------------------------------------------------------------------
+
+async def test_open_and_renewed_frames_carry_the_seconds_left_only_with_the_flag(monkeypatch, _env):
+    """``expires_in_s`` = seconds the session has left (relative: no clock comparison). A renew moves it; a frame for a session
+    that is no longer open says 0. Control: flag off, the same open frame has no ``expires_in_s`` (main's frame)."""
+    sent = _recorder(monkeypatch)
+    await vs.publish(_open("member-a").events)
+    assert sent[-1][2]["expires_in_s"] == float(vs.ttl_s())
+    _env["now"][0] += 30
+    stale = {"panel_id": PANEL_A, "state": "renewed", "member_id": "member-a", "ttl_s": vs.ttl_s()}
+    await vs.publish([dict(stale)])                         # a frame built 30 s ago, the session not renewed since
+    assert sent[-1][2]["expires_in_s"] == float(vs.ttl_s() - 30)
+    await vs.publish(_open("member-a").events)              # a verified turn renews: the deadline moves
+    assert sent[-1][2]["expires_in_s"] == float(vs.ttl_s())
+    vs._close(PANEL_A, "lock")
+    await vs.publish([dict(stale)])
+    assert sent[-1][2]["expires_in_s"] == 0.0               # not open any more: the page drops it at once
+    monkeypatch.setenv("ZOE_VOICE_SESSION_SCREENS", "0")    # control
+    vs.reset()
+    await vs.publish(_open("member-a").events)
+    assert "expires_in_s" not in sent[-1][2] and "session" not in sent[-1][2] and "grant" not in sent[-1][2]

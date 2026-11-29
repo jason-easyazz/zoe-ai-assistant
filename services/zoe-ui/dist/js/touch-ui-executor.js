@@ -539,6 +539,9 @@
             const old = state.pushWs;
             state.pushWs = null;
             try { old.onopen = null; old.onmessage = null; old.onclose = null; old.close(); } catch (_) { /* already closed */ }
+            // A replaced socket is a drop for the voice grant (js/touch-voice-grant.js). Its own event: touch-alarms.js keeps
+            // reacting only to a real close, exactly as before.
+            try { window.dispatchEvent(new CustomEvent('zoe:push-dropped')); } catch (_) { /* ignore */ }
         }
         state.pushAttempts = 0;
         connectPushWebSocket();
@@ -653,6 +656,7 @@
         if (state.pushRetry) { clearTimeout(state.pushRetry); state.pushRetry = null; }
         if (state.pushPing) { clearInterval(state.pushPing); state.pushPing = null; }
         if (state.pushWs) { try { state.pushWs.onclose = null; state.pushWs.close(); } catch (_) { /* already closed */ } state.pushWs = null; }
+        try { window.dispatchEvent(new CustomEvent('zoe:push-dropped')); } catch (_) { /* ignore */ }   // stopped = no push: end the voice grant
         try { if (window.zoePushWs && typeof window.zoePushWs.disconnect === 'function') window.zoePushWs.disconnect(); } catch (_) { /* non-fatal */ }
         console.warn(`[executor] panel services stopped: ${reason}`);
     }

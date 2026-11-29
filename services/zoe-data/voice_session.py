@@ -599,6 +599,15 @@ async def send_to_panel(panel_id: str, event_type: str, data: dict) -> int:
         return 0
 
 
+def _seconds_left_for(panel_id: str, member_id: str) -> float:
+    """Seconds THIS member's session on ``panel_id`` has left, as the panel's own deadline (``expires_in_s``, flag on only):
+    relative, so no clock comparison between server and panel. 0 when that session is no longer open (the page drops it)."""
+    s = _SESSIONS.get(panel_id)
+    if s is None or s.member_id != member_id:
+        return 0.0
+    return round(max(0.0, ttl_s() - (_clock() - s.last_verified_at)), 1)
+
+
 async def _screens_grant(panel_id: str, member_id: str) -> str:
     """The grant for an open / renewed frame: only with ``ZOE_VOICE_SESSION_SCREENS`` on and for a positively ADULT member
     (``voice_grant.adult``). "" otherwise - flag off mints nothing and sends nothing. Never raises."""
@@ -654,6 +663,8 @@ async def _publish_one(ev: dict) -> None:
             grant = await _screens_grant(str(data.get("panel_id") or ""), str(data.get("member_id") or ""))
             if grant:
                 data["grant"] = grant
+            if _screens_on():
+                data["expires_in_s"] = _seconds_left_for(str(data.get("panel_id") or ""), str(data.get("member_id") or ""))
         await send_to_panel(str(data.get("panel_id") or ""), "voice_session", data)
     except Exception as exc:  # pragma: no cover
         logger.debug("voice_session publish failed: %s", exc)

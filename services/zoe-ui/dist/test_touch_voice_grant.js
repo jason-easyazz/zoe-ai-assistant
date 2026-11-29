@@ -98,25 +98,33 @@ function grantBox(src) {
   };
   Object.defineProperty(window, 'localStorage', { get() { throw new Error('localStorage touched'); } });
   Object.defineProperty(window, 'sessionStorage', { get() { throw new Error('sessionStorage touched'); } });
-  const box = { window, CustomEvent: CE, localStorage: throwing, sessionStorage: throwing };
+  let now = 0; let seq = 0; const timers = new Map();
+  const clock = {
+    setTimeout(fn, ms) { const id = ++seq; timers.set(id, { at: now + (ms || 0), fn }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    advance(ms) { const end = now + ms; for (;;) { let nx = null; for (const [id, t] of timers) if (t.at <= end && (!nx || t.at < nx[1].at)) nx = [id, t];
+      if (!nx) break; timers.delete(nx[0]); now = nx[1].at; nx[1].fn(); } now = end; },
+  };
+  const box = { window, CustomEvent: CE, localStorage: throwing, sessionStorage: throwing, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout };
   vm.createContext(box); vm.runInContext(src, box);
-  const frame = (d) => (listeners['zoe:voice-session'] || []).forEach((fn) => fn({ detail: d }));
-  return { G: window.ZoeVoiceGrant, frame, events };
+  const emit = (t, d) => (listeners[t] || []).forEach((fn) => fn({ detail: d }));
+  const frame = (d) => emit('zoe:voice-session', d);
+  return { G: window.ZoeVoiceGrant, frame, events, emit, clock };
 }
 function grantChecks(src) {
   const b = grantBox(src);
-  b.frame({ panel_id: 'panel-a', state: 'open', member_id: 'member-a', grant: 'g-one' });
+  b.frame({ panel_id: 'panel-a', state: 'open', member_id: 'member-a', grant: 'g-one', expires_in_s: 120 });
   assert.strictEqual(b.G.header(), 'g-one'); assert.strictEqual(b.G.member(), 'member-a'); assert(b.G.live());
   assert.strictEqual(b.events.length, 1); assert.strictEqual(b.events[0].header, 'g-one', 'announced after the state moved');
-  b.frame({ panel_id: 'panel-a', state: 'renewed', member_id: 'member-a', grant: 'g-one' });
+  b.frame({ panel_id: 'panel-a', state: 'renewed', member_id: 'member-a', grant: 'g-one', expires_in_s: 120 });
   assert.strictEqual(b.events.length, 1, 'a renew with the same grant is not a change');
-  b.frame({ panel_id: 'panel-a', state: 'open', member_id: 'member-b', grant: 'g-two', session: 6 });
+  b.frame({ panel_id: 'panel-a', state: 'open', member_id: 'member-b', grant: 'g-two', session: 6, expires_in_s: 120 });
   assert.strictEqual(b.G.header(), 'g-two'); assert.strictEqual(b.events[1].detail.changed_member, true);
   b.frame({ panel_id: 'panel-a', state: 'closed', member_id: 'member-a', reason: 'timeout', session: 5 });
   assert.strictEqual(b.G.header(), 'g-two', 'a late close for another session keeps the new grant');
   b.frame({ panel_id: 'panel-a', state: 'closed', member_id: 'member-b', reason: 'lock', session: 6 });
   assert.strictEqual(b.G.header(), '');
-  b.frame({ panel_id: 'panel-a', state: 'open', member_id: 'member-b', grant: 'g-two' });
+  b.frame({ panel_id: 'panel-a', state: 'open', member_id: 'member-b', grant: 'g-two', expires_in_s: 120 });
   b.frame({ panel_id: 'panel-a', state: 'closed', member_id: 'member-b', reason: 'lock' });
   assert.strictEqual(b.G.header(), ''); assert.strictEqual(b.G.member(), ''); assert(!b.G.live());
   assert.strictEqual(b.events[2].detail.closed, true);
@@ -124,6 +132,48 @@ function grantChecks(src) {
   assert.strictEqual(b.G.header(), '', 'a frame without a grant carries none');
 }
 check('B: the grant is held in memory only, replaced for another member, gone on close; storage is never touched', () => grantChecks(grantSrc));
+// The page's own clock and its reaction to a lost push socket (a `closed` frame that never arrives).
+const OPEN = (exp, g) => ({ panel_id: 'panel-a', state: 'open', member_id: 'member-a', grant: g || 'g-one', session: 5, expires_in_s: exp });
+function expiryChecks(src) {
+  const b = grantBox(src);
+  b.frame(OPEN(120));
+  b.clock.advance(119000); assert(b.G.live(), 'still live a second before the deadline');
+  b.clock.advance(1000);
+  assert(!b.G.live() && b.G.header() === '', 'close frame lost: the grant is gone by the deadline');
+  assert.strictEqual(b.events[b.events.length - 1].detail.closed, true, 'announced as a close, so the page clears and goes Home');
+}
+check('B: close frame lost: content gone by expiry (the page\'s own clock, from the server\'s expires_in_s)', () => expiryChecks(grantSrc));
+red('B: no page clock (only a frame can end it)', () => expiryChecks(plant(grantSrc, 'deadlineT = setTimeout(end, Math.min(secs, MAX_S) * 1000);', 'deadlineT = null;')));
+function dropChecks(src) {
+  for (const [t, d] of [['zoe:push-closed', undefined], ['zoe:push-dropped', undefined], ['zoe:push-frame', { type: 'connected' }]]) {
+    const b = grantBox(src);
+    b.frame(OPEN(120));
+    b.emit('zoe:push-frame', { type: 'alarms_ringing_beat' });                 // any other frame changes nothing
+    assert(b.G.live());
+    b.emit(t, d);
+    assert(!b.G.live(), 'push dropped (' + t + '): the grant is gone at once');
+    assert.strictEqual(b.events[b.events.length - 1].detail.closed, true);
+  }
+}
+check('B: push dropped: content gone at once (close, replaced/stopped socket, and the reconnect hello)', () => dropChecks(grantSrc));
+red('B: a dropped push socket ignored', () => dropChecks(plant(grantSrc, "    window.addEventListener('zoe:push-closed', end);\n", '')));
+red('B: a reconnect that keeps the old grant', () => dropChecks(plant(grantSrc, "if (e && e.detail && e.detail.type === 'connected') end();", '')));
+function renewChecks(src) {
+  const b = grantBox(src);
+  b.frame(OPEN(120));
+  b.clock.advance(100000);
+  b.frame(Object.assign(OPEN(120), { state: 'renewed' }));                    // a verified turn: the deadline moves to t=220 s
+  b.clock.advance(119000); assert(b.G.live(), 'the renew moved the deadline');
+  b.clock.advance(1000); assert(!b.G.live(), 'and it still ends at the new deadline');
+  assert.deepStrictEqual(Object.keys(b.G).sort(), ['header', 'live', 'member'], 'the page has no way to extend a grant');
+  const c = grantBox(src);
+  c.frame(Object.assign(OPEN(120), { expires_in_s: undefined }));
+  assert(!c.G.live(), 'a frame without a server deadline grants nothing');
+  c.frame(OPEN(5000)); c.clock.advance(900000); assert(!c.G.live(), 'never longer than the server TTL ceiling');
+}
+check('B: a renew moves the deadline but the page cannot', () => renewChecks(grantSrc));
+red('B: a renew that keeps the old deadline', () => renewChecks(plant(grantSrc, '            if (deadlineT) clearTimeout(deadlineT);\n            deadlineT = setTimeout', '            deadlineT = setTimeout')));
+red('B: a grant with no server deadline accepted', () => renewChecks(plant(grantSrc, "d.grant && d.member_id && secs > 0)", "d.grant && d.member_id)")));
 red('B: a late close for another session dropping the new grant', () => grantChecks(plant(grantSrc,
   "if (d.state === 'closed' && d.session != null && st.session != null && String(d.session) !== st.session) return;", '')));
 red('B: a grant kept after the session closed', () => grantChecks(plant(grantSrc, "            st.grant = ''; st.member = '';", '')));
@@ -165,7 +215,7 @@ function pageBox(text, opts) {
 }
 const MEMBER = { session_id: 'M1', role: 'user', user_id: 'member-a', username: 'member-a' };
 function headerChecks(text) {
-  const p = pageBox(text, { grant: 'g-one' });
+  const p = pageBox(text, { grant: 'g-one', expires_in_s: 120 });
   assert.strictEqual(p.run("JSON.stringify(vgRead('GET',{'X-Session-ID':'G1'}))"), JSON.stringify({ 'X-Session-ID': 'G1', 'X-Voice-Grant': 'g-one' }));
   ['POST', 'PUT', 'DELETE', 'PATCH'].forEach((m) => assert.strictEqual(p.run("vgRead('" + m + "',{})['X-Voice-Grant']"), undefined, m + ' must never carry the grant'));
   assert(p.run('sessKey()').endsWith('|g|vg-one'), 'the paint key is tied to the grant');

@@ -19,7 +19,7 @@ when he tapped Contacts, with no PIN pad in sight. Builds on [the voice-verified
 4. When Zoe does ask me to sign in, the PIN pad is right there with my name already picked. I type my PIN and I'm in.
 5. "Show me my contacts" opens the Contacts screen (and reads them, as before). "Who is ..." just answers.
 6. My child, a guest, a friend Zoe knows by voice, or a voice she does not know: tapping still shows "Sign in". Never my things.
-7. When I say "lock", when the session times out, when someone else speaks, or when someone else is recognised, my things leave the screen at once and it goes back to Home.
+7. When I say "lock", when the session times out, when someone else speaks, or when someone else is recognised, my things leave the screen at once and it goes back to Home. They also leave on time if the panel loses its connection to Zoe.
 8. My voice never unlocks the house, payments, settings, Zoe's work board, voice/face enrolment or forgetting, and never someone else's data.
 9. A phone or another panel that somehow got the grant can do nothing with it.
 
@@ -63,7 +63,7 @@ when he tapped Contacts, with no PIN pad in sight. Builds on [the voice-verified
   once; every later frame queues behind it and one sender drains it (`_drain`), so an old close never lands after a new
   open. A turn that notices it sends the close itself, before its own open. Each frame carries `session` (the session's
   own id, not the grant), and the executor and the grant holder drop a `closed` for a session the page is not showing.
-  Flag off: `_expire`, the timer and the frames are main's (no outbox, no `session` field).
+  Flag off: `_expire`, the timer and the frames are main's (no outbox, no `session` / `expires_in_s` field).
 - **Late answers.** Every read the grant newly authorises paints only for the session it started under: Contacts links and
   linked-person opens also check the contact is still the one shown; list items check the session too.
 - **Logs.** A refused grant logs a closed reason code only (`VOICE_SESSION event=grant_refused reason=<code>`): never the
@@ -87,7 +87,10 @@ tunnel; work with the flag off (the header is ignored, nothing is minted or sent
 
 The voice session closing: `timeout` (TTL after the last VERIFIED turn), `lock`, `close`, `unverified_voice`,
 `no_verdict`, `different_voice`, `consent_revoked`, `voice_profile_deleted`, a zoe-data restart. Also, at request
-time: the member no longer counting as an adult, the flag going off.
+time: the member no longer counting as an adult, the flag going off. On the PAGE, without any frame: the server-given
+deadline (`expires_in_s` in the open / renewed frame: the seconds the session has left, so no clock comparison; only a
+newer frame moves it) passing, the push socket closing, being replaced or stopped (`zoe:push-closed` /
+`zoe:push-dropped`), and a reconnect (the `connected` hello). Each clears the grant and private content and goes Home.
 
 ## Tests (each names its negative control)
 
