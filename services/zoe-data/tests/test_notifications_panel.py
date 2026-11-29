@@ -582,6 +582,21 @@ def _client(monkeypatch, caller, *, at_panel):
     return TestClient(app)
 
 
+def test_a_long_note_opens_out_whole_up_to_the_bound_and_control(env, monkeypatch):
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "on")
+    long_msg = " ".join(f"word{i:03d}" for i in range(125))[:1000]                      # 1000 chars, no open target (type "note")
+    assert len(long_msg) == 1000 and long_msg.rstrip() == long_msg
+    assert run(ns.create(MEMBER, "note", "Long one", long_msg, dedupe_id="long"))
+    item = run(ns.card(PANEL, MEMBER))["items"][0]
+    assert item["detail"] == long_msg and len(item["meta"]) <= 120 + 3                  # the words arrive whole; the line stays short
+    assert "open" not in item
+    over = "x" * (ns.NOTE_DETAIL_MAX + 500)                                             # control: past the bound it is cut AT the bound
+    db_rows = ns.__dict__["_note_item"]("n1", {"type": "note", "title": "T", "message": over, "data": {}}, False)
+    assert len(db_rows["detail"]) == ns.NOTE_DETAIL_MAX and db_rows["detail"].endswith("...")
+    opens = ns.__dict__["_note_item"]("n2", {"type": "reminder", "title": "T", "message": over, "data": {}}, False)
+    assert "detail" not in opens and opens["open"] == "reminder"                        # a row that opens a screen carries no detail
+
+
 def test_receipts_never_light_the_dot_or_fill_the_card_and_control(env):
     from routers import proactive as r
     for i, t in enumerate(ns.RECEIPT_TYPES * 20):                                      # 60 "reminder created / snoozed / done" echoes

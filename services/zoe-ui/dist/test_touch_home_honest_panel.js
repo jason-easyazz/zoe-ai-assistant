@@ -174,7 +174,7 @@ const run = (box, code) => vm.runInContext(code, box);
       if (/<input(?![^>]*type="range")|<textarea|contenteditable|createElement\('input'\)/.test(blk)) bad.push('a text field in Settings');
       if (/(?<![\w.])fetch\(/.test(blk)) bad.push('a fetch in Settings that skips zfetch');
       if (/location\.(href|assign|replace)|window\.open|data-go|\.html['"?#]/.test(blk)) bad.push('Settings routes off the estate');
-      ["apiGet('/api/enrollment/state')", "apiGet('/api/omi/my-pendant')", "apiGet('/api/omi/health')", "apiGet('/api/notifications/pending'+((typeof _listOn!=='undefined'&&_listOn)?'?panel=1':''))",
+      ["apiGet('/api/enrollment/state')", "apiGet('/api/omi/my-pendant')", "apiGet('/api/omi/health')", "apiGet('/api/notifications/pending?panel=1')",
         "zfetch('/sw.js'", "if(a==='pendlink')panelVoice(", "if(a==='notecard')orbPress(", "Pendant sync isn’t switched on.",
         "Say: “Zoe, learn my voice”"].forEach((x) => { if (!blk.includes(x)) bad.push('missing: ' + x); });
       if (!/if\(guest\)\{wireSetSys\(\);return host\.onclick=setClick;\}\s*wireSetVoiceId\(\);/.test(blk)) bad.push('a guest is not stopped before the member rows');
@@ -292,9 +292,9 @@ const run = (box, code) => vm.runInContext(code, box);
       vm.runInContext('wireSettings()', b);
       await answerAll(b);
       if (!/Your voice is enrolled/.test(shown(b))) bad.push('setup: member rows never shown');
-      // flag off (no _listOn here): the notifications read is main's URL exactly; flag on: the panel-filtered read
+      // the read always asks ?panel=1 (the server ignores it with the flag off), whether or not the first inbox poll has landed
       const pend = (box) => box.urls.filter((u) => u.indexOf('/api/notifications/pending') === 0);
-      if (pend(b).join() !== '/api/notifications/pending') bad.push('flag off must ask the plain pending URL, asked: ' + pend(b).join());
+      if (pend(b).join() !== '/api/notifications/pending?panel=1') bad.push('flag off must still ask ?panel=1, asked: ' + pend(b).join());
       const on = settingsBox(text, 'M1', MEMBER); on._listOn = true;
       vm.runInContext('wireSettings()', on);
       if (pend(on).join() !== '/api/notifications/pending?panel=1') bad.push('flag on must ask the panel read, asked: ' + pend(on).join());
@@ -315,6 +315,28 @@ const run = (box, code) => vm.runInContext(code, box);
       if (hit) bad.push('a member answer was painted after the same id became a guest: ' + hit[0]);
       return bad;
     },
+    // (f) Settings opened BEFORE the first inbox poll (_listOn still false), flag on: ten newer receipts must not push the one
+    // waiting note out. The fake server drops receipts only for ?panel=1, as the real one does with the flag on; with the flag
+    // off the server answers both URLs the same (receipts and the note), so the note is listed either way.
+    async beforeFirstPoll(text) {
+      const bad = [];
+      for (const flagOn of [true, false]) {
+        const b = settingsBox(text, 'M1', MEMBER);
+        vm.runInContext('wireSettings()', b);
+        const url = b.urls.filter((u) => u.indexOf('/api/notifications/pending') === 0)[0] || '';
+        const receipts = Array.from({ length: 10 }, (_, i) => ({ type: 'reminder_created', title: 'Receipt' + i }));
+        const note = { type: 'info', title: 'NoteZ' };
+        const rows = flagOn && url.indexOf('panel=1') < 0 ? receipts : flagOn ? [note] : receipts.concat([note]);
+        b.pending['/api/notifications/pending'].res({ notifications: rows });
+        b.pending['/api/proactive/inbox'].res(flagOn ? { notify: 1, notify_touch: true } : { notify: 1 });
+        await flush(); await flush();
+        const s = shown(b);
+        if (!s.includes('NoteZ')) bad.push((flagOn ? 'flag on' : 'flag off') + ': the waiting note is not listed before the first poll');
+        if (flagOn && /Receipt/.test(s)) bad.push('flag on: a receipt is listed');
+        if (!flagOn && !/Receipt0/.test(s)) bad.push('flag off: rows changed from main (receipts must still list)');
+      }
+      return bad;
+    },
     async memberSees(text) {         // (d)
       const b = settingsBox(text, 'M1', MEMBER), bad = [];
       if (vm.runInContext('_setGuest()', b) !== false) bad.push('a genuine member reads as guest');
@@ -333,6 +355,7 @@ const run = (box, code) => vm.runInContext(code, box);
     ['the downgrade repaint', 'downgradeClears', 'if(PRIVATE_BOXES[_cur])show(_cur);}', '}'],
     ['the display-row drop', 'lateAnswer', "if(_cur!=='settings'||!sessLive(s0))return;var pr=", "if(_cur!=='settings')return;var pr="],
     ['the voice-row drop', 'lateAnswer', "        if(_cur!=='settings'||!sessLive(s0))return;\n        var voices=", "        if(_cur!=='settings')return;\n        var voices="],
+    ['the always-panel read (the old _listOn choice)', 'beforeFirstPoll', "apiGet('/api/notifications/pending?panel=1')", "apiGet('/api/notifications/pending'+((typeof _listOn!=='undefined'&&_listOn)?'?panel=1':''))"],
     ['the idle-logout-row drop', 'lateAnswer', "if(_cur!=='settings'||!sessLive(s0))return;var cur=", "if(_cur!=='settings')return;var cur="],
   ]) {
     let bad;

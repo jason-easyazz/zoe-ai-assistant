@@ -73,7 +73,8 @@ SCREENS = frozenset({"day", "calendar", "list", "reminder", "timer", "person", "
                      "weather"})
 LOCKED_TEXT = "Some are private"
 LOCKED_META = "Tap, then say \"what's up?\" so I know it's you."
-DETAIL_CHARS = 400
+DETAIL_CHARS = 400                 # a wearer proposal's opened-out words
+NOTE_DETAIL_MAX = 4000             # a note row's opened-out words: whole up to here, cut at this bound
 
 
 def enabled() -> bool:
@@ -517,7 +518,7 @@ def _note_item(key: str, n: dict, household: bool) -> dict:
     if target:
         it["open"] = target
     else:
-        it["detail"] = _short(msg or n["title"], DETAIL_CHARS)
+        it["detail"] = _short(msg or n["title"], NOTE_DETAIL_MAX)
     return it
 
 
