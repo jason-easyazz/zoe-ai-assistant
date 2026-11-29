@@ -1055,3 +1055,33 @@ def test_panel_clear_all_leaves_a_guest_principal_whose_role_is_not_guest_and_co
     assert out == {"ok": True, "cleared": 1}
     left = {r[0] for r in env.rows("SELECT id FROM notifications WHERE delivered = 0")}
     assert left == {"d2"}                                  # the real member's notice went; the guest principal's stayed
+
+
+def test_the_panels_pending_read_leaves_receipts_out_before_the_ten_row_limit_and_control(env, monkeypatch):
+    """Eleven newer reminder receipts sit on top of one older row that needs the member. The panel's read (``panel=1``) with
+    touch notifications on leaves the receipts out BEFORE ``LIMIT 10``, so the older row is listed; filtered after the limit
+    (the old client-side filter) the member saw "No new notifications". Controls, in the test: the same read without ``panel``
+    returns ten receipts and not the older row; with the flag off ``panel=1`` changes nothing (main's read)."""
+    from routers import notifications as rn
+
+    async def allow(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(rn, "require_feature_access", allow)
+    env.conn.execute("INSERT INTO notifications (id, user_id, type, title, message, delivered, created_at) VALUES "
+                     "('old-1', ?, 'note', 'Needs you', 'm', 0, '2026-01-01T00:00:00')", (MEMBER,))
+    for i in range(11):
+        env.conn.execute("INSERT INTO notifications (id, user_id, type, title, message, delivered, created_at) VALUES "
+                         "(?, ?, 'reminder_created', 'Receipt', 'm', 0, ?)", (f"rc-{i}", MEMBER, f"2026-02-{i + 1:02d}T00:00:00"))
+    env.conn.commit()
+    me = {"user_id": MEMBER, "role": "user"}
+
+    def ids(**kw):
+        return [n["id"] for n in run(rn.get_pending_notifications(user=me, db=env, **kw))["notifications"]]
+
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "on")
+    assert ids(panel=True) == ["old-1"]
+    plain = ids(panel=False)
+    assert len(plain) == 10 and "old-1" not in plain                                   # control: other callers are unchanged
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "off")
+    assert ids(panel=True) == plain                                                    # flag off: main's read, whatever is asked

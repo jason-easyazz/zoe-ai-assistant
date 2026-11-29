@@ -54,14 +54,19 @@ async def list_notifications(
 
 @router.get("/pending", response_model=dict)
 async def get_pending_notifications(
+    panel: bool = Query(False),
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
 ):
-    """Get unread/pending notifications count and items."""
+    """Get unread/pending notifications count and items. ``panel=1`` (the touch panel's Settings list): with touch notifications
+    on, the reminder receipts are left out BEFORE the ten-row limit, as the panel card leaves them out; a member whose ten
+    newest unread rows are receipts still sees the older rows that need them. Without ``panel``, or with the flag off, unchanged."""
     await require_feature_access(db, user, feature="notifications", action="read")
     user_id = user["user_id"]
+    receipts_out = _store._receipts_out() if panel else ""
     cursor = await db.execute(
-        "SELECT id, type, title, message, data, created_at FROM notifications WHERE user_id = ? AND delivered = 0 ORDER BY created_at DESC LIMIT 10",
+        "SELECT id, type, title, message, data, created_at FROM notifications WHERE user_id = ? AND delivered = 0"
+        + receipts_out + " ORDER BY created_at DESC LIMIT 10",
         (user_id,),
     )
     rows = await cursor.fetchall()

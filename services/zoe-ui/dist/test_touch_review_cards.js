@@ -67,7 +67,7 @@ function boot(responses, src) {
     dispatchEvent: (ev) => { emitted.push(ev); (listeners[ev.type] || []).forEach((fn) => fn(ev)); },
   };
   function Audio(u) { this.src = u; } Audio.prototype.play = function () { played.push(this.src); };
-  const ctx = { window, document, fetch, setTimeout: () => 1, clearTimeout() {}, String, Array, JSON, Date, Promise, Audio,
+  const ctx = { window, document, fetch, AbortController, setTimeout: () => 1, clearTimeout() {}, String, Array, JSON, Date, Promise, Audio,
     encodeURIComponent, URL: { createObjectURL: (b) => 'blob:' + b.blob, revokeObjectURL() {} } };
   vm.createContext(ctx);
   vm.runInContext((src && src.vs) || vsSrc, ctx);
@@ -287,6 +287,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     s.btn('clear_all').click();
     await flush(); await flush();
     assert.deepStrictEqual(JSON.parse(s.calls[1].opts.body), { item: '*', action: 'clear_all' });
+    assert(s.calls[1].opts.signal && typeof s.calls[1].opts.signal.aborted === 'boolean', 'clear all carries a deadline (an abort signal)');
     const txt = s.card().textContent;
     assert(!txt.includes('Phone alerts') && !txt.includes('And 4 more.'), 'clear all takes every clearable row and the hidden ones');
     assert(txt.includes('Some are private') && txt.includes('Cleared.'), 'the locked row is not cleared by a tap');

@@ -27,6 +27,7 @@
     if (window.ZoeReviewCards) return;
 
     var AGAIN = 'Say it again so I know it’s you.';
+    var CLEAR_ALL_DEADLINE_MS = 10000;   // panel requests carry a deadline of 8-15 s (services/zoe-ui/AGENTS.md)
     var FAILED = 'That didn’t work. Try again.';
     var PIN_FIRST = 'Unlock with your PIN first, then tap it again.';
     var CURATED = 'A grown-up added that one, so only they can change it.';
@@ -165,8 +166,13 @@
         function clearAll() {
             if (!allBtn) return;
             allBtn.setAttribute('disabled', '1');
-            fetch(base + '/act', { method: 'POST', headers: headers(d.card_token, true), body: JSON.stringify({ item: '*', action: 'clear_all' }) })
+            // a deadline, like every panel request: a stalled connection reaches the failure line below, never a dead button
+            var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+            var timer = ctl ? setTimeout(function () { ctl.abort(); }, CLEAR_ALL_DEADLINE_MS) : 0;
+            fetch(base + '/act', { method: 'POST', headers: headers(d.card_token, true), signal: ctl ? ctl.signal : undefined,
+                                   body: JSON.stringify({ item: '*', action: 'clear_all' }) })
                 .then(function (r) {
+                    clearTimeout(timer);
                     if (allBtn) allBtn.removeAttribute('disabled');
                     if (!r.ok) return refused(r);
                     rows.filter(clearable).forEach(function (row) { if (row.parentNode) row.parentNode.removeChild(row); });
@@ -176,7 +182,7 @@
                     say(rows.length ? 'Cleared.' : 'All cleared.');
                     emit('zoe:card-acted', { kind: String(d.kind || '') });
                 })
-                .catch(function () { if (allBtn) allBtn.removeAttribute('disabled'); say(FAILED); });
+                .catch(function () { clearTimeout(timer); if (allBtn) allBtn.removeAttribute('disabled'); say(FAILED); });
         }
         function say(text) { note.textContent = text || ''; }
 
