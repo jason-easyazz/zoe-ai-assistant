@@ -1069,6 +1069,36 @@ async def test_a_command_for_several_devices_with_the_home_door_off_never_touche
 
 
 @pytest.mark.asyncio
+async def test_a_command_for_several_devices_with_the_home_door_off_takes_mains_plain_loop(door, monkeypatch):
+    """Round 8 (#2703): with ``ZOE_OS_HOME`` off the several-devices path still built a body list, classed each command
+    (``home_control.quiet``) and ran a nested coroutine. It now branches on the door once: off = main's loop, each device
+    handed to ``set_device`` in turn with no ``asked=`` and nothing classified or asked ahead.
+    Control run: with ``if not os_shadow.area_on("home"):`` in ``resolve_smart_home`` changed to ``if False:`` the door-on
+    machinery runs with the door off and this fails (``quiet`` / ``ask_all`` reached)."""
+    import home_control
+    import smart_home_service
+
+    def untouchable(*a, **k):
+        raise AssertionError("door-on machinery reached with the home door off")
+
+    _doors_off(monkeypatch, None)
+    monkeypatch.setattr(home_control, "quiet", untouchable)
+    monkeypatch.setattr(home_control, "ask_all", untouchable)
+    calls: list = []
+    real = smart_home_service.set_device
+
+    async def spy(entity_id, on, **kw):
+        calls.append((entity_id, on, sorted(kw)))
+        return await real(entity_id, on, **kw)
+
+    monkeypatch.setattr(smart_home_service, "set_device", spy)
+    log: list = []
+    out = await _all_the_lights(log)
+    assert calls == [("light.kitchen_lamp", True, ["brightness_pct"]), ("light.hall_lamp", True, ["brightness_pct"])]
+    assert out["controlled_entities"] == ["light.kitchen_lamp", "light.hall_lamp"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fault, told", [("ReadTimeout", []), ("CancelledError", []), ("ConnectError", [(1, "failed")]),
                                          ("ConnectTimeout", [(1, "failed")])])
 async def test_a_send_that_may_have_landed_is_never_reported_failed(door, monkeypatch, fault, told):
