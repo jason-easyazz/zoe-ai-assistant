@@ -1379,7 +1379,8 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
     approved row of the owner, expired ones included, from the store's complete strict listing - instead of the newest
     :data:`SCAN_LIMIT` approved rows: an old or expired twin is still the member's words. The twin rule matches a turn id, an
     excerpt CONTAINED in another and a five-minute clock window, none of which a metadata ``where`` can express, so a complete
-    listing is the lookup. Default None: every other caller is unchanged."""
+    listing is the lookup; that scan runs in a worker thread, never on the event loop. Default None: every other caller is
+    unchanged."""
     try:
         svc = svc or _svc_default()
         meta = ref.metadata or {}
@@ -1387,43 +1388,48 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
         words = mp.content_words(ref.text or "")
         excerpt = str(meta.get("source_excerpt") or "").strip().lower()
         turn = str(meta.get("user_turn_id") or "")
-        out = []
         # ``strict`` (a forget deciding what else to erase): a store failure RAISES instead of reading as "no twins"
-        if candidates is not None:
-            rows = list(candidates)
-        else:
+        if candidates is None:
             listing = svc.list_by_status(user_id=user_id, status="approved", limit=SCAN_LIMIT, **({"strict": True} if strict else {}))
             rows = await asyncio.wait_for(listing, READ_BUDGET_S)
-        for r in rows:
-            if r.id == ref.id or not _owns(r.metadata or {}, user_id):
-                continue
-            m = r.metadata or {}
-            r_turn = str(m.get("user_turn_id") or "")
-            r_ex = str(m.get("source_excerpt") or "").strip().lower()
-            if turn and r_turn and r_turn != turn:
-                continue                                     # two different saved turns: a different fact, however alike the words
-            if excerpt and r_ex and excerpt not in r_ex and r_ex not in excerpt:
-                continue
-            same_turn = bool(turn and r_turn == turn) or bool(excerpt and r_ex and (excerpt in r_ex or r_ex in excerpt))
-            r_ep = _row_epoch(m)
-            near = ep is not None and r_ep is not None and abs(r_ep - ep) <= _TWIN_WINDOW_S
-            if not (same_turn or near):
-                continue
-            rw = mp.content_words(r.text or "")
-            # the same turn: most of the content words agree. Only the clock in common (no turn evidence): one row's words must lie
-            # WHOLLY inside the other's - "my son Rowan is allergic to peanuts" and "my daughter Wren is allergic to peanuts" share
-            # the predicate, not the fact (ask_to_remember.siblings_of's rule)
-            need = _TWIN_OVERLAP if same_turn else 1.0
-            if not (words and rw and len(words & rw) / min(len(words), len(rw)) >= need):
-                continue
-            # a twin restates the SAME fact. Each side's words the other lacks: when both hold a word the speaker actually SAID
-            # (it is in the utterance), they name two different things from one breath ("my bike ... my tools in the shed"), not
-            # two wordings of one claim; a word only the extractor chose ("arrives" for "flying in") is wording and stays a twin
-            said = mp.content_words(excerpt) | mp.content_words(r_ex)
-            if said and (words - rw) & said and (rw - words) & said:
-                continue
-            out.append(r)
-        return out
+
+        def scan(rows: list) -> list:
+            out = []
+            for r in rows:
+                if r.id == ref.id or not _owns(r.metadata or {}, user_id):
+                    continue
+                m = r.metadata or {}
+                r_turn = str(m.get("user_turn_id") or "")
+                r_ex = str(m.get("source_excerpt") or "").strip().lower()
+                if turn and r_turn and r_turn != turn:
+                    continue                                     # two different saved turns: a different fact, however alike the words
+                if excerpt and r_ex and excerpt not in r_ex and r_ex not in excerpt:
+                    continue
+                same_turn = bool(turn and r_turn == turn) or bool(excerpt and r_ex and (excerpt in r_ex or r_ex in excerpt))
+                r_ep = _row_epoch(m)
+                near = ep is not None and r_ep is not None and abs(r_ep - ep) <= _TWIN_WINDOW_S
+                if not (same_turn or near):
+                    continue
+                rw = mp.content_words(r.text or "")
+                # the same turn: most of the content words agree. Only the clock in common (no turn evidence): one row's words must lie
+                # WHOLLY inside the other's - "my son Rowan is allergic to peanuts" and "my daughter Wren is allergic to peanuts" share
+                # the predicate, not the fact (ask_to_remember.siblings_of's rule)
+                need = _TWIN_OVERLAP if same_turn else 1.0
+                if not (words and rw and len(words & rw) / min(len(words), len(rw)) >= need):
+                    continue
+                # a twin restates the SAME fact. Each side's words the other lacks: when both hold a word the speaker actually SAID
+                # (it is in the utterance), they name two different things from one breath ("my bike ... my tools in the shed"), not
+                # two wordings of one claim; a word only the extractor chose ("arrives" for "flying in") is wording and stays a twin
+                said = mp.content_words(excerpt) | mp.content_words(r_ex)
+                if said and (words - rw) & said and (rw - words) & said:
+                    continue
+                out.append(r)
+            return out
+
+        if candidates is not None:
+            # a complete listing can be long: the scan is pure CPU, so it runs OFF the event loop (the caller bounds the total)
+            return await asyncio.to_thread(scan, list(candidates))
+        return scan(rows)
     except Exception as exc:  # noqa: BLE001
         if strict:
             raise

@@ -481,6 +481,9 @@ CHAIN_MAX = 64
 #: a forget's history walk that finds more rows than this is REFUSED (:class:`ChainIncomplete`), never cut short: a safety bound
 #: far above any real correction history, so a corrupt store cannot make a forget run without end
 CHAIN_WALK_LIMIT = 10_000
+#: a forget's twin search compares each row of the history with each approved row of the owner; more comparisons than this
+#: is REFUSED the same way (nothing changed), so no forget can hold a worker thread without end
+TWIN_WORK_LIMIT = 20_000_000
 
 
 class ChainIncomplete(RuntimeError):
@@ -496,15 +499,17 @@ HISTORY_STATUSES = ("approved", "rejected", "superseded", "archived", "pending",
 
 
 async def _retired_index(user_id: str, svc: Any) -> tuple:
-    """``(by_successor, approved)``: the owner's rows by every row they link to (any :data:`HISTORY_LINKS` key, any
-    :data:`HISTORY_STATUSES` status) - the REVERSE edges of the history graph - and every approved row (the complete twin
-    candidates), from the store's UNBOUNDED strict listing, expired rows included. RAISES :class:`ChainIncomplete` when it cannot
-    be read in full."""
+    """``(by_successor, approved, own_ids)``: the owner's rows by every row they link to (any :data:`HISTORY_LINKS` key, any
+    :data:`HISTORY_STATUSES` status) - the REVERSE edges of the history graph - every approved row (the complete twin
+    candidates), and the id of EVERY row that is the owner's (the only ids a history walk may read: a link naming any other id
+    is another member's row or no row, and is never loaded), from the store's UNBOUNDED strict listing, expired rows included.
+    RAISES :class:`ChainIncomplete` when it cannot be read in full."""
     lister = getattr(svc, "list_all_by_status_strict", None)
     if lister is None:
         raise ChainIncomplete("this memory store cannot list every earlier version, so the forget did not start")
     by_successor: dict = {}
     approved: list = []
+    own_ids: set = set()
     for status in HISTORY_STATUSES:
         try:
             # expired rows too: hidden from every read, but still the member's words (a forget must reach them)
@@ -515,13 +520,14 @@ async def _retired_index(user_id: str, svc: Any) -> tuple:
         for r in listing:
             if not pa._owns(r.metadata or {}, user_id):
                 continue
+            own_ids.add(r.id)
             if status == "approved":
                 approved.append(r)
             for key in HISTORY_LINKS:
                 target = str((r.metadata or {}).get(key) or "").strip()
                 if target and target != r.id:
                     by_successor.setdefault(target, []).append(r)
-    return by_successor, approved
+    return by_successor, approved, own_ids
 
 
 def _admit(seen: dict, row: Any) -> None:
@@ -530,10 +536,12 @@ def _admit(seen: dict, row: Any) -> None:
         raise ChainIncomplete("this fact has more versions than a forget can check, so the forget did not start")
 
 
-async def _walk(user_id: str, start: list, by_successor: dict, seen: dict, svc: Any) -> None:
+async def _walk(user_id: str, start: list, by_successor: dict, seen: dict, svc: Any, own_ids: set) -> None:
     """Add to ``seen`` every own row reachable from ``start`` through the history links, as ONE graph: from every row reached,
     each :data:`HISTORY_LINKS` key forward (the row it names) and every row naming it (``by_successor``), until nothing new is
-    found. Each forward step is read with the STRICT
+    found. OWNERSHIP IS CHECKED BEFORE ANY READ: a forward link is followed only when the id it names is in ``own_ids`` (the
+    owner's complete listing) - a link naming another member's row never loads that row into this request. Each forward step
+    that is followed is read with the STRICT
     ``get``: a failed read RAISES :class:`ChainIncomplete` (a read failure is never "that version is absent"); None from a
     strict read means only that the store holds no such row."""
     frontier = list(start)
@@ -544,7 +552,7 @@ async def _walk(user_id: str, start: list, by_successor: dict, seen: dict, svc: 
             near = list(by_successor.get(r.id, ()))
             for key in HISTORY_LINKS:
                 other = str(meta.get(key) or "").strip()
-                if other and other not in seen:
+                if other and other not in seen and other in own_ids:      # not the owner's id: never read, never followed
                     try:
                         got = await asyncio.wait_for(svc.get(other, strict=True), pa.READ_BUDGET_S)
                     except Exception as exc:  # noqa: BLE001
@@ -571,29 +579,34 @@ async def chain_of(user_id: str, ref: Any, *, svc: Any) -> list:
     timed-out read, or a history larger than :data:`CHAIN_WALK_LIMIT` raises BEFORE the caller changes anything - a forget never
     takes part of a history and says it took it all."""
     seen = {ref.id: ref}
-    await _walk(user_id, [ref], (await _retired_index(user_id, svc))[0], seen, svc)
+    by_successor, _approved, own_ids = await _retired_index(user_id, svc)
+    await _walk(user_id, [ref], by_successor, seen, svc, own_ids)
     return [r for rid, r in seen.items() if rid != ref.id]
 
 
 async def history_of(user_id: str, ref: Any, *, svc: Any) -> tuple:
     """``(twins, chain)``: everything a forget of ``ref`` must take, to a FIXED POINT - ``ref``'s history (:func:`chain_of`'s
     walk), the twins one utterance left (``pa.twins_of`` over EVERY approved row of the owner, expired included - the complete
-    strict listing :func:`_retired_index` already read, not the newest page) of ``ref`` and of every approved row found, and each
-    twin's own history in turn, until a pass finds nothing new. Complete or it RAISES :class:`ChainIncomplete`, with ONE
-    :data:`CHAIN_WALK_LIMIT` over the whole set, all before anything changes."""
-    by_successor, approved = await _retired_index(user_id, svc)    # approved = the COMPLETE twin candidates (expired included)
+    strict listing :func:`_retired_index` already read, not the newest page) of ``ref`` and of EVERY row found WHATEVER ITS
+    STATUS (a superseded or archived earlier version can have a live twin from the utterance that made it: those words must go
+    too), and each twin's own history in turn, until a pass finds nothing new. Complete or it RAISES :class:`ChainIncomplete`,
+    with ONE :data:`CHAIN_WALK_LIMIT` over the whole set and ONE :data:`TWIN_WORK_LIMIT` over the twin comparisons (each row's
+    scan runs off the event loop, ``pa.twins_of``), all before anything changes."""
+    # approved = the COMPLETE twin candidates (expired included); own_ids = the only ids the walk may read
+    by_successor, approved, own_ids = await _retired_index(user_id, svc)
     seen = {ref.id: ref}
-    await _walk(user_id, [ref], by_successor, seen, svc)
+    await _walk(user_id, [ref], by_successor, seen, svc, own_ids)
     twins: dict = {}
     looked = set()
     while True:
-        todo = [r for rid, r in seen.items() if rid not in looked
-                and (rid == ref.id or str((r.metadata or {}).get("status") or "approved").lower() == "approved")]
+        todo = [r for rid, r in seen.items() if rid not in looked]
         if not todo:
             break
         found = []
         for r in todo:
             looked.add(r.id)
+            if len(looked) * len(approved) > TWIN_WORK_LIMIT:
+                raise ChainIncomplete("this fact's history is too large for a forget to check for twins, so the forget did not start")
             try:
                 found_twins = await pa.twins_of(user_id, r, svc=svc, strict=True, candidates=approved)
             except Exception as exc:  # noqa: BLE001 - "could not look" is never "no twins"
@@ -604,7 +617,7 @@ async def history_of(user_id: str, ref: Any, *, svc: Any) -> tuple:
                     _admit(seen, tw)
                     twins[tw.id] = tw
                     found.append(tw)
-        await _walk(user_id, found, by_successor, seen, svc)
+        await _walk(user_id, found, by_successor, seen, svc, own_ids)
     chain = [r for rid, r in seen.items() if rid != ref.id and rid not in twins]
     return list(twins.values()), chain
 

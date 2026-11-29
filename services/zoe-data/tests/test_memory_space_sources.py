@@ -974,3 +974,77 @@ def test_let_go_reads_the_store_exactly_three_times(svc, monkeypatch):
     assert len(rows) == 12
     assert sorted(calls["statuses"]) == ["approved", "archived", "superseded"] and calls["list"] == 3
     assert calls["get"] == 0
+
+
+# ── cross-review round: twins of retired versions; ownership before any read; the twin search is bounded ───────────
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_retired_versions_live_twin_is_forgotten_too(svc, forget):
+    """An earlier (superseded) version has a LIVE twin from the utterance that made it - a different saved turn from the head's,
+    so only the earlier version can reach it. Forgetting the head takes it. Control: the status filter put back on ``todo`` in
+    ``memory_space.history_of`` (twins looked up for approved rows only) -> red for both forgetters (the twin stayed approved)."""
+    put(svc, TEA_2)
+    head = row_id(svc, ME, "green")
+    _set_meta(svc, head, user_turn_id="demo-turn-new", source_excerpt="actually I drink green tea every afternoon")
+    _clone(svc, head, "demo-old", status="superseded", superseded_by_id=head, user_turn_id="demo-turn-old",
+           source_excerpt="honestly I drink milky tea every afternoon", added_at="2025-03-01T00:00:00Z")
+    _clone(svc, "demo-old", "demo-old-twin", status="approved", superseded_by_id="", added_at="2025-03-01T00:00:01Z")
+    put(svc, SHED)
+    assert run(forget(svc, head)) == "forgotten"
+    assert [_status(svc, r) for r in (head, "demo-old", "demo-old-twin")] == ["rejected"] * 3
+    assert _status(svc, row_id(svc, ME, "bike")) == "approved", "an unrelated row is never taken"
+
+
+@pytest.mark.parametrize("key", list(memory_space.HISTORY_LINKS))
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_link_to_another_members_row_is_never_read(svc, monkeypatch, forget, key):
+    """My row names OTHER's row in a history link. The forget finishes and OTHER's row is never LOADED (no ``svc.get`` of its id)
+    and never changed. Control: the ``other in own_ids`` check removed from ``memory_space._walk`` -> red (the id was read)."""
+    put(svc, TEA_1)
+    put(svc, "My neighbour keeps a parrot called Biscuit.", user=OTHER)
+    mine, theirs = row_id(svc, ME, "milky"), row_id(svc, OTHER, "Biscuit")
+    _set_meta(svc, mine, **{key: theirs})
+    read = []
+    real_get = svc.get
+
+    async def get(mem_id, *a, **k):
+        read.append(mem_id)
+        return await real_get(mem_id, *a, **k)
+    monkeypatch.setattr(svc, "get", get)
+    assert run(forget(svc, mine)) == "forgotten"
+    assert theirs not in read
+    assert _status(svc, theirs) == "approved" and _status(svc, mine) == "rejected"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_twin_search_past_its_bound_fails_the_forget_and_changes_nothing(svc, monkeypatch, forget):
+    """More twin comparisons than ``TWIN_WORK_LIMIT``: ``ChainIncomplete`` (the plain 503) BEFORE anything changes.
+    Control: the ``TWIN_WORK_LIMIT`` check removed from ``memory_space.history_of`` -> red (the forget went on)."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    calls = _spy_changes(svc, monkeypatch)
+    monkeypatch.setattr(memory_space, "TWIN_WORK_LIMIT", 0)
+    with pytest.raises(memory_space.ChainIncomplete):
+        run(forget(svc, head))
+    assert calls == [] and _status(svc, head) == "approved"
+
+
+def test_the_twin_scan_of_a_complete_listing_runs_off_the_event_loop(svc, monkeypatch):
+    """With ``candidates`` given, ``pa.twins_of`` hands the scan to a worker thread. Control: the ``asyncio.to_thread`` call in
+    ``provenance_answers.twins_of`` replaced by a direct ``scan(...)`` -> red (no hand-off recorded)."""
+    import asyncio
+    import provenance_answers as pa
+
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _clone(svc, head, "demo-tw-thread")
+    ref, twin = run(svc.get(head)), run(svc.get("demo-tw-thread"))
+    handed = []
+    real = asyncio.to_thread
+
+    async def spy(fn, *a, **k):
+        handed.append(getattr(fn, "__name__", ""))
+        return await real(fn, *a, **k)
+    monkeypatch.setattr(pa.asyncio, "to_thread", spy)
+    got = run(pa.twins_of(ME, ref, svc=svc, strict=True, candidates=[ref, twin]))
+    assert [r.id for r in got] == ["demo-tw-thread"] and handed == ["scan"]
