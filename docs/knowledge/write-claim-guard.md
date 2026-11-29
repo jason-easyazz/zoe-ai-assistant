@@ -198,6 +198,14 @@ Pinned by `tests/test_session_poison_claims.py` (a multi-turn test drives the re
 against a fake sidecar that copies its last write turn, as the live model did: flag on, turn 2 calls the tool; flag off, it
 does not).
 
+**The "yes" to "want me to try again?" (live voice, 2026-11-29).** The note said the user "was told so", not that they were
+ASKED; the sidecar's history holds the claim, never the question, so a bare "Yes" next turn answered nothing ("I don't see any
+new information"). When the line the user heard ends in a question (`write_claim_guard._offers_retry`: not a quiet emotional
+drop, not a removal / forget statement), the note's `{retry}` slot carries `correction_retry_note` ("That reply asked them
+whether to try again, so a yes now means: make that same change now with the right tool call, ..."). The newest replacement
+decides. A fixed sentence (no turn words, nothing of another member, nothing forgotten); with no retry offer the bytes are
+main's. Pinned by the section-3 tests in `tests/test_session_poison_claims.py`.
+
 **Timer status reads are NOT tool-backed.** The brain has `set_timer` but no timer list/status tool (zoe-data has
 `skybridge_service.active_timers_for`, no intent exposes it), so "how long's left on the pasta timer?" reaching the brain is
 answered from its history ("still running for 12 minutes" - invented). Ledgered in `open-problems.md`.

@@ -443,3 +443,80 @@ def test_without_the_correction_the_session_stays_poisoned(monkeypatch):
     assert first == HONEST
     assert sidecar.tools == [False, False]
     assert second == HONEST
+
+
+# ── 3. the "yes" that answers the retry offer (live voice, 2026-11-29) ───────────────────────────────────────────────────
+# The user heard "...; want me to try again?" but the sidecar's history holds the CLAIM, not that question, so a bare "Yes" next
+# turn had nothing to follow. The note now says the reply asked to try again - only when the heard line was such a question.
+
+RETRY_EN = ("That reply asked them whether to try again, so a yes now means: make that same change now with the right tool call, "
+            "using what they asked for earlier in this conversation.")
+OLD_REMOVAL_NOTE = ("(Note: my previous reply said a list removal was done, but nothing was saved - no successful tool call backed it "
+                    "- and the user was told so. A change only happens through a successful tool call; if no tool can make it, say so.)")
+
+
+def test_a_retry_offer_tells_the_next_turn_what_a_yes_means(monkeypatch):
+    """Negative control: call ``claim_correction.note`` without ``offered_retry`` in ``write_claim_guard._note_correction`` (or drop
+    ``correction_retry_note`` from the lexicon) and this fails - the note stops at "the user was told so." as on main."""
+    _on(monkeypatch)
+    out = g.guard_text("Got it, I've saved that to your notes.", UID, wr.begin(), session_id=SID)
+    assert out == "I didn't manage to save that; want me to try again?"
+    assert cc.pending_retry(SID) is True
+    line = cc.take(SID)
+    assert line.startswith("(Note: my previous reply said a note was done") and "{retry}" not in line
+    assert f"the user was told so. {RETRY_EN} A change only happens" in line
+
+
+def test_a_line_that_asks_nothing_keeps_the_old_note_byte_for_byte(monkeypatch):
+    """A removal's honest line states, it does not ask: no retry sentence, and the note is exactly main's bytes. Control: make
+    ``_offers_retry`` return True and this fails."""
+    _on(monkeypatch)
+    out = g.guard_text("I've removed milk from your shopping list.", UID, wr.begin(), session_id=SID)
+    assert out == "I didn't manage to remove that, so it's still there."
+    assert cc.pending_retry(SID) is False
+    assert cc.take(SID) == OLD_REMOVAL_NOTE
+    assert cc.render("en", ("list_removed",)) == OLD_REMOVAL_NOTE          # render's default is the old bytes too
+
+
+def test_a_quiet_drop_offers_no_retry():
+    """An emotional turn's dropped claim said nothing to the user, so there is no question to answer."""
+    claim = g.find_claim("Got it, I've saved that to your notes.")
+    assert g._offers_retry(claim, quiet=False) is True
+    assert g._offers_retry(claim, quiet=True) is False
+
+
+def test_the_newest_replacement_decides_the_retry(monkeypatch):
+    _on(monkeypatch)
+    cc.note(SID, "en", ["note"], offered_retry=True)
+    cc.note(SID, "en", ["list_removed"], offered_retry=False)
+    assert cc.pending(SID) == ("en", ("note", "list_removed")) and cc.pending_retry(SID) is False
+    assert RETRY_EN not in cc.take(SID)
+
+
+def test_spanish_retry_offer_uses_its_own_row(monkeypatch):
+    _on(monkeypatch)
+    g.guard_text("He añadido leche a tu lista de compras.", UID, wr.begin(), session_id=SID)
+    line = cc.take(SID)
+    assert "y se le dijo al usuario. Esa respuesta le preguntó si debía intentarlo otra vez" in line and "{retry}" not in line
+
+
+def test_the_yes_turn_carries_the_retry_sentence_on_the_live_placement(monkeypatch):
+    """The live shape: ZOE_BRAIN_VOLATILE_AFTER_USER=1, the user's bare "Yes" leads and the note follows it. Control: the flag
+    off case below (no note at all, the 2026-11-29 behaviour with the correction disabled)."""
+    _on(monkeypatch)
+    monkeypatch.setenv("ZOE_BRAIN_VOLATILE_AFTER_USER", "1")
+    g.guard_text("Got it, I've saved that to your notes.", UID, wr.begin(), session_id=SID)
+    msg = _outbound(monkeypatch, "Yes")
+    lines = msg.split("\n")
+    at = lines.index("Yes")
+    assert any(RETRY_EN in ln for ln in lines[at + 1:])
+    assert "(Note:" not in _outbound(monkeypatch, "Yes")                  # once
+
+
+def test_flag_off_the_yes_turn_is_unchanged(monkeypatch):
+    """Negative control: ZOE_WRITE_CLAIM_CORRECTION off - nothing noted, no note, no retry sentence."""
+    monkeypatch.setenv("ZOE_BRAIN_VOLATILE_AFTER_USER", "1")
+    g.guard_text("Got it, I've saved that to your notes.", UID, wr.begin(), session_id=SID)
+    assert cc.pending_retry(SID) is None
+    msg = _outbound(monkeypatch, "Yes")
+    assert "(Note:" not in msg and RETRY_EN not in msg

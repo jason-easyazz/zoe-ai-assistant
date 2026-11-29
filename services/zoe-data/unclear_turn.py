@@ -33,6 +33,15 @@ logger = logging.getLogger(__name__)
 FLAG = "ZOE_UNCLEAR_TURN_NOTE"
 _TOKEN_RE = re.compile(r"[a-z0-9']+")
 
+#: set at the end of a successful ``warm()``; until then ``shape`` / ``noted`` answer "not noted" without loading or importing
+#: anything, so a turn that beats the start-up warm-up never does the cold load on the event loop. A plain bool: a read is atomic.
+_READY = False
+
+
+def ready() -> bool:
+    """Has ``warm()`` finished successfully? (Until it has, the check declines every turn.)"""
+    return _READY
+
 #: rides after the user's words inside the [MEMORY CONTEXT pair the sidecar already elides from every message but the newest
 BLOCK = (
     "[MEMORY CONTEXT — hearing note; do not mention this block]\n"
@@ -46,7 +55,7 @@ BLOCK = (
 
 def enabled() -> bool:
     try:
-        from typed_env import flag
+        from typed_env import flag      # (already imported by the service: a cached lookup, no file read)
 
         return bool(flag(FLAG))
     except Exception:  # noqa: BLE001 - an unreadable flag keeps the declared default (on)
@@ -59,6 +68,8 @@ def _words(sec: dict, key: str) -> frozenset:
 
 def shape(text: str) -> bool:
     """True when ``text`` could be a misheard command: few words, not a question, nobody talking about themselves, no feeling."""
+    if not _READY:
+        return False         # not warmed yet: never do the cold lexicon load / imports on the loop (the turn simply goes unnoted)
     try:
         sec = lexicons.load("en").get("unclear_turn") or {}
         raw = (text or "").strip()
@@ -97,12 +108,16 @@ def warm() -> bool:
             lexicons.load(lang)
             emotional_turn_guard.lexicon(lang)
         command_shapes.command_core("warm up")
-        distress_handoff.detect("warm up")
+        for lang in lexicons.LANGS:          # built HERE, unguarded: ``detect`` swallows a failed build and answers "none",
+            distress_handoff._pack(lang)     # and the next turn would then redo the cold build on the event loop
+        distress_handoff._detect("warm up")
         extract_affect("warm up")
         for sample in ("warm up", "calentar", "réchauffer", "aufwärmen"):
             lexicons.detect(sample)
             emotional_turn_guard.is_emotional_turn(sample)
         enabled()
+        global _READY
+        _READY = True
         return True
     except Exception as exc:  # noqa: BLE001 - a cold cache costs one slow turn, never a failed start
         logger.warning("unclear_turn: warm failed (%s)", type(exc).__name__)
@@ -112,6 +127,8 @@ def warm() -> bool:
 def noted(text: str, *, wake: bool, panel: bool) -> bool:
     """Should the brain call for ``text`` carry the hearing note? True only for the first turn after a WAKE at the PANEL whose
     words have the ``shape``, with the flag on. Logs one text-free line when it does. Never raises."""
+    if not _READY:
+        return False         # before the start-up warm-up has finished: not even the flag read (a cold import) runs on the loop
     try:
         if not (wake and panel and enabled() and shape(text)):
             return False
