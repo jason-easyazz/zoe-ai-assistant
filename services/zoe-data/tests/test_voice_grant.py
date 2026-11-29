@@ -31,6 +31,11 @@ CHILD, NAMED_GUEST = "kid-c", "friend-d"
 @pytest.fixture(autouse=True)
 def _env(monkeypatch):
     vs.reset()
+    import log_throttle
+
+    # the refusal line is throttled per reason for the whole process: each test starts with nothing logged yet, or a test that
+    # reads the line only passes when no earlier test was refused for the same reason
+    monkeypatch.setattr(log_throttle, "_state", {})
     for key in ("ZOE_VOICE_SESSION", "ZOE_VOICE_SESSION_SCREENS", "ZOE_VOICE_SESSION_TTL_S", "ZOE_UNAUTHENTICATED_ROLE"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("ZOE_VOICE_SESSION", "1")
