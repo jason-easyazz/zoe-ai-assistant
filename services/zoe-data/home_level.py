@@ -92,7 +92,7 @@ def read(where: Optional[Path] = None) -> dict:
 
 def _write(levels: dict, where: Path) -> None:
     """Atomic, 0600: a unique temp file in the same directory, fsync, rename."""
-    fd, tmp = tempfile.mkstemp(dir=str(where.parent), prefix=".home-levels-")
+    fd, tmp = tempfile.mkstemp(dir=str(where.parent), prefix=_TMP)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -104,6 +104,23 @@ def _write(levels: dict, where: Path) -> None:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
+
+
+_TMP = ".home-levels-"       # the prefix of ``_write``'s temp file, in the levels file's own directory
+
+
+def _sweep(where: Path) -> None:
+    """Remove every leftover temp file of ``_write`` beside the levels file. Called under ``_guard``, where no write of this
+    process is in flight, so any such file is an orphan: a process that died between writing it and renaming it left a copy of
+    the levels (children's ids and levels) that nothing else would ever look at. RAISES if one cannot be removed (a forget
+    then fails closed). A missing directory has nothing to sweep."""
+    try:
+        names = [e.name for e in os.scandir(where.parent) if e.name.startswith(_TMP)]
+    except FileNotFoundError:
+        return
+    for name in names:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(where.parent / name)
 
 
 _GONE = object()
@@ -146,6 +163,7 @@ def _change(where: Path, member: str, value: Any, seen: Optional[int] = None) ->
     with _guard:
         if value is _GONE:
             _erased[member] = _erased.get(member, 0) + 1
+            _sweep(where)                             # an orphaned temp copy may hold this member too: gone before anything else
             if not where.exists():
                 return False
             levels = _read_strict(where)
@@ -157,6 +175,7 @@ def _change(where: Path, member: str, value: Any, seen: Optional[int] = None) ->
                 raise Forgotten("that member was forgotten while this was being set")
             levels = _read_strict(where)
             levels[member] = value
+            _sweep(where)
         _write(levels, where)
         return True
 
