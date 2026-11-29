@@ -5681,50 +5681,59 @@ async def _resolve_people_remember_fact(intent: SkybridgeIntent, user_id: str, d
             "cards": [_status_card("I could not update that profile", "That person is visible to the family, but this account does not own the profile. Ask the owner to update it or create a new profile.")],
             "actions": [],
         }
-    memory_bits = []
-    if intent.fact_text:
-        memory_bits.append(f"{intent.person_name} {intent.fact_text}")
-    if intent.birthday:
-        memory_bits.append(f"{intent.person_name}'s birthday is {intent.birthday}")
-    if memory_bits:
-        memory_stored = await _store_skybridge_memory_fact(
-            ". ".join(memory_bits),
-            user_id=user_id,
-            person_id=str(person.get("id") or ""),
-            person_name=intent.person_name,
-        )
-        if not memory_stored:
-            for each in asked:
-                kernel_door.wrote(each, "failed")       # the edit that was asked about is not made
-            return {
-                "handled": True,
-                "intent": _intent_dict(intent),
-                "spoken_summary": "I could not save that memory.",
-                "cards": [_status_card("Memory was not saved", "Zoe could not store that people fact through the memory service, so the profile card was left unchanged.")],
-                "actions": [],
-            }
-    updates = []
-    params: list[Any] = []
-    note_fact = intent.fact_text
-    if note_fact:
-        updates.append("notes = $" + str(len(params) + 1))
-        params.append(_append_note(person.get("notes"), note_fact))
-    if intent.birthday:
-        updates.append("birthday = $" + str(len(params) + 1))
-        params.append(intent.birthday)
-    if updates:
-        updates.append("updated_at = NOW()")
-        params.extend([person["id"], user_id])
-        # MemoryService is the write gate for the fact; this table update is the
-        # people-card projection so the visible profile reflects the saved memory.
-        if stamps_at is None:
-            await people_service.write_contact(db, "spoken_fact", params, sets=updates, raw=True, actor=user_id,
-                                               person_id=str(person["id"]), owner=user_id, visibility=person.get("visibility"),
-                                               stamps_at=stamps_at)
-        else:
-            async with kernel_door.reported(asked.pop(0) if asked else None):       # asked above, before the fact was saved
-                await people_service.write_contact(db, "spoken_fact", params, sets=updates, raw=True, under=True)
-        await _maybe_commit(db)
+    try:
+        memory_bits = []
+        if intent.fact_text:
+            memory_bits.append(f"{intent.person_name} {intent.fact_text}")
+        if intent.birthday:
+            memory_bits.append(f"{intent.person_name}'s birthday is {intent.birthday}")
+        if memory_bits:
+            memory_stored = await _store_skybridge_memory_fact(
+                ". ".join(memory_bits),
+                user_id=user_id,
+                person_id=str(person.get("id") or ""),
+                person_name=intent.person_name,
+            )
+            if not memory_stored:
+                for each in asked:
+                    kernel_door.wrote(each, "failed")       # the edit that was asked about is not made
+                del asked[:]
+                return {
+                    "handled": True,
+                    "intent": _intent_dict(intent),
+                    "spoken_summary": "I could not save that memory.",
+                    "cards": [_status_card("Memory was not saved", "Zoe could not store that people fact through the memory service, so the profile card was left unchanged.")],
+                    "actions": [],
+                }
+        updates = []
+        params: list[Any] = []
+        note_fact = intent.fact_text
+        if note_fact:
+            updates.append("notes = $" + str(len(params) + 1))
+            params.append(_append_note(person.get("notes"), note_fact))
+        if intent.birthday:
+            updates.append("birthday = $" + str(len(params) + 1))
+            params.append(intent.birthday)
+        if updates:
+            updates.append("updated_at = NOW()")
+            params.extend([person["id"], user_id])
+            # MemoryService is the write gate for the fact; this table update is the
+            # people-card projection so the visible profile reflects the saved memory.
+            if stamps_at is None:
+                await people_service.write_contact(db, "spoken_fact", params, sets=updates, raw=True, actor=user_id,
+                                                   person_id=str(person["id"]), owner=user_id, visibility=person.get("visibility"),
+                                                   stamps_at=stamps_at)
+            else:
+                async with kernel_door.reported(asked.pop(0) if asked else None):       # asked above, before the fact was saved
+                    await people_service.write_contact(db, "spoken_fact", params, sets=updates, raw=True, under=True)
+            await _maybe_commit(db)
+    except BaseException:
+        # a turn CANCELLED (or failing) between the asks and the edit: whatever was asked and not yet answered is closed
+        # ``failed`` here (``CancelledError`` is not an ``Exception``, so nothing below would have caught it)
+        for each in asked:
+            kernel_door.wrote(each, "failed")
+        del asked[:]
+        raise
     refreshed = await _resolve_people(
         SkybridgeIntent(domain="people", action="show", query=intent.person_name),
         user_id,

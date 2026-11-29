@@ -56,6 +56,25 @@ def contacts_too(acting: Any) -> bool:
     return on(acting) and os_shadow.area_on("people")
 
 
+class _NoStamps:
+    """The stamper with the contacts door (or this one) off: no snapshot is taken and nothing is imported."""
+
+    @staticmethod
+    def stamps_now() -> None:
+        return None
+
+
+def contacts_stamper(acting: Any) -> Any:
+    """What takes the contacts door's erase stamps for a memory review by ``acting``: ``people_service`` when both doors are
+    on (``contacts_too``), else a stand-in whose ``stamps_now()`` is None. So the caller's snapshot is one plain assignment
+    before its first await, whichever way the flags are."""
+    if not contacts_too(acting):
+        return _NoStamps
+    import people_service
+
+    return people_service
+
+
 def _ids(acting: memory_actor.Member, row: Any, owner: Any, household: bool) -> tuple:
     actor = acting.user_id
     panel = not actor or kernel_door.is_panel(actor)        # nobody identified: an unverified panel, a guest
