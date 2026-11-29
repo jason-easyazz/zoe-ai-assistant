@@ -242,8 +242,12 @@ async def review_memory(
     if action not in {"approve", "reject", "edit"}:
         raise HTTPException(status_code=400, detail="action must be approve|reject|edit")
     svc = _svc()
-    # Safety: callers can only review their own memories unless they're admin.
-    current = await svc.get(memory_id)
+    # Safety: callers can only review their own memories unless they're admin. A STRICT read: a failed read is not "not found"
+    # (a guardian's forget would otherwise answer as if there were nothing to forget while the row is still there).
+    try:
+        current = await svc.get(memory_id, strict=True)
+    except MemoryServiceError:
+        raise HTTPException(status_code=503, detail="Memory is unavailable right now.")
     if current is None:
         raise HTTPException(status_code=404, detail="Memory not found")
     owner = current.metadata.get("user_id") or current.metadata.get("wing")
