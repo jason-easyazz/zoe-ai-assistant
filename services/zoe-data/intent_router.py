@@ -2434,10 +2434,24 @@ async def detect_and_extract_intent(
             intent = Intent("reminder_cancel", {"title": "", "after": "reminder_create"})
     if intent is None:
         intent = await _detect_and_extract_intent(text, user_id, context=context, session_id=session_id)
-        if conversation and intent is not None and intent.name not in ("reminder_create", "reminder_cancel"):
-            _forget_reminder_just_set(user_id, "", conversation)
-    if intent is not None and conversation:
+        return in_conversation(intent, user_id, conversation)
+    if conversation:
         intent.conversation = conversation
+    return intent
+
+
+def in_conversation(intent: Optional[Intent], user_id: str, session_id: Optional[str]) -> Optional[Intent]:
+    """Put a newly found intent into its conversation: it carries the conversation's id (``Intent.conversation``), and any
+    intent other than a reminder create / cancel ENDS the "cancel that" binding ("that" is no longer the reminder). The ONE
+    rule for every way an intent is found in a conversation: the detector above, and the chat route's short-utterance
+    classifier (which finds intents the detector missed). Without the second, "remind me ..., set a timer, cancel that"
+    deleted the reminder and left the timer running."""
+    conversation = str(session_id or "")
+    if intent is None or not conversation:
+        return intent
+    if intent.name not in ("reminder_create", "reminder_cancel"):
+        _forget_reminder_just_set(user_id, "", conversation)
+    intent.conversation = conversation
     return intent
 
 
