@@ -63,10 +63,52 @@ class _Gated(APIRoute):
 router = APIRouter(prefix="/api/routines", tags=["routines"], route_class=_Gated)
 
 
+def _refs(node, found: set) -> None:
+    if isinstance(node, dict):
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/components/"):
+            found.add(tuple(ref[len("#/components/"):].split("/", 1)))
+        for value in node.values():
+            _refs(value, found)
+    elif isinstance(node, list):
+        for value in node:
+            _refs(value, found)
+
+
+def _without_routines(doc: dict) -> dict:
+    """``doc`` with this router's paths removed, and every component only they used (a copy: the cached document is untouched).
+    What is left is what an app with the router never mounted would have generated."""
+    ours = {r.path_format for r in router.routes if isinstance(r, _Gated)}
+    out = dict(doc)
+    out["paths"] = {k: v for k, v in doc.get("paths", {}).items() if k not in ours}
+    components = doc.get("components")
+    if not components:
+        return out
+    wanted: set = set()
+    _refs({k: v for k, v in out.items() if k != "components"}, wanted)
+    kept: dict = {}
+    todo = list(wanted)
+    while todo:                                   # a kept component may itself refer to others
+        kind, name = todo.pop()
+        if name in kept.get(kind, {}) or name not in components.get(kind, {}):
+            continue
+        kept.setdefault(kind, {})[name] = components[kind][name]
+        more: set = set()
+        _refs(components[kind][name], more)
+        todo.extend(more)
+    if kept:
+        out["components"] = {kind: {n: components[kind][n] for n in components[kind] if n in names} for kind, names in kept.items()}
+    else:
+        out.pop("components", None)
+    return out
+
+
 def follow_flag_in_openapi(app) -> None:
-    """FastAPI caches the generated document in ``app.openapi_schema``; ``_Gated.include_in_schema`` reads the flag only when
-    the document is built, so a flip would leave a stale document. Remember the flag the cached document was built under and
-    drop the cache when it differs. Call once on the app the router is mounted on."""
+    """The served OpenAPI document follows ``ZOE_ROUTINES`` at request time, in both directions. FastAPI caches the generated
+    document and decides which routes to list when it builds it (and, in recent versions, only when the routes change), so
+    ``_Gated.include_in_schema`` alone can leave a stale or wrong document after a flip. On: the cached document, rebuilt when
+    the flag flipped since it was built. Off: a copy with this router's paths and the components only they used removed, which
+    equals the document of an app that never mounted it. Call once on the app the router is mounted on."""
     build = app.openapi
     built_under: list = [None]
 
@@ -75,7 +117,8 @@ def follow_flag_in_openapi(app) -> None:
         if built_under[0] is not None and built_under[0] != now:
             app.openapi_schema = None
         built_under[0] = now
-        return build()
+        doc = build()
+        return doc if now else _without_routines(doc)
 
     app.openapi = openapi
 

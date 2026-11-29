@@ -339,7 +339,8 @@ def test_openapi_document_follows_the_flag_when_it_flips_both_ways(monkeypatch):
     """FLAG FLIP (#2714 round 7): FastAPI caches app.openapi_schema, so a flip after the first /openapi.json left a stale
     document (on->off still listed the routes; off->on never did). The same app is asked across flips in both directions; flag
     off equals an app with nothing mounted. Control run: remove the follow_flag_in_openapi(app) call below and both
-    post-flip assertions fail."""
+    post-flip assertions fail. Round 8: FastAPI's own include_in_schema is not enough (it decides when routes change, not per
+    request); control: make ``_without_routines`` return its document unchanged and ``off == bare`` fails."""
     bare = FastAPI().openapi()
     for first, second in (("on", "off"), ("off", "on")):
         app = FastAPI()
