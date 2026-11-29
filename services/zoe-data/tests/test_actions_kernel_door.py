@@ -24,6 +24,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -1380,6 +1381,48 @@ def test_a_change_is_refused_at_the_lock_when_the_member_was_forgotten_since_it_
     assert home_level._change(where, "member-zed", "lights", seen + 1) is True and home_level.read(where) == {"member-zed": "lights"}
 
 
+def test_nothing_else_in_the_repo_writes_the_levels_file():
+    """REPO-WIDE (the pin above reads ``home_level.py`` alone): across the service, the lab kernel, the scripts and the tools,
+    the levels file is named only by its one writer (``home_level.py``), the kernel's reader and the daemon that hands it the
+    path, the forget table and the flag's note; ``home_level`` is used outside itself only for ``forget_user`` by
+    ``memory_service``; the reader never opens anything for writing, and the daemon only hands the path to the reader. Control
+    (planted below): a script that writes the file, and a module that calls ``set_level``, are both seen."""
+    root = SVC.parents[1]
+    named = {"services/zoe-data/home_level.py", "labs/zoe-os/zoe_os/home_door.py", "labs/zoe-os/shadow_daemon.py",
+             "services/zoe-data/forget_reach.py", "services/zoe-data/flag_registry.py", "services/zoe-data/memory_service.py"}
+    skip = {"tests", "node_modules", "__pycache__", "dist", ".git"}
+
+    def offends(rel: str, text: str) -> list:
+        out = []
+        mentions = "home-levels.json" in text or "LEVELS_FILE" in text or re.search(r"\bhome_level\b", text)
+        if mentions and rel not in named:
+            out.append("names the levels file")
+        if rel != "services/zoe-data/home_level.py":
+            if re.search(r"home_level\.(?!forget_user\b|FILE\b)[A-Za-z_]+\s*\(", text):
+                out.append("calls into home_level beyond forget_user")
+            if rel == "labs/zoe-os/zoe_os/home_door.py" and re.search(
+                    r"O_WRONLY|O_RDWR|O_CREAT|os\.replace|os\.rename|os\.unlink|write_text|write_bytes|open\([^)]*['\"][wa+]", text):
+                out.append("the reader's side can write")
+            if rel == "labs/zoe-os/shadow_daemon.py" and any(
+                    "LEVELS_FILE" in line and "file_levels(" not in line for line in text.splitlines()):
+                out.append("the daemon uses the path for more than the reader")
+        return out
+
+    seen = 0
+    for top in ("services", "labs", "scripts", "tools"):
+        for path in sorted((root / top).rglob("*")):
+            if path.suffix not in (".py", ".sh") or skip.intersection(path.relative_to(root).parts):
+                continue
+            rel = path.relative_to(root).as_posix()
+            assert offends(rel, path.read_text("utf-8", errors="replace")) == [], rel
+            seen += rel in named
+    assert seen == len(named)                                       # every file the rule names was read
+    assert offends("scripts/x.py", "open('home-levels.json', 'w')") == ["names the levels file"]
+    assert offends("services/zoe-data/y.py", "import home_level\nawait home_level.set_level(a, c, 'most')\n") == \
+        ["names the levels file", "calls into home_level beyond forget_user"]
+    assert offends("labs/zoe-os/zoe_os/home_door.py", "LEVELS_FILE = 'x'\nos.replace(a, b)\n") == ["the reader's side can write"]
+
+
 def test_the_levels_file_has_one_writer_and_the_command_line_is_not_it(tmp_path, capsys):
     """zoe-data is the file's only writer, through ``set_level`` and ``forget_user``, each under the member's erase gate: that
     order (one lock and a forget count) lives in one process, so a second process writing the file could put a forgotten
@@ -1441,6 +1484,44 @@ async def test_a_levels_file_that_cannot_be_read_is_never_taken_for_an_empty_one
         await home_level.set_level(ANN, "member-new", "lights", where=where)
     assert where.read_bytes() == before and (damage != "unreadable" or before == good)
     assert await home_level.forget_user("member-kip", where=tmp_path / "absent.json") == 0      # no file: nothing to remove
+
+
+@pytest.mark.parametrize("speaker, person, panel", [("member-kip", "member-kip", False), (ANN, ANN, False), (None, "", True)])
+@pytest.mark.asyncio
+async def test_a_voice_turn_asks_as_the_speaker_the_server_identified_not_as_the_shared_panel(door, monkeypatch, speaker, person, panel):
+    """A panel's voice turn enters as the shared panel (nobody identified). Once the server has said who is speaking the home
+    door must ask as THAT member, with the turn's original erase stamps: the kernel then applies a child's level to a child
+    (``labs/zoe-os`` decides: a child above their level is refused ``adults_only``, an adult is allowed). Asked as the panel,
+    a recognised child had the panel's reach. A turn nobody was identified in is still the panel's. Control run: with
+    ``rebind_actor`` dropped from ``voice_command`` the source pin below fails; with ``rebind_actor`` keeping the old actor
+    the ask is the panel's for a child."""
+    import home_control
+
+    asks = []
+
+    async def ask_door(area, verb, who, **ids):
+        asks.append((who, ids.get("panel"), ids.get("stamps_at")))
+        return ("allow", "-", len(asks), {})
+
+    monkeypatch.setattr(os_shadow, "ask_door", ask_door)
+    monkeypatch.setattr(os_shadow, "report_door", lambda *a, **k: None)
+    kernel_door.note_actor("guest")                               # how a device-token voice turn enters
+    began = kernel_door.acting()[1]
+    if speaker:
+        kernel_door.rebind_actor(speaker)                         # the server identified the speaker
+    assert kernel_door.acting() == (speaker or "guest", began) and kernel_door.acting()[1] is began
+
+    class Client:
+        async def post(self, url, **k):
+            return type("R", (), {"status_code": 200})()
+
+    await home_control.send("http://bridge.invalid", home_control.DEVICE, {"entity_id": "switch.heater", "action": "turn_on"},
+                            client=Client())
+    assert asks == [(person, panel, began)]
+    src = (SVC / "routers" / "voice_tts.py").read_text("utf-8")
+    at = src.index("_kernel_door.rebind_actor(_scope_identity_user)")
+    assert src.rindex("_scope_identity_user, _has_scope_identity, effective_user = None, False", 0, at) < at     # after the last word on who it is
+    assert at < src.index("_note_voice_speaker(panel_id, _scope_identity_user", at)                                # and before the turn is acted on
 
 
 @pytest.mark.asyncio
