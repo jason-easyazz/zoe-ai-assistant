@@ -427,6 +427,89 @@ async def test_a_yes_to_an_anticipation_offer_holds_the_alarms_report_until_its_
     assert isinstance(anticipation._alarm_reports_held(), type(kernel_door.reports_after()))     # alarms on: the held block
 
 
+@pytest.mark.asyncio
+async def test_an_edit_that_lands_between_the_two_halves_of_a_ringing_edit_is_never_overwritten(door, monkeypatch):
+    """The split edit of a ringing alarm awaits between its silencing write and the rest. Another request's edit that commits in
+    that gap is kept: the first edit's second half is main's 409, not a write over it. (Review of #2689.) Control run: with the
+    ``fresh["updated_at"] != now`` check removed from ``alarms.update_alarm`` the first edit's label replaces the second's."""
+    from fastapi import HTTPException
+
+    w = _world()
+    a = await _create(w, repeat="daily")
+    await _ring(w)
+    real, state = w.alarms._emit, {"done": False}
+
+    async def emit(*args, **kw):
+        if not state["done"]:                 # the silencing half's broadcast: another request edits the alarm right here
+            state["done"] = True
+            w.clock["now"] += 5
+            async with w.db() as other:
+                await w.rest.update_alarm(a["id"], {"label": "second"}, None, user=_member(ANN), db=other)
+        return await real(*args, **kw)
+
+    monkeypatch.setattr(w.alarms, "_emit", emit)
+    async with w.db() as db:
+        with pytest.raises(HTTPException) as exc:
+            await w.rest.update_alarm(a["id"], {"label": WORD}, None, user=_member(ANN), db=db)
+    row = (await w.rows())["alarms"][0]
+    assert exc.value.status_code == 409 and state["done"]
+    assert row[scenarios_col("label")] == "second" and row[scenarios_col("state")] == "idle"
+
+
+@pytest.mark.asyncio
+async def test_the_second_half_of_a_ringing_edit_is_stamped_later_than_the_first(door, monkeypatch):
+    """``updated_at`` only moves forward: the rest of the edit is stamped after the silencing write, so a third request that read
+    the silenced row cannot pass its own version check once the rest has landed. Control run: the second half reusing ``now``
+    -> both halves carry one stamp."""
+    w = _world()
+    a = await _create(w, repeat="daily")
+    await _ring(w)
+    stamps = []
+    real = w.alarms._emit
+
+    async def emit(*args, **kw):
+        stamps.append((await w.rows())["alarms"][0][scenarios_col("updated_at")])
+        return await real(*args, **kw)
+
+    monkeypatch.setattr(w.alarms, "_emit", emit)
+    async with w.db() as db:
+        await w.rest.update_alarm(a["id"], {"label": WORD}, None, user=_member(ANN), db=db)
+    assert len(stamps) == 2 and stamps[1] > stamps[0]
+    assert (await w.rows())["alarms"][0][scenarios_col("label")] == WORD
+
+
+@pytest.mark.parametrize("how, reason", [("drops", "unavailable"), ("refuses", "other")])
+def test_a_told_change_whose_report_fails_still_gets_its_one_line_and_its_count(door, caplog, monkeypatch, how, reason):
+    """The kernel ACCEPTS a told change (the ask is allowed) and then its ``done`` does not land: the connection drops, or the
+    kernel refuses the report. The change still gets exactly one ``ZOE_OS_ACT`` line and one count, as ``not_checked`` with a
+    closed reason - the counters are the area's switch-on evidence, so a change must never vanish from them. Control run: the
+    ``try`` around the report in ``os_shadow._door_run`` removed -> no line at all (the outer handler only logs at DEBUG)."""
+    log: list = []
+    w = scenarios._TimerWorld(log)
+    if how == "drops":
+        door.close_on = "door_report"
+    else:
+        real = door._answer
+
+        def answer(conn, skill, req):
+            if req["op"] == "door_report":
+                return door._refuse(conn, req, "report not wanted")
+            return real(conn, skill, req)
+
+        monkeypatch.setattr(door, "_answer", answer)
+    before = os_shadow.door_counters().get(os_shadow.NOT_CHECKED, 0)
+    with caplog.at_level(logging.INFO, logger="os_shadow"):
+        w.sky._timers.create(ANN, WORD, 600)
+        end = time.monotonic() + 3
+        while time.monotonic() < end and not _lines(caplog):
+            time.sleep(0.01)
+    lines = _lines(caplog)
+    assert len(lines) == 1 and f"verb=timer.create decision=not_checked reason={reason}" in lines[0], lines
+    assert os_shadow.door_counters().get(os_shadow.NOT_CHECKED, 0) == before + 1
+    assert os_shadow.door_counters().get(os_shadow.RECORDED, 0) == 0 and WORD not in lines[0]
+    scenarios._restore()
+
+
 def scenarios_col(name: str) -> int:
     return alarms.COLS.index(name)
 
@@ -777,6 +860,96 @@ def test_main_starts_the_door_at_start_up_in_a_thread():
     guarded = [n for n in ast.walk(life) if isinstance(n, ast.If) and ast.unparse(n.test) == "os_shadow.doors_on()"]
     assert guarded and all(any(c is inner for g in guarded for inner in ast.walk(g))
                            for c in calls if c.args and getattr(c.args[0], "attr", "") == "start_doors")
+    # ... and start-up never WAITS for it: the hand-off is a task of its own (never awaited, never inside wait_for), so with
+    # the live lists door on and alarms off, start-up takes as long as it does on main. Control run: put ``await
+    # asyncio.wait_for(...)`` back around the hand-off and this fails.
+    starts = [c for c in calls if c.args and getattr(c.args[0], "attr", "") == "start_doors"]
+    waited = [n for n in ast.walk(life) if isinstance(n, ast.Await) and any(c is inner for c in starts for inner in ast.walk(n))]
+    tasks = [n for n in ast.walk(life) if isinstance(n, ast.Call) and ast.unparse(n.func) == "asyncio.create_task"
+             and any(c is inner for c in starts for inner in ast.walk(n))]
+    assert starts and not waited and len(tasks) == len(starts)
+
+
+@pytest.mark.parametrize("how", ["raises", "false"])
+def test_a_failed_door_start_with_a_door_on_is_logged(monkeypatch, caplog, how):
+    """Nothing awaits the start-up task, so a start that fails must say so itself. Control run: either ``logger.error``
+    removed from ``os_shadow.start_doors`` -> the matching case is red (no line)."""
+    monkeypatch.setenv("ZOE_OS_ALARMS", "kernel")
+
+    def ensure():
+        if how == "raises":
+            raise RuntimeError("no roster")
+        return False
+    monkeypatch.setattr(os_shadow, "_ensure_door", ensure)
+    caplog.set_level(logging.WARNING, logger=os_shadow.logger.name)
+    assert os_shadow.start_doors() is False
+    said = [r for r in caplog.records if "door worker" in r.getMessage() and r.levelno >= logging.ERROR]
+    assert len(said) == 1 and said[0].exc_info is None and ("code=RuntimeError" in said[0].getMessage()) == (how == "raises")
+    assert "no roster" not in caplog.text                    # the class name only: an exception's text never reaches the log
+
+
+def test_a_door_start_with_every_door_off_logs_nothing(monkeypatch, caplog):
+    """Off is not a failure: no line (guards an over-broad log)."""
+    for flag in ("ZOE_OS_ALARMS", "ZOE_OS_LISTS", "ZOE_OS_REMINDERS"):
+        monkeypatch.delenv(flag, raising=False)
+    caplog.set_level(logging.DEBUG, logger=os_shadow.logger.name)
+    if not os_shadow.doors_on():
+        assert os_shadow.start_doors() is False and not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_up_hand_off_is_logged_by_its_done_callback(caplog):
+    """The hand-off task itself failing (it never reached ``start_doors``) is logged by ``door_start_done``; a clean finish
+    says nothing. Control run: the ``task.exception()`` branch removed from ``door_start_done`` -> red (no line)."""
+    caplog.set_level(logging.WARNING, logger=os_shadow.logger.name)
+
+    async def boom():
+        raise RuntimeError("no thread")
+
+    async def fine():
+        return True
+    for coro, lines in ((fine(), 0), (boom(), 1)):
+        task = asyncio.create_task(coro)
+        task.add_done_callback(os_shadow.door_start_done)
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+        assert len([r for r in caplog.records if "hand-off failed code=RuntimeError" in r.getMessage()]) == lines
+    assert "no thread" not in caplog.text                    # the class name only
+
+
+def test_main_hangs_the_done_callback_on_the_door_start_task():
+    """The lifespan's hand-off carries ``os_shadow.door_start_done``. Control run: drop ``.add_done_callback(...)`` in main -> red."""
+    tree = ast.parse((Path(__file__).parents[1] / "main.py").read_text("utf-8"))
+    life = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "lifespan")
+    hung = [n for n in ast.walk(life) if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "add_done_callback"
+            and "start_doors" in ast.unparse(n.func) and [ast.unparse(a) for a in n.args] == ["os_shadow.door_start_done"]]
+    assert len(hung) == 1
+
+
+@pytest.mark.asyncio
+async def test_start_up_with_only_the_lists_door_on_does_not_wait_for_the_door_worker(monkeypatch):
+    """Lists live, alarms off: the lifespan's hand-off returns at once even when starting the worker is slow (the roster
+    read). Runs the same statement the lifespan runs against a ``start_doors`` that takes 0.5 s. Control run: await the
+    task (or use ``wait_for``) and the elapsed time is the worker's, red."""
+    import time as _time
+
+    monkeypatch.setenv("ZOE_OS_LISTS", "kernel")
+    monkeypatch.delenv("ZOE_OS_ALARMS", raising=False)
+    ran = []
+
+    def slow_start():
+        _time.sleep(0.5)
+        ran.append(1)
+        return True
+
+    monkeypatch.setattr(os_shadow, "start_doors", slow_start)
+    assert os_shadow.doors_on()
+    t0 = _time.perf_counter()
+    if os_shadow.doors_on():
+        task = asyncio.create_task(asyncio.to_thread(os_shadow.start_doors), name="zoe_os_door_start")
+    assert _time.perf_counter() - t0 < 0.1 and ran == []        # start-up went on; the worker starts behind it
+    await task
+    assert ran == [1]
 
 
 @pytest.mark.parametrize("change, status", [({"repeat": "once", "once_date": "2020-01-01"}, 400)])

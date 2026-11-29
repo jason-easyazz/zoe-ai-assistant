@@ -901,15 +901,22 @@ def _as_forget_claim(claim: Claim, user_text: str) -> Claim:
     return claim
 
 
-def _note_correction(session_id: str, claim: Claim) -> None:
+def _offers_retry(claim: Claim, quiet: bool) -> bool:
+    """The user HEARD a question in the claim's place: its honest line ends in one ("...; want me to try again?"). A claim dropped
+    quietly on an emotional turn asked nothing; a removal / forget line states, it does not ask."""
+    return not quiet and str(claim.honest or "").rstrip().endswith(("?", "\uff1f"))
+
+
+def _note_correction(session_id: str, claim: Claim, quiet: bool = False) -> None:
     """A claim was REPLACED: the brain's own session history still holds the claim it made, so its next turn is told the truth
-    (``claim_correction``, ``ZOE_WRITE_CLAIM_CORRECTION``). Never raises."""
+    (``claim_correction``, ``ZOE_WRITE_CLAIM_CORRECTION``), and - when the line the user heard asked to try again - that a yes
+    now means redo it (the sidecar never saw that question). Never raises."""
     if not session_id:
         return
     try:
         import claim_correction
 
-        claim_correction.note(session_id, claim.lang, claim.kinds)
+        claim_correction.note(session_id, claim.lang, claim.kinds, offered_retry=_offers_retry(claim, quiet))
     except Exception:  # noqa: BLE001 - bookkeeping must never break a turn
         logger.debug("write_claim_guard: correction note failed", exc_info=True)
 
@@ -937,7 +944,7 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
                 out.append(sentence)
             elif not replaced and claim.honest:
                 replaced = True
-                _note_correction(session_id, claim)
+                _note_correction(session_id, claim, quiet=_drops_quietly(claim, emotional))
                 if _drops_quietly(claim, emotional):
                     quiet = claim
                 else:
@@ -987,7 +994,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
         if replaced or not claim.honest:
             return ""                      # a second claim in the same reply is dropped (guard_text does the same)
         replaced = True
-        _note_correction(session_id, claim)
+        _note_correction(session_id, claim, quiet=_drops_quietly(claim, emotional))
         if _drops_quietly(claim, emotional):
             quiet = claim
             return ""
