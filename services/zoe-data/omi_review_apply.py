@@ -309,7 +309,11 @@ async def write_person_relation(user_id: str, c: dict, via: str) -> str:
             # THIS approval's own write when a crash left its intent recorded (below); otherwise someone else's, only linked
             return ref if c.get("written_ref") == ref else "known:" + ref
         raise ApplyError("held_conflict")
-    async with get_compat_db() as db:
+    import kernel_door
+
+    # ``done`` FOLLOWS THE COMMIT: the contacts door's report is held until this block has ended. A commit that raises (the
+    # update is rolled back) is reported ``failed``, never ``done`` for a relationship that was not stored.
+    async with kernel_door.reports_after(), get_compat_db() as db:
         # the intent FIRST: a crash between the people update and the final ``written_ref`` must leave a pointer a forget can follow
         await db.execute("UPDATE omi_day_candidates SET written_ref = ? WHERE id = ? AND user_id = ? AND status = 'approving'",
                          (ref, c["id"], user_id))
