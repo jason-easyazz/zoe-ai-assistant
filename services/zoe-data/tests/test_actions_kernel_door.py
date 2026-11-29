@@ -1486,6 +1486,44 @@ async def test_a_levels_file_that_cannot_be_read_is_never_taken_for_an_empty_one
     assert await home_level.forget_user("member-kip", where=tmp_path / "absent.json") == 0      # no file: nothing to remove
 
 
+@pytest.mark.parametrize("speaker, person, panel", [("member-kip", "member-kip", False), (ANN, ANN, False), (None, "", True)])
+@pytest.mark.asyncio
+async def test_a_voice_turn_asks_as_the_speaker_the_server_identified_not_as_the_shared_panel(door, monkeypatch, speaker, person, panel):
+    """A panel's voice turn enters as the shared panel (nobody identified). Once the server has said who is speaking the home
+    door must ask as THAT member, with the turn's original erase stamps: the kernel then applies a child's level to a child
+    (``labs/zoe-os`` decides: a child above their level is refused ``adults_only``, an adult is allowed). Asked as the panel,
+    a recognised child had the panel's reach. A turn nobody was identified in is still the panel's. Control run: with
+    ``rebind_actor`` dropped from ``voice_command`` the source pin below fails; with ``rebind_actor`` keeping the old actor
+    the ask is the panel's for a child."""
+    import home_control
+
+    asks = []
+
+    async def ask_door(area, verb, who, **ids):
+        asks.append((who, ids.get("panel"), ids.get("stamps_at")))
+        return ("allow", "-", len(asks), {})
+
+    monkeypatch.setattr(os_shadow, "ask_door", ask_door)
+    monkeypatch.setattr(os_shadow, "report_door", lambda *a, **k: None)
+    kernel_door.note_actor("guest")                               # how a device-token voice turn enters
+    began = kernel_door.acting()[1]
+    if speaker:
+        kernel_door.rebind_actor(speaker)                         # the server identified the speaker
+    assert kernel_door.acting() == (speaker or "guest", began) and kernel_door.acting()[1] is began
+
+    class Client:
+        async def post(self, url, **k):
+            return type("R", (), {"status_code": 200})()
+
+    await home_control.send("http://bridge.invalid", home_control.DEVICE, {"entity_id": "switch.heater", "action": "turn_on"},
+                            client=Client())
+    assert asks == [(person, panel, began)]
+    src = (SVC / "routers" / "voice_tts.py").read_text("utf-8")
+    at = src.index("_kernel_door.rebind_actor(_scope_identity_user)")
+    assert src.rindex("_scope_identity_user, _has_scope_identity, effective_user = None, False", 0, at) < at     # after the last word on who it is
+    assert at < src.index("_note_voice_speaker(panel_id, _scope_identity_user", at)                                # and before the turn is acted on
+
+
 @pytest.mark.asyncio
 async def test_a_command_the_house_or_the_music_engine_did_not_take_is_reported_failed(door):
     """Control run: with ``after`` always reporting ``done`` both of these say ``done``."""

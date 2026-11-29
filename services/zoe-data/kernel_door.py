@@ -80,6 +80,18 @@ def note_actor(user_id: Optional[str]) -> None:
         pass
 
 
+def rebind_actor(user_id: Optional[str]) -> None:
+    """The turn has since learned WHO it is for (a voice turn enters as the shared panel, and the server then identifies the
+    speaker): the action doors ask as that member from here on, so a child's level applies to a child at the panel. The erase
+    stamps stay the ones taken when the turn began (``note_actor``): identifying the speaker is not a new moment. With no
+    actor noted yet this is ``note_actor``. Never raises."""
+    try:
+        cur = _ACTOR.get()
+        _ACTOR.set((str(user_id or "guest"), cur[1] if cur else stamps_now("music", "home")))
+    except Exception:  # noqa: BLE001 - identifying the caller for a door must never break the request
+        pass
+
+
 def acting() -> Optional[tuple]:
     """``(member id, stamps)`` of whoever this request or turn is acting for, or None (nobody: automatic work)."""
     return _ACTOR.get()

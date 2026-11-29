@@ -4112,6 +4112,13 @@ async def voice_command(
     # Home control: a turn whose member the server verified is a member's turn whatever the caller verdict said (a relayed panel).
     if _scope_identity_user and panel_principal.home_control_verdict() is False:
         panel_principal.record_home_control(True)
+    if _scope_identity_user:
+        # The Zoe OS action doors (music, home control): this turn entered as the shared PANEL, and the server has now said
+        # who is speaking. From here the doors ask as that member, so a child's home-control level applies to a child at the
+        # panel (asked as the panel, a recognised child would have the panel's reach). The turn's erase stamps are kept.
+        import kernel_door as _kernel_door
+
+        _kernel_door.rebind_actor(_scope_identity_user)
 
     logger.info(
         "voice/command panel=%s session=%s user=%s len=%d "
