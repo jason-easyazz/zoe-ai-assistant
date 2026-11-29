@@ -225,19 +225,38 @@ export async function errorDetail(res: Response): Promise<string> {
  *
  * `service` is a short noun for user-facing error text ("reminder", "calendar").
  */
+// Connection errors that mean the request never left this process (undici puts the socket error on `cause.code`): the
+// intent did NOT run. Anything else after fetch() was called (a timeout, a reset socket, a body that would not parse)
+// may have landed: its outcome is unknown.
+const NOT_SENT_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'EADDRNOTAVAIL']);
+
+export function requestNotSent(err: unknown): boolean {
+  let e: unknown = err;
+  for (let depth = 0; depth < 3 && e && typeof e === 'object'; depth++) {
+    const code = (e as { code?: unknown }).code;
+    if (typeof code === 'string' && NOT_SENT_CODES.has(code)) return true;
+    e = (e as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 async function dispatchIntent(
   intent: string,
   slots: Record<string, unknown>,
   service: string,
   signal?: AbortSignal,
-): Promise<{ ok: true; text: string } | { ok: false; text: string }> {
+  // A write's outcome matters when the answer is lost: the caller (runWrite) passes true, so "sent, no answer" is
+  // reported as UNKNOWN (do not repeat it) rather than as "couldn't reach", which invites a second, duplicate try.
+  isWrite = false,
+): Promise<{ ok: true; text: string } | { ok: false; text: string; unknown?: true }> {
   const userId = actingUserId(signal);
   if (!userId) {
     return { ok: false, text: "I'm not sure whose data this would touch, so I can't do that safely right now." };
   }
+  let sent = false;  // false until fetch() is called: an error before it means nothing went out
   try {
     const url = new URL('/api/system/intent-dispatch', zoeDataUrl());
-    const res = await fetch(url, {
+    const init: RequestInit = {
       method: 'POST',
       headers: internalHeaders({ 'Content-Type': 'application/json' }),
       // B1.1: echo the speculative voice turn id (bound from the seam's envelope)
@@ -249,7 +268,9 @@ async function dispatchIntent(
           : { user_id: userId, intent, slots },
       ),
       signal: fetchSignal(signal),
-    });
+    };
+    sent = true;
+    const res = await fetch(url, init);
     if (!res.ok) {
       // A 422 / 404 from the fulfilment path is a VERDICT on what the model sent, not an outage. QA 2026-11-05: "the 15th
       // of December at 10am" came back 422 twice and the brain, told only "couldn't reach … (422)", said the reminder
@@ -264,6 +285,9 @@ async function dispatchIntent(
             'Do NOT say it was done.',
         };
       }
+      // A 5xx on a WRITE can come after the write already happened (the endpoint answers 500 when fulfilment raises
+      // part-way): its outcome is unknown, exactly like a timeout after sending. A read keeps the plain line.
+      if (isWrite && res.status >= 500) return outcomeUnknown(service);
       return { ok: false, text: `I couldn't reach the ${service} service right now (it returned ${res.status}).` };
     }
     const data = (await res.json()) as DispatchResponse;
@@ -277,9 +301,24 @@ async function dispatchIntent(
       return { ok: false, text: `I couldn't confirm that went through with the ${service} service.` };
     }
     return { ok: true, text: (data.result ?? '').trim() };
-  } catch {
+  } catch (err) {
+    if (!sent || requestNotSent(err)) {
+      return { ok: false, text: `I couldn't reach the ${service} service right now, so it did not run.` };
+    }
+    if (isWrite) return outcomeUnknown(service);
     return { ok: false, text: `I couldn't reach the ${service} service right now.` };
   }
+}
+
+// A write that was SENT but not answered (timeout, dropped socket, unreadable body, any 5xx): it may have landed.
+export const OUTCOME_UNKNOWN_RE = /couldn't confirm whether that was saved/;
+function outcomeUnknown(service: string): { ok: false; text: string; unknown: true } {
+  return {
+    ok: false,
+    unknown: true,
+    text: `I couldn't confirm whether that was saved by the ${service} service. ` +
+      'Do not try again; tell the user to check.',
+  };
 }
 
 // A write tool's run() body: returns a dry-run notice when writes are disabled,
@@ -330,7 +369,7 @@ async function runWrite(
   // falls through to dispatchIntent, which fails closed on the same check BEFORE
   // its fetch: same message, still no write.
   if (isReplayTurn(signal) && actingUserId(signal)) return successFallback;
-  const out = await dispatchIntent(intent, slots, service, signal);
+  const out = await dispatchIntent(intent, slots, service, signal, !isRead);
   if (!out.ok) return out.text;
   return out.text || successFallback;
 }
@@ -604,7 +643,12 @@ const setTimer = defineTool({
       return "I can't reliably start a real timer right now, so I won't say I did. " +
         'Set it on the kitchen panel, or ask me for a reminder instead.';
     }
-    const out = await dispatchIntent('timer_create', { minutes, label }, 'timer', signal);
+    // A WRITE (isWrite=true): a timer request that was sent but not answered may have started a timer, so it is
+    // reported as UNKNOWN (do not try again) rather than "can't start one", which invites a second timer.
+    const out = await dispatchIntent('timer_create', { minutes, label }, 'timer', signal, true);
+    if (!out.ok && out.unknown) {
+      return "I couldn't confirm whether the timer was started. Do not try again; tell the user to check the panel.";
+    }
     // A genuine confirmation requires ok===true AND a non-empty result that is NOT
     // the spoken-only "Starting a … timer" fallback — never a fabricated "timer started".
     const confirmed = out.ok && out.text.length > 0 && !CANNED_TIMER_RE.test(out.text);

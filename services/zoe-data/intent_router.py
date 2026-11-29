@@ -622,6 +622,22 @@ _CONTACTS_LIST_ALL_RES = tuple(re.compile(p) for p in (
     r"^how\s+many\s+(?:contacts|people)\s+do\s+i\s+have(?:\s+saved)?(?:\s+in\s+my\s+contacts)?$",
 ))
 
+# Asking to OPEN the contacts screen ("open my contacts", "show me my contacts", "go to the contacts page"): a SUBSET of the
+# empty-query people_search shapes above. "list my contacts", "who is in my contacts", "how many contacts" and every "who is X"
+# lookup are not navigation and stay spoken only. Used by the voice lane (``routers/voice_tts.py``) to switch the panel screen.
+_CONTACTS_NAV_RE = re.compile(
+    rf"^(?:(?:can|could|would) you\s+|please\s+)?(?:open(?:\s+up)?|show(?:\s+me)?|go\s+to|bring\s+up|pull\s+up|take\s+me\s+to)\s+"
+    rf"(?:all\s+(?:of\s+)?)?(?:the\s+|my\s+)?{_CONTACTS_BOOK}(?:\s+(?:page|screen))?(?:\s+please)?\??$"
+)
+
+
+def is_contacts_navigation(text: str) -> bool:
+    """True when the utterance asks to OPEN the contacts screen (``detect_intent``'s normalisation, then ``_CONTACTS_NAV_RE``)."""
+    try:
+        return bool(_CONTACTS_NAV_RE.match(_normalize_chat_intent_text(text)))
+    except Exception:  # noqa: BLE001
+        return False
+
 
 def _who_is_obj_words(obj: str) -> list[str]:
     return _WHO_IS_TRAILING_PUNCT_RE.sub("", obj.strip()).split()
@@ -2435,10 +2451,32 @@ async def detect_and_extract_intent(
             intent = Intent("reminder_cancel", {"title": "", "after": "reminder_create"})
     if intent is None:
         intent = await _detect_and_extract_intent(text, user_id, context=context, session_id=session_id)
-        if conversation and intent is not None and intent.name not in ("reminder_create", "reminder_cancel"):
-            _forget_reminder_just_set(user_id, "", conversation)
-    if intent is not None and conversation:
+        return in_conversation(intent, user_id, conversation)
+    if conversation:
         intent.conversation = conversation
+    return intent
+
+
+def in_conversation(intent: Optional[Intent], user_id: str, session_id: Optional[str]) -> Optional[Intent]:
+    """Put a newly found intent into its conversation: it carries the conversation's id (``Intent.conversation``), and any
+    intent other than a reminder create / cancel ENDS the "cancel that" binding ("that" is no longer the reminder); a new
+    reminder create unbinds the EARLIER reminder at once (the binding to the new one is made when it exists). The ONE
+    rule for every way an intent is found in a conversation: the detector above, and the chat route's short-utterance
+    classifier (which finds intents the detector missed). Without the second, "remind me ..., set a timer, cancel that"
+    deleted the reminder and left the timer running."""
+    conversation = str(session_id or "")
+    if intent is None or not conversation:
+        return intent
+    if intent.name == "reminder_create":
+        # A NEW create is being asked for here: "that" is no longer the reminder made earlier in this conversation, whatever
+        # happens to this request next (it may come back as a form to fill in, be refused, or fail, and never reach the
+        # executor). The conversation is still about a reminder, so the note stays with NO id: a "cancel that" before the new
+        # one exists is told there is nothing to cancel. The executor files the new reminder's id when it has made it.
+        if _conversation_spoke_of_a_reminder(user_id, conversation):
+            _note_reminder_just_set(user_id, "", "", conversation)
+    elif intent.name != "reminder_cancel":
+        _forget_reminder_just_set(user_id, "", conversation)
+    intent.conversation = conversation
     return intent
 
 

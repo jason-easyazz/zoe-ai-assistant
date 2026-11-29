@@ -184,3 +184,85 @@ def test_deadline_ignores_an_active_night_window(rig):
     r = rig.run("night_busy.sh", "deadline", ZOE_LANDING_NOW_EPOCH=str(epoch(DAY, "02:55")),
                 FAKE_ACTIVE="zoe-night-window.service")
     assert r.returncode == 0 and r.stdout.strip() == str(epoch("2026-10-30", "02:20"))
+
+
+# ---- night-skip: the owner's one-night lift of the "never ran tonight" fall-backs (2026-11-28) -------------------
+# Honoured only when the file is exactly today's date AND zoe-night-window.timer reads `inactive` (the fake answers
+# `inactive` for any unit not in FAKE_ACTIVE). Negative controls run while writing these (each failed, then the code was
+# restored): `skip_night` made always-false (the lift tests fail), the timer check removed (the armed-timer tests fail),
+# the date compared with tomorrow instead of today (the today/future tests fail), the deadline hop removed (the deadline
+# test fails), the date regex removed (the inner-space test fails), and the active-window check removed (the
+# window-active test fails).
+
+NIGHT = "2026-10-29"
+ARMED = {"FAKE_ACTIVE": "zoe-night-window.timer"}
+
+
+def night_skip(rig, value):
+    (rig.home / "night-skip").write_text(value)
+
+
+@pytest.mark.parametrize("value", [NIGHT, NIGHT + "\n", f"  {NIGHT} \t\n"])
+@pytest.mark.parametrize("kind,hhmm", [("voice", "02:00"), ("voice", "02:30"), ("voice", "03:00"),
+                                       ("deploy", "02:25"), ("deploy", "02:30"), ("deploy", "03:00")])
+def test_night_skip_for_today_lifts_the_fallback_pause(rig, kind, hhmm, value):
+    night_skip(rig, value)
+    assert busy(rig, kind, hhmm, day=NIGHT) == RUN
+
+
+@pytest.mark.parametrize("value", ["2026-10-28", "2026-10-30", "2026-10-2", "2026 -10-29", "2026-10- 29",
+                                   f"\n{NIGHT}\n{NIGHT}", "always", "yes", ""])
+@pytest.mark.parametrize("kind,hhmm", [("voice", "02:00"), ("voice", "03:00"), ("deploy", "02:30")])
+def test_night_skip_other_dates_or_junk_keep_the_pause(rig, kind, hhmm, value):
+    night_skip(rig, value)
+    assert busy(rig, kind, hhmm, day=NIGHT) == PAUSE
+
+
+@pytest.mark.parametrize("kind,hhmm", [("voice", "02:00"), ("voice", "03:00"), ("deploy", "02:30")])
+def test_night_skip_is_ignored_while_the_window_timer_is_armed(rig, kind, hhmm):
+    night_skip(rig, NIGHT)
+    assert busy(rig, kind, hhmm, day=NIGHT, **ARMED) == PAUSE
+
+
+@pytest.mark.parametrize("kind", ["voice", "deploy", "test"])
+def test_night_skip_never_overrides_a_running_window(rig, kind):
+    night_skip(rig, NIGHT)
+    assert busy(rig, kind, "02:40", day=NIGHT, FAKE_ACTIVE="zoe-night-window.service") == PAUSE
+
+
+def test_night_skip_does_not_lift_the_backup_pause_for_tests(rig):
+    night_skip(rig, NIGHT)
+    assert busy(rig, "test", "02:40", day=NIGHT, FAKE_ACTIVE="zoe-backup.service") == PAUSE
+
+
+@pytest.mark.parametrize("hhmm", ["07:00", "12:00", "21:59"])
+def test_night_skip_never_affects_daytime_voice(rig, hhmm):
+    night_skip(rig, NIGHT)
+    assert busy(rig, "voice", hhmm, day=NIGHT) == PAUSE
+    day_ok(rig, NIGHT)
+    assert busy(rig, "voice", hhmm, day=NIGHT) == RUN
+
+
+@pytest.mark.parametrize("hhmm", ["04:00", "04:30", "04:55"])
+def test_night_skip_never_lifts_the_replay_slot(rig, hhmm):
+    night_skip(rig, NIGHT)
+    assert busy(rig, "voice", hhmm, day=NIGHT) == PAUSE
+
+
+def test_night_skip_for_today_hops_the_deadline_once(rig):
+    night_skip(rig, NIGHT)
+    assert deadline(rig, "01:00", day=NIGHT) == epoch("2026-10-30", "02:20")
+    assert deadline(rig, "12:00", day=NIGHT) == epoch("2026-10-30", "02:20")   # already tomorrow's: no second hop
+
+
+def test_night_skip_deadline_unchanged_when_timer_armed(rig):
+    night_skip(rig, NIGHT)
+    r = rig.run("night_busy.sh", "deadline", ZOE_LANDING_NOW_EPOCH=str(epoch(NIGHT, "01:00")), **ARMED)
+    assert int(r.stdout.strip()) == epoch(NIGHT, "02:20")
+
+
+@pytest.mark.parametrize("value", ["2026-10-28", "2026-10-30"])
+def test_night_skip_yesterday_or_future_leaves_the_deadline_alone(rig, value):
+    night_skip(rig, value)
+    assert deadline(rig, "01:00", day=NIGHT) == epoch(NIGHT, "02:20")
+    assert deadline(rig, "22:00", day="2026-10-28") == epoch(NIGHT, "02:20")   # a file for tomorrow skips nothing tonight

@@ -37,6 +37,16 @@ A, B = "member_a", "member_b"
 FROZEN = datetime(2026, 6, 10, 4, 0, tzinfo=timezone.utc)  # 12:00 in a +08:00 household
 
 
+@pytest.fixture(autouse=True)
+def _own_just_set_notes(monkeypatch):
+    """Every test here works on its own, empty ``_JUST_SET_REMINDER``; the module's real one is put back afterwards.
+
+    So no test adds to or clears the dict another test (or module) is using, whatever it does with ``intent_router``."""
+    import intent_router
+
+    monkeypatch.setattr(intent_router, "_JUST_SET_REMINDER", {})
+
+
 class _Cursor:
     def __init__(self, row=None):
         self.row = row
@@ -541,7 +551,6 @@ def said(monkeypatch, quiet):
     ctx = ConversationContext()
     monkeypatch.setattr("database.get_db_ctx", _ctx(store))
     monkeypatch.setattr("proactive.triggers.reminder_scan.schedule_due_reminder", quiet["schedule_due"])
-    intent_router._JUST_SET_REMINDER.clear()
 
     async def create(who=A, **slots):
         intent = Intent("reminder_create", {"title": "take pills", "date": "2099-06-16", "time": "15:00", **slots})
@@ -723,7 +732,6 @@ def test_the_note_is_bounded_per_member_and_overall():
     """Control run: with the per-member cap removed, the map grows past it."""
     import intent_router
 
-    intent_router._JUST_SET_REMINDER.clear()
     for i in range(intent_router._JUST_SET_PER_MEMBER + 5):
         intent_router._note_reminder_just_set(A, f"rem-{i}", f"womble {i}")
     assert len(intent_router._JUST_SET_REMINDER[A]) == intent_router._JUST_SET_PER_MEMBER
@@ -896,8 +904,7 @@ def chat_turn(monkeypatch, quiet):
     from routers import chat as chat_router
 
     store = _Rows()
-    intent_router._JUST_SET_REMINDER.clear()
-    chat_router._CHAT_CONTEXTS.clear()
+    monkeypatch.setattr(chat_router, "_CHAT_CONTEXTS", type(chat_router._CHAT_CONTEXTS)())   # this test's own; put back after
 
     async def nothing(*_a, **_k):
         return None
@@ -932,8 +939,6 @@ def chat_turn(monkeypatch, quiet):
         return out.get("response")
 
     yield store, turn
-    intent_router._JUST_SET_REMINDER.clear()
-    chat_router._CHAT_CONTEXTS.clear()
 
 
 def _live(store) -> list:
@@ -951,6 +956,48 @@ async def test_cancel_that_works_over_the_chat_route(chat_turn):
     assert await turn("cancel that") == rs.SPOKEN["cancelled"].format(title="take pills")
     assert _live(store) == [] and store.rows[made]["deleted"] == 1
     assert await turn("cancel that") == rs.SPOKEN["cancel_nothing"]             # nothing is left that "that" could mean
+
+
+def test_an_intent_the_classifier_finds_follows_the_detectors_conversation_rule(monkeypatch):
+    """Streaming chat can take an intent from the short-utterance classifier (Tier 0.5) when the detector missed. It goes
+    through the SAME rule as a detected one (``intent_router.in_conversation``): it carries the chat's id, and an intent that
+    is not a reminder create / cancel ends the "cancel that" binding. Three turns: a reminder is set in this chat; the
+    classifier then finds a timer; "cancel that" must no longer mean the reminder (it used to delete the reminder and leave
+    the timer running). Controls (run): make ``in_conversation`` skip ``_forget_reminder_just_set`` -> the binding survives
+    the timer and the second block fails; replace the call in routers/chat.py with a bare ``intent = _classified`` -> the
+    wiring assertion fails; make a detected ``reminder_create`` leave the note alone -> the earlier reminder is still "that"
+    and the three-turn block fails."""
+    import ast
+    from pathlib import Path
+
+    import intent_router as ir
+
+    monkeypatch.setattr(ir, "_JUST_SET_REMINDER", {})          # this test's own notes; the module's are put back after it
+    ir._note_reminder_just_set("member-a", "rem-1", "take pills", "chat-one")
+    assert ir._reminder_just_set("member-a", "", "chat-one") == "rem-1"
+    # Three turns (Greptile P1, 2026-11-29): a reminder is made; a DIFFERENT create is then asked for and comes back as a
+    # form (it never reaches the executor); "cancel that" must not delete the EARLIER reminder. The detected create unbinds
+    # it at once; the conversation is still about a reminder, so "cancel that" is told there is nothing to cancel.
+    made = ir.in_conversation(ir.Intent("reminder_create", {"title": "x"}), "member-a", "chat-one")
+    assert made.conversation == "chat-one"
+    assert ir._reminder_just_set("member-a", "", "chat-one") is None                       # the earlier reminder is not "that" any more
+    assert ir._conversation_spoke_of_a_reminder("member-a", "chat-one")                    # ... but the chat is still about a reminder
+    first = ir.in_conversation(ir.Intent("reminder_create", {"title": "y"}), "member-a", "chat-new")
+    assert first.conversation == "chat-new" and not ir._conversation_spoke_of_a_reminder("member-a", "chat-new")   # a detect alone binds nothing
+
+    ir._note_reminder_just_set("member-a", "rem-2", "walk the dog", "chat-two")
+    timer = ir.in_conversation(ir.Intent("timer_create", {"minutes": 10}), "member-a", "chat-one")
+    assert timer.conversation == "chat-one"
+    assert not ir._conversation_spoke_of_a_reminder("member-a", "chat-one")       # "that" is no longer the reminder here
+    assert ir._conversation_spoke_of_a_reminder("member-a", "chat-two")           # another chat's binding is untouched
+    assert ir.in_conversation(None, "member-a", "chat-two") is None
+    loose = ir.in_conversation(ir.Intent("timer_create", {}), "member-a", "")     # no conversation named: nothing is touched
+    assert loose.conversation == "" and ir._conversation_spoke_of_a_reminder("member-a", "chat-two")
+
+    tree = ast.parse((Path(__file__).parents[1] / "routers" / "chat.py").read_text("utf-8"))      # the route uses the rule
+    hits = [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Assign) and "_classified" in ast.unparse(n.value)
+            and ast.unparse(n.targets[0]) == "intent"]
+    assert hits == ["intent = _in_conversation(_classified, user_id, session_id)"]
 
 
 @pytest.mark.asyncio
@@ -1004,7 +1051,6 @@ async def test_two_panels_voices_are_two_conversations_and_the_voice_route_names
     store = _Rows()
     monkeypatch.setattr("database.get_db_ctx", _ctx(store))
     monkeypatch.setattr("proactive.triggers.reminder_scan.schedule_due_reminder", quiet["schedule_due"])
-    intent_router._JUST_SET_REMINDER.clear()
     made = {}
     for panel in ("panel:hall", "panel:kitchen"):
         before = set(store.rows)
@@ -1015,7 +1061,6 @@ async def test_two_panels_voices_are_two_conversations_and_the_voice_route_names
     assert store.rows[made["panel:hall"]]["deleted"] == 1 and store.rows[made["panel:kitchen"]]["deleted"] == 0
     held = repr(intent_router._JUST_SET_REMINDER)
     assert "panel" not in held and "hall" not in held and "pills" not in held        # digests, ids and a number only
-    intent_router._JUST_SET_REMINDER.clear()
     from pathlib import Path
 
     voice = (Path(intent_router.__file__).parent / "routers" / "voice_tts.py").read_text("utf-8")
@@ -1036,7 +1081,6 @@ async def test_spoken_words_at_two_panels_are_detected_and_carried_out_and_each_
     store = _Rows()
     monkeypatch.setattr("database.get_db_ctx", _ctx(store))
     monkeypatch.setattr("proactive.triggers.reminder_scan.schedule_due_reminder", quiet["schedule_due"])
-    intent_router._JUST_SET_REMINDER.clear()
     heard = {panel: ConversationContext() for panel in ("hall", "kitchen")}
 
     async def say(panel, text):
@@ -1056,7 +1100,6 @@ async def test_spoken_words_at_two_panels_are_detected_and_carried_out_and_each_
     assert store.rows[made["hall"]]["deleted"] == 1 and store.rows[made["kitchen"]]["deleted"] == 0
     assert await say("kitchen", "cancel that") == ("reminder_cancel", rs.SPOKEN["cancelled"].format(title="take pills"))
     assert store.rows[made["kitchen"]]["deleted"] == 1
-    intent_router._JUST_SET_REMINDER.clear()
 
 
 # ── round 5: a turn a fast tier answered ends "that" ─────────────────────────────────────────────────────────────────────

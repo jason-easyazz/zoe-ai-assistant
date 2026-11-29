@@ -133,11 +133,15 @@ record says who ran a scene, not which. One log line:
 
 ## 6. Switch-on (owner steps; nothing here is done by the PR)
 
-1. This change deployed and **the kernel unit restarted on it** (an older kernel has neither area).
-2. The roster current, with roles. A child must be STATED as a child: a member whose role is not stated is a guest to the kernel, and a guest may do anything in the house but open it (more than a child at the default level).
-3. State each child's level (section 4), or accept the default (lights and media).
-4. `ZOE_OS_MUSIC=kernel` and / or `ZOE_OS_HOME=kernel` in zoe-data's environment, then a zoe-data restart.
-5. Live check with a demo adult and a demo child: the child turns a light on (allowed) and tries a plug (refused, "needs a
+1. **HARD GATE for `ZOE_OS_HOME` (owner decision): the two-level home rule (PR #2740: children, guests and unknown voices are
+   one restricted level; signed-in or voice-verified adults are full) has LANDED and is deployed.** Until it has, do not set
+   `ZOE_OS_HOME=kernel`: at the shared panel a child's voice is recorded as the panel, not as that child, so the child's own
+   level would not apply to it. `ZOE_OS_MUSIC` does not depend on this.
+2. This change deployed and **the kernel unit restarted on it** (an older kernel has neither area).
+3. The roster current, with roles. A child must be STATED as a child: a member whose role is not stated is a guest to the kernel, and a guest may do anything in the house but open it (more than a child at the default level).
+4. State each child's level (section 4), or accept the default (lights and media).
+5. `ZOE_OS_MUSIC=kernel` and / or `ZOE_OS_HOME=kernel` (only after step 1) in zoe-data's environment, then a zoe-data restart.
+6. Live check with a demo adult and a demo child: the child turns a light on (allowed) and tries a plug (refused, "needs a
    grown-up"); an adult unlocks a test lock (allowed); stop the kernel unit and try the unlock again (refused, nothing sent);
    with it still stopped, turn a light off and pause the music (both happen at once).
 
@@ -146,8 +150,10 @@ Turn off: remove the flag (or set `off`), restart zoe-data.
 ## 7. Not done, not proven
 
 * Not run live; the voice replay gate has not been run (the spoken music and home paths are touched).
-* A spoken command that names several devices ("all the lights") is asked about every device BEFORE the first is sent: one
-  refusal sends nothing. An ask that times out in that pass still proceeds unchecked, as any single command does.
+* A spoken command that names several devices ("all the lights", "turn everything off"): its QUIET commands (a light or a
+  speaker turned off) are sent first, without waiting on the kernel; the rest are then asked, all of them BEFORE the first
+  of them is sent, and one refusal sends none of the rest. Devices already turned off stay off, and the reply is the refusal.
+  An ask that times out in that pass still proceeds unchecked, as any single command does.
 * A send to the house that timed out after the request left, or was cancelled mid-flight, may have landed: it is not
   reported `failed`. The ask is left open and the kernel closes it `uncertain` at its next start.
 * Some music functions catch every error and answer "failed": a refusal there is said as a failure, not as the sentence
