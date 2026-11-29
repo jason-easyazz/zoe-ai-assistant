@@ -109,14 +109,17 @@ adult-only unless an adult states otherwise.
 it without a restart. A file others can read, or that is malformed, states nothing: every child then has the default, never more.
 
 **Setting a level** is a change like any other: asked first (`level.set`), an adult only, and with the door on it is never
-changed while the kernel cannot be asked. There is no settings screen yet; the setter is a command line:
+changed while the kernel cannot be asked. zoe-data is the levels file's ONLY writer (`home_level.set_level`): a change is
+ordered against a forget of the same child by that member's erase gate, which exists in that one process, so no second
+process may write the file. The command line therefore only shows what is stated:
 
 ```bash
 cd ~/assistant/services/zoe-data
 python3 home_level.py --show
-python3 home_level.py --by <adult member id> <child id>=comfort
-python3 home_level.py --by <adult member id> <child id>=light,switch,cover
 ```
+
+There is no settings screen yet, so until the settings path calls `set_level` (panel, phone, a verified adult's voice) every
+child has the default level. That is the restricted one, and it is a condition of switching `ZOE_OS_HOME` on, not of merging.
 
 **What the data model knows.** Classes: yes (the entity id's domain). Rooms: only for PANELS (a panel's room and its devices,
 used to resolve "the light" at that panel); there is no link from a member to a room, so "a child's own room" cannot be used

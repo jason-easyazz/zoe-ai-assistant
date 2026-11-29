@@ -298,8 +298,8 @@ OTHER: tuple[Store, ...] = (
           "at-most-once claim of a reminder's phone send (reminder_delivery.py). Ids only, no words; delete_user removes the member's rows.",
           member="reminder_delivery.forget_user", markers=("reminder_phone:",)),
     Store("home_levels", "file", METADATA, REACHED, "home-levels.json beside the roster (home_level.py): a child's member id -> the home-control "
-          "level an adult stated for them. Ids and a level name, no words; delete_user removes the member's entry under the file's lock "
-          "and leaves a mark (a digest of the id and a time, dropped after a day) so a change begun before the forget cannot put it back.",
+          "level an adult stated for them. Ids and a level name, no words; zoe-data is the file's only writer, and delete_user removes the "
+          "member's entry under the member's erase gate, so a change begun before the forget cannot put it back.",
           member="home_level.forget_user", markers=("home-levels.json",)),
     Store("omi_audio_files", "file", BIOMETRIC, REACHED, "Pendant audio on disk goes with the recording (omi_recordings.forget_user removes rows and files).",
           member=_OMI_M, entity="omi_recordings.erase_entity", markers=("omi-audit.jsonl",)),
