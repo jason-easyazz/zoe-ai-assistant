@@ -1197,9 +1197,10 @@ def test_two_level_changes_made_together_both_land(tmp_path, monkeypatch):
 async def test_a_forgotten_members_level_is_removed_and_the_file_work_is_off_the_loop(tmp_path, monkeypatch):
     """The levels file holds a child's member id and level: forgetting (or deleting) the member removes their entry, under
     the same lock a change takes, and leaves everyone else's. ``delete_user`` calls it and fails closed on it. The lock, the
-    reads and the fsync run in a thread, never on the event loop. Control runs: with ``home_level.forget_user`` returning 0
-    without changing the file the forgotten entry is still there; with ``set_level`` calling ``_change`` directly the
-    recorded thread is the loop's own."""
+    reads and the fsync run in a thread, and NO filesystem call at all is made on the event loop (the existence check
+    included). Control runs: with ``home_level.forget_user`` returning 0 without changing the file the forgotten entry is still
+    there; with ``set_level`` calling ``_change`` directly the recorded thread is the loop's own; with ``forget_user`` checking
+    ``where.exists()`` before it hands over, ``exists`` is recorded on the loop."""
     import threading
 
     where = tmp_path / home_level.FILE
@@ -1212,17 +1213,69 @@ async def test_a_forgotten_members_level_is_removed_and_the_file_work_is_off_the
         return real(*a)
 
     monkeypatch.setattr(home_level, "_change", change)
-    await home_level.set_level(ANN, "member-kip", "comfort", where=where)
-    await home_level.set_level(ANN, "member-kop", "lights", where=where)
-    assert await home_level.forget_user("member-kip", where=where) == 1
+    on_loop, watching = [], []                                  # ``watching``: only while a home_level call is awaited
+    loop_thread = threading.current_thread()
+
+    async def watched(pending):
+        watching.append(1)
+        try:
+            return await pending
+        finally:
+            del watching[:]
+
+    for name in ("exists", "read_text", "open", "stat"):          # ANY filesystem call on the loop's own thread is recorded
+        real_fs = getattr(home_level.Path, name)
+
+        def spy(self, *a, _real=real_fs, _name=name, **k):
+            if watching and threading.current_thread() is loop_thread and str(self).startswith(str(tmp_path)):
+                on_loop.append(_name)
+            return _real(self, *a, **k)
+
+        monkeypatch.setattr(home_level.Path, name, spy)
+    await watched(home_level.set_level(ANN, "member-kip", "comfort", where=where))
+    await watched(home_level.set_level(ANN, "member-kop", "lights", where=where))
+    assert await watched(home_level.forget_user("member-kip", where=where)) == 1
     assert home_level.read(where) == {"member-kop": "lights"} and "member-kip" not in where.read_text("utf-8")
-    assert await home_level.forget_user("member-kip", where=where) == 0                 # already gone: nothing to do
-    assert await home_level.forget_user("member-kip", where=tmp_path / "none.json") == 0  # no file: nothing made
+    assert await watched(home_level.forget_user("member-kip", where=where)) == 0                 # already gone: nothing to do
+    assert await watched(home_level.forget_user("member-kip", where=tmp_path / "none.json")) == 0  # no file: nothing made
     assert not (tmp_path / "none.json").exists() and not (tmp_path / "none.json.lock").exists()
     assert ran_in and not any(ran_in), "the lock and the file work ran on the event loop"
+    assert on_loop == [], on_loop
     src = (SVC / "memory_service.py").read_text("utf-8")
     step = src[src.index("import home_level"):][:400]
     assert "await home_level.forget_user(user_id)" in step and "raise MemoryServiceError" in step      # fail closed
+
+
+@pytest.mark.parametrize("damage", ["corrupt", "wrong_shape", "unreadable"])
+@pytest.mark.asyncio
+async def test_a_levels_file_that_cannot_be_read_is_never_taken_for_an_empty_one(tmp_path, monkeypatch, damage):
+    """A writer that read "could not read" as "nothing stated" would (a forget) report the member's entry gone while it is
+    still on disk, or (a change) replace everyone's levels with a fresh file. Both now RAISE and leave the file as it was:
+    ``delete_user`` fails closed on the forget, and a change is refused. A missing file is still simply empty. Control run:
+    with ``_change`` reading through the lenient ``read`` the forget returns 0 and the change overwrites the file."""
+    where = tmp_path / home_level.FILE
+    monkeypatch.delenv("ZOE_OS_HOME", raising=False)
+    await home_level.set_level(ANN, "member-kip", "comfort", where=where)
+    await home_level.set_level(ANN, "member-kop", "lights", where=where)
+    good = where.read_bytes()
+    if damage == "unreadable":
+        real = home_level.Path.read_text
+
+        def read_text(self, *a, **k):
+            if self == where:
+                raise PermissionError("not now")
+            return real(self, *a, **k)
+
+        monkeypatch.setattr(home_level.Path, "read_text", read_text)
+    else:
+        where.write_text("{not json" if damage == "corrupt" else json.dumps({"levels": ["member-kip"]}), encoding="utf-8")
+    before = where.read_bytes()
+    with pytest.raises((OSError, ValueError, AttributeError)):
+        await home_level.forget_user("member-kip", where=where)
+    with pytest.raises((OSError, ValueError, AttributeError)):
+        await home_level.set_level(ANN, "member-new", "lights", where=where)
+    assert where.read_bytes() == before and (damage != "unreadable" or before == good)
+    assert await home_level.forget_user("member-kip", where=tmp_path / "absent.json") == 0      # no file: nothing to remove
 
 
 @pytest.mark.asyncio
