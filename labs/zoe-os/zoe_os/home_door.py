@@ -71,8 +71,9 @@ LEVELS_FILE = "home-levels.json"      # beside people.json, 0600: {"levels": {"<
 
 
 def file_levels(path) -> Callable[[], dict]:
-    """A reader of the levels file that follows the file with no restart (read again when its inode, size, time or MODE
-    changes: a ``chmod`` changes none of the others, and a file opened to others must stop stating anything at once).
+    """A reader of the levels file that follows the file with no restart (read again when its inode, size, times or MODE
+    changes: a ``chmod`` changes none of the first three, and a file opened to others must stop stating anything at once;
+    and its readability is checked on EVERY use, cache or no cache).
     A file that is missing, cannot be read, is not that shape, or that anyone but its owner can read or write, states NOTHING:
     every child then has the default level, never more."""
     import json
@@ -86,7 +87,13 @@ def file_levels(path) -> Callable[[], dict]:
         except OSError:
             seen[:] = [None, {}]
             return seen[1]
-        ident = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_mode, st.st_uid)
+        # READABLE NOW, checked on every use: the cache below is keyed on what ``stat`` shows, and a file can stop being readable
+        # with none of that changed (an access rule, a mount gone read-denied). A file that cannot be read states nothing, so
+        # the cache is dropped and every child has the default level until it can be read again.
+        if not os.access(path, os.R_OK):
+            seen[:] = [None, {}]
+            return seen[1]
+        ident = (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_uid)
         if ident != seen[0]:
             stated: dict = {}
             try:

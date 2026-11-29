@@ -229,6 +229,29 @@ def test_a_permission_change_alone_drops_the_levels_at_once(tmp_path):
     assert read() == {KID: "most", KID2: ["lock"]}
 
 
+def test_a_levels_file_that_stops_being_readable_states_nothing_even_with_its_identity_unchanged(tmp_path, monkeypatch):
+    """The cache is keyed on what ``stat`` shows. A file that can no longer be read while its inode, size, times, mode and
+    owner are all unchanged must still state nothing at the very next use: a child's raised level (``most``, a lock) never
+    outlives the file's readability. Control run: with the ``os.access`` check dropped from ``file_levels`` the cached
+    ``most`` is still returned."""
+    path = tmp_path / home_door.LEVELS_FILE
+    path.write_text(json.dumps({"levels": {KID: "most", KID2: ["lock"]}}))
+    os.chmod(path, 0o600)
+    read = home_door.file_levels(path)
+    assert read() == {KID: "most", KID2: ["lock"]}
+    real = os.access
+    monkeypatch.setattr(os, "access", lambda p, mode, *a, **k: False if str(p) == str(path) else real(p, mode, *a, **k))
+    assert read() == {}                                                     # same identity, not readable: nothing stated
+    assert home("climate.set", KID, levels=read) == refused(door.ADULTS_ONLY) and home("lock.open", KID2, levels=read) == refused(door.ADULTS_ONLY)
+    monkeypatch.setattr(os, "access", real)
+    assert read() == {KID: "most", KID2: ["lock"]}                          # readable again: read again, not served stale
+    if os.geteuid() != 0:                                                   # (root can read a 000 file: nothing to show there)
+        os.chmod(path, 0o000)
+        assert read() == {}
+        os.chmod(path, 0o600)
+        assert read() == {KID: "most", KID2: ["lock"]}
+
+
 def _off_the_roster(tmp_path, roster=frozenset(PEOPLE) - {ADULT2, VISITOR}):
     """A kernel that still knows ADULT2 and VISITOR (a record names them, so they can be forgotten) but whose CURRENT roster
     (``Door.roster``, the kernel's own) no longer holds them. ``roster=None``: the control, a kernel with no roster installed."""
