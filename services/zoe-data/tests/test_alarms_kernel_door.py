@@ -478,6 +478,38 @@ async def test_the_second_half_of_a_ringing_edit_is_stamped_later_than_the_first
     assert (await w.rows())["alarms"][0][scenarios_col("label")] == WORD
 
 
+@pytest.mark.parametrize("how, reason", [("drops", "unavailable"), ("refuses", "other")])
+def test_a_told_change_whose_report_fails_still_gets_its_one_line_and_its_count(door, caplog, monkeypatch, how, reason):
+    """The kernel ACCEPTS a told change (the ask is allowed) and then its ``done`` does not land: the connection drops, or the
+    kernel refuses the report. The change still gets exactly one ``ZOE_OS_ACT`` line and one count, as ``not_checked`` with a
+    closed reason - the counters are the area's switch-on evidence, so a change must never vanish from them. Control run: the
+    ``try`` around the report in ``os_shadow._door_run`` removed -> no line at all (the outer handler only logs at DEBUG)."""
+    log: list = []
+    w = scenarios._TimerWorld(log)
+    if how == "drops":
+        door.close_on = "door_report"
+    else:
+        real = door._answer
+
+        def answer(conn, skill, req):
+            if req["op"] == "door_report":
+                return door._refuse(conn, req, "report not wanted")
+            return real(conn, skill, req)
+
+        monkeypatch.setattr(door, "_answer", answer)
+    before = os_shadow.door_counters().get(os_shadow.NOT_CHECKED, 0)
+    with caplog.at_level(logging.INFO, logger="os_shadow"):
+        w.sky._timers.create(ANN, WORD, 600)
+        end = time.monotonic() + 3
+        while time.monotonic() < end and not _lines(caplog):
+            time.sleep(0.01)
+    lines = _lines(caplog)
+    assert len(lines) == 1 and f"verb=timer.create decision=not_checked reason={reason}" in lines[0], lines
+    assert os_shadow.door_counters().get(os_shadow.NOT_CHECKED, 0) == before + 1
+    assert os_shadow.door_counters().get(os_shadow.RECORDED, 0) == 0 and WORD not in lines[0]
+    scenarios._restore()
+
+
 def scenarios_col(name: str) -> int:
     return alarms.COLS.index(name)
 
