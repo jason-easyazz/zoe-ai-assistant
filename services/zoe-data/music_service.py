@@ -149,10 +149,11 @@ async def _ma_response(command: str, timeout_s: float = _TIMEOUT_S, **args: Any)
                 action_doors.after(asked, getattr(r, "status_code", 500) == 200)
             return r
     except Exception as exc:  # noqa: BLE001 — MA is optional; never break Zoe
-        # A command that timed out AFTER it left may have been taken (music may be playing): it is not reported ``failed``.
+        # A command whose request had LEFT when it failed (a timeout or a dropped connection while writing it or reading the
+        # reply) may have been taken (music may be playing): it is not reported ``failed``.
         # The ask stays open and the kernel closes it ``uncertain``, exactly as ``home_control.send`` leaves a send that may
         # have landed. Only a command known not to have been delivered (never connected, refused) is ``failed``.
-        if door and not isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout)):
+        if door and not action_doors.may_have_landed(exc):
             action_doors.after(asked, False)
         logger.debug("MA %s unreachable: %s", command, exc)
         # A transport failure is the only sign zoe-data gets that MA went away —

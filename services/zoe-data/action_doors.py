@@ -169,6 +169,16 @@ async def before(area: str, verb: str, target: Any, *, quiet: bool, secure: bool
     return kernel_door.Decision(decision, reason, ask, stamps=stamps, area=area)
 
 
+def may_have_landed(exc: BaseException) -> bool:
+    """A sender's transport error that happened AFTER the request left: the command may have been carried out, so its ask is
+    NOT reported ``failed`` (it stays open and the kernel closes it ``uncertain``). That is a timeout or a broken connection
+    while writing the request or reading the reply, or a malformed reply. An error before anything was sent (could not
+    connect, connect timeout, no pool slot) is a known non-delivery and is ``failed``."""
+    import httpx
+
+    return isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, httpx.ReadError, httpx.WriteError, httpx.RemoteProtocolError))
+
+
 def after(asked: Any, ok: bool) -> None:
     """Once the sender knows how its command ended. Never raises, never waits."""
     if asked is None:

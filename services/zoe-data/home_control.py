@@ -94,7 +94,7 @@ async def send(base_url: str, path: str, body: dict, *, timeout: Any = None, cli
     except BaseException as exc:
         # A send that timed out after the request left, or was cancelled mid-flight, MAY have landed: it is not reported
         # ``failed``. The ask stays open and the kernel closes it ``uncertain`` (its word for "never told", at its next start).
-        if not isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout, asyncio.CancelledError)):
+        if not (action_doors.may_have_landed(exc) or isinstance(exc, asyncio.CancelledError)):
             action_doors.after(asked, False)
         raise
     action_doors.after(asked, getattr(r, "status_code", 500) < 400)
