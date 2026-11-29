@@ -390,7 +390,7 @@ async def test_a_spoken_fact_cancelled_while_its_fact_is_being_saved_closes_its_
     async def cancelled(*a, **k):
         raise asyncio.CancelledError()
 
-    monkeypatch.setattr(w.sky, "_store_skybridge_memory_fact", cancelled)
+    scenarios._set(w.sky, "_store_skybridge_memory_fact", cancelled)      # the world's own patch stack: it replaced this name too
     intent = w.sky.SkybridgeIntent("people", "remember_fact", person_name="Quango Zorb", fact_text="likes wombles")
     try:
         with pytest.raises(asyncio.CancelledError):
