@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import wave
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 from types import SimpleNamespace
@@ -39,6 +39,7 @@ from moonshine_vad_state import reset_silero_state, transcriber_lib
 import speaker_adaptation
 import speaker_models
 import traffic_class
+import unclear_turn
 import user_erase_gate as _erase_gate
 from voice_speaker_id import _cosine_similarity
 # Waterfall engine mechanics live in tts_waterfall; they are re-exported here so
@@ -1565,6 +1566,92 @@ async def _broadcast_calendar_ui(
         logger.debug("voice calendar ui enqueue failed (non-fatal): %s", exc)
 
 
+# A pushed voice navigate is written `success` + this note the moment it is BROADCAST (delivery, not execution). The
+# page's ack (routers/ui_actions.ack_ui_action) then rewrites the row and clears the note - so a row still carrying it
+# is "delivered, never acknowledged". Do not reword it without the reader below.
+_NAV_DELIVERED_NOTE = "Delivered over panel push"
+_NAV_UNACKED_GRACE_S = 10.0
+_NAV_TS_RE = re.compile(r"^(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d(?::?(\d\d))?)?$")
+
+
+def _nav_row_age_s(updated_at: Any) -> Optional[float]:
+    """Seconds since a ui_actions.updated_at value (TEXT in the schema); None when it cannot be read."""
+    try:
+        if isinstance(updated_at, datetime):
+            ts = updated_at
+        else:
+            # NOW()::TEXT reads "2026-11-01 08:00:00.5+08": a short fraction and an hour-only offset, which
+            # datetime.fromisoformat refuses before Python 3.11. Parse the parts instead of trusting it.
+            m = _NAV_TS_RE.match(str(updated_at).strip())
+            if not m:
+                return None
+            ts = datetime.strptime(m.group(1).replace("T", " "), "%Y-%m-%d %H:%M:%S")
+            ts = ts.replace(microsecond=int((m.group(2) or "0")[:6].ljust(6, "0")))
+            if m.group(3) and m.group(3) != "Z":
+                sign = -1 if m.group(3)[0] == "-" else 1
+                off = timedelta(hours=int(m.group(3)[1:3]), minutes=int(m.group(4) or 0))
+                ts = ts.replace(tzinfo=timezone(sign * off))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - ts).total_seconds())
+    except Exception:
+        return None
+
+
+async def _note_unacked_voice_nav(db: Any, panel_id: str, current_action_id: str) -> bool:
+    """Say ONCE when this panel's previous voice navigate was delivered and the page never acknowledged it.
+
+    Runs after the current navigate has been sent, so it costs the panel nothing. A page that has stopped
+    executing what it is pushed looks healthy from here (socket up, broadcast delivered): on 2026-11-26 a page
+    open for 16 days had run fewer than half of its voice navigations and every row read `success`. The line is
+    closed-code (panel id and age only: no words, no url) and the row is stamped `delivered_unacked` so it is
+    reported once; a late ack still overwrites it. Never raises.
+    """
+    try:
+        cur = await db.execute(
+            """SELECT id, status, error_message, updated_at
+               FROM ui_actions
+               WHERE panel_id = ?
+                 AND requested_by = 'voice'
+                 AND action_type = 'panel_navigate'
+                 AND id != ?
+               ORDER BY created_at DESC
+               LIMIT 5""",
+            (panel_id, current_action_id),
+        )
+        # The newest earlier navigate that is still only "delivered" AND past the grace: one still inside the grace is
+        # skipped, not forgotten (a later turn looks again), and an older stuck one behind it is still found.
+        row = None
+        age = None
+        for cand in await cur.fetchall():
+            if cand["status"] != "success" or cand["error_message"] != _NAV_DELIVERED_NOTE:
+                continue
+            cand_age = _nav_row_age_s(cand["updated_at"])
+            if cand_age is not None and cand_age < _NAV_UNACKED_GRACE_S:
+                continue
+            row, age = cand, cand_age
+            break
+        if row is None:
+            return False
+        # Conditional: an ack that lands between the read above and this write must win, so the stamp applies only while
+        # the row still carries the delivered note.
+        upd = await db.execute(
+            """UPDATE ui_actions
+               SET error_code = 'delivered_unacked',
+                   error_message = 'Delivered over panel push; the page never acknowledged it'
+               WHERE id = ? AND status = 'success' AND error_message = ?""",
+            (row["id"], _NAV_DELIVERED_NOTE),
+        )
+        if int(getattr(upd, "rowcount", 1) or 0) == 0:
+            return False
+        logger.warning("PANEL_NAV_UNACKED panel=%s age_s=%d", panel_id, -1 if age is None else int(age))
+        await db.commit()
+        return True
+    except Exception as exc:
+        logger.warning("voice navigate ack check failed for panel=%s (non-fatal): %s", panel_id, type(exc).__name__)
+        return False
+
+
 async def _broadcast_skybridge_ui(
     panel_id: str,
     skybridge_result: dict,
@@ -1679,17 +1766,20 @@ async def _broadcast_skybridge_ui(
             # can unload the socket before a following show_card frame is handled;
             # the freshly loaded page will poll /api/ui/actions/pending and render it.
             if nav_delivered:
+                # Only while the page has not answered: a fast ack that lands while the broadcast is still going out
+                # has already written the row, and this delivery note must not overwrite it.
                 await _db.execute(
                     """UPDATE ui_actions
                        SET status = 'success',
                            error_code = NULL,
-                           error_message = 'Delivered over panel push',
+                           error_message = ?,
                            updated_at = NOW(),
                            acked_at = NOW()
-                       WHERE id = ?""",
-                    (nav_message["action_id"],),
+                       WHERE id = ? AND acked_at IS NULL""",
+                    (_NAV_DELIVERED_NOTE, nav_message["action_id"]),
                 )
                 await _db.commit()
+                await _note_unacked_voice_nav(_db, panel_id, str(nav_message["action_id"]))
             break
     except Exception as exc:
         logger.warning(
@@ -2990,6 +3080,23 @@ def _open_moonshine_stream():
 
 
 _STT_SRCS = ("panel", "pendant", "probe", "harness", "other")
+
+
+def _hearing_note_kwargs(text: str, payload: Optional[dict], caller: Optional[dict]) -> dict:
+    """ZOE_UNCLEAR_TURN_NOTE (unclear_turn.py): asked just before the brain is dispatched, i.e. after every fast tier, the STT snap
+    and the device confirm guard passed on the words. ``{"hearing_note": True}`` for the first turn after a WAKE at the PANEL (no
+    follow-up / conversation window, not a member's own session) whose few words may be misheard; ``{}`` (every other turn) leaves
+    the brain call's arguments exactly as they were. The flag is read FIRST: with it off nothing else runs. Never raises."""
+    try:
+        if not unclear_turn.enabled() or (payload or {}).get("window"):
+            return {}
+        import device_confirm   # already loaded: the device confirm guard above imported it on this same turn
+
+        if unclear_turn.noted(text, wake=True, panel=device_confirm.at_the_panel(caller)):
+            return {"hearing_note": True}
+    except Exception as exc:  # noqa: BLE001 - the note is optional; the turn is not
+        logger.debug("hearing note check failed (non-fatal): %s", exc)
+    return {}
 
 
 def _stt_src_tag(src: str = "other", trigger: str = "") -> str:
@@ -5635,7 +5742,7 @@ async def voice_command(
                     _t_brain_dispatch = time.monotonic()
                     _brain_stream = brain_streaming(
                         text, session_id, user_id=effective_user,
-                        voice_mode=True, **_v_brain_kwargs,
+                        voice_mode=True, **_v_brain_kwargs, **_hearing_note_kwargs(text, payload, caller),
                     )
                     # ZOE_FIRST_SOUND_TOOL_ACK (default OFF): a tool-class brain turn says ONE short cached line NOW,
                     # with the brain request already in flight (prefetched), not when the tool-start sentinel arrives.
@@ -5783,6 +5890,8 @@ async def voice_command(
         _observe_pre_brain_stages(t_chat_start - _t_cmd_start)
         _t_brain_dispatch_nc = time.monotonic()
 
+        _hearing_kwargs_nc = _hearing_note_kwargs(text, payload, caller)
+
         async def _stream_collect() -> None:
             nonlocal _t_first_token
             async for delta in brain_streaming(
@@ -5791,6 +5900,7 @@ async def voice_command(
                 user_id=effective_user,
                 voice_mode=True,
                 **_v_brain_kwargs_nc,
+                **_hearing_kwargs_nc,
             ):
                 if not delta:
                     continue
