@@ -3088,8 +3088,8 @@ def _hearing_note_kwargs(text: str, payload: Optional[dict], caller: Optional[di
     follow-up / conversation window, not a member's own session) whose few words may be misheard; ``{}`` (every other turn) leaves
     the brain call's arguments exactly as they were. The flag is read FIRST: with it off nothing else runs. Never raises."""
     try:
-        if not unclear_turn.enabled() or (payload or {}).get("window"):
-            return {}
+        if not unclear_turn.enabled() or not unclear_turn.ready() or (payload or {}).get("window"):
+            return {}           # (not warmed yet: the turn goes unnoted, and nothing below runs or is imported)
         import device_confirm   # already loaded: the device confirm guard above imported it on this same turn
 
         if unclear_turn.noted(text, wake=True, panel=device_confirm.at_the_panel(caller)):
