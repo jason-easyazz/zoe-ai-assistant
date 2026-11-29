@@ -1286,6 +1286,44 @@ async def test_a_forget_that_lands_while_a_level_is_being_set_is_never_undone(tm
     assert reports == [(1, "failed")]
 
 
+@pytest.mark.parametrize("file_first", [True, False])
+@pytest.mark.asyncio
+async def test_a_cancelled_level_change_cannot_write_after_a_forget(tmp_path, monkeypatch, file_first):
+    """A level change is CANCELLED while its file work is still in its thread (not yet at the file lock). The thread cannot be
+    stopped, so the change must keep the member's erase gate until that thread has ended: a forget then runs AFTER the late
+    write and removes it, with or without a levels file beforehand. Control run: with ``_in_thread`` returning to a cancelled
+    caller at once (a plain ``asyncio.to_thread``) the forget finishes first and the child's entry is written after it."""
+    import threading
+
+    where = tmp_path / home_level.FILE
+    monkeypatch.delenv("ZOE_OS_HOME", raising=False)
+    if file_first:
+        await home_level.set_level(ANN, "member-kop", "lights", where=where)
+    real, entered, go, calls = home_level._change, threading.Event(), threading.Event(), []
+
+    def change(*a):
+        calls.append(a[2])
+        if len(calls) == 1:                                       # the level change's worker: held before it reaches the lock
+            entered.set()
+            go.wait(timeout=5)
+        return real(*a)
+
+    monkeypatch.setattr(home_level, "_change", change)
+    setting = asyncio.create_task(home_level.set_level(ANN, "member-kip", "most", where=where))
+    assert await asyncio.to_thread(entered.wait, 5)
+    setting.cancel()
+    await asyncio.sleep(0.05)
+    forgetting = asyncio.create_task(home_level.forget_user("member-kip", where=where))
+    await asyncio.sleep(0.2)
+    assert not forgetting.done(), "the forget ran while the cancelled change's write was still on its way"
+    go.set()
+    with pytest.raises(asyncio.CancelledError):
+        await setting
+    await forgetting
+    assert "member-kip" not in home_level.read(where) and (not where.exists() or "member-kip" not in where.read_text("utf-8"))
+    assert home_level.read(where) == ({"member-kop": "lights"} if file_first else {})
+
+
 def test_the_levels_file_has_one_writer_and_the_command_line_is_not_it(tmp_path, capsys):
     """zoe-data is the file's only writer, through ``set_level`` and ``forget_user``, each under the member's erase gate: that
     gate lives in one process, so a second process writing the file could put a forgotten child's entry back. The command line
