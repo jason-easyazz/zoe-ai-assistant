@@ -28,6 +28,8 @@ import uuid
 from datetime import date, datetime
 from pathlib import Path
 
+import pytest
+
 ANN, BOB, HOUSE = "ann-0001", "bob-0002", "family-admin"
 WORD, DAY = "womble", "2099-06-16"
 NOW = "2099-06-01T04:00:00Z"
@@ -36,7 +38,6 @@ TODAY = date(2099, 6, 10)
 # so every stored stamp is a real value in the record (nothing is masked)
 STORE_NOW = "2099-06-01 04:00:00"
 CARD_NOW = "2099-06-01T04:00:00.123456+00:00"      # a card's own ``created_at`` (``datetime.now``), frozen the same way
-_UNDO: list = []
 
 BASE_DDL = (
     "CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT DEFAULT 'user')",
@@ -64,15 +65,17 @@ INSERT INTO events (id, user_id, title, start_date, start_time, visibility, rrul
 """
 
 
+# Every module global a scenario replaces goes through ONE ``pytest.MonkeyPatch`` (the repo's rule: never a bare assignment to a
+# module), which works the same inside a test and in the standalone recorder; ``_restore`` undoes them all, newest first.
+_PATCH = pytest.MonkeyPatch()
+
+
 def _set(obj, name, value) -> None:
-    _UNDO.append((obj, name, getattr(obj, name)))
-    setattr(obj, name, value)
+    _PATCH.setattr(obj, name, value)
 
 
 def _restore() -> None:
-    while _UNDO:
-        obj, name, value = _UNDO.pop()
-        setattr(obj, name, value)
+    _PATCH.undo()
 
 
 def _on_the_frozen_clock(build):
@@ -88,11 +91,9 @@ def _on_the_frozen_clock(build):
             return real.fromisoformat(CARD_NOW).astimezone(tz) if tz else real.fromisoformat(CARD_NOW).replace(tzinfo=None)
 
     def built(*a, **k):
-        dt.datetime = Frozen
-        try:
+        with pytest.MonkeyPatch.context() as clock:      # put back when the call returns, whatever it raises
+            clock.setattr(dt, "datetime", Frozen)
             return build(*a, **k)
-        finally:
-            dt.datetime = real
     return built
 
 
