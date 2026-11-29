@@ -789,8 +789,8 @@ def test_main_starts_the_door_at_start_up_in_a_thread():
 
 @pytest.mark.parametrize("how", ["raises", "false"])
 def test_a_failed_door_start_with_a_door_on_is_logged(monkeypatch, caplog, how):
-    """Nothing awaits the start-up task, so a start that fails must say so itself. Control run: the ``logger.exception`` (or
-    the ``logger.error``) removed from ``os_shadow.start_doors`` -> the matching case is red (no line)."""
+    """Nothing awaits the start-up task, so a start that fails must say so itself. Control run: either ``logger.error``
+    removed from ``os_shadow.start_doors`` -> the matching case is red (no line)."""
     monkeypatch.setenv("ZOE_OS_ALARMS", "kernel")
 
     def ensure():
@@ -801,7 +801,8 @@ def test_a_failed_door_start_with_a_door_on_is_logged(monkeypatch, caplog, how):
     caplog.set_level(logging.WARNING, logger=os_shadow.logger.name)
     assert os_shadow.start_doors() is False
     said = [r for r in caplog.records if "door worker" in r.getMessage() and r.levelno >= logging.ERROR]
-    assert len(said) == 1 and (said[0].exc_info is not None) == (how == "raises")
+    assert len(said) == 1 and said[0].exc_info is None and ("code=RuntimeError" in said[0].getMessage()) == (how == "raises")
+    assert "no roster" not in caplog.text                    # the class name only: an exception's text never reaches the log
 
 
 def test_a_door_start_with_every_door_off_logs_nothing(monkeypatch, caplog):
@@ -829,7 +830,8 @@ async def test_a_failed_start_up_hand_off_is_logged_by_its_done_callback(caplog)
         task.add_done_callback(os_shadow.door_start_done)
         await asyncio.gather(task, return_exceptions=True)
         await asyncio.sleep(0)
-        assert len([r for r in caplog.records if "hand-off failed" in r.getMessage()]) == lines
+        assert len([r for r in caplog.records if "hand-off failed code=RuntimeError" in r.getMessage()]) == lines
+    assert "no thread" not in caplog.text                    # the class name only
 
 
 def test_main_hangs_the_done_callback_on_the_door_start_task():
