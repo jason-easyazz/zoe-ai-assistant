@@ -110,6 +110,7 @@ function constValue(name) {
 // ── Part B: the estate badge + cards ─────────────────────────────────────────
 function makeDom() {
   const all = new Set();
+  const docListeners = {};
   function makeEl(tag) {
     const attrs = {};
     const el = {
@@ -118,6 +119,7 @@ function makeDom() {
       appendChild(c) { c.parentNode = el; el.children.push(c); all.add(c); return c; },
       removeChild(c) { el.children = el.children.filter((x) => x !== c); c.parentNode = null; all.delete(c); return c; },
       addEventListener(t, fn) { (el.listeners[t] = el.listeners[t] || []).push(fn); },
+      contains(n) { return n === el || el.children.some((c) => c.contains(n)); },
       get textContent() { return el._text + el.children.map((c) => c.textContent).join(''); },
       set textContent(v) { el._text = String(v); },
       set innerHTML(_v) { throw new Error('innerHTML used: rows must be set with textContent'); },
@@ -128,14 +130,15 @@ function makeDom() {
   const document = {
     head, body, documentElement: head,
     createElement: makeEl,
+    addEventListener(t, fn) { (docListeners[t] = docListeners[t] || []).push(fn); },
     getElementById: (id) => [...all].find((e) => e.id === id) || null,
   };
-  return { document, all };
+  return { document, all, docListeners };
 }
 
 function bootVs() {
   const clock = makeClock();
-  const { document } = makeDom();
+  const { document, docListeners } = makeDom();
   const listeners = {};
   const window = { addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); } };
   const ctx = { window, document, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, String, Array };
@@ -143,7 +146,8 @@ function bootVs() {
   vm.runInContext(vsSrc, ctx);
   const fire = (type, detail) => (listeners[type] || []).forEach((fn) => fn({ detail }));
   const byId = (id) => document.getElementById(id);
-  return { fire, byId, clock, window };
+  const fireDoc = (type, e) => (docListeners[type] || []).forEach((fn) => fn(e || {}));
+  return { fire, fireDoc, byId, clock, window };
 }
 
 {
@@ -161,9 +165,13 @@ function bootVs() {
   // A card for ANOTHER member while casey's session is open is never shown.
   s.fire('zoe:voice-card', { panel_id: P, member_id: 'dana', kind: 'lists', private: true, title: 'x', items: [{ text: 'secret' }] });
   assert(!s.byId('zvs-card').textContent.includes('secret'));
-  // The session stays as long as it is renewed: the card does not fade on its own.
-  s.clock.advance(10 * 60 * 1000);
-  assert(s.byId('zvs-card'), 'a private card under a session lives as long as the session');
+  // A renewed session does NOT extend the card: it has its own lifetime (45 s), so it can never sit there for minutes.
+  s.clock.advance(30000);
+  s.fire('zoe:voice-session', { panel_id: P, state: 'renewed', member_id: 'casey', display_name: 'Casey' });
+  assert(s.byId('zvs-card'), 'a private card is still up inside its lifetime, even after a renew');
+  s.clock.advance(15001);
+  assert.strictEqual(s.byId('zvs-card'), null, 'a private card under an open session fades after 45 s (the stuck-card bug)');
+  s.fire('zoe:voice-card', { panel_id: P, member_id: 'casey', kind: 'calendar', private: true, title: 'Your calendar', items: [{ text: 'Dentist' }] });
   // Close: badge AND every private card go.
   s.fire('zoe:voice-session', { panel_id: P, state: 'closed', member_id: 'casey', reason: 'unverified_voice' });
   assert.strictEqual(s.byId('zvs-badge'), null);
@@ -189,17 +197,96 @@ function bootVs() {
   assert(s.byId('zvs-card').textContent.includes('No reminders set.'));
   s.clock.advance(90001);
   assert.strictEqual(s.byId('zvs-card'), null);
-  // The card can land a moment BEFORE its session's open frame: it then lives as long as the session, not 90 s.
+  // The card can land a moment BEFORE its session's open frame: it still has a lifetime, and still goes on close.
   s.fire('zoe:voice-card', { panel_id: P, member_id: 'casey', kind: 'calendar', private: true, title: 'c', items: [{ text: 'Dentist' }] });
   s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'casey', display_name: 'Casey' });
-  s.clock.advance(5 * 60 * 1000);
-  assert(s.byId('zvs-card'), 'an early card must not fade while its session is open');
+  s.clock.advance(20000);
+  assert(s.byId('zvs-card'), 'an early card is not cut short by its own session frame');
   s.fire('zoe:voice-session', { panel_id: P, state: 'closed', member_id: 'casey', reason: 'timeout' });
   assert.strictEqual(s.byId('zvs-card'), null);
   // A locked card is cleared when the member's session opens.
   s.fire('zoe:voice-card', { panel_id: P, kind: 'locked', private: false, title: 't', body: 'b' });
   s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'casey', display_name: 'Casey' });
   assert.strictEqual(s.byId('zvs-card'), null);
+}
+
+// ── Part C: a spoken request with a built screen opens it; every overlay card has a lifetime ─────────────────────
+const P2 = 'zoe-touch-pi';
+function openSession(s, who) { s.fire('zoe:voice-session', { panel_id: P2, state: 'open', member_id: who || 'casey', display_name: 'Casey' }); }
+function privCard(kind) { return { panel_id: P2, member_id: 'casey', kind, private: true, title: 'T', items: [{ text: 'Eggs' }] }; }
+
+// The REAL page hook from home.html, run against stubs.
+function bootHook(over) {
+  const m = homeHtml.match(/window\.__zoeVoiceCardScreen=function\(d\)\{[\s\S]*?show\(dest\);return true;\};/);
+  assert(m, 'home.html must define window.__zoeVoiceCardScreen');
+  const shown = [];
+  const env = Object.assign({
+    window: {}, shown,
+    DOMAIN_SCREEN: { calendar: 'day', lists: 'list' }, FULL: { day: {}, list: {} }, CARD: {},
+    sessionMember: () => ({ user_id: 'Casey', role: 'user' }),
+    show: (id) => shown.push(id),
+  }, over || {});
+  new Function(...Object.keys(env), m[0])(...Object.values(env));
+  return { hook: env.window.__zoeVoiceCardScreen, shown };
+}
+
+{ // C1: a private lists card opens the list screen and draws NO overlay (control: drop the hook call in onCard).
+  const s = bootVs(); const h = bootHook(); s.window.__zoeVoiceCardScreen = h.hook;
+  openSession(s); s.fire('zoe:voice-card', privCard('lists'));
+  assert.deepStrictEqual(h.shown, ['list']);
+  assert.strictEqual(s.byId('zvs-card'), null, 'no generic overlay over the built list screen');
+}
+{ // C2: a private calendar card opens the day screen, no overlay.
+  const s = bootVs(); const h = bootHook(); s.window.__zoeVoiceCardScreen = h.hook;
+  openSession(s); s.fire('zoe:voice-card', privCard('calendar'));
+  assert.deepStrictEqual(h.shown, ['day']); assert.strictEqual(s.byId('zvs-card'), null);
+}
+{ // C3: another kind (reminders) still draws the card and opens nothing.
+  const s = bootVs(); const h = bootHook(); s.window.__zoeVoiceCardScreen = h.hook;
+  openSession(s); s.fire('zoe:voice-card', privCard('reminders'));
+  assert.deepStrictEqual(h.shown, []); assert(s.byId('zvs-card'), 'reminders keep the card');
+}
+{ // C4: fallbacks keep today's card: no hook (not home.html), screen missing, guest panel, a different signed-in member.
+  const s0 = bootVs(); openSession(s0); s0.fire('zoe:voice-card', privCard('lists'));
+  assert(s0.byId('zvs-card'), 'no page hook -> the card');
+  for (const over of [{ FULL: {} }, { sessionMember: () => null }, { sessionMember: () => ({ user_id: 'dana' }) }]) {
+    const s = bootVs(); const h = bootHook(over); s.window.__zoeVoiceCardScreen = h.hook;
+    openSession(s); s.fire('zoe:voice-card', privCard('lists'));
+    assert.deepStrictEqual(h.shown, []); assert(s.byId('zvs-card'), 'declined -> the overlay card, as before');
+  }
+}
+{ // C5: a card for the PRIVACY path: a locked (non-private) card never goes through the screen hook.
+  const s = bootVs(); const h = bootHook(); s.window.__zoeVoiceCardScreen = h.hook;
+  s.fire('zoe:voice-card', { panel_id: P2, kind: 'lists', private: false, title: 'x', body: 'b' });
+  assert.deepStrictEqual(h.shown, []);
+}
+{ // C6: lifetime: 45 s with the session open (control: restore `if (!d.private) ... else if (!state.open)`).
+  const s = bootVs(); openSession(s); s.fire('zoe:voice-card', privCard('reminders'));
+  s.clock.advance(44000); assert(s.byId('zvs-card'));
+  s.clock.advance(1001); assert.strictEqual(s.byId('zvs-card'), null);
+}
+{ // C7: a new turn (wake) clears it; so does a tap outside; a tap INSIDE does not.
+  const s = bootVs(); openSession(s); s.fire('zoe:voice-card', privCard('reminders'));
+  s.fireDoc('zoe:voice:wake'); assert.strictEqual(s.byId('zvs-card'), null, 'wake clears the card');
+  s.fire('zoe:voice-card', privCard('reminders'));
+  s.fireDoc('pointerdown', { target: s.byId('zvs-card').children[0] }); assert(s.byId('zvs-card'), 'tap inside keeps it');
+  s.fireDoc('pointerdown', { target: { id: 'elsewhere' } }); assert.strictEqual(s.byId('zvs-card'), null, 'tap outside clears it');
+}
+{ // C8: navigation clears it: show() in home.html calls ZoeVoiceSession.clearCard (control: remove that line); and it works.
+  assert(/function show\(id\)\{[\s\S]*?ZoeVoiceSession\.clearCard\(\)/.test(homeHtml), 'show() must clear the overlay card');
+  const s = bootVs(); openSession(s); s.fire('zoe:voice-card', privCard('reminders'));
+  s.window.ZoeVoiceSession.clearCard(); assert.strictEqual(s.byId('zvs-card'), null);
+}
+{ // C9: close and member change still clear private content; the x still works.
+  const s = bootVs(); openSession(s); s.fire('zoe:voice-card', privCard('reminders'));
+  s.fire('zoe:voice-session', { panel_id: P2, state: 'open', member_id: 'dana', display_name: 'Dana' });
+  assert.strictEqual(s.byId('zvs-card'), null, 'member change clears private rows');
+  s.fire('zoe:voice-card', Object.assign(privCard('reminders'), { member_id: 'dana' }));
+  const x = s.byId('zvs-card').children[0].children[1]; x.listeners.click[0]();
+  assert.strictEqual(s.byId('zvs-card'), null, 'x closes');
+  s.fire('zoe:voice-card', Object.assign(privCard('reminders'), { member_id: 'dana' }));
+  s.fire('zoe:voice-session', { panel_id: P2, state: 'closed', member_id: 'dana' });
+  assert.strictEqual(s.byId('zvs-card'), null, 'session close clears private rows');
 }
 
 // The estate loads the script, before the executor that relays to it.

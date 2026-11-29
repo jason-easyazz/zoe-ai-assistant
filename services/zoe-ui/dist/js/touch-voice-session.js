@@ -18,6 +18,9 @@
 
     var PIN_CARD_MS = 90000;     // a private card shown on a PIN sign-in (no voice session) fades after this
     var LOCKED_CARD_MS = 20000;  // the privacy-safe card is a hint, not a fixture
+    // A private card under an OPEN session also gets a lifetime. 45 s: long enough to read up to 12 rows aloud-paced and
+    // glance back, short enough that rows are never left on a kitchen wall for the ~6 minutes a renewed session lasts.
+    var SESSION_CARD_MS = 45000;
     var state = { open: false, member_id: '', display_name: '', badge: 'voice' };
     var badgeEl = null;
     var cardEl = null;
@@ -109,9 +112,9 @@
             if (d.more > 0) cardEl.appendChild(el('div', 'zvs-s', '+' + d.more));
         }
         document.body.appendChild(cardEl);
-        // A private card under a voice session lives exactly as long as the session; otherwise it fades.
-        if (!d.private) cardTimer = setTimeout(clearCard, LOCKED_CARD_MS);
-        else if (!state.open) cardTimer = setTimeout(clearCard, PIN_CARD_MS);
+        // EVERY card has a lifetime (a card can never stick). The session closing / member change / a new turn / navigation /
+        // a tap outside also clear it, whichever comes first.
+        cardTimer = setTimeout(clearCard, !d.private ? LOCKED_CARD_MS : (state.open ? SESSION_CARD_MS : PIN_CARD_MS));
     }
 
     function onSession(d) {
@@ -123,10 +126,6 @@
             state.display_name = String(d.display_name || '');
             state.badge = String(d.badge || 'voice');
             if (cardEl && cardEl.getAttribute('data-private') === '0') clearCard();
-            // A card that arrived a moment before its session frame now lives as long as the session.
-            if (cardEl && cardEl.getAttribute('data-member') === state.member_id && cardTimer) {
-                clearTimeout(cardTimer); cardTimer = null;
-            }
         } else if (d.state === 'closed') {
             state.open = false;
             state.member_id = '';
@@ -144,13 +143,30 @@
             if (state.open && String(d.member_id || '') !== state.member_id) return;
             if (!d.member_id) return;
         }
+        // A spoken request that has a hand-built screen opens THAT screen, not a generic overlay: the page registers
+        // window.__zoeVoiceCardScreen(card) and returns true when it opened one (it also decides whether this panel may show it).
+        // No hook, or it declines -> the card below, exactly as before.
+        if (d.private && typeof window.__zoeVoiceCardScreen === 'function') {
+            var opened = false;
+            try { opened = window.__zoeVoiceCardScreen(d) === true; } catch (_e) { opened = false; }
+            if (opened) { clearCard(); return; }
+        }
         showCard(d);
+    }
+
+    // A new turn (wake) or a tap outside the card removes it. Both are no-ops with no card.
+    if (typeof document.addEventListener === 'function') {
+        document.addEventListener('zoe:voice:wake', clearCard);
+        document.addEventListener('pointerdown', function (e) {
+            if (cardEl && !(e && e.target && cardEl.contains && cardEl.contains(e.target))) clearCard();
+        }, true);
     }
 
     window.addEventListener('zoe:voice-session', function (e) { onSession(e && e.detail); });
     window.addEventListener('zoe:voice-card', function (e) { onCard(e && e.detail); });
 
     window.ZoeVoiceSession = {
+        clearCard: clearCard,
         state: function () { return { open: state.open, member_id: state.member_id, display_name: state.display_name }; },
         clear: function () { state.open = false; state.member_id = ''; clearCard(); renderBadge(); },
     };

@@ -1655,6 +1655,7 @@
     if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();
     if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();   // the sentences never outlive the screen
     var _tn=document.getElementById('tcNote');if(_tn)_tn.classList.remove('on');
+    if(window.ZoeVoiceSession&&window.ZoeVoiceSession.clearCard)window.ZoeVoiceSession.clearCard();   // an overlay card never outlives the screen it was drawn over
     _cur=id; clearScreenTimers(); armIdleSleep();
     var _orb=document.getElementById('orb');if(_orb)_orb.classList.toggle('hide',id==='sleep');  // the orb is distracting on the sleep clock
     var cb=document.getElementById('cmdbar');if(cb)cb.classList.remove('on');
@@ -4939,6 +4940,15 @@
   // Same resolver the voice pipeline uses, so typed and spoken commands behave
   // identically; voice-pushed server actions are handled by touch-ui-executor.js.
   var DOMAIN_SCREEN={smart_home:'rooms',calendar:'day',lists:'list',weather:'weather',music:'music',reminders:'reminder',timers:'timer',chat:'ask'};
+  // A private lists / calendar read opens the hand-built screen (list / day), never the generic overlay card. The screen paints from THIS
+  // panel's own signed-in session, so it is opened only when that session's member IS the verified speaker; a guest panel, a different
+  // member, or a missing screen declines and the overlay card (session-bound, with a lifetime) shows as before. The card names no list id.
+  window.__zoeVoiceCardScreen=function(d){
+    if(!d||!d.private||(d.kind!=='lists'&&d.kind!=='calendar'))return false;
+    var dest=DOMAIN_SCREEN[d.kind],m=sessionMember();
+    if(!dest||!(FULL[dest]||CARD[dest])||!m||!d.member_id)return false;
+    if(String(m.user_id||'').toLowerCase()!==String(d.member_id).toLowerCase())return false;
+    show(dest);return true;};
   // The typed "Ask Zoe" bar is a DESKTOP-BROWSER fallback only (voice needs the panel's own daemon). On the kiosk the field is never
   // built: the wall panel has no keyboard, so its page holds no text field at all - a failed voice pull says so instead.
   var cmdbar=document.getElementById('cmdbar');
@@ -5570,7 +5580,7 @@
 })();
 </script>
 <script src="/js/touch-event-detail.js?v=ed-3"></script>
-<script src="/js/touch-voice-session.js?v=vs-2"></script>
+<script src="/js/touch-voice-session.js?v=vs-3"></script>
 <script src="/js/touch-review-cards.js?v=rc-2"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
 <script src="/js/touch-ui-executor.js?v=estate-12-nav-ack"></script>
