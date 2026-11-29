@@ -25,22 +25,23 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pytest
+
 ANN, BOB = "ann-0001", "bob-0002"
 PERTH = ZoneInfo("Australia/Perth")
 NIGHT = datetime(2026, 11, 2, 22, 0, tzinfo=PERTH).timestamp()        # Monday 22:00
 SEVEN = datetime(2026, 11, 3, 7, 0, tzinfo=PERTH).timestamp()         # Tuesday 07:00
-_UNDO: list = []
+# Every module global a scenario replaces goes through ONE ``pytest.MonkeyPatch`` (the repo's rule: never a bare ``setattr`` on a
+# module), which works the same inside a test and in the standalone recorder; ``_restore`` undoes them all, newest first.
+_PATCH = pytest.MonkeyPatch()
 
 
 def _set(obj, name, value) -> None:
-    _UNDO.append((obj, name, getattr(obj, name)))
-    setattr(obj, name, value)
+    _PATCH.setattr(obj, name, value)
 
 
 def _restore() -> None:
-    while _UNDO:
-        obj, name, value = _UNDO.pop()
-        setattr(obj, name, value)
+    _PATCH.undo()
 
 
 class _Ids:
