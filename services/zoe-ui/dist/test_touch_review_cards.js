@@ -330,7 +330,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
       FULL: { reminder: {}, settings: {} }, CARD: {}, show: (id) => log.shown.push(id), toast() {}, sid: () => 'sess-guest', sessKey: () => 'sess-guest|g', sessLive: (k) => k === 'sess-guest|g',   // SESSCHECK: tested in test_touch_home_honest_panel.js
       _panelDevId: () => 'p1', reqSig: () => undefined, AbortSignal: { timeout: () => undefined },
       panelVoice: (m) => log.voice.push(m || ''), setInterval: () => 1, setTimeout: () => 1, clearTimeout() {}, JSON, String,
-      document: { hidden: false, addEventListener() {} },
+      document: { hidden: false, addEventListener() {}, getElementById: () => null },
       CustomEvent: function (type, init) { this.type = type; this.detail = init && init.detail; },
       fetch: (url) => { log.fetched.push(url); return Promise.resolve({ type: 'opaque' }); },
       zfetch: (url, opts) => {

@@ -1074,6 +1074,7 @@ def test_the_panels_pending_read_leaves_receipts_out_before_the_ten_row_limit_an
         env.conn.execute("INSERT INTO notifications (id, user_id, type, title, message, delivered, created_at) VALUES "
                          "(?, ?, 'reminder_created', 'Receipt', 'm', 0, ?)", (f"rc-{i}", MEMBER, f"2026-02-{i + 1:02d}T00:00:00"))
     env.conn.commit()
+    env.conn.row_factory = sqlite3.Row                  # the endpoint does ``dict(row)``: the real database returns mapping rows
     me = {"user_id": MEMBER, "role": "user"}
 
     def ids(**kw):

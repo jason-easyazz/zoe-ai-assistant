@@ -507,8 +507,9 @@ const run = (box, code) => vm.runInContext(code, box);
       orb: { classList: { add() {}, remove() {} } }, _panelDevId: () => 'panel-x', panelVoice(t) { b.spoke.push(t); }, _orbPoll() { b.polls++; },
       CustomEvent: function (type, init) { this.type = type; this.detail = init.detail; },
       zfetch() { return new Promise((res) => { b.pending = res; }); } });
-    b.window = { dispatchEvent(e) { b.drawn.push(e.detail); b.kind = 'notifications'; },
-      ZoeVoiceSession: { cardKind: () => b.kind, closeCard() { b.closedCards++; b.kind = ''; } } };
+    // the card node: a rendered card builds a NEW element (showCard), closing removes it; a rejected card touches neither
+    b.window = { dispatchEvent(e) { b.drawn.push(e.detail); b.kind = 'notifications'; b.els['zvs-card'] = {}; },
+      ZoeVoiceSession: { cardKind: () => b.kind, closeCard() { b.closedCards++; b.kind = ''; delete b.els['zvs-card']; } } };
     vm.runInContext(fn[0], b);
     return b;
   }
@@ -536,9 +537,21 @@ const run = (box, code) => vm.runInContext(code, box);
       return bad; },
     async voicePushedCardStays(text) {   // flag off / a spoken turn: a notifications card the VOICE path pushed is not the press's - as on main, a session change leaves it
       const b = orbBox(text), bad = [];
-      b.kind = 'notifications';           // pushed by the voice path: orbList never drew it
+      b.kind = 'notifications'; b.els['zvs-card'] = {};   // pushed by the voice path: orbList never drew it
       b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
       if (b.closedCards !== 0 || b.kind !== 'notifications') bad.push('a voice-pushed notifications card was closed by a session change');
+      return bad; },
+    async rejectedCardStillClosesTheList(text) {   // A's press card is open; a private card for B arrives and the session REJECTS it (the node is untouched); the session changes
+      const b = await pressThen(text, null), bad = [];
+      // the rejected card: touch-voice-session returns early, so nothing is rendered and no node changes
+      b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 1 || b.kind) bad.push("a rejected card for another member left A's notifications list open across a session change");
+      return bad; },
+    async renderedCardReplacesTheList(text) {   // control: another card IS rendered in place of the press's: it is not the press's list, so it stays
+      const b = await pressThen(text, null), bad = [];
+      b.els['zvs-card'] = {};                   // showCard built a new element
+      b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 0) bad.push('a card rendered in place of the press list was closed');
       return bad; },
   };
   for (const k of Object.keys(orbRace)) { const bad = await orbRace[k](HOME); check('orb list session: ' + k, () => assert.deepStrictEqual(bad, [])); }
@@ -547,12 +560,16 @@ const run = (box, code) => vm.runInContext(code, box);
     const noGuard = plant("        if(!sessLive(s0))return;\n        if(d&&d.card_token", "        if(d&&d.card_token");
     const a = await orbRace.signOut(noGuard), b = await orbRace.otherMember(noGuard);
     check('control: an orb list answer drawn without the session check is seen (sign-out and other member)', () => assert(a.length > 0 && b.length > 0));
-    const noClose = plant("if(typeof _touchList!=='undefined'&&_touchList&&vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications'){_touchList=false;vs.closeCard();}}", '}');
+    const noClose = plant("if(typeof _touchEl!=='undefined'&&_touchEl&&document.getElementById('zvs-card')===_touchEl&&vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications'){_touchEl=null;vs.closeCard();}}", '}');
     const c = await orbRace.clearOnChange(noClose);
     check('control: a session change that leaves the notifications list open is seen', () => assert(c.length > 0));
     // negative control for the voice-pushed card: drop the "the press drew it" gate and the voice card is closed too
-    const anyCard = plant("if(typeof _touchList!=='undefined'&&_touchList&&vs&&", "if(vs&&");
+    const anyCard = plant("if(typeof _touchEl!=='undefined'&&_touchEl&&document.getElementById('zvs-card')===_touchEl&&vs&&", "if(vs&&");
     const d = await orbRace.voicePushedCardStays(anyCard);
+    // negative control for the rejected card: the old blanket reset (any voice-card event forgets the press's card) fails the new case
+    const blanket = plant("if(typeof _touchEl!=='undefined'&&_touchEl&&document.getElementById('zvs-card')===_touchEl&&", "if(false&&");
+    const e = await orbRace.rejectedCardStillClosesTheList(blanket);
+    check('control: forgetting the press card on any incoming card is seen', () => assert(e.length > 0));
     check('control: closing every notifications card (not just the press\'s) is seen', () => assert(d.length > 0));
   }
   check('page: no member-vs-guest decision outside sessionMember', () => {
