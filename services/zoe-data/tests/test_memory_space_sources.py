@@ -822,7 +822,7 @@ def test_a_clean_excerpt_is_still_quoted(svc):
 
 
 def _count_reads(svc, monkeypatch):
-    calls = {"get": 0, "list": 0}
+    calls = {"get": 0, "list": 0, "statuses": []}
     real_get, real_list = svc.get, svc.list_by_status
 
     async def get(*a, **k):
@@ -831,6 +831,7 @@ def _count_reads(svc, monkeypatch):
 
     async def lst(*a, **k):
         calls["list"] += 1
+        calls["statuses"].append(k.get("status"))
         return await real_list(*a, **k)
 
     monkeypatch.setattr(svc, "get", get)
@@ -957,3 +958,19 @@ def test_a_crash_with_physical_erase_off_is_finished_by_the_replay_every_row_rej
     assert len(parked) == 1
     run(turn_forget.finish_parked(ME, parked[0]))
     assert [_status(svc, r) for r in (head, "demo-off-twin", "demo-off-ver")] == ["rejected"] * 3
+
+
+def test_let_go_reads_the_store_exactly_three_times(svc, monkeypatch):
+    """The Let go scan is THREE list reads however many rows there are: one per retired status (superseded, archived) and one
+    for the live successors (approved). No fourth list read, no ``svc.get``. Control: add "rejected" to the statuses read in
+    ``read_let_go`` -> four reads, red."""
+    put(svc, LIKE)
+    live = row_id(svc, ME, "coffee")
+    for i in range(12):
+        put(svc, f"I keep spare kite number {i} in the shed.")
+        _retire(svc, f"kite number {i} ", status="superseded", superseded_by_id=live)
+    calls = _count_reads(svc, monkeypatch)
+    rows = run(memory_space.read_let_go(ME, svc=svc))
+    assert len(rows) == 12
+    assert sorted(calls["statuses"]) == ["approved", "archived", "superseded"] and calls["list"] == 3
+    assert calls["get"] == 0

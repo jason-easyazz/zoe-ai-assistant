@@ -354,7 +354,10 @@ def let_go_reason(meta: dict, user_id: str, *, now: Optional[float] = None) -> s
 async def read_let_go(user_id: str, *, svc: Any = None) -> list:
     """The owner's retired rows for the "Let go" list, through the SAME walls as :func:`provenance_answers.gather`: own rows only,
     forgotten entities dropped, no pasted / instruction-shaped / unverified / recorded-change rows, and a private class is left
-    out entirely (it is never text on this page). Read-only. Raises on a store failure (the caller leaves the list out)."""
+    out entirely (it is never text on this page). Read-only. Raises on a store failure (the caller leaves the list out).
+
+    Store cost: exactly THREE list reads whatever the row count - one per status in ``LET_GO_STATUSES`` (superseded, archived)
+    and one of the approved rows for the live successors. Never one read per row."""
     import memory_authority as auth
     import own_words
 
@@ -365,7 +368,7 @@ async def read_let_go(user_id: str, *, svc: Any = None) -> list:
                                            pa.READ_BUDGET_S))
     rows = await pa._drop_forgotten(user_id, rows, pa._row_words)
     known = {r.id: r for r in rows}
-    # ONE batched read for the live successors (never one store read per row): a successor that is in neither this set nor the
+    # the third and last list read: the live successors in one batch (never one store read per row): a successor that is in neither this set nor the
     # retired rows above is not shown to be alive, so the old value is not shown either (fail closed)
     for live in await asyncio.wait_for(svc.list_by_status(user_id=user_id, status="approved", limit=pa.SCAN_LIMIT, strict=True),
                                        pa.READ_BUDGET_S):
