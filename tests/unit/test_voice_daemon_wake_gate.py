@@ -94,7 +94,18 @@ def _phrase(loud_rms: float, floor_rms: float = 30.0) -> np.ndarray:
     return voice * (loud_rms / loudest) + _noise(floor_rms, seed=5)
 
 
-def _fire_lines(caplog) -> list:
+def _flush(daemon, timeout: float = 5.0) -> None:
+    """Start the writer thread (as main() does) and wait, bounded, for its queue to empty. Never hangs."""
+    import time as _t
+    daemon._ensure_blocked_wake_writer()
+    end = _t.monotonic() + timeout
+    while daemon._BLOCKED_WAKE_QUEUE.unfinished_tasks and _t.monotonic() < end:
+        _t.sleep(0.01)
+    assert not daemon._BLOCKED_WAKE_QUEUE.unfinished_tasks, "writer thread did not drain its queue"
+
+
+def _fire_lines(caplog, daemon) -> list:
+    _flush(daemon)
     return [r.getMessage() for r in caplog.records if r.getMessage().startswith("WAKE_FIRE ")]
 
 
@@ -122,7 +133,7 @@ def test_silent_and_noise_windows_never_wake(daemon, caplog, label, rms):
     caplog.set_level(logging.INFO)
     assert daemon._wake_fire_allowed(_chunks(_noise(rms)), 0.62, 0.91) is False
     assert daemon._wake_window_quiet is True
-    (line,) = _fire_lines(caplog)
+    (line,) = _fire_lines(caplog, daemon)
     assert "gate=block" in line and "quiet=1" in line
 
 
@@ -134,7 +145,7 @@ def test_a_quiet_but_real_phrase_still_wakes(daemon, caplog, label, loud_rms):
     caplog.set_level(logging.INFO)
     assert daemon._wake_fire_allowed(_chunks(_phrase(loud_rms)), 0.97, 0.99) is True
     assert daemon._wake_window_quiet is False
-    (line,) = _fire_lines(caplog)
+    (line,) = _fire_lines(caplog, daemon)
     assert "gate=pass" in line and "quiet=0" in line
 
 
@@ -148,7 +159,7 @@ def test_default_floor_keeps_the_measured_margins(daemon):
 def test_fire_log_line_carries_score_and_levels(daemon, caplog):
     caplog.set_level(logging.INFO)
     daemon._wake_fire_allowed(_chunks(_phrase(4000.0)), 0.8125, 0.9911)
-    (line,) = _fire_lines(caplog)
+    (line,) = _fire_lines(caplog, daemon)
     fields = dict(kv.split("=", 1) for kv in line.split()[1:])
     assert fields["score"] == "0.8125" and fields["score_max"] == "0.9911"
     assert float(fields["loud_rms"]) == pytest.approx(4000.0, rel=0.05)
@@ -161,7 +172,7 @@ def test_gate_off_is_log_only(daemon, monkeypatch, caplog):
     monkeypatch.setattr(daemon, "WAKE_ENERGY_GATE", False)
     assert daemon._wake_fire_allowed(_chunks(_noise(30.0)), 0.6, 0.7) is True
     assert daemon._wake_window_quiet is True            # still measured: the silent drop reads it
-    (line,) = _fire_lines(caplog)
+    (line,) = _fire_lines(caplog, daemon)
     assert "gate=off" in line and "quiet=1" in line
 
 
@@ -173,7 +184,7 @@ def test_unreadable_levels_never_block_a_wake(daemon, monkeypatch, caplog):
     monkeypatch.setattr(daemon, "_wake_window_levels", _boom)
     assert daemon._wake_fire_allowed([b"\x00"], 0.6, 0.7) is True
     assert daemon._wake_window_quiet is False
-    assert "gate=pass" in _fire_lines(caplog)[0]
+    assert "gate=pass" in _fire_lines(caplog, daemon)[0]
 
 
 def test_flags_default_off_and_parse(monkeypatch):
@@ -210,7 +221,9 @@ def _wake_branches(source: str) -> dict:
         key = ("wake_word" if test == "wake_hits >= WAKE_CONFIRM_COUNT" else
                "orb_tap" if test == "_orb_activate_event.is_set()" else None)
         if key:
-            out[key] = [c.func.id for c in ast.walk(node) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)]
+            calls = [c for c in ast.walk(node) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)]
+            calls.sort(key=lambda c: (c.lineno, c.col_offset))   # source order (ast.walk is breadth-first)
+            out[key] = [c.func.id for c in calls]
     return out
 
 
@@ -358,7 +371,7 @@ def test_the_evidence_thread_writes_what_was_queued(daemon, monkeypatch, tmp_pat
     monkeypatch.setattr(daemon, "WAKE_GATE_KEEP_DIR", str(tmp_path / "fw"))
     monkeypatch.setattr(daemon, "WAKE_GATE_KEEP", 5)
     assert daemon._keep_blocked_wake(_chunks(_noise(30.0))) is True
-    daemon._BLOCKED_WAKE_QUEUE.join()
+    _flush(daemon)   # starts the writer (main() does this at daemon start) and waits with a bound
     assert len(list((tmp_path / "fw").iterdir())) == 1
     monkeypatch.setattr(daemon, "WAKE_GATE_KEEP", 0)
     assert daemon._keep_blocked_wake(_chunks(_noise(30.0))) is False
@@ -465,3 +478,22 @@ def test_the_blocked_wake_writer_is_started_at_daemon_start_not_on_the_mic_loop(
     keep = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef) and n.name == "_keep_blocked_wake")
     assert "_ensure_blocked_wake_writer" not in ast.unparse(keep)
     assert "_ensure_blocked_wake_writer" in ast.unparse(_main_fn(source))
+
+
+def test_wake_fire_logging_never_touches_the_log_on_the_mic_loop(daemon, monkeypatch, caplog):
+    """_wake_fire_allowed (mic loop) emits NO log record itself: the line goes to the writer's queue and appears only
+    once the writer thread runs; a full queue drops the line, counts it and never blocks. Negative control run: the
+    _log_wake_fire body replaced by a direct log.info(msg) -> the 'nothing logged yet' assertion failed."""
+    import queue
+    import time as _t
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(daemon, "_BLOCKED_WAKE_QUEUE", queue.Queue(maxsize=1))
+    monkeypatch.setattr(daemon, "_blocked_wake_writer", None)
+    assert daemon._wake_fire_allowed(_chunks(_noise(30.0)), 0.6, 0.7) is False
+    assert [r for r in caplog.records if r.getMessage().startswith("WAKE_FIRE ")] == []   # writer not started: no I/O here
+    before = daemon._wake_fire_log_dropped
+    t0 = _t.monotonic()
+    assert daemon._wake_fire_allowed(_chunks(_noise(30.0)), 0.6, 0.7) is False            # queue full: dropped, not waited on
+    assert _t.monotonic() - t0 < 0.05
+    assert daemon._wake_fire_log_dropped == before + 1
+    assert len(_fire_lines(caplog, daemon)) == 1   # the queued line surfaces once the writer runs

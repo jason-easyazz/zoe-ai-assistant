@@ -1134,6 +1134,19 @@ def _wake_window_levels(chunks) -> "tuple[int, float, float]":
 _wake_window_quiet = False
 
 
+def _log_wake_fire(level: int, msg: str) -> None:
+    """Hand a WAKE_FIRE line to the blocked-wake writer thread; the mic loop does no log I/O. A full queue
+    DROPS the line and counts it (_wake_fire_log_dropped); this never blocks."""
+    global _wake_fire_log_dropped
+    try:
+        _BLOCKED_WAKE_QUEUE.put_nowait(("log", level, msg))
+    except _queue_module.Full:
+        _wake_fire_log_dropped += 1
+
+
+_wake_fire_log_dropped = 0
+
+
 def _wake_fire_allowed(chunks, score: float, score_max: float) -> bool:
     """Log WAKE_FIRE for a confirmed wake and say whether it may go ahead (False = the energy gate
     blocked it). A failure to measure never blocks a wake."""
@@ -1142,14 +1155,15 @@ def _wake_fire_allowed(chunks, score: float, score_max: float) -> bool:
         peak, rms, loud = _wake_window_levels(chunks)
     except Exception as exc:
         _wake_window_quiet = False
-        log.warning("WAKE_FIRE score=%.4f score_max=%.4f levels unreadable (%s) gate=pass", score, score_max, exc)
+        _log_wake_fire(logging.WARNING, "WAKE_FIRE score=%.4f score_max=%.4f levels unreadable (%s) gate=pass"
+                       % (score, score_max, exc))
         return True
     quiet = loud < WAKE_ENERGY_FLOOR
     blocked = quiet and WAKE_ENERGY_GATE
     _wake_window_quiet = quiet
-    log.info("WAKE_FIRE score=%.4f score_max=%.4f peak=%d rms=%.1f loud_rms=%.1f floor=%.0f quiet=%d gate=%s",
-             score, score_max, peak, rms, loud, WAKE_ENERGY_FLOOR, int(quiet),
-             "block" if blocked else ("pass" if WAKE_ENERGY_GATE else "off"))
+    _log_wake_fire(logging.INFO, "WAKE_FIRE score=%.4f score_max=%.4f peak=%d rms=%.1f loud_rms=%.1f floor=%.0f quiet=%d gate=%s"
+                   % (score, score_max, peak, rms, loud, WAKE_ENERGY_FLOOR, int(quiet),
+                      "block" if blocked else ("pass" if WAKE_ENERGY_GATE else "off")))
     return not blocked
 
 
@@ -1177,16 +1191,20 @@ def _write_blocked_wake(pcm: bytes) -> "str | None":
 
 # Blocked-wake evidence goes through a small bounded queue to one daemon thread: the audio loop only copies the
 # window into memory and put_nowait()s it. A full queue DROPS the evidence; the loop never waits on the disk.
-_BLOCKED_WAKE_QUEUE: "_queue_module.Queue" = _queue_module.Queue(maxsize=4)
+# The same queue carries WAKE_FIRE log lines (tuples ("log", level, msg)) so the mic loop never does log I/O.
+_BLOCKED_WAKE_QUEUE: "_queue_module.Queue" = _queue_module.Queue(maxsize=8)
 _blocked_wake_writer: "threading.Thread | None" = None
 _blocked_wake_writer_lock = threading.Lock()
 
 
 def _blocked_wake_writer_loop() -> None:
     while True:
-        pcm = _BLOCKED_WAKE_QUEUE.get()
+        item = _BLOCKED_WAKE_QUEUE.get()
         try:
-            _write_blocked_wake(pcm)
+            if isinstance(item, tuple):
+                log.log(item[1], "%s", item[2])
+            else:
+                _write_blocked_wake(item)
         finally:
             _BLOCKED_WAKE_QUEUE.task_done()
 
