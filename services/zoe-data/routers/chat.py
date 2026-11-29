@@ -1761,6 +1761,9 @@ async def chat_stream_generator(
                 _classified = await _classify(message_for_processing, context=_chat_ctx, timeout=2.0)
                 if _classified and _classified.confidence >= CONFIDENCE_EXECUTE_THRESHOLD:
                     intent = _classified
+                    # the conversation rides on this intent too (the detector above sets it on its own): a reminder made from a
+                    # classifier hit is filed under THIS chat, so this chat's "cancel that" finds it and no other chat's does
+                    intent.conversation = str(session_id or "")
                     _chat_ctx.activate(intent.name, getattr(intent, "slots", {}), message_for_processing)
                     _bounded_lru_set(_CHAT_CONTEXTS, session_id, _chat_ctx, max_size=_MAX_CHAT_CONTEXT_SESSIONS)
                     logger.info("Tier 0.5 hit: %s confidence=%.2f", intent.name, intent.confidence)

@@ -953,6 +953,27 @@ async def test_cancel_that_works_over_the_chat_route(chat_turn):
     assert await turn("cancel that") == rs.SPOKEN["cancel_nothing"]             # nothing is left that "that" could mean
 
 
+def test_a_classifier_hit_in_streaming_chat_carries_its_conversation_too():
+    """Streaming chat can take an intent from the short-utterance classifier (Tier 0.5) when the detector missed. That intent
+    must name its conversation exactly as a detected one does, or a reminder it creates is filed under no conversation and the
+    same chat's "cancel that" cannot find it. Pins the wiring (the streaming generator is not driven here).
+    Control run: delete the ``intent.conversation = ...`` line under ``intent = _classified`` in routers/chat.py -> red."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse((Path(__file__).parents[1] / "routers" / "chat.py").read_text("utf-8"))
+    hits = 0
+    for node in ast.walk(tree):
+        body = getattr(node, "body", None)
+        if not isinstance(body, list):
+            continue
+        for i, stmt in enumerate(body):
+            if isinstance(stmt, ast.Assign) and ast.unparse(stmt) == "intent = _classified":
+                hits += 1
+                assert any(ast.unparse(later) == "intent.conversation = str(session_id or '')" for later in body[i + 1:i + 3])
+    assert hits >= 1
+
+
 @pytest.mark.asyncio
 async def test_two_chats_with_the_same_title_never_cancel_each_others_reminder(chat_turn):
     """The same member, two chat sessions, the SAME words: each "cancel that" reaches the reminder its own session made. The
