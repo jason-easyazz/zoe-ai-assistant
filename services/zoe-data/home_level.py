@@ -6,12 +6,14 @@ as a level's name (``none``, ``lights``, ``comfort``, ``most``) or a plain list 
 decides with it (``labs/zoe-os/zoe_os/home_door.py``); zoe-data only writes it. A child with nothing stated has ``lights``.
 
 SETTING a level is a change like any other: asked first (``level.set``), an adult only. With the door on, a kernel that cannot
-be asked means the level is NOT changed. With the door off the file is written as the roster tool writes its own (an operator
-on the box).
+be asked means the level is NOT changed.
 
-There is no settings screen yet. The command line is the setter:
+ONE WRITER: the zoe-data process, through :func:`set_level` and :func:`forget_user`, and nothing else. A change is ordered
+against a forget of the same member by the member's erase gate (``user_erase_gate``), which lives in that one process: a
+second process writing the file could put a forgotten child's entry back, and no mark in a file can order two processes
+without leaving a trace of the forgotten member. So the command line only SHOWS what is stated; it does not write. The setter
+is the settings path (panel, phone, a verified adult's voice), which calls :func:`set_level` inside zoe-data.
 
-    python3 home_level.py --by <adult member id> <child id>=<level>      e.g.  member-kip=comfort   member-kip=light,switch
     python3 home_level.py --show
 """
 from __future__ import annotations
@@ -20,13 +22,11 @@ import argparse
 import asyncio
 import contextlib
 import fcntl
-import hashlib
 import json
 import os
 import re
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -65,13 +65,13 @@ def read(where: Optional[Path] = None) -> dict:
         return {}
 
 
-def _write(levels: dict, where: Path, forgotten: Optional[dict] = None) -> None:
+def _write(levels: dict, where: Path) -> None:
     """Atomic, 0600: a unique temp file in the same directory, fsync, rename."""
     fd, tmp = tempfile.mkstemp(dir=str(where.parent), prefix=".home-levels-")
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump({"levels": levels, **({"forgotten": forgotten} if forgotten else {})}, fh, sort_keys=True)
+            json.dump({"levels": levels}, fh, sort_keys=True)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, where)
@@ -84,64 +84,46 @@ def _write(levels: dict, where: Path, forgotten: Optional[dict] = None) -> None:
 _GONE = object()
 
 
-#: how long a forget's mark is kept in the file. It only has to outlive a change that STARTED before the forget, and no change is
-#: in flight for a day; after that the mark is dropped at the next write.
-FORGOTTEN_KEEP_S = 86400.0
-
-
 class Forgotten(LevelError):
     """The member was forgotten after this change began: nothing is written (a forgotten member's entry is never put back)."""
 
 
-def _tag(member: str) -> str:
-    """How a forgotten member is named in the file: a digest, never the id (the id is what the forget removes)."""
-    return hashlib.sha256(member.encode("utf-8")).hexdigest()[:24]
-
-
-def _read_strict(where: Path) -> tuple:
-    """``(levels, forgotten marks)`` for a WRITER: a missing file is empty; a file that cannot be read or is not the stored
-    shape RAISES. A writer must never take "could not read" for "nothing stated": it would then replace everyone's levels with
-    a fresh file (a change), or report a forgotten member's entry as already gone while it is still on disk (a forget). The
-    lenient :func:`read` is for showing what is stated only; the kernel's own reader (``home_door.file_levels``) states NOTHING
-    for an unreadable file, so every child then has the default level, never more."""
+def _read_strict(where: Path) -> dict:
+    """What is stated, for a WRITER: a missing file is empty; a file that cannot be read or is not the stored shape RAISES.
+    A writer must never take "could not read" for "nothing stated": it would then replace everyone's levels with a fresh file
+    (a change), or report a forgotten member's entry as already gone while it is still on disk (a forget). The lenient
+    :func:`read` is for showing what is stated only; the kernel's own reader (``home_door.file_levels``) states NOTHING for an
+    unreadable file, so every child then has the default level, never more."""
     try:
         text = where.read_text("utf-8")
     except FileNotFoundError:
-        return {}, {}
-    doc = json.loads(text)
-    raw, marks = doc.get("levels"), doc.get("forgotten", {})    # a JSON error, or not an object: raises
-    if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw) or not isinstance(marks, dict):
+        return {}
+    raw = json.loads(text).get("levels")              # a JSON error, or not an object: raises (ValueError / AttributeError)
+    if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw):
         raise ValueError("the levels file is not the stored shape")
-    return dict(raw), {k: float(v) for k, v in marks.items() if isinstance(k, str) and isinstance(v, (int, float))}
+    return dict(raw)
 
 
-def _change(where: Path, member: str, value: Any, started: Optional[float] = None) -> bool:
+def _change(where: Path, member: str, value: Any) -> bool:
     """IN A THREAD: every filesystem call here (the existence check, the lock, the read, the write and its fsync) stays off the
-    event loop. ONE WRITER AT A TIME across the read, the edit and the replacement: two changes started together would
-    otherwise both read the same file and the later replacement would drop the other's. (The atomic rename only prevents a
-    torn file.) ``value`` = the level to store, or ``_GONE`` to remove the member's entry. True when the file was changed.
-    RAISES when the file is there but cannot be read (``_read_strict``): nothing is written. A forget with no file at all has
-    nothing to remove and makes nothing (no lock file, no directory).
-
-    ORDERED AGAINST A FORGET, in the file itself, so it holds across processes (the command-line setter is another process)
-    and with the door off: a forget leaves a mark (a digest of the member's id and when), and a change that ``started``
-    before that mark is refused (:class:`Forgotten`) under this same lock. A change begun after the forget is an ordinary one."""
+    event loop. Called ONLY by :func:`set_level` and :func:`forget_user`, each under the member's erase gate. The file lock
+    keeps the read, the edit and the replacement together (two changes for different children started together would
+    otherwise both read the same file and the later replacement would drop the other's; the atomic rename only prevents a torn
+    file). ``value`` = the level to store, or ``_GONE`` to remove the member's entry. True when the file was changed. RAISES
+    when the file is there but cannot be read (``_read_strict``): nothing is written. A forget with no file at all has nothing
+    to remove and makes nothing (no lock file, no directory)."""
     if value is _GONE and not where.exists():
         return False
     with open(where.with_name(where.name + ".lock"), "a", encoding="utf-8") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
-        levels, forgotten = _read_strict(where)
-        now = time.time()
-        forgotten = {k: at for k, at in forgotten.items() if now - at < FORGOTTEN_KEEP_S}
+        levels = _read_strict(where)
         if value is _GONE:
-            had = levels.pop(member, _GONE) is not _GONE
-            forgotten[_tag(member)] = now
-            _write(levels, where, forgotten)                  # the mark is written even when there was no entry to remove
-            return had
-        if forgotten.get(_tag(member), float("-inf")) >= (now if started is None else started):
-            raise Forgotten("that member was forgotten while this was being set")
-        levels[member] = value
-        _write(levels, where, forgotten)
+            if member not in levels:
+                return False
+            del levels[member]
+        else:
+            levels[member] = value
+        _write(levels, where)
         return True
 
 
@@ -166,9 +148,9 @@ async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path]
     import os_shadow
     import user_erase_gate
 
-    # BEFORE THE FIRST AWAIT: when this change began, by the clock and by the child's erase generation. A forget of the child
-    # that lands while this waits (for the kernel's answer, for its turn) must not find its entry put back afterwards.
-    started = time.time()
+    # BEFORE THE FIRST AWAIT: the child's erase generation as this change began. A forget of the child that lands while this
+    # waits (for the kernel's answer, for its turn) bumps it, and the write below is then refused: a forgotten member's entry
+    # is never put back. (This process is the file's only writer, so this gate is the whole order.)
     erased_at = user_erase_gate.generation(child) if isinstance(child, str) else 0
     stamps_at = kernel_door.stamps_now("home")
     if not (isinstance(child, str) and _ID.match(child)) or not (isinstance(actor, str) and _ID.match(actor)):
@@ -186,7 +168,7 @@ async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path]
         async with user_erase_gate.writing(child, erased_at) as may:        # held through the write: a forget waits for it
             if not may:
                 raise Forgotten("that member was forgotten while this was being set")
-            await asyncio.to_thread(_change, where, child, stored, started)     # the lock and the file work never run on the loop
+            await asyncio.to_thread(_change, where, child, stored)     # the lock and the file work never run on the loop
     except BaseException:
         kernel_door.wrote(asked, "failed")
         raise
@@ -195,25 +177,17 @@ async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path]
 
 
 def main(argv: Optional[list] = None) -> int:
-    ap = argparse.ArgumentParser(description="State what a child may control in the house (a home-control level).")
-    ap.add_argument("--by", help="the adult member stating it")
-    ap.add_argument("--show", action="store_true", help="print what is stated")
-    ap.add_argument("pairs", nargs="*", help="<child id>=<level>")
+    ap = argparse.ArgumentParser(description="Show what each child may control in the house (their home-control level).")
+    ap.add_argument("--show", action="store_true", help="print what is stated (the default)")
+    ap.add_argument("--by", help=argparse.SUPPRESS)              # the old setter's arguments: still parsed, so it can say why not
+    ap.add_argument("pairs", nargs="*", help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
-    if args.show or not args.pairs:
-        print(json.dumps(read(), indent=1, sort_keys=True))
-        return 0
-    if not args.by:
-        print("--by <adult member id> is required to change a level", file=sys.stderr)
+    if args.pairs or args.by:
+        # this tool is a second process: it must not write the file (see the module docstring, ONE WRITER)
+        print("levels are set through Zoe's settings, not from the command line; this tool only shows them (--show)",
+              file=sys.stderr)
         return 2
-    for pair in args.pairs:
-        child, _, level = pair.partition("=")
-        try:
-            stored = asyncio.run(set_level(args.by, child.strip(), level.strip()))
-        except Exception as exc:  # noqa: BLE001 - a refusal or a bad level: say which, change nothing
-            print(f"{child}: not changed ({getattr(exc, 'reason', None) or exc})", file=sys.stderr)
-            return 1
-        print(f"{child}: {stored}")
+    print(json.dumps(read(), indent=1, sort_keys=True))
     return 0
 
 

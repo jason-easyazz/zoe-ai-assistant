@@ -1265,8 +1265,8 @@ async def test_a_forgotten_members_level_is_removed_and_the_file_work_is_off_the
 async def test_a_forget_that_lands_while_a_level_is_being_set_is_never_undone(tmp_path, monkeypatch):
     """A level change asks the kernel and waits. A forget of that child which lands during the wait removes their entry; when
     the change resumes it must NOT put the entry back. Refused (``home_level.Forgotten``), nothing recreated, and the kernel is
-    told the change ``failed``. Control run: with the ``writing`` gate dropped from ``set_level`` AND the mark check dropped
-    from ``_change``, the forgotten child's id and level are back in the file."""
+    told the change ``failed``. Control run: with the ``writing`` gate's answer ignored in ``set_level`` the forgotten child's
+    id and level are back in the file."""
     where = tmp_path / home_level.FILE
     monkeypatch.delenv("ZOE_OS_HOME", raising=False)
     await home_level.set_level(ANN, "member-kip", "lights", where=where)
@@ -1286,28 +1286,36 @@ async def test_a_forget_that_lands_while_a_level_is_being_set_is_never_undone(tm
     assert reports == [(1, "failed")]
 
 
-def test_a_change_begun_before_a_forget_is_refused_by_the_file_itself_and_one_begun_after_is_not(tmp_path):
-    """The same order held ACROSS PROCESSES (the command-line setter is another process, and shares no gate with the
-    service): a forget leaves a mark in the file, a digest and a time, never the id; a change that began before the mark is
-    refused under the file's own lock, and a change begun afterwards is an ordinary one (a member who stays is not locked out).
-    Old marks are dropped. Control run: with the mark check dropped from ``_change`` the earlier-started change writes the entry
-    back."""
-    where = tmp_path / home_level.FILE
-    began = time.time() - 5
-    assert home_level._change(where, "member-kip", "lights") is True
-    assert home_level._change(where, "member-kip", home_level._GONE) is True
-    text = where.read_text("utf-8")
-    assert "member-kip" not in text and home_level._tag("member-kip") in text
-    with pytest.raises(home_level.Forgotten):
-        home_level._change(where, "member-kip", "most", began)          # it began before the forget
-    assert home_level.read(where) == {}
-    assert home_level._change(where, "member-kip", "comfort", time.time() + 1) is True       # begun after it: allowed
-    assert home_level.read(where) == {"member-kip": "comfort"}
-    doc = json.loads(where.read_text("utf-8"))
-    doc["forgotten"] = {"old-mark": time.time() - home_level.FORGOTTEN_KEEP_S - 60}
-    where.write_text(json.dumps(doc), encoding="utf-8")
-    assert home_level._change(where, "member-kop", "lights") is True
-    assert "old-mark" not in where.read_text("utf-8")                    # a mark past its keep time goes at the next write
+def test_the_levels_file_has_one_writer_and_the_command_line_is_not_it(tmp_path, capsys):
+    """zoe-data is the file's only writer, through ``set_level`` and ``forget_user``, each under the member's erase gate: that
+    gate lives in one process, so a second process writing the file could put a forgotten child's entry back. The command line
+    shows; it refuses to set. No trace of a forgotten member is kept in the file. Structure: ``_write`` is called only by
+    ``_change``; ``_change`` is handed only to ``asyncio.to_thread`` inside those two functions, each inside its gate; ``main``
+    reaches neither. Control (planted below): a third caller of ``_change`` is seen."""
+    where = tmp_path / "os-shadow" / home_level.FILE
+    where.parent.mkdir(parents=True)
+    where.write_text(json.dumps({"levels": {"member-kop": "lights"}}), encoding="utf-8")
+    before = where.read_bytes()
+    assert home_level.main(["--by", ANN, "member-kip=most"]) == 2 and "only shows" in capsys.readouterr().err
+    assert where.read_bytes() == before and not where.with_name(where.name + ".lock").exists()
+    assert home_level.main(["--show"]) == 0 and "member-kop" in capsys.readouterr().out
+    src = (SVC / "home_level.py").read_text("utf-8")
+    assert "forgotten" not in json.dumps(sorted(json.loads(before))) and "hashlib" not in src and "time.time()" not in src
+
+    def users(text: str, name: str) -> list:
+        tree = ast.parse(text)
+        return sorted({fn.name for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+                       for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == name and isinstance(n.ctx, ast.Load)})
+
+    assert users(src, "_write") == ["_change"] and users(src, "_change") == ["forget_user", "set_level"]
+    tree = ast.parse(src)
+    for fn in (n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name in ("set_level", "forget_user")):
+        gates = [w for w in ast.walk(fn) if isinstance(w, ast.AsyncWith)
+                 and any(getattr(getattr(i.context_expr, "func", None), "attr", "") in ("writing", "erasing") for i in w.items)]
+        inside = {id(n) for g in gates for n in ast.walk(g)}
+        uses = [n for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == "_change"]
+        assert gates and uses and all(id(n) in inside for n in uses), fn.name
+    assert users(src + "\ndef other(w):\n    return _change(w, 'm', 'most')\n", "_change") == ["forget_user", "other", "set_level"]
 
 
 @pytest.mark.parametrize("damage", ["corrupt", "wrong_shape", "unreadable"])
