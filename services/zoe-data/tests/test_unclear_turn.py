@@ -59,6 +59,7 @@ def _clean(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("ZOE_SEAM_CONTINUITY_INJECT", "0")
     monkeypatch.setenv("ZOE_IDENTITY_BLOCK", "0")
+    monkeypatch.setattr(ut, "_READY", True)      # the check is warmed (see section 9 for the not-yet-warmed case)
     dc.reset()
     yield
     dc.reset()
@@ -429,17 +430,45 @@ def _first_check(mode):
 
 def test_after_warm_the_first_check_opens_no_file_and_imports_nothing():
     """The first eligible wake turn must not block the event loop: after ``warm()`` (run at start-up in a thread) the check opens
-    no file and imports no module, in a fresh process. The cold arm is the in-suite control (no warm -> lexicon files ARE read and
-    modules imported on the first check). Negative control by hand: ``warm()`` returning True at its first line -> red."""
+    no file and imports no module, in a fresh process, and still notes the garble. The cold arm (no warm) now reads nothing,
+    imports nothing and notes nothing: the check declines until warmed. Negative control by hand: ``warm()`` returning True at its
+    first line -> the warm arm goes red; removing the ``_READY`` guards -> the cold arm goes red."""
     warm = _first_check("warm")
     assert warm["res"][0] is True and warm["opened"] == 0 and warm["imported"] == [], warm
     cold = _first_check("cold")
-    assert cold["opened"] > 0 and cold["imported"], cold
+    assert cold["res"] == [False] * 4 and cold["opened"] == 0 and cold["imported"] == [], cold
 
 
-def test_the_service_warms_the_check_at_start_up_off_the_loop():
-    src = (Path(zc.__file__).parent / "main.py").read_text(encoding="utf-8")
-    assert 'asyncio.create_task(asyncio.to_thread(unclear_turn.warm), name="unclear_turn_warm")' in src
+def test_a_turn_before_warm_finishes_is_not_noted_and_loads_nothing(monkeypatch):
+    """Drives the check while ``warm()`` has not completed: answer is "not noted", no lexicon load, no import. Negative control
+    (run): delete the ``if not _READY`` guard in ``shape`` -> the lexicon-load spy fires and ``shape`` answers True -> red."""
+    import builtins
+
+    monkeypatch.setattr(ut, "_READY", False)
+    assert ut.ready() is False
+    loads, imports = [], []
+    monkeypatch.setattr(ut.lexicons, "load", lambda *a, **k: loads.append(a) or {})
+    real_import = builtins.__import__
+
+    def spy(name, *a, **k):
+        if name in ("distress_handoff", "emotional_turn_guard", "memory_gate"):
+            imports.append(name)
+        return real_import(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", spy)
+    assert ut.shape("Gribble the womble.") is False
+    assert ut.noted("Gribble the womble.", wake=True, panel=True) is False
+    assert loads == [] and imports == []
+
+
+def test_warm_marks_the_check_ready_only_when_it_finishes(monkeypatch):
+    """``warm()`` success sets the marker; a failed ``warm()`` leaves it down. Control: set it at the top of ``warm`` -> the failed
+    case goes red."""
+    monkeypatch.setattr(ut, "_READY", False)
+    assert ut.warm() is True and ut.ready() is True
+    monkeypatch.setattr(ut, "_READY", False)
+    monkeypatch.setattr(ut.lexicons, "load", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("x")))
+    assert ut.warm() is False and ut.ready() is False
 
 
 def test_flag_off_decides_without_touching_the_words(monkeypatch):
