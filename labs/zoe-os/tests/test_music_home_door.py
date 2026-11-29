@@ -230,26 +230,61 @@ def test_a_permission_change_alone_drops_the_levels_at_once(tmp_path):
 
 
 def test_a_levels_file_that_stops_being_readable_states_nothing_even_with_its_identity_unchanged(tmp_path, monkeypatch):
-    """The cache is keyed on what ``stat`` shows. A file that can no longer be read while its inode, size, times, mode and
+    """The cache is keyed on the file's identity. A file that can no longer be opened while its inode, size, times, mode and
     owner are all unchanged must still state nothing at the very next use: a child's raised level (``most``, a lock) never
-    outlives the file's readability. Control run: with the ``os.access`` check dropped from ``file_levels`` the cached
-    ``most`` is still returned."""
+    outlives the file's readability. Control run: with ``file_levels`` answering from its cache when the path's ``stat`` is
+    unchanged (no open on each use) the cached ``most`` is still returned."""
     path = tmp_path / home_door.LEVELS_FILE
     path.write_text(json.dumps({"levels": {KID: "most", KID2: ["lock"]}}))
     os.chmod(path, 0o600)
     read = home_door.file_levels(path)
     assert read() == {KID: "most", KID2: ["lock"]}
-    real = os.access
-    monkeypatch.setattr(os, "access", lambda p, mode, *a, **k: False if str(p) == str(path) else real(p, mode, *a, **k))
+    real = os.open
+
+    def cannot(p, *a, **k):
+        if str(p) == str(path):
+            raise PermissionError("not readable now")
+        return real(p, *a, **k)
+
+    monkeypatch.setattr(os, "open", cannot)
     assert read() == {}                                                     # same identity, not readable: nothing stated
     assert home("climate.set", KID, levels=read) == refused(door.ADULTS_ONLY) and home("lock.open", KID2, levels=read) == refused(door.ADULTS_ONLY)
-    monkeypatch.setattr(os, "access", real)
+    monkeypatch.setattr(os, "open", real)
     assert read() == {KID: "most", KID2: ["lock"]}                          # readable again: read again, not served stale
     if os.geteuid() != 0:                                                   # (root can read a 000 file: nothing to show there)
         os.chmod(path, 0o000)
         assert read() == {}
         os.chmod(path, 0o600)
         assert read() == {KID: "most", KID2: ["lock"]}
+
+
+def test_a_file_swapped_in_between_the_check_and_the_read_never_raises_a_level(tmp_path, monkeypatch):
+    """The private file states only ``lights``. Just after the reader has opened it and looked at it, the path is swapped for
+    a file ANYONE can write that states ``most``. The reader's permissions check and its bytes come from the one file it
+    opened, so the child is never raised on the swapped file; and at the next use the swapped file (open to others) states
+    nothing. Control run: with the bytes read by opening the PATH again after the check, the child gets ``most``."""
+    path = tmp_path / home_door.LEVELS_FILE
+    path.write_text(json.dumps({"levels": {KID: "lights"}}))
+    os.chmod(path, 0o600)
+    loose = tmp_path / "swapped.json"
+    loose.write_text(json.dumps({"levels": {KID: "most", KID2: ["lock"]}}))
+    os.chmod(loose, 0o666)
+    read = home_door.file_levels(path)
+    real = os.fstat
+    swapped = []
+
+    def fstat(fd):
+        out = real(fd)
+        if not swapped:                                           # the check has looked at the private file: swap the path now
+            swapped.append(1)
+            os.replace(loose, path)
+        return out
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    first = read()
+    assert swapped and first == {KID: "lights"}                   # what the file it OPENED states, never the swapped one
+    assert read() == {}                                           # next use: the path is now a file others can write
+    assert home("climate.set", KID, levels=read) == refused(door.ADULTS_ONLY)
 
 
 def _off_the_roster(tmp_path, roster=frozenset(PEOPLE) - {ADULT2, VISITOR}):
