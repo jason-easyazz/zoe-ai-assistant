@@ -103,6 +103,29 @@ def _without_routines(doc: dict) -> dict:
     return out
 
 
+def _with_routines(doc: dict) -> dict:
+    """``doc`` with this router's operations in it (a copy; the cached document is untouched). FastAPI decides which routes a
+    document lists in its own bookkeeping, and in some versions fixes that when the router is MOUNTED, so a router mounted while
+    the flag was off stays out of the document after the flag comes on. When that has happened, this router's own part is
+    generated from its routes and added; when FastAPI already listed them, ``doc`` is returned as it is."""
+    ours = {r.path_format for r in router.routes if isinstance(r, _Gated)}
+    if ours <= set(doc.get("paths", {})):
+        return doc
+    from fastapi.openapi.utils import get_openapi
+
+    mine = get_openapi(title=str(doc.get("info", {}).get("title", "")), version=str(doc.get("info", {}).get("version", "")),
+                       routes=router.routes)
+    out = dict(doc)
+    out["paths"] = {**doc.get("paths", {}), **mine.get("paths", {})}
+    components = {kind: dict(items) for kind, items in (doc.get("components") or {}).items()}
+    for kind, items in (mine.get("components") or {}).items():
+        for name, schema in items.items():
+            components.setdefault(kind, {}).setdefault(name, schema)
+    if components:
+        out["components"] = components
+    return out
+
+
 def follow_flag_in_openapi(app) -> None:
     """The served OpenAPI document follows ``ZOE_ROUTINES`` at request time, in both directions. FastAPI caches the generated
     document and decides which routes to list when it builds it (and, in recent versions, only when the routes change), so
@@ -118,7 +141,7 @@ def follow_flag_in_openapi(app) -> None:
             app.openapi_schema = None
         built_under[0] = now
         doc = build()
-        return doc if now else _without_routines(doc)
+        return _with_routines(doc) if now else _without_routines(doc)
 
     app.openapi = openapi
 
