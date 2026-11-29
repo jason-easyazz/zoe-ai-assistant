@@ -768,6 +768,14 @@ def test_a_crash_before_a_versions_words_is_finished_by_the_replay(svc, words, m
     from memory_provenance import OFF_RECORD_JSON_MARK
 
     monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "1")
+
+    async def scrubbed(_needles):
+        return {}
+    # the REAL erase_rows over the stand-in store: WHICH rows go is what this test reads. The audit collection and the byte scrub
+    # need the real store library (absent from this lane) and are test_memory_physical_erase's.
+    monkeypatch.setattr(svc, "_physical_erase", scrubbed)
+    monkeypatch.setattr(svc, "_append_audit_sync", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "_delete_audit_for_rows_sync", lambda *a, **k: 0)
     put(svc, TEA_1)
     head = row_id(svc, ME, "milky")
     _said(svc, words, head, TEA_1, 1, supersedes_id="demo-crash-ver")
