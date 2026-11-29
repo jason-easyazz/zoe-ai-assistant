@@ -801,3 +801,55 @@ def test_a_crash_before_a_versions_words_is_finished_by_the_replay(svc, words, m
     run(turn_forget.finish_parked(ME, parked[0]))
     assert run(xw.get_backend().get(ME, ["demo-turn-crash"])) == [], "the replay did not find the version's turn"
     assert OFF_RECORD_JSON_MARK in str(words.rows["demo-msg-crash"][1] or ""), "the version's saved turn is still on the record"
+
+# ── round 9: a sensitive excerpt is never quoted; the let-go scan reads the store a fixed number of times ──────────
+
+def test_a_public_row_never_quotes_a_sensitive_excerpt(svc):
+    """A public row ("likes coffee") whose source sentence also held a health detail shows day + channel, never the words.
+    Control: remove the ``_excerpt_is_sensitive`` check in ``came_from`` -> the quote (with the health clause) ships, red."""
+    put(svc, LIKE, source_excerpt="honestly I like dark roast coffee with oat milk, and my migraine pills make me tired")
+    r = as_member().get("/api/memories/mine", headers=H)
+    src = _item(r.json(), "coffee")["came_from"]
+    assert src["quote"] == "" and src["kept"] is True and src["channel"] == "chat" and src["day"]
+    assert "migraine" not in r.text.lower()
+
+
+def test_a_clean_excerpt_is_still_quoted(svc):
+    """The check must not blank ordinary quotes (guards an over-broad fix)."""
+    put(svc, LIKE, source_excerpt=LIKE_SAID)
+    src = _item(as_member().get("/api/memories/mine", headers=H).json(), "coffee")["came_from"]
+    assert "dark roast" in src["quote"]
+
+
+def _count_reads(svc, monkeypatch):
+    calls = {"get": 0, "list": 0}
+    real_get, real_list = svc.get, svc.list_by_status
+
+    async def get(*a, **k):
+        calls["get"] += 1
+        return await real_get(*a, **k)
+
+    async def lst(*a, **k):
+        calls["list"] += 1
+        return await real_list(*a, **k)
+
+    monkeypatch.setattr(svc, "get", get)
+    monkeypatch.setattr(svc, "list_by_status", lst)
+    return calls
+
+
+def test_let_go_makes_no_per_row_store_reads(svc, monkeypatch):
+    """Many retired rows whose successors are absent from the store: no ``svc.get`` at all, none shown. Live-successor rows are
+    still shown. Control: restore ``svc.get(nxt)`` in ``_head_is_live`` -> ``calls['get']`` is 30, red."""
+    put(svc, LIKE)
+    live = row_id(svc, ME, "coffee")
+    for i in range(30):
+        put(svc, f"I keep spare kite number {i} in the shed.")
+        _retire(svc, f"kite number {i} ", status="superseded", superseded_by_id=f"gone-{i}")
+    put(svc, SHED)
+    _retire(svc, "bike", status="superseded", superseded_by_id=live)
+    calls = _count_reads(svc, monkeypatch)
+    data = as_member().get("/api/memories/mine", headers=H).json()
+    assert calls["get"] == 0
+    texts = [r["text"] for r in data["let_go"]]
+    assert any("bike" in t for t in texts) and not any("kite" in t for t in texts)
