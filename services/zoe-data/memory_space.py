@@ -401,15 +401,22 @@ async def read_let_go(user_id: str, *, svc: Any = None) -> list:
     return out[:LET_GO_MAX]
 
 
+def _forget_marked(meta: dict) -> bool:
+    """True when the row was retired BY A FORGET (``review_note`` of ``forget_topic``, ``forget_memory_space``,
+    ``guardian_forget`` or any later forget path). A topic forget archives its rows and, with physical erase off or failed,
+    leaves them archived with no entity-ledger entry: such a row is forgotten, never "let go". Pure."""
+    return "forget" in str((meta or {}).get("review_note") or "").lower()
+
+
 async def _head_is_live(user_id: str, ref: Any, known: dict, svc: Any) -> bool:
     """True when following ``superseded_by_id`` / ``duplicate_of`` from ``ref`` reaches a row that is not forgotten: every step
-    exists, is the owner's and is not ``rejected``. A missing, foreign or rejected step - or a chain longer than :data:`CHAIN_MAX`
+    exists, is the owner's and is neither ``rejected`` nor retired by a forget. A missing, foreign, rejected or forget-marked step - or a chain longer than :data:`CHAIN_MAX`
     - is False (fail closed: an old value is never shown when what replaced it cannot be shown to be alive). Pure: it reads only
     ``known`` (the retired rows plus the owner's approved rows, loaded once by :func:`read_let_go`)."""
     cur = ref
     for _ in range(CHAIN_MAX):
         meta = cur.metadata or {}
-        if not pa._owns(meta, user_id) or str(meta.get("status") or "").lower() == "rejected":
+        if not pa._owns(meta, user_id) or str(meta.get("status") or "").lower() == "rejected" or _forget_marked(meta):
             return False
         nxt = str(meta.get("superseded_by_id") or meta.get("duplicate_of") or "").strip()
         if not nxt:

@@ -208,6 +208,37 @@ def test_a_forgotten_row_is_never_let_go(svc):
     assert data["let_go"] == [] and "bike" not in str(data)
 
 
+@pytest.mark.parametrize("note", ["forget_topic", "forget_memory_space", "guardian_forget"])
+def test_a_row_archived_by_a_forget_is_never_let_go(svc, note):
+    """A topic forget archives its rows; with physical erase off (or failed) they stay archived, reviewed by the owner, with
+    no entity-ledger entry - so only the forget mark keeps them out. Control run: ``_forget_marked`` returning False -> red
+    (the text is back, labelled "Archived by you")."""
+    put(svc, SHED)
+    _retire(svc, "bike", status="archived", reviewed_by=ME, review_note=note)
+    data = as_member().get("/api/memories/mine", headers=H).json()
+    assert data["let_go"] == [] and "bike" not in str(data)
+
+
+def test_an_old_version_of_a_topic_forgotten_row_is_never_let_go(svc):
+    """The older version of a value whose replacement a forget archived is forgotten with it. Control run: the
+    ``_forget_marked`` clause removed from ``_head_is_live`` -> red."""
+    put(svc, SHED)
+    put(svc, LIKE)
+    old, new = row_id(svc, ME, "bike"), row_id(svc, ME, "coffee")
+    _set_meta(svc, old, status="superseded", superseded_by_id=new)
+    _set_meta(svc, new, status="archived", reviewed_by=ME, review_note="forget_topic")
+    data = as_member().get("/api/memories/mine", headers=H).json()
+    assert data["let_go"] == [] and "bike" not in str(data) and "coffee" not in str(data)
+
+
+def test_a_row_the_owner_archived_without_a_forget_is_still_let_go(svc):
+    """Over-caution guard: an ordinary archive (no forget mark) keeps its place on the list."""
+    put(svc, SHED)
+    _retire(svc, "bike", status="archived", reviewed_by=ME, review_note="archived_in_review")
+    lg = as_member().get("/api/memories/mine", headers=H).json()["let_go"]
+    assert len(lg) == 1 and lg[0]["reason"] == "by_you"
+
+
 def test_let_go_never_lists_a_private_row(svc):
     put(svc, "I have migraines most weeks and my doctor wants a scan.")
     _retire(svc, "migraines", status="superseded")
