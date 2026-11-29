@@ -1438,13 +1438,34 @@ def _ask_args(spec: "_Area", area: str, uid: str, panel: bool, target, parts, ow
 def start_doors() -> bool:
     """Service start-up only (main's lifespan, in a thread; never a turn): start the door's worker if ANY area's door is on, so
     that ``record_door`` (silencing a ringing alarm, a timer change) never has a thread to start. With every door off nothing is
-    started (as on main, where no door asks and no door thread exists). Never raises. True if a door worker is running after."""
+    started (as on main, where no door asks and no door thread exists). Never raises. True if a door worker is running after.
+    A start that FAILS with a door on is never silent: the exception's class name (or the False) is logged here, because nothing awaits the
+    start-up task and told-afterwards changes are dropped until the worker is back."""
     try:
         if not doors_on():
             return False
-        return _ensure_door()
-    except Exception:  # noqa: BLE001 - start-up must never fail on the door; the next asked change starts it, off the loop
+        if _ensure_door():
+            return True
+        logger.error("ZOE_OS door worker did NOT start at start-up (a door flag is on): told-afterwards changes are dropped "
+                     "until the next asked change starts it")
         return False
+    except Exception as exc:  # noqa: BLE001 - start-up must never fail on the door; the next asked change starts it, off the loop
+        logger.error("ZOE_OS door worker failed to start at start-up (a door flag is on) code=%s: told-afterwards changes are "
+                     "dropped until the next asked change starts it", type(exc).__name__)   # the class name only: no text, no trace
+        return False
+
+
+def door_start_done(task: Any) -> None:
+    """Done-callback of main's start-up hand-off (``asyncio.to_thread(start_doors)``): the task is never awaited, so a hand-off
+    that itself failed (no thread to run in, cancelled at shutdown) is logged here. ``start_doors`` logs its own failures;
+    this covers the ones that never reached it. Never raises."""
+    try:
+        if task.cancelled():
+            logger.warning("ZOE_OS door start-up hand-off was cancelled before it finished")
+        elif (exc := task.exception()) is not None:
+            logger.error("ZOE_OS door start-up hand-off failed code=%s", type(exc).__name__)    # the class name only
+    except Exception:  # noqa: BLE001 - a logging callback never raises into the loop
+        pass
 
 
 _door_down_logged = False

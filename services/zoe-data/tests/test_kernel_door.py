@@ -15,6 +15,7 @@ Invented ids and words only (``member-ova``, ``toy_bar_0001``, "womble").
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import shutil
@@ -87,8 +88,16 @@ async def test_a_later_area_asks_on_the_neutral_ops_with_ids_and_stamps_only(doo
 
 
 @pytest.mark.asyncio
-async def test_every_area_shares_one_thread_and_one_connection(door):
-    """Control run: with the door thread dropping its connection after each ask, ``connections`` is 2."""
+async def test_every_area_shares_one_thread_and_one_connection(door, monkeypatch):
+    """Control run: with the door thread dropping its connection after each ask, ``connections`` is 2.
+
+    This test is about the thread and the connection, not the clock: the asks get a wide budget and the door is started first,
+    so a stalled CI runner (the 150 ms default was missed twice on a hosted one: ``reason=timeout``, then ``circuit``) cannot
+    turn it into a timing test."""
+    monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 5.0)
+    monkeypatch.setenv(os_shadow.LISTS_ASK_MS_FLAG, "5000")
+    monkeypatch.setattr(os_shadow, "OP_TIMEOUT_S", 5.0)
+    await asyncio.to_thread(os_shadow._ensure_door)
     await os_shadow.ask_list("item.add", OWNER, list_id="L1", owner=OWNER, household=True)
     await os_shadow.ask_door("toys", "toy.make", OWNER, target="toy_bar_0001", owner=OWNER)
     assert [op for _, op, _ in door.calls] == ["list_ask", "door_ask"] and door.connections == 1

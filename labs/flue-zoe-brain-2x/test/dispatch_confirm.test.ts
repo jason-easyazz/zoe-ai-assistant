@@ -150,11 +150,11 @@ test('set_timer: ok:false → NOT confirmed', async () => {
   });
 });
 
-test('set_timer: 200 with an unparseable body → NOT confirmed (fail closed)', async () => {
+test('set_timer: 200 with an unparseable body → NOT confirmed, and the outcome is UNKNOWN (do not start a second one)', async () => {
   await withFetch200BadBody(async () => {
     const out = (await setTimer.run({ data: { minutes: 10 } })) as string;
     assert.doesNotMatch(out, /^Starting a /i);
-    assert.match(out, TIMER_UNCERTAIN);
+    assert.match(out, /couldn't confirm whether the timer was started\. Do not try again/);
   });
 });
 
