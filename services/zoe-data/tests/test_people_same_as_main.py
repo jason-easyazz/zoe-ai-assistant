@@ -64,29 +64,27 @@ def here():
     import people_graph
     import people_service
 
-    kept = {(people_service, "write_contact"): people_service.write_contact}
+    real_write = people_service.write_contact
 
     async def write_contact(db, entry, *a, **k):
         # noted only once the handle has RUN the statement (review of #2698: counting it when its SQL was merely built let
         # ``corrected_pet_pg`` count while the pooled handle refused the raw call and the other form ran instead)
-        out = await kept[(people_service, "write_contact")](db, entry, *a, **k)
+        out = await real_write(db, entry, *a, **k)
         USED["entries"].add(entry)
         return out
 
-    people_service.write_contact = write_contact
-    for name in edge_writers():
-        real = kept[(people_graph, name)] = getattr(people_graph, name)
+    # setup AND the run inside one patch context: whatever fails, every replaced name is put back
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(people_service, "write_contact", write_contact)
+        for name in edge_writers():
+            real = getattr(people_graph, name)
 
-        def spy(*a, _real=real, _name=name, **k):
-            USED["edges"].add(_name)
-            return _real(*a, **k)
+            def spy(*a, _real=real, _name=name, **k):
+                USED["edges"].add(_name)
+                return _real(*a, **k)
 
-        setattr(people_graph, name, functools.wraps(real)(spy))
-    try:
+            patch.setattr(people_graph, name, functools.wraps(real)(spy))
         return scenarios.run_all()
-    finally:
-        for (module, name), real in kept.items():
-            setattr(module, name, real)
 
 
 _SCREEN = "routers/people.py"
