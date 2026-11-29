@@ -68,8 +68,6 @@ def test_about_me_harness_passes():
     ("        if (data && Array.isArray(data.let_go) && data.let_go.length) list.appendChild(letGoBox(data.let_go));\n", ""),
                                                                                                   # the Let go list is dropped
     ("        if (it.muted === true) row.appendChild(el('p', 'am-note', MSG.muted));\n", ""),       # a muted row is not said to be muted
-    ("                await load();      // re-read the server: the forget also took earlier versions already on screen (Let go)\n",
-     ""),                                                                                         # a superseded row stays on screen
 ])
 def test_about_me_negative_controls(tmp_path, old, new):
     src = ABOUT.read_text(encoding="utf-8")

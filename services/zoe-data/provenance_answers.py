@@ -1451,18 +1451,16 @@ async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     return n
 
 
-async def _plan_forget(user_id: str, row_ids: list, exp: "mp.Explained", *extra: str, turn_ids=()):
+async def _plan_forget(user_id: str, row_ids: list, exp: "mp.Explained", *extra: str):
     """PARK FIRST for a row forget (``forget_it``, the memories-screen forget, a guardian's): the rows about to be hidden AND the
     words that go after them, durable before the first reject (``os_shadow.plan_erase``). The caller calls ``.ok()`` when every
-    step has confirmed; anything else leaves the plan for the shadow's replay. ``turn_ids``: the saved turns of the OTHER rows
-    taken (a forget of a whole history parks every version's turn, so the replay finds a turn whose row is already erased)."""
+    step has confirmed; anything else leaves the plan for the shadow's replay."""
     import exact_words
     import os_shadow
 
     texts = [w for w in dict.fromkeys((exp.quote, exp.text, *extra)) if w]
-    turns = [t for t in dict.fromkeys((exp.turn_id, *turn_ids)) if t]
     return await os_shadow.plan_erase(user_id, rows=row_ids, words=lambda: exact_words.words_plan(
-        user_id, texts, turns, night=True))
+        user_id, texts, [exp.turn_id] if exp.turn_id else (), night=True))
 
 
 def _rearm(user_id: str, exp: "mp.Explained") -> None:
