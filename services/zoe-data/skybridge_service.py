@@ -21,6 +21,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import alarm_voice
 import alarms
 import command_shapes
+import kernel_door
+import os_shadow
 import conversation_cues
 import panel_principal
 import write_receipts
@@ -218,7 +220,7 @@ class _TimerStore:
         """Cancel a timer by id whoever owns it (the panel's per-card tap-cancel)."""
         self._load()
         for owner in list(self._by_owner):
-            hit = self.cancel_by_id(owner, timer_id)
+            hit = self.cancel_by_id(owner, timer_id, by="")       # by the shared panel, nobody identified
             if hit is not None:
                 return hit
         return None
@@ -240,6 +242,7 @@ class _TimerStore:
         self._save()
         self._arm(timer)
         write_receipts.record(owner, "timer", timer["timer_id"], "timer_store")
+        self._note("timer.create", owner, timer)
         return timer
 
     def list(self, owner: str) -> list[dict[str, Any]]:
@@ -303,19 +306,25 @@ class _TimerStore:
         self._save()
         self._arm(timer)  # a shortened timer must not wait out its old end
         write_receipts.record(owner, "timer", timer["timer_id"], "timer_store")
+        self._note("timer.edit", owner, timer)
         return timer
 
-    def cancel_by_id(self, owner: str, timer_id: str) -> dict[str, Any] | None:
+    def cancel_by_id(self, owner: str, timer_id: str, *, by: str | None = None) -> dict[str, Any] | None:
+        """``by``: who is doing it when that is not the owner (``""`` = the shared panel)."""
         self._prune(owner)
         timers = self._by_owner.get(owner, [])
         target = next((t for t in timers if t["timer_id"] == timer_id), None)
         if target is not None:
+            # a finished timer is RINGING: this silences it. Only the Zoe OS door tells the two apart, so the clock is read for
+            # it only when that door is on (off: a flag read, as before the door existed).
+            ended = os_shadow.area_on("timers") and target["expires_at"] <= time.time()
             timers.remove(target)
             self._disarm(timer_id)  # cancelled or dismissed: it never speaks
             if target.get("panel_id"):  # ... and a line already queued but not yet claimed is withdrawn
                 _spawn(_revoke_timer_done(target))
             self._prune(owner)
             self._save()
+            self._note("timer.stop" if ended else "timer.cancel", owner, target, by=by)
         return target
 
     def find_by_id(self, timer_id: str) -> tuple[str, dict[str, Any]] | None:
@@ -326,6 +335,28 @@ class _TimerStore:
                 if t["timer_id"] == timer_id:
                     return owner, t
         return None
+
+    def _note(self, verb: str, owner: str, timer: dict[str, Any], *, by: str | None = None) -> None:
+        """The Zoe OS timers door (``ZOE_OS_ALARMS=kernel``): tell the kernel about a change that HAS BEEN MADE. Every timer change
+        is told afterwards, never asked first: the timer path is synchronous end to end (there is nowhere to wait for an answer),
+        and a ringing timer must always be silenceable at once. ``os_shadow.record_door`` never blocks, never raises and never
+        refuses; only ids cross (the timer's, the acting member's, the member it is for), never the label. A guest's timer is the
+        HOUSE's (no owner is told: a guest principal is not a person). Flag off: one flag read."""
+        if not os_shadow.area_on("timers"):
+            return
+        actor = owner if by is None else by
+        house = kernel_door.is_panel(owner)
+        os_shadow.record_door("timers", verb, "" if kernel_door.is_panel(actor) else actor, panel=kernel_door.is_panel(actor),
+                              target=timer["timer_id"], owner=None if house else owner, household=house)
+
+    def spoke(self, timer: dict[str, Any], queued: bool) -> None:
+        """The "timer is done" line for this timer was queued (``announced``), or could not be / must not be (``voice_failed``:
+        final, the page speaks it; never retried, never twice). Every change to a timer is made by this class."""
+        if queued:
+            timer["announced"] = True
+        else:
+            timer["voice_failed"] = True
+        self._save()
 
     def _arm(self, timer: dict[str, Any]) -> None:
         """(Re)start the one task that announces this timer when it ends. Needs a panel and a running loop; a no-op otherwise."""
@@ -387,11 +418,7 @@ async def _ring_when_done(store: _TimerStore, timer_id: str) -> None:
             if left <= 0:
                 return
             outcome = await _queue_timer_done(owner, t, left)
-            if outcome == "queued":
-                t["announced"] = True
-            else:
-                t["voice_failed"] = True  # final: the page speaks it (spoken_by_panel false); never retried, never twice
-            store._save()
+            store.spoke(t, outcome == "queued")
             logger.info("TIMER_ANNOUNCE outcome=%s", outcome)  # counts only: never the label or the owner
             return
     finally:
@@ -3554,14 +3581,19 @@ async def _resolve_with_db(intent: SkybridgeIntent, user_id: str, db: Any, *, co
     if intent.domain == "clock":
         return _resolve_clock(intent)
     if intent.domain == "calendar":
-        if intent.action == "create_event":
-            return await _resolve_calendar_create(intent, user_id, db)
-        if intent.action == "update_time":
-            return await _resolve_calendar_update_time(intent, user_id, db, context)
-        if intent.action == "edit_event":
-            return await _resolve_calendar_edit_event(intent, user_id, db, context)
-        if intent.action == "delete_event":
-            return await _resolve_calendar_delete_event(intent, user_id, db, context)
+        try:
+            if intent.action == "create_event":
+                return await _resolve_calendar_create(intent, user_id, db)
+            if intent.action == "update_time":
+                return await _resolve_calendar_update_time(intent, user_id, db, context)
+            if intent.action == "edit_event":
+                return await _resolve_calendar_edit_event(intent, user_id, db, context)
+            if intent.action == "delete_event":
+                return await _resolve_calendar_delete_event(intent, user_id, db, context)
+        except calendar_service.EventRefused as exc:    # the Zoe OS kernel refused (ZOE_OS_CALENDAR=kernel): final, nothing written
+            line = exc.line()
+            return {"handled": True, "intent": {"domain": "calendar", "action": intent.action, "status": "refused"},
+                    "spoken_summary": line, "cards": [_status_card("I can't change that event", line)], "actions": []}
         return await _resolve_calendar(intent, user_id, db)
     if intent.domain == "weather":
         return await _resolve_weather(intent, user_id, db)
@@ -3881,6 +3913,7 @@ def _auth_required_result(intent: SkybridgeIntent) -> dict[str, Any]:
 
 
 async def _resolve_calendar_create(intent: SkybridgeIntent, user_id: str, db: Any) -> dict[str, Any]:
+    stamps_at = calendar_service.stamps_now()      # the Zoe OS calendar door: stamped before anything is awaited
     if user_id in {"guest", "voice-guest"}:
         return {
             "handled": True,
@@ -3901,29 +3934,10 @@ async def _resolve_calendar_create(intent: SkybridgeIntent, user_id: str, db: An
             "actions": [],
         }
     event_id = str(uuid.uuid4())
-    await db.execute(
-        """
-        INSERT INTO events (
-            id, user_id, title, start_date, start_time, end_date, end_time,
-            duration, category, location, all_day, recurring, metadata,
-            visibility, deleted
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, 0)
-        """,
-        event_id,
-        user_id,
-        intent.title,
-        start.isoformat(),
-        None if intent.all_day else intent.target_time,
-        start.isoformat(),
-        None if intent.all_day else (intent.end_time or None),
-        None,
-        "general",
-        None,
-        1 if intent.all_day else 0,
-        None,
-        None,
-        "family",
-    )
+    await calendar_service.spoken_create_event_record(
+        db, event_id=event_id, user_id=user_id, title=intent.title, start_date=start.isoformat(),
+        start_time=None if intent.all_day else intent.target_time, end_date=start.isoformat(),
+        end_time=None if intent.all_day else (intent.end_time or None), all_day=1 if intent.all_day else 0, stamps_at=stamps_at)
     await _maybe_commit(db)
     write_receipts.record(user_id, "calendar", event_id, "skybridge:create_event")
     refreshed = await _resolve_calendar(SkybridgeIntent("calendar", "show", start.isoformat(), start, start), user_id, db)
@@ -3995,8 +4009,9 @@ def _score_event_for_target(event: dict[str, Any], target: str) -> int:
     return score + sum(1 for token in target_tokens if token in haystack)
 
 
-async def _calendar_refusal(db: Any, user_id: str, event_id: Any, intent: SkybridgeIntent, verb: str) -> dict[str, Any] | None:
-    """None when the member may change the chosen event; else the answer. Read from the stored row through
+async def _calendar_refusal(db: Any, user_id: str, event_id: Any, intent: SkybridgeIntent,
+                            verb: str) -> "tuple[dict[str, Any] | None, dict[str, Any] | None]":
+    """``(the stored row, None)`` when the member may change the chosen event; else ``(None, the answer)``. Read from the stored row through
     ``calendar_read.load_for_write`` (family-or-own, with its calendar's writable flag) - never from the client's context
     card. An id the caller cannot see is "not found", with no hint of whose it is or where it came from; a read-only or
     provider-owned event gets the honest "change it there"."""
@@ -4005,19 +4020,20 @@ async def _calendar_refusal(db: Any, user_id: str, event_id: Any, intent: Skybri
     row = await calendar_read.load_for_write(db, user_id, event_id, pg_fetch=True)
     if row is None:
         line = f"I could not find a calendar event to {verb}."
-        return {"handled": True, "intent": _intent_dict(intent), "spoken_summary": line,
-                "cards": [_status_card("Which appointment?", line)], "actions": []}
+        return None, {"handled": True, "intent": _intent_dict(intent), "spoken_summary": line,
+                      "cards": [_status_card("Which appointment?", line)], "actions": []}
     if calendar_read.is_writable(row) and not calendar_read.is_repeating_row(row):
-        return None
+        return row, None
     if not calendar_read.is_writable(row):
         line = calendar_read.refusal(row)
     else:   # a repeating event: the card lists one occurrence, the write would hit the whole series
         line = calendar_read.REPEATING_MOVE_LINE if verb == "move" else calendar_read.REPEATING_DELETE_LINE
-    return {"handled": True, "intent": _intent_dict(intent), "spoken_summary": line,
-            "cards": [_status_card(f"I can't {verb} that event", line)], "actions": []}
+    return None, {"handled": True, "intent": _intent_dict(intent), "spoken_summary": line,
+                  "cards": [_status_card(f"I can't {verb} that event", line)], "actions": []}
 
 
 async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None) -> dict[str, Any]:
+    stamps_at = calendar_service.stamps_now()      # the Zoe OS calendar door: stamped before the event (and so whose it is) is read
     if user_id in {"guest", "voice-guest"}:
         return {
             "handled": True,
@@ -4063,17 +4079,12 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
         }
     event = matches[0]
     event_id = event.get("id")
-    refused = await _calendar_refusal(db, user_id, event_id, intent, "move")
+    stored, refused = await _calendar_refusal(db, user_id, event_id, intent, "move")
     if refused:
         return refused
-    update_result = await db.execute(
-        # Giving an all-day event a time makes it a timed event — clear all_day so
-        # the row can't be both (renderers/spoken summaries would disagree).
-        "UPDATE events SET start_time = $1, all_day = 0, updated_at = NOW() WHERE id = $2 AND user_id = $3 AND deleted = 0",
-        intent.target_time,
-        event_id,
-        user_id,
-    )
+    update_result = await calendar_service.spoken_move_event_record(
+        db, event_id=event_id, user_id=user_id, start_time=intent.target_time, owner=stored.get("user_id"),
+        visibility=stored.get("visibility"), stamps_at=stamps_at)
     if _affected_rows(update_result) == 0:
         return {
             "handled": True,
@@ -4165,6 +4176,7 @@ async def _resolve_calendar_edit_event(intent: SkybridgeIntent, user_id: str, db
 
 
 async def _resolve_calendar_delete_event(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None) -> dict[str, Any]:
+    stamps_at = calendar_service.stamps_now()      # the Zoe OS calendar door: stamped before the event (and so whose it is) is read
     if user_id in {"guest", "voice-guest"}:
         return {
             "handled": True,
@@ -4210,15 +4222,12 @@ async def _resolve_calendar_delete_event(intent: SkybridgeIntent, user_id: str, 
         }
     event = matches[0]
     event_id = event.get("id")
-    refused = await _calendar_refusal(db, user_id, event_id, intent, "delete")
+    stored, refused = await _calendar_refusal(db, user_id, event_id, intent, "delete")
     if refused:
         return refused
-    delete_result = await db.execute(
-        "UPDATE events SET deleted = 1, updated_at = NOW(), deleted_at = $3 WHERE id = $1 AND user_id = $2 AND deleted = 0",
-        event_id,
-        user_id,
-        calendar_service.now_text(),
-    )
+    delete_result = await calendar_service.spoken_delete_event_record(
+        db, event_id=event_id, user_id=user_id, deleted_at=calendar_service.now_text(), owner=stored.get("user_id"),
+        visibility=stored.get("visibility"), stamps_at=stamps_at)
     if _affected_rows(delete_result) == 0:
         return {
             "handled": True,
