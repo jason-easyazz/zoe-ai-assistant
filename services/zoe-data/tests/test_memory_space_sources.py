@@ -34,6 +34,8 @@ pytestmark = pytest.mark.ci_safe
 LIKE = "I like dark roast coffee with oat milk."
 LIKE_SAID = "honestly I like dark roast coffee with oat milk"
 SHED = "I keep my bike in the shed behind the garage."
+TEA = "I drink peppermint tea in the evening."
+TEA_NEEDLE = "peppermint"
 OTHERS_WORDS = "Quillfeather said the ferry to Wexmoor leaves at nine"
 
 
@@ -229,6 +231,43 @@ def test_an_old_version_of_a_topic_forgotten_row_is_never_let_go(svc):
     _set_meta(svc, new, status="archived", reviewed_by=ME, review_note="forget_topic")
     data = as_member().get("/api/memories/mine", headers=H).json()
     assert data["let_go"] == [] and "bike" not in str(data) and "coffee" not in str(data)
+
+
+@pytest.mark.parametrize("gone", [{"status": "archived", "reviewed_by": ME, "review_note": "forget_topic"}, {"status": "rejected"}, None])
+def test_an_old_version_with_two_pointers_is_hidden_when_either_branch_is_forgotten(svc, gone):
+    """A row can carry BOTH ``superseded_by_id`` and ``duplicate_of`` (a re-approved duplicate, later edited). The replaced
+    branch reaches a live row; the duplicate branch reaches a forgotten one (forget-marked, rejected, or gone from the store):
+    the old text is hidden. Control run: ``_head_is_live`` following only the first pointer it finds -> red."""
+    put(svc, SHED)
+    put(svc, LIKE)
+    put(svc, TEA)
+    old, live, dup = row_id(svc, ME, "bike"), row_id(svc, ME, "coffee"), row_id(svc, ME, TEA_NEEDLE)
+    _set_meta(svc, old, status="superseded", superseded_by_id=live, duplicate_of=dup if gone is not None else "no-such-row")
+    if gone is not None:
+        _set_meta(svc, dup, **gone)
+    data = as_member().get("/api/memories/mine", headers=H).json()
+    assert not any("bike" in r["text"] for r in data["let_go"]), "one forgotten branch hides the old value"
+
+
+def test_two_pointers_that_both_lead_to_live_rows_are_still_let_go(svc):
+    """Over-caution guard: both branches alive (and meeting at the same live row) is not a loop and not hidden."""
+    put(svc, SHED)
+    put(svc, LIKE)
+    put(svc, TEA)
+    old, live, dup = row_id(svc, ME, "bike"), row_id(svc, ME, "coffee"), row_id(svc, ME, TEA_NEEDLE)
+    _set_meta(svc, dup, status="superseded", superseded_by_id=live)
+    _set_meta(svc, old, status="superseded", superseded_by_id=live, duplicate_of=dup)
+    lg = as_member().get("/api/memories/mine", headers=H).json()["let_go"]
+    assert any("bike" in r["text"] for r in lg)
+
+
+def test_a_loop_of_pointers_is_never_let_go(svc):
+    put(svc, SHED)
+    put(svc, LIKE)
+    old, other = row_id(svc, ME, "bike"), row_id(svc, ME, "coffee")
+    _set_meta(svc, old, status="superseded", superseded_by_id=other)
+    _set_meta(svc, other, status="superseded", duplicate_of=old)
+    assert as_member().get("/api/memories/mine", headers=H).json()["let_go"] == []
 
 
 def test_a_row_the_owner_archived_without_a_forget_is_still_let_go(svc):

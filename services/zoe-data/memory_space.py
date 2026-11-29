@@ -409,22 +409,33 @@ def _forget_marked(meta: dict) -> bool:
 
 
 async def _head_is_live(user_id: str, ref: Any, known: dict, svc: Any) -> bool:
-    """True when following ``superseded_by_id`` / ``duplicate_of`` from ``ref`` reaches a row that is not forgotten: every step
-    exists, is the owner's and is neither ``rejected`` nor retired by a forget. A missing, foreign, rejected or forget-marked step - or a chain longer than :data:`CHAIN_MAX`
-    - is False (fail closed: an old value is never shown when what replaced it cannot be shown to be alive). Pure: it reads only
-    ``known`` (the retired rows plus the owner's approved rows, loaded once by :func:`read_let_go`)."""
-    cur = ref
-    for _ in range(CHAIN_MAX):
+    """True when EVERY row reachable from ``ref`` - along ``superseded_by_id`` AND ``duplicate_of``, both followed wherever a
+    row carries both - exists, is the owner's and is neither ``rejected`` nor retired by a forget. One missing, foreign, rejected
+    or forget-marked row anywhere, a loop, or more than :data:`CHAIN_MAX` rows is False (fail closed: an old value is never shown
+    when anything it leads to cannot be shown to be alive). Two pointers meeting at the same row is not a loop. Pure: it reads
+    only ``known`` (the retired rows plus the owner's approved rows, loaded once by :func:`read_let_go`)."""
+    cleared: set = set()           # rows whose whole onward graph is already known to be alive
+
+    def alive(cur: Any, path: frozenset) -> bool:
+        rid = str(getattr(cur, "id", "") or "")
+        if rid in cleared:
+            return True
+        if rid in path or len(cleared) + len(path) >= CHAIN_MAX:
+            return False           # a loop has no live head; a graph this large is not walked
         meta = cur.metadata or {}
         if not pa._owns(meta, user_id) or str(meta.get("status") or "").lower() == "rejected" or _forget_marked(meta):
             return False
-        nxt = str(meta.get("superseded_by_id") or meta.get("duplicate_of") or "").strip()
-        if not nxt:
-            return True
-        cur = known.get(nxt)   # no per-row store read: whatever was not loaded is not alive
-        if cur is None:
-            return False
-    return False
+        for key in ("superseded_by_id", "duplicate_of"):
+            nxt = str(meta.get(key) or "").strip()
+            if not nxt:
+                continue
+            step = known.get(nxt)  # no per-row store read: whatever was not loaded is not alive
+            if step is None or not alive(step, path | {rid}):
+                return False
+        cleared.add(rid)
+        return True
+
+    return alive(ref, frozenset())
 
 
 async def _enforced_mutes(user_id: str) -> Optional[list]:
