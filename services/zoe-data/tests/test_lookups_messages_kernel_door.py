@@ -127,9 +127,11 @@ async def test_a_members_lookup_is_told_once_per_class_per_request_and_never_wai
 
 def test_a_caller_known_to_be_off_the_roster_is_refused_before_anything_is_sent(door, monkeypatch):
     """It would leave the box in their name. Decided from the roster already in memory: no kernel call, no wait. A roster not
-    read yet refuses nobody. Control run: with the roster check dropped the stranger's lookup is told and not refused."""
+    read yet refuses nobody (posed by hiding the roster: the door fixture starts the doors, and that reads it). Control run: with the roster check dropped the stranger's lookup is told and not refused."""
     kernel_door.note_actor(STRANGER)
-    lookup_door.check(lookup_door.WEATHER)                                              # roster not read yet: not refused
+    with monkeypatch.context() as unread:      # the fixture's start_doors() has read the roster already: pose "not read yet"
+        unread.setattr(os_shadow, "_roster_seen", lambda: None)
+        lookup_door.check(lookup_door.WEATHER)                                          # roster not read yet: not refused
     os_shadow.roster()
     assert os_shadow._roster_seen() is not None
     kernel_door.note_actor(STRANGER)
