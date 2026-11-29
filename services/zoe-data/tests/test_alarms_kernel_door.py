@@ -787,6 +787,60 @@ def test_main_starts_the_door_at_start_up_in_a_thread():
     assert starts and not waited and len(tasks) == len(starts)
 
 
+@pytest.mark.parametrize("how", ["raises", "false"])
+def test_a_failed_door_start_with_a_door_on_is_logged(monkeypatch, caplog, how):
+    """Nothing awaits the start-up task, so a start that fails must say so itself. Control run: the ``logger.exception`` (or
+    the ``logger.error``) removed from ``os_shadow.start_doors`` -> the matching case is red (no line)."""
+    monkeypatch.setenv("ZOE_OS_ALARMS", "kernel")
+
+    def ensure():
+        if how == "raises":
+            raise RuntimeError("no roster")
+        return False
+    monkeypatch.setattr(os_shadow, "_ensure_door", ensure)
+    caplog.set_level(logging.WARNING, logger=os_shadow.logger.name)
+    assert os_shadow.start_doors() is False
+    said = [r for r in caplog.records if "door worker" in r.getMessage() and r.levelno >= logging.ERROR]
+    assert len(said) == 1 and (said[0].exc_info is not None) == (how == "raises")
+
+
+def test_a_door_start_with_every_door_off_logs_nothing(monkeypatch, caplog):
+    """Off is not a failure: no line (guards an over-broad log)."""
+    for flag in ("ZOE_OS_ALARMS", "ZOE_OS_LISTS", "ZOE_OS_REMINDERS"):
+        monkeypatch.delenv(flag, raising=False)
+    caplog.set_level(logging.DEBUG, logger=os_shadow.logger.name)
+    if not os_shadow.doors_on():
+        assert os_shadow.start_doors() is False and not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_up_hand_off_is_logged_by_its_done_callback(caplog):
+    """The hand-off task itself failing (it never reached ``start_doors``) is logged by ``door_start_done``; a clean finish
+    says nothing. Control run: the ``task.exception()`` branch removed from ``door_start_done`` -> red (no line)."""
+    caplog.set_level(logging.WARNING, logger=os_shadow.logger.name)
+
+    async def boom():
+        raise RuntimeError("no thread")
+
+    async def fine():
+        return True
+    for coro, lines in ((fine(), 0), (boom(), 1)):
+        task = asyncio.create_task(coro)
+        task.add_done_callback(os_shadow.door_start_done)
+        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.sleep(0)
+        assert len([r for r in caplog.records if "hand-off failed" in r.getMessage()]) == lines
+
+
+def test_main_hangs_the_done_callback_on_the_door_start_task():
+    """The lifespan's hand-off carries ``os_shadow.door_start_done``. Control run: drop ``.add_done_callback(...)`` in main -> red."""
+    tree = ast.parse((Path(__file__).parents[1] / "main.py").read_text("utf-8"))
+    life = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "lifespan")
+    hung = [n for n in ast.walk(life) if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "add_done_callback"
+            and "start_doors" in ast.unparse(n.func) and [ast.unparse(a) for a in n.args] == ["os_shadow.door_start_done"]]
+    assert len(hung) == 1
+
+
 @pytest.mark.asyncio
 async def test_start_up_with_only_the_lists_door_on_does_not_wait_for_the_door_worker(monkeypatch):
     """Lists live, alarms off: the lifespan's hand-off returns at once even when starting the worker is slow (the roster
