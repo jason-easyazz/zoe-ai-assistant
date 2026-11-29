@@ -316,18 +316,37 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   await red(listClears, { rc: plant(rcSrc, "if (j && j.note) say(j.note);\n                        emit('zoe:card-acted'", "if (j && j.note) say(j.note);\n                        (function () {})('zoe:card-acted'") }, 'a cleared row that leaves the dot lit');
   await red(listRefusal, { rc: plant(rcSrc, 'if (!r.ok) return refused(r);\n                    rows.filter(clearable)', 'rows.filter(clearable)') }, 'rows removed before the yes');
 
+  // "Not now" on a wearer ask clears its ONE shared notification: the server names every row of the ask (`gone`), and the card drops them all
+  async function askSiblingsGoTogether(src) {
+    const ask = [{ key: 'me', label: 'That is me' }, { key: 'clear', label: 'Not now' }];
+    const WL = { panel_id: P, member_id: 'casey', kind: 'notifications', private: true, title: 'Notifications', card_token: TOKEN, endpoint: NOTE,
+      items: [{ id: 'w1', text: 'Is this you?', actions: ask }, { id: 'w2', text: 'Is this you too?', actions: ask }, { id: 'n1', text: 'Pendant battery is low', actions: done }] };
+    const s = boot(() => ({ status: 200, json: { ok: true, gone: ['w1', 'w2'] } }), src);
+    s.fire('zoe:voice-card', WL);
+    s.btn('clear', 'w1').click();
+    await flush(); await flush();
+    assert.deepStrictEqual(JSON.parse(s.calls[0].opts.body), { item: 'w1', action: 'clear' });
+    const txt = s.card().textContent;
+    assert(!txt.includes('Is this you?') && !txt.includes('Is this you too?'), 'every row of the ask went with the tap');
+    assert(txt.includes('Pendant battery is low'), 'an unrelated row stays');
+  }
+  await askSiblingsGoTogether();
+  // negative control: without the `gone` handling only the tapped row goes and the sibling stays on the card
+  await red(askSiblingsGoTogether, { rc: plant(rcSrc, 'if (j && Array.isArray(j.gone)) {', 'if (false) {') }, 'a sibling row left behind');
+
   // ── the orb press itself: the REAL block of touch/home.html in a vm ──────────────────────────────────────────────────────
   function orbBoot(html, inbox, openReply, listIsOpen) {
     const a = html.indexOf('  var _pullT=null,_dotVoiceOnly=false,_dotNotes=false'), b = html.indexOf('  if(cmdin){', a);
     assert(a > 0 && b > a, 'orb block not found in home.html');
-    const cls = new Set(); const log = { voice: [], shown: [], fetched: [], zf: [], cards: [], closed: 0 };
+    const cls = new Set(); const log = { toasts: [], voice: [], shown: [], fetched: [], zf: [], cards: [], closed: 0 };
     const listeners = {}; const orbL = {};
     const classList = { contains: (c) => cls.has(c), add: (c) => cls.add(c), remove: (c) => cls.delete(c),
       toggle: (c, on) => { if (on) cls.add(c); else cls.delete(c); } };
     const ctx = {
+      sessionMember: () => ctx._member, _member: { user_id: 'member-a' },   // a page with a member session; the kiosk test sets it to null
       orb: { classList, addEventListener: (t, fn) => { orbL[t] = fn; } },
       cmdbar: { classList: { add() {}, remove() {} } }, cmdin: null, _convLive: false, _orbBusy: false,
-      FULL: { reminder: {}, settings: {} }, CARD: {}, show: (id) => log.shown.push(id), toast() {}, sid: () => 'sess-guest', sessKey: () => 'sess-guest|g', sessLive: (k) => k === 'sess-guest|g',   // SESSCHECK: tested in test_touch_home_honest_panel.js
+      FULL: { reminder: {}, settings: {}, checks: {} }, CARD: {}, show: (id) => log.shown.push(id), toast: (m) => log.toasts.push(m), sid: () => 'sess-guest', sessKey: () => 'sess-guest|g', sessLive: (k) => k === 'sess-guest|g',   // SESSCHECK: tested in test_touch_home_honest_panel.js
       _panelDevId: () => 'p1', reqSig: () => undefined, AbortSignal: { timeout: () => undefined },
       panelVoice: (m) => log.voice.push(m || ''), setInterval: () => 1, setTimeout: () => 1, clearTimeout() {}, JSON, String,
       document: { hidden: false, addEventListener() {}, getElementById: () => null },
@@ -345,7 +364,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     vm.createContext(ctx);
     vm.runInContext(html.slice(a, b), ctx);
     const emit = (type, detail) => (listeners[type] || []).forEach((fn) => fn({ detail }));
-    return { log, press: () => orbL.click(), emit, cls };
+    return { log, press: () => orbL.click(), emit, cls, ctx };
   }
   const FRAME = { status: 200, json: LIST };
   const opens = (o) => o.log.zf.filter((c) => c.url === NOTE + '/open');
@@ -396,6 +415,21 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     o.emit('zoe:card-open', { target: '/people.html' });
     assert.deepStrictEqual(o.log.shown, ['reminder'], 'only an estate screen can be opened');
   }
+  async function checksNeedAMemberSession(html) {      // a Transcript check row's tap: a member page opens it; a kiosk with no member session does not
+    const m = orbBoot(html, { notify_any: true, notify_touch: true }, FRAME, () => true);
+    await flush(); await flush();
+    m.emit('zoe:card-open', { target: 'checks' });
+    assert.deepStrictEqual(m.log.shown, ['checks'], 'a member page opens the screen');
+    const k = orbBoot(html, { notify_any: true, notify_touch: true }, FRAME, () => true);
+    k.ctx._member = null;
+    await flush(); await flush();
+    k.emit('zoe:card-open', { target: 'checks' });
+    assert.deepStrictEqual(k.log.shown, [], 'a page with no member session is never walked into the screen');
+    assert.strictEqual(k.log.closed, 0, 'and the list stays');
+    assert.strictEqual(k.log.toasts.length, 1);
+    k.emit('zoe:card-open', { target: 'reminder' });
+    assert.deepStrictEqual(k.log.shown, ['reminder'], 'other rows keep their taps');
+  }
   async function flagOffIsTheOldPress(html) {           // ZOE_NOTIFICATIONS_PANEL_TOUCH off: the inbox has no notify_touch
     for (const inbox of [{ notify_any: true }, { enabled: false, count: 0, notify: 2 }]) {
       const o = orbBoot(html, inbox, FRAME, () => false);
@@ -426,7 +460,9 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     await flush(); await flush(); n.press(); await flush(); await flush(); await flush();
     assert(opens(n).length === 1 && n.log.fetched.length === 0, 'notifications alone still open the list');
   }
-  for (const fn of [pressShowsTheList, pressFallsBack, listEventsReachTheEstate, flagOffIsTheOldPress, selectorItemAndNotesPullsAloud]) await fn(homeHtml);
+  for (const fn of [pressShowsTheList, pressFallsBack, listEventsReachTheEstate, flagOffIsTheOldPress, selectorItemAndNotesPullsAloud, checksNeedAMemberSession]) await fn(homeHtml);
+  // negative control: take the member-session guard out and the kiosk is navigated into the screen
+  await red(checksNeedAMemberSession, plant(homeHtml, "if(t==='checks'&&!sessionMember())", "if(false)"));
   // negative control: revert the fix (the list wins over a selector item) and the combined case is seen
   await red(selectorItemAndNotesPullsAloud, plant(homeHtml, "(ready&&_dotNotes&&!_dotPull)", "(ready&&_dotNotes)")); 
   await red(flagOffIsTheOldPress, plant(homeHtml, "else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);",

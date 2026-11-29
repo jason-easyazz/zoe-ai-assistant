@@ -5333,6 +5333,9 @@
   window.addEventListener('zoe:card-open',function(e){var t=String((e&&e.detail&&e.detail.target)||'');
     if(t==='voice'){panelVoice('Say "what\'s up?" - I\'ll check it\'s you');return;}
     if(!FULL[t]&&!CARD[t])return;
+    // The transcript check reads with the member's own session or a transcript-check card token; this list's token is neither (the
+    // voice card that carries one does its own hand-off, zoe:voice-card above). A page with no member session must not be walked into it.
+    if(t==='checks'&&!sessionMember()){toast('Sign in to open the transcript check');return;}
     if(window.ZoeVoiceSession&&window.ZoeVoiceSession.closeCard)window.ZoeVoiceSession.closeCard();
     show(t);});
   // A row cleared (or answered): the dot is re-read now, not at the next minute's poll. Flag off (no `notify_touch`): no extra poll.

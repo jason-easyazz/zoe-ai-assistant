@@ -208,6 +208,10 @@
                             if (sub) { clear(sub); if (j.detail) sub.appendChild(el('span', 'zrc-d', j.detail)); }
                         } else {
                             gone(row);
+                            // every other row of the same ask (one shared notification, cleared once) goes with it
+                            if (j && Array.isArray(j.gone)) {
+                                rows.filter(function (r) { return j.gone.indexOf(r.getAttribute('data-item')) >= 0; }).forEach(gone);
+                            }
                         }
                         if (j && j.note) say(j.note);
                         emit('zoe:card-acted', { kind: String(d.kind || '') });

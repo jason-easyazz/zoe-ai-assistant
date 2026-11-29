@@ -241,6 +241,13 @@ async def panel_act(body: _Act, card: _prc.Card = Depends(_require_card)):
     except _store.ActError as exc:
         raise HTTPException(status_code=exc.status, detail=exc.code) from exc
     card.items.pop(body.item, None)                  # one decision per row
+    if it.get("type") == "wearer" and body.action == "clear" and _store.touch_enabled():
+        # "Not now" cleared the ask's ONE shared notification: every sibling row of that ask goes with it - off the registry (a later
+        # tap on one must not hit a stale entry) and, via ``gone``, off the card
+        gone = [str(body.item)] + [k for k, v in list(card.items.items()) if v.get("type") == "wearer" and v.get("nid") == it.get("nid")]
+        for k in gone[1:]:
+            card.items.pop(k, None)
+        return {**out, "gone": gone}
     return out
 
 

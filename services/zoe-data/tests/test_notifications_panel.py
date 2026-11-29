@@ -701,6 +701,39 @@ def test_an_old_cleared_ask_is_remembered_past_fifty_newer_cleared_batches_and_c
     assert run(ns.notify_wearer_proposals(MEMBER))                                     # the limit back: p2's old ask is forgotten, it is asked again
 
 
+def test_not_now_takes_every_row_of_the_ask_off_the_card_and_registry_and_control(env, monkeypatch):
+    """One ask with two proposals is two rows but ONE notification: "Not now" on either clears it, so the response names both rows
+    (``gone``) and the registry drops both (a later tap on the sibling is 404, not a stale hit). CONTROLS: "That is me" on one
+    row leaves the other usable and names nothing else; revert the sibling pop in ``panel_act`` and the sibling is still on the registry."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from routers import notifications as rn
+    state = _fake_repass(monkeypatch, props=("p1", "p2"))
+    run(ns.notify_wearer_proposals(MEMBER))
+    frame = run(ns.card(PANEL, MEMBER, touch=True))
+    held = prc.peek(frame["card_token"])
+    assert sorted(held.items) == ["w1", "w2"]
+    app = FastAPI()
+    assert rn.register(app) is True
+    caller = {"user_id": MEMBER, "role": "user"}
+    app.dependency_overrides[rn._caller] = lambda: caller
+    c = TestClient(app)
+    h = {"X-Panel-Card": frame["card_token"]}
+    out = c.post("/api/panel/notifications/act", json={"item": "w1", "action": "clear"}, headers=h).json()
+    assert out["ok"] is True and sorted(out["gone"]) == ["w1", "w2"]
+    assert held.items == {}                                                            # no stale sibling left on the registry
+    assert c.post("/api/panel/notifications/act", json={"item": "w2", "action": "clear"}, headers=h).status_code == 404
+    assert run(ns.unread_count(MEMBER)) == 0
+    # control: a decision on ONE proposal leaves the sibling row live and names no one else
+    ns.reset(); prc.reset(); env.conn.execute("DELETE FROM notifications"); env.conn.commit()
+    state["props"][:] = ["p1", "p2"]
+    run(ns.notify_wearer_proposals(MEMBER))
+    frame = run(ns.card(PANEL, MEMBER, touch=True))
+    h = {"X-Panel-Card": frame["card_token"]}
+    out = c.post("/api/panel/notifications/act", json={"item": "w1", "action": "me"}, headers=h).json()
+    assert out["ok"] is True and "gone" not in out and sorted(prc.peek(frame["card_token"]).items) == ["w2"]
+
+
 def test_not_now_clears_the_voice_ask_and_leaves_the_proposals_undecided(env, monkeypatch):
     state = _fake_repass(monkeypatch)
     run(ns.notify_wearer_proposals(MEMBER))
