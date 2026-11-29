@@ -24,6 +24,7 @@ writer and this module holds no SQL. A kernel refusal of a change (none is made 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -193,19 +194,25 @@ def _day_json(d: dict) -> dict:
     r = d["routine"]
     return {"routine": {"id": r["id"], "name": r["name"], "anchor": r["anchor"], "visibility": r["visibility"]},
             "day_id": d["day_id"],
-            "steps": [{"id": s["id"], "text": s["text"], "kind": s["kind"], "state": s["state"]} for s in d["steps"]]}
+            "steps": [{"id": s["id"], "text": s["text"], "kind": s["kind"], "state": s["state"], "today_only": bool(s.get("today_only"))}
+                      for s in d["steps"]]}
 
 
 @router.get("/today")
 async def today(who: Who = Depends(_who)):
+    now = datetime.now(timezone.utc)                         # read ONCE: every copy and the answer's day are the same day
+    day = rs.household_today(now)
     out = []
-    for r in await rs.list_routines(who.actor):
-        if not r.get("enabled", 1):
-            continue
-        d = await rs.day_copy(who.actor, r["id"])            # None: it does not run today, or its name is shielded
-        if d is not None:
-            out.append(_day_json(d))
-    return {"day": rs.household_today().isoformat(), "routines": out}
+    try:
+        for r in await rs.list_routines(who.actor):
+            if not r.get("enabled", 1):
+                continue
+            d = await rs.day_copy(who.actor, r["id"], day, now=now)   # None: it does not run today, or its name is shielded
+            if d is not None:
+                out.append(_day_json(d))
+    except rs.StoreError as exc:                             # as ``act`` does: the store's fixed code and status, never free text
+        raise HTTPException(status_code=exc.status, detail=exc.code) from exc
+    return {"day": day.isoformat(), "routines": out}
 
 
 class _Act(BaseModel):

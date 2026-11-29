@@ -136,6 +136,44 @@ def test_nobody_reaches_another_members_routine_and_a_stranger_is_403(api):
     assert api.c.get("/api/routines/today").status_code == 403                          # a device token is not the member's session
 
 
+def test_a_one_off_line_is_marked_today_only_and_a_template_line_is_not(api):
+    """Control run: with ``today_only`` dropped from ``_day_json`` the one-off's field is missing and this fails."""
+    _member(api, SAM)
+    run(rs.add_one_off(SAM, api.mine["id"], rs.household_today(), "take the drill"))
+    steps = {s["text"]: s["today_only"] for s in _today(api)["Morning"]["steps"]}
+    assert steps == {"tablets": False, "stretch": False, "take the drill": True}
+
+
+def test_the_card_reads_the_date_once_for_every_copy_and_for_its_own_day(api, monkeypatch):
+    """Around midnight the card must not mix two days. Control run: with ``today`` back to calling ``day_copy`` without a
+    day and ``now`` (each reading the clock itself), the recorded calls carry no shared ``now`` and this fails."""
+    _member(api, SAM)
+    seen = []
+    real = rs.day_copy
+
+    async def spy(viewer, routine_id, day=None, *, now=None):
+        seen.append((day, now))
+        return await real(viewer, routine_id, day, now=now)
+
+    monkeypatch.setattr(rs, "day_copy", spy)
+    body = api.c.get("/api/routines/today").json()
+    assert len(seen) >= 2 and len(set(seen)) == 1
+    assert seen[0][0] is not None and seen[0][1] is not None and seen[0][0].isoformat() == body["day"]
+
+
+def test_a_read_outage_keeps_its_reason_code_and_status(api, monkeypatch):
+    """The erase-watermark check failing inside ``day_copy`` is the store's ``ledger_unavailable`` (503). Control run: with
+    the ``except rs.StoreError`` removed from ``today`` the error escapes as an unhandled 500 and this fails."""
+    _member(api, SAM)
+
+    async def down(*a, **k):
+        raise rs.StoreError("ledger_unavailable", 503)
+
+    monkeypatch.setattr(rs, "day_copy", down)
+    r = api.c.get("/api/routines/today")
+    assert (r.status_code, r.json()["detail"]) == (503, "ledger_unavailable")
+
+
 def test_a_tap_is_made_first_and_the_kernel_is_told_afterwards_with_ids_only(api, monkeypatch):
     """The API is on the door from its first line: a tap goes through the store, so with ``ZOE_OS_ROUTINES=kernel`` the
     kernel hears it after it happened, and a kernel "no" does not undo it. Control run: with the tell dropped from the
