@@ -7,6 +7,8 @@ lab kernel is ``test_os_shadow_contract.py``. Names and items below are invented
 from __future__ import annotations
 
 import ast
+import contextlib
+import gc
 import hashlib
 import hmac
 import json
@@ -75,7 +77,13 @@ class FakeKernel:
         self.srv.bind(self.path)
         self.srv.listen(8)
         self._stop = False
-        threading.Thread(target=self._accept, daemon=True).start()
+        self._conns: list = []
+        self._threads = [threading.Thread(target=self._accept, daemon=True)]
+        # No full garbage collection while a stand-in kernel is up: the tests that use one time real calls against budgets of
+        # a few hundred ms, and late in a long run one collection of the whole heap is that long. ``close`` puts it back.
+        self._gc_was_on = gc.isenabled()
+        gc.disable()
+        self._threads[0].start()
 
     def _accept(self):
         while not self._stop:
@@ -84,7 +92,10 @@ class FakeKernel:
             except OSError:
                 return
             self.connections += 1
-            threading.Thread(target=self._serve, args=(conn, self.connections), daemon=True).start()
+            self._conns.append(conn)
+            t = threading.Thread(target=self._serve, args=(conn, self.connections), daemon=True)
+            self._threads.append(t)
+            t.start()
 
     def _wait(self, stage, n):
         if self.stall.get((stage, n)):
@@ -209,9 +220,23 @@ class FakeKernel:
                              "outcome": outcome, "reversible": True})
 
     def close(self):
+        """Stop for good and LEAVE NOTHING RUNNING: closing a listening socket does not wake a thread blocked in ``accept``, so
+        the socket is shut down first (that does), every open connection likewise, and the threads are joined. A kernel whose
+        threads outlive its test keeps the whole object alive for the rest of the run."""
         self._stop = True
-        self.srv.close()
+        for sock in [self.srv, *self._conns]:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                sock.close()
+        for t in self._threads:
+            t.join(timeout=0.5)
         shutil.rmtree(self.dir, ignore_errors=True)
+        if self._gc_was_on:
+            gc.enable()
+
+    def threads_alive(self) -> int:
+        return sum(t.is_alive() for t in self._threads)
 
 
 @pytest.fixture
@@ -233,6 +258,32 @@ def kernel(monkeypatch):
     user_erase_gate.reset()
     k.close()
     shutil.rmtree(state, ignore_errors=True)
+
+
+def test_a_closed_stand_in_kernel_leaves_no_thread_behind_and_puts_collection_back():
+    """The stand-in itself: one listener thread and one per connection while up, NONE after ``close`` (a leaked thread keeps
+    its kernel alive for the rest of the run: 436 of them by the end of a CI shard before this). Automatic collection is off
+    while it is up and back as it was after. Control run: ``close`` only closing the listening socket -> the listener stays."""
+    was = gc.isenabled()
+    gc.enable()
+    try:
+        k = FakeKernel()
+        assert not gc.isenabled()
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.connect(k.path)
+        _recv(client)                                               # the hello: the connection's own thread is serving
+        assert k.threads_alive() == 2
+        k.close()
+        client.close()
+        assert k.threads_alive() == 0 and gc.isenabled()
+        outer = FakeKernel()                                        # two up at once: the second one's close leaves it off
+        nested = FakeKernel()
+        nested.close()
+        assert not gc.isenabled()
+        outer.close()
+        assert gc.isenabled()
+    finally:
+        (gc.enable if was else gc.disable)()
 
 
 def settle(total, timeout=4.0):
