@@ -3228,12 +3228,15 @@ class MemoryService:
             return []
         return rows[offset: offset + limit]
 
-    async def list_all_by_status_strict(self, *, user_id: str, status: str) -> list[MemoryRef]:
+    async def list_all_by_status_strict(self, *, user_id: str, status: str,
+                                        include_expired: bool = False) -> list[MemoryRef]:
         """Every row of ``user_id`` in ``status`` (no page limit); a storage failure RAISES ``MemoryServiceError`` instead of
-        reading as an empty list (``list_by_status`` swallows it). For callers that must not act on a partial or empty answer."""
+        reading as an empty list (``list_by_status`` swallows it). For callers that must not act on a partial or empty answer.
+        ``include_expired``: also the rows whose ``expires_at`` has passed (hidden from every read, but still the member's words:
+        a forget must reach them). Default False, unchanged for every other caller."""
         self._require(user_id, "user_id is required")
         try:
-            return list(await self._run_sync(self._list_by_status_sync, user_id, status))
+            return list(await self._run_sync(self._list_by_status_sync, user_id, status, include_expired))
         except Exception as exc:
             raise MemoryServiceError(f"list_all_by_status_strict failed: {exc}") from exc
 
@@ -5341,7 +5344,7 @@ class MemoryService:
             col.delete(ids=ids)
         return len(ids)
 
-    def _list_by_status_sync(self, user_id: str, status: str) -> list[MemoryRef]:
+    def _list_by_status_sync(self, user_id: str, status: str, include_expired: bool = False) -> list[MemoryRef]:
         col = self._collection()
         result = col.get(
             where={
@@ -5360,7 +5363,7 @@ class MemoryService:
         for rid, doc, meta in zip(ids, docs, metas):
             md = dict(meta) if isinstance(meta, dict) else {}
             expires = md.get("expires_at")
-            if expires and _memory_expired(expires, now):
+            if expires and not include_expired and _memory_expired(expires, now):
                 continue
             keep.append((rid, doc, md))
         ids = [r[0] for r in keep]

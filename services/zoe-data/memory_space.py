@@ -484,7 +484,8 @@ async def _retired_index(user_id: str, svc: Any) -> dict:
     by_successor: dict = {}
     for status in HISTORY_STATUSES:
         try:
-            listing = await asyncio.wait_for(lister(user_id=user_id, status=status), pa.READ_BUDGET_S)
+            # expired rows too: hidden from every read, but still the member's words (a forget must reach them)
+            listing = await asyncio.wait_for(lister(user_id=user_id, status=status, include_expired=True), pa.READ_BUDGET_S)
         except Exception as exc:  # noqa: BLE001 - "could not look" is never "no history"
             raise ChainIncomplete(
                 f"the earlier versions could not be read ({type(exc).__name__}), so the forget did not start") from exc
@@ -626,7 +627,8 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     await os_shadow.forget_for_erase(user_id)
     exp = _explained_for(rid, ref)
     plan = await pa._plan_forget(user_id, [ref.id, *(tw.id for tw in twins), *(c.id for c in chain)], exp, ref.text or "",
-                                 *_chain_words([*twins, *chain]))   # PARK FIRST (os_shadow.plan_erase)
+                                 *_chain_words([*twins, *chain]),
+                                 turn_ids=_chain_turns([*twins, *chain]))   # PARK FIRST (os_shadow.plan_erase)
     if status == "approved":
         if await svc.review(ref.id, decision="reject", actor=user_id, note="forget_memory_space") is None:
             await plan.drop()
@@ -665,6 +667,12 @@ def _chain_words(chain: list) -> list:
     return out
 
 
+def _chain_turns(rows: list) -> list:
+    """The saved turn id of every other row taken, for the parked words plan: the replay erases each by id even when its row
+    (and with it the only lead to that turn) is already gone."""
+    return [t for t in (str((r.metadata or {}).get("user_turn_id") or "") for r in rows) if t]
+
+
 def _explained_for(rid: str, ref: Any) -> "mp.Explained":
     """The row as a forget target WITH its provenance: an extracted memory's text ("User was scared of the thunder") is not the child's
     verbatim utterance, so the erase must also use the row's stored turn id and quote, or the words stay searchable."""
@@ -699,7 +707,8 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
     import os_shadow
     await os_shadow.forget_for_erase(owner)
     plan = await pa._plan_forget(owner, [ref.id, *(tw.id for tw in twins), *(c.id for c in chain)], _explained_for(rid, ref),
-                                 ref.text or "", *_chain_words([*twins, *chain]))   # PARK FIRST
+                                 ref.text or "", *_chain_words([*twins, *chain]),
+                                 turn_ids=_chain_turns([*twins, *chain]))   # PARK FIRST
     gone = []
     for row in (ref, *twins):
         if str((row.metadata or {}).get("status") or "").lower() == "rejected":

@@ -388,9 +388,9 @@ def test_every_version_is_parked_before_the_first_reject(svc, monkeypatch):
     seen = {}
     real = pa._plan_forget
 
-    async def spy(user_id, row_ids, exp, *extra):
+    async def spy(user_id, row_ids, exp, *extra, **kw):
         seen["rows"], seen["words"] = list(row_ids), list(extra)
-        return await real(user_id, row_ids, exp, *extra)
+        return await real(user_id, row_ids, exp, *extra, **kw)
 
     monkeypatch.setattr(pa, "_plan_forget", spy)
     assert c.post(f"/api/memories/mine/{new}/forget", headers=H).status_code == 200
@@ -737,3 +737,65 @@ def test_a_failed_read_of_the_target_is_the_plain_503_and_changes_nothing(svc, m
     assert r.status_code == 503, r.text
     assert calls == []
     assert _status(svc, head) == "approved"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_an_expired_archived_duplicate_is_forgotten_too(svc, forget):
+    """An archived duplicate of the row whose ``expires_at`` has passed, linked ONLY by ``duplicate_of``: hidden from every read,
+    still the member's words, so the forget takes it (both paths). Control run: ``include_expired=True`` dropped from the listing
+    call in ``memory_space._retired_index`` -> red for both forgetters (the expired duplicate stayed archived)."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _clone(svc, head, "demo-expired-dup", status="archived", duplicate_of=head, expires_at="2020-01-01T00:00:00+00:00")
+    assert run(forget(svc, head)) == "forgotten"
+    assert _status(svc, "demo-expired-dup") == "rejected" and _status(svc, head) == "rejected"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_crash_before_a_versions_words_is_finished_by_the_replay(svc, words, monkeypatch, forget):
+    """Physical erase on; the forget stops AFTER the rows are erased but BEFORE an earlier version's words go (a crash injected
+    into that version's words step). The version's saved turn is worded unlike its quote and text, so only its turn id leads to
+    it - and with the row erased, only the PARKED plan holds that id. The replay of the parked plan
+    (``turn_forget.finish_parked``) then leaves nothing of the version readable: no row, no index turn, the saved transcript turn
+    off the record. Control run: ``_chain_turns`` returning ``[]`` (only the target's turn id parked) -> red for both forgetters
+    (the version's turn stayed in the index and on the record)."""
+    import exact_words as xw
+    import os_shadow
+    import provenance_answers as pa
+    import turn_forget
+    from memory_provenance import OFF_RECORD_JSON_MARK
+
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "1")
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _said(svc, words, head, TEA_1, 1, supersedes_id="demo-crash-ver")
+    _clone(svc, head, "demo-crash-ver", status="superseded", superseded_by_id=head, supersedes_id="",
+           user_turn_id="demo-turn-crash", source_excerpt="I drink rooibos tea daily")
+    turn_text = "um so yeah rooibos is what I have most days honestly"
+    run(xw.get_backend().add(ME, "demo-turn-crash", 1_790_000_100.0, turn_text, xw.tokens_column(turn_text), "chat"))
+    words.rows["demo-msg-crash"] = [turn_text, None]
+    parked = []
+    real_plan = os_shadow.plan_erase
+
+    async def plan(user_id, *, rows=(), words=None):
+        if rows:                                    # the forget's own plan (the words erasers park theirs with no rows)
+            parked.append({"rows": list(rows), **((await words()) if words else {})})
+        return os_shadow.Plan(user_id, None)
+    monkeypatch.setattr(os_shadow, "plan_erase", plan)
+    real_words = pa._erase_words
+
+    async def crash(user_id, exp, *extra):
+        if exp.row_id == "demo-crash-ver":
+            raise RuntimeError("process stopped")
+        return await real_words(user_id, exp, *extra)
+    monkeypatch.setattr(pa, "_erase_words", crash)
+    with pytest.raises(RuntimeError):
+        run(forget(svc, head))
+    assert _status(svc, "demo-crash-ver") is None, "the row erase ran before the crash"
+    assert run(xw.get_backend().get(ME, ["demo-turn-crash"])), "the crash left the version's turn behind"
+    monkeypatch.setattr(os_shadow, "plan_erase", real_plan)
+    monkeypatch.setattr(pa, "_erase_words", real_words)
+    assert len(parked) == 1
+    run(turn_forget.finish_parked(ME, parked[0]))
+    assert run(xw.get_backend().get(ME, ["demo-turn-crash"])) == [], "the replay did not find the version's turn"
+    assert OFF_RECORD_JSON_MARK in str(words.rows["demo-msg-crash"][1] or ""), "the version's saved turn is still on the record"
