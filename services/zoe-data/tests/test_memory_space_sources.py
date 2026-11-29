@@ -648,6 +648,8 @@ def _said(svc, words, rid, text, n, **meta):
         _set_meta(svc, rid, user_turn_id=turn, source_excerpt=said, **meta)
     else:
         _, base = svc._col.rows[next(iter(svc._col.rows))]
+        # the owner fields only: a history link copied from the head would tie the row in by a path the test did not draw
+        base = {k: v for k, v in base.items() if k not in memory_space.HISTORY_LINKS}
         svc._col.rows[rid] = (text, {**base, "user_turn_id": turn, "source_excerpt": said, **meta})
     run(xw.get_backend().add(ME, turn, 1_790_000_000.0 + n, said, xw.tokens_column(said), "chat"))
     words.rows[f"demo-msg-{n}"] = [said, None]
