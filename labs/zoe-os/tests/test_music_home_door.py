@@ -287,6 +287,28 @@ def test_a_file_swapped_in_between_the_check_and_the_read_never_raises_a_level(t
     assert home("climate.set", KID, levels=read) == refused(door.ADULTS_ONLY)
 
 
+def test_a_pipe_at_the_levels_path_states_nothing_and_never_holds_the_reader(tmp_path):
+    """A FIFO put where the file should be would hold a plain open until a writer appeared, and every home ask with it. The
+    reader opens without blocking and then finds it is not a plain file: nothing stated, at once. Control run: with
+    ``O_NONBLOCK`` dropped from the open in ``file_levels`` this never returns (the test's own timer fails it)."""
+    import threading
+
+    path = tmp_path / home_door.LEVELS_FILE
+    os.mkfifo(path, 0o600)
+    read = home_door.file_levels(path)
+    out = []
+    t = threading.Thread(target=lambda: out.append(read()), daemon=True)
+    t.start()
+    t.join(timeout=2)
+    if t.is_alive():                                               # blocked in open: release it, then fail
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+        t.join(timeout=2)
+        raise AssertionError("the reader was held by a pipe at the levels path")
+    assert out == [{}]
+    assert home("climate.set", KID, levels=read) == refused(door.ADULTS_ONLY)
+
+
 def _off_the_roster(tmp_path, roster=frozenset(PEOPLE) - {ADULT2, VISITOR}):
     """A kernel that still knows ADULT2 and VISITOR (a record names them, so they can be forgotten) but whose CURRENT roster
     (``Door.roster``, the kernel's own) no longer holds them. ``roster=None``: the control, a kernel with no roster installed."""

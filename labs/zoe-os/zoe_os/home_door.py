@@ -91,7 +91,9 @@ def file_levels(path) -> Callable[[], dict]:
 
     def read() -> dict:
         try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+            # O_NONBLOCK: a FIFO (or a device) put at the path must not hold the open until a writer appears; ``fstat`` below
+            # then rejects it as not a plain file
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
         except OSError:
             return nothing()
         try:
