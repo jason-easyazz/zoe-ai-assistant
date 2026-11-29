@@ -79,13 +79,13 @@ SERVICE_ENTRY = "main"
 
 
 def imports_of(source: str) -> "tuple[list[str], list[str]]":
-    """``(top, lazy)``: absolute module names imported when the module itself is imported (module and class bodies, and the
-    ``try`` / ``if`` blocks in them), and those imported only when a FUNCTION runs. ``from a import b`` names ``a`` and ``a.b``
-    (``b`` may be a submodule); a name that is no module simply resolves to nothing later."""
+    """``(top, other)``: absolute module names from the UNCONDITIONAL import statements of the module body (direct children
+    of the module, nothing else), and from every other import in the file (inside a function, a class, an ``if``, a ``try``,
+    a ``with``). Only ``top`` proves a started process holds a module: an ``if TYPE_CHECKING:`` import never runs, a
+    flag-gated one may not, and an optional dependency behind ``try`` may be absent. In doubt it is ``other``, so its cost
+    stays inside the timer. ``from a import b`` names ``a`` and ``a.b`` (``b`` may be a submodule); a name that is no module
+    simply resolves to nothing later."""
     import ast
-
-    top: "list[str]" = []
-    lazy: "list[str]" = []
 
     def names(node) -> "list[str]":
         if isinstance(node, ast.Import):
@@ -94,15 +94,16 @@ def imports_of(source: str) -> "tuple[list[str], list[str]]":
             return [node.module] + [f"{node.module}.{a.name}" for a in node.names if a.name != "*"]
         return []
 
-    def walk(node, into) -> None:
-        for child in ast.iter_child_nodes(node):
-            inner = lazy if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) else into
-            into_here = [n for n in names(child) if n not in inner]
-            inner += into_here
-            walk(child, inner)
-
-    walk(ast.parse(source), top)
-    return top, lazy
+    tree = ast.parse(source)
+    top: "list[str]" = []
+    for node in tree.body:
+        top += [n for n in names(node) if n not in top]
+    direct = {id(node) for node in tree.body}
+    other: "list[str]" = []
+    for node in ast.walk(tree):
+        if id(node) not in direct:
+            other += [n for n in names(node) if n not in other]
+    return top, other
 
 
 def _local_source(service_dir: str, mod: str) -> "str | None":
@@ -119,9 +120,9 @@ def _local_source(service_dir: str, mod: str) -> "str | None":
 
 def _closure(service_dir: str, roots, *, lazy_too: bool) -> "tuple[list[str], list[str]]":
     """``(own, other)`` reached from ``roots`` through imports, in first-reached order: the service's own modules (followed
-    further) and everything else by the name it was imported under (never followed). ``lazy_too`` False follows only what
-    importing a module imports (what a started process HOLDS); True also follows what its functions import (what a turn can
-    REACH)."""
+    further) and everything else by the name it was imported under (never followed). ``lazy_too`` False follows only the
+    unconditional module-level imports (what a started process provably HOLDS); True follows every import in the file (what
+    a turn can REACH)."""
     own: "list[str]" = []
     other: "list[str]" = []
     queue = list(roots)
@@ -145,8 +146,8 @@ def _closure(service_dir: str, roots, *, lazy_too: bool) -> "tuple[list[str], li
 def preimport_plan(service_dir: str) -> "list[str]":
     """What to load before the timer: every module the turn can REACH that the live service provably HOLDS.
 
-    HOLDS = the top-level import closure of ``SERVICE_ENTRY`` (what a started zoe-data has loaded before its first request),
-    read from source. REACH = everything ``TURN_MODULES`` import, at the top level or inside a function, transitively through
+    HOLDS = the closure of ``SERVICE_ENTRY`` over UNCONDITIONAL module-level imports only (what a started zoe-data has
+    certainly loaded before its first request), read from source; an import under ``if`` / ``try`` / ``with`` proves nothing. REACH = everything ``TURN_MODULES`` import, at the top level or inside a function, transitively through
     the service's own modules. A module a turn imports for the first time itself (reached, not held) is a real cost the
     household pays on the first turn after a restart: it is NOT in the plan and stays inside the timer."""
     held_own, held_other = _closure(service_dir, [SERVICE_ENTRY], lazy_too=False)

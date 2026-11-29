@@ -409,7 +409,7 @@ def _slow_lazy_service(tmp_path, tag: str, delay_s: float, *, held: bool) -> Non
         "    return VALUE\n")
     (tmp_path / f"lazy_{tag}.py").write_text(f"import slow_{tag}\nVALUE = slow_{tag}.VALUE\n")
     (tmp_path / f"slow_{tag}.py").write_text(f"import time\ntime.sleep({delay_s})\nVALUE = 7\n")
-    (tmp_path / "main.py").write_text("import json\n" + (f"try:\n    import slow_{tag}\nexcept ImportError:\n    pass\n" if held else "")
+    (tmp_path / "main.py").write_text("import json\n" + (f"import slow_{tag}\n" if held else "")
                                       + f"def handler():\n    import lazy_{tag}\n")
 
 
@@ -431,8 +431,7 @@ def test_an_import_the_live_service_already_holds_does_not_move_the_cold_figure(
     """2026-11-20: one new top-level import, in a module the turn loads on first use, of something the live service had
     loaded since start-up, moved the cold figure by ~250 ms though no household turn got slower. ``preimport`` loads what
     the turn can reach AND the service entry's top-level imports hold, so that import costs nothing inside the timer.
-    Controls (in the test): the same service WITHOUT ``preimport`` pays the full import; and with the ``preimport(...)``
-    call removed from ``main`` the wiring assertion at the end fails."""
+    Control (in the test): the same service WITHOUT ``preimport`` pays the full import."""
     monkeypatch.syspath_prepend(str(tmp_path))
     _forget(monkeypatch, "cold_a", "cold_b")
     _slow_lazy_service(tmp_path, "cold_a", 0.3, held=True)
@@ -443,15 +442,6 @@ def test_an_import_the_live_service_already_holds_does_not_move_the_cold_figure(
     assert "lazy_cold_b" not in sys.modules                         # the turn's own first import of its module stays timed ...
     assert _timed_lazy_import("cold_b") < 0.05                      # ... but no longer pays for what the service held already
     _forget(monkeypatch, "cold_a", "cold_b")
-
-    import ast                                                      # wiring: main loads them BEFORE the measured run starts
-
-    main_fn = next(n for n in ast.parse((REPO / "scripts/perf/measure_cold_first_turn.py").read_text()).body
-                   if isinstance(n, ast.FunctionDef) and n.name == "main")
-    calls = [(n.lineno, ast.unparse(n.func)) for n in ast.walk(main_fn) if isinstance(n, ast.Call)]
-    pre = min(line for line, name in calls if name == "preimport")
-    run = min(line for line, name in calls if name == "asyncio.run")
-    assert pre < run
 
 
 def test_a_cost_the_household_really_pays_after_a_restart_stays_inside_the_timer(tmp_path, monkeypatch):
@@ -469,8 +459,47 @@ def test_a_cost_the_household_really_pays_after_a_restart_stays_inside_the_timer
     assert mcf.preimport(str(tmp_path)) == []                       # no service entry: nothing is provably held, nothing loaded
 
 
-def test_imports_of_separates_what_importing_a_module_imports_from_what_its_functions_import():
-    top, lazy = mcf.imports_of("import a\ntry:\n    from b import c\nexcept ImportError:\n    pass\n"
-                               "class K:\n    import d\n    def m(self):\n        import e.f\n"
-                               "def g():\n    from h import i\n    from . import rel\nasync def j():\n    import a\n")
-    assert top == ["a", "b", "b.c", "d"] and lazy == ["e.f", "h", "h.i", "a"]
+def test_imports_of_counts_only_unconditional_module_level_imports_as_top():
+    top, other = mcf.imports_of("import a\nfrom b import c\nif TYPE_CHECKING:\n    import t\ntry:\n    import o\nexcept ImportError:\n    pass\n"
+                                "with ctx():\n    import w\nclass K:\n    import d\n    def m(self):\n        import e.f\n"
+                                "def g():\n    from h import i\n    from . import rel\nasync def j():\n    import a\n")
+    assert top == ["a", "b", "b.c"]
+    assert sorted(other) == ["a", "d", "e.f", "h", "h.i", "o", "t", "w"]
+
+
+@pytest.mark.parametrize("guard", ["if TYPE_CHECKING:", "if os.environ.get('SOME_FLAG') == '1':", "try:"])
+def test_an_import_the_service_only_makes_under_a_condition_stays_inside_the_timer(tmp_path, monkeypatch, guard):
+    """The service entry imports the slow module only under ``if TYPE_CHECKING:``, behind a flag, or inside ``try``: nothing
+    proves the live process holds it, so it is NOT preloaded and its cost stays timed (the check errs strict).
+    Control run: let ``imports_of`` count imports inside ``If`` / ``Try`` bodies as top-level and all three go red."""
+    monkeypatch.syspath_prepend(str(tmp_path))
+    _forget(monkeypatch, "cold_d")
+    _slow_lazy_service(tmp_path, "cold_d", 0.3, held=False)
+    tail = "\nexcept ImportError:\n    pass\n" if guard == "try:" else "\n"
+    (tmp_path / "main.py").write_text(f"import os\nfrom typing import TYPE_CHECKING\n{guard}\n    import slow_cold_d{tail}")
+    assert "slow_cold_d" not in mcf.preimport_plan(str(tmp_path))
+    mcf.preimport(str(tmp_path))
+    assert "slow_cold_d" not in sys.modules
+    assert _timed_lazy_import("cold_d") >= 0.3
+    _forget(monkeypatch, "cold_d")
+
+
+def test_main_preloads_before_the_measured_run_starts(tmp_path, monkeypatch):
+    """Driven, not read: ``main()`` calls ``preimport`` and only then starts the measured run. Control run: move the
+    ``preimport(...)`` call below ``asyncio.run(...)`` in ``main`` and the order assertion fails."""
+    order = []
+
+    async def fake_measure(member, wait_s, gap_s):
+        order.append("measure")
+        return {"status": "ok"}
+
+    monkeypatch.setattr(mcf, "preimport", lambda service_dir: order.append("preimport") or ["x"])
+    monkeypatch.setattr(mcf, "measure", fake_measure)
+    monkeypatch.setattr(mcf, "_quiet_gate", lambda: SimpleNamespace(allowed=True, reason=""))
+    monkeypatch.setenv("ZOE_PERF", "1")
+    monkeypatch.setenv("ZOE_TRAFFIC_CLASS", os.environ.get("ZOE_TRAFFIC_CLASS", ""))
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(sys, "argv", ["measure_cold_first_turn.py", "--service-dir", str(tmp_path)])
+    monkeypatch.chdir(tmp_path)
+    assert mcf.main() == 0
+    assert order == ["preimport", "measure"]
