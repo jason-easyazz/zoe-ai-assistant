@@ -78,6 +78,17 @@ BEFORE_THE_DOOR = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _own_just_set_notes(monkeypatch):
+    """Every test here works on its own, empty ``_JUST_SET_REMINDER``; the module's real one is put back afterwards.
+
+    So no test adds to or clears the dict another test (or module) is using, whatever it does with ``intent_router``."""
+    import intent_router
+
+    monkeypatch.setattr(intent_router, "_JUST_SET_REMINDER", {})
+
+
+
 class _Cur:
     def __init__(self, rows):
         self.rows = rows
@@ -528,7 +539,6 @@ async def test_a_spoken_turn_is_told_plainly(door, monkeypatch):
     intent_router._note_reminder_just_set(KID, RID, WORD)
     assert await execute_intent(Intent("reminder_cancel", {"title": WORD, "after": "reminder_create"}), KID) == line
     assert intent_router._reminder_just_set(KID, WORD) == RID    # refused: nothing was cancelled, so "that" is still that
-    intent_router._JUST_SET_REMINDER.clear()
     assert db.writes == []
 
 

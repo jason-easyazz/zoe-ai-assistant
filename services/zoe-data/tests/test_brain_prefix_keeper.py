@@ -454,6 +454,32 @@ def test_yield_to_helpers_declines_when_a_helper_queues_during_preparation(warm_
     assert calls["turns"] == 0 and g.active_turns() == 0   # and it never took the slot
 
 
+def test_the_keeper_warm_yields_to_a_wake_or_turn_that_arrives_during_preparation(warm_env, monkeypatch):
+    """A wake is heard (or a person's turn begins) while the keeper's warm is still preparing: only the gate sees that, not
+    the slot guard, so the last check before the slot is taken asks the gate too. Control run: drop the ``brain_gate.must_wait()``
+    check from the final re-check in ``warm_kv_prefix`` and the warm runs (``turns == 1``). The wake's own warm never asks."""
+    import brain_gate
+
+    zfc, calls = warm_env
+    calls["during_prep"] = lambda: monkeypatch.setattr(brain_gate, "must_wait", lambda *a, **k: True)
+    assert asyncio.run(zfc.warm_kv_prefix("", yield_to_helpers=True)) == "skipped:busy"
+    assert calls["turns"] == 0 and g.active_turns() == 0
+    assert asyncio.run(zfc.warm_kv_prefix("")) == "warmed"            # the wake path is not held by the gate's keeper rule
+
+
+def test_the_keeper_asks_the_gate_again_after_its_own_waits(env, monkeypatch):
+    """The tick's first gate check runs before the window lock and the slot read are awaited. A wake that lands during those
+    waits is caught by the second check, just before the warm. Control run: remove the second ``brain_gate.must_wait()`` in
+    ``_decide_and_warm`` and this warms."""
+    import brain_gate
+
+    state, clk = env
+    _settle(clk)
+    answers = iter([False, True])                       # clear at the tick's first look; a wake has arrived by the second
+    monkeypatch.setattr(brain_gate, "must_wait", lambda *a, **kw: next(answers, True))
+    assert _tick() == "busy" and state["warm_calls"] == []
+
+
 def test_control_the_wake_warm_does_not_yield_to_helpers(warm_env, monkeypatch):
     """The wake path keeps its old behaviour (a helper mid-run does not cancel the wake's warm)."""
     zfc, calls = warm_env

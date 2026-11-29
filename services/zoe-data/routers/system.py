@@ -2391,6 +2391,14 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
     if _refused:
         _log_dispatch(intent_name, 200, False, "speculative_refused", started)
         return {"intent": intent_name, "ok": False, "result": "", "reason": _refused}
+    # From here the intent RUNS: mark the acting user's turn as having dispatched a write (reads are ignored), so a
+    # brain retry / lane failover of this turn returns what happened instead of doing it again (turn_writes.py).
+    try:
+        import turn_writes as _tw
+
+        _tw.note_write(user_id, intent_name)
+    except Exception:  # noqa: BLE001 - the marker never blocks the dispatch
+        pass
     try:
         if intent_name in _ALARM_DISPATCH_INTENTS:
             import alarm_voice

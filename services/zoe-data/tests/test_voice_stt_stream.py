@@ -486,3 +486,108 @@ def test_stream_text_keeps_the_unstripped_transcript_so_naming_zoe_still_counts(
     assert not text.lower().startswith("zoe")
     assert shape.names_zoe(raw) is True
     assert shape.names_zoe(text) is False   # control: the stripped text alone loses the fact
+
+
+# ── the tail of what was said is never lost (forced final pass before stop) ───────────────────────────────────────
+class PassingStream(FakeStream):
+    """Mimics moonshine_voice 0.1.3 Stream: add_audio runs a pass once ``every`` new samples have built up (moving
+    ``_last_update_time`` and setting ``_last_pass``), and stop() - like the real one, which stops the voice detector
+    before its unforced update - returns only what the passes covered. update_transcription(FORCE) covers the rest."""
+
+    def __init__(self, every=8000, pass_s=0.05, words_per_pass=("turn", "on", "the", "kitchen", "lights")):
+        super().__init__()
+        self.every, self.pass_s, self.words = every, pass_s, list(words_per_pass)
+        self._stream_time = 0.0
+        self._last_update_time = 0.0
+        self._last_pass = 0.0
+        self.transcribe_flags = 0
+        self.covered = 0
+        self.forced = []
+
+    def add_audio(self, audio, sr):
+        super().add_audio(audio, sr)
+        self._stream_time += len(audio) / sr
+        if self.audio_samples - self.covered >= self.every:
+            self.covered = self.audio_samples
+            self._last_pass = self.pass_s
+            self._last_update_time = self._stream_time
+
+    def update_transcription(self, flags=0):
+        self.forced.append(flags)
+        self.covered = self.audio_samples
+
+    def stop(self):
+        words = self.words if self.covered == self.audio_samples else self.words[:1]  # the tail's words are lost
+        return types.SimpleNamespace(lines=[types.SimpleNamespace(text=" ".join(words))])
+
+
+def test_forced_final_pass_keeps_the_tail():
+    """The audio after the last periodic pass is transcribed before stop(). Negative control run while writing this:
+    deleting the ``self._final_pass()`` call in SttStreamSession._run makes this fail (the forced flag list stays empty
+    and stop() returns the text without its tail)."""
+    stream = PassingStream(every=8000)
+    sess, _ = open_session("c1" * 8, stream)
+    for i in range(3):  # 3 x 5120 samples: one periodic pass at 10240, 5120 samples (320 ms) left over at stop
+        assert sess.feed(i, pcm(5120))
+    lines, reason = sess.finish(15360, 5.0)
+    assert reason == "ok" and lines == ["turn on the kitchen lights"]
+    assert stream.forced == [ss._force_update_flag()] and ss._force_update_flag() == 1
+    assert (sess.passes, sess.leftover_ms, sess.force) == (1, 320, "done")
+    assert sess.max_pass_ms == 50
+
+
+def test_forced_pass_keeps_the_stream_flags():
+    stream = PassingStream(every=8000)
+    stream.transcribe_flags = 2  # e.g. MOONSHINE_FLAG_SPELLING_MODE set by a caller
+    sess, _ = open_session("c2" * 8, stream)
+    sess.feed(0, pcm(5120)); sess.feed(1, pcm(5120)); sess.feed(2, pcm(5120))
+    sess.finish(15360, 5.0)
+    assert stream.forced == [3]
+
+
+def test_no_forced_pass_when_nothing_is_left_over():
+    stream = PassingStream(every=5120)
+    sess, _ = open_session("c3" * 8, stream)
+    sess.feed(0, pcm(5120)); sess.feed(1, pcm(5120))
+    lines, _ = sess.finish(10240, 5.0)
+    assert stream.forced == [] and sess.force == "none" and sess.leftover_ms == 0 and sess.passes == 2
+
+
+def test_forced_pass_is_skipped_and_logged_when_it_would_not_fit_the_budget(caplog):
+    """Slow passes: the forced pass could outrun finish()'s budget, so it is skipped (stop() as before) and logged.
+    Negative control run while writing this: removing the ``left_s < need_s`` branch in _final_pass makes this fail
+    (the pass is forced although 1.5 x 3 s does not fit 2.5 s)."""
+    stream = PassingStream(every=8000, pass_s=3.0)
+    sess, _ = open_session("c4" * 8, stream)
+    sess.feed(0, pcm(5120)); sess.feed(1, pcm(5120)); sess.feed(2, pcm(5120))
+    with caplog.at_level("WARNING", logger="voice_stt_stream"):
+        lines, reason = sess.finish(15360, 2.5)
+    assert reason == "ok" and stream.forced == [] and sess.force == "skipped"
+    assert lines == ["turn"]  # exactly today's behaviour: the tail is not transcribed
+    assert any("force=skipped" in r.getMessage() for r in caplog.records)
+
+
+def test_a_failing_forced_pass_falls_back_to_stop():
+    class Boom(PassingStream):
+        def update_transcription(self, flags=0):
+            raise RuntimeError("engine")
+
+    stream = Boom(every=8000)
+    sess, _ = open_session("c5" * 8, stream)
+    sess.feed(0, pcm(5120)); sess.feed(1, pcm(5120)); sess.feed(2, pcm(5120))
+    lines, reason = sess.finish(15360, 5.0)
+    assert reason == "ok" and sess.force == "failed" and lines == ["turn"]
+
+
+def test_the_stt_stream_line_carries_the_pass_fields(caplog):
+    """Negative control run while writing this: dropping ``fields`` from the STT_STREAM logger.info call makes this
+    fail."""
+    stream = PassingStream(every=8000)
+    sess, _ = open_session("c6" * 8, stream)
+    sess.feed(0, pcm(5120)); sess.feed(1, pcm(5120)); sess.feed(2, pcm(5120))
+    with caplog.at_level("INFO"):
+        text = _take({"stt_stream_id": "c6" * 8, "stt_stream_samples": 15360}, wav(15360))
+    assert text.lower() == "turn on the kitchen lights"
+    line = next(r.getMessage() for r in caplog.records if r.getMessage().startswith("STT_STREAM outcome="))
+    assert "passes=1 max_pass_ms=50 leftover_ms=320 force=done" in line
+    assert "kitchen" not in line  # numbers only, never the words
