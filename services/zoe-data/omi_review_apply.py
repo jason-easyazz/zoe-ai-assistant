@@ -312,7 +312,11 @@ async def write_person_relation(user_id: str, c: dict, via: str) -> str:
             # THIS approval's own write when a crash left its intent recorded (below); otherwise someone else's, only linked
             return ref if c.get("written_ref") == ref else "known:" + ref
         raise ApplyError("held_conflict")
-    async with get_compat_db() as db:
+    import kernel_door
+
+    # ``done`` FOLLOWS THE COMMIT: the contacts door's report is held until this block has ended. A commit that raises (the
+    # update is rolled back) is reported ``failed``, never ``done`` for a relationship that was not stored.
+    async with kernel_door.reports_after(), get_compat_db() as db:
         # the intent FIRST: a crash between the people update and the final ``written_ref`` must leave a pointer a forget can follow
         await db.execute("UPDATE omi_day_candidates SET written_ref = ? WHERE id = ? AND user_id = ? AND status = 'approving'",
                          (ref, c["id"], user_id))
@@ -454,6 +458,18 @@ WRITERS = {"calendar_event": "write_calendar_event", "list_item": "write_list_it
            "conversation_note": "write_conversation_note"}
 
 
+async def _write(user_id: str, c: dict, via: str) -> str:
+    """Run the candidate's writer. THE ONE PLACE A WRITER IS CALLED FROM, so one rule holds for every kind: a Zoe OS door's
+    report waits until the writer has returned. Every writer here writes and THEN commits; without this a calendar event, a
+    list item, a reminder or a contact was reported ``done`` when its statement returned, and a commit that then failed left
+    the kernel with a ``done`` for a change that was rolled back. A writer that raises is reported ``failed``. With every door
+    off: a flag read per area, nothing else."""
+    import kernel_door
+
+    async with kernel_door.reports_after():
+        return await globals()[WRITERS[c["kind"]]](user_id, c, via)
+
+
 # --- the floors re-checked at write time (gap audit P0-3) ------------------------------------------------------------------
 def _candidate_text(c: dict) -> str:
     return " ".join([json.dumps(c.get("payload") or {})] + [str(e.get("quote") or "") for e in (c.get("evidence") or [])])
@@ -530,7 +546,7 @@ async def approve(user_id: str, cid: str, *, fields: Optional[dict] = None, via:
             if not ok:
                 raise ApplyError("erased", 410)
             await _floors(user_id, c)
-            ref = await globals()[WRITERS[c["kind"]]](user_id, c, via)
+            ref = await _write(user_id, c, via)
     except Exception as exc:  # noqa: BLE001 - every failure leaves the candidate pending and says why
         code = exc.code if isinstance(exc, ApplyError) else f"write_failed:{type(exc).__name__}"
         if code in ("forgotten", "erased"):        # already deleted: nothing to put back
