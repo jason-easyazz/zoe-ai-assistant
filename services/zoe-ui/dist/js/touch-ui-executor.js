@@ -1271,13 +1271,15 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
                     // cards. These carry ONE member's data, so unlike voice:* an absent panel_id is NOT "any panel":
                     // the frame must name this panel. Relayed as window events for js/touch-voice-session.js; a page
                     // without that script ignores them, exactly as before (unknown types always fell through).
-                    if (msg.type === 'voice_session' || msg.type === 'voice_card') {
+                    // voice_screen ("show me my contacts", ZOE_VOICE_SESSION_SCREENS) switches THIS page's screen in place; same rule.
+                    if (msg.type === 'voice_session' || msg.type === 'voice_card' || msg.type === 'voice_screen') {
                         const _vsd = msg.data || {};
                         const _vsPanel = String(_vsd.panel_id || '').trim();
                         if (_vsPanel && panelMatches(_vsPanel)) {
                             try {
                                 window.dispatchEvent(new CustomEvent(
-                                    msg.type === 'voice_session' ? 'zoe:voice-session' : 'zoe:voice-card',
+                                    msg.type === 'voice_session' ? 'zoe:voice-session'
+                                        : (msg.type === 'voice_card' ? 'zoe:voice-card' : 'zoe:voice-screen'),
                                     { detail: _vsd }
                                 ));
                             } catch (_vsErr) { /* ignore */ }

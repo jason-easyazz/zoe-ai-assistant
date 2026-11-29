@@ -99,6 +99,7 @@
   #zoeOff.on{display:block}
   /* a screen that could not load: readable ink, never the faintest (A9) */
   .lderr{color:var(--ink-soft);font-size:20px}
+  .ldsign{font:inherit;font-size:20px;min-height:56px;padding:12px 22px;border-radius:999px;border:1px solid rgba(123,150,255,.5);background:rgba(123,150,255,.16);color:var(--ink);cursor:pointer}
   /* phone hand-off code inside an estate dialog (no keyboard on the panel) */
   .phqr{display:flex;align-items:center;gap:18px;margin:10px 0 4px}
   .phqr canvas{width:150px;height:150px;flex:none;background:#fff;border-radius:12px;padding:8px}
@@ -2164,13 +2165,18 @@
   // the dock's timer chips go too.
   var PRIVATE_BOXES={home:['hToday'],day:['dayEvents','dayRems','dayCommsList'],calendar:['calBody'],reminder:['remList','remMeta'],
     list:['lstTabs','lstItems','lstCount'],person:['ctGrid','ctAZ','ctDetail'],work:['wkBody','wkMeta'],timer:['tmRings','tmMore','alFull'],
-    settings:['setSecs']};
+    settings:['setSecs'],memories:['memBody'],checks:['tcBody']};
   function clearPrivate(){
+    // the Memories / Transcript check modules own their hosts: unmount EMPTIES the host and drops their timers and late answers
+    try{if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();}catch(e){}
     Object.keys(PRIVATE_BOXES).forEach(function(s){PRIVATE_BOXES[s].forEach(function(id){var el=document.getElementById(id);if(el){el.innerHTML='';el.onclick=null;}});});
     if(typeof _evd!=='undefined')_evd=null;
     estClose();
     if(typeof dbody!=='undefined'&&dbody)dbody.querySelectorAll('.pc.tchip').forEach(function(c){c.remove();});}
-  function sessKey(){return String(sid()||'')+(sessionMember()?'|m':'|g');}   // the ACTUAL session (a guest's too): a newly provisioned guest is a change, so its screen loads
+  // A guest page painted with a voice grant (VGRANT, below) is painted for THAT grant: a new, dropped or changed grant is a change.
+  function vgGrant(){try{return (!sessionMember()&&window.ZoeVoiceGrant&&window.ZoeVoiceGrant.header())||'';}catch(e){return '';}}
+  function vgKey(){var g=vgGrant();return g?'|v'+g:'';}
+  function sessKey(){return String(sid()||'')+(sessionMember()?'|m':'|g'+vgKey());}   // the ACTUAL session (a guest's too): a newly provisioned guest is a change, so its screen loads
   function sessLive(s0){return sessKey()===s0;}   // identity = the session AND whether it is a member: the same id dropping to guest is a change
   function sessionCheck(){var k=sessKey();if(k===_paintFor)return;
     _paintFor=k;_tmMemo.p=null;_lst.lists=[];_lst.sel=null;_calEvents={};
@@ -2180,6 +2186,33 @@
   var _paintFor=sessKey();
   setInterval(sessionCheck,2000);
   // SESSCHECK-END
+  // VGRANT-BEGIN - a verified voice unlocks the screens you tap (server flag ZOE_VOICE_SESSION_SCREENS; js/touch-voice-grant.js holds
+  // the grant in memory). The page never decides who is asking: it attaches the opaque grant to its READS while no member is signed in
+  // by PIN, and the server answers as the member only for its allowlisted reads from this panel while the session is open. A paint is
+  // tied to the grant (sessKey), and when the session closes or another member takes it, private content goes AT ONCE (no 2 s wait)
+  // and a private screen goes back to Home.
+  // Only the screens a person TAPS to see their things send it (Contacts, Lists, Day, Calendar, Reminders); the ambient Home does not.
+  var VG_SCREENS={person:1,list:1,day:1,calendar:1,reminder:1};
+  function vgHdr(h){var g=vgGrant();if(g&&VG_SCREENS[_cur])h['X-Voice-Grant']=g;return h;}
+  function vgRead(method,h){return method==='GET'?vgHdr(h):h;}   // reads only: a write never carries the grant
+  var _vgHad=false;
+  window.addEventListener('zoe:voice-grant',function(e){var d=e&&e.detail||{};
+    if(!sessionMember()&&(_vgHad||d.changed_member)&&(d.closed||d.changed_member||!d.live)){
+      clearPrivate();
+      if(PRIVATE_BOXES[_cur]&&_cur!=='home')show('home');}
+    _vgHad=!!d.live;
+    sessionCheck();});
+  // The likely member for the sign-in card: the open voice session's, else the last member who signed in here (an id only).
+  function likelyMember(){
+    try{var v=window.ZoeVoiceSession&&window.ZoeVoiceSession.state();if(v&&v.open&&v.member_id)return String(v.member_id);}catch(e){}
+    try{return String(localStorage.getItem('zoe_last_member')||'');}catch(e){return '';}}
+  function askSignIn(reason){if(window.__showAuthCard)window.__showAuthCard({reason:reason,preselect:likelyMember()});}
+  // A refused read on a private screen is a BUTTON that opens the who + PIN card with the pad up and the likely name picked.
+  function errHtml(what,e){if(e&&e.message==='auth')return '<button type="button" class="ldsign" data-what="'+esc(what)+'">Sign in to see your '+esc(what)+'</button>';
+    return esc(loadErr(what,e));}
+  document.addEventListener('click',function(e){var b=e.target&&e.target.closest&&e.target.closest('.ldsign');if(!b)return;
+    e.stopPropagation();e.preventDefault();askSignIn('Sign in to see your '+(b.getAttribute('data-what')||'things'));},true);
+  // VGRANT-END
   // Off-kiosk (a member's laptop/phone on the estate) a 401 means the stored
   // session is dead server-side: drop it and raise the estate's OWN who+PIN card
   // in place — never navigate to the retired /touch/index.html (2026-10-05: a
@@ -2228,7 +2261,7 @@
   // (apiGet/apiJson throw 'auth' on 401/403) is private, not broken; anything else is a failure, said plainly.
   function loadErr(what,e){if(e&&e.message==='auth')return 'Sign in to see your '+what+'.';return 'Couldn’t load your '+what+(_zoeDown?' — Zoe can’t be reached right now.':'.');}
   // ZFETCH-END
-  function apiGet(url){return zfetch(url,{headers:{'X-Session-ID':sid()},credentials:'include',signal:reqSig(12000)}).then(function(r){
+  function apiGet(url){return zfetch(url,{headers:vgHdr({'X-Session-ID':sid()}),credentials:'include',signal:reqSig(12000)}).then(function(r){
     // Server is authoritative on session validity: an expired/invalid session
     // 401/403s here — clear it and return to login (the presence guard alone
     // can't detect server-side expiry).
@@ -2286,7 +2319,7 @@
       host.innerHTML=evs.slice(0,4).map(function(e,i){var cat=CAT[(e.category||'').toLowerCase()]||'var(--accent)';var when=e.all_day?'All day':fmt12(e.start_time);return '<div class="tr" data-i="'+i+'" style="cursor:pointer"><span class="dot" style="--c:'+cat+'"></span><span class="tt">'+esc(when)+'</span><span class="tn">'+esc(e.title||'Event')+'</span></div>';}).join('');
       // A tapped agenda row opens that event in the Day view (its sheet), like a tapped Day row.
       host.onclick=function(ev){var row=ev.target.closest('.tr[data-i]');if(!row)return;var e=evs[+row.getAttribute('data-i')];if(!e)return;show('day');editEvent(e);};
-    }).catch(function(e){if(!sessLive(s0))return;host.onclick=null;host.innerHTML='<div class="tr"><span class="dot" style="--c:var(--cat-health)"></span><span class="tt"></span><span class="tn lderr">'+esc(loadErr('day',e))+'</span></div>';});}
+    }).catch(function(e){if(!sessLive(s0))return;host.onclick=null;host.innerHTML='<div class="tr"><span class="dot" style="--c:var(--cat-health)"></span><span class="tt"></span><span class="tn lderr">'+errHtml('day',e)+'</span></div>';});}
   function initHome(){tickClock();_homeTick=setInterval(tickClock,15000);loadWeather();loadToday();loadCheckCard();
     _wxTick=setInterval(function(){if(_cur==='home'){loadWeather();loadToday();loadCheckCard();}},600000);}
 
@@ -3611,7 +3644,7 @@
           if(act.getAttribute('data-act')==='del'){estConfirm('Delete “'+(rem.title||'this reminder')+'”?',function(){
             apiJson('DELETE','/api/reminders/'+encodeURIComponent(rid)).then(function(){wireReminder();}).catch(function(){toast('Couldn’t delete');});});return;}
           editReminder(rem);};}
-    }).catch(function(e){if(_cur!=='reminder'||!sessLive(s0))return;if(ttl)ttl.textContent='';if(host)host.innerHTML='<div class="lderr">'+esc(loadErr('reminders',e))+'</div>';});
+    }).catch(function(e){if(_cur!=='reminder'||!sessLive(s0))return;if(ttl)ttl.textContent='';if(host)host.innerHTML='<div class="lderr">'+errHtml('reminders',e)+'</div>';});
   }
   // Touch-friendly date+time stepper (native <input type=date> is a poor fit on
   // the kiosk — tiny native pickers). Big ▲/▼ steppers for day/mon/yr/hr/min.
@@ -3695,7 +3728,7 @@
   function estConfirm(msg,onYes){estOpen('<h3>'+esc(msg)+'</h3><div class="btns"><button data-x="no">Cancel</button><button class="del" data-x="yes">Delete</button></div>');
     document.querySelector('#estModal').querySelector('[data-x="no"]').onclick=estClose;
     document.querySelector('#estModal').querySelector('[data-x="yes"]').onclick=function(){estClose();onYes();};}
-  function apiJson(method,url,body){return zfetch(url,{method:method,headers:{'Content-Type':'application/json','X-Session-ID':sid()},credentials:'include',body:body?JSON.stringify(body):undefined,signal:reqSig(12000)}).then(function(r){
+  function apiJson(method,url,body){return zfetch(url,{method:method,headers:vgRead(method,{'Content-Type':'application/json','X-Session-ID':sid()}),credentials:'include',body:body?JSON.stringify(body):undefined,signal:reqSig(12000)}).then(function(r){
     if(r.status===401||r.status===403){
       if(window.__kiosk){kioskAuthFail(r.status);}else{estateAuthFail(r.status);}
       throw new Error('auth');}
@@ -3712,7 +3745,7 @@
           // board if we have one; never paint "no lists" over a transient failure.
           if(m.lists.length){toast('Couldn’t refresh lists');paintListTabs();paintListBody();return;}
           tabs.innerHTML='<span class="ltab" data-retry="1">'+(m.auth?'Sign in to see your lists':'Couldn’t load lists — tap to retry')+'</span>';
-          tabs.onclick=function(e){if(e.target.closest('[data-retry]')){tabs.onclick=null;if(m.auth&&window.__showAuthCard)window.__showAuthCard();else wireListsFull();}};
+          tabs.onclick=function(e){if(e.target.closest('[data-retry]')){tabs.onclick=null;if(m.auth)askSignIn('Sign in to see your lists');else wireListsFull();}};
           return;
         }
         if(m.someFailed)toast('Some lists didn’t load');
@@ -3721,7 +3754,7 @@
         if(_lst.sel&&!_lst.lists.some(function(l){return l.id===_lst.sel;}))_lst.sel=null;
         if(!_lst.sel&&_lst.lists.length)_lst.sel=_lst.lists[0].id;
         paintListTabs();paintListBody();
-      }).catch(function(e){if(_cur==='list'&&sessLive(s0))tabs.innerHTML='<span class="ltab lderr">'+esc(loadErr('lists',e))+'</span>';});
+      }).catch(function(e){if(_cur==='list'&&sessLive(s0))tabs.innerHTML='<span class="ltab lderr">'+errHtml('lists',e)+'</span>';});
   }
   // Pure: per-type results → the board to show. Pinned by dist/test_touch_resilience.js.
   function mergeListGroups(results,prev){
@@ -3762,8 +3795,8 @@
         var now=row.getAttribute('data-done')!=='1';
         row.classList.toggle('done',now);row.setAttribute('data-done',now?1:0);row.querySelector('.bx').innerHTML=now?CHK:'';
         apiJson('PUT',base+iid,{completed:now?1:0})
-          .catch(function(e2){row.classList.toggle('done');row.setAttribute('data-done',now?0:1);row.querySelector('.bx').innerHTML=now?'':CHK;if(String(e2&&e2.message)==='auth')toast('Sign in to change lists');});};
-    }).catch(function(e){if(_cur==='list')items.innerHTML='<div class="lderr">'+esc(loadErr('list',e))+'</div>';});
+          .catch(function(e2){row.classList.toggle('done');row.setAttribute('data-done',now?0:1);row.querySelector('.bx').innerHTML=now?'':CHK;if(String(e2&&e2.message)==='auth'){toast('Sign in to change lists');if(window.ZoeVoiceGrant&&window.ZoeVoiceGrant.live())askSignIn('Sign in to change lists');}});};
+    }).catch(function(e){if(_cur==='list')items.innerHTML='<div class="lderr">'+errHtml('list',e)+'</div>';});
   }
 
   // ---- Timers: live countdowns + cancel (server-authoritative) ----
@@ -3798,7 +3831,7 @@
       var host=document.querySelector('.tfull');
       if(host)host.onclick=function(e){var b=e.target.closest('button[data-tid]');if(!b)return;
         apiJson('POST','/api/skybridge/timers/cancel',{timer_id:b.getAttribute('data-tid')}).then(function(){if(_homeTick){clearInterval(_homeTick);_homeTick=null;}paint();renderDock();}).catch(function(){actFail('The timer didn’t stop');});};
-    }).catch(function(e){var rings=document.getElementById('tmRings');if(_cur==='timer'&&sessLive(s0)&&rings&&!rings.querySelector('.tunit'))rings.innerHTML='<div class="tsub lderr" style="width:100%;text-align:center">'+esc(loadErr('timers',e))+'</div>';});}
+    }).catch(function(e){var rings=document.getElementById('tmRings');if(_cur==='timer'&&sessLive(s0)&&rings&&!rings.querySelector('.tunit'))rings.innerHTML='<div class="tsub lderr" style="width:100%;text-align:center">'+errHtml('timers',e)+'</div>';});}
     paint();_wxTick=setInterval(function(){if(_cur==='timer')paint();},15000);
   }
 
@@ -3894,8 +3927,8 @@
       // 'auth' = the guest is not allowed (a 403); anything else is a FAILED
       // load and must not read as "sign in" (AGENTS.md: empty ≠ failed ≠ unknown).
       if(e&&e.message==='auth'){grid.innerHTML='<div class="ctsign lderr" style="padding:12px 0;cursor:pointer">Sign in to see your contacts. <span style="color:var(--accent);text-decoration:underline">Tap to sign in</span></div>';
-        var sg=grid.querySelector('.ctsign');if(sg)sg.onclick=function(){if(window.__showAuthCard)window.__showAuthCard();};}
-      else grid.innerHTML='<div class="lderr" style="padding:12px 0">'+esc(loadErr('contacts',e))+'</div>';});
+        var sg=grid.querySelector('.ctsign');if(sg)sg.onclick=function(){askSignIn('Sign in to see your contacts');};}
+      else grid.innerHTML='<div class="lderr" style="padding:12px 0">'+errHtml('contacts',e)+'</div>';});
   }
 
   // ---- Memories: what Zoe knows about the signed-in member ----
@@ -4724,7 +4757,7 @@
         },{passive:true});
         calAnchorToday();
       }
-    }).catch(function(e){if(_cur!=='calendar'||gen!==_cal.gen||!sessLive(s0))return;body.innerHTML='<div class="lderr">'+esc(loadErr('calendar',e))+'</div>';});
+    }).catch(function(e){if(_cur!=='calendar'||gen!==_cal.gen||!sessLive(s0))return;body.innerHTML='<div class="lderr">'+errHtml('calendar',e)+'</div>';});
   }
 
   // ---- Calendar event sheet (js/touch-event-detail.js) ----
@@ -4827,7 +4860,7 @@
         if(act&&act.getAttribute('data-act')==='del'&&evRepeating(e)){editEvent(e);return;}   // never a series delete from one row: open the read-only sheet
         if(act&&act.getAttribute('data-act')==='del'){estConfirm('Delete “'+(e.title||'this event')+'”?',function(){apiJson('DELETE','/api/calendar/events/'+encodeURIComponent(e.id)).then(wireDay).catch(function(){toast('Couldn’t delete');});});return;}
         editEvent(e);};
-    }).catch(function(e){if(host&&_cur==='day'&&sessLive(s0))host.innerHTML='<div class="dev"><div class="t"></div><span class="dot" style="--c:var(--cat-health)"></span><div><div class="en lderr">'+esc(loadErr('day',e))+'</div></div></div>';});
+    }).catch(function(e){if(host&&_cur==='day'&&sessLive(s0))host.innerHTML='<div class="dev"><div class="t"></div><span class="dot" style="--c:var(--cat-health)"></span><div><div class="en lderr">'+errHtml('day',e)+'</div></div></div>';});
     apiGet('/api/reminders/').then(function(d2){if(_cur!=='day'||!rems||!sessLive(s0))return;
       var rs=(d2&&d2.reminders)||[];
       if(!rs.length){rems.innerHTML='<div class="drem" style="opacity:.6"><span class="rt"></span><span>No reminders set</span></div>';return;}
@@ -4837,7 +4870,7 @@
         var act=ev.target.closest('[data-act]');
         if(act&&act.getAttribute('data-act')==='del'){estConfirm('Delete “'+(r.title||'this reminder')+'”?',function(){apiJson('DELETE','/api/reminders/'+encodeURIComponent(r.id)).then(wireDay).catch(function(){toast('Couldn’t delete');});});return;}
         editReminder(r);};
-    }).catch(function(e){if(rems&&_cur==='day'&&sessLive(s0))rems.innerHTML='<div class="drem"><span class="rt"></span><span class="lderr">'+esc(loadErr('reminders',e))+'</span></div>';});
+    }).catch(function(e){if(rems&&_cur==='day'&&sessLive(s0))rems.innerHTML='<div class="drem"><span class="rt"></span><span class="lderr">'+errHtml('reminders',e)+'</span></div>';});
     // Messages/email section stays hidden until a comms backend exists (no fake data).
   }
 
@@ -4942,6 +4975,10 @@
   // The typed "Ask Zoe" bar is a DESKTOP-BROWSER fallback only (voice needs the panel's own daemon). On the kiosk the field is never
   // built: the wall panel has no keyboard, so its page holds no text field at all - a failed voice pull says so instead.
   var cmdbar=document.getElementById('cmdbar');
+  DOMAIN_SCREEN.people='person';   // a spoken contacts request (Skybridge people) lands on Contacts, not Home
+  // "Show me my contacts": the server switches THIS page's screen in place (a reload would drop the in-memory voice grant).
+  // The frame names a screen from this short list, never a member or a row; the screen reads with the page's own credentials.
+  window.addEventListener('zoe:voice-screen',function(e){var d=e&&e.detail||{};if(d.screen==='person')show('person');});
   if(!window.__kiosk)cmdbar.innerHTML='<input id="cmdin" type="text" placeholder="Ask Zoe…" autocomplete="off"><button id="cmdgo" title="Send" aria-label="Send">➤</button>';
   var cmdin=document.getElementById('cmdin'),orb=document.getElementById('orb'),toastEl=document.getElementById('saytoast'),_toastT=null;
   function toast(t){if(!t)return;toastEl.textContent=t;toastEl.classList.remove('act');toastEl.classList.add('on');if(_toastT)clearTimeout(_toastT);_toastT=setTimeout(function(){toastEl.classList.remove('on');},6000);}
@@ -5410,7 +5447,8 @@
   var AUTH_CARD_TTL_MS=120000;   // = the server's challenge TTL (panel_auth.py)
   var PIN_SESSION_TTL_MS=3600000;   // = zoe-auth's PASSCODE session duration (core/sessions.py: 60 min)
   var _au={sel:null,code:'',wired:false,ttlT:null};
-  window.__showAuthCard=function(){var ov=document.getElementById("authov");if(ov&&!ov.classList.contains("on"))initAuthCard();};
+  // opts (optional): {reason: the lead line, preselect: a member id to pick at once so the pad is up}. No opts = as before.
+  window.__showAuthCard=function(opts){var ov=document.getElementById("authov");if(ov&&!ov.classList.contains("on"))initAuthCard(opts);};
   window.__hideAuthCard=function(){var ov=document.getElementById('authov');if(!ov||!ov.classList.contains('on'))return;
     ov.classList.remove('on');var pin=document.getElementById('auPin');if(pin)pin.classList.remove('on','err');
     _au.sel=null;_au.code='';if(_au.ttlT){clearTimeout(_au.ttlT);_au.ttlT=null;}
@@ -5418,10 +5456,10 @@
     // Back to the ambient home as a GUEST — mint a session if the refusal
     // that raised the card had dropped it.
     if(window.__kiosk&&!sid())convEnsureSession();};
-  function initAuthCard(){
-    var ov=document.getElementById('authov'),list=document.getElementById('auList'),lead=document.getElementById('auLead'),pin=document.getElementById('auPin'),dots=document.getElementById('auDots').children,pad=document.getElementById('auPad'),back=document.getElementById('auBack');
+  function initAuthCard(opts){
+    opts=opts||{};var ov=document.getElementById('authov'),list=document.getElementById('auList'),lead=document.getElementById('auLead'),pin=document.getElementById('auPin'),dots=document.getElementById('auDots').children,pad=document.getElementById('auPad'),back=document.getElementById('auBack');
     var AVC=['#7b96ff','#66d6a3','#f5b13c','#ff7a90','#9aa6bd','#5ec8f0'];
-    _au.sel=null;_au.code='';ov.classList.add('on');pin.classList.remove('on','err');lead.textContent='Pick your name';
+    _au.sel=null;_au.code='';ov.classList.add('on');pin.classList.remove('on','err');lead.textContent=opts.reason?String(opts.reason)+' · tap your name':'Pick your name';
     function rdots(){for(var i=0;i<4;i++)dots[i].classList.toggle('f',i<_au.code.length);}
     rdots();
     // A kiosk is a shared glance surface and the card must never be the only
@@ -5469,8 +5507,15 @@
     pad.innerHTML=['1','2','3','4','5','6','7','8','9','','0','⌫'].map(function(k){return k===''?'<button class="akey ghost"></button>':'<button class="akey" data-k="'+k+'">'+k+'</button>';}).join('');
     zfetch('/api/auth/profiles').then(function(r){return r.json();}).then(function(ps){
       list.innerHTML=(ps||[]).slice(0,6).map(function(p,i){return '<div class="au" data-u="'+esc(p.user_id)+'" data-n="'+esc(p.username)+'"><div class="av" style="background:'+AVC[i%AVC.length]+'">'+esc((p.avatar||p.username||'?').charAt(0).toUpperCase())+'</div><div class="nm2">'+esc(p.username)+'</div></div>';}).join('');
+      // The likely member is picked at once, so the PIN pad is up the moment the card opens (the PIN is still required).
+      var want=String(opts.preselect||'');
+      if(want&&!_au.sel)[].forEach.call(list.children,function(x){if(!_au.sel&&_au.pick&&x.getAttribute('data-u')===want)_au.pick(x);});
     }).catch(function(){lead.textContent='Sign-in unavailable';});
     if(_au.wired)return;_au.wired=true;
+    function auPickHandler(u){[].forEach.call(list.children,function(x){x.classList.toggle('sel',x===u);});
+      _au.sel={user_id:u.getAttribute('data-u'),username:u.getAttribute('data-n')};
+      lead.innerHTML='Hi <span class="n">'+esc(_au.sel.username)+'</span>';_au.code='';rdots();pin.classList.add('on');}
+    _au.pick=auPickHandler;
     if(back)back.addEventListener('click',function(e){e.stopPropagation();window.__hideAuthCard();});
     ov.addEventListener('click',function(e){if(e.target===ov&&window.__kiosk)window.__hideAuthCard();});
     // Before a name is chosen the pad is dimmed with pointer-events:none, so a
@@ -5479,10 +5524,7 @@
     // and gave up). Say what to do instead.
     var colR=ov.querySelector('.colR');
     if(colR)colR.addEventListener('click',function(){if(_au.sel)return;lead.textContent='Tap your name first';pin.classList.add('err');setTimeout(function(){pin.classList.remove('err');},450);});
-    list.addEventListener('click',function(e){var u=e.target.closest('.au');if(!u)return;
-      [].forEach.call(list.children,function(x){x.classList.toggle('sel',x===u);});
-      _au.sel={user_id:u.getAttribute('data-u'),username:u.getAttribute('data-n')};
-      lead.innerHTML='Hi <span class="n">'+esc(_au.sel.username)+'</span>';_au.code='';rdots();pin.classList.add('on');});
+    list.addEventListener('click',function(e){var u=e.target.closest('.au');if(!u)return;_au.pick(u);});
     pad.addEventListener('click',function(e){var b=e.target.closest('.akey');if(!b||b.classList.contains('ghost'))return;
       if(!_au.sel)return;
       var k=b.getAttribute('data-k');
@@ -5501,6 +5543,7 @@
               // a kiosk to guest shortly BEFORE this (sessionNeedsDowngrade).
               var pinExp=x.d.expires_at&&!isNaN(Date.parse(x.d.expires_at))?x.d.expires_at:new Date(Date.now()+PIN_SESSION_TTL_MS).toISOString();
               try{localStorage.setItem('zoe_session',JSON.stringify({session_id:x.d.session_id,user_id:x.d.user_id||sel.user_id,username:sel.username,role:x.d.role||'user',expires_at:pinExp}));}catch(e){}
+              try{localStorage.setItem('zoe_last_member',String(x.d.user_id||sel.user_id||''));}catch(e){}   // an id only: the sign-in card's likely name
               // Signing in is NOT what releases a voice turn that was held for
               // identity — answering its panel challenge is. Resolve it with the
               // same PIN (server-side that triggers the held-turn replay), then
@@ -5573,6 +5616,7 @@
 <script src="/js/touch-voice-session.js?v=vs-2"></script>
 <script src="/js/touch-review-cards.js?v=rc-2"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
-<script src="/js/touch-ui-executor.js?v=estate-12-nav-ack"></script>
+<script src="/js/touch-ui-executor.js?v=estate-13-voice-screen"></script>
+<script src="/js/touch-voice-grant.js?v=vg-1"></script>
 </body>
 </html>

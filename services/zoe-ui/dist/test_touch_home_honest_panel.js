@@ -387,7 +387,8 @@ const run = (box, code) => vm.runInContext(code, box);
   // forgets cached private answers, closes an open dialog and repaints ONLY a private open screen; the first change is always seen
   const SC_MEM = /\/\/ MEMBER-BEGIN[\s\S]*?\/\/ MEMBER-END/.exec(HOME)[0], SC_TG = /var TIMERS_MEMO_MS=[\s\S]*?\n  function timersGet\(now\)\{[\s\S]*?\n  \}/.exec(HOME)[0];
   const BOX_IDS = { home: ['hToday'], day: ['dayEvents', 'dayRems', 'dayCommsList'], calendar: ['calBody'], reminder: ['remList', 'remMeta'],
-    list: ['lstTabs', 'lstItems', 'lstCount'], person: ['ctGrid', 'ctAZ', 'ctDetail'], work: ['wkBody', 'wkMeta'], timer: ['tmRings', 'tmMore', 'alFull'], settings: ['setSecs'] };
+    list: ['lstTabs', 'lstItems', 'lstCount'], person: ['ctGrid', 'ctAZ', 'ctDetail'], work: ['wkBody', 'wkMeta'], timer: ['tmRings', 'tmMore', 'alFull'], settings: ['setSecs'],
+    memories: ['memBody'], checks: ['tcBody'] };   // voice-unlocks-screens: the Memories / Transcript check hosts are cleared too
   function scBox(text, cur, opts) {
     opts = opts || {};
     const sc = /\/\/ SESSCHECK-BEGIN[\s\S]*?\/\/ SESSCHECK-END/.exec(text);
@@ -444,7 +445,7 @@ const run = (box, code) => vm.runInContext(code, box);
   check('control: a baseline taken lazily at the first tick is seen', () =>
     assert(scChecks.firstChangeSeen(plant('var _paintFor=sessKey();', 'var _paintFor=null;').replace('function sessionCheck(){var k=sessKey();if(k===_paintFor)return;', 'function sessionCheck(){var k=sessKey();if(_paintFor===null||k===_paintFor){_paintFor=k;return;}')).length > 0));
   check('control: a session key that ignores guest sessions is seen', () =>
-    assert(scChecks.guestArrivalRepaints(plant("function sessKey(){return String(sid()||'')+(sessionMember()?'|m':'|g');}", "function sessKey(){var m=sessionMember();return m?String(m.session_id):'';}")).length > 0));
+    assert(scChecks.guestArrivalRepaints(plant("function sessKey(){return String(sid()||'')+(sessionMember()?'|m':'|g'+vgKey());}", "function sessKey(){var m=sessionMember();return m?String(m.session_id):'';}")).length > 0));
   check('the clear list names every private screen and only containers the page really has', () => {
     const m = /var PRIVATE_BOXES=(\{[\s\S]*?\});/.exec(HOME); assert(m, 'PRIVATE_BOXES missing');
     const boxes = vm.runInNewContext('(' + m[1] + ')');

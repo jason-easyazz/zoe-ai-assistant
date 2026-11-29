@@ -270,6 +270,10 @@ class _Session:
     opened_at: float
     last_verified_at: float
     generation: int
+    # The screens grant (``ZOE_VOICE_SESSION_SCREENS``, ``voice_grant.py``): minted once for an ADULT member's session, resent
+    # unchanged on renew, gone the instant this record is dropped (every close goes through ``_close``). Never persisted.
+    grant: str = ""
+    grant_generation: int = 0
 
 
 @dataclass
@@ -375,6 +379,38 @@ def active_member(panel_id: str) -> Optional[str]:
     _expire(panel_id, _clock())
     s = _SESSIONS.get(panel_id)
     return s.member_id if s else None
+
+
+def grant_for(panel_id: str, member_id: str) -> str:
+    """The screens grant of the OPEN session of ``member_id`` on ``panel_id`` (minted on first ask), or "" when that member's
+    session is not open there. The caller decides eligibility (flag on, adult) before asking."""
+    panel_id = str(panel_id or "")
+    _expire(panel_id, _clock())
+    s = _SESSIONS.get(panel_id)
+    if s is None or not member_id or s.member_id != member_id or member_id in _SENTINELS:
+        return ""
+    if not s.grant:
+        import secrets
+
+        s.grant, s.grant_generation = secrets.token_urlsafe(32), s.generation
+    return s.grant
+
+
+def member_for_grant(grant: str) -> Optional[tuple]:
+    """``(panel_id, member_id)`` of the OPEN, unexpired session holding ``grant``, else None. Read-only: it never renews the
+    session (only a verified voice turn does). Needs ``ZOE_VOICE_SESSION`` on, like every other read here."""
+    import hmac
+
+    g = str(grant or "")
+    if not g or not enabled():
+        return None
+    now = _clock()
+    for pid in list(_SESSIONS):
+        _expire(pid, now)
+        s = _SESSIONS.get(pid)
+        if s is not None and s.grant and hmac.compare_digest(s.grant, g):
+            return (pid, s.member_id)
+    return None
 
 
 def observe_turn(
@@ -525,6 +561,20 @@ async def send_to_panel(panel_id: str, event_type: str, data: dict) -> int:
         return 0
 
 
+async def _screens_grant(panel_id: str, member_id: str) -> str:
+    """The grant for an open / renewed frame: only with ``ZOE_VOICE_SESSION_SCREENS`` on and for a positively ADULT member
+    (``voice_grant.adult``). "" otherwise - flag off mints nothing and sends nothing. Never raises."""
+    try:
+        import voice_grant
+
+        if not voice_grant.enabled() or not await voice_grant.adult(member_id):
+            return ""
+        return grant_for(panel_id, member_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("voice_session screens grant unavailable: %s", exc)
+        return ""
+
+
 async def publish(events: list) -> None:
     """Tell each event's panel (``voice_session`` frames: open / renewed / closed). Never raises."""
     for ev in events or []:
@@ -535,6 +585,9 @@ async def publish(events: list) -> None:
             if data.get("state") in {"open", "renewed"}:
                 data["display_name"] = await display_name(str(data.get("member_id") or ""))
                 data["badge"] = text_for("badge_suffix", default="voice")
+                grant = await _screens_grant(str(data.get("panel_id") or ""), str(data.get("member_id") or ""))
+                if grant:
+                    data["grant"] = grant
             await send_to_panel(str(data.get("panel_id") or ""), "voice_session", data)
         except Exception as exc:  # pragma: no cover
             logger.debug("voice_session publish failed: %s", exc)

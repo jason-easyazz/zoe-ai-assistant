@@ -2013,6 +2013,45 @@ async def _broadcast_reminder_ui(
         logger.debug("voice reminder ui enqueue failed (non-fatal): %s", exc)
 
 
+async def _open_contacts_screen(panel_id: str, text: str, *, turn_key: Optional[str] = None) -> bool:
+    """"Show me my contacts" OPENS the Contacts screen (owner decision 2026-11-29; ``docs/knowledge/voice-unlocks-screens.md``).
+
+    Flag-dark with the screens grant (``ZOE_VOICE_SESSION_SCREENS``): off = nothing is sent, the turn is today's. Only for the
+    navigation phrases (``intent_router.is_contacts_navigation``); a "who is X" lookup or a list-all stays spoken. The screen is
+    switched IN PAGE by a ``voice_screen`` frame on the panel's own channel (a reload would drop the in-memory voice grant); when
+    no socket took it, a ``panel_navigate`` to ``?domain=people`` is queued instead. The frame names a screen, never a member or a
+    row: the screen reads with the page's own credentials. Returns True when something was sent. Never raises."""
+    try:
+        import intent_router as _ir_nav
+        import voice_grant as _vg_nav
+
+        if not _vg_nav.enabled() or not panel_id or _suppress_ui_broadcast(panel_id) or not _ir_nav.is_contacts_navigation(text):
+            return False
+        import voice_session as _vs_nav
+
+        if await _vs_nav.send_to_panel(panel_id, "voice_screen", {"panel_id": panel_id, "screen": "person"}):
+            return True
+        from database import get_db as _get_db
+        from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
+
+        delivery_key = turn_key or str(time.monotonic_ns())
+        async for _db in _get_db():
+            await _enqueue_ui_action(
+                _db,
+                user_id="family-admin",
+                panel_id=panel_id,
+                action_type="panel_navigate",
+                payload={"url": "/touch/home.html?domain=people", "label": "Opening contacts", "panel_id": panel_id},
+                requested_by="voice",
+                idempotency_key=f"voice_contacts_nav_{panel_id}_{delivery_key}",
+            )
+            break
+        return True
+    except Exception as exc:  # noqa: BLE001 - the spoken answer stands on its own
+        logger.debug("voice contacts screen failed (non-fatal): %s", exc)
+        return False
+
+
 async def _request_auth_ui(panel_id: str, challenge_id: str, reason: str) -> bool:
     """Request panel auth UI via both websocket broadcast and durable queue."""
     if not challenge_id:
@@ -5217,8 +5256,10 @@ async def voice_command(
                         # the shared reply path: speaks, pushes voice:responding + voice:done, saves, runs the memory passes
                         from types import SimpleNamespace as _NS
 
-                        return await _answer_from_tier(
+                        _people_out = await _answer_from_tier(
                             _NS(reply=_people_reply, ui=None, domain="people", intent="search"), intent="people_search")
+                        await _open_contacts_screen(panel_id, text, turn_key=_turn_key)   # flag-dark; navigation phrases only
+                        return _people_out
             except Exception as _people_exc:
                 logger.warning("voice/command people_search failed: %s", _people_exc)
         if _quick_intent and _quick_intent.name in _CONFIRM_INTENTS:
