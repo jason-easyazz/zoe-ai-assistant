@@ -182,14 +182,36 @@ async def test_a_refused_one_off_leaves_no_missed_log_lines_for_days_it_rolled_b
 
 
 async def test_with_the_door_off_the_missed_lines_are_logged_as_on_main(door, world, caplog, monkeypatch):
-    """Flag off = main: the held lines are emitted on every non-refused outcome. Control: make ``_held_logs`` drop on any exit."""
-    monkeypatch.setenv("ZOE_OS_ROUTINES", "off")
+    """Flag off = main, TIMING included (round 8): the ``missed`` line is logged the moment the day copy settles the earlier
+    day, mid-write, not buffered to the end of the write. A spy on the store's next read counts the lines already logged.
+    Control (in this test): the door on holds them, so the spy sees none. Negative control: make ``_held_logs`` return
+    ``_hold()`` whatever ``stamps_at`` says and the door-off leg sees no line mid-write and fails."""
     rs = world.rs
     mine = await rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=("brush teeth",))
-    _open_yesterday(world, mine["id"], RILEY)
-    with caplog.at_level(logging.INFO):
-        await rs.add_one_off(RILEY, mine["id"], world.today, "take the drill")
-    assert len([r for r in caplog.records if "event=missed" in r.getMessage()]) == 1
+    seen_mid_write: list = []
+    real_rows = rs._rows
+
+    async def spy(db, sql, params=()):
+        seen_mid_write.append(len([r for r in caplog.records if "event=missed" in r.getMessage()]))
+        return await real_rows(db, sql, params)
+
+    monkeypatch.setattr(rs, "_rows", spy)
+    for flag in ("off", "kernel"):
+        monkeypatch.setenv("ZOE_OS_ROUTINES", flag)
+        caplog.clear()
+        seen_mid_write.clear()
+        _open_yesterday(world, mine["id"], RILEY)
+        with caplog.at_level(logging.INFO):
+            await rs.add_one_off(RILEY, mine["id"], world.today, "take the drill")
+        assert len([r for r in caplog.records if "event=missed" in r.getMessage()]) == 1         # logged either way
+        if flag == "off":
+            assert 1 in seen_mid_write                                                           # main: logged mid-write
+        else:
+            assert set(seen_mid_write) == {0}                                                    # door on: held to the end
+        for table, col in (("routine_day_steps", "day_id"), ("routine_days", "routine_id")):
+            marker = f"{mine['id']}:%" if col == "day_id" else mine["id"]
+            world.db.conn.execute(f"DELETE FROM {table} WHERE {col} {'LIKE' if col == 'day_id' else '='} ?", (marker,))
+        world.db.conn.commit()
 
 
 @pytest.mark.parametrize("reason", ["adults_only", "not_owner", "unknown_person"])
