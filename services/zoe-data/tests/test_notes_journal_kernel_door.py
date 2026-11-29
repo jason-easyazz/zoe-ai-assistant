@@ -329,6 +329,30 @@ async def test_an_ask_carries_the_stamps_its_caller_took_before_it_read_the_row(
     assert edit["owner"] == BOB and edit["stamps"][BOB] == before and os_shadow.erase_stamp(BOB) > before
 
 
+@pytest.mark.asyncio
+async def test_a_forget_confirmed_while_an_accepted_offer_is_being_read_is_not_behind_its_stamp(door):
+    """Accepting an offer reads the offer row and only then makes the note. A whole-member forget of the accepting member that
+    the kernel confirms DURING that read must find the accept stamped from before it, so the kernel records nothing that names
+    them. (Review of #2697.) Control run: with ``execute_suggestion`` taking no snapshot of its own (``_execute_action`` takes
+    it, after the read) the ask carries the moved-on stamp and this fails."""
+    w = scenarios.World([])
+    before = os_shadow.erase_stamp(ANN)
+    real = w.tx.fetchrow
+
+    async def fetchrow(sql, *args):
+        row = await real(sql, *args)
+        os_shadow._forget_marks[ANN] += 1                       # the forget is confirmed while the offer read is in flight
+        return row
+
+    w.tx.fetchrow = fetchrow
+    try:
+        await w.sugg.execute_suggestion("sugg-ann", ANN)
+    finally:
+        scenarios._restore()
+    (made,) = _wait(door, "door_ask", 1)
+    assert made["verb"] == "note.create" and made["stamps"][ANN] == before and os_shadow.erase_stamp(ANN) > before
+
+
 # ---- structure --------------------------------------------------------------------------------------------------------------------
 #: door function -> what its caller must say besides ``stamps_at`` (the screen's are told who is acting, and whose a stored row is)
 NOTE_FNS = {"create_note_record": {"actor"}, "update_note_record": {"actor", "owner", "visibility"},
