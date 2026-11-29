@@ -953,25 +953,39 @@ async def test_cancel_that_works_over_the_chat_route(chat_turn):
     assert await turn("cancel that") == rs.SPOKEN["cancel_nothing"]             # nothing is left that "that" could mean
 
 
-def test_a_classifier_hit_in_streaming_chat_carries_its_conversation_too():
-    """Streaming chat can take an intent from the short-utterance classifier (Tier 0.5) when the detector missed. That intent
-    must name its conversation exactly as a detected one does, or a reminder it creates is filed under no conversation and the
-    same chat's "cancel that" cannot find it. Pins the wiring (the streaming generator is not driven here).
-    Control run: delete the ``intent.conversation = ...`` line under ``intent = _classified`` in routers/chat.py -> red."""
+def test_an_intent_the_classifier_finds_follows_the_detectors_conversation_rule():
+    """Streaming chat can take an intent from the short-utterance classifier (Tier 0.5) when the detector missed. It goes
+    through the SAME rule as a detected one (``intent_router.in_conversation``): it carries the chat's id, and an intent that
+    is not a reminder create / cancel ends the "cancel that" binding. Three turns: a reminder is set in this chat; the
+    classifier then finds a timer; "cancel that" must no longer mean the reminder (it used to delete the reminder and leave
+    the timer running). Controls (run): make ``in_conversation`` skip ``_forget_reminder_just_set`` -> the binding survives
+    the timer and the second block fails; replace the call in routers/chat.py with a bare ``intent = _classified`` -> the
+    wiring assertion fails."""
     import ast
     from pathlib import Path
 
-    tree = ast.parse((Path(__file__).parents[1] / "routers" / "chat.py").read_text("utf-8"))
-    hits = 0
-    for node in ast.walk(tree):
-        body = getattr(node, "body", None)
-        if not isinstance(body, list):
-            continue
-        for i, stmt in enumerate(body):
-            if isinstance(stmt, ast.Assign) and ast.unparse(stmt) == "intent = _classified":
-                hits += 1
-                assert any(ast.unparse(later) == "intent.conversation = str(session_id or '')" for later in body[i + 1:i + 3])
-    assert hits >= 1
+    import intent_router as ir
+
+    ir._JUST_SET_REMINDER.clear()
+    ir._note_reminder_just_set("member-a", "rem-1", "take pills", "chat-one")
+    assert ir._conversation_spoke_of_a_reminder("member-a", "chat-one")
+    made = ir.in_conversation(ir.Intent("reminder_create", {"title": "x"}), "member-a", "chat-one")
+    assert made.conversation == "chat-one" and ir._conversation_spoke_of_a_reminder("member-a", "chat-one")   # a create keeps it
+
+    ir._note_reminder_just_set("member-a", "rem-2", "walk the dog", "chat-two")
+    timer = ir.in_conversation(ir.Intent("timer_create", {"minutes": 10}), "member-a", "chat-one")
+    assert timer.conversation == "chat-one"
+    assert not ir._conversation_spoke_of_a_reminder("member-a", "chat-one")       # "that" is no longer the reminder here
+    assert ir._conversation_spoke_of_a_reminder("member-a", "chat-two")           # another chat's binding is untouched
+    assert ir.in_conversation(None, "member-a", "chat-two") is None
+    loose = ir.in_conversation(ir.Intent("timer_create", {}), "member-a", "")     # no conversation named: nothing is touched
+    assert loose.conversation == "" and ir._conversation_spoke_of_a_reminder("member-a", "chat-two")
+    ir._JUST_SET_REMINDER.clear()
+
+    tree = ast.parse((Path(__file__).parents[1] / "routers" / "chat.py").read_text("utf-8"))      # the route uses the rule
+    hits = [ast.unparse(n) for n in ast.walk(tree) if isinstance(n, ast.Assign) and "_classified" in ast.unparse(n.value)
+            and ast.unparse(n.targets[0]) == "intent"]
+    assert hits == ["intent = _in_conversation(_classified, user_id, session_id)"]
 
 
 @pytest.mark.asyncio
