@@ -169,7 +169,7 @@
             try {
                 await api('POST', '/api/memories/mine/' + encodeURIComponent(it.id) + '/forget');
                 if (row.parentNode) row.parentNode.removeChild(row);
-                await load();      // re-read the server: the forget also took earlier versions already on screen (Let go)
+                await load();      // re-read the server: an earlier version of it must leave the Let go list too
             } catch (err) {
                 if (err.status === 404) { await load(); return; }      // already gone: re-read the server, never guess
                 note.textContent = String(err.message || MSG.down);
