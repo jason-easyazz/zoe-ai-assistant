@@ -3139,8 +3139,8 @@ def _hearing_note_kwargs(text: str, payload: Optional[dict], caller: Optional[di
     follow-up / conversation window, not a member's own session) whose few words may be misheard; ``{}`` (every other turn) leaves
     the brain call's arguments exactly as they were. The flag is read FIRST: with it off nothing else runs. Never raises."""
     try:
-        if not unclear_turn.enabled() or (payload or {}).get("window"):
-            return {}
+        if not unclear_turn.enabled() or not unclear_turn.ready() or (payload or {}).get("window"):
+            return {}           # (not warmed yet: the turn goes unnoted, and nothing below runs or is imported)
         import device_confirm   # already loaded: the device confirm guard above imported it on this same turn
 
         if unclear_turn.noted(text, wake=True, panel=device_confirm.at_the_panel(caller)):
@@ -4950,6 +4950,8 @@ async def voice_command(
         _quick_intent = await _detect_async(text, effective_user, context=_ctx)
         if _quick_intent:
             _ctx.activate(_quick_intent.name, getattr(_quick_intent, "slots", {}), text)
+            if panel_id:      # this panel's voice is one conversation: "cancel that" reaches the reminder IT just made, no other's
+                _quick_intent.conversation = f"panel:{panel_id}"
         # (Removed Tier-0.5 LLM classifier.) It produced 0 hits across 7 days of
         # live logs and 0 non-None returns over 41 real missed utterances, while
         # costing a ~1.5s LLM call on every short missed utterance. The Tier-1
@@ -7059,7 +7061,7 @@ async def _take_stt_stream_text(payload: dict, raw: bytes, suffix: str) -> str |
         logger.info("STT_STREAM outcome=fallback reason=speculative finish_ms=0")
         return None
     t0 = time.monotonic()
-    reason, text = "ok", None
+    reason, text, sess = "ok", None, None
     try:
         sess = _stt_stream.take(sid) if _stt_stream.valid_stream_id(sid) else None
         n_wav = _stt_stream.wav_sample_count(raw) if suffix == ".wav" else None
@@ -7089,8 +7091,14 @@ async def _take_stt_stream_text(payload: dict, raw: bytes, suffix: str) -> str |
     except Exception as exc:
         reason = f"error:{exc.__class__.__name__}"
         text = None
-    logger.info("STT_STREAM outcome=%s reason=%s finish_ms=%d", "hit" if text else "fallback", reason,
-                int((time.monotonic() - t0) * 1000))
+    # passes / max_pass_ms / leftover_ms / force / force_ms: SttStreamSession.log_fields (numbers and slugs, never text)
+    fields = ""
+    try:
+        fields = " " + sess.log_fields() if sess is not None and hasattr(sess, "log_fields") else ""
+    except Exception:  # noqa: BLE001 - instrumentation never touches the turn
+        fields = ""
+    logger.info("STT_STREAM outcome=%s reason=%s finish_ms=%d%s", "hit" if text else "fallback", reason,
+                int((time.monotonic() - t0) * 1000), fields)
     return text
 
 
@@ -7333,7 +7341,16 @@ async def _prewarm_stt_on_wake() -> None:
             # Serialized against real transcriptions so the warmup can't race a command.
             buf = _np.random.default_rng(0).standard_normal(16000).astype(_np.float32) * 0.003
             with _moonshine_infer_lock:
+                # Moonshine's end-of-speech detector (Silero) is ONE process-global state shared with the under-speech
+                # stream. A wake stream already open is warming the model itself, and decoding noise through that
+                # detector mid-stream would shift where its lines split - so skip. Otherwise reset the detector after
+                # the noise, so a stream opened next starts clean even if it could not take the lock for its own reset.
+                if _stt_stream.any_open():
+                    logger.debug("voice/wake STT prewarm skipped: an under-speech stream is open")
+                    return
                 tr.transcribe_without_streaming(buf, 16000)
+                if env_bool("ZOE_MOONSHINE_VAD_RESET", default=True):
+                    reset_silero_state(transcriber_lib(tr), path="prewarm")
 
         await loop.run_in_executor(None, _warm)
     except Exception as exc:
@@ -7359,6 +7376,16 @@ async def voice_wake(payload: dict, caller: dict = Depends(_require_voice_auth))
         ack_variant = {"audio_path": ""}
 
     logger.info("voice/wake panel=%s", panel_id)
+
+    # A person is about to speak: no background brain call starts for a short grace (brain_gate, ZOE_BRAIN_GATE; off = a
+    # timestamp nothing reads).
+    try:
+        import brain_gate
+
+        if brain_gate.enabled():   # flag off: nothing is noted, so the wake path is main's
+            brain_gate.note_wake()
+    except Exception as exc:  # noqa: BLE001 - never affects the wake path
+        logger.debug("voice/wake brain gate note failed (non-fatal): %s", exc)
 
     # Broadcast voice state so the touch UI orb shows the listening state.
     try:

@@ -580,7 +580,7 @@ generalized lesson is a **result artifact + a checker**, mirroring the router se
 
 The replay is warm, so it cannot see a first reply that re-prefills its whole prompt (6 s vs ~1.2 s; shipped three
 times when the wake warm stopped matching the real first turn). After the replay the probe runs
-`scripts/perf/measure_cold_first_turn.py` in the service interpreter: evict the single slot with an unrelated request,
+`scripts/perf/measure_cold_first_turn.py` in the service interpreter: first load, untimed, the modules the turn can reach that the long-running live service provably holds already (`preimport`: reach is read from the turn modules' imports at any depth, held is the top-level import closure of `main`; a module a turn imports for the first time itself is a real first-turn cost and stays inside the timer. Without this the fresh child paid, inside its one timed turn, imports no household turn pays, and a new top-level import of the web framework in such a module moved the cold figure by about 250 ms), then evict the single slot with an unrelated request,
 wait a fixed 47 s (`--cold-wait-s`; deliberately NOT `quiet_s()+2` - the child never takes the guard, so the wait only simulates a conversational pause, and tracking the 180 s quiet window would make every gate run 3 minutes longer), call `zoe_flue_client.warm_kv_prefix(likely)` (the panel's wake
 prewarm; `likely` is read from the persisted speaker memo as a restarted process would - in-process memos emptied, only
 `warm_speaker`'s file left - never passed in from `--user`, so a memo that does not survive a restart errors the stage), then send ONE replay-isolated, `probe`-class first turn. The run **fails** when `cache_n/(cache_n+prompt_n)`
@@ -2225,6 +2225,8 @@ confabulated task or a feelings probe ("What's making you feel that way right no
 that, could you say that again?" (three of them offering a light / timer / music reading); "tell a joke" was byte-identical,
 "sing a song" and a two-word tired line were still answered as what they are. The A/B ran without the member's card (no database
 pool in the lab process), so the live proof with the card present is an owner step after deploy.
+
+**Warm-up.** Lexicons and modules are preloaded at start-up in a thread (`main._schedule_unclear_turn_warm` -> `unclear_turn.warm`). Until `warm()` has finished successfully the check declines every turn (`unclear_turn.ready()`), so a turn that arrives first is simply not noted and nothing loads on the event loop.
 
 **Metric line** `UNCLEAR_TURN noted len=N utt=<hash>` (never the words). Kill switch: `ZOE_UNCLEAR_TURN_NOTE=0` (the wire is then
 byte-identical, pinned). Only the Flue lane reads the argument; a failover hop to another lane answers as before. Pinned by

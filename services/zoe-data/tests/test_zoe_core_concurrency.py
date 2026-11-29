@@ -128,3 +128,62 @@ def test_semaphore_bounds_concurrency(monkeypatch):
     # Never more than the cap ran at once, and all 8 still completed.
     assert state["max"] <= 2, f"observed {state['max']} concurrent (cap 2)"
     assert len(workers) == 8
+
+
+# ── never repeat a write (turn_writes) ───────────────────────────────────────
+# Negative control run while writing these: deleting the ``turn_writes.written_since(...)`` check in run_zoe_core makes
+# test_empty_reply_after_a_write_is_not_retried and test_failure_after_a_write_is_not_retried fail (w.calls == 2), while
+# test_a_read_tool_call_still_gets_the_retry stays green (the retry for a turn that changed nothing is unchanged).
+
+
+def _dispatching(intent):
+    import turn_writes
+
+    async def _hook():
+        turn_writes.note_write("u-write", intent)  # what /api/system/intent-dispatch does when the tool runs
+
+    return _hook
+
+
+@pytest.fixture
+def _marker():
+    import turn_writes
+
+    turn_writes._counts.clear()
+    yield
+    turn_writes._counts.clear()
+
+
+def test_empty_reply_after_a_write_is_not_retried(monkeypatch, _marker):
+    """An empty reply after a tool call that added an item is normal: a second attempt could add it twice."""
+    w = _FakeWorker(["empty", "Added again."], on_stream=_dispatching("list_add"))
+    _patch_single_worker(monkeypatch, w)
+    assert _run(zc.run_zoe_core("add oats", "s1", "u-write")) == ""
+    assert w.calls == 1 and w.resets == 0
+
+
+def test_failure_after_a_write_is_not_retried(monkeypatch, _marker):
+    """The failure is what happened: it is re-raised (the caller's fallback applies), the write is not run again."""
+    w = _FakeWorker(["raise", "Added again."], on_stream=_dispatching("reminder_create"))
+    _patch_single_worker(monkeypatch, w)
+    with pytest.raises(RuntimeError):
+        _run(zc.run_zoe_core("remind me", "s1", "u-write"))
+    assert w.calls == 1
+
+
+def test_a_read_tool_call_still_gets_the_retry(monkeypatch, _marker):
+    w = _FakeWorker(["empty", "Sunny."], on_stream=_dispatching("weather"))
+    _patch_single_worker(monkeypatch, w)
+    assert _run(zc.run_zoe_core("weather?", "s1", "u-write")) == "Sunny."
+    assert w.calls == 2
+
+
+def test_another_users_write_does_not_block_this_users_retry(monkeypatch, _marker):
+    import turn_writes
+
+    async def _other():
+        turn_writes.note_write("u-someone-else", "list_add")
+
+    w = _FakeWorker(["empty", "Bread added."], on_stream=_other)
+    _patch_single_worker(monkeypatch, w)
+    assert _run(zc.run_zoe_core("add bread", "s1", "u-write")) == "Bread added."

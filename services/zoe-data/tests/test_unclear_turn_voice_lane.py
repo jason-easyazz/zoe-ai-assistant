@@ -21,6 +21,9 @@ def _rig(user: str, *, flag: str = "1", panel: bool = True) -> tuple[Rig, MiniPa
     rig.route_as("chat", None, conf=0.4)                 # the live guess for a garble: chat, not sure
     if panel:
         mp.setattr(device_confirm, "at_the_panel", lambda _caller: True)   # the rig is a session caller; the note is the panel's
+    import unclear_turn
+
+    mp.setattr(unclear_turn, "_READY", True)             # the service has warmed the check (it declines every turn until then)
     device_confirm.reset()
     return rig, mp
 

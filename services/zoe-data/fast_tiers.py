@@ -195,6 +195,7 @@ _INTENT_UNGATED: dict[str, str] = {
     "pending_offer_accept": "reply to a pending offer (context follow-up)",
     "pending_offer_dismiss": "reply to a pending offer (context follow-up)",
     "people_same_person_reply": "reply to a same-person question (context follow-up)",
+    "reminder_cancel": "\"cancel that\" about the reminder this conversation just made (context follow-up)",
     # operator / system / engineering commands: explicit command syntax, no router class
     "status_check": "system command",
     "extend_capability": "system command",
@@ -985,12 +986,28 @@ def _calc_tier(text: str, user_id: str, session_id: str):
         return None
 
 
+def _that_has_moved_on(user_id: str, session_id: str, res) -> None:
+    """A tier answered this turn, so the caller never reaches ``intent_router.detect_and_extract_intent``, which is where a
+    turn about something else ends the reminder "cancel that" binding. End it here by the same rule: a later "cancel that" in
+    this conversation must not delete a reminder set before this turn. (A tier that itself set or cancelled a reminder keeps
+    it.) Never raises; ``intent_router`` is only looked up, never imported (not loaded = no binding exists)."""
+    try:
+        import sys
+
+        router = sys.modules.get("intent_router")
+        if router is not None and session_id and getattr(res, "intent", "") not in ("reminder_create", "reminder_cancel"):
+            router._forget_reminder_just_set(user_id, "", str(session_id))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @_functools.wraps(_resolve_core)
 async def resolve(text: str, user_id: str, session_id: str, **kwargs):  # noqa: F811 - the documented wrapper
     if not _WARM:
         await asyncio.to_thread(warm)  # cold: the tiers' first imports run off the loop (A6 step 2)
     res = await _resolve_tiers(text, user_id, session_id, **kwargs)
     if res is not None:
+        _that_has_moved_on(user_id, session_id, res)
         try:  # failure capture (ZOE_STRUGGLE_OUTCOMES, default off): WHICH tier answered - one deque append, never raises
             import struggle_detector as _sd
 
