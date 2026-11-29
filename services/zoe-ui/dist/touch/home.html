@@ -5372,6 +5372,7 @@
     zfetch('/api/panel/notifications/open',{method:'POST',headers:{'Content-Type':'application/json','X-Session-ID':sid()},credentials:'include',body:JSON.stringify({panel_id:_panelDevId()})},8000)
       .then(function(r){return r.ok?r.json():null;})
       .then(function(d){orb.classList.remove('busy');_orbBusy=false;
+        if(more&&!listOpen())return;   // the list was closed while the next rows were on their way: it stays closed
         if(!sessLive(s0))return;
         if(d&&d.card_token&&d.items&&d.items.length){window.dispatchEvent(new CustomEvent('zoe:voice-card',{detail:d}));
           // DRAWN, not just sent: the card is refused when it is one member's and another member's voice session is open. Then the

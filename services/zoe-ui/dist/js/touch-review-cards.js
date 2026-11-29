@@ -181,10 +181,13 @@
                     if (!r.ok) return refused(r);
                     rows.filter(clearable).forEach(function (row) { if (row.parentNode) row.parentNode.removeChild(row); });
                     rows = rows.filter(function (row) { return !clearable(row); });
+                    // Rows beyond the shown ones that a tap may not clear (an ask only a voice answers) are still waiting: ask for them.
+                    var hadMore = !!moreEl;
                     if (moreEl && moreEl.parentNode) { moreEl.parentNode.removeChild(moreEl); moreEl = null; }
                     if (allBtn && allBtn.parentNode) { allBtn.parentNode.removeChild(allBtn); allBtn = null; }
                     say(rows.length ? 'Cleared.' : 'All cleared.');
                     emit('zoe:card-acted', { kind: String(d.kind || '') });
+                    if (hadMore) emit('zoe:card-more', { kind: String(d.kind || '') });
                 })
                 .catch(function () { clearTimeout(timer); if (allBtn) allBtn.removeAttribute('disabled'); say(FAILED); });
         }

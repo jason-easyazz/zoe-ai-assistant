@@ -293,6 +293,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     assert(txt.includes('Some are private') && txt.includes('Cleared.'), 'the locked row is not cleared by a tap');
     assert.strictEqual(s.btn('clear_all'), undefined, 'nothing left to clear: the button goes');
     assert.strictEqual(acted(s), 2);
+    assert.deepStrictEqual(s.emitted.filter((e) => e.type === 'zoe:card-more').map((e) => e.detail.kind), ['notifications'], 'more were waiting: Clear all asks for what it could not clear');
   }
   async function lastRowAsksForMore(src) {              // every shown clearable row cleared one by one, more waiting: the card asks for them
     const s = boot(() => ({ status: 200, json: { ok: true } }), src);
@@ -328,6 +329,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   await red(listClears, { rc: plant(rcSrc, "rows.filter(clearable).forEach(function (row) { if (row.parentNode) row.parentNode.removeChild(row); });", '') }, 'clear all that leaves the rows');
   await red(listClears, { rc: plant(rcSrc, "if (j && j.note) say(j.note);\n                        emit('zoe:card-acted'", "if (j && j.note) say(j.note);\n                        (function () {})('zoe:card-acted'") }, 'a cleared row that leaves the dot lit');
   await red(listRefusal, { rc: plant(rcSrc, 'if (!r.ok) return refused(r);\n                    rows.filter(clearable)', 'rows.filter(clearable)') }, 'rows removed before the yes');
+  await red(listClears, { rc: plant(rcSrc, "if (hadMore) emit('zoe:card-more'", "if (false) emit('zoe:card-more'") }, 'a Clear all that never reloads the rows it left');
   await red(lastRowAsksForMore, { rc: plant(rcSrc, "if (moreEl && !rows.some(clearable)) emit('zoe:card-more'", "if (false) emit('zoe:card-more'") }, 'an exhausted list that never asks for more');
 
   // "Not now" on a wearer ask clears its ONE shared notification: the server names every row of the ask (`gone`), and the card drops them all
@@ -496,12 +498,17 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     const e = orbBoot(html, { notify_any: true, notify_touch: true }, { status: 200, json: { empty: true } }, () => true);
     await flush(); await flush(); e.emit('zoe:card-more', { kind: 'notifications' }); await flush(); await flush(); await flush();
     assert(opens(e).length === 1 && e.log.voice.length === 0, 'nothing more after all: still no mic');
+    let shown = true;                                  // Close is tapped while the next rows are on their way
+    const c = orbBoot(html, { notify_any: true, notify_touch: true }, FRAME, () => shown);
+    await flush(); await flush(); c.emit('zoe:card-more', { kind: 'notifications' }); shown = false; await flush(); await flush(); await flush();
+    assert(opens(c).length === 1 && c.log.cards.length === 0 && c.log.voice.length === 0, 'a list closed meanwhile is not re-opened');
     const off = orbBoot(html, { notify_any: true }, FRAME, () => true);
     await flush(); await flush(); off.emit('zoe:card-more', { kind: 'notifications' }); await flush();
     assert.strictEqual(opens(off).length, 0, 'flag off: nothing is fetched');
   }
   for (const fn of [aRejectedCardOpensTheMic, moreRowsAreFetched]) await fn(homeHtml);
   await red(aRejectedCardOpensTheMic, plant(homeHtml, "if(listOpen()){_touchEl=document.getElementById('zvs-card');return;}\n          if(!more)listen(true);return;}", "_touchEl=document.getElementById('zvs-card');return;}"), 'a press that does nothing');
+  await red(moreRowsAreFetched, plant(homeHtml, "if(more&&!listOpen())return;", ""), 'a closed list that re-opens');
   await red(moreRowsAreFetched, plant(homeHtml, "==='notifications')orbList('',true);", "==='notifications'){}"), 'an "And N more" that is a dead end');
   await red(moreRowsAreFetched, plant(homeHtml, "if(_listOn&&listOpen()&&String((e&&e.detail&&e.detail.kind)", "if(listOpen()&&String((e&&e.detail&&e.detail.kind)"), 'a flag-off page that fetches');
   for (const fn of [pressShowsTheList, pressFallsBack, listEventsReachTheEstate, flagOffIsTheOldPress, selectorItemAndNotesPullsAloud, checksNeedAMemberSession]) await fn(homeHtml);
