@@ -28,6 +28,7 @@ import untrusted_content
 import user_erase_gate as _erase_gate
 import voice_phrases
 from intent_router import detect_intent, detect_and_extract_intent, execute_intent, Intent
+from intent_router import in_conversation as _in_conversation
 from browser_broker import create_default_browser_broker
 from conversation_context import ConversationContext as _CC
 
@@ -1760,7 +1761,9 @@ async def chat_stream_generator(
                 )
                 _classified = await _classify(message_for_processing, context=_chat_ctx, timeout=2.0)
                 if _classified and _classified.confidence >= CONFIDENCE_EXECUTE_THRESHOLD:
-                    intent = _classified
+                    # the detector's own rule for an intent found in a conversation (intent_router.in_conversation): it carries
+                    # this chat's id, so a reminder it makes is filed under THIS chat, and any other intent ends "cancel that"
+                    intent = _in_conversation(_classified, user_id, session_id)
                     _chat_ctx.activate(intent.name, getattr(intent, "slots", {}), message_for_processing)
                     _bounded_lru_set(_CHAT_CONTEXTS, session_id, _chat_ctx, max_size=_MAX_CHAT_CONTEXT_SESSIONS)
                     logger.info("Tier 0.5 hit: %s confidence=%.2f", intent.name, intent.confidence)
