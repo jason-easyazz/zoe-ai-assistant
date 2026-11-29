@@ -127,6 +127,9 @@
             state.display_name = String(d.display_name || '');
             state.badge = String(d.badge || 'voice');
             if (cardEl && cardEl.getAttribute('data-private') === '0') clearCard();
+            // A private card is bound to the member it was made for. One that landed before ANY session was open (so the
+            // member-change check above never ran) goes at once when a session opens for someone else.
+            if (cardEl && cardEl.getAttribute('data-private') === '1' && cardEl.getAttribute('data-member') !== state.member_id) clearCard();
             // A private card that landed a moment BEFORE this open frame was given the longer no-session lifetime: now that its
             // session is open it gets the session lifetime, counted from here. Only on the OPEN itself: a renew never extends a card.
             if (!wasOpen && cardEl && cardEl.getAttribute('data-private') === '1') {

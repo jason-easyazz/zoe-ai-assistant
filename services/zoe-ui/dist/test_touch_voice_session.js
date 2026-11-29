@@ -208,6 +208,12 @@ function bootVs() {
   s.fire('zoe:voice-card', { panel_id: P, member_id: 'casey', kind: 'reminders', private: true, title: 'c', items: [{ text: 'Dentist' }] });
   s.fire('zoe:voice-session', { panel_id: P, state: 'closed', member_id: 'casey', reason: 'timeout' });
   assert.strictEqual(s.byId('zvs-card'), null);
+  // An early private card for ONE member, then a session opens for ANOTHER: the card is gone at once (never 45 s of A's rows for B).
+  s.fire('zoe:voice-card', { panel_id: P, member_id: 'casey', kind: 'reminders', private: true, title: 'c', items: [{ text: 'Dentist' }] });
+  assert(s.byId('zvs-card'), 'the early card shows');
+  s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'robin', display_name: 'Robin' });
+  assert.strictEqual(s.byId('zvs-card'), null, 'an early card for one member closes when another member\'s session opens');
+  s.fire('zoe:voice-session', { panel_id: P, state: 'closed', member_id: 'robin', reason: 'timeout' });
   // A locked card is cleared when the member's session opens.
   s.fire('zoe:voice-card', { panel_id: P, kind: 'locked', private: false, title: 't', body: 'b' });
   s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'casey', display_name: 'Casey' });
