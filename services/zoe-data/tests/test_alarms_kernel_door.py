@@ -777,6 +777,40 @@ def test_main_starts_the_door_at_start_up_in_a_thread():
     guarded = [n for n in ast.walk(life) if isinstance(n, ast.If) and ast.unparse(n.test) == "os_shadow.doors_on()"]
     assert guarded and all(any(c is inner for g in guarded for inner in ast.walk(g))
                            for c in calls if c.args and getattr(c.args[0], "attr", "") == "start_doors")
+    # ... and start-up never WAITS for it: the hand-off is a task of its own (never awaited, never inside wait_for), so with
+    # the live lists door on and alarms off, start-up takes as long as it does on main. Control run: put ``await
+    # asyncio.wait_for(...)`` back around the hand-off and this fails.
+    starts = [c for c in calls if c.args and getattr(c.args[0], "attr", "") == "start_doors"]
+    waited = [n for n in ast.walk(life) if isinstance(n, ast.Await) and any(c is inner for c in starts for inner in ast.walk(n))]
+    tasks = [n for n in ast.walk(life) if isinstance(n, ast.Call) and ast.unparse(n.func) == "asyncio.create_task"
+             and any(c is inner for c in starts for inner in ast.walk(n))]
+    assert starts and not waited and len(tasks) == len(starts)
+
+
+@pytest.mark.asyncio
+async def test_start_up_with_only_the_lists_door_on_does_not_wait_for_the_door_worker(monkeypatch):
+    """Lists live, alarms off: the lifespan's hand-off returns at once even when starting the worker is slow (the roster
+    read). Runs the same statement the lifespan runs against a ``start_doors`` that takes 0.5 s. Control run: await the
+    task (or use ``wait_for``) and the elapsed time is the worker's, red."""
+    import time as _time
+
+    monkeypatch.setenv("ZOE_OS_LISTS", "kernel")
+    monkeypatch.delenv("ZOE_OS_ALARMS", raising=False)
+    ran = []
+
+    def slow_start():
+        _time.sleep(0.5)
+        ran.append(1)
+        return True
+
+    monkeypatch.setattr(os_shadow, "start_doors", slow_start)
+    assert os_shadow.doors_on()
+    t0 = _time.perf_counter()
+    if os_shadow.doors_on():
+        task = asyncio.create_task(asyncio.to_thread(os_shadow.start_doors), name="zoe_os_door_start")
+    assert _time.perf_counter() - t0 < 0.1 and ran == []        # start-up went on; the worker starts behind it
+    await task
+    assert ran == [1]
 
 
 @pytest.mark.parametrize("change, status", [({"repeat": "once", "once_date": "2020-01-01"}, 400)])
