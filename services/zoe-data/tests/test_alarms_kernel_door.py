@@ -427,6 +427,57 @@ async def test_a_yes_to_an_anticipation_offer_holds_the_alarms_report_until_its_
     assert isinstance(anticipation._alarm_reports_held(), type(kernel_door.reports_after()))     # alarms on: the held block
 
 
+@pytest.mark.asyncio
+async def test_an_edit_that_lands_between_the_two_halves_of_a_ringing_edit_is_never_overwritten(door, monkeypatch):
+    """The split edit of a ringing alarm awaits between its silencing write and the rest. Another request's edit that commits in
+    that gap is kept: the first edit's second half is main's 409, not a write over it. (Review of #2689.) Control run: with the
+    ``fresh["updated_at"] != now`` check removed from ``alarms.update_alarm`` the first edit's label replaces the second's."""
+    from fastapi import HTTPException
+
+    w = _world()
+    a = await _create(w, repeat="daily")
+    await _ring(w)
+    real, state = w.alarms._emit, {"done": False}
+
+    async def emit(*args, **kw):
+        if not state["done"]:                 # the silencing half's broadcast: another request edits the alarm right here
+            state["done"] = True
+            w.clock["now"] += 5
+            async with w.db() as other:
+                await w.rest.update_alarm(a["id"], {"label": "second"}, None, user=_member(ANN), db=other)
+        return await real(*args, **kw)
+
+    monkeypatch.setattr(w.alarms, "_emit", emit)
+    async with w.db() as db:
+        with pytest.raises(HTTPException) as exc:
+            await w.rest.update_alarm(a["id"], {"label": WORD}, None, user=_member(ANN), db=db)
+    row = (await w.rows())["alarms"][0]
+    assert exc.value.status_code == 409 and state["done"]
+    assert row[scenarios_col("label")] == "second" and row[scenarios_col("state")] == "idle"
+
+
+@pytest.mark.asyncio
+async def test_the_second_half_of_a_ringing_edit_is_stamped_later_than_the_first(door, monkeypatch):
+    """``updated_at`` only moves forward: the rest of the edit is stamped after the silencing write, so a third request that read
+    the silenced row cannot pass its own version check once the rest has landed. Control run: the second half reusing ``now``
+    -> both halves carry one stamp."""
+    w = _world()
+    a = await _create(w, repeat="daily")
+    await _ring(w)
+    stamps = []
+    real = w.alarms._emit
+
+    async def emit(*args, **kw):
+        stamps.append((await w.rows())["alarms"][0][scenarios_col("updated_at")])
+        return await real(*args, **kw)
+
+    monkeypatch.setattr(w.alarms, "_emit", emit)
+    async with w.db() as db:
+        await w.rest.update_alarm(a["id"], {"label": WORD}, None, user=_member(ANN), db=db)
+    assert len(stamps) == 2 and stamps[1] > stamps[0]
+    assert (await w.rows())["alarms"][0][scenarios_col("label")] == WORD
+
+
 def scenarios_col(name: str) -> int:
     return alarms.COLS.index(name)
 
