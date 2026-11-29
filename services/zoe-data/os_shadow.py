@@ -1184,13 +1184,25 @@ class _Area(NamedTuple):
 REMINDERS_FLAG = "ZOE_OS_REMINDERS"
 REMINDER_DOOR_VERBS = ("reminder.create", "reminder.edit", "reminder.done", "reminder.snooze", "reminder.delete")
 REMINDER_SHADOW_VERBS = frozenset({"reminder_create"})
+#: The alarms and timers areas (``labs/zoe-os/zoe_os/alarm_door.py``; the service doors are ``alarms._gate`` / ``_note`` and
+#: ``skybridge_service._TimerStore._note``). ONE flag for both. Ids only: never a label, a time or a sound.
+ALARMS_FLAG = "ZOE_OS_ALARMS"
+ALARM_DOOR_VERBS = ("alarm.create", "alarm.edit", "alarm.delete", "alarm.snooze", "alarm.stop")
+TIMER_DOOR_VERBS = ("timer.create", "timer.edit", "timer.cancel", "timer.stop")
+ALARM_SHADOW_VERBS = frozenset({"alarm_create"})
 AREAS = {"lists": _Area(LISTS_FLAG, LISTS_ASK_MS_FLAG, DOOR_VERBS, LIST_SHADOW_VERBS, "list_ask", "list_report", "list", "items", False),
          "reminders": _Area(REMINDERS_FLAG, None, REMINDER_DOOR_VERBS, REMINDER_SHADOW_VERBS, "door_ask", "door_report", "target",
-                            None, True)}
+                            None, True),
+         "alarms": _Area(ALARMS_FLAG, None, ALARM_DOOR_VERBS, ALARM_SHADOW_VERBS, "door_ask", "door_report", "target", None, True),
+         "timers": _Area(ALARMS_FLAG, None, TIMER_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True)}
 ASK_DEADLINE_S = 0.150            # the whole KERNEL ask (door start-up and queue wait included), not the door's own list lookup in
 #                                  the database; past it the change proceeds ``not_checked`` (ZOE_OS_LISTS_ASK_MS)
 DOOR_QUEUE_MAX = 256
 ALLOW, REFUSE, NOT_CHECKED = "allow", "refuse", "not_checked"
+#: a change that was made FIRST and told to the kernel afterwards (``record_door``: silencing a ringing alarm, every timer change):
+#: ``recorded`` = the kernel's table allows it and it is on the record; ``objected`` = the table says no. The change stands
+#: either way: nothing here can hold it up or undo it.
+RECORDED, OBJECTED = "recorded", "objected"
 #: every reason an ask can end in (closed: the log line carries nothing else). The kernel's own refusal codes first.
 DOOR_REFUSALS = ("unknown_person", "not_owner", "adults_only", "not_in_manifest", "forgotten")
 DOOR_REASONS = ("-", *DOOR_REFUSALS, "other", "timeout", "unavailable", "circuit", "not_provisioned", "no_credential", "protocol",
@@ -1252,7 +1264,7 @@ def _door_log(verb: str, decision: str, reason: str, ask_ms: float, area: str = 
     """ONE line per decided change; closed codes and a number only."""
     area = area if area in AREAS else "unknown"
     verb = verb if area in AREAS and verb in AREAS[area].verbs else "unknown"
-    decision = decision if decision in (ALLOW, REFUSE, NOT_CHECKED) else NOT_CHECKED
+    decision = decision if decision in (ALLOW, REFUSE, NOT_CHECKED, RECORDED, OBJECTED) else NOT_CHECKED
     reason = (reason or "-") if (reason or "-") in DOOR_REASONS else "other"
     ask_ms = float(ask_ms)
     logger.info("ZOE_OS_ACT area=%s verb=%s decision=%s reason=%s ask_ms=%.1f", area, verb, decision, reason, ask_ms)
@@ -1316,17 +1328,24 @@ def _door_call(kernel: "_Kernel", verb: str, user_id: str, args: dict, until: fl
         if (exc.reason or "").strip() == KERNEL_ERASED:      # made before a forget of a member it names: nothing was recorded
             return NOT_CHECKED, "erased", None
         return REFUSE, _refusal_code(exc.reason), None
-    except (socket.timeout, TimeoutError):
-        return NOT_CHECKED, "timeout", None
-    except KernelUnavailable as exc:
+    except Exception as exc:  # noqa: BLE001 - the door thread never dies and never raises into a turn
+        return NOT_CHECKED, _door_fault(exc), None
+
+
+def _door_fault(exc: BaseException) -> str:
+    """The closed reason code for a kernel call that did not answer (an ask, or the report of a told change): never its text."""
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, KernelRefused):
+        return "erased" if (exc.reason or "").strip() == KERNEL_ERASED else _refusal_code(exc.reason)
+    if isinstance(exc, KernelUnavailable):
         reason = str(exc)[:24].replace(" ", "_")
-        return NOT_CHECKED, reason if reason in DOOR_REASONS else "unavailable", None
-    except KernelProtocol:
-        return NOT_CHECKED, "protocol", None
-    except OSError as exc:
-        return NOT_CHECKED, "timeout" if isinstance(exc, socket.timeout) else "unavailable", None
-    except Exception:  # noqa: BLE001 - the door thread never dies and never raises into a turn
-        return NOT_CHECKED, "worker", None
+        return reason if reason in DOOR_REASONS else "unavailable"
+    if isinstance(exc, KernelProtocol):
+        return "protocol"
+    if isinstance(exc, OSError):
+        return "unavailable"
+    return "worker"
 
 
 def _door_run() -> None:
@@ -1344,6 +1363,20 @@ def _door_run() -> None:
                 out = _door_ask(kernel, verb, user_id, args, until, op)
                 if not fut.done():
                     fut.set_result(out)
+            elif job[0] == "record":      # a change already made: asked and, when the table allows it, closed ``done`` at once
+                _, verb, user_id, args, area, queued = job
+                spec = AREAS[area]
+                decision, reason, ask = _door_ask(kernel, verb, user_id, args, time.monotonic() + OP_TIMEOUT_S, spec.ask_op)
+                if decision == ALLOW:
+                    try:
+                        kernel.call(SKILL_BRAIN, spec.report_op, time.monotonic() + OP_TIMEOUT_S, ask=ask, outcome="done",
+                                    **({"stamps": args["stamps"]} if args.get("stamps") else {}))
+                    except Exception as exc:  # noqa: BLE001 - the ask was accepted but its ``done`` did not land: the change is
+                        # NOT recorded as far as this process knows. It still gets its ONE line and its count (the counters are
+                        # the area's switch-on evidence), as ``not_checked`` with why.
+                        decision, reason = NOT_CHECKED, _door_fault(exc)
+                _door_log(verb, {ALLOW: RECORDED, REFUSE: OBJECTED}.get(decision, NOT_CHECKED), reason,
+                          (time.perf_counter() - queued) * 1000, area)
             else:                     # a report: best effort, bounded; an ask left open is "uncertain" at the kernel's next start.
                 # It carries the ASK's stamps: after a forget of a member it names the kernel refuses it and writes nothing.
                 kernel.call(SKILL_BRAIN, job[4], time.monotonic() + OP_TIMEOUT_S, ask=job[1], outcome=job[2],
@@ -1390,6 +1423,102 @@ async def ask_door(area: str, verb: str, user_id: str, *, panel: bool = False, t
                       turn_id=turn_id, stamps_at=stamps_at)
 
 
+def _ask_args(spec: "_Area", area: str, uid: str, panel: bool, target, parts, owner, household: bool, turn_id, stamps_at) -> tuple:
+    """What one ask carries, and the erase stamp of every member it names (read NOW, or as of ``stamps_at``). Ids only."""
+    args: dict = {"visibility": "household" if household else "private"}
+    if spec.named:
+        args["area"] = area
+    if panel:
+        args["via"] = "panel"
+    for key, value in ((spec.target, target), ("owner", owner), ("turn", turn_id)):
+        if value:
+            args[key] = str(value)
+    ids = [str(i) for i in parts if i][:16] if spec.parts else []
+    if ids:
+        args[spec.parts] = ids
+    stamps = {m: erase_stamp(m, stamps_at) for m in ("" if panel else uid, str(owner or "")) if m}
+    if stamps:
+        args["stamps"] = stamps
+    return args, stamps
+
+
+def start_doors() -> bool:
+    """Service start-up only (main's lifespan, in a thread; never a turn): start the door's worker if ANY area's door is on, so
+    that ``record_door`` (silencing a ringing alarm, a timer change) never has a thread to start. With every door off nothing is
+    started (as on main, where no door asks and no door thread exists). Never raises. True if a door worker is running after.
+    A start that FAILS with a door on is never silent: the exception's class name (or the False) is logged here, because nothing awaits the
+    start-up task and told-afterwards changes are dropped until the worker is back."""
+    try:
+        if not doors_on():
+            return False
+        if _ensure_door():
+            return True
+        logger.error("ZOE_OS door worker did NOT start at start-up (a door flag is on): told-afterwards changes are dropped "
+                     "until the next asked change starts it")
+        return False
+    except Exception as exc:  # noqa: BLE001 - start-up must never fail on the door; the next asked change starts it, off the loop
+        logger.error("ZOE_OS door worker failed to start at start-up (a door flag is on) code=%s: told-afterwards changes are "
+                     "dropped until the next asked change starts it", type(exc).__name__)   # the class name only: no text, no trace
+        return False
+
+
+def door_start_done(task: Any) -> None:
+    """Done-callback of main's start-up hand-off (``asyncio.to_thread(start_doors)``): the task is never awaited, so a hand-off
+    that itself failed (no thread to run in, cancelled at shutdown) is logged here. ``start_doors`` logs its own failures;
+    this covers the ones that never reached it. Never raises."""
+    try:
+        if task.cancelled():
+            logger.warning("ZOE_OS door start-up hand-off was cancelled before it finished")
+        elif (exc := task.exception()) is not None:
+            logger.error("ZOE_OS door start-up hand-off failed code=%s", type(exc).__name__)    # the class name only
+    except Exception:  # noqa: BLE001 - a logging callback never raises into the loop
+        pass
+
+
+_door_down_logged = False
+
+
+def _door_down() -> None:
+    """``record_door`` found no live door worker: the told change is dropped (one ``not_checked reason=worker`` line, counted);
+    the turn never starts a thread. The worker comes back at the next start-up or the next asked change (``_ask`` starts it in a
+    thread, off the loop). The warning is said ONCE per process."""
+    global _door_down_logged
+    if not _door_down_logged:
+        _door_down_logged = True
+        logger.warning("ZOE_OS door worker down: told-afterwards changes dropped (reason=worker) until a start-up or an asked change revives it")
+
+
+def record_door(area: str, verb: str, user_id: str, *, panel: bool = False, target: Optional[str] = None,
+                owner: Optional[str] = None, household: bool = False, stamps_at: Optional[dict] = None) -> None:
+    """Tell the kernel about a change that HAS ALREADY BEEN MADE (silencing a ringing alarm; a timer change, whose path has
+    nowhere to wait). Never blocks, never raises, never refuses: it builds the same ask an ``ask_door`` would (ids and stamps
+    only, the stamps read here), puts it on the door's queue and returns. The door thread asks, closes an allowed ask ``done``
+    at once, and writes the one ``ZOE_OS_ACT`` line: ``recorded`` | ``objected`` (the table says no; the change stands) |
+    ``not_checked``. Call only when ``area_on(area)``."""
+    queued = time.perf_counter()
+    try:
+        uid = (user_id or "").strip()
+        spec = AREAS[area] if area in AREAS else None
+        if spec is None or verb not in spec.verbs:
+            return _door_log(verb, NOT_CHECKED, "bad_verb", 0.0, area)
+        if not uid and not panel:
+            return _door_log(verb, NOT_CHECKED, "no_actor", 0.0, area)
+        args, stamps = _ask_args(spec, area, uid, panel, target, (), owner, household, None, stamps_at)
+        if any(user_erase_gate.in_progress(m) for m in stamps):
+            return _door_log(verb, NOT_CHECKED, "erasing", 0.0, area)
+        if _door_worker is None or not _door_worker.is_alive():
+            _door_down()                            # never a file read, a join, or a thread start here: drop, count, revive off the turn
+            return _door_log(verb, NOT_CHECKED, "worker", 0.0, area)
+        with contextlib.suppress(RuntimeError):     # (no running loop: a caller off the service's loop triggers no rewrite)
+            asyncio.get_running_loop()
+            _roster_wanted(tuple(stamps))           # a member the roster does not name yet: rewritten in a task of its own
+        _door_q.put_nowait(("record", verb, uid or "panel", args, area, queued))
+    except queue.Full:
+        _door_log(verb, NOT_CHECKED, "queue_full", 0.0, area)
+    except Exception:  # noqa: BLE001 - never an exception to a change that was already made
+        _door_log(verb, NOT_CHECKED, "worker", 0.0, area)
+
+
 async def _ask(area: str, verb: str, user_id: str, *, panel: bool, target: Optional[str], parts, owner: Optional[str],
                household: bool, turn_id: Optional[str], stamps_at: Optional[dict]) -> tuple:
     started = time.perf_counter()
@@ -1403,20 +1532,7 @@ async def _ask(area: str, verb: str, user_id: str, *, panel: bool, target: Optio
         elif not uid and not panel:
             out = (NOT_CHECKED, "no_actor", None)
         else:
-            args: dict = {"visibility": "household" if household else "private"}
-            if spec.named:
-                args["area"] = area
-            if panel:
-                args["via"] = "panel"
-            for key, value in ((spec.target, target), ("owner", owner), ("turn", turn_id)):
-                if value:
-                    args[key] = str(value)
-            ids = [str(i) for i in parts if i][:16] if spec.parts else []
-            if ids:
-                args[spec.parts] = ids
-            stamps = {m: erase_stamp(m, stamps_at) for m in ("" if panel else uid, str(owner or "")) if m}
-            if stamps:
-                args["stamps"] = stamps
+            args, stamps = _ask_args(spec, area, uid, panel, target, parts, owner, household, turn_id, stamps_at)
             # read WITH the stamps, on the loop: an ask made while a member erase is running is never queued (its stamp may already
             # be past the erase's kernel forget, and the door thread's own look could come after the erase has ended)
             if any(user_erase_gate.in_progress(m) for m in stamps):
@@ -2429,7 +2545,8 @@ def main(argv: Optional[list] = None) -> int:
 def _reset_for_tests() -> None:
     """Stop the worker (it drops its connections) and clear every counter, the roster cache and the queue."""
     global _roster_cache, _worker, _down_logged, _pending_members, _erase_members, _loop, _finishing, _state_known, _state_poller
-    global _door_worker, _roster_task, _roster_started, _roster_synced
+    global _door_worker, _roster_task, _roster_started, _roster_synced, _door_down_logged
+    _door_down_logged = False
     _roster_task, _roster_started, _roster_synced = None, float("-inf"), time.monotonic()
     _roster_asked.clear()
     with _lock:

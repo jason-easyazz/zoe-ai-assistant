@@ -1181,6 +1181,14 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing zoe-data database...")
     await init_db()
     logger.info("Database initialized. zoe-data is ready.")
+    try:  # Zoe OS door: its worker starts HERE (in a thread, bounded), so silencing an alarm never starts a thread on a turn.
+        import os_shadow  # With every door flag off nothing is started and no thread is used: flag reads only.
+
+        if os_shadow.doors_on():        # never awaited: start-up does not wait for the roster read (start-up time is main's)
+            asyncio.create_task(asyncio.to_thread(os_shadow.start_doors), name="zoe_os_door_start").add_done_callback(
+                os_shadow.door_start_done)   # nothing awaits it: a failed start is logged, never lost
+    except Exception:  # noqa: BLE001 - never raises into lifespan; the next asked change starts the door off the loop
+        logger.warning("ZOE_OS door worker not started at start-up (non-fatal)")
     asyncio.create_task(_wait_for_brain_startup(), name="brain_startup_readiness_probe")
     try:  # A6: FastAPI builds included routers' route tables (pydantic) on the first request; build them now, off the loop
         import startup_warmups
