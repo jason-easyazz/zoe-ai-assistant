@@ -1008,18 +1008,15 @@ async def _create_suggested_reminder(conn, slots: dict, user_id: str, after_comm
             "due_date": reminder.get("due_date"), "due_time": reminder.get("due_time")}
 
 
-_NO_STAMPS = object()      # "the caller took no snapshot": ``_execute_action`` then takes its own, as its first act
-
-
 async def _execute_action(conn, action: str, slots: dict, user_id: str, after_commit: list | None = None, *,
-                          stamps_at=_NO_STAMPS) -> dict:
+                          stamps_at=...) -> dict:
     """``stamps_at``: the erase-stamp snapshot the CALLER took before its own first await (``execute_suggestion`` reads the
     offer first: a forget confirmed during that read must not be stamped as if the accept came after it). A caller that awaits
     nothing before this call may leave it out."""
     import kernel_door
     import list_service
 
-    if stamps_at is _NO_STAMPS:
+    if stamps_at is ...:           # "the caller took no snapshot" (``...``, not None: None means every door is off)
         stamps_at = kernel_door.stamps_now("lists", "calendar", "notes")  # one snapshot for the doors an accepted suggestion can reach here
     if action == "list_add":
         lt = slots.get("list_type", "shopping")
