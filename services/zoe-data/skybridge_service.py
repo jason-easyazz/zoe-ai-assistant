@@ -5660,11 +5660,18 @@ async def _resolve_people_remember_fact(intent: SkybridgeIntent, user_id: str, d
                 raise
         if new_id:
             create = asked.pop(0)
-            async with kernel_door.reported(create):
-                await people_service.write_contact(
-                    db, "spoken_create", (new_id, user_id, intent.person_name, None, "circle", "personal", "family", 0), raw=True,
-                    under=True)
-                await _maybe_commit(db)
+            try:
+                async with kernel_door.reported(create):
+                    await people_service.write_contact(
+                        db, "spoken_create", (new_id, user_id, intent.person_name, None, "circle", "personal", "family", 0), raw=True,
+                        under=True)
+                    await _maybe_commit(db)
+            except BaseException:
+                # the contact was not made, so the edit asked alongside it will never run: it is closed ``failed`` too, here,
+                # or the kernel is left with an allowed ask that nothing ever answers (and cannot tell this from lost work)
+                for each in asked:
+                    kernel_door.wrote(each, "failed")
+                raise
             person = _spoken_person(new_id, user_id, intent.person_name)
     if person.get("user_id") and person.get("user_id") != user_id:
         return {

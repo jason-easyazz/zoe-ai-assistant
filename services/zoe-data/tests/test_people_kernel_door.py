@@ -351,6 +351,34 @@ async def test_the_shared_mechanics_ask_for_a_members_action_and_never_for_autom
     assert _people(w) == before
 
 
+@pytest.mark.asyncio
+async def test_a_spoken_fact_whose_new_contact_cannot_be_made_closes_both_asks_as_failed(door, monkeypatch):
+    """A spoken fact about someone new asks for the contact (create) AND for the fact (edit) before it writes anything. When
+    the contact's insert then raises, the edit will never run: BOTH asks are closed ``failed``, each exactly once, so the kernel
+    is not left with an allowed ask that nothing answers. (Review of #2700.) Control run: with the ``except`` that closes the
+    remaining asks dropped from ``skybridge_service``, only one ``failed`` is reported."""
+    w = scenarios.World([])
+    real = people_service.write_contact
+
+    async def write_contact(db, entry, *a, **k):
+        if entry == "spoken_create":
+            raise RuntimeError("insert failed")
+        return await real(db, entry, *a, **k)
+
+    monkeypatch.setattr(people_service, "write_contact", write_contact)
+    intent = w.sky.SkybridgeIntent("people", "remember_fact", person_name="Quillon Marrowby", fact_text="likes wombles")
+    try:
+        with pytest.raises(RuntimeError):
+            await w.sky._resolve_with_db(intent, ANN, w.pg)
+    finally:
+        scenarios._restore()
+    asks = _wait(door, "door_ask", 2)
+    assert [a["verb"] for a in asks] == ["contact.create", "contact.edit"]
+    time.sleep(0.3)                                               # nothing further arrives: each ask is closed once
+    assert _reports(door, 2) == ["failed", "failed"]
+    assert "Quillon Marrowby" not in [p.get("name") for p in _people(w).values()]
+
+
 # ---- the spoken and typed entry points that can meet a refusal --------------------------------------------------------------------
 SAME_PERSON = {"confirm": True, "stub_id": "p-ann-stub", "stub_name": "Plover", "name": "Plover Tansy", "relationship": "neighbour"}
 
