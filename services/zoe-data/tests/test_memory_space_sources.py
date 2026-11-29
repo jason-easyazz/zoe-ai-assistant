@@ -776,6 +776,7 @@ def test_a_crash_before_a_versions_words_is_finished_by_the_replay(svc, words, m
     monkeypatch.setattr(svc, "_physical_erase", scrubbed)
     monkeypatch.setattr(svc, "_append_audit_sync", lambda *a, **k: None)
     monkeypatch.setattr(svc, "_delete_audit_for_rows_sync", lambda *a, **k: 0)
+    monkeypatch.setattr(svc, "_delete_ids", lambda ids: [svc._col.rows.pop(i, None) for i in ids])   # the stand-in has no delete
     put(svc, TEA_1)
     head = row_id(svc, ME, "milky")
     _said(svc, words, head, TEA_1, 1, supersedes_id="demo-crash-ver")
