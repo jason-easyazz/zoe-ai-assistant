@@ -115,6 +115,7 @@ def test_any_other_flag_value_sends_exactly_what_main_sent(door, monkeypatch, va
 
     for flag in FLAGS:
         monkeypatch.delenv(flag) if value is None else monkeypatch.setenv(flag, value)
+    os_shadow._reset_for_tests()      # the fixture started the worker with the doors on (start-up); this run is a flag-off process
     for name in ("ask_door", "record_door", "report_door", "door_unchecked", "stamp_snapshot"):
         monkeypatch.setattr(os_shadow, name, never)
     kernel_door.note_actor(ANN)                                 # a member IS acting: still nothing reaches the kernel
