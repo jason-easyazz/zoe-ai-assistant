@@ -3405,11 +3405,10 @@ class MemoryService:
         "supersede failed" and falls through to ``ingest``, which drops.
         """
         memory_actor.check(acting)
-        stamps_at = None      # the contacts door's stamps (an approved ``edge:`` dispute changes a contact's relationship)
-        if _memory_door.contacts_too(acting):      # either door off: nothing imported, nothing called: main's code path
-            import people_service
-
-            stamps_at = people_service.stamps_now()      # taken before anything is awaited (None unless that door is on too)
+        # The contacts door's stamps (an approved ``edge:`` dispute changes a contact's relationship): ONE assignment, taken
+        # before anything is awaited. With either door off the stamper is a stand-in that answers None and nothing of the
+        # contacts area is imported or called: main's code path.
+        stamps_at = _memory_door.contacts_stamper(acting).stamps_now()
         decision = decision.lower().strip()
         if decision not in {"approve", "reject", "archive", "edit"}:
             raise MemoryServiceError(
