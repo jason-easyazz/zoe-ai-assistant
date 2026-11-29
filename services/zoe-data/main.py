@@ -913,6 +913,22 @@ async def _runtime_health_refresh_loop() -> None:
 _MEMPALACE_MIG_FLAG_KEY = "mempalace_wing_migration_done"
 
 
+def _schedule_unclear_turn_warm() -> bool:
+    """Load the unclear-turn check's lexicons and modules in a thread at start-up, so the first wake turn never reads them on the
+    loop. Flag off (``ZOE_UNCLEAR_TURN_NOTE=0``): one flag read and nothing else, no import, no thread. Never raises."""
+    try:
+        from typed_env import flag
+
+        if not flag("ZOE_UNCLEAR_TURN_NOTE"):
+            return False
+        import unclear_turn
+
+        asyncio.create_task(asyncio.to_thread(unclear_turn.warm), name="unclear_turn_warm")
+        return True
+    except Exception:  # noqa: BLE001 - never raises into lifespan
+        return False
+
+
 async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path=None) -> bool:
     """Run the one-time MemPalace wing migration, gated by a DB flag.
 
@@ -1166,9 +1182,10 @@ async def lifespan(app: FastAPI):
     await init_db()
     logger.info("Database initialized. zoe-data is ready.")
     try:  # Zoe OS door: its worker starts HERE (in a thread, bounded), so silencing an alarm never starts a thread on a turn.
-        import os_shadow  # With every door flag off it starts nothing (os_shadow.start_doors).
+        import os_shadow  # With every door flag off nothing is started and no thread is used: flag reads only.
 
-        await asyncio.wait_for(asyncio.to_thread(os_shadow.start_doors), timeout=5)
+        if os_shadow.doors_on():
+            await asyncio.wait_for(asyncio.to_thread(os_shadow.start_doors), timeout=5)
     except Exception:  # noqa: BLE001 - never raises into lifespan; the next asked change starts the door off the loop
         logger.warning("ZOE_OS door worker not started at start-up (non-fatal)")
     asyncio.create_task(_wait_for_brain_startup(), name="brain_startup_readiness_probe")
@@ -1177,6 +1194,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(asyncio.to_thread(startup_warmups.prebuild_route_tables, app), name="route_table_prebuild")
     except Exception:  # noqa: BLE001 - never raises into lifespan
         pass
+    _schedule_unclear_turn_warm()
     # One-time MemPalace migration: re-tag legacy records from wing="zoe" to wing="family-admin".
     # Gated behind a DB flag so the expensive ChromaDB scan only runs on first startup.
     try:
