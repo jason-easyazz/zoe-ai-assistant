@@ -45,7 +45,7 @@ from datetime import datetime
 from typing import Iterator, Optional
 from zoneinfo import ZoneInfo
 
-from typed_env import env_float, env_str
+from typed_env import env_float, env_str, flag
 
 logger = logging.getLogger(__name__)
 
@@ -133,6 +133,11 @@ def is_day(now: Optional[datetime] = None) -> bool:
     lo, hi = _parse_day(env_str(ENV_DAY, DEFAULT_DAY) or DEFAULT_DAY)
     t = local.hour * 60 + local.minute
     return lo <= t < hi if lo < hi else (t >= lo or t < hi)
+
+
+def gate_enabled() -> bool:
+    """``ZOE_BRAIN_GATE`` (default off): the same choke point also queues background calls behind a person's turn (``brain_gate``)."""
+    return bool(flag("ZOE_BRAIN_GATE"))
 
 
 def _post_turn_window_s() -> float:
@@ -272,14 +277,25 @@ def install() -> bool:
     _orig_send = httpx.AsyncClient.send
 
     async def send(self, request, *args, **kwargs):
+        gated = None   # the caller label when ZOE_BRAIN_GATE is on and this is a brain generation request
         try:
-            if mode() != "off" and is_brain_generation(request):
-                admit(_caller_label())
+            sched, gate = mode() != "off", gate_enabled()
+            if (sched or gate) and is_brain_generation(request):
+                label = _caller_label()
+                if gate:
+                    gated = label
+                if sched:
+                    admit(label)
         except BrainSchedulerDeferred:
             raise
         except Exception:  # noqa: BLE001 - fail OPEN: a scheduler fault must never break (or change) a brain request
             logger.debug("brain_scheduler: classification failed; request passed through", exc_info=True)
-        return await _orig_send(self, request, *args, **kwargs)
+        if gated is None:
+            return await _orig_send(self, request, *args, **kwargs)
+        import brain_gate   # lazy: brain_gate imports brain_slot_guard, which imports this module
+
+        return await brain_gate.send_through(gated, lambda: _orig_send(self, request, *args, **kwargs),
+                                             stream=bool(kwargs.get("stream")))
 
     httpx.AsyncClient.send = send
     return True

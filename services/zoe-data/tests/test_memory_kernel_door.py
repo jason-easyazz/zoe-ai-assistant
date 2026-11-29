@@ -159,13 +159,25 @@ def test_with_the_door_on_and_allowing_the_store_is_made_to_do_exactly_what_main
     on (``World.record`` adding a key to every row under ``ZOE_OS_MEMORY=kernel``) fails this (it passed while ``writes_only``
     dropped the rows), and with
     ``not_checked`` read as a refusal in ``memory_door.ask`` the ``gone`` case fails."""
-    off = _off(monkeypatch)
     if kernel == "gone":
+        # DOWN FOR BOTH RECORDS: a kernel that is gone also cannot confirm a forget's own erase (main's behaviour, with or without
+        # this door: the forget says it could not finish), so the flag-off record is taken with the kernel down too. What is
+        # compared is the door alone. (The stand-in's ``close`` used to leave open connections served, so the flag-off run's
+        # connection kept answering forgets after "gone"; it now closes them, as a dead kernel does.)
         monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 0.2)
         door.close()
+    off = _off(monkeypatch)
     here = scenarios.run_all()
     assert here == off
-    assert _as_main(here) == ON_MAIN
+    if kernel == "allow":
+        assert _as_main(here) == ON_MAIN
+    else:
+        # main's record was captured with its kernel up. With the kernel down the only scenarios that may differ from it are
+        # the forgets (a forget whose erase the kernel cannot confirm says it could not finish - with the flag off too, which
+        # is what ``here == off`` above pins). Everything else is main's, to the row.
+        as_main = _as_main(here)
+        differs = sorted(k for k in set(ON_MAIN) | set(as_main) if as_main.get(k) != ON_MAIN.get(k))
+        assert differs and all("forget" in k or "unwrite" in k for k in differs), differs
     if kernel == "allow":
         verbs = {a["verb"] for a in door.ops("door_ask")}
         assert verbs == set(os_shadow.AREAS["memory"].verbs)
@@ -763,3 +775,26 @@ async def test_review_with_the_memory_door_off_neither_imports_nor_calls_the_con
         monkeypatch.setitem(sys.modules, "people_service", Untouchable())
         await w.svc.review(row.id, decision="reject", actor=ANN, acting=memory_actor.member(ANN))
     assert _asks(door, "memory.forget") == []
+
+
+async def test_review_with_the_memory_door_on_and_the_contacts_door_off_touches_no_contacts_code(door, monkeypatch):
+    """Round 9 (#2708): the contract says with EITHER flag off nothing of the contacts area is imported or called. With
+    ``ZOE_OS_MEMORY=kernel`` (the fixture) and ``ZOE_OS_PEOPLE`` off, ``review`` still imported ``people_service`` and
+    called ``stamps_now()``. Control run: put ``_memory_door.on(acting)`` back in place of ``contacts_too(acting)`` in
+    ``MemoryService.review`` and the poisoned module is reached. In-test control: with the contacts flag on it IS reached."""
+    import sys
+
+    class Untouchable:
+        def __getattr__(self, name):
+            raise AssertionError(f"people_service reached with the contacts door off ({name})")
+
+    monkeypatch.delenv("ZOE_OS_PEOPLE", raising=False)
+    w = scenarios.World()
+    row = await w.said(OLD)
+    monkeypatch.setitem(sys.modules, "people_service", Untouchable())
+    await w.svc.review(row.id, decision="reject", actor=ANN, acting=memory_actor.member(ANN))      # must not raise
+
+    monkeypatch.setenv("ZOE_OS_PEOPLE", "kernel")
+    assert memory_door.contacts_too(memory_actor.member(ANN))
+    monkeypatch.delenv("ZOE_OS_PEOPLE", raising=False)
+    assert not memory_door.contacts_too(memory_actor.member(ANN))

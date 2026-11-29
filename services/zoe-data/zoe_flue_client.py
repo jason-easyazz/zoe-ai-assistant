@@ -2958,6 +2958,13 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False) ->
         # preparation above awaited storage: that helper runs first and the keeper tries again on its next poll.
         if yield_to_helpers and brain_slot_guard.waiters() > 0:
             return "skipped:busy", -1, -1
+        if yield_to_helpers:
+            # ... nor ahead of a PERSON: a wake heard or a turn begun while the preparation above was awaited is seen only by
+            # the gate (ZOE_BRAIN_GATE; off -> never True), not by the slot guard. The keeper tries again on its next poll.
+            import brain_gate
+
+            if brain_gate.must_wait():
+                return "skipped:busy", -1, -1
         # Preparation that swallowed its cancellation and returned late must not go on to take the guard and submit.
         if asyncio.get_running_loop().time() - t0 >= _KV_WARM_MAX_S:
             return "failed:timeout", -1, -1
