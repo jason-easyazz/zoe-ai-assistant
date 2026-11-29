@@ -1193,6 +1193,18 @@ def test_two_level_changes_made_together_both_land(tmp_path, monkeypatch):
     assert len(done) == 2 and set(home_level.read(where)) == {"member-kip", "member-kop"}
 
 
+def test_the_levels_file_is_never_the_live_one_in_a_test(tmp_path):
+    """``home_level.path()`` is ``os_shadow.state_dir()`` and nothing else, so the suite's own guard covers it: conftest gives
+    every test an empty state dir of its own and fails a test that leaves the client on a real one. ``delete_user`` (called by
+    many tests) reaches ``home_level.forget_user``, so this pins that the path can never be the live install's. (The guard's
+    own negative controls are in ``test_os_shadow_test_isolation.py``.) Control run: with ``home_level.path`` building its own
+    path from the home directory this fails."""
+    assert home_level.path() == tmp_path / "os-shadow" / home_level.FILE
+    assert home_level.path().parent == os_shadow.state_dir()
+    src = (SVC / "home_level.py").read_text("utf-8")
+    assert "Path.home()" not in src and "expanduser" not in src and src.count("os_shadow.state_dir()") == 1
+
+
 @pytest.mark.asyncio
 async def test_a_forgotten_members_level_is_removed_and_the_file_work_is_off_the_loop(tmp_path, monkeypatch):
     """The levels file holds a child's member id and level: forgetting (or deleting) the member removes their entry, under
