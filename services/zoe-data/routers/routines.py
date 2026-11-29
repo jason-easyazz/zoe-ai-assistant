@@ -24,7 +24,6 @@ writer and this module holds no SQL. A kernel refusal of a change (none is made 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -200,7 +199,7 @@ def _day_json(d: dict) -> dict:
 
 @router.get("/today")
 async def today(who: Who = Depends(_who)):
-    now = datetime.now(timezone.utc)                         # read ONCE: every copy and the answer's day are the same day
+    now = rs._now_utc()                                      # the store's own clock, read ONCE: every copy and the answer's day are the same day
     day = rs.household_today(now)
     out = []
     try:
