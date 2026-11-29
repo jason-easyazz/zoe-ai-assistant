@@ -24,6 +24,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -1378,6 +1379,48 @@ def test_a_change_is_refused_at_the_lock_when_the_member_was_forgotten_since_it_
         home_level._change(where, "member-zed", "most", seen)
     assert not where.exists()
     assert home_level._change(where, "member-zed", "lights", seen + 1) is True and home_level.read(where) == {"member-zed": "lights"}
+
+
+def test_nothing_else_in_the_repo_writes_the_levels_file():
+    """REPO-WIDE (the pin above reads ``home_level.py`` alone): across the service, the lab kernel, the scripts and the tools,
+    the levels file is named only by its one writer (``home_level.py``), the kernel's reader and the daemon that hands it the
+    path, the forget table and the flag's note; ``home_level`` is used outside itself only for ``forget_user`` by
+    ``memory_service``; the reader never opens anything for writing, and the daemon only hands the path to the reader. Control
+    (planted below): a script that writes the file, and a module that calls ``set_level``, are both seen."""
+    root = SVC.parents[1]
+    named = {"services/zoe-data/home_level.py", "labs/zoe-os/zoe_os/home_door.py", "labs/zoe-os/shadow_daemon.py",
+             "services/zoe-data/forget_reach.py", "services/zoe-data/flag_registry.py", "services/zoe-data/memory_service.py"}
+    skip = {"tests", "node_modules", "__pycache__", "dist", ".git"}
+
+    def offends(rel: str, text: str) -> list:
+        out = []
+        mentions = "home-levels.json" in text or "LEVELS_FILE" in text or re.search(r"\bhome_level\b", text)
+        if mentions and rel not in named:
+            out.append("names the levels file")
+        if rel != "services/zoe-data/home_level.py":
+            if re.search(r"home_level\.(?!forget_user\b|FILE\b)[A-Za-z_]+\s*\(", text):
+                out.append("calls into home_level beyond forget_user")
+            if rel == "labs/zoe-os/zoe_os/home_door.py" and re.search(
+                    r"O_WRONLY|O_RDWR|O_CREAT|os\.replace|os\.rename|os\.unlink|write_text|write_bytes|open\([^)]*['\"][wa+]", text):
+                out.append("the reader's side can write")
+            if rel == "labs/zoe-os/shadow_daemon.py" and any(
+                    "LEVELS_FILE" in line and "file_levels(" not in line for line in text.splitlines()):
+                out.append("the daemon uses the path for more than the reader")
+        return out
+
+    seen = 0
+    for top in ("services", "labs", "scripts", "tools"):
+        for path in sorted((root / top).rglob("*")):
+            if path.suffix not in (".py", ".sh") or skip.intersection(path.relative_to(root).parts):
+                continue
+            rel = path.relative_to(root).as_posix()
+            assert offends(rel, path.read_text("utf-8", errors="replace")) == [], rel
+            seen += rel in named
+    assert seen == len(named)                                       # every file the rule names was read
+    assert offends("scripts/x.py", "open('home-levels.json', 'w')") == ["names the levels file"]
+    assert offends("services/zoe-data/y.py", "import home_level\nawait home_level.set_level(a, c, 'most')\n") == \
+        ["names the levels file", "calls into home_level beyond forget_user"]
+    assert offends("labs/zoe-os/zoe_os/home_door.py", "LEVELS_FILE = 'x'\nos.replace(a, b)\n") == ["the reader's side can write"]
 
 
 def test_the_levels_file_has_one_writer_and_the_command_line_is_not_it(tmp_path, capsys):
