@@ -619,6 +619,22 @@ _CONTACTS_LIST_ALL_RES = tuple(re.compile(p) for p in (
     r"^how\s+many\s+(?:contacts|people)\s+do\s+i\s+have(?:\s+saved)?(?:\s+in\s+my\s+contacts)?$",
 ))
 
+# Asking to OPEN the contacts screen ("open my contacts", "show me my contacts", "go to the contacts page"): a SUBSET of the
+# empty-query people_search shapes above. "list my contacts", "who is in my contacts", "how many contacts" and every "who is X"
+# lookup are not navigation and stay spoken only. Used by the voice lane (``routers/voice_tts.py``) to switch the panel screen.
+_CONTACTS_NAV_RE = re.compile(
+    rf"^(?:(?:can|could|would) you\s+|please\s+)?(?:open(?:\s+up)?|show(?:\s+me)?|go\s+to|bring\s+up|pull\s+up|take\s+me\s+to)\s+"
+    rf"(?:all\s+(?:of\s+)?)?(?:the\s+|my\s+)?{_CONTACTS_BOOK}(?:\s+(?:page|screen))?(?:\s+please)?\??$"
+)
+
+
+def is_contacts_navigation(text: str) -> bool:
+    """True when the utterance asks to OPEN the contacts screen (``detect_intent``'s normalisation, then ``_CONTACTS_NAV_RE``)."""
+    try:
+        return bool(_CONTACTS_NAV_RE.match(_normalize_chat_intent_text(text)))
+    except Exception:  # noqa: BLE001
+        return False
+
 
 def _who_is_obj_words(obj: str) -> list[str]:
     return _WHO_IS_TRAILING_PUNCT_RE.sub("", obj.strip()).split()
