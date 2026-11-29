@@ -16,6 +16,7 @@ Each test names the control that was run against it. Invented ids and words only
 from __future__ import annotations
 
 import ast
+import asyncio
 import json
 import logging
 import shutil
@@ -377,6 +378,28 @@ async def test_a_spoken_fact_whose_new_contact_cannot_be_made_closes_both_asks_a
     time.sleep(0.3)                                               # nothing further arrives: each ask is closed once
     assert _reports(door, 2) == ["failed", "failed"]
     assert "Quillon Marrowby" not in [p.get("name") for p in _people(w).values()]
+
+
+@pytest.mark.asyncio
+async def test_a_spoken_fact_cancelled_while_its_fact_is_being_saved_closes_its_ask_as_failed(door, monkeypatch):
+    """The edit is asked before the fact is saved. A turn CANCELLED during that save (``CancelledError`` is not an
+    ``Exception``) must still close the ask ``failed``, once. (Follow-up from the review of #2700.) Control run: with the
+    ``except BaseException`` around the save and the edit dropped from ``skybridge_service``, no report is sent."""
+    w = scenarios.World([])
+
+    async def cancelled(*a, **k):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(w.sky, "_store_skybridge_memory_fact", cancelled)
+    intent = w.sky.SkybridgeIntent("people", "remember_fact", person_name="Quango Zorb", fact_text="likes wombles")
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await w.sky._resolve_with_db(intent, ANN, w.pg)
+    finally:
+        scenarios._restore()
+    assert [a["verb"] for a in _wait(door, "door_ask", 1)] == ["contact.edit"]
+    time.sleep(0.3)
+    assert _reports(door, 1) == ["failed"]
 
 
 # ---- the spoken and typed entry points that can meet a refusal --------------------------------------------------------------------
