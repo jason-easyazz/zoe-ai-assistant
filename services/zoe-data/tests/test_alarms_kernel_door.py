@@ -772,6 +772,11 @@ def test_main_starts_the_door_at_start_up_in_a_thread():
     calls = [n for n in ast.walk(life) if isinstance(n, ast.Call) and getattr(n.func, "attr", "") == "to_thread"]
     assert any(isinstance(c.args[0], ast.Attribute) and c.args[0].attr == "start_doors"
                and getattr(c.args[0].value, "id", "") == "os_shadow" for c in calls if c.args)
+    # ... and only when a door flag is on: with every door off start-up does not even hand a no-op to a thread (as on main).
+    # Control run: move the call out of the ``if os_shadow.doors_on():`` and this fails.
+    guarded = [n for n in ast.walk(life) if isinstance(n, ast.If) and ast.unparse(n.test) == "os_shadow.doors_on()"]
+    assert guarded and all(any(c is inner for g in guarded for inner in ast.walk(g))
+                           for c in calls if c.args and getattr(c.args[0], "attr", "") == "start_doors")
 
 
 @pytest.mark.parametrize("change, status", [({"repeat": "once", "once_date": "2020-01-01"}, 400)])
