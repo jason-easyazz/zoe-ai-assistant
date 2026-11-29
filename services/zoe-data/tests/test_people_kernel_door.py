@@ -652,6 +652,121 @@ def _reports(door, n):
     return [r["outcome"] for r in door.ops("door_report")]
 
 
+@pytest.mark.parametrize("how, want", [("commits", "done"), ("commit_fails", "failed"), ("no_row", "failed")])
+@pytest.mark.asyncio
+async def test_the_day_reviews_relationship_is_done_only_once_it_has_committed(door, monkeypatch, how, want):
+    """The day review writes a relationship and THEN commits. The kernel hears ``done`` only after that commit; a commit that
+    raises (the update is rolled back) is ``failed``, and so is a guarded update that changed no row (the relationship was set
+    meanwhile). Driven through ``omi_review_apply.write_person_relation`` itself. (Review of #2700.) Control run: with
+    ``kernel_door.reports_after()`` dropped from that function the ``commit_fails`` case reports ``done``."""
+    import contextlib
+
+    import db_compat
+    import omi_review_apply
+
+    w = scenarios.World([])
+    w.con.execute("UPDATE people SET relationship = ?, visibility = 'personal' WHERE id = 'p-ann-stub'",
+                  ("cousin" if how == "no_row" else None,))
+    w.con.commit()
+
+    class Db:
+        async def execute(self, sql, params=()):
+            if "omi_day_candidates" in sql:               # the review's own table is not part of this world
+                return None
+            return await w.db.execute(sql, params)
+
+        async def commit(self):
+            if how == "commit_fails":
+                w.con.rollback()
+                raise RuntimeError("commit failed")
+            await w.db.commit()
+
+    @contextlib.asynccontextmanager
+    async def handle():
+        yield Db()
+
+    async def person(user_id, pid):                       # as the review read it: no relationship yet
+        return {"id": "p-ann-stub", "name": "Plover", "birthday": None, "relationship": None, "visibility": "personal"}
+
+    # through the WORLD's own patch stack, not ``monkeypatch``: the world already replaced this name, and a second stack undone
+    # after the world's would put the world's stand-in back for every later test
+    scenarios._set(db_compat, "get_compat_db", handle)
+    monkeypatch.setattr(omi_review_apply, "_own_person", person)
+    candidate = {"id": "cand-0001", "payload": {"person_id": "p-ann-stub", "relation": "neighbour"}}
+    if how == "commits":
+        assert await omi_review_apply.write_person_relation(ANN, candidate, "panel") == "people:p-ann-stub#relationship"
+    else:
+        with pytest.raises((RuntimeError, omi_review_apply.ApplyError)):
+            await omi_review_apply.write_person_relation(ANN, candidate, "panel")
+    assert _reports(door, 1) == [want]
+    assert _people(w)["p-ann-stub"].get("relationship") == {"commits": "neighbour", "commit_fails": None, "no_row": "cousin"}[how]
+
+
+@pytest.mark.parametrize("which", ["new_contact", "existing_contact"])
+@pytest.mark.parametrize("how, want", [("commits", "done"), ("commit_fails", "failed")])
+@pytest.mark.asyncio
+async def test_a_person_the_day_review_writes_is_done_only_once_it_has_committed(door, monkeypatch, which, how, want):
+    """``write_person`` (a new contact's insert, or an existing contact's empty relationship filled) writes and THEN commits,
+    as every day-review writer does. Through ``omi_review_apply._write``, the one place ``approve`` calls a writer from, the
+    kernel hears ``done`` only after the commit, and ``failed`` when the commit raises. (Review of #2700.) Control run: with
+    ``kernel_door.reports_after()`` dropped from ``_write`` both ``commit_fails`` cases report ``done``."""
+    import contextlib
+
+    import db_compat
+    import omi_review_apply
+
+    w = scenarios.World([])
+    w.con.execute("UPDATE people SET relationship = NULL, visibility = 'personal' WHERE id = 'p-ann-stub'")
+    w.con.commit()
+    name = _people(w)["p-ann-stub"]["name"] if which == "existing_contact" else "Quillon Marrowby"
+    before = len(_people(w))
+
+    class Db:
+        async def execute(self, sql, params=()):
+            return await w.db.execute(sql, params)
+
+        async def commit(self):
+            if how == "commit_fails":
+                w.con.rollback()
+                raise RuntimeError("commit failed")
+            await w.db.commit()
+
+    @contextlib.asynccontextmanager
+    async def handle():
+        yield Db()
+
+    scenarios._set(db_compat, "get_compat_db", handle)          # the world's own patch stack (see the test above)
+    candidate = {"id": "cand-0002", "kind": "person", "payload": {"name": name, "relation": "neighbour"}}
+    if how == "commits":
+        assert (await omi_review_apply._write(ANN, candidate, "panel")).startswith("people:")
+    else:
+        with pytest.raises(RuntimeError):
+            await omi_review_apply._write(ANN, candidate, "panel")
+    assert _reports(door, 1) == [want]
+    people = _people(w)
+    if which == "new_contact":
+        assert len(people) == before + (how == "commits")
+    else:
+        assert people["p-ann-stub"].get("relationship") == ("neighbour" if how == "commits" else None)
+
+
+def test_every_day_review_writer_is_called_from_the_one_held_place():
+    """``approve`` reaches a writer only through ``_write`` (which holds the door reports), and nothing else in the module
+    looks a writer up. Control (planted below): a second lookup of ``WRITERS`` is seen."""
+    src = (SVC / "omi_review_apply.py").read_text("utf-8")
+
+    def lookups(text: str) -> list:
+        tree = ast.parse(text)
+        return sorted(fn.name for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
+                      for n in ast.walk(fn) if isinstance(n, ast.Subscript) and getattr(n.value, "id", "") == "WRITERS")
+
+    assert lookups(src) == ["_write"]
+    held = ast.get_source_segment(src, next(n for n in ast.walk(ast.parse(src))
+                                            if isinstance(n, ast.AsyncFunctionDef) and n.name == "_write"))
+    assert "kernel_door.reports_after()" in held and "await _write(user_id, c, via)" in src
+    assert lookups("WRITERS = {}\nasync def other(c):\n    return WRITERS[c['kind']]\n") == ["other"]
+
+
 @pytest.mark.asyncio
 async def test_an_edit_that_changed_no_row_is_reported_failed_never_done(door):
     """``ensure_person`` fills an EMPTY relationship only and the day review's relation write is guarded the same way; both
