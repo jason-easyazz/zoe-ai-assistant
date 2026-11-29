@@ -82,14 +82,34 @@ def _write(levels: dict, where: Path) -> None:
 _GONE = object()
 
 
+def _read_strict(where: Path) -> dict:
+    """What is stated, for a WRITER: a missing file is empty; a file that cannot be read or is not the stored shape RAISES.
+    A writer must never take "could not read" for "nothing stated": it would then replace everyone's levels with a fresh file
+    (a change), or report a forgotten member's entry as already gone while it is still on disk (a forget). The lenient
+    :func:`read` is for showing what is stated only; the kernel's own reader (``home_door.file_levels``) states NOTHING for an
+    unreadable file, so every child then has the default level, never more."""
+    try:
+        text = where.read_text("utf-8")
+    except FileNotFoundError:
+        return {}
+    raw = json.loads(text).get("levels")              # a JSON error, or not an object: raises (ValueError / AttributeError)
+    if not isinstance(raw, dict) or not all(isinstance(k, str) for k in raw):
+        raise ValueError("the levels file is not the stored shape")
+    return dict(raw)
+
+
 def _change(where: Path, member: str, value: Any) -> bool:
-    """IN A THREAD (a file lock, file reads and an fsync must not run on the event loop). ONE WRITER AT A TIME across the read,
-    the edit and the replacement: two changes started together would otherwise both read the same file and the later
-    replacement would drop the other's. (The atomic rename only prevents a torn file.) ``value`` = the level to store, or
-    ``_GONE`` to remove the member's entry. True when the file was changed. The lock file sits beside the levels file."""
+    """IN A THREAD: every filesystem call here (the existence check, the lock, the read, the write and its fsync) stays off the
+    event loop. ONE WRITER AT A TIME across the read, the edit and the replacement: two changes started together would
+    otherwise both read the same file and the later replacement would drop the other's. (The atomic rename only prevents a
+    torn file.) ``value`` = the level to store, or ``_GONE`` to remove the member's entry. True when the file was changed.
+    RAISES when the file is there but cannot be read (``_read_strict``): nothing is written. A forget with no file at all has
+    nothing to remove and makes nothing (no lock file, no directory)."""
+    if value is _GONE and not where.exists():
+        return False
     with open(where.with_name(where.name + ".lock"), "a", encoding="utf-8") as held:
         fcntl.flock(held, fcntl.LOCK_EX)
-        levels = read(where)
+        levels = _read_strict(where)
         if value is _GONE:
             if member not in levels:
                 return False
@@ -102,12 +122,11 @@ def _change(where: Path, member: str, value: Any) -> bool:
 
 async def forget_user(member: str, *, where: Optional[Path] = None) -> int:
     """A member is forgotten or deleted: their entry (their id and their level) is removed from the levels file, under the
-    same lock a change takes. Returns entries removed (0 or 1; 0 when there is no file). RAISES on a file it cannot rewrite:
-    ``delete_user`` fails closed on it, as on every other store."""
-    where = where or path()
-    if not (isinstance(member, str) and member) or not where.exists():
+    same lock a change takes. Returns entries removed (0 or 1; 0 when there is no file). RAISES on a file it cannot read or
+    rewrite: ``delete_user`` fails closed on it, as on every other store. No filesystem call is made on the event loop."""
+    if not (isinstance(member, str) and member):
         return 0
-    return int(await asyncio.to_thread(_change, where, member, _GONE))
+    return int(await asyncio.to_thread(_change, where or path(), member, _GONE))
 
 
 async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path] = None) -> Any:
