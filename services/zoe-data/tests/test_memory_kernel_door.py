@@ -676,6 +676,142 @@ def test_every_method_a_member_reaches_has_the_door_and_the_rest_have_only_autom
 
 
 # ---- round 5 (#2700, fixed here where the call knows who is acting) ---------------------------------------------------------------
+class _PeopleDb:
+    """The address book's one read the edge-dispute ask makes: ``{contact id: (owner, visibility)}``, answered as the table does
+    (``people.user_id`` / ``visibility``; ``deleted = 0``)."""
+
+    def __init__(self, contacts: dict):
+        self.contacts, self.reads = contacts, []
+
+    async def execute(self, sql, params=()):
+        assert "FROM people" in sql and "deleted = 0" in sql
+        self.reads.append(params)
+        found = self.contacts.get(params[0])
+
+        class _Cursor:
+            @staticmethod
+            async def fetchone():
+                return None if found is None else {"user_id": found[0], "visibility": found[1]}
+
+        return _Cursor()
+
+
+@pytest.mark.asyncio
+async def test_a_second_member_approving_a_dispute_about_a_household_contact_is_asked_as_household_and_applied(door):
+    """Round 10 (#2708): the ask carried ``visibility=None`` (private to the kernel), so BEN approving a candidate about a
+    HOUSEHOLD contact in ANN's book was refused ``not_owner`` while main applies it. The ask now carries the contact's stored
+    owner and visibility. A PRIVATE contact approved by BEN is still refused and nothing is applied; a contact that is gone is
+    not asked (as main) and the edge change is applied.
+    Control run: put ``visibility=None`` back in the ask in ``MemoryService._apply_edge_dispute`` and the household case is
+    refused (the kernel sees a private contact), so this fails."""
+    import contextlib
+
+    import db_pool
+    import people_service
+    import person_extractor
+
+    applied: list = []
+    book = _PeopleDb({"p-demo-0001": (ANN, "family"), "p-demo-0003": (ANN, "private")})
+
+    async def apply(db, user_id, edge_id, **kw):
+        applied.append((edge_id, kw.get("person_a_id")))
+        return "edge-demo-new"
+
+    @contextlib.asynccontextmanager
+    async def handle():
+        yield book
+
+    scenarios._setenv("ZOE_OS_PEOPLE", "kernel")
+    scenarios._set(person_extractor, "apply_edge_dispute", apply)
+    scenarios._set(db_pool, "get_db_ctx", handle)
+    w = scenarios.World()
+    stamps_at = people_service.stamps_now()
+    ben = memory_actor.member(BEN)
+
+    def meta(a):
+        return {"edge_new_rel": "sibling", "edge_person_a_id": a, "edge_person_b_id": "p-demo-0002"}
+
+    # a household contact: asked as household, as its stored owner, and allowed
+    assert await w.svc._apply_edge_dispute(ANN, meta("p-demo-0001"), "edge:e-demo-0001", acting=ben, stamps_at=stamps_at) == "edge-demo-new"
+    (ask,) = _wait(door, 1, "contact.edit")
+    assert (ask["area"], ask["person"], ask["owner"], ask["target"], ask["visibility"]) == ("people", BEN, ANN, "p-demo-0001", "household")
+    assert applied == [("e-demo-0001", "p-demo-0001")]
+
+    # a PRIVATE contact of ANN's: the kernel refuses a second member, nothing is applied, the candidate stays disputed
+    door.door = "refuse:not_owner"
+    assert await w.svc._apply_edge_dispute(ANN, meta("p-demo-0003"), "edge:e-demo-0002", acting=ben, stamps_at=stamps_at) is None
+    assert [a["visibility"] for a in _asks(door, "contact.edit")][-1] == "private" and len(applied) == 1
+    door.door = "allow"
+
+    # no such contact: not asked (nothing to ask about), applied as main applies it
+    before = len(_asks(door, "contact.edit"))
+    assert await w.svc._apply_edge_dispute(ANN, meta("p-demo-gone"), "edge:e-demo-0003", acting=ben, stamps_at=stamps_at) == "edge-demo-new"
+    assert len(_asks(door, "contact.edit")) == before and len(applied) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_failed_read_of_the_contact_does_not_let_the_dispute_change_through_unasked(door):
+    """A fault reading the contact's owner and visibility leaves the candidate disputed and applies nothing.
+    Control run: swallow the fault in the read (``stored = None`` on error) and the edge is applied unasked."""
+    import contextlib
+
+    import db_pool
+    import people_service
+    import person_extractor
+
+    applied: list = []
+
+    async def apply(db, user_id, edge_id, **kw):
+        applied.append(edge_id)
+        return "edge-demo-new"
+
+    class Broken:
+        async def execute(self, *a, **kw):
+            raise RuntimeError("people read failed")
+
+    @contextlib.asynccontextmanager
+    async def handle():
+        yield Broken()
+
+    scenarios._setenv("ZOE_OS_PEOPLE", "kernel")
+    scenarios._set(person_extractor, "apply_edge_dispute", apply)
+    scenarios._set(db_pool, "get_db_ctx", handle)
+    w = scenarios.World()
+    meta = {"edge_new_rel": "sibling", "edge_person_a_id": "p-demo-0001", "edge_person_b_id": "p-demo-0002"}
+    out = await w.svc._apply_edge_dispute(ANN, meta, "edge:e-demo-0001", acting=memory_actor.member(BEN), stamps_at=people_service.stamps_now())
+    assert out is None and applied == [] and _asks(door, "contact.edit") == []
+
+
+@pytest.mark.asyncio
+async def test_a_reject_or_archive_takes_no_contacts_stamps_and_an_approve_does(door):
+    """Round 10 (#2708): ``review`` took the contacts stamps for EVERY decision, so with both doors on a forget imported
+    ``people_service`` and took a snapshot ahead of the erase; a fault there would have stopped the forget. Only ``approve``
+    can reach a contact now. Both flags on and ``people_service`` made to raise on any use: a reject and an archive still land
+    as before (the memory door told afterwards) and the contacts area is never reached; an approve takes the stamps (so it
+    reaches the poisoned module and raises here).
+    Control run: put the unconditional ``stamps_at = _memory_door.contacts_stamper(acting).stamps_now()`` back (the decision
+    left out of the stamper) and the reject reaches the poisoned module, so this fails."""
+    import sys
+
+    class Untouchable:
+        def __getattr__(self, name):
+            raise RuntimeError(f"contacts area reached ({name})")
+
+    scenarios._setenv("ZOE_OS_PEOPLE", "kernel")
+    assert memory_door.contacts_too(memory_actor.member(ANN))
+    scenarios._PATCH.setitem(sys.modules, "people_service", Untouchable())          # undone by the fixture's restore
+    w = scenarios.World()
+    acting = memory_actor.member(ANN)
+    gone, shelved = await w.said(OLD), await w.said(NEW)
+    await w.svc.review(gone.id, decision="reject", actor=ANN, acting=acting)
+    await w.svc.review(shelved.id, decision="archive", actor=ANN, acting=acting)
+    assert w.col.rows[gone.id][1]["status"] == "rejected" and w.col.rows[shelved.id][1]["status"] == "archived"
+    assert len(_wait(door, 2, "memory.forget")) == 2
+    pending = await w.said(OTHER)
+    with pytest.raises(RuntimeError, match="contacts area reached"):
+        await w.svc.review(pending.id, decision="approve", actor=ANN, acting=acting)
+
+
 @pytest.mark.asyncio
 async def test_a_person_approving_a_relationship_dispute_asks_the_contacts_door_as_themselves(door, monkeypatch):
     """Approving an ``edge:`` dispute in review replaces a relationship between two of the owner's contacts
@@ -696,7 +832,7 @@ async def test_a_person_approving_a_relationship_dispute_asks_the_contacts_door_
 
     @contextlib.asynccontextmanager
     async def handle():
-        yield object()
+        yield _PeopleDb({"p-demo-0001": (ANN, "private")})
 
     monkeypatch.setenv("ZOE_OS_PEOPLE", "kernel")
     monkeypatch.setattr(person_extractor, "apply_edge_dispute", apply)

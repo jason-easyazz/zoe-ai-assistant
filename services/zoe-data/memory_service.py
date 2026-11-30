@@ -3410,15 +3410,16 @@ class MemoryService:
         "supersede failed" and falls through to ``ingest``, which drops.
         """
         memory_actor.check(acting)
-        # The contacts door's stamps (an approved ``edge:`` dispute changes a contact's relationship): ONE assignment, taken
-        # before anything is awaited. With either door off the stamper is a stand-in that answers None and nothing of the
-        # contacts area is imported or called: main's code path.
-        stamps_at = _memory_door.contacts_stamper(acting).stamps_now()
         decision = decision.lower().strip()
         if decision not in {"approve", "reject", "archive", "edit"}:
             raise MemoryServiceError(
                 f"decision must be approve|reject|archive|edit, got {decision!r}"
             )
+        # The contacts door's stamps (only an approved ``edge:`` dispute changes a contact's relationship, so only ``approve``
+        # takes them; a reject / archive is a forget and touches nothing of the contacts area): ONE assignment, taken before
+        # anything is awaited. With either door off the stamper is a stand-in that answers None and nothing of the contacts
+        # area is imported or called: main's code path.
+        stamps_at = _memory_door.contacts_stamper(acting, decision).stamps_now()
         current = await self.get(mem_id)
         if current is None:
             raise MemoryServiceError(f"memory {mem_id} not found")
@@ -4014,9 +4015,23 @@ class MemoryService:
             if _memory_door.contacts_too(acting) and acting.user_id:      # BOTH doors on, or this is main's code path
                 import people_service
 
-                asked = await people_service.ask_contact(
-                    "contact.edit", actor=acting.user_id, person_id=str(meta.get("edge_person_a_id") or ""), owner=user_id,
-                    visibility=None, stamps_at=stamps_at)
+                # the contact's STORED owner and visibility go with the ask (a household contact is asked as household, so a
+                # second member approving it is not refused as a stranger; a private one is still the kernel's to refuse). Not
+                # scoped to what the approver can see: the kernel decides that. A fault in the read raises to the outer handler:
+                # the change is not made unasked. No such contact: not asked (recorded), as ``people_service.ask_about``.
+                person_a = str(meta.get("edge_person_a_id") or "")
+                async with get_db_ctx() as ask_db:
+                    cur = await ask_db.execute("SELECT user_id, visibility FROM people WHERE id = ? AND deleted = 0", (person_a,))
+                    stored = await cur.fetchone()
+                if stored is None:
+                    import os_shadow
+
+                    os_shadow.door_unchecked("contact.edit", "no_row", "people")
+                else:
+                    stored = dict(stored)
+                    asked = await people_service.ask_contact(
+                        "contact.edit", actor=acting.user_id, person_id=person_a, owner=stored.get("user_id"),
+                        visibility=stored.get("visibility"), stamps_at=stamps_at)
             try:
                 async with get_db_ctx() as db:
                     new_edge = await apply_edge_dispute(

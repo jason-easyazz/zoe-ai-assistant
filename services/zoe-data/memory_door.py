@@ -64,11 +64,12 @@ class _NoStamps:
         return None
 
 
-def contacts_stamper(acting: Any) -> Any:
+def contacts_stamper(acting: Any, decision: str = "approve") -> Any:
     """What takes the contacts door's erase stamps for a memory review by ``acting``: ``people_service`` when both doors are
-    on (``contacts_too``), else a stand-in whose ``stamps_now()`` is None. So the caller's snapshot is one plain assignment
-    before its first await, whichever way the flags are."""
-    if not contacts_too(acting):
+    on (``contacts_too``) AND the decision is an ``approve`` (the only one that can write a contact: an ``edge:`` dispute), else
+    a stand-in whose ``stamps_now()`` is None. A reject / archive is a forget: nothing of the contacts area is imported or
+    called ahead of it. So the caller's snapshot is one plain assignment before its first await, whichever way the flags are."""
+    if decision != "approve" or not contacts_too(acting):
         return _NoStamps
     import people_service
 
