@@ -163,7 +163,7 @@ Turn off: remove the flag (or set `off`), restart zoe-data.
 
 ## 7. Not done, not proven
 
-* Not run live; the voice replay gate has not been run (the spoken music and home paths are touched).
+* Not run live; the voice replay for the spoken music and home paths ran at landing.
 * A spoken command that names several devices ("all the lights", "turn everything off"): its QUIET commands (a light or a
   speaker turned off) are sent first, without waiting on the kernel; the rest are then asked, all of them BEFORE the first
   of them is sent, and one refusal sends none of the rest. Devices already turned off stay off, and the reply is the refusal.

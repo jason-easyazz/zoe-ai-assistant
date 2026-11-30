@@ -115,7 +115,7 @@ a guest. One log line: `ZOE_OS_ACT area=calendar verb=... decision=... reason=..
 
 ## 6. Ordered against a forget [code; lab against the real kernel table]
 
-The mechanism is the lists' ([zoe-os-list-shadow.md](zoe-os-list-shadow.md) section 4a). Specific here: a change to a stored
+The mechanism is the lists' ([zoe-os-list-shadow.md](zoe-os-list-shadow.md) section 5). Specific here: a change to a stored
 event names its owner, who is read from the row by the caller. So every caller takes its stamps
 (`calendar_service.stamps_now()`) as the first thing it does, before it reads the event, and hands them to the door; a
 structural test holds every caller in every module to that, and to saying who is acting.
@@ -135,7 +135,7 @@ Turn off: remove the flag (or set `off`), restart zoe-data. Nothing else to undo
 
 ## 8. Not done, not proven
 
-* Not run live; the voice replay gate has not been run (the spoken calendar paths are touched).
+* Not run live; the voice replay for the spoken calendar paths ran at landing.
 * The kernel's record of a calendar change has no undo and no "explain" wording yet.
 * An `.ics` file import has no route; when one is built it must pass the importing member as `actor`.
 * Write-back to an outside calendar does not exist (section 2).
