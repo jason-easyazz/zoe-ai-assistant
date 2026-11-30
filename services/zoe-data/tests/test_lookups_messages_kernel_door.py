@@ -1280,8 +1280,9 @@ async def test_a_brain_web_search_for_a_new_member_is_recorded_and_for_an_off_ro
     assert trail == [("sent", "search")] and os_shadow.roster_counters() == {"written": 1}
     (ask,) = await asyncio.to_thread(_asks, door, 1)
     assert (ask["area"], ask["verb"], ask["person"]) == ("lookups", "lookup.web_search", NEW)
-    with pytest.raises(lookup_door.LookupRefused):
-        await system.web_search(system._WebSearchBody(query="womble boots", user_id=STRANGER), None)
+    out = await system.web_search(system._WebSearchBody(query="womble boots", user_id=STRANGER), None)      # said, never raised
+    assert (out["status"], out["results"], out["detail"]) == ("refused", [], "unknown_person")
+    assert out["message"] == lookup_door.LookupRefused.fallback
     assert trail == [("sent", "search")] and len(door.ops("door_ask")) == 1
 
 
@@ -1304,3 +1305,120 @@ async def test_with_the_flag_off_a_brain_search_carrying_a_member_is_exactly_one
     without = await system.web_search(system._WebSearchBody(query="womble boots"), None)
     assert with_id == without and trail == [("sent", "search"), ("sent", "search")]
     assert os_shadow.roster_counters() == {} and door.ops("door_ask") == []
+
+
+# --- a refusal never reaches a caller's general error handler: each caller KIND answers its own refusal -------------------------
+# The sweep (every ``lookup_door.check`` / ``acheck`` entry and who calls it) is in docs/knowledge/zoe-os-lookups-messages-door.md.
+
+
+@pytest.mark.asyncio
+async def test_a_chat_research_turn_for_a_refused_caller_gets_an_honest_package_not_an_error(door, grown, monkeypatch):
+    """REAL (review of 7b7f82a68): ``routers/chat._build_research_package`` awaited ``fetch_web_fallback`` on a worker thread and
+    let ``LookupRefused`` out, so a research turn (streaming or not) for a caller off the roster ended in the turn's general
+    error handler. The package now carries the refusal as its lookup outcome and the turn goes on; nothing is sent.
+    Control run: with the ``except kernel_door.Refused`` clause dropped from ``_build_research_package`` this raises."""
+    import research_evidence
+    from routers import chat
+
+    async def no_shot(**kw):
+        return "", ""
+
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", _never)
+    monkeypatch.setattr(chat, "package_needs_web_fallback", lambda pkg: True)
+    monkeypatch.setattr(chat, "_capture_research_screenshot", no_shot)
+    kernel_door.note_actor(STRANGER)
+    pkg = await chat._build_research_package(query="womble boots price", response_text="I am not sure.", backend="zoeAgent",
+                                             user_id=STRANGER, session_id="s-1")
+    assert pkg["web_lookup"]["status"] == "refused" and pkg["web_lookup"]["detail"] == "unknown_person"
+    assert pkg["web_lookup"]["message"] == lookup_door.LookupRefused.fallback and pkg["web_lookup"]["result_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_the_brokers_search_and_page_reader_say_refused_and_never_raise(door, monkeypatch):
+    """``browser_broker.search_web`` and ``fetch_page_text`` both promise never to raise; a refused caller made them raise.
+    They answer ``status: refused`` and nothing is sent. The "are you sure?" check (a chat and voice tier, ``verify_on_challenge``)
+    is their caller: it answers its own can't-check sentence, not ``None`` from its catch-all.
+    Control run: with the ``except lookup_door.LookupRefused`` clause dropped from ``search_web`` (and from ``fetch_page_text``)
+    the first (second) call raises; the tier then returns ``None`` and its assertion fails."""
+    import browser_broker
+    import research_evidence
+    import verify_on_challenge as voc
+
+    async def previous(session_id):
+        return "what do womble boots cost", "Twelve dollars."
+
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", _never)
+    os_shadow.roster()
+    kernel_door.note_actor(STRANGER)
+    out = await browser_broker.search_web("womble boots", timeout_s=2.0)
+    assert (out["ok"], out["status"], out["results"]) == (False, "refused", [])
+    page = await browser_broker.fetch_page_text("https://example.invalid/page")
+    assert page == {"ok": False, "status": "refused", "error": lookup_door.LookupRefused("unknown_person").line()}
+    monkeypatch.setattr(voc, "enabled", lambda: True)
+    monkeypatch.setattr(voc, "is_challenge", lambda message: True)
+    monkeypatch.setattr(voc, "_load_previous_exchange", previous)
+    monkeypatch.setattr(voc, "previous_turn_is_claim", lambda u, a: True)
+    monkeypatch.setattr(voc, "build_query", lambda u: "womble boots")
+    for voice in (False, True):
+        plan = await voc.prepare("are you sure?", STRANGER, "s-1", voice=voice)
+        assert plan is not None and (plan.reply, plan.status) == (voc.CANT_CHECK_REPLY, "refused")
+
+
+@pytest.mark.asyncio
+async def test_a_spoken_or_typed_weather_ask_by_a_refused_caller_says_the_refusal(door, monkeypatch):
+    """The two weather resolvers outside the routes: the spoken intent (``intent_router._execute_weather_direct``) swallowed the
+    refusal in its catch-all and answered nothing; the Skybridge resolver let it out to its caller's general handler. Both
+    say the refusal's sentence, and nothing is sent. Control run: with the ``except kernel_door.Refused`` clause dropped from
+    ``_execute_weather_direct`` it returns ``None``; dropped from ``skybridge_service._resolve_with_db`` it raises."""
+    import contextlib
+
+    import database
+    import intent_router
+    import skybridge_service
+    from routers import weather
+
+    @contextlib.asynccontextmanager
+    async def no_db():
+        yield None
+
+    class Db:
+        async def fetchrow(self, *a):
+            return None
+
+    async def default_location(db):
+        return {}
+
+    monkeypatch.setattr(weather.httpx, "AsyncClient", _never)
+    monkeypatch.setattr(database, "get_db_ctx", no_db)
+    monkeypatch.setattr(skybridge_service, "_get_system_default_location", default_location)
+    monkeypatch.setattr(skybridge_service, "_row_to_prefs", lambda row: {})
+    monkeypatch.setattr(skybridge_service, "_resolve_location", lambda prefs, fallback: (81.25, 12.5, "Wombleton", "ZZ"))
+    os_shadow.roster()
+    kernel_door.note_actor(STRANGER)
+    line = lookup_door.LookupRefused("unknown_person").line()
+    assert await intent_router._execute_weather_direct(STRANGER, location="Wombleton") == line
+    out = await skybridge_service._resolve_with_db(skybridge_service.SkybridgeIntent("weather", "current"), STRANGER, Db())
+    assert out["handled"] and out["intent"] == {"domain": "weather", "action": "current", "status": "refused"}
+    assert out["spoken_summary"] == line and out["actions"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_worker_threads_wait_for_the_roster_comes_out_of_the_one_budget(door, grown, monkeypatch):
+    """``roster_after_miss_threadsafe`` waited the share of the ask budget PLUS 250 ms for the hand-over, so a delayed loop
+    stretched a refused lookup past the one budget. The budget starts on the worker thread and is handed to the loop as
+    ``until``. Control run: with the old ``+ 0.25`` margin restored the wait overruns and the last assertion fails."""
+    handed: list = []
+
+    async def slow(member, area, *, until=None):
+        handed.append(until)
+        await asyncio.sleep(2.0)
+
+    monkeypatch.setattr(os_shadow, "roster_after_miss", slow)
+    kernel_door.note_actor(STRANGER)
+    budget = os_shadow.ask_deadline_s("lookups") * os_shadow.ROSTER_WAIT_SHARE
+    t0 = time.monotonic()
+    seen = await asyncio.to_thread(os_shadow.roster_after_miss_threadsafe, STRANGER, "lookups")
+    took = time.monotonic() - t0
+    assert seen is not None and STRANGER not in seen
+    assert len(handed) == 1 and handed[0] is not None and handed[0] <= t0 + budget + 0.05
+    assert took < budget + 0.15, took

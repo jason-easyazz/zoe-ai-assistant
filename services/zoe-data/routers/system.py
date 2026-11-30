@@ -10,6 +10,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
+import kernel_door
 from agent_safety import SSRFBlocked, assert_panel_host, is_allowed_panel_host
 from auth import (
     GUEST_USER_ID,
@@ -28,6 +29,7 @@ from research_evidence import (
     WEB_SEARCH_TOOL_PROVIDER_TIMEOUT_S,
     WebFallbackOutcome,
     fetch_web_fallback,
+    refused_outcome,
     web_lookup_status,
     web_search_tool_enabled,
     web_search_tool_payload,
@@ -2498,6 +2500,8 @@ async def web_search(body: _WebSearchBody, _: None = Depends(require_intent_disp
         outcome = WebFallbackOutcome(
             WEB_LOOKUP_ERROR, "none", [], f"timeout: lookup exceeded {WEB_SEARCH_TOOL_DEADLINE_S:g}s deadline"
         )
+    except kernel_door.Refused as exc:      # the Zoe OS lookups door said no: nothing was sent; the tool is told so, as a
+        outcome = refused_outcome(exc)      # status of its own payload (not a 403 it would read as "search is down")
     return web_search_tool_payload(outcome)
 
 

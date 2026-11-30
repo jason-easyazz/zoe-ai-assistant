@@ -761,9 +761,13 @@ async def fetch_page_text(
     the previous timing exactly, so no existing caller pays for the option.
 
     Never raises for an ordinary failure — returns ``{"ok": False, "error": ...}``
-    so a caller enriching a search packet degrades instead of exploding.
+    so a caller enriching a search packet degrades instead of exploding. A caller the Zoe OS lookups door refuses gets
+    ``{"ok": False, "status": "refused", "error": <the plain sentence>}`` and nothing is fetched.
     """
-    await lookup_door.acheck(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+    try:
+        await lookup_door.acheck(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+    except lookup_door.LookupRefused as exc:
+        return {"ok": False, "status": "refused", "error": exc.line()}
     import importlib.util
 
     if importlib.util.find_spec("cloakbrowser") is None:
@@ -1013,9 +1017,12 @@ async def search_web(
     ``blocked`` / ``off`` (the lookup's own honest label, plus ``timeout`` for
     this wall-clock bound). ``results`` rows are ``{title, url, snippet,
     domain}``; non-http(s) targets never appear. ``ok`` is True only for
-    ``results``. Never raises.
+    ``results``. Never raises: a caller the Zoe OS lookups door refuses gets ``status`` ``refused`` and nothing is sent.
     """
-    await lookup_door.acheck(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+    try:
+        await lookup_door.acheck(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+    except lookup_door.LookupRefused:
+        return {"ok": False, "status": "refused", "results": [], "domains": [], "elapsed_s": 0.0}
     import asyncio
     import logging
 
@@ -1039,6 +1046,8 @@ async def search_web(
         # +0.5 s: the lookup honours `bound` itself; this is the hard wall for a
         # provider that does not (the worker thread then finishes on its own).
         outcome = await asyncio.wait_for(loop.run_in_executor(None, lookup_door.carry(_run)), timeout=bound + 0.5)
+    except lookup_door.LookupRefused:      # refused on the worker thread (the roster changed under it): said as refused, not "error"
+        return {"ok": False, "status": "refused", "results": [], "domains": [], "elapsed_s": round(time.monotonic() - started, 3)}
     except asyncio.TimeoutError:
         log.info("search_web: timeout after %.1fs query_len=%d", bound, len(q))
         return {"ok": False, "status": "timeout", "results": [], "domains": [],

@@ -2480,7 +2480,7 @@ def _roster_force(member: str, now: float) -> Optional["asyncio.Task"]:
     return _roster_task
 
 
-async def roster_after_miss(member: str, area: str) -> Optional[frozenset]:
+async def roster_after_miss(member: str, area: str, *, until: Optional[float] = None) -> Optional[frozenset]:
     """For a door that REFUSES on the roster but never asks the kernel (the lookups door): on the event loop, ``member`` is not on
     the roster as last read, so have it rewritten from the accounts (``_roster_wanted``: the same limits as an ask, one id at
     most every ``ROSTER_MISS_S``, never sooner than ``ROSTER_SYNC_MIN_S`` after the last, one at a time) and wait for that
@@ -2490,7 +2490,8 @@ async def roster_after_miss(member: str, area: str) -> Optional[frozenset]:
     more is begun for them (``_roster_force``, bounded). A rewrite that began after the miss is judged as it is. A rewrite that
     is not due, fails or is slow leaves the roster as it was: the caller decides on that."""
     t_miss = _mono()
-    until = time.monotonic() + ask_deadline_s(area) * ROSTER_WAIT_SHARE
+    if until is None:
+        until = time.monotonic() + ask_deadline_s(area) * ROSTER_WAIT_SHARE
 
     async def settle(task) -> None:
         with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
@@ -2514,7 +2515,7 @@ def roster_after_miss_threadsafe(member: str, area: str) -> Optional[frozenset]:
     """``roster_after_miss`` for a caller on a WORKER THREAD (a lookup run through ``asyncio.to_thread``, which has no event
     loop of its own: ``_roster_wanted`` cannot start a task there). The service's loop (``_loop``, noted by ``kernel_door.note_actor``
     while the lookups door is on) runs the rewrite; this thread waits for it for at most the same share of the area's ask budget
-    plus a short margin for the hand-over, then returns the roster as seen NOW. On the loop's own thread it must not wait (it
+    (ONE budget, started on this thread and handed over as ``until``, so a delayed loop cannot stretch it), then returns the roster as seen NOW. On the loop's own thread it must not wait (it
     would block the loop that runs the rewrite): it only begins one. With no running loop to hand to, the roster is unchanged."""
     try:
         asyncio.get_running_loop()
@@ -2523,11 +2524,11 @@ def roster_after_miss_threadsafe(member: str, area: str) -> Optional[frozenset]:
         on_loop = False
     loop = _loop
     if not on_loop and loop is not None and loop.is_running() and not loop.is_closed():
-        wait = ask_deadline_s(area) * ROSTER_WAIT_SHARE + 0.25
-        fut = None
+        until = time.monotonic() + ask_deadline_s(area) * ROSTER_WAIT_SHARE      # ONE budget, started HERE: the hand-over to the
+        fut = None                                                               # loop and the rewrite both come out of it
         try:
-            fut = asyncio.run_coroutine_threadsafe(roster_after_miss(member, area), loop)
-            return fut.result(timeout=wait)
+            fut = asyncio.run_coroutine_threadsafe(roster_after_miss(member, area, until=until), loop)
+            return fut.result(timeout=max(0.001, until - time.monotonic()))
         except Exception:  # noqa: BLE001 - slow, failed or loop gone: the roster as it is
             if fut is not None:
                 fut.cancel()

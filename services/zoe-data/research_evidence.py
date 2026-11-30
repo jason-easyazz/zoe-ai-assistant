@@ -40,6 +40,7 @@ WEB_LOOKUP_NO_RESULTS = "no_results"
 WEB_LOOKUP_BLOCKED = "blocked"
 WEB_LOOKUP_ERROR = "error"
 WEB_LOOKUP_OFF = "off"
+WEB_LOOKUP_REFUSED = "refused"      # the Zoe OS lookups door said no (ZOE_OS_LOOKUPS=kernel): nothing was sent
 
 DDG_BLOCK_MARKERS = (
     "anomaly-modal",
@@ -104,6 +105,7 @@ WEB_LOOKUP_MESSAGES = {
     WEB_LOOKUP_BLOCKED: "Web lookup unavailable right now — the search provider refused the request.",
     WEB_LOOKUP_ERROR: "Web lookup unavailable right now.",
     WEB_LOOKUP_OFF: "Web lookup is switched off.",
+    WEB_LOOKUP_REFUSED: lookup_door.LookupRefused.fallback,
 }
 _STOPWORDS = {
     "the",
@@ -457,6 +459,13 @@ def web_search_tool_enabled() -> bool:
     """Is the brain-callable web-search endpoint served (``ZOE_WEB_SEARCH_TOOL``)?"""
     raw = (os.environ.get("ZOE_WEB_SEARCH_TOOL", "0") or "0").strip().lower()
     return raw in _TRUTHY
+
+
+def refused_outcome(exc: Exception) -> WebFallbackOutcome:
+    """The honest outcome of a lookup the Zoe OS lookups door refused (``lookup_door.LookupRefused``): no rows, nothing sent,
+    ``status`` ``refused`` and the refusal's closed reason code as the detail. Every caller that must not raise (the chat
+    research package, the brain's web_search endpoint, the broker's search) answers with this."""
+    return WebFallbackOutcome(WEB_LOOKUP_REFUSED, "none", [], str(getattr(exc, "reason", "") or "refused"))
 
 
 def web_search_tool_payload(outcome: WebFallbackOutcome) -> dict[str, Any]:

@@ -6036,6 +6036,8 @@ async def _execute_weather_direct(user_id: str, forecast: bool = False,
             except Exception:
                 pass
             return speak_current(city_name, current, today_high=today_high, feels=feels_whole)
+    except kernel_door.Refused as exc:      # the Zoe OS lookups door said no (ZOE_OS_LOOKUPS=kernel): said plainly, nothing sent
+        return exc.line()
     except Exception as exc:
         logger.warning("direct weather intent failed: %s", exc)
         return None
