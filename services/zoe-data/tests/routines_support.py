@@ -66,7 +66,7 @@ def migration():
 
 
 def migrate(path: str, direction: str = "upgrade") -> None:
-    """The REAL migrations, in chain order (0081 the four tables, 0082 ``routines.given``, 0083 ``carer_grants``); a downgrade runs
+    """The REAL migrations, in chain order (0081 the four tables, 0082 ``routines.given``, 0083 ``carer_grants`` and ``routine_contributions``); a downgrade runs
     them in reverse."""
     mods = [migration(), _load(MIGRATION_GIVEN, "mig_0082"), _load(MIGRATION_CARERS, "mig_0083")]
     engine = sa.create_engine(f"sqlite:///{path}")

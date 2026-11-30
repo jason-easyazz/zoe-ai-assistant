@@ -111,17 +111,22 @@ def test_a_member_sees_their_own_and_the_familys_routines_and_ticks_their_own_me
     assert _act(api, step, "dance").status_code == 400 and _act(api, "").status_code == 400
 
 
-def test_the_bare_panel_sees_family_routines_only_and_taps_them_as_the_household(api):
-    """The fridge rule. Control run: with the panel given a member's id in ``_who`` it sees the personal routine."""
+def test_the_bare_panel_sees_family_routines_only_and_ticks_nothing(api):
+    """Owner decision 2026-11-30: ticking is for anyone RECOGNISED (review of a9c99b31, finding 1). Control runs: with the panel
+    given a member's id in ``_who`` it sees the personal routine; with the ``who.actor is None`` refusal dropped from ``act`` the
+    family line is ticked as the household."""
     _member(api, SAM)
     personal = _today(api)["Morning"]["steps"]
     _panel(api)
     days = _today(api)
     assert set(days) == {"Feed the dog"}
-    assert _act(api, days["Feed the dog"]["steps"][0]["id"]).json()["state"] == "done"
-    for line in personal:                                                               # a personal line, the medicine one included
-        assert _act(api, line["id"]).status_code == 404
-    assert api.db.q("SELECT actor_user_id, verified FROM routine_day_steps WHERE state = 'done'") == [(None, 0)]
+    family = days["Feed the dog"]["steps"][0]["id"]
+    for line in (family, *(x["id"] for x in personal)):                                 # the family line, the medicine one too
+        for action in ("done", "skip", "snooze", "undo"):
+            assert _act(api, line, action).status_code == 403
+    assert api.db.q("SELECT COUNT(*) FROM routine_day_steps WHERE state != 'pending'") == [(0,)]
+    _member(api, SAM)
+    assert _act(api, family).json()["state"] == "done"                                 # a recognised member ticks it
 
 
 def test_nobody_reaches_another_members_routine_and_a_stranger_is_403(api):
@@ -448,3 +453,31 @@ def test_openapi_document_is_built_once_per_flag_value_and_then_served_from_cach
     assert served is not fresh.openapi_schema and served == fresh.openapi_schema
     served["paths"]["/mutated-on"] = {}
     assert "/mutated-on" not in fresh.openapi_schema["paths"] and fresh.openapi() is served
+
+
+@pytest.mark.parametrize("flag", ["off", "on"])
+def test_the_panel_config_says_routines_only_when_the_flag_is_on(monkeypatch, flag):
+    """Flag off = main for the kiosk (review of a9c99b31, finding 5): the panel's own config (which it already loads at boot) is
+    the ONE switch for every routines piece of the kiosk, and with the flag off it is exactly the payload it was. Control run:
+    with the ``enabled()`` check dropped from ``get_panel_config`` the "off" case carries ``routines``."""
+    import asyncio
+
+    from routers import panel_config as pc
+
+    async def none(*_a, **_k):
+        return None
+
+    async def index():
+        return {}
+
+    monkeypatch.setattr(pc, "_load_panel_row", none)
+    monkeypatch.setattr(pc, "_load_room", none)
+    monkeypatch.setattr(pc, "_entity_index", index)
+    monkeypatch.setattr(pc, "_global_default_player", lambda: None)
+    monkeypatch.setenv("ZOE_ROUTINES", flag)
+    out = asyncio.run(pc.get_panel_config("panel-1", db=None, caller={}))
+    monkeypatch.setenv("ZOE_ROUTINES", "off")
+    base = asyncio.run(pc.get_panel_config("panel-1", db=None, caller={}))
+    if flag == "on":
+        assert out.pop("routines") is True
+    assert "routines" not in out and out == base

@@ -352,30 +352,38 @@ def test_only_an_admin_sets_a_carer_and_the_grant_is_ids_only(store, roles, admi
     assert run(rs.revoke_carer(ALEX, g["id"]))["revoked"] is True and run(rs.is_carer(RILEY, SAM)) is False
 
 
-def test_a_recognised_carer_ticks_any_line_for_the_adult_they_care_for_medicine_included(store, roles, admin):
-    """Control runs: with ``is_carer`` dropped from ``may_tick_for`` the carer's medicine tick is ``not_found``; with the
-    ``verified`` check dropped the unrecognised carer ticks."""
+def test_a_recognised_carer_ticks_an_ordinary_line_and_never_the_medicine(store, roles, admin):
+    """Medicine stays exactly as on main while the owner's question is open (review of a9c99b31, finding 2). Control runs: with
+    ``kind == "medicine"`` dropped from ``may_tick_for`` the carer's medicine tick is ``done``; with the ``verified`` check
+    dropped from ``_apply`` the unrecognised carer ticks the walk."""
     run(rs.grant_carer(ALEX, SAM, RILEY))
     _, (med, walk) = _med()
+    for verified in (False, True):
+        with pytest.raises(rs.StoreError):
+            run(rs.act_tapped(RILEY, med, "done", verified=verified, carer=True))
+        with pytest.raises(rs.StoreError):
+            run(rs.act_for(RILEY, med, verified=verified))
     with pytest.raises(rs.StoreError):
-        run(rs.act_tapped(RILEY, med, "done", verified=False, carer=True))
-    assert run(rs.act_tapped(RILEY, med, "done", verified=True, carer=True))["state"] == "done"
-    assert store.q("SELECT actor_user_id FROM routine_day_steps WHERE id = ?", (med,)) == [(RILEY,)]    # who ticked for whom
-    assert run(rs.act_for(RILEY, walk, verified=True))["state"] == "done"
+        run(rs.act_tapped(RILEY, walk, "done", verified=False, carer=True))
+    assert run(rs.act_tapped(RILEY, walk, "done", verified=True, carer=True))["state"] == "done"
+    assert store.q("SELECT actor_user_id FROM routine_day_steps WHERE id = ?", (walk,)) == [(RILEY,)]    # who ticked for whom
+    assert store.q("SELECT state FROM routine_day_steps WHERE id = ?", (med,)) == [("pending",)]
+    assert run(rs.act_tapped(SAM, med, "done", verified=True))["state"] == "done"                      # the subject: as on main
 
 
 def test_a_member_who_is_not_the_carer_never_ticks_a_medicine_line(store, roles, admin):
-    """Medicine is left as strict as before (owner 2026-11-30: an open question); an ordinary line is anyone recognised's."""
+    """Medicine is left as strict as on main (an open question); an ordinary line is anyone recognised's."""
     _, (med, walk) = _med()
     with pytest.raises(rs.StoreError):
-        run(rs.act_tapped(ALEX, med, "done", verified=True, carer=True))      # another adult's medicine: carers only
+        run(rs.act_tapped(ALEX, med, "done", verified=True, carer=True))      # another adult's medicine
     assert run(rs.act_tapped(ALEX, walk, "done", verified=True, carer=True))["state"] == "done"
     _, (kmed, kwalk) = _med(subject=RILEY, by=ALEX)
     with pytest.raises(rs.StoreError):
-        run(rs.act_tapped(SAM, kmed, "done", verified=True, carer=True))        # a child's medicine: carers only
+        run(rs.act_tapped(SAM, kmed, "done", verified=True, carer=True))        # a child's medicine
     assert run(rs.act_tapped(SAM, kwalk, "done", verified=True, carer=True))["state"] == "done"
     run(rs.grant_carer(ALEX, RILEY, SAM))
-    assert run(rs.act_tapped(SAM, kmed, "done", verified=True, carer=True))["state"] == "done"      # now SAM is the carer
+    with pytest.raises(rs.StoreError):
+        run(rs.act_tapped(SAM, kmed, "done", verified=True, carer=True))        # a carer grant does not change that
 
 
 def test_an_expired_grant_is_void_by_itself(store, roles, admin):
@@ -393,12 +401,12 @@ def test_a_named_guest_carer_ticks_and_their_erase_takes_the_grant_and_their_nam
     the actor the guest's ref survives on the line."""
     ref = rs.guest_ref("p-guest-1")
     run(rs.grant_carer(ALEX, SAM, ref))
-    _, (med, _w) = _med()
-    assert run(rs.act_for(ref, med, verified=True))["state"] == "done"
-    assert run(rs.open_lines_for(ref, SAM)) == [{"id": _w, "text": "walk", "kind": "check"}]
+    _, (med, walk) = _med()
+    assert run(rs.open_lines_for(ref, SAM)) == [{"id": walk, "text": "walk", "kind": "check"}]     # never the medicine line
+    assert run(rs.act_for(ref, walk, verified=True))["state"] == "done"
     run(rs.forget_guest_refs(["p-guest-1"]))
     assert store.q("SELECT COUNT(*) FROM carer_grants")[0][0] == 0
-    assert store.q("SELECT actor_user_id FROM routine_day_steps WHERE id = ?", (med,)) == [(None,)]
+    assert store.q("SELECT actor_user_id FROM routine_day_steps WHERE id = ?", (walk,)) == [(None,)]
 
 
 def test_the_member_erase_takes_grants_for_and_by_them_and_blanks_the_granter(store, roles, admin):
@@ -425,3 +433,41 @@ def test_anyone_in_the_household_pauses_any_routine_and_nobody_else_does(store, 
             run(rs.pause_routine(who, adults["id"], TODAY))
         assert exc.value.code == "not_allowed"
         assert run(rs.pausable_routines(who, SAM)) == []
+
+
+# -- the member erase takes their words in someone else's routine (review of a9c99b31, finding 4) ----------------------------------
+def test_an_erased_adults_words_in_a_childs_routine_go_with_them_and_the_childs_own_stay(store, roles):
+    """The member erase runs ``forget_contributions`` BEFORE ``forget_user`` (``MemoryService.delete_user``). Control runs: with
+    ``forget_contributions`` skipped, the routine the adult set up stays readable under the child (``forget_user`` only hands it
+    over); with the step loop dropped, "brush hair" stays; with the named-routine query dropped, "Afternoon" stays."""
+    given = _kids()                                                                  # set up BY the adult FOR the child
+    own = run(rs.create_for(RILEY, RILEY, "Bedtime", "bed", steps=[("read", "check")]))
+    play = run(rs.create_for(RILEY, RILEY, "Play", "lunch", steps=[("lego", "check")]))
+    house = run(rs.create_for(SAM, SAM, "Bins", "dinner", household=True))     # the household's, owned by SAM
+    run(rs.add_step_managed(ALEX, house["id"], "bins out"))                          # the adult's words on a household routine
+    run(rs.add_step_managed(ALEX, own["id"], "brush hair"))                          # the adult's words in the child's own routine
+    run(rs.rename_routine(ALEX, play["id"], "Afternoon"))                            # the adult's name on it
+    run(rs.add_step_managed(RILEY, given["id"], "shoes"))                            # the child's word in the adult's routine
+    for r in (given, own, play):
+        run(rs.day_copy(RILEY, r["id"]))                                             # today's lines carry the words too
+    assert store.q("SELECT COUNT(*) FROM routine_contributions WHERE user_id = ?", (ALEX,)) == [(2,)]
+    run(rs.forget_contributions(ALEX))
+    run(rs.forget_user(ALEX))
+    names = sorted(x[0] for x in store.q("SELECT name FROM routines"))
+    assert names == ["Bedtime", "Bins"]                                              # the given routine and the renamed one: gone
+    texts = sorted(x[0] for x in store.q("SELECT text FROM routine_steps"))
+    assert texts == ["bins out", "read"]                                             # the household's and the child's own stay
+    assert sorted(x[0] for x in store.q("SELECT text FROM routine_day_steps")) == ["read"]
+    assert "Bins" in names and house["visibility"] == "family"                       # a household routine's words are the house's
+    assert store.q("SELECT COUNT(*) FROM routine_contributions") == [(0,)]
+    assert store.q("SELECT COUNT(*) FROM routines WHERE created_by = ?", (ALEX,)) == [(0,)]
+
+
+def test_ones_own_routine_and_a_family_routine_record_no_contribution(store, roles):
+    """Control run: with ``_contributed``'s family check dropped the family step below is recorded."""
+    mine = run(rs.create_for(ALEX, ALEX, "Mine", "bed"))
+    house = run(rs.create_for(ALEX, ALEX, "Bins", "dinner", household=True))
+    run(rs.add_step_managed(ALEX, mine["id"], "stretch"))
+    run(rs.add_step_managed(SAM, house["id"], "recycling"))
+    run(rs.rename_routine(ALEX, mine["id"], "Evening"))
+    assert store.q("SELECT COUNT(*) FROM routine_contributions") == [(0,)]

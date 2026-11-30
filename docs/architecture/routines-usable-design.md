@@ -124,7 +124,9 @@ inside the card `touch-voice-session.js` already owns (removed when the session 
 Owner decisions 2026-11-30: "a parent or carer can tick for the person they care for, and this would just be setup in settings";
 a named guest may be a carer when Zoe knows and recognises them and an admin has given them that authority. And, confirmed by
 the owner the same day: "I think we allowed it for anyone recognised with the future step of permissions in settings": any recognised household member ticks an ordinary line of anyone's routine. Medicine lines
-are NOT covered by that answer and stay as strict as before (subject or carer): an open question for the owner.
+are NOT covered by that answer: the owner confirmed on 2026-11-30 (relayed by the landing review of a9c99b31) that medicine is
+UNDECIDED, so it stays exactly as on main (only its subject, verified), for a carer too: an open question for the owner. The
+bare panel with nobody identified sees the household's routines and ticks nothing.
 
 * **The carer link** is a grant: `carer_grants` (alembic `0083`, written only by `routines_store`): the person cared for, the
   carer (a member's id, or `person:<people id>` for a NAMED GUEST, the identity `named_guests` already matches by voice: no second
@@ -136,12 +138,13 @@ are NOT covered by that answer and stay as strict as before (subject or carer): 
   | | ordinary line | medicine line |
   |---|---|---|
   | the subject | yes | yes, verified |
-  | their carer (an active grant) | yes | yes |
-  | any other recognised household member (adult or child) | yes | no (open question) |
-  | a guest, an unknown voice, the bare panel | no | no |
+  | their carer (an active grant) | yes | no (open question; as on main) |
+  | any other recognised household member (adult or child) | yes | no (open question; as on main) |
+  | a guest, an unknown voice, the bare panel with nobody identified | no | no |
 
 * **How:** a tap from an own session (`/api/routines/today?for=<routine>` for a child's routine the adult manages; a carer's tap
-  by line id), or by voice: "<name> has taken their tablets", "tick <step> for <name>", "they've taken it". A pronoun names the one
+  by line id), or by voice: "tick <step> for <name>", "<name> has done <step>", "they've done <step>". A medicine word ("their tablets", "it")
+  never ticks some other line. A pronoun names the one
   person the speaker cares for; caring for several, Zoe asks "Who for: ...?"; several matching lines, "Which one: ...?", and
   nothing is ticked. The line's `actor_user_id` is the carer and the routine's subject is the person cared for.
 * **The kernel:** its routines table records a tick by the subject's `guardians` (the roster's existing relation, reused) for any
@@ -149,7 +152,10 @@ are NOT covered by that answer and stay as strict as before (subject or carer): 
   objected (told verbs never block). A named guest is not on the roster yet either.
 * **Forget:** the member erase deletes every grant for or by the member and blanks them as granter
   (`forget_carer_grants`, from `MemoryService.delete_user`); a named guest's erase deletes their grants and blanks them as the
-  actor of lines they ticked (`forget_guest_refs`, from `named_guest_memory.erase_people`).
+  actor of lines they ticked (`forget_guest_refs`, from `named_guest_memory.erase_people`). A member's WORDS in someone else's
+  personal routine go with them (`forget_contributions`, run before `forget_user`): a routine they set up or named for someone
+  else is deleted whole, and a step they added to one is deleted with its day lines (`routine_contributions`, alembic `0083`, ids
+  only). A household routine's words are the household's and stay, as on main.
 * **Depends on the permissions work (#2739):** the settings screen for carers and the kernel door for setting one belong there;
   this branch has the data, the rule and a minimal admin route. **Deferred:** the spoken, time-limited hand-over ("the sitter is
   in charge for the next few hours"): `expires_at` is already honoured, so it needs a phrase and a default length, not a redesign.
@@ -181,11 +187,13 @@ shielded; pause rows erased) and a node harness for the card. The 49 main scenar
    stars, no streaks."
 6. "Anyone Zoe recognises at home can pause a routine for a sick day or a holiday, and a paused day never shows as missed."
 7. "Anyone Zoe recognises at home can tick someone's ordinary step for them; a visitor or a voice she doesn't know can't. Whoever is set as someone's carer, a guest I trust included, can
-   tick any of their steps, medicine too, and Zoe asks who I mean if it's not clear."
+   tick their ordinary steps too, and Zoe asks who I mean if it's not clear." Medicine is undecided: until the owner decides, only
+   the person themself (recognised) ticks a medicine step, as before.
 8. "When someone's data is deleted, nothing of their routines is left."
 
 ## Owner answers (2026-11-30)
 
 1. A child may create a routine for themself: yes (built).
-2. A parent or carer ticks for the person they care for, set in settings: built as carer grants (slice D).
+2. A parent or carer ticks for the person they care for, set in settings: built as carer grants (slice D), for ordinary steps.
+   Medicine: undecided (owner, confirmed 2026-11-30 to the landing review); stays as on main.
 3. A named guest may be a carer when Zoe recognises them and an admin allowed it: built (`person:<people id>` grants).

@@ -101,6 +101,9 @@ TABLES: tuple[Store, ...] = (
     # carer grants (0083, routines_store.py): ids and times only; the member erase takes every grant FOR or BY the member (a named
     # guest carer's grants go with the guest, ``forget_guest_refs`` from ``named_guest_memory.erase_people``)
     _t("carer_grants", METADATA, REACHED, "ids and times only: no words to forget by name", member="routines_store.forget_carer_grants"),
+    # who wrote words into someone else's routine (0083): ids only; the member erase takes their words AND these rows
+    _t("routine_contributions", METADATA, REACHED, "ids and times only: the member's words they point at go with them",
+       member="routines_store.forget_contributions"),
     # the superseded-value registry (0080): ids, closed labels and numbers only, but an age is household content, so WORDS-grade.
     # Also erased by the topic forget, "forget that" and MemoryService.erase_rows (pinned in tests/test_memory_value_registry.py).
     _t("memory_value_registry", WORDS, REACHED, member="memory_value_registry.forget_user", entity="memory_value_registry.erase_entity"),

@@ -67,6 +67,8 @@ def test_the_guided_creation_asks_each_closed_question_and_saves_only_on_yes(on)
 
 
 def test_no_and_cancel_save_nothing_and_another_voice_ends_it(on):
+    """Control run: with the "another voice" ``close`` dropped from ``answer``, SAM's "Riley" is taken as ALEX's answer (it gets
+    "Which part of the day..." and the dialogue stays open)."""
     for answer in ("no",):
         say("make a routine for me")
         say("bedtime")
@@ -78,8 +80,8 @@ def test_no_and_cancel_save_nothing_and_another_voice_ends_it(on):
     say("create a routine")
     assert say("never mind") == rd.CANCELLED
     say("create a routine")
-    assert say("Riley", member=SAM) is None or True                       # SAM's turn is not ALEX's answer
-    assert rd._open("s1") is None or rd._open("s1").member == SAM
+    assert say("Riley", member=SAM) is None                                # SAM's turn is not ALEX's answer: not ours
+    assert rd._open("s1") is None                                          # and ALEX's dialogue is gone
     assert _count(on) == 0
 
 
@@ -115,7 +117,8 @@ def _kids_routine():
 
 
 def test_changes_are_confirmed_first(on):
-    """Add, remove, rename and delete each ask first. Control run: with ``confirm_change`` acting on "no" the step is added."""
+    """Add, remove, move, rename and delete each ask first. Control runs: with ``confirm_change`` acting on "no" the step is
+    added; with the move made at once (no ``confirm_change``) the move's question is "Done. shoes is first now."."""
     r = _kids_routine()
     assert say("add shoes to Riley's morning routine every day") == "Add shoes to Riley's morning routine every day?"
     assert say("no") == "OK, I haven't changed it."
@@ -124,7 +127,12 @@ def test_changes_are_confirmed_first(on):
     assert say("take teeth off Riley's morning routine") == "Take teeth off Riley's morning routine?"
     say("yes")
     assert [s["text"] for s in run(rs.manageable_routines(ALEX))[0]["steps"]] == ["bag", "shoes"]
-    assert say("move shoes to the start of Riley's morning routine") == "Done. shoes is first now."
+    assert say("move shoes to the start of Riley's morning routine") == "Move shoes to the start of Riley's morning routine?"
+    assert say("no") == "OK, I haven't changed it."
+    assert [s["text"] for s in run(rs.manageable_routines(ALEX))[0]["steps"]] == ["bag", "shoes"]
+    say("move shoes to the start of Riley's morning routine")
+    assert say("yes") == "Done. shoes is first now."
+    assert [s["text"] for s in run(rs.manageable_routines(ALEX))[0]["steps"]] == ["shoes", "bag"]
     assert say("rename Riley's morning routine to school morning") == "Call Riley's morning routine School morning?"
     say("yes")
     assert say("delete Riley's school morning routine") == "Delete Riley's school morning routine?"
@@ -193,27 +201,31 @@ def _state(db, text):
     return db.q("SELECT state, actor_user_id FROM routine_day_steps WHERE text = ?", (text,))[0]
 
 
-def test_a_carer_says_whom_and_the_one_line_is_ticked_with_them_as_actor(on, carers):
-    """Control run: with ``act_for`` replaced by the subject-only ``act_tapped`` the medicine tick is refused."""
-    assert say("Sam has taken his tablets") == "Ticked tablets for Sam."
-    assert _state(on, "tablets") == ("done", ALEX)
+def test_a_carer_says_whom_and_the_one_line_is_ticked_with_them_as_actor_and_never_the_medicine(on, carers):
+    """Medicine stays as on main (owner's open question; review of a9c99b31, finding 2). Control runs: with ``kind ==
+    "medicine"`` dropped from ``may_tick_for`` the carer's "tablets" is ticked; with ``act_for`` replaced by the subject-only
+    ``act_tapped`` the walk is refused."""
+    assert say("Sam has taken his tablets") is None                      # not tickable for him: not claimed, nothing ticked
+    assert _state(on, "tablets") == ("pending", None)
     assert say("tick walk for Sam") == "Ticked walk for Sam."
+    assert _state(on, "walk") == ("done", ALEX)
 
 
 def test_a_pronoun_names_the_one_person_cared_for_and_several_are_asked_about(on, carers):
-    assert say("she's taken it") == "Ticked tablets for Sam."
-    run(rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=[("syrup", "medicine")]))
+    """Control run: with ``_matches`` taking "it" as the one open line again, "she's taken it" ticks the walk."""
+    assert say("she's taken it") is None                                  # "it" is a medicine word: never some other line
+    assert say("she's done the walk") == "Ticked walk for Sam."
+    run(rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=[("feed the cat", "check")]))
     run(rs.grant_carer(ALEX, RILEY, ALEX))
-    assert say("they've taken their medicine") == "Who for: Riley or Sam?"
-    assert on.q("SELECT COUNT(*) FROM routine_day_steps WHERE state = 'done' AND text = 'syrup'")[0][0] == 0   # nothing ticked
+    assert say("they've done feed the cat") == "Who for: Riley or Sam?"
+    assert on.q("SELECT COUNT(*) FROM routine_day_steps WHERE state = 'done' AND text = 'feed the cat'")[0][0] == 0
 
 
 def test_an_unrecognised_carer_another_adult_and_a_stranger_tick_nothing(on, carers):
-    """Control run: with ``may_tick_for`` answering True for any adult, the revoked carer still ticks."""
-    assert say("Sam has taken his tablets", verified=False) == rd.NOT_RECOGNISED
-    run(rs.revoke_carer(ALEX, run(rs.carer_grants(ALEX))[0]["id"]))
-    assert say("Sam has taken his tablets") is None                      # not a carer: not ours, nothing ticked
-    assert _state(on, "tablets") == ("pending", None)
+    """Control run: with the ``verified`` check dropped from ``carer_answer`` the unrecognised voice ticks the walk."""
+    assert say("tick walk for Sam", verified=False) == rd.NOT_RECOGNISED
+    assert say("Sam has taken his tablets", verified=False) is None       # a medicine line is nobody's to tick for him
+    assert _state(on, "walk") == ("pending", None) and _state(on, "tablets") == ("pending", None)
 
 
 def test_a_named_guest_carer_is_recognised_by_voice(on, carers, monkeypatch):
@@ -223,10 +235,14 @@ def test_a_named_guest_carer_is_recognised_by_voice(on, carers, monkeypatch):
     ref = rs.guest_ref("p-guest-9")
     run(rs.grant_carer(ALEX, SAM, ref))
     monkeypatch.setattr(named_guests, "current", lambda: named_guests.Guest("p-guest-9", "Quinn", ALEX))
+    res = run(rt.tier("Sam has done his walk", "panel-1", "s9", channel="voice",
+                      extra_ctx={"panel_id": "panel-1", "scope_user": None, "speaker_verified": False}))
+    assert res is not None and res.reply == "Ticked walk for Sam."
+    assert _state(on, "walk") == ("done", ref)
     res = run(rt.tier("Sam has had his tablets", "panel-1", "s9", channel="voice",
                       extra_ctx={"panel_id": "panel-1", "scope_user": None, "speaker_verified": False}))
-    assert res is not None and res.reply == "Ticked tablets for Sam."
-    assert _state(on, "tablets") == ("done", ref)
+    assert res is None or res.reply != "Ticked tablets for Sam."
+    assert _state(on, "tablets") == ("pending", None)
 
 
 
@@ -258,3 +274,21 @@ def test_a_recognised_child_ticks_an_adults_ordinary_step_by_voice_and_an_unknow
     assert say("Sam has taken his tablets", member=RILEY) is None                 # medicine stays his or his carer's
     assert on.q("SELECT state, actor_user_id FROM routine_day_steps WHERE text = 'run'") == [("done", RILEY)]
     assert on.q("SELECT state FROM routine_day_steps WHERE text = 'tablets'") == [("pending",)]
+
+
+def test_recognition_is_checked_on_every_turn_and_an_unrecognised_yes_saves_nothing(on):
+    """Review of a9c99b31, finding 3. Control run: with the ``verified`` check in ``answer``'s open-dialogue branch dropped,
+    the unrecognised "yes" below saves the routine (and then deletes Riley's)."""
+    say("make a routine for me")
+    for word in ("bedtime", "every day", "read a book", "tick"):
+        say(word)
+    assert say("that's all").endswith("Shall I save it?")
+    assert say("yes", verified=False) == rd.NOT_RECOGNISED
+    assert _count(on) == 0 and rd._open("s1") is not None              # nothing saved; the dialogue waits for a recognised answer
+    assert say("yes") == "Saved. Your bedtime routine has 1 step."
+    _kids_routine()
+    assert say("delete Riley's morning routine") == "Delete Riley's morning routine?"
+    assert say("yes", verified=False) == rd.NOT_RECOGNISED
+    assert _count(on) == 2
+    assert say("cancel", verified=False) == rd.CANCELLED               # a cancel is harmless: anyone may end it
+    assert say("yes") is None and _count(on) == 2

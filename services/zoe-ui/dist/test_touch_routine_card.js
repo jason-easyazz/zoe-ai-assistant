@@ -109,9 +109,11 @@ const ok = (c, m) => { assert.ok(c, m); passed += 1; };
   t.fire('zoe:voice-session', { panel_id: P, state: 'closed' });
   ok(!t.card(), 'the session closing removes it');
 
-  // 4. home.html loads the module, before the executor; no streak / score words anywhere in it
-  const iRt = homeHtml.indexOf('/js/touch-routine-card.js?v='), iEx = homeHtml.indexOf('/js/touch-ui-executor.js');
-  ok(iRt > 0 && iRt < iEx, 'loaded before the executor');
+  // 4. home.html loads the module ONLY when the panel config says routines are on (flag off = main: no fetch, no code); no streak /
+  // score words anywhere in it. Control run: the static <script> tag back fails the first check.
+  ok(!/<script src="\/js\/touch-routine-card\.js/.test(homeHtml), 'no static script tag');
+  const iOn = homeHtml.indexOf('function routinesOn()'), iRt = homeHtml.indexOf('/js/touch-routine-card.js?v=');
+  ok(iOn > 0 && iRt > iOn && iRt - iOn < 400, 'loaded by routinesOn()');
   ok(!/streak|score|points|stars|missed/i.test(rtSrc.replace(/\/\*[\s\S]*?\*\//, '')), 'no streaks, scores or counts');
   console.log(`routine card: ${passed} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

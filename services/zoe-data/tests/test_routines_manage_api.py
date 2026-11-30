@@ -138,13 +138,13 @@ def test_an_adults_own_session_ticks_a_childs_ordinary_line_not_the_medicine(api
     _as(api, SAM)
     assert api.c.post("/api/routines/steps/act", json={"step": teeth, "action": "done"}).json()["state"] == "done"
     assert api.c.post("/api/routines/steps/act", json={"step": tablets, "action": "done"}).status_code == 404
-    api.caller.update(user=None, panel=True)                              # the bare panel still cannot
-    assert api.c.post("/api/routines/steps/act", json={"step": tablets, "action": "skip"}).status_code == 404
+    api.caller.update(user=None, panel=True)                              # the bare panel ticks nothing (owner 2026-11-30)
+    assert api.c.post("/api/routines/steps/act", json={"step": tablets, "action": "skip"}).status_code == 403
     assert api.c.get(f"/api/routines/today?for={rid}").status_code == 403
 
 
 
-def test_an_admin_sets_a_carer_who_then_ticks_the_medicine(api):
+def test_an_admin_sets_a_carer_who_then_ticks_an_ordinary_line_and_not_the_medicine(api):
     """Control run: with ``_manager`` skipped for the carer routes the plain member's grant is 200."""
     api.db.conn.execute("CREATE TABLE IF NOT EXISTS auth_users (user_id TEXT PRIMARY KEY, role TEXT)")
     api.db.conn.executemany("INSERT INTO auth_users VALUES (?, ?)", [(ALEX, "admin"), (SAM, "user")])
@@ -152,7 +152,7 @@ def test_an_admin_sets_a_carer_who_then_ticks_the_medicine(api):
     _as(api, SAM)
     assert api.c.post("/api/routines/carers", json={"cared_for": SAM, "carer": SAM}).status_code in (400, 403)
     assert api.c.post("/api/routines/carers", json={"cared_for": ALEX, "carer": SAM}).json()["detail"] == "admins_only"
-    rid = _make(api, **{"for": "me", "steps": [{"text": "tablets", "kind": "medicine"}]}).json()["id"]
+    rid = _make(api, **{"for": "me", "steps": [{"text": "tablets", "kind": "medicine"}, {"text": "walk", "kind": "check"}]}).json()["id"]
     _as(api, ALEX)
     g = api.c.post("/api/routines/carers", json={"cared_for": SAM, "carer": RILEY})
     assert g.status_code == 200 and api.c.get("/api/routines/carers").json()["grants"][0]["carer_ref"] == RILEY
@@ -161,7 +161,10 @@ def test_an_admin_sets_a_carer_who_then_ticks_the_medicine(api):
     line = api.c.get(f"/api/routines/today?for={rid}")
     assert line.status_code == 404                                       # a carer ticks; they do not manage the routine
     import routines_store as _rs
-    lid = run(_rs.open_lines_for(RILEY, SAM))[0]["id"]
-    assert api.c.post("/api/routines/steps/act", json={"step": lid, "action": "done"}).json()["state"] == "done"
+    lines = run(_rs.open_lines_for(RILEY, SAM))
+    assert [x["text"] for x in lines] == ["walk"]                         # never the medicine line (as on main)
+    assert api.c.post("/api/routines/steps/act", json={"step": lines[0]["id"], "action": "done"}).json()["state"] == "done"
+    med = api.db.q("SELECT id FROM routine_day_steps WHERE text = 'tablets'")[0][0]
+    assert api.c.post("/api/routines/steps/act", json={"step": med, "action": "done"}).status_code == 404
     _as(api, ALEX)
     assert api.c.delete(f"/api/routines/carers/{g.json()['id']}").json()["revoked"] is True

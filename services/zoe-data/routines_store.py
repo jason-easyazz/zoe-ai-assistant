@@ -19,7 +19,8 @@ THE RULES (each a store-level check, not a caller convention):
     household tap, never on a family routine (the store refuses a medicine step there).
   * Visibility matches lists and reminders: a member sees their own routines and every ``family`` one; a guest / the unidentified
     panel sees family routines only. Personal = subject only for every write; family = any member, and a household tap may tick,
-    skip or snooze a non-medicine line (the fridge rule).
+    skip or snooze a non-medicine line (main's fridge rule; the card route no longer sends one: owner 2026-11-30, ticking is for
+    anyone RECOGNISED).
 
 FORGET WINS EVERY RACE (the store-wide write rule, pinned by a structural test that enumerates this module's writers): every write
 path names its SUBJECT member (whose routine), its ACTOR member(s) (who acts; a household tap has none) and the ENTITY text it
@@ -759,8 +760,19 @@ async def add_step_managed(actor: str, routine_id: str, text: str, kind: str = "
                           (routine_id,))
         await w.db.execute("INSERT INTO routine_steps (id, routine_id, position, text, kind, deleted, created_at, updated_at) "
                            "VALUES (?, ?, ?, ?, ?, 0, ?, ?)", (sid, routine_id, int(top[0][0]) + 1, text, kind, now, now))
+        await _contributed(w.db, actor, r, sid)
     _log("step_added", kind=kind, member=r["user_id"], routine=routine_id)
     return {"id": sid, "text": text, "kind": kind}
+
+
+async def _contributed(db, actor: str, r: dict, step_id: Optional[str]) -> None:
+    """``actor`` wrote words (a step, or the routine's name when ``step_id`` is None) into SOMEONE ELSE's personal routine: recorded
+    (ids only, 0083) so their erase takes those words with them (``forget_contributions``). A family routine's words are the
+    household's, as on main; one's own routine needs no record."""
+    if actor == r["user_id"] or r.get("visibility") == "family":
+        return
+    await db.execute("INSERT INTO routine_contributions (id, user_id, routine_id, step_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                     (str(uuid.uuid4()), actor, r["id"], step_id, _iso()))
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
@@ -771,6 +783,7 @@ async def rename_routine(actor: str, routine_id: str, name: str) -> dict:
     async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,), texts=(name,)) as w, \
             _asked_change(w, at[0], actor, r, routine_door.EDIT):
         await w.db.execute("UPDATE routines SET name = ?, updated_at = ? WHERE id = ?", (name, _iso(), routine_id))
+        await _contributed(w.db, actor, r, None)
     _log("renamed", member=r["user_id"], routine=routine_id)
     return {"id": routine_id, "name": name}
 
@@ -1158,7 +1171,7 @@ async def _apply(ds_id: str, action: str, actor: Optional[str], *, via: str, ver
         raise StoreError("day_closed", 409)
     refusal = can_tick(r, kind, actor, verified=verified)
     if refusal in ("not_the_subject", "unverified") and for_child:
-        refusal = None                                       # a recognised carer (any line) or a recognised member (ordinary lines)
+        refusal = None                                       # a recognised member or carer, an ORDINARY line (never medicine)
     if refusal:
         _log("refused", kind=kind, via=via, verified=verified, member=r["user_id"], routine=r["id"], reason=refusal)
         raise StoreError(refusal, 403)
@@ -1216,8 +1229,9 @@ async def undo_said(session_id: str, member: str, *, verified: bool) -> dict:
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
 async def act_tapped(actor: Optional[str], day_step_id: str, action: str, *, verified: bool, carer: bool = False) -> dict:
     """A tap on a card row. ``actor`` None = a household tap at the panel (nobody identified). ``verified`` = the subject's own member
-    session or voice session holds the card. ``carer``: the caller is RECOGNISED (``may_tick_for``: any household member ticks an
-    ordinary line of anyone's routine; a medicine line only for its subject or their carer)."""
+    session or voice session holds the card. ``carer``: the caller is RECOGNISED (``may_tick_for``: any household member, or the
+    subject's carer, ticks an ORDINARY line of anyone's routine; a medicine line stays its verified subject's, as on main). The
+    card route never passes ``actor`` None (owner 2026-11-30: the bare panel ticks nothing); main's household tap stays here."""
     return await _apply(day_step_id, action, actor, via="tapped", verified=verified, carer=carer)
 
 
@@ -1232,18 +1246,18 @@ async def _household_member(actor: Optional[str]) -> bool:
 async def may_tick_for(actor: Optional[str], routine: dict, kind: str) -> bool:
     """May a RECOGNISED ``actor`` (the caller has checked recognition) tick a line of ``kind`` on someone else's routine?
 
-    Owner decisions 2026-11-30:
-    - the subject's CARER (an active ``carer_grants`` row: a member or a recognised named guest) ticks ANY line, a medicine
-      line included;
-    - "I think we allowed it for anyone recognised with the future step of permissions in settings": any recognised member of
-      the household (an adult or a child) ticks an ORDINARY line of anyone's routine. A per-person setting is the follow-up.
-    A medicine line stays its subject's or their carer's (open question). A guest principal, an unknown voice and the bare panel
-    never reach this (``actor`` None / a guest id)."""
-    if not actor or _guest(actor) or actor == routine.get("user_id"):
+    Owner decision 2026-11-30, "I think we allowed it for anyone recognised with the future step of permissions in settings": any
+    recognised member of the household (an adult or a child) ticks an ORDINARY line of anyone's routine; the subject's carer (an
+    active ``carer_grants`` row: a member or a recognised named guest) does too. A per-person setting is the follow-up.
+
+    A MEDICINE line is never ticked for someone else, a carer's included: it stays exactly as on main (its subject, verified)
+    while the owner's medicine question is open (``docs/knowledge/open-problems.md``). A guest principal, an unknown voice and
+    the bare panel never reach this (``actor`` None / a guest id)."""
+    if not actor or _guest(actor) or actor == routine.get("user_id") or kind == "medicine":
         return False
     if await is_carer(actor, routine.get("user_id")):
         return True
-    return kind != "medicine" and await _household_member(actor)
+    return await _household_member(actor)
 
 
 # -- carer grants (alembic 0083): "this person is cared for by these people", set by an admin ------------------------------------
@@ -1340,6 +1354,46 @@ async def revoke_carer(admin: str, grant_id: str) -> dict:
         await w.db.execute("DELETE FROM carer_grants WHERE id = ?", (grant_id,))
     _log("carer_revoked", member=rows[0][0])
     return {"id": grant_id, "revoked": True}
+
+
+async def forget_contributions(user_id: str) -> int:
+    """The member erase (``MemoryService.delete_user``), run BEFORE ``forget_user`` (which hands an erased creator's routines to
+    their subject): the member's WORDS in anyone else's personal routine go, so they never stay readable after them (review of
+    a9c99b31, finding 4). Every routine they set up for someone else (``created_by``) or named (a ``routine_contributions`` row
+    without a step) is deleted whole, with its steps, days and lines; every step they added to one is deleted with its day lines.
+    The record rows by the member, and those about the member's own routines, go too. A family routine's words are the
+    household's and stay, as on main. RAISES on a failure (fail closed). Returns how many routines and steps went."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return 0
+    subjects: set = set()
+    try:
+        async with _guarded_erase(uid, whole=False) as db:
+            whole = await _rows(db, "SELECT id, user_id FROM routines WHERE created_by = ? AND user_id <> ? AND visibility <> 'family'",
+                                (uid, uid))
+            named = await _rows(db, "SELECT r.id, r.user_id FROM routine_contributions c JOIN routines r ON r.id = c.routine_id "
+                                    "WHERE c.user_id = ? AND c.step_id IS NULL", (uid,))
+            ids = sorted({rid for rid, _ in (*whole, *named)})
+            subjects |= {sub for _, sub in (*whole, *named)}
+            n = await _delete_routines(db, ids)
+            for sid, sub in await _rows(db, "SELECT c.step_id, r.user_id FROM routine_contributions c JOIN routines r ON r.id = c.routine_id "
+                                            "WHERE c.user_id = ? AND c.step_id IS NOT NULL", (uid,)):
+                await db.execute("DELETE FROM routine_day_steps WHERE step_id = ?", (sid,))
+                cur = await db.execute("DELETE FROM routine_steps WHERE id = ?", (sid,))
+                n += int(getattr(cur, "rowcount", 0) or 0)
+                subjects.add(sub)
+            await db.execute("DELETE FROM routine_contributions WHERE user_id = ? OR routine_id IN "
+                             "(SELECT id FROM routines WHERE user_id = ?)", (uid, uid))
+    except Exception as exc:  # noqa: BLE001
+        if _no_store(exc) or "routine_contributions" in str(exc) and ("no such table" in str(exc) or "does not exist" in str(exc)):
+            return 0
+        logger.error("ROUTINE event=forget_contributions_failed error=%s", type(exc).__name__)
+        raise
+    for sub in sorted(subjects):
+        _forget_caches(sub)                              # a walk that named one of those lines is closed (ids only)
+    _forget_caches(uid)
+    logger.info("ROUTINE event=forget_contributions removed=%d", n)
+    return n
 
 
 async def forget_carer_grants(user_id: str) -> int:

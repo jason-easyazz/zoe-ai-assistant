@@ -907,7 +907,8 @@ The turn digest, every post-turn pass's palace rows, the nightly digest and idle
   `may_tick_for`; the kernel's `routine.pause` and told rows agree). Owner, 2026-11-30: "I think we allowed it for anyone recognised with the future step of permissions in settings". Follow-up: per-person cells in the
   permissions record (#2739, e.g. `routines.pause` / `routines.tick_for`, set by an admin per profile: "own routines only", "own
   and their children's", "any") so an admin can narrow them.
-* **Open question: medicine lines.** The owner's answer did not cover them; they stay as strict as before (only the subject,
-  verified, or their carer under an admin's grant).
+* **Open question: medicine lines.** Undecided (owner, confirmed 2026-11-30 to the landing review of a9c99b31). They stay exactly
+  as on main: only the subject, verified. A carer's grant does not cover them, and "it" / "their tablets" by voice never ticks
+  another line. When the owner decides, the one place to change is `routines_store.may_tick_for`.
   Not built; nothing reads such a cell yet.
 

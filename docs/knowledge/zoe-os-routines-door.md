@@ -69,12 +69,12 @@ allowing: the same record.
 | Routine | Who | Create / edit / delete | Tick / skip / snooze / undo |
 |---|---|---|---|
 | any | its subject | allow, except a CHILD changing or removing a step of, or deleting, a routine someone else set up for them: refuse (adding a step or a one-off line, `routine.add_given`, is allowed) | recorded |
-| private | an adult, for a child's routine | allow | recorded (owner decision 2026-11-30; production keeps a child's medicine line for the subject or their carer) |
+| private | an adult, for a child's routine | allow | recorded (owner decision 2026-11-30; production keeps every medicine line for its verified subject, as on main) |
 | private | the subject's carer (a roster `guardians` entry), any subject | refuse (unless the row above) | recorded |
-| private | any other adult or child on the roster | refuse | recorded (owner decision 2026-11-30, "anyone recognised"; production keeps a medicine line for the subject or their carer) |
+| private | any other adult or child on the roster | refuse | recorded (owner decision 2026-11-30, "anyone recognised"; production keeps a medicine line for its verified subject, as on main) |
 | private | a guest on the roster (not a carer) | refuse | objected |
 | household | anyone on the roster | allow | recorded |
-| household | the shared panel | refuse | recorded (the fridge rule) |
+| household | the shared panel | refuse | recorded (main's fridge rule; production's card route no longer sends a tap with nobody identified: owner 2026-11-30, ticking is for anyone recognised) |
 | any | not on the roster | refuse | objected |
 
 `routine.pause` (asked first): anyone on the roster but a guest, for any routine, a child's given routine included (owner
@@ -97,11 +97,11 @@ stamps. Never a routine's name, a step's words or a how-to. One log line: `ZOE_O
 ## 5. The card API [code; `routers/routines.py`]
 
 Behind `ZOE_ROUTINES=on` (404 otherwise): `GET /api/routines/today` (the caller's routines for today with their lines; a
-signed-out panel sees household ones) and `POST /api/routines/steps/act` (`done` / `skip` / `snooze` / `undo` on one line).
+signed-out panel sees household ones, and ticks nothing: owner 2026-11-30, ticking is for anyone recognised) and `POST /api/routines/steps/act` (`done` / `skip` / `snooze` / `undo` on one line).
 A tap is a tick: it goes through `routines_store.act_tapped`, so every store rule and the door apply. A medicine line is
 ticked from the card only in its subject's own signed-in session. Every day carries `paused`; `?for=<routine id>` reads one
 routine the caller MANAGES (an adult's view of a child's routine), and any member's own session may tick an ordinary line of someone else's routine (a
-medicine line only as its subject or their carer).
+medicine line only as its verified subject, as on main: undecided for a carer).
 
 The management routes (own signed-in session only, a PIN sign-in at the panel included; the bare panel, a device and a guest
 get 403): `GET /api/routines/manage`, `POST /api/routines`, `PATCH` / `DELETE /api/routines/{id}`, `POST /api/routines/{id}/steps`,

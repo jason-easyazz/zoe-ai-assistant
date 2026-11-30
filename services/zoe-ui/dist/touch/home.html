@@ -1273,7 +1273,6 @@
 
 <!-- before the estate script: a ?domain=memories arrival calls into it during boot -->
 <script src="/js/touch-memories-space.js?v=mem-1"></script>
-<script src="/js/touch-routines-space.js?v=rtn-1"></script>
 <script src="/js/touch-transcript-check.js?v=tc-1"></script>
 <script src="/js/touch-alarm-sound.js?v=as-1"></script>
 <script src="/js/touch-alarms.js?v=al-4"></script>
@@ -1362,7 +1361,7 @@
     // The words last night's re-pass could not settle (ZOE_TRANSCRIPT_CHECK). js/touch-transcript-check.js renders what the server gives this
     // session and nothing else; a guest gets the sign-in prompt and no sentence.
     // Routines the signed-in member sets up and changes (ZOE_ROUTINES). js/touch-routines-space.js renders what
-    // GET /api/routines/manage gives this session; a guest gets the sign-in prompt and no rows. Chips and "Say it", no keyboard.
+    // the server's manage list gives this session; a guest gets the sign-in prompt and no rows. Chips and "Say it", no keyboard.
     routines:{home:true, bg:GROUND, canvas:false,
       html:'<div class="chttl">Routines</div><div class="rtnf" id="rtnBody"></div>'},
     checks:{home:true, bg:GROUND, canvas:false,
@@ -1866,6 +1865,20 @@
     }catch(e){return null;}
   }
   function _pcCacheWrite(d){try{localStorage.setItem(_pcCacheKey(),JSON.stringify(d));}catch(e){}}
+  // ROUTINES (ZOE_ROUTINES): every routines piece of the kiosk loads ONLY when the panel's own config says the server has routines
+  // on (``routines: true``, added by the server only then). Flag off: no key, so no script is fetched, no tile is drawn and no
+  // request is made: the kiosk is as it was. Once on, the two modules load (the screen and the voice-session card) and the tile
+  // joins the launcher; the launcher's click handler already opens any data-id screen.
+  var _routinesOn=false;
+  function routinesOn(){
+    if(_routinesOn)return;_routinesOn=true;
+    ['/js/touch-routines-space.js?v=rtn-2','/js/touch-routine-card.js?v=rt-2'].forEach(function(u){
+      var sc=document.createElement('script');sc.src=u;document.body.appendChild(sc);});
+    var g=document.getElementById('lgrid');if(!g)return;
+    var i=g.children.length,t=document.createElement('div');t.className='ltile';t.setAttribute('data-id','routines');t.style.setProperty('--i',i);
+    t.innerHTML='<div class="lti" style="background:linear-gradient(150deg,#6fd6b0,#2fa07a)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+LIC.routines+'</svg></div><div class="lcap">Routines</div>';
+    var set=g.querySelector('.ltile[data-id="settings"]');g.insertBefore(t,set||null);
+  }
   function loadPanelCfg(cb){
     // A malformed 200 and a failed request are the SAME situation — we did not
     // learn this panel's config — so they share one recovery path. Keep
@@ -1877,7 +1890,9 @@
     function unknown(){if(!_pcfg)_pcfg=_pcCacheRead();_pcfgLoaded=true;cb&&cb();}
     apiGet('/api/panels/'+encodeURIComponent(_panelDevId())+'/config').then(function(d){
       if(!d||!Array.isArray(d.pinned)){unknown();return;}
-      _pcfg=d;_pcCacheWrite(d);_pcfgLoaded=true;cb&&cb();
+      _pcfg=d;_pcCacheWrite(d);_pcfgLoaded=true;
+      if(d.routines===true)routinesOn();   // ZOE_ROUTINES on: the server says so in the config it already sends; off: no key, nothing runs
+      cb&&cb();
     }).catch(unknown);
   }
   var _ha={loaded:false,ok:false,lights:[],climate:null,scenes:[]};
@@ -2099,22 +2114,12 @@
     {id:'timer',n:'Timers/Alarms',ic:'timer',c:'linear-gradient(150deg,#ffbf5e,#f0961e)'},
     {id:'sleep',n:'Sleep',ic:'sleep',c:'linear-gradient(150deg,#5b6bb0,#3a4788)'},
     {id:'memories',n:'Memories',ic:'memories',c:'linear-gradient(150deg,#9a8cff,#6a53e8)'},
-    {id:'routines',n:'Routines',ic:'routines',c:'linear-gradient(150deg,#6fd6b0,#2fa07a)'},
     {id:'settings',n:'Settings',ic:'settings',c:'linear-gradient(150deg,#9aa6bd,#6f7c96)'}
   ];
   var lgrid=document.getElementById('lgrid'),apps=document.getElementById('apps'),launch=document.getElementById('launch');
   lgrid.innerHTML=DESTS.map(function(d,i){var attr=d.u?('data-u="'+d.u+'"'):('data-id="'+d.id+'"');return '<div class="ltile" '+attr+' style="--i:'+i+'"><div class="lti" style="background:'+d.c+'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+LIC[d.ic]+'</svg></div><div class="lcap">'+d.n+'</div></div>';}).join('');
   function lclose(){stage.classList.remove('lopen');apps.classList.remove('active');}
-  // The Routines tile shows only when the server has routines on (ZOE_ROUTINES): hidden until ONE probe, the first time the
-  // launcher opens, answers anything but 404 (off = the route does not exist). Flag off = the launcher looks as it did.
-  var _rtnTile=lgrid.querySelector('.ltile[data-id="routines"]'),_rtnProbed=false;
-  if(_rtnTile)_rtnTile.style.display='none';
-  function rtnProbe(){
-    if(_rtnProbed||!_rtnTile)return;_rtnProbed=true;
-    zfetch('/api/routines/today',{headers:{'X-Session-ID':sid()},credentials:'include'},8000)
-      .then(function(r){if(r.status!==404)_rtnTile.style.display='';},function(){_rtnProbed=false;});
-  }
-  function lopen(){stage.classList.add('lopen');apps.classList.add('active');rtnProbe();}
+  function lopen(){stage.classList.add('lopen');apps.classList.add('active');}
   apps.onclick=function(e){e.stopPropagation();stage.classList.contains('lopen')?lclose():lopen();};
   launch.onclick=function(e){if(e.target===launch)lclose();};
   lgrid.addEventListener('click',function(e){var t=e.target.closest('.ltile');if(!t)return;lclose();var u=t.getAttribute('data-u');if(u){location.href=u;return;}
@@ -5659,7 +5664,6 @@
 <script src="/js/touch-event-detail.js?v=ed-3"></script>
 <script src="/js/touch-voice-session.js?v=vs-3"></script>
 <script src="/js/touch-review-cards.js?v=rc-2"></script>
-<script src="/js/touch-routine-card.js?v=rt-1"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
 <script src="/js/touch-ui-executor.js?v=estate-13-voice-screen"></script>
 <script src="/js/touch-voice-grant.js?v=vg-1"></script>

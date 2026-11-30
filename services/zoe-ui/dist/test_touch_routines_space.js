@@ -136,6 +136,11 @@ const ok200 = () => Promise.resolve({ routines: [ROUTINE], people: [ME, KID] });
   ok(homeHtml.indexOf('/js/touch-routines-space.js?v=') > 0, 'loaded');
   ok(/if\(id==='routines'\)wireRoutines\(\);/.test(homeHtml), 'mounted on show');
   ok((homeHtml.match(/ZoeRoutinesSpace\.unmount\(\)/g) || []).length >= 2, 'unmounted on navigation and clearPrivate');
-  ok(/_rtnTile\.style\.display='none'/.test(homeHtml) && /r\.status!==404/.test(homeHtml), 'tile hidden until the server answers');
+  // Flag off = main (review of a9c99b31, finding 5): nothing routines-shaped loads, draws or asks unless the panel's own config
+  // says ``routines: true``. Control runs: a static <script> tag back for the module, or the tile back in DESTS, fails these.
+  ok(!/<script src="\/js\/touch-routines-space\.js/.test(homeHtml), 'no static script tag: fetched only when routines are on');
+  ok(!/\{id:'routines'/.test(homeHtml), 'no launcher tile until routines are on');
+  ok(/if\(d\.routines===true\)routinesOn\(\);/.test(homeHtml), 'the one switch: the panel config the kiosk already loads');
+  ok(!/\/api\/routines\//.test(homeHtml), 'the kiosk itself never calls a routines route');
   console.log(`routines space: ${passed} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });

@@ -4,7 +4,8 @@ own 404, as for a path nobody mounted, before the method, the body, auth or the 
   GET  /api/routines/today        today's copy of every routine the caller may see (``?for=<routine id>``: one routine the caller
                                   MANAGES, e.g. an adult's view of a child's routine to tick for them)
   POST /api/routines/steps/act    ``{"step", "action"}``  action = done | skip | snooze | undo (a member's own session may tick an
-                                  ordinary line of anyone's routine: ``carer``; a medicine line stays the subject's or their carer's)
+                                  ordinary line of anyone's routine: ``carer``; a medicine line stays its verified subject's, as on main; the bare
+                                  panel with nobody identified ticks nothing: 403)
 
   MANAGING (a member's own signed-in session only, a PIN sign-in at the panel included; never the bare panel or a device):
   GET    /api/routines/manage                      the routines the caller manages, whom they may set one up for, the choices
@@ -26,7 +27,8 @@ own 404, as for a path nobody mounted, before the method, the body, auth or the 
 
 WHO:
   * a signed-in member's own session (never a device token, a panel principal or an auth outage): acts as the member, verified.
-  * the panel with nobody identified: sees FAMILY routines only and taps as the household (the fridge rule), never verified.
+  * the panel with nobody identified: sees FAMILY routines only, never verified, and ticks nothing (owner decision 2026-11-30:
+    ticking is for anyone RECOGNISED).
     "The panel" is PROVED by the request, never by who a credential names (``_at_the_panel``): the strict ``registered`` test
     of ``panel_principal.is_panel_guest`` (a device token not presented over the Cloudflare tunnel, the kiosk credential, a
     registered panel address). A device token BOUND TO A MEMBER (``ZOE_DEVICE_TOKEN_BINDS_MEMBER=1``) is judged as the device it
@@ -266,8 +268,12 @@ async def act(body: _Act, who: Who = Depends(_who)):
         raise HTTPException(status_code=400, detail="unknown action")
     if not body.step:
         raise HTTPException(status_code=400, detail="step required")
+    if who.actor is None:
+        # Owner decision 2026-11-30: ticking is for anyone RECOGNISED in the household. The bare panel with nobody identified
+        # still SEES the family routines; it ticks nothing (main's household tap stays in the store for main's own callers).
+        raise HTTPException(status_code=403, detail="Say who you are to tick that")
     try:
-        out = await rs.act_tapped(who.actor, body.step, body.action, verified=who.verified, carer=who.actor is not None and who.verified)
+        out = await rs.act_tapped(who.actor, body.step, body.action, verified=who.verified, carer=who.verified)
     except rs.StoreError as exc:
         raise HTTPException(status_code=exc.status, detail=exc.code) from exc
     return {"ok": True, "state": out["state"], "previous": out["previous"]}

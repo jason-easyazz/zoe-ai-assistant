@@ -8,14 +8,15 @@ THE SHAPES (whole utterances; "<whose>" = "my" or a member's name with 's; "<nam
   * "make / create / set up a (new) routine (for <member> | for me | for the house)"   -> the guided creation below
   * "add <step> to <whose> <name> routine every day | for good | permanently"         -> confirm, then a permanent step
   * "take / remove <step> off / from <whose> <name> routine"                           -> confirm, then the step goes
-  * "move <step> to the start / top / end / bottom of <whose> <name> routine"          -> done, read back
+  * "move <step> to the start / top / end / bottom of <whose> <name> routine"          -> confirm, then it moves
   * "rename <whose> <name> routine to <new name>"                                      -> confirm
   * "delete <whose> <name> routine"                                                    -> confirm
   * "pause <whose> <name> routine (today | tomorrow | until <weekday> | for the week)" -> done, read back (anyone recognised at home)
   * "resume / unpause / turn back on <whose> <name> routine"                            -> done
   * A CARER's tick for someone else (``carer_answer``): "<name> has taken / had / done <step>", "tick <step> for <name>",
     "they've / he's / she's taken <it | the tablets>": the ONE open line of that person the speaker may tick for them
-    (``routines_store.may_tick_for``: their carer, any line; any recognised household member, an ordinary line), recorded with the
+    (``routines_store.may_tick_for``: their carer or any recognised household member, an ORDINARY line; a medicine line
+    is never ticked for someone else, as on main, while the owner's medicine question is open), recorded with the
     speaker as actor. A pronoun names the one person the speaker cares for; caring for several, Zoe asks "Who for: ...?".
     Several lines match: "Which one: ...?" and nothing is ticked. The speaker may be a recognised NAMED GUEST holding a grant.
 
@@ -299,6 +300,10 @@ async def answer(text: str, session_id: str, member: str, *, verified: bool) -> 
         if _CANCEL.match(text or ""):
             close(session_id)
             return CANCELLED
+        if not verified:
+            # Recognition is checked on EVERY turn, the "yes" included: an unrecognised turn moves nothing on and saves nothing.
+            # The dialogue stays open (a recognised "yes" may still come) until it times out or is cancelled.
+            return NOT_RECOGNISED
         return await _continue(talk, text, session_id, member, verified=verified)
     sh = start_shape(text)
     if sh is None:
@@ -336,11 +341,9 @@ async def answer(text: str, session_id: str, member: str, *, verified: bool) -> 
         if s is None:
             return "I can't find that step."
         to = "first" if parts["to"] in ("start", "top", "beginning") else "last"
-        try:
-            await rs.move_step(member, r["id"], s["id"], to)
-        except (rs.StoreError, rs.kernel_door.Refused) as exc:
-            return _refusal(exc)
-        return f"Done. {s['text']} is {'first' if to == 'first' else 'last'} now."
+        change = {"kind": "move", "routine": r["id"], "whose": whose, "rname": r["name"], "step": s["id"], "text": s["text"], "to": to}
+        _TALKS[session_id] = Talk(member, "confirm_change", _mono(), change)
+        return f"Move {s['text']} to the {'start' if to == 'first' else 'end'} of {whose} {r['name'].lower()} routine?"
     change = {"kind": kind, "routine": r["id"], "whose": whose, "rname": r["name"]}
     if kind == "add":
         change["text"] = _clean(parts["obj"])
@@ -466,6 +469,9 @@ async def _apply_change(d: dict, member: str) -> str:
         if d["kind"] == "remove":
             await rs.remove_step(member, d["routine"], d["step"])
             return f"Done. {d['text']} is off {d['whose']} {d['rname'].lower()} routine."
+        if d["kind"] == "move":
+            await rs.move_step(member, d["routine"], d["step"], d["to"])
+            return f"Done. {d['text']} is {'first' if d['to'] == 'first' else 'last'} now."
         if d["kind"] == "rename":
             await rs.rename_routine(member, d["routine"], d["new"])
             return f"Done. It's called {d['new']} now."
@@ -492,8 +498,9 @@ async def _display(uid: str) -> str:
 def _matches(obj: str, lines: list) -> list:
     o = re.sub(r"^(?:his|her|their|the|my) ", "", _clean(obj).lower()).strip()
     if _clean(obj).lower() in _GENERIC_MED or o in _GENERIC_MED:
-        med = [x for x in lines if x["kind"] == "medicine"]
-        return med if med else (lines if o in ("it", "them") and len(lines) == 1 else [])
+        # Only ever a medicine line: "she's taken it" never ticks some other line the speaker did not name. No medicine line is
+        # tickable for someone else (as on main, while the owner's medicine question is open), so for a carer this is [].
+        return [x for x in lines if x["kind"] == "medicine"]
     return [x for x in lines if o and (o in x["text"].lower() or x["text"].lower() in o)]
 
 

@@ -3047,6 +3047,7 @@ class MemoryService:
         try:   # routines (alembic 0081, routines_store.py): the member's checklists, their steps, day copies and lines. Fail closed;
             import routines_store   # outside the memory lock: it takes the member's erase gate.
 
+            await routines_store.forget_contributions(user_id)   # 0083: their words in someone else's routine; BEFORE forget_user
             await routines_store.forget_user(user_id)
             await routines_store.forget_carer_grants(user_id)   # 0083: a carer grant FOR or BY the member; their id as granter blanked
         except Exception as exc:
