@@ -1134,6 +1134,105 @@ async def test_a_caller_with_no_account_is_refused_every_time_and_causes_one_rew
     assert sum(os_shadow.roster_counters().values()) == 2
 
 
+OTHER = "member-other"        # ANOTHER account made while zoe-data was running (invented id)
+
+
+def _accounts(monkeypatch, *extra) -> None:
+    """The accounts a rewrite reads: the house plus ``extra`` (what has been made by now). Called again as more are made."""
+    import test_os_shadow_account_roster as accounts_fake
+
+    ids = [ANN, ADULT, LINKED, *extra]
+    monkeypatch.setattr(accounts_fake, "ACCOUNTS", {i: ("user", None) for i in ids})
+    monkeypatch.setattr(accounts_fake, "MIRROR", list(ids))
+
+
+@pytest.mark.asyncio
+async def test_a_new_members_first_lookup_is_allowed_when_another_members_rewrite_ran_just_before(door, grown, monkeypatch):
+    """REAL (review of #2710): ``_roster_wanted`` returned nothing inside ``ROSTER_SYNC_MIN_S`` of ANY rewrite, so a member whose
+    account was made after another member's rewrite (two new members close together; a stranger's miss before a real new
+    member's) got the stale roster and was refused ``unknown_person``. Now the door begins ONE further rewrite for them, so:
+    OTHER's rewrite (1), then NEW is made and looks up one second later: allowed, exactly two rewrites. Control run: with the
+    forced rewrite switched off in ``roster_after_miss`` NEW is refused ``unknown_person``."""
+    _accounts(monkeypatch, OTHER)
+    kernel_door.note_actor(OTHER)
+    await lookup_door.acheck(lookup_door.WEATHER)
+    assert os_shadow.roster_counters() == {"written": 1} and NEW not in os_shadow._roster_seen()
+    _accounts(monkeypatch, OTHER, NEW)
+    grown.at += 1.0                                             # well inside ROSTER_SYNC_MIN_S
+    kernel_door.note_actor(NEW)
+    await lookup_door.acheck(lookup_door.WEATHER)               # not refused
+    assert os_shadow.roster_counters() == {"written": 2} and NEW in os_shadow._roster_seen()
+    await lookup_door.acheck(lookup_door.WEB_SEARCH)            # known now: nothing more
+    assert os_shadow.roster_counters() == {"written": 2}
+
+
+@pytest.mark.asyncio
+async def test_the_same_from_a_worker_thread_through_a_real_to_thread(door, grown, monkeypatch):
+    """The brain's web search path: ``check`` on a worker thread, the rewrites handed to the service's loop. Another member's
+    rewrite just ran; the new member's first lookup is allowed after exactly one more. Control run: as the test above."""
+    _accounts(monkeypatch, OTHER)
+    kernel_door.note_actor(OTHER)
+    await asyncio.to_thread(lookup_door.check, lookup_door.WEB_SEARCH)
+    assert os_shadow.roster_counters() == {"written": 1}
+    _accounts(monkeypatch, OTHER, NEW)
+    grown.at += 1.0
+    kernel_door.note_actor(NEW)
+    await asyncio.to_thread(lookup_door.check, lookup_door.WEB_SEARCH)
+    assert os_shadow.roster_counters() == {"written": 2} and NEW in os_shadow._roster_seen()
+
+
+@pytest.mark.asyncio
+async def test_a_new_members_lookup_while_a_rewrite_that_began_before_them_is_in_flight_is_allowed(door, grown, monkeypatch):
+    """A rewrite is RUNNING (it has read the accounts, before NEW existed) when NEW's lookup arrives: the lookup waits for it,
+    sees NEW still missing, and one more rewrite names them. Control run: with the forced rewrite switched off NEW is refused."""
+    import db_compat
+    import test_os_shadow_account_roster as accounts_fake
+
+    gate = asyncio.Event()
+
+    class Gated(accounts_fake._DB):
+        async def execute(self, query, params=()):
+            cursor = await super().execute(query, params)       # the snapshot is taken HERE ...
+            await gate.wait()                                   # ... and the rewrite is held after it
+            return cursor
+
+    monkeypatch.setattr(db_compat, "get_compat_db", Gated)
+    _accounts(monkeypatch, OTHER)
+    running = os_shadow._roster_wanted((OTHER,))
+    assert running is not None
+    await asyncio.sleep(0.05)
+    _accounts(monkeypatch, OTHER, NEW)                          # made after that snapshot, before this lookup
+    kernel_door.note_actor(NEW)
+    lookup = asyncio.create_task(lookup_door.acheck(lookup_door.WEATHER))
+    await asyncio.sleep(0.02)
+    assert not lookup.done()
+    gate.set()
+    await lookup                                                # not refused
+    assert os_shadow.roster_counters() == {"written": 2} and NEW in os_shadow._roster_seen()
+
+
+@pytest.mark.asyncio
+async def test_unknown_ids_right_after_another_members_rewrite_are_refused_and_cost_a_bounded_number_of_reads(door, grown, monkeypatch):
+    """No account = refused ``unknown_person`` still, and a flood of distinct unknown ids cannot force unbounded rewrites: at
+    most ``ROSTER_FORCE_MAX`` extra reads of the accounts per ``ROSTER_FORCE_WINDOW_S`` for everyone, one per id per
+    ``ROSTER_MISS_S``, none counted as roster events (a rewrite that does not name the id). 25 unknown ids after OTHER's rewrite
+    = 1 + ``ROSTER_FORCE_MAX`` store calls, counters still ``written: 1``. Control run: with the cap removed from ``_roster_force``
+    the store count is 26."""
+    _accounts(monkeypatch, OTHER)
+    stores: list = []
+    real = os_shadow._roster_store
+    monkeypatch.setattr(os_shadow, "_roster_store", lambda *a: stores.append(1) or real(*a))
+    kernel_door.note_actor(OTHER)
+    await lookup_door.acheck(lookup_door.WEATHER)
+    for n in range(25):
+        kernel_door.note_actor(f"member-u{n}")
+        with pytest.raises(lookup_door.LookupRefused) as exc:
+            await lookup_door.acheck(lookup_door.WEATHER)
+        assert exc.value.reason == "unknown_person"
+    assert os_shadow.roster_counters() == {"written": 1}
+    assert len(stores) == 1 + os_shadow.ROSTER_FORCE_MAX
+
+
 @pytest.mark.asyncio
 async def test_a_new_members_first_message_is_asked_after_the_same_rewrite(door, grown):
     """The messages door (the only other door that gates on the roster) asks the kernel through ``os_shadow._ask``, which

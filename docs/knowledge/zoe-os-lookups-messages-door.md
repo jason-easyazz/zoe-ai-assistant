@@ -47,8 +47,13 @@ new sender anywhere fails until it is listed, and a listed lookup must record af
   accounts (`os_shadow.roster_after_miss`, built on the helper the asked-first areas use, with its rate limits: one rewrite
   per id per `ROSTER_MISS_S`, never sooner than `ROSTER_SYNC_MIN_S` after the last, one at a time) and is judged on the
   roster after that, in the same call: a member whose account is newer than the roster is allowed their FIRST lookup, and a
-  stranger is refused `unknown_person` every time, costing at most one rewrite per window. The wait is bounded to
-  `ROSTER_WAIT_SHARE` of the lookups ask budget and only an id off the roster ever waits. Entry points on the event loop
+  stranger is refused `unknown_person` every time, costing at most one rewrite per window. A rewrite that began BEFORE the miss
+  (in flight, or one the `ROSTER_SYNC_MIN_S` limit would otherwise leave standing, e.g. another new member's a moment
+  earlier) may have read the accounts before this member existed, so if they are still missing the door begins ONE more
+  (`os_shadow._roster_force`): once per id per `ROSTER_MISS_S`, and at most `ROSTER_FORCE_MAX` (6) for everyone per
+  `ROSTER_FORCE_WINDOW_S` (60 s), so a flood of unknown ids costs at most six extra reads of the accounts a minute (not counted
+  as roster events when they name nobody new). The wait is bounded to
+  `ROSTER_WAIT_SHARE` of the lookups ask budget (one budget for all of it) and only an id off the roster ever waits. Entry points on the event loop
   `await lookup_door.acheck(<class>)`; the worker-thread entries (`research_evidence`, so the brain's web search too) call
   `lookup_door.check`, which hands the rewrite to the service's loop (noted by `kernel_door.note_actor` while the door is
   on) and waits for it the same bounded way. The messages door asks the kernel through `os_shadow._ask`, which waits for the
