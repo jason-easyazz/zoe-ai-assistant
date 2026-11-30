@@ -15,15 +15,20 @@ off: [routines.md](routines.md)). Nothing on this page is live.
 
 Four tables (`routines`, `routine_steps`, `routine_days`, `routine_day_steps`), written only by `routines_store.py`
 (`tests/test_routines_same_as_main.py` scans every module). A routine belongs to the member it is FOR (`user_id`, the
-subject); `created_by` is who set it up; `visibility` is `personal` or `family`. Its entry points and the conversation tier
-are pinned against main by 36 scenarios (`tests/fixtures/routines_as_on_main.json`).
+subject); `created_by` is who set it up; `visibility` is `personal` or `family`. `given` (alembic `0082`) is the stored yes/no
+"someone else set this up for its subject", written at create (`created_by` is not the subject) and read by `routine_door.change`
+(change or remove: `routine.edit_given` / `routine.delete_given`) and `routine_door.add` (`routine.add_given`). It is a flag, never the creator's id, so it survives the member erase, which replaces an erased
+creator's id on other members' routines with the subject's (a `created_by`-based decision would have let a child change a given
+routine once the adult was erased). Routines whose creator was erased BEFORE `0082` ran read `given = 0`: that information was
+erased on purpose and cannot be recovered. Its entry points and the conversation tier are pinned against main by 49 scenarios
+(`tests/fixtures/routines_as_on_main.json`; the scenarios leave out only the one column `given`, which main did not have).
 
 ## 2. What the door does [code; `routine_door.py`, called from `routines_store.py`]
 
 | A member | Store entry point | Kernel |
 |---|---|---|
 | creates a routine | `create_routine` | asked first (`routine.create`) |
-| adds a template step, adds a one-off line | `add_step`, `add_one_off` | asked first (`routine.edit`, or `routine.edit_given` when someone else set the routine up for its subject) |
+| adds a template step, adds a one-off line | `add_step`, `add_one_off` | asked first (`routine.edit` on a routine its subject made, `routine.add_given` when someone else set it up for its subject; `routine_door.add`) |
 | ticks, skips, snoozes, unticks a step (said or tapped) | `_apply` (behind `act_said`, `undo_said`, `act_tapped`) | **made first, told afterwards** (`routine.tick` / `skip` / `snooze` / `undo`) |
 
 * Asked first, meaning before anything is written and AFTER every check of the store's own (who may edit, `MAX_STEPS`, a
@@ -34,8 +39,9 @@ are pinned against main by 36 scenarios (`tests/fixtures/routines_as_on_main.jso
 * Told afterwards: never asked, never delayed. The store's own rules run first and are not the kernel's: a medicine line
   needs its verified subject, a closed day is settled, a said tick acts only on the step Zoe just named, a personal line is
   its subject's alone. A change the store refused is never told. A kernel "no" only makes the record say objected.
-* There is no delete or rename of a routine in the store yet; `routine.delete` and `routine.delete_given` are in the table
-  for when there is.
+* There is no delete, rename, removal or change of a step in the store yet (only adds); `routine.edit`, `routine.edit_given`,
+  `routine.delete` and `routine.delete_given` are in the table for when there is, and a future entry point must ask through
+  `routine_door.change(...)`, never `add`.
 * The erasers (`forget_user`, `erase_entity`) are automatic: not asked, not told.
 
 **Flag off is main exactly:** each entry point reads one flag; all 36 scenarios give main's record. Door on and the kernel
@@ -45,7 +51,7 @@ allowing: the same record.
 
 | Routine | Who | Create / edit / delete | Tick / skip / snooze / undo |
 |---|---|---|---|
-| any | its subject | allow, except a CHILD changing a routine someone else set up for them: refuse | recorded |
+| any | its subject | allow, except a CHILD changing or removing a step of, or deleting, a routine someone else set up for them: refuse (adding a step or a one-off line, `routine.add_given`, is allowed) | recorded |
 | private | an adult, for a child's routine | allow | objected (an adult does not tick a child's step for them) |
 | private | anyone else | refuse | objected |
 | household | anyone on the roster | allow | recorded |
@@ -53,7 +59,9 @@ allowing: the same record.
 | any | not on the roster | refuse | objected |
 
 **A child and a routine an adult set up for them.** The kernel rule is ON as shipped: the child ticks, skips and snoozes it
-and does not edit or delete it. This follows the owner's acceptance words ([routines.md](routines.md), acceptance line 10:
+and does not change, remove or delete it, but MAY ADD a step or a one-off line to it (**owner decision 2026-11-30, "add only"**: the
+split is the verb `routine.add_given`, allowed, against `routine.edit_given` / `routine.delete_given`, refused `adults_only`; the
+add still holds after the adult who made the routine is erased, because `given` is stored). This follows the owner's acceptance words ([routines.md](routines.md), acceptance line 10:
 "Riley's routine can be ticked by Riley. Only a parent (admin) can change who is told or what the how-to says"), NOT the
 store's looser code, which lets the subject edit their own routine whoever made it. One line restores the looser rule
 (`CHILD_MAY_CHANGE_GIVEN = True`). A second switch, off, is the stricter household rule (`HOUSEHOLD_CHANGE_STRICT`: only a
