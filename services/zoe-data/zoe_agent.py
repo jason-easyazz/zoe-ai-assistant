@@ -22,6 +22,7 @@ the _ZOE_SOUL system prompt can be shrunk to ~10 tokens (saving ~500ms prefill).
 
 from __future__ import annotations
 
+import memory_actor
 import asyncio
 import hashlib
 import json
@@ -1217,13 +1218,18 @@ async def _mempalace_add(
     user_id: str = "guest",
     tags: list[str] | None = None,
     added_by: str = "zoe_agent",
+    acting: "memory_actor.Acting | None" = None,
 ) -> bool:
     """Store a fact via MemoryService (PII scrubbed, idempotent, audit-logged).
 
     Returns True on success, False on any failure. Silent drops (PII reject,
     duplicate idempotency key) also return True because from the agent's
     perspective the memory "arrived" — it just didn't need a new row.
+
+    ``acting``: the member ``_dispatch_tool`` (the tool handler) took before it did anything else; only a direct call builds one HERE.
     """
+    if acting is None:
+        acting = memory_actor.member(user_id)
     if not summary or not summary.strip():
         return False
     # Write-quality gate (mem0-style): reject conversational candidates that
@@ -1259,6 +1265,7 @@ async def _mempalace_add(
                 memory_type="fact",
                 confidence=0.7,
                 status="approved",
+                acting=acting,
             )
         except MemoryServiceError as exc:
             logger.warning("mempalace_add failed (non-fatal): %s", exc)
@@ -2980,6 +2987,12 @@ def _zoe_base_url() -> str:
 
 async def _dispatch_tool(tool_name: str, args: dict, user_id: str = "guest") -> str:
     """Dispatch a tool call and return result as string."""
+    import kernel_door
+
+    # the tool handler is the entry point of the write: ONE snapshot before anything is awaited, handed to the MCP tools
+    # (``handle_tool``) and to the memory write below
+    stamps_at = kernel_door.stamps_now("reminders", "calendar", "notes", "journal", "people", "memory", "lists")
+    acting = memory_actor.Member(str(user_id or ""), stamps_at)
     if tool_name in {
         "calendar_today",
         "calendar_list_events",
@@ -2997,7 +3010,7 @@ async def _dispatch_tool(tool_name: str, args: dict, user_id: str = "guest") -> 
             mcp_args = dict(args or {})
             # Keep MCP tools user-scoped where available.
             mcp_args.setdefault("_user_id", user_id)
-            return await _mcp_handle_tool(tool_name, mcp_args)
+            return await _mcp_handle_tool(tool_name, mcp_args, stamps_at=stamps_at)
         except Exception as exc:
             return json.dumps({"error": f"mcp_tool_failed:{tool_name}:{exc}"})
 
@@ -3022,6 +3035,7 @@ async def _dispatch_tool(tool_name: str, args: dict, user_id: str = "guest") -> 
             return await _mcp_handle_tool(
                 "panel_navigate",
                 {"url": url, "panel_id": panel_id, "_user_id": user_id},
+                stamps_at=stamps_at,
             )
         except Exception as exc:
             return json.dumps({"error": f"open_touch_page_failed:{exc}"})
@@ -3043,6 +3057,7 @@ async def _dispatch_tool(tool_name: str, args: dict, user_id: str = "guest") -> 
             summary=args.get("summary", ""),
             user_id=user_id,
             tags=args.get("tags"),
+            acting=acting,
         )
         return "Memory stored." if ok else "Memory storage failed (MemPalace unavailable)."
 
@@ -3066,6 +3081,7 @@ async def _dispatch_tool(tool_name: str, args: dict, user_id: str = "guest") -> 
             summary=summary,
             user_id=user_id,
             tags=[memory_type],
+            acting=acting,
         )
         return f"Memory stored: '{summary[:80]}'" if ok else "Memory storage failed."
 
@@ -3994,6 +4010,7 @@ async def _background_memory_save(
                     confidence=0.68,
                     status="approved",
                     tags=["conversation", "legacy_fallback"],
+                    acting=memory_actor.AUTOMATIC,
                 )
         except Exception as fallback_exc:
             logger.debug("background_memory_save fallback failed: %s", fallback_exc)

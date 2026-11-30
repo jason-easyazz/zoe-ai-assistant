@@ -3,6 +3,7 @@ MCP Server for zoe-data.
 Exposes Zoe tools that Hermes skills and local agents can call.
 Runs as a stdio MCP server alongside the REST API.
 """
+import memory_actor
 import asyncio
 import json
 import random
@@ -1135,10 +1136,15 @@ TOOLS = [
 from db_compat import get_compat_db as _pg_get_db  # noqa: E402
 
 
-async def handle_tool(name: str, args: dict, actor_context: dict | None = None) -> str:
+async def handle_tool(name: str, args: dict, actor_context: dict | None = None, stamps_at: dict | None = None) -> str:
+    # the tool call's erase-stamp snapshot, taken before the connection is awaited and handed down (a forget confirmed while it is
+    # acquired is then ordered before the write): ``_execute_tool`` takes its own only when called directly. A caller that took
+    # the request's snapshot first (``zoe_agent._dispatch_tool``) hands it in.
+    if stamps_at is None:
+        stamps_at = kernel_door.stamps_now("reminders", "calendar", "notes", "journal", "people", "memory", "lists")
     async with _pg_get_db() as db:
         try:
-            result = await _execute_tool(db, name, args, actor_context=actor_context)
+            result = await _execute_tool(db, name, args, actor_context=actor_context, stamps_at=stamps_at)
             return json.dumps(result, default=str)
         except Exception as e:
             return json.dumps({"error": str(e)})
@@ -1428,10 +1434,12 @@ async def _calendar_writable_row(db, event_id: str, user_id: str) -> "tuple[dict
     return row, None
 
 
-async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = None):
-    stamps_at = kernel_door.stamps_now("reminders", "calendar", "notes", "journal", "people")      # for a Zoe OS door that is TOLD who a thing is for (the reminder tools): before any await
+async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = None, stamps_at: dict | None = None):
+    if stamps_at is None:      # ``handle_tool`` hands in the snapshot it took before it awaited the connection; only a direct call takes one HERE
+        stamps_at = kernel_door.stamps_now("reminders", "calendar", "notes", "journal", "people", "memory", "lists")      # for a Zoe OS door that is TOLD who a thing is for (the reminder tools): before any await
     actor = await _resolve_mcp_actor(db, name, args, actor_context)
     user_id = actor["user_id"]
+    acting = memory_actor.Member(str(user_id or ""), stamps_at)      # the member this tool call is for
 
     if "list_type" in args:
         args["list_type"] = _LIST_TYPE_ALIASES.get(args["list_type"], args["list_type"])
@@ -1548,6 +1556,7 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
                 quantity=args.get("quantity"),
                 category=args.get("category"),
                 new_list_visibility=default_visibility(lt),
+                stamps_at=stamps_at,
             )
         except ListRefused as exc:      # the Zoe OS kernel said no: an error result the brain relays; nothing was added
             return {"error": refusal_line(exc.reason) + " Nothing was added.", "status": "refused"}
@@ -2449,7 +2458,7 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         if not 1 <= minutes <= 10080:
             return {"error": "minutes must be between 1 and 10080", "status": "refused"}
         try:
-            reminder = await snooze_reminder_record(db, actor, rid, minutes)
+            reminder = await snooze_reminder_record(db, actor, rid, minutes, stamps_at=stamps_at)
         except kernel_door.Refused as exc:
             return {"error": exc.line() + " Nothing was changed.", "status": "refused"}
         except HTTPException as exc:
@@ -3106,7 +3115,10 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
                     entity_type=args.get("entity_type"),
                     entity_id=args.get("entity_id"),
                     expires_at=args.get("expires_at"),
+                    acting=acting,
                 )
+            except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_MEMORY=kernel): nothing was changed
+                return {"error": exc.line(), "status": "refused"}
             except MemoryServiceError as exc:
                 return {"error": str(exc)}
             if ref is None:
@@ -3193,7 +3205,10 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
                     # the person said (memory_authority). ``actor`` stays the account that
                     # asked, for the audit trail.
                     origin="mcp",
+                    acting=acting,
                 )
+            except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_MEMORY=kernel): nothing was changed
+                return {"error": exc.line(), "status": "refused"}
             except MemoryServiceError as exc:
                 return {"error": str(exc)}
             if ref is None:
@@ -3230,8 +3245,11 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
                     decision="reject",
                     actor=user_id,
                     note=args.get("note") or "memory_forget",
-                    origin="mcp",  # a model writer acting for the member (memory_authority)
+                    origin="mcp",  # a model writer acting for the member (memory_authority),
+                    acting=acting,
                 )
+            except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_MEMORY=kernel): nothing was changed
+                return {"error": exc.line(), "status": "refused"}
             except MemoryServiceError as exc:
                 return {"error": str(exc)}
             if done is None:
@@ -3431,7 +3449,8 @@ async def run_stdio_server():
             tool_name = msg["params"]["name"]
             tool_args = msg["params"].get("arguments", {})
             actor_context = _trusted_actor_context_from_message(msg)
-            result_text = await handle_tool(tool_name, tool_args, actor_context=actor_context)
+            with kernel_door.fresh_scope():         # each tool call is its own request (doors are off in this process anyway)
+                result_text = await handle_tool(tool_name, tool_args, actor_context=actor_context)
             response = {
                 "jsonrpc": "2.0",
                 "id": msg.get("id"),

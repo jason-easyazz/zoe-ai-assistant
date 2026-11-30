@@ -13,7 +13,11 @@ what differs: its verbs, how it reads who a thing belongs to, and its refusal se
 from __future__ import annotations
 
 import contextvars
-from contextlib import asynccontextmanager
+import functools
+import inspect
+import logging
+from collections import Counter
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from typing import Optional
 
@@ -97,17 +101,134 @@ def acting() -> Optional[tuple]:
     return _ACTOR.get()
 
 
-def stamps_now(*areas: str) -> Optional[dict]:
-    """The erase stamps as they are NOW (``os_shadow.stamp_snapshot``: a small copy from memory, no I/O), or None when none of
-    ``areas`` has its door on (a flag read per area named, nothing copied). AN AREA'S CALLERS COPY NOTHING UNLESS THAT AREA IS
-    ON: lists being on must cost a calendar request nothing. Each area's own ``stamps_now`` names its area; a caller whose one
-    snapshot serves two doors names both (the snapshot itself is the same for every area).
+# ---- the request scope: ONE erase-stamp snapshot per request, taken as the request BEGINS ----------------------------------------
+# Every ask and report of a request carries the stamps of the moment the request began, before anything was awaited (an auth
+# check, a barrier, a lookup): a member whose forget is confirmed while the request is on its way to a door keeps the stamp from
+# before it. ``request_scope`` takes that snapshot ONCE and holds it here; ``stamps_now`` (so ``memory_actor.member``,
+# ``note_actor``, every area's own ``stamps_now``) gives it back. An ``acting`` / ``stamps_at`` handed in explicitly always wins:
+# a caller only asks ``stamps_now`` when it was handed none. Opened by ``middleware.request_scope`` for every HTTP request, per
+# inbound message on a socket that acts on what it is sent, and by each non-request unit of work (a job run, a tool call, a
+# turn). With every door off nothing is taken and nothing is set. A task spawned inside a request copies the context and so
+# inherits the snapshot (right for the request's own post-turn work); one that outlives the request opens its own (``fresh``).
+_SCOPE: contextvars.ContextVar = contextvars.ContextVar("zoe_kernel_door_scope", default=None)
+#: None in production: a snapshot taken with a door on and no scope open falls back to a fresh one, counted in ``UNSCOPED`` and
+#: logged once per function as ``ZOE_OS_SCOPE missing=<fn>``. The test suite sets a check here (``tests/conftest.py``); when it
+#: answers True the unscoped snapshot RAISES ``UnscopedSnapshot`` instead.
+STRICT_SCOPE = None
+UNSCOPED: Counter = Counter()
+_log = logging.getLogger(__name__)
 
-    A caller that TELLS a door who a thing belongs to takes this as the first thing it does, before anything it awaits, and
-    hands it to the door as ``stamps_at``: a member whose forget is confirmed while the caller is still on its way to the door
-    keeps the stamp from before it. With no area named it answers for every area (kept for tests; no production caller)."""
+
+class UnscopedSnapshot(RuntimeError):
+    """A snapshot was taken with a door on and no request scope open (raised only under ``STRICT_SCOPE``)."""
+
+
+@contextmanager
+def request_scope():
+    """Open the request's scope: with any door on, take the erase-stamp snapshot ONCE (``os_shadow.stamp_snapshot``, a small
+    copy from memory) and hold it for everything this request does. Nested use keeps the outer scope's snapshot. With every
+    door off: a flag read per area, nothing copied, nothing set."""
+    if _SCOPE.get() is not None or not os_shadow.doors_on():
+        yield
+        return
+    token = _SCOPE.set(os_shadow.stamp_snapshot())
+    try:
+        yield
+    finally:
+        _SCOPE.reset(token)
+
+
+@contextmanager
+def fresh_scope():
+    """A unit of work that does NOT belong to the request it was spawned from (a deferred job, a turn of a long-lived loop): drop
+    any snapshot inherited from that request and open this unit's own scope."""
+    token = _SCOPE.set(None)
+    try:
+        with request_scope():
+            yield
+    finally:
+        _SCOPE.reset(token)
+
+
+@contextmanager
+def _cleared():
+    token = _SCOPE.set(None)
+    try:
+        yield
+    finally:
+        _SCOPE.reset(token)
+
+
+def _wrap(fn, opener):
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def run(*args, **kwargs):
+            with opener():
+                return await fn(*args, **kwargs)
+    else:
+        @functools.wraps(fn)
+        def run(*args, **kwargs):
+            with opener():
+                return fn(*args, **kwargs)
+    return run
+
+
+def scoped(fn):
+    """Decorator: each call is a unit of work that opens a request scope (joins the caller's when one is open)."""
+    return _wrap(fn, request_scope)
+
+
+def fresh(fn):
+    """Decorator: each call is its OWN unit of work (``fresh_scope``): a job run, a turn of a long-lived loop, a deferred task."""
+    return _wrap(fn, fresh_scope)
+
+
+def detached(fn):
+    """Decorator for a LONG-LIVED loop spawned from a request: it drops the inherited snapshot and opens none (it lives for hours;
+    each unit of work it starts opens its own, ``fresh``)."""
+    return _wrap(fn, _cleared)
+
+
+def _unscoped(where: str) -> dict:
+    UNSCOPED[where] += 1
+    if STRICT_SCOPE is not None and STRICT_SCOPE():
+        raise UnscopedSnapshot(f"ZOE_OS_SCOPE missing={where}: a snapshot taken outside any request scope")
+    if UNSCOPED[where] == 1:
+        _log.warning("ZOE_OS_SCOPE missing=%s", where)
+    return os_shadow.stamp_snapshot()
+
+
+def held_or_now() -> dict:
+    """For a door's own fallback when its caller handed no stamps (a door is on): the request scope's snapshot, else a fresh one
+    (counted as unscoped)."""
+    held = _SCOPE.get()
+    if held is not None:
+        return held
+    import sys
+
+    return _unscoped(sys._getframe(1).f_code.co_name)
+
+
+def stamps_now(*areas: str) -> Optional[dict]:
+    """The request's erase stamps (the request scope's snapshot, taken when the request began), or None when none of ``areas``
+    has its door on (a flag read per area named, nothing copied). Callers read None as "door off". Each area's own
+    ``stamps_now`` names its area; a caller whose one snapshot serves two doors names both (the snapshot is the same for every
+    area). With no area named it answers for every area.
+
+    Outside any scope (a door on): a fresh snapshot, counted and logged ``ZOE_OS_SCOPE missing=<fn>``; under ``STRICT_SCOPE``
+    (the test suite) it raises ``UnscopedSnapshot``."""
     on = any(os_shadow.area_on(area) for area in areas) if areas else os_shadow.doors_on()
-    return os_shadow.stamp_snapshot() if on else None
+    if not on:
+        return None
+    held = _SCOPE.get()
+    if held is not None:
+        return held
+    import sys
+
+    caller = sys._getframe(1)
+    if caller.f_code.co_name == "stamps_now" or caller.f_code.co_name in ("member", "note_actor", "rebind_actor"):
+        caller = caller.f_back or caller
+    return _unscoped(caller.f_code.co_name)
 
 
 async def gate(area: str, verb: str, *, actor: Optional[str], target: str, owner: object, household: bool,

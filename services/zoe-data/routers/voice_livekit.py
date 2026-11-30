@@ -68,6 +68,7 @@ from fastapi.responses import JSONResponse
 # module level so they are the SAME callables FastAPI keys `dependency_overrides`
 # on. `routers.voice_tts` never imports this module at module level (only lazily,
 # inside a function), so there is no cycle; `main.py` imports voice_tts first.
+import kernel_door
 import panel_principal
 import voice_phrases
 from auth import get_current_user
@@ -631,6 +632,7 @@ async def _prewarm_brain(user_id: str, session_id: str) -> None:
         logger.debug("LiveKit brain prewarm failed (non-fatal): %s", exc)
 
 
+@kernel_door.fresh          # one spoken turn of a room that lives for hours: its OWN request scope (never the room's start)
 async def _run_pipeline(local_participant, frames: list[bytes], user_id: str, session_id: str) -> None:
     """STT → LLM → TTS pipeline, called once end-of-speech is detected.
 
@@ -795,6 +797,7 @@ async def _run_pipeline(local_participant, frames: list[bytes], user_id: str, se
     await _send_data(local_participant, {"type": "done"})
 
 
+@kernel_door.fresh          # one typed turn of the room: its OWN request scope
 async def _run_text_pipeline(local_participant, message: str, user_id: str, session_id: str) -> None:
     """LLM -> TTS pipeline for text commands sent over the LiveKit data channel."""
     import local_text_logs
@@ -1387,6 +1390,7 @@ def _build_room_handlers(room, participant_state: dict, audio_tasks: dict) -> No
             )
 
 
+@kernel_door.detached       # the room's agent lives for hours: it keeps no snapshot from the request that started it
 async def _agent_loop(room_name: str) -> None:
     """One session room's agent: connect to ``room_name`` and manage VAD/audio for its participants.
 

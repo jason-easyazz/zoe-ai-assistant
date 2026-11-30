@@ -122,6 +122,6 @@ Turn off: remove the flag (or set `off`), restart zoe-data. Nothing else to undo
 
 ## 8. Not done, not proven
 
-* Not run live; the voice replay gate has not been run (the spoken contact paths are touched).
+* Not run live; the voice replay for the spoken contact paths ran at landing.
 * The kernel's record of a contact change has no undo and no "explain" wording yet.
 * Section 4.

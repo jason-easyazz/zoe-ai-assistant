@@ -449,7 +449,10 @@ def test_the_rest_routes_answer_403_with_the_plain_sentence(door, monkeypatch):
 
     door.door = "refuse:adults_only"
     db = DB(owner=KID)
+    from middleware.request_scope import RequestScopeMiddleware
+
     app = FastAPI()
+    app.add_middleware(RequestScopeMiddleware)                      # as main.app: the request's one snapshot
     app.include_router(reminders.router)
     app.add_exception_handler(kernel_door.Refused, kernel_door.refused_response)
     app.dependency_overrides[reminders.get_current_user] = lambda: _actor(KID)
@@ -664,7 +667,7 @@ def test_nobody_but_a_door_puts_an_ask_to_the_kernel_and_the_service_never_impor
 
     # the doors, by their path from the service root (``routers/alarms.py`` shares a file name with a door and is NOT one)
     doors = {"list_service.py", "reminder_service.py", "alarms.py", "skybridge_service.py", "calendar_service.py", "os_shadow.py",
-             "kernel_door.py", "action_doors.py", "home_level.py"}      # (``note_service.py`` / ``journal_service.py`` ask through ``kernel_door.gate``: no exemption needed)
+             "kernel_door.py", "action_doors.py", "home_level.py", "memory_door.py"}      # (``note_service.py`` / ``journal_service.py`` ask through ``kernel_door.gate``: no exemption needed)
     for path in _modules():
         if path.relative_to(SVC).as_posix() not in doors:
             assert offends(path.read_text("utf-8")) == [], path.name

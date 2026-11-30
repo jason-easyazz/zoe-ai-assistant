@@ -35,9 +35,20 @@ command, the lab's operator check, and each LiveKit room turn). A command sent w
 music, the discovery jobs, a routine Zoe runs herself): not asked, not told. Which entry points must note is DERIVED from the
 code (`tests/actor_reach.py`: the call graph walked back from the two senders to every route, websocket handler and spawned
 task); one that reaches a sender without noting fails `test_actions_kernel_door.py` unless it is listed with its reason
-(provider set-up, a read, automatic work, a task of a turn that already noted). Voice turns from the panel's device token
-act as THE PANEL even when the voice names a member (the scope member can be a bound or recent session, not the speaker), so
-a child speaking at the panel is held to the panel's rule, not their own level: an open question, not changed here.
+(provider set-up, a read, automatic work, a task of a turn that already noted).
+
+**A voice turn at the panel acts as the member the turn resolves to.** The turn enters as THE PANEL (its device token).
+Once the server has settled the turn's member, `voice_command` calls `kernel_door.rebind_actor(member)` and the doors ask
+as that member from there on, keeping the turn's erase stamps. So a recognised child at the panel is held to the child's
+own home-control level, not the panel's. A voice matched to a named guest is never a member, and a turn with no member
+stays the panel.
+
+**Owner decision, 2026-11-30: "Follow the PIN sign-in".** The turn's member follows the panel's identity model, not only
+this turn's voice match: while an adult's PIN session on the panel is fresh, spoken home commands act with that adult's
+level, whoever is speaking. This was weighed against a stricter rule (rebind only on this turn's accepted voice match, a
+PIN-only turn staying the restricted shared panel) and the stricter rule was declined. Do not narrow the rebind to
+voice-only without a new owner decision. What bounds it is the PIN session's freshness window and the service's own
+adults-only check on opening commands (below), which is unchanged.
 
 ## 2. Three kinds of command [code]
 
@@ -152,7 +163,7 @@ Turn off: remove the flag (or set `off`), restart zoe-data.
 
 ## 7. Not done, not proven
 
-* Not run live; the voice replay gate has not been run (the spoken music and home paths are touched).
+* Not run live; the voice replay for the spoken music and home paths ran at landing.
 * A spoken command that names several devices ("all the lights", "turn everything off"): its QUIET commands (a light or a
   speaker turned off) are sent first, without waiting on the kernel; the rest are then asked, all of them BEFORE the first
   of them is sent, and one refusal sends none of the rest. Devices already turned off stay off, and the reply is the refusal.
