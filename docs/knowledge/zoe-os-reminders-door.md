@@ -9,7 +9,7 @@ timestamp: 2026-11-20T00:00:00Z
 # Zoe OS reminders door
 
 **Status 2026-11-20: built, flag-dark (`ZOE_OS_REMINDERS` unset = `off`). Nothing on this page is live.** Lists were the first
-area ([zoe-os-list-shadow.md](zoe-os-list-shadow.md) section 4a, live); reminders are the second, on the same mechanism. The
+area ([zoe-os-list-shadow.md](zoe-os-list-shadow.md) section 5, live); reminders are the second, on the same mechanism. The
 design is the cut-over plan's ([zoe-os-cutover-plan.md](../architecture/zoe-os-cutover-plan.md), "Changed 2026-11-18"): the kernel
 decides and records; the reminder rows stay in Postgres.
 
@@ -81,7 +81,7 @@ the ask's number, `done` or `failed`, the same stamps. Never a title, a day, a t
 
 ## 5. Ordered against a forget [code; lab against the real kernel]
 
-The mechanism is the lists' ([zoe-os-list-shadow.md](zoe-os-list-shadow.md) section 4a), unchanged: every ask and report carries
+The mechanism is the lists' ([zoe-os-list-shadow.md](zoe-os-list-shadow.md) section 5), unchanged: every ask and report carries
 the erase stamp of every member it names, the kernel records nothing for a stamp that is not strictly newer than that member's
 erase mark, and an ask is never queued while a member erase is running. What is specific to reminders:
 
@@ -110,7 +110,7 @@ Turn off: remove the flag (or set `off`), restart zoe-data. Nothing else to undo
 ## 7. Not done, not proven
 
 * Not run live. Proven against the real kernel process in `tests/test_os_shadow_contract.py`, and against a fake one elsewhere.
-* The voice replay gate has not been run for this change (the spoken reminder path is touched: see the PR).
+* The voice replay for the spoken reminder paths ran at landing.
 * The kernel's record of a reminder change has no undo and no "explain" wording yet.
 * The ask budget is the door default (150 ms); reminders have no flag of their own for it.
 * With the door on, the watch-only `reminder_create` shadow comparison stops (the door is then the one record).
