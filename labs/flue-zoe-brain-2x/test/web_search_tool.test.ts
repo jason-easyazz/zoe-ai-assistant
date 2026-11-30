@@ -197,22 +197,24 @@ test('/health reports optional_tools only when a flag-gated tool is registered',
   assert.equal(on.ok, true);
 });
 
-test('user_id rides on the body only when ZOE_OS_LOOKUPS=kernel (flag off = main body)', async () => {
-  // Control: revert the lookupsDoorOn() conjunct in webSearch and the flag-off case below sees user_id and fails.
+test('user_id rides on the body for a known member whatever the SIDECAR env says (ZOE_OS_LOOKUPS is zoe-data\'s flag alone)', async () => {
+  // The documented switch-on sets ZOE_OS_LOOKUPS for zoe-data only, so the sidecar's env never carries it. Control: put a
+  // sidecar-side flag read back in front of user_id (the old lookupsDoorOn() conjunct) and every case below that has the env
+  // unset/off fails. No identity known = the body is exactly {query, max_results}.
   const fake = await startFake({ status: 200, json: { status: 'no_results', provider: 'ddg', message: '', detail: '', result_count: 0, results: [] } });
   try {
     process.env.ZOE_DATA_URL = fake.url;
     process.env.ZOE_BRAIN_USER_ID = 'member-x';
-    for (const off of [undefined, '', 'off', 'shadow']) {
-      if (off === undefined) delete process.env.ZOE_OS_LOOKUPS;
-      else process.env.ZOE_OS_LOOKUPS = off;
+    for (const env of [undefined, '', 'off', 'shadow', 'kernel']) {
+      if (env === undefined) delete process.env.ZOE_OS_LOOKUPS;
+      else process.env.ZOE_OS_LOOKUPS = env;
       await theTool().run(ctx({ query: 'q' }));
     }
-    process.env.ZOE_OS_LOOKUPS = ' Kernel ';
+    delete process.env.ZOE_BRAIN_USER_ID;
     await theTool().run(ctx({ query: 'q' }));
-    assert.equal(fake.calls.length, 5);
-    for (const c of fake.calls.slice(0, 4)) assert.deepEqual(c.body, { query: 'q', max_results: 5 });
-    assert.deepEqual(fake.calls[4].body, { query: 'q', max_results: 5, user_id: 'member-x' });
+    assert.equal(fake.calls.length, 6);
+    for (const c of fake.calls.slice(0, 5)) assert.deepEqual(c.body, { query: 'q', max_results: 5, user_id: 'member-x' });
+    assert.deepEqual(fake.calls[5].body, { query: 'q', max_results: 5 });
   } finally {
     await fake.close();
     delete process.env.ZOE_OS_LOOKUPS;

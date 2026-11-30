@@ -1270,11 +1270,6 @@ const activateAbilities = defineTool({
   },
 });
 
-/** ZOE_OS_LOOKUPS=kernel, read the way zoe-data reads it (trimmed, lower-cased); anything else is off. */
-export function lookupsDoorOn(): boolean {
-  return (process.env.ZOE_OS_LOOKUPS ?? '').trim().toLowerCase() === 'kernel';
-}
-
 /**
  * web_search — B10.1, FLAG-GATED (ZOE_WEB_SEARCH_TOOL=1 in THIS sidecar's env).
  *
@@ -1343,10 +1338,11 @@ const webSearch = defineTool({
       const res = await fetch(new URL('/api/system/web-search', zoeDataUrl()), {
         method: 'POST',
         headers: internalHeaders({ 'Content-Type': 'application/json' }),
-        // ZOE_OS_LOOKUPS=kernel only: the turn's member rides along so zoe-data's lookups door can refuse or record the search
-        // as theirs. Flag off (default) or member unknown: the body is exactly what it was, {query, max_results}.
+        // The turn's member rides along whenever one is known, with NO flag read here (ZOE_OS_LOOKUPS is zoe-data's alone:
+        // one flag, one place). zoe-data's lookups door uses it to refuse or record the search as theirs when its flag is
+        // on, and ignores it when off. Member unknown: the body is {query, max_results}.
         body: JSON.stringify(
-          lookupsDoorOn() && actingUserId(signal)
+          actingUserId(signal)
             ? { query, max_results: 5, user_id: actingUserId(signal) }
             : { query, max_results: 5 },
         ),

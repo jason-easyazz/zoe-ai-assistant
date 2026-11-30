@@ -17,10 +17,12 @@ does not copy the context, so the thread would not know who is asking).
 
 ONE refusal, made by ``check`` with no kernel call: a caller zoe-data KNOWS is not on the kernel's roster (the roster as last
 read into memory) is refused, because the lookup would leave the box in their name. A roster not read yet refuses nobody.
-A caller the roster does not name also has the roster REWRITTEN from the accounts (``os_shadow._roster_wanted``, the helper
-every asked-first area uses inside a member's first ask), in a task of its own: a member whose account was made after the
-roster was last read is refused that ONE lookup and is known from the next. ``check`` never waits, so it cannot wait for
-the rewrite; without it they stayed refused until a restart or until they used another area.
+A caller the roster as read does not name first has the roster REWRITTEN from the accounts (``os_shadow.roster_after_miss``,
+built on ``_roster_wanted``, the helper every asked-first area uses, with its rate limits) and is judged on the roster AFTER
+that, in the same call: a member whose account was made after the roster was last read is allowed their first lookup. The
+wait is bounded (a share of the ask budget; the kernel RECORD stays "told afterwards, never delayed" because only an id off
+the roster waits, and a stranger costs at most one rewrite per window). ``acheck`` is the entry point on the event loop;
+``check`` serves worker threads and hands the rewrite to the service's loop.
 
 There is no child rule for the web in zoe-data today (no safe-search, no per-child block), so there is none here.
 """
@@ -48,8 +50,11 @@ class LookupRefused(kernel_door.Refused):
 
 
 def check(kind: str) -> None:
-    """At an entry point, before anything can leave the box. Records nothing, never waits. Raises ``LookupRefused`` only for
-    a caller known to be off the roster."""
+    """At an entry point that cannot await (a worker thread), before anything can leave the box. Records nothing. Raises
+    ``LookupRefused`` only for a caller the roster does not name. Such a caller has the roster rewritten from the accounts and is
+    judged on the roster AFTER that: from a worker thread the rewrite is handed to the service's loop and waited for, bounded
+    (``os_shadow.roster_after_miss_threadsafe``); on the loop's own thread (nothing to wait with) it is begun and this lookup is
+    refused. A member the roster names, the panel and an automatic lookup never wait. ``acheck`` is the entry point for the loop."""
     if not os_shadow.area_on(AREA):
         return
     who = kernel_door.acting()
@@ -58,13 +63,36 @@ def check(kind: str) -> None:
     if not kernel_door.is_panel(who[0]):
         known = os_shadow._roster_seen()
         if known is not None and who[0] not in known:
-            try:      # perhaps a NEW member: have the roster rewritten from the accounts (memory only here; a task does it)
-                os_shadow._roster_wanted((who[0],))
-            except Exception:  # noqa: BLE001 - never more than the refusal below
-                pass
-            os_shadow.door_unchecked(f"lookup.{kind}", "unknown_person", AREA)
-            raise LookupRefused("unknown_person")
+            known = os_shadow.roster_after_miss_threadsafe(who[0], AREA)   # perhaps a NEW member: rewritten from the accounts
+            if known is not None and who[0] not in known:
+                _refuse(kind)
     _done(who)          # this request's set, made HERE so a sender on a carried thread adds to the same one
+
+
+async def acheck(kind: str) -> None:
+    """``check`` for an entry point on the event loop. A caller the roster as seen does not name has the roster rewritten from
+    the accounts (``os_shadow.roster_after_miss``) and is judged on the roster AFTER that, in this same call, so a member whose
+    account was made after the roster was read is not refused their first lookup. The wait is bounded (``ROSTER_WAIT_SHARE`` of
+    the area's ask budget) and happens only for an id that is off the roster as seen and whose miss is not already rate-limited
+    (``ROSTER_MISS_S`` per id, ``ROSTER_SYNC_MIN_S`` overall): a member the roster names, the panel, an automatic lookup and the
+    flag off never wait, and a stranger who keeps asking is refused at once after the first."""
+    if not os_shadow.area_on(AREA):
+        return
+    who = kernel_door.acting()
+    if who is None:
+        return
+    if not kernel_door.is_panel(who[0]):
+        known = os_shadow._roster_seen()
+        if known is not None and who[0] not in known:
+            known = await os_shadow.roster_after_miss(who[0], AREA)
+            if known is not None and who[0] not in known:
+                _refuse(kind)
+    _done(who)
+
+
+def _refuse(kind: str) -> None:
+    os_shadow.door_unchecked(f"lookup.{kind}", "unknown_person", AREA)
+    raise LookupRefused("unknown_person")
 
 
 def sent(kind: str) -> None:

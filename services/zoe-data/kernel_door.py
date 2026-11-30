@@ -76,6 +76,8 @@ def note_actor(user_id: Optional[str]) -> None:
     Taken with the erase stamps of this moment, before anything about the action is read. Never raises; doors off: flag reads."""
     try:
         _ACTOR.set((str(user_id or "guest"), stamps_now("music", "home", "lookups")))
+        if os_shadow.area_on("lookups"):
+            os_shadow._note_loop()      # the loop a lookup on a worker thread hands its roster rewrite to (no-op off the loop)
     except Exception:  # noqa: BLE001 - identifying the caller for a door must never break the request
         pass
 

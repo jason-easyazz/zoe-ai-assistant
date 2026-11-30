@@ -2454,6 +2454,47 @@ def _roster_wanted(members: tuple) -> Optional["asyncio.Task"]:
     return _roster_task if fresh else None
 
 
+async def roster_after_miss(member: str, area: str) -> Optional[frozenset]:
+    """For a door that REFUSES on the roster but never asks the kernel (the lookups door): on the event loop, ``member`` is not on
+    the roster as last read, so have it rewritten from the accounts (``_roster_wanted``: the same limits as an ask, one id at
+    most every ``ROSTER_MISS_S``, never sooner than ``ROSTER_SYNC_MIN_S`` after the last, one at a time) and wait for that
+    rewrite for at most ``ROSTER_WAIT_SHARE`` of the area's ask budget, then return the roster as seen NOW (None = never read).
+    A rewrite that is not due, fails or is slow leaves the roster as it was: the caller decides on that."""
+    with contextlib.suppress(Exception):         # never more than the caller's own decision on the roster as seen
+        syncing = _roster_wanted((member,))
+        if syncing is not None:
+            with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
+                await asyncio.wait_for(asyncio.shield(syncing), timeout=ask_deadline_s(area) * ROSTER_WAIT_SHARE)
+    return _roster_seen()
+
+
+def roster_after_miss_threadsafe(member: str, area: str) -> Optional[frozenset]:
+    """``roster_after_miss`` for a caller on a WORKER THREAD (a lookup run through ``asyncio.to_thread``, which has no event
+    loop of its own: ``_roster_wanted`` cannot start a task there). The service's loop (``_loop``, noted by ``kernel_door.note_actor``
+    while the lookups door is on) runs the rewrite; this thread waits for it for at most the same share of the area's ask budget
+    plus a short margin for the hand-over, then returns the roster as seen NOW. On the loop's own thread it must not wait (it
+    would block the loop that runs the rewrite): it only begins one. With no running loop to hand to, the roster is unchanged."""
+    try:
+        asyncio.get_running_loop()
+        on_loop = True
+    except RuntimeError:
+        on_loop = False
+    loop = _loop
+    if not on_loop and loop is not None and loop.is_running() and not loop.is_closed():
+        wait = ask_deadline_s(area) * ROSTER_WAIT_SHARE + 0.25
+        fut = None
+        try:
+            fut = asyncio.run_coroutine_threadsafe(roster_after_miss(member, area), loop)
+            return fut.result(timeout=wait)
+        except Exception:  # noqa: BLE001 - slow, failed or loop gone: the roster as it is
+            if fut is not None:
+                fut.cancel()
+            return _roster_seen()
+    with contextlib.suppress(Exception):
+        _roster_wanted((member,))      # (on the loop this begins a rewrite without waiting; on a thread with no loop it is a no-op)
+    return _roster_seen()
+
+
 def _roster_home() -> Optional[Path]:
     """The state directory, only when a roster is ALREADY there (the owner installed the kernel). The service never makes the
     directory or the first roster: with neither there is no kernel to keep current."""
