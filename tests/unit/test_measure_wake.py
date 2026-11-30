@@ -678,7 +678,8 @@ def test_report_restores_the_settings_the_run_used_and_cli_flags_still_override(
     live, budget = mw._settings_from(SimpleNamespace(**unset), None)                           # old scores.json
     assert live == mw.LIVE and budget == 0.05
     seen = {}
-    monkeypatch.setattr(mw, "build_report", lambda clips, *, live, frr_budget, near=None, aborted=None, speex_ns=None:
+    monkeypatch.setattr(mw, "build_report", lambda clips, *, live, frr_budget, near=None, aborted=None, speex_ns=None,
+                        vad_threshold=None:
                         (seen.update(live=live, budget=frr_budget), ([], {}, "md"))[1])
     p = tmp_path / "scores.json"
     p.write_text(json.dumps(dict(meta=dict(settings=saved), clips=[])))
@@ -825,6 +826,45 @@ def test_replay_gate_blocks_only_wakes_fired_on_a_quiet_window():
     assert open_gate["gated_wakes"] == 3                                    # control: a floor of 0 blocks nothing
     md = mw.render_gate(mw.live_gate_table([]), [], {"omi": t}, floor=550.0, threshold=0.5)
     assert "| omi | 3 | 0.00 | 3 |" in md and "| 2 |" in md
+
+
+def test_replay_gate_applies_the_interval_then_the_energy_check_and_a_blocked_fire_does_not_start_it():
+    """The daemon's order: minimum interval (against the last ACCEPTED wake), then the energy gate, and only an accepted
+    wake sets the interval. A quiet fire followed 1.6 s later by a loud confirmation must therefore still count one
+    gated wake. Negative control run: the gate applied after the interval had been started by every fire (the old
+    replay: gate filtered the finished wake list) -> gated_wakes was 0 and this test failed."""
+    np = pytest.importorskip("numpy")
+    lead = 25
+    frames = [0.0] * (lead + 60)
+    for i in (lead + 20, lead + 21, lead + 22, lead + 40, lead + 41, lead + 42):   # fires 1.6 s apart (< 5 s interval)
+        frames[i] = 0.9
+    rng = np.random.default_rng(0)
+    audio = np.concatenate([rng.normal(0, 40, 30 * mw.CHUNK), rng.normal(0, 3000, 30 * mw.CHUNK)])
+    clips = [dict(set="omi", path="a.wav", seconds=4.8, frames=frames)]
+    live = dict(mw.LIVE, threshold=0.5)
+    t = mw.replay_gate_table(clips, floor=550.0, live=live, lead_s=2.0, loader=lambda p: audio)["omi"]
+    assert t["wakes"] == 1                    # ungated: the first fire starts the interval, the second is refused
+    assert t["gated_wakes"] == 1              # gated: the quiet first fire is blocked and starts nothing; the loud one counts
+    assert mw.confirmed_wakes(frames, 0.5, accept=lambda i: i >= lead + 40) == [pytest.approx((lead + 42) * mw.FRAME_S)]
+
+
+def test_a_vad_arm_is_shown_in_both_report_paths_and_qualifies_the_recommendation(tmp_path, capsys):
+    """build_report (run) and cmd_report (re-render a saved run) both name the VAD gate and say what the numbers do and
+    do not show; a run without it shows neither. Negative control run: build_report's vad_threshold ignored -> the
+    banner and caveat assertions failed."""
+    clips = [dict(set="positive", path=f"p{i}", seconds=1.0, frames=[0.9] * 20) for i in range(300)] + \
+            [dict(set="tv", path="t", seconds=1.0, frames=[0.0] * 20)]
+    _r, _rec, plain = mw.build_report(clips, live=mw.LIVE, frr_budget=0.05)
+    assert "VAD" not in plain
+    _r, _rec, md = mw.build_report(clips, live=mw.LIVE, frr_budget=0.05, vad_threshold=0.5)
+    assert "VAD arm" in md and "does not run this gate" in md and "do not show the panel's own" in md
+    assert md.index("### Recommendation") < md.index("Read the recommendation above with care")
+    p = tmp_path / "scores.json"
+    p.write_text(json.dumps(dict(meta=dict(settings=dict(vad_threshold=0.5)), clips=clips)))
+    unset = dict(threshold=None, confirm_count=None, confirm_window=None, min_interval=None, frr_budget=None)
+    assert mw.cmd_report(SimpleNamespace(scores=str(p), no_nearmiss=True, voice_log=None, since=None, **unset)) == 0
+    out = capsys.readouterr().out
+    assert "VAD arm" in out and "do not show the panel's own" in out
 
 
 def test_scorer_passes_the_vad_arm_only_when_asked(tmp_path):

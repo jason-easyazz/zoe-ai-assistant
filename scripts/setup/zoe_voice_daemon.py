@@ -1201,6 +1201,9 @@ _blocked_wake_writer_lock = threading.Lock()
 def _blocked_wake_writer_loop() -> None:
     while True:
         item = _BLOCKED_WAKE_QUEUE.get()
+        if item is None:   # stop sentinel: only tests put it (production queues bytes and ("log", ...) tuples)
+            _BLOCKED_WAKE_QUEUE.task_done()
+            return
         try:
             if _blocked_wake_dropped:
                 log.debug("blocked wake evidence dropped so far: %d (writer queue was full)", _blocked_wake_dropped)

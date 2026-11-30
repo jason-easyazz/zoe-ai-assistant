@@ -71,6 +71,21 @@ def _defaults(daemon, monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def _own_writer(daemon, monkeypatch, _defaults):
+    """Every test gets its own queue and writer; a writer the test started is stopped (sentinel) and joined BEFORE the
+    patches are restored, so no thread outlives its test or reads another test's queue."""
+    import queue
+    monkeypatch.setattr(daemon, "_BLOCKED_WAKE_QUEUE", queue.Queue(maxsize=8))
+    monkeypatch.setattr(daemon, "_blocked_wake_writer", None)
+    yield
+    w = daemon._blocked_wake_writer
+    if w is not None and w.is_alive():
+        daemon._BLOCKED_WAKE_QUEUE.put(None, timeout=5)
+        w.join(5)
+        assert not w.is_alive(), "blocked-wake writer thread outlived its test"
+
+
 def _chunks(x: np.ndarray) -> list:
     x = np.clip(np.round(x), -32768, 32767).astype(np.int16)
     return [x[i:i + CHUNK].tobytes() for i in range(0, len(x) - CHUNK + 1, CHUNK)]
@@ -377,7 +392,7 @@ def test_the_evidence_thread_writes_what_was_queued(daemon, monkeypatch, tmp_pat
     assert daemon._keep_blocked_wake(_chunks(_noise(30.0))) is False
 
 
-def test_the_gate_ring_is_independent_of_the_preroll():
+def test_the_gate_ring_is_independent_of_the_preroll(monkeypatch):
     """A small PREROLL_CHUNKS must not shrink the window the gate decides on: the phrase sits 0.55-1.25 s into the
     1.6 s, so a 4-chunk pre-roll alone would hold only its quiet tail. Negative control run: the main loop's gate call
     pointed back at _PREROLL -> the loud wake was blocked and this test failed."""
@@ -400,7 +415,7 @@ def test_the_gate_ring_is_independent_of_the_preroll():
     for c in phrase:                                            # what the main loop does per chunk
         d._PREROLL.append(c)
         d._WAKE_GATE_RING.append(c)
-    d.WAKE_ENERGY_GATE = True
+    monkeypatch.setattr(d, "WAKE_ENERGY_GATE", True)
     assert d._wake_fire_allowed(getattr(d, gate_src), 0.97, 0.99) is True
     assert d._wake_fire_allowed(d._PREROLL, 0.97, 0.99) is False   # control: the pre-roll alone would block it
 
@@ -535,3 +550,16 @@ def test_writer_starts_whenever_the_gate_is_on_even_with_keep_zero():
     just keeps no audio). Negative control: restore `and WAKE_GATE_KEEP > 0` -> this test failed."""
     source = DAEMON.read_text()
     assert _guards(source)["_ensure_blocked_wake_writer"] == "WAKE_ENERGY_GATE"
+
+
+def test_the_writer_stops_on_the_sentinel_and_each_test_has_its_own_queue(daemon):
+    """The fixture's stop path: a started writer exits on None and is joined; a fresh test starts with an empty queue
+    and no writer. Negative control run: the sentinel branch removed from _blocked_wake_writer_loop -> the thread
+    stayed alive and this test failed."""
+    assert daemon._BLOCKED_WAKE_QUEUE.empty() and daemon._blocked_wake_writer is None
+    daemon._ensure_blocked_wake_writer()
+    w = daemon._blocked_wake_writer
+    assert w.is_alive()
+    daemon._BLOCKED_WAKE_QUEUE.put(None, timeout=5)
+    w.join(5)
+    assert not w.is_alive()

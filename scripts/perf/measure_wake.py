@@ -106,11 +106,16 @@ AUDIO_EXT = (".wav", ".flac")
 
 def confirmed_wakes(frames: Sequence[float], threshold: float, *, confirm_count: int = LIVE["confirm_count"],
                     window_s: float = LIVE["confirm_window_s"], min_interval_s: float = LIVE["min_interval_s"],
-                    frame_s: float = FRAME_S) -> list:
+                    frame_s: float = FRAME_S, accept=None) -> list:
     """Wake times (s) the daemon's main loop would fire on this frame-score trace - a line-for-line port of
     ``zoe_voice_daemon.py``'s confirmation block (``wake_hits`` / ``wake_first_hit_at`` / ``MIN_WAKE_INTERVAL_S``).
     Note it is NOT "any 3 hits within window_s": a partial count expires once the window has passed since its FIRST
-    hit, and a hit after that restarts the count from 1."""
+    hit, and a hit after that restarts the count from 1.
+
+    ``accept(frame_index) -> bool`` is the daemon's wake-time energy gate, applied where the daemon applies it: AFTER
+    the minimum-interval check and BEFORE ``last_wake`` is set. A blocked fire therefore does not start the interval
+    (so a louder confirmation a moment later still counts), exactly as the daemon's ``continue`` before
+    ``_last_wake_at = now``."""
     out: list = []
     hits, first, last_wake = 0, 0.0, -1e9
     for i, s in enumerate(frames):
@@ -128,6 +133,8 @@ def confirmed_wakes(frames: Sequence[float], threshold: float, *, confirm_count:
             hits = 0
             if (now - last_wake) < min_interval_s:
                 continue
+            if accept is not None and not accept(i):
+                continue
             last_wake = now
             out.append(now)
     return out
@@ -137,12 +144,12 @@ def peak(frames: Sequence[float]) -> float:
     return max(frames) if frames else 0.0
 
 
-def _counted_wakes(c: dict, set_name: str, t: float, live: dict) -> list:
+def _counted_wakes(c: dict, set_name: str, t: float, live: dict, accept=None) -> list:
     """Confirmed wakes that count for this clip. A ``positive`` only counts a wake near the ORIGINAL trigger (the
     live daemon stops predicting while it records the command, so a later "Hey Zoe" inside the command could never
     have fired): at or before ``trigger_s`` + slack, where ``trigger_s`` = lead + pre-roll, stored at score time."""
     ws = confirmed_wakes(c["frames"], t, confirm_count=live["confirm_count"], window_s=live["confirm_window_s"],
-                         min_interval_s=live["min_interval_s"])
+                         min_interval_s=live["min_interval_s"], accept=accept)
     if set_name != "positive":
         return ws
     trigger = c.get("trigger_s")
@@ -682,6 +689,18 @@ def render_recommendation(rec: dict) -> str:
             + ". An owner / voice-path change (the Pi's .env.voice), replay-gated - not applied by this script.")
 
 
+def vad_banner(vad: float) -> str:
+    return (f"**VAD arm: the scorer ran with openWakeWord's Silero VAD gate at {vad:g} (--vad-threshold).** "
+            "The panel does not run this gate.")
+
+
+def vad_caveat(vad: float) -> str:
+    return (f"**Read the recommendation above with care:** these scores used a VAD gate ({vad:g}) the panel does not run. "
+            "The figures show what the detector does WITH that extra gate; they do not show the panel's own "
+            "false-accept or false-reject rate, so a threshold recommended from them is not evidence for the panel. "
+            "Compare against a run without --vad-threshold before acting.")
+
+
 def _options(opts: Optional[dict]) -> str:
     return ", ".join("+%.0f pp -> %s" % (float(b) * 100, _num(t)) for b, t in (opts or {}).items()) or "n/a"
 
@@ -733,7 +752,8 @@ def incomplete_banner(aborted: dict) -> str:
 
 
 def build_report(clips: Sequence[dict], *, live: dict, frr_budget: float, near: Optional[dict] = None,
-                 aborted: Optional[dict] = None, speex_ns: Optional[bool] = None) -> tuple:
+                 aborted: Optional[dict] = None, speex_ns: Optional[bool] = None,
+                 vad_threshold: Optional[float] = None) -> tuple:
     rows = curve(clips, GRID, live=live)
     if aborted:    # a partial replay never yields a threshold: say why instead
         rec = dict(threshold=None, reason="the run was incomplete (" + str(aborted.get("reason")) + ") - no recommendation "
@@ -748,6 +768,9 @@ def build_report(clips: Sequence[dict], *, live: dict, frr_budget: float, near: 
            + ("" if speex_ns is None else f" Speex noise suppression: {'on' if speex_ns else 'OFF'}."),
            "", render_curve(rows), "", "### Clip peak scores", "",
            render_peaks(clips), "", "### Recommendation", "", render_recommendation(rec)]
+    if vad_threshold and vad_threshold > 0:
+        md[2:2] = [vad_banner(vad_threshold), ""]
+        md += ["", vad_caveat(vad_threshold)]
     if near:
         md += ["", "### Live near-misses (panel voice.log)", "", render_nearmiss(near)]
     return rows, rec, "\n".join(md)
@@ -775,7 +798,8 @@ def cmd_report(args) -> int:
     saved = (data.get("meta") or {}).get("settings")
     live, frr_budget = _settings_from(args, saved)
     _rows, rec, md = build_report(data["clips"], live=live, frr_budget=frr_budget, near=near, aborted=aborted,
-                                  speex_ns=(saved or {}).get("speex_ns"))
+                                  speex_ns=(saved or {}).get("speex_ns"),
+                                  vad_threshold=(saved or {}).get("vad_threshold"))
     print(md)
     return EXIT_INCOMPLETE if aborted else 0
 
@@ -847,7 +871,7 @@ def cmd_run(args) -> int:
     _write_private(out / "scores.json", json.dumps(dict(meta=meta, clips=clips)))
     near = nearmiss_summary(pvl.events(lines), since=args.since)
     rows, rec, md = build_report(clips, live=live, frr_budget=frr_budget, near=near, aborted=aborted,
-                                 speex_ns=speex_ns)
+                                 speex_ns=speex_ns, vad_threshold=vad_threshold)
     if speex_warn:
         md = f"**{speex_warn}**\n\n" + md
     md += "\n\nRun: " + json.dumps(meta, default=str)
@@ -998,7 +1022,10 @@ def replay_gate_table(clips: Sequence[dict], *, floor: float, live: dict, lead_s
         except Exception:  # noqa: BLE001 - a moved / unreadable clip
             rms = None
             row["unreadable"] += 1
-        kept = [w for w in ws if rms is None or window_loudest(rms, int(round(w / FRAME_S)) - lead) >= floor]
+
+        def accept(i, rms=rms):   # the daemon's order: interval first, then energy; only an accepted wake starts the interval
+            return rms is None or window_loudest(rms, i - lead) >= floor
+        kept = _counted_wakes(c, c["set"], live["threshold"], live, accept=accept)
         row["wakes"] += len(ws)
         row["gated_wakes"] += len(kept)
         row["clips_woke"] += 1
