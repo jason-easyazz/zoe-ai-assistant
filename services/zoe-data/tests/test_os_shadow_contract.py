@@ -869,6 +869,79 @@ def test_the_real_kernel_orders_the_clients_asks_and_reports_against_its_forget(
         stop(proc)
 
 
+@needs_forget
+@pytest.mark.parametrize("path", ["correct_row", "fix"])
+def test_a_forget_confirmed_during_a_corrections_lookups_leaves_the_real_kernel_nothing_of_the_member(state, monkeypatch, path):
+    """Round 8 (#2708), against the REAL daemon. A member corrects a stored row (``memory_space.correct_row`` / the spoken
+    ``provenance_answers.fix``): the entry point takes the member's erase stamps first, then looks up the row's twins (awaited).
+    The member's forget is CONFIRMED by the real kernel during that lookup, before ``correction_apply.apply_row_correction`` asks.
+    The correction's ``memory.correct`` ask must carry the ENTRY POINT's stamp, so the real kernel answers ``erased`` (the change
+    proceeds ``not_checked``, nothing recorded): afterwards the kernel's record names nothing of the member. With a stamp taken
+    inside ``apply_row_correction`` (after the forget) the kernel allows and records ``memory.correct`` and the member's id.
+    Control run: put ``acting = memory_actor.member(user_id)`` back inside ``apply_row_correction`` (and drop its ``acting``
+    parameter and the callers' ``acting=acting``): the ask carries the moved-on stamp, the ask is ``allow`` not ``erased``,
+    and the kernel still names the member (both parametrisations fail)."""
+    import memory_scenarios as scenarios
+    import memory_space
+    import provenance_answers as pa
+
+    proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": OTHER, "role": "adult"}], monkeypatch)
+    try:
+        monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+        monkeypatch.setenv("ZOE_OS_MEMORY", "kernel")
+        monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 2.0)
+        asked: list = []
+        real_ask = os_shadow.ask_door
+
+        async def spy(area, verb, *args, **kw):
+            out = await real_ask(area, verb, *args, **kw)
+            asked.append((verb, kw.get("stamps_at"), out[:2]))
+            return out
+
+        async def run():
+            scenarios._fresh()
+            scenarios._setenv("ZOE_CORRECTION_APPLY", "1")
+            scenarios._set(os_shadow, "ask_door", spy)
+            w = scenarios.World()
+            row = await w.said("User's dog is named Teddy.", user=MEMBER, excerpt="my dog is named Teddy", user_turn_id="turn0001")
+            await asyncio.sleep(0.5)                    # the seed's own ask and report are over before the forget below
+            real_twins = pa.twins_of
+
+            async def forget_meanwhile(*a, **k):
+                out = await real_twins(*a, **k)
+                assert await os_shadow.forget_user(MEMBER) >= 1             # the member's forget, confirmed by the real kernel
+                return out
+
+            scenarios._set(pa, "twins_of", forget_meanwhile)
+            asked.clear()
+            at_entry = os_shadow.erase_stamp(MEMBER)
+            if path == "correct_row":
+                done = await memory_space.correct_row(MEMBER, row.id, "User's dog is named Rex.", utterance="no, my dog is named Rex",
+                                                      svc=w.svc)
+                changed = done == "corrected"
+            else:
+                exp = pa.mp.Explained(seq=1, row_id=row.id, ts=0.0, text=row.text, session_id="sess0001")
+                reply = await pa.fix(MEMBER, "sess0001", "that's wrong, it's Rex", "Rex", exp, svc=w.svc)
+                changed = reply.startswith("Fixed")
+            await asyncio.sleep(0.5)
+            return at_entry, changed
+
+        try:
+            at_entry, changed = asyncio.run(run())
+        finally:
+            scenarios._restore()
+            scenarios._fresh(done=True)
+        corrected = [a for a in asked if a[0] == "memory.correct"]
+        assert changed and len(corrected) == 1
+        _verb, stamps, (decision, reason) = corrected[0]
+        assert os_shadow.erase_stamp(MEMBER) != at_entry                     # their forget did land in between
+        assert os_shadow.erase_stamp(MEMBER, stamps) == at_entry             # ... and the ask carried the stamp from the entry point
+        assert (decision, reason) == ("not_checked", "erased")               # the real kernel's own answer
+        assert what_still_names(state, MEMBER) == NOTHING_NAMES              # and it recorded nothing for the correction
+    finally:
+        stop(proc)
+
+
 def test_a_member_added_after_the_kernel_started_is_decided_by_the_real_kernel_in_the_same_ask(state, monkeypatch):
     """Both halves of the roster sync together, this client against the REAL daemon, no restart: the kernel was started knowing
     one adult; a child is added to Zoe's accounts afterwards. Their first list change has the roster rewritten from the accounts

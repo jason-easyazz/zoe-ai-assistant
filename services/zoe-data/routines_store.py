@@ -430,6 +430,7 @@ def can_tick(routine: dict, kind: str, actor: Optional[str], *, verified: bool) 
 
 
 # -- routines and steps ------------------------------------------------------------------------------------------------------------
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
 async def create_routine(owner: str, name: str, anchor: str, *, created_by: Optional[str] = None, visibility: str = "personal",
                          window_start: Optional[str] = None, window_end: Optional[str] = None, days_rule: Optional[str] = None,
                          prompt_mode: str = "card", steps=()) -> dict:
@@ -547,6 +548,7 @@ async def names_forgotten(members, text) -> bool:
     return False
 
 
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
 async def add_step(actor: str, routine_id: str, text: str, kind: str = "check") -> dict:
     stamps_at = routine_door.stamps_now()
     seen = _start()
@@ -648,6 +650,7 @@ async def day_copy(viewer: Optional[str], routine_id: str, day: Optional[date] =
     return {"routine": r, "day": day.isoformat(), "day_id": did, "steps": steps}
 
 
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
 async def add_one_off(actor: str, routine_id: str, day: date, text: str, *, kind: str = "take_with", created_via: str = "voice",
                       now: Optional[datetime] = None) -> dict:
     """One extra line on ONE day's copy ("take the drill", tomorrow's morning). Refused for a past day, a day the routine does not run,
@@ -836,6 +839,7 @@ async def _apply(ds_id: str, action: str, actor: Optional[str], *, via: str, ver
     return {"id": ds_id, "state": new, "previous": state, "kind": kind, "routine_id": r["id"]}
 
 
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
 async def act_said(session_id: str, member: str, action: str, *, verified: bool) -> dict:
     """A bare spoken reply ("done" / "skip" / "later") inside a walk: acts on the step Zoe JUST named, nothing else. No step was
     named (or it was > ``WALK_S`` ago, another person, another session) = ``StoreError("nothing_named")``: nothing is ticked."""
@@ -860,6 +864,7 @@ async def undo_said(session_id: str, member: str, *, verified: bool) -> dict:
     return out
 
 
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
 async def act_tapped(actor: Optional[str], day_step_id: str, action: str, *, verified: bool) -> dict:
     """A tap on a card row. ``actor`` None = a household tap at the panel (nobody identified). ``verified`` = the subject's own member
     session or voice session holds the card."""

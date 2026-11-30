@@ -270,10 +270,13 @@ async def _withdraw_offers(user_id: str, groups: list, forgotten_texts: list, *,
     return gone
 
 
-async def forget(svc: Any, user_id: str, topic: str) -> Result:
-    """Forget the topic. Never raises: a failure is a ``Result`` that says what was and was not done."""
+async def forget(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None) -> Result:
+    """Forget the topic. Never raises: a failure is a ``Result`` that says what was and was not done. ``acting``: the snapshot of
+    the request when its entry point took one (``execute_intent``); a direct call gets one built HERE, before anything is awaited."""
+    if acting is None:
+        acting = memory_actor.member(user_id)
     try:
-        return await _forget(svc, user_id, topic)
+        return await _forget(svc, user_id, topic, acting=acting)
     finally:   # any forget drops the member's pending corrections - AFTER their transcript turns went off the record
         try:   # never raises: a failing clear must not replace the forget's own result or exception
             import correction_marker
@@ -283,8 +286,7 @@ async def forget(svc: Any, user_id: str, topic: str) -> Result:
             logger.warning("PENDING_CORRECTION clear_failed reason=forget_topic user=%s err=%s", user_id, type(exc).__name__)
 
 
-async def _forget(svc: Any, user_id: str, topic: str) -> Result:
-    acting = memory_actor.member(user_id)
+async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.Acting") -> Result:
     res = Result()
     groups = topic_groups(topic)
     if not groups:
@@ -500,8 +502,11 @@ def reply(res: Result, topic: str) -> str:
     return f"Done — I forgot: \"{res.preview}\"{tail}."
 
 
-async def execute(user_id: str, topic: str) -> str:
-    """The ``memory_forget_entity`` intent with a ``topic`` slot. Guests have no memory store: fail closed."""
+async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None) -> str:
+    """The ``memory_forget_entity`` intent with a ``topic`` slot. Guests have no memory store: fail closed. ``acting``: the
+    snapshot of the request when its entry point took one; a direct call gets one built in ``forget``, before it awaits."""
+    if acting is None:
+        acting = memory_actor.member(user_id)
     try:
         from memory_service import get_memory_service, is_guest_memory_user
 
@@ -511,5 +516,5 @@ async def execute(user_id: str, topic: str) -> str:
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: service unavailable (%s)", type(exc).__name__)
         return "I couldn't reach the memory store right now, so nothing was changed."
-    return reply(await forget(svc, user_id, topic), topic)
+    return reply(await forget(svc, user_id, topic, acting=acting), topic)
 

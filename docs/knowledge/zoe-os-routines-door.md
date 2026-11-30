@@ -93,7 +93,8 @@ session" (401) reads as nobody identified. Pinned on the real path by
 2. The roster current, with children stated as children.
 3. `ZOE_ROUTINES=on` (and `ZOE_ROUTINE_VOICE` as wanted), then `ZOE_OS_ROUTINES=kernel`; restart zoe-data.
 4. Live check with a demo adult and child: the adult creates a routine for the child (allowed); the child ticks a step
-   (done, recorded) and tries to add a step (refused, "needs a grown-up"); with the kernel stopped a tick still happens at once.
+   (done, recorded) and adds a step (allowed: `routine.add_given`, the owner's add-only rule), then tries to change or remove
+   one of the adult's steps (refused, "needs a grown-up"); with the kernel stopped a tick still happens at once.
 
 ## 7. Not done, not proven
 

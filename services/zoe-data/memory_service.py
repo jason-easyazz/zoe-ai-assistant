@@ -3416,9 +3416,10 @@ class MemoryService:
                 f"decision must be approve|reject|archive|edit, got {decision!r}"
             )
         # The contacts door's stamps (only an approved ``edge:`` dispute changes a contact's relationship, so only ``approve``
-        # takes them; a reject / archive is a forget and touches nothing of the contacts area): ONE assignment, taken before
-        # anything is awaited. With either door off the stamper is a stand-in that answers None and nothing of the contacts
-        # area is imported or called: main's code path.
+        # has them; a reject / archive is a forget and touches nothing of the contacts area): ONE assignment, before anything
+        # is awaited, and it is the member's OWN snapshot from the entry point (``acting.stamps``), never a fresh one: the
+        # route awaits before it gets here, and a forget of the approver confirmed in between must not be outrun. With either
+        # door off the stamper is a stand-in that answers None and nothing of the contacts area is imported or called.
         stamps_at = _memory_door.contacts_stamper(acting, decision).stamps_now()
         current = await self.get(mem_id)
         if current is None:
@@ -4015,23 +4016,30 @@ class MemoryService:
             if _memory_door.contacts_too(acting) and acting.user_id:      # BOTH doors on, or this is main's code path
                 import people_service
 
-                # the contact's STORED owner and visibility go with the ask (a household contact is asked as household, so a
-                # second member approving it is not refused as a stranger; a private one is still the kernel's to refuse). Not
-                # scoped to what the approver can see: the kernel decides that. A fault in the read raises to the outer handler:
-                # the change is not made unasked. No such contact: not asked (recorded), as ``people_service.ask_about``.
+                # WHICH contact: the one the change will be made to. ``apply_edge_dispute`` takes the pair from the stored EDGE,
+                # whose endpoints a contact merge rewrites while the candidate keeps the old ids, so the edge's current first
+                # contact is read first (the candidate's id only when that edge is gone). Its STORED owner and visibility go with
+                # the ask (a household contact is asked as household; a private one is the kernel's to refuse), not scoped to
+                # what the approver can see: the kernel decides that. A fault in either read raises to the outer handler, and a
+                # contact that cannot be found is NOT changed unasked: nothing is applied and the candidate stays disputed.
                 person_a = str(meta.get("edge_person_a_id") or "")
                 async with get_db_ctx() as ask_db:
+                    cur = await ask_db.execute("SELECT person_a_id FROM person_relationships WHERE id = ? AND user_id = ?",
+                                               (ref[len(_EDGE_REF):], user_id))
+                    edge = await cur.fetchone()
+                    if edge is not None and dict(edge).get("person_a_id"):
+                        person_a = str(dict(edge)["person_a_id"])
                     cur = await ask_db.execute("SELECT user_id, visibility FROM people WHERE id = ? AND deleted = 0", (person_a,))
                     stored = await cur.fetchone()
                 if stored is None:
                     import os_shadow
 
                     os_shadow.door_unchecked("contact.edit", "no_row", "people")
-                else:
-                    stored = dict(stored)
-                    asked = await people_service.ask_contact(
-                        "contact.edit", actor=acting.user_id, person_id=person_a, owner=stored.get("user_id"),
-                        visibility=stored.get("visibility"), stamps_at=stamps_at)
+                    return None
+                stored = dict(stored)
+                asked = await people_service.ask_contact(
+                    "contact.edit", actor=acting.user_id, person_id=person_a, owner=stored.get("user_id"),
+                    visibility=stored.get("visibility"), stamps_at=stamps_at)
             try:
                 async with get_db_ctx() as db:
                     new_edge = await apply_edge_dispute(

@@ -848,8 +848,10 @@ def test_the_fix_retires_the_twin_that_still_holds_the_old_value(svc, monkeypatc
 
 def test_the_row_correction_path_is_the_correction_flags_own_not_just_the_tiers(svc):
     import correction_apply
+    import memory_actor
     ref = put(svc, ROW_SISTER, excerpt=SAY_SISTER)
-    assert run(correction_apply.apply_row_correction(UID, ref.id, "User's sister Marisol is flying in on Tuesday", svc=svc)) is None
+    assert run(correction_apply.apply_row_correction(UID, ref.id, "User's sister Marisol is flying in on Tuesday", svc=svc,
+                                                     acting=memory_actor.member(UID))) is None
     assert ROW_SISTER in approved(svc)                                                 # flag off: nothing changed
 
 

@@ -112,7 +112,7 @@ async def _gate(db, verb: str, *, user_id: Optional[str], list_id: Optional[str]
         os_shadow.door_unchecked(verb, "no_actor")
         return None
     if stamps_at is None:
-        stamps_at = os_shadow.stamp_snapshot()     # BEFORE the lookup below: an owner forgotten while it is awaited keeps their old stamp
+        stamps_at = kernel_door.held_or_now()     # the request's (scope); BEFORE the lookup below: an owner forgotten while it is awaited keeps their old stamp
     if owner is None or visibility is None:
         # a read that FAILS raises: the write that follows is on the same connection, and a database fault is never a reason
         # to skip the kernel's answer (only the kernel being down or slow is)
@@ -890,9 +890,14 @@ async def _outer_add_txn(db):
         yield
 
 
-async def add_items_to_list(db, *, text: str, **kwargs) -> dict:
+async def add_items_to_list(db, *, text: str, stamps_at: Optional[dict] = None, **kwargs) -> dict:
     """:func:`add_item_to_list` for a spoken add that may name several items: each item is added unless it is already open on
-    the list. Returns the LAST outcome's ``list_id`` plus ``added`` / ``already`` (item texts), ``item_ids`` and ``outcomes``."""
+    the list. Returns the LAST outcome's ``list_id`` plus ``added`` / ``already`` (item texts), ``item_ids`` and ``outcomes``.
+
+    ``stamps_at``: the request's snapshot when its entry point took one; otherwise taken HERE, once, and every item carries it
+    (the items are added one after another: a later item never gets a later stamp than the first)."""
+    if stamps_at is None:
+        stamps_at = stamps_now()
     added, already, ids, outcomes = [], [], [], []
     # A list of separate THINGS splits ("tent, sleeping bags and bug spray"); a to-do list does not ("call mum and dad" is one task).
     parts = (split_items(text) if splits_items(kwargs.get("list_type") or "", kwargs.get("list_name") or "")
@@ -901,7 +906,7 @@ async def add_items_to_list(db, *, text: str, **kwargs) -> dict:
     # ONE transaction for the whole spoken add: all items land or none do, and receipts are recorded after it commits.
     async with kernel_reports_after(), _outer_add_txn(db):
         for part in parts:
-            out = await add_item_to_list(db, text=part, receipts=receipts, **kwargs)
+            out = await add_item_to_list(db, text=part, receipts=receipts, stamps_at=stamps_at, **kwargs)
             outcomes.append(out)
             ids.append(out["item_id"])
             shown = out.get("text") or normalize_item_text(part)

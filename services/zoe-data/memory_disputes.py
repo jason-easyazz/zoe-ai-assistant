@@ -105,10 +105,15 @@ async def queue_questions(svc, user_id: str, session_id: str, user_message: str 
         return 0
 
 
-async def resolve(user_id: str, candidate_id: str, *, accept: bool, svc=None) -> bool:
+async def resolve(user_id: str, candidate_id: str, *, accept: bool, svc=None,
+                  acting: "Optional[memory_actor.Acting]" = None) -> bool:
     """The person's answer: ``accept`` -> approve the candidate (it becomes ``user_confirmed``
-    and retires the disputed row); otherwise reject it (the old row stands)."""
-    acting = memory_actor.member(user_id)
+    and retires the disputed row); otherwise reject it (the old row stands).
+
+    ``acting``: the snapshot the answer's entry point (a panel card, a spoken yes / no) already took for this request; carried
+    unchanged to the review. Only a direct call, with none, builds one here as its first statement."""
+    if acting is None:
+        acting = memory_actor.member(user_id)
     try:
         if svc is None:
             from memory_service import get_memory_service

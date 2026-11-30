@@ -2329,6 +2329,11 @@ app.add_middleware(
 # Relay ingress gate (flag-dark, ZOE_RELAY_INGRESS - a no-op while it is off). Added LAST so it is the OUTERMOST middleware: a
 # relayed request without a bound client certificate AND a matching device credential is refused before CORS or any route runs.
 app.add_middleware(relay_ingress.RelayIngressMiddleware)
+# The Zoe OS request scope (middleware/request_scope.py): the ONE erase-stamp snapshot of an HTTP request, taken before anything
+# else runs (the relay gate included; it only takes a small copy, and only while a door is on). Added last = outermost.
+from middleware.request_scope import RequestScopeMiddleware  # noqa: E402
+
+app.add_middleware(RequestScopeMiddleware)
 
 app.include_router(calendar_router)
 app.include_router(lists_router)

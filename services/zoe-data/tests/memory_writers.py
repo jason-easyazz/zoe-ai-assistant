@@ -31,17 +31,17 @@ WITHOUT_ACTING_SITES = {
 #: (module, function, method) -> (who is acting, how many calls)
 SITES = {
     ('contacts_conversation.py', 'refresh_person_mirror', 'review'): ('automatic', 1),
-    ('correction_apply.py', 'apply_date_correction', 'review'): ('member', 1),
-    ('correction_apply.py', 'apply_pet_correction', 'ingest'): ('member', 1),
-    ('correction_apply.py', 'apply_pet_correction', 'review'): ('member', 1),
-    ('correction_apply.py', 'apply_row_correction', 'review'): ('member', 1),
+    ('correction_apply.py', 'apply_date_correction', 'review'): ('passes_on', 1),   # told by maybe_apply (round 8, #2708); a direct call builds its own FIRST
+    ('correction_apply.py', 'apply_pet_correction', 'ingest'): ('passes_on', 1),
+    ('correction_apply.py', 'apply_pet_correction', 'review'): ('passes_on', 1),
+    ('correction_apply.py', 'apply_row_correction', 'review'): ('passes_on', 1),   # told by its callers (round 8, #2708): never builds its own
     ('expert_dispatch.py', '_ingest_or_supersede', 'ingest'): ('passes_on', 1),
     ('expert_dispatch.py', '_ingest_or_supersede', 'review'): ('passes_on', 1),
     ('expert_dispatch.py', '_ingest_or_supersede', 'supersede_by'): ('passes_on', 1),
     ('forget_topic.py', '_forget', 'erase_rows'): ('member', 1),
     ('forget_topic.py', '_forget', 'review'): ('member', 1),
     ('hindsight_retain_candidates.py', 'create_hindsight_retain_candidate', 'ingest'): ('automatic', 1),
-    ('hold_the_fact.py', '_apply_update', 'review'): ('member', 1),
+    ('hold_the_fact.py', '_apply_update', 'review'): ('passes_on', 1),   # told by plan (round 8, #2708): never builds its own
     ('intent_router.py', '_execute_forget_last', 'erase_rows'): ('member', 1),
     ('intent_router.py', '_execute_forget_last._reject', 'review'): ('member', 1),
     ('intent_router.py', 'execute_intent', 'ingest'): ('member', 1),
@@ -99,7 +99,7 @@ SITES = {
     ('person_extractor.py', '_ingest_to_mempalace', 'review'): ('automatic', 1),
     ('person_extractor.py', '_reconcile_same_kind_entity_row', 'relink_entity'): ('automatic', 1),
     ('person_extractor.py', '_reconcile_same_kind_entity_row', 'review'): ('automatic', 2),
-    ('provenance_answers.py', '_forget_turn', 'review'): ('member', 1),
+    ('provenance_answers.py', '_forget_turn', 'review'): ('passes_on', 1),   # told by forget_it (round 8, #2708)
     ('provenance_answers.py', 'fix', 'review'): ('member', 1),
     ('provenance_answers.py', 'forget_it', 'erase_rows'): ('member', 2),
     ('provenance_answers.py', 'forget_it', 'review'): ('member', 2),
@@ -112,12 +112,12 @@ SITES = {
     ('routers/people.py', '_archive_person_mempalace', 'archive_by_entity'): ('automatic', 1),
     ('routers/people.py', '_store_person_memory', 'ingest'): ('automatic', 1),
     ('routers/user_profile.py', 'analyze_profile', 'ingest'): ('automatic', 1),
-    ('skybridge_service.py', '_store_skybridge_memory_fact', 'ingest'): ('member', 1),
+    ('skybridge_service.py', '_store_skybridge_memory_fact', 'ingest'): ('passes_on', 1),   # told by _resolve_people_remember_fact (round 8, #2708)
     ('trait_challenge.py', 'apply_challenge', 'flag_challenged'): ('member', 1),
     ('turn_forget.py', 'finish_parked', 'erase_rows'): ('automatic', 1),
     ('value_correction.py', 'apply', 'review'): ('member', 1),
     ('zoe_agent.py', '_background_memory_save', 'ingest'): ('automatic', 1),
-    ('zoe_agent.py', '_mempalace_add', 'ingest'): ('member', 1),
+    ('zoe_agent.py', '_mempalace_add', 'ingest'): ('passes_on', 1),   # told by _dispatch_tool (round 8, #2708); a direct call builds its own FIRST
     ('zoe_memory_prompt_packet_measure.py', 'seed_prompt_packet_measure_memories', 'ingest'): ('automatic', 1),
 }
 

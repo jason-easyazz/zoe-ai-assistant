@@ -1316,7 +1316,7 @@ async def fix(user_id: str, session_id: str, utterance: str, value: str, exp: "m
         svc = svc or _svc_default()
         if strict_twins:
             await _speculation_barrier()          # the retry mutates too: nothing is written before the turn commits
-            done = await _finish_superseded(user_id, session_id, utterance, value, exp.row_id, svc=svc)
+            done = await _finish_superseded(user_id, session_id, utterance, value, exp.row_id, svc=svc, acting=acting)
             if done:
                 mp.clear_explained(user_id)
                 return done
@@ -1331,7 +1331,7 @@ async def fix(user_id: str, session_id: str, utterance: str, value: str, exp: "m
         twins = await twins_of(user_id, old_ref, svc=svc, strict=strict_twins) if old_ref is not None else []
         await _speculation_barrier()
         res = await correction_apply.apply_row_correction(user_id, exp.row_id, new, utterance=utterance, session_id=session_id,
-                                                          svc=svc)
+                                                          svc=svc, acting=acting)
         if res is None:
             return FIX_GONE_REPLY
         if strict_twins:
@@ -1351,7 +1351,8 @@ async def fix(user_id: str, session_id: str, utterance: str, value: str, exp: "m
         return STORE_DOWN_REPLY
 
 
-async def _finish_superseded(user_id: str, session_id: str, utterance: str, value: str, row_id: str, *, svc: Any) -> str:
+async def _finish_superseded(user_id: str, session_id: str, utterance: str, value: str, row_id: str, *, svc: Any,
+                             acting: "memory_actor.Acting") -> str:
     """The same tapped correction said AGAIN after its twin retire failed: the row is already superseded and its successor holds
     the new words - ``memory_space.correct_row`` retires the twins that remain. "" when the row is not in that state."""
     import memory_space
@@ -1362,7 +1363,8 @@ async def _finish_superseded(user_id: str, session_id: str, utterance: str, valu
     new = fix_text(ref.text or "", value)
     if not new:
         return ""
-    if await memory_space.correct_row(user_id, row_id, new, utterance=utterance, session_id=session_id, svc=svc) != "corrected":
+    if await memory_space.correct_row(user_id, row_id, new, utterance=utterance, session_id=session_id, svc=svc,
+                                      acting=acting) != "corrected":
         return ""
     return f"Fixed: {new}."
 
@@ -1477,7 +1479,7 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
     if speaker_verified is False:
         return UNVERIFIED_SPEAKER_REPLY
     if not exp.row_id:
-        return await _forget_turn(user_id, exp, svc=svc)
+        return await _forget_turn(user_id, exp, svc=svc, acting=acting)
     try:
         svc = svc or _svc_default()
         ref = await asyncio.wait_for(svc.get(exp.row_id), READ_BUDGET_S)
@@ -1562,10 +1564,10 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
         return STORE_DOWN_REPLY
 
 
-async def _forget_turn(user_id: str, exp: "mp.Explained", *, svc: Any = None) -> str:
+async def _forget_turn(user_id: str, exp: "mp.Explained", *, svc: Any = None, acting: "memory_actor.Acting") -> str:
     """"forget it" after an answer that quoted one of the owner's verbatim turns: delete that turn from the exact-words index and
-    retract the rows the same utterance produced (their evidence is that turn). NEVER raises."""
-    acting = memory_actor.member(user_id)
+    retract the rows the same utterance produced (their evidence is that turn). NEVER raises. ``acting``: ``forget_it``'s own,
+    built before it awaited (this helper never builds one)."""
     try:
         svc = svc or _svc_default()
         await _speculation_barrier()
