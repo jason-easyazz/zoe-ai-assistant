@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 import kernel_door
+import lookup_door
 from agent_safety import SSRFBlocked, assert_panel_host, is_allowed_panel_host
 from auth import (
     GUEST_USER_ID,
@@ -2484,6 +2485,7 @@ async def web_search(body: _WebSearchBody, _: None = Depends(require_intent_disp
     # fetches (the payload drops `price`). A thread cannot be killed, so an
     # in-flight provider call may still finish in the background, bounded by its
     # own (remaining-budget) socket timeout — but nothing new is started.
+    lookup_door.begin()      # ZOE_OS_LOOKUPS=kernel: this request's one record per class is made before the thread hop
     try:
         outcome = await asyncio.wait_for(
             asyncio.to_thread(
