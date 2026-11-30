@@ -194,6 +194,145 @@ def test_an_unscoped_snapshot_raises_in_the_tests_and_is_counted_in_production(m
         assert pool.submit(kernel_door.stamps_now).result() is None
 
 
+# ---- (f2) the suite's strict check: only a test function that asks DIRECTLY is excused --------------------------------------------
+def test_strict_scope_excuses_only_a_test_function_that_asks_directly(marks):
+    import memory_door
+
+    doors_on()
+    assert count(kernel_door.stamps_now("memory")) == 0                       # the test itself is the entry point: allowed
+    assert count(memory_actor.member(MEMBER).stamps) == 0
+    with pytest.raises(kernel_door.UnscopedSnapshot):                          # app code between the test and the snapshot
+        memory_door._ids(memory_actor.Member(MEMBER, None), "r1", MEMBER, False)
+
+    def setup(app):
+        @app.get("/bare")
+        async def bare():                                                      # a handler in a test file is NOT a test function
+            return {"n": count(kernel_door.stamps_now("memory"))}
+
+    app = FastAPI()                                                            # in-process request, NO scope middleware
+    setup(app)
+    with pytest.raises(kernel_door.UnscopedSnapshot):
+        TestClient(app).get("/bare")
+
+
+# ---- (g) the middleware cannot change what sits inside it: a failed SET-UP serves the app unscoped; the app's own errors propagate --
+class _GateStandIn:
+    """Plain ASGI layer just inside the scope (what ``RelayIngress`` is in production): answers 403 with a body, counts its calls."""
+    calls: list = []
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        type(self).calls.append(1)
+        if scope["path"] == "/blocked":
+            await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"text/plain")]})
+            await send({"type": "http.response.body", "body": b"gate says no"})
+            return
+        await self.app(scope, receive, send)
+
+
+def _gated(route_setup) -> TestClient:
+    _GateStandIn.calls = []
+
+    def setup(app):
+        route_setup(app)
+        app.add_middleware(_GateStandIn)
+
+    return app_with(setup)
+
+
+def test_a_failed_scope_setup_serves_the_inner_layers_own_response_unscoped(marks, caplog):
+    doors_on()
+
+    def boom():
+        raise OSError("snapshot unavailable")
+
+    scenarios._set(os_shadow, "stamp_snapshot", boom)
+
+    with caplog.at_level(logging.WARNING, logger="middleware.request_scope"):
+        resp = _gated(lambda app: None).get("/blocked")
+    assert (resp.status_code, resp.text) == (403, "gate says no")        # the gate's answer, not a 500
+    assert _GateStandIn.calls == [1]                                       # the app ran once
+    assert "OSError" in caplog.text and "snapshot unavailable" not in caplog.text
+
+
+def test_an_error_raised_by_the_app_itself_still_propagates_and_the_app_runs_once(marks):
+    doors_on()
+    ran = []
+
+    def setup(app):
+        @app.get("/explode")
+        async def explode():
+            ran.append(1)
+            raise RuntimeError("app error")
+
+    with pytest.raises(RuntimeError, match="app error"):
+        _gated(setup).get("/explode")
+    assert ran == [1] and _GateStandIn.calls == [1]
+    assert kernel_door._SCOPE.get() is None                                # the scope was exited
+
+
+# ---- (h) a scheduled job runs in its own scope from its first statement, however it is registered --------------------------------
+_JOB_SEEN: dict = {}
+
+
+async def _scoped_job_probe():
+    _JOB_SEEN["held_at_start"] = kernel_door._SCOPE.get() is not None
+    _JOB_SEEN["first"] = count(kernel_door.stamps_now("memory"))
+    await asyncio.sleep(0.01)
+    os_shadow._forget_marks[MEMBER] += 1                                   # a forget is confirmed while the job awaits
+    await asyncio.sleep(0.01)
+    _JOB_SEEN["after"] = count(kernel_door.stamps_now("memory"))
+    _JOB_SEEN["done"] = True
+
+
+def _plain_job_probe():
+    _JOB_SEEN["held_at_start"] = kernel_door._SCOPE.get() is not None
+    _JOB_SEEN["done"] = True
+
+
+async def _run_registered(fn, tmp_path):
+    """Register ``fn`` the way production does (the scheduler built by ``proactive.scheduler``, a persisted job store, so the job
+    is rebuilt from its stored reference when it fires) and wait for it to run."""
+    from datetime import datetime, timedelta, timezone
+
+    from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
+    import proactive.scheduler as sched_mod
+
+    _JOB_SEEN.clear()
+    sched = sched_mod._build_scheduler(jobstores={"default": SQLAlchemyJobStore(url=f"sqlite:///{tmp_path / 'jobs.sqlite'}")},
+                                       timezone="UTC")
+    sched.start()
+    try:
+        sched.add_job(fn, trigger="date", run_date=datetime.now(timezone.utc) + timedelta(milliseconds=50), id="probe",
+                      replace_existing=True)
+        for _ in range(200):
+            if _JOB_SEEN.get("done"):
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        sched.shutdown(wait=False)
+    return dict(_JOB_SEEN)
+
+
+async def test_a_scheduled_job_runs_in_its_own_scope_from_its_first_statement(marks, tmp_path):
+    doors_on()
+    seen = await _run_registered(_scoped_job_probe, tmp_path)
+    assert seen == {"held_at_start": True, "first": 0, "after": 0, "done": True}      # the forget did not move the job's stamp
+    assert count(None) == 1
+
+
+async def test_with_every_door_off_a_scheduled_job_sets_no_scope(marks, tmp_path):
+    doors_off()
+    assert await _run_registered(_plain_job_probe, tmp_path) == {"held_at_start": False, "done": True}
+    assert kernel_door.job(_plain_job_probe) is not _plain_job_probe
+    assert kernel_door.job(kernel_door.job(_plain_job_probe)).__name__ == "_plain_job_probe"      # idempotent, name kept
+
+
 def test_the_request_scope_is_the_outermost_middleware_main_adds():
     """Starlette makes the LAST ``add_middleware`` the outermost: the scope is taken before the relay gate, CORS, the logging
     middleware and any route (auth included)."""

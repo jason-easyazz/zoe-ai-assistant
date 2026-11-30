@@ -15,10 +15,12 @@ from datetime import datetime
 from enum import Enum
 from typing import Callable
 
+from apscheduler.executors.asyncio import AsyncIOExecutor
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.jobstores.base import ConflictingIdError, JobLookupError
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 
+import kernel_door
 from database import DB_PATH
 
 log = logging.getLogger(__name__)
@@ -106,9 +108,24 @@ class _ReplaceExistingMixin:
             store.__dict__.pop("add_job", None)
 
 
+class _FreshScopeExecutor(AsyncIOExecutor):
+    """Every job run is its own unit of work (``kernel_door.job``) from its first statement. Wrapping happens HERE, at run time,
+    not at ``add_job``: a persisted job is rebuilt from its stored reference (``func_ref``) on every wake-up, which would shed a
+    wrapper put on at registration."""
+
+    def submit_job(self, job, run_times):
+        job.func = kernel_door.job(job.func)
+        super().submit_job(job, run_times)
+
+
+class _FreshScopeMixin:
+    def _create_default_executor(self):
+        return _FreshScopeExecutor()
+
+
 def _build_scheduler(**kwargs):
     """The configured scheduler class, looked up at call time, plus the replace mixin."""
-    return type("ReplaceExistingScheduler", (_ReplaceExistingMixin, AsyncIOScheduler), {})(**kwargs)
+    return type("ReplaceExistingScheduler", (_ReplaceExistingMixin, _FreshScopeMixin, AsyncIOScheduler), {})(**kwargs)
 
 
 def start_scheduler() -> AsyncIOScheduler:

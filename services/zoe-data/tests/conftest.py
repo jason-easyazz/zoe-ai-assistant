@@ -205,16 +205,19 @@ _TEST_DIRS = tuple(os.path.join(os.path.realpath(p), "") for p in (_HERE, os.pat
 
 def _no_test_is_the_entry() -> bool:
     """``kernel_door.STRICT_SCOPE`` for the suite: an erase-stamp snapshot taken with a door on and NO request scope open raises,
-    unless a test's own code is on the stack (the test itself plays the entry point: it called the service directly). Code the
-    service ran on its own (an app driven over ASGI, a thread, a job) has no test frame, so a missing scope there fails loudly."""
+    unless the snapshot's IMMEDIATE caller is a test FUNCTION (``test*`` in a test file: the test itself plays the entry point; a
+    helper or app handler defined in a test file is not one, it must open a scope or sit behind the middleware). The
+    immediate caller is the first frame above the snapshot takers: kernel_door's own frames and the thin ``stamps_now`` /
+    ``held_or_now`` / ``member`` / ``note_actor`` / ``rebind_actor`` wrappers are looked through. Any app code between a test and
+    the snapshot (an app driven over ASGI, a service call, a thread, a job) means strict applies: a missing scope there fails."""
     import sys
 
+    transparent = {"stamps_now", "held_or_now", "member", "note_actor", "rebind_actor"}
+    kd = getattr(sys.modules.get("kernel_door"), "__file__", None)
     f = sys._getframe(1)
-    while f is not None:
-        if f.f_code.co_filename.startswith(_TEST_DIRS):
-            return False
+    while f is not None and (f.f_code.co_filename == kd or f.f_code.co_name in transparent):
         f = f.f_back
-    return True
+    return f is None or not (f.f_code.co_filename.startswith(_TEST_DIRS) and f.f_code.co_name.startswith("test"))
 
 
 @pytest.fixture(autouse=True)
