@@ -247,10 +247,21 @@ function bootHook(over) {
   assert.deepStrictEqual(h.shown, ['list']);
   assert.strictEqual(s.byId('zvs-card'), null, 'no generic overlay over the built list screen');
 }
-{ // C2: a private calendar card opens the day screen, no overlay.
+function isoDay(offset) { const n = new Date(); n.setDate(n.getDate() + (offset || 0)); return n.getFullYear() + '-' + ('0' + (n.getMonth() + 1)).slice(-2) + '-' + ('0' + n.getDate()).slice(-2); }
+function calCard(start, end) { return Object.assign(privCard('calendar'), start === undefined ? {} : { start_date: start, end_date: end === undefined ? start : end }); }
+{ // C2: a private calendar card ABOUT TODAY opens the day screen, no overlay.
   const s = bootVs(); const h = bootHook(); s.window.__zoeVoiceCardScreen = h.hook;
-  openSession(s); s.fire('zoe:voice-card', privCard('calendar'));
+  openSession(s); s.fire('zoe:voice-card', calCard(isoDay(0)));
   assert.deepStrictEqual(h.shown, ['day']); assert.strictEqual(s.byId('zvs-card'), null);
+}
+{ // C2b: a calendar card about ANOTHER day or a range keeps the card with the rows that were asked for: the day screen shows today only
+  //      (control: drop the `d.kind==='calendar'` date check in home.html and tomorrow opens the day screen).
+  for (const card of [calCard(isoDay(1)), calCard(isoDay(0), isoDay(6)), calCard(isoDay(-1)), calCard(), calCard('')]) {
+    const s = bootVs(); const h = bootHook(); s.window.__zoeVoiceCardScreen = h.hook;
+    openSession(s); s.fire('zoe:voice-card', card);
+    assert.deepStrictEqual(h.shown, [], 'not today -> no screen: ' + JSON.stringify([card.start_date, card.end_date]));
+    assert(s.byId('zvs-card'), 'not today -> the card that holds the requested rows');
+  }
 }
 { // C3: another kind (reminders) still draws the card and opens nothing.
   const s = bootVs(); const h = bootHook(); s.window.__zoeVoiceCardScreen = h.hook;

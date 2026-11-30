@@ -286,6 +286,25 @@ def test_card_from_a_skybridge_read_carries_the_real_rows():
     assert voice_cards.spoken_calendar(CAL_RESULT) == "You have 2 events today: Dentist at 9 AM and Dinner at 6:30 PM."
 
 
+def test_calendar_card_carries_the_range_that_was_asked_for():
+    """The panel opens its day screen only for a read about today, so the card says which day(s) it is about: ISO dates, no
+    words. Negative control: drop the `frame.update({"start_date": ...})` in voice_cards.from_skybridge -> no dates on the card."""
+    one = voice_cards.from_skybridge("p1", "casey", CAL_RESULT)
+    assert (one["start_date"], one["end_date"]) == ("2026-10-13", "2026-10-13")
+
+    def cal(**dates):
+        return {"handled": True, "cards": [{"card_type": "generic", "content": dict(
+            {"source": "calendar_show", "qualifier": "this week", "events": []}, **dates)}]}
+    week = voice_cards.from_skybridge("p1", "casey", cal(start_date="2026-10-13T00:00:00", end_date="2026-10-19"))
+    assert (week["start_date"], week["end_date"]) == ("2026-10-13", "2026-10-19")            # dates only, never a time
+    open_end = voice_cards.from_skybridge("p1", "casey", cal(start_date="2026-10-14"))
+    assert (open_end["start_date"], open_end["end_date"]) == ("2026-10-14", "2026-10-14")    # one day when no end is given
+    none = voice_cards.from_skybridge("p1", "casey", cal())
+    assert (none["start_date"], none["end_date"]) == ("", "")                                # unknown: the panel keeps the card
+    lists = voice_cards.from_skybridge("p1", "casey", _list_result("l-house", "family"))
+    assert "start_date" not in lists                                                          # a lists card is unchanged
+
+
 def _list_result(list_id, visibility):
     return {"handled": True, "cards": [{"card_type": "generic", "content": {
         "source": "list_show", "list_id": list_id, "list_name": "Groceries", "list_type": "shopping",

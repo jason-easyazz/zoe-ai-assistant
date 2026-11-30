@@ -4945,6 +4945,7 @@
   // member IS the verified speaker, or (b) a LISTS card says the list is household (visibility 'family': the fridge rule, which the lists
   // API shows to a guest/kiosk page session too) and the page has a session. A personal list on a kiosk, and calendar on a kiosk (the guest
   // day screen has only household/busy events, never the member's own), keep the overlay card (session-bound, with a lifetime).
+  // A calendar read opens the day screen only when it is about TODAY (the frame's start_date / end_date); any other day keeps the card.
   window.__zoeVoiceCardScreen=function(d){
     if(!d||!d.private||(d.kind!=='lists'&&d.kind!=='calendar'))return false;
     var dest=DOMAIN_SCREEN[d.kind],m=sessionMember();
@@ -4952,6 +4953,10 @@
     var mine=!!m&&String(m.user_id||'').toLowerCase()===String(d.member_id).toLowerCase();
     var house=d.kind==='lists'&&d.household===true&&!!sid();
     if(!mine&&!house)return false;
+    // The day screen shows TODAY. A read about any other day (or a range, or a frame that does not say) keeps the card, which
+    // holds the rows that were asked for: tomorrow's answer is never shown beside today's schedule.
+    if(d.kind==='calendar'){var n=new Date(),td=n.getFullYear()+'-'+('0'+(n.getMonth()+1)).slice(-2)+'-'+('0'+n.getDate()).slice(-2);
+      if(String(d.start_date||'')!==td||String(d.end_date||d.start_date||'')!==td)return false;}
     if(d.kind==='lists'&&d.list_id)_lst.sel=String(d.list_id);   // the list the card is about; the screen revalidates it against what it loads
     show(dest);return true;};
   // The typed "Ask Zoe" bar is a DESKTOP-BROWSER fallback only (voice needs the panel's own daemon). On the kiosk the field is never

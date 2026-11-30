@@ -19,6 +19,8 @@ Frame (``voice_card``)::
 
 A ``lists`` frame also carries ``list_id`` and ``household`` (bool: the list is family-visible, so the kiosk's own list
 screen shows it to anyone at the panel); ids and a boolean only.
+A ``calendar`` frame also carries ``start_date`` and ``end_date`` (ISO dates: the range that was asked for), so the panel
+opens its day screen only for today.
 
 No English in the code: titles, empty lines and the spoken calendar read-back come from the lexicon's
 ``voice_session`` section. Never raises (a card is an addition to the spoken answer, not a condition of it).
@@ -102,8 +104,13 @@ def from_skybridge(panel_id: str, member_id: str, result: Optional[dict]) -> Opt
             events = [e for e in (content.get("events") or []) if isinstance(e, dict)]
             multi = str(content.get("start_date") or "") != str(content.get("end_date") or content.get("start_date") or "")
             items = [_event_item(e, multi_day=multi) for e in events]
-            return _frame(panel_id, member_id, "calendar", subtitle=str(content.get("qualifier") or ""),
-                          items=items, total=len(items))
+            frame = _frame(panel_id, member_id, "calendar", subtitle=str(content.get("qualifier") or ""),
+                           items=items, total=len(items))
+            # The range that was asked for (ISO dates, no words), so the PANEL opens its day screen only for a read about
+            # today: that screen shows today, and a card about tomorrow must stay the card that holds tomorrow's rows.
+            start = str(content.get("start_date") or "")[:10]
+            frame.update({"start_date": start, "end_date": str(content.get("end_date") or "")[:10] or start})
+            return frame
         if source == "list_show":
             raw = [i for i in (content.get("items") or []) if isinstance(i, dict)]
             items = [{"text": str(i.get("text") or i.get("title") or "").strip(), "meta": "",
