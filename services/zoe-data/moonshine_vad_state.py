@@ -90,8 +90,8 @@ def reset_silero_state(lib: Any, path: str = "batch") -> bool:
 
     True when both were cleared; False when there is no Silero yet or the layout is not the one validated, with
     state and context both left unchanged (all-or-nothing: both targets are proven writable by a no-op write first,
-    and a failure mid-way restores the original bytes of whatever was already zeroed). ``path`` ("batch" or
-    "stream") only labels the warning. Never raises."""
+    and a failure mid-way restores the original bytes of whatever was already zeroed). ``path`` ("batch",
+    "stream" or "prewarm") only labels the warning. Never raises."""
     global _warned
     try:
         if not _supported_version():

@@ -25,7 +25,8 @@ from db_pool import _Cursor, _ExecResult
 
 SVC = Path(__file__).resolve().parents[1]
 MIGRATION = SVC / "alembic" / "versions" / "0081_routines.py"
-ALEX, SAM, RILEY = "m-alex", "m-sam", "m-riley"
+MIGRATION_GIVEN = SVC / "alembic" / "versions" / "0082_routines_given.py"
+ALEX, SAM, RILEY ="m-alex", "m-sam", "m-riley"
 #: a fixed household morning (UTC household clock in these tests): Thursday 2026-11-12, 07:30
 THU = datetime(2026, 11, 12, 7, 30, tzinfo=timezone.utc)
 #: a synthetic ledger secret (tests only): the forget ledger is CONFIGURED in every routines test, over an in-memory backend
@@ -52,18 +53,24 @@ class Sqlite:
         return [tuple(r) for r in self.conn.execute(sql, params).fetchall()]
 
 
-def migration():
-    spec = importlib.util.spec_from_file_location("mig_0081", MIGRATION)
+def _load(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
 
 
+def migration():
+    return _load(MIGRATION, "mig_0081")
+
+
 def migrate(path: str, direction: str = "upgrade") -> None:
-    mod = migration()
+    """The REAL migrations, in chain order (0081 the four tables, 0082 ``routines.given``); a downgrade runs them in reverse."""
+    mods = [migration(), _load(MIGRATION_GIVEN, "mig_0082")]
     engine = sa.create_engine(f"sqlite:///{path}")
     with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
-        getattr(mod, direction)()
+        for mod in (mods if direction == "upgrade" else reversed(mods)):
+            getattr(mod, direction)()
     engine.dispose()
 
 

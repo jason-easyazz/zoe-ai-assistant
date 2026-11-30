@@ -147,9 +147,9 @@ async def test_calendar_create_unparseable_date_returns_none(monkeypatch):
     real_direct = intent_router._execute_calendar_create_direct
     direct_calls = []
 
-    async def spy_direct(intent, user_id):
+    async def spy_direct(intent, user_id, **kw):
         direct_calls.append(intent.name)
-        return await real_direct(intent, user_id)
+        return await real_direct(intent, user_id, **kw)
 
     monkeypatch.setattr(intent_router, "_execute_calendar_create_direct", spy_direct)
 
@@ -179,6 +179,22 @@ async def test_calendar_create_genuine_failure_returns_none(monkeypatch):
     )
 
     assert result is None
+
+
+@pytest.mark.asyncio
+async def test_a_calendar_door_that_cannot_be_imported_gives_mains_none_with_the_flag_off(monkeypatch):
+    """With ``ZOE_OS_CALENDAR`` off and ``calendar_service`` failing to import, the spoken create answers ``None`` (main's
+    generic handler) and raises nothing. It used to raise ``UnboundLocalError``: the refusal clause named ``EventRefused``,
+    which the failed import (inside the same ``try``) never bound. Control run: the separate import guard removed from
+    ``_execute_calendar_create_direct`` (the import back inside the write's ``try``) makes this raise ``UnboundLocalError``."""
+    import sys
+
+    from intent_router import _execute_calendar_create_direct
+
+    monkeypatch.delenv("ZOE_OS_CALENDAR", raising=False)
+    monkeypatch.setitem(sys.modules, "calendar_service", None)          # the import now raises ImportError
+    intent = Intent("calendar_create", {"title": "womble day", "date": "2099-07-10"})
+    assert await _execute_calendar_create_direct(intent, "member-ova") is None
 
 
 # --- note_create ------------------------------------------------------------
@@ -356,7 +372,7 @@ async def test_direct_path_is_used(
 ):
     calls = []
 
-    async def fake_direct(intent, user_id):
+    async def fake_direct(intent, user_id, **_kw):
         calls.append((intent.name, dict(intent.slots), user_id))
         return reply
 
@@ -366,3 +382,87 @@ async def test_direct_path_is_used(
 
     assert result == reply
     assert calls == [(intent_name, slots, "family-admin")]
+
+
+# --- the notes / journal door cannot load, or its store cannot be reached ---------------------------------------------------
+
+
+def _opened(db, events):
+    """``get_db_ctx`` that records each time the store is opened (``"store"`` in ``events``) and hands out ``db``."""
+    @contextlib.asynccontextmanager
+    async def ctx():
+        events.append("store")
+        yield db
+
+    return ctx
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("module, run, slots", [
+    ("note_service", _execute_note_create_direct, {"content": "feed the womble"}),
+    ("journal_service", _execute_journal_create_direct, {"content": "the womble slept"}),
+])
+async def test_a_door_that_cannot_be_imported_gives_none_after_the_store_is_opened_as_before(monkeypatch, module, run, slots):
+    """With ``ZOE_OS_NOTES`` / ``ZOE_OS_JOURNAL`` off and the door module failing to import, the executor answers ``None``,
+    raises nothing and writes nothing, and the store is opened FIRST: the same order as before this PR (its base imports the
+    module inside ``async with get_db_ctx()``, so the store was opened and then the failed import ended the turn). Round 5
+    (#2697): this PR had moved the load in front of the store with a guard that returned before the store was opened, a
+    flag-off fault path that differed from its base. The load still happens first (the door's stamps need it), but its
+    failure is only raised once the store is open. No ``UnboundLocalError`` either (the refusal clause names the module only
+    when it loaded). Control run: with ``raise cannot_load`` moved in front of ``async with get_db_ctx()`` the store is never
+    opened (``events == []``) and this fails for each."""
+    import sys
+
+    for flag in ("ZOE_OS_NOTES", "ZOE_OS_JOURNAL"):
+        monkeypatch.delenv(flag, raising=False)
+    db, events = _FakeDB(), []
+    _silence_ui(monkeypatch)
+    monkeypatch.setattr("database.get_db_ctx", _opened(db, events))
+    monkeypatch.setitem(sys.modules, module, None)          # ``import <module>`` now raises ImportError
+
+    assert await run(Intent("note_create" if module == "note_service" else "journal_create", slots), "member-ova") is None
+    assert events == ["store"] and db.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("flag, module, run, slots", [
+    ("ZOE_OS_NOTES", "note_service", _execute_note_create_direct, {"content": "feed the womble"}),
+    ("ZOE_OS_JOURNAL", "journal_service", _execute_journal_create_direct, {"content": "the womble slept"}),
+])
+async def test_with_the_door_on_the_stamps_are_taken_before_the_store_and_an_unreachable_store_still_gives_none(
+        monkeypatch, flag, module, run, slots):
+    """Door on (``ZOE_OS_NOTES`` / ``ZOE_OS_JOURNAL`` = ``kernel``), the store unreachable: the executor took its erase stamps
+    (a real snapshot, the door being on) BEFORE it opened the store, and the unreachable store is still main's ``None``, not
+    a refusal line and not an exception. Fails on the PR's base (4240fa8a9): the executor takes no stamps at all
+    (``events == ["store"]``); recorded with the run above. Control run: ``stamps_at = ...stamps_now()`` moved inside
+    ``async with get_db_ctx()`` makes this fail for each (``["store"]``, the stamp never reached)."""
+    import importlib
+
+    import os_shadow
+
+    for other in ("ZOE_OS_NOTES", "ZOE_OS_JOURNAL"):
+        monkeypatch.delenv(other, raising=False)
+    monkeypatch.setenv(flag, "kernel")
+    door = importlib.import_module(module)
+    events, taken = [], []
+    real = getattr(door, "stamps_now", None)                # (the PR's base has none: its executors never stamp)
+
+    def spy():
+        got = real()
+        taken.append(got)
+        events.append("stamps")
+        return got
+
+    monkeypatch.setattr(door, "stamps_now", spy, raising=False)
+    monkeypatch.setattr(os_shadow, "stamp_snapshot", lambda: {"member-ova": 3})      # memory only; no state directory read
+    _silence_ui(monkeypatch)
+
+    @contextlib.asynccontextmanager
+    async def unreachable():
+        events.append("store")
+        raise ConnectionError("no store")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr("database.get_db_ctx", unreachable)
+    assert await run(Intent("note_create" if module == "note_service" else "journal_create", slots), "member-ova") is None
+    assert events == ["stamps", "store"] and taken == [{"member-ova": 3}]

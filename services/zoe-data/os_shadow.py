@@ -8,9 +8,11 @@ forget fail-closed rule hangs off it); ``ZOE_OS_SHADOW_VERBS`` (default ``list_a
 on, so flipping the switch alone still shadows list add only, exactly as before. There is no ``on``: the kernel is never
 authoritative for a SHADOWED verb.
 
-The LISTS DOOR is the other half (``ZOE_OS_LISTS=kernel``, default off; ``ask_list`` / ``report_list`` below, called only by
-``list_service``): there the kernel DECIDES a list change before it is made and records it by ids; a refusal is final, an
-unreachable or slow kernel lets the change proceed. While it is on, the watch-only hooks for list verbs are silent (``wants``).
+THE DOOR is the other half: ONE mechanism with an area each (``AREAS``; lists ``ZOE_OS_LISTS=kernel``, reminders
+``ZOE_OS_REMINDERS=kernel``, both default off). There the kernel DECIDES a change before it is made and records it by ids; a
+refusal is final, an unreachable or slow kernel lets the change proceed. ``ask_list`` / ``report_list`` are the lists' names for
+it (called only by ``list_service``), ``ask_door`` / ``report_door`` every later area's (``reminder_service``). While an area's
+door is on, the watch-only hooks for its verbs are silent (``wants``).
 
 Boundaries (each pinned by ``tests/test_os_shadow.py``):
 
@@ -48,7 +50,7 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 
 import user_erase_gate
 
@@ -168,10 +170,10 @@ def verbs() -> frozenset:
 def wants(verb: str) -> bool:
     """The switch is ``shadow`` AND the verb is listed: what a call site checks before any extra read it does only for the shadow.
     A LIST verb is never wanted while ``ZOE_OS_LISTS=kernel``: the lists door (``ask_list``) is then the kernel's one record of a list
-    change, and the watch-only hook would record it a second time."""
-    if mode() != "shadow" or verb not in verbs():
-        return False
-    return not (verb in LIST_SHADOW_VERBS and lists_on())
+    change, and the watch-only hook would record it a second time. The same holds for every area of the door (``AREAS``)."""
+    if _doors_off_here or mode() != "shadow" or verb not in verbs():
+        return False      # a process with its doors off records nothing at all: it has no erase stamps to order a forget against
+    return not any(verb in area.shadow_verbs and area_on(name) for name, area in AREAS.items())
 
 
 LISTS_FLAG = "ZOE_OS_LISTS"
@@ -179,14 +181,42 @@ LISTS_ASK_MS_FLAG = "ZOE_OS_LISTS_ASK_MS"
 LIST_SHADOW_VERBS = frozenset({"list_add", "list_remove"})
 
 
-def lists_on() -> bool:
-    """``ZOE_OS_LISTS=kernel``: every list change ASKS the kernel first (``ask_list``). Anything else is off: no kernel call."""
+#: True in a process that must never ask or record (``doors_off_in_this_process``): every area's door reads off there.
+_doors_off_here = False
+
+
+def doors_off_in_this_process() -> None:
+    """Called once by a process that is NOT zoe-data but imports its code (the stdio MCP worker, ``python mcp_server.py``).
+    The door's order against a forget rests on ONE process's erase stamps and erase gate; a second process has its own (always
+    empty), so an ask it sent could be recorded after a forget it never saw. There every door is off: it writes as main
+    does and neither asks nor records. The watch-only hook is off there too (``wants``): with the door off it would otherwise
+    switch itself back on and send the same words with no erase stamp."""
+    global _doors_off_here
+    _doors_off_here = True
+
+
+def area_on(area: str) -> bool:
+    """Is this area's door on (its ONE flag reads ``kernel``)? Then every change in the area ASKS the kernel first. Anything else
+    is off: no kernel call. One flag read, nothing else."""
+    if _doors_off_here:
+        return False
     try:
         import typed_env
 
-        return str(typed_env.flag(LISTS_FLAG)).strip().lower() == "kernel"
+        return str(typed_env.flag(AREAS[area].flag)).strip().lower() == "kernel"
     except Exception:  # noqa: BLE001 - a flag read must never break a turn
         return False
+
+
+def lists_on() -> bool:
+    """``ZOE_OS_LISTS=kernel``: every list change ASKS the kernel first (``ask_list``). Anything else is off: no kernel call."""
+    return area_on("lists")
+
+
+def doors_on() -> bool:
+    """Is ANY area's door on? What decides whether a forget carries an erase stamp, and whether a caller's own transaction
+    holds door reports until it ends. A flag read per area, nothing else."""
+    return any(area_on(area) for area in AREAS)
 
 
 def state_dir() -> Path:
@@ -868,6 +898,11 @@ class _Kernel:
         ANY unavailability opens the circuit: a failed connect, unreadable credentials, a missing credential, AND a connection the
         kernel accepted then closed or timed out mid-request (else such a kernel costs a reconnect on every write). A protocol fault (a
         reply that is not v1) drops the connection but is not unavailability; the circuit's own refusal never extends it."""
+        if until is not None and until <= time.monotonic():
+            # The budget ran out BEFORE the socket was touched (the job waited in the queue behind another). That says nothing
+            # about the kernel: this one call times out (its caller's ``not_checked``; a secure command refuses), but no
+            # connection is dropped and the circuit is NOT opened, or every area would go unchecked for ``CIRCUIT_S``.
+            raise socket.timeout("deadline")
         try:
             return self.conn(skill, until).call(op, until, **args)
         except KernelProtocol:
@@ -1124,17 +1159,96 @@ def note_alarm_create(user_id: Optional[str], *, source: str, time_hhmm: Optiona
                                                            "dated": bool(dated() if callable(dated) else dated)}))
 
 
-# ---- the lists door: the kernel DECIDES a list change (ZOE_OS_LISTS=kernel) ----------------------------------------------------------
-#: The wire verbs of ``labs/zoe-os/zoe_os/lists.py``. Ids only cross the socket: never an item's text or a list's name.
+# ---- the door: the kernel DECIDES a change (one mechanism for every area; an area is on with its own flag) ---------------------------
+# One queue, one thread, one connection, one ask budget, one log line, one erase ordering. An AREA (lists, ...) is a row of
+# ``AREAS``: its flag, its verbs, and how its ask is spelt on the wire. A new area adds a row and a thin service door (the
+# lists one is ``list_service._gate``); it never copies this section. The kernel half is ``labs/zoe-os/zoe_os/door.py``.
+#: The lists area's wire verbs (``labs/zoe-os/zoe_os/lists.py``). Ids only cross the socket: never an item's text or a list's name.
 DOOR_VERBS = ("list.create", "list.rename", "list.delete", "list.share", "item.add", "item.remove", "item.tick", "item.edit")
+
+
+class _Area(NamedTuple):
+    flag: str                         # ``<flag>=kernel`` turns the area's door on; any other value is off
+    ask_ms_flag: Optional[str]        # the area's own ask budget in ms (none: ``ASK_DEADLINE_S``)
+    verbs: tuple                      # closed: what an ask may name, and what its log line may carry
+    shadow_verbs: frozenset           # the watch-only hooks that are silent while the door is on (it is then the one record)
+    ask_op: str                       # the wire ops. Lists keep their first spelling (``list_ask`` / ``list_report``), so zoe-data
+    report_op: str                    # and a kernel of different ages still agree about lists; every later area uses ``door_ask``
+    target: str                       # the wire key of the id of the thing changed ...
+    parts: Optional[str]              # ... and of the ids of its parts (None: it has none)
+    named: bool                       # does the ask carry ``area`` (the area-neutral ops do)
+
+
+#: The reminders area (``labs/zoe-os/zoe_os/remind_door.py``; the service door is ``reminder_service._gate``). Ids only: never a
+#: reminder's title, its day or its time.
+REMINDERS_FLAG = "ZOE_OS_REMINDERS"
+REMINDER_DOOR_VERBS = ("reminder.create", "reminder.edit", "reminder.done", "reminder.snooze", "reminder.delete")
+REMINDER_SHADOW_VERBS = frozenset({"reminder_create"})
+#: The alarms and timers areas (``labs/zoe-os/zoe_os/alarm_door.py``; the service doors are ``alarms._gate`` / ``_note`` and
+#: ``skybridge_service._TimerStore._note``). ONE flag for both. Ids only: never a label, a time or a sound.
+ALARMS_FLAG = "ZOE_OS_ALARMS"
+ALARM_DOOR_VERBS = ("alarm.create", "alarm.edit", "alarm.delete", "alarm.snooze", "alarm.stop")
+TIMER_DOOR_VERBS = ("timer.create", "timer.edit", "timer.cancel", "timer.stop")
+ALARM_SHADOW_VERBS = frozenset({"alarm_create"})
+#: The calendar area (``labs/zoe-os/zoe_os/calendar_door.py``; the service door is ``calendar_service._gate``). Ids only: never an
+#: event's title, day, time, place or guests. Reading the calendar is not asked.
+CALENDAR_FLAG = "ZOE_OS_CALENDAR"
+CALENDAR_DOOR_VERBS = ("event.create", "event.edit", "event.delete")
+#: The notes and journal areas (``labs/zoe-os/zoe_os/notes_door.py``; the service doors are ``note_service`` and
+#: ``journal_service``), a flag each. Ids only: never a title, a text, a mood or a tag. Reading is not asked.
+NOTES_FLAG = "ZOE_OS_NOTES"
+NOTE_DOOR_VERBS = ("note.create", "note.edit", "note.delete")
+JOURNAL_FLAG = "ZOE_OS_JOURNAL"
+JOURNAL_DOOR_VERBS = ("journal.create", "journal.edit", "journal.delete")
+#: The contacts area (``labs/zoe-os/zoe_os/people_door.py``; the service door is ``people_service``). Ids only: never a name, a
+#: number, a birthday, a note or a relationship. Reading is not asked.
+PEOPLE_FLAG = "ZOE_OS_PEOPLE"
+MEMORY_FLAG = "ZOE_OS_MEMORY"            # ``kernel`` = a member's change to a memory row asks first; a forget is told afterwards (memory_door.py)
+MEMORY_DOOR_VERBS = ("memory.remember", "memory.correct", "memory.approve", "memory.forget")
+LOOKUPS_FLAG = "ZOE_OS_LOOKUPS"          # ``kernel`` = a lookup that leaves the box is told to the kernel afterwards (lookup_door.py)
+LOOKUP_DOOR_VERBS = ("lookup.weather", "lookup.web_search", "lookup.web_fetch")
+MESSAGES_FLAG = "ZOE_OS_MESSAGES"        # ``kernel`` = a member asking Zoe to send something asks first (message_door.py)
+MESSAGE_DOOR_VERBS = ("send.panel", "send.telegram", "send.push", "send.external")
+ROUTINES_FLAG = "ZOE_OS_ROUTINES"        # ``kernel`` = a routine's changes ask first; its ticks are told afterwards (routine_door.py)
+ROUTINE_DOOR_VERBS = ("routine.create", "routine.edit", "routine.delete", "routine.edit_given", "routine.delete_given",
+                      "routine.add_given", "routine.tick", "routine.skip", "routine.snooze", "routine.undo")
+PEOPLE_DOOR_VERBS = ("contact.create", "contact.edit", "contact.delete")
+#: The two ACTION areas (``labs/zoe-os/zoe_os/music_door.py`` / ``home_door.py``; the service doors are ``action_doors``, called
+#: by the one sender of each: ``music_service._ma_response``, ``home_control.send``). Nothing is stored for either. Ids and closed
+#: codes only: never a track, a device, a room or a scene name. A home verb is ``<class>.<act>``, both closed.
+MUSIC_FLAG = "ZOE_OS_MUSIC"
+MUSIC_DOOR_VERBS = ("music.play", "music.stop", "music.louder", "music.quieter", "music.queue", "music.library")
+HOME_FLAG = "ZOE_OS_HOME"
+HOME_CLASSES = ("light", "switch", "climate", "cover", "lock", "scene", "media", "other")
+HOME_ACTS = ("on", "off", "set", "open", "close")
+HOME_DOOR_VERBS = (*(f"{c}.{a}" for c in HOME_CLASSES for a in HOME_ACTS), "level.set")
+AREAS = {"lists": _Area(LISTS_FLAG, LISTS_ASK_MS_FLAG, DOOR_VERBS, LIST_SHADOW_VERBS, "list_ask", "list_report", "list", "items", False),
+         "reminders": _Area(REMINDERS_FLAG, None, REMINDER_DOOR_VERBS, REMINDER_SHADOW_VERBS, "door_ask", "door_report", "target",
+                            None, True),
+         "alarms": _Area(ALARMS_FLAG, None, ALARM_DOOR_VERBS, ALARM_SHADOW_VERBS, "door_ask", "door_report", "target", None, True),
+         "timers": _Area(ALARMS_FLAG, None, TIMER_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
+         "calendar": _Area(CALENDAR_FLAG, None, CALENDAR_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
+         "notes": _Area(NOTES_FLAG, None, NOTE_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
+         "journal": _Area(JOURNAL_FLAG, None, JOURNAL_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
+         "people": _Area(PEOPLE_FLAG, None, PEOPLE_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
+         "music": _Area(MUSIC_FLAG, None, MUSIC_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
+         "home": _Area(HOME_FLAG, None, HOME_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
+         "memory": _Area(MEMORY_FLAG, None, MEMORY_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
+         "lookups": _Area(LOOKUPS_FLAG, None, LOOKUP_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
+         "messages": _Area(MESSAGES_FLAG, None, MESSAGE_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
+         "routines": _Area(ROUTINES_FLAG, None, ROUTINE_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True)}
 ASK_DEADLINE_S = 0.150            # the whole KERNEL ask (door start-up and queue wait included), not the door's own list lookup in
 #                                  the database; past it the change proceeds ``not_checked`` (ZOE_OS_LISTS_ASK_MS)
 DOOR_QUEUE_MAX = 256
 ALLOW, REFUSE, NOT_CHECKED = "allow", "refuse", "not_checked"
+#: a change that was made FIRST and told to the kernel afterwards (``record_door``: silencing a ringing alarm, every timer change):
+#: ``recorded`` = the kernel's table allows it and it is on the record; ``objected`` = the table says no. The change stands
+#: either way: nothing here can hold it up or undo it.
+RECORDED, OBJECTED = "recorded", "objected"
 #: every reason an ask can end in (closed: the log line carries nothing else). The kernel's own refusal codes first.
 DOOR_REFUSALS = ("unknown_person", "not_owner", "adults_only", "not_in_manifest", "forgotten")
 DOOR_REASONS = ("-", *DOOR_REFUSALS, "other", "timeout", "unavailable", "circuit", "not_provisioned", "no_credential", "protocol",
-                "erasing", "erased", "queue_full", "worker", "no_actor", "no_list", "bad_verb")
+                "erasing", "erased", "queue_full", "worker", "no_actor", "no_list", "no_row", "bad_verb")
 #: the kernel's own word (``labs/zoe-os/zoe_os/lists.py`` ``ERASED``) for an ask or report made before a forget of a member it names.
 #: Not a refusal of the change: the kernel recorded nothing and the change proceeds ``not_checked reason=erased``.
 KERNEL_ERASED = "erased"
@@ -1150,7 +1264,7 @@ KERNEL_ERASED = "erased"
 # a restart resets every count to 0), ``count`` is the number of whole-member kernel forgets of that member the kernel has
 # CONFIRMED to this process, and nothing else moves it (not the erase gate's generation: other erasers advance that at their own
 # times, which would let an ask look newer than a forget still on its way). A member erase is covered by the gate read on the
-# loop in ``ask_list``. Stamps are sent, and the kernel keeps marks, only with ``ZOE_OS_LISTS=kernel``: with lists off no ask
+# loop in ``ask_list``. Stamps are sent, and the kernel keeps marks, only while a door is on (``doors_on``): with every door off no ask
 # exists to order, so a forget is sent exactly as before.
 # If the wall clock was AHEAD at an earlier start, a member forgotten then reads as "erased" (unrecorded, never refused) until
 # the clock passes that start: the safe direction, visible as ``reason=erased`` lines.
@@ -1175,23 +1289,27 @@ _door_worker: Optional[threading.Thread] = None
 _door_guard = threading.Lock()
 
 
-def ask_deadline_s() -> float:
+def ask_deadline_s(area: str = "lists") -> float:
     try:
         import typed_env
 
-        ms = int(typed_env.flag(LISTS_ASK_MS_FLAG))
+        name = AREAS[area].ask_ms_flag
+        if not name:
+            return ASK_DEADLINE_S
+        ms = int(typed_env.flag(name))
         return ms / 1000.0 if 1 <= ms <= 5000 else ASK_DEADLINE_S
     except Exception:  # noqa: BLE001
         return ASK_DEADLINE_S
 
 
-def _door_log(verb: str, decision: str, reason: str, ask_ms: float) -> None:
-    """ONE line per decided list change; closed codes and a number only."""
-    verb = verb if verb in DOOR_VERBS else "unknown"
-    decision = decision if decision in (ALLOW, REFUSE, NOT_CHECKED) else NOT_CHECKED
+def _door_log(verb: str, decision: str, reason: str, ask_ms: float, area: str = "lists") -> None:
+    """ONE line per decided change; closed codes and a number only."""
+    area = area if area in AREAS else "unknown"
+    verb = verb if area in AREAS and verb in AREAS[area].verbs else "unknown"
+    decision = decision if decision in (ALLOW, REFUSE, NOT_CHECKED, RECORDED, OBJECTED) else NOT_CHECKED
     reason = (reason or "-") if (reason or "-") in DOOR_REASONS else "other"
     ask_ms = float(ask_ms)
-    logger.info("ZOE_OS_ACT area=lists verb=%s decision=%s reason=%s ask_ms=%.1f", verb, decision, reason, ask_ms)
+    logger.info("ZOE_OS_ACT area=%s verb=%s decision=%s reason=%s ask_ms=%.1f", area, verb, decision, reason, ask_ms)
     with _lock:
         _door_counts[decision] += 1
 
@@ -1204,9 +1322,9 @@ def door_counters() -> dict:
         return dict(_door_counts)
 
 
-def door_unchecked(verb: str, reason: str) -> tuple:
-    """A list change the door could not put to the kernel at all (no actor, the list row could not be read): one line, and it proceeds."""
-    _door_log(verb, NOT_CHECKED, reason, 0.0)
+def door_unchecked(verb: str, reason: str, area: str = "lists") -> tuple:
+    """A change the door could not put to the kernel at all (no actor, the row could not be read): one line, and it proceeds."""
+    _door_log(verb, NOT_CHECKED, reason, 0.0, area)
     return NOT_CHECKED, reason, None
 
 
@@ -1231,19 +1349,19 @@ def _door_parked(user_id: str) -> bool:
     return user_id in members
 
 
-def _door_ask(kernel: "_Kernel", verb: str, user_id: str, args: dict, until: float) -> tuple:
+def _door_ask(kernel: "_Kernel", verb: str, user_id: str, args: dict, until: float, op: str = "list_ask") -> tuple:
     """On the door thread: ``(decision, reason, ask id)``. Only the kernel's own refusal is a refusal; every fault is not_checked.
     A member who is being erased right now (or whose forget is parked) is not put to the kernel at all: cheap, and it keeps new
     records out while their forget is outstanding. That is the only erase check made here: an ask that still races a forget is
     ordered by the KERNEL, from the stamps the ask carries (``erase_stamp``)."""
     if any(user_erase_gate.in_progress(m) or _door_parked(m) for m in args.get("stamps", ())):
         return NOT_CHECKED, "erasing", None
-    return _door_call(kernel, verb, user_id, args, until)
+    return _door_call(kernel, verb, user_id, args, until, op)
 
 
-def _door_call(kernel: "_Kernel", verb: str, user_id: str, args: dict, until: float) -> tuple:
+def _door_call(kernel: "_Kernel", verb: str, user_id: str, args: dict, until: float, op: str = "list_ask") -> tuple:
     try:
-        out = kernel.call(SKILL_BRAIN, "list_ask", until, verb=verb, person=user_id, **args)
+        out = kernel.call(SKILL_BRAIN, op, until, verb=verb, person=user_id, **args)
         ask = out.get("ask") if isinstance(out, dict) else None
         if type(ask) is not int:
             raise KernelProtocol("no ask id")
@@ -1252,17 +1370,24 @@ def _door_call(kernel: "_Kernel", verb: str, user_id: str, args: dict, until: fl
         if (exc.reason or "").strip() == KERNEL_ERASED:      # made before a forget of a member it names: nothing was recorded
             return NOT_CHECKED, "erased", None
         return REFUSE, _refusal_code(exc.reason), None
-    except (socket.timeout, TimeoutError):
-        return NOT_CHECKED, "timeout", None
-    except KernelUnavailable as exc:
+    except Exception as exc:  # noqa: BLE001 - the door thread never dies and never raises into a turn
+        return NOT_CHECKED, _door_fault(exc), None
+
+
+def _door_fault(exc: BaseException) -> str:
+    """The closed reason code for a kernel call that did not answer (an ask, or the report of a told change): never its text."""
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "timeout"
+    if isinstance(exc, KernelRefused):
+        return "erased" if (exc.reason or "").strip() == KERNEL_ERASED else _refusal_code(exc.reason)
+    if isinstance(exc, KernelUnavailable):
         reason = str(exc)[:24].replace(" ", "_")
-        return NOT_CHECKED, reason if reason in DOOR_REASONS else "unavailable", None
-    except KernelProtocol:
-        return NOT_CHECKED, "protocol", None
-    except OSError as exc:
-        return NOT_CHECKED, "timeout" if isinstance(exc, socket.timeout) else "unavailable", None
-    except Exception:  # noqa: BLE001 - the door thread never dies and never raises into a turn
-        return NOT_CHECKED, "worker", None
+        return reason if reason in DOOR_REASONS else "unavailable"
+    if isinstance(exc, KernelProtocol):
+        return "protocol"
+    if isinstance(exc, OSError):
+        return "unavailable"
+    return "worker"
 
 
 def _door_run() -> None:
@@ -1276,13 +1401,27 @@ def _door_run() -> None:
             return
         try:
             if job[0] == "ask":
-                _, verb, user_id, args, until, fut = job
-                out = _door_ask(kernel, verb, user_id, args, until)
+                _, verb, user_id, args, until, fut, op = job
+                out = _door_ask(kernel, verb, user_id, args, until, op)
                 if not fut.done():
                     fut.set_result(out)
+            elif job[0] == "record":      # a change already made: asked and, when the table allows it, closed ``done`` at once
+                _, verb, user_id, args, area, queued = job
+                spec = AREAS[area]
+                decision, reason, ask = _door_ask(kernel, verb, user_id, args, time.monotonic() + OP_TIMEOUT_S, spec.ask_op)
+                if decision == ALLOW:
+                    try:
+                        kernel.call(SKILL_BRAIN, spec.report_op, time.monotonic() + OP_TIMEOUT_S, ask=ask, outcome="done",
+                                    **({"stamps": args["stamps"]} if args.get("stamps") else {}))
+                    except Exception as exc:  # noqa: BLE001 - the ask was accepted but its ``done`` did not land: the change is
+                        # NOT recorded as far as this process knows. It still gets its ONE line and its count (the counters are
+                        # the area's switch-on evidence), as ``not_checked`` with why.
+                        decision, reason = NOT_CHECKED, _door_fault(exc)
+                _door_log(verb, {ALLOW: RECORDED, REFUSE: OBJECTED}.get(decision, NOT_CHECKED), reason,
+                          (time.perf_counter() - queued) * 1000, area)
             else:                     # a report: best effort, bounded; an ask left open is "uncertain" at the kernel's next start.
                 # It carries the ASK's stamps: after a forget of a member it names the kernel refuses it and writes nothing.
-                kernel.call(SKILL_BRAIN, "list_report", time.monotonic() + OP_TIMEOUT_S, ask=job[1], outcome=job[2],
+                kernel.call(SKILL_BRAIN, job[4], time.monotonic() + OP_TIMEOUT_S, ask=job[1], outcome=job[2],
                             **({"stamps": job[3]} if job[3] else {}))
         except Exception as exc:  # noqa: BLE001
             logger.debug("ZOE_OS door error=%s", type(exc).__name__)
@@ -1295,7 +1434,7 @@ def _ensure_door() -> bool:
     roster()
     with _door_guard:
         if _door_worker is None or not _door_worker.is_alive():
-            _door_worker = threading.Thread(target=_door_run, name="os-lists-door", daemon=True)
+            _door_worker = threading.Thread(target=_door_run, name="os-door", daemon=True)
             _door_worker.start()
     return True
 
@@ -1304,42 +1443,144 @@ async def ask_list(verb: str, user_id: str, *, panel: bool = False, list_id: Opt
                    owner: Optional[str] = None, household: bool = False, turn_id: Optional[str] = None,
                    stamps_at: Optional[dict] = None) -> tuple:
     """Ask the kernel whether ``user_id`` may do ``verb`` to a list: ``(allow | refuse | not_checked, reason code, ask id | None,
-    stamps | None)``. ``stamps`` (an allowed ask only) is what the ask carried, ``{member id: erase_stamp}`` for the acting member
-    and the list's owner, read HERE, before anything is queued (or as of ``stamps_at``, the caller's ``stamp_snapshot`` taken
-    before it looked the list up); hand it back to ``report_list``.
+    stamps | None)``. The lists area of ``ask_door`` (below: the contract is there), under its own argument names. Call only
+    when ``lists_on()``."""
+    return await _ask("lists", verb, user_id, panel=panel, target=list_id, parts=item_ids, owner=owner, household=household,
+                      turn_id=turn_id, stamps_at=stamps_at)
+
+
+async def ask_door(area: str, verb: str, user_id: str, *, panel: bool = False, target: Optional[str] = None, parts=(),
+                   owner: Optional[str] = None, household: bool = False, turn_id: Optional[str] = None,
+                   stamps_at: Optional[dict] = None) -> tuple:
+    """Ask the kernel whether ``user_id`` may do ``verb`` to the thing ``target`` (an id) in ``area``: ``(allow | refuse |
+    not_checked, reason code, ask id | None, stamps | None)``. ``stamps`` (an allowed ask only) is what the ask carried,
+    ``{member id: erase_stamp}`` for the acting member and the thing's owner, read HERE, before anything is queued (or as of
+    ``stamps_at``, the caller's ``stamp_snapshot`` taken before it looked the thing up); hand it back to ``report_door``.
 
     The caller awaits this BEFORE the change, so it has a hard deadline (``ask_deadline_s``, queue wait included) and all socket
     work is on the door thread, never the event loop. A refusal is the kernel's own and is final. Anything else that goes wrong
     (kernel down, circuit open, slow, a reply that is not v1) is ``not_checked``: the caller makes the change as before. Never
-    raises. Writes the change's one ``ZOE_OS_ACT`` line. Call only when ``lists_on()``."""
+    raises. Writes the change's one ``ZOE_OS_ACT`` line. Call only when ``area_on(area)``."""
+    return await _ask(area, verb, user_id, panel=panel, target=target, parts=parts, owner=owner, household=household,
+                      turn_id=turn_id, stamps_at=stamps_at)
+
+
+def _ask_args(spec: "_Area", area: str, uid: str, panel: bool, target, parts, owner, household: bool, turn_id, stamps_at) -> tuple:
+    """What one ask carries, and the erase stamp of every member it names (read NOW, or as of ``stamps_at``). Ids only."""
+    args: dict = {"visibility": "household" if household else "private"}
+    if spec.named:
+        args["area"] = area
+    if panel:
+        args["via"] = "panel"
+    for key, value in ((spec.target, target), ("owner", owner), ("turn", turn_id)):
+        if value:
+            args[key] = str(value)
+    ids = [str(i) for i in parts if i][:16] if spec.parts else []
+    if ids:
+        args[spec.parts] = ids
+    stamps = {m: erase_stamp(m, stamps_at) for m in ("" if panel else uid, str(owner or "")) if m}
+    if stamps:
+        args["stamps"] = stamps
+    return args, stamps
+
+
+def start_doors() -> bool:
+    """Service start-up only (main's lifespan, in a thread; never a turn): start the door's worker if ANY area's door is on, so
+    that ``record_door`` (silencing a ringing alarm, a timer change) never has a thread to start. With every door off nothing is
+    started (as on main, where no door asks and no door thread exists). Never raises. True if a door worker is running after.
+    A start that FAILS with a door on is never silent: the exception's class name (or the False) is logged here, because nothing awaits the
+    start-up task and told-afterwards changes are dropped until the worker is back."""
+    try:
+        if not doors_on():
+            return False
+        if _ensure_door():
+            return True
+        logger.error("ZOE_OS door worker did NOT start at start-up (a door flag is on): told-afterwards changes are dropped "
+                     "until the next asked change starts it")
+        return False
+    except Exception as exc:  # noqa: BLE001 - start-up must never fail on the door; the next asked change starts it, off the loop
+        logger.error("ZOE_OS door worker failed to start at start-up (a door flag is on) code=%s: told-afterwards changes are "
+                     "dropped until the next asked change starts it", type(exc).__name__)   # the class name only: no text, no trace
+        return False
+
+
+def door_start_done(task: Any) -> None:
+    """Done-callback of main's start-up hand-off (``asyncio.to_thread(start_doors)``): the task is never awaited, so a hand-off
+    that itself failed (no thread to run in, cancelled at shutdown) is logged here. ``start_doors`` logs its own failures;
+    this covers the ones that never reached it. Never raises."""
+    try:
+        if task.cancelled():
+            logger.warning("ZOE_OS door start-up hand-off was cancelled before it finished")
+        elif (exc := task.exception()) is not None:
+            logger.error("ZOE_OS door start-up hand-off failed code=%s", type(exc).__name__)    # the class name only
+    except Exception:  # noqa: BLE001 - a logging callback never raises into the loop
+        pass
+
+
+_door_down_logged = False
+
+
+def _door_down() -> None:
+    """``record_door`` found no live door worker: the told change is dropped (one ``not_checked reason=worker`` line, counted);
+    the turn never starts a thread. The worker comes back at the next start-up or the next asked change (``_ask`` starts it in a
+    thread, off the loop). The warning is said ONCE per process."""
+    global _door_down_logged
+    if not _door_down_logged:
+        _door_down_logged = True
+        logger.warning("ZOE_OS door worker down: told-afterwards changes dropped (reason=worker) until a start-up or an asked change revives it")
+
+
+def record_door(area: str, verb: str, user_id: str, *, panel: bool = False, target: Optional[str] = None,
+                owner: Optional[str] = None, household: bool = False, stamps_at: Optional[dict] = None) -> None:
+    """Tell the kernel about a change that HAS ALREADY BEEN MADE (silencing a ringing alarm; a timer change, whose path has
+    nowhere to wait). Never blocks, never raises, never refuses: it builds the same ask an ``ask_door`` would (ids and stamps
+    only, the stamps read here), puts it on the door's queue and returns. The door thread asks, closes an allowed ask ``done``
+    at once, and writes the one ``ZOE_OS_ACT`` line: ``recorded`` | ``objected`` (the table says no; the change stands) |
+    ``not_checked``. Call only when ``area_on(area)``."""
+    queued = time.perf_counter()
+    try:
+        uid = (user_id or "").strip()
+        spec = AREAS[area] if area in AREAS else None
+        if spec is None or verb not in spec.verbs:
+            return _door_log(verb, NOT_CHECKED, "bad_verb", 0.0, area)
+        if not uid and not panel:
+            return _door_log(verb, NOT_CHECKED, "no_actor", 0.0, area)
+        args, stamps = _ask_args(spec, area, uid, panel, target, (), owner, household, None, stamps_at)
+        if any(user_erase_gate.in_progress(m) for m in stamps):
+            return _door_log(verb, NOT_CHECKED, "erasing", 0.0, area)
+        if _door_worker is None or not _door_worker.is_alive():
+            _door_down()                            # never a file read, a join, or a thread start here: drop, count, revive off the turn
+            return _door_log(verb, NOT_CHECKED, "worker", 0.0, area)
+        with contextlib.suppress(RuntimeError):     # (no running loop: a caller off the service's loop triggers no rewrite)
+            asyncio.get_running_loop()
+            _roster_wanted(tuple(stamps))           # a member the roster does not name yet: rewritten in a task of its own
+        _door_q.put_nowait(("record", verb, uid or "panel", args, area, queued))
+    except queue.Full:
+        _door_log(verb, NOT_CHECKED, "queue_full", 0.0, area)
+    except Exception:  # noqa: BLE001 - never an exception to a change that was already made
+        _door_log(verb, NOT_CHECKED, "worker", 0.0, area)
+
+
+async def _ask(area: str, verb: str, user_id: str, *, panel: bool, target: Optional[str], parts, owner: Optional[str],
+               household: bool, turn_id: Optional[str], stamps_at: Optional[dict]) -> tuple:
     started = time.perf_counter()
     out: tuple = (NOT_CHECKED, "worker", None)
     stamps: dict = {}
     try:
         uid = (user_id or "").strip()
-        if verb not in DOOR_VERBS:
+        spec = AREAS[area] if area in AREAS else None       # (no ``.get(``: the structure scan of this file reads it as a queue wait)
+        if spec is None or verb not in spec.verbs:
             out = (NOT_CHECKED, "bad_verb", None)
         elif not uid and not panel:
             out = (NOT_CHECKED, "no_actor", None)
         else:
-            args: dict = {"visibility": "household" if household else "private"}
-            if panel:
-                args["via"] = "panel"
-            for key, value in (("list", list_id), ("owner", owner), ("turn", turn_id)):
-                if value:
-                    args[key] = str(value)
-            items = [str(i) for i in item_ids if i][:16]
-            if items:
-                args["items"] = items
-            stamps = {m: erase_stamp(m, stamps_at) for m in ("" if panel else uid, str(owner or "")) if m}
-            if stamps:
-                args["stamps"] = stamps
+            args, stamps = _ask_args(spec, area, uid, panel, target, parts, owner, household, turn_id, stamps_at)
             # read WITH the stamps, on the loop: an ask made while a member erase is running is never queued (its stamp may already
             # be past the erase's kernel forget, and the door thread's own look could come after the erase has ended)
             if any(user_erase_gate.in_progress(m) for m in stamps):
                 out = (NOT_CHECKED, "erasing", None)
             else:
-                deadline = ask_deadline_s()                           # ONE budget: the door's start-up and a roster wait draw on it too
+                deadline = ask_deadline_s(area)                       # ONE budget: the door's start-up and a roster wait draw on it too
                 until = time.monotonic() + deadline
                 fut: "concurrent.futures.Future" = concurrent.futures.Future()
                 try:
@@ -1353,7 +1594,7 @@ async def ask_list(verb: str, user_id: str, *, panel: bool = False, list_id: Opt
                         with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
                             await asyncio.wait_for(asyncio.shield(syncing), timeout=min(
                                 deadline * ROSTER_WAIT_SHARE, max(0.001, until - time.monotonic())))
-                    _door_q.put_nowait(("ask", verb, uid or "panel", args, until, fut))
+                    _door_q.put_nowait(("ask", verb, uid or "panel", args, until, fut, spec.ask_op))
                     out = await asyncio.wait_for(asyncio.wrap_future(fut), timeout=max(0.001, until - time.monotonic()))
                 except queue.Full:
                     out = (NOT_CHECKED, "queue_full", None)
@@ -1361,18 +1602,29 @@ async def ask_list(verb: str, user_id: str, *, panel: bool = False, list_id: Opt
                     out = (NOT_CHECKED, "timeout", None)
     except asyncio.CancelledError:
         raise
-    except Exception:  # noqa: BLE001 - never an exception to the list change
+    except Exception:  # noqa: BLE001 - never an exception to the change
         out = (NOT_CHECKED, "worker", None)
-    _door_log(verb, out[0], out[1], (time.perf_counter() - started) * 1000)
+    _door_log(verb, out[0], out[1], (time.perf_counter() - started) * 1000, area)
     return (*out, stamps if out[0] == ALLOW and stamps else None)
 
 
 def report_list(ask: Optional[int], outcome: str, stamps: Optional[dict] = None) -> None:
+    """Tell the kernel how an allowed LIST change ended (``report_door`` for the lists area)."""
+    _report("lists", ask, outcome, stamps)
+
+
+def report_door(area: str, ask: Optional[int], outcome: str, stamps: Optional[dict] = None) -> None:
     """Tell the kernel how an allowed change ended (``done`` | ``failed``). After the commit; never blocks, never raises.
-    ``stamps``: the ones ``ask_list`` returned for this ask (read at the ask, never again here)."""
+    ``stamps``: the ones the ask returned (read at the ask, never again here)."""
+    if area == "lists":
+        return report_list(ask, outcome, stamps)
+    _report(area, ask, outcome, stamps)
+
+
+def _report(area: str, ask: Optional[int], outcome: str, stamps: Optional[dict]) -> None:
     try:
-        if type(ask) is int and outcome in ("done", "failed"):
-            _door_q.put_nowait(("report", ask, outcome, stamps))
+        if type(ask) is int and outcome in ("done", "failed") and area in AREAS:
+            _door_q.put_nowait(("report", ask, outcome, stamps, AREAS[area].report_op))
     except Exception:  # noqa: BLE001 - dropped: the kernel closes the ask as "uncertain" at its next start
         pass
 
@@ -1835,12 +2087,12 @@ def _kernel_forget(kernel: _Kernel, member: str, entity: Optional[str], topic: O
 
 
 def _forget_call(kernel: _Kernel, member: str, scoped: dict) -> Any:
-    """One kernel forget. With ``ZOE_OS_LISTS=kernel`` a WHOLE-member one carries the member's erase stamp, read now, at the send
+    """One kernel forget. While any door is on (``doors_on``) a WHOLE-member one carries the member's erase stamp, read now, at the send
     (``erase_stamp``): the kernel keeps it as their erase mark and records nothing for a list ask stamped before it. An entity or topic forget carries none (the
     kernel sets no mark for a scoped forget: a list ask holds ids only, so it cannot write back what one erased)."""
     if scoped:
         return kernel.call(SKILL_PANEL, "forget", subject=member, actor=member, **scoped)
-    if not lists_on():                        # no list ask exists to order: the forget goes exactly as it always did (no stamp, so
+    if not doors_on():                        # no door ask exists to order: the forget goes exactly as it always did (no stamp, so
         return kernel.call(SKILL_PANEL, "forget", subject=member, actor=member)    # the kernel writes no erase mark either)
     # The forget carries the CURRENT stamp; the count moves on only once the kernel has CONFIRMED it. So a stamp read at any time
     # before that (before the send, or while the call is outstanding: a row- or turn-scoped forget holds no erase span, the door
@@ -1993,12 +2245,15 @@ ROSTER_REFRESH_S = 900.0       # while list changes are being made the roster is
 #                                since (an account made for someone known only as a plain id) and a member removed arrive too
 ROSTER_WAIT_SHARE = 0.6        # how much of ONE ask's budget may be spent waiting for a rewrite that ask needs
 ROSTER_MISS_MAX = 256
+ROSTER_FORCE_MAX = 6           # the lookups door may force at most this many EXTRA rewrites (inside ROSTER_SYNC_MIN_S) ...
+ROSTER_FORCE_WINDOW_S = 60.0   # ... per this long, for everyone together; one per id per ROSTER_MISS_S (``_roster_force``)
 ROSTER_RESULTS = ("written", "same", "no_roster", "empty", "failed")
 _roster_task: Optional["asyncio.Task"] = None
 _roster_started = float("-inf")                      # monotonic: when the service last began a rewrite
 _roster_synced = time.monotonic()                    # ... and when one last ended well (the start counts: the first refresh is
 #                                                      ROSTER_REFRESH_S after it; a member the roster lacks does not wait for that)
 _roster_asked: dict = {}                             # member id -> when a rewrite was last begun because of them (memory only)
+_roster_forced: dict = {}                            # member id -> when a FORCED rewrite was last begun for them (``_roster_force``)
 _roster_counts: Counter = Counter()
 
 
@@ -2164,7 +2419,7 @@ def write_roster_from_accounts(dest: Optional[Path] = None, demo: Optional[dict]
     return entries
 
 
-# ---- the roster kept current by the running service (ZOE_OS_LISTS=kernel only: reached from ``ask_list`` alone) ----------------------
+# ---- the roster kept current by the running service (a door on only: reached from the door's ``_ask`` alone) -------------------------
 def _roster_wanted(members: tuple) -> Optional["asyncio.Task"]:
     """On the event loop, memory only (no I/O, no query). Begin a rewrite of the roster from the accounts when one is due, as a
     task of its own, and return it ONLY when ``members`` names someone the roster does not (that ask may wait for it, inside its
@@ -2202,6 +2457,91 @@ def _roster_wanted(members: tuple) -> Optional["asyncio.Task"]:
     return _roster_task if fresh else None
 
 
+def _roster_force(member: str, now: float) -> Optional["asyncio.Task"]:
+    """On the event loop, memory only. ONE further rewrite for ``member`` although a rewrite began less than ``ROSTER_SYNC_MIN_S``
+    ago (or one that may have read the accounts before they existed has just ended): the lookups door's answer to a rate limit
+    that would otherwise refuse a REAL new member because someone else's rewrite ran a moment before. Bounded three ways: never
+    while one is running; one per id per ``ROSTER_MISS_S``; and at most ``ROSTER_FORCE_MAX`` for everyone per
+    ``ROSTER_FORCE_WINDOW_S`` (so a flood of unknown ids costs at most that many extra reads of the accounts, and then is refused
+    as before). A rewrite that does not name ``member`` is not counted (``_roster_sync``)."""
+    global _roster_task, _roster_started
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = _roster_task
+    if task is not None and not task.done() and task.get_loop() is loop:
+        return None
+    for old in [m for m, at in _roster_forced.items() if now - at >= ROSTER_MISS_S]:
+        del _roster_forced[old]
+    if member in _roster_forced or len(_roster_forced) >= ROSTER_MISS_MAX:
+        return None
+    if sum(1 for at in _roster_forced.values() if now - at < ROSTER_FORCE_WINDOW_S) >= ROSTER_FORCE_MAX:
+        return None
+    _roster_forced[member] = now
+    _roster_started = now
+    _roster_task = loop.create_task(_roster_sync(force_for=member))
+    return _roster_task
+
+
+async def roster_after_miss(member: str, area: str, *, until: Optional[float] = None) -> Optional[frozenset]:
+    """For a door that REFUSES on the roster but never asks the kernel (the lookups door): on the event loop, ``member`` is not on
+    the roster as last read, so have it rewritten from the accounts (``_roster_wanted``: the same limits as an ask, one id at
+    most every ``ROSTER_MISS_S``, never sooner than ``ROSTER_SYNC_MIN_S`` after the last, one at a time) and wait for that
+    rewrite for at most ``ROSTER_WAIT_SHARE`` of the area's ask budget (ONE budget for everything below), then return the roster
+    as seen NOW (None = never read). A rewrite that began BEFORE this miss (one in flight, or one the rate limit would have
+    let stand in the way) may have read the accounts before ``member`` existed, so if ``member`` is still missing after it, ONE
+    more is begun for them (``_roster_force``, bounded). A rewrite that began after the miss is judged as it is. A rewrite that
+    is not due, fails or is slow leaves the roster as it was: the caller decides on that."""
+    t_miss = _mono()
+    if until is None:
+        until = time.monotonic() + ask_deadline_s(area) * ROSTER_WAIT_SHARE
+
+    async def settle(task) -> None:
+        with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=max(0.001, until - time.monotonic()))
+
+    with contextlib.suppress(Exception):         # never more than the caller's own decision on the roster as seen
+        before = _roster_task
+        syncing = _roster_wanted((member,))
+        began_after_miss = _roster_task is not before
+        if syncing is not None:
+            await settle(syncing)
+        seen = _roster_seen()
+        if seen is not None and member not in seen and not began_after_miss:
+            forced = _roster_force(member, t_miss)
+            if forced is not None:
+                await settle(forced)
+    return _roster_seen()
+
+
+def roster_after_miss_threadsafe(member: str, area: str) -> Optional[frozenset]:
+    """``roster_after_miss`` for a caller on a WORKER THREAD (a lookup run through ``asyncio.to_thread``, which has no event
+    loop of its own: ``_roster_wanted`` cannot start a task there). The service's loop (``_loop``, noted by ``kernel_door.note_actor``
+    while the lookups door is on) runs the rewrite; this thread waits for it for at most the same share of the area's ask budget
+    (ONE budget, started on this thread and handed over as ``until``, so a delayed loop cannot stretch it), then returns the roster as seen NOW. On the loop's own thread it must not wait (it
+    would block the loop that runs the rewrite): it only begins one. With no running loop to hand to, the roster is unchanged."""
+    try:
+        asyncio.get_running_loop()
+        on_loop = True
+    except RuntimeError:
+        on_loop = False
+    loop = _loop
+    if not on_loop and loop is not None and loop.is_running() and not loop.is_closed():
+        until = time.monotonic() + ask_deadline_s(area) * ROSTER_WAIT_SHARE      # ONE budget, started HERE: the hand-over to the
+        fut = None                                                               # loop and the rewrite both come out of it
+        try:
+            fut = asyncio.run_coroutine_threadsafe(roster_after_miss(member, area, until=until), loop)
+            return fut.result(timeout=max(0.001, until - time.monotonic()))
+        except Exception:  # noqa: BLE001 - slow, failed or loop gone: the roster as it is
+            if fut is not None:
+                fut.cancel()
+            return _roster_seen()
+    with contextlib.suppress(Exception):
+        _roster_wanted((member,))      # (on the loop this begins a rewrite without waiting; on a thread with no loop it is a no-op)
+    return _roster_seen()
+
+
 def _roster_home() -> Optional[Path]:
     """The state directory, only when a roster is ALREADY there (the owner installed the kernel). The service never makes the
     directory or the first roster: with neither there is no kernel to keep current."""
@@ -2225,9 +2565,11 @@ def _roster_store(directory: Path, entries: list) -> str:
     return "same" if same else "written"
 
 
-async def _roster_sync() -> str:
+async def _roster_sync(force_for: Optional[str] = None) -> str:
     """The service's rewrite, a task of its own: never awaited by a list change beyond that change's ask budget. The database
-    is read through the service's OPEN pool (one borrowed connection, returned); every file touch is in a thread."""
+    is read through the service's OPEN pool (one borrowed connection, returned); every file touch is in a thread.
+    ``force_for``: a rewrite begun for ONE id the lookups door could not place (``_roster_force``); when it changed nothing and
+    still does not name that id it ends ``unnamed`` and is not counted (a stranger's id costs a read, never a roster event)."""
     global _roster_synced
     ended = "failed"
     try:
@@ -2241,11 +2583,13 @@ async def _roster_sync() -> str:
             async with get_compat_db() as db:
                 entries = await _roster_entries(db, demo)
             ended = await asyncio.to_thread(_roster_store, directory, entries)
+            if force_for is not None and ended == "same" and force_for not in _roster_ids(entries):
+                ended = "unnamed"
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - a rewrite that fails changes nothing; the next one due tries again
         logger.debug("ZOE_OS_ROSTER error=%s", type(exc).__name__)
-    if ended in ("written", "same"):
+    if ended in ("written", "same", "unnamed"):
         _roster_synced = _mono()
     elif ended == "failed":
         _roster_asked.clear()         # whoever asked may ask again (still never sooner than ROSTER_SYNC_MIN_S)
@@ -2335,9 +2679,11 @@ def main(argv: Optional[list] = None) -> int:
 def _reset_for_tests() -> None:
     """Stop the worker (it drops its connections) and clear every counter, the roster cache and the queue."""
     global _roster_cache, _worker, _down_logged, _pending_members, _erase_members, _loop, _finishing, _state_known, _state_poller
-    global _door_worker, _roster_task, _roster_started, _roster_synced
+    global _door_worker, _roster_task, _roster_started, _roster_synced, _door_down_logged
+    _door_down_logged = False
     _roster_task, _roster_started, _roster_synced = None, float("-inf"), time.monotonic()
     _roster_asked.clear()
+    _roster_forced.clear()
     with _lock:
         _roster_counts.clear()
     if _door_worker is not None and _door_worker.is_alive():

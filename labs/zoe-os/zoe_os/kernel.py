@@ -9,7 +9,8 @@ from .attention import Attention
 from .capability import Enforcer, Grant, GrantStore, Person
 from .events import Event, Kind, Visibility
 from .explain import Explainer
-from .lists import ListDoor
+from . import alarm_door, calendar_door, home_door, lists, lookups_door, memory_door, messages_door, music_door, notes_door, people_door, remind_door, routines_door
+from .door import Door
 from .provenance import subject_of
 from .retention import POLICY, Retention
 from .receipts import ClaimAuditor, Dispatcher, Receipt
@@ -59,7 +60,13 @@ class Kernel:
             "SELECT COUNT(*) FROM events WHERE kind = 'grant_change'").fetchone()[0])
         self.actions = Dispatcher(self.spine, self.enforcer)
         self.recovered = self.actions.recover()     # intents a dead kernel left open: uncertain
-        self.lists = ListDoor(self.spine, self.enforcer)    # decides and records list changes; holds no list
+        # the one door: decides and records a change to something production holds (a list, a reminder); holds none of it
+        self.home = home_door.Home()        # THIS kernel's home control: its own levels reader (``Home.levels``), never shared
+        self.door = Door(self.spine, self.enforcer, (lists.AREA, remind_door.AREA, alarm_door.ALARMS, alarm_door.TIMERS,
+                                                     calendar_door.AREA, notes_door.NOTES, notes_door.JOURNAL,
+                                                     people_door.AREA, music_door.AREA, self.home.area, memory_door.AREA, lookups_door.AREA,
+                                                     messages_door.AREA, routines_door.AREA))
+        self.lists = lists.ListDoor(self.door)
         self.auditor = ClaimAuditor(self.spine, self.enforcer)
         self.attention = Attention(self.spine, self.grants.people)
         self.explainer = Explainer(self.spine, self.grants.people)
