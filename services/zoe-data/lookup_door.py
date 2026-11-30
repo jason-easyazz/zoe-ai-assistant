@@ -113,10 +113,23 @@ def sent(kind: str) -> None:
                           stamps_at=stamps_at if stamps_at is not None else os_shadow.stamp_snapshot())
 
 
+def begin() -> None:
+    """On the request's OWN task, before a lookup is handed to a worker thread (``asyncio.to_thread``, ``run_in_executor``): make
+    this request's set of recorded classes HERE. A thread runs in a COPY of the context, so a set first made on the thread
+    never reaches the request; a later lookup of the same class in the same request (a page read for its price on the thread,
+    then the research screenshot) was then recorded twice. Door off, or nobody acting: nothing."""
+    if not os_shadow.area_on(AREA):
+        return
+    who = kernel_door.acting()
+    if who is not None:
+        _done(who)
+
+
 def carry(fn):
     """``fn`` for ``run_in_executor``, carrying who is asking onto the thread. Door off: ``fn`` itself (the same call as before)."""
     if not os_shadow.area_on(AREA):
         return fn
+    begin()          # the request's set is made before the context is copied, so the thread adds to the request's own
     return functools.partial(contextvars.copy_context().run, fn)
 
 

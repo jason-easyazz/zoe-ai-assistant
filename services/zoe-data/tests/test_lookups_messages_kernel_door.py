@@ -1525,3 +1525,38 @@ def test_no_broad_catch_swallows_a_lookup_refusal():
     found = _swallowed_refusals()
     assert [f for f in found if f not in SWALLOW_KNOWN] == []
     assert sorted(SWALLOW_KNOWN) == sorted(f for f in SWALLOW_KNOWN if f in found), "an entry here is no longer needed"
+
+
+@pytest.mark.asyncio
+async def test_a_page_read_on_a_worker_thread_and_a_screenshot_are_one_record_for_the_request(door, monkeypatch):
+    """REAL (review thread on ``lookup_door``): the chat research package runs its lookup through ``asyncio.to_thread``, which
+    runs it in a COPY of the context. The request's set of recorded classes was first made on that thread, so it never
+    reached the request, and the research screenshot that follows recorded ``lookup.web_fetch`` a second time: the member's
+    activity was counted twice. The set is made on the request's own task before the hop (``lookup_door.begin``). Posed with
+    the real ``_build_research_package``: its lookup, on the thread, searches and reads a page for a price; its screenshot
+    then reads a page. ONE ``lookup.web_search`` and ONE ``lookup.web_fetch`` are told. Control run: with the
+    ``lookup_door.begin()`` call dropped from ``_build_research_package`` two ``lookup.web_fetch`` are told."""
+    import research_evidence
+    from routers import chat
+
+    def lookup(query, *a, **k):
+        lookup_door.check(lookup_door.WEB_SEARCH)
+        lookup_door.sent(lookup_door.WEB_SEARCH)
+        lookup_door.sent(lookup_door.WEB_FETCH)          # the page read for its price, on the worker thread
+        rows = [{"title": "Womble boots", "url": "https://example.invalid/boots", "snippet": "boots", "price": "$12.00"}]
+        return research_evidence.WebFallbackOutcome(research_evidence.WEB_LOOKUP_RESULTS, "duckduckgo", rows)
+
+    async def shot(**kw):
+        lookup_door.sent(lookup_door.WEB_FETCH)          # the screenshot's page read, on the request's own task
+        return "", ""
+
+    monkeypatch.setattr(chat, "fetch_web_fallback", lookup)
+    monkeypatch.setattr(chat, "package_needs_web_fallback", lambda pkg: True)
+    monkeypatch.setattr(chat, "_capture_research_screenshot", shot)
+    os_shadow.roster()
+    kernel_door.note_actor(ANN)
+    await chat._build_research_package(query="womble boots price", response_text="See https://example.invalid/boots for it.",
+                                       backend="zoeAgent", user_id=ANN, session_id="s-1")
+    asks = await asyncio.to_thread(_asks, door, 2)
+    await asyncio.sleep(0.3)                             # a second web_fetch, if one was told, has arrived by now
+    assert sorted(a["verb"] for a in door.ops("door_ask")) == ["lookup.web_fetch", "lookup.web_search"], asks

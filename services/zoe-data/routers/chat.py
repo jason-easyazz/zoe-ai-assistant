@@ -24,6 +24,7 @@ from fastapi import APIRouter, Request, Depends
 from fastapi.responses import StreamingResponse
 import kernel_door
 import local_text_logs
+import lookup_door
 import panel_principal
 import untrusted_content
 import user_erase_gate as _erase_gate
@@ -1373,6 +1374,7 @@ async def _build_research_package(
     if package_needs_web_fallback(pkg):
         # B10.0: the outcome says WHY rows may be empty (blocked / error / off /
         # nothing found) so the package is honest instead of placeholder-shaped.
+        lookup_door.begin()      # ZOE_OS_LOOKUPS=kernel: this request's one record per class is made before the thread hop
         try:
             outcome = await asyncio.to_thread(fetch_web_fallback, query)
         except kernel_door.Refused as exc:      # the Zoe OS lookups door said no (a caller the roster does not name): nothing
