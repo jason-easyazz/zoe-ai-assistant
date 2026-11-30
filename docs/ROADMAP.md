@@ -29,7 +29,7 @@ Now; (4) triage the week's new [`knowledge/open-problems.md`](knowledge/open-pro
 
 Decided 2026-12-01 from the night's research ([records](research/index.md)). Owner rules: the kernel first, then quality; lab-prove before live;
 adopt maintained projects over home-grown ones on a real tie; local and private; the three fixed models; voice first on the panel;
-nothing runs model-written code; one test lane). **Built but off is not done**: an item here is finished when it has been switched on,
+nothing runs model-written code; one test lane. **Built but off is not done**: an item here is finished when it has been switched on,
 checked on the real box and measured, not when its pull request merges.
 
 1. **Finish the kernel: three follow-ups, then the switch-ons.** Outcome: every area decided and recorded by the kernel, one area per
