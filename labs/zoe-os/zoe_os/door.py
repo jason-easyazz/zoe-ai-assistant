@@ -147,9 +147,11 @@ class Door:
                 # it). An owner the kernel does not know at all is besides not a person it could later FORGET: never written.
                 verdict = Decision(False, UNKNOWN_PERSON)
             if not verdict.allowed:
-                # THE ONE RULE for every area: a refusal keeps the thing's id only when it is tied to people the kernel knows,
-                # the asker AND the owner (told). An owner off the roster means the id is caller text with nobody behind it.
-                tied = known and (owner is None or owner in acting)
+                # THE ONE RULE for every area: a refusal keeps the thing's id only when the asker is known and the thing is
+                # nobody else's (no owner told, or the asker's own). An owner off the roster means the id is caller text with
+                # nobody behind it; an id of ANOTHER member's thing can carry that member's id inside it (a memory row id
+                # does), and a refusal is linked to the asker only, so it would outlive its owner's forget.
+                tied = known and (owner is None or owner == person)
                 self._refuse(skill, verb, verdict.reason, person if known else None, spec.target, target if tied else None)
             if stale:
                 self._refuse(skill, verb, ERASED, None, spec.target, None)
@@ -208,8 +210,8 @@ class Door:
                      visibility=Visibility.PRIVATE if person else Visibility.HOUSEHOLD)
 
     def _refuse(self, skill: str, verb: str, reason: str, person: str | None, key: str, target: str | None) -> None:
-        """A refusal event with fixed codes. ``ask`` passes a target only for a known asker whose owner (if told) is on the
-        roster; anything else is caller text, not a person, and is never recorded."""
+        """A refusal event with fixed codes. ``ask`` passes a target only for a known asker and a thing that is nobody
+        else's; caller text with nobody behind it, and another member's id, are never recorded."""
         self.spine.refusals += 1
         payload = {"who": skill, "attempted": f"act {verb}", "reason": reason}
         if person and target:

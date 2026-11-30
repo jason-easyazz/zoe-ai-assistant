@@ -255,6 +255,32 @@ def test_a_refusal_for_an_owner_off_the_roster_persists_none_of_the_callers_text
     assert door.UNKNOWN_PERSON.encode() in raw and verb.encode() in raw
 
 
+def test_a_refusal_about_another_members_row_keeps_no_id_of_theirs(tmp_path):
+    """Review round 12 (#2708): a known member refused a change to SOMEONE ELSE's memory left a refusal holding that row's id,
+    which has its owner's member id inside it. A refusal is linked to the asker only, so forgetting the owner left it (and
+    their id) behind. The door's rule: a refusal keeps a target only for a thing that is nobody else's.
+
+    Negative control: put ``owner in acting`` back for ``owner == person`` in ``Door.ask`` -> the row id is in the refusal."""
+    k = kernel(tmp_path)
+    k.grants.install({"skill": "door", "acts": list(VERBS)})
+    theirs = f"zoe_{OWNER}_0123456789abcdef01234567"
+    assert memory_door.is_row_id(theirs, OWNER)
+    refused = 0
+    for verb in VERBS:
+        try:
+            k.door.ask("door", "memory", verb, KID, target=theirs, owner=OWNER, visibility="private")
+        except Refused:
+            refused += 1
+    assert refused, "the area refuses a child changing an adult's private memory"
+    refusals = [e for e in (k.spine._get(s) for s in range(1, 60)) if e is not None and e.kind.name == "REFUSAL"]
+    assert len(refusals) >= refused
+    for ev in refusals:
+        text = json.dumps(ev.payload)
+        assert theirs not in text and OWNER not in text, text
+        assert ev.payload.get("reason") and ev.payload.get("attempted", "").startswith("act memory.")
+    k.close()
+
+
 def test_the_daemon_serves_memory_on_its_existing_socket_and_has_no_field_for_words(tmp_path):
     """Control run: with the memory verbs left out of the daemon's brain manifest every ask is ``not_in_manifest``."""
     from test_shadow_daemon import Shadow, settled

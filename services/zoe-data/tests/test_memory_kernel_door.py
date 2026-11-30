@@ -676,22 +676,31 @@ def test_every_method_a_member_reaches_has_the_door_and_the_rest_have_only_autom
 
 
 # ---- round 5 (#2700, fixed here where the call knows who is acting) ---------------------------------------------------------------
+from typing import Optional  # noqa: E402
+
+
 class _PeopleDb:
     """The address book's one read the edge-dispute ask makes: ``{contact id: (owner, visibility)}``, answered as the table does
     (``people.user_id`` / ``visibility``; ``deleted = 0``)."""
 
-    def __init__(self, contacts: dict):
+    def __init__(self, contacts: dict, edges: Optional[dict] = None):
         self.contacts, self.reads = contacts, []
+        self.edges = edges or {}             # {edge id: the edge's CURRENT first contact} (a merge rewrites it)
 
     async def execute(self, sql, params=()):
-        assert "FROM people" in sql and "deleted = 0" in sql
-        self.reads.append(params)
-        found = self.contacts.get(params[0])
+        if "FROM person_relationships" in sql:                    # which contact the change will be made to
+            now = self.edges.get(params[0])
+            row = None if now is None else {"person_a_id": now}
+        else:
+            assert "FROM people" in sql and "deleted = 0" in sql
+            self.reads.append(params)
+            found = self.contacts.get(params[0])
+            row = None if found is None else {"user_id": found[0], "visibility": found[1]}
 
         class _Cursor:
             @staticmethod
             async def fetchone():
-                return None if found is None else {"user_id": found[0], "visibility": found[1]}
+                return row
 
         return _Cursor()
 
@@ -743,10 +752,24 @@ async def test_a_second_member_approving_a_dispute_about_a_household_contact_is_
     assert [a["visibility"] for a in _asks(door, "contact.edit")][-1] == "private" and len(applied) == 1
     door.door = "allow"
 
-    # no such contact: not asked (nothing to ask about), applied as main applies it
+    # no such contact (and no edge naming a live one): nothing to ask about, so nothing is changed unasked
     before = len(_asks(door, "contact.edit"))
-    assert await w.svc._apply_edge_dispute(ANN, meta("p-demo-gone"), "edge:e-demo-0003", acting=ben, stamps_at=stamps_at) == "edge-demo-new"
-    assert len(_asks(door, "contact.edit")) == before and len(applied) == 2
+    assert await w.svc._apply_edge_dispute(ANN, meta("p-demo-gone"), "edge:e-demo-0003", acting=ben, stamps_at=stamps_at) is None
+    assert len(_asks(door, "contact.edit")) == before and len(applied) == 1
+
+    # Review round 12 (#2708): the candidate's first contact was MERGED away (soft-deleted) and the edge now ends at the
+    # SURVIVING contact, which is ANN's private one. The ask is about the contact the change will really be made to, so BEN is
+    # refused and nothing is applied. Control run: read only the candidate's old id (drop the person_relationships read) and
+    # this is "no such contact" -> with the old not-asked-then-applied path the surviving private contact was changed unasked.
+    book.edges["e-demo-0004"] = "p-demo-0003"
+    door.door = "refuse:not_owner"
+    assert await w.svc._apply_edge_dispute(ANN, meta("p-demo-merged-away"), "edge:e-demo-0004", acting=ben, stamps_at=stamps_at) is None
+    last = _asks(door, "contact.edit")[-1]
+    assert (last["target"], last["visibility"]) == ("p-demo-0003", "private") and len(applied) == 1
+    door.door = "allow"
+    book.edges["e-demo-0005"] = "p-demo-0001"                        # merged into a HOUSEHOLD contact: asked as household, applied
+    assert await w.svc._apply_edge_dispute(ANN, meta("p-demo-merged-away"), "edge:e-demo-0005", acting=ben, stamps_at=stamps_at) == "edge-demo-new"
+    assert _asks(door, "contact.edit")[-1]["visibility"] == "household" and len(applied) == 2
 
 
 @pytest.mark.asyncio
