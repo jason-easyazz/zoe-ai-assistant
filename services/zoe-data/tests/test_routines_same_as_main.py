@@ -7,7 +7,11 @@ tables (every column of every row, read from the schema, not listed), what the r
 turn the walk state; and DURING every call, in order, every SQL statement the store sent with its parameters, every
 ``commit``, and where each transaction began and ended (the connection behaves as production's ``db_pool.AsyncpgCompat``).
 The clocks and the minted ids are frozen (each id then a distinct label in order of first appearance), nothing else is
-masked. The same scenarios run here and must give the same record.
+masked except ONE column that did not exist on main: ``routines.given`` (migration 0082, the stored "someone else set this up"
+yes/no that survives the creator's erase). The scenarios leave exactly that column out (``routines_scenarios.ADDED_AFTER_MAIN``:
+the column, its INSERT value, the key of a returned routine, the read's column list; any other statement shape fails loudly), so
+the fixture stays main's record and every other column, statement and reply is still compared with it; the flag itself is pinned
+in ``test_routines_kernel_door.py``. The same scenarios run here and must give the same record.
 
 Covered (49): creating a routine (own, for a child by an adult, family, a guest, a family routine with a medicine line);
 adding a template step and a one-off as the subject, another member, the child subject of a routine an adult set up, the adult
@@ -257,9 +261,11 @@ REPO = ROOT.parents[1]
 #: ``scripts/`` (a maintenance script is as much a second writer as a module of the service).
 OUTSIDE = (ROOT / "scripts", ROOT / "alembic", REPO / "scripts")
 #: a write to a routines table outside the store that is LEGITIMATE, as {(module, function): exact number of distinct writes}.
-#: None today (``alembic/versions/0081_routines.py`` creates and drops the tables, it writes no row); a data migration that
-#: has to backfill one is listed here by its module and function, with its count, so a second write beside it still fails.
-ALLOWED: dict = {}
+#: ``alembic/versions/0081_routines.py`` creates and drops the tables and writes no row; a data migration that has to backfill
+#: one is listed here by its module and function, with its count, so a second write beside it still fails.
+#: ``alembic/versions/0082_routines_given.py`` ``upgrade`` is the one: its single backfill ``UPDATE routines SET given = 1 WHERE
+#: created_by <> user_id AND given = 0`` (one statement, run once at upgrade, never at runtime).
+ALLOWED: dict = {("alembic/versions/0082_routines_given.py", "upgrade"): 1}
 
 
 def _modules() -> dict:

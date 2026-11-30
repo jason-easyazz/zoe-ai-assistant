@@ -391,13 +391,15 @@ def _check_text(text, cap: int = MAX_TEXT) -> str:
 
 
 _R_COLS = ("id", "user_id", "created_by", "name", "anchor", "window_start", "window_end", "days_rule", "visibility", "prompt_mode",
-           "enabled", "created_at")
+           "enabled", "created_at", "given")
 _DS_COLS = ("id", "day_id", "step_id", "origin", "text", "kind", "position", "state", "snooze_until", "known_by", "actor_user_id",
             "verified", "prompts", "updated_at")
 
 
 def _routine(row: tuple) -> dict:
-    return dict(zip(_R_COLS, row))
+    r = dict(zip(_R_COLS, row))
+    r["given"] = bool(r["given"])        # stored yes/no: "someone else set this up for its subject"; survives the creator's erase
+    return r
 
 
 # -- visibility --------------------------------------------------------------------------------------------------------------------
@@ -462,8 +464,9 @@ async def create_routine(owner: str, name: str, anchor: str, *, created_by: Opti
             db = w.db
             await db.execute(
                 "INSERT INTO routines (id, user_id, created_by, name, anchor, window_start, window_end, days_rule, visibility, "
-                "prompt_mode, enabled, deleted, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?)",
-                (rid, owner, created_by or owner, name, anchor, window_start, window_end, days_rule, visibility, prompt_mode, now, now))
+                "prompt_mode, enabled, deleted, created_at, updated_at, given) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)",
+                (rid, owner, created_by or owner, name, anchor, window_start, window_end, days_rule, visibility, prompt_mode, now, now,
+                 1 if (created_by or owner) != owner else 0))   # ``given`` says WHETHER, never who: the erase rewrite below leaves it
             for pos, (text, kind) in enumerate(pairs, 1):
                 await db.execute("INSERT INTO routine_steps (id, routine_id, position, text, kind, deleted, created_at, updated_at) "
                                  "VALUES (?, ?, ?, ?, ?, 0, ?, ?)", (str(uuid.uuid4()), rid, pos, text, kind, now, now))
@@ -563,7 +566,7 @@ async def add_step(actor: str, routine_id: str, text: str, kind: str = "check") 
                           (routine_id,))
         if int(top[0][1]) >= MAX_STEPS:
             raise StoreError("too_many_steps")
-        asked = await routine_door.ask(routine_door.change(routine_door.EDIT, r), actor, routine_id, owner=r["user_id"],
+        asked = await routine_door.ask(routine_door.add(r), actor, routine_id, owner=r["user_id"],
                                        household=r["visibility"] == "family", stamps_at=stamps_at)   # after the store's own checks
         async with kernel_door.reported(asked):
             await w.db.execute("INSERT INTO routine_steps (id, routine_id, position, text, kind, deleted, created_at, updated_at) "
@@ -679,7 +682,7 @@ async def add_one_off(actor: str, routine_id: str, day: date, text: str, *, kind
         n = (await _rows(w.db, "SELECT COUNT(*) FROM routine_day_steps WHERE day_id = ? AND origin = 'one_off'", (did,)))[0][0]
         if int(n) >= MAX_STEPS:
             raise StoreError("too_many_steps")
-        asked = await routine_door.ask(routine_door.change(routine_door.EDIT, r), actor, routine_id, owner=r["user_id"],
+        asked = await routine_door.ask(routine_door.add(r), actor, routine_id, owner=r["user_id"],
                                        household=r["visibility"] == "family", stamps_at=stamps_at)   # after the store's own checks
         dsid = f"{did}:o{uuid.uuid4().hex[:12]}"
         async with kernel_door.reported(asked):
@@ -941,6 +944,7 @@ async def forget_user(user_id: str) -> int:
             await db.execute("DELETE FROM routine_day_steps WHERE day_id IN (SELECT id FROM routine_days WHERE user_id = ?)", (uid,))
             await db.execute("DELETE FROM routine_days WHERE user_id = ?", (uid,))
             await db.execute("UPDATE routine_day_steps SET actor_user_id = NULL WHERE actor_user_id = ?", (uid,))
+            # The erased creator's id goes; the stored ``given`` flag (a yes/no, no identity) is left as it is.
             await db.execute("UPDATE routines SET created_by = user_id WHERE created_by = ?", (uid,))
     except Exception as exc:  # noqa: BLE001
         if _no_store(exc):

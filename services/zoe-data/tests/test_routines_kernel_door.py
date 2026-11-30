@@ -41,9 +41,22 @@ ON_MAIN = json.loads((Path(__file__).parent / "fixtures" / "routines_as_on_main.
 WORDS = ("Morning", "brush", "teeth", "pack", "bag", "drill", "cat")
 
 
-@pytest.fixture
-def door(monkeypatch):
-    k = AreaKernel()
+class RuleKernel(AreaKernel):
+    """The kernel's own rule for a given routine, by verb and role (``labs/zoe-os/zoe_os/routines_door.py``, ``decide``, row (1)):
+    a CHILD asking ``routine.edit_given`` / ``routine.delete_given`` (change or remove) is refused ``adults_only``;
+    ``routine.add_given`` (owner decision 2026-11-30: a child may add) and every other ask are allowed. Only RILEY is a child."""
+
+    CHILDREN = (RILEY,)
+
+    def _answer(self, conn, skill, req):
+        args = req.get("args") or {}
+        if req["op"] == "door_ask" and args.get("verb") in ("routine.edit_given", "routine.delete_given") and args.get("person") in self.CHILDREN:
+            return self._refuse(conn, req, "adults_only")
+        return super()._answer(conn, skill, req)
+
+
+def _serve(monkeypatch, kernel):
+    k = kernel
     state = Path(tempfile.mkdtemp(prefix="osd"))
     (state / "creds.json").write_text(json.dumps({"socket": k.path, "creds": {s: c.hex() for s, c in k.creds.items()}}))
     (state / "people.json").write_text(json.dumps({"people": [ALEX, SAM, RILEY]}))
@@ -59,6 +72,17 @@ def door(monkeypatch):
     user_erase_gate.reset()
     k.close()
     shutil.rmtree(state, ignore_errors=True)
+
+
+@pytest.fixture
+def door(monkeypatch):
+    yield from _serve(monkeypatch, AreaKernel())
+
+
+@pytest.fixture
+def rule_door(monkeypatch):
+    """A kernel that applies the child rule for a given routine (``RuleKernel``)."""
+    yield from _serve(monkeypatch, RuleKernel())
 
 
 @pytest.fixture
@@ -104,7 +128,7 @@ def test_with_the_door_on_and_allowing_every_entry_point_does_exactly_what_main_
     here = scenarios.run_all()
     assert set(here) == set(ON_MAIN)
     assert [n for n in sorted(here) if here[n] != ON_MAIN[n]] == []
-    assert {a["verb"] for a in door.ops("door_ask")} == {"routine.create", "routine.edit", "routine.edit_given", "routine.tick",
+    assert {a["verb"] for a in door.ops("door_ask")} == {"routine.create", "routine.edit", "routine.add_given", "routine.tick",
                                                         "routine.skip", "routine.snooze", "routine.undo"}
 
 
@@ -137,7 +161,7 @@ async def test_creating_and_changing_a_routine_ask_first_with_ids_only_and_repor
     assert [(a["verb"], a["person"], a["owner"], a["target"], a.get("visibility")) for a in asks] == [
         ("routine.create", ALEX, ALEX, mine["id"], "private"), ("routine.create", ALEX, RILEY, kids["id"], "private"),
         ("routine.create", ALEX, ALEX, house["id"], "household"), ("routine.edit", ALEX, ALEX, mine["id"], "private"),
-        ("routine.edit_given", RILEY, RILEY, kids["id"], "private"), ("routine.edit", SAM, ALEX, house["id"], "household")]
+        ("routine.add_given", RILEY, RILEY, kids["id"], "private"), ("routine.edit", SAM, ALEX, house["id"], "household")]
     assert all(set(a) <= {"area", "verb", "person", "target", "owner", "visibility", "stamps"} for a in asks)
     sent = json.dumps(door.calls, default=str) + " ".join(r.getMessage() for r in caplog.records if "ZOE_OS_ACT" in r.getMessage())
     assert not [word for word in WORDS if word.lower() in sent.lower()]
@@ -357,3 +381,146 @@ def test_the_door_sits_in_the_one_writer_and_every_entry_point_takes_its_stamps_
         assert "routine_door" not in (SVC / rel).read_text("utf-8"), rel
     assert tuple(os_shadow.AREAS["routines"].verbs)[:3] == (routine_door.CREATE, routine_door.EDIT, routine_door.DELETE)
     assert set(routine_door.TOLD.values()) <= set(os_shadow.AREAS["routines"].verbs)
+
+
+# ---- "given" survives the creator's erasure, without keeping the creator ---------------------------------------------------------
+def _given(world, routine_id):
+    return world.db.q("SELECT given FROM routines WHERE id = ?", (routine_id,))[0][0]
+
+
+def _holds(world, person) -> list:
+    """Every (table, column) of the four routines tables that still holds ``person`` as a value."""
+    out = []
+    for table in scenarios.TABLES:
+        cols = [r[1] for r in world.db.q(f"PRAGMA table_info({table})")]
+        for col in cols:
+            if world.db.q(f"SELECT 1 FROM {table} WHERE {col} = ? LIMIT 1", (person,)):
+                out.append((table, col))
+    return out
+
+
+async def test_the_stored_given_flag_is_set_at_create_and_an_adult_changing_the_given_routine_is_unaffected(rule_door, world):
+    """``given`` is 1 when someone else made the routine for its subject, 0 when the subject made it (and for a family one the
+    adult made for themself); the routine handed back carries it as a bool. An adult changing the given routine is asked as
+    ``routine.add_given`` and allowed (the kernel's rule only stops a child's change or removal). Control run: ``create_routine`` writing 0 always
+    fails the flag assertions; ``given`` written as ``created_by is not None`` fails the own-routine assertion."""
+    rs = world.rs
+    kids = await rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, visibility="family", steps=("pack the bag",))
+    own = await rs.create_routine(RILEY, "Evening", "bed", steps=("brush teeth",))
+    self_made = await rs.create_routine(RILEY, "Lunch", "lunch", created_by=RILEY)
+    mine = await rs.create_routine(ALEX, "Run", "waking", created_by=ALEX)
+    assert [_given(world, r["id"]) for r in (kids, own, self_made, mine)] == [1, 0, 0, 0]
+    assert [r["given"] for r in (kids, own, self_made, mine)] == [True, False, False, False]
+    await rs.add_step(ALEX, kids["id"], "feed the cat")
+    await rs.add_step(RILEY, own["id"], "feed the cat")
+    asks = _asks(rule_door, 6)
+    assert [(a["verb"], a["person"]) for a in asks[-2:]] == [("routine.add_given", ALEX), ("routine.edit", RILEY)]
+    assert world.db.q("SELECT COUNT(*) FROM routine_steps WHERE text = 'feed the cat'")[0][0] == 2
+
+
+async def _erased_given(world):
+    """A routine an adult made for the child, with the adult then erased by the real member erase (``forget_user``, the routines
+    step of ``MemoryService.delete_user``). Returns the routine."""
+    kids = await world.rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=("pack the bag",))
+    assert _holds(world, ALEX) and _given(world, kids["id"]) == 1
+    await world.rs.forget_user(ALEX)
+    assert _holds(world, ALEX) == []                                     # the erased adult is nowhere ...
+    assert world.db.q("SELECT created_by, user_id, given FROM routines") == [(RILEY, RILEY, 1)]   # ... and "given" stayed
+    return kids
+
+
+async def test_after_the_adult_is_erased_the_child_may_still_ADD_to_the_given_routine(rule_door, world):
+    """Owner decision 2026-11-30 ("add only"): a child may add a step or a one-off line to a routine made for them, before AND
+    after the adult who made it is erased. Asked as ``routine.add_given`` (never ``routine.edit``: the flag survived the erase),
+    allowed, written. Control run: with ``routine_door.add`` returning ``routine.edit_given`` the child is refused ``adults_only``
+    and nothing is written (this fails); with the ``created_by`` test back in ``add`` the ask goes out as ``routine.edit``."""
+    rs = world.rs
+    kids = await _erased_given(world)
+    asked_before = len(rule_door.ops("door_ask"))
+    step = await rs.add_step(RILEY, kids["id"], "feed the cat")
+    one_off = await rs.add_one_off(RILEY, kids["id"], world.today + timedelta(days=1), "take the drill")
+    assert step["text"] == "feed the cat" and one_off["text"] == "take the drill"
+    asks = _asks(rule_door, asked_before + 2)[asked_before:]
+    assert [(a["verb"], a["person"], a["owner"]) for a in asks] == [("routine.add_given", RILEY, RILEY)] * 2
+    assert world.db.q("SELECT COUNT(*) FROM routine_steps WHERE text = 'feed the cat'")[0][0] == 1
+    assert world.db.q("SELECT COUNT(*) FROM routine_day_steps WHERE text = 'take the drill'")[0][0] == 1
+    assert _holds(world, ALEX) == []
+
+
+async def test_after_the_adult_is_erased_the_child_may_not_REMOVE_or_CHANGE_the_given_routines_steps(rule_door, world):
+    """Removing or changing a step of a given routine (and deleting the routine) is adults-only. The store has no such entry point
+    yet (see ``routines_store``: only adds), so this asks the door the way a future one must: ``routine_door.change(EDIT, r)`` /
+    ``change(DELETE, r)`` read the STORED flag, so after the erase they are still ``_given`` and the kernel refuses the child
+    ``adults_only`` (the ask is the only effect: nothing is written). An adult is unaffected. Control run: with ``change`` back on
+    ``created_by not in (None, "", user_id)`` the asks go out as ``routine.edit`` / ``routine.delete``, are allowed, and this
+    fails."""
+    rs = world.rs
+    kids = await _erased_given(world)
+    r = await rs.get_routine(RILEY, kids["id"])
+    assert r["given"] is True and r["created_by"] == RILEY               # the erase left no creator, only the flag
+    before, asked_before = _tables(world), len(rule_door.ops("door_ask"))
+    for verb in (routine_door.EDIT, routine_door.DELETE):
+        with pytest.raises(routine_door.RoutineRefused) as refused:
+            await routine_door.ask(routine_door.change(verb, r), RILEY, kids["id"], owner=RILEY, household=False,
+                                   stamps_at=routine_door.stamps_now())
+        assert refused.value.reason == "adults_only"
+        await routine_door.ask(routine_door.change(verb, r), SAM, kids["id"], owner=RILEY, household=False,
+                               stamps_at=routine_door.stamps_now())   # an adult is unaffected
+    asks = _asks(rule_door, asked_before + 4)[asked_before:]
+    assert [(a["verb"], a["person"]) for a in asks] == [("routine.edit_given", RILEY), ("routine.edit_given", SAM),
+                                                       ("routine.delete_given", RILEY), ("routine.delete_given", SAM)]
+    assert _tables(world) == before
+
+
+async def test_a_routine_the_child_made_for_themself_stays_editable_before_and_after_an_unrelated_member_is_erased(rule_door, world):
+    """The child's own routine is ``given`` 0 and asked as ``routine.edit`` (allowed) before and after another member is erased
+    (the erase rewrite touches only the erased member's id). Control run: with ``given`` written 1 for every routine the
+    child's step is refused ``adults_only`` and this fails."""
+    rs = world.rs
+    own = await rs.create_routine(RILEY, "Evening", "bed", steps=("brush teeth",))
+    await rs.create_routine(RILEY, "Morning", "waking", created_by=SAM)          # an unrelated member's given routine, erased below
+    assert _given(world, own["id"]) == 0
+    await rs.add_step(RILEY, own["id"], "feed the cat")
+    await rs.forget_user(SAM)
+    assert _holds(world, SAM) == [] and _given(world, own["id"]) == 0
+    await rs.add_step(RILEY, own["id"], "pack the bag")
+    await rs.add_one_off(RILEY, own["id"], world.today + timedelta(days=1), "take the drill")
+    edits = [(a["verb"], a["person"]) for a in _asks(rule_door, 5) if a["target"] == own["id"] and a["verb"].startswith("routine.edit")]
+    assert edits == [("routine.edit", RILEY)] * 3
+    assert world.db.q("SELECT COUNT(*) FROM routine_steps WHERE routine_id = ? AND text IN ('feed the cat', 'pack the bag')", (own["id"],))[0][0] == 2
+
+
+def test_the_migration_adds_given_and_backfills_it_from_created_by_without_ever_clearing_it(tmp_path):
+    """0082 on a store as 0081 left it: existing rows get ``given`` = (created_by <> user_id); a row whose creator was ALREADY
+    erased (created_by = user_id) stays 0; a rerun is a no-op and never clears a 1; the downgrade drops the column. Control run:
+    the backfill without ``AND given = 0`` is harmless here, but a backfill that SETS ``given = (created_by <> user_id)`` on the
+    rerun clears the erased-creator row's 1 and fails the rerun leg."""
+    import sqlite3
+
+    import routines_support as support
+
+    path = str(tmp_path / "m.db")
+    mods = (support.migration(), support._load(support.MIGRATION_GIVEN, "mig_0082_t"))
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    engine = sa.create_engine(f"sqlite:///{path}")
+    with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        mods[0].upgrade()
+    db = sqlite3.connect(path)
+    for rid, subject, creator in (("r1", "m-riley", "m-alex"), ("r2", "m-riley", "m-riley")):
+        db.execute("INSERT INTO routines (id, user_id, created_by, name, anchor, created_at, updated_at) VALUES (?, ?, ?, 'n', 'waking', 't', 't')",
+                   (rid, subject, creator))
+    db.commit()
+    for _ in range(2):                                                 # the second pass is the rerun
+        with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+            mods[1].upgrade()
+        assert dict(db.execute("SELECT id, given FROM routines").fetchall()) == {"r1": 1, "r2": 0}
+        db.execute("UPDATE routines SET created_by = user_id")        # the erase rewrite, between passes
+        db.commit()
+    with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+        mods[1].downgrade()
+    assert "given" not in [r[1] for r in db.execute("PRAGMA table_info(routines)").fetchall()]
+    db.close()
+    engine.dispose()

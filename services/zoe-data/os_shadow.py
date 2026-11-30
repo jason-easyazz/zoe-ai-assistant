@@ -1211,7 +1211,7 @@ MESSAGES_FLAG = "ZOE_OS_MESSAGES"        # ``kernel`` = a member asking Zoe to s
 MESSAGE_DOOR_VERBS = ("send.panel", "send.telegram", "send.push", "send.external")
 ROUTINES_FLAG = "ZOE_OS_ROUTINES"        # ``kernel`` = a routine's changes ask first; its ticks are told afterwards (routine_door.py)
 ROUTINE_DOOR_VERBS = ("routine.create", "routine.edit", "routine.delete", "routine.edit_given", "routine.delete_given",
-                      "routine.tick", "routine.skip", "routine.snooze", "routine.undo")
+                      "routine.add_given", "routine.tick", "routine.skip", "routine.snooze", "routine.undo")
 PEOPLE_DOOR_VERBS = ("contact.create", "contact.edit", "contact.delete")
 #: The two ACTION areas (``labs/zoe-os/zoe_os/music_door.py`` / ``home_door.py``; the service doors are ``action_doors``, called
 #: by the one sender of each: ``music_service._ma_response``, ``home_control.send``). Nothing is stored for either. Ids and closed

@@ -24,6 +24,7 @@ import os_shadow
 
 AREA = "routines"
 CREATE, EDIT, DELETE = "routine.create", "routine.edit", "routine.delete"
+ADD_GIVEN = "routine.add_given"
 TOLD = {"done": "routine.tick", "skipped": "routine.skip", "snoozed": "routine.snooze", "pending": "routine.undo"}
 
 
@@ -45,8 +46,16 @@ def stamps_now() -> Optional[dict]:
 
 
 def change(verb: str, routine: dict) -> str:
-    """``verb``, or its ``_given`` form when someone other than its subject set this routine up."""
-    return verb + "_given" if routine.get("created_by") not in (None, "", routine.get("user_id")) else verb
+    """``verb``, or its ``_given`` form when someone other than its subject set this routine up. Read from the STORED ``given`` flag,
+    never from ``created_by``: the member erase replaces an erased creator's id with the subject's, which would drop the rule."""
+    return verb + "_given" if routine.get("given") else verb
+
+
+def add(routine: dict) -> str:
+    """The verb for ADDING a template step or a one-off line: ``routine.edit`` on a routine its subject made, ``routine.add_given``
+    on one set up for them (owner decision 2026-11-30: a child may add to it; changing or removing a step is ``change(EDIT, ...)``,
+    ``routine.edit_given``, which the kernel refuses a child). Same stored ``given`` flag as ``change``."""
+    return ADD_GIVEN if routine.get("given") else EDIT
 
 
 async def ask(verb: str, actor: Any, routine_id: str, *, owner: Any, household: bool,

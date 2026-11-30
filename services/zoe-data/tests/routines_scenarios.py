@@ -40,6 +40,34 @@ _UNDO: list = []
 TABLES = ("routines", "routine_steps", "routine_days", "routine_day_steps")
 #: the loggers whose every record (INFO and up) is part of the record: the store's events and the tier's claims / failures
 LOGGERS = ("routines_store", "routines_tier")
+#: THE ONE DELIBERATE MASK. ``routines.given`` (migration 0082) did not exist on main, so the record of main cannot hold it. It is
+#: left OUT of the record (the column, the INSERT's column and value, and the key of a returned routine) so every other column,
+#: statement and reply is still compared with main's, and is pinned on its own by ``test_routines_kernel_door.py``. Anything but
+#: exactly this column and exactly this INSERT shape is NOT masked, and the INSERT rewrite below fails loudly if the shape moves.
+ADDED_AFTER_MAIN = {"routines": ("given",)}
+_INSERT_NOW = ("INSERT INTO routines (id, user_id, created_by, name, anchor, window_start, window_end, days_rule, visibility, "
+               "prompt_mode, enabled, deleted, created_at, updated_at, given) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)")
+_INSERT_MAIN = _INSERT_NOW.replace(", updated_at, given)", ", updated_at)").replace("?, ?, ?)", "?, ?)")
+
+
+def _as_main(sql: str, params: list) -> tuple:
+    """The statement as main sent it: only the one INSERT that gained ``given`` is rewritten (its last value dropped)."""
+    if sql.startswith("INSERT INTO routines ("):
+        assert sql == _INSERT_NOW, sql
+        return _INSERT_MAIN, params[:-1]
+    if sql.startswith("SELECT id, user_id, created_by, "):          # the routine reads: ``_R_COLS`` gained ``given`` at its end
+        assert ", enabled, created_at, given FROM routines " in sql, sql
+        return sql.replace(", created_at, given FROM routines ", ", created_at FROM routines "), params
+    return sql, params
+
+
+def _unmasked(value):
+    """A returned routine (or a list / dict holding some) without the key ``given``."""
+    if isinstance(value, dict):
+        return {k: _unmasked(v) for k, v in value.items() if not (k == "given" and "created_by" in value)}
+    if isinstance(value, (list, tuple)):
+        return [_unmasked(v) for v in value]
+    return value
 
 
 def _set(obj, name, value) -> None:
@@ -97,7 +125,7 @@ class _Connection:
     def execute(self, sql, params=()):
         from db_pool import _Cursor, _ExecResult
 
-        self.log.append(["sql", " ".join(str(sql).split()), list(params or ())])
+        self.log.append(["sql", *_as_main(" ".join(str(sql).split()), list(params or ()))])
 
         async def _run():
             await asyncio.sleep(0)
@@ -275,6 +303,7 @@ class World:
     def columns(self, table: str) -> list:
         """Every column of ``table`` in schema order, from the store itself."""
         cols = [row[1] for row in self.db.q(f"PRAGMA table_info({table})")]
+        cols = [c for c in cols if c not in ADDED_AFTER_MAIN.get(table, ())]
         if not cols:
             raise RuntimeError(f"routines scenarios: no table {table} in the migrated store")
         return cols
@@ -282,7 +311,7 @@ class World:
     def record(self) -> list:
         text = json.dumps(self.log + [["rows at the end", self._rows()]], default=str, sort_keys=True)
         seen: dict = {}
-        return json.loads(_UUID.sub(lambda m: seen.setdefault(m.group(0), f"<id{len(seen) + 1}>"), text))
+        return _unmasked(json.loads(_UUID.sub(lambda m: seen.setdefault(m.group(0), f"<id{len(seen) + 1}>"), text)))
 
 
 # ── the store ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

@@ -20,7 +20,7 @@ OWNER, ADULT2, KID, KID2, VISITOR, STRANGER = "member-ova", "member-adu", "membe
 PEOPLE = {p.id: p for p in (Person(OWNER, ADULT), Person(ADULT2, ADULT), Person(KID, CHILD, guardians=(OWNER,)),
                             Person(KID2, CHILD, guardians=(OWNER,)), Person(VISITOR, GUEST))}
 ALLOW = R.Decision(True)
-ASKED = (R.CREATE, R.EDIT, R.DELETE, R.EDIT_GIVEN, R.DELETE_GIVEN)
+ASKED = (R.CREATE, R.EDIT, R.DELETE, R.EDIT_GIVEN, R.DELETE_GIVEN, R.ADD_GIVEN)
 OWN = (R.CREATE, R.EDIT, R.DELETE)
 SHIPPED = (R.CHILD_MAY_CHANGE_GIVEN, R.HOUSEHOLD_CHANGE_STRICT)          # read before any test touches them
 ROUTINE = "0f0e0d0c-0b0a-4908-8706-050403020100"
@@ -61,6 +61,18 @@ def test_a_child_ticks_a_routine_set_up_for_them_and_does_not_change_it_and_the_
     monkeypatch.setattr(R, "CHILD_MAY_CHANGE_GIVEN", True)
     for verb in R.GIVEN:
         assert decided(verb, KID, owner=KID) == ALLOW
+
+
+def test_a_child_may_add_to_a_routine_set_up_for_them_and_may_not_change_or_remove_a_step():
+    """Owner decision 2026-11-30 ("add only"): ``routine.add_given`` is allowed for the child, ``routine.edit_given`` and
+    ``routine.delete_given`` are refused ``adults_only``; the switch is not what allows the add, and a child still cannot add to
+    another member's private routine. Control run: with ``ADD_GIVEN`` put into ``GIVEN`` the first assertion fails."""
+    assert R.ADD_GIVEN not in R.GIVEN and SHIPPED == (False, False)
+    assert decided(R.ADD_GIVEN, KID, owner=KID) == ALLOW
+    for verb in (R.EDIT_GIVEN, R.DELETE_GIVEN):
+        assert decided(verb, KID, owner=KID) == refused(door.ADULTS_ONLY)
+    assert decided(R.ADD_GIVEN, KID2, owner=KID) == refused(door.NOT_OWNER)
+    assert decided(R.ADD_GIVEN, ADULT2, owner=KID) == ALLOW and decided(R.ADD_GIVEN, VISITOR, owner=KID) == refused(door.NOT_OWNER)
 
 
 @pytest.mark.parametrize("verb", ASKED)
@@ -116,7 +128,7 @@ def test_someone_not_on_the_roster_is_refused_everything(verb):
     """Control run: with the roster check dropped a stranger ticks the house's routine."""
     assert decided(verb, STRANGER, owner=STRANGER) == refused(door.UNKNOWN_PERSON)
     assert decided(verb, STRANGER, owner=OWNER, visibility="household") == refused(door.UNKNOWN_PERSON)
-    assert len(R.VERBS) == 9 and R.TOLD_VERBS == ("routine.tick", "routine.skip", "routine.snooze", "routine.undo")
+    assert len(R.VERBS) == 10 and R.TOLD_VERBS == ("routine.tick", "routine.skip", "routine.snooze", "routine.undo")
 
 
 def test_the_record_holds_ids_only_and_the_daemon_serves_the_area_with_no_field_for_words(tmp_path):

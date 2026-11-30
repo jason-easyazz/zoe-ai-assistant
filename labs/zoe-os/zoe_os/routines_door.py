@@ -7,8 +7,9 @@ A routine belongs to the member it is FOR (``owner``: production's ``routines.us
 the routine up for its subject: ``routine.edit_given`` / ``routine.delete_given`` are an edit / a delete of a routine whose
 creator is not its subject (the kernel never learns who the creator is).
 
-ASKED FIRST: ``routine.create``, ``routine.edit`` (a template step or a one-off line is an edit), ``routine.delete`` and the
-two ``_given`` forms. TOLD AFTERWARDS: ``routine.tick``, ``routine.skip``, ``routine.snooze``, ``routine.undo``: the person
+ASKED FIRST: ``routine.create``, ``routine.edit`` (changing a step), ``routine.delete``, the two ``_given`` forms and
+``routine.add_given`` (adding a template step or a one-off line to a routine set up for its subject; adding to one's own routine
+is ``routine.edit``). TOLD AFTERWARDS: ``routine.tick``, ``routine.skip``, ``routine.snooze``, ``routine.undo``: the person
 has already done the thing and a spoken walk has nowhere to wait, so production makes the change (after its own rules: a
 medicine line needs its verified subject; a closed day is settled) and tells the kernel; "refuse" below then only means the
 record says OBJECTED.
@@ -22,9 +23,11 @@ record says OBJECTED.
     private     the shared panel                       refuse not_owner                        objected not_owner
     any         not on the roster                      refuse unknown_person                   objected unknown_person
 
-(1) EXCEPT a CHILD editing or deleting a routine someone else set up for them (the ``_given`` verbs): ``adults_only``. This
-    follows the owner's acceptance words (docs/knowledge/routines.md line 10: the child ticks their routine; only a parent
-    changes it), not production's looser code. ONE LINE restores the looser rule: ``CHILD_MAY_CHANGE_GIVEN = True``.
+(1) EXCEPT a CHILD changing or removing a step of, or deleting, a routine someone else set up for them (``routine.edit_given`` /
+    ``routine.delete_given``): ``adults_only``. A child MAY ADD a step or a one-off line to it (``routine.add_given``: owner
+    decision 2026-11-30, "add only"). This follows the owner's acceptance words (docs/knowledge/routines.md line 10: the child
+    ticks their routine; only a parent changes it), not production's looser code. ONE LINE restores the looser rule:
+    ``CHILD_MAY_CHANGE_GIVEN = True``.
 (2) An adult who set a child's routine up does not tick it for them: nothing is ticked that the person did not tick.
 (3) Today's rule, kept. ONE LINE makes it stricter: ``HOUSEHOLD_CHANGE_STRICT = True`` (only its subject or an adult edits or
     deletes a household routine; anyone still creates one).
@@ -37,9 +40,12 @@ from .spine import Decision
 
 CREATE, EDIT, DELETE, EDIT_GIVEN, DELETE_GIVEN = ("routine.create", "routine.edit", "routine.delete", "routine.edit_given",
                                                   "routine.delete_given")
+#: Owner decision 2026-11-30: a child MAY ADD a step or a one-off line to a routine set up for them. ``routine.add_given`` is that
+#: add; it is NOT in ``GIVEN``, so the child's own-routine rule allows it. Changing or removing a step stays ``edit_given``.
+ADD_GIVEN = "routine.add_given"
 TOLD_VERBS = ("routine.tick", "routine.skip", "routine.snooze", "routine.undo")
 GIVEN = (EDIT_GIVEN, DELETE_GIVEN)
-VERBS = (CREATE, EDIT, DELETE, EDIT_GIVEN, DELETE_GIVEN, *TOLD_VERBS)
+VERBS = (CREATE, EDIT, DELETE, EDIT_GIVEN, DELETE_GIVEN, ADD_GIVEN, *TOLD_VERBS)
 #: False = the owner's acceptance words (a child does not change a routine set up for them). True = production's looser rule.
 CHILD_MAY_CHANGE_GIVEN = False
 #: False = today's rule (anyone in the house changes a household routine). True = only its subject or an adult does.
