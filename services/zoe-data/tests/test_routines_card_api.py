@@ -391,3 +391,40 @@ def test_openapi_document_follows_the_flag_when_it_flips_both_ways(monkeypatch):
         on, off = (a, b) if first == "on" else (b, a)
         assert {"/api/routines/today", "/api/routines/steps/act"} <= set(on["paths"])
         assert off == bare
+
+
+def test_openapi_document_is_built_once_per_flag_value_and_then_served_from_cache(monkeypatch):
+    """ROUND 9 (flag-off cost): with the flag off every /openapi.json used to re-run the filter over the whole document. The
+    filtered document is now built once and served as the same object, as FastAPI serves app.openapi_schema; a flip still
+    takes effect, and the variants are separate copies. Control run: put the per-request filtering back (drop the cache) and
+    the filter-count assertion fails."""
+    import fastapi.applications as fa
+
+    bare = FastAPI().openapi()
+    filtered, built = [], []
+    real_filter, real_build = rr._without_routines, fa.get_openapi
+    monkeypatch.setattr(rr, "_without_routines", lambda doc: (filtered.append(1), real_filter(doc))[1])
+    monkeypatch.setattr(fa, "get_openapi", lambda *a, **k: (built.append(1), real_build(*a, **k))[1])
+    app = FastAPI()
+    app.include_router(rr.router)
+    rr.follow_flag_in_openapi(app)
+    client = TestClient(app)
+
+    monkeypatch.setenv("ZOE_ROUTINES", "off")
+    first = app.openapi()
+    assert first == bare and (len(filtered), len(built)) == (1, 1)
+    assert app.openapi() is first and client.get("/openapi.json").json() == first
+    assert (len(filtered), len(built)) == (1, 1)                  # nothing rebuilt, no second filtering pass
+
+    monkeypatch.setenv("ZOE_ROUTINES", "on")
+    on = app.openapi()
+    assert {"/api/routines/today", "/api/routines/steps/act"} <= set(on["paths"])
+    assert app.openapi() is on and len(built) == 2
+    assert on is not first and first == bare                      # the two variants never alias; the off one was not touched
+
+    monkeypatch.setenv("ZOE_ROUTINES", "off")
+    again, n = app.openapi(), len(filtered)
+    assert again == bare and "routines" not in json.dumps(again).lower()
+    assert app.openapi() is again and len(filtered) == n          # served from cache again
+    again["paths"]["/mutated"] = {}                               # a mutation of the served copy cannot reach the app's own
+    assert "/mutated" not in app.openapi_schema["paths"]

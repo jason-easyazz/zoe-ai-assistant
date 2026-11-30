@@ -23,6 +23,7 @@ writer and this module holds no SQL. A kernel refusal of a change (none is made 
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from typing import Optional
 
@@ -134,6 +135,11 @@ def follow_flag_in_openapi(app) -> None:
     equals the document of an app that never mounted it. Call once on the app the router is mounted on."""
     build = app.openapi
     built_under: list = [None]
+    # The filtered document, built once per (flag value, FastAPI document it was made from) and served as that same object after,
+    # as FastAPI serves ``app.openapi_schema``. Like FastAPI's, it is never invalidated by adding routers later (FastAPI builds
+    # once and keeps it); it is dropped only when FastAPI hands back a different document object (the flag flip below resets
+    # it, or someone cleared ``app.openapi_schema``). ``base`` is held so ``is`` cannot be fooled by a reused id.
+    cache: dict = {"base": None, "docs": {}}
 
     def openapi():
         now = rs.enabled()
@@ -141,7 +147,15 @@ def follow_flag_in_openapi(app) -> None:
             app.openapi_schema = None
         built_under[0] = now
         doc = build()
-        return _with_routines(doc) if now else _without_routines(doc)
+        if cache["base"] is not doc:
+            cache["base"], cache["docs"] = doc, {}
+        served = cache["docs"].get(now)
+        if served is None:
+            served = _with_routines(doc) if now else _without_routines(doc)
+            if served is not doc:
+                served = copy.deepcopy(served)       # own copy: a mutation of one variant never reaches the other or the app's
+            cache["docs"][now] = served
+        return served
 
     app.openapi = openapi
 
