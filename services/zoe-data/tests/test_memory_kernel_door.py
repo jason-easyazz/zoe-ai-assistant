@@ -879,6 +879,64 @@ async def test_a_forget_confirmed_during_a_corrections_lookups_does_not_move_the
 
 
 @pytest.mark.asyncio
+async def test_a_forget_confirmed_during_hold_the_facts_row_read_does_not_move_the_stamp_its_ask_carries(door):
+    """Round 8 (#2708), one of the six formerly "known late" paths. ``hold_the_fact.plan`` read the history and the owner's row,
+    and only then did ``_apply_update`` build the member: a forget confirmed during the row read gave the edit a NEWER stamp than
+    the turn's. ``plan`` now takes the member first and hands it to ``_apply_update``. The forget lands inside ``_owner_row`` (the
+    caller's read); the ``memory.correct`` ask carries the stamp from before the read. Control run: ``acting =
+    memory_actor.member(user_id)`` back inside ``_apply_update`` (and its parameter dropped) -> the ask carries the moved-on stamp."""
+    import hold_the_fact
+    import memory_service
+
+    w = scenarios.World()
+    row = await w.said("User has a dentist appointment on Friday for a cracked molar.")
+
+    async def history(_sid):
+        return [("assistant", "You have a dentist appointment on Friday for a cracked molar."), ("user", "Which day is my dentist appointment?")]
+
+    async def owner_row(*_a, **_k):
+        scenarios._PATCH.setitem(os_shadow._forget_marks, ANN, os_shadow._forget_marks[ANN] + 1)       # their forget is confirmed
+        return row
+
+    scenarios._set(hold_the_fact, "_history", history)
+    scenarios._set(hold_the_fact, "_owner_row", owner_row)
+    scenarios._set(memory_service, "get_memory_service", lambda: w.svc)
+    at_entry = os_shadow.erase_stamp(ANN)
+    out = await hold_the_fact.plan("I checked the calendar, it moved to Thursday.", ANN, "sess0001", apply=True)
+    assert out is not None and out.action == "update"
+    assert os_shadow.erase_stamp(ANN) != at_entry                              # the forget landed in between
+    (ask,) = _wait(door, 1, "memory.correct")
+    assert ask["person"] == ANN and ask["stamps"][ANN] == at_entry             # ... and the ask carries the stamp from the entry point
+
+
+@pytest.mark.asyncio
+async def test_a_forget_confirmed_during_a_date_corrections_first_lookup_does_not_move_the_stamp_its_ask_carries(door):
+    """Round 8 (#2708): ``correction_apply.maybe_apply`` awaited the member's opt-out before ``apply_date_correction`` built the
+    member, so a forget confirmed during that read gave the date edit a newer stamp. ``maybe_apply`` now takes it first and hands it
+    down. Control run: ``acting`` not handed on (``apply_date_correction`` builds its own) -> the ask carries the moved-on stamp."""
+    import correction_apply
+    import user_prefs
+
+    scenarios._setenv("ZOE_CORRECTION_APPLY", "1")
+    w = scenarios.World()
+    await w.said("Jordan: 7/8/1991")
+
+    async def opted_out(_user):
+        scenarios._PATCH.setitem(os_shadow._forget_marks, ANN, os_shadow._forget_marks[ANN] + 1)       # their forget is confirmed
+        return False
+
+    scenarios._set(user_prefs, "is_memory_opted_out", opted_out)
+    at_entry = os_shadow.erase_stamp(ANN)
+    res = await correction_apply.maybe_apply("That date is wrong, we put the day before the month here", ANN, "sess0001",
+                                             recent_messages=["Pat Brown has a colleague called Jordan, his birthday is 7/8/1991"],
+                                             svc=w.svc, db=object())
+    assert res is not None and res.kind == "date"
+    assert os_shadow.erase_stamp(ANN) != at_entry
+    (ask,) = _wait(door, 1, "memory.correct")
+    assert ask["person"] == ANN and ask["stamps"][ANN] == at_entry
+
+
+@pytest.mark.asyncio
 async def test_an_approvals_contacts_ask_carries_the_stamps_from_when_the_member_asked(door):
     """Round 13 (#2708): ``review`` took a FRESH snapshot for the contacts ask, but the route awaits before it calls ``review``.
     A forget of the approver confirmed in that gap gave the contacts ask a newer stamp than the memory ask, so the kernel

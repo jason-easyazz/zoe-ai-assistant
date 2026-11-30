@@ -2912,6 +2912,8 @@ async def resolve_skybridge_request(
     context: dict[str, Any] | None = None,
     db: Any | None = None,
     router_decision: Any = UNGATED,
+    acting: "memory_actor.Acting | None" = None,
+    stamps_at: dict | None = None,
 ) -> dict[str, Any]:
     """Resolve a typed or spoken Skybridge request into real card contracts.
 
@@ -2920,7 +2922,15 @@ async def resolve_skybridge_request(
     ``handled: False`` + ``vetoed: True`` BEFORE any auth challenge or side
     effect, so the caller falls through to its brain lane exactly as for an
     unclassified utterance.
+
+    ``stamps_at`` / ``acting``: the request's erase-stamp snapshot and member, taken ONCE here as the first thing this does (before
+    the speculative-turn barrier below, or anything else, is awaited) and handed to every resolver that asks a Zoe OS door (memory,
+    lists, calendar, contacts). A caller that took the request's snapshot earlier hands it in; a resolver never takes its own then.
     """
+    if stamps_at is None:
+        stamps_at = kernel_door.stamps_now("memory", "lists", "calendar", "people")
+    if acting is None:
+        acting = memory_actor.Member(str(user_id or ""), stamps_at)
     intent = classify_skybridge_intent(message, context)
     if intent is None:
         return {
@@ -3038,10 +3048,10 @@ async def resolve_skybridge_request(
         return out
 
     if db is not None:
-        out = _attach_skybridge_context(await _resolve_with_db(intent, user_id, db, context=context))
+        out = _attach_skybridge_context(await _resolve_with_db(intent, user_id, db, context=context, acting=acting, stamps_at=stamps_at))
     else:
         async with get_db_ctx() as ctx_db:
-            out = _attach_skybridge_context(await _resolve_with_db(intent, user_id, ctx_db, context=context))
+            out = _attach_skybridge_context(await _resolve_with_db(intent, user_id, ctx_db, context=context, acting=acting, stamps_at=stamps_at))
     _remember_calendar_read(intent, out)
     return out
 
@@ -3585,19 +3595,22 @@ def _clean_device(value: str) -> str:
     return " ".join(kept).strip()
 
 
-async def _resolve_with_db(intent: SkybridgeIntent, user_id: str, db: Any, *, context: dict[str, Any] | None = None) -> dict[str, Any]:
+async def _resolve_with_db(intent: SkybridgeIntent, user_id: str, db: Any, *, context: dict[str, Any] | None = None,
+                           acting: "memory_actor.Acting | None" = None, stamps_at: dict | None = None) -> dict[str, Any]:
+    # ``acting`` / ``stamps_at``: the request's snapshot, taken by ``resolve_skybridge_request`` before it awaited anything and
+    # handed to every resolver below; a direct call (tests) hands none and each resolver then takes its own, first
     if intent.domain == "clock":
         return _resolve_clock(intent)
     if intent.domain == "calendar":
         try:
             if intent.action == "create_event":
-                return await _resolve_calendar_create(intent, user_id, db)
+                return await _resolve_calendar_create(intent, user_id, db, stamps_at=stamps_at)
             if intent.action == "update_time":
-                return await _resolve_calendar_update_time(intent, user_id, db, context)
+                return await _resolve_calendar_update_time(intent, user_id, db, context, stamps_at=stamps_at)
             if intent.action == "edit_event":
                 return await _resolve_calendar_edit_event(intent, user_id, db, context)
             if intent.action == "delete_event":
-                return await _resolve_calendar_delete_event(intent, user_id, db, context)
+                return await _resolve_calendar_delete_event(intent, user_id, db, context, stamps_at=stamps_at)
         except calendar_service.EventRefused as exc:    # the Zoe OS kernel refused (ZOE_OS_CALENDAR=kernel): final, nothing written
             line = exc.line()
             return {"handled": True, "intent": {"domain": "calendar", "action": intent.action, "status": "refused"},
@@ -3608,22 +3621,22 @@ async def _resolve_with_db(intent: SkybridgeIntent, user_id: str, db: Any, *, co
     if intent.domain == "lists":
         try:
             if intent.action == "add_item":
-                return await _resolve_list_add_item(intent, user_id, db, context)
+                return await _resolve_list_add_item(intent, user_id, db, context, stamps_at=stamps_at)
             if intent.action == "remove_item":
-                return await _resolve_list_remove_item(intent, user_id, db, context)
+                return await _resolve_list_remove_item(intent, user_id, db, context, stamps_at=stamps_at)
             if intent.action == "complete_item":
-                return await _resolve_list_complete_item(intent, user_id, db, context)
+                return await _resolve_list_complete_item(intent, user_id, db, context, stamps_at=stamps_at)
             if intent.action == "rename_item":
-                return await _resolve_list_rename_item(intent, user_id, db, context)
+                return await _resolve_list_rename_item(intent, user_id, db, context, stamps_at=stamps_at)
             if intent.action == "correct_last_item":
-                return await _resolve_list_correct_last(intent, user_id, db, context)
+                return await _resolve_list_correct_last(intent, user_id, db, context, stamps_at=stamps_at)
             if intent.action == "edit_item":
-                return await _resolve_list_edit_item(intent, user_id, db, context)
+                return await _resolve_list_edit_item(intent, user_id, db, context, stamps_at=stamps_at)
             if intent.action == "create_list":
-                return await _resolve_list_create(intent, user_id, db)
+                return await _resolve_list_create(intent, user_id, db, stamps_at=stamps_at)
             if intent.action in ("share_list", "unshare_list"):
-                return await _resolve_list_share(intent, user_id, db, context)
-            return await _resolve_lists(intent, user_id, db)
+                return await _resolve_list_share(intent, user_id, db, context, stamps_at=stamps_at)
+            return await _resolve_lists(intent, user_id, db, stamps_at=stamps_at)
         except ListRefused as exc:      # the Zoe OS kernel refused the change (ZOE_OS_LISTS=kernel): final, nothing was written
             return _list_refused(intent, exc.reason)
     if intent.domain == "people":
@@ -3631,7 +3644,10 @@ async def _resolve_with_db(intent: SkybridgeIntent, user_id: str, db: Any, *, co
             return await _resolve_self_identity(user_id, db, kind=intent.query)
         if intent.action == "remember_fact":
             try:
-                return await _resolve_people_remember_fact(intent, user_id, db)
+                # the contacts resolver reads ``stamps_at is None`` as "the contacts door is off" (main's order, exactly): the request's
+                # snapshot covers every area, so it is handed on only while THIS area's door is on
+                return await _resolve_people_remember_fact(intent, user_id, db, acting=acting,
+                                                           stamps_at=stamps_at if os_shadow.area_on("people") else None)
             except people_service.ContactRefused as exc:    # the Zoe OS kernel refused (ZOE_OS_PEOPLE=kernel): final, nothing written
                 line = exc.line()
                 return {"handled": True, "intent": {"domain": "people", "action": intent.action, "status": "refused"},
@@ -3639,7 +3655,7 @@ async def _resolve_with_db(intent: SkybridgeIntent, user_id: str, db: Any, *, co
         if intent.action == "pending_offers":
             return await _resolve_people_pending_offers(user_id, db)
         if intent.action == "create":
-            return await _resolve_people_create(intent, user_id, db)
+            return await _resolve_people_create(intent, user_id, db, stamps_at=stamps_at)
         return await _resolve_people(intent, user_id, db)
     return {"handled": False, "intent": None, "spoken_summary": "", "cards": []}
 
@@ -3841,7 +3857,7 @@ async def _resolve_people_pending_offers(user_id: str, db: Any) -> dict[str, Any
     }
 
 
-async def _resolve_people_create(intent: SkybridgeIntent, user_id: str, db: Any) -> dict[str, Any]:
+async def _resolve_people_create(intent: SkybridgeIntent, user_id: str, db: Any, *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
     """Create a contact from "add {name} as my {relationship}" — the Add button's
     command, handled deterministically here rather than via the brain fallback.
 
@@ -3862,7 +3878,7 @@ async def _resolve_people_create(intent: SkybridgeIntent, user_id: str, db: Any)
             "cards": [_status_card("Who should I add?", "Say e.g. “add Daniel as my brother”.", status="People")],
         }
     result = await _execute_people_create_direct(
-        Intent("people_create", {"name": name, "relationship": rel or None}), user_id
+        Intent("people_create", {"name": name, "relationship": rel or None}), user_id, stamps_at=stamps_at
     )
     if not result:
         return {
@@ -3931,8 +3947,9 @@ def _auth_required_result(intent: SkybridgeIntent) -> dict[str, Any]:
     }
 
 
-async def _resolve_calendar_create(intent: SkybridgeIntent, user_id: str, db: Any) -> dict[str, Any]:
-    stamps_at = calendar_service.stamps_now()      # the Zoe OS calendar door: stamped before anything is awaited
+async def _resolve_calendar_create(intent: SkybridgeIntent, user_id: str, db: Any, *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
+    if stamps_at is None:      # the request's snapshot when ``resolve_skybridge_request`` handed one in; only a direct call takes one HERE
+        stamps_at = calendar_service.stamps_now()      # the Zoe OS calendar door: stamped before anything is awaited
     if user_id in {"guest", "voice-guest"}:
         return {
             "handled": True,
@@ -4051,8 +4068,10 @@ async def _calendar_refusal(db: Any, user_id: str, event_id: Any, intent: Skybri
                   "cards": [_status_card(f"I can't {verb} that event", line)], "actions": []}
 
 
-async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None) -> dict[str, Any]:
-    stamps_at = calendar_service.stamps_now()      # the Zoe OS calendar door: stamped before the event (and so whose it is) is read
+async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None,
+                                        *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
+    if stamps_at is None:      # the request's snapshot when handed in; only a direct call takes one HERE
+        stamps_at = calendar_service.stamps_now()      # the Zoe OS calendar door: stamped before the event (and so whose it is) is read
     if user_id in {"guest", "voice-guest"}:
         return {
             "handled": True,
@@ -4194,8 +4213,10 @@ async def _resolve_calendar_edit_event(intent: SkybridgeIntent, user_id: str, db
     }
 
 
-async def _resolve_calendar_delete_event(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None) -> dict[str, Any]:
-    stamps_at = calendar_service.stamps_now()      # the Zoe OS calendar door: stamped before the event (and so whose it is) is read
+async def _resolve_calendar_delete_event(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None,
+                                         *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
+    if stamps_at is None:      # the request's snapshot when handed in; only a direct call takes one HERE
+        stamps_at = calendar_service.stamps_now()      # the Zoe OS calendar door: stamped before the event (and so whose it is) is read
     if user_id in {"guest", "voice-guest"}:
         return {
             "handled": True,
@@ -4346,7 +4367,8 @@ async def _resolve_weather(intent: SkybridgeIntent, user_id: str, db: Any) -> di
     }
 
 
-async def _resolve_lists(intent: SkybridgeIntent, user_id: str, db: Any, *, ensure_defaults: bool = True) -> dict[str, Any]:
+async def _resolve_lists(intent: SkybridgeIntent, user_id: str, db: Any, *, ensure_defaults: bool = True,
+                         stamps_at: Optional[dict] = None) -> dict[str, Any]:
     if user_id in {"guest", "voice-guest"}:
         card = card_service.build_shopping_list_card(
             {
@@ -4365,7 +4387,7 @@ async def _resolve_lists(intent: SkybridgeIntent, user_id: str, db: Any, *, ensu
         }
 
     if ensure_defaults:      # a correction's reply re-reads only: it must never create the default lists as a side effect
-        await _ensure_default_lists(user_id, db)
+        await _ensure_default_lists(user_id, db, stamps_at=stamps_at)
     lists = await _fetch_list_catalog(user_id, db)
     list_ids = [list_row["id"] for list_row in lists]
     items_by_list: dict[Any, list[dict[str, Any]]] = {list_id: [] for list_id in list_ids}
@@ -4595,8 +4617,9 @@ def _join_names(names: list[str]) -> str:
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
-async def _resolve_list_create(intent: SkybridgeIntent, user_id: str, db: Any) -> dict[str, Any]:
-    stamps_at = stamps_now()
+async def _resolve_list_create(intent: SkybridgeIntent, user_id: str, db: Any, *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
+    if stamps_at is None:      # the request's snapshot when handed in; only a direct call takes one HERE
+        stamps_at = stamps_now()
     if not intent.list_name:
         return {
             "handled": True,
@@ -4652,7 +4675,7 @@ async def _resolve_list_create(intent: SkybridgeIntent, user_id: str, db: Any) -
         from list_service import note_focus_list
 
         note_focus_list(user_id, list_id)       # "share it" in the next breath means THIS list
-    result = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db)
+    result = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db, stamps_at=stamps_at)
     result["intent"] = {"domain": "lists", "action": "create_list", "list_type": list_type, "list_name": intent.list_name,
                         "list_id": list_id}
     name = intent.list_name
@@ -4682,7 +4705,8 @@ async def _notify_lists_changed(action: str, list_id: str) -> None:
         logger.debug("lists UI notify skipped: %s", exc)
 
 
-async def _resolve_list_share(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None) -> dict[str, Any]:
+async def _resolve_list_share(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None,
+                              *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
     """"share it to the house" / "make it private": flips ONE list's visibility for its OWNER (``list_sharing``). "It" is the list in
     play: the one on screen (the card's id), else the one this member just created or added to. With no such list the words are not
     ours to answer (``handled`` False), so "share it" about anything else reaches the brain untouched."""
@@ -4732,8 +4756,10 @@ async def _resolve_list_share(intent: SkybridgeIntent, user_id: str, db: Any, co
     }
 
 
-async def _find_or_create_list(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None) -> tuple[str, str] | None:
-    stamps_at = stamps_now()
+async def _find_or_create_list(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None,
+                               *, stamps_at: Optional[dict] = None) -> tuple[str, str] | None:
+    if stamps_at is None:      # the request's snapshot when handed in; only a direct call takes one HERE
+        stamps_at = stamps_now()
     hinted_id, hinted_type = _context_list_hint(context)
     list_type = intent.list_type or hinted_type or "shopping"
     if hinted_id:
@@ -4881,7 +4907,8 @@ async def _list_name_of(db: Any, list_id: str) -> str:
     return str(dict(rows[0]).get("name") or "") if rows else ""
 
 
-async def _resolve_list_add_item(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None) -> dict[str, Any]:
+async def _resolve_list_add_item(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None,
+                                 *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
     if user_id in {"guest", "voice-guest"}:
         return {
             "handled": True,
@@ -4898,8 +4925,8 @@ async def _resolve_list_add_item(intent: SkybridgeIntent, user_id: str, db: Any,
             "cards": [_status_card("What should I add?", "Say the item and the list, for example: add bread to the shopping list.")],
             "actions": [],
         }
-    await _ensure_default_lists(user_id, db)
-    list_target = await _find_or_create_list(intent, user_id, db, context)
+    await _ensure_default_lists(user_id, db, stamps_at=stamps_at)
+    list_target = await _find_or_create_list(intent, user_id, db, context, stamps_at=stamps_at)
     if not list_target:
         return {
             "handled": True,
@@ -4915,7 +4942,7 @@ async def _resolve_list_add_item(intent: SkybridgeIntent, user_id: str, db: Any,
     # list_name IS the resolved row's name here; handed on as landed_name too, so the shadow is told the list the items land on
     added, already, new_ids, item_id = await _add_spoken_items(db, user_id, list_id, list_type, list_name, intent.item_text,
                                                                landed_name=list_name)
-    refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type), user_id, db)
+    refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type), user_id, db, stamps_at=stamps_at)
     card_content = refreshed.get("cards", [{}])[0].get("content", {}) if refreshed.get("cards") else {}
     items = card_content.get("items")
     if isinstance(items, list):
@@ -5037,7 +5064,8 @@ async def _find_list_for_remove(intent: SkybridgeIntent, user_id: str, db: Any, 
     return None
 
 
-async def _resolve_list_remove_item(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None) -> dict[str, Any]:
+async def _resolve_list_remove_item(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None,
+                                    *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
     if user_id in {"guest", "voice-guest"}:
         return {
             "handled": True,
@@ -5054,7 +5082,7 @@ async def _resolve_list_remove_item(intent: SkybridgeIntent, user_id: str, db: A
             "cards": [_status_card("What should I remove?", "Say the item and the list, for example: take milk off the shopping list.")],
             "actions": [],
         }
-    await _ensure_default_lists(user_id, db)
+    await _ensure_default_lists(user_id, db, stamps_at=stamps_at)
     list_target = await _find_list_for_remove(intent, user_id, db, context, with_name=True)
     if not list_target:
         return {
@@ -5077,7 +5105,7 @@ async def _resolve_list_remove_item(intent: SkybridgeIntent, user_id: str, db: A
     matches = _match_list_items_by_text(items, intent.item_text)
     if len(matches) != 1:
         # Ambiguity rule: never delete the wrong item. Ask for clarification.
-        refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db)
+        refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db, stamps_at=stamps_at)
         if not matches:
             body = f"I could not find \"{intent.item_text}\" on that list. Say the exact item to remove."
             spoken = f"I could not find {intent.item_text} on that list."
@@ -5096,7 +5124,7 @@ async def _resolve_list_remove_item(intent: SkybridgeIntent, user_id: str, db: A
     item_id = str(target_item.get("id") or "")
     remove_result = await remove_item_record(db, user_id=user_id, item_id=item_id, list_id=list_id, raw_asyncpg=True)
     if _affected_rows(remove_result) == 0:
-        refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db)
+        refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db, stamps_at=stamps_at)
         refreshed["intent"] = {"domain": "lists", "action": "remove_item", "list_type": list_type}
         refreshed["spoken_summary"] = "I could not remove that item."
         refreshed["cards"] = [_status_card("I could not remove that item", "The list item is no longer available. Show your lists again to confirm.")] + list(refreshed.get("cards") or [])
@@ -5106,7 +5134,7 @@ async def _resolve_list_remove_item(intent: SkybridgeIntent, user_id: str, db: A
     from list_service import normalize_item_text
 
     item_text = normalize_item_text(str(target_item.get("text") or intent.item_text))
-    refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db)
+    refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db, stamps_at=stamps_at)
     _audit_list_item("remove", user_id, list_id, item_id)
     await note_item_left(db, user_id, source="skybridge", list_id=list_id, item_id=item_id,
                          list_type=list_type, list_name=resolved_name or intent.list_name, item=item_text)
@@ -5124,6 +5152,7 @@ def _not_a_list_command() -> dict[str, Any]:
 
 async def _rename_and_answer(
     intent: SkybridgeIntent, user_id: str, db: Any, *, list_id: str, list_type: str, old_text: str, new_text: str, item_id: str = "",
+    stamps_at: Optional[dict] = None,
 ) -> dict[str, Any]:
     """The one write+reply for both correction paths: ``list_service.rename_item_on_list`` (per-list lock, one transaction,
     receipt after commit), then the authoritative re-read card like add/remove."""
@@ -5135,7 +5164,7 @@ async def _rename_and_answer(
         await _maybe_commit(db)
         _audit_list_item("rename" if status == "renamed" else "rename_merge", user_id, list_id, str(result.get("item_id") or ""))
     refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name),
-                                     user_id, db, ensure_defaults=False)
+                                     user_id, db, ensure_defaults=False, stamps_at=stamps_at)
     where = f"the {intent.list_name} list" if intent.list_name else f"the {list_type} list"
     spoken = rename_reply(result, where)
     refreshed["intent"] = {"domain": "lists", "action": "rename_item", "list_type": list_type, "status": status,
@@ -5151,7 +5180,8 @@ async def _rename_and_answer(
     return refreshed
 
 
-async def _resolve_list_rename_item(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None) -> dict[str, Any]:
+async def _resolve_list_rename_item(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None,
+                                    *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
     """"change X to Y [on the <list>]": rename one item on an EXISTING list (never creates one). The old item is matched by
     ``item_key``; missing = said so, nothing touched; the new text already there = the old row is retired instead."""
     if user_id in {"guest", "voice-guest"}:
@@ -5173,10 +5203,11 @@ async def _resolve_list_rename_item(intent: SkybridgeIntent, user_id: str, db: A
         }
     list_id, list_type = list_target
     return await _rename_and_answer(intent, user_id, db, list_id=list_id, list_type=list_type,
-                                    old_text=intent.item_text, new_text=intent.target_text)
+                                    old_text=intent.item_text, new_text=intent.target_text, stamps_at=stamps_at)
 
 
-async def _resolve_list_correct_last(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None) -> dict[str, Any]:
+async def _resolve_list_correct_last(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None,
+                                     *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
     """"no, X" / "I meant X" / "spell it X" within the correction window of an add: fix the row this speaker just added."""
     from list_service import looks_like_correction_of, recent_add
 
@@ -5193,10 +5224,12 @@ async def _resolve_list_correct_last(intent: SkybridgeIntent, user_id: str, db: 
     list_rows = await db.fetch("SELECT list_type FROM lists WHERE id = $1 AND deleted = 0", list_id)
     list_type = str(dict(list_rows[0]).get("list_type") or "shopping") if list_rows else "shopping"
     return await _rename_and_answer(intent, user_id, db, list_id=list_id, list_type=list_type,
-                                    old_text=str(current.get("text") or ""), new_text=intent.item_text, item_id=item_id)
+                                    old_text=str(current.get("text") or ""), new_text=intent.item_text, item_id=item_id,
+                                    stamps_at=stamps_at)
 
 
-async def _resolve_list_complete_item(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None) -> dict[str, Any]:
+async def _resolve_list_complete_item(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None,
+                                      *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
     """Tick an item off (or restore it) — the core list gesture. Mutate, then
     authoritative re-read → refreshed card, mirroring the add/remove loop."""
     if user_id in {"guest", "voice-guest"}:
@@ -5215,7 +5248,7 @@ async def _resolve_list_complete_item(intent: SkybridgeIntent, user_id: str, db:
             "cards": [_status_card("Which item?", "Say the item, for example: check off milk on the shopping list.")],
             "actions": [],
         }
-    await _ensure_default_lists(user_id, db)
+    await _ensure_default_lists(user_id, db, stamps_at=stamps_at)
     list_target = await _find_list_for_remove(intent, user_id, db, context)
     if not list_target:
         return {
@@ -5238,7 +5271,7 @@ async def _resolve_list_complete_item(intent: SkybridgeIntent, user_id: str, db:
     matches = _match_list_items_by_text(items, intent.item_text)
     if len(matches) != 1:
         # Ambiguity rule: never tick the wrong item. Ask instead of guessing.
-        refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db)
+        refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db, stamps_at=stamps_at)
         if not matches:
             body = f"I could not find \"{intent.item_text}\" on that list. Say the exact item."
             spoken = f"I could not find {intent.item_text} on that list."
@@ -5262,7 +5295,7 @@ async def _resolve_list_complete_item(intent: SkybridgeIntent, user_id: str, db:
     completed_val = 1 if desired else 0
     update_result = await set_item_checked(db, user_id=user_id, item_id=item_id, list_id=list_id, completed=completed_val, raw_asyncpg=True)
     if _affected_rows(update_result) == 0:
-        refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db)
+        refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db, stamps_at=stamps_at)
         refreshed["intent"] = {"domain": "lists", "action": "complete_item", "list_type": list_type}
         refreshed["spoken_summary"] = "I could not update that item."
         refreshed["cards"] = [_status_card("I could not update that item", "The list item is no longer available. Show your lists again to confirm.")] + list(refreshed.get("cards") or [])
@@ -5270,7 +5303,7 @@ async def _resolve_list_complete_item(intent: SkybridgeIntent, user_id: str, db:
         return refreshed
     await _maybe_commit(db)
     item_text = str(target_item.get("text") or intent.item_text)
-    refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db)
+    refreshed = await _resolve_lists(SkybridgeIntent(domain="lists", action="show", list_type=list_type, list_name=intent.list_name), user_id, db, stamps_at=stamps_at)
     _audit_list_item("complete" if desired else "restore", user_id, list_id, item_id)
     refreshed["intent"] = {"domain": "lists", "action": "complete_item", "list_type": list_type, "item_id": item_id, "completed": desired}
     refreshed["spoken_summary"] = (
@@ -5281,7 +5314,8 @@ async def _resolve_list_complete_item(intent: SkybridgeIntent, user_id: str, db:
     return refreshed
 
 
-async def _resolve_list_edit_item(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None) -> dict[str, Any]:
+async def _resolve_list_edit_item(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None,
+                                  *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
     """Open the existing shopping item editor card for the tapped/named item (read, not a mutation)."""
     if user_id in {"guest", "voice-guest"}:
         return {
@@ -5291,7 +5325,7 @@ async def _resolve_list_edit_item(intent: SkybridgeIntent, user_id: str, db: Any
             "cards": [_status_card("Sign in to change lists", "Zoe needs to know who is speaking before editing list items.")],
             "actions": [],
         }
-    await _ensure_default_lists(user_id, db)
+    await _ensure_default_lists(user_id, db, stamps_at=stamps_at)
     list_target = await _find_list_for_remove(intent, user_id, db, context)
     if not list_target:
         return {
@@ -5622,9 +5656,12 @@ def _append_note(existing: str | None, addition: str) -> str:
     return f"{existing_text} {sentence}".strip()
 
 
-async def _resolve_people_remember_fact(intent: SkybridgeIntent, user_id: str, db: Any) -> dict[str, Any]:
-    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before the contact is read
-    acting = memory_actor.member(user_id)        # the member's memory snapshot, taken with it: the fact below is saved after the contact lookups
+async def _resolve_people_remember_fact(intent: SkybridgeIntent, user_id: str, db: Any, *, acting: "Optional[memory_actor.Acting]" = None,
+                                        stamps_at: Optional[dict] = None) -> dict[str, Any]:
+    if stamps_at is None:      # the request's snapshot when ``resolve_skybridge_request`` handed one in; only a direct call takes one HERE
+        stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before the contact is read
+    if acting is None:
+        acting = memory_actor.member(user_id)        # the member's memory snapshot, taken with it: the fact below is saved after the contact lookups
     if user_id in {"guest", "voice-guest"}:
         return {
             "handled": True,

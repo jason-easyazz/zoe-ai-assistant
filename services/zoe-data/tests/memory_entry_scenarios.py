@@ -247,10 +247,12 @@ async def _day_review_owner_fact(w):
 
 async def _hold_the_fact_update(w):
     import hold_the_fact
+    import memory_actor
 
     row = await w.said("User's dentist appointment is on Tuesday.")
     held, pushed = hold_the_fact.contradiction("on Tuesday", "on Thursday")
-    await _entry(w, hold_the_fact._apply_update(ANN, "sess0001", row, held, pushed, "no, it is on Thursday"))
+    await _entry(w, hold_the_fact._apply_update(ANN, "sess0001", row, held, pushed, "no, it is on Thursday",
+                                                acting=memory_actor.member(ANN)))      # ``plan`` hands it down, taken before it read anything
 
 
 async def _value_correction(w):

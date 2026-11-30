@@ -40,6 +40,14 @@ builds the cross-module call graph (`tests/actor_reach.py`) and fails on any suc
 `test_a_forget_confirmed_during_a_corrections_lookups_leaves_the_real_kernel_nothing_of_the_member` (`test_os_shadow_contract.py`,
 the real daemon) and its stand-in twin in `test_memory_kernel_door.py` pin the behaviour.
 
+**"First" means before ANY await, a barrier, a lock or a lookup included.** A snapshot taken after the entry point awaited
+(the speculative-turn barrier in `skybridge_service.resolve_skybridge_request`, a connection, an opt-out read, a member lock) is
+as late as one a helper takes: the entry point takes it, then waits. A function that takes a snapshot is therefore also never
+reached from a caller that awaited before calling it without handing one down.
+`tests/test_memory_one_writer.py::test_a_snapshot_is_never_taken_after_the_request_waited` reads both off the same call graph
+(`late_snapshot_faults`: an `await` / `async with` / `async for` before the snapshot, in the taker or in a caller on the way to
+it) and fails on any pair outside its written-reason allowlist; `LATE_MEMBER_KNOWN` is empty.
+
 **The panel.** A voice-verified panel session is one per panel, in process memory, holding the member's id
 (`voice_session.py`). While it is open the turn's user IS that member, so they ask as themself. With it closed, or a voice
 that is not verified, the turn's user is `guest`: the door asks as the panel (nobody identified), the kernel refuses, and the

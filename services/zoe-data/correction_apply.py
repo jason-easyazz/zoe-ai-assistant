@@ -196,9 +196,10 @@ async def _fix_structured_date(db, user_id: str, old_mem_id: str, new_mem_id: st
 
 async def apply_date_correction(
     text: str, user_id: str, recent_messages: list[str], *, svc=None, db=None,
-    session_id: Optional[str] = None,
+    session_id: Optional[str] = None, acting: "Optional[memory_actor.Acting]" = None,
 ) -> Optional[CorrectionResult]:
-    acting = memory_actor.member(user_id)
+    if acting is None:      # ``maybe_apply`` hands in the member it took before it awaited anything; only a direct call builds one HERE
+        acting = memory_actor.member(user_id)
     from date_locale import find_numeric_dates, misread_pattern, render_date
 
     if not is_date_correction(text):
@@ -471,12 +472,15 @@ def _pet_evidence(user_id: str, text: str):
 
 async def apply_pet_correction(
     text: str, user_id: str, *, svc=None, db=None, session_id: Optional[str] = None,
+    acting: "Optional[memory_actor.Acting]" = None, stamps_at: Optional[dict] = None,
 ) -> Optional[CorrectionResult]:
-    acting = memory_actor.member(user_id)
+    if acting is None:      # ``maybe_apply`` hands in the member and the contacts snapshot it took before it awaited anything
+        acting = memory_actor.member(user_id)
     stmt = pet_statement(text)
     if not stmt:
         return None
-    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before the contacts are read
+    if stamps_at is None:
+        stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before the contacts are read
     name, kind = stmt
     if svc is None:
         from memory_service import get_memory_service
@@ -1136,7 +1140,12 @@ async def maybe_apply(
 ) -> Optional[CorrectionResult]:
     """Apply a spoken/typed correction to the stored record, or None (the brain answers).
 
-    Never raises: any failure is logged and the turn goes on to the brain."""
+    Never raises: any failure is logged and the turn goes on to the brain.
+
+    The member and the contacts snapshot are taken HERE, before anything is awaited (the opt-out read, the connection, the recent
+    messages), and handed to whichever correction runs: a forget confirmed during those waits is then ordered before this change."""
+    acting = memory_actor.member(user_id)
+    stamps_at = people_service.stamps_now()
     if not enabled() or _is_unidentified(user_id):
         return None
     if not is_correction_turn(text):
@@ -1158,10 +1167,10 @@ async def maybe_apply(
             if recent_messages is None:
                 recent_messages = await _recent_user_messages(user_id, session_id, text)
             res = await apply_date_correction(text, user_id, recent_messages, svc=svc, db=db,
-                                              session_id=session_id)
+                                              session_id=session_id, acting=acting)
             if res:
                 return res
-        return await apply_pet_correction(text, user_id, svc=svc, db=db, session_id=session_id)
+        return await apply_pet_correction(text, user_id, svc=svc, db=db, session_id=session_id, acting=acting, stamps_at=stamps_at)
     except Exception as exc:  # noqa: BLE001 — a correction never breaks the turn
         logger.warning("correction_apply failed user=%s: %s", user_id, type(exc).__name__)
         return None

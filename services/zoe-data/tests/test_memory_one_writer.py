@@ -728,13 +728,12 @@ def _member_built_first(fn) -> bool:
     """Does this entry point build the acting member before anything is awaited? ``acting = memory_actor.member(...)``, or
     ``memory_actor.Member(id, stamps)`` over stamps ``kernel_door.stamps_now(..., "memory")`` took before the first await."""
     first = _first_await(fn)
-    stamped = set()
-    for node in ast.walk(fn):
-        if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
-            continue
+    assigns = [n for n in ast.walk(fn) if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)]
+    # every snapshot first (``ast.walk`` is breadth-first: one taken inside ``if stamps_at is None:`` is met after the member built from it)
+    stamped = {n.targets[0].id for n in assigns if ast.unparse(n.value).startswith("kernel_door.stamps_now(")
+               and "'memory'" in ast.unparse(n.value) and n.lineno < first}
+    for node in assigns:
         text = ast.unparse(node.value)
-        if text.startswith("kernel_door.stamps_now(") and "'memory'" in text and node.lineno < first:
-            stamped.add(node.targets[0].id)
         if node.targets[0].id != "acting":
             continue
         if text.startswith("memory_actor.member(") and node.lineno < first:
@@ -754,14 +753,36 @@ def _waiting_callers(tree, fn, seen=frozenset()) -> list:
     for c, call in _callers(tree, fn.name):
         if c is fn or c.name in seen:
             continue
-        if "acting" in {a.arg for a in fn.args.args + fn.args.kwonlyargs} \
-                and any(k.arg == "acting" and ast.unparse(k.value) == "acting" for k in call.keywords):
+        params = {a.arg for a in fn.args.args + fn.args.kwonlyargs}
+        if "acting" in params and any(k.arg == "acting" and ast.unparse(k.value) == "acting" for k in call.keywords):
             out += _member_late(tree, c, seen | {fn.name})
+        elif "stamps_at" in params and any(k.arg == "stamps_at" and ast.unparse(k.value) == "stamps_at" for k in call.keywords):
+            # round 8 (#2708): the member is built from the snapshot the caller HANDS IN (``Member(id, stamps_at)``): in time when
+            # the caller took that snapshot before it first waited
+            out += _stamps_late(tree, c, seen | {fn.name})
         elif _waits_before(c, call):
             out.append(f"{c.name} waits before calling {fn.name}")
         else:
             out += _waiting_callers(tree, c, seen | {fn.name})
     return out
+
+
+def _stamps_taken_first(fn) -> bool:
+    """Does ``fn`` take the memory snapshot (``stamps_at = kernel_door.stamps_now(..., 'memory', ...)``, possibly only when none was
+    handed in) before anything is awaited?"""
+    first = _first_await(fn)
+    return any(isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "stamps_at"
+               and ast.unparse(n.value).startswith("kernel_door.stamps_now(") and "'memory'" in ast.unparse(n.value) and n.lineno < first
+               for n in ast.walk(fn))
+
+
+def _stamps_late(tree, fn, seen=frozenset()) -> list:
+    """Why the ``stamps_at`` ``fn`` hands on may be late: it does not take it before its first wait; ``[]`` when in time. The function
+    that takes it first IS the entry point of the request (a tool handler, whose request is the call it was handed): what calls
+    it from another function is judged by ``late_snapshot_faults`` (the call graph over every module), not here."""
+    if not _stamps_taken_first(fn):
+        return [f"{fn.name} does not take the snapshot before it first waits"]
+    return []
 
 
 def _member_late(tree, fn, seen=frozenset()) -> list:
@@ -830,21 +851,14 @@ def acting_faults(source: str, rel: str) -> list:
     return faults
 
 
-#: round 4: member sites whose member is taken after a CALLER in the module waited (the caller-chain rule, ``_member_late``),
-#: found when the rule was added and NOT changed by #2706 (which fixed the curator's own lock wait in add / edit / forget):
-#: each is reported for its own fix. EXACT fault, reason included: a new late site, or a new waiting caller of a listed one,
-#: is a different fault and fails; a listed one that is fixed fails too until it is taken off.
-LATE_MEMBER_KNOWN = [
-    ('correction_apply.py', 'apply_date_correction', 'review', 'the member is taken after a wait: maybe_apply waits before calling apply_date_correction'),
-    ('correction_apply.py', 'apply_pet_correction', 'review', 'the member is taken after a wait: maybe_apply waits before calling apply_pet_correction'),
-    ('correction_apply.py', 'apply_pet_correction', 'ingest', 'the member is taken after a wait: maybe_apply waits before calling apply_pet_correction'),
-    ('hold_the_fact.py', '_apply_update', 'review', 'the member is taken after a wait: _confirm waits before calling _update; plan waits before calling _update'),
-    ('mcp_server.py', '_execute_tool', 'ingest', 'the member is taken after a wait: handle_tool waits before calling _execute_tool'),
-    ('mcp_server.py', '_execute_tool', 'review', 'the member is taken after a wait: handle_tool waits before calling _execute_tool'),
-    ('mcp_server.py', '_execute_tool', 'review', 'the member is taken after a wait: handle_tool waits before calling _execute_tool'),
-    ('memory_curation.py', '_add_locked', 'ingest', 'the member is taken after a wait: by_voice waits before calling add'),
-    ('zoe_agent.py', '_mempalace_add', 'ingest', 'the member is taken after a wait: _voice_capability_shortcut waits before calling _dispatch_tool; run_zoe_agent waits before calling _chat_capability_shortcut; run_zoe_agent waits before calling _dispatch_tool; run_zoe_agent_streaming waits before calling _chat_capability_shortcut; run_zoe_agent_streaming waits before calling _dispatch_tool'),
-]
+#: round 4: member sites whose member is taken after a CALLER in the module waited (the caller-chain rule, ``_member_late``).
+#: EXACT fault, reason included: a new late site, or a new waiting caller, is a different fault and fails; a listed one that is
+#: fixed fails too until it is taken off.
+#: Round 8 (#2708): EMPTY. Each former entry now takes its member / snapshot at its entry point and hands it down:
+#: ``correction_apply.maybe_apply`` (-> ``apply_date_correction`` / ``apply_pet_correction``), ``hold_the_fact.plan`` (-> ``_apply_update``),
+#: ``mcp_server.handle_tool`` (-> ``_execute_tool``), ``memory_curation.by_voice`` (-> ``add`` -> ``_add_locked``) and
+#: ``zoe_agent._dispatch_tool`` (-> ``_mempalace_add``). A new late member site fails here again.
+LATE_MEMBER_KNOWN: list = []
 
 
 def test_every_call_site_says_who_is_acting_and_a_member_is_built_before_anything_is_awaited():
@@ -1118,15 +1132,16 @@ NESTED_STAMP_ALLOWED: dict = {
         "execute_intent calls provenance_answers.handle only with allow_writes=False (the portrait reveal): handle then never reaches fix",
     (("intent_router.py", "execute_intent"), ("provenance_answers.py", "forget_it")):
         "execute_intent calls provenance_answers.handle only with allow_writes=False (the portrait reveal): handle then never reaches forget_it",
-    (("intent_router.py", "execute_intent"), ("mcp_server.py", "_execute_tool")):
+    (("intent_router.py", "execute_intent"), ("mcp_server.py", "handle_tool")):
         "the in-process tool intents (journal prompts / streak, transaction create / summary) reach no door and no member memory write: "
-        "the snapshot _execute_tool takes for them is never asked with",
+        "the snapshot handle_tool takes for them (and hands to _execute_tool) is never asked with",
 }
 
 
 def _is_primitive(key) -> bool:
     """The functions that ARE the snapshot (``memory_actor.member``, every area's ``stamps_now`` wrapper): not a place one is taken."""
-    return key[1].rsplit(".", 1)[-1] == "stamps_now" or key == ("memory_actor.py", "member")
+    return key[1].rsplit(".", 1)[-1] == "stamps_now" or key == ("memory_actor.py", "member") \
+        or key in (("kernel_door.py", "note_actor"), ("kernel_door.py", "rebind_actor"))      # the music / home doors' own recorder of who acts
 
 
 def _is_snapshot_call(n) -> bool:
@@ -1168,8 +1183,9 @@ def _param_names(fn) -> set:
     return {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs}
 
 
-def _calls_of(code, caller, callee) -> list:
-    """The calls in ``caller``'s body that resolve to ``callee`` (``None`` entries: it is named but not called, e.g. handed on)."""
+def _refs_of(code, caller, callee) -> tuple:
+    """``(calls, uncalled)``: the calls in ``caller``'s body that resolve to ``callee``, and the nodes that name it without calling
+    it (handed on as a callback)."""
     m = code._module(caller)
     cls = caller[1].split(".")[0] if "." in caller[1] else None
     calls, called = [], set()
@@ -1185,6 +1201,12 @@ def _calls_of(code, caller, callee) -> list:
             called.add(id(f))
     uncalled = [n for n in ast.walk(code.fn(caller)) if isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in called
                 and code.resolve(m, n) == callee]
+    return calls, uncalled
+
+
+def _calls_of(code, caller, callee) -> list:
+    """The calls in ``caller``'s body that resolve to ``callee`` (``None`` entries: it is named but not called, e.g. handed on)."""
+    calls, uncalled = _refs_of(code, caller, callee)
     return calls + [None] * len(uncalled)
 
 
@@ -1214,6 +1236,48 @@ def nested_stamp_faults(code) -> dict:
                         faults[(caller, nxt)] = "directly" if not via else "through " + " -> ".join(f"{m}:{f}" for m, f in via)
                 elif nxt not in holders:
                     todo.append((nxt, (*via, nxt)))
+    return faults
+
+
+def late_snapshot_faults(code) -> dict:
+    """``{(where, taker): why}``: a snapshot taken AFTER the request could have waited (round 8, #2708: a forget confirmed during
+    that wait is then stamped before the ask, so the kernel records a change for a member it had just forgotten). Two shapes, both
+    read with ``_waits_before`` (an ``await`` / ``async with`` / ``async for`` before it, an awaited barrier, lock or lookup alike):
+
+    * ``(taker, taker)``: a function that takes a snapshot has waited before taking it, on some path;
+    * ``(caller, taker)``: a function that takes a snapshot is reached from a caller (directly, or through relays that hold none)
+      that waited before the call and handed none down (``acting=`` / ``stamps_at=`` for a parameter of the callee). A caller that
+      HANDS one down is judged where it takes its own.
+    A caller that takes its own, or holds one by parameter, ends the chain: the nested-snapshot rule covers what it calls."""
+    fns = {k: code.fn(k) for k in code.edges}
+    takes = {k for k, fn in fns.items() if not _is_primitive(k) and _takes_a_snapshot(fn)}
+    back: dict = {}
+    for src, dsts in code.edges.items():
+        for d in dsts:
+            back.setdefault(d, set()).add(src)
+    faults: dict = {}
+    for taker in sorted(takes):
+        if any(_is_snapshot_call(n) and _waits_before(fns[taker], n) for n in ast.walk(fns[taker])):
+            faults[(taker, taker)] = "waits before it takes its snapshot"
+        seen, todo = {taker}, [(taker, ())]
+        while todo:
+            at, via = todo.pop()
+            handed_names = _param_names(fns[at]) & set(HOLDER_PARAMS)
+            for caller in sorted(back.get(at, ())):
+                if caller in seen or _is_primitive(caller):
+                    continue
+                seen.add(caller)
+                calls, uncalled = _refs_of(code, caller, at)
+                waited = False
+                for node in (*calls, *uncalled):
+                    if isinstance(node, ast.Call) and {k.arg for k in node.keywords} & handed_names:
+                        continue
+                    if _waits_before(fns[caller], node):
+                        faults[(caller, taker)] = "waits before calling it" if at == taker else \
+                            f"waits before calling {at[1]}, which reaches it"
+                        waited = True
+                if not waited and caller not in takes and not _param_names(fns[caller]) & set(HOLDER_PARAMS):
+                    todo.append((caller, (*via, caller)))
     return faults
 
 
@@ -1256,3 +1320,116 @@ def test_the_cross_module_scan_sees_a_nested_snapshot(tmp_path):
     assert {(c[1], t[1]) for c, t in found} == {("route", "builds_own"), ("through", "builds_own"), ("forgets", "optional"),
                                                 ("passes", "overrides")}
     assert found[(("entry.py", "through"), ("helper_mod.py", "builds_own"))].startswith("through ")
+
+
+_OWED_TOOL = ("a tool handler: the request IS the call it was handed (the transport read it, or the model made it), so the handler "
+              "takes the snapshot first; whatever read the call before is not the request's start")
+_OWED_ROUTE = ("an entry point (route, voice tier, background task) that awaits its auth, identity or a row before it calls one that "
+               "takes the member itself: it should take the snapshot first and hand it down (acting= / stamps_at=). OWED: a separate "
+               "entry-point change, not made in round 8 (#2708), which fixed the Skybridge spoken path and the six known-late paths")
+_OWED_NO_DOOR = ("the in-process tool intents / read-only show queries reach no door and no member memory write: the snapshot they "
+                 "take is never asked with (the same reason as NESTED_STAMP_ALLOWED)")
+
+#: ``(waiting caller, taker)`` -> why: a function that takes the request's snapshot is reached from a caller that awaited before the
+#: call and handed none down (``late_snapshot_faults``). Found when the rule was added (round 8, #2708): EXACT, so a NEW waiting caller
+#: fails, and one fixed (or no longer a pair) must come off the list. The goal is empty; each is the follow-up to take it first.
+AWAITED_BEFORE_HANDING_OWED: dict = {
+    **{(("mcp_server.py", "run_stdio_server"), ("mcp_server.py", "handle_tool")): _OWED_TOOL},
+    **{(("zoe_agent.py", c), ("zoe_agent.py", "_dispatch_tool")): _OWED_TOOL
+       for c in ("_voice_capability_shortcut", "run_zoe_agent", "run_zoe_agent_streaming")},
+    (("intent_router.py", "execute_intent"), ("mcp_server.py", "handle_tool")): _OWED_NO_DOOR,
+    (("routers/chat.py", "chat_stream_generator"), ("skybridge_service.py", "resolve_skybridge_request")):
+        "the brain-tool card of a chat turn resolves only a show query (a read): " + _OWED_NO_DOOR,
+    **{((f, c), (tf, t)): _OWED_ROUTE for (f, c), (tf, t) in [
+        (("commitments.py", "_check_remind"), ("commitments.py", "_make_reminder")),
+        (("expert_dispatch.py", "dispatch"), ("expert_dispatch.py", "store_fact")),
+        (("expert_dispatch.py", "dispatch"), ("intent_router.py", "execute_intent")),
+        (("fast_tiers.py", "_conversation_quality_tier"), ("correction_apply.py", "maybe_fix_recent")),
+        (("fast_tiers.py", "_conversation_quality_tier"), ("correction_apply.py", "maybe_swap")),
+        (("fast_tiers.py", "_provenance_tier"), ("provenance_answers.py", "fix")),
+        (("fast_tiers.py", "_provenance_tier"), ("provenance_answers.py", "forget_it")),
+        (("fast_tiers.py", "_resolve_tiers"), ("memory_curation.py", "by_voice")),
+        (("intent_router.py", "execute_intent"), ("provenance_answers.py", "fix")),
+        (("intent_router.py", "execute_intent"), ("provenance_answers.py", "forget_it")),
+        (("memories_voice.py", "_forget_one"), ("memory_space.py", "forget_row")),
+        (("memories_voice.py", "_tapped"), ("provenance_answers.py", "fix")),
+        (("memories_voice.py", "forget_person"), ("intent_router.py", "execute_intent")),
+        (("memory_digest.py", "run_turn_digest"), ("trait_challenge.py", "apply_challenge")),
+        (("named_guest_enrol.py", "store_print"), ("omi_voices.py", "_resolve_person")),
+        (("named_guest_learning.py", "name_unknown"), ("named_guest_learning.py", "_name_cluster")),
+        (("named_guest_learning.py", "observe"), ("named_guest_learning.py", "_name_cluster")),
+        (("omi_review_apply.py", "_list_add"), ("list_service.py", "add_item_to_list")),
+        (("omi_voices.py", "tag"), ("omi_voices.py", "_resolve_person")),
+        (("panel_review_cards.py", "answer"), ("panel_review_cards.py", "loop_to_reminder")),
+        (("pi_intent_lab.py", "_safe_fulfill_pi_intent"), ("intent_router.py", "execute_intent")),
+        (("pi_intent_lab.py", "_safe_fulfill_router_intent"), ("intent_router.py", "execute_intent")),
+        (("pi_intent_lab.py", "compare_pi_intent_lab"), ("intent_router.py", "execute_intent")),
+        (("routers/chat.py", "_run_chat_pi_hybrid_lane"), ("intent_router.py", "_execute_forget_last")),
+        (("routers/chat.py", "chat"), ("intent_router.py", "_execute_forget_last")),
+        (("routers/chat.py", "chat"), ("intent_router.py", "execute_intent")),
+        (("routers/chat.py", "chat_stream_generator"), ("intent_router.py", "_execute_forget_last")),
+        (("routers/chat.py", "chat_stream_generator"), ("intent_router.py", "execute_intent")),
+        (("routers/contacts.py", "import_vcf"), ("contacts_store.py", "import_vcf")),
+        (("routers/contacts.py", "resolve_review"), ("contacts_store.py", "resolve_review")),
+        (("routers/memories.py", "forget_my_memory"), ("memory_space.py", "forget_row")),
+        (("routers/memories_card.py", "act"), ("memory_space.py", "forget_row")),
+        (("routers/memories_curation.py", "add_curated"), ("memory_curation.py", "add")),
+        (("routers/memories_curation.py", "decide_held"), ("memory_curation.py", "decide_held")),
+        (("routers/memories_curation.py", "edit_curated"), ("memory_curation.py", "edit")),
+        (("routers/memories_curation.py", "forget_curated"), ("memory_curation.py", "forget")),
+        (("routers/memories_curation.py", "set_my_curation"), ("memory_curation.py", "set_my_optin")),
+        (("routers/proactive.py", "accept_pending_suggestion"), ("pending_suggestions.py", "execute_suggestion")),
+        (("routers/proactive.py", "dismiss_pending_suggestion"), ("pending_suggestions.py", "mark_resolved")),
+        (("routers/system.py", "intent_dispatch"), ("intent_router.py", "execute_intent")),
+        (("routers/ui_actions.py", "confirm_action_form"), ("intent_router.py", "execute_intent")),
+        (("routers/voice_tts.py", "voice_command"), ("intent_router.py", "execute_intent")),
+        (("routers/voice_tts.py", "voice_command"), ("routers/voice_tts.py", "_handle_introduce_intent")),
+        (("routers/voice_tts.py", "voice_command"), ("skybridge_service.py", "resolve_skybridge_request")),
+    ]},
+}
+
+
+def test_a_snapshot_is_never_taken_after_the_request_waited():
+    """Round 8 (#2708): the snapshot is taken as the FIRST statement of the entry point, before ANY await (a barrier, a lock, a
+    lookup, a connection). Two shapes (``late_snapshot_faults``): a function that takes a snapshot has awaited before taking it,
+    or is reached from a caller that awaited before the call and handed none down. Fixed in this round: ``skybridge_service.
+    resolve_skybridge_request`` (its barrier), ``routers/skybridge.resolve_skybridge_command``, ``correction_apply.maybe_apply``,
+    ``hold_the_fact.plan``, ``mcp_server.handle_tool``, ``memory_curation.by_voice``, ``zoe_agent._dispatch_tool``. The rest are in
+    ``AWAITED_BEFORE_HANDING_OWED`` with a reason. Controls run: the snapshot moved back below the barrier in
+    ``resolve_skybridge_request`` -> the taker's own wait is found and the people test in ``test_people_kernel_door.py`` fails;
+    ``stamps_at=stamps_at`` dropped from a call in ``routers/skybridge`` -> the route is a waiting caller."""
+    import actor_reach
+
+    found = late_snapshot_faults(actor_reach.Code(SVC))
+    owed = AWAITED_BEFORE_HANDING_OWED
+    assert all(isinstance(why, str) and len(why) > 40 for why in owed.values())
+    assert {k: v for k, v in found.items() if k not in owed} == {}
+    assert set(owed) <= set(found), {"owed but no longer a pair": sorted(set(owed) - set(found))}
+
+
+def test_the_late_snapshot_scan_sees_each_shape_and_passes_the_entry_that_takes_first(tmp_path):
+    """The planted shapes. Caught: a function that awaits and THEN takes its snapshot (an awaited call, an ``async with`` lock, an
+    awaited barrier in an ``if``); a caller that awaited and then calls a taker without handing one down, directly or through a
+    relay that holds none. Clean: an entry point that takes first and then awaits; a caller that calls the taker before it awaits;
+    a caller that takes its own first and hands it down; a taker that takes only when none was handed in."""
+    import actor_reach
+
+    (tmp_path / "entry.py").write_text(
+        "import memory_actor\nimport helper_mod\nfrom helper_mod import builds_own, optional\n"
+        "async def first_then_waits(uid):\n    acting = memory_actor.member(uid)\n    await other()\n"
+        "async def waits_then_takes(uid):\n    await other()\n    acting = memory_actor.member(uid)\n"
+        "async def lock_then_takes(uid):\n    async with lock():\n        acting = memory_actor.member(uid)\n"
+        "async def barrier_then_takes(uid, gate):\n    if gate:\n        await gate.commit()\n    stamps_at = kernel_door.stamps_now('memory')\n"
+        "async def route(uid):\n    await auth()\n    await builds_own(uid)\n"
+        "async def route_first(uid):\n    await builds_own(uid)\n    await auth()\n"
+        "async def relay(uid):\n    await helper_mod.builds_own(uid)\n"
+        "async def outer(uid):\n    await auth()\n    await relay(uid)\n"
+        "async def hands(uid):\n    acting = memory_actor.member(uid)\n    await auth()\n    await optional(uid, acting=acting)\n", "utf-8")
+    (tmp_path / "helper_mod.py").write_text(
+        "import memory_actor\nasync def builds_own(uid):\n    return memory_actor.member(uid)\n"
+        "async def optional(uid, *, acting=None):\n    if acting is None:\n        acting = memory_actor.member(uid)\n", "utf-8")
+    found = late_snapshot_faults(actor_reach.Code(tmp_path))
+    assert {(c[1], t[1]) for c, t in found} == {("waits_then_takes", "waits_then_takes"), ("lock_then_takes", "lock_then_takes"),
+                                                ("barrier_then_takes", "barrier_then_takes"), ("route", "builds_own"),
+                                                ("outer", "builds_own")}
+    assert found[(("entry.py", "outer"), ("helper_mod.py", "builds_own"))] == "waits before calling relay, which reaches it"

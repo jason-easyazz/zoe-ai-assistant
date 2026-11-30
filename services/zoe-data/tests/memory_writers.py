@@ -31,9 +31,9 @@ WITHOUT_ACTING_SITES = {
 #: (module, function, method) -> (who is acting, how many calls)
 SITES = {
     ('contacts_conversation.py', 'refresh_person_mirror', 'review'): ('automatic', 1),
-    ('correction_apply.py', 'apply_date_correction', 'review'): ('member', 1),
-    ('correction_apply.py', 'apply_pet_correction', 'ingest'): ('member', 1),
-    ('correction_apply.py', 'apply_pet_correction', 'review'): ('member', 1),
+    ('correction_apply.py', 'apply_date_correction', 'review'): ('passes_on', 1),   # told by maybe_apply (round 8, #2708); a direct call builds its own FIRST
+    ('correction_apply.py', 'apply_pet_correction', 'ingest'): ('passes_on', 1),
+    ('correction_apply.py', 'apply_pet_correction', 'review'): ('passes_on', 1),
     ('correction_apply.py', 'apply_row_correction', 'review'): ('passes_on', 1),   # told by its callers (round 8, #2708): never builds its own
     ('expert_dispatch.py', '_ingest_or_supersede', 'ingest'): ('passes_on', 1),
     ('expert_dispatch.py', '_ingest_or_supersede', 'review'): ('passes_on', 1),
@@ -41,7 +41,7 @@ SITES = {
     ('forget_topic.py', '_forget', 'erase_rows'): ('member', 1),
     ('forget_topic.py', '_forget', 'review'): ('member', 1),
     ('hindsight_retain_candidates.py', 'create_hindsight_retain_candidate', 'ingest'): ('automatic', 1),
-    ('hold_the_fact.py', '_apply_update', 'review'): ('member', 1),
+    ('hold_the_fact.py', '_apply_update', 'review'): ('passes_on', 1),   # told by plan (round 8, #2708): never builds its own
     ('intent_router.py', '_execute_forget_last', 'erase_rows'): ('member', 1),
     ('intent_router.py', '_execute_forget_last._reject', 'review'): ('member', 1),
     ('intent_router.py', 'execute_intent', 'ingest'): ('member', 1),
@@ -117,7 +117,7 @@ SITES = {
     ('turn_forget.py', 'finish_parked', 'erase_rows'): ('automatic', 1),
     ('value_correction.py', 'apply', 'review'): ('member', 1),
     ('zoe_agent.py', '_background_memory_save', 'ingest'): ('automatic', 1),
-    ('zoe_agent.py', '_mempalace_add', 'ingest'): ('member', 1),
+    ('zoe_agent.py', '_mempalace_add', 'ingest'): ('passes_on', 1),   # told by _dispatch_tool (round 8, #2708); a direct call builds its own FIRST
     ('zoe_memory_prompt_packet_measure.py', 'seed_prompt_packet_measure_memories', 'ingest'): ('automatic', 1),
 }
 

@@ -360,8 +360,10 @@ def _member_lock(member_id: str) -> asyncio.Lock:
     return _member_locks.setdefault(str(member_id or ""), asyncio.Lock())
 
 
-async def add(db, curator: Account, member_id: str, text: str, category: str, *, via: str = "desktop", svc: Any = None) -> dict:
-    acting = memory_actor.member(curator.user_id)      # the erase stamps of when the curator asked, not of when the lock came free
+async def add(db, curator: Account, member_id: str, text: str, category: str, *, via: str = "desktop", svc: Any = None,
+              acting: "Optional[memory_actor.Member]" = None) -> dict:
+    if acting is None:      # ``by_voice`` hands in the snapshot it took before its own reads; only a direct call builds one HERE
+        acting = memory_actor.member(curator.user_id)      # the erase stamps of when the curator asked, not of when the lock came free
     async with _member_lock(member_id):
         return await _add_locked(db, curator, member_id, text, category, via=via, svc=svc, acting=acting)
 
@@ -706,6 +708,7 @@ async def by_voice(text: str, member_id: str, *, svc: Any = None) -> Optional[st
     if got is None:
         return None
     name, sentence = got
+    acting = memory_actor.member(member_id)      # the curator's snapshot from when they spoke: before the connection, the account and the people are read
     async with get_compat_db() as db:
         me = await account(db, member_id)
         if me.role not in ADMIN_ROLES or me.kind != "adult":
@@ -722,7 +725,7 @@ async def by_voice(text: str, member_id: str, *, svc: Any = None) -> Optional[st
             cat = guess_category(sentence, pol)
             if pol.member.kind == "adult" and cat not in pol.allowed:
                 return None                              # not a category the adult opted in: their own word, untouched (D9)
-            await add(db, me, pol.member.user_id, sentence, cat, via="voice", svc=svc)
+            await add(db, me, pol.member.user_id, sentence, cat, via="voice", svc=svc, acting=acting)
         except CurationRefused as exc:
             return exc.detail
     return SAVED_REPLY.format(name=name)
