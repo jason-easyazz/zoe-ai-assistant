@@ -1053,10 +1053,14 @@ async def extract_and_ingest(
     auto_approve: bool = True,
     prev_user_message: Optional[str] = None,
     speaker_verified: Optional[bool] = None,
+    acting: "Optional[memory_actor.Acting]" = None,
 ) -> int:
     """Extract candidates and ingest them via MemoryService.
 
     Returns the number of successfully written/accepted candidates.
+
+    ``acting``: the member's snapshot when an entry point of the SAME request took one (the teach lane awaits this inline);
+    carried to the spoken-correction rewrite. The post-turn background tasks pass none: a new request with its own lifetime.
 
     ``speaker_verified`` is the voice lane's speaker-gate verdict for the turn, passed to
     every write it causes (``MemoryService.ingest`` / ``review``): ``False`` = the gate did
@@ -1146,7 +1150,7 @@ async def extract_and_ingest(
     try:
         import value_correction
 
-        rewrote = await value_correction.apply(user_message, user_id, session_id, speaker_verified=speaker_verified)
+        rewrote = await value_correction.apply(user_message, user_id, session_id, speaker_verified=speaker_verified, acting=acting)
     except Exception as exc:  # noqa: BLE001 - a correction never costs the turn its other facts
         logger.debug("memory_extractor: value correction skipped (%s)", type(exc).__name__)
     # The pending-correction marker (ZOE_CORRECTION_PENDING_MARKER, default OFF): a correction-shaped turn the rewrite above did not

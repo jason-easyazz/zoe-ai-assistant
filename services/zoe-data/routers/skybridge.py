@@ -6,6 +6,7 @@ import logging
 import os
 from fastapi import Request, APIRouter, Depends
 
+import kernel_door
 import panel_kiosk_credential
 import panel_principal
 from auth import get_current_user
@@ -126,6 +127,9 @@ async def resolve_skybridge_command(
     request: Request = None,
 ):
     """Resolve a typed Skybridge command into real data cards when supported."""
+    # the request's ONE erase-stamp snapshot, before anything is awaited (the panel check below) and handed down: a forget confirmed
+    # during those waits is then ordered before this command's changes
+    stamps_at = kernel_door.stamps_now("memory", "lists", "calendar", "people")
     message = str((payload or {}).get("message") or "").strip()
     context = (payload or {}).get("context")
     if not isinstance(context, dict):
@@ -144,7 +148,7 @@ async def resolve_skybridge_command(
     # the action doors (music, home): who acts. Without it a typed command was AUTOMATIC: a child's typed home command skipped the level check, an opening
     # command was sent with the kernel down, music skipped the ask (review #2703).
     panel_principal._note_actor(user)
-    return await resolve_skybridge_request(message, user.get("user_id", "voice-guest"), context=context, db=db)
+    return await resolve_skybridge_request(message, user.get("user_id", "voice-guest"), context=context, db=db, stamps_at=stamps_at)
 
 
 def _home_control_refused(action: str, context: dict | None) -> dict:

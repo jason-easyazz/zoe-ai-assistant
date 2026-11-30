@@ -199,7 +199,10 @@ async def test_a_kernel_refusal_is_final_nothing_is_written_and_each_caller_says
     assert not [e for e in w.log if e[0] in ("broadcast", "notify_ui", "notify_ui_channel", "memory", "memory_fact", "mirror",
                                              "health", "archive")]
 
+    from middleware.request_scope import RequestScopeMiddleware
+
     app = FastAPI()
+    app.add_middleware(RequestScopeMiddleware)                      # as main.app: the request's one snapshot
     app.include_router(w.people.router)
     app.add_exception_handler(kernel_door.Refused, kernel_door.refused_response)
     app.dependency_overrides[get_current_user] = lambda: {"user_id": ANN, "role": "user"}
@@ -519,6 +522,34 @@ async def test_the_spoken_rename_and_the_pet_correction_carry_the_stamps_taken_b
     asks = _wait(door, "door_ask", 2)
     assert res is not None and res.kind == "pet" and len(asks) == 2
     assert (asks[1]["verb"], asks[1]["target"]) == ("contact.edit", "p-ann-stub") and asks[1]["stamps"][ANN] == before
+
+
+@pytest.mark.asyncio
+async def test_a_forget_confirmed_during_the_speculative_barrier_does_not_move_the_stamps_the_spoken_asks_carry(door):
+    """Round 8 (#2708): the Skybridge spoken path (``resolve_skybridge_request``) can await the speculative-turn barrier before it
+    dispatches, and the people-memory resolver took its snapshots after that. The entry point now takes ONE snapshot as its first
+    statement and hands it to the resolver, so a forget of the member confirmed DURING the barrier is ordered before this turn's
+    ask (the contact edit) carries the stamp from before the barrier. Control run: the snapshot moved back below the
+    barrier in ``resolve_skybridge_request`` -> the ask carries the moved-on stamp (and the structure scan in
+    ``test_memory_one_writer.py`` fails the move too)."""
+    import voice_speculation
+
+    w = scenarios.World([])
+    intent = w.sky.SkybridgeIntent("people", "remember_fact", person_name="Quango Zorb", fact_text="likes wombles")
+
+    async def commit(_what):
+        os_shadow._forget_marks[ANN] += 1                     # the kernel confirms a whole-member forget of ANN while the turn waits
+
+    scenarios._set(w.sky, "classify_skybridge_intent", lambda *_a, **_k: intent)
+    scenarios._set(voice_speculation, "bound_gate", lambda: object())
+    scenarios._set(voice_speculation, "skybridge_intent_is_speculation_safe", lambda *_a: False)
+    scenarios._set(voice_speculation, "await_commit", commit)
+    before = os_shadow.erase_stamp(ANN)
+    out = await w.sky.resolve_skybridge_request("remember that Quango Zorb likes wombles", ANN, db=w.pg)
+    assert out["handled"] is True and os_shadow.erase_stamp(ANN) > before     # the forget landed during the barrier
+    asks = _wait(door, "door_ask", 1)
+    assert [a["verb"] for a in asks] == ["contact.edit"]               # the contact is already there: the one ask is the edit
+    assert all(a["stamps"][ANN] == before for a in asks)
 
 
 # ---- ordered against a forget ---------------------------------------------------------------------------------------------------------

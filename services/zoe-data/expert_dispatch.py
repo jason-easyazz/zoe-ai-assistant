@@ -750,7 +750,7 @@ async def store_fact(domain: str, text: str, user_id: str, session_id: str = "",
         except Exception:  # noqa: BLE001 - cannot vet the text: do not delete on it
             return None
         from intent_router import Intent, execute_intent
-        return await execute_intent(Intent("memory_forget_last", {}), user_id)
+        return await execute_intent(Intent("memory_forget_last", {}), user_id, acting=acting)
     if _forget_words:
         _record_quality_reject("voice_fact", "forget_command", text)
         return None
@@ -848,7 +848,7 @@ async def store_fact(domain: str, text: str, user_id: str, session_id: str = "",
         from memory_extractor import extract_and_ingest as _mx_extract
         linked = await _mx_extract(
             text, user_id=user_id, session_id=session_id or None,
-            source="voice_fact", auto_approve=True,
+            source="voice_fact", auto_approve=True, acting=acting,
             **({} if speaker_verified is None else {"speaker_verified": speaker_verified}),
         )
     except Exception as exc:

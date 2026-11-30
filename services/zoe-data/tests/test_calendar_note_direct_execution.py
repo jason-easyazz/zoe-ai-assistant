@@ -147,9 +147,9 @@ async def test_calendar_create_unparseable_date_returns_none(monkeypatch):
     real_direct = intent_router._execute_calendar_create_direct
     direct_calls = []
 
-    async def spy_direct(intent, user_id):
+    async def spy_direct(intent, user_id, **kw):
         direct_calls.append(intent.name)
-        return await real_direct(intent, user_id)
+        return await real_direct(intent, user_id, **kw)
 
     monkeypatch.setattr(intent_router, "_execute_calendar_create_direct", spy_direct)
 
@@ -372,7 +372,7 @@ async def test_direct_path_is_used(
 ):
     calls = []
 
-    async def fake_direct(intent, user_id):
+    async def fake_direct(intent, user_id, **_kw):
         calls.append((intent.name, dict(intent.slots), user_id))
         return reply
 

@@ -37,6 +37,15 @@ class _Module:
     def __init__(self, rel: str, tree: ast.Module) -> None:
         self.rel = rel
         self.functions = dict(door_callers._top_functions(tree))
+        # ``_core = fn`` at module level, then a later ``def fn`` (a wrapper): ``_core`` is the EARLIER function (``fast_tiers``'
+        # ``_resolve_core = resolve``), so what the wrapper reaches through ``_core`` is an edge too
+        defined: dict = {}
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                defined[node.name] = node
+            elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) \
+                    and isinstance(node.value, ast.Name) and node.value.id in defined:
+                self.functions.setdefault(node.targets[0].id, defined[node.value.id])
         self.mod_alias: dict = {}            # local name -> dotted module
         self.name_alias: dict = {}           # local name -> (dotted module, name)
         for node in ast.walk(tree):

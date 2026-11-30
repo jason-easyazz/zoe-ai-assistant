@@ -222,7 +222,7 @@ def test_gate_allows_a_context_followup_the_router_cannot_see():
 def resolved(monkeypatch):
     calls: list = []
 
-    async def fake_resolve_with_db(intent, user_id, db, *, context=None):
+    async def fake_resolve_with_db(intent, user_id, db, *, context=None, **_snapshot):      # acting= / stamps_at= (the request's snapshot)
         calls.append((intent.domain, intent.action) if intent.action != "create_list"
                      else (intent.domain, intent.action, intent.list_name))
         return {"handled": True, "intent": {"domain": intent.domain, "action": intent.action},

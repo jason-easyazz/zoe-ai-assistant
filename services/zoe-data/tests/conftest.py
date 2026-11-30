@@ -199,6 +199,32 @@ def _os_shadow_private_state(monkeypatch, tmp_path):
     assert not uses, f"this test used the Zoe OS shadow client against a real state dir: {uses[0]}"
 
 
+_HERE = os.path.dirname(os.path.realpath(__file__))
+_TEST_DIRS = tuple(os.path.join(os.path.realpath(p), "") for p in (_HERE, os.path.join(_HERE, "..", "..", "..", "tests")))
+
+
+def _no_test_is_the_entry() -> bool:
+    """``kernel_door.STRICT_SCOPE`` for the suite: an erase-stamp snapshot taken with a door on and NO request scope open raises,
+    unless a test's own code is on the stack (the test itself plays the entry point: it called the service directly). Code the
+    service ran on its own (an app driven over ASGI, a thread, a job) has no test frame, so a missing scope there fails loudly."""
+    import sys
+
+    f = sys._getframe(1)
+    while f is not None:
+        if f.f_code.co_filename.startswith(_TEST_DIRS):
+            return False
+        f = f.f_back
+    return True
+
+
+@pytest.fixture(autouse=True)
+def _unscoped_snapshots_fail_loudly(monkeypatch):
+    import kernel_door
+
+    monkeypatch.setattr(kernel_door, "STRICT_SCOPE", _no_test_is_the_entry)
+    yield
+
+
 @pytest.fixture(autouse=True)
 def _local_erase_paths_are_per_test(monkeypatch, tmp_path):
     for name, leaf in _ERASE_PATHS.items():
@@ -380,7 +406,7 @@ def _forget_session_epochs_are_per_test(tmp_path, monkeypatch):
 # ``tests/test_memory_one_writer.py`` checks every production call site says who is acting. A TEST that calls the service directly
 # is nobody asking: for test callers only, a call that does not say is AUTOMATIC. ``unwrapped`` on each method is the real one
 # (the test that a missing ``acting`` is a TypeError uses it).
-def _memory_tests_act_as_nobody(cls) -> None:
+def _memory_tests_act_as_nobody(cls, monkeypatch) -> None:
     import functools
 
     try:
@@ -408,11 +434,11 @@ def _memory_tests_act_as_nobody(cls) -> None:
             as_nobody.unwrapped = real
             return as_nobody
 
-        setattr(cls, name, make(real))
+        monkeypatch.setattr(cls, name, make(real))      # restored at teardown: the shared class never keeps the default
 
 
 @pytest.fixture(autouse=True)
-def _memory_service_calls_from_tests_are_automatic():
+def _memory_service_calls_from_tests_are_automatic(monkeypatch):
     """Applied to whichever ``memory_service`` module is loaded now (a test may have reloaded or replaced it)."""
     mod = sys.modules.get("memory_service")
     if mod is None:
@@ -422,7 +448,7 @@ def _memory_service_calls_from_tests_are_automatic():
             mod = None
     cls = getattr(mod, "MemoryService", None)
     if isinstance(cls, type) and "ingest" in cls.__dict__:
-        _memory_tests_act_as_nobody(cls)
+        _memory_tests_act_as_nobody(cls, monkeypatch)
     yield
 
 

@@ -278,7 +278,7 @@ def _door_ids(actor: "Viewer", owner: str) -> dict:
     panel = bool(actor.panel or not actor.user_id)
     return {"user_id": "" if panel else actor.user_id, "panel": panel, "owner": None if owner == HOUSEHOLD else owner,
             "household": owner == HOUSEHOLD,
-            "stamps_at": actor.stamps_at if actor.stamps_at is not None else os_shadow.stamp_snapshot()}
+            "stamps_at": actor.stamps_at if actor.stamps_at is not None else kernel_door.held_or_now()}
 
 
 async def _gate(verb: str, actor: Optional["Viewer"], alarm_id: str, owner: str) -> Optional[kernel_door.Decision]:

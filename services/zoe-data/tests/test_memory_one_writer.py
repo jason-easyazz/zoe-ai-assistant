@@ -630,7 +630,7 @@ def test_every_call_of_a_mutating_method_is_in_the_table_with_who_is_acting():
 
 
 # ---- every call site says WHO IS ACTING (memory_actor) --------------------------------------------------------------------------
-PASS_ON_HELPERS = {"_ingest_or_supersede", "retire_twins"}       # told who is acting by their own callers
+PASS_ON_HELPERS = {"_ingest_or_supersede", "retire_twins", "apply_row_correction"}       # told who is acting by their own callers
 
 
 #: where a coroutine can wait (and a forget can land meanwhile): an ``await``, an ``async with`` (its lock), an ``async for``
@@ -728,13 +728,12 @@ def _member_built_first(fn) -> bool:
     """Does this entry point build the acting member before anything is awaited? ``acting = memory_actor.member(...)``, or
     ``memory_actor.Member(id, stamps)`` over stamps ``kernel_door.stamps_now(..., "memory")`` took before the first await."""
     first = _first_await(fn)
-    stamped = set()
-    for node in ast.walk(fn):
-        if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)):
-            continue
+    assigns = [n for n in ast.walk(fn) if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)]
+    # every snapshot first (``ast.walk`` is breadth-first: one taken inside ``if stamps_at is None:`` is met after the member built from it)
+    stamped = {n.targets[0].id for n in assigns if ast.unparse(n.value).startswith("kernel_door.stamps_now(")
+               and "'memory'" in ast.unparse(n.value) and n.lineno < first}
+    for node in assigns:
         text = ast.unparse(node.value)
-        if text.startswith("kernel_door.stamps_now(") and "'memory'" in text and node.lineno < first:
-            stamped.add(node.targets[0].id)
         if node.targets[0].id != "acting":
             continue
         if text.startswith("memory_actor.member(") and node.lineno < first:
@@ -747,16 +746,43 @@ def _member_built_first(fn) -> bool:
 
 def _waiting_callers(tree, fn, seen=frozenset()) -> list:
     """Why ``fn`` can be reached after a wait: every function of the module that calls it after it could have waited (``X waits
-    before calling fn``), up the caller chain (a caller that did not wait is followed to ITS callers)."""
+    before calling fn``), up the caller chain (a caller that did not wait is followed to ITS callers). Round 8 (#2708): a function
+    that takes an optional ``acting`` and builds one only when none was handed in is not late for a caller that DID hand its own
+    in (``acting=acting``): that member is judged where the caller takes it (``_member_late`` of the caller)."""
     out = []
     for c, call in _callers(tree, fn.name):
         if c is fn or c.name in seen:
             continue
-        if _waits_before(c, call):
+        params = {a.arg for a in fn.args.args + fn.args.kwonlyargs}
+        if "acting" in params and any(k.arg == "acting" and ast.unparse(k.value) == "acting" for k in call.keywords):
+            out += _member_late(tree, c, seen | {fn.name})
+        elif "stamps_at" in params and any(k.arg == "stamps_at" and ast.unparse(k.value) == "stamps_at" for k in call.keywords):
+            # round 8 (#2708): the member is built from the snapshot the caller HANDS IN (``Member(id, stamps_at)``): in time when
+            # the caller took that snapshot before it first waited
+            out += _stamps_late(tree, c, seen | {fn.name})
+        elif _waits_before(c, call):
             out.append(f"{c.name} waits before calling {fn.name}")
         else:
             out += _waiting_callers(tree, c, seen | {fn.name})
     return out
+
+
+def _stamps_taken_first(fn) -> bool:
+    """Does ``fn`` take the memory snapshot (``stamps_at = kernel_door.stamps_now(..., 'memory', ...)``, possibly only when none was
+    handed in) before anything is awaited?"""
+    first = _first_await(fn)
+    return any(isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name) and n.targets[0].id == "stamps_at"
+               and ast.unparse(n.value).startswith("kernel_door.stamps_now(") and "'memory'" in ast.unparse(n.value) and n.lineno < first
+               for n in ast.walk(fn))
+
+
+def _stamps_late(tree, fn, seen=frozenset()) -> list:
+    """Why the ``stamps_at`` ``fn`` hands on may be late: it does not take it before its first wait; ``[]`` when in time. The function
+    that takes it first IS the entry point of the request (a tool handler, whose request is the call it was handed): what calls
+    it from another function is judged by ``late_snapshot_faults`` (the call graph over every module), not here."""
+    if not _stamps_taken_first(fn):
+        return [f"{fn.name} does not take the snapshot before it first waits"]
+    return []
 
 
 def _member_late(tree, fn, seen=frozenset()) -> list:
@@ -825,26 +851,14 @@ def acting_faults(source: str, rel: str) -> list:
     return faults
 
 
-#: round 4: member sites whose member is taken after a CALLER in the module waited (the caller-chain rule, ``_member_late``),
-#: found when the rule was added and NOT changed by #2706 (which fixed the curator's own lock wait in add / edit / forget):
-#: each is reported for its own fix. EXACT fault, reason included: a new late site, or a new waiting caller of a listed one,
-#: is a different fault and fails; a listed one that is fixed fails too until it is taken off.
-LATE_MEMBER_KNOWN = [
-    ('correction_apply.py', 'apply_date_correction', 'review', 'the member is taken after a wait: maybe_apply waits before calling apply_date_correction'),
-    ('correction_apply.py', 'apply_pet_correction', 'review', 'the member is taken after a wait: maybe_apply waits before calling apply_pet_correction'),
-    ('correction_apply.py', 'apply_pet_correction', 'ingest', 'the member is taken after a wait: maybe_apply waits before calling apply_pet_correction'),
-    ('correction_apply.py', 'apply_row_correction', 'review', 'the member is taken after a wait: maybe_fix_recent waits before calling apply_row_correction; maybe_swap waits before calling apply_row_correction'),
-    ('hold_the_fact.py', '_apply_update', 'review', 'the member is taken after a wait: _confirm waits before calling _update; plan waits before calling _update'),
-    ('intent_router.py', '_execute_forget_last._reject', 'review', 'the member is taken after a wait: execute_intent waits before calling _execute_forget_last'),
-    ('intent_router.py', '_execute_forget_last', 'erase_rows', 'the member is taken after a wait: execute_intent waits before calling _execute_forget_last'),
-    ('mcp_server.py', '_execute_tool', 'ingest', 'the member is taken after a wait: handle_tool waits before calling _execute_tool'),
-    ('mcp_server.py', '_execute_tool', 'review', 'the member is taken after a wait: handle_tool waits before calling _execute_tool'),
-    ('mcp_server.py', '_execute_tool', 'review', 'the member is taken after a wait: handle_tool waits before calling _execute_tool'),
-    ('memory_curation.py', '_add_locked', 'ingest', 'the member is taken after a wait: by_voice waits before calling add'),
-    ('memory_curation.py', '_edit_locked', 'review', 'the member is taken after a wait: decide_held waits before calling edit'),
-    ('skybridge_service.py', '_store_skybridge_memory_fact', 'ingest', 'the member is taken after a wait: _resolve_people_remember_fact waits before calling _store_skybridge_memory_fact'),
-    ('zoe_agent.py', '_mempalace_add', 'ingest', 'the member is taken after a wait: _voice_capability_shortcut waits before calling _dispatch_tool; run_zoe_agent waits before calling _chat_capability_shortcut; run_zoe_agent waits before calling _dispatch_tool; run_zoe_agent_streaming waits before calling _chat_capability_shortcut; run_zoe_agent_streaming waits before calling _dispatch_tool'),
-]
+#: round 4: member sites whose member is taken after a CALLER in the module waited (the caller-chain rule, ``_member_late``).
+#: EXACT fault, reason included: a new late site, or a new waiting caller, is a different fault and fails; a listed one that is
+#: fixed fails too until it is taken off.
+#: Round 8 (#2708): EMPTY. Each former entry now takes its member / snapshot at its entry point and hands it down:
+#: ``correction_apply.maybe_apply`` (-> ``apply_date_correction`` / ``apply_pet_correction``), ``hold_the_fact.plan`` (-> ``_apply_update``),
+#: ``mcp_server.handle_tool`` (-> ``_execute_tool``), ``memory_curation.by_voice`` (-> ``add`` -> ``_add_locked``) and
+#: ``zoe_agent._dispatch_tool`` (-> ``_mempalace_add``). A new late member site fails here again.
+LATE_MEMBER_KNOWN: list = []
 
 
 def test_every_call_site_says_who_is_acting_and_a_member_is_built_before_anything_is_awaited():
@@ -1102,3 +1116,429 @@ async def member(svc):
     await svc.review("r", decision="archive", actor="x", acting=memory_actor.member("u"))
 '''
     assert script_acting_faults(src, "s.py") == Counter({("s.py", "missing", "erase_rows"): 1, ("s.py", "member", "review"): 1})
+
+
+# ---- one snapshot per request, across modules ------------------------------------------------------------------------------------
+# The erase stamp (``memory_actor.member`` / ``stamps_now``) must be taken ONCE, first, by the entry point of a request, and handed
+# down: a helper that takes its own after the entry point awaited carries a post-forget stamp, so the kernel records a change for a
+# member it had just forgotten (round 8, #2708: ``correction_apply.apply_row_correction`` under ``memory_space.correct_row`` and
+# ``provenance_answers.fix``). ``test_every_call_site_says_who_is_acting_...`` follows the caller chain only inside one module.
+HOLDER_PARAMS = ("acting", "stamps_at")                #: a parameter by which a function is TOLD the request's snapshot
+
+#: ``(caller, callee)`` pairs where a function that holds the request's snapshot reaches one that takes its own, each with why
+#: that is a NEW request. Empty is the goal; an entry needs a real reason, and one that stops being true must be taken off.
+NESTED_STAMP_ALLOWED: dict = {
+    (("intent_router.py", "execute_intent"), ("provenance_answers.py", "fix")):
+        "execute_intent calls provenance_answers.handle only with allow_writes=False (the portrait reveal): handle then never reaches fix",
+    (("intent_router.py", "execute_intent"), ("provenance_answers.py", "forget_it")):
+        "execute_intent calls provenance_answers.handle only with allow_writes=False (the portrait reveal): handle then never reaches forget_it",
+    (("intent_router.py", "execute_intent"), ("mcp_server.py", "handle_tool")):
+        "the in-process tool intents (journal prompts / streak, transaction create / summary) reach no door and no member memory write: "
+        "the snapshot handle_tool takes for them (and hands to _execute_tool) is never asked with",
+}
+
+
+def _is_primitive(key) -> bool:
+    """The functions that ARE the snapshot (``memory_actor.member``, every area's ``stamps_now`` wrapper): not a place one is taken."""
+    return key[1].rsplit(".", 1)[-1] == "stamps_now" or key == ("memory_actor.py", "member") \
+        or key in (("kernel_door.py", "note_actor"), ("kernel_door.py", "rebind_actor"))      # the music / home doors' own recorder of who acts
+
+
+def _is_snapshot_call(n) -> bool:
+    """``memory_actor.member(...)`` or any ``stamps_now(...)`` / ``x.stamps_now(...)``, except a ``stamps_now`` asked of something built
+    from the handed-in member (``_memory_door.contacts_stamper(acting, ...).stamps_now()`` gives back ``acting.stamps``: no new snapshot)."""
+    if not isinstance(n, ast.Call):
+        return False
+    f = n.func
+    if isinstance(f, ast.Attribute) and f.attr == "stamps_now" and "acting" in ast.unparse(f.value):
+        return False
+    return (isinstance(f, ast.Attribute) and f.attr == "member" and isinstance(f.value, ast.Name) and f.value.id == "memory_actor") \
+        or getattr(f, "attr", getattr(f, "id", None)) == "stamps_now"
+
+
+def _takes_a_snapshot(fn) -> bool:
+    return any(_is_snapshot_call(n) for n in ast.walk(fn))
+
+
+def _takes_only_when_none_was_handed(fn, params) -> bool:
+    """Is every snapshot ``fn`` takes inside an ``if`` that tests one of its handed-in ``params`` against ``None`` / ``...`` (so it
+    takes one ONLY when the caller gave none)? A function that takes one unconditionally, whatever it was handed, is not."""
+    parents = {id(c): p for p in ast.walk(fn) for c in ast.iter_child_nodes(p)}
+    for n in ast.walk(fn):
+        if not _is_snapshot_call(n):
+            continue
+        p, guarded = parents.get(id(n)), False
+        while p is not None and p is not fn:
+            if isinstance(p, ast.If):
+                test = ast.unparse(p.test)
+                guarded = guarded or (any(name in test for name in params) and ("None" in test or "..." in test))
+            p = parents.get(id(p))
+        if not guarded:
+            return False
+    return True
+
+
+def _param_names(fn) -> set:
+    a = fn.args
+    return {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs}
+
+
+def _refs_of(code, caller, callee) -> tuple:
+    """``(calls, uncalled)``: the calls in ``caller``'s body that resolve to ``callee``, and the nodes that name it without calling
+    it (handed on as a callback)."""
+    m = code._module(caller)
+    cls = caller[1].split(".")[0] if "." in caller[1] else None
+    calls, called = [], set()
+    for n in ast.walk(code.fn(caller)):
+        if isinstance(n, ast.Call):
+            f = n.func
+            if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in ("self", "cls") and cls:
+                key = (m.rel, f"{cls}.{f.attr}")
+            else:
+                key = code.resolve(m, f)
+            if key == callee:
+                calls.append(n)
+            called.add(id(f))
+    uncalled = [n for n in ast.walk(code.fn(caller)) if isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in called
+                and code.resolve(m, n) == callee]
+    return calls, uncalled
+
+
+def _calls_of(code, caller, callee) -> list:
+    """The calls in ``caller``'s body that resolve to ``callee`` (``None`` entries: it is named but not called, e.g. handed on)."""
+    calls, uncalled = _refs_of(code, caller, callee)
+    return calls + [None] * len(uncalled)
+
+
+def nested_stamp_faults(code) -> dict:
+    """``{(caller, callee): why}``: a function that already holds the request's snapshot (it takes one, or has an ``acting`` /
+    ``stamps_at`` parameter) reaches, directly or through helpers that hold none, a function that takes ITS OWN. Fine only when the
+    callee has such a parameter and the caller hands it in every call (the callee then takes one only when none was given)."""
+    fns = {k: code.fn(k) for k in code.edges}
+    # a ``Depends(...)`` in a decorator or a parameter default runs BEFORE the function: only the BODY is on the way to a callee
+    edges = {k: code._named(code._module(k), k[1], ast.Module(body=fn.body, type_ignores=[])) for k, fn in fns.items()}
+    takes = {k for k, fn in fns.items() if not _is_primitive(k) and _takes_a_snapshot(fn)}
+    holders = {k for k, fn in fns.items() if not _is_primitive(k) and (k in takes or _param_names(fn) & set(HOLDER_PARAMS))}
+    faults: dict = {}
+    for caller in sorted(holders):
+        seen, todo = {caller}, [(caller, ())]
+        while todo:
+            at, via = todo.pop()
+            for nxt in sorted(edges.get(at, ())):
+                if nxt in seen or _is_primitive(nxt):
+                    continue
+                seen.add(nxt)
+                if nxt in takes:
+                    params = _param_names(fns[nxt]) & set(HOLDER_PARAMS)
+                    handed = not via and params and _takes_only_when_none_was_handed(fns[nxt], params) and all(
+                        c is not None and {k.arg for k in c.keywords} & params for c in _calls_of(code, caller, nxt))
+                    if not handed:
+                        faults[(caller, nxt)] = "directly" if not via else "through " + " -> ".join(f"{m}:{f}" for m, f in via)
+                elif nxt not in holders:
+                    todo.append((nxt, (*via, nxt)))
+    return faults
+
+
+def late_snapshot_faults(code) -> dict:
+    """``{(where, taker): why}``: a snapshot taken AFTER the request could have waited (round 8, #2708: a forget confirmed during
+    that wait is then stamped before the ask, so the kernel records a change for a member it had just forgotten). Two shapes, both
+    read with ``_waits_before`` (an ``await`` / ``async with`` / ``async for`` before it, an awaited barrier, lock or lookup alike):
+
+    * ``(taker, taker)``: a function that takes a snapshot has waited before taking it, on some path;
+    * ``(caller, taker)``: a function that takes a snapshot is reached from a caller (directly, or through relays that hold none)
+      that waited before the call and handed none down (``acting=`` / ``stamps_at=`` for a parameter of the callee). A caller that
+      HANDS one down is judged where it takes its own.
+    A caller that takes its own, or holds one by parameter, ends the chain: the nested-snapshot rule covers what it calls."""
+    fns = {k: code.fn(k) for k in code.edges}
+    takes = {k for k, fn in fns.items() if not _is_primitive(k) and _takes_a_snapshot(fn)}
+    back: dict = {}
+    for src, dsts in code.edges.items():
+        for d in dsts:
+            back.setdefault(d, set()).add(src)
+    faults: dict = {}
+    for taker in sorted(takes):
+        if any(_is_snapshot_call(n) and _waits_before(fns[taker], n) for n in ast.walk(fns[taker])):
+            faults[(taker, taker)] = "waits before it takes its snapshot"
+        seen, todo = {taker}, [(taker, ())]
+        while todo:
+            at, via = todo.pop()
+            handed_names = _param_names(fns[at]) & set(HOLDER_PARAMS)
+            for caller in sorted(back.get(at, ())):
+                if caller in seen or _is_primitive(caller):
+                    continue
+                seen.add(caller)
+                calls, uncalled = _refs_of(code, caller, at)
+                waited = False
+                for node in (*calls, *uncalled):
+                    if isinstance(node, ast.Call) and {k.arg for k in node.keywords} & handed_names:
+                        continue
+                    if _waits_before(fns[caller], node):
+                        faults[(caller, taker)] = "waits before calling it" if at == taker else \
+                            f"waits before calling {at[1]}, which reaches it"
+                        waited = True
+                if not waited and caller not in takes and not _param_names(fns[caller]) & set(HOLDER_PARAMS):
+                    todo.append((caller, (*via, caller)))
+    return faults
+
+
+def test_a_function_that_takes_its_own_snapshot_is_never_reached_from_one_that_already_holds_the_requests():
+    """Round 8 (#2708): the snapshot is taken once, at the entry point of a request, and handed down; a helper reached from a
+    function that holds one (``memory_actor.member(...)``, ``stamps_now()``, or an ``acting`` / ``stamps_at`` parameter) never builds
+    its own, whichever module it is in and however many helpers lie between. The call graph is the repo's ``tests/actor_reach.py``
+    (import resolution over every module of the service). Controls run: the old in-function ``memory_actor.member(user_id)`` back in
+    ``correction_apply.apply_row_correction`` (its callers ``memory_space.correct_row`` and ``provenance_answers.fix`` hold one)
+    fails this, and so does the behaviour test ``test_a_forget_confirmed_during_the_lookups_...`` in ``test_memory_kernel_door.py``."""
+    import actor_reach
+
+    found = nested_stamp_faults(actor_reach.Code(SVC))
+    allowed = NESTED_STAMP_ALLOWED
+    assert all(isinstance(why, str) and len(why) > 20 for why in allowed.values())
+    assert {k: v for k, v in found.items() if k not in allowed} == {}
+    assert set(allowed) <= set(found), {"allowed but no longer a pair": sorted(set(allowed) - set(found))}
+
+
+def test_the_cross_module_scan_sees_a_nested_snapshot(tmp_path):
+    """The planted shapes: a callee in another module taking its own (directly, and through a helper that holds none), a callee that
+    takes one only when none was handed in (clean when the caller hands it in, a fault when it does not), and a caller with no
+    snapshot of its own (clean)."""
+    import actor_reach
+
+    (tmp_path / "entry.py").write_text(
+        "import memory_actor\nimport helper_mod\nfrom helper_mod import builds_own, optional\n"
+        "async def route(uid):\n    acting = memory_actor.member(uid)\n    await builds_own(uid)\n"
+        "async def through(uid, *, acting):\n    await relay(uid)\n"
+        "async def relay(uid):\n    await helper_mod.builds_own(uid)\n"
+        "async def hands(uid):\n    acting = memory_actor.member(uid)\n    await optional(uid, acting=acting)\n"
+        "async def forgets(uid):\n    acting = memory_actor.member(uid)\n    await optional(uid)\n"
+        "async def alone(uid):\n    await builds_own(uid)\n"
+        "async def passes(uid, *, acting):\n    await helper_mod.overrides(uid, acting=acting)\n", "utf-8")
+    (tmp_path / "helper_mod.py").write_text(
+        "import memory_actor\nasync def builds_own(uid):\n    return memory_actor.member(uid)\n"
+        "async def optional(uid, *, acting=None):\n    if acting is None:\n        acting = memory_actor.member(uid)\n"
+        "async def overrides(uid, *, acting):\n    acting = memory_actor.member(uid)\n", "utf-8")
+    found = nested_stamp_faults(actor_reach.Code(tmp_path))
+    assert {(c[1], t[1]) for c, t in found} == {("route", "builds_own"), ("through", "builds_own"), ("forgets", "optional"),
+                                                ("passes", "overrides")}
+    assert found[(("entry.py", "through"), ("helper_mod.py", "builds_own"))].startswith("through ")
+
+
+# ---- the request scope (``kernel_door.request_scope``): the class above ended at the root --------------------------------------------
+# Every snapshot a request takes is the request scope's, taken as the request BEGAN (``middleware/request_scope.py`` for HTTP, a
+# ``with kernel_door.request_scope()`` / ``fresh_scope()`` per unit of work elsewhere, or a ``@kernel_door.scoped`` / ``fresh``
+# decorator), so a snapshot "taken late" inside a scope is the early one. The rule is therefore: every function that takes a
+# snapshot is reached ONLY from something that opens a scope. Walking back from each taker over the call graph, a path ends well at
+# an HTTP route (or a ``Depends`` of one: the middleware wraps both), at a function decorated ``kernel_door.scoped`` / ``fresh``, or at
+# a call made inside a scope's ``with`` block. A path that ends at a function nothing calls is an entry that opens no scope (a fault),
+# and so is a websocket handler (never scoped per connection). A SPAWN (``create_task`` / ``ensure_future`` /
+# ``run_coroutine_threadsafe`` / ``add_task`` / ``add_job`` / ``run_in_executor``) copies the context or none: the spawned function
+# opens its own scope (``fresh``), or it is listed in ``SPAWN_INHERITS`` (it finishes the request's own work, so the request's
+# snapshot is right) and the walk goes on through its spawner; a function decorated ``kernel_door.detached`` (a long-lived loop)
+# opens none, so a path reaching it is a fault. ``asyncio.to_thread`` copies the context: a plain call.
+SCOPE_OPENERS = {"request_scope", "fresh_scope"}
+SCOPE_DECORATORS = {"kernel_door.scoped", "kernel_door.fresh"}
+SPAWNERS = {"create_task", "ensure_future", "run_coroutine_threadsafe", "add_task", "add_job", "run_in_executor"}
+
+#: spawned functions that INHERIT the request's snapshot, each with why (they finish that request's own work, shortly)
+SPAWN_INHERITS: dict = {
+    ("routers/chat.py", "_persist_memory_candidates"): "the chat turn's own post-reply memory step, for that same turn",
+    ("brain_dispatch.py", "brain_oneshot"): "the chat turn's own brain call run beside the reply, for that same turn",
+    ("zoe_agent.py", "_background_memory_save"): "the agent turn's own post-reply memory save, for that same turn",
+    ("routers/voice_tts.py", "voice_command"): "the voice turn run as a task by the same request's speculation path",
+    ("pi_intent_lab.py", "_execute_safe_fulfillment_intent"): "the lab turn's own fulfilment, awaited within that same turn",
+}
+
+
+def _decorated_with(fn, names) -> bool:
+    return any(ast.unparse(d) in names for d in fn.decorator_list)
+
+
+def _http_entries(code) -> set:
+    """Every HTTP route (not a websocket) and every ``Depends`` it runs: the middleware's scope wraps them all."""
+    out = set()
+    for key, deps in code.routes().items():
+        fn = code.fn(key)
+        if any(isinstance(d, ast.Call) and getattr(d.func, "attr", "") in ("websocket", "api_websocket_route") for d in fn.decorator_list):
+            continue
+        out.add(key)
+        for d in deps:
+            out |= {d, *code.dependencies(d)}
+    return out
+
+
+def _in_a_scope(fn, node, parents) -> bool:
+    p = parents.get(id(node))
+    while p is not None:
+        if isinstance(p, (ast.With, ast.AsyncWith)) and any(
+                isinstance(i.context_expr, ast.Call) and getattr(i.context_expr.func, "attr", getattr(i.context_expr.func, "id", ""))
+                in SCOPE_OPENERS for i in p.items):
+            return True
+        p = parents.get(id(p))
+    return False
+
+
+def _spawned_here(node, parents) -> bool:
+    p = parents.get(id(node))
+    while p is not None:
+        if isinstance(p, ast.Call) and getattr(p.func, "attr", None) in SPAWNERS:
+            return True
+        if isinstance(p, ast.stmt):
+            return False
+        p = parents.get(id(p))
+    return False
+
+
+def unscoped_paths(code, start=None, reached=None) -> dict:
+    """``{(where, taker): why}``: every way a snapshot taker (or, with ``start``, that one function) can run with NO request scope
+    open. Empty = every snapshot is the request scope's. ``reached`` (a set) collects every function the walk went through: the
+    ones that call on towards the taker OUTSIDE any scope."""
+    ctx = getattr(code, "_scope_ctx", None)
+    if ctx is None:
+        fns = {k: code.fn(k) for k in code.edges}
+        back: dict = {}
+        for src, dsts in code.edges.items():
+            for d in dsts:
+                back.setdefault(d, set()).add(src)
+        ctx = code._scope_ctx = (fns, {k for k, fn in fns.items() if not _is_primitive(k) and _takes_a_snapshot(fn)},
+                                 _http_entries(code), back, set(code.routes()), {})
+    fns, takes, http, back, routes, parent_maps = ctx
+
+    def _parents(key):
+        if key not in parent_maps:
+            parent_maps[key] = {id(c): p for p in ast.walk(fns[key]) for c in ast.iter_child_nodes(p)}
+        return parent_maps[key]
+
+    faults: dict = {}
+    for taker in ([start] if start is not None else sorted(takes)):
+        seen, todo = {taker}, [taker]
+        while todo:
+            at = todo.pop()
+            fn = fns[at]
+            if at in http or _decorated_with(fn, SCOPE_DECORATORS):
+                continue
+            if at == taker and at in takes and all(_in_a_scope(fn, n, _parents(at)) for n in ast.walk(fn) if _is_snapshot_call(n)):
+                continue                    # it opens a scope around the snapshot it takes itself (``home_level.set_level``)
+            if _decorated_with(fn, {"kernel_door.detached"}):
+                faults[(at, taker)] = "a long-lived loop (detached) reaches it with no scope of its own"
+                continue
+            callers = sorted(c for c in back.get(at, ()) if not _is_primitive(c))
+            if not callers:
+                faults[(at, taker)] = ("a websocket handler: scope each inbound message, never the connection"
+                                       if at in routes else "an entry that opens no request scope")
+                continue
+            for c in callers:
+                cfn = fns[c]
+                parents = _parents(c)
+                calls, uncalled = _refs_of(code, c, at)
+                nodes = [*calls, *uncalled] or [None]
+                follow = False
+                for node in nodes:
+                    if node is not None and _in_a_scope(cfn, node, parents):
+                        continue
+                    if node is not None and _spawned_here(node, parents) and at not in SPAWN_INHERITS:
+                        faults[(c, at)] = "spawns it with no scope of its own (kernel_door.fresh) and it is not in SPAWN_INHERITS"
+                        continue
+                    follow = True
+                if follow and c not in seen:
+                    seen.add(c)
+                    todo.append(c)
+        if reached is not None:
+            reached |= seen
+    return faults
+
+
+#: ``(waiting caller, taker)`` -> why: a snapshot taken after the request waited (``late_snapshot_faults``) whose waiting caller can
+#: run OUTSIDE a request scope (``unscoped_paths``). Inside a scope a "late" snapshot is the request's own, so a pair is excused
+#: once its caller is always scoped. Round 8 (#2708) listed 47 here; the request scope ended them all. EXACT: a new one fails.
+AWAITED_BEFORE_HANDING_OWED: dict = {}
+
+
+def test_a_snapshot_is_never_taken_after_the_request_waited():
+    """Round 8 (#2708): the snapshot of a request is the one taken as it BEGAN. Two shapes (``late_snapshot_faults``): a function that
+    takes a snapshot has awaited before taking it, or is reached from a caller that awaited before the call and handed none down.
+    Round 9: such a pair is a fault only when that caller can run outside a request scope (``unscoped_paths`` from it); inside one,
+    every snapshot is the scope's. Controls run: the snapshot moved back below the barrier in ``resolve_skybridge_request`` -> the
+    taker's own wait is found (and the people test in ``test_people_kernel_door.py`` fails); see ``test_request_scope.py`` for the
+    scope's own controls."""
+    import actor_reach
+
+    code = actor_reach.Code(SVC)
+
+    def unscoped(caller, taker) -> bool:          # the caller calls on towards the taker outside a scope, and can itself run unscoped
+        reached: set = set()
+        unscoped_paths(code, start=taker, reached=reached)
+        return caller in reached and bool(unscoped_paths(code, start=caller))
+
+    found = {k: v for k, v in late_snapshot_faults(code).items() if unscoped(*k)}
+    owed = AWAITED_BEFORE_HANDING_OWED
+    assert all(isinstance(why, str) and len(why) > 40 for why in owed.values())
+    assert {k: v for k, v in found.items() if k not in owed} == {}
+    assert set(owed) <= set(found), {"owed but no longer a pair": sorted(set(owed) - set(found))}
+
+
+#: ``(where, taker)`` -> why: a snapshot taker reachable from somewhere that opens no request scope. EXACT; the goal is empty.
+UNSCOPED_KNOWN: dict = {}
+
+
+def test_every_snapshot_is_taken_inside_a_request_scope():
+    """Every function that takes a snapshot is reached only from something that opens a request scope (the HTTP middleware for a
+    route; ``request_scope`` / ``fresh_scope`` / ``@kernel_door.scoped`` / ``@kernel_door.fresh`` elsewhere), and every spawned task
+    on the way either opens its own or is listed as inheriting the request's (``SPAWN_INHERITS``)."""
+    import actor_reach
+
+    code = actor_reach.Code(SVC)
+    found = unscoped_paths(code)
+    assert {k: v for k, v in found.items() if k not in UNSCOPED_KNOWN} == {}
+    assert set(UNSCOPED_KNOWN) <= set(found)
+    assert all(code.fn(k) is not None for k in SPAWN_INHERITS)
+
+
+def test_the_scope_scan_sees_each_way_a_taker_can_run_unscoped(tmp_path):
+    """Planted shapes. Fault: an entry nothing calls that opens no scope; a websocket handler; a spawn with no scope of its own; a
+    detached loop calling a taker directly. Clean: an HTTP route; a call inside ``with kernel_door.request_scope()``; a ``fresh``
+    unit spawned by a detached loop; a ``scoped`` job."""
+    import actor_reach
+
+    (tmp_path / "mod.py").write_text(
+        "import asyncio\nimport kernel_door\nimport memory_actor\n"
+        "def takes(uid):\n    return memory_actor.member(uid)\n"
+        "def takes_too(uid):\n    return memory_actor.member(uid)\n"
+        "async def bare(uid):\n    takes(uid)\n"
+        "@router.post('/x')\nasync def route(uid):\n    await asyncio.sleep(0)\n    takes(uid)\n"
+        "@router.websocket('/ws')\nasync def sock(ws):\n    takes(ws)\n"
+        "async def per_message(ws):\n    while True:\n        m = await ws.receive_text()\n        with kernel_door.request_scope():\n            takes(m)\n"
+        "async def spawner(uid):\n    asyncio.create_task(job(uid))\n"
+        "async def job(uid):\n    takes_too(uid)\n"
+        "@kernel_door.fresh\nasync def turn(uid):\n    takes(uid)\n"
+        "@kernel_door.detached\nasync def loop(uid):\n    asyncio.ensure_future(turn(uid))\n    takes_too(uid)\n"
+        "@kernel_door.scoped\nasync def scheduled(uid):\n    takes(uid)\n"
+        "def self_scoped(uid):\n    with kernel_door.request_scope():\n        return memory_actor.member(uid)\n", "utf-8")
+    found = unscoped_paths(actor_reach.Code(tmp_path))
+    assert {(w[1], t[1]) for w, t in found} == {("bare", "takes"), ("sock", "takes"), ("spawner", "job"), ("loop", "takes_too")}
+
+
+def test_the_late_snapshot_scan_sees_each_shape_and_passes_the_entry_that_takes_first(tmp_path):
+    """The planted shapes. Caught: a function that awaits and THEN takes its snapshot (an awaited call, an ``async with`` lock, an
+    awaited barrier in an ``if``); a caller that awaited and then calls a taker without handing one down, directly or through a
+    relay that holds none. Clean: an entry point that takes first and then awaits; a caller that calls the taker before it awaits;
+    a caller that takes its own first and hands it down; a taker that takes only when none was handed in."""
+    import actor_reach
+
+    (tmp_path / "entry.py").write_text(
+        "import memory_actor\nimport helper_mod\nfrom helper_mod import builds_own, optional\n"
+        "async def first_then_waits(uid):\n    acting = memory_actor.member(uid)\n    await other()\n"
+        "async def waits_then_takes(uid):\n    await other()\n    acting = memory_actor.member(uid)\n"
+        "async def lock_then_takes(uid):\n    async with lock():\n        acting = memory_actor.member(uid)\n"
+        "async def barrier_then_takes(uid, gate):\n    if gate:\n        await gate.commit()\n    stamps_at = kernel_door.stamps_now('memory')\n"
+        "async def route(uid):\n    await auth()\n    await builds_own(uid)\n"
+        "async def route_first(uid):\n    await builds_own(uid)\n    await auth()\n"
+        "async def relay(uid):\n    await helper_mod.builds_own(uid)\n"
+        "async def outer(uid):\n    await auth()\n    await relay(uid)\n"
+        "async def hands(uid):\n    acting = memory_actor.member(uid)\n    await auth()\n    await optional(uid, acting=acting)\n", "utf-8")
+    (tmp_path / "helper_mod.py").write_text(
+        "import memory_actor\nasync def builds_own(uid):\n    return memory_actor.member(uid)\n"
+        "async def optional(uid, *, acting=None):\n    if acting is None:\n        acting = memory_actor.member(uid)\n", "utf-8")
+    found = late_snapshot_faults(actor_reach.Code(tmp_path))
+    assert {(c[1], t[1]) for c, t in found} == {("waits_then_takes", "waits_then_takes"), ("lock_then_takes", "lock_then_takes"),
+                                                ("barrier_then_takes", "barrier_then_takes"), ("route", "builds_own"),
+                                                ("outer", "builds_own")}
+    assert found[(("entry.py", "outer"), ("helper_mod.py", "builds_own"))] == "waits before calling relay, which reaches it"
