@@ -856,6 +856,58 @@ async def test_an_approvals_contacts_ask_carries_the_stamps_from_when_the_member
 
 
 @pytest.mark.asyncio
+async def test_an_approval_driven_through_review_hands_the_contacts_ask_the_stamps_from_when_the_member_asked(door):
+    """Round 14 (#2708): the test above only calls ``memory_door.contacts_stamper`` and would still pass if ``review`` stopped
+    handing that snapshot on. This one drives the real path: ``MemoryService.review(decision="approve")`` on a pending row that
+    disputes an ``edge:`` -> ``_apply_edge_dispute`` -> the REAL ``people_service.ask_contact`` (spied, then called). The approver's
+    forget is confirmed after they asked, and the stamps that REACH ``ask_contact`` are still the entry point's own snapshot
+    (``acting.stamps``), so the erase stamp they carry is the pre-forget one, and so is the one on the ask the kernel saw.
+    Control run: pass ``stamps_at=os_shadow.stamp_snapshot()`` to ``_apply_edge_dispute`` in ``MemoryService.review`` (a fresh
+    snapshot) and this fails on the ``is acting.stamps`` assertion."""
+    import contextlib
+
+    import db_pool
+    import people_service
+    import person_extractor
+
+    book = _PeopleDb({"p-demo-0001": (ANN, "family")})
+
+    async def apply(db, user_id, edge_id, **kw):
+        return "edge-demo-new"
+
+    @contextlib.asynccontextmanager
+    async def handle():
+        yield book
+
+    seen: list = []
+    real_ask = people_service.ask_contact
+
+    async def spy(*args, **kw):
+        seen.append(kw.get("stamps_at"))
+        return await real_ask(*args, **kw)
+
+    scenarios._setenv("ZOE_OS_PEOPLE", "kernel")
+    scenarios._set(person_extractor, "apply_edge_dispute", apply)
+    scenarios._set(db_pool, "get_db_ctx", handle)
+    scenarios._set(people_service, "ask_contact", spy)
+    w = scenarios.World()
+    acting = memory_actor.member(ANN)                                   # the entry point: the snapshot is taken here
+    asked_at = os_shadow.erase_stamp(ANN, acting.stamps)
+    row = await w.said(OLD, user=ANN, source="manual", origin="proposal", status="pending")
+    doc, meta = w.col.rows[row.id]
+    w.col.rows[row.id] = (doc, {**meta, "contradicts_id": "edge:e-demo-0001", "edge_new_rel": "sibling",
+                                "edge_person_a_id": "p-demo-0001", "edge_person_b_id": "p-demo-0002"})
+    scenarios._PATCH.setitem(os_shadow._forget_marks, ANN, os_shadow._forget_marks[ANN] + 1)   # their forget is confirmed
+    assert os_shadow.erase_stamp(ANN) != asked_at
+    out = await w.svc.review(row.id, decision="approve", actor=ANN, acting=acting)
+    assert out is not None and out.metadata.get("edge_applied_id") == "edge-demo-new"
+    assert len(seen) == 1 and seen[0] is acting.stamps
+    assert os_shadow.erase_stamp(ANN, seen[0]) == asked_at
+    (ask,) = _wait(door, 1, "contact.edit")
+    assert ask["person"] == ANN and ask["stamps"][ANN] == asked_at
+
+
+@pytest.mark.asyncio
 async def test_a_person_approving_a_relationship_dispute_asks_the_contacts_door_as_themselves(door, monkeypatch):
     """Approving an ``edge:`` dispute in review replaces a relationship between two of the owner's contacts
     (``person_extractor.apply_edge_dispute``) and never asked the contacts door: no record, and a reviewer who is not the
