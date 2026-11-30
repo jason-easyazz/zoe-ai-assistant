@@ -1368,6 +1368,7 @@ async def _build_research_package(
     """Build research package and attach screenshot evidence when possible."""
     fallback_rows: list[dict] = []
     web_lookup: dict = {}
+    refused = False
     pkg = build_package(query=query, response_text=response_text, backend=backend)
     if package_needs_web_fallback(pkg):
         # B10.0: the outcome says WHY rows may be empty (blocked / error / off /
@@ -1376,6 +1377,7 @@ async def _build_research_package(
             outcome = await asyncio.to_thread(fetch_web_fallback, query)
         except kernel_door.Refused as exc:      # the Zoe OS lookups door said no (a caller the roster does not name): nothing
             outcome = refused_outcome(exc)      # was sent; the package says so and the turn goes on, as for any failed lookup
+            refused = True
         fallback_rows = outcome.results
         web_lookup = outcome.as_dict()
         pkg = build_package(
@@ -1386,6 +1388,8 @@ async def _build_research_package(
             web_lookup=web_lookup,
         )
     source = (pkg.get("sources") or [""])[0]
+    if refused:      # FINAL for this turn's research: no screenshot either (the browser is another way out of the box)
+        return pkg
     if not source:
         # Nothing to photograph: the lookup was off / blocked / errored / empty
         # AND the reply cited no source of its own. `_capture_research_screenshot`

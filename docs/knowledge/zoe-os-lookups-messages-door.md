@@ -77,6 +77,12 @@ new sender anywhere fails until it is listed, and a listed lookup must record af
   | | the Skybridge weather resolver (`skybridge_service._resolve_with_db`) | the sentence, a status card, `status: refused` |
   | | the daily briefing's weather line (`intent_router._daily_briefing_weather`) | the briefing without a weather line (its own catch) |
   | `routers/weather.search_locations` | its own route | 403 with the sentence |
+* **A refusal is FINAL for its request: nothing tries another way out after it.** A tool that tries several providers checks
+  the door more than once, and the roster can change in between. A refusal raised part-way is never treated as "no rows":
+  `zoe_agent._ddg_search_sync` re-raises it and `_web_search_ddg` returns the sentence before its browser fallback; the spoken
+  weather intent re-raises one from its forecast read; a refused chat research lookup takes no screenshot either.
+  `test_no_broad_catch_swallows_a_lookup_refusal` scans every module: a `try` that calls the door, or a function that can raise
+  its refusal, must name a `...Refused` class before any broad `except` (`SWALLOW_KNOWN` is empty).
 * **Finding: there is no child rule for the web today.** No safe-search setting, no per-child block, in any sender. So a
   child's lookup is recorded like anyone's and is not asked first. If a rule is wanted it must be built in zoe-data first.
 

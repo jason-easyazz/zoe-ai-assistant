@@ -5835,6 +5835,8 @@ async def _daily_briefing_weather(user_id: str) -> Optional[dict]:
                 "city": current.get("city") or city or "your area",
                 "description": current.get("description", ""),
             }
+    except kernel_door.Refused:      # the Zoe OS lookups door said no: the briefing has no weather line; nothing else is tried
+        return None
     except Exception as exc:
         logger.warning("daily briefing weather direct execution unavailable: %s", exc)
     return None
@@ -5964,6 +5966,8 @@ async def _execute_weather_direct(user_id: str, forecast: bool = False,
                     d0 = f.get("today") or {}
                     today_hi = d0.get("high")
                     today_desc = (str(d0.get("description", "")) or cur_desc).lower()
+                except kernel_door.Refused:      # refused part-way: the refusal is the answer (the handler at the end says it)
+                    raise
                 except Exception:
                     pass
                 wet_words = ("rain", "shower", "drizzle", "thunder", "storm", "sleet", "snow")
@@ -6033,6 +6037,8 @@ async def _execute_weather_direct(user_id: str, forecast: bool = False,
             try:
                 t = (await _get_forecast(lat, lon)).get("today")
                 today_high = round(float(t["high"])) if isinstance(t, dict) and t.get("high") is not None else None
+            except kernel_door.Refused:      # refused part-way: the refusal is the answer (the handler at the end says it)
+                raise
             except Exception:
                 pass
             return speak_current(city_name, current, today_high=today_high, feels=feels_whole)

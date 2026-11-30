@@ -1422,3 +1422,106 @@ async def test_a_worker_threads_wait_for_the_roster_comes_out_of_the_one_budget(
     assert seen is not None and STRANGER not in seen
     assert len(handed) == 1 and handed[0] is not None and handed[0] <= t0 + budget + 0.05
     assert took < budget + 0.15, took
+
+
+# --- a refusal is FINAL for its request: nothing tries another way out after it ------------------------------------------------
+GONE = "member-gone"          # on the roster when the tool starts, off it a moment later (an invented id)
+
+
+@pytest.mark.asyncio
+async def test_a_search_refused_part_way_is_not_followed_by_the_browser_fallback(door, monkeypatch):
+    """REAL (review of e5d2d4968): ``zoe_agent._web_search_ddg`` checks the door, then tries its providers in turn. A caller
+    taken off the roster after that first check was refused at the LAST provider's own check (``fetch_web_fallback_results``),
+    ``_ddg_search_sync`` swallowed the refusal as "no rows", and the tool went on to its browser fallback: the query was sent
+    AFTER a refusal. The refusal is re-raised and the tool returns its sentence. Posed with the real provider chain: the first
+    provider fails and, as it does, the member leaves the roster. Control run: with the ``except kernel_door.Refused: raise``
+    dropped from ``_ddg_search_sync`` (or the ``except kernel_door.Refused`` dropped from ``_web_search_ddg``) the browser
+    fallback is reached."""
+    import importlib.util
+    import urllib.request
+
+    import research_evidence
+    import zoe_agent
+
+    roster = {"now": frozenset({ANN, GONE})}
+
+    class DDGS:
+        def __init__(self, *a, **k):
+            roster["now"] = frozenset({ANN})      # the member is removed while the first provider is being tried
+            raise OSError("provider down")
+
+    def down(*a, **k):
+        raise OSError("provider down")
+
+    real_find = importlib.util.find_spec
+    monkeypatch.setitem(sys.modules, "ddgs", types.SimpleNamespace(DDGS=DDGS))
+    monkeypatch.setattr(urllib.request, "urlopen", down)
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", _never)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: object() if name == "cloakbrowser" else real_find(name, *a))
+    monkeypatch.setattr(zoe_agent, "_cloak_search", _never)
+    monkeypatch.setattr(os_shadow, "_roster_seen", lambda: roster["now"])
+    monkeypatch.setattr(os_shadow, "roster_after_miss_threadsafe", lambda member, area: roster["now"])
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.setenv("ZOE_SEARCH_PROVIDER", "ddg")
+    kernel_door.note_actor(GONE)
+    out = await zoe_agent._web_search_ddg("womble boots", user_id=GONE)
+    assert out == lookup_door.LookupRefused("unknown_person").line() and roster["now"] == frozenset({ANN})
+
+
+#: every function that can RAISE the lookups door's refusal (the entries, and the wrappers that pass it up). The ones that
+#: answer it themselves (``search_web``, ``fetch_page_text``, the agent's three web tools, the research package) are not here.
+RAISES_REFUSAL = {"fetch_web_fallback", "fetch_web_fallback_results", "_ddg_search_sync", "execute_text_extraction", "_geocode",
+                  "_get_current", "_get_forecast", "_fetch_openmeteo_current", "_fetch_openmeteo_forecast", "_fetch_owm_current",
+                  "_fetch_owm_forecast", "_resolve_weather", "get_current", "get_forecast"}
+#: ``(file, line of the try)``: a broad catch around one of them that may stay, with why. EMPTY: add nothing without a reason.
+SWALLOW_KNOWN: dict = {}
+
+
+def _swallowed_refusals(root: Path = SVC) -> list:
+    """Every ``try`` in the service whose body calls the door (``lookup_door.check`` / ``acheck``) or a function that can raise
+    its refusal, and whose first handler able to catch that refusal is a broad one (bare, ``Exception``, ``BaseException``):
+    there the refusal would be treated as an ordinary failure, and whatever the code does next (another provider, the browser)
+    would be done for someone the door has just refused. A handler naming a ``...Refused`` class first is the fix."""
+    import ast
+
+    def named(node):
+        return node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
+
+    def kinds(handler):
+        t = handler.type
+        return [""] if t is None else [named(e) for e in (t.elts if isinstance(t, ast.Tuple) else [t])]
+
+    found = []
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith(("tests/", "alembic/")) or "/tests/" in rel:
+            continue
+        for node in ast.walk(ast.parse(path.read_text("utf-8"))):
+            if not isinstance(node, ast.Try):
+                continue
+            hit = False
+            for call in (n for st in node.body for n in ast.walk(st) if isinstance(n, ast.Call)):
+                name = named(call.func)
+                if name in ("check", "acheck"):
+                    hit = hit or (isinstance(call.func, ast.Attribute) and named(call.func.value) == "lookup_door")
+                else:
+                    hit = hit or name in RAISES_REFUSAL
+            if not hit:
+                continue
+            for handler in node.handlers:
+                k = kinds(handler)
+                if any("Refused" in x for x in k):
+                    break
+                if any(x in ("", "Exception", "BaseException") for x in k):
+                    found.append((rel, node.lineno))
+                    break
+    return found
+
+
+def test_no_broad_catch_swallows_a_lookup_refusal():
+    """The scan above over every module of the service. Control runs: with the ``except kernel_door.Refused: raise`` dropped
+    from ``zoe_agent._ddg_search_sync`` that ``try`` is listed; with the same clause dropped from the forecast read in
+    ``intent_router._execute_weather_direct`` that one is; and the scan is not blind (it finds the doors' own callers)."""
+    found = _swallowed_refusals()
+    assert [f for f in found if f not in SWALLOW_KNOWN] == []
+    assert sorted(SWALLOW_KNOWN) == sorted(f for f in SWALLOW_KNOWN if f in found), "an entry here is no longer needed"
