@@ -119,7 +119,8 @@ FROM_FORGET_REACH: tuple[TextStore, ...] = (
     _pg("alarms", "alarm labels", "alarms.py"),
     _pg("ui_actions", "UI action payloads (e.g. a typed list item)", "ui_orchestrator.py"),
     _pg("openclaw_approvals", "old OpenClaw request text (retired, no writer)", "none (retired; read by routers/chat.py)"),
-    _pg("openclaw_run_state", "old OpenClaw request/response text (retired)", "routers/chat.py (retired lane)"),
+    _pg("openclaw_run_state", "old chat request/reply text (no writer since 2026-11-29)", "none (dropped by alembic 0082)",
+        "kept until alembic 0082 drops the table"),
     TextStore("palace_sqlite", "~/.mempalace/**/chroma.sqlite3", "the memory palace: every remembered fact", KEPT, "memory_service.py"),
     TextStore("zoe_os_shadow_kernel", "$ZOE_OS_SHADOW_DIR (~/.zoe/os-shadow/kernel/zoe-os.db)",
               "the Zoe OS shadow kernel's spine: an event and a receipt per shadowed write (the item, note or "

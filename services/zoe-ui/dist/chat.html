@@ -522,6 +522,16 @@
         /* Also hide the message header until a real response appears */
         .message-group.agent-running .message-header { display: none; }
 
+        /* Shown once after a reload that cut a reply off (showUnfinishedTurnNotice). */
+        .chat-unfinished-notice {
+            margin: 8px 0;
+            padding: 10px 14px;
+            border-radius: var(--radius-sm);
+            border-left: 3px solid #f59e0b;
+            background: rgba(245,158,11,0.12);
+            font-size: 13px;
+        }
+
         /* Long-Run Notice — sticky banner for multi-minute agent tasks.
          * Uses position: sticky so the tile stays pinned at the top of the
          * messages-container viewport while the tool trace below scrolls past.
@@ -3158,6 +3168,36 @@
         let streamAbortController = null;
         let lastSubmittedUserMessage = '';
 
+        // UNFINISHED-TURN BEGIN
+        // A reply the page was still streaming when it went away (a reload, a
+        // closed tab). Nothing replays the request: the next load of this tab
+        // only says the last message may not have finished. The flag holds no
+        // words (sessionStorage, this tab only).
+        const UNFINISHED_TURN_KEY = 'zoe_chat_turn_open';
+        function markTurnOpen() {
+            try { sessionStorage.setItem(UNFINISHED_TURN_KEY, '1'); } catch (_) {}
+        }
+        function markTurnClosed() {
+            try { sessionStorage.removeItem(UNFINISHED_TURN_KEY); } catch (_) {}
+        }
+        function showUnfinishedTurnNotice() {
+            let open = false;
+            try {
+                open = sessionStorage.getItem(UNFINISHED_TURN_KEY) === '1';
+                sessionStorage.removeItem(UNFINISHED_TURN_KEY);
+            } catch (_) {}
+            const container = document.getElementById('messagesContainer');
+            if (!open || !container) return false;
+            const note = document.createElement('div');
+            note.className = 'chat-unfinished-notice';
+            note.setAttribute('role', 'status');
+            note.textContent = 'Your last message may not have finished before the page reloaded. '
+                + 'Check your recent chats, or send it again if you still need it.';
+            container.appendChild(note);
+            return true;
+        }
+        // UNFINISHED-TURN END
+
         // Initialize
         function init() {
             updateNavTime();
@@ -3175,6 +3215,9 @@
 
             // Set time-aware greeting and context
             setWelcomeGreeting();
+            showUnfinishedTurnNotice();
+            // A reply still streaming when the page goes away leaves the flag set.
+            window.addEventListener('pagehide', () => { if (isStreaming) markTurnOpen(); });
 
             // Load live context panel (Today: events, tasks, background tasks)
             setTimeout(loadContextPanel, 800);
@@ -3648,34 +3691,6 @@
                 }
                 return;
             }
-            if (message.toLowerCase() === '/resume last operation') {
-                input.value = '';
-                adjustTextareaHeight(input);
-                try {
-                    const data = await apiRequest(`/api/chat/runs/${encodeURIComponent(currentSessionId || '')}/resume`, { method: 'POST' });
-                    if (data.resume_prompt) {
-                        document.getElementById('chatInput').value = data.resume_prompt;
-                        await sendMessage();
-                    } else {
-                        addAssistantMessage(data.message || 'Nothing to resume.');
-                    }
-                } catch (e) {
-                    addAssistantMessage('Failed to resume operation.');
-                }
-                return;
-            }
-            if (message.toLowerCase() === '/cancel operation') {
-                input.value = '';
-                adjustTextareaHeight(input);
-                try {
-                    const data = await apiRequest(`/api/chat/runs/${encodeURIComponent(currentSessionId || '')}/cancel`, { method: 'POST' });
-                    addAssistantMessage(data.status === 'ok' ? 'Latest operation marked as cancelled.' : 'Unable to cancel operation.');
-                } catch (e) {
-                    addAssistantMessage('Failed to cancel operation.');
-                }
-                return;
-            }
-
             // Remove welcome
             const welcome = document.getElementById('welcomeSection');
             if (welcome) welcome.remove();
@@ -3831,6 +3846,7 @@
                     stopBtn.disabled = false;
                 }
 
+                markTurnOpen();
                 const response = await fetch(`/api/chat/?stream=true`, {
                     method: 'POST',
                     cache: 'no-store',
@@ -3914,6 +3930,7 @@
                     }
                 }
             } finally {
+                markTurnClosed();
                 if (thinkingIndicator && thinkingIndicator.parentNode) {
                     thinkingIndicator.remove();
                 }

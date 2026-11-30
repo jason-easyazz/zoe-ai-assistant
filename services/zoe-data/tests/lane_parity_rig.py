@@ -329,7 +329,6 @@ class Rig:
 
         monkeypatch.setattr(chat_mod, "_save_chat_message", save_message)
         monkeypatch.setattr(chat_mod, "_ensure_user_and_chat_session", noop)
-        monkeypatch.setattr(chat_mod, "_record_run_state", noop)
         monkeypatch.setattr(chat_mod, "_persist_memory_candidates", noop)
         monkeypatch.setattr(chat_mod, "_check_frustration", lambda *a, **k: None)
 
