@@ -15,6 +15,8 @@ import asyncio
 import logging
 import os
 import zoneinfo
+
+import kernel_door
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -405,6 +407,7 @@ async def _send_push(user_id: str, message: str, extra: dict | None = None) -> i
         return 0
 
 
+@kernel_door.detached       # a loop for the life of the process: each step that can reach a door opens its own scope
 async def _slow_loop() -> None:
     """Tier 2 loop: poll registered triggers every SLOW_LOOP_INTERVAL seconds.
 
@@ -494,6 +497,7 @@ async def _slow_loop() -> None:
             await asyncio.sleep(min(SLOW_LOOP_INTERVAL, 30))
 
 
+@kernel_door.fresh          # one sweep = one unit of work, with its own request scope
 async def _commitments_step() -> None:
     """The commitment tracker's due-check (commitments.py). Runs every slow tick, quiet hours included. Never raises."""
     try:

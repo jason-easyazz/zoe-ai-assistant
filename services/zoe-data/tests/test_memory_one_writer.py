@@ -1322,89 +1322,198 @@ def test_the_cross_module_scan_sees_a_nested_snapshot(tmp_path):
     assert found[(("entry.py", "through"), ("helper_mod.py", "builds_own"))].startswith("through ")
 
 
-_OWED_TOOL = ("a tool handler: the request IS the call it was handed (the transport read it, or the model made it), so the handler "
-              "takes the snapshot first; whatever read the call before is not the request's start")
-_OWED_ROUTE = ("an entry point (route, voice tier, background task) that awaits its auth, identity or a row before it calls one that "
-               "takes the member itself: it should take the snapshot first and hand it down (acting= / stamps_at=). OWED: a separate "
-               "entry-point change, not made in round 8 (#2708), which fixed the Skybridge spoken path and the six known-late paths")
-_OWED_NO_DOOR = ("the in-process tool intents / read-only show queries reach no door and no member memory write: the snapshot they "
-                 "take is never asked with (the same reason as NESTED_STAMP_ALLOWED)")
+# ---- the request scope (``kernel_door.request_scope``): the class above ended at the root --------------------------------------------
+# Every snapshot a request takes is the request scope's, taken as the request BEGAN (``middleware/request_scope.py`` for HTTP, a
+# ``with kernel_door.request_scope()`` / ``fresh_scope()`` per unit of work elsewhere, or a ``@kernel_door.scoped`` / ``fresh``
+# decorator), so a snapshot "taken late" inside a scope is the early one. The rule is therefore: every function that takes a
+# snapshot is reached ONLY from something that opens a scope. Walking back from each taker over the call graph, a path ends well at
+# an HTTP route (or a ``Depends`` of one: the middleware wraps both), at a function decorated ``kernel_door.scoped`` / ``fresh``, or at
+# a call made inside a scope's ``with`` block. A path that ends at a function nothing calls is an entry that opens no scope (a fault),
+# and so is a websocket handler (never scoped per connection). A SPAWN (``create_task`` / ``ensure_future`` /
+# ``run_coroutine_threadsafe`` / ``add_task`` / ``add_job`` / ``run_in_executor``) copies the context or none: the spawned function
+# opens its own scope (``fresh``), or it is listed in ``SPAWN_INHERITS`` (it finishes the request's own work, so the request's
+# snapshot is right) and the walk goes on through its spawner; a function decorated ``kernel_door.detached`` (a long-lived loop)
+# opens none, so a path reaching it is a fault. ``asyncio.to_thread`` copies the context: a plain call.
+SCOPE_OPENERS = {"request_scope", "fresh_scope"}
+SCOPE_DECORATORS = {"kernel_door.scoped", "kernel_door.fresh"}
+SPAWNERS = {"create_task", "ensure_future", "run_coroutine_threadsafe", "add_task", "add_job", "run_in_executor"}
 
-#: ``(waiting caller, taker)`` -> why: a function that takes the request's snapshot is reached from a caller that awaited before the
-#: call and handed none down (``late_snapshot_faults``). Found when the rule was added (round 8, #2708): EXACT, so a NEW waiting caller
-#: fails, and one fixed (or no longer a pair) must come off the list. The goal is empty; each is the follow-up to take it first.
-AWAITED_BEFORE_HANDING_OWED: dict = {
-    **{(("mcp_server.py", "run_stdio_server"), ("mcp_server.py", "handle_tool")): _OWED_TOOL},
-    **{(("zoe_agent.py", c), ("zoe_agent.py", "_dispatch_tool")): _OWED_TOOL
-       for c in ("_voice_capability_shortcut", "run_zoe_agent", "run_zoe_agent_streaming")},
-    (("intent_router.py", "execute_intent"), ("mcp_server.py", "handle_tool")): _OWED_NO_DOOR,
-    (("routers/chat.py", "chat_stream_generator"), ("skybridge_service.py", "resolve_skybridge_request")):
-        "the brain-tool card of a chat turn resolves only a show query (a read): " + _OWED_NO_DOOR,
-    **{((f, c), (tf, t)): _OWED_ROUTE for (f, c), (tf, t) in [
-        (("commitments.py", "_check_remind"), ("commitments.py", "_make_reminder")),
-        (("expert_dispatch.py", "dispatch"), ("expert_dispatch.py", "store_fact")),
-        (("expert_dispatch.py", "dispatch"), ("intent_router.py", "execute_intent")),
-        (("fast_tiers.py", "_conversation_quality_tier"), ("correction_apply.py", "maybe_fix_recent")),
-        (("fast_tiers.py", "_conversation_quality_tier"), ("correction_apply.py", "maybe_swap")),
-        (("fast_tiers.py", "_provenance_tier"), ("provenance_answers.py", "fix")),
-        (("fast_tiers.py", "_provenance_tier"), ("provenance_answers.py", "forget_it")),
-        (("fast_tiers.py", "_resolve_tiers"), ("memory_curation.py", "by_voice")),
-        (("intent_router.py", "execute_intent"), ("provenance_answers.py", "fix")),
-        (("intent_router.py", "execute_intent"), ("provenance_answers.py", "forget_it")),
-        (("memories_voice.py", "_forget_one"), ("memory_space.py", "forget_row")),
-        (("memories_voice.py", "_tapped"), ("provenance_answers.py", "fix")),
-        (("memories_voice.py", "forget_person"), ("intent_router.py", "execute_intent")),
-        (("memory_digest.py", "run_turn_digest"), ("trait_challenge.py", "apply_challenge")),
-        (("named_guest_enrol.py", "store_print"), ("omi_voices.py", "_resolve_person")),
-        (("named_guest_learning.py", "name_unknown"), ("named_guest_learning.py", "_name_cluster")),
-        (("named_guest_learning.py", "observe"), ("named_guest_learning.py", "_name_cluster")),
-        (("omi_review_apply.py", "_list_add"), ("list_service.py", "add_item_to_list")),
-        (("omi_voices.py", "tag"), ("omi_voices.py", "_resolve_person")),
-        (("panel_review_cards.py", "answer"), ("panel_review_cards.py", "loop_to_reminder")),
-        (("pi_intent_lab.py", "_safe_fulfill_pi_intent"), ("intent_router.py", "execute_intent")),
-        (("pi_intent_lab.py", "_safe_fulfill_router_intent"), ("intent_router.py", "execute_intent")),
-        (("pi_intent_lab.py", "compare_pi_intent_lab"), ("intent_router.py", "execute_intent")),
-        (("routers/chat.py", "_run_chat_pi_hybrid_lane"), ("intent_router.py", "_execute_forget_last")),
-        (("routers/chat.py", "chat"), ("intent_router.py", "_execute_forget_last")),
-        (("routers/chat.py", "chat"), ("intent_router.py", "execute_intent")),
-        (("routers/chat.py", "chat_stream_generator"), ("intent_router.py", "_execute_forget_last")),
-        (("routers/chat.py", "chat_stream_generator"), ("intent_router.py", "execute_intent")),
-        (("routers/contacts.py", "import_vcf"), ("contacts_store.py", "import_vcf")),
-        (("routers/contacts.py", "resolve_review"), ("contacts_store.py", "resolve_review")),
-        (("routers/memories.py", "forget_my_memory"), ("memory_space.py", "forget_row")),
-        (("routers/memories_card.py", "act"), ("memory_space.py", "forget_row")),
-        (("routers/memories_curation.py", "add_curated"), ("memory_curation.py", "add")),
-        (("routers/memories_curation.py", "decide_held"), ("memory_curation.py", "decide_held")),
-        (("routers/memories_curation.py", "edit_curated"), ("memory_curation.py", "edit")),
-        (("routers/memories_curation.py", "forget_curated"), ("memory_curation.py", "forget")),
-        (("routers/memories_curation.py", "set_my_curation"), ("memory_curation.py", "set_my_optin")),
-        (("routers/proactive.py", "accept_pending_suggestion"), ("pending_suggestions.py", "execute_suggestion")),
-        (("routers/proactive.py", "dismiss_pending_suggestion"), ("pending_suggestions.py", "mark_resolved")),
-        (("routers/system.py", "intent_dispatch"), ("intent_router.py", "execute_intent")),
-        (("routers/ui_actions.py", "confirm_action_form"), ("intent_router.py", "execute_intent")),
-        (("routers/voice_tts.py", "voice_command"), ("intent_router.py", "execute_intent")),
-        (("routers/voice_tts.py", "voice_command"), ("routers/voice_tts.py", "_handle_introduce_intent")),
-        (("routers/voice_tts.py", "voice_command"), ("skybridge_service.py", "resolve_skybridge_request")),
-    ]},
+#: spawned functions that INHERIT the request's snapshot, each with why (they finish that request's own work, shortly)
+SPAWN_INHERITS: dict = {
+    ("routers/chat.py", "_persist_memory_candidates"): "the chat turn's own post-reply memory step, for that same turn",
+    ("brain_dispatch.py", "brain_oneshot"): "the chat turn's own brain call run beside the reply, for that same turn",
+    ("zoe_agent.py", "_background_memory_save"): "the agent turn's own post-reply memory save, for that same turn",
+    ("routers/voice_tts.py", "voice_command"): "the voice turn run as a task by the same request's speculation path",
+    ("pi_intent_lab.py", "_execute_safe_fulfillment_intent"): "the lab turn's own fulfilment, awaited within that same turn",
 }
 
 
+def _decorated_with(fn, names) -> bool:
+    return any(ast.unparse(d) in names for d in fn.decorator_list)
+
+
+def _http_entries(code) -> set:
+    """Every HTTP route (not a websocket) and every ``Depends`` it runs: the middleware's scope wraps them all."""
+    out = set()
+    for key, deps in code.routes().items():
+        fn = code.fn(key)
+        if any(isinstance(d, ast.Call) and getattr(d.func, "attr", "") in ("websocket", "api_websocket_route") for d in fn.decorator_list):
+            continue
+        out.add(key)
+        for d in deps:
+            out |= {d, *code.dependencies(d)}
+    return out
+
+
+def _in_a_scope(fn, node, parents) -> bool:
+    p = parents.get(id(node))
+    while p is not None:
+        if isinstance(p, (ast.With, ast.AsyncWith)) and any(
+                isinstance(i.context_expr, ast.Call) and getattr(i.context_expr.func, "attr", getattr(i.context_expr.func, "id", ""))
+                in SCOPE_OPENERS for i in p.items):
+            return True
+        p = parents.get(id(p))
+    return False
+
+
+def _spawned_here(node, parents) -> bool:
+    p = parents.get(id(node))
+    while p is not None:
+        if isinstance(p, ast.Call) and getattr(p.func, "attr", None) in SPAWNERS:
+            return True
+        if isinstance(p, ast.stmt):
+            return False
+        p = parents.get(id(p))
+    return False
+
+
+def unscoped_paths(code, start=None, reached=None) -> dict:
+    """``{(where, taker): why}``: every way a snapshot taker (or, with ``start``, that one function) can run with NO request scope
+    open. Empty = every snapshot is the request scope's. ``reached`` (a set) collects every function the walk went through: the
+    ones that call on towards the taker OUTSIDE any scope."""
+    ctx = getattr(code, "_scope_ctx", None)
+    if ctx is None:
+        fns = {k: code.fn(k) for k in code.edges}
+        back: dict = {}
+        for src, dsts in code.edges.items():
+            for d in dsts:
+                back.setdefault(d, set()).add(src)
+        ctx = code._scope_ctx = (fns, {k for k, fn in fns.items() if not _is_primitive(k) and _takes_a_snapshot(fn)},
+                                 _http_entries(code), back, set(code.routes()), {})
+    fns, takes, http, back, routes, parent_maps = ctx
+
+    def _parents(key):
+        if key not in parent_maps:
+            parent_maps[key] = {id(c): p for p in ast.walk(fns[key]) for c in ast.iter_child_nodes(p)}
+        return parent_maps[key]
+
+    faults: dict = {}
+    for taker in ([start] if start is not None else sorted(takes)):
+        seen, todo = {taker}, [taker]
+        while todo:
+            at = todo.pop()
+            fn = fns[at]
+            if at in http or _decorated_with(fn, SCOPE_DECORATORS):
+                continue
+            if at == taker and at in takes and all(_in_a_scope(fn, n, _parents(at)) for n in ast.walk(fn) if _is_snapshot_call(n)):
+                continue                    # it opens a scope around the snapshot it takes itself (``home_level.set_level``)
+            if _decorated_with(fn, {"kernel_door.detached"}):
+                faults[(at, taker)] = "a long-lived loop (detached) reaches it with no scope of its own"
+                continue
+            callers = sorted(c for c in back.get(at, ()) if not _is_primitive(c))
+            if not callers:
+                faults[(at, taker)] = ("a websocket handler: scope each inbound message, never the connection"
+                                       if at in routes else "an entry that opens no request scope")
+                continue
+            for c in callers:
+                cfn = fns[c]
+                parents = _parents(c)
+                calls, uncalled = _refs_of(code, c, at)
+                nodes = [*calls, *uncalled] or [None]
+                follow = False
+                for node in nodes:
+                    if node is not None and _in_a_scope(cfn, node, parents):
+                        continue
+                    if node is not None and _spawned_here(node, parents) and at not in SPAWN_INHERITS:
+                        faults[(c, at)] = "spawns it with no scope of its own (kernel_door.fresh) and it is not in SPAWN_INHERITS"
+                        continue
+                    follow = True
+                if follow and c not in seen:
+                    seen.add(c)
+                    todo.append(c)
+        if reached is not None:
+            reached |= seen
+    return faults
+
+
+#: ``(waiting caller, taker)`` -> why: a snapshot taken after the request waited (``late_snapshot_faults``) whose waiting caller can
+#: run OUTSIDE a request scope (``unscoped_paths``). Inside a scope a "late" snapshot is the request's own, so a pair is excused
+#: once its caller is always scoped. Round 8 (#2708) listed 47 here; the request scope ended them all. EXACT: a new one fails.
+AWAITED_BEFORE_HANDING_OWED: dict = {}
+
+
 def test_a_snapshot_is_never_taken_after_the_request_waited():
-    """Round 8 (#2708): the snapshot is taken as the FIRST statement of the entry point, before ANY await (a barrier, a lock, a
-    lookup, a connection). Two shapes (``late_snapshot_faults``): a function that takes a snapshot has awaited before taking it,
-    or is reached from a caller that awaited before the call and handed none down. Fixed in this round: ``skybridge_service.
-    resolve_skybridge_request`` (its barrier), ``routers/skybridge.resolve_skybridge_command``, ``correction_apply.maybe_apply``,
-    ``hold_the_fact.plan``, ``mcp_server.handle_tool``, ``memory_curation.by_voice``, ``zoe_agent._dispatch_tool``. The rest are in
-    ``AWAITED_BEFORE_HANDING_OWED`` with a reason. Controls run: the snapshot moved back below the barrier in
-    ``resolve_skybridge_request`` -> the taker's own wait is found and the people test in ``test_people_kernel_door.py`` fails;
-    ``stamps_at=stamps_at`` dropped from a call in ``routers/skybridge`` -> the route is a waiting caller."""
+    """Round 8 (#2708): the snapshot of a request is the one taken as it BEGAN. Two shapes (``late_snapshot_faults``): a function that
+    takes a snapshot has awaited before taking it, or is reached from a caller that awaited before the call and handed none down.
+    Round 9: such a pair is a fault only when that caller can run outside a request scope (``unscoped_paths`` from it); inside one,
+    every snapshot is the scope's. Controls run: the snapshot moved back below the barrier in ``resolve_skybridge_request`` -> the
+    taker's own wait is found (and the people test in ``test_people_kernel_door.py`` fails); see ``test_request_scope.py`` for the
+    scope's own controls."""
     import actor_reach
 
-    found = late_snapshot_faults(actor_reach.Code(SVC))
+    code = actor_reach.Code(SVC)
+
+    def unscoped(caller, taker) -> bool:          # the caller calls on towards the taker outside a scope, and can itself run unscoped
+        reached: set = set()
+        unscoped_paths(code, start=taker, reached=reached)
+        return caller in reached and bool(unscoped_paths(code, start=caller))
+
+    found = {k: v for k, v in late_snapshot_faults(code).items() if unscoped(*k)}
     owed = AWAITED_BEFORE_HANDING_OWED
     assert all(isinstance(why, str) and len(why) > 40 for why in owed.values())
     assert {k: v for k, v in found.items() if k not in owed} == {}
     assert set(owed) <= set(found), {"owed but no longer a pair": sorted(set(owed) - set(found))}
+
+
+#: ``(where, taker)`` -> why: a snapshot taker reachable from somewhere that opens no request scope. EXACT; the goal is empty.
+UNSCOPED_KNOWN: dict = {}
+
+
+def test_every_snapshot_is_taken_inside_a_request_scope():
+    """Every function that takes a snapshot is reached only from something that opens a request scope (the HTTP middleware for a
+    route; ``request_scope`` / ``fresh_scope`` / ``@kernel_door.scoped`` / ``@kernel_door.fresh`` elsewhere), and every spawned task
+    on the way either opens its own or is listed as inheriting the request's (``SPAWN_INHERITS``)."""
+    import actor_reach
+
+    code = actor_reach.Code(SVC)
+    found = unscoped_paths(code)
+    assert {k: v for k, v in found.items() if k not in UNSCOPED_KNOWN} == {}
+    assert set(UNSCOPED_KNOWN) <= set(found)
+    assert all(code.fn(k) is not None for k in SPAWN_INHERITS)
+
+
+def test_the_scope_scan_sees_each_way_a_taker_can_run_unscoped(tmp_path):
+    """Planted shapes. Fault: an entry nothing calls that opens no scope; a websocket handler; a spawn with no scope of its own; a
+    detached loop calling a taker directly. Clean: an HTTP route; a call inside ``with kernel_door.request_scope()``; a ``fresh``
+    unit spawned by a detached loop; a ``scoped`` job."""
+    import actor_reach
+
+    (tmp_path / "mod.py").write_text(
+        "import asyncio\nimport kernel_door\nimport memory_actor\n"
+        "def takes(uid):\n    return memory_actor.member(uid)\n"
+        "def takes_too(uid):\n    return memory_actor.member(uid)\n"
+        "async def bare(uid):\n    takes(uid)\n"
+        "@router.post('/x')\nasync def route(uid):\n    await asyncio.sleep(0)\n    takes(uid)\n"
+        "@router.websocket('/ws')\nasync def sock(ws):\n    takes(ws)\n"
+        "async def per_message(ws):\n    while True:\n        m = await ws.receive_text()\n        with kernel_door.request_scope():\n            takes(m)\n"
+        "async def spawner(uid):\n    asyncio.create_task(job(uid))\n"
+        "async def job(uid):\n    takes_too(uid)\n"
+        "@kernel_door.fresh\nasync def turn(uid):\n    takes(uid)\n"
+        "@kernel_door.detached\nasync def loop(uid):\n    asyncio.ensure_future(turn(uid))\n    takes_too(uid)\n"
+        "@kernel_door.scoped\nasync def scheduled(uid):\n    takes(uid)\n"
+        "def self_scoped(uid):\n    with kernel_door.request_scope():\n        return memory_actor.member(uid)\n", "utf-8")
+    found = unscoped_paths(actor_reach.Code(tmp_path))
+    assert {(w[1], t[1]) for w, t in found} == {("bare", "takes"), ("sock", "takes"), ("spawner", "job"), ("loop", "takes_too")}
 
 
 def test_the_late_snapshot_scan_sees_each_shape_and_passes_the_entry_that_takes_first(tmp_path):

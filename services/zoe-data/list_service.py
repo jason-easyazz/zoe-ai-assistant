@@ -112,7 +112,7 @@ async def _gate(db, verb: str, *, user_id: Optional[str], list_id: Optional[str]
         os_shadow.door_unchecked(verb, "no_actor")
         return None
     if stamps_at is None:
-        stamps_at = os_shadow.stamp_snapshot()     # BEFORE the lookup below: an owner forgotten while it is awaited keeps their old stamp
+        stamps_at = kernel_door.held_or_now()     # the request's (scope); BEFORE the lookup below: an owner forgotten while it is awaited keeps their old stamp
     if owner is None or visibility is None:
         # a read that FAILS raises: the write that follows is on the same connection, and a database fault is never a reason
         # to skip the kernel's answer (only the kernel being down or slow is)

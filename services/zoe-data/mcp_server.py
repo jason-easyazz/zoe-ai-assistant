@@ -3449,7 +3449,8 @@ async def run_stdio_server():
             tool_name = msg["params"]["name"]
             tool_args = msg["params"].get("arguments", {})
             actor_context = _trusted_actor_context_from_message(msg)
-            result_text = await handle_tool(tool_name, tool_args, actor_context=actor_context)
+            with kernel_door.fresh_scope():         # each tool call is its own request (doors are off in this process anyway)
+                result_text = await handle_tool(tool_name, tool_args, actor_context=actor_context)
             response = {
                 "jsonrpc": "2.0",
                 "id": msg.get("id"),

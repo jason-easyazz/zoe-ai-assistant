@@ -637,6 +637,51 @@ async def test_a_panel_voice_turn_reaches_the_memory_door_as_the_member_only_whi
     assert not any("Teddy" in doc for doc, _meta in w.col.rows.values())
 
 
+@pytest.mark.asyncio
+async def test_a_voice_turn_asks_with_the_stamp_from_when_its_request_began(door, monkeypatch):
+    """The request scope on the REAL voice route: ``routers.voice_tts.voice_command`` (the same wiring as the test above), run
+    inside the real ``middleware.request_scope.RequestScopeMiddleware`` over ASGI. Ann's forget is confirmed while the route
+    awaits its identity check (the voice claim's consent): the "remember that ..." it then asks about carries the stamp from when
+    the request BEGAN, not one taken after that wait. Control run (``test_request_scope.py``): ``kernel_door.stamps_now`` ignoring
+    the scope -> the ask carries the post-forget stamp and this fails."""
+    import sys
+
+    import fast_tiers
+    import intent_router
+    import test_voice_identity_freshness as vf
+    from middleware.request_scope import RequestScopeMiddleware
+
+    seen = vf._wire(monkeypatch, vf._PanelStore(), skybridge_handles=False)
+    monkeypatch.setitem(sys.modules, "fast_tiers", fast_tiers)
+    monkeypatch.setitem(sys.modules, "intent_router", intent_router)
+
+    async def consented(_uid, *_model):
+        os_shadow._forget_marks[ANN] += 1               # her forget is confirmed while the route awaits this check
+        await asyncio.sleep(0)
+        return True
+
+    monkeypatch.setattr(vf.voice_tts, "_voice_claim_consented", consented)
+    vf._voice_session_on(monkeypatch)
+    scenarios.World()
+    at_entry = os_shadow.erase_stamp(ANN)
+
+    async def route(scope, receive, send):
+        await vf._turn(seen, "remember that the bins go out on Tuesday", **vf._voice_claim(ANN))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(_message):
+        return None
+
+    await RequestScopeMiddleware(route)({"type": "http", "method": "POST", "path": "/api/voice/command"}, receive, send)
+    asks = _wait(door, 1, "memory.remember")
+    assert os_shadow.erase_stamp(ANN) != at_entry                              # the forget landed during the request
+    assert asks[0]["person"] == ANN and asks[0]["stamps"][ANN] == at_entry
+
+
 # ---- reports -----------------------------------------------------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_a_change_the_store_did_not_make_is_reported_failed(door):

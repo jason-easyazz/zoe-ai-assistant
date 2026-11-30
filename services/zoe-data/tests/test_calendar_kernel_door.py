@@ -235,7 +235,10 @@ async def test_a_kernel_refusal_is_final_nothing_is_written_and_each_caller_says
     assert _events(w) == before and w.rows()["event_attendees"] == [] and door.ops("door_report") == []
     assert not [e for e in w.log if e[0] in ("receipt", "broadcast", "notify_ui", "notify_ui_channel")]      # nothing was announced
 
+    from middleware.request_scope import RequestScopeMiddleware
+
     app = FastAPI()
+    app.add_middleware(RequestScopeMiddleware)                      # as main.app: the request's one snapshot
     app.include_router(w.rest.router)
     app.add_exception_handler(kernel_door.Refused, kernel_door.refused_response)
     app.dependency_overrides[require_member_or_panel] = lambda: _member(ANN)

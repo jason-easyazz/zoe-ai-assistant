@@ -157,7 +157,7 @@ async def before(area: str, verb: str, target: Any, *, quiet: bool, secure: bool
     actor, stamps_at = who
     panel = kernel_door.is_panel(actor)
     ids = {"panel": panel, "target": target if isinstance(target, str) and _ID.match(target) else None, "owner": None,
-           "household": True, "stamps_at": stamps_at if stamps_at is not None else os_shadow.stamp_snapshot()}
+           "household": True, "stamps_at": stamps_at if stamps_at is not None else kernel_door.held_or_now()}
     person = "" if panel else str(actor)
     if quiet:
         return (TOLD, area, verb, person, ids)

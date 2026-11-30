@@ -199,7 +199,10 @@ async def test_a_kernel_refusal_is_final_nothing_is_written_and_each_caller_says
     assert not [e for e in w.log if e[0] in ("broadcast", "notify_ui", "notify_ui_channel", "memory", "memory_fact", "mirror",
                                              "health", "archive")]
 
+    from middleware.request_scope import RequestScopeMiddleware
+
     app = FastAPI()
+    app.add_middleware(RequestScopeMiddleware)                      # as main.app: the request's one snapshot
     app.include_router(w.people.router)
     app.add_exception_handler(kernel_door.Refused, kernel_door.refused_response)
     app.dependency_overrides[get_current_user] = lambda: {"user_id": ANN, "role": "user"}

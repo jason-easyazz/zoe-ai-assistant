@@ -86,7 +86,7 @@ def contacts_stamper(acting: Any, decision: str = "approve") -> Any:
     if decision != "approve" or not contacts_too(acting):
         return _NoStamps
     kept = getattr(acting, "stamps", None)
-    return _Kept(kept if kept is not None else os_shadow.stamp_snapshot())
+    return _Kept(kept if kept is not None else kernel_door.held_or_now())
 
 
 def _ids(acting: memory_actor.Member, row: Any, owner: Any, household: bool) -> tuple:
@@ -96,7 +96,7 @@ def _ids(acting: memory_actor.Member, row: Any, owner: Any, household: bool) -> 
     return ("" if panel else actor), {
         "panel": panel, "target": row if isinstance(row, str) and _ID.match(row) else None,
         "owner": None if (not whose or kernel_door.is_panel(whose)) else whose, "household": bool(household),
-        "stamps_at": acting.stamps if acting.stamps is not None else os_shadow.stamp_snapshot()}
+        "stamps_at": acting.stamps if acting.stamps is not None else kernel_door.held_or_now()}
 
 
 async def ask(acting: Any, verb: str, *, owner: Any, household: bool, row: Any = None) -> Optional[kernel_door.Decision]:
