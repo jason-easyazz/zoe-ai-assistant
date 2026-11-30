@@ -4512,7 +4512,7 @@
   // Domains worth pinning. Sensors are read-only (they pair INTO a temp tile,
   // they are not a control); automations/scripts look like a light but mean
   // something else entirely, which is dangerous on a glance surface.
-  var _PINNABLE={light:1,input_boolean:1,switch:1,scene:1,input_number:1,number:1};
+  var _PINNABLE={light:1,input_boolean:1,switch:1,scene:1,input_number:1,number:1,climate:1};
   function _pcPickEntity(){
     estOpen('<h3>Pin a control</h3><div class="elist"><div style="color:var(--ink-faint);font-size:18px">Loading…</div></div>'
       +'<div class="perr"></div><div class="btns"><button data-x="back">Back</button></div>');

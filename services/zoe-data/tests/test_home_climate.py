@@ -1,0 +1,332 @@
+"""Climate devices (an air conditioner, a thermostat) in home control: the spoken resolver, the sentence classifier, the dock's
+temperature pin and the door's tables. Every entity id here is invented.
+
+What must hold:
+  * "the air con" / "the air conditioner" / "the air conditioning" are one word to the resolver, in a command and in a name;
+  * a bare command takes the unit in the speaker's room, a named room wins, a tie is a question (the light's own rule);
+  * a temperature, a mode or a fan speed is checked against what the UNIT says it takes, and nothing is sent otherwise;
+  * a command that was not confirmed is never reported as done;
+  * every climate service is a listed own-state service, becomes a ``heating`` verb, and is never "made first" nor "secure".
+"""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+import action_doors
+import home_devices
+import home_opening
+import smart_home_service
+from routers import panel_config
+from skybridge_service import SkybridgeIntent, classify_skybridge_intent
+
+pytestmark = pytest.mark.ci_safe
+
+
+def _unit(eid: str, name: str, **over):
+    base = {"entity_id": eid, "name": name, "domain": "climate", "state": "cool", "on": True, "available": True,
+            "dimmable": False, "brightness": None, "target": 23.0, "current": 25.0, "min": 18.0, "max": 30.0, "step": 0.5,
+            "modes": ["off", "auto", "cool", "dry", "fan_only", "heat"], "fan_modes": ["quiet", "low", "medium", "high", "auto"]}
+    base.update(over)
+    return base
+
+
+def _lamp(eid: str, name: str):
+    return {"entity_id": eid, "name": name, "domain": "light", "state": "on", "on": True, "available": True,
+            "dimmable": True, "brightness": 200}
+
+
+HOUSE = [
+    _unit("climate.demo_a", "Attic Air Conditioner"),
+    _unit("climate.demo_b", "Cellar Air Conditioner"),
+    _lamp("light.demo_attic", "Attic Lamp"),
+    {"entity_id": "switch.demo_plug", "name": "Porch Aircon Plug", "domain": "switch", "state": "off", "on": False,
+     "available": True, "dimmable": False, "brightness": None},
+]
+
+
+# ── one word for an air conditioner ─────────────────────────────────────────────
+
+@pytest.mark.parametrize("said", ["air con", "aircon", "air-con", "air conditioner", "air conditioning", "Air Conditioner"])
+def test_every_way_of_saying_it_is_one_token(said):
+    assert smart_home_service._tokens(f"the attic {said}") == ["attic", "aircon"]
+
+
+def test_plural_keeps_its_plural():
+    assert smart_home_service._tokens("all the air conditioners") == ["all", "aircons"]
+
+
+# ── which unit ──────────────────────────────────────────────────────────────────
+
+def test_bare_command_with_several_units_is_a_question_without_a_room():
+    targets, ambiguous = smart_home_service._select_targets(HOUSE, "air con", "turn_on")
+    assert ambiguous and {d["entity_id"] for d in targets} == {"climate.demo_a", "climate.demo_b", "switch.demo_plug"}
+
+
+def test_bare_command_takes_the_unit_in_the_speakers_room():
+    targets, ambiguous = smart_home_service._select_targets(HOUSE, "air conditioning", "turn_on", {"climate.demo_b", "light.demo_attic"})
+    assert not ambiguous and [d["entity_id"] for d in targets] == ["climate.demo_b"]
+
+
+def test_a_named_room_wins_over_the_room_the_speaker_is_in():
+    targets, ambiguous = smart_home_service._select_targets(HOUSE, "attic air con", "turn_off", {"climate.demo_b"})
+    assert not ambiguous and [d["entity_id"] for d in targets] == ["climate.demo_a"]
+
+
+def test_a_named_room_never_lands_on_that_rooms_lamp():
+    only_lamp = [_lamp("light.demo_attic", "Attic Lamp")]
+    assert smart_home_service._select_targets(only_lamp, "attic air con", "turn_on") == ([], False)
+
+
+def test_a_plug_the_household_named_an_air_conditioner_still_answers():
+    plug_only = [HOUSE[3], HOUSE[2]]
+    targets, ambiguous = smart_home_service._select_targets(plug_only, "air con", "turn_on")
+    assert not ambiguous and [d["entity_id"] for d in targets] == ["switch.demo_plug"]
+
+
+def test_plural_sweeps_the_class_and_only_the_class():
+    targets, ambiguous = smart_home_service._select_targets(HOUSE, "all air conditioners", "turn_off")
+    assert not ambiguous and "light.demo_attic" not in {d["entity_id"] for d in targets} and len(targets) == 3
+
+
+def test_the_light_commands_are_untouched_by_the_new_class():
+    targets, ambiguous = smart_home_service._select_targets(HOUSE, "light", "turn_off")
+    assert not ambiguous and [d["entity_id"] for d in targets] == ["light.demo_attic"]
+
+
+# ── a climate row as a device ───────────────────────────────────────────────────
+
+def test_climate_row_reads_its_numbers_from_attributes_and_is_on_unless_off():
+    row = {"entity_id": "climate.demo_a", "state": "heat", "attributes": {
+        "friendly_name": "Attic Air Conditioner", "temperature": 21, "current_temperature": 19.5, "min_temp": 16,
+        "max_temp": 30, "target_temp_step": 0.5, "hvac_modes": ["off", "heat"], "fan_modes": ["low"]}}
+    d = smart_home_service._device_from_climate(row)
+    assert (d["domain"], d["on"], d["target"], d["current"], d["min"], d["max"], d["step"]) == ("climate", True, 21.0, 19.5, 16.0, 30.0, 0.5)
+    assert smart_home_service._device_from_climate({**row, "state": "off"})["on"] is False
+    gone = smart_home_service._device_from_climate({**row, "state": "unavailable"})
+    assert gone["on"] is False and gone["available"] is False
+
+
+# ── settings: checked against the unit, honest about the outcome ───────────────
+
+class _Bridge:
+    """Stands in for the reads and the one send of a settings turn. ``answer``: what the bridge said (None = no answer)."""
+
+    def __init__(self, monkeypatch, devices, answer="ok", timed_out=False):
+        self.sent = []
+
+        async def list_devices():
+            return [dict(d) for d in devices]
+
+        async def list_scenes():
+            return []
+
+        async def post(path, payload, **asked):
+            self.sent.append((path, payload))
+            if timed_out:
+                smart_home_service._TIMED_OUT.get().append(path)
+                return None
+            return {"message": "Successfully executed"} if answer == "ok" else None
+
+        async def not_refused(*a, **k):
+            return False
+
+        monkeypatch.setattr(smart_home_service, "list_devices", list_devices)
+        monkeypatch.setattr(smart_home_service, "list_scenes", list_scenes)
+        monkeypatch.setattr(smart_home_service, "_ha_post", post)
+        monkeypatch.setattr(smart_home_service, "_turn_refused", lambda what: False)
+        monkeypatch.setattr(home_opening, "refused", not_refused)
+
+
+def _ask(intent, room=None):
+    return asyncio.run(smart_home_service.resolve_smart_home(intent, room))
+
+
+def _set(action, query="", **fields):
+    return SkybridgeIntent(domain="smart_home", action=action, query=query, **fields)
+
+
+def test_temperature_goes_to_the_one_unit_in_the_room(monkeypatch):
+    b = _Bridge(monkeypatch, HOUSE)
+    out = _ask(_set("set_temperature", "air con", degrees=24.0), {"climate.demo_b"})
+    assert b.sent == [("/devices/control", {"entity_id": "climate.demo_b", "action": "set_temperature", "data": {"temperature": 24.0}})]
+    assert out["spoken_summary"] == "Set Cellar Air Conditioner to 24 degrees." and out["controlled_entities"] == ["climate.demo_b"]
+
+
+def test_temperature_with_no_room_and_several_units_asks_and_sends_nothing(monkeypatch):
+    b = _Bridge(monkeypatch, HOUSE)
+    out = _ask(_set("set_temperature", "", degrees=24.0, device_unverified=True))
+    assert b.sent == [] and out["spoken_summary"].startswith("Which one") and "Porch" not in out["spoken_summary"]
+
+
+@pytest.mark.parametrize("degrees", [5.0, 17.5, 30.5, 99.0])
+def test_temperature_outside_the_units_range_is_said_and_never_sent(monkeypatch, degrees):
+    b = _Bridge(monkeypatch, [HOUSE[0]])
+    out = _ask(_set("set_temperature", "air con", degrees=degrees))
+    assert b.sent == [] and out["spoken_summary"] == "Attic Air Conditioner goes from 18 to 30 degrees."
+    assert "controlled_entities" not in out
+
+
+def test_temperature_is_snapped_to_the_units_step(monkeypatch):
+    b = _Bridge(monkeypatch, [_unit("climate.demo_a", "Attic Air Conditioner", step=1.0)])
+    _ask(_set("set_temperature", "air con", degrees=22.5))
+    assert b.sent[0][1]["data"] == {"temperature": 22.0}
+
+
+def test_a_unit_that_is_off_is_said_to_be_off(monkeypatch):
+    _Bridge(monkeypatch, [_unit("climate.demo_a", "Attic Air Conditioner", state="off", on=False)])
+    out = _ask(_set("set_temperature", "air con", degrees=22.0))
+    assert out["spoken_summary"] == "Set Attic Air Conditioner to 22 degrees. It's off at the moment."
+
+
+def test_an_unanswered_setting_is_never_reported_as_done(monkeypatch):
+    _Bridge(monkeypatch, [HOUSE[0]], timed_out=True)
+    out = _ask(_set("set_temperature", "air con", degrees=22.0))
+    assert "can't tell yet" in out["spoken_summary"] and "controlled_entities" not in out
+
+
+def test_a_refused_or_failed_setting_is_never_reported_as_done(monkeypatch):
+    _Bridge(monkeypatch, [HOUSE[0]], answer=None)
+    out = _ask(_set("set_hvac_mode", "air con", setting="heat"))
+    assert out["spoken_summary"] == "I couldn't reach Attic Air Conditioner." and "controlled_entities" not in out
+
+
+def test_mode_and_fan_reach_the_bridge_under_their_own_field(monkeypatch):
+    b = _Bridge(monkeypatch, [HOUSE[0]])
+    assert _ask(_set("set_hvac_mode", "air con", setting="heat"))["spoken_summary"] == "Set Attic Air Conditioner to heat."
+    assert _ask(_set("set_fan_mode", "air con", setting="low"))["spoken_summary"] == "Set the fan on Attic Air Conditioner to low."
+    assert [p["data"] for _, p in b.sent] == [{"hvac_mode": "heat"}, {"fan_mode": "low"}]
+
+
+def test_a_mode_the_unit_does_not_list_is_said_and_never_sent(monkeypatch):
+    b = _Bridge(monkeypatch, [_unit("climate.demo_a", "Attic Air Conditioner", modes=["off", "cool"])])
+    out = _ask(_set("set_hvac_mode", "air con", setting="heat"))
+    assert b.sent == [] and out["spoken_summary"] == "Attic Air Conditioner has these modes: off, cool."
+
+
+def test_a_plug_named_an_air_conditioner_takes_no_temperature(monkeypatch):
+    b = _Bridge(monkeypatch, [HOUSE[3]])
+    out = _ask(_set("set_temperature", "air con", degrees=22.0))
+    assert b.sent == [] and out["spoken_summary"] == "I couldn't find an air conditioner to set."
+
+
+def test_the_temperature_with_no_climate_device_is_not_zoes_turn(monkeypatch):
+    b = _Bridge(monkeypatch, [HOUSE[2]])
+    out = _ask(_set("set_temperature", "", degrees=22.0, device_unverified=True))
+    assert out["handled"] is False and b.sent == []
+
+
+def test_an_offline_unit_is_said_to_be_offline_and_nothing_is_sent(monkeypatch):
+    b = _Bridge(monkeypatch, [_unit("climate.demo_a", "Attic Air Conditioner", state="unavailable", on=False, available=False)])
+    out = _ask(_set("set_temperature", "air con", degrees=22.0))
+    assert b.sent == [] and "offline" in out["spoken_summary"]
+
+
+# ── the sentence classifier ─────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("said,action,query", [
+    ("turn on the air con", "turn_on", "air con"),
+    ("turn off the air conditioning", "turn_off", "air conditioning"),
+    ("turn the attic air conditioner off", "turn_off", "attic air conditioner"),
+])
+def test_switching_an_air_conditioner_is_a_device_command(said, action, query):
+    i = classify_skybridge_intent(said, None)
+    assert i is not None and (i.domain, i.action, i.query) == ("smart_home", action, query), said
+
+
+@pytest.mark.parametrize("said,query,degrees,loose", [
+    ("set the air con to 24", "air con", 24.0, False),
+    ("set the air conditioning to 22 degrees", "air conditioning", 22.0, False),
+    ("can you turn the attic air conditioner down to 21.5 degrees please", "attic air conditioner", 21.5, False),
+    ("set the temperature to 23", "", 23.0, True),
+    ("set the attic temperature to 23 degrees celsius", "attic", 23.0, True),
+])
+def test_a_temperature_command(said, query, degrees, loose):
+    i = classify_skybridge_intent(said, None)
+    assert i is not None and (i.domain, i.action, i.query, i.degrees, i.device_unverified) == (
+        "smart_home", "set_temperature", query, degrees, loose), said
+
+
+@pytest.mark.parametrize("said,action,setting", [
+    ("put the air con on heat", "set_hvac_mode", "heat"),
+    ("set the air conditioner to cooling mode", "set_hvac_mode", "cool"),
+    ("switch the air con to fan only", "set_hvac_mode", "fan_only"),
+    ("set the air con to auto", "set_hvac_mode", "auto"),
+    ("set the air con fan to low", "set_fan_mode", "low"),
+    ("put the attic air conditioner fan speed on high", "set_fan_mode", "high"),
+])
+def test_a_mode_or_fan_command(said, action, setting):
+    i = classify_skybridge_intent(said, None)
+    assert i is not None and (i.domain, i.action, i.setting) == ("smart_home", action, setting), said
+
+
+@pytest.mark.parametrize("said", [
+    "i set the air con to 24 earlier",           # a report
+    "don't set the air con to 24",               # a negation
+    "what is the air con set to",                # a question
+    "set the air con to 24 and tell me a joke",  # more was asked: not the whole utterance
+    "set the lights to 80 percent",              # brightness keeps its own rule
+    "set a timer to 24 minutes",
+])
+def test_these_are_not_climate_settings(said):
+    i = classify_skybridge_intent(said, None)
+    assert i is None or i.action not in smart_home_service.CLIMATE_SETTINGS, said
+
+
+# ── the dock's temperature pin ──────────────────────────────────────────────────
+
+def _climate_entity(state="cool"):
+    return {"entity_id": "climate.demo_a", "state": state, "attributes": {
+        "friendly_name": "Attic Air Conditioner", "temperature": 23, "current_temperature": 25, "min_temp": 18,
+        "max_temp": 30, "target_temp_step": 0.5}}
+
+
+def test_a_climate_pin_is_a_temp_pin_that_writes_set_temperature():
+    pin = panel_config._resolve_one("climate.demo_a", "climate.demo_a", "Attic", {"climate.demo_a": _climate_entity()})
+    assert (pin["kind"], pin["write_action"]) == ("temp", "set_temperature")
+    assert (pin["state"], pin["setpoint"], pin["min"], pin["max"], pin["step"], pin["available"]) == (25, 23, 18, 30, 0.5, True)
+
+
+def test_a_number_pin_still_writes_set_value_with_its_own_bounds():
+    number = {"entity_id": "input_number.demo", "state": "21", "attributes": {"min": 10, "max": 28, "step": 1}}
+    pin = panel_config._resolve_one("input_number.demo", "input_number.demo", "Heat", {"input_number.demo": number})
+    assert (pin["kind"], pin["write_action"], pin["min"], pin["max"], pin["step"], pin["setpoint"]) == ("temp", "set_value", 10, 28, 1, "21")
+
+
+def test_a_climate_pin_with_home_assistant_offline_keeps_its_write_action():
+    pin = panel_config._resolve_one("climate.demo_a", "climate.demo_a", "Attic", None)
+    assert (pin["kind"], pin["write_action"], pin["available"]) == ("temp", "set_temperature", False)
+
+
+def test_an_unavailable_unit_dims_its_pin():
+    pin = panel_config._resolve_one("climate.demo_a", "climate.demo_a", "Attic", {"climate.demo_a": _climate_entity("unavailable")})
+    assert pin["available"] is False
+
+
+# ── the door's tables ───────────────────────────────────────────────────────────
+
+CLIMATE_SERVICES = ("set_temperature", "set_hvac_mode", "set_fan_mode", "set_swing_mode", "set_preset_mode")
+
+
+@pytest.mark.parametrize("service", (*CLIMATE_SERVICES, "turn_on", "turn_off"))
+def test_every_climate_service_is_a_listed_own_state_service(service):
+    assert not home_opening.unlisted("climate.demo_a", service, {"temperature": 22})
+    assert not home_opening.opens("climate.demo_a", service)
+
+
+def test_an_unheard_of_climate_service_is_not_listed():
+    assert home_opening.unlisted("climate.demo_a", "set_something_new", None)
+
+
+@pytest.mark.parametrize("service,act", [*((s, "set") for s in CLIMATE_SERVICES), ("turn_on", "on"), ("turn_off", "off")])
+def test_a_climate_command_is_a_heating_verb_never_quiet_never_secure(monkeypatch, service, act):
+    async def facts(ids, db=None):
+        return {i: home_devices.settle(i) for i in ids}
+
+    monkeypatch.setattr(home_devices, "facts", facts)
+    verb, target = asyncio.run(action_doors.home_command(
+        "/devices/control", {"entity_id": "climate.demo_a", "action": service, "data": {"temperature": 22}}))
+    assert (verb, target) == (f"heating.{act}.adults", "climate.demo_a")
+    assert not action_doors.home_quiet(verb, target) and not action_doors.home_secure(verb)
+    assert not action_doors.restricted_may(verb, None, target), "the restricted level has nothing to do with heating"
