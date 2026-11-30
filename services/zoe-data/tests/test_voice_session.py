@@ -325,7 +325,8 @@ def test_lists_card_names_the_list_and_whether_it_is_household():
     assert unknown["household"] is False                                  # not in the catalog -> not claimed household
     # nothing but ids and a boolean was added: same words and rows as before
     assert [i["text"] for i in house["items"]] == ["Eggs"] and house["subtitle"] == "Groceries"
-    assert set(house) - {"list_id", "household"} == set(voice_cards.from_skybridge(PANEL_ID, "casey", CAL_RESULT))
+    # the two kinds share one frame; each adds only its own fields (a list its id and reach, a calendar the range asked for)
+    assert set(house) - {"list_id", "household"} == set(voice_cards.from_skybridge(PANEL_ID, "casey", CAL_RESULT)) - {"start_date", "end_date"}
     assert "list_id" not in voice_cards.from_skybridge(PANEL_ID, "casey", CAL_RESULT)    # calendar frames are unchanged
 
 
