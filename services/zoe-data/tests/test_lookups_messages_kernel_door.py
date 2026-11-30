@@ -437,7 +437,7 @@ def test_every_lookup_entry_point_checks_before_anything_leaves():
     nothing); a route in ``NOTES_ITS_CALLER`` notes its caller first and checks second. The plan executor
     (``browser_broker.build_cloak_executor._execute``, a nested function) is held to the same rule. Controls run: the check
     dropped from ``browser_broker.search_web`` fails; dropped from ``execute_text_extraction`` fails; dropped from the plan
-    executor's ``_execute`` fails; ``_note_actor`` dropped from ``routers/weather.search_locations`` fails."""
+    executor's ``_execute`` fails; ``_note_member`` dropped from ``routers/weather.search_locations`` fails."""
     broker = ast.parse((SVC / "browser_broker.py").read_text("utf-8"))
     (build,) = [n for n in broker.body if isinstance(n, ast.FunctionDef) and n.name == "build_cloak_executor"]
     (execute,) = [n for n in ast.walk(build) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_execute"]
@@ -448,7 +448,7 @@ def test_every_lookup_entry_point_checks_before_anything_leaves():
             if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name in wanted:
                 body = fn.body[1:] if isinstance(fn.body[0], ast.Expr) and isinstance(getattr(fn.body[0], "value", None), ast.Constant) else fn.body
                 if (rel, fn.name) in NOTES_ITS_CALLER:      # a route nothing upstream notes the caller of: noted first, then checked
-                    assert ast.unparse(body[0]) == "panel_principal._note_actor(user)", (rel, fn.name)
+                    assert ast.unparse(body[0]) == "_note_member(user)", (rel, fn.name)
                     body = body[1:]
                 # an entry on the event loop awaits ``acheck`` (the roster rewrite it may need is awaited, bounded); a worker-thread
                 # entry (``research_evidence``) cannot await and calls the sync ``check``
@@ -853,6 +853,99 @@ async def test_the_signed_in_weather_routes_are_their_callers_lookup(door, monke
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["get_current_weather", "get_forecast"])
+async def test_an_unsigned_weather_poll_is_automatic_and_a_members_request_is_recorded(door, monkeypatch, route):
+    """The wall panel's periodic weather poll (a guest, nobody identified) misses the cache and sends, but it is automatic:
+    nobody is noted, so nothing is recorded and nobody is refused. A signed-in member's request records one lookup.
+    Control run: with the unconditional ``panel_principal._note_actor(user)`` restored in the route the guest's poll is recorded
+    as a panel lookup and the single-ask assertion fails."""
+    from routers import weather
+
+    os_shadow.roster()
+
+    class Db:
+        async def execute(self, *a, **k):
+            class Cur:
+                async def fetchone(self):
+                    return None
+            return Cur()
+
+    async def nowhere(db):
+        return {"lat": -1.0, "lon": 1.0, "city": "Wombleton", "country": "ZZ"}
+
+    async def leaves(*a, **k):                      # a cache miss: the request goes out, and is told once it has
+        lookup_door.sent(lookup_door.WEATHER)
+        return {"_x": 1}
+
+    monkeypatch.setattr(weather, "_get_system_default_location", nowhere)
+    monkeypatch.setattr(weather, "_get_current", leaves)
+    monkeypatch.setattr(weather, "_get_forecast", leaves)
+    for guest in ("guest", "voice-guest", "guest-kiosk1"):
+        await getattr(weather, route)(user={"user_id": guest}, db=Db())
+    await asyncio.sleep(0.3)
+    assert door.ops("door_ask") == []                                                   # the poll recorded nothing
+    await getattr(weather, route)(user={"user_id": ANN}, db=Db())
+    asks = await asyncio.to_thread(_asks, door, 1)
+    assert [(a["verb"], a["person"]) for a in asks] == [("lookup.weather", ANN)]
+
+
+def test_an_answered_page_error_is_recorded_as_sent_and_a_connection_failure_is_not(door, monkeypatch):
+    """A page that answered 404 left the box and was answered, so it is ``web_fetch``; a connection failure (no answer) and
+    the URL guard refusing the address are not. Control run: with the record moved back inside the ``with`` only (the
+    ``except HTTPError`` clause dropped from ``research_evidence._fetch_page_price``) the 404 records nothing and fails."""
+    import urllib.error
+
+    import research_evidence
+
+    trail = _trail(monkeypatch)
+    kernel_door.note_actor(ANN)
+
+    def answered(url, **kw):
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+    def refused(url, **kw):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", refused)
+    assert research_evidence._fetch_page_price("https://shop.example.invalid/womble", 2.0) == ""
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", lambda url, **kw: (_ for _ in ()).throw(TimeoutError("slow")))
+    assert research_evidence._fetch_page_price("https://shop.example.invalid/womble", 2.0) == ""
+    assert trail == []
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", answered)
+    assert research_evidence._fetch_page_price("https://shop.example.invalid/womble", 2.0) == ""
+    assert trail == [("told", "lookup.web_fetch", ANN)]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_sign_in_link_send_closes_its_ask_and_propagates(door, hdb, monkeypatch):  # noqa: F811
+    """``send_to_phone`` asked, then was cancelled mid-send: the allowed ask is closed ``failed`` and the cancellation still
+    propagates. Control run: with the ``except BaseException`` clause dropped from ``auth_handoff.send_to_phone`` no report
+    is made and this fails."""
+    monkeypatch.setenv("ZOE_TELEGRAM_BOT_TOKEN", "123:abc")
+    _link_telegram(hdb.path, user=LINKED)
+    started, never = asyncio.Event(), asyncio.Event()
+
+    async def hangs(chat_id, text, url):
+        started.set()
+        await never.wait()
+
+    monkeypatch.setattr(auth_handoff, "_telegram_send", hangs)
+    h = await _start(user={"user_id": LINKED, "role": "member"})
+    async def entry():                              # the test plays the request's entry point (a bare task has no test frame)
+        return await auth_handoff.send_to_phone(h["id"])
+
+    task = asyncio.ensure_future(entry())
+    await asyncio.wait_for(started.wait(), 5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    end = time.monotonic() + 2.0
+    while time.monotonic() < end and not door.ops("door_report"):
+        await asyncio.sleep(0.01)
+    assert [r["outcome"] for r in door.ops("door_report")] == ["failed"]
+
+
+@pytest.mark.asyncio
 async def test_the_brains_web_search_is_the_turns_members_lookup(door, monkeypatch):
     """``POST /api/system/web-search`` took only a query, so the brain's web_search tool was automatic to the door: no refusal
     for someone off the roster, no record. The tool sends the turn's member (when it knows one) and the endpoint notes them
@@ -1041,6 +1134,105 @@ async def test_a_caller_with_no_account_is_refused_every_time_and_causes_one_rew
     assert sum(os_shadow.roster_counters().values()) == 2
 
 
+OTHER = "member-other"        # ANOTHER account made while zoe-data was running (invented id)
+
+
+def _accounts(monkeypatch, *extra) -> None:
+    """The accounts a rewrite reads: the house plus ``extra`` (what has been made by now). Called again as more are made."""
+    import test_os_shadow_account_roster as accounts_fake
+
+    ids = [ANN, ADULT, LINKED, *extra]
+    monkeypatch.setattr(accounts_fake, "ACCOUNTS", {i: ("user", None) for i in ids})
+    monkeypatch.setattr(accounts_fake, "MIRROR", list(ids))
+
+
+@pytest.mark.asyncio
+async def test_a_new_members_first_lookup_is_allowed_when_another_members_rewrite_ran_just_before(door, grown, monkeypatch):
+    """REAL (review of #2710): ``_roster_wanted`` returned nothing inside ``ROSTER_SYNC_MIN_S`` of ANY rewrite, so a member whose
+    account was made after another member's rewrite (two new members close together; a stranger's miss before a real new
+    member's) got the stale roster and was refused ``unknown_person``. Now the door begins ONE further rewrite for them, so:
+    OTHER's rewrite (1), then NEW is made and looks up one second later: allowed, exactly two rewrites. Control run: with the
+    forced rewrite switched off in ``roster_after_miss`` NEW is refused ``unknown_person``."""
+    _accounts(monkeypatch, OTHER)
+    kernel_door.note_actor(OTHER)
+    await lookup_door.acheck(lookup_door.WEATHER)
+    assert os_shadow.roster_counters() == {"written": 1} and NEW not in os_shadow._roster_seen()
+    _accounts(monkeypatch, OTHER, NEW)
+    grown.at += 1.0                                             # well inside ROSTER_SYNC_MIN_S
+    kernel_door.note_actor(NEW)
+    await lookup_door.acheck(lookup_door.WEATHER)               # not refused
+    assert os_shadow.roster_counters() == {"written": 2} and NEW in os_shadow._roster_seen()
+    await lookup_door.acheck(lookup_door.WEB_SEARCH)            # known now: nothing more
+    assert os_shadow.roster_counters() == {"written": 2}
+
+
+@pytest.mark.asyncio
+async def test_the_same_from_a_worker_thread_through_a_real_to_thread(door, grown, monkeypatch):
+    """The brain's web search path: ``check`` on a worker thread, the rewrites handed to the service's loop. Another member's
+    rewrite just ran; the new member's first lookup is allowed after exactly one more. Control run: as the test above."""
+    _accounts(monkeypatch, OTHER)
+    kernel_door.note_actor(OTHER)
+    await asyncio.to_thread(lookup_door.check, lookup_door.WEB_SEARCH)
+    assert os_shadow.roster_counters() == {"written": 1}
+    _accounts(monkeypatch, OTHER, NEW)
+    grown.at += 1.0
+    kernel_door.note_actor(NEW)
+    await asyncio.to_thread(lookup_door.check, lookup_door.WEB_SEARCH)
+    assert os_shadow.roster_counters() == {"written": 2} and NEW in os_shadow._roster_seen()
+
+
+@pytest.mark.asyncio
+async def test_a_new_members_lookup_while_a_rewrite_that_began_before_them_is_in_flight_is_allowed(door, grown, monkeypatch):
+    """A rewrite is RUNNING (it has read the accounts, before NEW existed) when NEW's lookup arrives: the lookup waits for it,
+    sees NEW still missing, and one more rewrite names them. Control run: with the forced rewrite switched off NEW is refused."""
+    import db_compat
+    import test_os_shadow_account_roster as accounts_fake
+
+    gate = asyncio.Event()
+
+    class Gated(accounts_fake._DB):
+        async def execute(self, query, params=()):
+            cursor = await super().execute(query, params)       # the snapshot is taken HERE ...
+            await gate.wait()                                   # ... and the rewrite is held after it
+            return cursor
+
+    monkeypatch.setattr(db_compat, "get_compat_db", Gated)
+    _accounts(monkeypatch, OTHER)
+    running = os_shadow._roster_wanted((OTHER,))
+    assert running is not None
+    await asyncio.sleep(0.05)
+    _accounts(monkeypatch, OTHER, NEW)                          # made after that snapshot, before this lookup
+    kernel_door.note_actor(NEW)
+    lookup = asyncio.create_task(lookup_door.acheck(lookup_door.WEATHER))
+    await asyncio.sleep(0.02)
+    assert not lookup.done()
+    gate.set()
+    await lookup                                                # not refused
+    assert os_shadow.roster_counters() == {"written": 2} and NEW in os_shadow._roster_seen()
+
+
+@pytest.mark.asyncio
+async def test_unknown_ids_right_after_another_members_rewrite_are_refused_and_cost_a_bounded_number_of_reads(door, grown, monkeypatch):
+    """No account = refused ``unknown_person`` still, and a flood of distinct unknown ids cannot force unbounded rewrites: at
+    most ``ROSTER_FORCE_MAX`` extra reads of the accounts per ``ROSTER_FORCE_WINDOW_S`` for everyone, one per id per
+    ``ROSTER_MISS_S``, none counted as roster events (a rewrite that does not name the id). 25 unknown ids after OTHER's rewrite
+    = 1 + ``ROSTER_FORCE_MAX`` store calls, counters still ``written: 1``. Control run: with the cap removed from ``_roster_force``
+    the store count is 26."""
+    _accounts(monkeypatch, OTHER)
+    stores: list = []
+    real = os_shadow._roster_store
+    monkeypatch.setattr(os_shadow, "_roster_store", lambda *a: stores.append(1) or real(*a))
+    kernel_door.note_actor(OTHER)
+    await lookup_door.acheck(lookup_door.WEATHER)
+    for n in range(25):
+        kernel_door.note_actor(f"member-u{n}")
+        with pytest.raises(lookup_door.LookupRefused) as exc:
+            await lookup_door.acheck(lookup_door.WEATHER)
+        assert exc.value.reason == "unknown_person"
+    assert os_shadow.roster_counters() == {"written": 1}
+    assert len(stores) == 1 + os_shadow.ROSTER_FORCE_MAX
+
+
 @pytest.mark.asyncio
 async def test_a_new_members_first_message_is_asked_after_the_same_rewrite(door, grown):
     """The messages door (the only other door that gates on the roster) asks the kernel through ``os_shadow._ask``, which
@@ -1088,8 +1280,9 @@ async def test_a_brain_web_search_for_a_new_member_is_recorded_and_for_an_off_ro
     assert trail == [("sent", "search")] and os_shadow.roster_counters() == {"written": 1}
     (ask,) = await asyncio.to_thread(_asks, door, 1)
     assert (ask["area"], ask["verb"], ask["person"]) == ("lookups", "lookup.web_search", NEW)
-    with pytest.raises(lookup_door.LookupRefused):
-        await system.web_search(system._WebSearchBody(query="womble boots", user_id=STRANGER), None)
+    out = await system.web_search(system._WebSearchBody(query="womble boots", user_id=STRANGER), None)      # said, never raised
+    assert (out["status"], out["results"], out["detail"]) == ("refused", [], "unknown_person")
+    assert out["message"] == lookup_door.LookupRefused.fallback
     assert trail == [("sent", "search")] and len(door.ops("door_ask")) == 1
 
 
@@ -1112,3 +1305,223 @@ async def test_with_the_flag_off_a_brain_search_carrying_a_member_is_exactly_one
     without = await system.web_search(system._WebSearchBody(query="womble boots"), None)
     assert with_id == without and trail == [("sent", "search"), ("sent", "search")]
     assert os_shadow.roster_counters() == {} and door.ops("door_ask") == []
+
+
+# --- a refusal never reaches a caller's general error handler: each caller KIND answers its own refusal -------------------------
+# The sweep (every ``lookup_door.check`` / ``acheck`` entry and who calls it) is in docs/knowledge/zoe-os-lookups-messages-door.md.
+
+
+@pytest.mark.asyncio
+async def test_a_chat_research_turn_for_a_refused_caller_gets_an_honest_package_not_an_error(door, grown, monkeypatch):
+    """REAL (review of 7b7f82a68): ``routers/chat._build_research_package`` awaited ``fetch_web_fallback`` on a worker thread and
+    let ``LookupRefused`` out, so a research turn (streaming or not) for a caller off the roster ended in the turn's general
+    error handler. The package now carries the refusal as its lookup outcome and the turn goes on; nothing is sent.
+    Control run: with the ``except kernel_door.Refused`` clause dropped from ``_build_research_package`` this raises."""
+    import research_evidence
+    from routers import chat
+
+    async def no_shot(**kw):
+        return "", ""
+
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", _never)
+    monkeypatch.setattr(chat, "package_needs_web_fallback", lambda pkg: True)
+    monkeypatch.setattr(chat, "_capture_research_screenshot", no_shot)
+    kernel_door.note_actor(STRANGER)
+    pkg = await chat._build_research_package(query="womble boots price", response_text="I am not sure.", backend="zoeAgent",
+                                             user_id=STRANGER, session_id="s-1")
+    assert pkg["web_lookup"]["status"] == "refused" and pkg["web_lookup"]["detail"] == "unknown_person"
+    assert pkg["web_lookup"]["message"] == lookup_door.LookupRefused.fallback and pkg["web_lookup"]["result_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_the_brokers_search_and_page_reader_say_refused_and_never_raise(door, monkeypatch):
+    """``browser_broker.search_web`` and ``fetch_page_text`` both promise never to raise; a refused caller made them raise.
+    They answer ``status: refused`` and nothing is sent. The "are you sure?" check (a chat and voice tier, ``verify_on_challenge``)
+    is their caller: it answers its own can't-check sentence, not ``None`` from its catch-all.
+    Control run: with the ``except lookup_door.LookupRefused`` clause dropped from ``search_web`` (and from ``fetch_page_text``)
+    the first (second) call raises; the tier then returns ``None`` and its assertion fails."""
+    import browser_broker
+    import research_evidence
+    import verify_on_challenge as voc
+
+    async def previous(session_id):
+        return "what do womble boots cost", "Twelve dollars."
+
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", _never)
+    os_shadow.roster()
+    kernel_door.note_actor(STRANGER)
+    out = await browser_broker.search_web("womble boots", timeout_s=2.0)
+    assert (out["ok"], out["status"], out["results"]) == (False, "refused", [])
+    page = await browser_broker.fetch_page_text("https://example.invalid/page")
+    assert page == {"ok": False, "status": "refused", "error": lookup_door.LookupRefused("unknown_person").line()}
+    monkeypatch.setattr(voc, "enabled", lambda: True)
+    monkeypatch.setattr(voc, "is_challenge", lambda message: True)
+    monkeypatch.setattr(voc, "_load_previous_exchange", previous)
+    monkeypatch.setattr(voc, "previous_turn_is_claim", lambda u, a: True)
+    monkeypatch.setattr(voc, "build_query", lambda u: "womble boots")
+    for voice in (False, True):
+        plan = await voc.prepare("are you sure?", STRANGER, "s-1", voice=voice)
+        assert plan is not None and (plan.reply, plan.status) == (voc.CANT_CHECK_REPLY, "refused")
+
+
+@pytest.mark.asyncio
+async def test_a_spoken_or_typed_weather_ask_by_a_refused_caller_says_the_refusal(door, monkeypatch):
+    """The two weather resolvers outside the routes: the spoken intent (``intent_router._execute_weather_direct``) swallowed the
+    refusal in its catch-all and answered nothing; the Skybridge resolver let it out to its caller's general handler. Both
+    say the refusal's sentence, and nothing is sent. Control run: with the ``except kernel_door.Refused`` clause dropped from
+    ``_execute_weather_direct`` it returns ``None``; dropped from ``skybridge_service._resolve_with_db`` it raises."""
+    import contextlib
+
+    import database
+    import intent_router
+    import skybridge_service
+    from routers import weather
+
+    @contextlib.asynccontextmanager
+    async def no_db():
+        yield None
+
+    class Db:
+        async def fetchrow(self, *a):
+            return None
+
+    async def default_location(db):
+        return {}
+
+    monkeypatch.setattr(weather.httpx, "AsyncClient", _never)
+    monkeypatch.setattr(database, "get_db_ctx", no_db)
+    monkeypatch.setattr(skybridge_service, "_get_system_default_location", default_location)
+    monkeypatch.setattr(skybridge_service, "_row_to_prefs", lambda row: {})
+    monkeypatch.setattr(skybridge_service, "_resolve_location", lambda prefs, fallback: (81.25, 12.5, "Wombleton", "ZZ"))
+    os_shadow.roster()
+    kernel_door.note_actor(STRANGER)
+    line = lookup_door.LookupRefused("unknown_person").line()
+    assert await intent_router._execute_weather_direct(STRANGER, location="Wombleton") == line
+    out = await skybridge_service._resolve_with_db(skybridge_service.SkybridgeIntent("weather", "current"), STRANGER, Db())
+    assert out["handled"] and out["intent"] == {"domain": "weather", "action": "current", "status": "refused"}
+    assert out["spoken_summary"] == line and out["actions"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_worker_threads_wait_for_the_roster_comes_out_of_the_one_budget(door, grown, monkeypatch):
+    """``roster_after_miss_threadsafe`` waited the share of the ask budget PLUS 250 ms for the hand-over, so a delayed loop
+    stretched a refused lookup past the one budget. The budget starts on the worker thread and is handed to the loop as
+    ``until``. Control run: with the old ``+ 0.25`` margin restored the wait overruns and the last assertion fails."""
+    handed: list = []
+
+    async def slow(member, area, *, until=None):
+        handed.append(until)
+        await asyncio.sleep(2.0)
+
+    monkeypatch.setattr(os_shadow, "roster_after_miss", slow)
+    kernel_door.note_actor(STRANGER)
+    budget = os_shadow.ask_deadline_s("lookups") * os_shadow.ROSTER_WAIT_SHARE
+    t0 = time.monotonic()
+    seen = await asyncio.to_thread(os_shadow.roster_after_miss_threadsafe, STRANGER, "lookups")
+    took = time.monotonic() - t0
+    assert seen is not None and STRANGER not in seen
+    assert len(handed) == 1 and handed[0] is not None and handed[0] <= t0 + budget + 0.05
+    assert took < budget + 0.15, took
+
+
+# --- a refusal is FINAL for its request: nothing tries another way out after it ------------------------------------------------
+GONE = "member-gone"          # on the roster when the tool starts, off it a moment later (an invented id)
+
+
+@pytest.mark.asyncio
+async def test_a_search_refused_part_way_is_not_followed_by_the_browser_fallback(door, monkeypatch):
+    """REAL (review of e5d2d4968): ``zoe_agent._web_search_ddg`` checks the door, then tries its providers in turn. A caller
+    taken off the roster after that first check was refused at the LAST provider's own check (``fetch_web_fallback_results``),
+    ``_ddg_search_sync`` swallowed the refusal as "no rows", and the tool went on to its browser fallback: the query was sent
+    AFTER a refusal. The refusal is re-raised and the tool returns its sentence. Posed with the real provider chain: the first
+    provider fails and, as it does, the member leaves the roster. Control run: with the ``except kernel_door.Refused: raise``
+    dropped from ``_ddg_search_sync`` (or the ``except kernel_door.Refused`` dropped from ``_web_search_ddg``) the browser
+    fallback is reached."""
+    import importlib.util
+    import urllib.request
+
+    import research_evidence
+    import zoe_agent
+
+    roster = {"now": frozenset({ANN, GONE})}
+
+    class DDGS:
+        def __init__(self, *a, **k):
+            roster["now"] = frozenset({ANN})      # the member is removed while the first provider is being tried
+            raise OSError("provider down")
+
+    def down(*a, **k):
+        raise OSError("provider down")
+
+    real_find = importlib.util.find_spec
+    monkeypatch.setitem(sys.modules, "ddgs", types.SimpleNamespace(DDGS=DDGS))
+    monkeypatch.setattr(urllib.request, "urlopen", down)
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", _never)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: object() if name == "cloakbrowser" else real_find(name, *a))
+    monkeypatch.setattr(zoe_agent, "_cloak_search", _never)
+    monkeypatch.setattr(os_shadow, "_roster_seen", lambda: roster["now"])
+    monkeypatch.setattr(os_shadow, "roster_after_miss_threadsafe", lambda member, area: roster["now"])
+    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+    monkeypatch.setenv("ZOE_SEARCH_PROVIDER", "ddg")
+    kernel_door.note_actor(GONE)
+    out = await zoe_agent._web_search_ddg("womble boots", user_id=GONE)
+    assert out == lookup_door.LookupRefused("unknown_person").line() and roster["now"] == frozenset({ANN})
+
+
+#: every function that can RAISE the lookups door's refusal (the entries, and the wrappers that pass it up). The ones that
+#: answer it themselves (``search_web``, ``fetch_page_text``, the agent's three web tools, the research package) are not here.
+RAISES_REFUSAL = {"fetch_web_fallback", "fetch_web_fallback_results", "_ddg_search_sync", "execute_text_extraction", "_geocode",
+                  "_get_current", "_get_forecast", "_fetch_openmeteo_current", "_fetch_openmeteo_forecast", "_fetch_owm_current",
+                  "_fetch_owm_forecast", "_resolve_weather", "get_current", "get_forecast"}
+#: ``(file, line of the try)``: a broad catch around one of them that may stay, with why. EMPTY: add nothing without a reason.
+SWALLOW_KNOWN: dict = {}
+
+
+def _swallowed_refusals(root: Path = SVC) -> list:
+    """Every ``try`` in the service whose body calls the door (``lookup_door.check`` / ``acheck``) or a function that can raise
+    its refusal, and whose first handler able to catch that refusal is a broad one (bare, ``Exception``, ``BaseException``):
+    there the refusal would be treated as an ordinary failure, and whatever the code does next (another provider, the browser)
+    would be done for someone the door has just refused. A handler naming a ``...Refused`` class first is the fix."""
+    import ast
+
+    def named(node):
+        return node.attr if isinstance(node, ast.Attribute) else getattr(node, "id", "")
+
+    def kinds(handler):
+        t = handler.type
+        return [""] if t is None else [named(e) for e in (t.elts if isinstance(t, ast.Tuple) else [t])]
+
+    found = []
+    for path in sorted(root.rglob("*.py")):
+        rel = path.relative_to(root).as_posix()
+        if rel.startswith(("tests/", "alembic/")) or "/tests/" in rel:
+            continue
+        for node in ast.walk(ast.parse(path.read_text("utf-8"))):
+            if not isinstance(node, ast.Try):
+                continue
+            hit = False
+            for call in (n for st in node.body for n in ast.walk(st) if isinstance(n, ast.Call)):
+                name = named(call.func)
+                if name in ("check", "acheck"):
+                    hit = hit or (isinstance(call.func, ast.Attribute) and named(call.func.value) == "lookup_door")
+                else:
+                    hit = hit or name in RAISES_REFUSAL
+            if not hit:
+                continue
+            for handler in node.handlers:
+                k = kinds(handler)
+                if any("Refused" in x for x in k):
+                    break
+                if any(x in ("", "Exception", "BaseException") for x in k):
+                    found.append((rel, node.lineno))
+                    break
+    return found
+
+
+def test_no_broad_catch_swallows_a_lookup_refusal():
+    """The scan above over every module of the service. Control runs: with the ``except kernel_door.Refused: raise`` dropped
+    from ``zoe_agent._ddg_search_sync`` that ``try`` is listed; with the same clause dropped from the forecast read in
+    ``intent_router._execute_weather_direct`` that one is; and the scan is not blind (it finds the doors' own callers)."""
+    found = _swallowed_refusals()
+    assert [f for f in found if f not in SWALLOW_KNOWN] == []
+    assert sorted(SWALLOW_KNOWN) == sorted(f for f in SWALLOW_KNOWN if f in found), "an entry here is no longer needed"

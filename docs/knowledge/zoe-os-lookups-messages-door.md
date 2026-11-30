@@ -47,12 +47,42 @@ new sender anywhere fails until it is listed, and a listed lookup must record af
   accounts (`os_shadow.roster_after_miss`, built on the helper the asked-first areas use, with its rate limits: one rewrite
   per id per `ROSTER_MISS_S`, never sooner than `ROSTER_SYNC_MIN_S` after the last, one at a time) and is judged on the
   roster after that, in the same call: a member whose account is newer than the roster is allowed their FIRST lookup, and a
-  stranger is refused `unknown_person` every time, costing at most one rewrite per window. The wait is bounded to
-  `ROSTER_WAIT_SHARE` of the lookups ask budget and only an id off the roster ever waits. Entry points on the event loop
+  stranger is refused `unknown_person` every time, costing at most one rewrite per window. A rewrite that began BEFORE the miss
+  (in flight, or one the `ROSTER_SYNC_MIN_S` limit would otherwise leave standing, e.g. another new member's a moment
+  earlier) may have read the accounts before this member existed, so if they are still missing the door begins ONE more
+  (`os_shadow._roster_force`): once per id per `ROSTER_MISS_S`, and at most `ROSTER_FORCE_MAX` (6) for everyone per
+  `ROSTER_FORCE_WINDOW_S` (60 s), so a flood of unknown ids costs at most six extra reads of the accounts a minute (not counted
+  as roster events when they name nobody new). The wait is bounded to
+  `ROSTER_WAIT_SHARE` of the lookups ask budget (one budget for all of it) and only an id off the roster ever waits. Entry points on the event loop
   `await lookup_door.acheck(<class>)`; the worker-thread entries (`research_evidence`, so the brain's web search too) call
   `lookup_door.check`, which hands the rewrite to the service's loop (noted by `kernel_door.note_actor` while the door is
-  on) and waits for it the same bounded way. The messages door asks the kernel through `os_shadow._ask`, which waits for the
+  on) and waits for it out of that SAME budget, started on the worker thread (a delayed loop does not stretch it). The messages door asks the kernel through `os_shadow._ask`, which waits for the
   same rewrite, so a new member's first send is decided the same way.
+* **A refusal never reaches a caller's general error handler.** Every entry point that calls the door, who calls it, and what
+  a refused caller gets (`tests/test_lookups_messages_kernel_door.py` has one test per caller kind, each with its control):
+
+  | Entry (`check` / `acheck`) | Called from | A refused caller gets |
+  |---|---|---|
+  | `research_evidence.fetch_web_fallback` | the chat research package (`routers/chat._build_research_package`, streaming and not) | the package with `web_lookup.status = refused`; the turn goes on |
+  | | the brain's web-search endpoint (`routers/system.web_search`) | the tool payload with `status: refused` |
+  | | `browser_broker.search_web` (below) | `status: refused` |
+  | `research_evidence.fetch_web_fallback_results` | `zoe_agent._ddg_search_sync`, a last fallback inside tools that already asked the door | no rows (its own catch); the tool itself said the sentence first |
+  | `browser_broker.search_web` | the "are you sure?" check (`verify_on_challenge`, chat and voice) | `status: refused`, so the check says its can't-check sentence |
+  | `browser_broker.fetch_page_text` | no caller in the service today (the brain's tools ask the door themselves) | `{"ok": False, "status": "refused", "error": <the sentence>}` |
+  | `browser_broker.execute_text_extraction`, the broker's plan executor | the brain's browser tools (each asks the door first and answers `status: refused`); the chat research screenshot (non-fatal: no screenshot) | raises to those callers, which handle it as listed |
+  | `zoe_agent._web_browse` / `_web_search_ddg` / `_web_research` | the brain's tools | the sentence as the tool's answer |
+  | `mcp_server` `weather_current` / `weather_forecast` / `cloakbrowser_fetch` / `cloakbrowser_screenshot` | the brain's tools | an error result with `status: refused` |
+  | `routers/weather` fetchers (`_geocode`, the four provider fetchers) | the weather routes | 403 with the sentence (the app-level handler for `kernel_door.Refused`) |
+  | | the spoken weather intent (`intent_router._execute_weather_direct`) | the sentence, spoken |
+  | | the Skybridge weather resolver (`skybridge_service._resolve_with_db`) | the sentence, a status card, `status: refused` |
+  | | the daily briefing's weather line (`intent_router._daily_briefing_weather`) | the briefing without a weather line (its own catch) |
+  | `routers/weather.search_locations` | its own route | 403 with the sentence |
+* **A refusal is FINAL for its request: nothing tries another way out after it.** A tool that tries several providers checks
+  the door more than once, and the roster can change in between. A refusal raised part-way is never treated as "no rows":
+  `zoe_agent._ddg_search_sync` re-raises it and `_web_search_ddg` returns the sentence before its browser fallback; the spoken
+  weather intent re-raises one from its forecast read; a refused chat research lookup takes no screenshot either.
+  `test_no_broad_catch_swallows_a_lookup_refusal` scans every module: a `try` that calls the door, or a function that can raise
+  its refusal, must name a `...Refused` class before any broad `except` (`SWALLOW_KNOWN` is empty).
 * **Finding: there is no child rule for the web today.** No safe-search setting, no per-child block, in any sender. So a
   child's lookup is recorded like anyone's and is not asked first. If a rule is wanted it must be built in zoe-data first.
 
@@ -123,8 +153,12 @@ person. Never the words, a phone number, a chat id or an address.
 * Every request a lookup makes has a record of its own (`test_every_outbound_sender...`: a record after each request and
   before the next one), so a fallback branch cannot send unrecorded behind the first branch's record.
 * `GET /api/weather/current` and `/forecast` note their signed-in caller (as the place search does): a member's weather
-  read through them is that member's lookup, refused off the roster and recorded. The wall panel's card is still automatic.
+  read through them is that member's lookup, refused off the roster and recorded. Only an identified member is noted
+  (`routers/weather._note_member`: not a guest id per `panel_principal.is_guest_id`, which covers the kiosk and voice
+  guests and the bare panel): an unsigned caller, including the wall panel's periodic poll, stays automatic and is not recorded.
+  The place search uses the same rule.
 * The brain's `web_search` tool (`POST /api/system/web-search`) sends the turn's member whenever it knows one, with no flag
   read in the brain sidecar (`ZOE_OS_LOOKUPS` is zoe-data's flag alone; with it off zoe-data treats the request exactly as
   one without a member), and the endpoint notes them before the thread hop. A call with no member (the tool could not tell whose turn it is) is automatic, as
-  before. A refusal there reaches the tool as a 403, which it says as "couldn't reach web search" (not the door's sentence).
+  before. A refusal there is a status of the tool's own payload (`status: refused`, the reason code as `detail`), not a 403: the tool
+  says it could not check.
