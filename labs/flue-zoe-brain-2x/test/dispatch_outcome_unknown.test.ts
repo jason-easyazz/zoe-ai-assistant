@@ -141,7 +141,7 @@ test('set_timer: a timeout or a 500 after sending is UNKNOWN, never "try the pan
     await withFetch(impl as () => Promise<unknown>, async (calls) => {
       const out = (await setTimer.run({ data: { minutes: 10, label: 'eggs' } })) as string;
       assert.equal(calls.n, 1);
-      assert.match(out, /couldn't confirm whether the timer was started\. Do not try again/);
+      assert.match(out, /couldn't confirm whether that was saved by the timer service\. Do not try again; tell the user to check\./);
       assert.doesNotMatch(out, /kitchen panel/);
     });
   }
@@ -150,5 +150,34 @@ test('set_timer: a timeout or a 500 after sending is UNKNOWN, never "try the pan
 test('set_timer: refused before sending keeps the honest "did not start" line', async () => {
   await withFetch(refused, async () => {
     assert.match((await setTimer.run({ data: { minutes: 10 } })) as string, /can't reliably start a real timer/);
+  });
+});
+
+// Control: revert the `if (isWrite) return outcomeUnknown(service)` line in the `data.ok !== true` branch -> these three fail.
+test('a write SENT and answered 200 without ok:true is UNKNOWN: do not try again (generic tool and set_timer)', async () => {
+  for (const body of [{}, { ok: false }, { ok: 'yes' }, { intent: 'x', result: 'Done.' }]) {
+    await withFetch(async () => ({ ok: true, status: 200, json: async () => body }), async (calls) => {
+      const out = (await addReminder.run({ data: REMINDER })) as string;
+      assert.equal(calls.n, 1);
+      assert.match(out, /couldn't confirm whether that was saved by the reminder service\. Do not try again; tell the user to check\./);
+      const timer = (await setTimer.run({ data: { minutes: 10, label: 'eggs' } })) as string;
+      assert.match(timer, /couldn't confirm whether that was saved by the timer service\. Do not try again; tell the user to check\./);
+      assert.doesNotMatch(timer, /kitchen panel|reminder instead/);
+    });
+  }
+});
+
+// Control: make a read use outcomeUnknown too -> this fails.
+test('a read answered 200 without ok:true keeps the plain non-confirming line', async () => {
+  await withFetch(async () => ({ ok: true, status: 200, json: async () => ({}) }), async () => {
+    const out = (await weather.run({ data: {} })) as string;
+    assert.doesNotMatch(out, /Do not try again/);
+  });
+});
+
+// Control: break the explicit-confirmation branch (e.g. treat ok:true as unknown) -> this fails.
+test('an explicit ok:true is still a confirmation', async () => {
+  await withFetch(async () => ({ ok: true, status: 200, json: async () => ({ ok: true, result: 'Reminder set.' }) }), async () => {
+    assert.equal((await addReminder.run({ data: REMINDER })) as string, 'Reminder set.');
   });
 });
