@@ -265,7 +265,10 @@ def test_flag_on_a_malformed_body_is_still_422(api):
     422 as before (the request is never mistaken for a missing route), and a good one is answered. Control run: ``_Gated``
     gating whatever the flag says (``and not rs.enabled()`` dropped) -> 404 here and this fails."""
     _member(api, SAM)
-    writes = [(method, path) for method, path in _routes() if method in ("POST", "PUT", "PATCH", "DELETE")]
+    from fastapi.routing import APIRoute
+
+    bodied = {(m, r.path) for r in rr.router.routes if isinstance(r, APIRoute) and r.body_field is not None for m in r.methods}
+    writes = [(method, path) for method, path in _routes() if method in ("POST", "PUT", "PATCH", "DELETE") and (method, path) in bodied]
     assert writes
     for method, path in writes:
         bad = api.c.request(method, path, content=b'{"step": ', headers={"content-type": "application/json"})

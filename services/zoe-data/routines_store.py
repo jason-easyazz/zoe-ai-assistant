@@ -577,6 +577,348 @@ async def add_step(actor: str, routine_id: str, text: str, kind: str = "check") 
     return {"id": sid, "text": text, "kind": kind}
 
 
+# -- managing a routine: who may, and the changes (create for someone, rename, delete, remove / move a step) -----------------
+#: the closed day choices a guided creation offers (``days_rule`` values; None = every day)
+DAY_CHOICES = {"every_day": None, "school_days": "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR", "weekends": "FREQ=WEEKLY;BYDAY=SA,SU"}
+MAX_PAUSE_DAYS = 31
+ROLE_BUDGET_S = 2.0
+
+
+async def _role_lookup(user_id: str) -> Optional[str]:
+    """``adult`` (``manner_block.is_adult``: the ONE adult answer home control and the intercom read), ``child`` (POSITIVELY a
+    child: a kid / minor member mode, or a child account role), else None. A failed lookup is None (neither), never a guess."""
+    import manner_block
+    import persona_layer
+
+    if _guest(user_id):
+        return None
+    if await manner_block.is_adult(user_id, quiet=True):
+        return "adult"
+    try:
+        member = await persona_layer.load_member_mode(user_id)
+        if member.minor or member.mode in persona_layer.MINOR_MODES:
+            return "child"
+        async with persona_layer._db(None) as conn:
+            row = await (await conn.execute("SELECT role FROM auth_users WHERE user_id = ?", (user_id,))).fetchone()
+        return "child" if row and str(row[0] or "").strip().lower() in manner_block.CHILD_ROLES else None
+    except Exception:  # noqa: BLE001 - not knowing is neither
+        return None
+
+
+async def member_role(user_id: Optional[str]) -> Optional[str]:
+    """``adult`` | ``child`` | None for a member id (guests and failures: None). Bounded by ``ROLE_BUDGET_S``."""
+    import asyncio
+
+    if not user_id or _guest(user_id):
+        return None
+    try:
+        return await asyncio.wait_for(_role_lookup(str(user_id)), timeout=ROLE_BUDGET_S)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+async def can_manage(routine: dict, actor: Optional[str]) -> bool:
+    """May ``actor`` see and change ``routine`` through the management entry points (the routine's kernel verb then decides the
+    rest)? Its subject; any member for a household routine; a positively-adult member for a positively-child subject. The
+    existing entry points (``add_step``, ``add_one_off``, the readers) keep main's own ``can_see`` / ``can_edit``."""
+    if _guest(actor):
+        return False
+    if actor == routine.get("user_id") or routine.get("visibility") == "family":
+        return True
+    return await member_role(actor) == "adult" and await member_role(routine.get("user_id")) == "child"
+
+
+async def _managed(actor: str, routine_id: str, *, change: bool) -> dict:
+    """The routine ``actor`` may manage, or StoreError (``not_found`` for one they may not, never a 403 oracle). ``change``: a
+    CHILD changing or removing what someone else set up for them is refused here too (``adults_only``), so the rule holds with
+    the door off."""
+    if _guest(actor):
+        raise StoreError("not_allowed", 403)
+    async with _db() as db:
+        r = await _load(db, routine_id)
+    if r is None or not await can_manage(r, actor):
+        raise StoreError("not_found", 404)
+    if change and r["given"] and actor == r["user_id"] and await member_role(actor) != "adult":
+        raise StoreError("adults_only", 403)
+    return r
+
+
+async def manageable_routines(actor: Optional[str]) -> list[dict]:
+    """Every routine ``actor`` may manage, each with its template steps and its pause days from today: ``[{..., "steps": [...],
+    "paused": ["YYYY-MM-DD", ...]}]``. A routine or step naming a forgotten entity is withheld (the same shield as the readers)."""
+    if _guest(actor):
+        return []
+    today = household_today()
+    async with _db() as db:
+        rows = await _rows(db, f"SELECT {', '.join(_R_COLS)} FROM routines WHERE deleted = 0 ORDER BY created_at")
+        mine = [r for r in (_routine(x) for x in rows)]
+    out = []
+    for r in mine:
+        if not await can_manage(r, actor):
+            continue
+        who = {r["user_id"], actor}
+        if await names_forgotten(who, r["name"]):
+            continue
+        async with _db() as db:
+            steps = await _steps(db, r["id"])
+            paused = [x[0] for x in await _rows(db, "SELECT day FROM routine_days WHERE routine_id = ? AND close_reason = 'paused' "
+                                                    "AND day >= ? ORDER BY day", (r["id"], today.isoformat()))]
+        r["steps"] = [st for st in steps if not await names_forgotten(who, st["text"])]
+        r["paused"] = paused
+        out.append(r)
+    return out
+
+
+async def people_for(actor: Optional[str]) -> list[dict]:
+    """Whom ``actor`` may set a routine up for (``create_for``): an adult, themself and each member who is positively a child; a
+    child, themself only; nobody otherwise. ``[{"id", "name", "role", "me"}]``; names from ``users`` (identity, not a memory)."""
+    role = None if _guest(actor) else await member_role(actor)
+    if role is None:
+        return []
+    async with _db() as db:
+        rows = await _rows(db, "SELECT id, name FROM users ORDER BY name, id")
+    out = []
+    for uid, name in rows:
+        if _guest(uid):
+            continue
+        them = role if uid == actor else (await member_role(uid) if role == "adult" else None)
+        if uid == actor or them == "child":
+            out.append({"id": uid, "name": str(name or "").strip() or uid, "role": them, "me": uid == actor})
+    return out
+
+
+async def day_for(actor: Optional[str], routine_id: str, day: Optional[date] = None) -> Optional[dict]:
+    """Today's copy of a routine ``actor`` MANAGES (an adult reading a child's routine to tick for them), read as its subject would
+    see it, then shielded for the actor too. None when they may not, or it does not run that day."""
+    async with _db() as db:
+        r = await _load(db, routine_id)
+    if r is None or not await can_manage(r, actor):
+        return None
+    d = await day_copy(r["user_id"], routine_id, day)
+    if d is None or await names_forgotten({actor}, r["name"]):
+        return None
+    d["steps"] = [s for s in d["steps"] if not await names_forgotten({actor}, s["text"])]
+    return d
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+async def create_for(actor: str, subject: str, name: str, anchor: str, *, days: str = "every_day", household: bool = False,
+                     steps=()) -> dict:
+    """A GUIDED creation (voice or panel): ``actor`` makes a routine for ``subject``. Allowed: an adult for themself, for a child,
+    or a household routine; a CHILD for themself (owner 2026-11-30: "yes"; it is theirs, not given, so they may change it); nobody
+    else. Then ``create_routine``, which asks the kernel (``routine.create``) and stores ``given`` when the creator is not the
+    subject."""
+    if _guest(actor) or _guest(subject):
+        raise StoreError("not_allowed", 403)
+    if days not in DAY_CHOICES:
+        raise StoreError("bad_days_rule")
+    role = await member_role(actor)
+    if role is None or (role == "child" and (subject != actor or household)):
+        raise StoreError("adults_only" if role == "child" else "not_allowed", 403)
+    if subject != actor and not household and await member_role(subject) != "child":
+        raise StoreError("not_allowed", 403)            # an adult does not set up another adult's routine
+    return await create_routine(subject, name, anchor, created_by=actor, visibility="family" if household else "personal",
+                                days_rule=DAY_CHOICES[days], steps=steps)
+
+
+@contextlib.asynccontextmanager
+async def _asked_change(w, stamps_at: Optional[dict], actor: str, r: dict, verb: str, *, count_first: bool = False):
+    """Inside the entry point's ``_guarded_write``: the routine still there, then the kernel asked (``routine_door.change`` for
+    an edit / a delete, the verb itself otherwise) AFTER the store's own checks, and ``done`` / ``failed`` reported. A refusal
+    raises out of the gate: nothing is written."""
+    if await _load(w.db, r["id"]) is None:
+        raise StoreError("not_found", 404)
+    if count_first:                                   # an add: ``MAX_STEPS`` is the store's own check, so it comes before the ask
+        n = await _rows(w.db, "SELECT COUNT(*) FROM routine_steps WHERE routine_id = ? AND deleted = 0", (r["id"],))
+        if int(n[0][0]) >= MAX_STEPS:
+            raise StoreError("too_many_steps")
+    v = routine_door.change(verb, r) if verb in (routine_door.EDIT, routine_door.DELETE) else verb
+    asked = await routine_door.ask(v, actor, r["id"], owner=r["user_id"], household=r["visibility"] == "family",
+                                   stamps_at=stamps_at)
+    async with kernel_door.reported(asked):
+        yield
+
+
+def _at() -> tuple:
+    """``(stamps, seen)``: the FIRST statement of every management entry point, before anything is awaited."""
+    return routine_door.stamps_now(), _start()
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+async def add_step_managed(actor: str, routine_id: str, text: str, kind: str = "check") -> dict:
+    """A permanent step added through the management entry points: the same row as ``add_step``, reached by ``can_manage`` (an
+    adult adds to a child's routine; a child may add to one set up for them, ``routine.add_given``). ``add_step`` keeps main's."""
+    at = _at()
+    _check_text(text)
+    r = await _managed(actor, routine_id, change=False)
+    _check_kind(kind, r["visibility"])
+    sid, now = str(uuid.uuid4()), _iso()
+    async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,), texts=(text,)) as w, \
+            _asked_change(w, at[0], actor, r, routine_door.add(r), count_first=True):
+        top = await _rows(w.db, "SELECT COALESCE(MAX(position), 0) FROM routine_steps WHERE routine_id = ? AND deleted = 0",
+                          (routine_id,))
+        await w.db.execute("INSERT INTO routine_steps (id, routine_id, position, text, kind, deleted, created_at, updated_at) "
+                           "VALUES (?, ?, ?, ?, ?, 0, ?, ?)", (sid, routine_id, int(top[0][0]) + 1, text, kind, now, now))
+    _log("step_added", kind=kind, member=r["user_id"], routine=routine_id)
+    return {"id": sid, "text": text, "kind": kind}
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+async def rename_routine(actor: str, routine_id: str, name: str) -> dict:
+    at = _at()
+    _check_text(name, MAX_NAME)
+    r = await _managed(actor, routine_id, change=True)
+    async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,), texts=(name,)) as w, \
+            _asked_change(w, at[0], actor, r, routine_door.EDIT):
+        await w.db.execute("UPDATE routines SET name = ?, updated_at = ? WHERE id = ?", (name, _iso(), routine_id))
+    _log("renamed", member=r["user_id"], routine=routine_id)
+    return {"id": routine_id, "name": name}
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+async def delete_routine(actor: str, routine_id: str) -> dict:
+    """Gone for good: the routine, its steps, its days and their lines are DELETED (not marked), so no text outlives it."""
+    at = _at()
+    r = await _managed(actor, routine_id, change=True)
+    async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
+            _asked_change(w, at[0], actor, r, routine_door.DELETE):
+        await _delete_routines(w.db, [routine_id])
+    _log("deleted", member=r["user_id"], routine=routine_id)
+    return {"id": routine_id, "deleted": True}
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+async def remove_step(actor: str, routine_id: str, step_id: str) -> dict:
+    """The template step is DELETED; its copy on an open day that is still to do goes with it (a done line stays as the record)."""
+    at = _at()
+    r = await _managed(actor, routine_id, change=True)
+    async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
+            _asked_change(w, at[0], actor, r, routine_door.EDIT):
+        found = await _rows(w.db, "SELECT id FROM routine_steps WHERE id = ? AND routine_id = ? AND deleted = 0", (step_id, routine_id))
+        if not found:
+            raise StoreError("not_found", 404)
+        await w.db.execute("DELETE FROM routine_steps WHERE id = ?", (step_id,))
+        await w.db.execute("DELETE FROM routine_day_steps WHERE step_id = ? AND state IN ('pending', 'snoozed') AND day_id IN "
+                           "(SELECT id FROM routine_days WHERE routine_id = ? AND closed_at IS NULL)", (step_id, routine_id))
+        await _renumber(w.db, routine_id, [x["id"] for x in await _steps(w.db, routine_id)])
+    _log("step_removed", member=r["user_id"], routine=routine_id)
+    return {"id": step_id, "removed": True}
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+async def move_step(actor: str, routine_id: str, step_id: str, to: str) -> list[dict]:
+    """``to`` = up | down | first | last. Returns the steps in their new order."""
+    at = _at()
+    if to not in ("up", "down", "first", "last"):
+        raise StoreError("bad_field")
+    r = await _managed(actor, routine_id, change=True)
+    async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
+            _asked_change(w, at[0], actor, r, routine_door.EDIT):
+        order = [x["id"] for x in await _steps(w.db, routine_id)]
+        if step_id not in order:
+            raise StoreError("not_found", 404)
+        i = order.index(step_id)
+        order.pop(i)
+        order.insert({"up": max(0, i - 1), "down": min(len(order), i + 1), "first": 0, "last": len(order)}[to], step_id)
+        await _renumber(w.db, routine_id, order)
+        steps = await _steps(w.db, routine_id)
+    _log("step_moved", member=r["user_id"], routine=routine_id)
+    return steps
+
+
+async def _renumber(db, routine_id: str, ids: list) -> None:
+    for pos, sid in enumerate(ids, 1):
+        await db.execute("UPDATE routine_steps SET position = ?, updated_at = ? WHERE id = ? AND routine_id = ?",
+                         (pos, _iso(), sid, routine_id))
+
+
+# -- pause (a sick day, a holiday) -------------------------------------------------------------------------------------------------
+async def _pausable(actor: Optional[str], routine_id: str) -> dict:
+    """Owner decision 2026-11-30: ANYONE IN THE HOUSEHOLD may pause (or resume) a routine for a sick day or a holiday: a member
+    who is positively an adult or a child, for any routine. A guest, a named guest, an unknown voice and a member of unknown
+    role may not (least access). ``not_found`` for a routine that does not exist."""
+    if _guest(actor) or _is_guest_ref(actor) or await member_role(actor) is None:
+        raise StoreError("not_allowed", 403)
+    async with _db() as db:
+        r = await _load(db, routine_id)
+    if r is None:
+        raise StoreError("not_found", 404)
+    return r
+
+
+async def pausable_routines(actor: Optional[str], subject: str) -> list[dict]:
+    """``subject``'s routines, for a household member about to pause one by its name ("pause Sam's morning routine"): ids, names
+    and moments only (a name naming an entity the actor or subject forgot is withheld). Nobody else gets anything."""
+    if _guest(actor) or _is_guest_ref(actor) or await member_role(actor) is None:
+        return []
+    async with _db() as db:
+        rows = await _rows(db, f"SELECT {', '.join(_R_COLS)} FROM routines WHERE deleted = 0 AND user_id = ? ORDER BY created_at",
+                           (subject,))
+    return [r for r in (_routine(x) for x in rows) if not await names_forgotten({actor, subject}, r["name"])]
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+async def pause_routine(actor: str, routine_id: str, start: date, end: Optional[date] = None) -> dict:
+    """Pause ``start``..``end`` (inclusive; default one day; today or later; at most ``MAX_PAUSE_DAYS``). Each day the routine
+    runs becomes a CLOSED day (``close_reason='paused'``): nothing on it is ticked and nothing on it is ever counted ``missed``.
+    A day not yet copied gets no lines; one already copied keeps them as they are. Anyone in the household (``_pausable``; the
+    kernel asks ``routine.pause``)."""
+    at = _at()
+    end = end or start
+    today = household_today()
+    if start < today or end < start:
+        raise StoreError("past_day")
+    if (end - start).days + 1 > MAX_PAUSE_DAYS:
+        raise StoreError("too_long")
+    r = await _pausable(actor, routine_id)
+    days, now = [], _iso()
+    async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
+            _asked_change(w, at[0], actor, r, routine_door.PAUSE):
+        day = start
+        while day <= end:
+            if runs_on(r, day):
+                did = _day_id(routine_id, day)
+                await w.db.execute("INSERT INTO routine_days (id, routine_id, user_id, day, snapshot_at, closed_at, close_reason, "
+                                   "created_at) VALUES (?, ?, ?, ?, ?, ?, 'paused', ?) ON CONFLICT DO NOTHING",
+                                   (did, routine_id, r["user_id"], day.isoformat(), now, now, now))
+                await w.db.execute("UPDATE routine_days SET closed_at = ?, close_reason = 'paused' WHERE id = ? AND closed_at IS NULL",
+                                   (now, did))
+                days.append(day.isoformat())
+            day += timedelta(days=1)
+    _log("paused", member=r["user_id"], routine=routine_id, days=len(days))
+    return {"id": routine_id, "paused": days}
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+async def resume_routine(actor: str, routine_id: str) -> dict:
+    """End every pause from today on: an empty paused day is deleted (it is made again, fresh, on first need); a paused day that
+    already held lines is opened again as it was."""
+    at = _at()
+    r = await _pausable(actor, routine_id)
+    today = household_today().isoformat()
+    async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
+            _asked_change(w, at[0], actor, r, routine_door.PAUSE):
+        rows = await _rows(w.db, "SELECT d.id, (SELECT COUNT(*) FROM routine_day_steps ds WHERE ds.day_id = d.id) FROM routine_days d "
+                                 "WHERE d.routine_id = ? AND d.close_reason = 'paused' AND d.day >= ?", (routine_id, today))
+        for did, n in rows:
+            if int(n) == 0:
+                await w.db.execute("DELETE FROM routine_days WHERE id = ?", (did,))
+            else:
+                await w.db.execute("UPDATE routine_days SET closed_at = NULL, close_reason = NULL WHERE id = ?", (did,))
+    _log("resumed", member=r["user_id"], routine=routine_id, days=len(rows))
+    return {"id": routine_id, "resumed": len(rows)}
+
+
+async def paused_on(viewer: Optional[str], routine_id: str, day: Optional[date] = None) -> bool:
+    """Is ``day`` (default today) a paused day of a routine ``viewer`` may see or manage? (False for one they may not.) Callers ask
+    it only on their own paths (a day showing nothing to do, the card), never on main's."""
+    day = day or household_today()
+    async with _db() as db:
+        r = await _load(db, routine_id)
+        rows = await _rows(db, "SELECT 1 FROM routine_days WHERE id = ? AND close_reason = 'paused'", (_day_id(routine_id, day),))
+    return bool(rows) and r is not None and (can_see(r, viewer) or await can_manage(r, viewer))
+
+
 # -- day copies --------------------------------------------------------------------------------------------------------------------
 def _day_id(routine_id: str, day: date) -> str:
     return f"{routine_id}:{day.isoformat()}"
@@ -794,7 +1136,7 @@ def last_entry(session_id: str):
     return _LAST.get(session_id or "")
 
 
-async def _apply(ds_id: str, action: str, actor: Optional[str], *, via: str, verified: bool) -> dict:
+async def _apply(ds_id: str, action: str, actor: Optional[str], *, via: str, verified: bool, carer: bool = False) -> dict:
     """Change one day line: done | skip | snooze (from pending / snoozed) or undo (back to pending). Every visibility and medicine
     rule is checked HERE, so neither the voice tier nor a card route can skip them. A closed day is settled: nothing on it changes
     (``day_closed``). The write is gated on the SUBJECT's and the ACTOR's erasure (``_guarded_write``)."""
@@ -804,12 +1146,19 @@ async def _apply(ds_id: str, action: str, actor: Optional[str], *, via: str, ver
         rows = await _rows(db, "SELECT ds.state, ds.kind, d.routine_id, d.closed_at FROM routine_day_steps ds "
                                "JOIN routine_days d ON d.id = ds.day_id WHERE ds.id = ?", (ds_id,))
         r = await _load(db, rows[0][2]) if rows else None
-    if not rows or r is None or not can_see(r, actor):
+    # ``carer`` (off for every existing caller, so their path is main's): a RECOGNISED adult ticking an ordinary line of a
+    # child's routine (owner decision 2026-11-30). Asked only when the plain rule would refuse; a medicine line never.
+    for_child = False
+    if carer and rows and r is not None and actor != r["user_id"] and verified:
+        for_child = await may_tick_for(actor, r, rows[0][1])
+    if not rows or r is None or not (can_see(r, actor) or for_child):
         raise StoreError("not_found", 404)
     state, kind = rows[0][0], rows[0][1]
     if rows[0][3] is not None:
         raise StoreError("day_closed", 409)
     refusal = can_tick(r, kind, actor, verified=verified)
+    if refusal in ("not_the_subject", "unverified") and for_child:
+        refusal = None                                       # a recognised carer (any line) or an adult for a child (ordinary lines)
     if refusal:
         _log("refused", kind=kind, via=via, verified=verified, member=r["user_id"], routine=r["id"], reason=refusal)
         raise StoreError(refusal, 403)
@@ -865,10 +1214,188 @@ async def undo_said(session_id: str, member: str, *, verified: bool) -> dict:
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
-async def act_tapped(actor: Optional[str], day_step_id: str, action: str, *, verified: bool) -> dict:
+async def act_tapped(actor: Optional[str], day_step_id: str, action: str, *, verified: bool, carer: bool = False) -> dict:
     """A tap on a card row. ``actor`` None = a household tap at the panel (nobody identified). ``verified`` = the subject's own member
-    session or voice session holds the card."""
-    return await _apply(day_step_id, action, actor, via="tapped", verified=verified)
+    session or voice session holds the card. ``carer``: the caller is a RECOGNISED member who may be an adult ticking an ordinary
+    line of a child's routine (``_adult_for_child``); a medicine line stays its subject's."""
+    return await _apply(day_step_id, action, actor, via="tapped", verified=verified, carer=carer)
+
+
+async def _adult_for_child(actor: Optional[str], routine: dict) -> bool:
+    """``actor`` is positively an adult and the routine's subject positively a child (``member_role``)."""
+    if _guest(actor) or _is_guest_ref(actor) or actor == routine.get("user_id"):
+        return False
+    return await member_role(actor) == "adult" and await member_role(routine.get("user_id")) == "child"
+
+
+async def may_tick_for(actor: Optional[str], routine: dict, kind: str) -> bool:
+    """May a RECOGNISED ``actor`` (the caller has checked recognition) tick a line of ``kind`` on someone else's routine? Owner
+    decisions 2026-11-30: the subject's CARER (an active ``carer_grants`` row: a member or a recognised named guest) ticks ANY
+    line, a medicine line included; a positively-adult member ticks an ORDINARY line of a positively-child subject; nobody
+    else. A guest principal, an unknown voice and the bare panel never reach this (``actor`` None / a guest id)."""
+    if not actor or _guest(actor) or actor == routine.get("user_id"):
+        return False
+    if await is_carer(actor, routine.get("user_id")):
+        return True
+    return kind != "medicine" and await _adult_for_child(actor, routine)
+
+
+# -- carer grants (alembic 0083): "this person is cared for by these people", set by an admin ------------------------------------
+GUEST_REF = "person:"                                  # a named guest carer: ``person:<people id>`` (``named_guests.Guest.person_id``)
+
+
+def _is_guest_ref(ref: Optional[str]) -> bool:
+    return bool(ref) and str(ref).startswith(GUEST_REF)
+
+
+def guest_ref(person_id: str) -> str:
+    return GUEST_REF + str(person_id)
+
+
+async def is_carer(carer_ref: Optional[str], cared_for: Optional[str], *, now: Optional[datetime] = None) -> bool:
+    """An ACTIVE grant: not expired (``expires_at`` NULL or later than now). Unreadable = no (fail closed)."""
+    if not carer_ref or not cared_for:
+        return False
+    try:
+        async with _db() as db:
+            rows = await _rows(db, "SELECT expires_at FROM carer_grants WHERE carer_ref = ? AND user_id = ?", (carer_ref, cared_for))
+    except Exception:  # noqa: BLE001
+        return False
+    at = _iso(now)
+    return any(e is None or str(e) > at for (e,) in rows)
+
+
+async def cared_for_by(carer_ref: Optional[str], *, now: Optional[datetime] = None) -> list[str]:
+    """The members ``carer_ref`` holds an active grant for (sorted ids)."""
+    if not carer_ref:
+        return []
+    try:
+        async with _db() as db:
+            rows = await _rows(db, "SELECT user_id, expires_at FROM carer_grants WHERE carer_ref = ?", (carer_ref,))
+    except Exception:  # noqa: BLE001
+        return []
+    at = _iso(now)
+    return sorted({c for c, e in rows if e is None or str(e) > at})
+
+
+async def carer_grants(admin: str) -> list[dict]:
+    """Every grant (an admin's settings view). ``StoreError`` for anyone else."""
+    await _require_admin(admin)
+    async with _db() as db:
+        rows = await _rows(db, "SELECT id, user_id, carer_kind, carer_ref, created_at, expires_at FROM carer_grants ORDER BY created_at")
+    return [dict(zip(("id", "cared_for", "carer_kind", "carer_ref", "created_at", "expires_at"), r)) for r in rows]
+
+
+async def _require_admin(actor: Optional[str]) -> None:
+    import auth
+
+    if _guest(actor) or _is_guest_ref(actor):
+        raise StoreError("admins_only", 403)
+    try:
+        async with _db() as db:
+            rows = await _rows(db, "SELECT role FROM auth_users WHERE user_id = ?", (actor,))
+    except Exception:  # noqa: BLE001
+        raise StoreError("admins_only", 403) from None
+    if not rows or not auth.is_admin_role(rows[0][0]):
+        raise StoreError("admins_only", 403)
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+async def grant_carer(admin: str, cared_for: str, carer_ref: str, *, expires_at: Optional[datetime] = None) -> dict:
+    """An admin sets ``carer_ref`` (a member id, or ``guest_ref(people id)`` for a named guest) as a carer of ``cared_for``. One
+    grant per pair (a second replaces the first's expiry). ``expires_at`` None = until revoked (the spoken, time-limited hand-over
+    is deferred; the column is ready for it). Not yet behind a kernel door: the permissions work owns that (design note)."""
+    seen = _start()
+    await _require_admin(admin)
+    if _guest(cared_for) or _is_guest_ref(cared_for) or not carer_ref or carer_ref == cared_for or _guest(carer_ref):
+        raise StoreError("bad_field")
+    kind = "guest" if _is_guest_ref(carer_ref) else "member"
+    until = _iso(expires_at) if expires_at else None
+    if until is not None and until <= _iso():
+        raise StoreError("past_day")
+    gid, now = str(uuid.uuid4()), _iso()
+    async with _guarded_write(seen, subject=cared_for, actors=(admin, *(() if kind == "guest" else (carer_ref,)))) as w:
+        await w.db.execute("DELETE FROM carer_grants WHERE user_id = ? AND carer_ref = ?", (cared_for, carer_ref))
+        await w.db.execute("INSERT INTO carer_grants (id, user_id, carer_kind, carer_ref, granted_by, created_at, expires_at) "
+                           "VALUES (?, ?, ?, ?, ?, ?, ?)", (gid, cared_for, kind, carer_ref, admin, now, until))
+    _log("carer_granted", member=cared_for, kind=kind)
+    return {"id": gid, "cared_for": cared_for, "carer_kind": kind, "carer_ref": carer_ref, "expires_at": until}
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+async def revoke_carer(admin: str, grant_id: str) -> dict:
+    seen = _start()
+    await _require_admin(admin)
+    async with _db() as db:
+        rows = await _rows(db, "SELECT user_id FROM carer_grants WHERE id = ?", (grant_id,))
+    if not rows:
+        raise StoreError("not_found", 404)
+    async with _guarded_write(seen, subject=rows[0][0], actors=(admin,)) as w:
+        await w.db.execute("DELETE FROM carer_grants WHERE id = ?", (grant_id,))
+    _log("carer_revoked", member=rows[0][0])
+    return {"id": grant_id, "revoked": True}
+
+
+async def forget_carer_grants(user_id: str) -> int:
+    """The member erase (``MemoryService.delete_user``): every grant FOR the member or held BY them goes; their id as the granter
+    is blanked on the others (the grant stays, it says nothing about them). RAISES on a failure (fail closed)."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return 0
+    try:
+        async with _guarded_erase(uid, whole=False) as db:
+            cur = await db.execute("DELETE FROM carer_grants WHERE user_id = ? OR carer_ref = ?", (uid, uid))
+            n = int(getattr(cur, "rowcount", 0) or 0)
+            await db.execute("UPDATE carer_grants SET granted_by = NULL WHERE granted_by = ?", (uid,))
+    except Exception as exc:  # noqa: BLE001
+        if _no_store(exc) or "carer_grants" in str(exc) and ("no such table" in str(exc) or "does not exist" in str(exc)):
+            return 0
+        logger.error("ROUTINE event=forget_carers_failed error=%s", type(exc).__name__)
+        raise
+    logger.info("ROUTINE event=forget_carers removed=%d", n)
+    return n
+
+
+async def forget_guest_refs(person_ids) -> int:
+    """A named guest erased (``named_guest_memory.erase_people``): their carer grants go and their id is blanked as the ACTOR of
+    any line they ticked. RAISES on a failure (fail closed: the guest erase is retried)."""
+    n = 0
+    for pid in [p for p in (person_ids or ()) if p]:
+        ref = guest_ref(pid)
+        try:
+            async with _guarded_erase(ref, whole=True) as db:
+                cur = await db.execute("DELETE FROM carer_grants WHERE carer_ref = ?", (ref,))
+                n += int(getattr(cur, "rowcount", 0) or 0)
+                await db.execute("UPDATE routine_day_steps SET actor_user_id = NULL WHERE actor_user_id = ?", (ref,))
+        except Exception as exc:  # noqa: BLE001
+            if _no_store(exc) or ("no such table" in str(exc) or "does not exist" in str(exc)):
+                continue
+            logger.error("ROUTINE event=forget_guest_refs_failed error=%s", type(exc).__name__)
+            raise
+    return n
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+async def act_for(actor: str, day_step_id: str, action: str = "done", *, verified: bool) -> dict:
+    """A SPOKEN tick for someone else ("they've taken their tablets"): the carer path of ``_apply`` (``may_tick_for``), said."""
+    return await _apply(day_step_id, action, actor, via="said", verified=verified, carer=True)
+
+
+async def open_lines_for(actor: str, subject: str) -> list[dict]:
+    """Today's lines still to do on ``subject``'s routines that ``actor`` may tick for them (``may_tick_for``), re-read under the
+    gate and shielded: ``[{"id", "text", "kind"}]``. Used to find the one line a carer means; nothing is written but the copy."""
+    out = []
+    for r in await list_routines(subject):
+        if r["user_id"] != subject or not r.get("enabled", 1):
+            continue
+        d = await day_copy(subject, r["id"])
+        if d is None or await names_forgotten({actor}, r["name"]):
+            continue
+        for s in d["steps"]:
+            if s["state"] in ("pending", "snoozed") and await may_tick_for(actor, r, s["kind"]) \
+                    and not await names_forgotten({actor}, s["text"]):
+                out.append({"id": s["id"], "text": s["text"], "kind": s["kind"]})
+    return out
 
 
 def _prune_walks() -> None:
@@ -892,6 +1419,10 @@ def _forget_caches(member: str) -> None:
     tier = sys.modules.get("routines_tier")
     if tier is not None:
         tier.forget_member(member)
+    for name in ("routines_dialogue", "routines_card"):     # the managing dialogue (the words said until "yes"); the panel card
+        mod = sys.modules.get(name)
+        if mod is not None:
+            mod.forget_member(member)
 
 
 async def live_lines(viewer: Optional[str], day_step_ids) -> list[dict]:

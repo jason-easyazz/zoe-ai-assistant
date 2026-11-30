@@ -1,8 +1,28 @@
 """The routines card API (flag-dark ``ZOE_ROUTINES``: off = the routes do not exist, read per request (``_Gated``): the app's
 own 404, as for a path nobody mounted, before the method, the body, auth or the database is looked at).
 
-  GET  /api/routines/today        today's copy of every routine the caller may see
-  POST /api/routines/steps/act    ``{"step", "action"}``  action = done | skip | snooze | undo
+  GET  /api/routines/today        today's copy of every routine the caller may see (``?for=<routine id>``: one routine the caller
+                                  MANAGES, e.g. an adult's view of a child's routine to tick for them)
+  POST /api/routines/steps/act    ``{"step", "action"}``  action = done | skip | snooze | undo (an adult's own session may tick an
+                                  ordinary line of a child's routine: ``carer``; a medicine line stays the subject's)
+
+  MANAGING (a member's own signed-in session only, a PIN sign-in at the panel included; never the bare panel or a device):
+  GET    /api/routines/manage                      the routines the caller manages, whom they may set one up for, the choices
+  POST   /api/routines                             ``{"for": <id>|"me"|"house", "name", "anchor", "days", "steps": [{text, kind}]}``
+  PATCH  /api/routines/{id}                        ``{"name"}``
+  DELETE /api/routines/{id}
+  POST   /api/routines/{id}/steps                  ``{"text", "kind"}`` (a permanent step)
+  DELETE /api/routines/{id}/steps/{step}
+  POST   /api/routines/{id}/steps/{step}/move      ``{"to": up|down|first|last}``
+  POST   /api/routines/{id}/pause                  ``{"from": YYYY-MM-DD (default today), "until": YYYY-MM-DD (default from)}``
+  DELETE /api/routines/{id}/pause                  resume
+
+  CARERS (an admin's own session; the settings home is the permissions work's): GET /api/routines/carers, POST
+  /api/routines/carers ``{"cared_for", "carer" (a member id) | "carer_guest" (a named guest's people id), "expires_at"?}``,
+  DELETE /api/routines/carers/{grant id}.
+
+  THE PANEL CARD (``routines_card``): POST /api/routines/card ``{"action": done|later}`` with the ``X-Panel-Card`` token a voice
+  turn pushed; the panel or the card's member's own session; acts only on the step Zoe just named.
 
 WHO:
   * a signed-in member's own session (never a device token, a panel principal or an auth outage): acts as the member, verified.
@@ -27,9 +47,9 @@ import copy
 from dataclasses import dataclass
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.routing import APIRoute
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.routing import Match
 
 import panel_principal
@@ -203,26 +223,33 @@ async def _who(request: Request, caller: Optional[dict] = Depends(_caller)) -> W
     raise HTTPException(status_code=403, detail="Sign in, or use the wall panel")
 
 
-def _day_json(d: dict) -> dict:
+def _day_json(d: dict, *, paused: bool = False) -> dict:
     r = d["routine"]
-    return {"routine": {"id": r["id"], "name": r["name"], "anchor": r["anchor"], "visibility": r["visibility"]},
+    return {"routine": {"id": r["id"], "name": r["name"], "anchor": r["anchor"], "visibility": r["visibility"]}, "paused": paused,
             "day_id": d["day_id"],
             "steps": [{"id": s["id"], "text": s["text"], "kind": s["kind"], "state": s["state"], "today_only": bool(s.get("today_only"))}
                       for s in d["steps"]]}
 
 
 @router.get("/today")
-async def today(who: Who = Depends(_who)):
+async def today(who: Who = Depends(_who), for_: Optional[str] = Query(None, alias="for")):
     now = rs._now_utc()                                      # the store's own clock, read ONCE: every copy and the answer's day are the same day
     day = rs.household_today(now)
     out = []
     try:
+        if for_:
+            if not who.actor:
+                raise HTTPException(status_code=403, detail="Sign in to see that routine")
+            d = await rs.day_for(who.actor, for_, day)
+            if d is None:
+                raise HTTPException(status_code=404, detail="not_found")
+            return {"day": day.isoformat(), "routines": [_day_json(d, paused=await rs.paused_on(who.actor, for_, day))]}
         for r in await rs.list_routines(who.actor):
             if not r.get("enabled", 1):
                 continue
             d = await rs.day_copy(who.actor, r["id"], day, now=now)   # None: it does not run today, or its name is shielded
             if d is not None:
-                out.append(_day_json(d))
+                out.append(_day_json(d, paused=await rs.paused_on(who.actor, r["id"], day)))
     except rs.StoreError as exc:                             # as ``act`` does: the store's fixed code and status, never free text
         raise HTTPException(status_code=exc.status, detail=exc.code) from exc
     return {"day": day.isoformat(), "routines": out}
@@ -240,7 +267,211 @@ async def act(body: _Act, who: Who = Depends(_who)):
     if not body.step:
         raise HTTPException(status_code=400, detail="step required")
     try:
-        out = await rs.act_tapped(who.actor, body.step, body.action, verified=who.verified)
+        out = await rs.act_tapped(who.actor, body.step, body.action, verified=who.verified, carer=who.actor is not None and who.verified)
     except rs.StoreError as exc:
         raise HTTPException(status_code=exc.status, detail=exc.code) from exc
     return {"ok": True, "state": out["state"], "previous": out["previous"]}
+
+
+# -- managing (own session only) ---------------------------------------------------------------------------------------------------
+async def _manager(request: Request, caller: Optional[dict] = Depends(_caller)) -> str:
+    """A member's own signed-in session (a PIN sign-in at the panel is one); the bare panel, a device token, a guest: 403."""
+    u = caller or {}
+    if _own_session(u):
+        return str(u["user_id"])
+    raise HTTPException(status_code=403, detail="Sign in to change routines")
+
+
+def _store_error(exc: "rs.StoreError"):
+    raise HTTPException(status_code=exc.status, detail=exc.code) from exc
+
+
+def _routine_json(r: dict) -> dict:
+    days = next((k for k, v in rs.DAY_CHOICES.items() if v == r.get("days_rule")), "custom")
+    return {"id": r["id"], "name": r["name"], "anchor": r["anchor"], "days": days, "for": r["user_id"],
+            "household": r["visibility"] == "family", "given": bool(r.get("given")), "paused": list(r.get("paused") or []),
+            "steps": [{"id": s["id"], "text": s["text"], "kind": s["kind"], "position": s["position"]} for s in r.get("steps") or []]}
+
+
+@router.get("/manage")
+async def manage(actor: str = Depends(_manager)):
+    try:
+        routines = await rs.manageable_routines(actor)
+        people = await rs.people_for(actor)
+    except rs.StoreError as exc:
+        _store_error(exc)
+    return {"routines": [_routine_json(r) for r in routines], "people": people, "anchors": list(rs.ANCHORS),
+            "days": list(rs.DAY_CHOICES), "kinds": list(rs.KINDS)}
+
+
+class _Step(BaseModel):
+    text: str
+    kind: str = "check"
+
+
+class _Create(BaseModel):
+    for_: str = Field("me", alias="for")
+    name: str
+    anchor: str
+    days: str = "every_day"
+    steps: list[_Step] = []
+
+
+@router.post("")
+async def create(body: _Create, actor: str = Depends(_manager)):
+    house = body.for_ == "house"
+    subject = actor if body.for_ in ("me", "house") else body.for_
+    try:
+        r = await rs.create_for(actor, subject, body.name, body.anchor, days=body.days, household=house,
+                                steps=[(s.text, s.kind) for s in body.steps])
+    except rs.StoreError as exc:
+        _store_error(exc)
+    return _routine_json(r)
+
+
+class _Rename(BaseModel):
+    name: str
+
+
+@router.patch("/{routine_id}")
+async def rename(routine_id: str, body: _Rename, actor: str = Depends(_manager)):
+    try:
+        return await rs.rename_routine(actor, routine_id, body.name)
+    except rs.StoreError as exc:
+        _store_error(exc)
+
+
+@router.delete("/{routine_id}")
+async def delete(routine_id: str, actor: str = Depends(_manager)):
+    try:
+        return await rs.delete_routine(actor, routine_id)
+    except rs.StoreError as exc:
+        _store_error(exc)
+
+
+@router.post("/{routine_id}/steps")
+async def add_step(routine_id: str, body: _Step, actor: str = Depends(_manager)):
+    try:
+        return await rs.add_step_managed(actor, routine_id, body.text, body.kind)
+    except rs.StoreError as exc:
+        _store_error(exc)
+
+
+@router.delete("/{routine_id}/steps/{step_id}")
+async def remove_step(routine_id: str, step_id: str, actor: str = Depends(_manager)):
+    try:
+        return await rs.remove_step(actor, routine_id, step_id)
+    except rs.StoreError as exc:
+        _store_error(exc)
+
+
+class _Move(BaseModel):
+    to: str
+
+
+@router.post("/{routine_id}/steps/{step_id}/move")
+async def move_step(routine_id: str, step_id: str, body: _Move, actor: str = Depends(_manager)):
+    try:
+        steps = await rs.move_step(actor, routine_id, step_id, body.to)
+    except rs.StoreError as exc:
+        _store_error(exc)
+    return {"steps": [{"id": s["id"], "text": s["text"], "kind": s["kind"], "position": s["position"]} for s in steps]}
+
+
+class _Pause(BaseModel):
+    from_: Optional[str] = Field(None, alias="from")
+    until: Optional[str] = None
+
+
+def _date(value: Optional[str]):
+    from datetime import date
+
+    try:
+        return date.fromisoformat(value) if value else None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad_date") from None
+
+
+@router.post("/{routine_id}/pause")
+async def pause(routine_id: str, body: _Pause, actor: str = Depends(_manager)):
+    start = _date(body.from_) or rs.household_today()
+    try:
+        return await rs.pause_routine(actor, routine_id, start, _date(body.until))
+    except rs.StoreError as exc:
+        _store_error(exc)
+
+
+@router.delete("/{routine_id}/pause")
+async def resume(routine_id: str, actor: str = Depends(_manager)):
+    try:
+        return await rs.resume_routine(actor, routine_id)
+    except rs.StoreError as exc:
+        _store_error(exc)
+
+
+# -- the panel's routine card (routines_card): a tap is a spoken "done" / "later" on the step Zoe just named ---------------------
+class _CardTap(BaseModel):
+    action: str
+
+
+@router.post("/card")
+async def card_tap(body: _CardTap, request: Request, caller: Optional[dict] = Depends(_caller)):
+    """``X-Panel-Card`` = the card's token (header only). The request must be the panel itself, or the card's member's own
+    session; the tap then acts as that member on the one step Zoe named (``routines_card.tap``)."""
+    import routines_card
+
+    token = request.headers.get("X-Panel-Card", "")
+    card = routines_card._CARDS.get(token)
+    u = caller or {}
+    if card is None:
+        raise HTTPException(status_code=404, detail="card_gone")
+    mine = _own_session(u) and str(u.get("user_id")) == card.member
+    if not mine and not await _at_the_panel(request, u):
+        raise HTTPException(status_code=403, detail="not_your_card")
+    try:
+        return await routines_card.tap(token, body.action)
+    except routines_card.CardError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.code) from exc
+    except rs.StoreError as exc:
+        raise HTTPException(status_code=exc.status, detail=exc.code) from exc
+
+
+# -- carer grants (an admin sets "this person is cared for by these people") -------------------------------------------------------
+class _Carer(BaseModel):
+    cared_for: str
+    carer: Optional[str] = None
+    carer_guest: Optional[str] = None
+    expires_at: Optional[str] = None
+
+
+@router.get("/carers")
+async def carers(actor: str = Depends(_manager)):
+    try:
+        return {"grants": await rs.carer_grants(actor)}
+    except rs.StoreError as exc:
+        _store_error(exc)
+
+
+@router.post("/carers")
+async def grant_carer(body: _Carer, actor: str = Depends(_manager)):
+    from datetime import datetime
+
+    if bool(body.carer) == bool(body.carer_guest):
+        raise HTTPException(status_code=400, detail="carer_or_carer_guest")
+    try:
+        until = datetime.fromisoformat(body.expires_at) if body.expires_at else None
+    except ValueError:
+        raise HTTPException(status_code=400, detail="bad_date") from None
+    ref = body.carer or rs.guest_ref(str(body.carer_guest))
+    try:
+        return await rs.grant_carer(actor, body.cared_for, ref, expires_at=until)
+    except rs.StoreError as exc:
+        _store_error(exc)
+
+
+@router.delete("/carers/{grant_id}")
+async def revoke_carer(grant_id: str, actor: str = Depends(_manager)):
+    try:
+        return await rs.revoke_carer(actor, grant_id)
+    except rs.StoreError as exc:
+        _store_error(exc)

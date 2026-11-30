@@ -398,7 +398,9 @@ def test_the_migration_chain_has_one_head_and_this_revision_hangs_off_a_real_par
     assert me.down_revision == "0080" and script.get_revision(me.down_revision) is not None
     assert "on 0080" in Path(me.path).read_text()                                    # the docstring tells the same chain
     given = script.get_revision("0082")                                              # routines.given: the head, on 0081
-    assert heads == ["0082"] and given.down_revision == "0081" and "on 0081" in Path(given.path).read_text()
+    carers = script.get_revision("0083")                                             # carer_grants: the head, on 0082
+    assert heads == ["0083"] and given.down_revision == "0081" and "on 0081" in Path(given.path).read_text()
+    assert carers.down_revision == "0082" and "on 0082" in Path(carers.path).read_text()
 
 
 def test_the_forget_inventory_reaches_every_routine_table_and_would_catch_a_missing_entry(monkeypatch):
@@ -788,7 +790,9 @@ _ID_PARAMS = {"routine_id", "day_step_id", "ds_id", "day_step_ids"}
 
 def _unchecked_id_takers(source: str) -> list[str]:
     """Every module-level ASYNC function taking a caller's routine / day-line id that never calls ``can_see`` (directly, or through
-    ``_apply``, which does). A helper whose first parameter is ``db`` / ``w`` runs inside a caller that checked."""
+    ``_apply``, which does) or, for the management entry points, ``can_manage`` (directly, or through ``_managed``), or, for pause
+    and resume, ``_pausable`` (owner decision 2026-11-30: anyone in the household pauses ANY routine; it checks the member, not
+    the routine's visibility). A helper whose first parameter is ``db`` / ``w`` runs inside a caller that checked."""
     tree = ast.parse(source)
     out = []
     for fn in tree.body:
@@ -798,7 +802,7 @@ def _unchecked_id_takers(source: str) -> list[str]:
         if not _ID_PARAMS & set(names) or (names and names[0] in ("db", "w")):
             continue
         calls = {c.func.id for c in ast.walk(fn) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
-        if not calls & {"can_see", "_apply"}:
+        if fn.name != "_pausable" and not calls & {"can_see", "_apply", "can_manage", "_managed", "_pausable"}:
             out.append(fn.name)
     return sorted(out)
 

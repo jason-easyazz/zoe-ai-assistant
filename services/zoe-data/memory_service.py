@@ -3048,6 +3048,7 @@ class MemoryService:
             import routines_store   # outside the memory lock: it takes the member's erase gate.
 
             await routines_store.forget_user(user_id)
+            await routines_store.forget_carer_grants(user_id)   # 0083: a carer grant FOR or BY the member; their id as granter blanked
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: routines erasure failed ({type(exc).__name__})") from exc
         # The feed spine (migration 0078) and the calendar store (0052): connected accounts + their secrets and sync runs, the member's

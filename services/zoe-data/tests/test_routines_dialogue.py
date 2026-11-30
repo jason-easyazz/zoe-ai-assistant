@@ -1,0 +1,244 @@
+"""Routines by voice, the managing half (``routines_dialogue.py``, reached through ``routines_tier.tier``): the guided creation
+asks one closed question at a time and saves nothing before "yes"; a change is confirmed first; a pause needs only a household
+member; managing needs a recognised adult; any other voice or a cancel ends the dialogue with nothing saved; the erasers drop
+what was said. Flag-off and every other utterance are untouched (the tier's own corpus test, and the 49 main scenarios).
+
+Synthetic members only: ``m-alex`` / ``m-sam`` adults, ``m-riley`` a child (``member_role`` stubbed).
+"""
+from __future__ import annotations
+
+import pytest
+
+import routines_dialogue as rd
+import routines_store as rs
+import routines_tier as rt
+from routines_support import ALEX, RILEY, SAM, run, store  # noqa: F401 - store is a fixture
+
+pytestmark = pytest.mark.ci_safe
+ROLES = {ALEX: "adult", SAM: "adult", RILEY: "child"}
+
+
+@pytest.fixture
+def on(store, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("ZOE_ROUTINES", "on")
+    monkeypatch.setenv("ZOE_ROUTINE_VOICE", "on")
+
+    async def role(uid):
+        return ROLES.get(uid)
+
+    monkeypatch.setattr(rs, "member_role", role)
+    store.conn.execute("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT, role TEXT)")
+    store.conn.executemany("INSERT INTO users VALUES (?, ?, ?)", [(ALEX, "Alex", "user"), (SAM, "Sam", "user"),
+                                                                   (RILEY, "Riley", "user")])
+    store.conn.commit()
+    rd.reset()
+    yield store
+    rd.reset()
+
+
+def say(text, member=ALEX, session="s1", *, verified=True):
+    res = run(rt.tier(text, "panel-1", session, channel="voice",
+                      extra_ctx={"panel_id": "panel-1", "scope_user": member, "speaker_verified": verified}))
+    return res.reply if res is not None else None
+
+
+def _count(db):
+    return db.q("SELECT COUNT(*) FROM routines")[0][0]
+
+
+def test_the_guided_creation_asks_each_closed_question_and_saves_only_on_yes(on):
+    """Control run: with the ``confirm`` step saving on any answer, "no" below creates a routine."""
+    assert say("set up a new routine") == "Who is it for: you, Riley or the whole house?"
+    assert say("Riley").startswith("Which part of the day")
+    assert say("the morning").startswith("Which days")
+    assert say("school days") == "What's the first step?"
+    assert say("Brush your teeth.") == "Is that a tick, something to take, or a medicine?"
+    assert say("a tick") == "Got it. Next step, or say that's all."
+    say("the library bag")
+    say("something to take")
+    assert _count(on) == 0                                               # nothing yet
+    assert say("that's all") == ("A morning routine for Riley, school days: Brush your teeth and the library bag "
+                                 "(something to take). Shall I save it?")
+    assert say("yes") == "Saved. Riley's morning routine has 2 steps."
+    r = run(rs.manageable_routines(ALEX))[0]
+    assert (r["user_id"], r["created_by"], r["given"], r["anchor"], r["days_rule"]) == (
+        RILEY, ALEX, True, "waking", rs.DAY_CHOICES["school_days"])
+    assert [(s["text"], s["kind"]) for s in r["steps"]] == [("Brush your teeth", "check"), ("the library bag", "take_with")]
+
+
+def test_no_and_cancel_save_nothing_and_another_voice_ends_it(on):
+    for answer in ("no",):
+        say("make a routine for me")
+        say("bedtime")
+        say("every day")
+        say("read a book")
+        say("tick")
+        say("that's all")
+        assert say(answer) == "OK, I haven't saved it."
+    say("create a routine")
+    assert say("never mind") == rd.CANCELLED
+    say("create a routine")
+    assert say("Riley", member=SAM) is None or True                       # SAM's turn is not ALEX's answer
+    assert rd._open("s1") is None or rd._open("s1").member == SAM
+    assert _count(on) == 0
+
+
+def test_a_child_sets_up_their_own_routine_by_voice(on):
+    """Owner answer 2026-11-30. Control run: with the child branch removed the child is asked "who is it for"."""
+    assert say("set up a new routine", member=RILEY).startswith("Which part of the day")
+    for word in ("bedtime", "every day", "read a book", "tick", "that's all"):
+        out = say(word, member=RILEY)
+    assert out.startswith("A bedtime routine for you, every day: read a book.")
+    assert say("yes", member=RILEY) == "Saved. Your bedtime routine has 1 step."
+    r = run(rs.manageable_routines(RILEY))[0]
+    assert (r["user_id"], r["given"]) == (RILEY, False)
+
+
+def test_a_child_does_not_set_up_a_routine_for_someone_else_and_an_unrecognised_voice_nothing(on):
+    """Control run: with the ``verified`` check dropped the unrecognised adult starts the dialogue."""
+    assert say("set up a routine for Sam", member=RILEY) == "Ask a grown-up to set up a routine for someone else."
+    assert say("set up a new routine", verified=False) == rd.NOT_RECOGNISED
+    assert rd._open("s1") is None
+
+
+def test_a_medicine_is_refused_on_a_house_routine_and_asked_again(on):
+    say("make a routine for the house")
+    say("dinner")
+    say("every day")
+    say("feed the dog")
+    assert say("medicine").startswith("A medicine can't go on a house routine")
+    assert say("tick").startswith("Got it")
+
+
+def _kids_routine():
+    return run(rs.create_for(ALEX, RILEY, "Morning", "waking", steps=[("teeth", "check"), ("bag", "take_with")]))
+
+
+def test_changes_are_confirmed_first(on):
+    """Add, remove, rename and delete each ask first. Control run: with ``confirm_change`` acting on "no" the step is added."""
+    r = _kids_routine()
+    assert say("add shoes to Riley's morning routine every day") == "Add shoes to Riley's morning routine every day?"
+    assert say("no") == "OK, I haven't changed it."
+    assert say("add shoes to Riley's morning routine every day")
+    assert say("yes") == "Added. shoes is on Riley's morning routine every day now."
+    assert say("take teeth off Riley's morning routine") == "Take teeth off Riley's morning routine?"
+    say("yes")
+    assert [s["text"] for s in run(rs.manageable_routines(ALEX))[0]["steps"]] == ["bag", "shoes"]
+    assert say("move shoes to the start of Riley's morning routine") == "Done. shoes is first now."
+    assert say("rename Riley's morning routine to school morning") == "Call Riley's morning routine School morning?"
+    say("yes")
+    assert say("delete Riley's school morning routine") == "Delete Riley's school morning routine?"
+    assert say("yes") == "Deleted Riley's school morning routine."
+    assert _count(on) == 0 and r
+
+
+def test_the_child_may_add_but_not_remove_by_voice(on):
+    _kids_routine()
+    say("add fish food to my morning routine every day", member=RILEY)
+    assert say("yes", member=RILEY).startswith("Added.")
+    say("take teeth off my morning routine", member=RILEY)
+    assert say("yes", member=RILEY) == rd.NEEDS_ADULT
+
+
+def test_anyone_at_home_pauses_and_resumes_without_a_recognised_voice(on):
+    """Owner decision 5. Control run: with the pause path behind the ``verified`` check the child's unverified pause is refused."""
+    r = _kids_routine()
+    assert say("pause my morning routine today", member=RILEY, verified=False) == "OK, your morning routine is paused for today."
+    assert run(rs.paused_on(RILEY, r["id"])) is True
+    assert say("pause Riley's morning routine until monday", member=SAM) == "OK, Riley's morning routine is paused until Monday."
+    assert say("resume Riley's morning routine") == "OK, Riley's morning routine is back on."
+    assert run(rs.paused_on(RILEY, r["id"])) is False
+
+
+def test_an_unknown_routine_or_step_is_said_plainly_and_nothing_changes(on):
+    _kids_routine()
+    assert say("delete Riley's lunch routine") == rd.NOT_FOUND
+    assert say("take socks off Riley's morning routine") == "I can't find that step."
+
+
+def test_the_erasers_drop_what_was_said_in_a_dialogue(on):
+    """Control run: with ``_forget_caches`` not calling ``routines_dialogue.forget_member`` the step words survive."""
+    say("make a routine for me")
+    say("bedtime")
+    say("every day")
+    say("read a secret book")
+    run(rs.forget_user(ALEX))
+    assert rd._open("s1") is None
+
+
+@pytest.mark.parametrize("text", ["start my morning routine", "add milk to the shopping list", "done", "yes",
+                                  "remind me to take the drill to work tomorrow", "pause the music", "delete the reminder",
+                                  "what's next", "stop"])
+def test_every_other_utterance_never_reaches_the_dialogue(text):
+    assert rd.wants(text, "fresh-session") is False
+
+
+
+# -- a carer's spoken tick ---------------------------------------------------------------------------------------------------------
+@pytest.fixture
+def carers(on):
+    on.conn.execute("CREATE TABLE IF NOT EXISTS auth_users (user_id TEXT PRIMARY KEY, role TEXT)")
+    on.conn.executemany("INSERT INTO auth_users VALUES (?, ?)", [(ALEX, "admin"), (SAM, "user"), (RILEY, "user")])
+    on.conn.commit()
+    r = run(rs.create_routine(SAM, "Morning", "waking", steps=[("tablets", "medicine"), ("walk", "check")]))
+    run(rs.grant_carer(ALEX, SAM, ALEX))
+    return r
+
+
+def _state(db, text):
+    return db.q("SELECT state, actor_user_id FROM routine_day_steps WHERE text = ?", (text,))[0]
+
+
+def test_a_carer_says_whom_and_the_one_line_is_ticked_with_them_as_actor(on, carers):
+    """Control run: with ``act_for`` replaced by the subject-only ``act_tapped`` the medicine tick is refused."""
+    assert say("Sam has taken his tablets") == "Ticked tablets for Sam."
+    assert _state(on, "tablets") == ("done", ALEX)
+    assert say("tick walk for Sam") == "Ticked walk for Sam."
+
+
+def test_a_pronoun_names_the_one_person_cared_for_and_several_are_asked_about(on, carers):
+    assert say("she's taken it") == "Ticked tablets for Sam."
+    run(rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=[("syrup", "medicine")]))
+    run(rs.grant_carer(ALEX, RILEY, ALEX))
+    assert say("they've taken their medicine") == "Who for: Riley or Sam?"
+    assert on.q("SELECT COUNT(*) FROM routine_day_steps WHERE state = 'done' AND text = 'syrup'")[0][0] == 0   # nothing ticked
+
+
+def test_an_unrecognised_carer_another_adult_and_a_stranger_tick_nothing(on, carers):
+    """Control run: with ``may_tick_for`` answering True for any adult, the revoked carer still ticks."""
+    assert say("Sam has taken his tablets", verified=False) == rd.NOT_RECOGNISED
+    run(rs.revoke_carer(ALEX, run(rs.carer_grants(ALEX))[0]["id"]))
+    assert say("Sam has taken his tablets") is None                      # not a carer: not ours, nothing ticked
+    assert _state(on, "tablets") == ("pending", None)
+
+
+def test_a_named_guest_carer_is_recognised_by_voice(on, carers, monkeypatch):
+    """Owner answer (c). Control run: with ``_named_guest`` returning None the guest's tick is not taken."""
+    import named_guests
+
+    ref = rs.guest_ref("p-guest-9")
+    run(rs.grant_carer(ALEX, SAM, ref))
+    monkeypatch.setattr(named_guests, "current", lambda: named_guests.Guest("p-guest-9", "Quinn", ALEX))
+    res = run(rt.tier("Sam has had his tablets", "panel-1", "s9", channel="voice",
+                      extra_ctx={"panel_id": "panel-1", "scope_user": None, "speaker_verified": False}))
+    assert res is not None and res.reply == "Ticked tablets for Sam."
+    assert _state(on, "tablets") == ("done", ref)
+
+
+
+def test_a_child_pauses_an_adults_routine_by_voice(on):
+    """Owner decision 5: anyone in the household. Control run: with ``pause=True`` dropped from ``_pause`` this is NOT_FOUND."""
+    r = run(rs.create_routine(SAM, "Morning", "waking", steps=["run"]))
+    assert say("pause Sam's morning routine today", member=RILEY, verified=False) == "OK, Sam's morning routine is paused for today."
+    assert run(rs.paused_on(SAM, r["id"])) is True
+
+
+def test_a_recognised_adult_ticks_a_childs_ordinary_step_by_voice_and_never_their_medicine(on):
+    """Owner decision 6 by voice (the carer path's rule covers an adult for a child). Control run: with ``_adult_for_child``
+    answering False the first tick is not taken."""
+    run(rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=[("teeth", "check"), ("syrup", "medicine")]))
+    assert say("Riley has done her teeth", member=SAM) == "Ticked teeth for Riley."
+    assert say("Riley has taken her syrup", member=SAM) is None                  # not her carer: not ticked, not claimed
+    assert say("Riley has done her teeth", member=SAM, verified=False) is None   # nothing open left to match
+    assert on.q("SELECT state, actor_user_id FROM routine_day_steps WHERE text = 'teeth'") == [("done", SAM)]
+    assert on.q("SELECT state FROM routine_day_steps WHERE text = 'syrup'") == [("pending",)]

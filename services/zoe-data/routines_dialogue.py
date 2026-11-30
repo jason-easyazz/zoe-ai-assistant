@@ -1,0 +1,534 @@
+"""Routines by voice, the MANAGING half: set up a routine, change it, pause it (``docs/architecture/routines-usable-design.md``).
+
+Called from ``routines_tier.tier`` ONLY when this module ``wants`` the turn: a dialogue is open in the session, or the words are
+one of the closed starting shapes below. Every other utterance never reaches it, so the tier answers exactly as before (no
+database, no log). Flag-dark with the tier (``ZOE_ROUTINES`` and ``ZOE_ROUTINE_VOICE``).
+
+THE SHAPES (whole utterances; "<whose>" = "my" or a member's name with 's; "<name>" = the routine's name or its moment):
+  * "make / create / set up a (new) routine (for <member> | for me | for the house)"   -> the guided creation below
+  * "add <step> to <whose> <name> routine every day | for good | permanently"         -> confirm, then a permanent step
+  * "take / remove <step> off / from <whose> <name> routine"                           -> confirm, then the step goes
+  * "move <step> to the start / top / end / bottom of <whose> <name> routine"          -> done, read back
+  * "rename <whose> <name> routine to <new name>"                                      -> confirm
+  * "delete <whose> <name> routine"                                                    -> confirm
+  * "pause <whose> <name> routine (today | tomorrow | until <weekday> | for the week)" -> done, read back (anyone at home)
+  * "resume / unpause / turn back on <whose> <name> routine"                            -> done
+  * A CARER's tick for someone else (``carer_answer``): "<name> has taken / had / done <step>", "tick <step> for <name>",
+    "they've / he's / she's taken <it | the tablets>": the ONE open line of that person the speaker may tick for them
+    (``routines_store.may_tick_for``: their carer, any line; a recognised adult, a child's ordinary line), recorded with the
+    speaker as actor. A pronoun names the one person the speaker cares for; caring for several, Zoe asks "Who for: ...?".
+    Several lines match: "Which one: ...?" and nothing is ticked. The speaker may be a recognised NAMED GUEST holding a grant.
+
+THE GUIDED CREATION asks ONE closed question at a time and saves NOTHING before "yes": who it is for (the adult, a child of the
+house, the whole house), which part of the day, which days (every day, school days, weekends), then each step's words (kept
+exactly as heard) and its kind (a tick, something to take, a medicine), "that's all", the read-back, "yes" / "no". "Cancel" /
+"stop" / "never mind" ends it with nothing saved. The small brain is not asked anything: the only free words are a step's own.
+
+STATE is per session (ids, closed codes and the step words the person said), aged after ``TTL_S`` and dropped by ``close``, by any
+turn of another member, and by both erasers (``forget_member``). Managing needs a RECOGNISED adult (a verified voice or the
+member's own chat session); pausing needs only a household member (owner decision 2026-11-30). Every write is the store's
+(``routines_store``), so every store rule and the kernel door (``routine_door``) apply; a refusal is said plainly.
+"""
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Optional
+
+import routines_store as rs
+
+TTL_S = 120.0
+MAX_VOICE_STEPS = 12
+NOT_RECOGNISED = "I need to know it's you first. Say it again so I know your voice, or use the panel with your PIN."
+NEEDS_ADULT = "That one needs a grown-up, so I've left it as it is."
+CANCELLED = "OK, I've left it."
+NOT_FOUND = "I can't find that routine."
+
+_LEAD = r"^\W*(?:(?:ok|okay|right|so|and|um|uh|oh|zoe|hey|please)[\s,]+)*"
+_TAIL = r"(?:[\s,]+(?:zoe|please|thanks|thank you|then|now))*\W*$"
+
+
+def _rx(body: str) -> re.Pattern:
+    return re.compile(_LEAD + body + _TAIL, re.IGNORECASE)
+
+
+_WHOSE = r"(?P<whose>my|the house(?:'|’)?s|[a-z][a-z]{1,20}(?:'|’)s)"
+_NAME = r"(?P<name>[a-z][a-z ]{1,30}?)"
+_DAYW = r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+_START = (
+    ("create", _rx(r"(?:make|create|set up) (?:a )?(?:new )?routine(?: for (?P<who>me|myself|the house|everyone|[a-z]{2,20}))?")),
+    ("add", _rx(r"add (?P<obj>.+?) to " + _WHOSE + " " + _NAME + r" routine (?:every day|for good|permanently|every time)")),
+    ("remove", _rx(r"(?:take|remove) (?P<obj>.+?) (?:off|from|out of) " + _WHOSE + " " + _NAME + r" routine")),
+    ("move", _rx(r"move (?P<obj>.+?) to the (?P<to>start|top|beginning|end|bottom) of " + _WHOSE + " " + _NAME + r" routine")),
+    ("rename", _rx(r"(?:rename|call) " + _WHOSE + " " + _NAME + r" routine (?:to )?(?P<new>[a-z][a-z ]{1,40}?)")),
+    ("delete", _rx(r"(?:delete|get rid of|remove) " + _WHOSE + " " + _NAME + r" routine")),
+    ("pause", _rx(r"pause " + _WHOSE + " " + _NAME + r" routine(?: (?P<when>today|for today|tomorrow|for tomorrow|for the week|"
+                  r"this week|(?:until|till|til) " + _DAYW + r"))?")),
+    ("resume", _rx(r"(?:resume|unpause|turn back on|switch back on) " + _WHOSE + " " + _NAME + r" routine")),
+)
+_CARER = (
+    ("named", _rx(r"(?P<who>[a-z]{2,20}) (?:has|(?:'|’)s|is) (?:taken|had|done|finished) (?P<obj>.+?)")),
+    ("named", _rx(r"(?:tick|mark) (?:off )?(?P<obj>.+?) (?:off |done )?for (?P<who>[a-z]{2,20})")),
+    ("pronoun", _rx(r"(?:they|he|she)(?: have| has|(?:'|’)ve|(?:'|’)s) (?:taken|had|done|finished) (?P<obj>.+?)")),
+)
+#: words that mean "the medicine line" without naming it
+_GENERIC_MED = {"it", "them", "their tablets", "his tablets", "her tablets", "the tablets", "tablets", "their medicine", "his medicine",
+                "her medicine", "the medicine", "medicine", "their pills", "his pills", "her pills", "the pills", "pills", "meds",
+                "their meds", "his meds", "her meds", "medication", "their medication", "his medication", "her medication"}
+_CANCEL = _rx(r"(?:cancel|stop|never mind|nevermind|forget it|leave it)")
+_YES = _rx(r"(?:yes|yep|yeah|yup|sure|save it|do it|go ahead|please do|that's right|correct)")
+_NO = _rx(r"(?:no|nope|don(?:'|’)?t|not now|no thanks)")
+_ENOUGH = _rx(r"(?:that(?:'|’)?s all|that(?:'|’)?s it|no more|finished|done|nothing else|that(?:'|’)?s everything)")
+
+ANCHOR_WORDS = (("waking", ("waking", "waking up", "wake up", "morning", "the morning", "when i wake up")),
+                ("breakfast", ("breakfast", "breakfast time")), ("leaving", ("leaving", "leaving the house", "going out", "school run")),
+                ("lunch", ("lunch", "lunchtime", "lunch time")), ("dinner", ("dinner", "dinner time", "tea", "evening", "the evening")),
+                ("bed", ("bed", "bedtime", "bed time", "night", "night time", "going to bed")))
+DAY_WORDS = (("every_day", ("every day", "everyday", "daily", "all week", "all of them")),
+             ("school_days", ("school days", "weekdays", "week days", "school", "monday to friday")),
+             ("weekends", ("weekends", "weekend", "the weekend", "saturday and sunday")))
+KIND_WORDS = (("check", ("a tick", "tick", "just a tick", "check", "normal", "a normal one", "just do it")),
+              ("take_with", ("something to take", "to take", "take", "something to bring", "bring", "pack", "take with")),
+              ("medicine", ("a medicine", "medicine", "medication", "tablets", "pills")))
+#: the routine's name when Zoe sets it up (never asked: a name is free words, a moment is a closed choice)
+DEFAULT_NAMES = {"waking": "Morning", "breakfast": "Breakfast", "leaving": "Leaving", "lunch": "Lunch", "dinner": "Dinner",
+                 "bed": "Bedtime"}
+SPOKEN_ANCHOR = {"waking": "morning", "breakfast": "breakfast", "leaving": "leaving", "lunch": "lunch", "dinner": "dinner",
+                 "bed": "bedtime"}
+SPOKEN_DAYS = {"every_day": "every day", "school_days": "school days", "weekends": "weekends"}
+SPOKEN_KIND = {"check": "a tick", "take_with": "something to take", "medicine": "a medicine"}
+_WEEK = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+@dataclass
+class Talk:
+    member: str
+    step: str                                    # who | anchor | days | text | kind | more | confirm | confirm_change
+    at: float
+    data: dict = field(default_factory=dict)
+
+
+_TALKS: "dict[str, Talk]" = {}
+_MAX = 256
+
+
+def _mono() -> float:
+    return time.monotonic()
+
+
+def _prune() -> None:
+    now = _mono()
+    for k in [k for k, v in _TALKS.items() if now - v.at > TTL_S]:
+        _TALKS.pop(k, None)
+    while len(_TALKS) > _MAX:
+        _TALKS.pop(next(iter(_TALKS)), None)
+
+
+def close(session_id: str) -> None:
+    _TALKS.pop(session_id or "", None)
+
+
+def forget_member(member: str) -> None:
+    """Both erasers: nothing a member said in a dialogue outlives their forget (the step words are held here until "yes")."""
+    for k in [k for k, v in _TALKS.items() if v.member == member]:
+        _TALKS.pop(k, None)
+
+
+def reset() -> None:
+    _TALKS.clear()
+
+
+def _open(session_id: str) -> Optional[Talk]:
+    _prune()
+    return _TALKS.get(session_id or "")
+
+
+def start_shape(text: str) -> Optional[tuple[str, dict]]:
+    """``(kind, parts)`` for a starting shape, else None. Pure."""
+    t = (text or "").strip()
+    if not t or len(t) > 160:
+        return None
+    for kind, rx in _START:
+        m = rx.match(t)
+        if m:
+            return kind, {k: (v or "").strip() for k, v in m.groupdict().items()}
+    return None
+
+
+def carer_shape(text: str) -> Optional[tuple[str, dict]]:
+    t = (text or "").strip()
+    if not t or len(t) > 160:
+        return None
+    for kind, rx in _CARER:
+        m = rx.match(t)
+        if m:
+            return kind, {k: (v or "").strip() for k, v in m.groupdict().items()}
+    return None
+
+
+def wants(text: str, session_id: str) -> bool:
+    """Should the tier hand this turn here? A dialogue open in the session, or a starting shape. Pure but for the in-memory state."""
+    return _open(session_id) is not None or start_shape(text) is not None or carer_shape(text) is not None
+
+
+def _pick(text: str, table) -> Optional[str]:
+    t = re.sub(r"[^\w' ]+", " ", (text or "").lower()).strip()
+    t = re.sub(r"^(?:the |for |on |at |um |uh |it's |its |it is |make it |i'd say )+", "", t).strip()
+    for code, words in table:
+        if t in words:
+            return code
+    return None
+
+
+def _clean(text: str) -> str:
+    """The step's words as heard: only the surrounding blank space and one final full stop go (the store keeps the rest verbatim)."""
+    t = (text or "").strip()
+    return t[:-1].rstrip() if t.endswith(".") else t
+
+
+def _listed(texts: list) -> str:
+    return texts[0] if len(texts) == 1 else ", ".join(texts[:-1]) + " and " + texts[-1]
+
+
+# -- who and which routine ---------------------------------------------------------------------------------------------------------
+async def _people(member: str) -> list[dict]:
+    return await rs.people_for(member)
+
+
+async def _whom(member: str, word: str) -> Optional[tuple[str, bool, str]]:
+    """``(subject id, household, spoken)`` for an answer to "who is it for?", or None."""
+    w = re.sub(r"[^\w' ]+", " ", (word or "").lower()).strip()
+    w = re.sub(r"^(?:for |it's for |its for |it is for )", "", w).strip()
+    if w in ("me", "myself", "mine", "for me", "i am", "me please"):
+        return member, False, "you"
+    if w in ("the house", "everyone", "the whole house", "the family", "all of us", "everybody", "house"):
+        return member, True, "the house"
+    for p in await _people(member):
+        if not p["me"] and str(p["name"]).lower() in (w, w.split(" ")[0]):
+            return p["id"], False, p["name"]
+    return None
+
+
+async def _subject_of(member: str, whose: str) -> Optional[str]:
+    w = whose.lower().replace("’", "'")
+    if w == "my":
+        return member
+    if w.startswith("the house"):
+        return ""                                         # a household routine: matched by visibility, not by subject
+    name = w[:-2] if w.endswith("'s") else w
+    for p in await _people(member) or []:
+        if str(p["name"]).lower() == name:
+            return p["id"]
+    async with rs._db() as db:                            # a pause by anyone: any member of the house by their name
+        rows = await rs._rows(db, "SELECT id, name FROM users")
+    hits = [uid for uid, n in rows if str(n or "").strip().lower() == name and not rs._guest(uid)]
+    return hits[0] if len(hits) == 1 else None
+
+
+async def _routine(member: str, whose: str, name: str, *, pause: bool = False) -> Optional[dict]:
+    """The ONE routine ``member`` manages that ``whose`` + ``name`` names (its name, or its moment's word), else None. ``pause``:
+    any routine of that person (anyone in the household pauses; ``routines_store.pausable_routines``)."""
+    subject = await _subject_of(member, whose)
+    if subject is None:
+        return None
+    n = name.lower().strip()
+    anchor = _pick(n, ANCHOR_WORDS)
+    hits = []
+    pool = await rs.pausable_routines(member, subject) if (pause and subject) else await rs.manageable_routines(member)
+    for r in pool:
+        if subject == "" and r["visibility"] != "family":
+            continue
+        if subject and r["user_id"] != subject:
+            continue
+        if r["name"].lower() == n or r["anchor"] == anchor or r["name"].lower().startswith(n):
+            hits.append(r)
+    return hits[0] if len(hits) == 1 else None
+
+
+def _step(routine: dict, words: str) -> Optional[dict]:
+    w = _clean(words).lower()
+    hits = [s for s in routine.get("steps") or [] if s["text"].strip().lower() == w]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _whose_spoken(member: str, routine: dict, people: list) -> str:
+    if routine["visibility"] == "family":
+        return "the house's"
+    if routine["user_id"] == member:
+        return "your"
+    name = next((p["name"] for p in people if p["id"] == routine["user_id"]), "")
+    return f"{name}'s" if name else "that"
+
+
+def _pause_days(when: str) -> tuple:
+    today = rs.household_today()
+    w = (when or "today").lower().replace("for ", "")
+    if w in ("today", ""):
+        return today, today
+    if w == "tomorrow":
+        return today + timedelta(days=1), today + timedelta(days=1)
+    if w in ("the week", "this week"):
+        return today, today + timedelta(days=6 - today.weekday())
+    day = w.split()[-1]
+    if day in _WEEK:
+        return today, today + timedelta(days=((_WEEK.index(day) - today.weekday() - 1) % 7) + 1) - timedelta(days=1)
+    return today, today
+
+
+def _refusal(exc: Exception) -> str:
+    if isinstance(exc, rs.kernel_door.Refused):
+        return exc.line()
+    code = getattr(exc, "code", "")
+    return {"adults_only": NEEDS_ADULT, "not_found": NOT_FOUND, "names_forgotten": "I can't save that one.",
+            "too_many_steps": "That routine is full.", "medicine_not_on_family": "A medicine can't go on a house routine.",
+            "past_day": "I can only pause from today on.", "too_long": "I can pause it for up to a month."}.get(
+        code, "I couldn't change that routine.")
+
+
+# -- the answers -------------------------------------------------------------------------------------------------------------------
+async def answer(text: str, session_id: str, member: str, *, verified: bool) -> Optional[str]:
+    """The reply for this turn (never None while a dialogue is open: the dialogue owns the turn), or None to step aside."""
+    talk = _open(session_id)
+    if talk is not None and talk.member != member:
+        close(session_id)                                 # another voice: what the first person said is not theirs to answer
+        talk = None
+    if talk is not None:
+        talk.at = _mono()
+        if _CANCEL.match(text or ""):
+            close(session_id)
+            return CANCELLED
+        return await _continue(talk, text, session_id, member, verified=verified)
+    sh = start_shape(text)
+    if sh is None:
+        return None
+    kind, parts = sh
+    if kind == "pause" or kind == "resume":
+        return await _pause(kind, parts, member)
+    if not verified:
+        return NOT_RECOGNISED
+    if kind == "create":
+        role = await rs.member_role(member)
+        if role is None:
+            return NOT_RECOGNISED
+        talk = Talk(member, "who", _mono())
+        _TALKS[session_id] = talk
+        if role == "child":                               # a child sets up their OWN routine (owner 2026-11-30): no "who" question
+            if parts.get("who") and parts["who"].lower() not in ("me", "myself"):
+                close(session_id)
+                return "Ask a grown-up to set up a routine for someone else."
+            talk.data.update(subject=member, household=False)
+            talk.data["for"] = "you"
+            talk.step = "anchor"
+            return "Which part of the day: waking up, breakfast, leaving, lunch, dinner or bedtime?"
+        if parts.get("who"):
+            return await _continue(talk, parts["who"], session_id, member, verified=verified)
+        names = [p["name"] for p in await _people(member) if not p["me"]]
+        return "Who is it for: " + _listed(["you", *names, "the whole house"]).replace(" and the whole", " or the whole") + "?"
+    r = await _routine(member, parts["whose"], parts["name"])
+    if r is None:
+        return NOT_FOUND
+    people = await _people(member)
+    whose = _whose_spoken(member, r, people)
+    if kind == "move":
+        s = _step(r, parts["obj"])
+        if s is None:
+            return "I can't find that step."
+        to = "first" if parts["to"] in ("start", "top", "beginning") else "last"
+        try:
+            await rs.move_step(member, r["id"], s["id"], to)
+        except (rs.StoreError, rs.kernel_door.Refused) as exc:
+            return _refusal(exc)
+        return f"Done. {s['text']} is {'first' if to == 'first' else 'last'} now."
+    change = {"kind": kind, "routine": r["id"], "whose": whose, "rname": r["name"]}
+    if kind == "add":
+        change["text"] = _clean(parts["obj"])
+        ask = f"Add {change['text']} to {whose} {r['name'].lower()} routine every day?"
+    elif kind == "remove":
+        s = _step(r, parts["obj"])
+        if s is None:
+            return "I can't find that step."
+        change.update(step=s["id"], text=s["text"])
+        ask = f"Take {s['text']} off {whose} {r['name'].lower()} routine?"
+    elif kind == "rename":
+        change["new"] = parts["new"][:1].upper() + parts["new"][1:]
+        ask = f"Call {whose} {r['name'].lower()} routine {change['new']}?"
+    else:
+        ask = f"Delete {whose} {r['name'].lower()} routine?"
+    _TALKS[session_id] = Talk(member, "confirm_change", _mono(), change)
+    return ask
+
+
+async def _pause(kind: str, parts: dict, member: str) -> str:
+    r = await _routine(member, parts["whose"], parts["name"], pause=True)
+    if r is None:
+        return NOT_FOUND
+    whose = _whose_spoken(member, r, await _people(member))
+    if whose == "that":                                   # someone else's routine, not a child of the speaker: say whose
+        whose = f"{await _display(r['user_id'])}'s"
+    try:
+        if kind == "resume":
+            await rs.resume_routine(member, r["id"])
+            return f"OK, {whose} {r['name'].lower()} routine is back on."
+        start, end = _pause_days(parts.get("when") or "")
+        out = await rs.pause_routine(member, r["id"], start, end)
+    except (rs.StoreError, rs.kernel_door.Refused) as exc:
+        return _refusal(exc)
+    if not out["paused"]:
+        return f"{whose[:1].upper() + whose[1:]} {r['name'].lower()} routine doesn't run then."
+    span = "for today" if start == end == rs.household_today() else (
+        f"for {start.strftime('%A')}" if start == end else f"until {(end + timedelta(days=1)).strftime('%A')}")
+    return f"OK, {whose} {r['name'].lower()} routine is paused {span}."
+
+
+async def _continue(talk: Talk, text: str, session_id: str, member: str, *, verified: bool) -> str:
+    d = talk.data
+    if talk.step == "confirm_change":
+        if _YES.match(text or ""):
+            close(session_id)
+            return await _apply_change(d, member)
+        close(session_id)
+        return "OK, I haven't changed it." if _NO.match(text or "") else CANCELLED
+    if talk.step == "who":
+        whom = await _whom(member, text)
+        if whom is None:
+            names = [p["name"] for p in await _people(member) if not p["me"]]
+            return "Sorry, who is it for: " + _listed(["you", *names, "the whole house"]) + "?"
+        d["subject"], d["household"], d["for"] = whom
+        talk.step = "anchor"
+        return "Which part of the day: waking up, breakfast, leaving, lunch, dinner or bedtime?"
+    if talk.step == "anchor":
+        a = _pick(text, ANCHOR_WORDS)
+        if a is None:
+            return "Which part of the day: waking up, breakfast, leaving, lunch, dinner or bedtime?"
+        d["anchor"], talk.step = a, "days"
+        return "Which days: every day, school days or weekends?"
+    if talk.step == "days":
+        days = _pick(text, DAY_WORDS)
+        if days is None:
+            return "Which days: every day, school days or weekends?"
+        d["days"], d["steps"], talk.step = days, [], "text"
+        return "What's the first step?"
+    if talk.step == "text":
+        if _ENOUGH.match(text or "") and d["steps"]:
+            talk.step = "confirm"
+            return _readback(d)
+        words = _clean(text)
+        if not words:
+            return "What's the step?"
+        if len(words) > rs.MAX_TEXT:
+            return "That's a bit long for one step. Say it shorter?"
+        d["pending"], talk.step = words, "kind"
+        return "Is that a tick, something to take, or a medicine?"
+    if talk.step == "kind":
+        k = _pick(text, KIND_WORDS)
+        if k is None:
+            return "Is that a tick, something to take, or a medicine?"
+        if k == "medicine" and d.get("household"):
+            return "A medicine can't go on a house routine. Is it a tick, or something to take?"
+        d["steps"].append((d.pop("pending"), k))
+        if len(d["steps"]) >= MAX_VOICE_STEPS:
+            talk.step = "confirm"
+            return _readback(d)
+        talk.step = "text"
+        return "Got it. Next step, or say that's all."
+    if talk.step == "confirm":
+        close(session_id)
+        if not _YES.match(text or ""):
+            return "OK, I haven't saved it."
+        try:
+            r = await rs.create_for(member, d["subject"], DEFAULT_NAMES[d["anchor"]], d["anchor"], days=d["days"],
+                                    household=d["household"], steps=d["steps"])
+        except (rs.StoreError, rs.kernel_door.Refused) as exc:
+            return _refusal(exc)
+        n = len(r["steps"])
+        return f"Saved. {_owner(d)} {SPOKEN_ANCHOR[d['anchor']]} routine has {n} step{'s' if n != 1 else ''}."
+    close(session_id)
+    return CANCELLED
+
+
+def _owner(d: dict) -> str:
+    return "The house's" if d["household"] else "Your" if d["for"] == "you" else f"{d['for']}'s"
+
+
+def _readback(d: dict) -> str:
+    whom = "the house" if d["household"] else "you" if d["for"] == "you" else d["for"]
+    steps = [t if k == "check" else f"{t} ({SPOKEN_KIND[k]})" for t, k in d["steps"]]
+    return (f"A {SPOKEN_ANCHOR[d['anchor']]} routine for {whom}, {SPOKEN_DAYS[d['days']]}: {_listed(steps)}. Shall I save it?")
+
+
+async def _apply_change(d: dict, member: str) -> str:
+    try:
+        if d["kind"] == "add":
+            await rs.add_step_managed(member, d["routine"], d["text"])
+            return f"Added. {d['text']} is on {d['whose']} {d['rname'].lower()} routine every day now."
+        if d["kind"] == "remove":
+            await rs.remove_step(member, d["routine"], d["step"])
+            return f"Done. {d['text']} is off {d['whose']} {d['rname'].lower()} routine."
+        if d["kind"] == "rename":
+            await rs.rename_routine(member, d["routine"], d["new"])
+            return f"Done. It's called {d['new']} now."
+        await rs.delete_routine(member, d["routine"])
+        return f"Deleted {d['whose']} {d['rname'].lower()} routine."
+    except (rs.StoreError, rs.kernel_door.Refused) as exc:
+        return _refusal(exc)
+
+
+# -- a carer's spoken tick ----------------------------------------------------------------------------------------------------------
+async def _named_member(name: str) -> list[str]:
+    async with rs._db() as db:
+        rows = await rs._rows(db, "SELECT id, name FROM users")
+    n = name.lower()
+    return [uid for uid, nm in rows if str(nm or "").strip().lower() == n and not rs._guest(uid)]
+
+
+async def _display(uid: str) -> str:
+    async with rs._db() as db:
+        rows = await rs._rows(db, "SELECT name FROM users WHERE id = ?", (uid,))
+    return (str(rows[0][0] or "").strip() if rows else "") or "them"
+
+
+def _matches(obj: str, lines: list) -> list:
+    o = re.sub(r"^(?:his|her|their|the|my) ", "", _clean(obj).lower()).strip()
+    if _clean(obj).lower() in _GENERIC_MED or o in _GENERIC_MED:
+        med = [x for x in lines if x["kind"] == "medicine"]
+        return med if med else (lines if o in ("it", "them") and len(lines) == 1 else [])
+    return [x for x in lines if o and (o in x["text"].lower() or x["text"].lower() in o)]
+
+
+async def carer_answer(text: str, actor: str, *, verified: bool) -> Optional[str]:
+    """The reply for a carer's tick, or None (not one: the turn goes on as before). ``actor`` = a member id or a named guest's
+    ``routines_store.guest_ref``; ``verified`` = recognised (a verified voice, the member's chat session, a voice-matched guest)."""
+    sh = carer_shape(text)
+    if sh is None:
+        return None
+    kind, parts = sh
+    if kind == "pronoun":
+        whom = await rs.cared_for_by(actor)
+        if not whom:
+            return None
+        if len(whom) > 1:
+            names = [await _display(u) for u in whom]
+            return "Who for: " + _listed(names).replace(" and ", " or ") + "?"
+        subject = whom[0]
+    else:
+        hits = [u for u in await _named_member(parts["who"]) if u != actor]
+        if len(hits) != 1:
+            return None
+        subject = hits[0]
+    lines = await rs.open_lines_for(actor, subject)
+    if not lines:
+        return None
+    found = _matches(parts["obj"], lines)
+    if not found:
+        return None
+    if not verified:
+        return NOT_RECOGNISED
+    if len(found) > 1:
+        return "Which one: " + _listed([x["text"] for x in found]).replace(" and ", " or ") + "?"
+    try:
+        await rs.act_for(actor, found[0]["id"], "done", verified=True)
+    except (rs.StoreError, rs.kernel_door.Refused) as exc:
+        return _refusal(exc)
+    return f"Ticked {found[0]['text']} for {await _display(subject)}."

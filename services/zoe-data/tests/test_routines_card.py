@@ -1,0 +1,143 @@
+"""The routine card on the panel (``routines_card.py``; the tier's push and ``POST /api/routines/card``): pushed only when Zoe's
+reply NAMED a step at a panel (or finished the routine), to that panel only; a tap is the spoken "done" / "later" on the step
+Zoe just named and nothing else; the token is single-use, header-only, void once Zoe has moved on, and honoured only from the
+panel or the member's own session; a medicine line still needs the verified voice. Off with either flag off.
+
+Synthetic members only.
+"""
+from __future__ import annotations
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from middleware.request_scope import RequestScopeMiddleware
+
+import panel_principal
+import routines_card as rc
+import routines_store as rs
+import routines_tier as rt
+import voice_cards
+import voice_session
+from routers import routines as rr
+from routines_support import ALEX, SAM, run, store  # noqa: F401 - store is a fixture
+
+pytestmark = pytest.mark.ci_safe
+
+
+@pytest.fixture
+def on(store, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("ZOE_ROUTINES", "on")
+    monkeypatch.setenv("ZOE_ROUTINE_VOICE", "on")
+    monkeypatch.setattr(voice_session, "enabled", lambda: True)
+    pushed: list = []
+
+    async def push(frame):
+        pushed.append(frame)
+        return 1
+
+    monkeypatch.setattr(voice_cards, "push", push)
+    rc.reset()
+    yield type("Env", (), {"db": store, "pushed": pushed})
+    rc.reset()
+
+
+def say(text, member=ALEX, session="s1", *, verified=True, panel="panel-1"):
+    res = run(rt.tier(text, "panel-1", session, channel="voice",
+                      extra_ctx={"panel_id": panel, "scope_user": member, "speaker_verified": verified}))
+    return res.reply if res is not None else None
+
+
+def _morning(steps=("teeth", "bag")):
+    return run(rs.create_routine(ALEX, "Morning", "waking", steps=steps))
+
+
+def test_the_card_comes_only_when_zoe_names_a_step_and_says_all_done_at_the_end(on):
+    """Control run: with ``after_turn`` pushing an end card on every claimed turn that named nothing, "stop" pushes a card."""
+    _morning()
+    assert say("start my morning routine").endswith("First, teeth.")
+    assert [(f["kind"], f["step"]["text"], f["panel_id"]) for f in on.pushed] == [("routine", "teeth", "panel-1")]
+    say("stop")
+    assert len(on.pushed) == 1                                          # stopping names nothing: no card
+    say("what's next?")
+    say("done")
+    say("done")
+    assert on.pushed[-1]["end"] == rc.ALL_DONE and on.pushed[-1]["step"] is None
+
+
+def test_off_without_the_card_channel_or_without_a_panel(on, monkeypatch):
+    _morning()
+    monkeypatch.setattr(voice_session, "enabled", lambda: False)
+    say("start my morning routine")
+    monkeypatch.setattr(voice_session, "enabled", lambda: True)
+    say("next", panel="")
+    assert on.pushed == []
+
+
+def _api(monkeypatch, caller, panel=False):
+    async def is_panel(request, user, db=None, *, mode=None):
+        return panel
+
+    monkeypatch.setattr(panel_principal, "is_panel_guest", is_panel)
+    app = FastAPI()
+    app.add_middleware(RequestScopeMiddleware)   # as main.py: one erase-stamp snapshot per request
+    app.include_router(rr.router)
+    app.dependency_overrides[rr._caller] = lambda: caller
+    return TestClient(app)
+
+
+def _tap(c, token, action="done"):
+    return c.post("/api/routines/card", json={"action": action}, headers={"X-Panel-Card": token})
+
+
+def test_a_panel_tap_ticks_the_named_step_and_the_answer_is_the_next_one(on, monkeypatch):
+    """Control run: with ``tap`` acting on any pending line instead of the walk, the stale token below ticks."""
+    _morning()
+    say("start my morning routine")
+    tok = on.pushed[-1]["card_token"]
+    c = _api(monkeypatch, None, panel=True)
+    got = _tap(c, tok).json()
+    assert got["ok"] and got["step"] == {"text": "bag"} and got["card_token"] and got["card_token"] != tok
+    assert dict(on.db.q("SELECT text, state FROM routine_day_steps")) == {"teeth": "done", "bag": "pending"}
+    assert _tap(c, tok).status_code == 404                              # single use
+    last = _tap(c, got["card_token"], "done").json()
+    assert last["end"] == rc.ALL_DONE and last["step"] is None
+
+
+def test_later_snoozes_and_a_token_is_void_once_zoe_moved_on(on, monkeypatch):
+    _morning()
+    say("start my morning routine")
+    tok = on.pushed[-1]["card_token"]
+    say("skip")                                                         # spoken: Zoe has moved on to "bag"
+    c = _api(monkeypatch, None, panel=True)
+    assert _tap(c, tok).status_code in (404, 409)
+    tok2 = on.pushed[-1]["card_token"]
+    assert _tap(c, tok2, "later").json()["ok"]
+    assert dict(on.db.q("SELECT text, state FROM routine_day_steps"))["bag"] == "snoozed"
+
+
+def test_only_the_panel_or_the_members_own_session_may_tap(on, monkeypatch):
+    """Control run: with the caller check dropped another member's own session ticks."""
+    _morning()
+    say("start my morning routine")
+    tok = on.pushed[-1]["card_token"]
+    assert _tap(_api(monkeypatch, {"user_id": SAM, "role": "user"}), tok).status_code == 403
+    assert _tap(_api(monkeypatch, None), tok).status_code == 403
+    assert _tap(_api(monkeypatch, {"user_id": ALEX, "role": "user"}), tok).json()["ok"]
+
+
+def test_a_medicine_line_still_needs_the_verified_voice(on, monkeypatch):
+    """The card carries whether the voice was verified when Zoe named the line. Control run: with ``verified=True`` forced
+    in ``tap`` the unverified medicine line is ticked."""
+    _morning(steps=(("tablets", "medicine"),))
+    say("start my morning routine", verified=False)
+    tok = on.pushed[-1]["card_token"]
+    got = _tap(_api(monkeypatch, None, panel=True), tok).json()
+    assert got["ok"] is False and got["step"] == {"text": "tablets"}
+    assert on.db.q("SELECT state FROM routine_day_steps") == [("pending",)]
+
+
+def test_the_erasers_void_the_members_cards(on):
+    _morning()
+    say("start my morning routine")
+    run(rs.forget_user(ALEX))
+    assert rc._CARDS == {}

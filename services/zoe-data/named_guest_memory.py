@@ -124,6 +124,9 @@ async def erase_people(db, owner_user_id: str, person_ids: Iterable[str]) -> int
         notes = await conversation_notes.erase_people(db, owner_user_id, ids)
     except ImportError:
         pass
+    import routines_store     # a carer grant held by the guest, and their id as who ticked a line (0083; raises, fail closed)
+
+    await routines_store.forget_guest_refs(ids)
     return int(getattr(cur, "rowcount", 0) or 0) + notes
 
 

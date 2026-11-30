@@ -5,6 +5,7 @@
   * create / edit (a template step, a one-off line) / delete  ASK the kernel before writing, and only AFTER every check of the
     store's own (who may edit, ``MAX_STEPS``, a closed day, the write gate's erase and forgotten-words checks): the kernel never
     hears, or refuses, a change the store itself would refuse. A "no" is final: nothing is written and ``RoutineRefused`` is raised. A kernel that is down, old or slow is ``not_checked``: the change proceeds.
+  * pause / resume (``routine.pause``) ASK first like a change; the kernel allows anyone in the household.
   * tick / skip / snooze / undo  are MADE FIRST and the kernel is TOLD afterwards: the person has already done the thing and a
     spoken walk has nowhere to wait. The store's own rules (a medicine line needs its verified subject; a closed day is
     settled; the said tick acts only on the step Zoe just named) run BEFORE the change and are not the kernel's.
@@ -25,6 +26,8 @@ import os_shadow
 AREA = "routines"
 CREATE, EDIT, DELETE = "routine.create", "routine.edit", "routine.delete"
 ADD_GIVEN = "routine.add_given"
+#: pausing or resuming a routine for some days (a sick day, a holiday): anyone in the household (owner decision 2026-11-30)
+PAUSE = "routine.pause"
 TOLD = {"done": "routine.tick", "skipped": "routine.skip", "snoozed": "routine.snooze", "pending": "routine.undo"}
 
 

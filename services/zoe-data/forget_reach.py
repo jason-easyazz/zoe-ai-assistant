@@ -98,6 +98,9 @@ TABLES: tuple[Store, ...] = (
     _t("routine_steps", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),
     _t("routine_days", METADATA, REACHED, member=_ROUT_M),               # a date and open/closed times: deleted with the routine
     _t("routine_day_steps", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),   # the day's lines (one-offs too); actor blanked on others'
+    # carer grants (0083, routines_store.py): ids and times only; the member erase takes every grant FOR or BY the member (a named
+    # guest carer's grants go with the guest, ``forget_guest_refs`` from ``named_guest_memory.erase_people``)
+    _t("carer_grants", METADATA, REACHED, "ids and times only: no words to forget by name", member="routines_store.forget_carer_grants"),
     # the superseded-value registry (0080): ids, closed labels and numbers only, but an age is household content, so WORDS-grade.
     # Also erased by the topic forget, "forget that" and MemoryService.erase_rows (pinned in tests/test_memory_value_registry.py).
     _t("memory_value_registry", WORDS, REACHED, member="memory_value_registry.forget_user", entity="memory_value_registry.erase_entity"),

@@ -1273,6 +1273,7 @@
 
 <!-- before the estate script: a ?domain=memories arrival calls into it during boot -->
 <script src="/js/touch-memories-space.js?v=mem-1"></script>
+<script src="/js/touch-routines-space.js?v=rtn-1"></script>
 <script src="/js/touch-transcript-check.js?v=tc-1"></script>
 <script src="/js/touch-alarm-sound.js?v=as-1"></script>
 <script src="/js/touch-alarms.js?v=al-4"></script>
@@ -1360,6 +1361,10 @@
       html:'<div class="chttl">What Zoe knows about you</div><div class="chmeta" id="memMeta"></div><div class="memf" id="memBody"></div>'},
     // The words last night's re-pass could not settle (ZOE_TRANSCRIPT_CHECK). js/touch-transcript-check.js renders what the server gives this
     // session and nothing else; a guest gets the sign-in prompt and no sentence.
+    // Routines the signed-in member sets up and changes (ZOE_ROUTINES). js/touch-routines-space.js renders what
+    // GET /api/routines/manage gives this session; a guest gets the sign-in prompt and no rows. Chips and "Say it", no keyboard.
+    routines:{home:true, bg:GROUND, canvas:false,
+      html:'<div class="chttl">Routines</div><div class="rtnf" id="rtnBody"></div>'},
     checks:{home:true, bg:GROUND, canvas:false,
       html:'<div class="chttl">Transcript check</div><div class="chmeta" id="tcMeta"></div><div class="tcf" id="tcBody"></div>'},
     weather:{home:true, bg:DUSK, canvas:true,
@@ -1655,6 +1660,7 @@
     cancelAutoHome();_voiceScreen=false;_userTookOver=false;
     // Leaving (or re-entering) Memories drops its privacy timer and any in-flight read: private rows never outlive the screen.
     if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();
+    if(window.ZoeRoutinesSpace)window.ZoeRoutinesSpace.unmount();       // routine rows never outlive the screen
     if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();   // the sentences never outlive the screen
     var _tn=document.getElementById('tcNote');if(_tn)_tn.classList.remove('on');
     _cur=id; clearScreenTimers(); armIdleSleep();
@@ -1680,6 +1686,7 @@
       if(id==='calendar')wireCalendar();
       if(id==='person')wireContacts();
       if(id==='memories')wireMemories();
+      if(id==='routines')wireRoutines();
       if(id==='checks')wireChecks();
       if(id==='settings')wireSettings();
       if(id==='work')wireWork();
@@ -2074,6 +2081,7 @@
     timer:'<circle cx="12" cy="13" r="8"/><path d="M12 13V8.5M9.5 2.5h5"/>',
     sleep:'<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>',
     memories:'<path d="M6 3.5h12A1.5 1.5 0 0 1 19.5 5v15.5L12 16.6 4.5 20.5V5A1.5 1.5 0 0 1 6 3.5z"/><path d="M12 12.4s-3.2-1.9-3.2-4.2a1.8 1.8 0 0 1 3.2-1.1 1.8 1.8 0 0 1 3.2 1.1c0 2.3-3.2 4.2-3.2 4.2z"/>',
+    routines:'<path d="M5 6.5l1.6 1.6L9.5 5"/><path d="M5 12.5l1.6 1.6 2.9-3.1"/><path d="M5 18.5l1.6 1.6 2.9-3.1"/><path d="M12.5 7h6.5M12.5 13h6.5M12.5 19h6.5"/>',
     settings:'<circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v2.6M12 18.9v2.6M4.9 4.9l1.9 1.9M17.2 17.2l1.9 1.9M2.5 12h2.6M18.9 12h2.6M4.9 19.1l1.9-1.9M17.2 6.8l1.9-1.9"/>'
   };
   // Home is the estate's own screen (real data). The deeper functions link to the
@@ -2091,12 +2099,22 @@
     {id:'timer',n:'Timers/Alarms',ic:'timer',c:'linear-gradient(150deg,#ffbf5e,#f0961e)'},
     {id:'sleep',n:'Sleep',ic:'sleep',c:'linear-gradient(150deg,#5b6bb0,#3a4788)'},
     {id:'memories',n:'Memories',ic:'memories',c:'linear-gradient(150deg,#9a8cff,#6a53e8)'},
+    {id:'routines',n:'Routines',ic:'routines',c:'linear-gradient(150deg,#6fd6b0,#2fa07a)'},
     {id:'settings',n:'Settings',ic:'settings',c:'linear-gradient(150deg,#9aa6bd,#6f7c96)'}
   ];
   var lgrid=document.getElementById('lgrid'),apps=document.getElementById('apps'),launch=document.getElementById('launch');
   lgrid.innerHTML=DESTS.map(function(d,i){var attr=d.u?('data-u="'+d.u+'"'):('data-id="'+d.id+'"');return '<div class="ltile" '+attr+' style="--i:'+i+'"><div class="lti" style="background:'+d.c+'"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+LIC[d.ic]+'</svg></div><div class="lcap">'+d.n+'</div></div>';}).join('');
   function lclose(){stage.classList.remove('lopen');apps.classList.remove('active');}
-  function lopen(){stage.classList.add('lopen');apps.classList.add('active');}
+  // The Routines tile shows only when the server has routines on (ZOE_ROUTINES): hidden until ONE probe, the first time the
+  // launcher opens, answers anything but 404 (off = the route does not exist). Flag off = the launcher looks as it did.
+  var _rtnTile=lgrid.querySelector('.ltile[data-id="routines"]'),_rtnProbed=false;
+  if(_rtnTile)_rtnTile.style.display='none';
+  function rtnProbe(){
+    if(_rtnProbed||!_rtnTile)return;_rtnProbed=true;
+    zfetch('/api/routines/today',{headers:{'X-Session-ID':sid()},credentials:'include'},8000)
+      .then(function(r){if(r.status!==404)_rtnTile.style.display='';},function(){_rtnProbed=false;});
+  }
+  function lopen(){stage.classList.add('lopen');apps.classList.add('active');rtnProbe();}
   apps.onclick=function(e){e.stopPropagation();stage.classList.contains('lopen')?lclose():lopen();};
   launch.onclick=function(e){if(e.target===launch)lclose();};
   lgrid.addEventListener('click',function(e){var t=e.target.closest('.ltile');if(!t)return;lclose();var u=t.getAttribute('data-u');if(u){location.href=u;return;}
@@ -2166,10 +2184,10 @@
   // the dock's timer chips go too.
   var PRIVATE_BOXES={home:['hToday'],day:['dayEvents','dayRems','dayCommsList'],calendar:['calBody'],reminder:['remList','remMeta'],
     list:['lstTabs','lstItems','lstCount'],person:['ctGrid','ctAZ','ctDetail'],work:['wkBody','wkMeta'],timer:['tmRings','tmMore','alFull'],
-    settings:['setSecs'],memories:['memBody'],checks:['tcBody']};
+    settings:['setSecs'],memories:['memBody'],routines:['rtnBody'],checks:['tcBody']};
   function clearPrivate(){
     // the Memories / Transcript check modules own their hosts: unmount EMPTIES the host and drops their timers and late answers
-    try{if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();}catch(e){}
+    try{if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();if(window.ZoeRoutinesSpace)window.ZoeRoutinesSpace.unmount();if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();}catch(e){}
     Object.keys(PRIVATE_BOXES).forEach(function(s){PRIVATE_BOXES[s].forEach(function(id){var el=document.getElementById(id);if(el){el.innerHTML='';el.onclick=null;}});});
     if(typeof _evd!=='undefined')_evd=null;
     estClose();
@@ -3958,6 +3976,26 @@
     });
   }
 
+  // ---- Routines: the routines the signed-in member sets up and changes ----
+  // All logic lives in js/touch-routines-space.js (pinned by dist/test_touch_routines_space.js). This hands it the estate's
+  // session helpers, the confirm modal, the who+PIN card and the listen path ("Say it" opens the mic with the words to say; Zoe's
+  // voice dialogue confirms before anything is saved). No keyboard.
+  function wireRoutines(){
+    var host=document.getElementById('rtnBody');
+    if(!host||!window.ZoeRoutinesSpace)return;
+    window.ZoeRoutinesSpace.mount(host,{
+      apiGet:apiGet,apiJson:apiJson,toast:toast,
+      signIn:function(){if(window.__showAuthCard)window.__showAuthCard();},
+      say:function(cue){panelVoice(cue);},
+      confirm:function(o,onYes){
+        estOpen('<h3>'+esc(o.title)+'</h3><div class="memconfirm">'+esc(o.body)+'</div><div class="btns"><button data-x="no">'+esc(o.no)+'</button><button class="del" data-x="yes">'+esc(o.yes)+'</button></div>');
+        var m=document.getElementById('estModal');
+        m.querySelector('[data-x="no"]').onclick=estClose;
+        m.querySelector('[data-x="yes"]').onclick=function(){estClose();onYes();};
+      }
+    });
+  }
+
   // ---- Transcript check: the words the night re-pass could not settle ----
   // All logic lives in js/touch-transcript-check.js (pinned by dist/test_touch_transcript_check.js). This hands it the estate's session
   // (X-Session-ID) and, when a voice "yes" opened the screen, the card token minted for THIS panel's open voice session (X-Panel-Card);
@@ -5619,8 +5657,9 @@
 })();
 </script>
 <script src="/js/touch-event-detail.js?v=ed-3"></script>
-<script src="/js/touch-voice-session.js?v=vs-2"></script>
+<script src="/js/touch-voice-session.js?v=vs-3"></script>
 <script src="/js/touch-review-cards.js?v=rc-2"></script>
+<script src="/js/touch-routine-card.js?v=rt-1"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
 <script src="/js/touch-ui-executor.js?v=estate-13-voice-screen"></script>
 <script src="/js/touch-voice-grant.js?v=vg-1"></script>

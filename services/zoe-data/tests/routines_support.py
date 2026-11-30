@@ -26,6 +26,7 @@ from db_pool import _Cursor, _ExecResult
 SVC = Path(__file__).resolve().parents[1]
 MIGRATION = SVC / "alembic" / "versions" / "0081_routines.py"
 MIGRATION_GIVEN = SVC / "alembic" / "versions" / "0082_routines_given.py"
+MIGRATION_CARERS = SVC / "alembic" / "versions" / "0083_carer_grants.py"
 ALEX, SAM, RILEY ="m-alex", "m-sam", "m-riley"
 #: a fixed household morning (UTC household clock in these tests): Thursday 2026-11-12, 07:30
 THU = datetime(2026, 11, 12, 7, 30, tzinfo=timezone.utc)
@@ -65,8 +66,9 @@ def migration():
 
 
 def migrate(path: str, direction: str = "upgrade") -> None:
-    """The REAL migrations, in chain order (0081 the four tables, 0082 ``routines.given``); a downgrade runs them in reverse."""
-    mods = [migration(), _load(MIGRATION_GIVEN, "mig_0082")]
+    """The REAL migrations, in chain order (0081 the four tables, 0082 ``routines.given``, 0083 ``carer_grants``); a downgrade runs
+    them in reverse."""
+    mods = [migration(), _load(MIGRATION_GIVEN, "mig_0082"), _load(MIGRATION_CARERS, "mig_0083")]
     engine = sa.create_engine(f"sqlite:///{path}")
     with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
         for mod in (mods if direction == "upgrade" else reversed(mods)):

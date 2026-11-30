@@ -1,0 +1,425 @@
+"""Routines a household can use, the store half (``docs/architecture/routines-usable-design.md``): an adult creates a routine for
+themself, a child or the house; rename, delete, remove and move a step; pause and resume; an adult ticks an ordinary line for a
+child. Every new entry point goes through the one write gate and asks the kernel (``routine_door``) after the store's own checks.
+
+Synthetic members only: ``m-alex`` / ``m-sam`` adults, ``m-riley`` a child (``member_role`` is stubbed per test). Each rule names
+the control that was run against it.
+"""
+from __future__ import annotations
+
+from datetime import date, timedelta
+
+import pytest
+
+import memory_forgotten
+import routines_store as rs
+from routines_support import ALEX, RILEY, SAM, run, store  # noqa: F401 - store is a fixture
+
+pytestmark = pytest.mark.ci_safe
+
+ROLES = {ALEX: "adult", SAM: "adult", RILEY: "child"}
+TODAY = date(2026, 11, 12)          # routines_support.THU
+
+
+@pytest.fixture
+def roles(monkeypatch):
+    async def role(uid):
+        return ROLES.get(uid)
+
+    monkeypatch.setattr(rs, "member_role", role)
+    return ROLES
+
+
+def _kids(actor=ALEX, subject=RILEY, **kw):
+    return run(rs.create_for(actor, subject, "Morning", "waking", steps=[("teeth", "check"), ("bag", "take_with")], **kw))
+
+
+# -- who may create ----------------------------------------------------------------------------------------------------------------
+def test_an_adult_creates_for_themself_a_child_and_the_house_and_the_given_flag_is_stored(store, roles):
+    """Control run: with the adult check in ``create_for`` dropped the child's own creation below succeeds."""
+    mine = run(rs.create_for(ALEX, ALEX, "Mine", "bed"))
+    kids = _kids()
+    house = run(rs.create_for(SAM, SAM, "Bins", "dinner", household=True, days="weekends"))
+    assert (mine["given"], kids["given"], house["given"]) == (False, True, False)
+    assert kids["user_id"] == RILEY and kids["created_by"] == ALEX and [s["text"] for s in kids["steps"]] == ["teeth", "bag"]
+    assert house["visibility"] == "family" and house["days_rule"] == rs.DAY_CHOICES["weekends"]
+
+
+@pytest.mark.parametrize("actor, subject, household, code", [
+    (RILEY, SAM, False, "adults_only"),         # a child sets up their own routine only (owner 2026-11-30)
+    (ALEX, SAM, False, "not_allowed"),          # an adult does not set up another adult's routine
+    ("guest", RILEY, False, "not_allowed"),
+    (RILEY, RILEY, True, "adults_only"),
+])
+def test_nobody_else_creates(store, roles, actor, subject, household, code):
+    """Control run: with the another-adult check dropped the second row creates a routine for SAM."""
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.create_for(actor, subject, "Morning", "waking", household=household))
+    assert exc.value.code == code
+    assert store.q("SELECT COUNT(*) FROM routines")[0][0] == 0
+
+
+def test_a_child_sets_up_their_own_routine_and_may_change_it(store, roles):
+    """Owner answer 2026-11-30 ("yes"): it is theirs, not given. Control run: with the child clause in ``create_for`` refusing
+    every child, this is ``adults_only``."""
+    own = run(rs.create_for(RILEY, RILEY, "Mine", "bed", steps=["read"]))
+    assert own["given"] is False and own["created_by"] == RILEY
+    assert run(rs.rename_routine(RILEY, own["id"], "Bedtime"))["name"] == "Bedtime"
+
+
+def test_an_unknown_role_is_neither_adult_nor_child(store, roles, monkeypatch):
+    """A lookup that fails says None: the adult cannot set up a routine for a member of unknown role. Control run: treating
+    None as a child creates it."""
+    roles.pop(RILEY)
+    with pytest.raises(rs.StoreError) as exc:
+        _kids()
+    assert exc.value.code == "not_allowed"
+    roles[RILEY] = "child"
+
+
+# -- changes ----------------------------------------------------------------------------------------------------------------------
+def test_an_adult_renames_moves_removes_and_deletes_a_childs_routine(store, roles):
+    """Control runs: with ``can_manage``'s adult-for-a-child clause dropped every call is ``not_found``; with ``remove_step``
+    marking ``deleted = 1`` instead of deleting, the row count assertion fails (the text would outlive it)."""
+    r = _kids()
+    t, b = [s["id"] for s in r["steps"]]
+    assert run(rs.rename_routine(ALEX, r["id"], "School morning"))["name"] == "School morning"
+    assert [s["text"] for s in run(rs.move_step(ALEX, r["id"], b, "first"))] == ["bag", "teeth"]
+    assert [s["text"] for s in run(rs.move_step(ALEX, r["id"], b, "down"))] == ["teeth", "bag"]
+    assert [s["position"] for s in run(rs.move_step(ALEX, r["id"], t, "last"))] == [1, 2]
+    run(rs.day_copy(RILEY, r["id"]))                                     # today's copy holds both lines
+    run(rs.remove_step(ALEX, r["id"], t))
+    assert store.q("SELECT COUNT(*) FROM routine_steps WHERE id = ?", (t,))[0][0] == 0
+    assert [s["text"] for s in run(rs.day_copy(RILEY, r["id"]))["steps"]] == ["bag"]     # the pending copy went too
+    run(rs.delete_routine(ALEX, r["id"]))
+    assert [store.q(f"SELECT COUNT(*) FROM {t}")[0][0] for t in ("routines", "routine_steps", "routine_days", "routine_day_steps")] \
+        == [0, 0, 0, 0]
+
+
+def test_a_done_line_stays_when_its_step_is_removed(store, roles):
+    """The record of what was done is kept. Control run: dropping the state filter deletes the done line."""
+    r = _kids()
+    t = r["steps"][0]["id"]
+    line = run(rs.day_copy(RILEY, r["id"]))["steps"][0]["id"]
+    run(rs.act_tapped(RILEY, line, "done", verified=True))
+    run(rs.remove_step(ALEX, r["id"], t))
+    assert store.q("SELECT state FROM routine_day_steps WHERE id = ?", (line,)) == [("done",)]
+
+
+def test_a_child_does_not_change_a_routine_set_up_for_them_but_may_add_and_does_change_their_own(store, roles):
+    """Owner decision 2026-11-30, held by the STORE too (door off). Control run: with the ``given`` check in ``_managed``
+    dropped the child renames the routine."""
+    r = _kids()
+    for call in (lambda: rs.rename_routine(RILEY, r["id"], "Mine now"), lambda: rs.delete_routine(RILEY, r["id"]),
+                 lambda: rs.remove_step(RILEY, r["id"], r["steps"][0]["id"]),
+                 lambda: rs.move_step(RILEY, r["id"], r["steps"][0]["id"], "last")):
+        with pytest.raises(rs.StoreError) as exc:
+            run(call())
+        assert exc.value.code == "adults_only"
+    assert run(rs.add_step(RILEY, r["id"], "feed the fish"))["text"] == "feed the fish"           # adding is allowed
+    own = run(rs.create_routine(RILEY, "Mine", "bed", steps=["read"]))
+    assert run(rs.rename_routine(RILEY, own["id"], "Bedtime"))["name"] == "Bedtime"
+
+
+@pytest.mark.parametrize("actor", [SAM, "guest", None])
+def test_another_adult_routine_and_a_guest_are_never_reached(store, roles, actor):
+    """``not_found`` (never a 403 oracle) for another adult's routine; guests are refused. Control run: with ``can_manage``
+    answering True for any member SAM renames ALEX's routine."""
+    mine = run(rs.create_for(ALEX, ALEX, "Mine", "bed"))
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.rename_routine(actor, mine["id"], "Ours"))
+    assert exc.value.code in ("not_found", "not_allowed")
+    assert run(rs.manageable_routines(actor)) == []
+
+
+def test_the_manage_list_is_what_the_actor_may_manage(store, roles):
+    """Control run: with the adult-for-a-child clause dropped the child's routine is missing from the adult's list."""
+    kids, mine = _kids(), run(rs.create_for(ALEX, ALEX, "Mine", "bed"))
+    house = run(rs.create_for(SAM, SAM, "Bins", "dinner", household=True))
+    assert {r["id"] for r in run(rs.manageable_routines(ALEX))} == {kids["id"], mine["id"], house["id"]}
+    assert {r["id"] for r in run(rs.manageable_routines(SAM))} == {kids["id"], house["id"]}
+    assert {r["id"] for r in run(rs.manageable_routines(RILEY))} == {kids["id"], house["id"]}
+
+
+def test_a_rename_naming_a_forgotten_entity_is_refused_and_the_list_withholds_it(store, roles):
+    """The forgotten-words shield on the new writes. Control run: with ``texts=(name,)`` dropped from the rename the
+    forgotten name is written."""
+    r = _kids()
+    assert run(memory_forgotten.add(ALEX, "Quinn"))
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.rename_routine(ALEX, r["id"], "Quinn's morning"))
+    assert exc.value.code == "names_forgotten"
+    assert store.q("SELECT name FROM routines") == [("Morning",)]
+
+
+# -- pause --------------------------------------------------------------------------------------------------------------------------
+def test_anyone_in_the_house_pauses_and_a_paused_day_is_never_missed(store, roles, caplog):
+    """A sick day: nothing is copied, nothing can be ticked, and opening the next day logs no ``missed``. Control run: with
+    the pause rows written OPEN (no ``closed_at``) the next day's copy logs ``missed`` for them."""
+    r = _kids()
+    assert run(rs.pause_routine(RILEY, r["id"], TODAY))["paused"] == [TODAY.isoformat()]      # the child may pause (decision 5)
+    assert run(rs.paused_on(RILEY, r["id"])) is True and run(rs.paused_on(ALEX, r["id"])) is True
+    assert run(rs.paused_on(SAM, r["id"])) is True and run(rs.paused_on("guest", r["id"])) is False
+    assert run(rs.day_copy(RILEY, r["id"]))["steps"] == []
+    caplog.set_level("INFO", logger="routines_store")
+    run(rs.day_copy(RILEY, r["id"], TODAY + timedelta(days=1), now=rs._now_utc() + timedelta(days=1)))
+    assert "event=missed" not in caplog.text
+
+
+def test_a_pause_on_a_day_already_copied_keeps_its_lines_and_resume_opens_it_again(store, roles):
+    """Control run: with resume deleting every paused day the copied lines are lost."""
+    r = _kids()
+    line = run(rs.day_copy(RILEY, r["id"]))["steps"][0]["id"]
+    run(rs.pause_routine(SAM, r["id"], TODAY, TODAY + timedelta(days=2)))
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.act_tapped(RILEY, line, "done", verified=True))
+    assert exc.value.code == "day_closed"
+    assert run(rs.resume_routine(ALEX, r["id"]))["resumed"] == 3
+    assert run(rs.paused_on(RILEY, r["id"])) is False
+    assert store.q("SELECT COUNT(*) FROM routine_days")[0][0] == 1                # the two empty future days went
+    assert run(rs.act_tapped(RILEY, line, "done", verified=True))["state"] == "done"
+
+
+@pytest.mark.parametrize("start, end, code", [(TODAY - timedelta(days=1), None, "past_day"),
+                                              (TODAY, TODAY + timedelta(days=rs.MAX_PAUSE_DAYS), "too_long"),
+                                              (TODAY + timedelta(days=2), TODAY, "past_day")])
+def test_a_pause_is_today_or_later_and_bounded(store, roles, start, end, code):
+    r = _kids()
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.pause_routine(ALEX, r["id"], start, end))
+    assert exc.value.code == code
+
+
+def test_a_pause_only_closes_days_the_routine_runs_and_a_guest_never_pauses(store, roles):
+    r = _kids(days="school_days")
+    sat = TODAY + timedelta(days=2)                     # Thursday + 2 = Saturday
+    assert run(rs.pause_routine(ALEX, r["id"], TODAY, sat + timedelta(days=2)))["paused"] == [
+        TODAY.isoformat(), (TODAY + timedelta(days=1)).isoformat(), (sat + timedelta(days=2)).isoformat()]
+    with pytest.raises(rs.StoreError):
+        run(rs.pause_routine("guest", r["id"], TODAY))
+
+
+def test_the_member_erase_reaches_the_pause_rows(store, roles):
+    """Control run: none needed beyond ``forget_user``'s own routine_days delete, which is what this exercises."""
+    r = _kids()
+    run(rs.pause_routine(ALEX, r["id"], TODAY, TODAY + timedelta(days=5)))
+    run(rs.forget_user(RILEY))
+    assert store.q("SELECT COUNT(*) FROM routine_days")[0][0] == 0
+
+
+# -- an adult ticks for a child ---------------------------------------------------------------------------------------------------
+def test_a_recognised_adult_ticks_an_ordinary_line_for_a_child_and_never_a_medicine_line(store, roles):
+    """Owner decision 2026-11-30. Control runs: with the medicine exclusion dropped the medicine tick below succeeds; with
+    ``carer`` ignored the adult's tick is ``not_found``."""
+    r = run(rs.create_for(ALEX, RILEY, "Morning", "waking", steps=[("teeth", "check"), ("tablets", "medicine")]))
+    teeth, med = [s["id"] for s in run(rs.day_copy(RILEY, r["id"]))["steps"]]
+    out = run(rs.act_tapped(SAM, teeth, "done", verified=True, carer=True))
+    assert out["state"] == "done" and store.q("SELECT actor_user_id FROM routine_day_steps WHERE id = ?", (teeth,)) == [(SAM,)]
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.act_tapped(SAM, med, "done", verified=True, carer=True))
+    assert exc.value.code == "not_found"
+
+
+@pytest.mark.parametrize("actor, verified, carer", [(SAM, True, False), (SAM, False, True), ("guest", True, True),
+                                                    (None, False, True)])
+def test_nobody_else_ticks_for_a_child(store, roles, actor, verified, carer):
+    """Main's rule for every existing caller (``carer`` off), an unrecognised adult, a guest and the bare panel."""
+    r = _kids()
+    line = run(rs.day_copy(RILEY, r["id"]))["steps"][0]["id"]
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.act_tapped(actor, line, "done", verified=verified, carer=carer))
+    assert exc.value.code == "not_found"
+
+
+def test_a_child_does_not_tick_another_childs_line(store, roles, monkeypatch):
+    roles["m-kit"] = "child"
+    r = _kids()
+    line = run(rs.day_copy(RILEY, r["id"]))["steps"][0]["id"]
+    with pytest.raises(rs.StoreError):
+        run(rs.act_tapped("m-kit", line, "done", verified=True, carer=True))
+
+
+def test_every_new_writer_goes_through_the_one_gate():
+    """The structural scan (``test_routines_store``) covers them; here, that they exist and are not exempt."""
+    import ast
+    from pathlib import Path
+
+    from test_routines_store import _ungated_writers
+
+    src = Path(rs.__file__).read_text()
+    fns = {n.name for n in ast.parse(src).body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    assert {"rename_routine", "delete_routine", "remove_step", "move_step", "pause_routine", "resume_routine"} <= fns
+    assert _ungated_writers(src) == []
+
+
+# -- the kernel door (ZOE_OS_ROUTINES=kernel) ------------------------------------------------------------------------------------
+@pytest.fixture
+def door(monkeypatch):
+    from test_routines_kernel_door import _serve
+    from test_kernel_door import AreaKernel
+
+    yield from _serve(monkeypatch, AreaKernel())
+
+
+def _asked(door, n):
+    from test_routines_kernel_door import _asks
+
+    return [(a["verb"], a["person"], a.get("owner")) for a in _asks(door, n)]
+
+
+def test_every_change_asks_its_verb_first_with_ids_only(store, roles, door):
+    """An adult changing a child's routine asks the ``_given`` verbs; a pause asks ``routine.pause``; no name or words cross.
+    Control run: with ``_asked_change`` passing ``verb`` unchanged the rename asks ``routine.edit``."""
+    r = _kids()
+    s = r["steps"][0]["id"]
+    run(rs.rename_routine(ALEX, r["id"], "School"))
+    run(rs.move_step(ALEX, r["id"], s, "last"))
+    run(rs.pause_routine(RILEY, r["id"], TODAY))
+    run(rs.resume_routine(SAM, r["id"]))
+    run(rs.remove_step(ALEX, r["id"], s))
+    run(rs.delete_routine(ALEX, r["id"]))
+    got = _asked(door, 7)
+    assert got == [("routine.create", ALEX, RILEY), ("routine.edit_given", ALEX, RILEY), ("routine.edit_given", ALEX, RILEY),
+                   ("routine.pause", RILEY, RILEY), ("routine.pause", SAM, RILEY), ("routine.edit_given", ALEX, RILEY),
+                   ("routine.delete_given", ALEX, RILEY)]
+    assert not any(w in str(door.ops("door_ask")) for w in ("Morning", "School", "teeth", "bag"))
+
+
+def test_a_kernel_no_is_final_and_nothing_is_written(store, roles, door):
+    """Control run: with the ask moved after the UPDATE the name changes."""
+    r = _kids()
+    door.door = "refuse:not_owner"
+    for call in (lambda: rs.rename_routine(ALEX, r["id"], "School"), lambda: rs.pause_routine(ALEX, r["id"], TODAY),
+                 lambda: rs.delete_routine(ALEX, r["id"])):
+        with pytest.raises(rs.routine_door.RoutineRefused):
+            run(call())
+    assert store.q("SELECT name FROM routines") == [("Morning",)] and store.q("SELECT COUNT(*) FROM routine_days")[0][0] == 0
+
+
+def test_the_store_refuses_before_the_kernel_hears(store, roles, door):
+    """A child changing a given routine is refused by the store; the kernel is never asked."""
+    r = _kids()
+    n = len(_asked(door, 1))
+    with pytest.raises(rs.StoreError):
+        run(rs.rename_routine(RILEY, r["id"], "Mine"))
+    assert len(door.ops("door_ask")) == n
+
+
+def test_an_adult_reads_a_childs_day_and_another_adult_routine_stays_hidden(store, roles):
+    """``day_for``: the managed routine's copy, read as its subject sees it. Control run: with ``can_manage`` dropped from it
+    SAM reads ALEX's own routine."""
+    kids, mine = _kids(), run(rs.create_for(ALEX, ALEX, "Mine", "bed", steps=["read"]))
+    assert [s["text"] for s in run(rs.day_for(SAM, kids["id"]))["steps"]] == ["teeth", "bag"]
+    assert run(rs.day_for(SAM, mine["id"])) is None and run(rs.day_for("guest", kids["id"])) is None
+
+
+def test_add_step_managed_lets_an_adult_add_to_a_childs_routine_and_keeps_the_step_cap(store, roles, monkeypatch):
+    """Control run: with the ``count_first`` cap dropped the 4th step is added past a cap of 3."""
+    r = _kids()
+    assert run(rs.add_step_managed(SAM, r["id"], "shoes"))["text"] == "shoes"
+    monkeypatch.setattr(rs, "MAX_STEPS", 3)
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.add_step_managed(ALEX, r["id"], "coat"))
+    assert exc.value.code == "too_many_steps"
+
+
+
+# -- carers (owner decisions 2026-11-30) ------------------------------------------------------------------------------------------
+@pytest.fixture
+def admin(store):
+    store.conn.execute("CREATE TABLE IF NOT EXISTS auth_users (user_id TEXT PRIMARY KEY, role TEXT)")
+    store.conn.executemany("INSERT INTO auth_users VALUES (?, ?)", [(ALEX, "admin"), (SAM, "user"), (RILEY, "user")])
+    store.conn.commit()
+    return ALEX
+
+
+def _med(subject=SAM, by=SAM):
+    r = run(rs.create_routine(subject, "Morning", "waking", created_by=by, steps=[("tablets", "medicine"), ("walk", "check")]))
+    return r, [s["id"] for s in run(rs.day_copy(subject, r["id"]))["steps"]]
+
+
+def test_only_an_admin_sets_a_carer_and_the_grant_is_ids_only(store, roles, admin):
+    """Control run: with ``_require_admin`` passing any member SAM grants himself a carer."""
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.grant_carer(SAM, ALEX, SAM))
+    assert exc.value.code == "admins_only"
+    g = run(rs.grant_carer(ALEX, SAM, RILEY))
+    assert g["carer_kind"] == "member" and g["expires_at"] is None
+    assert [x["id"] for x in run(rs.carer_grants(ALEX))] == [g["id"]]
+    with pytest.raises(rs.StoreError):
+        run(rs.carer_grants(SAM))
+    assert run(rs.revoke_carer(ALEX, g["id"]))["revoked"] is True and run(rs.is_carer(RILEY, SAM)) is False
+
+
+def test_a_recognised_carer_ticks_any_line_for_the_adult_they_care_for_medicine_included(store, roles, admin):
+    """Control runs: with ``is_carer`` dropped from ``may_tick_for`` the carer's medicine tick is ``not_found``; with the
+    ``verified`` check dropped the unrecognised carer ticks."""
+    run(rs.grant_carer(ALEX, SAM, RILEY))
+    _, (med, walk) = _med()
+    with pytest.raises(rs.StoreError):
+        run(rs.act_tapped(RILEY, med, "done", verified=False, carer=True))
+    assert run(rs.act_tapped(RILEY, med, "done", verified=True, carer=True))["state"] == "done"
+    assert store.q("SELECT actor_user_id FROM routine_day_steps WHERE id = ?", (med,)) == [(RILEY,)]    # who ticked for whom
+    assert run(rs.act_for(RILEY, walk, verified=True))["state"] == "done"
+
+
+def test_an_adult_who_is_not_the_carer_never_ticks_another_adults_line_or_a_childs_medicine(store, roles, admin):
+    _, (med, walk) = _med()
+    for line in (med, walk):
+        with pytest.raises(rs.StoreError):
+            run(rs.act_tapped(ALEX, line, "done", verified=True, carer=True))
+    _, (kmed, kwalk) = _med(subject=RILEY, by=ALEX)
+    with pytest.raises(rs.StoreError):
+        run(rs.act_tapped(SAM, kmed, "done", verified=True, carer=True))        # a child's medicine: carers only
+    assert run(rs.act_tapped(SAM, kwalk, "done", verified=True, carer=True))["state"] == "done"
+    run(rs.grant_carer(ALEX, RILEY, SAM))
+    assert run(rs.act_tapped(SAM, kmed, "done", verified=True, carer=True))["state"] == "done"      # now SAM is the carer
+
+
+def test_an_expired_grant_is_void_by_itself(store, roles, admin):
+    """The deferred hand-over: the column works now. Control run: with the expiry ignored in ``is_carer`` this is True."""
+    from datetime import timedelta as _td
+
+    run(rs.grant_carer(ALEX, SAM, RILEY, expires_at=rs._now_utc() + _td(hours=3)))
+    assert run(rs.is_carer(RILEY, SAM)) is True
+    assert run(rs.is_carer(RILEY, SAM, now=rs._now_utc() + _td(hours=4))) is False
+    assert run(rs.cared_for_by(RILEY, now=rs._now_utc() + _td(hours=4))) == []
+
+
+def test_a_named_guest_carer_ticks_and_their_erase_takes_the_grant_and_their_name_on_the_line(store, roles, admin):
+    """Owner answer (c): a recognised named guest, with an admin's grant. Control run: with ``forget_guest_refs`` not blanking
+    the actor the guest's ref survives on the line."""
+    ref = rs.guest_ref("p-guest-1")
+    run(rs.grant_carer(ALEX, SAM, ref))
+    _, (med, _w) = _med()
+    assert run(rs.act_for(ref, med, verified=True))["state"] == "done"
+    assert run(rs.open_lines_for(ref, SAM)) == [{"id": _w, "text": "walk", "kind": "check"}]
+    run(rs.forget_guest_refs(["p-guest-1"]))
+    assert store.q("SELECT COUNT(*) FROM carer_grants")[0][0] == 0
+    assert store.q("SELECT actor_user_id FROM routine_day_steps WHERE id = ?", (med,)) == [(None,)]
+
+
+def test_the_member_erase_takes_grants_for_and_by_them_and_blanks_the_granter(store, roles, admin):
+    """Control run: with the ``granted_by`` blanking dropped ALEX's id survives on SAM's grant."""
+    run(rs.grant_carer(ALEX, SAM, RILEY))
+    run(rs.grant_carer(ALEX, RILEY, SAM))
+    run(rs.forget_carer_grants(RILEY))
+    assert store.q("SELECT COUNT(*) FROM carer_grants")[0][0] == 0
+    run(rs.grant_carer(ALEX, SAM, ALEX + "-x"))
+    run(rs.forget_carer_grants(ALEX))
+    assert store.q("SELECT granted_by FROM carer_grants") == [(None,)]
+
+
+
+def test_anyone_in_the_household_pauses_any_routine_and_nobody_else_does(store, roles):
+    """Owner decision 5, as the kernel has it. Control run: with ``_pausable`` back to ``_managed`` the child's pause of an
+    adult's private routine is ``not_found``."""
+    adults = run(rs.create_routine(SAM, "Morning", "waking", steps=["run"]))
+    assert run(rs.pause_routine(RILEY, adults["id"], TODAY))["paused"] == [TODAY.isoformat()]
+    assert run(rs.resume_routine(ALEX, adults["id"]))["resumed"] == 1
+    assert [r["id"] for r in run(rs.pausable_routines(RILEY, SAM))] == [adults["id"]]
+    for who in ("guest", rs.guest_ref("p-1"), "m-unknown-role"):
+        with pytest.raises(rs.StoreError) as exc:
+            run(rs.pause_routine(who, adults["id"], TODAY))
+        assert exc.value.code == "not_allowed"
+        assert run(rs.pausable_routines(who, SAM)) == []

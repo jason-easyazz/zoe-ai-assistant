@@ -9,6 +9,7 @@
  * Input: window events relayed by js/touch-ui-executor.js from the panel's OWN push channel —
  *   zoe:voice-session  {panel_id, state: open|renewed|closed, member_id, display_name, badge, reason}
  *   zoe:voice-card     {panel_id, member_id, kind, private, title, subtitle, items:[{text,meta,done}], more, empty, body}
+ *                      (kind "routine": {step:{text}, end, card_token, done_label, later_label}, drawn by js/touch-routine-card.js)
  * Every string is set with textContent (never innerHTML): rows are household data.
  * Nothing is stored (no localStorage, no sessionStorage): a reload shows nothing until the next verified turn.
  */
@@ -93,6 +94,9 @@
         if (d.subtitle) cardEl.appendChild(el('div', 'zvs-s', d.subtitle));
         if (!d.private) {
             cardEl.appendChild(el('div', 'zvs-b', d.body || ''));
+        } else if (d.kind === 'routine' && window.ZoeRoutineCard) {
+            // The routine card: one current step with Done / Not now, "All done" at the end (js/touch-routine-card.js).
+            window.ZoeRoutineCard.render(cardEl, d);
         } else if (d.card_token && window.ZoeReviewCards) {
             // A review card (open loops, the day review): rows with Done / Remind / Keep / "That's me" buttons, drawn by
             // js/touch-review-cards.js inside THIS card, so it lives and dies with the session exactly like every other row.
