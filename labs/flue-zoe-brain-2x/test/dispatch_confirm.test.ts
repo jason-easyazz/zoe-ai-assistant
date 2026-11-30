@@ -124,6 +124,9 @@ test('200 with an unparseable body → NOT confirmed (fail closed)', async () =>
 // real timer (which this path cannot), and treats the canned line as NON-confirmation.
 
 const TIMER_UNCERTAIN = /can't reliably start a real timer/i;
+// A timer request that was SENT and answered without a confirmation may have started a timer: the one fixed UNKNOWN sentence
+// every write tool uses, which tells the model not to send it again (a second timer), never the "can't start one" line.
+const TIMER_UNKNOWN = /couldn't confirm whether that was saved by the timer service\. Do not try again/;
 
 test('set_timer: ok:true carrying ONLY the canned line → NOT confirmed, no fabricated success', async () => {
   await withFetch200({ intent: 'timer_create', ok: true, result: CANNED_TIMER }, async () => {
@@ -134,19 +137,21 @@ test('set_timer: ok:true carrying ONLY the canned line → NOT confirmed, no fab
   });
 });
 
-test('set_timer: 200 without ok → NOT confirmed', async () => {
+test('set_timer: 200 without ok → NOT confirmed, and the outcome is UNKNOWN (do not start a second one)', async () => {
   await withFetch200({ intent: 'timer_create', result: CANNED_TIMER }, async () => {
     const out = (await setTimer.run({ data: { minutes: 5, label: 'eggs' } })) as string;
     assert.doesNotMatch(out, /^Starting a /i);
-    assert.match(out, TIMER_UNCERTAIN);
+    assert.match(out, TIMER_UNKNOWN);
+    assert.doesNotMatch(out, TIMER_UNCERTAIN);
   });
 });
 
-test('set_timer: ok:false → NOT confirmed', async () => {
+test('set_timer: ok:false → NOT confirmed, and the outcome is UNKNOWN (do not start a second one)', async () => {
   await withFetch200({ intent: 'timer_create', ok: false, result: '' }, async () => {
     const out = (await setTimer.run({ data: { minutes: 3 } })) as string;
     assert.doesNotMatch(out, /^Starting a /i);
-    assert.match(out, TIMER_UNCERTAIN);
+    assert.match(out, TIMER_UNKNOWN);
+    assert.doesNotMatch(out, TIMER_UNCERTAIN);
   });
 });
 
@@ -154,7 +159,7 @@ test('set_timer: 200 with an unparseable body → NOT confirmed, and the outcome
   await withFetch200BadBody(async () => {
     const out = (await setTimer.run({ data: { minutes: 10 } })) as string;
     assert.doesNotMatch(out, /^Starting a /i);
-    assert.match(out, /couldn't confirm whether the timer was started\. Do not try again/);
+    assert.match(out, TIMER_UNKNOWN);
   });
 });
 
