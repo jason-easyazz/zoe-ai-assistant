@@ -24,7 +24,7 @@ timestamp: 2026-11-20T00:00:00Z
 
 There is no separate path for the time: it is read from the box's clock.
 
-**Entry points** (each calls `lookup_door.check(<class>)` as its first statement: the off-roster refusal, which records
+**Entry points** (each calls `lookup_door.acheck(<class>)` (awaited; `check` in worker-thread entries) as its first statement: the off-roster refusal, which records
 nothing): the six weather functions and the two weather tools; the two page tools; `zoe_agent._web_search_ddg`,
 `_web_research`, `_web_browse`; `browser_broker.search_web`, `fetch_page_text`; `research_evidence.fetch_web_fallback`,
 `fetch_web_fallback_results`. **The record** is `lookup_door.sent(<class>)` right after the line in each sender that sent the
@@ -42,10 +42,17 @@ new sender anywhere fails until it is listed, and a listed lookup must record af
   per request, however many fetches a search fans out into.
 * **Who** is the request's or turn's caller (`kernel_door.acting`). Nobody noted = automatic: the wall panel's weather card
   (its routes are not signed in), a background refresh. Not recorded.
-* **One refusal:** a caller zoe-data KNOWS is off the kernel's roster is refused before anything is sent (it would leave the
-  box in their name). Decided from the roster already in memory, with no kernel call. The same refusal asks for the
-  roster to be rewritten from the accounts (the helper the asked-first areas use), so a member whose account is newer than
-  the roster is refused ONE lookup and is known from the next; the check never waits, so it cannot wait for the rewrite.
+* **One refusal:** a caller the kernel's roster does not name is refused before anything is sent (it would leave the box in
+  their name), with no kernel call. A caller the roster AS LAST READ does not name first has the roster rewritten from the
+  accounts (`os_shadow.roster_after_miss`, built on the helper the asked-first areas use, with its rate limits: one rewrite
+  per id per `ROSTER_MISS_S`, never sooner than `ROSTER_SYNC_MIN_S` after the last, one at a time) and is judged on the
+  roster after that, in the same call: a member whose account is newer than the roster is allowed their FIRST lookup, and a
+  stranger is refused `unknown_person` every time, costing at most one rewrite per window. The wait is bounded to
+  `ROSTER_WAIT_SHARE` of the lookups ask budget and only an id off the roster ever waits. Entry points on the event loop
+  `await lookup_door.acheck(<class>)`; the worker-thread entries (`research_evidence`, so the brain's web search too) call
+  `lookup_door.check`, which hands the rewrite to the service's loop (noted by `kernel_door.note_actor` while the door is
+  on) and waits for it the same bounded way. The messages door asks the kernel through `os_shadow._ask`, which waits for the
+  same rewrite, so a new member's first send is decided the same way.
 * **Finding: there is no child rule for the web today.** No safe-search setting, no per-child block, in any sender. So a
   child's lookup is recorded like anyone's and is not asked first. If a rule is wanted it must be built in zoe-data first.
 
@@ -117,6 +124,7 @@ person. Never the words, a phone number, a chat id or an address.
   before the next one), so a fallback branch cannot send unrecorded behind the first branch's record.
 * `GET /api/weather/current` and `/forecast` note their signed-in caller (as the place search does): a member's weather
   read through them is that member's lookup, refused off the roster and recorded. The wall panel's card is still automatic.
-* The brain's `web_search` tool (`POST /api/system/web-search`) sends the turn's member when it knows one, and the endpoint
-  notes them before the thread hop. A call with no member (the tool could not tell whose turn it is) is automatic, as
+* The brain's `web_search` tool (`POST /api/system/web-search`) sends the turn's member whenever it knows one, with no flag
+  read in the brain sidecar (`ZOE_OS_LOOKUPS` is zoe-data's flag alone; with it off zoe-data treats the request exactly as
+  one without a member), and the endpoint notes them before the thread hop. A call with no member (the tool could not tell whose turn it is) is automatic, as
   before. A refusal there reaches the tool as a 403, which it says as "couldn't reach web search" (not the door's sentence).

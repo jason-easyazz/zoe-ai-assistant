@@ -1840,7 +1840,7 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
     # === WEATHER TOOLS (Open-Meteo — free, no API key) ===
     elif name == "weather_current":
         try:
-            lookup_door.check(lookup_door.WEATHER)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+            await lookup_door.acheck(lookup_door.WEATHER)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
         except kernel_door.Refused as exc:
             return {"error": exc.line(), "status": "refused"}
         # WMO weather code → human-readable description
@@ -1894,7 +1894,7 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
 
     elif name == "weather_forecast":
         try:
-            lookup_door.check(lookup_door.WEATHER)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+            await lookup_door.acheck(lookup_door.WEATHER)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
         except kernel_door.Refused as exc:
             return {"error": exc.line(), "status": "refused"}
         _WMO = {0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
@@ -2726,7 +2726,7 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
 
     elif name == "cloakbrowser_fetch":
         try:
-            lookup_door.check(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+            await lookup_door.acheck(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
         except kernel_door.Refused as exc:
             return {"ok": False, "error": exc.line(), "status": "refused"}
         url = str(args.get("url") or "").strip()
@@ -2772,7 +2772,7 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
 
     elif name == "cloakbrowser_screenshot":
         try:
-            lookup_door.check(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+            await lookup_door.acheck(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
         except kernel_door.Refused as exc:
             return {"ok": False, "error": exc.line(), "status": "refused"}
         url = str(args.get("url") or "").strip()

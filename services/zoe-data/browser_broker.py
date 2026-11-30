@@ -763,7 +763,7 @@ async def fetch_page_text(
     Never raises for an ordinary failure — returns ``{"ok": False, "error": ...}``
     so a caller enriching a search packet degrades instead of exploding.
     """
-    lookup_door.check(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+    await lookup_door.acheck(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
     import importlib.util
 
     if importlib.util.find_spec("cloakbrowser") is None:
@@ -843,7 +843,7 @@ async def execute_text_extraction(
     text_limit: int = 20_000,
 ) -> dict[str, Any]:
     """Run text extraction through the broker's normal plan/execute pipeline."""
-    lookup_door.check(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+    await lookup_door.acheck(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
     plan = broker.plan_action(
         action="extract_text",
         params={"url": url, "text_limit": text_limit},
@@ -868,7 +868,7 @@ def build_cloak_executor() -> BrowserExecutor | None:
         return None
 
     async def _execute(plan: BrowserActionPlan) -> dict[str, Any]:
-        lookup_door.check(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+        await lookup_door.acheck(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
         try:
             from cloakbrowser import launch_context_async  # type: ignore[import]
             action_log: list[dict] = []
@@ -1015,7 +1015,7 @@ async def search_web(
     domain}``; non-http(s) targets never appear. ``ok`` is True only for
     ``results``. Never raises.
     """
-    lookup_door.check(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+    await lookup_door.acheck(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
     import asyncio
     import logging
 

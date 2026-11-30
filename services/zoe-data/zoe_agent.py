@@ -2089,7 +2089,7 @@ async def _web_research(query: str, user_id: str = "") -> str:
     6. Return extracted text so the LLM can synthesise the final answer
     """
     try:
-        lookup_door.check(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+        await lookup_door.acheck(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
     except kernel_door.Refused as exc:      # a caller the kernel does not know: nothing leaves the box in their name
         return exc.line()
     try:
@@ -2722,7 +2722,7 @@ async def _web_browse(url: str, user_id: str = "", timeout_ms: int = 25000) -> s
     (SSRF into Zoe's own services or the house network).
     """
     try:
-        lookup_door.check(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+        await lookup_door.acheck(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
     except kernel_door.Refused as exc:      # a caller the kernel does not know: nothing leaves the box in their name
         return exc.line()
     import importlib.util as _ilu
@@ -2803,7 +2803,7 @@ async def _web_search_ddg(query: str, user_id: str = "") -> str:
     requiring multiple site visits, use _web_research (backing deep_web_research).
     """
     try:
-        lookup_door.check(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+        await lookup_door.acheck(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
     except kernel_door.Refused as exc:      # a caller the kernel does not know: nothing leaves the box in their name
         return exc.line()
     import asyncio as _asyncio

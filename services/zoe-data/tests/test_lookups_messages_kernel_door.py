@@ -441,7 +441,7 @@ def test_every_lookup_entry_point_checks_before_anything_leaves():
     broker = ast.parse((SVC / "browser_broker.py").read_text("utf-8"))
     (build,) = [n for n in broker.body if isinstance(n, ast.FunctionDef) and n.name == "build_cloak_executor"]
     (execute,) = [n for n in ast.walk(build) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_execute"]
-    assert ast.unparse(execute.body[0]) == "lookup_door.check(lookup_door.WEB_FETCH)"
+    assert ast.unparse(execute.body[0]) == "await lookup_door.acheck(lookup_door.WEB_FETCH)"
     for rel, wanted in ENTRIES.items():
         tree = ast.parse((SVC / rel).read_text("utf-8"))
         for fn in tree.body:
@@ -450,7 +450,10 @@ def test_every_lookup_entry_point_checks_before_anything_leaves():
                 if (rel, fn.name) in NOTES_ITS_CALLER:      # a route nothing upstream notes the caller of: noted first, then checked
                     assert ast.unparse(body[0]) == "panel_principal._note_actor(user)", (rel, fn.name)
                     body = body[1:]
-                assert f"lookup_door.check(lookup_door.{wanted[fn.name]})" in ast.unparse(body[0]), (rel, fn.name)
+                # an entry on the event loop awaits ``acheck`` (the roster rewrite it may need is awaited, bounded); a worker-thread
+                # entry (``research_evidence``) cannot await and calls the sync ``check``
+                call = "await lookup_door.acheck" if isinstance(fn, ast.AsyncFunctionDef) else "lookup_door.check"
+                assert f"{call}(lookup_door.{wanted[fn.name]})" in ast.unparse(body[0]), (rel, fn.name)
                 wanted = {k: v for k, v in wanted.items() if k != fn.name}
         assert not wanted, (rel, wanted)
 
@@ -499,7 +502,8 @@ def test_every_outbound_sender_in_zoe_data_is_listed_and_every_lookup_records_af
     assert len(lookups) == 4, lookups
     assert not [r for r in _unrecorded(every_request, [line for line, _ in tool]) if r in lookups]
     tools = (SVC / "mcp_server.py").read_text("utf-8")
-    assert tools.count("lookup_door.check(lookup_door.WEATHER)") == 2 and tools.count("lookup_door.check(lookup_door.WEB_FETCH)") == 2
+    assert tools.count("await lookup_door.acheck(lookup_door.WEATHER)") == 2 and tools.count("await lookup_door.acheck(lookup_door.WEB_FETCH)") == 2
+    assert "lookup_door.check(" not in tools
     assert tools.count("api.open-meteo.com") == 2
     every = {k for k in counts} | {k for k in sent}
     assert {k for k in sent} <= {k for k, (_, w) in SENDERS.items() if w in kinds or k == ("mcp_server.py", "_execute_tool")}, every
@@ -742,11 +746,11 @@ def _noting(monkeypatch) -> list:
     """Every lookup check records who is acting at that moment and refuses (so nothing is sent and no kernel is needed)."""
     seen: list = []
 
-    def check(kind):
+    async def acheck(kind):
         seen.append((kernel_door.acting() or (None,))[0])
         raise lookup_door.LookupRefused("unknown_person")
 
-    monkeypatch.setattr(lookup_door, "check", check)
+    monkeypatch.setattr(lookup_door, "acheck", acheck)
     return seen
 
 
@@ -776,7 +780,11 @@ async def test_each_tool_call_in_one_task_acts_for_its_own_caller_and_leaves_nob
     await mcp_server._execute_tool(None, "weather_current", {"_user_id": ANN})          # no context: the turn's member stands
     assert seen[-1] == KID and kernel_door.acting()[0] == KID
     kernel_door._ACTOR.set(None)
-    monkeypatch.setattr(lookup_door, "check", lambda kind: (_ for _ in ()).throw(RuntimeError("womble")))
+
+    async def womble(kind):
+        raise RuntimeError("womble")
+
+    monkeypatch.setattr(lookup_door, "acheck", womble)
     with pytest.raises(RuntimeError):
         await mcp_server._execute_tool(None, "weather_current", {}, {"user_id": ANN, "source": "transport"})
     assert kernel_door.acting() is None
@@ -872,8 +880,9 @@ def test_a_member_the_roster_does_not_name_yet_has_it_rewritten_by_their_first_l
     """REAL (found by the switch-on rehearsal): the lookups door refused a caller the roster in memory does not name and
     never asked for the roster to be rewritten from the accounts, so a member whose account was made after zoe-data read
     its roster was refused every lookup until a restart (or until they used another area). The refusal now also asks for
-    the rewrite, with the helper every asked-first area uses; once the roster names them they are not refused. ``check``
-    never waits, so that first lookup is still refused. Control run: with the ``_roster_wanted`` call dropped from
+    the rewrite, with the helper every asked-first area uses; once the roster names them they are not refused. (The sync
+    ``check`` on the loop's own thread cannot wait, so there the first lookup is still refused; the entry points on the loop
+    and on worker threads wait, see the ``grown`` tests below.) Control run: with the ``_roster_wanted`` call dropped from
     ``lookup_door.check`` nothing asks for a rewrite and the first assertion fails."""
     wanted: list = []
     os_shadow.roster()
@@ -911,21 +920,195 @@ async def test_an_intercom_send_that_could_not_be_queued_is_reported_failed(door
     assert [r["outcome"] for r in door.ops("door_report")] == ["failed"]
 
 
-def test_brain_web_search_body_carries_user_id_only_with_the_door_on():
-    """The Flue web_search tool must send ``user_id`` only when ZOE_OS_LOOKUPS=kernel, so the flag-off request body equals main's.
+def test_brain_web_search_tool_reads_no_lookups_flag_and_sends_the_member_whenever_one_is_known():
+    """ZOE_OS_LOOKUPS is zoe-data's flag alone (the documented switch-on sets it for zoe-data only), so the Flue sidecar's
+    ``web_search`` tool must not read it: it sends ``user_id`` whenever a member is known, and zoe-data ignores it with the
+    flag off (``test_with_the_flag_off_a_brain_search_carrying_a_member_is_exactly_one_without``).
 
-    Source pin (the TS behaviour test is labs/flue-zoe-brain-2x/test/web_search_tool.test.ts). Negative control: drop the
-    ``lookupsDoorOn() &&`` conjunct from the body expression and the first assertion fails; the control asserts the pin
-    rejects an unconditional spelling.
+    Source pin (the TS behaviour test is labs/flue-zoe-brain-2x/test/web_search_tool.test.ts). Control run: with the old
+    ``lookupsDoorOn() &&`` conjunct put back in front of ``actingUserId(signal)`` the pin fails.
     """
     src = (Path(__file__).resolve().parents[3] / "labs/flue-zoe-brain-2x/src/tools/zoe-tools.ts").read_text()
+    assert "process.env.ZOE_OS_LOOKUPS" not in src and "lookupsDoorOn" not in src
     body = src[src.index("/api/system/web-search"):]
     body = body[: body.index("signal: fetchSignal")]
+    assert "actingUserId(signal)\n            ? { query, max_results: 5, user_id: actingUserId(signal) }\n            : { query, max_results: 5 }" in body
 
-    def gated(text: str) -> bool:
-        i = text.find("user_id:")
-        return i != -1 and "lookupsDoorOn()" in text[:i] and "{ query, max_results: 5 }" in text[i:]
 
-    assert gated(body)
-    assert "=== 'kernel'" in src[src.index("function lookupsDoorOn"):][:200]
-    assert not gated(body.replace("lookupsDoorOn() && ", ""))  # control: the ungated spelling is rejected
+# ---- a member added AFTER the service read its roster: their FIRST lookup is allowed -----------------------------------------------
+NEW = "member-new"          # an account made while zoe-data was running (invented id)
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.at = time.monotonic()
+
+    def __call__(self) -> float:
+        return self.at
+
+
+@pytest.fixture
+def grown(door, monkeypatch):
+    """The ``door`` house, where the service has READ its roster (``people.json``: Ann, the adult, the linked member) and the
+    accounts, which a rewrite reads, ALSO name ``NEW`` (made since). The rewrite's clock is ours, to step past its rate limits."""
+    import db_compat
+    import db_pool
+    import test_os_shadow_account_roster as accounts_fake
+
+    async def noop():
+        return None
+
+    monkeypatch.setattr(accounts_fake, "ACCOUNTS", {ANN: ("user", None), ADULT: ("admin", None), LINKED: ("user", None), NEW: ("user", None)})
+    monkeypatch.setattr(accounts_fake, "MIRROR", [ANN, ADULT, LINKED, NEW])
+    monkeypatch.setattr(db_compat, "get_compat_db", accounts_fake._DB)
+    monkeypatch.setattr(db_pool, "init_pool", noop)
+    monkeypatch.setattr(db_pool, "close_pool", noop)
+    clock = _Clock()
+    monkeypatch.setattr(os_shadow, "_mono", clock)
+    os_shadow.roster()
+    assert NEW not in os_shadow._roster_seen() and ANN in os_shadow._roster_seen()
+    return clock
+
+
+def _acts(caplog) -> list:
+    return [r.getMessage() for r in caplog.records if "ZOE_OS_ACT area=lookups" in r.getMessage()]
+
+
+@pytest.mark.asyncio
+async def test_a_member_added_after_the_roster_was_read_is_allowed_their_first_lookup(door, grown, caplog):
+    """The member's FIRST weather lookup is allowed: ``acheck`` has the roster rewritten from the accounts (the same helper an
+    ask uses), waits for it inside the ask budget and judges on the roster after. Exactly ONE rewrite happened, begun by this
+    lookup and nothing else (no other area's door was used); the kernel is then told as for any member and the log line is
+    the normal ``recorded`` one. Control run: with ``acheck`` using the roster as seen (no ``roster_after_miss``) the first
+    lookup is refused ``unknown_person``."""
+    kernel_door.note_actor(NEW)
+    with caplog.at_level(logging.INFO, logger="os_shadow"):
+        await lookup_door.acheck(lookup_door.WEATHER)                                   # not refused
+        assert os_shadow.roster_counters() == {"written": 1} and NEW in os_shadow._roster_seen()
+        lookup_door.sent(lookup_door.WEATHER)
+        (ask,) = await asyncio.to_thread(_asks, door, 1)
+        await asyncio.sleep(0.2)
+    assert (ask["area"], ask["verb"], ask["person"]) == ("lookups", "lookup.weather", NEW)
+    (line,) = _acts(caplog)
+    assert line.startswith("ZOE_OS_ACT area=lookups verb=lookup.weather decision=recorded") and NEW not in line
+    kernel_door.note_actor(NEW)
+    await lookup_door.acheck(lookup_door.WEB_SEARCH)                                    # known now: nothing more is rewritten
+    assert os_shadow.roster_counters() == {"written": 1}
+
+
+@pytest.mark.asyncio
+async def test_a_new_members_first_lookup_from_a_worker_thread_is_allowed_with_the_real_refresh(door, grown):
+    """The brain's web-search endpoint runs the lookup through ``asyncio.to_thread``, where ``_roster_wanted`` cannot start a
+    task (no running loop): the rewrite is handed to the service's loop (noted by ``note_actor``) and the thread waits for it,
+    bounded. REAL ``asyncio.to_thread``, REAL ``_roster_wanted``, nothing stood in. Control run: with the hand-over off
+    (``roster_after_miss_threadsafe`` taking its no-loop branch) the lookup is refused ``unknown_person`` and no rewrite is
+    made, which is what the code did before."""
+    kernel_door.note_actor(NEW)
+    await asyncio.to_thread(lookup_door.check, lookup_door.WEB_SEARCH)                  # not refused
+    assert os_shadow.roster_counters() == {"written": 1} and NEW in os_shadow._roster_seen()
+
+
+@pytest.mark.asyncio
+async def test_a_caller_with_no_account_is_refused_every_time_and_causes_one_rewrite_per_window(door, grown):
+    """A stranger is refused ``unknown_person`` however often they ask, on the loop and from a worker thread. The rewrite is
+    the ask path's own and so bounded as it is: ONE rewrite for this id per ``ROSTER_MISS_S``, never sooner than
+    ``ROSTER_SYNC_MIN_S`` after the last for any id. Asserted: 30 lookups by one stranger = 1 rewrite; five other strangers
+    inside the floor = still 1; past the floor, the first stranger again = still 1; past ``ROSTER_MISS_S`` = 2. Control run: with
+    the two limits removed from ``_roster_wanted`` (the ``if not fresh and not overdue`` and the ``ROSTER_SYNC_MIN_S`` return)
+    30 lookups make 30 rewrites."""
+    for _ in range(30):
+        kernel_door.note_actor(STRANGER)
+        with pytest.raises(lookup_door.LookupRefused) as exc:
+            await lookup_door.acheck(lookup_door.WEATHER)
+        assert exc.value.reason == "unknown_person"
+    for _ in range(2):
+        with pytest.raises(lookup_door.LookupRefused):
+            await asyncio.to_thread(lookup_door.check, lookup_door.WEB_SEARCH)
+    assert sum(os_shadow.roster_counters().values()) == 1
+    for n in range(5):
+        kernel_door.note_actor(f"member-q{n}")
+        with pytest.raises(lookup_door.LookupRefused):
+            await lookup_door.acheck(lookup_door.WEATHER)
+    assert sum(os_shadow.roster_counters().values()) == 1
+    grown.at += os_shadow.ROSTER_SYNC_MIN_S + 1
+    kernel_door.note_actor(STRANGER)
+    with pytest.raises(lookup_door.LookupRefused):
+        await lookup_door.acheck(lookup_door.WEATHER)
+    assert sum(os_shadow.roster_counters().values()) == 1
+    grown.at += os_shadow.ROSTER_MISS_S
+    with pytest.raises(lookup_door.LookupRefused):
+        await lookup_door.acheck(lookup_door.WEATHER)
+    assert sum(os_shadow.roster_counters().values()) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_new_members_first_message_is_asked_after_the_same_rewrite(door, grown):
+    """The messages door (the only other door that gates on the roster) asks the kernel through ``os_shadow._ask``, which
+    already has the roster rewritten and waited for inside the ask: a member added since gets their FIRST send decided with one
+    rewrite and no other door used. (Pinned so the two doors cannot drift apart.) Control run: with the ``_roster_wanted`` call
+    dropped from ``_ask`` no rewrite is begun and the assertion on the counter fails."""
+    stamps = message_door.stamps_now()
+    asked = await message_door.ask(message_door.PANEL, NEW, stamps_at=stamps)
+    assert asked.decision == "allow" and os_shadow.roster_counters() == {"written": 1} and NEW in os_shadow._roster_seen()
+
+
+@pytest.mark.asyncio
+async def test_with_the_lookups_flag_off_a_lookup_begins_no_rewrite_and_notes_no_loop(door, grown, monkeypatch):
+    """Flag off (``off`` / unset / ``shadow``): ``check`` and ``acheck`` answer after the flag read: no rewrite is begun, the
+    service's loop is not noted, nothing is imported or called. Control run: with the flag read dropped from ``acheck`` the
+    stand-ins below raise."""
+    def never(*a, **k):
+        raise AssertionError("the roster was looked at")
+
+    for value in ("off", "shadow", None):
+        monkeypatch.delenv("ZOE_OS_LOOKUPS") if value is None else monkeypatch.setenv("ZOE_OS_LOOKUPS", value)
+        with monkeypatch.context() as stood:
+            for name in ("_roster_wanted", "roster_after_miss", "roster_after_miss_threadsafe", "_note_loop"):
+                stood.setattr(os_shadow, name, never)
+            kernel_door.note_actor(NEW)
+            await lookup_door.acheck(lookup_door.WEATHER)
+            await asyncio.to_thread(lookup_door.check, lookup_door.WEB_SEARCH)
+    assert os_shadow.roster_counters() == {} and os_shadow._roster_task is None and os_shadow._loop is None
+
+
+@pytest.mark.asyncio
+async def test_a_brain_web_search_for_a_new_member_is_recorded_and_for_an_off_roster_id_is_refused(door, grown, monkeypatch):
+    """The endpoint the brain's ``web_search`` tool calls, flag ON, with the ``user_id`` the sidecar now always sends: a member
+    added since the roster was read has their search go out and be recorded for them (one rewrite, the real
+    ``fetch_web_fallback`` on its ``to_thread`` hop); an id with no account is refused ``unknown_person`` and nothing is sent.
+    Control run: with the hand-over to the loop dropped (see the worker-thread test) the new member's search is refused."""
+    import research_evidence
+    from routers import system
+
+    trail: list = []
+    monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "1")
+    monkeypatch.setenv("ZOE_WEB_FALLBACK_PROVIDER", "duckduckgo")
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", _opener(trail))
+    await system.web_search(system._WebSearchBody(query="womble boots", user_id=NEW), None)
+    assert trail == [("sent", "search")] and os_shadow.roster_counters() == {"written": 1}
+    (ask,) = await asyncio.to_thread(_asks, door, 1)
+    assert (ask["area"], ask["verb"], ask["person"]) == ("lookups", "lookup.web_search", NEW)
+    with pytest.raises(lookup_door.LookupRefused):
+        await system.web_search(system._WebSearchBody(query="womble boots", user_id=STRANGER), None)
+    assert trail == [("sent", "search")] and len(door.ops("door_ask")) == 1
+
+
+@pytest.mark.asyncio
+async def test_with_the_flag_off_a_brain_search_carrying_a_member_is_exactly_one_without(door, grown, monkeypatch):
+    """ZOE_OS_LOOKUPS off: the endpoint answers the same for a request carrying ``user_id`` (even an id with no account) as for
+    one without, tells the kernel nothing and begins no rewrite. This is why the sidecar can send it unconditionally. Control run:
+    with the flag read dropped from ``lookup_door.check`` the stranger's request is refused."""
+    import research_evidence
+    from routers import system
+
+    trail: list = []
+    monkeypatch.setenv("ZOE_OS_LOOKUPS", "off")
+    monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "1")
+    monkeypatch.setenv("ZOE_WEB_FALLBACK_PROVIDER", "duckduckgo")
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", _opener(trail))
+    monkeypatch.setattr(os_shadow, "record_door", _never)
+    with_id = await system.web_search(system._WebSearchBody(query="womble boots", user_id=STRANGER), None)
+    kernel_door._ACTOR.set(None)
+    without = await system.web_search(system._WebSearchBody(query="womble boots"), None)
+    assert with_id == without and trail == [("sent", "search"), ("sent", "search")]
+    assert os_shadow.roster_counters() == {} and door.ops("door_ask") == []
