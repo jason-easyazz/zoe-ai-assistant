@@ -1205,6 +1205,10 @@ JOURNAL_DOOR_VERBS = ("journal.create", "journal.edit", "journal.delete")
 PEOPLE_FLAG = "ZOE_OS_PEOPLE"
 MEMORY_FLAG = "ZOE_OS_MEMORY"            # ``kernel`` = a member's change to a memory row asks first; a forget is told afterwards (memory_door.py)
 MEMORY_DOOR_VERBS = ("memory.remember", "memory.correct", "memory.approve", "memory.forget")
+LOOKUPS_FLAG = "ZOE_OS_LOOKUPS"          # ``kernel`` = a lookup that leaves the box is told to the kernel afterwards (lookup_door.py)
+LOOKUP_DOOR_VERBS = ("lookup.weather", "lookup.web_search", "lookup.web_fetch")
+MESSAGES_FLAG = "ZOE_OS_MESSAGES"        # ``kernel`` = a member asking Zoe to send something asks first (message_door.py)
+MESSAGE_DOOR_VERBS = ("send.panel", "send.telegram", "send.push", "send.external")
 PEOPLE_DOOR_VERBS = ("contact.create", "contact.edit", "contact.delete")
 #: The two ACTION areas (``labs/zoe-os/zoe_os/music_door.py`` / ``home_door.py``; the service doors are ``action_doors``, called
 #: by the one sender of each: ``music_service._ma_response``, ``home_control.send``). Nothing is stored for either. Ids and closed
@@ -1226,7 +1230,9 @@ AREAS = {"lists": _Area(LISTS_FLAG, LISTS_ASK_MS_FLAG, DOOR_VERBS, LIST_SHADOW_V
          "people": _Area(PEOPLE_FLAG, None, PEOPLE_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
          "music": _Area(MUSIC_FLAG, None, MUSIC_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
          "home": _Area(HOME_FLAG, None, HOME_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
-         "memory": _Area(MEMORY_FLAG, None, MEMORY_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True)}
+         "memory": _Area(MEMORY_FLAG, None, MEMORY_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
+         "lookups": _Area(LOOKUPS_FLAG, None, LOOKUP_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True),
+         "messages": _Area(MESSAGES_FLAG, None, MESSAGE_DOOR_VERBS, frozenset(), "door_ask", "door_report", "target", None, True)}
 ASK_DEADLINE_S = 0.150            # the whole KERNEL ask (door start-up and queue wait included), not the door's own list lookup in
 #                                  the database; past it the change proceeds ``not_checked`` (ZOE_OS_LISTS_ASK_MS)
 DOOR_QUEUE_MAX = 256
@@ -2235,12 +2241,15 @@ ROSTER_REFRESH_S = 900.0       # while list changes are being made the roster is
 #                                since (an account made for someone known only as a plain id) and a member removed arrive too
 ROSTER_WAIT_SHARE = 0.6        # how much of ONE ask's budget may be spent waiting for a rewrite that ask needs
 ROSTER_MISS_MAX = 256
+ROSTER_FORCE_MAX = 6           # the lookups door may force at most this many EXTRA rewrites (inside ROSTER_SYNC_MIN_S) ...
+ROSTER_FORCE_WINDOW_S = 60.0   # ... per this long, for everyone together; one per id per ROSTER_MISS_S (``_roster_force``)
 ROSTER_RESULTS = ("written", "same", "no_roster", "empty", "failed")
 _roster_task: Optional["asyncio.Task"] = None
 _roster_started = float("-inf")                      # monotonic: when the service last began a rewrite
 _roster_synced = time.monotonic()                    # ... and when one last ended well (the start counts: the first refresh is
 #                                                      ROSTER_REFRESH_S after it; a member the roster lacks does not wait for that)
 _roster_asked: dict = {}                             # member id -> when a rewrite was last begun because of them (memory only)
+_roster_forced: dict = {}                            # member id -> when a FORCED rewrite was last begun for them (``_roster_force``)
 _roster_counts: Counter = Counter()
 
 
@@ -2444,6 +2453,91 @@ def _roster_wanted(members: tuple) -> Optional["asyncio.Task"]:
     return _roster_task if fresh else None
 
 
+def _roster_force(member: str, now: float) -> Optional["asyncio.Task"]:
+    """On the event loop, memory only. ONE further rewrite for ``member`` although a rewrite began less than ``ROSTER_SYNC_MIN_S``
+    ago (or one that may have read the accounts before they existed has just ended): the lookups door's answer to a rate limit
+    that would otherwise refuse a REAL new member because someone else's rewrite ran a moment before. Bounded three ways: never
+    while one is running; one per id per ``ROSTER_MISS_S``; and at most ``ROSTER_FORCE_MAX`` for everyone per
+    ``ROSTER_FORCE_WINDOW_S`` (so a flood of unknown ids costs at most that many extra reads of the accounts, and then is refused
+    as before). A rewrite that does not name ``member`` is not counted (``_roster_sync``)."""
+    global _roster_task, _roster_started
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = _roster_task
+    if task is not None and not task.done() and task.get_loop() is loop:
+        return None
+    for old in [m for m, at in _roster_forced.items() if now - at >= ROSTER_MISS_S]:
+        del _roster_forced[old]
+    if member in _roster_forced or len(_roster_forced) >= ROSTER_MISS_MAX:
+        return None
+    if sum(1 for at in _roster_forced.values() if now - at < ROSTER_FORCE_WINDOW_S) >= ROSTER_FORCE_MAX:
+        return None
+    _roster_forced[member] = now
+    _roster_started = now
+    _roster_task = loop.create_task(_roster_sync(force_for=member))
+    return _roster_task
+
+
+async def roster_after_miss(member: str, area: str, *, until: Optional[float] = None) -> Optional[frozenset]:
+    """For a door that REFUSES on the roster but never asks the kernel (the lookups door): on the event loop, ``member`` is not on
+    the roster as last read, so have it rewritten from the accounts (``_roster_wanted``: the same limits as an ask, one id at
+    most every ``ROSTER_MISS_S``, never sooner than ``ROSTER_SYNC_MIN_S`` after the last, one at a time) and wait for that
+    rewrite for at most ``ROSTER_WAIT_SHARE`` of the area's ask budget (ONE budget for everything below), then return the roster
+    as seen NOW (None = never read). A rewrite that began BEFORE this miss (one in flight, or one the rate limit would have
+    let stand in the way) may have read the accounts before ``member`` existed, so if ``member`` is still missing after it, ONE
+    more is begun for them (``_roster_force``, bounded). A rewrite that began after the miss is judged as it is. A rewrite that
+    is not due, fails or is slow leaves the roster as it was: the caller decides on that."""
+    t_miss = _mono()
+    if until is None:
+        until = time.monotonic() + ask_deadline_s(area) * ROSTER_WAIT_SHARE
+
+    async def settle(task) -> None:
+        with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=max(0.001, until - time.monotonic()))
+
+    with contextlib.suppress(Exception):         # never more than the caller's own decision on the roster as seen
+        before = _roster_task
+        syncing = _roster_wanted((member,))
+        began_after_miss = _roster_task is not before
+        if syncing is not None:
+            await settle(syncing)
+        seen = _roster_seen()
+        if seen is not None and member not in seen and not began_after_miss:
+            forced = _roster_force(member, t_miss)
+            if forced is not None:
+                await settle(forced)
+    return _roster_seen()
+
+
+def roster_after_miss_threadsafe(member: str, area: str) -> Optional[frozenset]:
+    """``roster_after_miss`` for a caller on a WORKER THREAD (a lookup run through ``asyncio.to_thread``, which has no event
+    loop of its own: ``_roster_wanted`` cannot start a task there). The service's loop (``_loop``, noted by ``kernel_door.note_actor``
+    while the lookups door is on) runs the rewrite; this thread waits for it for at most the same share of the area's ask budget
+    (ONE budget, started on this thread and handed over as ``until``, so a delayed loop cannot stretch it), then returns the roster as seen NOW. On the loop's own thread it must not wait (it
+    would block the loop that runs the rewrite): it only begins one. With no running loop to hand to, the roster is unchanged."""
+    try:
+        asyncio.get_running_loop()
+        on_loop = True
+    except RuntimeError:
+        on_loop = False
+    loop = _loop
+    if not on_loop and loop is not None and loop.is_running() and not loop.is_closed():
+        until = time.monotonic() + ask_deadline_s(area) * ROSTER_WAIT_SHARE      # ONE budget, started HERE: the hand-over to the
+        fut = None                                                               # loop and the rewrite both come out of it
+        try:
+            fut = asyncio.run_coroutine_threadsafe(roster_after_miss(member, area, until=until), loop)
+            return fut.result(timeout=max(0.001, until - time.monotonic()))
+        except Exception:  # noqa: BLE001 - slow, failed or loop gone: the roster as it is
+            if fut is not None:
+                fut.cancel()
+            return _roster_seen()
+    with contextlib.suppress(Exception):
+        _roster_wanted((member,))      # (on the loop this begins a rewrite without waiting; on a thread with no loop it is a no-op)
+    return _roster_seen()
+
+
 def _roster_home() -> Optional[Path]:
     """The state directory, only when a roster is ALREADY there (the owner installed the kernel). The service never makes the
     directory or the first roster: with neither there is no kernel to keep current."""
@@ -2467,9 +2561,11 @@ def _roster_store(directory: Path, entries: list) -> str:
     return "same" if same else "written"
 
 
-async def _roster_sync() -> str:
+async def _roster_sync(force_for: Optional[str] = None) -> str:
     """The service's rewrite, a task of its own: never awaited by a list change beyond that change's ask budget. The database
-    is read through the service's OPEN pool (one borrowed connection, returned); every file touch is in a thread."""
+    is read through the service's OPEN pool (one borrowed connection, returned); every file touch is in a thread.
+    ``force_for``: a rewrite begun for ONE id the lookups door could not place (``_roster_force``); when it changed nothing and
+    still does not name that id it ends ``unnamed`` and is not counted (a stranger's id costs a read, never a roster event)."""
     global _roster_synced
     ended = "failed"
     try:
@@ -2483,11 +2579,13 @@ async def _roster_sync() -> str:
             async with get_compat_db() as db:
                 entries = await _roster_entries(db, demo)
             ended = await asyncio.to_thread(_roster_store, directory, entries)
+            if force_for is not None and ended == "same" and force_for not in _roster_ids(entries):
+                ended = "unnamed"
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - a rewrite that fails changes nothing; the next one due tries again
         logger.debug("ZOE_OS_ROSTER error=%s", type(exc).__name__)
-    if ended in ("written", "same"):
+    if ended in ("written", "same", "unnamed"):
         _roster_synced = _mono()
     elif ended == "failed":
         _roster_asked.clear()         # whoever asked may ask again (still never sooner than ROSTER_SYNC_MIN_S)
@@ -2581,6 +2679,7 @@ def _reset_for_tests() -> None:
     _door_down_logged = False
     _roster_task, _roster_started, _roster_synced = None, float("-inf"), time.monotonic()
     _roster_asked.clear()
+    _roster_forced.clear()
     with _lock:
         _roster_counts.clear()
     if _door_worker is not None and _door_worker.is_alive():

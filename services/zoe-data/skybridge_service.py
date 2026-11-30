@@ -3617,7 +3617,10 @@ async def _resolve_with_db(intent: SkybridgeIntent, user_id: str, db: Any, *, co
                     "spoken_summary": line, "cards": [_status_card("I can't change that event", line)], "actions": []}
         return await _resolve_calendar(intent, user_id, db)
     if intent.domain == "weather":
-        return await _resolve_weather(intent, user_id, db)
+        try:
+            return await _resolve_weather(intent, user_id, db)
+        except kernel_door.Refused as exc:      # the Zoe OS kernel refused (ZOE_OS_LOOKUPS=kernel): final, nothing was sent
+            return _action_refused("weather", intent, exc.line(), "I can't check the weather")
     if intent.domain == "lists":
         try:
             if intent.action == "add_item":
