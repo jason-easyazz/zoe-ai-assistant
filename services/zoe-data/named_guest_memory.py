@@ -18,7 +18,7 @@ import logging
 import uuid
 from typing import Iterable, Optional
 
-from named_guests import CHANNEL, Guest, _safe, mode
+from named_guests import CHANNEL, Guest, _safe, default_expiry, expiry_on, is_expired, mode
 from typed_env import flag
 
 logger = logging.getLogger(__name__)
@@ -131,8 +131,9 @@ async def list_for(owner_user_id: str, *, admin: bool = False) -> list[dict]:
     """The named guests an owner can see (their own; an admin sees the household's). Never an embedding."""
     from db_compat import get_compat_db
 
-    sql = ("SELECT v.people_id, p.name, v.owner_user_id, v.created_at FROM learned_voiceprints v JOIN people p ON p.id = v.people_id "
-           "WHERE v.channel = ? AND (p.deleted = 0 OR p.deleted IS NULL)")
+    dated = expiry_on()
+    sql = ("SELECT v.people_id, p.name, v.owner_user_id, v.created_at" + (", v.guest_expires_at" if dated else "")
+           + " FROM learned_voiceprints v JOIN people p ON p.id = v.people_id WHERE v.channel = ? AND (p.deleted = 0 OR p.deleted IS NULL)")
     params: tuple = (CHANNEL,)
     if not admin:
         sql += " AND v.owner_user_id = ?"
@@ -140,7 +141,44 @@ async def list_for(owner_user_id: str, *, admin: bool = False) -> list[dict]:
     async with get_compat_db() as db:
         async with db.execute(sql + " ORDER BY p.name", params) as cur:
             rows = await cur.fetchall()
-    return [dict(guest_id=r[0], name=r[1], owner_user_id=r[2], enrolled_at=r[3]) for r in rows]
+    if not dated:
+        return [dict(guest_id=r[0], name=r[1], owner_user_id=r[2], enrolled_at=r[3]) for r in rows]
+    return [dict(guest_id=r[0], name=r[1], owner_user_id=r[2], enrolled_at=r[3], **expiry_view(r[1], r[4])) for r in rows]
+
+
+def expiry_view(name: str, expires_at) -> dict:
+    """``expires_at`` (None = forever), ``expired`` and, once expired, the ONE line an adult is shown where guests are listed."""
+    out = dict(expires_at=expires_at, expired=is_expired(expires_at))
+    if out["expired"]:
+        out["prompt"] = (f"Zoe stopped recognising {_safe(name, 40)}'s voice on {str(expires_at)[:10]}: renew it, keep it forever, "
+                         f"or remove it.")
+    return out
+
+
+class ExpiryError(Exception):
+    def __init__(self, message: str, status: int = 400):
+        super().__init__(message)
+        self.status = status
+
+
+async def set_expiry(owner_user_id: str, person_id: str, keep: str) -> dict:
+    """An ADULT's answer to the prompt (the caller has checked that): ``renew`` = ``EXPIRY_DAYS`` from now, ``forever`` = NULL (the
+    only way a new guest becomes forever). Every panel print of that guest in this member's layer. Raises ``ExpiryError``."""
+    if not expiry_on() or mode() == "off":
+        raise ExpiryError("guest expiry is off", 404)
+    if keep not in ("renew", "forever"):
+        raise ExpiryError("keep is renew or forever")
+    until = None if keep == "forever" else default_expiry()
+    from db_compat import get_compat_db
+
+    async with get_compat_db() as db:
+        cur = await db.execute("UPDATE learned_voiceprints SET guest_expires_at = ? WHERE owner_user_id = ? AND people_id = ? "
+                               "AND channel = ?", (until, owner_user_id, person_id, CHANNEL))
+        await db.commit()
+    if not int(getattr(cur, "rowcount", 0) or 0):
+        raise ExpiryError("no such guest", 404)
+    logger.info("NAMED_GUEST expiry_set keep=%s", keep)
+    return dict(ok=True, guest_id=person_id, expires_at=until)
 
 
 async def erase(owner_user_id: str, person_id: str) -> bool:

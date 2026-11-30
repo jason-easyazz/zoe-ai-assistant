@@ -269,11 +269,17 @@ async def _name_cluster(db, cluster_id: str, name: str, *, owner: Optional[str])
     if by_member:   # a member's naming is their own word; an answered ask is the guest's own introduction (the people row only)
         await cs.add_field(db, owner, pid, kind="name", value=name, provenance="entered_by_member", provenance_ref="named_guest_learned")
     now = cs.now_iso()
-    await db.execute(
-        "INSERT INTO learned_voiceprints (id, owner_user_id, people_id, model_id, channel, embedding, n_segments, n_recordings, status, "
-        "learning_enabled, created_at, updated_at, last_confirmed_at, expires_at) VALUES (?, ?, ?, ?, 'panel', ?, ?, 0, 'confirmed', 1, "
-        "?, ?, ?, ?)", (str(uuid.uuid4()), owner, pid, rows[0][1], bytes(rows[0][0]), int(rows[0][2]), now, now, now,
-                        omi_voices.KEEP_UNTIL_FORGOTTEN))
+    values = (str(uuid.uuid4()), owner, pid, rows[0][1], bytes(rows[0][0]), int(rows[0][2]), now, now, now, omi_voices.KEEP_UNTIL_FORGOTTEN)
+    if ng.expiry_on():      # a new guest is dated (EXPIRY_DAYS, sliding on each recognised visit); forever is an adult's choice
+        await db.execute(
+            "INSERT INTO learned_voiceprints (id, owner_user_id, people_id, model_id, channel, embedding, n_segments, n_recordings, status, "
+            "learning_enabled, created_at, updated_at, last_confirmed_at, expires_at, guest_expires_at) VALUES (?, ?, ?, ?, 'panel', ?, ?, "
+            "0, 'confirmed', 1, ?, ?, ?, ?, ?)", values + (ng.default_expiry(),))
+    else:
+        await db.execute(
+            "INSERT INTO learned_voiceprints (id, owner_user_id, people_id, model_id, channel, embedding, n_segments, n_recordings, status, "
+            "learning_enabled, created_at, updated_at, last_confirmed_at, expires_at) VALUES (?, ?, ?, ?, 'panel', ?, ?, 0, 'confirmed', 1, "
+            "?, ?, ?, ?)", values)
     # The named voice AND every other unknown voice near it go: one person can form two clusters, and a leftover copy of their
     # embeddings must not outlive them as an "unknown" (or recreate them after a forget). Review #2343.
     centre = _unit(_vec(rows[0][0]))
