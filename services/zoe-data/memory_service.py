@@ -3416,9 +3416,10 @@ class MemoryService:
                 f"decision must be approve|reject|archive|edit, got {decision!r}"
             )
         # The contacts door's stamps (only an approved ``edge:`` dispute changes a contact's relationship, so only ``approve``
-        # takes them; a reject / archive is a forget and touches nothing of the contacts area): ONE assignment, taken before
-        # anything is awaited. With either door off the stamper is a stand-in that answers None and nothing of the contacts
-        # area is imported or called: main's code path.
+        # has them; a reject / archive is a forget and touches nothing of the contacts area): ONE assignment, before anything
+        # is awaited, and it is the member's OWN snapshot from the entry point (``acting.stamps``), never a fresh one: the
+        # route awaits before it gets here, and a forget of the approver confirmed in between must not be outrun. With either
+        # door off the stamper is a stand-in that answers None and nothing of the contacts area is imported or called.
         stamps_at = _memory_door.contacts_stamper(acting, decision).stamps_now()
         current = await self.get(mem_id)
         if current is None:

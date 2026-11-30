@@ -831,8 +831,28 @@ async def test_a_reject_or_archive_takes_no_contacts_stamps_and_an_approve_does(
     assert w.col.rows[gone.id][1]["status"] == "rejected" and w.col.rows[shelved.id][1]["status"] == "archived"
     assert len(_wait(door, 2, "memory.forget")) == 2
     pending = await w.said(OTHER)
-    with pytest.raises(RuntimeError, match="contacts area reached"):
-        await w.svc.review(pending.id, decision="approve", actor=ANN, acting=acting)
+    await w.svc.review(pending.id, decision="approve", actor=ANN, acting=acting)   # not an edge dispute: no contact is touched
+    assert memory_door.contacts_stamper(acting, "approve").stamps_now() is acting.stamps
+    assert memory_door.contacts_stamper(acting, "reject").stamps_now() is None
+
+
+@pytest.mark.asyncio
+async def test_an_approvals_contacts_ask_carries_the_stamps_from_when_the_member_asked(door):
+    """Round 13 (#2708): ``review`` took a FRESH snapshot for the contacts ask, but the route awaits before it calls ``review``.
+    A forget of the approver confirmed in that gap gave the contacts ask a newer stamp than the memory ask, so the kernel
+    recorded ``contact.edit`` for a member it had just forgotten. The contacts ask now carries the member's own snapshot.
+    Here the approver's forget is confirmed after they asked: the stamps ``review`` takes for the contacts ask are still the
+    old ones (the kernel will answer ``erased`` and record nothing).
+    Control run: return ``os_shadow.stamp_snapshot()`` from ``memory_door.contacts_stamper`` (a fresh copy) and this fails."""
+    import os_shadow
+
+    scenarios._setenv("ZOE_OS_PEOPLE", "kernel")
+    acting = memory_actor.member(ANN)                                   # the entry point: the snapshot is taken here
+    asked_at = os_shadow.erase_stamp(ANN, acting.stamps)
+    scenarios._PATCH.setitem(os_shadow._forget_marks, ANN, os_shadow._forget_marks[ANN] + 1)   # their forget is confirmed
+    assert os_shadow.erase_stamp(ANN) != asked_at
+    handed = memory_door.contacts_stamper(acting, "approve").stamps_now()
+    assert handed is acting.stamps and os_shadow.erase_stamp(ANN, handed) == asked_at
 
 
 @pytest.mark.asyncio

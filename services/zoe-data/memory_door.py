@@ -64,16 +64,29 @@ class _NoStamps:
         return None
 
 
+class _Kept:
+    """The stamper for an approval with both doors on: the member's OWN snapshot, the one taken as the entry point began
+    (``memory_actor.member``). The contacts ask of an approval carries the same stamps as its memory ask, never a later copy: a
+    forget of the approver confirmed between the entry point and here must not be outrun by a newer stamp."""
+
+    def __init__(self, stamps: Any):
+        self._stamps = stamps
+
+    def stamps_now(self) -> Any:
+        return self._stamps
+
+
 def contacts_stamper(acting: Any, decision: str = "approve") -> Any:
-    """What takes the contacts door's erase stamps for a memory review by ``acting``: ``people_service`` when both doors are
-    on (``contacts_too``) AND the decision is an ``approve`` (the only one that can write a contact: an ``edge:`` dispute), else
-    a stand-in whose ``stamps_now()`` is None. A reject / archive is a forget: nothing of the contacts area is imported or
-    called ahead of it. So the caller's snapshot is one plain assignment before its first await, whichever way the flags are."""
+    """What gives the contacts door's erase stamps for a memory review by ``acting``. Both doors on (``contacts_too``) AND the
+    decision an ``approve`` (the only one that can write a contact: an ``edge:`` dispute): the member's own snapshot from the
+    entry point (``acting.stamps``; a fresh one only if the member carries none). Otherwise a stand-in whose ``stamps_now()``
+    is None. A reject / archive is a forget: nothing of the contacts area is imported or called ahead of it, and nothing of it
+    is imported here for an approval either. So the caller's snapshot is one plain assignment before its first await, whichever
+    way the flags are."""
     if decision != "approve" or not contacts_too(acting):
         return _NoStamps
-    import people_service
-
-    return people_service
+    kept = getattr(acting, "stamps", None)
+    return _Kept(kept if kept is not None else os_shadow.stamp_snapshot())
 
 
 def _ids(acting: memory_actor.Member, row: Any, owner: Any, household: bool) -> tuple:
