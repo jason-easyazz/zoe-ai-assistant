@@ -1790,6 +1790,8 @@ def _ddg_search_sync(query: str, max_results: int = 5, timeout_s: float = 10.0) 
         results = fetch_web_fallback_results(query, max_results=max_results, timeout_s=timeout_s)
         if results:
             return results
+    except kernel_door.Refused:      # refused NOW (the roster changed since the tool's own check): never "no rows", which the
+        raise                        # caller would follow with its next way out
     except Exception:
         pass
 
@@ -2846,6 +2848,8 @@ async def _web_search_ddg(query: str, user_id: str = "") -> str:
         )
         if results:
             return _fmt(results)
+    except kernel_door.Refused as exc:      # refused part-way (the roster changed under this search): FINAL, the browser
+        return exc.line()                   # fallback below is not tried for someone the door has just refused
     except Exception as exc:
         logger.info("web_search: ddgs failed (%s) — trying CloakBrowser", exc)
 

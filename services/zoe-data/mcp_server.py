@@ -2036,6 +2036,8 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
             # same output cap the brain path applies — a rendered page must not
             # blow out an MCP client's context either
             return {"content": _cap_tool_result("web_browse", result_text)}
+        except kernel_door.Refused as exc:      # the Zoe OS lookups door said no: nothing was fetched
+            return {"error": exc.line(), "status": "refused"}
         except Exception as exc:
             logger.warning("mcp web_browse failed: %s", exc)
             return {"error": f"web_browse failed: {type(exc).__name__}"}
@@ -2054,6 +2056,8 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
             caller_user_id = user_id
             result_text = await _web_search_ddg(query, user_id=caller_user_id)
             return {"query": query, "raw": result_text}
+        except kernel_door.Refused as exc:      # the Zoe OS lookups door said no: nothing was sent
+            return {"error": exc.line(), "status": "refused", "query": query}
         except Exception as exc:
             return {"error": f"Web search failed: {exc}", "query": query}
 
