@@ -133,14 +133,14 @@ function makeDom() {
   return { document, all };
 }
 
-function bootVs() {
+function bootVs(src) {
   const clock = makeClock();
   const { document } = makeDom();
   const listeners = {};
   const window = { addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); } };
   const ctx = { window, document, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, String, Array };
   vm.createContext(ctx);
-  vm.runInContext(vsSrc, ctx);
+  vm.runInContext(src || vsSrc, ctx);
   const fire = (type, detail) => (listeners[type] || []).forEach((fn) => fn({ detail }));
   const byId = (id) => document.getElementById(id);
   return { fire, byId, clock, window };
@@ -200,6 +200,20 @@ function bootVs() {
   s.fire('zoe:voice-card', { panel_id: P, kind: 'locked', private: false, title: 't', body: 'b' });
   s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'casey', display_name: 'Casey' });
   assert.strictEqual(s.byId('zvs-card'), null);
+}
+
+// The card's member is readable (the estate drops another member's card when a voice session opens, behind its flag); THIS
+// script leaves such a card alone, exactly as before - flag off, nothing here changes what stays on screen.
+{
+  const P = 'zoe-touch-pi';
+  const s = bootVs();
+  s.fire('zoe:voice-card', { panel_id: P, member_id: 'casey', kind: 'reminders', private: true, title: 'r', items: [{ text: 'Dentist' }] });
+  assert.strictEqual(s.window.ZoeVoiceSession.cardMember(), 'casey');
+  s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'dana', display_name: 'Dana' });
+  assert(s.byId('zvs-card'), 'this script itself never drops the card (flag-off behaviour is unchanged)');
+  const t = bootVs();
+  t.fire('zoe:voice-card', { panel_id: P, kind: 'locked', private: false, title: 't', body: 'b' });
+  assert.strictEqual(t.window.ZoeVoiceSession.cardMember(), '', 'a card that is no member\'s has no member');
 }
 
 // The estate loads the script, before the executor that relays to it.

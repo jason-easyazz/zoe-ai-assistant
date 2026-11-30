@@ -174,14 +174,14 @@ const run = (box, code) => vm.runInContext(code, box);
       if (/<input(?![^>]*type="range")|<textarea|contenteditable|createElement\('input'\)/.test(blk)) bad.push('a text field in Settings');
       if (/(?<![\w.])fetch\(/.test(blk)) bad.push('a fetch in Settings that skips zfetch');
       if (/location\.(href|assign|replace)|window\.open|data-go|\.html['"?#]/.test(blk)) bad.push('Settings routes off the estate');
-      ["apiGet('/api/enrollment/state')", "apiGet('/api/omi/my-pendant')", "apiGet('/api/omi/health')", "apiGet('/api/notifications/pending')",
+      ["apiGet('/api/enrollment/state')", "apiGet('/api/omi/my-pendant')", "apiGet('/api/omi/health')", "apiGet('/api/notifications/pending'+((typeof _listOn!=='undefined'&&_listOn)?'?panel=1':''))",
         "zfetch('/sw.js'", "if(a==='pendlink')panelVoice(", "if(a==='notecard')orbPress(", "Pendant sync isn’t switched on.",
         "Say: “Zoe, learn my voice”"].forEach((x) => { if (!blk.includes(x)) bad.push('missing: ' + x); });
       if (!/if\(guest\)\{wireSetSys\(\);return host\.onclick=setClick;\}\s*wireSetVoiceId\(\);/.test(blk)) bad.push('a guest is not stopped before the member rows');
       if (!/var secs=guest\?\[\s*\{t:'This panel'[^\n]*\n\s*\{t:'System'[^\n]*\n\s*\{t:'Everything else'[^\n]*sign in for the rest[^\n]*\n\s*\]:/.test(blk)) bad.push('guest sections are not exactly panel, system, how to get the rest');
       if (!near(s, 'function wirePanelSettings(){', 900).includes('if(_setGuest()){')) bad.push('the panel rows are editable for a guest');
       if (/ink-faint[^'"]*["'][^>]*>[^<]*(Couldn’t|unavailable|Loading)/.test(blk)) bad.push('faint state copy in Settings');
-      if (!/function orbPress\(idlePrompt\)[\s\S]{0,400}orb\.addEventListener\('click',function\(\)\{orbPress\(\);\}\)/.test(s)) bad.push('the orb and Settings do not share one press path');
+      if (!/function orbPress\(idlePrompt\)[\s\S]{0,600}orb\.addEventListener\('click',function\(\)\{orbPress\(\);\}\)/.test(s)) bad.push('the orb and Settings do not share one press path');
       return bad;
     },
     smallWallText(t) {
@@ -292,6 +292,12 @@ const run = (box, code) => vm.runInContext(code, box);
       vm.runInContext('wireSettings()', b);
       await answerAll(b);
       if (!/Your voice is enrolled/.test(shown(b))) bad.push('setup: member rows never shown');
+      // flag off (no _listOn here): the notifications read is main's URL exactly; flag on: the panel-filtered read
+      const pend = (box) => box.urls.filter((u) => u.indexOf('/api/notifications/pending') === 0);
+      if (pend(b).join() !== '/api/notifications/pending') bad.push('flag off must ask the plain pending URL, asked: ' + pend(b).join());
+      const on = settingsBox(text, 'M1', MEMBER); on._listOn = true;
+      vm.runInContext('wireSettings()', on);
+      if (pend(on).join() !== '/api/notifications/pending?panel=1') bad.push('flag on must ask the panel read, asked: ' + pend(on).join());
       b.live = 'G1'; b.meta = GUEST;
       vm.runInContext('sessionCheck()', b);
       if (/enrolled|PendantX|NoteX|id="set(Vid|Pend|Note)"/.test(shown(b))) bad.push('private rows stay after the member -> guest change');
@@ -497,6 +503,81 @@ const run = (box, code) => vm.runInContext(code, box);
     check('calendar: rows keyed and acted on by the occurrence; writes keep the series; read-only and source honoured', () => assert.deepStrictEqual(calText(HOME), []));
     check('control: a calendar row keyed by series id is seen', () => assert(calText(plant(`return '<div class="cwe" data-eid="'+esc(ekey(e))+'"`, `return '<div class="cwe" data-eid="'+esc(String(e.id))+'"`)).length > 0));
     check('control: a read-only Day row with Edit / Delete is seen', () => assert(calText(plant("(eRO(e)?'':'<span class=\"lact\">", "(false?'':'<span class=\"lact\">")).length > 0));
+  }
+  // ── the orb press's notifications list is a member's: bound to the session that asked, closed on a session change ──
+  // orbList (home.html) for real, inside the real SESSCHECK block: the /open answer arrives AFTER the session changed.
+  function orbBox(text) {
+    const b = scBox(text, 'home');
+    const fn = /\n  function orbList\(idlePrompt,more\)\{[\s\S]*?\n  \}\n/.exec(text);
+    assert(fn, 'orbList missing');
+    Object.assign(b, { drawn: [], spoke: [], polls: 0, closedCards: 0, kind: '', pending: null, _convLive: false, _orbBusy: false,
+      orb: { classList: { add() {}, remove() {} } }, _panelDevId: () => 'panel-x', listOpen: () => b.kind === 'notifications', panelVoice(t) { b.spoke.push(t); }, _orbPoll() { b.polls++; },
+      CustomEvent: function (type, init) { this.type = type; this.detail = init.detail; },
+      zfetch() { return new Promise((res) => { b.pending = res; }); } });
+    // the card node: a rendered card builds a NEW element (showCard), closing removes it; a rejected card touches neither
+    b.window = { dispatchEvent(e) { b.drawn.push(e.detail); b.kind = 'notifications'; b.els['zvs-card'] = {}; },
+      ZoeVoiceSession: { cardKind: () => b.kind, closeCard() { b.closedCards++; b.kind = ''; delete b.els['zvs-card']; } } };
+    vm.runInContext(fn[0], b);
+    return b;
+  }
+  const CARD = { card_token: 't1', items: [{ id: 'n1', text: 'MemberA private note' }] };
+  async function pressThen(text, change) {
+    const b = orbBox(text);
+    vm.runInContext('orbList()', b);
+    if (change) change(b);
+    b.pending({ ok: true, json: () => CARD });
+    await flush(); await flush(); await flush();
+    return b;
+  }
+  const orbRace = {
+    async signOut(text) { const b = await pressThen(text, (x) => { x.live = ''; x.meta = null; });
+      return b.drawn.length ? ['the list drew after the member signed out'] : []; },
+    async otherMember(text) { const b = await pressThen(text, (x) => { x.live = 'M2'; x.meta = Object.assign({}, MEMBER, { session_id: 'M2', user_id: 'member-b', username: 'member-b' }); });
+      return b.drawn.length ? ["member A's list drew in member B's session"] : []; },
+    async sameSession(text) { const b = await pressThen(text, null);           // in-test control: no change, the list is drawn
+      return b.drawn.length === 1 ? [] : ['the list is not drawn for the session that asked']; },
+    async clearOnChange(text) { const b = await pressThen(text, null), bad = [];
+      b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 1 || b.kind) bad.push('an open notifications list stays after the session changed');
+      b.kind = 'voice-other'; b.live = 'M1'; b.meta = MEMBER; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 1) bad.push('a card that is not the notifications list was closed');
+      return bad; },
+    async voicePushedCardStays(text) {   // flag off / a spoken turn: a notifications card the VOICE path pushed is not the press's - as on main, a session change leaves it
+      const b = orbBox(text), bad = [];
+      b.kind = 'notifications'; b.els['zvs-card'] = {};   // pushed by the voice path: orbList never drew it
+      b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 0 || b.kind !== 'notifications') bad.push('a voice-pushed notifications card was closed by a session change');
+      return bad; },
+    async rejectedCardStillClosesTheList(text) {   // A's press card is open; a private card for B arrives and the session REJECTS it (the node is untouched); the session changes
+      const b = await pressThen(text, null), bad = [];
+      // the rejected card: touch-voice-session returns early, so nothing is rendered and no node changes
+      b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 1 || b.kind) bad.push("a rejected card for another member left A's notifications list open across a session change");
+      return bad; },
+    async renderedCardReplacesTheList(text) {   // control: another card IS rendered in place of the press's: it is not the press's list, so it stays
+      const b = await pressThen(text, null), bad = [];
+      b.els['zvs-card'] = {};                   // showCard built a new element
+      b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 0) bad.push('a card rendered in place of the press list was closed');
+      return bad; },
+  };
+  for (const k of Object.keys(orbRace)) { const bad = await orbRace[k](HOME); check('orb list session: ' + k, () => assert.deepStrictEqual(bad, [])); }
+  // controls, run for real on planted copies of the page
+  {
+    const noGuard = plant("        if(!sessLive(s0))return;\n        if(d&&d.card_token", "        if(d&&d.card_token");
+    const a = await orbRace.signOut(noGuard), b = await orbRace.otherMember(noGuard);
+    check('control: an orb list answer drawn without the session check is seen (sign-out and other member)', () => assert(a.length > 0 && b.length > 0));
+    const noClose = plant("if(typeof _touchEl!=='undefined'&&_touchEl&&document.getElementById('zvs-card')===_touchEl&&vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications'){_touchEl=null;vs.closeCard();}}", '}');
+    const c = await orbRace.clearOnChange(noClose);
+    check('control: a session change that leaves the notifications list open is seen', () => assert(c.length > 0));
+    // negative control for the voice-pushed card: drop the "the press drew it" gate and the voice card is closed too
+    const anyCard = plant("if(typeof _touchEl!=='undefined'&&_touchEl&&document.getElementById('zvs-card')===_touchEl&&vs&&", "if(vs&&");
+    const d = await orbRace.voicePushedCardStays(anyCard);
+    // negative control for the rejected card: the old blanket reset (any voice-card event forgets the press's card) fails the new case
+    const blanket = plant("if(typeof _touchEl!=='undefined'&&_touchEl&&document.getElementById('zvs-card')===_touchEl&&", "if(false&&");
+    const e = await orbRace.rejectedCardStillClosesTheList(blanket);
+    check('control: forgetting the press card on any incoming card is seen', () => assert(e.length > 0));
+    check('control: closing every notifications card (not just the press\'s) is seen', () => assert(d.length > 0));
   }
   check('page: no member-vs-guest decision outside sessionMember', () => {
     const s = mainScript(HOME);

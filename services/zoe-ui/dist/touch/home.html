@@ -2173,7 +2173,11 @@
     Object.keys(PRIVATE_BOXES).forEach(function(s){PRIVATE_BOXES[s].forEach(function(id){var el=document.getElementById(id);if(el){el.innerHTML='';el.onclick=null;}});});
     if(typeof _evd!=='undefined')_evd=null;
     estClose();
-    if(typeof dbody!=='undefined'&&dbody)dbody.querySelectorAll('.pc.tchip').forEach(function(c){c.remove();});}
+    if(typeof dbody!=='undefined'&&dbody)dbody.querySelectorAll('.pc.tchip').forEach(function(c){c.remove();});
+    // the notifications list an orb press drew (a member's own card, js/touch-voice-session.js) belongs to the session it was asked for
+    // ONLY that card: a notifications card the voice path pushed (flag off, or a spoken turn) is not the press's, so it stays as on main
+    var vs=typeof window!=='undefined'?window.ZoeVoiceSession:null;
+    if(typeof _touchEl!=='undefined'&&_touchEl&&document.getElementById('zvs-card')===_touchEl&&vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications'){_touchEl=null;vs.closeCard();}}
   // A guest page painted with a voice grant (VGRANT, below) is painted for THAT grant: a new, dropped or changed grant is a change.
   function vgGrant(){try{return (!sessionMember()&&window.ZoeVoiceGrant&&window.ZoeVoiceGrant.header())||'';}catch(e){return '';}}
   function vgKey(){var g=vgGrant();return g?'|v'+g:'';}
@@ -4452,12 +4456,12 @@
   // Notifications: the member's unread rows (GET /api/notifications/pending), words only. Their Done / That's me buttons live on the
   // ONE notifications card (js/touch-review-cards.js), which the orb press / "what's up?" pushes to this panel - opened from here the same way.
   function wireSetNotes(){var s0=sessKey();
-    Promise.all([apiGet('/api/notifications/pending'),apiGet('/api/proactive/inbox').catch(function(){return null;})]).then(function(r){
-      var ns=(r[0]&&r[0].notifications)||[],card=!!(r[1]&&('notify' in r[1]));
+    Promise.all([apiGet('/api/notifications/pending'+((typeof _listOn!=='undefined'&&_listOn)?'?panel=1':'')),apiGet('/api/proactive/inbox').catch(function(){return null;})]).then(function(r){
+      var touch=!!(r[1]&&r[1].notify_touch===true),ns=((r[0]&&r[0].notifications)||[]).filter(function(n){return !touch||!/^reminder_(created|snoozed|acknowledged)$/.test(String(n.type||''));}),card=!!(r[1]&&('notify' in r[1]));
       if(!ns.length){_setLine('setNote','<div class="srow2"><span>No new notifications</span></div>',s0);return;}
       _setLine('setNote',ns.map(function(n){return '<div class="srow2"><span>'+esc(n.title||'Notification')
           +(n.message?' <small style="color:var(--ink-soft)">'+esc(String(n.message).slice(0,120))+'</small>':'')+'</span></div>';}).join('')
-        +(card?'<div class="srow2"><span>Done, That’s me and the rest are on the card</span><button class="sbtn" data-act="notecard">Show the card</button></div>'
+        +(card?'<div class="srow2"><span>'+(touch?'Clear':'Done')+', That’s me and the rest are on the card</span><button class="sbtn" data-act="notecard">Show the card</button></div>'
           :'<div class="srow2"><span class="lderr">The notifications card isn’t switched on here.</span></div>'),s0);
     }).catch(function(e){_setErr('setNote','notifications',e,s0);});
   }
@@ -4584,7 +4588,7 @@
       var act=e.target.closest('[data-act]');
       if(act){var a=act.getAttribute('data-act');if(a==='contacts')show('person');if(a==='rooms')show('rooms');if(a==='switch'&&window.__showAuthCard)window.__showAuthCard();
         if(a==='pendlink')panelVoice('Say “Zoe, link my pendant” with it in your hand');
-        if(a==='notecard')orbPress('Say “what’s up?” and I’ll show them here');
+        if(a==='notecard')orbPress(_listOn?'Nothing new — say “what’s up?” to hear the rest':'Say “what’s up?” and I’ll show them here');
         return;}
       if(e.target.closest('#setOut')){var out=e.target.closest('#setOut');out.disabled=true;
         function clearLocal(){try{localStorage.removeItem('zoe_session');localStorage.removeItem('zoe_guest_mode');}catch(e2){}try{sessionStorage.removeItem('zoe_gb');}catch(e2){}}
@@ -5391,7 +5395,68 @@
   // guest. That press opens the mic instead - a verified voice asking "what's up?" opens the member's own short session.
   // The same holds for a member whose dot is lit by notifications alone (the proactive selector reports nothing): /pull would be
   // refused, so that press opens the verified listen too. Only a selector-reported item uses /pull.
-  var _pullT=null,_dotVoiceOnly=false;
+  // The press that needs NO voice (owner, 2026-11-24): a dot lit by notifications opens the LIST - POST /api/panel/notifications/open
+  // answers the card itself (a member session: their own; the kiosk: the household's wall-safe rows + one locked row), drawn by the
+  // same js/touch-review-cards.js. Nothing is spoken and no mic opens. The mic stays one press away: with the list open, or with no
+  // dot, the press listens as ever. Nothing to list (or a refusal) falls back to the listen.
+  // `_listOn` is the inbox poll's `notify_touch` (ZOE_NOTIFICATIONS_PANEL_TOUCH): absent = the press is EXACTLY the old one and
+  // /open is never asked - no round trip before the mic.
+  var _pullT=null,_dotVoiceOnly=false,_dotNotes=false,_dotPull=false,_listOn=false,_orbPoll=function(){};
+  // `_touchEl`: the card ELEMENT the orb press drew. A session change closes the notifications card only while that same node is still
+  // the one on screen: a card another source rendered replaces the node (showCard builds a new one), a card the session rejects does not.
+  var _touchEl=null;
+  function orbList(idlePrompt,more){   // `more`: the list on screen ran out of rows and asks for the next ones - never opens the mic
+    if(_convLive||_orbBusy)return;
+    _orbBusy=true;orb.classList.add('busy');
+    function listen(refused){panelVoice(refused?'Say "what\'s up?" - I\'ll check it\'s you':(idlePrompt||'Nothing new — ask Zoe anything'));}
+    var s0=sessKey();   // the list is a member's: painted only for the session that asked (SESSCHECK), a late answer is dropped
+    zfetch('/api/panel/notifications/open',{method:'POST',headers:{'Content-Type':'application/json','X-Session-ID':sid()},credentials:'include',body:JSON.stringify({panel_id:_panelDevId()})},8000)
+      .then(function(r){return r.ok?r.json():null;})
+      .then(function(d){orb.classList.remove('busy');_orbBusy=false;
+        if(more&&!listOpen())return;   // the list was closed while the next rows were on their way: it stays closed
+        if(!sessLive(s0))return;
+        if(d&&d.card_token&&d.items&&d.items.length){window.dispatchEvent(new CustomEvent('zoe:voice-card',{detail:d}));
+          // DRAWN, not just sent: the card is refused when it is one member's and another member's voice session is open. Then the
+          // press must not do nothing - it opens the mic, which checks who is speaking.
+          if(listOpen()){_touchEl=document.getElementById('zvs-card');return;}
+          if(!more)listen(true);return;}
+        if(d)_orbPoll();
+        if(!more)listen(!d);})
+      .catch(function(){orb.classList.remove('busy');_orbBusy=false;if(sessLive(s0)&&!more)listen(true);});
+  }
+  function listOpen(){return !!(window.ZoeVoiceSession&&window.ZoeVoiceSession.cardKind&&window.ZoeVoiceSession.cardKind()==='notifications');}
+  // A row of a member's card opens a screen that reads with THIS page's session, so the card must be this page's member's:
+  // the card's own member (not merely whoever's voice session is open now) is this page's member, and an open voice session
+  // is that member's too. Unknown on any side = no.
+  function voiceCardIsMine(){var u=sessionMember(),v=window.ZoeVoiceSession,low=function(x){return String(x||'').toLowerCase();},
+    own=low(v&&v.cardMember&&v.cardMember()),s=(v&&v.state)?v.state():null,me=low(u&&u.user_id);
+    if(!me||!own||own!==me)return false;
+    return !(s&&s.open)||low(s.member_id)===me;}
+  window.ZoeCardMine=voiceCardIsMine;   // js/touch-review-cards.js asks it before it opens a member's row out to its full words
+  // A private card is one member's: when a voice session opens for SOMEONE ELSE the card goes (it arrived with no session open,
+  // by PIN or a moment before the other member spoke). Flag off (no `notify_touch`): the card is left as it was, as before.
+  window.addEventListener('zoe:voice-session',function(e){var d=(e&&e.detail)||{},v=window.ZoeVoiceSession,
+    own=String((v&&v.cardMember&&v.cardMember())||'');
+    if(_listOn&&(d.state==='open'||d.state==='renewed')&&own&&own!==String(d.member_id||'')&&v.closeCard)v.closeCard();});
+  // A tap on a row of the list: open its screen (the list closes so the screen is seen), or the mic when only a voice can open it.
+  window.addEventListener('zoe:card-open',function(e){var t=String((e&&e.detail&&e.detail.target)||'');
+    if(t==='voice'){panelVoice('Say "what\'s up?" - I\'ll check it\'s you');return;}
+    if(!FULL[t]&&!CARD[t])return;
+    // The transcript check reads with the member's own session or a transcript-check card token; this list's token is neither (the
+    // voice card that carries one does its own hand-off, zoe:voice-card above). A page with no member session must not be walked into it.
+    if(t==='checks'&&!sessionMember()){toast('Sign in to open the transcript check');return;}
+    // A card a verified VOICE opened is that member's; a screen opened from it reads with this page's own session. With no member
+    // session here that is the guest view, where the row just tapped is not shown: the card stays up and says why instead.
+    // "A member session" is not enough: the page may be signed in as ANOTHER member than the card's, and the row would open that one's screen.
+    if(e.detail.voice===true&&!voiceCardIsMine()){toast('Sign in on this panel to open that');return;}
+    if(window.ZoeVoiceSession&&window.ZoeVoiceSession.closeCard)window.ZoeVoiceSession.closeCard();
+    show(t);});
+  // A row cleared (or answered): the dot is re-read now, not at the next minute's poll. Flag off (no `notify_touch`): no extra poll.
+  window.addEventListener('zoe:card-acted',function(){if(_listOn)_orbPoll();});
+  // The list ran out of shown rows with more waiting ("And N more"): fetch the next ones into the same card. Flag off: nothing.
+  // Only for a card this page opened by a press (`touch`): a card a verified voice opened is never swapped for this page's list.
+  window.addEventListener('zoe:card-more',function(e){if(!(e&&e.detail&&e.detail.touch===true))return;
+    if(_listOn&&listOpen()&&String((e&&e.detail&&e.detail.kind)||'')==='notifications')orbList('',true);});
   function orbPull(){
     if(_convLive||_orbBusy)return;
     _orbBusy=true;
@@ -5412,8 +5477,10 @@
   }
   // ONE press path: the orb, and Settings › Notifications "Show the card" (with its own prompt when there is no dot to collect).
   function orbPress(idlePrompt){
-    var ready=orb.classList.contains('has')&&!orb.classList.contains('busy')&&!orb.classList.contains('listening');
-    if(ready&&_dotVoiceOnly)panelVoice('Say "what\'s up?" - I\'ll check it\'s you');
+    var free=!orb.classList.contains('busy')&&!orb.classList.contains('listening'),ready=free&&orb.classList.contains('has');
+    if(_listOn&&listOpen())panelVoice();
+    else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);
+    else if(ready&&_dotVoiceOnly)panelVoice('Say "what\'s up?" - I\'ll check it\'s you');
     else if(ready)orbPull();
     else panelVoice(idlePrompt||'Listening — ask Zoe anything');
   }
@@ -5424,16 +5491,19 @@
   // `notify` (ZOE_NOTIFICATIONS) is the member's unread household notifications: the same dot; the press shows them as a card.
   // `notify_any` (the kiosk poll) is a bare boolean: someone in the house has a non-private one waiting - never a count or whose.
   (function(){
-    function paint(on,review,voiceOnly){_dotVoiceOnly=!!(on&&voiceOnly);orb.classList.toggle('has',!!on);orb.classList.toggle('review',!!review);}
+    function paint(on,review,voiceOnly,notes,pull){_dotVoiceOnly=!!(on&&voiceOnly);_dotNotes=!!(on&&notes);_dotPull=!!(on&&pull);orb.classList.toggle('has',!!on);orb.classList.toggle('review',!!review);}
     function poll(){
       var s=sid();if(!s){paint(false,false);return;}
       zfetch('/api/proactive/inbox',{headers:{'X-Session-ID':s},credentials:'include',signal:reqSig(8000)})
         .then(function(r){return r.ok?r.json():null;})
         .then(function(d){var mine=!!(d&&!d.quiet&&((d.enabled&&d.count>0)||d.notify>0));
           var pullable=!!(d&&!d.quiet&&d.enabled&&d.count>0);
-          paint(mine||!!(d&&!d.quiet&&d.notify_any===true),!!(d&&d.review===true&&!d.quiet),!pullable);})
+          var any=!!(d&&!d.quiet&&d.notify_any===true);
+          _listOn=!!(d&&d.notify_touch===true);
+          paint(mine||any,!!(d&&d.review===true&&!d.quiet),!pullable,any||!!(d&&!d.quiet&&d.notify>0),pullable);})
         .catch(function(){});
     }
+    _orbPoll=poll;
     poll();setInterval(poll,60000);
     document.addEventListener('visibilitychange',function(){if(!document.hidden)poll();});
   })();
@@ -5619,8 +5689,8 @@
 })();
 </script>
 <script src="/js/touch-event-detail.js?v=ed-3"></script>
-<script src="/js/touch-voice-session.js?v=vs-2"></script>
-<script src="/js/touch-review-cards.js?v=rc-2"></script>
+<script src="/js/touch-voice-session.js?v=vs-3"></script>
+<script src="/js/touch-review-cards.js?v=rc-3"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
 <script src="/js/touch-ui-executor.js?v=estate-13-voice-screen"></script>
 <script src="/js/touch-voice-grant.js?v=vg-1"></script>
