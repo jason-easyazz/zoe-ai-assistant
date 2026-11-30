@@ -225,6 +225,36 @@ def test_a_target_that_is_not_a_real_row_id_of_the_owner_is_never_decided_on_or_
     assert naming(tmp_path, ROW)                                                                  # the real one was recorded
 
 
+@pytest.mark.parametrize("verb", VERBS)
+def test_a_refusal_for_an_owner_off_the_roster_persists_none_of_the_callers_text(tmp_path, verb):
+    """Review round 8 (#2708): a known caller sent ``owner=<word>`` and a target in the row-id shape for that owner. The shape check
+    passes, the ask is refused ``unknown_person``, and the refusal used to keep the target (the word, inside an id) on disk.
+    The door's one rule: a refusal keeps a target only when the owner (if told) is on the roster. The reason code and the verb stay.
+    The whole database file is searched, WAL included, for the word, the target and the owner.
+
+    Negative control: the ``tied`` check in ``Door.ask`` forced True -> the word is found in the stored bytes and this fails."""
+    k = kernel(tmp_path)
+    k.grants.install({"skill": "door", "acts": list(VERBS) + ["reminder.create", "item.add"]})
+    word = "womble"
+    owner, target = f"member-{word}", f"zoe_member-{word}_0123456789abcdef01234567"
+    assert memory_door.is_row_id(target, owner)                                       # it passes the area's shape check
+    for who in (OWNER, KID):
+        with pytest.raises(Refused) as exc:
+            k.door.ask("door", "memory", verb, who, target=target, owner=owner, visibility="household")
+        assert exc.value.wire == door.UNKNOWN_PERSON
+    for area, v in (("reminders", "reminder.create"), ("lists", "item.add")):          # another area, same rule
+        with pytest.raises(Refused) as exc:
+            k.door.ask("door", area, v, OWNER, target=f"{word}-thing-7", owner=owner, visibility="household")
+        assert exc.value.wire == door.UNKNOWN_PERSON
+    seen = [e.payload for e in (k.spine._get(s) for s in range(1, 40)) if e is not None]
+    assert any(p.get("reason") == door.UNKNOWN_PERSON and p.get("attempted") == f"act {verb}" for p in seen)
+    k.close()
+    raw = b"".join(p.read_bytes() for p in tmp_path.glob("k.db*"))
+    for text in (word, target, owner):
+        assert text.encode() not in raw, text
+    assert door.UNKNOWN_PERSON.encode() in raw and verb.encode() in raw
+
+
 def test_the_daemon_serves_memory_on_its_existing_socket_and_has_no_field_for_words(tmp_path):
     """Control run: with the memory verbs left out of the daemon's brain manifest every ask is ``not_in_manifest``."""
     from test_shadow_daemon import Shadow, settled

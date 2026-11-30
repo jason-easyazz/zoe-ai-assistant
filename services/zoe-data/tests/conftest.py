@@ -380,7 +380,7 @@ def _forget_session_epochs_are_per_test(tmp_path, monkeypatch):
 # ``tests/test_memory_one_writer.py`` checks every production call site says who is acting. A TEST that calls the service directly
 # is nobody asking: for test callers only, a call that does not say is AUTOMATIC. ``unwrapped`` on each method is the real one
 # (the test that a missing ``acting`` is a TypeError uses it).
-def _memory_tests_act_as_nobody(cls) -> None:
+def _memory_tests_act_as_nobody(cls, monkeypatch) -> None:
     import functools
 
     try:
@@ -408,11 +408,11 @@ def _memory_tests_act_as_nobody(cls) -> None:
             as_nobody.unwrapped = real
             return as_nobody
 
-        setattr(cls, name, make(real))
+        monkeypatch.setattr(cls, name, make(real))      # restored at teardown: the shared class never keeps the default
 
 
 @pytest.fixture(autouse=True)
-def _memory_service_calls_from_tests_are_automatic():
+def _memory_service_calls_from_tests_are_automatic(monkeypatch):
     """Applied to whichever ``memory_service`` module is loaded now (a test may have reloaded or replaced it)."""
     mod = sys.modules.get("memory_service")
     if mod is None:
@@ -422,7 +422,7 @@ def _memory_service_calls_from_tests_are_automatic():
             mod = None
     cls = getattr(mod, "MemoryService", None)
     if isinstance(cls, type) and "ingest" in cls.__dict__:
-        _memory_tests_act_as_nobody(cls)
+        _memory_tests_act_as_nobody(cls, monkeypatch)
     yield
 
 

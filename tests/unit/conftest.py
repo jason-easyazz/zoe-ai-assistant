@@ -201,7 +201,7 @@ def _no_live_cold_first_turn(monkeypatch):
 # A unit test that calls the service directly is nobody asking: for test callers only, a call that does not say is AUTOMATIC
 # (the same rule, and the same list of methods, as ``services/zoe-data/tests/conftest.py``).
 @pytest.fixture(autouse=True)
-def _memory_service_calls_from_tests_are_automatic():
+def _memory_service_calls_from_tests_are_automatic(monkeypatch):
     import functools
     import importlib.util
 
@@ -226,5 +226,5 @@ def _memory_service_calls_from_tests_are_automatic():
                 as_nobody.unwrapped = real
                 return as_nobody
 
-            setattr(cls, name, make(real))
+            monkeypatch.setattr(cls, name, make(real))      # restored at teardown: the shared class never keeps the default
     yield

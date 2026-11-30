@@ -101,7 +101,7 @@ def run_with_spy():
             frame = frame.f_back
         return False
 
-    for name in memory_writers.MUTATING:
+    def install(name):
         real = kept[name] = getattr(memory_service.MemoryService, name)
 
         def spy(self, *a, _real=real, _name=name, **k):
@@ -136,7 +136,10 @@ def run_with_spy():
             return measured()
 
         setattr(memory_service.MemoryService, name, functools.wraps(real)(spy))     # (its signature stays readable: the scenarios ask it)
-    try:
+
+    try:                                  # installing is INSIDE the try: a failure part-way still restores every method taken so far
+        for name in memory_writers.MUTATING:
+            install(name)
         record, by = {}, {}
         for name in sorted(scenarios.scenarios()):
             reached.clear()

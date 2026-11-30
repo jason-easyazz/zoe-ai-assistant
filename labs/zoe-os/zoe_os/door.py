@@ -147,7 +147,10 @@ class Door:
                 # it). An owner the kernel does not know at all is besides not a person it could later FORGET: never written.
                 verdict = Decision(False, UNKNOWN_PERSON)
             if not verdict.allowed:
-                self._refuse(skill, verb, verdict.reason, person if known else None, spec.target, target)
+                # THE ONE RULE for every area: a refusal keeps the thing's id only when it is tied to people the kernel knows,
+                # the asker AND the owner (told). An owner off the roster means the id is caller text with nobody behind it.
+                tied = known and (owner is None or owner in acting)
+                self._refuse(skill, verb, verdict.reason, person if known else None, spec.target, target if tied else None)
             if stale:
                 self._refuse(skill, verb, ERASED, None, spec.target, None)
             grant = self.enforcer.store.of(skill, person) if known else None
@@ -205,7 +208,8 @@ class Door:
                      visibility=Visibility.PRIVATE if person else Visibility.HOUSEHOLD)
 
     def _refuse(self, skill: str, verb: str, reason: str, person: str | None, key: str, target: str | None) -> None:
-        """A refusal event with fixed codes. An unknown id is never recorded (it is caller text, not a person)."""
+        """A refusal event with fixed codes. ``ask`` passes a target only for a known asker whose owner (if told) is on the
+        roster; anything else is caller text, not a person, and is never recorded."""
         self.spine.refusals += 1
         payload = {"who": skill, "attempted": f"act {verb}", "reason": reason}
         if person and target:
