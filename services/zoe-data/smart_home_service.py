@@ -258,6 +258,8 @@ def _device_from_climate(row: dict[str, Any]) -> dict[str, Any]:
         "step": _num(attrs.get("target_temp_step")),
         "modes": [str(m).lower() for m in (attrs.get("hvac_modes") or []) if isinstance(m, str)],
         "fan_modes": [str(m).lower() for m in (attrs.get("fan_modes") or []) if isinstance(m, str)],
+        "swing_modes": [str(m).lower() for m in (attrs.get("swing_modes") or []) if isinstance(m, str)],
+        "preset_modes": [str(m).lower() for m in (attrs.get("preset_modes") or []) if isinstance(m, str)],
     }
 
 
@@ -746,12 +748,24 @@ def _say_degrees(value: float) -> str:
     return str(int(value)) if float(value).is_integer() else f"{value:g}"
 
 
+#: every climate setting a sender may send -> its one field, and where the unit lists what that field may be
+CLIMATE_SETTING_FIELDS = {**CLIMATE_SETTINGS, "set_swing_mode": "swing_mode", "set_preset_mode": "preset_mode"}
+_OFFERED = {"set_hvac_mode": ("modes", "modes"), "set_fan_mode": ("fan_modes", "fan speeds"),
+            "set_swing_mode": ("swing_modes", "swing settings"), "set_preset_mode": ("preset_modes", "presets")}
+
+
 def _climate_value(device: dict[str, Any], action: str, intent: Any) -> tuple[Any, str]:
-    """``(value to send, "")`` or ``(None, why not)``, judged against what THIS unit says it takes. Nothing is sent for a
-    value outside its range or a mode it does not list: Home Assistant would refuse it, and the household would hear a fault."""
+    raw = getattr(intent, "degrees", None) if action == "set_temperature" else getattr(intent, "setting", "")
+    return checked_climate_setting(device, action, raw)
+
+
+def checked_climate_setting(device: dict[str, Any], action: str, raw: Any) -> tuple[Any, str]:
+    """``(value to send, "")`` or ``(None, why not)``, judged against what THIS unit says it takes (``_device_from_climate``).
+    THE ONE CHECK for every sender of a climate setting (the spoken resolver and the panel's control route): nothing is sent
+    for a temperature outside the unit's range or a mode it does not list. Zoe never leaves that to Home Assistant."""
     name = device.get("name") or "that"
     if action == "set_temperature":
-        degrees = _num(getattr(intent, "degrees", None))
+        degrees = _num(raw)
         if degrees is None:
             return None, "What temperature?"
         step = device.get("step") or 0
@@ -763,13 +777,13 @@ def _climate_value(device: dict[str, Any], action: str, intent: Any) -> tuple[An
                 return None, f"{name} goes from {_say_degrees(low)} to {_say_degrees(high)} degrees."
             return None, f"{name} can't be set to {_say_degrees(degrees)} degrees."
         return degrees, ""
-    setting = str(getattr(intent, "setting", "") or "").strip().lower()
-    offered = device.get("modes") if action == "set_hvac_mode" else device.get("fan_modes")
-    if not setting or (offered and setting not in offered):
-        what = "modes" if action == "set_hvac_mode" else "fan speeds"
-        if offered:
-            return None, f"{name} has these {what}: {', '.join(m.replace('_', ' ') for m in offered)}."
+    key, what = _OFFERED[action]
+    setting = raw.strip().lower() if isinstance(raw, str) else ""
+    offered = device.get(key) or []
+    if not offered:      # the unit lists none: what it takes is not known, so nothing is sent
         return None, f"I can't tell which {what} {name} has."
+    if setting not in offered:
+        return None, f"{name} has these {what}: {', '.join(m.replace('_', ' ') for m in offered)}."
     return setting, ""
 
 

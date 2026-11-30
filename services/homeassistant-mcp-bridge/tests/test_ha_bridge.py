@@ -311,14 +311,28 @@ async def test_distinct_failing_services_each_get_their_own_line_within_the_inte
 # -- climate settings through /devices/control ---------------------------------
 
 
-def _control(bridge_module, monkeypatch, body):
+_UNIT = {"state": "cool", "attributes": {
+    "min_temp": 18, "max_temp": 30, "hvac_modes": ["off", "cool", "heat"], "fan_modes": ["quiet", "low"],
+    "swing_modes": ["on", "off"], "preset_modes": ["none", "eco"]}}
+
+
+def _control(bridge_module, monkeypatch, body, unit=_UNIT):
+    """POST /devices/control with Home Assistant faked: ``unit`` is the state the bridge reads first (an exception class
+    there = the unit cannot be read). ``calls`` is every service call that went out."""
     calls = []
 
     async def fake_call_service(domain, service, entity_id=None, data=None):
         calls.append((domain, service, entity_id, data))
         return []
 
+    async def fake_make_request(method, endpoint, data=None):
+        assert (method, endpoint) == ("GET", f"states/{body['entity_id']}")
+        if isinstance(unit, Exception):
+            raise unit
+        return unit
+
     monkeypatch.setattr(bridge_module.ha_bridge, "call_service", fake_call_service)
+    monkeypatch.setattr(bridge_module.ha_bridge, "_make_request", fake_make_request)
     return TestClient(bridge_module.app).post("/devices/control", json=body), calls
 
 
@@ -355,4 +369,45 @@ def test_climate_setting_without_its_field_is_refused_and_nothing_is_sent(bridge
         body["data"] = data
     resp, calls = _control(bridge_module, monkeypatch, body)
     assert resp.status_code == 400
+    assert calls == []
+
+
+@pytest.mark.parametrize("data", [{"temperature": 17.5}, {"temperature": 30.5}, {"temperature": "24"}, {"temperature": True},
+                                  {"target_temp_low": 20, "target_temp_high": 31}, {}])
+def test_temperature_outside_the_units_own_range_is_refused_and_nothing_is_sent(bridge_module, monkeypatch, data):
+    resp, calls = _control(bridge_module, monkeypatch, {"entity_id": "climate.demo", "action": "set_temperature", "data": data})
+    assert resp.status_code == 400
+    assert calls == []
+
+
+@pytest.mark.parametrize("value", [18, 24, 30])
+def test_temperature_inside_the_units_range_is_sent(bridge_module, monkeypatch, value):
+    """The control for the test above: the same call with a value the unit takes goes out."""
+    resp, calls = _control(
+        bridge_module, monkeypatch, {"entity_id": "climate.demo", "action": "set_temperature", "data": {"temperature": value}})
+    assert resp.status_code == 200
+    assert calls == [("climate", "set_temperature", "climate.demo", {"entity_id": "climate.demo", "temperature": value})]
+
+
+@pytest.mark.parametrize(("action", "field"), [("set_hvac_mode", "hvac_mode"), ("set_fan_mode", "fan_mode"),
+                                               ("set_swing_mode", "swing_mode"), ("set_preset_mode", "preset_mode")])
+def test_a_mode_the_unit_does_not_list_is_refused_and_nothing_is_sent(bridge_module, monkeypatch, action, field):
+    resp, calls = _control(bridge_module, monkeypatch, {"entity_id": "climate.demo", "action": action, "data": {field: "turbo"}})
+    assert resp.status_code == 400
+    assert calls == []
+
+
+def test_a_unit_that_lists_no_modes_takes_none(bridge_module, monkeypatch):
+    resp, calls = _control(bridge_module, monkeypatch,
+                           {"entity_id": "climate.demo", "action": "set_fan_mode", "data": {"fan_mode": "low"}},
+                           unit={"state": "cool", "attributes": {}})
+    assert resp.status_code == 400
+    assert calls == []
+
+
+def test_a_unit_that_cannot_be_read_gets_no_setting(bridge_module, monkeypatch):
+    resp, calls = _control(bridge_module, monkeypatch,
+                           {"entity_id": "climate.demo", "action": "set_temperature", "data": {"temperature": 24}},
+                           unit=HTTPException(status_code=503, detail="down"))
+    assert resp.status_code >= 400
     assert calls == []

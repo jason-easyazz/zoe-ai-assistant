@@ -216,6 +216,33 @@ _CLIMATE_SETTING_FIELD = {
 _CLIMATE_ONLY_ACTIONS = frozenset({"set_temperature", *_CLIMATE_SETTING_FIELD})
 
 
+_CLIMATE_LISTS = {"hvac_mode": "hvac_modes", "fan_mode": "fan_modes", "swing_mode": "swing_modes", "preset_mode": "preset_modes"}
+_CLIMATE_TEMPERATURES = ("temperature", "target_temp_high", "target_temp_low")
+
+
+def _climate_refusal(action: str, data: Dict[str, Any], attrs: Dict[str, Any]) -> str:
+    """Why this climate setting must not be sent to this unit, or "". Judged only against what the unit itself reports."""
+    if action == "set_temperature":
+        given = [k for k in _CLIMATE_TEMPERATURES if k in data]
+        if not given:
+            return "set_temperature needs a temperature"
+        low, high = attrs.get("min_temp"), attrs.get("max_temp")
+        for key in given:
+            value = data[key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return f"{key} must be a number"
+            if isinstance(low, (int, float)) and value < low or isinstance(high, (int, float)) and value > high:
+                return f"{key} {value:g} is outside this unit's range ({low} to {high})"
+        return ""
+    field = _CLIMATE_SETTING_FIELD[action]
+    offered = attrs.get(_CLIMATE_LISTS[field])
+    if not isinstance(offered, list) or not offered:
+        return f"this unit lists no {_CLIMATE_LISTS[field]}"
+    if data[field] not in offered:
+        return f"{field} '{data[field]}' is not one of this unit's: {', '.join(str(m) for m in offered)}"
+    return ""
+
+
 class DeviceControlRequest(BaseModel):
     entity_id: str
     action: str  # 'turn_on', 'turn_off', 'toggle', 'set_brightness', 'set_color', etc.
@@ -366,6 +393,13 @@ async def control_device(request: DeviceControlRequest):
         needed = _CLIMATE_SETTING_FIELD.get(action)
         if needed and not isinstance(data.get(needed), str):
             raise HTTPException(status_code=400, detail=f"{action} needs a '{needed}' string")
+        if action in _CLIMATE_ONLY_ACTIONS:
+            # Checked against the unit's own state BEFORE the call: a temperature outside its range or a mode it does not
+            # list is refused here with the reason. A unit that cannot be read is an error from _make_request: nothing is sent.
+            unit = await ha_bridge._make_request("GET", f"states/{entity_id}")
+            why_not = _climate_refusal(action, data, (unit or {}).get("attributes") or {})
+            if why_not:
+                raise HTTPException(status_code=400, detail=why_not)
 
         # Map common actions to Home Assistant services
         service_mapping = {
