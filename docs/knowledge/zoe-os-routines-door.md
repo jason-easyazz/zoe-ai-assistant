@@ -50,14 +50,15 @@ erased on purpose and cannot be recovered. Its entry points and the conversation
   holds with the door off too. A step's text, a new name: the forgotten-words shield. Delete and remove are hard deletes.
 * A PAUSE is `routine_days` rows closed with `close_reason='paused'` (no lines copied into a day not yet made): a closed day is
   settled, nothing on it is ticked, and `missed` is logged only for open days, so a paused day never reads as a failure.
-  Resume deletes the empty paused days from today and reopens one that held lines. Who: any member positively an adult or a
-  child, for ANY routine (`_pausable`, the kernel's `routine.pause` row); a guest, a named guest, an unknown role: no. Wide by
-  the owner's choice (2026-11-30); the follow-up is a per-person pause setting in the permissions record
-  ([open-problems.md](open-problems.md), "Routines: who may pause whose routine").
+  Resume deletes the empty paused days from today and reopens one that held lines. Who: anyone RECOGNISED as a household member
+  (an adult or a child; by voice, a verified voice), for ANY routine (`_pausable`, the kernel's `routine.pause` row); a guest, a named guest, an unknown role: no. Owner decision 2026-11-30:
+  "I think we allowed it for anyone recognised with the future step of permissions in settings"; the follow-up is a per-person pause setting in the permissions record
+  ([open-problems.md](open-problems.md), "Routines: who may pause or tick whose routine").
 * Ticking for someone else goes through `_apply(..., carer=True)` (`act_tapped` from a recognised own session, `act_for` by
   voice) and `may_tick_for`: the subject's CARER (an active `carer_grants` row, alembic `0083`: a member or a recognised named
-  guest, set by an admin, optional expiry) ticks any line, medicine included; a recognised adult ticks a child's ordinary line;
-  nobody else. Every existing caller passes nothing, so their path is main's.
+  guest, set by an admin, optional expiry) ticks any line, medicine included; any other recognised household member (adult or
+  child) ticks an ORDINARY line of anyone's routine (owner 2026-11-30, "I think we allowed it for anyone recognised with the future step of permissions in settings"); medicine stays the subject's or their
+  carer's (an open question); a guest, an unknown voice and the bare panel tick nothing for someone else. Every existing caller passes nothing, so their path is main's.
 * The erasers (`forget_user`, `erase_entity`) are automatic: not asked, not told.
 
 **Flag off is main exactly:** each entry point reads one flag; all 36 scenarios give main's record. Door on and the kernel
@@ -70,13 +71,14 @@ allowing: the same record.
 | any | its subject | allow, except a CHILD changing or removing a step of, or deleting, a routine someone else set up for them: refuse (adding a step or a one-off line, `routine.add_given`, is allowed) | recorded |
 | private | an adult, for a child's routine | allow | recorded (owner decision 2026-11-30; production keeps a child's medicine line for the subject or their carer) |
 | private | the subject's carer (a roster `guardians` entry), any subject | refuse (unless the row above) | recorded |
-| private | anyone else | refuse | objected |
+| private | any other adult or child on the roster | refuse | recorded (owner decision 2026-11-30, "anyone recognised"; production keeps a medicine line for the subject or their carer) |
+| private | a guest on the roster (not a carer) | refuse | objected |
 | household | anyone on the roster | allow | recorded |
 | household | the shared panel | refuse | recorded (the fridge rule) |
 | any | not on the roster | refuse | objected |
 
 `routine.pause` (asked first): anyone on the roster but a guest, for any routine, a child's given routine included (owner
-decision 2026-11-30, "anyone in the household"); the shared panel and anyone not on the roster are refused.
+decision 2026-11-30, "I think we allowed it for anyone recognised with the future step of permissions in settings"); the shared panel and anyone not on the roster are refused.
 
 **A child and a routine an adult set up for them.** The kernel rule is ON as shipped: the child ticks, skips and snoozes it
 and does not change, remove or delete it, but MAY ADD a step or a one-off line to it (**owner decision 2026-11-30, "add only"**: the
@@ -98,7 +100,8 @@ Behind `ZOE_ROUTINES=on` (404 otherwise): `GET /api/routines/today` (the caller'
 signed-out panel sees household ones) and `POST /api/routines/steps/act` (`done` / `skip` / `snooze` / `undo` on one line).
 A tap is a tick: it goes through `routines_store.act_tapped`, so every store rule and the door apply. A medicine line is
 ticked from the card only in its subject's own signed-in session. Every day carries `paused`; `?for=<routine id>` reads one
-routine the caller MANAGES (an adult's view of a child's routine), and an adult's own session may tick its ordinary lines.
+routine the caller MANAGES (an adult's view of a child's routine), and any member's own session may tick an ordinary line of someone else's routine (a
+medicine line only as its subject or their carer).
 
 The management routes (own signed-in session only, a PIN sign-in at the panel included; the bare panel, a device and a guest
 get 403): `GET /api/routines/manage`, `POST /api/routines`, `PATCH` / `DELETE /api/routines/{id}`, `POST /api/routines/{id}/steps`,

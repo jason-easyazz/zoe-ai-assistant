@@ -11,11 +11,11 @@ THE SHAPES (whole utterances; "<whose>" = "my" or a member's name with 's; "<nam
   * "move <step> to the start / top / end / bottom of <whose> <name> routine"          -> done, read back
   * "rename <whose> <name> routine to <new name>"                                      -> confirm
   * "delete <whose> <name> routine"                                                    -> confirm
-  * "pause <whose> <name> routine (today | tomorrow | until <weekday> | for the week)" -> done, read back (anyone at home)
+  * "pause <whose> <name> routine (today | tomorrow | until <weekday> | for the week)" -> done, read back (anyone recognised at home)
   * "resume / unpause / turn back on <whose> <name> routine"                            -> done
   * A CARER's tick for someone else (``carer_answer``): "<name> has taken / had / done <step>", "tick <step> for <name>",
     "they've / he's / she's taken <it | the tablets>": the ONE open line of that person the speaker may tick for them
-    (``routines_store.may_tick_for``: their carer, any line; a recognised adult, a child's ordinary line), recorded with the
+    (``routines_store.may_tick_for``: their carer, any line; any recognised household member, an ordinary line), recorded with the
     speaker as actor. A pronoun names the one person the speaker cares for; caring for several, Zoe asks "Who for: ...?".
     Several lines match: "Which one: ...?" and nothing is ticked. The speaker may be a recognised NAMED GUEST holding a grant.
 
@@ -26,7 +26,7 @@ exactly as heard) and its kind (a tick, something to take, a medicine), "that's 
 
 STATE is per session (ids, closed codes and the step words the person said), aged after ``TTL_S`` and dropped by ``close``, by any
 turn of another member, and by both erasers (``forget_member``). Managing needs a RECOGNISED adult (a verified voice or the
-member's own chat session); pausing needs only a household member (owner decision 2026-11-30). Every write is the store's
+member's own chat session); pausing needs a RECOGNISED household member, adult or child (owner decision 2026-11-30: "anyone recognised"). Every write is the store's
 (``routines_store``), so every store rule and the kernel door (``routine_door``) apply; a refusal is said plainly.
 """
 from __future__ import annotations
@@ -304,10 +304,10 @@ async def answer(text: str, session_id: str, member: str, *, verified: bool) -> 
     if sh is None:
         return None
     kind, parts = sh
+    if not verified:
+        return NOT_RECOGNISED                             # owner 2026-11-30, "anyone recognised": an unknown voice pauses nothing too
     if kind == "pause" or kind == "resume":
         return await _pause(kind, parts, member)
-    if not verified:
-        return NOT_RECOGNISED
     if kind == "create":
         role = await rs.member_role(member)
         if role is None:

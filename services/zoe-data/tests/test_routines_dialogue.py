@@ -140,10 +140,14 @@ def test_the_child_may_add_but_not_remove_by_voice(on):
     assert say("yes", member=RILEY) == rd.NEEDS_ADULT
 
 
-def test_anyone_at_home_pauses_and_resumes_without_a_recognised_voice(on):
-    """Owner decision 5. Control run: with the pause path behind the ``verified`` check the child's unverified pause is refused."""
+def test_anyone_recognised_pauses_and_resumes_and_an_unknown_voice_does_not(on):
+    """Owner decision 2026-11-30, "I think we allowed it for anyone recognised with the future step of permissions in settings"
+    (it narrows the earlier "anyone at home": an unknown voice no longer pauses). Control run: with the pause path ahead of the
+    ``verified`` check the unverified pause below is taken."""
     r = _kids_routine()
-    assert say("pause my morning routine today", member=RILEY, verified=False) == "OK, your morning routine is paused for today."
+    assert say("pause my morning routine today", member=RILEY, verified=False) == rd.NOT_RECOGNISED
+    assert run(rs.paused_on(RILEY, r["id"])) is False
+    assert say("pause my morning routine today", member=RILEY) == "OK, your morning routine is paused for today."
     assert run(rs.paused_on(RILEY, r["id"])) is True
     assert say("pause Riley's morning routine until monday", member=SAM) == "OK, Riley's morning routine is paused until Monday."
     assert say("resume Riley's morning routine") == "OK, Riley's morning routine is back on."
@@ -227,14 +231,14 @@ def test_a_named_guest_carer_is_recognised_by_voice(on, carers, monkeypatch):
 
 
 def test_a_child_pauses_an_adults_routine_by_voice(on):
-    """Owner decision 5: anyone in the household. Control run: with ``pause=True`` dropped from ``_pause`` this is NOT_FOUND."""
+    """Owner decision 2026-11-30: anyone recognised. Control run: with ``pause=True`` dropped from ``_pause`` this is NOT_FOUND."""
     r = run(rs.create_routine(SAM, "Morning", "waking", steps=["run"]))
-    assert say("pause Sam's morning routine today", member=RILEY, verified=False) == "OK, Sam's morning routine is paused for today."
+    assert say("pause Sam's morning routine today", member=RILEY) == "OK, Sam's morning routine is paused for today."
     assert run(rs.paused_on(SAM, r["id"])) is True
 
 
 def test_a_recognised_adult_ticks_a_childs_ordinary_step_by_voice_and_never_their_medicine(on):
-    """Owner decision 6 by voice (the carer path's rule covers an adult for a child). Control run: with ``_adult_for_child``
+    """Owner decision 2026-11-30 by voice ("anyone recognised"; medicine left strict). Control run: with ``_household_member``
     answering False the first tick is not taken."""
     run(rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=[("teeth", "check"), ("syrup", "medicine")]))
     assert say("Riley has done her teeth", member=SAM) == "Ticked teeth for Riley."
@@ -242,3 +246,15 @@ def test_a_recognised_adult_ticks_a_childs_ordinary_step_by_voice_and_never_thei
     assert say("Riley has done her teeth", member=SAM, verified=False) is None   # nothing open left to match
     assert on.q("SELECT state, actor_user_id FROM routine_day_steps WHERE text = 'teeth'") == [("done", SAM)]
     assert on.q("SELECT state FROM routine_day_steps WHERE text = 'syrup'") == [("pending",)]
+
+
+def test_a_recognised_child_ticks_an_adults_ordinary_step_by_voice_and_an_unknown_voice_does_not(on):
+    """Owner decision 2026-11-30, "anyone recognised": a child for an adult too. Control run: with ``may_tick_for``'s member
+    clause back to adult-for-child only, the child's tick below is not taken."""
+    run(rs.create_routine(SAM, "Morning", "waking", steps=[("run", "check"), ("tablets", "medicine")]))
+    assert say("Sam has done his run", member=RILEY, verified=False) == rd.NOT_RECOGNISED
+    assert on.q("SELECT state FROM routine_day_steps WHERE text = 'run'") == [("pending",)]
+    assert say("Sam has done his run", member=RILEY) == "Ticked run for Sam."
+    assert say("Sam has taken his tablets", member=RILEY) is None                 # medicine stays his or his carer's
+    assert on.q("SELECT state, actor_user_id FROM routine_day_steps WHERE text = 'run'") == [("done", RILEY)]
+    assert on.q("SELECT state FROM routine_day_steps WHERE text = 'tablets'") == [("pending",)]

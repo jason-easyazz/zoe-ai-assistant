@@ -18,7 +18,8 @@ record says OBJECTED.
     any         its subject                            allow (1)                               recorded
     private     an adult, for a CHILD's routine        allow                                   recorded (2)
     private     the subject's CARER (roster guardian)  refuse not_owner (unless (2) applies)   recorded (2)
-    private     anyone else                            refuse not_owner                        objected not_owner
+    private     any other adult or child on the roster refuse not_owner                        recorded (2)
+    private     a guest on the roster                  refuse not_owner                        objected not_owner
     household   anyone on the roster                   allow (3)                               recorded
     household   the shared panel                       refuse not_owner                        recorded (the fridge rule)
     private     the shared panel                       refuse not_owner                        objected not_owner
@@ -30,10 +31,12 @@ record says OBJECTED.
     ticks their routine; only a parent changes it), not production's looser code. ONE LINE restores the looser rule:
     ``CHILD_MAY_CHANGE_GIVEN = True``.
 (2) Owner decisions 2026-11-30: a carer ticks ANY line for the person they care for (a child or an adult; the roster's
-    ``guardians`` of the subject); a recognised adult ticks an ORDINARY line for a child. Production decides which lines (a
-    medicine line only for its verified subject or a recognised carer, ``routines_store.may_tick_for``) before anything is told;
-    the kernel never sees a step's kind. Production does not yet write carers into the roster (a follow-up), so until it does a
-    carer's tick for an ADULT is recorded here as objected.
+    ``guardians`` of the subject). "I think we allowed it for anyone recognised with the future step of permissions in
+    settings": anyone recognised in the household (an adult or a child on the roster, not a guest) ticks a line of anyone's
+    routine; per-person control is the follow-up. Production decides which lines (a medicine line only for its verified
+    subject or a recognised carer, ``routines_store.may_tick_for``) before anything is told; the kernel never sees a step's
+    kind. A named guest who is a carer is a guest on the roster: recorded only once production writes carers into
+    ``guardians`` (a follow-up), objected until then.
 PAUSE (``routine.pause``, asked first: pausing or resuming a routine over some days, a sick day or a holiday): owner decision
 2026-11-30, anyone in the household: an adult or a child on the roster, for any routine, a child's own given routine too. A
 guest on the roster is refused ``not_owner``, as are the shared panel and (``unknown_person``) anyone not on the roster.
@@ -85,6 +88,8 @@ def decide(people: dict, verb: str, actor: str, *, via: str | None = None, owner
     subject = people.get(owner) if owner else None
     if told and subject is not None and actor in subject.guardians:
         return Decision(True)                                     # the subject's CARER (a guardian on the roster) ticks for them
+    if told and who.role != GUEST:
+        return Decision(True)                                     # anyone recognised in the household ticks (2)
     if subject is not None and subject.role == CHILD and who.role == ADULT:
         return Decision(True)                                     # an adult sets up, changes and ticks a child's routine
     return Decision(False, NOT_OWNER)

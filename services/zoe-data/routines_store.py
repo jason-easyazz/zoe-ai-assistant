@@ -1146,8 +1146,8 @@ async def _apply(ds_id: str, action: str, actor: Optional[str], *, via: str, ver
         rows = await _rows(db, "SELECT ds.state, ds.kind, d.routine_id, d.closed_at FROM routine_day_steps ds "
                                "JOIN routine_days d ON d.id = ds.day_id WHERE ds.id = ?", (ds_id,))
         r = await _load(db, rows[0][2]) if rows else None
-    # ``carer`` (off for every existing caller, so their path is main's): a RECOGNISED adult ticking an ordinary line of a
-    # child's routine (owner decision 2026-11-30). Asked only when the plain rule would refuse; a medicine line never.
+    # ``carer`` (off for every existing caller, so their path is main's): a RECOGNISED member ticking a line of someone else's
+    # routine (``may_tick_for``, owner decisions 2026-11-30). Asked only when the plain rule would refuse.
     for_child = False
     if carer and rows and r is not None and actor != r["user_id"] and verified:
         for_child = await may_tick_for(actor, r, rows[0][1])
@@ -1158,7 +1158,7 @@ async def _apply(ds_id: str, action: str, actor: Optional[str], *, via: str, ver
         raise StoreError("day_closed", 409)
     refusal = can_tick(r, kind, actor, verified=verified)
     if refusal in ("not_the_subject", "unverified") and for_child:
-        refusal = None                                       # a recognised carer (any line) or an adult for a child (ordinary lines)
+        refusal = None                                       # a recognised carer (any line) or a recognised member (ordinary lines)
     if refusal:
         _log("refused", kind=kind, via=via, verified=verified, member=r["user_id"], routine=r["id"], reason=refusal)
         raise StoreError(refusal, 403)
@@ -1216,28 +1216,34 @@ async def undo_said(session_id: str, member: str, *, verified: bool) -> dict:
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
 async def act_tapped(actor: Optional[str], day_step_id: str, action: str, *, verified: bool, carer: bool = False) -> dict:
     """A tap on a card row. ``actor`` None = a household tap at the panel (nobody identified). ``verified`` = the subject's own member
-    session or voice session holds the card. ``carer``: the caller is a RECOGNISED member who may be an adult ticking an ordinary
-    line of a child's routine (``_adult_for_child``); a medicine line stays its subject's."""
+    session or voice session holds the card. ``carer``: the caller is RECOGNISED (``may_tick_for``: any household member ticks an
+    ordinary line of anyone's routine; a medicine line only for its subject or their carer)."""
     return await _apply(day_step_id, action, actor, via="tapped", verified=verified, carer=carer)
 
 
-async def _adult_for_child(actor: Optional[str], routine: dict) -> bool:
-    """``actor`` is positively an adult and the routine's subject positively a child (``member_role``)."""
-    if _guest(actor) or _is_guest_ref(actor) or actor == routine.get("user_id"):
+async def _household_member(actor: Optional[str]) -> bool:
+    """``actor`` is a member of the household (``member_role`` knows them: an adult or a child), never a guest principal or a
+    named guest's ref."""
+    if _guest(actor) or _is_guest_ref(actor):
         return False
-    return await member_role(actor) == "adult" and await member_role(routine.get("user_id")) == "child"
+    return await member_role(actor) is not None
 
 
 async def may_tick_for(actor: Optional[str], routine: dict, kind: str) -> bool:
-    """May a RECOGNISED ``actor`` (the caller has checked recognition) tick a line of ``kind`` on someone else's routine? Owner
-    decisions 2026-11-30: the subject's CARER (an active ``carer_grants`` row: a member or a recognised named guest) ticks ANY
-    line, a medicine line included; a positively-adult member ticks an ORDINARY line of a positively-child subject; nobody
-    else. A guest principal, an unknown voice and the bare panel never reach this (``actor`` None / a guest id)."""
+    """May a RECOGNISED ``actor`` (the caller has checked recognition) tick a line of ``kind`` on someone else's routine?
+
+    Owner decisions 2026-11-30:
+    - the subject's CARER (an active ``carer_grants`` row: a member or a recognised named guest) ticks ANY line, a medicine
+      line included;
+    - "I think we allowed it for anyone recognised with the future step of permissions in settings": any recognised member of
+      the household (an adult or a child) ticks an ORDINARY line of anyone's routine. A per-person setting is the follow-up.
+    A medicine line stays its subject's or their carer's (open question). A guest principal, an unknown voice and the bare panel
+    never reach this (``actor`` None / a guest id)."""
     if not actor or _guest(actor) or actor == routine.get("user_id"):
         return False
     if await is_carer(actor, routine.get("user_id")):
         return True
-    return kind != "medicine" and await _adult_for_child(actor, routine)
+    return kind != "medicine" and await _household_member(actor)
 
 
 # -- carer grants (alembic 0083): "this person is cared for by these people", set by an admin ------------------------------------

@@ -3,8 +3,8 @@ own 404, as for a path nobody mounted, before the method, the body, auth or the 
 
   GET  /api/routines/today        today's copy of every routine the caller may see (``?for=<routine id>``: one routine the caller
                                   MANAGES, e.g. an adult's view of a child's routine to tick for them)
-  POST /api/routines/steps/act    ``{"step", "action"}``  action = done | skip | snooze | undo (an adult's own session may tick an
-                                  ordinary line of a child's routine: ``carer``; a medicine line stays the subject's)
+  POST /api/routines/steps/act    ``{"step", "action"}``  action = done | skip | snooze | undo (a member's own session may tick an
+                                  ordinary line of anyone's routine: ``carer``; a medicine line stays the subject's or their carer's)
 
   MANAGING (a member's own signed-in session only, a PIN sign-in at the panel included; never the bare panel or a device):
   GET    /api/routines/manage                      the routines the caller manages, whom they may set one up for, the choices

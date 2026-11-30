@@ -110,18 +110,21 @@ inside the card `touch-voice-session.js` already owns (removed when the session 
 * **Skip a step today:** "skip it" / "not today" in a walk, or the card's Not now then skip - the existing `skip` action.
 * **Pause a routine:** "pause <member's / my> <name> routine for today / until <weekday> / for the holidays (up to 31 days)",
   "<name>'s off sick today", and on the panel a Pause chip (Today / Until … day chips). "Start <...> routine again" resumes.
-* **Who:** any household member (positively an adult or a child), for ANY routine (owner decision 5; `_pausable`); a guest,
-  a named guest, an unknown voice or the bare panel cannot. Wide by the owner's choice; FOLLOW-UP: a per-person pause setting
+* **Who:** anyone RECOGNISED as a household member (an adult or a child: an own signed-in session or a verified voice), for
+  ANY routine (owner decision 2026-11-30, "I think we allowed it for anyone recognised with the future step of permissions in settings"; `_pausable`); a guest, a named guest, an unknown voice or the bare panel
+  cannot. Wide by the owner's choice; FOLLOW-UP: a per-person pause setting
   in the permissions record (#2739) so an admin can narrow it (own routines only, own and their children's, any). New kernel verb `routine.pause` (asked first), allowed for anyone on the roster.
 * **Stored:** each paused day is a `routine_days` row closed with `close_reason='paused'` and no lines copied. A closed day is
   settled, so nothing on it is ticked and nothing on it is ever counted `missed` (`missed` is logged only for open days). Resume
   deletes the empty paused rows and reopens a paused day that already held lines. Erased with the routine and the member.
 * **Shown:** the card and the voice say "Paused today" / "That's paused until Monday"; never "missed" or a count.
 
-## D. Ticking for someone else: carers, and an adult for a child
+## D. Ticking for someone else: carers, and anyone recognised
 
 Owner decisions 2026-11-30: "a parent or carer can tick for the person they care for, and this would just be setup in settings";
-a named guest may be a carer when Zoe knows and recognises them and an admin has given them that authority.
+a named guest may be a carer when Zoe knows and recognises them and an admin has given them that authority. And, confirmed by
+the owner the same day: "I think we allowed it for anyone recognised with the future step of permissions in settings": any recognised household member ticks an ordinary line of anyone's routine. Medicine lines
+are NOT covered by that answer and stay as strict as before (subject or carer): an open question for the owner.
 
 * **The carer link** is a grant: `carer_grants` (alembic `0083`, written only by `routines_store`): the person cared for, the
   carer (a member's id, or `person:<people id>` for a NAMED GUEST, the identity `named_guests` already matches by voice: no second
@@ -134,8 +137,7 @@ a named guest may be a carer when Zoe knows and recognises them and an admin has
   |---|---|---|
   | the subject | yes | yes, verified |
   | their carer (an active grant) | yes | yes |
-  | a recognised adult, the subject a child | yes | no |
-  | a recognised adult, the subject an adult | no | no |
+  | any other recognised household member (adult or child) | yes | no (open question) |
   | a guest, an unknown voice, the bare panel | no | no |
 
 * **How:** a tap from an own session (`/api/routines/today?for=<routine>` for a child's routine the adult manages; a carer's tap
@@ -177,8 +179,8 @@ shielded; pause rows erased) and a node harness for the card. The 49 main scenar
 4. "My child can add a step to the routine I made, but can't take mine away or change them."
 5. "When my kid says 'start my morning routine' the panel shows one big step with Done and Not now, and 'All done' at the end. No
    stars, no streaks."
-6. "Anyone at home can pause a routine for a sick day or a holiday, and a paused day never shows as missed."
-7. "I can tick my kid's ordinary step for them; a visitor can't. Whoever is set as someone's carer, a guest I trust included, can
+6. "Anyone Zoe recognises at home can pause a routine for a sick day or a holiday, and a paused day never shows as missed."
+7. "Anyone Zoe recognises at home can tick someone's ordinary step for them; a visitor or a voice she doesn't know can't. Whoever is set as someone's carer, a guest I trust included, can
    tick any of their steps, medicine too, and Zoe asks who I mean if it's not clear."
 8. "When someone's data is deleted, nothing of their routines is left."
 

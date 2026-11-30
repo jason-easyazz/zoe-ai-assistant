@@ -1,6 +1,6 @@
 """Routines a household can use, the store half (``docs/architecture/routines-usable-design.md``): an adult creates a routine for
-themself, a child or the house; rename, delete, remove and move a step; pause and resume; an adult ticks an ordinary line for a
-child. Every new entry point goes through the one write gate and asks the kernel (``routine_door``) after the store's own checks.
+themself, a child or the house; rename, delete, remove and move a step; pause and resume; anyone recognised ticks an ordinary line for
+someone else. Every new entry point goes through the one write gate and asks the kernel (``routine_door``) after the store's own checks.
 
 Synthetic members only: ``m-alex`` / ``m-sam`` adults, ``m-riley`` a child (``member_role`` is stubbed per test). Each rule names
 the control that was run against it.
@@ -207,36 +207,37 @@ def test_the_member_erase_reaches_the_pause_rows(store, roles):
     assert store.q("SELECT COUNT(*) FROM routine_days")[0][0] == 0
 
 
-# -- an adult ticks for a child ---------------------------------------------------------------------------------------------------
-def test_a_recognised_adult_ticks_an_ordinary_line_for_a_child_and_never_a_medicine_line(store, roles):
-    """Owner decision 2026-11-30. Control runs: with the medicine exclusion dropped the medicine tick below succeeds; with
-    ``carer`` ignored the adult's tick is ``not_found``."""
-    r = run(rs.create_for(ALEX, RILEY, "Morning", "waking", steps=[("teeth", "check"), ("tablets", "medicine")]))
-    teeth, med = [s["id"] for s in run(rs.day_copy(RILEY, r["id"]))["steps"]]
-    out = run(rs.act_tapped(SAM, teeth, "done", verified=True, carer=True))
-    assert out["state"] == "done" and store.q("SELECT actor_user_id FROM routine_day_steps WHERE id = ?", (teeth,)) == [(SAM,)]
+# -- anyone recognised ticks for someone else (owner 2026-11-30: "anyone recognised", per-person settings later) --------------
+@pytest.mark.parametrize("actor, subject, kid", [(SAM, RILEY, True), ("m-kit", RILEY, True), (RILEY, SAM, False),
+                                                 (SAM, ALEX, False)])
+def test_anyone_recognised_ticks_an_ordinary_line_for_someone_else_and_never_a_medicine_line(store, roles, monkeypatch, actor,
+                                                                                              subject, kid):
+    """Owner decision 2026-11-30, "I think we allowed it for anyone recognised with the future step of permissions in
+    settings": an adult for a child, a child for another child, a child for an adult, an adult for another adult. The record
+    names the one who ticked. Medicine is left as strict as before (an open question). Control runs: with ``may_tick_for``'s
+    member clause back to adult-for-child only, every case but the first is ``not_found``; with the medicine exclusion dropped
+    the medicine tick below succeeds."""
+    monkeypatch.setitem(roles, "m-kit", "child")
+    r = run(rs.create_for(ALEX, subject, "Morning", "waking", steps=[("teeth", "check"), ("tablets", "medicine")])) if kid \
+        else run(rs.create_routine(subject, "Morning", "waking", steps=[("teeth", "check"), ("tablets", "medicine")]))
+    teeth, med = [s["id"] for s in run(rs.day_copy(subject, r["id"]))["steps"]]
+    out = run(rs.act_tapped(actor, teeth, "done", verified=True, carer=True))
+    assert out["state"] == "done" and store.q("SELECT actor_user_id FROM routine_day_steps WHERE id = ?", (teeth,)) == [(actor,)]
     with pytest.raises(rs.StoreError) as exc:
-        run(rs.act_tapped(SAM, med, "done", verified=True, carer=True))
+        run(rs.act_tapped(actor, med, "done", verified=True, carer=True))
     assert exc.value.code == "not_found"
 
 
 @pytest.mark.parametrize("actor, verified, carer", [(SAM, True, False), (SAM, False, True), ("guest", True, True),
-                                                    (None, False, True)])
-def test_nobody_else_ticks_for_a_child(store, roles, actor, verified, carer):
-    """Main's rule for every existing caller (``carer`` off), an unrecognised adult, a guest and the bare panel."""
+                                                    (None, False, True), ("m-nobody", True, True)])
+def test_nobody_unrecognised_ticks_for_someone_else(store, roles, actor, verified, carer):
+    """The other side: main's rule for every existing caller (``carer`` off), an unrecognised voice, a guest, the bare panel and
+    an id the household does not know. Control run: with ``_household_member`` answering True for anyone the last case ticks."""
     r = _kids()
     line = run(rs.day_copy(RILEY, r["id"]))["steps"][0]["id"]
     with pytest.raises(rs.StoreError) as exc:
         run(rs.act_tapped(actor, line, "done", verified=verified, carer=carer))
     assert exc.value.code == "not_found"
-
-
-def test_a_child_does_not_tick_another_childs_line(store, roles, monkeypatch):
-    roles["m-kit"] = "child"
-    r = _kids()
-    line = run(rs.day_copy(RILEY, r["id"]))["steps"][0]["id"]
-    with pytest.raises(rs.StoreError):
-        run(rs.act_tapped("m-kit", line, "done", verified=True, carer=True))
 
 
 def test_every_new_writer_goes_through_the_one_gate():
@@ -363,11 +364,12 @@ def test_a_recognised_carer_ticks_any_line_for_the_adult_they_care_for_medicine_
     assert run(rs.act_for(RILEY, walk, verified=True))["state"] == "done"
 
 
-def test_an_adult_who_is_not_the_carer_never_ticks_another_adults_line_or_a_childs_medicine(store, roles, admin):
+def test_a_member_who_is_not_the_carer_never_ticks_a_medicine_line(store, roles, admin):
+    """Medicine is left as strict as before (owner 2026-11-30: an open question); an ordinary line is anyone recognised's."""
     _, (med, walk) = _med()
-    for line in (med, walk):
-        with pytest.raises(rs.StoreError):
-            run(rs.act_tapped(ALEX, line, "done", verified=True, carer=True))
+    with pytest.raises(rs.StoreError):
+        run(rs.act_tapped(ALEX, med, "done", verified=True, carer=True))      # another adult's medicine: carers only
+    assert run(rs.act_tapped(ALEX, walk, "done", verified=True, carer=True))["state"] == "done"
     _, (kmed, kwalk) = _med(subject=RILEY, by=ALEX)
     with pytest.raises(rs.StoreError):
         run(rs.act_tapped(SAM, kmed, "done", verified=True, carer=True))        # a child's medicine: carers only

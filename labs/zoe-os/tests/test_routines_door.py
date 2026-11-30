@@ -84,25 +84,26 @@ def test_an_adult_sets_up_changes_and_ticks_a_childs_routine(verb):
         assert decided(told, ADULT2, owner=KID) == ALLOW
 
 
-def test_a_carer_ticks_for_the_adult_they_care_for_and_another_adult_does_not_and_neither_changes_it():
-    """Owner decision 2026-11-30: a carer is not only a child's. Control run: with the carer row dropped the carer's tick on an
-    adult's routine is ``not_owner``; with it covering asked verbs the carer renames the routine."""
+def test_a_guest_who_is_a_carer_ticks_for_the_person_they_care_for_and_changes_nothing():
+    """Owner decision 2026-11-30: a recognised named guest an admin granted as a carer ticks for that person (adult or child);
+    a guest who is not their carer ticks nothing. Control run: with the guardian clause dropped the guest carer's tick is
+    ``not_owner``; with it covering asked verbs the carer renames the routine."""
     people = dict(PEOPLE)
-    people[OWNER] = Person(OWNER, ADULT, guardians=(ADULT2,))
+    people["guest-carer"] = Person("guest-carer", GUEST)
+    people[OWNER] = Person(OWNER, ADULT, guardians=("guest-carer",))
     for told in R.TOLD_VERBS:
-        assert R.decide(people, told, ADULT2, owner=OWNER) == ALLOW
-        assert R.decide(people, told, KID, owner=OWNER) == refused(door.NOT_OWNER)
-    assert R.decide(people, R.EDIT, ADULT2, owner=OWNER) == refused(door.NOT_OWNER)
+        assert R.decide(people, told, "guest-carer", owner=OWNER) == ALLOW
+        assert R.decide(people, told, VISITOR, owner=OWNER) == refused(door.NOT_OWNER)
+    assert R.decide(people, R.EDIT, "guest-carer", owner=OWNER) == refused(door.NOT_OWNER)
 
 
-def test_the_childs_carer_on_the_roster_ticks_for_them_and_another_child_does_not():
-    """A guardian on the roster who is not an adult (an older sibling stated as carer) may tick; another child may not.
-    Control run: with the guardian clause dropped the carer is ``not_owner``."""
+def test_a_member_carer_ticks_and_does_not_change_the_routine():
+    """A guardian on the roster who is not an adult (an older sibling stated as carer) ticks; ticking gives no right to change."""
     people = dict(PEOPLE)
     people["member-sib"] = Person("member-sib", CHILD)
     people[KID] = Person(KID, CHILD, guardians=(OWNER, "member-sib"))
     assert R.decide(people, "routine.tick", "member-sib", owner=KID) == ALLOW
-    assert R.decide(people, "routine.tick", KID2, owner=KID) == refused(door.NOT_OWNER)
+    assert R.decide(people, R.EDIT, "member-sib", owner=KID) == refused(door.NOT_OWNER)
 
 
 @pytest.mark.parametrize("who, owner", [(ADULT2, OWNER), (KID, OWNER), (KID2, KID), (KID, KID), (OWNER, None)])
@@ -120,12 +121,31 @@ def test_a_guest_the_panel_and_a_stranger_do_not_pause():
     assert decided(R.PAUSE, STRANGER, owner=KID) == refused(door.UNKNOWN_PERSON)
 
 
-@pytest.mark.parametrize("verb", [v for v in R.VERBS if v != R.PAUSE])
+@pytest.mark.parametrize("verb", [v for v in R.VERBS if v != R.PAUSE and v not in R.TOLD_VERBS])
 @pytest.mark.parametrize("who, owner", [(ADULT2, OWNER), (KID2, KID), (KID, OWNER), (VISITOR, KID), (KID2, None)])
-def test_nobody_else_touches_a_private_routine(verb, who, owner):
+def test_nobody_else_changes_a_private_routine(verb, who, owner):
     """An adult's from another adult, a child's from another child or a guest. Control run: with the last rule answering
     allow a child changes an adult's private routine."""
     assert decided(verb, who, owner=owner) == refused(door.NOT_OWNER)
+
+
+@pytest.mark.parametrize("verb", R.TOLD_VERBS)
+@pytest.mark.parametrize("who, owner", [(ADULT2, OWNER), (KID2, KID), (KID, OWNER), (OWNER, KID), (KID2, None)])
+def test_anyone_recognised_ticks_anyones_routine(verb, who, owner):
+    """Owner decision 2026-11-30, "I think we allowed it for anyone recognised with the future step of permissions in
+    settings": an adult or a child on the roster ticks a line of anyone's private routine (production keeps a medicine line
+    its subject's or their carer's). Control run: with the ``told and who.role != GUEST`` rule dropped an adult's tick on
+    another adult's routine is ``not_owner``."""
+    assert decided(verb, who, owner=owner) == ALLOW
+
+
+@pytest.mark.parametrize("verb", R.TOLD_VERBS)
+def test_a_guest_and_a_stranger_tick_nobodys_private_routine(verb):
+    """The other side of the same decision. Control run: with that rule allowing a guest too, the guest's tick is allowed."""
+    assert decided(verb, VISITOR, owner=KID) == refused(door.NOT_OWNER)
+    assert decided(verb, VISITOR, owner=OWNER) == refused(door.NOT_OWNER)
+    assert decided(verb, STRANGER, owner=KID) == refused(door.UNKNOWN_PERSON)
+    assert decided(verb, "", via="panel", owner=KID) == refused(door.NOT_OWNER)
 
 
 @pytest.mark.parametrize("verb", R.VERBS)
@@ -199,7 +219,7 @@ def test_the_record_holds_ids_only_and_the_daemon_serves_the_area_with_no_field_
         assert call(R.CREATE, OWNER, owner=KID)["ask"] and call("routine.tick", KID, target=ROUTINE, owner=KID)["ask"]
         assert call("routine.tick", "kiosk-1", via="panel", target=ROUTINE, owner=OWNER, visibility="household")["ask"]
         for verb, person, kw, reason in ((R.DELETE_GIVEN, KID, {"owner": KID}, door.ADULTS_ONLY),
-                                         ("routine.tick", KID, {"owner": OWNER}, door.NOT_OWNER),
+                                         (R.EDIT, KID, {"owner": OWNER}, door.NOT_OWNER),
                                          (R.CREATE, STRANGER, {"owner": STRANGER}, door.UNKNOWN_PERSON)):
             with pytest.raises(Refused) as exc:
                 call(verb, person, **kw)

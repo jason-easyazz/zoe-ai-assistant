@@ -900,11 +900,14 @@ The turn digest, every post-turn pass's palace rows, the nightly digest and idle
 - A page whose script thread is hung cannot run the idle reload either. The reload prevents the slow decay; a page that is already stuck still needs the panel agent or a person to reload it.
 - Not verified on the panel: the reload and the ack are proven in node harnesses against the real page source only.
 
-## Routines: who may pause whose routine (2026-11-30, claude/routines-usable)
+## Routines: who may pause or tick whose routine (2026-11-30, claude/routines-usable)
 
-* **Pausing is wide by decision.** Any member who is positively an adult or a child may pause ANY routine of the house, a
-  sibling's or another adult's included (`routines_store._pausable`; the kernel's `routine.pause` row agrees). The owner chose
-  this on 2026-11-30 ("leave it wide"). Follow-up: a per-person PAUSE setting in the permissions record (#2739, a cell such as
-  `routines.pause`, set by an admin per profile: "own routines only", "own and their children's", "any") so an admin can narrow it.
+* **Pausing and ticking are open to anyone recognised, by decision.** Any member RECOGNISED as an adult or a child of the house (an own
+  session or a verified voice) may pause ANY routine and tick an ordinary line of anyone's routine (`routines_store._pausable`,
+  `may_tick_for`; the kernel's `routine.pause` and told rows agree). Owner, 2026-11-30: "I think we allowed it for anyone recognised with the future step of permissions in settings". Follow-up: per-person cells in the
+  permissions record (#2739, e.g. `routines.pause` / `routines.tick_for`, set by an admin per profile: "own routines only", "own
+  and their children's", "any") so an admin can narrow them.
+* **Open question: medicine lines.** The owner's answer did not cover them; they stay as strict as before (only the subject,
+  verified, or their carer under an admin's grant).
   Not built; nothing reads such a cell yet.
 
