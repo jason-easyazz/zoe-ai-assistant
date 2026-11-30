@@ -152,8 +152,8 @@ def follow_flag_in_openapi(app) -> None:
         served = cache["docs"].get(now)
         if served is None:
             served = _with_routines(doc) if now else _without_routines(doc)
-            if served is not doc:
-                served = copy.deepcopy(served)       # own copy: a mutation of one variant never reaches the other or the app's
+            served = copy.deepcopy(served)           # ALWAYS an own copy (flag on too, where the document may be FastAPI's own):
+            #                                          a mutation of a served variant never reaches the other or the app's schema
             cache["docs"][now] = served
         return served
 

@@ -421,6 +421,10 @@ def test_openapi_document_is_built_once_per_flag_value_and_then_served_from_cach
     assert {"/api/routines/today", "/api/routines/steps/act"} <= set(on["paths"])
     assert app.openapi() is on and len(built) == 2
     assert on is not first and first == bare                      # the two variants never alias; the off one was not touched
+    assert on is not app.openapi_schema                           # flag on: served as a copy too, never FastAPI's own document
+    on["paths"]["/mutated-on"] = {}
+    assert "/mutated-on" not in app.openapi_schema["paths"]
+    del on["paths"]["/mutated-on"]
 
     monkeypatch.setenv("ZOE_ROUTINES", "off")
     again, n = app.openapi(), len(filtered)
@@ -428,3 +432,16 @@ def test_openapi_document_is_built_once_per_flag_value_and_then_served_from_cach
     assert app.openapi() is again and len(filtered) == n          # served from cache again
     again["paths"]["/mutated"] = {}                               # a mutation of the served copy cannot reach the app's own
     assert "/mutated" not in app.openapi_schema["paths"]
+
+    # Built for the first time with the flag ON: FastAPI's own document already lists the routes, so the fix-up has nothing to
+    # add and would hand FastAPI's document straight back. It is still served as a copy.
+    monkeypatch.setenv("ZOE_ROUTINES", "on")
+    fresh = FastAPI()
+    fresh.include_router(rr.router)
+    rr.follow_flag_in_openapi(fresh)
+    served = fresh.openapi()
+    assert {"/api/routines/today", "/api/routines/steps/act"} <= set(fresh.openapi_schema["paths"])
+    assert rr._with_routines(fresh.openapi_schema) is fresh.openapi_schema      # the case: nothing to add
+    assert served is not fresh.openapi_schema and served == fresh.openapi_schema
+    served["paths"]["/mutated-on"] = {}
+    assert "/mutated-on" not in fresh.openapi_schema["paths"] and fresh.openapi() is served
