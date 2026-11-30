@@ -205,6 +205,17 @@ ha_bridge = HomeAssistantBridge(HA_BASE_URL, HA_ACCESS_TOKEN)
 tool_name_scheme = HaToolNameSchemeDetector(ha_bridge.get_config)
 
 # Pydantic models
+# Climate settings /devices/control accepts, each with the one field it must carry. Which VALUES a unit takes (its modes,
+# its fan speeds) is the unit's own list in its state attributes: this bridge never keeps a copy.
+_CLIMATE_SETTING_FIELD = {
+    "set_hvac_mode": "hvac_mode",
+    "set_fan_mode": "fan_mode",
+    "set_swing_mode": "swing_mode",
+    "set_preset_mode": "preset_mode",
+}
+_CLIMATE_ONLY_ACTIONS = frozenset({"set_temperature", *_CLIMATE_SETTING_FIELD})
+
+
 class DeviceControlRequest(BaseModel):
     entity_id: str
     action: str  # 'turn_on', 'turn_off', 'toggle', 'set_brightness', 'set_color', etc.
@@ -344,11 +355,17 @@ async def control_device(request: DeviceControlRequest):
             result = await ha_bridge.call_service("input_number", "set_value", entity_id, service_data)
             return {"message": f"Set {entity_id} to {data.get('value')}", "result": result}
 
-        if action == "set_temperature" and domain != "climate":
+        if action in _CLIMATE_ONLY_ACTIONS and domain != "climate":
             raise HTTPException(
                 status_code=400,
-                detail="set_temperature is only supported for climate entities",
+                detail=f"{action} is only supported for climate entities",
             )
+        # A climate setting names its ONE field (hvac_mode / fan_mode / swing_mode / preset_mode). Refuse a call without
+        # it here: Home Assistant would answer 400 with a schema dump, and a caller that sent the wrong key would see
+        # that as "the air conditioner is broken".
+        needed = _CLIMATE_SETTING_FIELD.get(action)
+        if needed and not isinstance(data.get(needed), str):
+            raise HTTPException(status_code=400, detail=f"{action} needs a '{needed}' string")
 
         # Map common actions to Home Assistant services
         service_mapping = {
@@ -358,6 +375,11 @@ async def control_device(request: DeviceControlRequest):
             "set_brightness": "turn_on",
             "set_color": "turn_on",
             "set_temperature": "set_temperature",
+            # climate settings (same name as the Home Assistant service)
+            "set_hvac_mode": "set_hvac_mode",
+            "set_fan_mode": "set_fan_mode",
+            "set_swing_mode": "set_swing_mode",
+            "set_preset_mode": "set_preset_mode",
             # media_player
             "media_play": "media_play",
             "media_pause": "media_pause",

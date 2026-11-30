@@ -306,3 +306,53 @@ async def test_distinct_failing_services_each_get_their_own_line_within_the_inte
     msgs = [r.getMessage() for r in caplog.records if r.name == "zoe.ha_bridge"]
     assert len(msgs) == 2, msgs  # light + switch once each; the repeat of light is suppressed
     assert "light/turn_on" in msgs[0] and "switch/turn_off" in msgs[1]
+
+
+# -- climate settings through /devices/control ---------------------------------
+
+
+def _control(bridge_module, monkeypatch, body):
+    calls = []
+
+    async def fake_call_service(domain, service, entity_id=None, data=None):
+        calls.append((domain, service, entity_id, data))
+        return []
+
+    monkeypatch.setattr(bridge_module.ha_bridge, "call_service", fake_call_service)
+    return TestClient(bridge_module.app).post("/devices/control", json=body), calls
+
+
+@pytest.mark.parametrize(
+    ("action", "field", "value"),
+    [
+        ("set_hvac_mode", "hvac_mode", "heat"),
+        ("set_fan_mode", "fan_mode", "quiet"),
+        ("set_swing_mode", "swing_mode", "on"),
+        ("set_preset_mode", "preset_mode", "eco"),
+    ],
+)
+def test_climate_setting_reaches_the_matching_climate_service(bridge_module, monkeypatch, action, field, value):
+    resp, calls = _control(
+        bridge_module, monkeypatch, {"entity_id": "climate.demo", "action": action, "data": {field: value}}
+    )
+    assert resp.status_code == 200
+    assert calls == [("climate", action, "climate.demo", {"entity_id": "climate.demo", field: value})]
+
+
+@pytest.mark.parametrize("action", ["set_temperature", "set_hvac_mode", "set_fan_mode", "set_swing_mode", "set_preset_mode"])
+def test_climate_action_on_another_domain_is_refused_and_nothing_is_sent(bridge_module, monkeypatch, action):
+    resp, calls = _control(
+        bridge_module, monkeypatch, {"entity_id": "switch.demo", "action": action, "data": {"hvac_mode": "heat"}}
+    )
+    assert resp.status_code == 400
+    assert calls == []
+
+
+@pytest.mark.parametrize("data", [None, {}, {"mode": "heat"}, {"hvac_mode": 3}])
+def test_climate_setting_without_its_field_is_refused_and_nothing_is_sent(bridge_module, monkeypatch, data):
+    body = {"entity_id": "climate.demo", "action": "set_hvac_mode"}
+    if data is not None:
+        body["data"] = data
+    resp, calls = _control(bridge_module, monkeypatch, body)
+    assert resp.status_code == 400
+    assert calls == []
