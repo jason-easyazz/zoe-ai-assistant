@@ -1356,6 +1356,24 @@ async def revoke_carer(admin: str, grant_id: str) -> dict:
     return {"id": grant_id, "revoked": True}
 
 
+async def _nothing_to_erase(checks) -> bool:
+    """Flag off = main on the erase paths (review of 6fad7bea, finding 2): the erasers this branch added run their gate and
+    transaction only when there is something of theirs to erase. True ONLY while ``ZOE_ROUTINES`` is off AND every ``(sql, params)``
+    in ``checks`` finds no row (or its table is not there): then the eraser returns at once and the member erase is main's
+    sequence. Flag on, a row found, or any other failure: False, and the eraser runs as before (fail closed). With the flag off no
+    writer reaches these tables, so nothing can appear between this read and the return."""
+    if enabled():
+        return False
+    try:
+        async with _db() as db:
+            for sql, params in checks:
+                if await _rows(db, sql, params):
+                    return False
+        return True
+    except Exception as exc:  # noqa: BLE001
+        return _no_store(exc) or "no such table" in str(exc) or "does not exist" in str(exc)
+
+
 async def forget_contributions(user_id: str) -> int:
     """The member erase (``MemoryService.delete_user``), run BEFORE ``forget_user`` (which hands an erased creator's routines to
     their subject): the member's WORDS in anyone else's personal routine go, so they never stay readable after them (review of
@@ -1365,6 +1383,10 @@ async def forget_contributions(user_id: str) -> int:
     household's and stay, as on main. RAISES on a failure (fail closed). Returns how many routines and steps went."""
     uid = str(user_id or "").strip()
     if not uid:
+        return 0
+    if await _nothing_to_erase([
+            ("SELECT 1 FROM routine_contributions WHERE user_id = ? LIMIT 1", (uid,)),
+            ("SELECT 1 FROM routines WHERE created_by = ? AND user_id <> ? AND visibility <> 'family' LIMIT 1", (uid, uid))]):
         return 0
     subjects: set = set()
     try:
@@ -1402,6 +1424,9 @@ async def forget_carer_grants(user_id: str) -> int:
     uid = str(user_id or "").strip()
     if not uid:
         return 0
+    if await _nothing_to_erase([("SELECT 1 FROM carer_grants WHERE user_id = ? OR carer_ref = ? OR granted_by = ? LIMIT 1",
+                                 (uid, uid, uid))]):
+        return 0
     try:
         async with _guarded_erase(uid, whole=False) as db:
             cur = await db.execute("DELETE FROM carer_grants WHERE user_id = ? OR carer_ref = ?", (uid, uid))
@@ -1422,6 +1447,9 @@ async def forget_guest_refs(person_ids) -> int:
     n = 0
     for pid in [p for p in (person_ids or ()) if p]:
         ref = guest_ref(pid)
+        if await _nothing_to_erase([("SELECT 1 FROM carer_grants WHERE carer_ref = ? LIMIT 1", (ref,)),
+                                    ("SELECT 1 FROM routine_day_steps WHERE actor_user_id = ? LIMIT 1", (ref,))]):
+            continue
         try:
             async with _guarded_erase(ref, whole=True) as db:
                 cur = await db.execute("DELETE FROM carer_grants WHERE carer_ref = ?", (ref,))

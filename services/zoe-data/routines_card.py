@@ -8,9 +8,11 @@ finished the routine pushes "All done". No timer, no schedule, nothing unprompte
 channel (``ZOE_VOICE_SESSION``) are both on; with either off nothing is pushed and nothing is read.
 
 A TAP IS A SPOKEN "DONE" / "LATER". The card token holds (panel, member, voice session, the named day line, whether the voice was
-verified), lives ``rs.WALK_S`` and is void once that line is no longer the one Zoe named. The tap runs the tier's own walk
+verified), lives ``rs.WALK_S``. A card is pushed ONLY after a turn whose speaker was RECOGNISED (owner 2026-11-30: acting on
+a routine is for anyone recognised); an unverified voice gets the spoken answer and no card, and a tap on a card that was not
+minted for a recognised voice is refused. It and is void once that line is no longer the one Zoe named. The tap runs the tier's own walk
 answer (``routines_tier._bare`` -> ``routines_store.act_said``), so it acts ONLY on the step Zoe just named, for the same member and
-session, and every store rule and the kernel door apply (a medicine line still needs the verified voice). Its answer names the
+session, and every store rule and the kernel door apply. Its answer names the
 next step exactly as the spoken reply would, and that is what the card shows next. The token goes in the ``X-Panel-Card`` header
 only; the request must also be the panel itself or that member's own session.
 
@@ -103,6 +105,10 @@ async def after_turn(panel_id: str, session_id: str, member: str, *, verified: b
     try:
         if not panel_id or not enabled():
             return 0
+        if not verified:
+            # Owner decision 2026-11-30: acting on a routine is for anyone RECOGNISED. A turn whose speaker was not verified
+            # gets the spoken answer only: no card, so nothing on the panel can act as that member (review of 6fad7bea).
+            return 0
         frame = await _named_frame(panel_id, session_id, member, verified) if named else (
             _frame(panel_id, member, end=ALL_DONE) if finished else None)
         if frame is None:
@@ -137,6 +143,9 @@ async def tap(token: str, action: str) -> dict:
     if action not in ("done", "later"):
         raise CardError(400, "bad_action")
     card = authorize(token)
+    if not card.verified:
+        _CARDS.pop(card.token, None)
+        raise CardError(403, "not_recognised")                     # never minted for one (``after_turn``); refused if it were
     _CARDS.pop(card.token, None)                                   # single use: the answer carries the next card's token
     import routines_tier as rt
 

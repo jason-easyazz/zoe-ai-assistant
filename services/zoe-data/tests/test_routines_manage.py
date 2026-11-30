@@ -35,8 +35,17 @@ def _kids(actor=ALEX, subject=RILEY, **kw):
 
 
 # -- who may create ----------------------------------------------------------------------------------------------------------------
-def test_an_adult_creates_for_themself_a_child_and_the_house_and_the_given_flag_is_stored(store, roles):
-    """Control run: with the adult check in ``create_for`` dropped the child's own creation below succeeds."""
+def test_an_adult_creates_for_themself_a_child_and_the_house_and_the_given_flag_is_stored(store, roles, monkeypatch):
+    """A child sets up only their own routine. Control run (review of 6fad7bea, finding 3): with the child clause of the role
+    check in ``create_for`` dropped, the child's creation for ANOTHER child below succeeds (the subject is a child, so nothing
+    else refuses it) and this test fails."""
+    monkeypatch.setitem(roles, "m-kit", "child")
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.create_for(RILEY, "m-kit", "Morning", "waking"))
+    assert exc.value.code == "adults_only"
+    assert store.q("SELECT COUNT(*) FROM routines") == [(0,)]
+    own = run(rs.create_for(RILEY, RILEY, "Bedtime", "bed"))
+    assert (own["user_id"], own["created_by"], own["given"]) == (RILEY, RILEY, False)
     mine = run(rs.create_for(ALEX, ALEX, "Mine", "bed"))
     kids = _kids()
     house = run(rs.create_for(SAM, SAM, "Bins", "dinner", household=True, days="weekends"))
@@ -471,3 +480,34 @@ def test_ones_own_routine_and_a_family_routine_record_no_contribution(store, rol
     run(rs.add_step_managed(SAM, house["id"], "recycling"))
     run(rs.rename_routine(ALEX, mine["id"], "Evening"))
     assert store.q("SELECT COUNT(*) FROM routine_contributions") == [(0,)]
+
+
+def test_flag_off_the_new_erasers_open_no_gate_when_there_is_nothing_of_theirs(store, roles, monkeypatch):
+    """Flag off = main's member erase (review of 6fad7bea, finding 2): with ``ZOE_ROUTINES`` off and nothing of theirs to erase,
+    ``forget_contributions``, ``forget_carer_grants`` and ``forget_guest_refs`` return without the erase gate or a transaction, so
+    the member erase runs main's ``forget_user`` alone. With a row of theirs present they still erase, flag off or on. Control
+    runs: with ``_nothing_to_erase`` answering False the first block opens gates; answering True, the given routine survives."""
+    import contextlib
+
+    opened = []
+    real = rs._guarded_erase
+
+    @contextlib.asynccontextmanager
+    async def spy(member, *, whole):
+        opened.append(member)
+        async with real(member, whole=whole) as db:
+            yield db
+
+    monkeypatch.setattr(rs, "_guarded_erase", spy)
+    monkeypatch.setenv("ZOE_ROUTINES", "off")
+    run(rs.create_for(ALEX, ALEX, "Mine", "bed"))                        # rows exist, none of them the new erasers'
+    assert run(rs.forget_contributions(ALEX)) == 0 and run(rs.forget_carer_grants(ALEX)) == 0
+    assert run(rs.forget_guest_refs(["p-1"])) == 0
+    assert opened == []
+    _kids()                                                              # now ALEX has set one up for RILEY
+    run(rs.forget_contributions(ALEX))
+    assert opened == [ALEX] and store.q("SELECT COUNT(*) FROM routines WHERE user_id = ?", (RILEY,)) == [(0,)]
+    monkeypatch.setenv("ZOE_ROUTINES", "on")
+    opened.clear()
+    run(rs.forget_carer_grants(SAM))
+    assert opened == [SAM]                                               # flag on: as before, the gate is always taken

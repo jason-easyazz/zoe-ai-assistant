@@ -101,7 +101,7 @@ The card appears only because Zoe is speaking about the routine (owner decision 
 
 A tap is exactly a spoken "done" / "later": the card token holds (panel, member, session, the named day line) and the route
 calls the same walk entry point (`act_said`), so it can only act on the step Zoe just named, within the same two minutes, and every
-store and kernel rule applies (a medicine line still needs a verified voice). The answer carries the next step, which the card
+store and kernel rule applies. A card is pushed only after a turn whose speaker Zoe recognised; an unverified voice gets the spoken answer and no card. The answer carries the next step, which the card
 then shows, and that step is named for the walk exactly as the spoken reply names it. Drawn by a new `js/touch-routine-card.js`
 inside the card `touch-voice-session.js` already owns (removed when the session closes; text only, nothing stored).
 

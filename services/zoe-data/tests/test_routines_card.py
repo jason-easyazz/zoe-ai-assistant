@@ -1,7 +1,7 @@
 """The routine card on the panel (``routines_card.py``; the tier's push and ``POST /api/routines/card``): pushed only when Zoe's
 reply NAMED a step at a panel (or finished the routine), to that panel only; a tap is the spoken "done" / "later" on the step
 Zoe just named and nothing else; the token is single-use, header-only, void once Zoe has moved on, and honoured only from the
-panel or the member's own session; a medicine line still needs the verified voice. Off with either flag off.
+panel or the member's own session; only a recognised voice gets a card. Off with either flag off.
 
 Synthetic members only.
 """
@@ -125,15 +125,19 @@ def test_only_the_panel_or_the_members_own_session_may_tap(on, monkeypatch):
     assert _tap(_api(monkeypatch, {"user_id": ALEX, "role": "user"}), tok).json()["ok"]
 
 
-def test_a_medicine_line_still_needs_the_verified_voice(on, monkeypatch):
-    """The card carries whether the voice was verified when Zoe named the line. Control run: with ``verified=True`` forced
-    in ``tap`` the unverified medicine line is ticked."""
-    _morning(steps=(("tablets", "medicine"),))
+def test_an_unrecognised_voice_gets_no_card_and_an_unrecognised_card_never_acts(on, monkeypatch):
+    """Recognised-only (owner 2026-11-30; review of 6fad7bea, finding 1). Control runs: with the ``verified`` check dropped from
+    ``after_turn`` the unverified turn below pushes a card; with the ``card.verified`` check dropped from ``tap`` the planted
+    unverified card ticks "teeth"."""
+    _morning()
+    pushed = len(on.pushed)
     say("start my morning routine", verified=False)
-    tok = on.pushed[-1]["card_token"]
-    got = _tap(_api(monkeypatch, None, panel=True), tok).json()
-    assert got["ok"] is False and got["step"] == {"text": "tablets"}
-    assert on.db.q("SELECT state FROM routine_day_steps") == [("pending",)]
+    assert len(on.pushed) == pushed                                     # the spoken answer only: no card
+    ds = rs.named_step("s1", ALEX)
+    assert ds is not None                                               # Zoe did name the step aloud
+    tok = rc.mint("panel-1", ALEX, "s1", ds, verified=False)            # as if one had been minted
+    assert _tap(_api(monkeypatch, None, panel=True), tok).status_code == 403
+    assert dict(on.db.q("SELECT text, state FROM routine_day_steps"))["teeth"] == "pending"
 
 
 def test_the_erasers_void_the_members_cards(on):
