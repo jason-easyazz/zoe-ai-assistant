@@ -549,6 +549,9 @@ async def send_to_phone(handoff_id: str) -> dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - type only: an httpx error can carry the token-bearing URL
         logger.info("auth_handoff: telegram send failed (%s)", type(exc).__name__)
         sent = False
+    except BaseException:      # cancelled mid-send: the allowed ask is closed ``failed``, never left open (as the intercom does)
+        message_door.sent(asked, False)
+        raise
     message_door.sent(asked, bool(sent))
     if not sent:
         return {"ok": False, "status": "failed", "detail": "Couldn't reach Telegram — scan the code instead."}

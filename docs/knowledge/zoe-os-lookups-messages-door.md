@@ -123,7 +123,10 @@ person. Never the words, a phone number, a chat id or an address.
 * Every request a lookup makes has a record of its own (`test_every_outbound_sender...`: a record after each request and
   before the next one), so a fallback branch cannot send unrecorded behind the first branch's record.
 * `GET /api/weather/current` and `/forecast` note their signed-in caller (as the place search does): a member's weather
-  read through them is that member's lookup, refused off the roster and recorded. The wall panel's card is still automatic.
+  read through them is that member's lookup, refused off the roster and recorded. Only an identified member is noted
+  (`routers/weather._note_member`: not a guest id per `panel_principal.is_guest_id`, which covers the kiosk and voice
+  guests and the bare panel): an unsigned caller, including the wall panel's periodic poll, stays automatic and is not recorded.
+  The place search uses the same rule.
 * The brain's `web_search` tool (`POST /api/system/web-search`) sends the turn's member whenever it knows one, with no flag
   read in the brain sidecar (`ZOE_OS_LOOKUPS` is zoe-data's flag alone; with it off zoe-data treats the request exactly as
   one without a member), and the endpoint notes them before the thread hop. A call with no member (the tool could not tell whose turn it is) is automatic, as

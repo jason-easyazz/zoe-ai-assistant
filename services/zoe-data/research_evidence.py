@@ -421,7 +421,11 @@ def _fetch_page_price(url: str, timeout_s: float) -> str:
         with guarded_urlopen(url, timeout=timeout_s, headers=headers) as resp:
             lookup_door.sent(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
             data = resp.read(350000).decode("utf-8", errors="replace")
-    except Exception:  # incl. SSRFBlocked
+    except HTTPError:
+        # An ANSWERED 4xx/5xx: the request left the box and got a reply, so it is recorded as sent (as ``_fetch_ddg`` does).
+        lookup_door.sent(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
+        return ""
+    except Exception:  # incl. SSRFBlocked, timeouts, DNS, refused: no answer, nothing recorded
         return ""
     return _extract_price_from_html_text(data)
 

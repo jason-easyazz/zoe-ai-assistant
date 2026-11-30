@@ -568,10 +568,17 @@ async def _get_forecast(lat, lon):
 
 # ─── Routes ───────────────────────────────────────────────────────────────────
 
-@router.get("/", response_model=dict)
+def _note_member(user) -> None:
+    """Note the caller for the lookups door only when they are an identified member. An unsigned guest / the bare panel
+    (the wall card's periodic poll) stays automatic: nothing is recorded and nobody is refused."""
+    if not panel_principal.is_guest_id((user or {}).get("user_id")):
+        panel_principal._note_actor(user)
+
+
+@router.get("/",response_model=dict)
 @router.get("/current", response_model=dict)
 async def get_current_weather(user: dict = Depends(get_current_user), db=Depends(get_db)):
-    panel_principal._note_actor(user)      # a signed-in caller's weather is THEIR lookup (the Zoe OS lookups door: refused off the roster, recorded)
+    _note_member(user)      # a signed-in member's weather is THEIR lookup (the Zoe OS lookups door: refused off the roster, recorded); a guest's is automatic
     cursor = await db.execute("SELECT * FROM weather_preferences WHERE user_id = ?", [user["user_id"]])
     prefs  = _row_to_prefs(await cursor.fetchone())
     fallback = await _get_system_default_location(db)
@@ -583,7 +590,7 @@ async def get_current_weather(user: dict = Depends(get_current_user), db=Depends
 
 @router.get("/forecast", response_model=dict)
 async def get_forecast(user: dict = Depends(get_current_user), db=Depends(get_db)):
-    panel_principal._note_actor(user)      # as the current reading above
+    _note_member(user)      # as the current reading above
     cursor = await db.execute("SELECT * FROM weather_preferences WHERE user_id = ?", [user["user_id"]])
     prefs  = _row_to_prefs(await cursor.fetchone())
     fallback = await _get_system_default_location(db)
@@ -681,7 +688,7 @@ async def update_default_location(payload: dict, user: dict = Depends(require_ad
 @router.get("/location/search", response_model=dict)
 async def search_locations(query: str = "", limit: int = 8, user: dict = Depends(get_current_user)):
     """Search locations. Uses OpenWeatherMap geocoding (if key set) or Open-Meteo geocoding."""
-    panel_principal._note_actor(user)      # a place typed by a signed-in caller is THEIR lookup (nothing else notes this request's caller)
+    _note_member(user)      # a place typed by a signed-in caller is THEIR lookup (nothing else notes this request's caller)
     await lookup_door.acheck(lookup_door.WEATHER)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
     if not query or len(query) < 2:
         return {"results": []}

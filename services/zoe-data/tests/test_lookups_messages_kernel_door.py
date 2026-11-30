@@ -437,7 +437,7 @@ def test_every_lookup_entry_point_checks_before_anything_leaves():
     nothing); a route in ``NOTES_ITS_CALLER`` notes its caller first and checks second. The plan executor
     (``browser_broker.build_cloak_executor._execute``, a nested function) is held to the same rule. Controls run: the check
     dropped from ``browser_broker.search_web`` fails; dropped from ``execute_text_extraction`` fails; dropped from the plan
-    executor's ``_execute`` fails; ``_note_actor`` dropped from ``routers/weather.search_locations`` fails."""
+    executor's ``_execute`` fails; ``_note_member`` dropped from ``routers/weather.search_locations`` fails."""
     broker = ast.parse((SVC / "browser_broker.py").read_text("utf-8"))
     (build,) = [n for n in broker.body if isinstance(n, ast.FunctionDef) and n.name == "build_cloak_executor"]
     (execute,) = [n for n in ast.walk(build) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_execute"]
@@ -448,7 +448,7 @@ def test_every_lookup_entry_point_checks_before_anything_leaves():
             if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) and fn.name in wanted:
                 body = fn.body[1:] if isinstance(fn.body[0], ast.Expr) and isinstance(getattr(fn.body[0], "value", None), ast.Constant) else fn.body
                 if (rel, fn.name) in NOTES_ITS_CALLER:      # a route nothing upstream notes the caller of: noted first, then checked
-                    assert ast.unparse(body[0]) == "panel_principal._note_actor(user)", (rel, fn.name)
+                    assert ast.unparse(body[0]) == "_note_member(user)", (rel, fn.name)
                     body = body[1:]
                 # an entry on the event loop awaits ``acheck`` (the roster rewrite it may need is awaited, bounded); a worker-thread
                 # entry (``research_evidence``) cannot await and calls the sync ``check``
@@ -850,6 +850,99 @@ async def test_the_signed_in_weather_routes_are_their_callers_lookup(door, monke
     with pytest.raises(lookup_door.LookupRefused):
         await getattr(weather, route)(user={"user_id": STRANGER}, db=Db())
     assert seen == [STRANGER]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["get_current_weather", "get_forecast"])
+async def test_an_unsigned_weather_poll_is_automatic_and_a_members_request_is_recorded(door, monkeypatch, route):
+    """The wall panel's periodic weather poll (a guest, nobody identified) misses the cache and sends, but it is automatic:
+    nobody is noted, so nothing is recorded and nobody is refused. A signed-in member's request records one lookup.
+    Control run: with the unconditional ``panel_principal._note_actor(user)`` restored in the route the guest's poll is recorded
+    as a panel lookup and the single-ask assertion fails."""
+    from routers import weather
+
+    os_shadow.roster()
+
+    class Db:
+        async def execute(self, *a, **k):
+            class Cur:
+                async def fetchone(self):
+                    return None
+            return Cur()
+
+    async def nowhere(db):
+        return {"lat": -1.0, "lon": 1.0, "city": "Wombleton", "country": "ZZ"}
+
+    async def leaves(*a, **k):                      # a cache miss: the request goes out, and is told once it has
+        lookup_door.sent(lookup_door.WEATHER)
+        return {"_x": 1}
+
+    monkeypatch.setattr(weather, "_get_system_default_location", nowhere)
+    monkeypatch.setattr(weather, "_get_current", leaves)
+    monkeypatch.setattr(weather, "_get_forecast", leaves)
+    for guest in ("guest", "voice-guest", "guest-kiosk1"):
+        await getattr(weather, route)(user={"user_id": guest}, db=Db())
+    await asyncio.sleep(0.3)
+    assert door.ops("door_ask") == []                                                   # the poll recorded nothing
+    await getattr(weather, route)(user={"user_id": ANN}, db=Db())
+    asks = await asyncio.to_thread(_asks, door, 1)
+    assert [(a["verb"], a["person"]) for a in asks] == [("lookup.weather", ANN)]
+
+
+def test_an_answered_page_error_is_recorded_as_sent_and_a_connection_failure_is_not(door, monkeypatch):
+    """A page that answered 404 left the box and was answered, so it is ``web_fetch``; a connection failure (no answer) and
+    the URL guard refusing the address are not. Control run: with the record moved back inside the ``with`` only (the
+    ``except HTTPError`` clause dropped from ``research_evidence._fetch_page_price``) the 404 records nothing and fails."""
+    import urllib.error
+
+    import research_evidence
+
+    trail = _trail(monkeypatch)
+    kernel_door.note_actor(ANN)
+
+    def answered(url, **kw):
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+    def refused(url, **kw):
+        raise urllib.error.URLError("connection refused")
+
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", refused)
+    assert research_evidence._fetch_page_price("https://shop.example.invalid/womble", 2.0) == ""
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", lambda url, **kw: (_ for _ in ()).throw(TimeoutError("slow")))
+    assert research_evidence._fetch_page_price("https://shop.example.invalid/womble", 2.0) == ""
+    assert trail == []
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", answered)
+    assert research_evidence._fetch_page_price("https://shop.example.invalid/womble", 2.0) == ""
+    assert trail == [("told", "lookup.web_fetch", ANN)]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_sign_in_link_send_closes_its_ask_and_propagates(door, hdb, monkeypatch):  # noqa: F811
+    """``send_to_phone`` asked, then was cancelled mid-send: the allowed ask is closed ``failed`` and the cancellation still
+    propagates. Control run: with the ``except BaseException`` clause dropped from ``auth_handoff.send_to_phone`` no report
+    is made and this fails."""
+    monkeypatch.setenv("ZOE_TELEGRAM_BOT_TOKEN", "123:abc")
+    _link_telegram(hdb.path, user=LINKED)
+    started, never = asyncio.Event(), asyncio.Event()
+
+    async def hangs(chat_id, text, url):
+        started.set()
+        await never.wait()
+
+    monkeypatch.setattr(auth_handoff, "_telegram_send", hangs)
+    h = await _start(user={"user_id": LINKED, "role": "member"})
+    async def entry():                              # the test plays the request's entry point (a bare task has no test frame)
+        return await auth_handoff.send_to_phone(h["id"])
+
+    task = asyncio.ensure_future(entry())
+    await asyncio.wait_for(started.wait(), 5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    end = time.monotonic() + 2.0
+    while time.monotonic() < end and not door.ops("door_report"):
+        await asyncio.sleep(0.01)
+    assert [r["outcome"] for r in door.ops("door_report")] == ["failed"]
 
 
 @pytest.mark.asyncio
