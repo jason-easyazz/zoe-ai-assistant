@@ -38,6 +38,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Mapping
 
+import brain_gate
 import brief_first_turn
 from pi_intent_classifier import (
     _assistant_text_from_rpc_event,
@@ -1262,10 +1263,13 @@ async def run_zoe_core_streaming(
 
     async def _produce() -> None:
         try:
-            async with _brain_sem():
-                worker = await _worker_for(user_id, session_id, voice_mode=voice_mode)
-                async for delta in worker.stream(_compose, timeout_s=_TIMEOUT_S):
-                    await queue.put(delta)
+            # ZOE_BRAIN_GATE: a person's turn on this lane counts as foreground from the moment it queues for the semaphore
+            # until generation ends, so no background brain call starts under it. Off -> a no-op.
+            with brain_gate.foreground("zoe_core_turn"):
+                async with _brain_sem():
+                    worker = await _worker_for(user_id, session_id, voice_mode=voice_mode)
+                    async for delta in worker.stream(_compose, timeout_s=_TIMEOUT_S):
+                        await queue.put(delta)
         except BaseException as exc:  # noqa: BLE001 - re-raised to the consumer below
             errors.append(exc)
         finally:

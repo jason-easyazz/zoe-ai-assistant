@@ -181,6 +181,22 @@ async def _validate_with_auth_service(session_id: str) -> Optional[dict]:
 
 
 async def get_current_user(request: Request) -> dict:
+    """Extract and validate user from session header against zoe-auth (``_resolve_current_user``).
+
+    VOICE GRANT (flag-dark, ``ZOE_VOICE_SESSION_SCREENS``; ``voice_grant.py``): a request carrying ``X-Voice-Grant`` is
+    handed to ``voice_grant.upgrade`` with the principal it already resolved to. It becomes the member ONLY for a GET on an
+    allowlisted read route, from the panel the grant was minted for, while that adult member's voice session is open there;
+    anything else (including every error) leaves the principal exactly as resolved. No header, or the flag off = unchanged.
+    """
+    user = await _resolve_current_user(request)
+    if request.headers.get("X-Voice-Grant"):
+        import voice_grant
+
+        user = await voice_grant.upgrade(request, user)
+    return user
+
+
+async def _resolve_current_user(request: Request) -> dict:
     """Extract and validate user from session header against zoe-auth.
 
     Also accepts X-Device-Token for voice/panel daemon requests — resolves to

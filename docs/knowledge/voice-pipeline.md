@@ -2226,6 +2226,8 @@ that, could you say that again?" (three of them offering a light / timer / music
 "sing a song" and a two-word tired line were still answered as what they are. The A/B ran without the member's card (no database
 pool in the lab process), so the live proof with the card present is an owner step after deploy.
 
+**Warm-up.** Lexicons and modules are preloaded at start-up in a thread (`main._schedule_unclear_turn_warm` -> `unclear_turn.warm`). Until `warm()` has finished successfully the check declines every turn (`unclear_turn.ready()`), so a turn that arrives first is simply not noted and nothing loads on the event loop.
+
 **Metric line** `UNCLEAR_TURN noted len=N utt=<hash>` (never the words). Kill switch: `ZOE_UNCLEAR_TURN_NOTE=0` (the wire is then
 byte-identical, pinned). Only the Flue lane reads the argument; a failover hop to another lane answers as before. Pinned by
 `services/zoe-data/tests/test_unclear_turn.py` (`ci_safe`).

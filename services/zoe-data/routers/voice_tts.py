@@ -1669,7 +1669,8 @@ async def _broadcast_skybridge_ui(
     query = quote_plus(str(utterance or "")[:200])
     say = quote_plus(str(skybridge_result.get("spoken_summary") or "")[:300])
     domain = quote_plus(str((skybridge_result.get("intent") or {}).get("domain") or ""))
-    params = "&".join(p for p in (f"heard={query}" if query else "", f"say={say}" if say else "", f"domain={domain}" if domain else "") if p)
+    params = "&".join(p for p in (f"heard={query}" if query else "", f"say={say}" if say else "", f"domain={domain}" if domain else "",
+                                  _screens_nav_param(domain)) if p)
     url = "/touch/home.html" + (f"?{params}" if params else "")
     cards = skybridge_result.get("cards") if isinstance(skybridge_result.get("cards"), list) else []
     summary = str(skybridge_result.get("spoken_summary") or "Showing this in Skybridge.")
@@ -2011,6 +2012,56 @@ async def _broadcast_reminder_ui(
             break
     except Exception as exc:
         logger.debug("voice reminder ui enqueue failed (non-fatal): %s", exc)
+
+
+def _screens_nav_param(domain: str) -> str:
+    """The page's flag channel for ``ZOE_VOICE_SESSION_SCREENS``: ``screens=1`` rides on a ``people`` navigation ONLY when the flag
+    is on, and the page maps ``people`` to Contacts only when it sees it (flag off = no param = main: the page lands on Home)."""
+    try:
+        import voice_grant as _vg_p
+
+        return "screens=1" if str(domain or "") == "people" and _vg_p.enabled() else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def _open_contacts_screen(panel_id: str, text: str, *, turn_key: Optional[str] = None) -> bool:
+    """"Show me my contacts" OPENS the Contacts screen (owner decision 2026-11-29; ``docs/knowledge/voice-unlocks-screens.md``).
+
+    Flag-dark with the screens grant (``ZOE_VOICE_SESSION_SCREENS``): off = nothing is sent, the turn is today's. Only for the
+    navigation phrases (``intent_router.is_contacts_navigation``); a "who is X" lookup or a list-all stays spoken. The screen is
+    switched IN PAGE by a ``voice_screen`` frame on the panel's own channel (a reload would drop the in-memory voice grant); when
+    no socket took it, a ``panel_navigate`` to ``?domain=people`` is queued instead. The frame names a screen, never a member or a
+    row: the screen reads with the page's own credentials. Returns True when something was sent. Never raises."""
+    try:
+        import intent_router as _ir_nav
+        import voice_grant as _vg_nav
+
+        if not _vg_nav.enabled() or not panel_id or _suppress_ui_broadcast(panel_id) or not _ir_nav.is_contacts_navigation(text):
+            return False
+        import voice_session as _vs_nav
+
+        if await _vs_nav.send_to_panel(panel_id, "voice_screen", {"panel_id": panel_id, "screen": "person"}):
+            return True
+        from database import get_db as _get_db
+        from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
+
+        delivery_key = turn_key or str(time.monotonic_ns())
+        async for _db in _get_db():
+            await _enqueue_ui_action(
+                _db,
+                user_id="family-admin",
+                panel_id=panel_id,
+                action_type="panel_navigate",
+                payload={"url": "/touch/home.html?domain=people&screens=1", "label": "Opening contacts", "panel_id": panel_id},
+                requested_by="voice",
+                idempotency_key=f"voice_contacts_nav_{panel_id}_{delivery_key}",
+            )
+            break
+        return True
+    except Exception as exc:  # noqa: BLE001 - the spoken answer stands on its own
+        logger.debug("voice contacts screen failed (non-fatal): %s", exc)
+        return False
 
 
 async def _request_auth_ui(panel_id: str, challenge_id: str, reason: str) -> bool:
@@ -3088,8 +3139,8 @@ def _hearing_note_kwargs(text: str, payload: Optional[dict], caller: Optional[di
     follow-up / conversation window, not a member's own session) whose few words may be misheard; ``{}`` (every other turn) leaves
     the brain call's arguments exactly as they were. The flag is read FIRST: with it off nothing else runs. Never raises."""
     try:
-        if not unclear_turn.enabled() or (payload or {}).get("window"):
-            return {}
+        if not unclear_turn.enabled() or not unclear_turn.ready() or (payload or {}).get("window"):
+            return {}           # (not warmed yet: the turn goes unnoted, and nothing below runs or is imported)
         import device_confirm   # already loaded: the device confirm guard above imported it on this same turn
 
         if unclear_turn.noted(text, wake=True, panel=device_confirm.at_the_panel(caller)):
@@ -3436,6 +3487,9 @@ async def _handle_introduce_intent(
     if _is_unidentified(user_id):
         logger.info("GUEST_MEMORY_DISCARD lane=voice writer=people_introduce")
         return person_id
+    import people_service
+
+    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before anything is awaited
     try:
         # Try to find existing person
         cursor = await db.execute(
@@ -3449,11 +3503,13 @@ async def _handle_introduce_intent(
             # Create a new contact
             import uuid as _uuid
             person_id = str(_uuid.uuid4())
-            await db.execute(
-                "INSERT INTO people (id, user_id, name, relationship, circle, context, visibility) VALUES (?,?,?,?,?,?,?)",
-                (person_id, user_id, name, "contact", "circle", "personal", "family"),
-            )
+            await people_service.write_contact(db, "introduced", (person_id, user_id, name, "contact", "circle", "personal", "family"),
+                                               actor=user_id, person_id=person_id, owner=user_id, visibility="family",
+                                               stamps_at=stamps_at)
             await db.commit()
+    except people_service.ContactRefused as exc:      # the Zoe OS kernel said no: no contact is filed and there is no card to open
+        logger.info("_handle_introduce_intent: contact not filed (kernel: %s)", exc.reason)
+        return ""
     except Exception as exc:
         logger.warning("_handle_introduce_intent: DB error: %s", exc)
         import uuid as _uuid2
@@ -4056,6 +4112,13 @@ async def voice_command(
     # Home control: a turn whose member the server verified is a member's turn whatever the caller verdict said (a relayed panel).
     if _scope_identity_user and panel_principal.home_control_verdict() is False:
         panel_principal.record_home_control(True)
+    if _scope_identity_user:
+        # The Zoe OS action doors (music, home control): this turn entered as the shared PANEL, and the server has now said
+        # who is speaking. From here the doors ask as that member, so a child's home-control level applies to a child at the
+        # panel (asked as the panel, a recognised child would have the panel's reach). The turn's erase stamps are kept.
+        import kernel_door as _kernel_door
+
+        _kernel_door.rebind_actor(_scope_identity_user)
 
     logger.info(
         "voice/command panel=%s session=%s user=%s len=%d "
@@ -4899,6 +4962,8 @@ async def voice_command(
         _quick_intent = await _detect_async(text, effective_user, context=_ctx)
         if _quick_intent:
             _ctx.activate(_quick_intent.name, getattr(_quick_intent, "slots", {}), text)
+            if panel_id:      # this panel's voice is one conversation: "cancel that" reaches the reminder IT just made, no other's
+                _quick_intent.conversation = f"panel:{panel_id}"
         # (Removed Tier-0.5 LLM classifier.) It produced 0 hits across 7 days of
         # live logs and 0 non-None returns over 41 real missed utterances, while
         # costing a ~1.5s LLM call on every short missed utterance. The Tier-1
@@ -5217,8 +5282,13 @@ async def voice_command(
                         # the shared reply path: speaks, pushes voice:responding + voice:done, saves, runs the memory passes
                         from types import SimpleNamespace as _NS
 
-                        return await _answer_from_tier(
+                        _people_out = await _answer_from_tier(
                             _NS(reply=_people_reply, ui=None, domain="people", intent="search"), intent="people_search")
+                        await _open_contacts_screen(panel_id, text, turn_key=_turn_key)   # flag-dark; navigation phrases only
+                        return _people_out
+                    # An empty book (or a declined lookup) still OPENS the screen for "show me my contacts"; the turn then takes
+                    # its ordinary path for the words. Flag-dark and navigation phrases only, like above.
+                    await _open_contacts_screen(panel_id, text, turn_key=_turn_key)
             except Exception as _people_exc:
                 logger.warning("voice/command people_search failed: %s", _people_exc)
         if _quick_intent and _quick_intent.name in _CONFIRM_INTENTS:
@@ -7318,6 +7388,16 @@ async def voice_wake(payload: dict, caller: dict = Depends(_require_voice_auth))
         ack_variant = {"audio_path": ""}
 
     logger.info("voice/wake panel=%s", panel_id)
+
+    # A person is about to speak: no background brain call starts for a short grace (brain_gate, ZOE_BRAIN_GATE; off = a
+    # timestamp nothing reads).
+    try:
+        import brain_gate
+
+        if brain_gate.enabled():   # flag off: nothing is noted, so the wake path is main's
+            brain_gate.note_wake()
+    except Exception as exc:  # noqa: BLE001 - never affects the wake path
+        logger.debug("voice/wake brain gate note failed (non-fatal): %s", exc)
 
     # Broadcast voice state so the touch UI orb shows the listening state.
     try:

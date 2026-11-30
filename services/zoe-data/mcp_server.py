@@ -9,6 +9,7 @@ import random
 import sys
 import uuid
 import httpx
+import kernel_door
 from datetime import date, datetime, timedelta
 import os
 
@@ -1428,6 +1429,7 @@ async def _calendar_writable_row(db, event_id: str, user_id: str) -> "tuple[dict
 
 
 async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = None):
+    stamps_at = kernel_door.stamps_now("reminders", "calendar", "notes", "journal", "people")      # for a Zoe OS door that is TOLD who a thing is for (the reminder tools): before any await
     actor = await _resolve_mcp_actor(db, name, args, actor_context)
     user_id = actor["user_id"]
 
@@ -1446,18 +1448,23 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
     elif name == "calendar_create_event":
         from calendar_service import conversational_visibility, create_event_record
 
-        record = await create_event_record(
-            db,
-            user_id=user_id,
-            title=args["title"],
-            start_date=args["start_date"],
-            start_time=args.get("start_time"),
-            end_time=args.get("end_time"),
-            category=args.get("category", "general"),
-            location=args.get("location"),
-            all_day=bool(args.get("all_day")),
-            visibility=conversational_visibility(args["title"], args.get("category", "general")),
-        )
+        try:
+            record = await create_event_record(
+                db,
+                user_id=user_id,
+                title=args["title"],
+                start_date=args["start_date"],
+                start_time=args.get("start_time"),
+                end_time=args.get("end_time"),
+                category=args.get("category", "general"),
+                location=args.get("location"),
+                all_day=bool(args.get("all_day")),
+                visibility=conversational_visibility(args["title"], args.get("category", "general")),
+                actor=user_id,
+                stamps_at=stamps_at,
+            )
+        except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_CALENDAR=kernel): nothing was added
+            return {"error": exc.line() + " Nothing was added.", "status": "refused"}
         result = {"id": record["id"], "title": args["title"], "start_date": args["start_date"],
                   "start_time": args.get("start_time"), "category": args.get("category", "general")}
         await _notify_ui("calendar", "event_created", result)
@@ -1606,7 +1613,10 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         )
         # Canonical write path (same as routers/reminders.py and intent_router):
         # policy gate + INSERT + notification row + commit + broadcaster.broadcast.
-        reminder = await create_reminder_record(payload, user=actor, db=db)
+        try:
+            reminder = await create_reminder_record(payload, user=actor, db=db, stamps_at=stamps_at)
+        except kernel_door.Refused as exc:      # the Zoe OS kernel said no: an error result the brain relays; nothing was made
+            return {"error": exc.line() + " Nothing was made.", "status": "refused"}
         result = {"id": reminder.get("id"), "title": reminder.get("title", args["title"]),
                   "due_date": reminder.get("due_date"), "due_time": reminder.get("due_time"),
                   "priority": reminder.get("priority", payload.priority)}
@@ -1651,12 +1661,18 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
 
     elif name == "people_create":
         pid = str(uuid.uuid4())
-        await db.execute(
-            "INSERT INTO people (id, user_id, name, relationship, birthday, phone, email, notes, visibility, circle, context) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-            (pid, user_id, args["name"], args.get("relationship"), args.get("birthday"),
-             args.get("phone"), args.get("email"), args.get("notes"), "family",
-             args.get("circle", "circle"), args.get("context", "personal")),
-        )
+        import people_service
+
+        try:
+            await people_service.write_contact(
+                db, "tool_create",
+                (pid, user_id, args["name"], args.get("relationship"), args.get("birthday"),
+                 args.get("phone"), args.get("email"), args.get("notes"), "family",
+                 args.get("circle", "circle"), args.get("context", "personal")),
+                actor=user_id, person_id=pid, owner=user_id, visibility="family", stamps_at=stamps_at,
+            )
+        except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_PEOPLE=kernel): nothing was saved
+            return {"error": exc.line() + " Nothing was saved.", "status": "refused"}
         result = {"id": pid, "name": args["name"], "relationship": args.get("relationship")}
         await _notify_ui("all", "people:created", result)
         # Mirror to MemPalace so OpenClaw-authored contacts show up in
@@ -1675,10 +1691,13 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
 
     elif name == "note_create":
         nid = str(uuid.uuid4())
-        await db.execute(
-            "INSERT INTO notes (id, user_id, title, content, category, visibility) VALUES (?,?,?,?,?,?)",
-            (nid, user_id, args.get("title"), args["content"], args.get("category", "general"), "personal"),
-        )
+        import note_service
+
+        try:
+            await note_service.said_note_record(db, note_id=nid, user_id=user_id, title=args.get("title"), content=args["content"],
+                                                category=args.get("category", "general"), stamps_at=stamps_at)
+        except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_NOTES=kernel): nothing was saved
+            return {"error": exc.line() + " Nothing was saved.", "status": "refused"}
         result = {"id": nid, "title": args.get("title"), "category": args.get("category", "general")}
         await _notify_ui("notes", "note_created", result)
         try:
@@ -2121,13 +2140,14 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         eid = str(uuid.uuid4())
         tags_str = args.get("tags")
         tags_json = json.dumps([t.strip() for t in tags_str.split(",")]) if tags_str else None
-        await db.execute(
-            """INSERT INTO journal_entries (
-                id, user_id, content, title, mood, mood_score, tags, visibility, deleted
-            ) VALUES (?,?,?,?,?,?,?,'personal',0)""",
-            (eid, user_id, args["content"], args.get("title"), args.get("mood"),
-             args.get("mood_score"), tags_json),
-        )
+        import journal_service
+
+        try:
+            await journal_service.tool_entry_record(
+                db, entry_id=eid, user_id=user_id, content=args["content"], title=args.get("title"), mood=args.get("mood"),
+                mood_score=args.get("mood_score"), tags_json=tags_json, stamps_at=stamps_at)
+        except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_JOURNAL=kernel): nothing was saved
+            return {"error": exc.line() + " Nothing was saved.", "status": "refused"}
         result = {"id": eid, "title": args.get("title"), "mood": args.get("mood")}
         await _notify_ui("journal", "entry_created", result)
         try:
@@ -2342,7 +2362,13 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
             params += [start_at, end_at]
         updates.append("updated_at=NOW()")
         params.extend([eid, user_id])
-        await db.execute(f"UPDATE events SET {','.join(updates)} WHERE id=? AND user_id=?", params)
+        from calendar_service import tool_update_event_record
+
+        try:
+            await tool_update_event_record(db, event_id=eid, user_id=user_id, updates=updates, params=params,
+                                           visibility=current.get("visibility"), stamps_at=stamps_at)
+        except kernel_door.Refused as exc:      # the Zoe OS kernel said no: nothing was changed
+            return {"error": exc.line() + " Nothing was changed.", "status": "refused"}
         await _notify_ui("calendar", "event_updated", {"id": eid})
         return {"id": eid, "status": "updated"}
 
@@ -2355,10 +2381,13 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
 
         if is_repeating_row(row):
             return {"error": REPEATING_DELETE_LINE, "status": "repeating"}    # never the whole series from one occurrence
-        from calendar_service import now_text
+        from calendar_service import now_text, tool_delete_event_record
 
-        await db.execute("UPDATE events SET deleted=1, deleted_at=?, updated_at=NOW() WHERE id=? AND user_id=?",
-                         (now_text(), eid, user_id))
+        try:
+            await tool_delete_event_record(db, event_id=eid, user_id=user_id, deleted_at=now_text(),
+                                           visibility=row.get("visibility"), stamps_at=stamps_at)
+        except kernel_door.Refused as exc:
+            return {"error": exc.line() + " Nothing was deleted.", "status": "refused"}
         await _notify_ui("calendar", "event_deleted", {"id": eid})
         return {"id": eid, "status": "deleted"}
 
@@ -2370,8 +2399,11 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
             return {"error": f"Reminder {rid} not found"}
         from reminder_service import tool_update_reminder_record      # the one writer of the reminders table
 
-        if not await tool_update_reminder_record(db, user_id=user_id, reminder_id=rid, fields=args):
-            return {"error": "No fields to update"}
+        try:
+            if not await tool_update_reminder_record(db, user_id=user_id, reminder_id=rid, fields=args, stamps_at=stamps_at):
+                return {"error": "No fields to update"}
+        except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_REMINDERS=kernel): nothing was changed
+            return {"error": exc.line() + " Nothing was changed.", "status": "refused"}
         await _notify_ui("reminders", "reminder_updated", {"id": rid})
         return {"id": rid, "status": "updated"}
 
@@ -2382,7 +2414,10 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
             return {"error": f"Reminder {rid} not found"}
         from reminder_service import tool_delete_reminder_record
 
-        await tool_delete_reminder_record(db, user_id=user_id, reminder_id=rid)
+        try:
+            await tool_delete_reminder_record(db, user_id=user_id, reminder_id=rid, stamps_at=stamps_at)
+        except kernel_door.Refused as exc:
+            return {"error": exc.line() + " Nothing was changed.", "status": "refused"}
         await _notify_ui("reminders", "reminder_deleted", {"id": rid})
         # Cancel any unfired proactive_scheduled job linked to this reminder.
         # On THIS tool's own connection (``on_connection``): borrowing more while it is held is how a full pool deadlocks.
@@ -2415,6 +2450,8 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
             return {"error": "minutes must be between 1 and 10080", "status": "refused"}
         try:
             reminder = await snooze_reminder_record(db, actor, rid, minutes)
+        except kernel_door.Refused as exc:
+            return {"error": exc.line() + " Nothing was changed.", "status": "refused"}
         except HTTPException as exc:
             if exc.status_code == 404:
                 return {"error": f"Reminder {rid} not found"}
@@ -2439,7 +2476,13 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
             return {"error": "No fields to update"}
         updates.append("updated_at=NOW()")
         params.extend([nid, user_id])
-        await db.execute(f"UPDATE notes SET {','.join(updates)} WHERE id=? AND user_id=?", params)
+        import note_service
+
+        try:
+            await note_service.tool_update_note_record(db, note_id=nid, user_id=user_id, updates=updates, params=params,
+                                                       stamps_at=stamps_at)
+        except kernel_door.Refused as exc:
+            return {"error": exc.line() + " Nothing was changed.", "status": "refused"}
         await _notify_ui("notes", "note_updated", {"id": nid})
         return {"id": nid, "status": "updated"}
 
@@ -2448,7 +2491,12 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         cursor = await db.execute("SELECT id FROM notes WHERE id=? AND user_id=? AND deleted=0", (nid, user_id))
         if not await cursor.fetchone():
             return {"error": f"Note {nid} not found"}
-        await db.execute("UPDATE notes SET deleted=1, updated_at=NOW() WHERE id=? AND user_id=?", (nid, user_id))
+        import note_service
+
+        try:
+            await note_service.tool_delete_note_record(db, note_id=nid, user_id=user_id, stamps_at=stamps_at)
+        except kernel_door.Refused as exc:
+            return {"error": exc.line() + " Nothing was deleted.", "status": "refused"}
         await _notify_ui("notes", "note_deleted", {"id": nid})
         return {"id": nid, "status": "deleted"}
 
@@ -2467,7 +2515,13 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
             return {"error": "No fields to update"}
         updates.append("updated_at=NOW()")
         params.extend([pid, user_id])
-        await db.execute(f"UPDATE people SET {','.join(updates)} WHERE id=? AND user_id=?", params)
+        import people_service
+
+        try:      # the tool found the contact as the member's own; it reads only the id, so the ask says private
+            await people_service.write_contact(db, "tool_update", params, sets=updates, actor=user_id, person_id=pid, owner=user_id,
+                                               stamps_at=stamps_at)
+        except kernel_door.Refused as exc:
+            return {"error": exc.line() + " Nothing was changed.", "status": "refused"}
         await _notify_ui("all", "people:updated", {"id": pid})
         return {"id": pid, "status": "updated"}
 
@@ -2476,7 +2530,13 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         cursor = await db.execute("SELECT id FROM people WHERE id=? AND user_id=? AND deleted=0", (pid, user_id))
         if not await cursor.fetchone():
             return {"error": f"Person {pid} not found"}
-        await db.execute("UPDATE people SET deleted=1, updated_at=NOW() WHERE id=? AND user_id=?", (pid, user_id))
+        import people_service
+
+        try:
+            await people_service.write_contact(db, "tool_delete", (pid, user_id), actor=user_id, person_id=pid, owner=user_id,
+                                               stamps_at=stamps_at)
+        except kernel_door.Refused as exc:
+            return {"error": exc.line() + " Nothing was deleted.", "status": "refused"}
         await _notify_ui("all", "people:deleted", {"id": pid})
         return {"id": pid, "status": "deleted"}
 
@@ -3402,4 +3462,7 @@ async def run_stdio_server():
 
 
 if __name__ == "__main__":
+    import os_shadow
+
+    os_shadow.doors_off_in_this_process()      # a second process: its asks could not be ordered against a forget (os_shadow)
     asyncio.run(run_stdio_server())
