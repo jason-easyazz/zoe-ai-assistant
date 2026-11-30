@@ -22,6 +22,7 @@ from typing import Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import calendar_service as cal
+import kernel_door
 
 PRODID = "-//Zoe//Calendar data model 0052//EN"
 
@@ -272,6 +273,7 @@ def _parse_vevent(ve, default_visibility: str, home: str) -> dict:
     return {"event": ev, "attendees": attendees, "alarms": alarms}
 
 
+@kernel_door.scoped      # an import is a unit of work: one request scope (joins the caller's when one is open)
 async def store_parsed(db, parsed: list, *, user_id: str, calendar_id: Optional[str] = None, source: str = "ics",
                        read_only: bool = False, actor: Optional[str] = None) -> list:
     """Write ``parse_ics`` output as ``user_id``'s events (masters first, then overridden instances linked to their

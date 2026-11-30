@@ -32,6 +32,7 @@ import kernel_door
 import os_shadow
 import user_erase_gate
 from alarms_timers_scenarios import ANN, BOB, NIGHT, PANEL, SEVEN
+from middleware.request_scope import RequestScopeMiddleware
 from test_kernel_door import AreaKernel
 from test_os_shadow import SVC
 
@@ -199,6 +200,7 @@ async def test_a_kernel_refusal_is_final_nothing_is_written_and_each_caller_says
     app = FastAPI()
     app.include_router(w.rest.router)
     app.add_exception_handler(kernel_door.Refused, kernel_door.refused_response)
+    app.add_middleware(RequestScopeMiddleware)                      # as main.app: the request's one snapshot
     app.dependency_overrides[require_member_or_panel] = lambda: _member(ANN)
 
     async def _db():

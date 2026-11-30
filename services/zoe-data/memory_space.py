@@ -573,14 +573,16 @@ def guardian_forget_open(meta: dict) -> bool:
     return status == "approved" or (status == "rejected" and (meta or {}).get("review_note") == "guardian_forget")
 
 
-async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = None) -> str:
+async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = None,
+                          acting: "Optional[memory_actor.Acting]" = None) -> str:
     """An ADMIN forgets ONE approved row of ANOTHER member on their behalf - the grown-up's one step for a child, whose own
     screen and voice forget are refused ("ask a grown-up"). The same steps as :func:`forget_row` (the row AND the twins one
     utterance left, physical erase when on, the member's verbatim words), but every reject is the admin's
     (``origin="admin"``, operator class), never the member's own. ``'forgotten'`` | ``'gone'`` (absent, not ``owner``'s, or
     not approved). RAISES when a step could not finish; calling again finishes it. Minor-affect safety cell (c),
     docs/governance/emotional-safety-note.md section 4.1: a feeling must not survive the guardian's forget in a twin."""
-    acting = memory_actor.member(actor)
+    if acting is None:      # the admin route hands in the snapshot it took before its own lookups; only a direct call builds one here
+        acting = memory_actor.member(actor)
     svc = svc or pa._svc_default()
     rid = str(row_id or "").strip()
     ref = await asyncio.wait_for(svc.get(rid), pa.READ_BUDGET_S) if rid else None
@@ -613,7 +615,7 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
 
 
 async def correct_row(user_id: str, row_id: str, new_text: str, *, utterance: str = "", session_id: Optional[str] = None,
-                      svc: Any = None) -> str:
+                      svc: Any = None, acting: "Optional[memory_actor.Acting]" = None) -> str:
     """Correct ONE of the caller's rows to ``new_text`` through the EXISTING correction path
     (``correction_apply.apply_row_correction``: ``MemoryService.review(edit)`` supersedes - the old row is kept as history with
     ``superseded_by_id``, the new one carries the correcting words as its evidence under the user-class writer). The twin rows the
@@ -623,8 +625,13 @@ async def correct_row(user_id: str, row_id: str, new_text: str, *, utterance: st
     row, :func:`curated_locked`) | ``'off'`` (``ZOE_CORRECTION_APPLY`` is off) | ``'refused'`` (no change, an opt-out, or the
     store refused the edit - e.g. it names a forgotten entity). Raises when the store cannot be read, or when a twin could not be
     retired (the same call again finishes it: a superseded row whose successor already holds ``new_text`` retires the rest).
+
+    ``acting``: the member's snapshot when an entry point of the SAME request already built one (the screen's route, a spoken fix
+    finishing its twins): it is carried unchanged to every ask. Only a caller with none (a direct call) gets one built here, as
+    the first statement.
     """
-    acting = memory_actor.member(user_id)
+    if acting is None:
+        acting = memory_actor.member(user_id)
     import correction_apply
 
     svc = svc or pa._svc_default()
@@ -657,7 +664,7 @@ async def correct_row(user_id: str, row_id: str, new_text: str, *, utterance: st
         return "refused"
     twins = await pa.twins_of(user_id, ref, svc=svc, strict=True)     # a failed lookup stops us BEFORE the edit: retryable, no blind write
     res = await correction_apply.apply_row_correction(user_id, rid, new, utterance=utterance or new, session_id=session_id,
-                                                      svc=svc)
+                                                      svc=svc, acting=acting)
     if res is None:
         return "refused"
     await retire_twins(user_id, twins, svc, acting=acting)

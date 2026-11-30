@@ -449,7 +449,10 @@ def test_the_rest_routes_answer_403_with_the_plain_sentence(door, monkeypatch):
 
     door.door = "refuse:adults_only"
     db = DB(owner=KID)
+    from middleware.request_scope import RequestScopeMiddleware
+
     app = FastAPI()
+    app.add_middleware(RequestScopeMiddleware)                      # as main.app: the request's one snapshot
     app.include_router(reminders.router)
     app.add_exception_handler(kernel_door.Refused, kernel_door.refused_response)
     app.dependency_overrides[reminders.get_current_user] = lambda: _actor(KID)

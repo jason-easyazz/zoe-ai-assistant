@@ -40,6 +40,7 @@ claim left stale by a crash is re-taken after ``STALE_CLAIM_S`` with an existenc
 from __future__ import annotations
 
 import memory_actor
+import kernel_door
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -116,6 +117,7 @@ async def _role(db, user_id: str) -> str:
         return "user"
 
 
+@kernel_door.scoped      # each approved item is a unit of work (the writers are dispatched by name, WRITERS): one request scope
 async def write_calendar_event(user_id: str, c: dict, via: str) -> str:
     p = c["payload"]
     if not p.get("date"):
@@ -155,6 +157,7 @@ async def _list_add(user_id: str, list_type: str, text: str) -> str:
     return f"list_items:{out['item_id']}"
 
 
+@kernel_door.scoped
 async def write_list_item(user_id: str, c: dict, via: str) -> str:
     return await _list_add(user_id, c["payload"].get("list") or "shopping", c["payload"]["item"])
 
@@ -177,6 +180,7 @@ async def write_follow_up(user_id: str, c: dict, via: str) -> str:
     raise ApplyError("not_stored")
 
 
+@kernel_door.scoped
 async def write_reminder(user_id: str, c: dict, via: str) -> str:
     from db_compat import get_compat_db
     from models import ReminderCreate
@@ -201,6 +205,7 @@ async def write_reminder(user_id: str, c: dict, via: str) -> str:
     return f"reminders:{rid}"
 
 
+@kernel_door.scoped
 async def write_person(user_id: str, c: dict, via: str) -> str:
     import contacts_store
     from db_compat import get_compat_db
@@ -214,6 +219,7 @@ async def write_person(user_id: str, c: dict, via: str) -> str:
     return f"people:{pid}"
 
 
+@kernel_door.scoped
 async def write_owner_fact(user_id: str, c: dict, via: str) -> str:
     acting = memory_actor.member(user_id)
     import memory_authority as auth
@@ -251,6 +257,7 @@ async def _own_person(user_id: str, pid: str) -> dict:
     return {k: row[k] for k in ("id", "name", "birthday", "relationship", "visibility")}
 
 
+@kernel_door.scoped
 async def write_person_fact(user_id: str, c: dict, via: str) -> str:
     """A fact about one of the owner's people, into the owner's memory linked to that person. Trust order (owner 2026-10-18):
     the owner's own words > confirmed > inferred, and a fact the person said about themself (``stated_by_subject``) and one the owner
@@ -291,6 +298,7 @@ async def write_person_fact(user_id: str, c: dict, via: str) -> str:
     return f"memory:{ref.id}"
 
 
+@kernel_door.scoped
 async def write_person_relation(user_id: str, c: dict, via: str) -> str:
     """The person's relationship to the owner, on the owner's PERSONAL people row, only where none is set. A family-visible row is
     refused (``shared_person``): writing there would tell every member what the owner's pendant heard. A different relationship

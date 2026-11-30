@@ -1357,10 +1357,14 @@ def _plain_subjects(texts: list, subject: str) -> int:
 
 
 async def apply(user_message: str, user_id: str, session_id: Optional[str], *, svc=None,
-                speaker_verified: Optional[bool] = None) -> int:
+                speaker_verified: Optional[bool] = None, acting: "Optional[memory_actor.Acting]" = None) -> int:
     """Supersede the member's stored rows the correction in ``user_message`` is about. Returns the rows rewritten (0 = nothing
-    changed). An unverified speaker, an unidentified member or an opted-out member changes nothing. Never raises."""
-    acting = memory_actor.member(user_id)
+    changed). An unverified speaker, an unidentified member or an opted-out member changes nothing. Never raises.
+
+    ``acting``: the snapshot of the request when its entry point took one (the teach lane); the post-turn background task
+    passes none and gets one built here, first, as its own request."""
+    if acting is None:
+        acting = memory_actor.member(user_id)
     if speaker_verified is False:
         return 0
     corr = statement(user_message)

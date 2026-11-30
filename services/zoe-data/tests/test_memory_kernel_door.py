@@ -637,6 +637,51 @@ async def test_a_panel_voice_turn_reaches_the_memory_door_as_the_member_only_whi
     assert not any("Teddy" in doc for doc, _meta in w.col.rows.values())
 
 
+@pytest.mark.asyncio
+async def test_a_voice_turn_asks_with_the_stamp_from_when_its_request_began(door, monkeypatch):
+    """The request scope on the REAL voice route: ``routers.voice_tts.voice_command`` (the same wiring as the test above), run
+    inside the real ``middleware.request_scope.RequestScopeMiddleware`` over ASGI. Ann's forget is confirmed while the route
+    awaits its identity check (the voice claim's consent): the "remember that ..." it then asks about carries the stamp from when
+    the request BEGAN, not one taken after that wait. Control run (``test_request_scope.py``): ``kernel_door.stamps_now`` ignoring
+    the scope -> the ask carries the post-forget stamp and this fails."""
+    import sys
+
+    import fast_tiers
+    import intent_router
+    import test_voice_identity_freshness as vf
+    from middleware.request_scope import RequestScopeMiddleware
+
+    seen = vf._wire(monkeypatch, vf._PanelStore(), skybridge_handles=False)
+    monkeypatch.setitem(sys.modules, "fast_tiers", fast_tiers)
+    monkeypatch.setitem(sys.modules, "intent_router", intent_router)
+
+    async def consented(_uid, *_model):
+        os_shadow._forget_marks[ANN] += 1               # her forget is confirmed while the route awaits this check
+        await asyncio.sleep(0)
+        return True
+
+    monkeypatch.setattr(vf.voice_tts, "_voice_claim_consented", consented)
+    vf._voice_session_on(monkeypatch)
+    scenarios.World()
+    at_entry = os_shadow.erase_stamp(ANN)
+
+    async def route(scope, receive, send):
+        await vf._turn(seen, "remember that the bins go out on Tuesday", **vf._voice_claim(ANN))
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(_message):
+        return None
+
+    await RequestScopeMiddleware(route)({"type": "http", "method": "POST", "path": "/api/voice/command"}, receive, send)
+    asks = _wait(door, 1, "memory.remember")
+    assert os_shadow.erase_stamp(ANN) != at_entry                              # the forget landed during the request
+    assert asks[0]["person"] == ANN and asks[0]["stamps"][ANN] == at_entry
+
+
 # ---- reports -----------------------------------------------------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_a_change_the_store_did_not_make_is_reported_failed(door):
@@ -676,22 +721,31 @@ def test_every_method_a_member_reaches_has_the_door_and_the_rest_have_only_autom
 
 
 # ---- round 5 (#2700, fixed here where the call knows who is acting) ---------------------------------------------------------------
+from typing import Optional  # noqa: E402
+
+
 class _PeopleDb:
     """The address book's one read the edge-dispute ask makes: ``{contact id: (owner, visibility)}``, answered as the table does
     (``people.user_id`` / ``visibility``; ``deleted = 0``)."""
 
-    def __init__(self, contacts: dict):
+    def __init__(self, contacts: dict, edges: Optional[dict] = None):
         self.contacts, self.reads = contacts, []
+        self.edges = edges or {}             # {edge id: the edge's CURRENT first contact} (a merge rewrites it)
 
     async def execute(self, sql, params=()):
-        assert "FROM people" in sql and "deleted = 0" in sql
-        self.reads.append(params)
-        found = self.contacts.get(params[0])
+        if "FROM person_relationships" in sql:                    # which contact the change will be made to
+            now = self.edges.get(params[0])
+            row = None if now is None else {"person_a_id": now}
+        else:
+            assert "FROM people" in sql and "deleted = 0" in sql
+            self.reads.append(params)
+            found = self.contacts.get(params[0])
+            row = None if found is None else {"user_id": found[0], "visibility": found[1]}
 
         class _Cursor:
             @staticmethod
             async def fetchone():
-                return None if found is None else {"user_id": found[0], "visibility": found[1]}
+                return row
 
         return _Cursor()
 
@@ -743,10 +797,24 @@ async def test_a_second_member_approving_a_dispute_about_a_household_contact_is_
     assert [a["visibility"] for a in _asks(door, "contact.edit")][-1] == "private" and len(applied) == 1
     door.door = "allow"
 
-    # no such contact: not asked (nothing to ask about), applied as main applies it
+    # no such contact (and no edge naming a live one): nothing to ask about, so nothing is changed unasked
     before = len(_asks(door, "contact.edit"))
-    assert await w.svc._apply_edge_dispute(ANN, meta("p-demo-gone"), "edge:e-demo-0003", acting=ben, stamps_at=stamps_at) == "edge-demo-new"
-    assert len(_asks(door, "contact.edit")) == before and len(applied) == 2
+    assert await w.svc._apply_edge_dispute(ANN, meta("p-demo-gone"), "edge:e-demo-0003", acting=ben, stamps_at=stamps_at) is None
+    assert len(_asks(door, "contact.edit")) == before and len(applied) == 1
+
+    # Review round 12 (#2708): the candidate's first contact was MERGED away (soft-deleted) and the edge now ends at the
+    # SURVIVING contact, which is ANN's private one. The ask is about the contact the change will really be made to, so BEN is
+    # refused and nothing is applied. Control run: read only the candidate's old id (drop the person_relationships read) and
+    # this is "no such contact" -> with the old not-asked-then-applied path the surviving private contact was changed unasked.
+    book.edges["e-demo-0004"] = "p-demo-0003"
+    door.door = "refuse:not_owner"
+    assert await w.svc._apply_edge_dispute(ANN, meta("p-demo-merged-away"), "edge:e-demo-0004", acting=ben, stamps_at=stamps_at) is None
+    last = _asks(door, "contact.edit")[-1]
+    assert (last["target"], last["visibility"]) == ("p-demo-0003", "private") and len(applied) == 1
+    door.door = "allow"
+    book.edges["e-demo-0005"] = "p-demo-0001"                        # merged into a HOUSEHOLD contact: asked as household, applied
+    assert await w.svc._apply_edge_dispute(ANN, meta("p-demo-merged-away"), "edge:e-demo-0005", acting=ben, stamps_at=stamps_at) == "edge-demo-new"
+    assert _asks(door, "contact.edit")[-1]["visibility"] == "household" and len(applied) == 2
 
 
 @pytest.mark.asyncio
@@ -808,8 +876,180 @@ async def test_a_reject_or_archive_takes_no_contacts_stamps_and_an_approve_does(
     assert w.col.rows[gone.id][1]["status"] == "rejected" and w.col.rows[shelved.id][1]["status"] == "archived"
     assert len(_wait(door, 2, "memory.forget")) == 2
     pending = await w.said(OTHER)
-    with pytest.raises(RuntimeError, match="contacts area reached"):
-        await w.svc.review(pending.id, decision="approve", actor=ANN, acting=acting)
+    await w.svc.review(pending.id, decision="approve", actor=ANN, acting=acting)   # not an edge dispute: no contact is touched
+    assert memory_door.contacts_stamper(acting, "approve").stamps_now() is acting.stamps
+    assert memory_door.contacts_stamper(acting, "reject").stamps_now() is None
+
+
+@pytest.mark.parametrize("path", ["correct_row", "fix"])
+@pytest.mark.asyncio
+async def test_a_forget_confirmed_during_a_corrections_lookups_does_not_move_the_stamp_its_ask_carries(door, path):
+    """Round 8 (#2708), on the STAND-IN kernel (it only records what it is sent; the REAL kernel's own ``erased`` answer and its
+    empty record are asserted by ``test_os_shadow_contract.py``'s test of the same name). The correction's entry point takes the
+    member's stamps first; a forget is confirmed (``os_shadow._forget_marks`` moves) while it looks up the row's twins; the
+    ``memory.correct`` ask that ``correction_apply.apply_row_correction`` then puts carries the ENTRY POINT's stamp, not the
+    moved-on one. What reaches ``apply_row_correction`` is also the entry point's own ``acting`` (checked on the object).
+    Control run: ``acting = memory_actor.member(user_id)`` back inside ``apply_row_correction`` -> the ask carries the moved-on
+    stamp and the ``at_entry`` assertion fails (both parametrisations)."""
+    import correction_apply
+    import memory_space
+    import provenance_answers as pa
+
+    scenarios._setenv("ZOE_CORRECTION_APPLY", "1")
+    w = scenarios.World()
+    row = await w.said(OLD, excerpt="my dog is named Teddy", user_turn_id="turn0001")
+    real_twins, real_apply, handed = pa.twins_of, correction_apply.apply_row_correction, []
+
+    async def forget_meanwhile(*a, **k):
+        out = await real_twins(*a, **k)
+        scenarios._PATCH.setitem(os_shadow._forget_marks, ANN, os_shadow._forget_marks[ANN] + 1)       # their forget is confirmed
+        return out
+
+    async def spy(*a, **k):
+        handed.append(k.get("acting"))
+        return await real_apply(*a, **k)
+
+    scenarios._set(pa, "twins_of", forget_meanwhile)
+    scenarios._set(correction_apply, "apply_row_correction", spy)
+    at_entry = os_shadow.erase_stamp(ANN)
+    if path == "correct_row":
+        assert await memory_space.correct_row(ANN, row.id, NEW, utterance="no, my dog is named Rex", svc=w.svc) == "corrected"
+    else:
+        exp = pa.mp.Explained(seq=1, row_id=row.id, ts=0.0, text=row.text, session_id="sess0001")
+        assert (await pa.fix(ANN, "sess0001", "that's wrong, it's Rex", "Rex", exp, svc=w.svc)).startswith("Fixed")
+    assert os_shadow.erase_stamp(ANN) != at_entry                              # the forget landed in between
+    (ask,) = _wait(door, 1, "memory.correct")
+    assert ask["person"] == ANN and ask["stamps"][ANN] == at_entry             # ... and the ask carries the stamp from the entry point
+    assert len(handed) == 1 and isinstance(handed[0], memory_actor.Member) and os_shadow.erase_stamp(ANN, handed[0].stamps) == at_entry
+
+
+@pytest.mark.asyncio
+async def test_a_forget_confirmed_during_hold_the_facts_row_read_does_not_move_the_stamp_its_ask_carries(door):
+    """Round 8 (#2708), one of the six formerly "known late" paths. ``hold_the_fact.plan`` read the history and the owner's row,
+    and only then did ``_apply_update`` build the member: a forget confirmed during the row read gave the edit a NEWER stamp than
+    the turn's. ``plan`` now takes the member first and hands it to ``_apply_update``. The forget lands inside ``_owner_row`` (the
+    caller's read); the ``memory.correct`` ask carries the stamp from before the read. Control run: ``acting =
+    memory_actor.member(user_id)`` back inside ``_apply_update`` (and its parameter dropped) -> the ask carries the moved-on stamp."""
+    import hold_the_fact
+    import memory_service
+
+    w = scenarios.World()
+    row = await w.said("User has a dentist appointment on Friday for a cracked molar.")
+
+    async def history(_sid):
+        return [("assistant", "You have a dentist appointment on Friday for a cracked molar."), ("user", "Which day is my dentist appointment?")]
+
+    async def owner_row(*_a, **_k):
+        scenarios._PATCH.setitem(os_shadow._forget_marks, ANN, os_shadow._forget_marks[ANN] + 1)       # their forget is confirmed
+        return row
+
+    scenarios._set(hold_the_fact, "_history", history)
+    scenarios._set(hold_the_fact, "_owner_row", owner_row)
+    scenarios._set(memory_service, "get_memory_service", lambda: w.svc)
+    at_entry = os_shadow.erase_stamp(ANN)
+    out = await hold_the_fact.plan("I checked the calendar, it moved to Thursday.", ANN, "sess0001", apply=True)
+    assert out is not None and out.action == "update"
+    assert os_shadow.erase_stamp(ANN) != at_entry                              # the forget landed in between
+    (ask,) = _wait(door, 1, "memory.correct")
+    assert ask["person"] == ANN and ask["stamps"][ANN] == at_entry             # ... and the ask carries the stamp from the entry point
+
+
+@pytest.mark.asyncio
+async def test_a_forget_confirmed_during_a_date_corrections_first_lookup_does_not_move_the_stamp_its_ask_carries(door):
+    """Round 8 (#2708): ``correction_apply.maybe_apply`` awaited the member's opt-out before ``apply_date_correction`` built the
+    member, so a forget confirmed during that read gave the date edit a newer stamp. ``maybe_apply`` now takes it first and hands it
+    down. Control run: ``acting`` not handed on (``apply_date_correction`` builds its own) -> the ask carries the moved-on stamp."""
+    import correction_apply
+    import user_prefs
+
+    scenarios._setenv("ZOE_CORRECTION_APPLY", "1")
+    w = scenarios.World()
+    await w.said("Jordan: 7/8/1991")
+
+    async def opted_out(_user):
+        scenarios._PATCH.setitem(os_shadow._forget_marks, ANN, os_shadow._forget_marks[ANN] + 1)       # their forget is confirmed
+        return False
+
+    scenarios._set(user_prefs, "is_memory_opted_out", opted_out)
+    at_entry = os_shadow.erase_stamp(ANN)
+    res = await correction_apply.maybe_apply("That date is wrong, we put the day before the month here", ANN, "sess0001",
+                                             recent_messages=["Pat Brown has a colleague called Jordan, his birthday is 7/8/1991"],
+                                             svc=w.svc, db=object())
+    assert res is not None and res.kind == "date"
+    assert os_shadow.erase_stamp(ANN) != at_entry
+    (ask,) = _wait(door, 1, "memory.correct")
+    assert ask["person"] == ANN and ask["stamps"][ANN] == at_entry
+
+
+@pytest.mark.asyncio
+async def test_an_approvals_contacts_ask_carries_the_stamps_from_when_the_member_asked(door):
+    """Round 13 (#2708): ``review`` took a FRESH snapshot for the contacts ask, but the route awaits before it calls ``review``.
+    A forget of the approver confirmed in that gap gave the contacts ask a newer stamp than the memory ask, so the kernel
+    recorded ``contact.edit`` for a member it had just forgotten. The contacts ask now carries the member's own snapshot.
+    Here the approver's forget is confirmed after they asked: the stamps ``review`` takes for the contacts ask are still the
+    old ones (the kernel will answer ``erased`` and record nothing).
+    Control run: return ``os_shadow.stamp_snapshot()`` from ``memory_door.contacts_stamper`` (a fresh copy) and this fails."""
+    import os_shadow
+
+    scenarios._setenv("ZOE_OS_PEOPLE", "kernel")
+    acting = memory_actor.member(ANN)                                   # the entry point: the snapshot is taken here
+    asked_at = os_shadow.erase_stamp(ANN, acting.stamps)
+    scenarios._PATCH.setitem(os_shadow._forget_marks, ANN, os_shadow._forget_marks[ANN] + 1)   # their forget is confirmed
+    assert os_shadow.erase_stamp(ANN) != asked_at
+    handed = memory_door.contacts_stamper(acting, "approve").stamps_now()
+    assert handed is acting.stamps and os_shadow.erase_stamp(ANN, handed) == asked_at
+
+
+@pytest.mark.asyncio
+async def test_an_approval_driven_through_review_hands_the_contacts_ask_the_stamps_from_when_the_member_asked(door):
+    """Round 14 (#2708): the test above only calls ``memory_door.contacts_stamper`` and would still pass if ``review`` stopped
+    handing that snapshot on. This one drives the real path: ``MemoryService.review(decision="approve")`` on a pending row that
+    disputes an ``edge:`` -> ``_apply_edge_dispute`` -> the REAL ``people_service.ask_contact`` (spied, then called). The approver's
+    forget is confirmed after they asked, and the stamps that REACH ``ask_contact`` are still the entry point's own snapshot
+    (``acting.stamps``), so the erase stamp they carry is the pre-forget one, and so is the one on the ask the kernel saw.
+    Control run: pass ``stamps_at=os_shadow.stamp_snapshot()`` to ``_apply_edge_dispute`` in ``MemoryService.review`` (a fresh
+    snapshot) and this fails on the ``is acting.stamps`` assertion."""
+    import contextlib
+
+    import db_pool
+    import people_service
+    import person_extractor
+
+    book = _PeopleDb({"p-demo-0001": (ANN, "family")})
+
+    async def apply(db, user_id, edge_id, **kw):
+        return "edge-demo-new"
+
+    @contextlib.asynccontextmanager
+    async def handle():
+        yield book
+
+    seen: list = []
+    real_ask = people_service.ask_contact
+
+    async def spy(*args, **kw):
+        seen.append(kw.get("stamps_at"))
+        return await real_ask(*args, **kw)
+
+    scenarios._setenv("ZOE_OS_PEOPLE", "kernel")
+    scenarios._set(person_extractor, "apply_edge_dispute", apply)
+    scenarios._set(db_pool, "get_db_ctx", handle)
+    scenarios._set(people_service, "ask_contact", spy)
+    w = scenarios.World()
+    acting = memory_actor.member(ANN)                                   # the entry point: the snapshot is taken here
+    asked_at = os_shadow.erase_stamp(ANN, acting.stamps)
+    row = await w.said(OLD, user=ANN, source="manual", origin="proposal", status="pending")
+    doc, meta = w.col.rows[row.id]
+    w.col.rows[row.id] = (doc, {**meta, "contradicts_id": "edge:e-demo-0001", "edge_new_rel": "sibling",
+                                "edge_person_a_id": "p-demo-0001", "edge_person_b_id": "p-demo-0002"})
+    scenarios._PATCH.setitem(os_shadow._forget_marks, ANN, os_shadow._forget_marks[ANN] + 1)   # their forget is confirmed
+    assert os_shadow.erase_stamp(ANN) != asked_at
+    out = await w.svc.review(row.id, decision="approve", actor=ANN, acting=acting)
+    assert out is not None and out.metadata.get("edge_applied_id") == "edge-demo-new"
+    assert len(seen) == 1 and seen[0] is acting.stamps
+    assert os_shadow.erase_stamp(ANN, seen[0]) == asked_at
+    (ask,) = _wait(door, 1, "contact.edit")
+    assert ask["person"] == ANN and ask["stamps"][ANN] == asked_at
 
 
 @pytest.mark.asyncio

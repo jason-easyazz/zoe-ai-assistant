@@ -259,7 +259,7 @@ async def review_memory(
         # the twins one utterance left go with it, so a feeling cannot survive in a sibling row (memory_space.guardian_forget).
         # A row an earlier guardian forget rejected but did not finish resumes here too (guardian_forget_open).
         try:
-            outcome = await memory_space.guardian_forget(owner, memory_id, actor=user["user_id"], svc=svc)
+            outcome = await memory_space.guardian_forget(owner, memory_id, actor=user["user_id"], svc=svc, acting=acting)
         except Exception as exc:  # noqa: BLE001 - half done: say so, the retry finishes it
             logger.warning("memories review: guardian forget failed (%s)", type(exc).__name__)
             raise HTTPException(status_code=503, detail="That forget did not finish. Try again in a moment.")
@@ -410,6 +410,7 @@ async def correct_my_memory(
     wall and the same no-oracle 404 as the forget."""
     _memories_voice_on()
     uid = _member_or_refuse(request, user)
+    acting = memory_actor.member(uid)      # the member's one snapshot: before the feature check is awaited, carried to every ask below
     await require_feature_access(db, user, feature="memories", action="review")
     text = " ".join(str((body or {}).get("text") or "").split())
     if not text or len(text) > 280:
@@ -417,7 +418,7 @@ async def correct_my_memory(
     import memory_space
 
     try:
-        outcome = await memory_space.correct_row(uid, memory_id, text, utterance=text, svc=_svc())
+        outcome = await memory_space.correct_row(uid, memory_id, text, utterance=text, svc=_svc(), acting=acting)
     except Exception as exc:  # noqa: BLE001
         logger.warning("memories/mine correct failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="I couldn't change that just now. Try again in a moment.")

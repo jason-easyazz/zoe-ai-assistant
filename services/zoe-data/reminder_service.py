@@ -589,9 +589,12 @@ async def update_reminder_record(db, actor: Mapping[str, object], reminder_id: s
     return reminder
 
 
-async def delete_reminder_record(db, actor: Mapping[str, object], reminder_id: str, *, own_only: bool = False) -> dict:
-    """Cancel a reminder (soft delete): the pending job is cancelled BEFORE the row is marked deleted."""
-    stamps_at = stamps_now()
+async def delete_reminder_record(db, actor: Mapping[str, object], reminder_id: str, *, own_only: bool = False,
+                                 stamps_at: dict | None = None) -> dict:
+    """Cancel a reminder (soft delete): the pending job is cancelled BEFORE the row is marked deleted. ``stamps_at``: the
+    snapshot of the request when its entry point took one; only a direct call takes one HERE, before anything is awaited."""
+    if stamps_at is None:
+        stamps_at = stamps_now()
     await require_feature_access(db, actor, feature="reminders", action="delete")
     row = await load_for_actor(db, actor, reminder_id, verb="cancel", own_only=own_only)
     asked = await _gate("reminder.delete", actor=actor, reminder_id=reminder_id, owner=row.get("user_id"),
@@ -605,10 +608,13 @@ async def delete_reminder_record(db, actor: Mapping[str, object], reminder_id: s
     return {"ok": True, "id": reminder_id}
 
 
-async def snooze_reminder_record(db, actor: Mapping[str, object], reminder_id: str, minutes: int) -> dict:
+async def snooze_reminder_record(db, actor: Mapping[str, object], reminder_id: str, minutes: int, *,
+                                 stamps_at: dict | None = None) -> dict:
     """Snooze (the screen's, owner only): ``snoozed_until`` is a UTC instant it re-fires at; the due date, the time, the rule
-    and the done mark are untouched. The ONE snooze: the brain's ``reminder_snooze`` tool calls this too."""
-    stamps_at = stamps_now()
+    and the done mark are untouched. The ONE snooze: the brain's ``reminder_snooze`` tool calls this too (with its own
+    snapshot: ``stamps_at``; only a direct call takes one HERE)."""
+    if stamps_at is None:
+        stamps_at = stamps_now()
     await require_feature_access(db, actor, feature="reminders", action="snooze")
     user_id = str(actor["user_id"])
     row = await load_for_actor(db, actor, reminder_id, verb="snooze")

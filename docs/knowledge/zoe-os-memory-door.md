@@ -30,6 +30,57 @@ awaited) or `memory_actor.AUTOMATIC` (nobody asked for THIS write: a per-turn ex
 journal / contact change that area's own door already decided, an eraser finishing an earlier forget, a seeder, an operator
 script). `acting` is who asked, not whose row it is: a curator or an admin acting on a member's row is the curator or admin.
 
+**One snapshot per request: built once at the entry point, passed down; a helper never builds its own.** The acting member and
+its erase stamps (and, for the other areas' doors, `stamps_at`) are taken as the FIRST statement of the entry point and carried
+unchanged to every ask and report of that request: a forget confirmed while a helper looks something up must not give the
+helper's ask a newer stamp, or the kernel records a change for a member it has just forgotten. A function reached from an entry
+point therefore takes `acting=` / `stamps_at=` (required, or optional and built only `if ... is None` for the callers that are
+themselves entry points). `tests/test_memory_one_writer.py::test_a_function_that_takes_its_own_snapshot_is_never_reached_from_one_that_already_holds_the_requests`
+builds the cross-module call graph (`tests/actor_reach.py`) and fails on any such pair that is not in its short allowlist;
+`test_a_forget_confirmed_during_a_corrections_lookups_leaves_the_real_kernel_nothing_of_the_member` (`test_os_shadow_contract.py`,
+the real daemon) and its stand-in twin in `test_memory_kernel_door.py` pin the behaviour.
+
+**"First" means before ANY await, a barrier, a lock or a lookup included.** A snapshot taken after the entry point awaited
+(the speculative-turn barrier in `skybridge_service.resolve_skybridge_request`, a connection, an opt-out read, a member lock) is
+as late as one a helper takes: the entry point takes it, then waits. A function that takes a snapshot is therefore also never
+reached from a caller that awaited before calling it without handing one down.
+`tests/test_memory_one_writer.py::test_a_snapshot_is_never_taken_after_the_request_waited` reads both off the same call graph
+(`late_snapshot_faults`: an `await` / `async with` / `async for` before the snapshot, in the taker or in a caller on the way to
+it) and fails on any pair outside its written-reason allowlist; `LATE_MEMBER_KNOWN` is empty.
+
+**The request scope: the class ended at the root (round 9).** Threading `acting` / `stamps_at` through every call site did not
+scale (47 waiting callers were left, the voice route among them), so the snapshot is now taken ONCE per request, as it begins,
+and held in a context variable (`kernel_door.request_scope`):
+
+* **HTTP.** `middleware/request_scope.py` (a plain ASGI middleware, not `BaseHTTPMiddleware`, which would run the endpoint in
+  another task) is the OUTERMOST middleware (added last in `main.py`: request scope, relay gate, CORS, structured logging, then
+  the route). It opens the scope before any other code, auth included. Cost: one small dictionary copy per request while ANY
+  door is on; with every door off it reads the flags and goes straight through: nothing copied, nothing set.
+* **What reads it.** `kernel_door.stamps_now(*areas)` gives back the scope's snapshot when the named areas are on (still None
+  when they are off: callers read None as "door off"); so `memory_actor.member`, `note_actor` and every area's `stamps_now` do,
+  and the doors' own fallbacks for a caller that handed none (`kernel_door.held_or_now`).
+* **Precedence.** An `acting` / `stamps_at` handed in explicitly always wins; the threading already done is the explicit form.
+  Nested scopes keep the outer one's snapshot.
+* **Websockets.** Per inbound MESSAGE, never per connection (a panel socket lives for hours). The eight sockets in `main.py`
+  (`/ws/push`, `/api/{calendar,lists,people,reminders,notes,journal}/ws/{user_id}`, `/api/lists/ws`) only answer `ping` and
+  `catchup:` and never act on what they are sent, so none opens one; a socket that starts acting on messages opens
+  `with kernel_door.request_scope():` around each message (the scan below fails it otherwise).
+* **Spawned tasks.** A task copies the context, so it inherits the request's snapshot: right for that request's own post-turn
+  work (`SPAWN_INHERITS` in the scan, each with why). Work that outlives the request takes its own: `@kernel_door.fresh` per unit
+  (a LiveKit turn `_run_pipeline` / `_run_text_pipeline`, the proactive `_commitments_step`) under a `@kernel_door.detached`
+  long-lived loop (`_agent_loop`, `_slow_loop`).
+* **Non-request entries.** Each unit of work opens its own: an MCP stdio tool call (`with kernel_door.fresh_scope()`), the
+  day-review writers (`omi_review_apply.write_*`), `omi_repass.confirm_who`, `calendar_ical.store_parsed`,
+  `named_guest_backfill.run` (`@kernel_door.scoped`), `home_level.set_level` (a scope around its snapshot).
+* **Unscoped = loud in tests.** Outside any scope production falls back to a fresh snapshot, counted in `kernel_door.UNSCOPED`
+  and logged once per function as `ZOE_OS_SCOPE missing=<function>`. The test suite (`tests/conftest.py` sets
+  `kernel_door.STRICT_SCOPE`) makes it raise `UnscopedSnapshot` unless a test's own code is on the stack (the test is itself
+  the entry point). Statically, `test_memory_one_writer.py::test_every_snapshot_is_taken_inside_a_request_scope`
+  (`unscoped_paths`) walks back from every snapshot taker and fails any path that ends at an entry opening no scope, a socket,
+  a `detached` loop, or a spawn neither `fresh` nor listed; the late-snapshot rule above now counts a pair only when its waiting
+  caller can run outside a scope, so `AWAITED_BEFORE_HANDING_OWED` is empty. Behaviour: `tests/test_request_scope.py` and
+  `test_memory_kernel_door.py::test_a_voice_turn_asks_with_the_stamp_from_when_its_request_began` (the real voice route).
+
 **The panel.** A voice-verified panel session is one per panel, in process memory, holding the member's id
 (`voice_session.py`). While it is open the turn's user IS that member, so they ask as themself. With it closed, or a voice
 that is not verified, the turn's user is `guest`: the door asks as the panel (nobody identified), the kernel refuses, and the

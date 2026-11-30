@@ -202,7 +202,8 @@ async def set_level(actor: str, child: str, level: Any, *, where: Optional[Path]
     # BEFORE THE FIRST AWAIT: how many times the child had been forgotten when this change began. A forget that lands while
     # this waits (for the kernel's answer, for a thread) bumps it, and the write is then refused under the file's lock.
     seen = _erased.get(child, 0) if isinstance(child, str) else 0
-    stamps_at = kernel_door.stamps_now("home")
+    with kernel_door.request_scope():           # this change is its own unit of work (joins the caller's request when one is open)
+        stamps_at = kernel_door.stamps_now("home")
     if not (isinstance(child, str) and _ID.match(child)) or not (isinstance(actor, str) and _ID.match(actor)):
         raise LevelError("not a member id")
     if user_erase_gate.in_progress(child):
