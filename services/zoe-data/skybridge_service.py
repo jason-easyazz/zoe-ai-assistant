@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import alarm_voice
@@ -4469,8 +4469,9 @@ def _list_contains_answer(
     return f"No, {wanted} isn't on any of your lists.", None
 
 
-async def _ensure_default_lists(user_id: str, db: Any) -> None:
-    stamps_at = stamps_now()
+async def _ensure_default_lists(user_id: str, db: Any, *, stamps_at: Optional[dict] = None) -> None:
+    if stamps_at is None:             # a caller of the SAME request that took its own snapshot hands it in; only a direct call takes one HERE
+        stamps_at = stamps_now()
     if user_id == panel_principal.HOUSEHOLD_VIEWER:
         return  # a panel guest owns nothing and seeds nothing
     rows = await db.fetch(
@@ -4604,7 +4605,7 @@ async def _resolve_list_create(intent: SkybridgeIntent, user_id: str, db: Any) -
             "cards": [_new_list_prompt_card(intent.list_type or "personal")],
             "actions": [],
         }
-    await _ensure_default_lists(user_id, db)
+    await _ensure_default_lists(user_id, db, stamps_at=stamps_at)
     list_type = intent.list_type or _list_type_for_name(intent.list_name)
     existing = await db.fetch(
         """
@@ -5538,8 +5539,8 @@ async def _store_skybridge_memory_fact(
     user_id: str,
     person_id: str | None = None,
     person_name: str = "",
+    acting: "memory_actor.Acting",
 ) -> bool:
-    acting = memory_actor.member(user_id)
     if not fact.strip():
         return False
     try:
@@ -5566,8 +5567,9 @@ async def _store_skybridge_memory_fact(
         return False
 
 
-async def _find_or_create_person(user_id: str, name: str, db: Any) -> dict[str, Any]:
-    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before anything is awaited
+async def _find_or_create_person(user_id: str, name: str, db: Any, *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
+    if stamps_at is None:             # a caller of the SAME request hands its snapshot in; only a direct call takes one HERE, before anything is awaited
+        stamps_at = people_service.stamps_now()      # the Zoe OS contacts door
     person = await _find_person(user_id, name, db)
     if person is not None:
         return person
@@ -5622,6 +5624,7 @@ def _append_note(existing: str | None, addition: str) -> str:
 
 async def _resolve_people_remember_fact(intent: SkybridgeIntent, user_id: str, db: Any) -> dict[str, Any]:
     stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before the contact is read
+    acting = memory_actor.member(user_id)        # the member's memory snapshot, taken with it: the fact below is saved after the contact lookups
     if user_id in {"guest", "voice-guest"}:
         return {
             "handled": True,
@@ -5640,7 +5643,7 @@ async def _resolve_people_remember_fact(intent: SkybridgeIntent, user_id: str, d
         }
     asked: list = []        # the Zoe OS contacts door, flag on: every ask made BEFORE anything is written (create, then edit)
     if stamps_at is None:
-        person = await _find_or_create_person(user_id, intent.person_name, db)      # flag off: main's order, exactly
+        person = await _find_or_create_person(user_id, intent.person_name, db, stamps_at=stamps_at)      # flag off: main's order, exactly
     else:
         person = await _find_person(user_id, intent.person_name, db)
         new_id = str(uuid.uuid4()) if person is None else ""
@@ -5693,6 +5696,7 @@ async def _resolve_people_remember_fact(intent: SkybridgeIntent, user_id: str, d
                 user_id=user_id,
                 person_id=str(person.get("id") or ""),
                 person_name=intent.person_name,
+                acting=acting,
             )
             if not memory_stored:
                 for each in asked:

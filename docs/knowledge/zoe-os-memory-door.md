@@ -30,6 +30,16 @@ awaited) or `memory_actor.AUTOMATIC` (nobody asked for THIS write: a per-turn ex
 journal / contact change that area's own door already decided, an eraser finishing an earlier forget, a seeder, an operator
 script). `acting` is who asked, not whose row it is: a curator or an admin acting on a member's row is the curator or admin.
 
+**One snapshot per request: built once at the entry point, passed down; a helper never builds its own.** The acting member and
+its erase stamps (and, for the other areas' doors, `stamps_at`) are taken as the FIRST statement of the entry point and carried
+unchanged to every ask and report of that request: a forget confirmed while a helper looks something up must not give the
+helper's ask a newer stamp, or the kernel records a change for a member it has just forgotten. A function reached from an entry
+point therefore takes `acting=` / `stamps_at=` (required, or optional and built only `if ... is None` for the callers that are
+themselves entry points). `tests/test_memory_one_writer.py::test_a_function_that_takes_its_own_snapshot_is_never_reached_from_one_that_already_holds_the_requests`
+builds the cross-module call graph (`tests/actor_reach.py`) and fails on any such pair that is not in its short allowlist;
+`test_a_forget_confirmed_during_a_corrections_lookups_leaves_the_real_kernel_nothing_of_the_member` (`test_os_shadow_contract.py`,
+the real daemon) and its stand-in twin in `test_memory_kernel_door.py` pin the behaviour.
+
 **The panel.** A voice-verified panel session is one per panel, in process memory, holding the member's id
 (`voice_session.py`). While it is open the turn's user IS that member, so they ask as themself. With it closed, or a voice
 that is not verified, the turn's user is `guest`: the door asks as the panel (nobody identified), the kernel refuses, and the

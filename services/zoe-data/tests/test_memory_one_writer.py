@@ -630,7 +630,7 @@ def test_every_call_of_a_mutating_method_is_in_the_table_with_who_is_acting():
 
 
 # ---- every call site says WHO IS ACTING (memory_actor) --------------------------------------------------------------------------
-PASS_ON_HELPERS = {"_ingest_or_supersede", "retire_twins"}       # told who is acting by their own callers
+PASS_ON_HELPERS = {"_ingest_or_supersede", "retire_twins", "apply_row_correction"}       # told who is acting by their own callers
 
 
 #: where a coroutine can wait (and a forget can land meanwhile): an ``await``, an ``async with`` (its lock), an ``async for``
@@ -747,12 +747,17 @@ def _member_built_first(fn) -> bool:
 
 def _waiting_callers(tree, fn, seen=frozenset()) -> list:
     """Why ``fn`` can be reached after a wait: every function of the module that calls it after it could have waited (``X waits
-    before calling fn``), up the caller chain (a caller that did not wait is followed to ITS callers)."""
+    before calling fn``), up the caller chain (a caller that did not wait is followed to ITS callers). Round 8 (#2708): a function
+    that takes an optional ``acting`` and builds one only when none was handed in is not late for a caller that DID hand its own
+    in (``acting=acting``): that member is judged where the caller takes it (``_member_late`` of the caller)."""
     out = []
     for c, call in _callers(tree, fn.name):
         if c is fn or c.name in seen:
             continue
-        if _waits_before(c, call):
+        if "acting" in {a.arg for a in fn.args.args + fn.args.kwonlyargs} \
+                and any(k.arg == "acting" and ast.unparse(k.value) == "acting" for k in call.keywords):
+            out += _member_late(tree, c, seen | {fn.name})
+        elif _waits_before(c, call):
             out.append(f"{c.name} waits before calling {fn.name}")
         else:
             out += _waiting_callers(tree, c, seen | {fn.name})
@@ -833,16 +838,11 @@ LATE_MEMBER_KNOWN = [
     ('correction_apply.py', 'apply_date_correction', 'review', 'the member is taken after a wait: maybe_apply waits before calling apply_date_correction'),
     ('correction_apply.py', 'apply_pet_correction', 'review', 'the member is taken after a wait: maybe_apply waits before calling apply_pet_correction'),
     ('correction_apply.py', 'apply_pet_correction', 'ingest', 'the member is taken after a wait: maybe_apply waits before calling apply_pet_correction'),
-    ('correction_apply.py', 'apply_row_correction', 'review', 'the member is taken after a wait: maybe_fix_recent waits before calling apply_row_correction; maybe_swap waits before calling apply_row_correction'),
     ('hold_the_fact.py', '_apply_update', 'review', 'the member is taken after a wait: _confirm waits before calling _update; plan waits before calling _update'),
-    ('intent_router.py', '_execute_forget_last._reject', 'review', 'the member is taken after a wait: execute_intent waits before calling _execute_forget_last'),
-    ('intent_router.py', '_execute_forget_last', 'erase_rows', 'the member is taken after a wait: execute_intent waits before calling _execute_forget_last'),
     ('mcp_server.py', '_execute_tool', 'ingest', 'the member is taken after a wait: handle_tool waits before calling _execute_tool'),
     ('mcp_server.py', '_execute_tool', 'review', 'the member is taken after a wait: handle_tool waits before calling _execute_tool'),
     ('mcp_server.py', '_execute_tool', 'review', 'the member is taken after a wait: handle_tool waits before calling _execute_tool'),
     ('memory_curation.py', '_add_locked', 'ingest', 'the member is taken after a wait: by_voice waits before calling add'),
-    ('memory_curation.py', '_edit_locked', 'review', 'the member is taken after a wait: decide_held waits before calling edit'),
-    ('skybridge_service.py', '_store_skybridge_memory_fact', 'ingest', 'the member is taken after a wait: _resolve_people_remember_fact waits before calling _store_skybridge_memory_fact'),
     ('zoe_agent.py', '_mempalace_add', 'ingest', 'the member is taken after a wait: _voice_capability_shortcut waits before calling _dispatch_tool; run_zoe_agent waits before calling _chat_capability_shortcut; run_zoe_agent waits before calling _dispatch_tool; run_zoe_agent_streaming waits before calling _chat_capability_shortcut; run_zoe_agent_streaming waits before calling _dispatch_tool'),
 ]
 
@@ -1102,3 +1102,157 @@ async def member(svc):
     await svc.review("r", decision="archive", actor="x", acting=memory_actor.member("u"))
 '''
     assert script_acting_faults(src, "s.py") == Counter({("s.py", "missing", "erase_rows"): 1, ("s.py", "member", "review"): 1})
+
+
+# ---- one snapshot per request, across modules ------------------------------------------------------------------------------------
+# The erase stamp (``memory_actor.member`` / ``stamps_now``) must be taken ONCE, first, by the entry point of a request, and handed
+# down: a helper that takes its own after the entry point awaited carries a post-forget stamp, so the kernel records a change for a
+# member it had just forgotten (round 8, #2708: ``correction_apply.apply_row_correction`` under ``memory_space.correct_row`` and
+# ``provenance_answers.fix``). ``test_every_call_site_says_who_is_acting_...`` follows the caller chain only inside one module.
+HOLDER_PARAMS = ("acting", "stamps_at")                #: a parameter by which a function is TOLD the request's snapshot
+
+#: ``(caller, callee)`` pairs where a function that holds the request's snapshot reaches one that takes its own, each with why
+#: that is a NEW request. Empty is the goal; an entry needs a real reason, and one that stops being true must be taken off.
+NESTED_STAMP_ALLOWED: dict = {
+    (("intent_router.py", "execute_intent"), ("provenance_answers.py", "fix")):
+        "execute_intent calls provenance_answers.handle only with allow_writes=False (the portrait reveal): handle then never reaches fix",
+    (("intent_router.py", "execute_intent"), ("provenance_answers.py", "forget_it")):
+        "execute_intent calls provenance_answers.handle only with allow_writes=False (the portrait reveal): handle then never reaches forget_it",
+    (("intent_router.py", "execute_intent"), ("mcp_server.py", "_execute_tool")):
+        "the in-process tool intents (journal prompts / streak, transaction create / summary) reach no door and no member memory write: "
+        "the snapshot _execute_tool takes for them is never asked with",
+}
+
+
+def _is_primitive(key) -> bool:
+    """The functions that ARE the snapshot (``memory_actor.member``, every area's ``stamps_now`` wrapper): not a place one is taken."""
+    return key[1].rsplit(".", 1)[-1] == "stamps_now" or key == ("memory_actor.py", "member")
+
+
+def _is_snapshot_call(n) -> bool:
+    """``memory_actor.member(...)`` or any ``stamps_now(...)`` / ``x.stamps_now(...)``, except a ``stamps_now`` asked of something built
+    from the handed-in member (``_memory_door.contacts_stamper(acting, ...).stamps_now()`` gives back ``acting.stamps``: no new snapshot)."""
+    if not isinstance(n, ast.Call):
+        return False
+    f = n.func
+    if isinstance(f, ast.Attribute) and f.attr == "stamps_now" and "acting" in ast.unparse(f.value):
+        return False
+    return (isinstance(f, ast.Attribute) and f.attr == "member" and isinstance(f.value, ast.Name) and f.value.id == "memory_actor") \
+        or getattr(f, "attr", getattr(f, "id", None)) == "stamps_now"
+
+
+def _takes_a_snapshot(fn) -> bool:
+    return any(_is_snapshot_call(n) for n in ast.walk(fn))
+
+
+def _takes_only_when_none_was_handed(fn, params) -> bool:
+    """Is every snapshot ``fn`` takes inside an ``if`` that tests one of its handed-in ``params`` against ``None`` / ``...`` (so it
+    takes one ONLY when the caller gave none)? A function that takes one unconditionally, whatever it was handed, is not."""
+    parents = {id(c): p for p in ast.walk(fn) for c in ast.iter_child_nodes(p)}
+    for n in ast.walk(fn):
+        if not _is_snapshot_call(n):
+            continue
+        p, guarded = parents.get(id(n)), False
+        while p is not None and p is not fn:
+            if isinstance(p, ast.If):
+                test = ast.unparse(p.test)
+                guarded = guarded or (any(name in test for name in params) and ("None" in test or "..." in test))
+            p = parents.get(id(p))
+        if not guarded:
+            return False
+    return True
+
+
+def _param_names(fn) -> set:
+    a = fn.args
+    return {p.arg for p in a.posonlyargs + a.args + a.kwonlyargs}
+
+
+def _calls_of(code, caller, callee) -> list:
+    """The calls in ``caller``'s body that resolve to ``callee`` (``None`` entries: it is named but not called, e.g. handed on)."""
+    m = code._module(caller)
+    cls = caller[1].split(".")[0] if "." in caller[1] else None
+    calls, called = [], set()
+    for n in ast.walk(code.fn(caller)):
+        if isinstance(n, ast.Call):
+            f = n.func
+            if isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in ("self", "cls") and cls:
+                key = (m.rel, f"{cls}.{f.attr}")
+            else:
+                key = code.resolve(m, f)
+            if key == callee:
+                calls.append(n)
+            called.add(id(f))
+    uncalled = [n for n in ast.walk(code.fn(caller)) if isinstance(n, (ast.Name, ast.Attribute)) and id(n) not in called
+                and code.resolve(m, n) == callee]
+    return calls + [None] * len(uncalled)
+
+
+def nested_stamp_faults(code) -> dict:
+    """``{(caller, callee): why}``: a function that already holds the request's snapshot (it takes one, or has an ``acting`` /
+    ``stamps_at`` parameter) reaches, directly or through helpers that hold none, a function that takes ITS OWN. Fine only when the
+    callee has such a parameter and the caller hands it in every call (the callee then takes one only when none was given)."""
+    fns = {k: code.fn(k) for k in code.edges}
+    # a ``Depends(...)`` in a decorator or a parameter default runs BEFORE the function: only the BODY is on the way to a callee
+    edges = {k: code._named(code._module(k), k[1], ast.Module(body=fn.body, type_ignores=[])) for k, fn in fns.items()}
+    takes = {k for k, fn in fns.items() if not _is_primitive(k) and _takes_a_snapshot(fn)}
+    holders = {k for k, fn in fns.items() if not _is_primitive(k) and (k in takes or _param_names(fn) & set(HOLDER_PARAMS))}
+    faults: dict = {}
+    for caller in sorted(holders):
+        seen, todo = {caller}, [(caller, ())]
+        while todo:
+            at, via = todo.pop()
+            for nxt in sorted(edges.get(at, ())):
+                if nxt in seen or _is_primitive(nxt):
+                    continue
+                seen.add(nxt)
+                if nxt in takes:
+                    params = _param_names(fns[nxt]) & set(HOLDER_PARAMS)
+                    handed = not via and params and _takes_only_when_none_was_handed(fns[nxt], params) and all(
+                        c is not None and {k.arg for k in c.keywords} & params for c in _calls_of(code, caller, nxt))
+                    if not handed:
+                        faults[(caller, nxt)] = "directly" if not via else "through " + " -> ".join(f"{m}:{f}" for m, f in via)
+                elif nxt not in holders:
+                    todo.append((nxt, (*via, nxt)))
+    return faults
+
+
+def test_a_function_that_takes_its_own_snapshot_is_never_reached_from_one_that_already_holds_the_requests():
+    """Round 8 (#2708): the snapshot is taken once, at the entry point of a request, and handed down; a helper reached from a
+    function that holds one (``memory_actor.member(...)``, ``stamps_now()``, or an ``acting`` / ``stamps_at`` parameter) never builds
+    its own, whichever module it is in and however many helpers lie between. The call graph is the repo's ``tests/actor_reach.py``
+    (import resolution over every module of the service). Controls run: the old in-function ``memory_actor.member(user_id)`` back in
+    ``correction_apply.apply_row_correction`` (its callers ``memory_space.correct_row`` and ``provenance_answers.fix`` hold one)
+    fails this, and so does the behaviour test ``test_a_forget_confirmed_during_the_lookups_...`` in ``test_memory_kernel_door.py``."""
+    import actor_reach
+
+    found = nested_stamp_faults(actor_reach.Code(SVC))
+    allowed = NESTED_STAMP_ALLOWED
+    assert all(isinstance(why, str) and len(why) > 20 for why in allowed.values())
+    assert {k: v for k, v in found.items() if k not in allowed} == {}
+    assert set(allowed) <= set(found), {"allowed but no longer a pair": sorted(set(allowed) - set(found))}
+
+
+def test_the_cross_module_scan_sees_a_nested_snapshot(tmp_path):
+    """The planted shapes: a callee in another module taking its own (directly, and through a helper that holds none), a callee that
+    takes one only when none was handed in (clean when the caller hands it in, a fault when it does not), and a caller with no
+    snapshot of its own (clean)."""
+    import actor_reach
+
+    (tmp_path / "entry.py").write_text(
+        "import memory_actor\nimport helper_mod\nfrom helper_mod import builds_own, optional\n"
+        "async def route(uid):\n    acting = memory_actor.member(uid)\n    await builds_own(uid)\n"
+        "async def through(uid, *, acting):\n    await relay(uid)\n"
+        "async def relay(uid):\n    await helper_mod.builds_own(uid)\n"
+        "async def hands(uid):\n    acting = memory_actor.member(uid)\n    await optional(uid, acting=acting)\n"
+        "async def forgets(uid):\n    acting = memory_actor.member(uid)\n    await optional(uid)\n"
+        "async def alone(uid):\n    await builds_own(uid)\n"
+        "async def passes(uid, *, acting):\n    await helper_mod.overrides(uid, acting=acting)\n", "utf-8")
+    (tmp_path / "helper_mod.py").write_text(
+        "import memory_actor\nasync def builds_own(uid):\n    return memory_actor.member(uid)\n"
+        "async def optional(uid, *, acting=None):\n    if acting is None:\n        acting = memory_actor.member(uid)\n"
+        "async def overrides(uid, *, acting):\n    acting = memory_actor.member(uid)\n", "utf-8")
+    found = nested_stamp_faults(actor_reach.Code(tmp_path))
+    assert {(c[1], t[1]) for c, t in found} == {("route", "builds_own"), ("through", "builds_own"), ("forgets", "optional"),
+                                                ("passes", "overrides")}
+    assert found[(("entry.py", "through"), ("helper_mod.py", "builds_own"))].startswith("through ")

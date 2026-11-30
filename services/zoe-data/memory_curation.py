@@ -383,8 +383,10 @@ async def _add_locked(db, curator: Account, member_id: str, text: str, category:
     return _view(ref, pol.member)
 
 
-async def edit(db, curator: Account, member_id: str, row_id: str, text: str, *, via: str = "desktop", svc: Any = None) -> dict:
-    acting = memory_actor.member(curator.user_id)
+async def edit(db, curator: Account, member_id: str, row_id: str, text: str, *, via: str = "desktop", svc: Any = None,
+               acting: "Optional[memory_actor.Member]" = None) -> dict:
+    if acting is None:      # a caller of the SAME request (``decide_held``: accept) hands in its own snapshot; only a direct call builds one
+        acting = memory_actor.member(curator.user_id)
     async with _member_lock(member_id):
         return await _edit_locked(db, curator, member_id, row_id, text, via=via, svc=svc, acting=acting)
 
@@ -518,7 +520,7 @@ async def decide_held(db, curator: Account, member_id: str, held_id: str, action
     await _audited(db, curator.user_id, member_id, "held_" + action, cat, held_id)      # before anything changes
     out = dict(kept=True)
     if action == "accept":
-        out = await edit(db, curator, member_id, note["against"]["id"], note["text"], svc=svc)
+        out = await edit(db, curator, member_id, note["against"]["id"], note["text"], svc=svc, acting=acting)
     ok = await svc.review(held_id, decision="reject", actor=curator.user_id, origin=WRITER,
                           note="held note: the curator chose " + action, acting=acting) is not None
     await _finished(db, curator.user_id, member_id, "held_" + action, ok, cat, held_id)

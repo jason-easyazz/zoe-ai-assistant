@@ -53,7 +53,8 @@ async def _correction_row(w):
 
     _on("ZOE_CORRECTION_APPLY")         # ON: the review(edit) ``apply_row_correction`` makes is what is pinned
     row = await w.said(OLD)
-    await _entry(w, correction_apply.apply_row_correction(ANN, row.id, NEW, utterance="no, my dog is named Rex", svc=w.svc))
+    await _entry(w, correction_apply.apply_row_correction(ANN, row.id, NEW, utterance="no, my dog is named Rex", svc=w.svc,
+                                                          **w.who({}, ANN)))      # the entry's own member, handed down
 
 
 def _dispute(accept):
@@ -79,7 +80,7 @@ async def _forget_topic(w):
 
     await w.said(OLD)
     await w.said(OTHER)
-    await _entry(w, forget_topic._forget(w.svc, ANN, "dog"))
+    await _entry(w, forget_topic._forget(w.svc, ANN, "dog", **w.who({}, ANN)))      # the entry's own member, handed down
 
 
 async def _fast_tier_teach(w):
@@ -94,7 +95,7 @@ async def _fast_tier_teach(w):
 async def _skybridge_fact(w):
     import skybridge_service
 
-    await _entry(w, skybridge_service._store_skybridge_memory_fact(OLD, user_id=ANN))
+    await _entry(w, skybridge_service._store_skybridge_memory_fact(OLD, user_id=ANN, **w.who({}, ANN)))      # the entry's own member, handed down
 
 
 async def _agent_tool_add(w):

@@ -551,14 +551,18 @@ async def apply_pet_correction(
 # ── one named row (BM5: "why did you say that?" -> "that's wrong, it's X") ────
 
 async def apply_row_correction(
-    user_id: str, row_id: str, new_text: str, *, utterance: str = "", session_id: Optional[str] = None, svc=None,
+    user_id: str, row_id: str, new_text: str, *, acting: "memory_actor.Acting", utterance: str = "",
+    session_id: Optional[str] = None, svc=None,
 ) -> Optional[CorrectionResult]:
     """Edit ONE stored row - the one ``provenance_answers`` just named to the owner - to ``new_text`` (the owner's own correction,
     already decided by ``provenance_answers.fix_text``). The same path as the date and pet corrections: ``MemoryService.review(edit)``
     supersedes (nothing is deleted), under the user-class writer ``conversation_correction`` with the correcting utterance as
     evidence. None (the caller says so) when the correction path is off, the row is gone / not approved / not this user's, the text
-    does not change, or the edit is refused. Never raises."""
-    acting = memory_actor.member(user_id)
+    does not change, or the edit is refused. Never raises.
+
+    ``acting`` (REQUIRED): who asked, built ONCE by the member's entry point before its first await and handed down
+    (``memory_actor`` docstring). This function never builds its own: its callers have already awaited (the lookups of the row
+    and its twins), and a forget confirmed meanwhile would otherwise give the edit a stamp newer than the request."""
     if not enabled() or _is_unidentified(user_id) or not (new_text or "").strip():
         return None
     try:
@@ -695,14 +699,15 @@ def _read_back(rel: str, new: str, old: str, text: str) -> str:
     return f"Got it, {flipped[:1].lower() + flipped[1:]}." if flipped else f"Got it, {new}, not {old}."
 
 
-async def _rename_contact(user_id: str, rel: str, old: str, new: str) -> str:
+async def _rename_contact(user_id: str, rel: str, old: str, new: str, *, stamps_at: Optional[dict] = None) -> str:
     """Rename the ONE contact called ``old`` (and, when the owner named a relation, related that way) to ``new``.
 
     Returns ``"renamed"``, ``"none"`` (no such contact, or more than one - a person is never renamed on a guess) or ``"failed"``
     (the contact update or its memory mirror did not hold: the note and the contact now disagree). A failure is logged at WARNING
     with the account and the contact's id, never a name."""
     pid = ""
-    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before the contact is read
+    if stamps_at is None:         # the swap's own snapshot when ``maybe_swap`` took one at its start; only a direct call takes one HERE
+        stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before the contact is read
     try:
         from datetime import datetime
 
@@ -748,6 +753,8 @@ async def maybe_swap(text: str, user_id: str, session_id: str, *, svc=None) -> O
     if sw is None:
         return None
     rel, new, old = sw
+    acting = memory_actor.member(user_id)      # the member's one snapshot, before anything is awaited; every row edit below carries it
+    stamps_at = people_service.stamps_now()    # ... and the contacts door's, for the rename at the end of the same request
     try:
         try:
             import user_prefs
@@ -791,12 +798,12 @@ async def maybe_swap(text: str, user_id: str, session_id: str, *, svc=None) -> O
         changed: list[str] = []
         for r in hits:
             res = await apply_row_correction(user_id, r.id, old_re.sub(new_val, r.text, count=1), utterance=text,
-                                             session_id=session_id, svc=svc)
+                                             session_id=session_id, svc=svc, acting=acting)
             if res is not None:
                 changed.extend(res.changed)
         if not changed:
             return None
-        renamed = await _rename_contact(user_id, rel, old, new_val)
+        renamed = await _rename_contact(user_id, rel, old, new_val, stamps_at=stamps_at)
         logger.info("CORRECTION_APPLIED kind=swap user=%s rows=%d contact=%s", user_id, len(changed), renamed)
         reply = _read_back(rel, new_val, old, text)
         if renamed == "failed":      # never claim a fix that did not fully hold
@@ -1063,6 +1070,7 @@ async def maybe_fix_recent(text: str, user_id: str, session_id: str, *, svc=None
     if pair is None:
         return None
     new, old = pair
+    acting = memory_actor.member(user_id)      # the member's one snapshot, before anything is awaited; every row edit below carries it
     try:
         try:
             import user_prefs
@@ -1071,7 +1079,7 @@ async def maybe_fix_recent(text: str, user_id: str, session_id: str, *, svc=None
                 return None
         except Exception:  # noqa: BLE001
             pass
-        earlier = await _recent_user_messages(user_id, session_id, text)
+        earlier =await _recent_user_messages(user_id, session_id, text)
         note_correction(user_id, session_id, new, old, text, earlier)
         just_said = tuple(_norm(e) for e in earlier if (e or "").strip())[:FIX_TURNS]
         if svc is None:
@@ -1108,7 +1116,7 @@ async def maybe_fix_recent(text: str, user_id: str, session_id: str, *, svc=None
         changed: list[str] = []
         for r in hits:
             res = await apply_row_correction(user_id, r.id, _swap_phrase(r.text, old, new), utterance=text,
-                                             session_id=session_id, svc=svc)
+                                             session_id=session_id, svc=svc, acting=acting)
             if res is not None:
                 changed.extend(res.changed)
         if not changed:

@@ -836,6 +836,48 @@ async def test_a_reject_or_archive_takes_no_contacts_stamps_and_an_approve_does(
     assert memory_door.contacts_stamper(acting, "reject").stamps_now() is None
 
 
+@pytest.mark.parametrize("path", ["correct_row", "fix"])
+@pytest.mark.asyncio
+async def test_a_forget_confirmed_during_a_corrections_lookups_does_not_move_the_stamp_its_ask_carries(door, path):
+    """Round 8 (#2708), on the STAND-IN kernel (it only records what it is sent; the REAL kernel's own ``erased`` answer and its
+    empty record are asserted by ``test_os_shadow_contract.py``'s test of the same name). The correction's entry point takes the
+    member's stamps first; a forget is confirmed (``os_shadow._forget_marks`` moves) while it looks up the row's twins; the
+    ``memory.correct`` ask that ``correction_apply.apply_row_correction`` then puts carries the ENTRY POINT's stamp, not the
+    moved-on one. What reaches ``apply_row_correction`` is also the entry point's own ``acting`` (checked on the object).
+    Control run: ``acting = memory_actor.member(user_id)`` back inside ``apply_row_correction`` -> the ask carries the moved-on
+    stamp and the ``at_entry`` assertion fails (both parametrisations)."""
+    import correction_apply
+    import memory_space
+    import provenance_answers as pa
+
+    scenarios._setenv("ZOE_CORRECTION_APPLY", "1")
+    w = scenarios.World()
+    row = await w.said(OLD, excerpt="my dog is named Teddy", user_turn_id="turn0001")
+    real_twins, real_apply, handed = pa.twins_of, correction_apply.apply_row_correction, []
+
+    async def forget_meanwhile(*a, **k):
+        out = await real_twins(*a, **k)
+        scenarios._PATCH.setitem(os_shadow._forget_marks, ANN, os_shadow._forget_marks[ANN] + 1)       # their forget is confirmed
+        return out
+
+    async def spy(*a, **k):
+        handed.append(k.get("acting"))
+        return await real_apply(*a, **k)
+
+    scenarios._set(pa, "twins_of", forget_meanwhile)
+    scenarios._set(correction_apply, "apply_row_correction", spy)
+    at_entry = os_shadow.erase_stamp(ANN)
+    if path == "correct_row":
+        assert await memory_space.correct_row(ANN, row.id, NEW, utterance="no, my dog is named Rex", svc=w.svc) == "corrected"
+    else:
+        exp = pa.mp.Explained(seq=1, row_id=row.id, ts=0.0, text=row.text, session_id="sess0001")
+        assert (await pa.fix(ANN, "sess0001", "that's wrong, it's Rex", "Rex", exp, svc=w.svc)).startswith("Fixed")
+    assert os_shadow.erase_stamp(ANN) != at_entry                              # the forget landed in between
+    (ask,) = _wait(door, 1, "memory.correct")
+    assert ask["person"] == ANN and ask["stamps"][ANN] == at_entry             # ... and the ask carries the stamp from the entry point
+    assert len(handed) == 1 and isinstance(handed[0], memory_actor.Member) and os_shadow.erase_stamp(ANN, handed[0].stamps) == at_entry
+
+
 @pytest.mark.asyncio
 async def test_an_approvals_contacts_ask_carries_the_stamps_from_when_the_member_asked(door):
     """Round 13 (#2708): ``review`` took a FRESH snapshot for the contacts ask, but the route awaits before it calls ``review``.

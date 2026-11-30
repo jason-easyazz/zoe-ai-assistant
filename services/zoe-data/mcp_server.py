@@ -1430,7 +1430,7 @@ async def _calendar_writable_row(db, event_id: str, user_id: str) -> "tuple[dict
 
 
 async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = None):
-    stamps_at = kernel_door.stamps_now("reminders", "calendar", "notes", "journal", "people", "memory")      # for a Zoe OS door that is TOLD who a thing is for (the reminder tools): before any await
+    stamps_at = kernel_door.stamps_now("reminders", "calendar", "notes", "journal", "people", "memory", "lists")      # for a Zoe OS door that is TOLD who a thing is for (the reminder tools): before any await
     actor = await _resolve_mcp_actor(db, name, args, actor_context)
     user_id = actor["user_id"]
     acting = memory_actor.Member(str(user_id or ""), stamps_at)      # the member this tool call is for
@@ -1550,6 +1550,7 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
                 quantity=args.get("quantity"),
                 category=args.get("category"),
                 new_list_visibility=default_visibility(lt),
+                stamps_at=stamps_at,
             )
         except ListRefused as exc:      # the Zoe OS kernel said no: an error result the brain relays; nothing was added
             return {"error": refusal_line(exc.reason) + " Nothing was added.", "status": "refused"}
@@ -2451,7 +2452,7 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         if not 1 <= minutes <= 10080:
             return {"error": "minutes must be between 1 and 10080", "status": "refused"}
         try:
-            reminder = await snooze_reminder_record(db, actor, rid, minutes)
+            reminder = await snooze_reminder_record(db, actor, rid, minutes, stamps_at=stamps_at)
         except kernel_door.Refused as exc:
             return {"error": exc.line() + " Nothing was changed.", "status": "refused"}
         except HTTPException as exc:
