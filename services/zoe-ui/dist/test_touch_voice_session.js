@@ -227,14 +227,14 @@ function privCard(kind) { return { panel_id: P2, member_id: 'casey', kind, priva
 
 // The REAL page hook from home.html, run against stubs.
 function bootHook(over, mutate) {
-  const m = homeHtml.match(/window\.__zoeVoiceCardScreen=function\(d\)\{[\s\S]*?show\(dest\);return true;\};/);
+  const m = homeHtml.match(/window\.__zoeVoiceCardScreen=function\(d\)\{[\s\S]*?armAutoHome\(\);return true;\};/);
   assert(m, 'home.html must define window.__zoeVoiceCardScreen');
   const shown = [];
   const env = Object.assign({
     window: {}, shown,
     DOMAIN_SCREEN: { calendar: 'day', lists: 'list' }, FULL: { day: {}, list: {} }, CARD: {},
     sessionMember: () => ({ user_id: 'Casey', role: 'user' }),
-    sid: () => 'page-session', _lst: { sel: null },
+    sid: () => 'page-session', _lst: { sel: null }, _voiceScreen: false, armAutoHome: () => {},
     show: (id) => shown.push(id),
   }, over || {});
   const src = mutate ? mutate(m[0]) : m[0];   // `mutate` is for in-test controls: a weakened hook must make a check fail
@@ -356,6 +356,74 @@ function calCard(start, end) { return Object.assign(privCard('calendar'), start 
   const s = bootVs(); const h = bootHook(); s.window.__zoeVoiceCardScreen = h.hook;
   openSession(s); s.fire('zoe:voice-card', Object.assign(privCard('lists'), { list_id: 'l-mine', household: false }));
   assert.deepStrictEqual(h.shown, ['list']); assert.strictEqual(h.lst.sel, 'l-mine'); assert.strictEqual(s.byId('zvs-card'), null);
+}
+
+// The REAL hook + the REAL responding handler + the REAL askShowAnswer + show()'s REAL card-clear line, wired as the page wires them.
+function bootTurn(o) {
+  o = o || {};
+  const grab = (re, what) => { const m = homeHtml.match(re); assert(m, 'home.html must contain ' + what); return m[0]; };
+  let hook = grab(/window\.__zoeVoiceCardScreen=function\(d\)\{[\s\S]*?armAutoHome\(\);return true;\};/, 'the card-screen hook');
+  let ask = grab(/function askShowAnswer\(q,a\)\{[\s\S]*?_voiceScreen=true;armAutoHome\(\);\n  \}/, 'askShowAnswer');
+  let clearLine = grab(/if\(!_keepTurnCard&&window\.ZoeVoiceSession&&window\.ZoeVoiceSession\.clearCard\)window\.ZoeVoiceSession\.clearCard\(\);/, 'the clear in show()');
+  const responding = grab(/responding:function\(t,d\)\{[\s\S]*?askShowAnswer\(heardNow,t\);\},1200\);\}/, 'responding');
+  for (const [name, fn] of Object.entries(o.mutate || {})) {
+    const before = { hook, ask, clearLine }[name], after = fn(before);
+    assert.notStrictEqual(after, before, 'the control must actually change ' + name);
+    if (name === 'hook') hook = after; else if (name === 'ask') ask = after; else clearLine = after;
+  }
+  const s = bootVs(); const timers = [];
+  const src = `
+    var _cur='home',_askFallT=null,_turnTxt='',_keepTurnCard=false,_voiceScreen=false,_lst={sel:null};
+    var DOMAIN_SCREEN={calendar:'day',lists:'list'},FULL={day:{},list:{},ask:{}},CARD={};
+    var orb={classList:{add(){},remove(){}}},document={getElementById(){return null;}};
+    function askShell(x){return x;} function dockHeard(){} function dockSaid(h,t){docked.push(t);} function armAutoHome(){} function voiceConvTouch(){}
+    function show(id){ if(_askFallT){clearTimeout(_askFallT);_askFallT=null;} ${clearLine} _cur=id; shown.push(id); }
+    ${ask}
+    ${hook}
+    var ev={ ${responding} };
+    return { responding: ev.responding, cur: function(){return _cur;} };`;
+  const shown = [], docked = [];
+  const page = new Function('window', 'shown', 'docked', 'sessionMember', 'sid', 'setTimeout', 'clearTimeout', src)(
+    s.window, shown, docked, o.sessionMember || (() => ({ user_id: 'Casey' })), () => 'page-session',
+    (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, (id) => { if (id) timers[id - 1] = null; });
+  const runTimers = () => { for (let i = 0; i < timers.length; i++) { const t = timers[i]; timers[i] = null; if (t) t.fn(); } };
+  s.window.__voiceArrivedAt = 0;
+  return { s, page, shown, docked, runTimers };
+}
+{ // C15: the hook OPENS a screen, then the same turn's answer arrives: the screen stays and the answer goes in the dock.
+  //      Run in both orders (card first; first sentence first). Control: without the arrival mark the panel flips to Ask.
+  for (const cardFirst of [true, false]) {
+    const t = bootTurn(); openSession(t.s);
+    if (!cardFirst) t.page.responding('You have eggs.', {});
+    t.s.fire('zoe:voice-card', privCard('lists'));
+    t.page.responding(cardFirst ? 'You have eggs.' : 'And milk.', {}); t.runTimers();
+    assert.deepStrictEqual(t.shown, ['list'], 'the opened screen stays (cardFirst=' + cardFirst + ')');
+    assert.strictEqual(t.page.cur(), 'list'); assert(t.docked.length >= 1, 'the answer is shown in the dock');
+  }
+  const c = bootTurn({ mutate: { hook: (h) => h.replace('window.__voiceArrivedAt=Date.now();', '') } }); openSession(c.s);
+  c.s.fire('zoe:voice-card', privCard('lists')); c.page.responding('You have eggs.', {}); c.runTimers();
+  assert.deepStrictEqual(c.shown, ['list', 'ask'], 'control: with no arrival mark the answer takes the screen to Ask');
+}
+{ // C16: a read that KEEPS its card (another day's calendar; a personal list on a guest page) on Home: the answer moves to Ask and
+  //      the card is still there. Controls: drop the keep flag in askShowAnswer, or the flag test in show(), and the card is deleted.
+  const kept = [[calCard(isoDay(1)), undefined], [Object.assign(privCard('lists'), { list_id: 'l-mine', household: false }), () => null]];
+  for (const [card, member] of kept) {
+    const t = bootTurn({ sessionMember: member }); openSession(t.s);
+    t.s.fire('zoe:voice-card', card); assert(t.s.byId('zvs-card'), 'the card is kept');
+    t.page.responding('Here it is.', {}); t.runTimers();
+    assert.deepStrictEqual(t.shown, ['ask'], 'the chat fallback still shows the answer on Ask');
+    assert(t.s.byId('zvs-card'), 'the same turn\'s card survives its own answer');
+    t.s.window.ZoeVoiceSession.clearCard(); assert.strictEqual(t.s.byId('zvs-card'), null);
+  }
+  for (const mutate of [{ ask: (a) => a.replace('_keepTurnCard=true;', '') }, { clearLine: (l) => l.replace('!_keepTurnCard&&', '') }]) {
+    const c = bootTurn({ mutate }); openSession(c.s);
+    c.s.fire('zoe:voice-card', calCard(isoDay(1))); c.page.responding('Here it is.', {}); c.runTimers();
+    assert.strictEqual(c.s.byId('zvs-card'), null, 'control: without the keep the answer deletes the card');
+  }
+  // Later navigation still clears it (the keep flag is back off after askShowAnswer), and so does the next turn's transcript.
+  assert(/_keepTurnCard=true;try\{show\('ask'\);\}finally\{_keepTurnCard=false;\}/.test(homeHtml), 'the keep is scoped to that one show()');
+  assert(/transcript:function\(t\)\{[^\n]*\n\s*window\.__voiceArrivedAt=0;[^\n]*\n\s*if\(window\.ZoeVoiceSession&&window\.ZoeVoiceSession\.clearCard\)window\.ZoeVoiceSession\.clearCard\(\);/.test(homeHtml),
+    'a new turn\'s transcript clears the last turn\'s card');
 }
 
 // The estate loads the script, before the executor that relays to it.
