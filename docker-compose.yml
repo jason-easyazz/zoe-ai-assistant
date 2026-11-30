@@ -309,7 +309,7 @@ services:
 
   # ── Cloudflare Tunnel ─────────────────────────────────────────────────────
   cloudflared:
-    image: cloudflare/cloudflared@sha256:9b49eed8f62806d5d45ddf59ecefb5710429598ea6d3fcccd2af938f621b2b07  # cloudflared 2026.10.0 (released 2026-10-05; registry index digest verified 2026-10-28). Bump deliberately, never :latest.
+    image: cloudflare/cloudflared@sha256:0e56c13c7058fcef9c4f0e7d83372f82330548dbf8f8b366f3d8b506526d93b2  # cloudflared 2026.10.2 (released 2026-10-20; registry index digest verified 2026-11-30). Bump deliberately, never :latest.
     container_name: zoe-cloudflared
     command: --config /etc/cloudflared/config.yml --no-autoupdate tunnel run
     restart: unless-stopped

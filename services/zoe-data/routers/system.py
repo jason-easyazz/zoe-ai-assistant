@@ -831,6 +831,9 @@ async def a2a_task_stream(body: _A2ATaskRequest, user: dict = Depends(get_a2a_ca
     session_id = body.session_id or f"a2a-{body.caller}-{__import__('uuid').uuid4().hex[:8]}"
 
     async def _stream():
+        import panel_principal as _pp
+
+        _pp._note_actor({"user_id": user_id})      # the action doors (music, home): who acts (an outside agent is no one on the roster)
         # locked_chat_stream, NOT chat_stream_generator: `session_id` here is
         # CALLER-SUPPLIED (body.session_id, above), so two A2A agents — or one
         # retrying agent — can drive the same session concurrently. The per-session
@@ -2379,6 +2382,7 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
     import panel_principal as _pp
 
     _pp.record_home_control(not (_pp.is_guest_id(user_id) or user_id.lower() in ("anonymous", "voice-daemon")))
+    _pp._note_actor({"user_id": user_id})      # the Zoe OS action doors: this dispatch acts for the turn's member
     # Household authority table (flag-dark ZOE_PROBLEM_LOOP=shadow|on): LOG-ONLY evidence of what the table would say about
     # this call (AUTHORITY_SHADOW ... would=allow|ask|refuse). Fire-and-forget: it never delays, changes or refuses the dispatch.
     _authority_shadow(intent_name, dict(body.slots or {}), user_id)
@@ -2391,6 +2395,14 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
     if _refused:
         _log_dispatch(intent_name, 200, False, "speculative_refused", started)
         return {"intent": intent_name, "ok": False, "result": "", "reason": _refused}
+    # From here the intent RUNS: mark the acting user's turn as having dispatched a write (reads are ignored), so a
+    # brain retry / lane failover of this turn returns what happened instead of doing it again (turn_writes.py).
+    try:
+        import turn_writes as _tw
+
+        _tw.note_write(user_id, intent_name)
+    except Exception:  # noqa: BLE001 - the marker never blocks the dispatch
+        pass
     try:
         if intent_name in _ALARM_DISPATCH_INTENTS:
             import alarm_voice

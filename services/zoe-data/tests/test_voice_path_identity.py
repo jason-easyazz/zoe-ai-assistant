@@ -99,8 +99,13 @@ def bridge(monkeypatch):
     import zoe_agent
 
     calls: list = []
+    import home_control
+
     monkeypatch.setattr(smart_home_service, "httpx", _fake_httpx(calls))
     monkeypatch.setattr(zoe_agent, "httpx", _fake_httpx(calls))
+    # every command leaves through the one sender (``home_control.send``) and it has its own ``httpx``: without this the
+    # commands of this rig went to whatever bridge the environment names, and two tests failed
+    monkeypatch.setattr(home_control, "httpx", _fake_httpx(calls))
     return calls
 
 
@@ -172,11 +177,11 @@ async def test_music_through_home_assistant_is_home_control(monkeypatch):
             return types.SimpleNamespace(status_code=200)
 
     client = _Client()
-    assert await intent_router._post_music_ha_control(client, "http://bridge", {"action": "media_pause"}) == REFUSAL
+    assert await intent_router._post_music_ha_control(client, "http://bridge", {"entity_id": "media_player.kitchen", "action": "media_pause"}) == REFUSAL
     assert client.posted == []
     panel_principal.record_home_control(True)   # NEGATIVE CONTROL: the panel / a member reaches the player
-    assert await intent_router._post_music_ha_control(client, "http://bridge", {"action": "media_pause"}) is None
-    assert client.posted == [{"action": "media_pause"}]
+    assert await intent_router._post_music_ha_control(client, "http://bridge", {"entity_id": "media_player.kitchen", "action": "media_pause"}) is None
+    assert client.posted == [{"entity_id": "media_player.kitchen", "action": "media_pause"}]
 
 
 async def test_the_legacy_agent_ha_control_tool(bridge):

@@ -913,6 +913,22 @@ async def _runtime_health_refresh_loop() -> None:
 _MEMPALACE_MIG_FLAG_KEY = "mempalace_wing_migration_done"
 
 
+def _schedule_unclear_turn_warm() -> bool:
+    """Load the unclear-turn check's lexicons and modules in a thread at start-up, so the first wake turn never reads them on the
+    loop. Flag off (``ZOE_UNCLEAR_TURN_NOTE=0``): one flag read and nothing else, no import, no thread. Never raises."""
+    try:
+        from typed_env import flag
+
+        if not flag("ZOE_UNCLEAR_TURN_NOTE"):
+            return False
+        import unclear_turn
+
+        asyncio.create_task(asyncio.to_thread(unclear_turn.warm), name="unclear_turn_warm")
+        return True
+    except Exception:  # noqa: BLE001 - never raises into lifespan
+        return False
+
+
 async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path=None) -> bool:
     """Run the one-time MemPalace wing migration, gated by a DB flag.
 
@@ -1165,12 +1181,21 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing zoe-data database...")
     await init_db()
     logger.info("Database initialized. zoe-data is ready.")
+    try:  # Zoe OS door: its worker starts HERE (in a thread, bounded), so silencing an alarm never starts a thread on a turn.
+        import os_shadow  # With every door flag off nothing is started and no thread is used: flag reads only.
+
+        if os_shadow.doors_on():        # never awaited: start-up does not wait for the roster read (start-up time is main's)
+            asyncio.create_task(asyncio.to_thread(os_shadow.start_doors), name="zoe_os_door_start").add_done_callback(
+                os_shadow.door_start_done)   # nothing awaits it: a failed start is logged, never lost
+    except Exception:  # noqa: BLE001 - never raises into lifespan; the next asked change starts the door off the loop
+        logger.warning("ZOE_OS door worker not started at start-up (non-fatal)")
     asyncio.create_task(_wait_for_brain_startup(), name="brain_startup_readiness_probe")
     try:  # A6: FastAPI builds included routers' route tables (pydantic) on the first request; build them now, off the loop
         import startup_warmups
         asyncio.create_task(asyncio.to_thread(startup_warmups.prebuild_route_tables, app), name="route_table_prebuild")
     except Exception:  # noqa: BLE001 - never raises into lifespan
         pass
+    _schedule_unclear_turn_warm()
     # One-time MemPalace migration: re-tag legacy records from wing="zoe" to wing="family-admin".
     # Gated behind a DB flag so the expensive ChromaDB scan only runs on first startup.
     try:
@@ -2307,9 +2332,10 @@ app.add_middleware(relay_ingress.RelayIngressMiddleware)
 
 app.include_router(calendar_router)
 app.include_router(lists_router)
-# a list change the Zoe OS kernel refused (ZOE_OS_LISTS=kernel; list_service.ListRefused) is a 403 with a plain sentence
-from routers.lists import ListRefused as _ListRefused, list_refused_response as _list_refused_response  # noqa: E402
-app.add_exception_handler(_ListRefused, _list_refused_response)
+# a change the Zoe OS kernel refused at any area's door (kernel_door.Refused: list_service.ListRefused, ...) is a 403 with that
+# area's plain sentence. ONE handler for every area: Starlette finds it for a subclass through the exception's class chain.
+from kernel_door import Refused as _DoorRefused, refused_response as _door_refused_response  # noqa: E402
+app.add_exception_handler(_DoorRefused, _door_refused_response)
 app.include_router(people_router)
 app.include_router(memories_router)
 app.include_router(reminders_router)
