@@ -74,6 +74,8 @@ class SkybridgeIntent:
     alarm: Any = None  # alarm/*: the parsed alarm_voice.AlarmCommand (docs/architecture/alarms.md)
     device_unverified: bool = False  # smart_home: the device NOUN is not one Zoe knows ("the kettle"): the resolver must find a real
     # device by that name or the turn is NOT hers (handled False -> the brain), never "I couldn't find ..."
+    degrees: float | None = None  # smart_home/set_temperature: the temperature asked for
+    setting: str = ""  # smart_home/set_hvac_mode | set_fan_mode: the mode or fan speed asked for (a Home Assistant value)
 
 
 # ── Timers ───────────────────────────────────────────────────────────────────
@@ -3326,7 +3328,7 @@ def _calendar_followup_intent(raw_message: str, context: dict[str, Any] | None) 
 # device. A control verb ("turn on") is only treated as smart_home when paired
 # with one of these, so "turn on charm" / "turn off the news" never steal it.
 _HOME_DEVICE_NOUN = re.compile(
-    r"\b(lights?|lamps?|switch(?:es)?|plugs?|outlets?|fans?|heaters?|kettles?|air\s?con(?:ditioner)?s?|diffusers?|humidifiers?"
+    r"\b(lights?|lamps?|switch(?:es)?|plugs?|outlets?|fans?|heaters?|kettles?|air\s?con(?:ditioner|ditioning)?s?|diffusers?|humidifiers?"
     r"|dehumidifiers?|lanterns?|fairy\s+lights?)\b")
 _NOT_BRIGHTNESS_RE = re.compile(r"\b(?:speed|position|volume|temperature|temp|colou?r|humidity|mode)\b")
 
@@ -3460,6 +3462,50 @@ _NEGATED_OR_REPORTED_SWITCH_RE = re.compile(
     r"|\b(?:i|we)'ve\s+(?:(?:just|already)\s+)*(?:turned|switched|flipped)\b")
 
 
+# ── Climate settings: "set the air con to 24", "put the air con on heat", "set the air con fan to low" ───────────────────────
+# Each is the WHOLE utterance (after polite filler), opening with the verb: "I set the air con to 24 earlier" (a report), "don't
+# set the air con to 24" (a negation) and "what is the air con set to" (a question) match none of them. The device words go to
+# the resolver, which finds the unit as it finds a light (a named room wins; a bare command takes the one in the speaker's room).
+_CLIMATE_LEAD = r"^\s*(?:(?:please|kindly|just|hey|ok|okay|zoe|zoey|can you|could you|would you|will you)[,\s]+)*"
+_CLIMATE_VERB = r"(?:set|turn|put|switch|change|make)\s+(?:the\s+|my\s+|our\s+)?"
+_AIRCON_PHRASE = r"(?:[a-z']+\s+){0,3}?air[\s-]?con(?:ditioner|ditioning)?"
+_CLIMATE_TAIL = r"(?:\s+please)?\s*[.!?]*\s*$"
+_CLIMATE_TEMP_RE = re.compile(
+    _CLIMATE_LEAD + _CLIMATE_VERB
+    + rf"(?P<dev>{_AIRCON_PHRASE}|(?:[a-z']+\s+){{0,3}}?(?P<loose>temperature|thermostat))"
+    + r"(?:\s+(?:up|down))?\s+to\s+(?P<deg>\d{1,2}(?:\.5)?)\s*(?:°\s*c?|degrees?(?:\s+celsius)?|celsius)?" + _CLIMATE_TAIL)
+_CLIMATE_FAN_RE = re.compile(
+    _CLIMATE_LEAD + _CLIMATE_VERB + rf"(?P<dev>{_AIRCON_PHRASE})\s+fan(?:\s+speed)?\s+(?:to|on)\s+"
+    r"(?P<fan>quiet|low|medium|mid|high|auto(?:matic)?)" + _CLIMATE_TAIL)
+_CLIMATE_MODE_RE = re.compile(
+    _CLIMATE_LEAD + _CLIMATE_VERB + rf"(?P<dev>{_AIRCON_PHRASE})\s+(?:to|on|onto|into)\s+"
+    r"(?P<mode>cool(?:ing)?|heat(?:ing)?|dry|fan(?:\s+only)?|auto(?:matic)?)(?:\s+mode)?" + _CLIMATE_TAIL)
+_HVAC_MODE_OF = {"cool": "cool", "cooling": "cool", "heat": "heat", "heating": "heat", "dry": "dry", "fan": "fan_only",
+                 "fan only": "fan_only", "auto": "auto", "automatic": "auto"}
+_FAN_MODE_OF = {"quiet": "quiet", "low": "low", "medium": "medium", "mid": "medium", "high": "high", "auto": "auto",
+                "automatic": "auto"}
+
+
+def _classify_climate_setting(text: str) -> "SkybridgeIntent | None":
+    m = _CLIMATE_FAN_RE.match(text)
+    if m:
+        return SkybridgeIntent(domain="smart_home", action="set_fan_mode", query=_clean_device(m.group("dev")),
+                               setting=_FAN_MODE_OF[m.group("fan")])
+    m = _CLIMATE_MODE_RE.match(text)
+    if m:
+        return SkybridgeIntent(domain="smart_home", action="set_hvac_mode", query=_clean_device(m.group("dev")),
+                               setting=_HVAC_MODE_OF[re.sub(r"\s+", " ", m.group("mode"))])
+    m = _CLIMATE_TEMP_RE.match(text)
+    if m:
+        loose = bool(m.group("loose"))
+        # "the temperature" / "the thermostat" names no device: Zoe's only if the house HAS a climate device (the resolver
+        # hands the turn on untouched otherwise), and the device words are whatever came before the noun ("bedroom").
+        dev = re.sub(r"\b(?:temperature|thermostat)\b", " ", m.group("dev")) if loose else m.group("dev")
+        return SkybridgeIntent(domain="smart_home", action="set_temperature", query=_clean_device(dev),
+                               degrees=float(m.group("deg")), device_unverified=loose)
+    return None
+
+
 def _classify_smart_home(text: str) -> "SkybridgeIntent | None":
     """Classify a smart-home command for the Home Assistant bridge. `text` is the
     lowercased message padded with surrounding spaces. Device control is
@@ -3505,6 +3551,9 @@ def _classify_smart_home(text: str) -> "SkybridgeIntent | None":
     # below are unanchored and would otherwise act on it. It goes on to the brain.
     if _NEGATED_OR_REPORTED_SWITCH_RE.search(text):
         return None
+    climate = _classify_climate_setting(text)
+    if climate is not None:
+        return climate
     has_device = bool(_HOME_DEVICE_NOUN.search(text))
     # Brightness: "dim the kitchen lamp to 40%", "set the lights to 80 percent".
     # (No trailing \b after % — a "%" before a space is not a word boundary.)
