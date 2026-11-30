@@ -524,6 +524,7 @@ def test_a_full_evidence_queue_is_counted_not_logged_on_the_audio_loop(daemon, m
     assert "log." not in ast.unparse(keep)
     monkeypatch.setattr(daemon, "_BLOCKED_WAKE_QUEUE", queue.Queue(maxsize=1))
     monkeypatch.setattr(daemon, "WAKE_GATE_KEEP", 5)
+    monkeypatch.setattr(daemon, "_blocked_wake_dropped", 0)   # a module counter: an earlier test in the same process may have dropped one
     w = _chunks(_noise(30.0))
     assert daemon._keep_blocked_wake(w) is True and daemon._blocked_wake_dropped == 0
     assert daemon._keep_blocked_wake(w) is False and daemon._blocked_wake_dropped == 1
