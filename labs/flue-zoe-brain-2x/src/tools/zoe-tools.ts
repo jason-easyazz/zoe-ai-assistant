@@ -298,6 +298,9 @@ async function dispatchIntent(
     // confirmation. Fail closed with a non-confirming line rather than fabricate a
     // "done" reply (e.g. successFallback) the backend never actually confirmed.
     if (data.ok !== true) {
+      // The request WAS sent and answered 200 without a confirmation: a WRITE may have run, so it reads as UNKNOWN (do not
+      // try again). A read has nothing to repeat and keeps the plain line.
+      if (isWrite) return outcomeUnknown(service);
       return { ok: false, text: `I couldn't confirm that went through with the ${service} service.` };
     }
     return { ok: true, text: (data.result ?? '').trim() };
@@ -646,9 +649,7 @@ const setTimer = defineTool({
     // A WRITE (isWrite=true): a timer request that was sent but not answered may have started a timer, so it is
     // reported as UNKNOWN (do not try again) rather than "can't start one", which invites a second timer.
     const out = await dispatchIntent('timer_create', { minutes, label }, 'timer', signal, true);
-    if (!out.ok && out.unknown) {
-      return "I couldn't confirm whether the timer was started. Do not try again; tell the user to check the panel.";
-    }
+    if (!out.ok && out.unknown) return out.text;  // the one fixed UNKNOWN sentence every write tool uses
     // A genuine confirmation requires ok===true AND a non-empty result that is NOT
     // the spoken-only "Starting a … timer" fallback — never a fabricated "timer started".
     const confirmed = out.ok && out.text.length > 0 && !CANNED_TIMER_RE.test(out.text);
