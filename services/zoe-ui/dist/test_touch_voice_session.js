@@ -226,7 +226,7 @@ function openSession(s, who) { s.fire('zoe:voice-session', { panel_id: P2, state
 function privCard(kind) { return { panel_id: P2, member_id: 'casey', kind, private: true, title: 'T', items: [{ text: 'Eggs' }] }; }
 
 // The REAL page hook from home.html, run against stubs.
-function bootHook(over) {
+function bootHook(over, mutate) {
   const m = homeHtml.match(/window\.__zoeVoiceCardScreen=function\(d\)\{[\s\S]*?show\(dest\);return true;\};/);
   assert(m, 'home.html must define window.__zoeVoiceCardScreen');
   const shown = [];
@@ -237,7 +237,9 @@ function bootHook(over) {
     sid: () => 'page-session', _lst: { sel: null },
     show: (id) => shown.push(id),
   }, over || {});
-  new Function(...Object.keys(env), m[0])(...Object.values(env));
+  const src = mutate ? mutate(m[0]) : m[0];   // `mutate` is for in-test controls: a weakened hook must make a check fail
+  if (mutate) assert.notStrictEqual(src, m[0], 'the control must actually change the hook');
+  new Function(...Object.keys(env), src)(...Object.values(env));
   return { hook: env.window.__zoeVoiceCardScreen, shown, lst: env._lst };
 }
 
@@ -327,10 +329,23 @@ function calCard(start, end) { return Object.assign(privCard('calendar'), start 
   const s2 = bootVs(); const h2 = bootHook({ sessionMember: () => null }); s2.window.__zoeVoiceCardScreen = h2.hook;
   openSession(s2); s2.fire('zoe:voice-card', privCard('lists')); assert.deepStrictEqual(h2.shown, []); assert(s2.byId('zvs-card'));
 }
-{ // C12: KIOSK + calendar: always the card (the guest day screen would not show the member's own events), even if marked household.
+{ // C12: KIOSK + a calendar card ABOUT TODAY: always the card (the guest day screen would not show the member's own events), even if
+  //      marked household. The card carries today's dates so the date check passes and the member check is what refuses.
+  const today = Object.assign(calCard(isoDay(0)), { household: true });
   const s = bootVs(); const h = bootHook({ sessionMember: () => null }); s.window.__zoeVoiceCardScreen = h.hook;
-  openSession(s); s.fire('zoe:voice-card', Object.assign(privCard('calendar'), { household: true }));
+  openSession(s); s.fire('zoe:voice-card', today);
   assert.deepStrictEqual(h.shown, []); assert(s.byId('zvs-card'));
+  // the same for a different signed-in member
+  const o = bootVs(); const ho = bootHook({ sessionMember: () => ({ user_id: 'dana' }) }); o.window.__zoeVoiceCardScreen = ho.hook;
+  openSession(o); o.fire('zoe:voice-card', today);
+  assert.deepStrictEqual(ho.shown, []); assert(o.byId('zvs-card'));
+  // Controls: with the household allowance widened past lists, or the member check dropped, this same card DOES open the day screen.
+  for (const weaken of [(src) => src.replace("var house=d.kind==='lists'&&d.household===true", 'var house=d.household===true'),
+    (src) => src.replace('if(!mine&&!house)return false;', '')]) {
+    const c = bootVs(); const hc = bootHook({ sessionMember: () => null }, weaken); c.window.__zoeVoiceCardScreen = hc.hook;
+    openSession(c); c.fire('zoe:voice-card', today);
+    assert.deepStrictEqual(hc.shown, ['day'], 'a weakened hook must be caught by this card');
+  }
 }
 { // C13: household card but the page has NO session at all: the card (the screen would only ask to sign in).
   const s = bootVs(); const h = bootHook({ sessionMember: () => null, sid: () => '' }); s.window.__zoeVoiceCardScreen = h.hook;
