@@ -151,7 +151,7 @@ async def test_a_failed_in_process_read_falls_through(tool_calls):
 async def test_a_declining_direct_executor_is_final(monkeypatch, tool_calls, name, direct, slots):
     """The retired fallback ran mcporter here and wrote as family-admin. Now a decline returns None and no tool runs."""
 
-    async def declines(_intent, _uid):
+    async def declines(_intent, _uid, **_kw):
         return None
 
     monkeypatch.setattr(intent_router, direct, declines)

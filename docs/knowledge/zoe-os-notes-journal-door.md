@@ -1,14 +1,14 @@
 ---
 type: Reference
 title: Zoe OS notes and journal doors - a note or journal change asks the kernel first
-description: ZOE_OS_NOTES=kernel and ZOE_OS_JOURNAL=kernel (both default off). Notes and the journal are two more areas on the one Zoe OS door, a flag each. Where each is stored, every writer, what is asked, the two permission tables and how they map onto the stored rows, what crosses the socket, and the switch-on steps.
-tags: [zoe-os, kernel, notes, journal, door, flag-dark]
-timestamp: 2026-11-20T00:00:00Z
+description: ZOE_OS_NOTES=kernel and ZOE_OS_JOURNAL=kernel (both default off, both live since 2026-11-30). Notes and the journal are two more areas on the one Zoe OS door, a flag each. Where each is stored, every writer, what is asked, the two permission tables and how they map onto the stored rows, what crosses the socket, and the area-specific switch-on check.
+tags: [zoe-os, kernel, notes, journal, door, live]
+timestamp: 2026-11-30T00:00:00Z
 ---
 
 # Zoe OS notes and journal doors
 
-**Status 2026-11-20: built, flag-dark (`ZOE_OS_NOTES` and `ZOE_OS_JOURNAL` unset = `off`). Nothing on this page is live.** Same
+**Status 2026-11-30: both flags (`ZOE_OS_NOTES=kernel` and `ZOE_OS_JOURNAL=kernel`) are live since 2026-11-30.** Same
 mechanism as the calendar ([zoe-os-calendar-door.md](zoe-os-calendar-door.md)); the design is the cut-over plan's
 ([zoe-os-cutover-plan.md](../architecture/zoe-os-cutover-plan.md), "Changed 2026-11-18"): the kernel decides and records; the
 data stays where it is.
@@ -79,19 +79,20 @@ One ask per change: `door_ask` with `area=notes` or `journal`, the verb (`note.c
 As the calendar: every caller takes its stamps (`stamps_now()`) as the first thing it does, before it reads the row, and hands
 them to the door; a structural test holds every caller in every module to that.
 
-## 6. Switch-on (owner steps; nothing here is done by the PR)
+## 6. Switch-on and live check
 
-1. This change deployed and **the kernel unit restarted on it** (an older kernel has neither area: every ask ends
-   `not_checked reason=protocol`).
-2. The roster current, with roles.
-3. `ZOE_OS_NOTES=kernel` and / or `ZOE_OS_JOURNAL=kernel` in zoe-data's environment, then a zoe-data restart. Each flag stands
-   on its own.
-4. Live check with a demo member: save, change and delete a note by voice and on the screen, and write a journal entry (one
-   `decision=allow` line each).
+The shared steps (pre-checks, kernel restart on the landed code, roster, flag line, read-only check, roll-back and confirming it
+took) are in [the cutover plan](../architecture/zoe-os-cutover-plan.md), "Switching an area on, checking it, and rolling it
+back". Each flag stands on its own: `ZOE_OS_NOTES` and `ZOE_OS_JOURNAL`.
 
-Turn off: remove the flag (or set `off`), restart zoe-data. Nothing else to undo.
+The harmless action: save a note, change it and delete it; write a journal entry, change it and delete it. Each logs one
+`decision=allow` line (`area=notes` or `area=journal`), and the kernel records `allowed` then `done` for the verb.
+
+Live check 2026-11-30, through the real service with the demo accounts: the writer's note create, edit and delete and journal
+create, edit and delete were all allowed (asks took 2 to 5 ms). The demo child's delete of the demo adult's private note and
+journal entry was refused `not_owner` and the rows were unchanged. Lists still decided on the restarted kernel.
 
 ## 7. Not done, not proven
 
-* Not run live; the voice replay gate has not been run (the spoken note and journal paths are touched).
+* The voice replay for the spoken note and journal paths ran at landing.
 * The kernel's record of a note or journal change has no undo and no "explain" wording yet.

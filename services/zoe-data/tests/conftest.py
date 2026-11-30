@@ -199,6 +199,32 @@ def _os_shadow_private_state(monkeypatch, tmp_path):
     assert not uses, f"this test used the Zoe OS shadow client against a real state dir: {uses[0]}"
 
 
+_HERE = os.path.dirname(os.path.realpath(__file__))
+_TEST_DIRS = tuple(os.path.join(os.path.realpath(p), "") for p in (_HERE, os.path.join(_HERE, "..", "..", "..", "tests")))
+
+
+def _no_test_is_the_entry() -> bool:
+    """``kernel_door.STRICT_SCOPE`` for the suite: an erase-stamp snapshot taken with a door on and NO request scope open raises,
+    unless a test's own code is on the stack (the test itself plays the entry point: it called the service directly). Code the
+    service ran on its own (an app driven over ASGI, a thread, a job) has no test frame, so a missing scope there fails loudly."""
+    import sys
+
+    f = sys._getframe(1)
+    while f is not None:
+        if f.f_code.co_filename.startswith(_TEST_DIRS):
+            return False
+        f = f.f_back
+    return True
+
+
+@pytest.fixture(autouse=True)
+def _unscoped_snapshots_fail_loudly(monkeypatch):
+    import kernel_door
+
+    monkeypatch.setattr(kernel_door, "STRICT_SCOPE", _no_test_is_the_entry)
+    yield
+
+
 @pytest.fixture(autouse=True)
 def _local_erase_paths_are_per_test(monkeypatch, tmp_path):
     for name, leaf in _ERASE_PATHS.items():
@@ -372,6 +398,57 @@ def _forget_session_epochs_are_per_test(tmp_path, monkeypatch):
     monkeypatch.setattr(forget_session, "_PATH", tmp_path / "forget_session_epochs.json")
     monkeypatch.setattr(forget_session, "_EPOCH", {})
     monkeypatch.setattr(forget_session, "_LOADED", False)
+    yield
+
+
+# ---- memory: who is acting ---------------------------------------------------------------------------------------------------------
+# Every mutating ``MemoryService`` method REQUIRES ``acting=`` (``memory_actor``): production has no default, and
+# ``tests/test_memory_one_writer.py`` checks every production call site says who is acting. A TEST that calls the service directly
+# is nobody asking: for test callers only, a call that does not say is AUTOMATIC. ``unwrapped`` on each method is the real one
+# (the test that a missing ``acting`` is a TypeError uses it).
+def _memory_tests_act_as_nobody(cls, monkeypatch) -> None:
+    import functools
+
+    try:
+        # ``memory_writers`` lives in THIS tests folder. A test that copies this conftest ALONE into a scratch folder
+        # (tests/unit/test_capture_erase_isolation.py) has no memory tests to protect and no such module: nothing to wrap.
+        # Only that module being absent is tolerated; an error inside it still fails the run.
+        from memory_writers import MUTATING
+    except ModuleNotFoundError as exc:
+        if exc.name != "memory_writers":
+            raise
+        return
+    import memory_actor
+
+    for name in MUTATING:
+        real = cls.__dict__.get(name)
+        if real is None or hasattr(real, "unwrapped"):
+            continue
+
+        def make(real):
+            @functools.wraps(real)
+            async def as_nobody(self, *args, **kw):
+                kw.setdefault("acting", memory_actor.AUTOMATIC)
+                return await real(self, *args, **kw)
+
+            as_nobody.unwrapped = real
+            return as_nobody
+
+        monkeypatch.setattr(cls, name, make(real))      # restored at teardown: the shared class never keeps the default
+
+
+@pytest.fixture(autouse=True)
+def _memory_service_calls_from_tests_are_automatic(monkeypatch):
+    """Applied to whichever ``memory_service`` module is loaded now (a test may have reloaded or replaced it)."""
+    mod = sys.modules.get("memory_service")
+    if mod is None:
+        try:
+            import memory_service as mod
+        except Exception:  # noqa: BLE001 - a test that stubs the module out has no service to wrap
+            mod = None
+    cls = getattr(mod, "MemoryService", None)
+    if isinstance(cls, type) and "ingest" in cls.__dict__:
+        _memory_tests_act_as_nobody(cls, monkeypatch)
     yield
 
 

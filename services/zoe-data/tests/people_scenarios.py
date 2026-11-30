@@ -218,7 +218,7 @@ class World:
         _set(people, "_recalc_health", rec("health", lambda _db, person_id, user_id: [person_id, user_id]))
         _set(people, "_archive_person_mempalace", rec("archive", lambda person_id, user_id: [person_id, user_id]))
         _set(contacts_conversation, "refresh_person_mirror", rec("mirror"))
-        _set(skybridge_service, "_store_skybridge_memory_fact", rec("memory_fact", lambda text, **k: [text, k], result=True))
+        _set(skybridge_service, "_store_skybridge_memory_fact", rec("memory_fact", lambda text, **k: [text, {n: v for n, v in k.items() if n != "acting"}], result=True))      # ``acting`` is not in main's record
 
         async def show_people(intent, user_id, db):       # the read-back card (its own reads are Postgres-only): recorded, not run
             log.append(["show_people", _plain(dataclasses.asdict(intent)), user_id])

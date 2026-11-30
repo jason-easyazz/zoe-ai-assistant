@@ -24,6 +24,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import time
@@ -1196,6 +1197,18 @@ def test_two_level_changes_made_together_both_land(tmp_path, monkeypatch):
     assert len(done) == 2 and set(home_level.read(where)) == {"member-kip", "member-kop"}
 
 
+def test_the_levels_file_is_never_the_live_one_in_a_test(tmp_path):
+    """``home_level.path()`` is ``os_shadow.state_dir()`` and nothing else, so the suite's own guard covers it: conftest gives
+    every test an empty state dir of its own and fails a test that leaves the client on a real one. ``delete_user`` (called by
+    many tests) reaches ``home_level.forget_user``, so this pins that the path can never be the live install's. (The guard's
+    own negative controls are in ``test_os_shadow_test_isolation.py``.) Control run: with ``home_level.path`` building its own
+    path from the home directory this fails."""
+    assert home_level.path() == tmp_path / "os-shadow" / home_level.FILE
+    assert home_level.path().parent == os_shadow.state_dir()
+    src = (SVC / "home_level.py").read_text("utf-8")
+    assert "Path.home()" not in src and "expanduser" not in src and src.count("os_shadow.state_dir()") == 1
+
+
 @pytest.mark.asyncio
 async def test_a_forgotten_members_level_is_removed_and_the_file_work_is_off_the_loop(tmp_path, monkeypatch):
     """The levels file holds a child's member id and level: forgetting (or deleting) the member removes their entry, under
@@ -1366,6 +1379,48 @@ def test_a_change_is_refused_at_the_lock_when_the_member_was_forgotten_since_it_
         home_level._change(where, "member-zed", "most", seen)
     assert not where.exists()
     assert home_level._change(where, "member-zed", "lights", seen + 1) is True and home_level.read(where) == {"member-zed": "lights"}
+
+
+def test_nothing_else_in_the_repo_writes_the_levels_file():
+    """REPO-WIDE (the pin above reads ``home_level.py`` alone): across the service, the lab kernel, the scripts and the tools,
+    the levels file is named only by its one writer (``home_level.py``), the kernel's reader and the daemon that hands it the
+    path, the forget table and the flag's note; ``home_level`` is used outside itself only for ``forget_user`` by
+    ``memory_service``; the reader never opens anything for writing, and the daemon only hands the path to the reader. Control
+    (planted below): a script that writes the file, and a module that calls ``set_level``, are both seen."""
+    root = SVC.parents[1]
+    named = {"services/zoe-data/home_level.py", "labs/zoe-os/zoe_os/home_door.py", "labs/zoe-os/shadow_daemon.py",
+             "services/zoe-data/forget_reach.py", "services/zoe-data/flag_registry.py", "services/zoe-data/memory_service.py"}
+    skip = {"tests", "node_modules", "__pycache__", "dist", ".git"}
+
+    def offends(rel: str, text: str) -> list:
+        out = []
+        mentions = "home-levels.json" in text or "LEVELS_FILE" in text or re.search(r"\bhome_level\b", text)
+        if mentions and rel not in named:
+            out.append("names the levels file")
+        if rel != "services/zoe-data/home_level.py":
+            if re.search(r"home_level\.(?!forget_user\b|FILE\b)[A-Za-z_]+\s*\(", text):
+                out.append("calls into home_level beyond forget_user")
+            if rel == "labs/zoe-os/zoe_os/home_door.py" and re.search(
+                    r"O_WRONLY|O_RDWR|O_CREAT|os\.replace|os\.rename|os\.unlink|write_text|write_bytes|open\([^)]*['\"][wa+]", text):
+                out.append("the reader's side can write")
+            if rel == "labs/zoe-os/shadow_daemon.py" and any(
+                    "LEVELS_FILE" in line and "file_levels(" not in line for line in text.splitlines()):
+                out.append("the daemon uses the path for more than the reader")
+        return out
+
+    seen = 0
+    for top in ("services", "labs", "scripts", "tools"):
+        for path in sorted((root / top).rglob("*")):
+            if path.suffix not in (".py", ".sh") or skip.intersection(path.relative_to(root).parts):
+                continue
+            rel = path.relative_to(root).as_posix()
+            assert offends(rel, path.read_text("utf-8", errors="replace")) == [], rel
+            seen += rel in named
+    assert seen == len(named)                                       # every file the rule names was read
+    assert offends("scripts/x.py", "open('home-levels.json', 'w')") == ["names the levels file"]
+    assert offends("services/zoe-data/y.py", "import home_level\nawait home_level.set_level(a, c, 'most')\n") == \
+        ["names the levels file", "calls into home_level beyond forget_user"]
+    assert offends("labs/zoe-os/zoe_os/home_door.py", "LEVELS_FILE = 'x'\nos.replace(a, b)\n") == ["the reader's side can write"]
 
 
 @pytest.mark.parametrize("file_first", [True, False])

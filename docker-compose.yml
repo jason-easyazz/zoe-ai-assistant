@@ -23,7 +23,7 @@ services:
 
   # ── UI ─────────────────────────────────────────────────────────────────────
   zoe-ui:
-    image: nginx@sha256:1ef7ca94d7879df82421428ce13bd1eaa412404953859cf7a5b6512c25e67a60  # nginx:1.31.8-alpine as of 2026-10-28 (14 Oct CVE fixes); same digest in deploy.yml + validate.yml (pinned by test_nginx_delivery_layer.py)
+    image: nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae  # nginx:1.31.10-alpine as of 2026-11-30 (November CVE fixes incl. HTTP/2; index digest, arm64 verified); same digest in deploy.yml + validate.yml (pinned by test_nginx_delivery_layer.py)
     container_name: zoe-ui
     ports:
     - 80:80
@@ -54,7 +54,14 @@ services:
   # ── Database ───────────────────────────────────────────────────────────────
   # PostgreSQL is required by zoe-auth and host-native zoe-data.
   #
-  # IMAGE: pinned by DIGEST to pgvector/pgvector:0.8.6-pg17 (built 2026-08-13 =
+  # IMAGE: pinned by DIGEST to pgvector/pgvector:0.8.7-pg17 (built 2026-11-12 =
+  # PostgreSQL 17.12 + pgvector 0.8.7; bumped 2026-11-30 from 0.8.6-pg17 = 17.11, the
+  # 2026-11-12 security minor). 17.11 → 17.12 is the same kind of step as the one described
+  # below: recreate the container on the existing volume, then `ALTER EXTENSION vector UPDATE;`
+  # in `multica` (the 0.8.6→0.8.7 update script only adds comments). Checked before the bump:
+  # both databases dumped and restored into a throwaway container of this image, every table's
+  # row count equal to live. History of the pin:
+  # 0.8.6-pg17 (built 2026-08-13 =
   # PostgreSQL 17.11 + pgvector 0.8.6). Was the floating `pg17` tag, which on the box
   # was a 2026-05-15 image carrying PostgreSQL 17.10 — 17.11 (2026-08-13) closes ~25
   # CVEs, several CVSS 8.8 code-execution bugs that need only a login (e.g.
@@ -70,7 +77,7 @@ services:
   # `docker image inspect --format '{{index .RepoDigests 0}}'`, update the line below.
   # Stay on pg17 — a major version needs dump/restore or pg_upgrade.
   zoe-database:
-    image: pgvector/pgvector:0.8.6-pg17@sha256:cf134a767f474095eeba57e0117be8e568e011a63f33fbf252f14c9b760f8e6f
+    image: pgvector/pgvector:0.8.7-pg17@sha256:b513c48566e4777cd3370451400000c78eda6a08131d68f4c31d4a76f27bd8fd
     container_name: zoe-database
     environment:
     - POSTGRES_DB=zoe

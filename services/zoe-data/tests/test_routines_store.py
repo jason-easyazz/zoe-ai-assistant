@@ -397,6 +397,8 @@ def test_the_migration_chain_has_one_head_and_this_revision_hangs_off_a_real_par
     me = script.get_revision("0081")
     assert me.down_revision == "0080" and script.get_revision(me.down_revision) is not None
     assert "on 0080" in Path(me.path).read_text()                                    # the docstring tells the same chain
+    given = script.get_revision("0082")                                              # routines.given: the head, on 0081
+    assert heads == ["0082"] and given.down_revision == "0081" and "on 0081" in Path(given.path).read_text()
 
 
 def test_the_forget_inventory_reaches_every_routine_table_and_would_catch_a_missing_entry(monkeypatch):
