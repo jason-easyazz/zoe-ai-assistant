@@ -173,19 +173,20 @@ async def test_an_id_that_is_not_a_member_cannot_cause_a_rewrite_per_request(hou
     for _ in range(30):
         with pytest.raises(list_service.ListRefused):
             await remove(TYPO)
-    assert len(house.reads) == 1 and os_shadow.roster_counters() == {"written": 1}   # (the accounts had a new member too)
-    for n in range(5):                                                      # other strangers, inside the floor
+    # the rewrite (the accounts had a new member too) + ONE forced read for this id (a rewrite before its miss may predate it)
+    assert len(house.reads) == 2 and os_shadow.roster_counters() == {"written": 1}
+    for n in range(5):                                                      # other strangers, inside the floor: one forced read each
         with pytest.raises(list_service.ListRefused):
             await remove(f"member-q{n}")
-    assert len(house.reads) == 1
+    assert len(house.reads) == 2 + 5 and len(house.reads) <= 1 + os_shadow.ROSTER_FORCE_MAX + 1
     house.clock.at += os_shadow.ROSTER_SYNC_MIN_S + 1                       # past the floor, not past the per-id wait
     with pytest.raises(list_service.ListRefused):
         await remove(TYPO)
-    assert len(house.reads) == 1
+    assert len(house.reads) == 7
     house.clock.at += os_shadow.ROSTER_MISS_S
     with pytest.raises(list_service.ListRefused):
         await remove(TYPO)
-    assert len(house.reads) == 2
+    assert len(house.reads) == 8
 
 
 @pytest.mark.asyncio
@@ -617,3 +618,34 @@ def test_every_caller_that_starts_a_list_takes_its_stamps_before_anything_it_awa
     others = [p.name for p in modules if p.name not in ("list_service.py", "os_shadow.py") and
               ("ask_kernel(" in p.read_text("utf-8") or "ask_list(" in p.read_text("utf-8"))]
     assert others == []                                  # nobody outside list_service puts an ask to the kernel itself
+
+
+@pytest.mark.asyncio
+async def test_a_member_made_just_after_another_ids_rewrite_is_decided_on_a_roster_that_names_them(house, monkeypatch):
+    """REAL (found while reviewing the lookups door, which already had the cure): ``_ask`` took ``_roster_wanted``'s answer as
+    final, and that returns nothing within ``ROSTER_SYNC_MIN_S`` of ANY rewrite, so a member whose account was made a moment
+    after someone else's rewrite (a stranger's miss, another new member) reached the kernel on the stale roster and was refused
+    ``unknown_person`` on the three live areas. The ask now settles through ``_roster_settle`` (the helper ``roster_after_miss``
+    is built on): ONE further, bounded rewrite for an id still missing after a rewrite that began before its miss, inside the
+    ask's own wait budget.
+
+    Here a stranger's miss rewrites the roster, NEW's account is made one second later, and NEW's first list change is decided
+    (allowed) after exactly one more read of the accounts; the stranger, asking again, is still refused and costs at most one forced read.
+
+    Negative control: ``_roster_settle`` skipping the ``_roster_force`` step (the old ``_ask``) -> NEW is refused ``unknown_person``
+    (seen red before the fix)."""
+    monkeypatch.setattr(accounts_fake, "ACCOUNTS", {OWNER: ("admin", None), KID: ("child", None)})
+    monkeypatch.setattr(accounts_fake, "MIRROR", [OWNER, KID, DEMO])
+    with pytest.raises(list_service.ListRefused):
+        await remove(TYPO)
+    assert len(house.reads) == 1 and NEW not in os_shadow._roster_seen()
+    monkeypatch.setattr(accounts_fake, "ACCOUNTS", {OWNER: ("admin", None), KID: ("child", None), NEW: ("user", None)})
+    monkeypatch.setattr(accounts_fake, "MIRROR", [OWNER, KID, NEW, DEMO])
+    house.clock.at += 1.0                                                   # well inside ROSTER_SYNC_MIN_S
+    await remove(NEW)                                                       # not refused
+    assert len(house.reads) == 2 and people(house)[NEW] == "adult" and house.ops("list_ask")[-1]["person"] == NEW
+    reads = len(house.reads)
+    for _ in range(5):                                                      # the stranger: still refused, at most ONE more read
+        with pytest.raises(list_service.ListRefused):
+            await remove(TYPO)
+    assert len(house.reads) <= reads + 1

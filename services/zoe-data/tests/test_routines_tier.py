@@ -206,6 +206,25 @@ def test_a_medicine_line_needs_a_verified_voice(store, on):
     assert store.q("SELECT verified, known_by FROM routine_day_steps") == [(1, "said")]
 
 
+def test_an_unrecognised_voice_hears_answers_and_changes_nothing(store, on):
+    """Owner 2026-11-30, recognised only (review of fd3b8806, finding 1): an unverified speaker carrying a member's scope ticks,
+    skips, snoozes and undoes nothing, an ordinary line included, and adds no one-off; reading still works. Control runs: with
+    ``recognised_only`` passed False from ``_bare`` the unverified "done" ticks "feed the cat"; with the ``verified`` check
+    dropped from ``answer`` the unverified one-off is added."""
+    _morning()
+    assert say("what's next?", verified=False) == "Next: feed the cat."
+    named = rt.MEDICINE_UNVERIFIED_NAMED.format(text="feed the cat")
+    for word in ("done", "skip", "later"):
+        assert say(word, verified=False) == named                        # refused, and the line named again
+    assert _states(store) == {"feed the cat": "pending", "bins": "pending"}
+    assert say("done") == "Ticked. Next: bins."                          # the recognised voice then ticks it
+    assert say("untick that", verified=False) == rt.MEDICINE_UNVERIFIED   # an unverified undo puts nothing back
+    assert _states(store)["feed the cat"] == "done"
+    assert say("remind me to take the drill to work tomorrow", verified=False) is None   # no one-off: steps aside
+    assert store.q("SELECT COUNT(*) FROM routine_day_steps WHERE text = 'take the drill'") == [(0,)]
+    assert say("remind me to take the drill to work tomorrow") == "Added to tomorrow's morning routine: take the drill."
+
+
 # -- the safety floor --------------------------------------------------------------------------------------------------------------
 @pytest.mark.parametrize("text", [
     # "them" names no medicine, so medical_safety.detect returns NONE for it on this tree; PR #2568 (too many / too much of a

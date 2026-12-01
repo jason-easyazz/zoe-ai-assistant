@@ -3,7 +3,7 @@ type: Reference
 title: Zoe OS routines door - a routine's changes ask the kernel, its ticks are told afterwards
 description: ZOE_OS_ROUTINES=kernel (default off; needs ZOE_ROUTINES=on to matter). Where routines live and their one writer, what asks first (create, add a step, a one-off), what is made first and told afterwards (tick, skip, snooze, undo), the table with its two switches (a child does not change a routine set up for them, as the owner's acceptance words say), what crosses the socket, the card API, and the switch-on steps.
 tags: [zoe-os, kernel, routines, door, children, flag-dark]
-timestamp: 2026-11-22T00:00:00Z
+timestamp: 2026-11-30T00:00:00Z
 ---
 
 # Zoe OS routines door
@@ -19,7 +19,8 @@ subject); `created_by` is who set it up; `visibility` is `personal` or `family`.
 "someone else set this up for its subject", written at create (`created_by` is not the subject) and read by `routine_door.change`
 (change or remove: `routine.edit_given` / `routine.delete_given`) and `routine_door.add` (`routine.add_given`). It is a flag, never the creator's id, so it survives the member erase, which replaces an erased
 creator's id on other members' routines with the subject's (a `created_by`-based decision would have let a child change a given
-routine once the adult was erased). Routines whose creator was erased BEFORE `0082` ran read `given = 0`: that information was
+routine once the adult was erased). The routine itself, its name and its steps STAY with the subject: they are the subject's,
+not the erased creator's, so their surviving words are not a forget leak (owner, 2026-12-01: "think of something like a divorce and then one of the parents accounts being deleted and loosing all the routines that they set up for the kids"). Routines whose creator was erased BEFORE `0082` ran read `given = 0`: that information was
 erased on purpose and cannot be recovered. Its entry points and the conversation tier are pinned against main by 49 scenarios
 (`tests/fixtures/routines_as_on_main.json`; the scenarios leave out only the one column `given`, which main did not have).
 
@@ -30,6 +31,11 @@ erased on purpose and cannot be recovered. Its entry points and the conversation
 | creates a routine | `create_routine` | asked first (`routine.create`) |
 | adds a template step, adds a one-off line | `add_step`, `add_one_off` | asked first (`routine.edit` on a routine its subject made, `routine.add_given` when someone else set it up for its subject; `routine_door.add`) |
 | ticks, skips, snoozes, unticks a step (said or tapped) | `_apply` (behind `act_said`, `undo_said`, `act_tapped`) | **made first, told afterwards** (`routine.tick` / `skip` / `snooze` / `undo`) |
+| sets up a routine for themself, a child or the house (guided) | `create_for` -> `create_routine` | asked first (`routine.create`) |
+| adds a permanent step through the management routes / voice | `add_step_managed` | asked first (`routine.edit` / `routine.add_given`) |
+| removes or moves a step, renames | `remove_step`, `move_step`, `rename_routine` | asked first (`routine_door.change(EDIT)`: `routine.edit` / `routine.edit_given`) |
+| deletes a routine (hard delete) | `delete_routine` | asked first (`routine.delete` / `routine.delete_given`) |
+| pauses or resumes a routine (a sick day, a holiday) | `pause_routine`, `resume_routine` | asked first (`routine.pause`) |
 
 * Asked first, meaning before anything is written and AFTER every check of the store's own (who may edit, `MAX_STEPS`, a
   closed day, the write gate's erase and forgotten-words checks): a change the store itself refuses is never asked and comes
@@ -39,9 +45,23 @@ erased on purpose and cannot be recovered. Its entry points and the conversation
 * Told afterwards: never asked, never delayed. The store's own rules run first and are not the kernel's: a medicine line
   needs its verified subject, a closed day is settled, a said tick acts only on the step Zoe just named, a personal line is
   its subject's alone. A change the store refused is never told. A kernel "no" only makes the record say objected.
-* There is no delete, rename, removal or change of a step in the store yet (only adds); `routine.edit`, `routine.edit_given`,
-  `routine.delete` and `routine.delete_given` are in the table for when there is, and a future entry point must ask through
-  `routine_door.change(...)`, never `add`.
+* The management entry points (2026-11-30, [routines-usable-design.md](../architecture/routines-usable-design.md)) check
+  `can_manage` first (the subject; any member for a household routine; a positively-adult member for a positively-child
+  subject) and refuse a CHILD changing or removing what someone else set up for them IN THE STORE (`adults_only`), so that rule
+  holds with the door off too. A step's text, a new name: the forgotten-words shield. Delete and remove are hard deletes.
+* A PAUSE is `routine_days` rows closed with `close_reason='paused'` (no lines copied into a day not yet made): a closed day is
+  settled, nothing on it is ticked, and `missed` is logged only for open days, so a paused day never reads as a failure.
+  Resume deletes the empty paused days from today and reopens one that held lines. Who: anyone RECOGNISED as a household member
+  (an adult or a child; by voice, a verified voice), for ANY routine (`_pausable`, the kernel's `routine.pause` row); a guest, a named guest, an unknown role: no. Owner decision 2026-11-30:
+  "I think we allowed it for anyone recognised with the future step of permissions in settings"; the follow-up is a per-person pause setting in the permissions record
+  ([open-problems.md](open-problems.md), "Routines: who may pause or tick whose routine").
+* Ticking for someone else goes through `_apply(..., carer=True)` (`act_tapped` from a recognised own session, `act_for` by
+  voice) and `may_tick_for`: the subject's CARER (an active `carer_grants` row, alembic `0083`: a member or a recognised named
+  guest Zoe recognises by voice, set by an admin, optional expiry, and still known: `_carer_still_known`) and any other
+  recognised household member (adult or child) tick an ORDINARY line of anyone's routine (owner 2026-11-30, "I think we allowed
+  it for anyone recognised with the future step of permissions in settings"; the named-guest carer: owner 2026-12-01). A
+  MEDICINE line is never ticked for someone else, a carer's included: it stays its verified subject's, as on main (undecided by
+  the owner, an open question). A guest, an unknown voice and the bare panel tick nothing for someone else. Every existing caller passes nothing, so their path is main's.
 * The erasers (`forget_user`, `erase_entity`) are automatic: not asked, not told.
 
 **Flag off is main exactly:** each entry point reads one flag; all 36 scenarios give main's record. Door on and the kernel
@@ -52,11 +72,24 @@ allowing: the same record.
 | Routine | Who | Create / edit / delete | Tick / skip / snooze / undo |
 |---|---|---|---|
 | any | its subject | allow, except a CHILD changing or removing a step of, or deleting, a routine someone else set up for them: refuse (adding a step or a one-off line, `routine.add_given`, is allowed) | recorded |
-| private | an adult, for a child's routine | allow | objected (an adult does not tick a child's step for them) |
-| private | anyone else | refuse | objected |
-| household | anyone on the roster | allow | recorded |
-| household | the shared panel | refuse | recorded (the fridge rule) |
+| private | an adult, for a child's routine | allow | recorded (owner decision 2026-11-30; production keeps every medicine line for its verified subject, as on main) |
+| private | the subject's carer (a roster `guardians` entry), any subject | refuse (unless the row above) | recorded |
+| private | any other adult or child on the roster | refuse | recorded (owner decision 2026-11-30, "anyone recognised"; production keeps a medicine line for its verified subject, as on main) |
+| private | a guest on the roster (not a carer) | refuse | objected |
+
+Owner, 2026-12-01: a NAMED GUEST Zoe recognises by voice, set up in settings as someone's carer, may tick that person's ordinary steps (never medicine); an unknown voice still cannot. Production decides this (`routines_store.may_tick_for` with an active grant and `_carer_still_known`) before anything is
+told; the kernel records it as objected until carers are written into the roster's `guardians`. Deleting someone never rewrites
+routine history (owner, 2026-12-01: "it doesnt delete ticks off a routine that would be silly, its not like little timmy went back in time and didnt brush his teeth"): the ticks they made stay, and their leftover grant is inert on read.
+
+| Routine | Who | Create / edit / delete | Tick / skip / snooze / undo |
+|---|---|---|---|
+| household | an adult on the roster | allow | recorded |
+| household | a child on the roster | add (`routine.add_given`) and create only; edit / delete refused `adults_only` (owner rule, applied generally on the landing review of 93f4e77e: a child may ADD to a routine an adult made, but removing or changing an adult's steps is adults-only, whichever routine it is) | recorded |
+| household | the shared panel | refuse | recorded (main's fridge rule; production's card route no longer sends a tap with nobody identified: owner 2026-11-30, ticking is for anyone recognised) |
 | any | not on the roster | refuse | objected |
+
+`routine.pause` (asked first): anyone on the roster but a guest, for any routine, a child's given routine included (owner
+decision 2026-11-30, "I think we allowed it for anyone recognised with the future step of permissions in settings"); the shared panel and anyone not on the roster are refused.
 
 **A child and a routine an adult set up for them.** The kernel rule is ON as shipped: the child ticks, skips and snoozes it
 and does not change, remove or delete it, but MAY ADD a step or a one-off line to it (**owner decision 2026-11-30, "add only"**: the
@@ -64,8 +97,10 @@ split is the verb `routine.add_given`, allowed, against `routine.edit_given` / `
 add still holds after the adult who made the routine is erased, because `given` is stored). This follows the owner's acceptance words ([routines.md](routines.md), acceptance line 10:
 "Riley's routine can be ticked by Riley. Only a parent (admin) can change who is told or what the how-to says"), NOT the
 store's looser code, which lets the subject edit their own routine whoever made it. One line restores the looser rule
-(`CHILD_MAY_CHANGE_GIVEN = True`). A second switch, off, is the stricter household rule (`HOUSEHOLD_CHANGE_STRICT`: only a
-household routine's subject or an adult edits or deletes it).
+(`CHILD_MAY_CHANGE_GIVEN = True`). A second switch, ON as shipped, is the strict household rule (`HOUSEHOLD_CHANGE_STRICT`: only an adult edits or deletes a
+household routine; anyone still creates one or adds to it, and production sends an add to a household routine as
+`routine.add_given`). Production applies the same rule in the store, and on a child's own routine per step
+(`routine_steps.by_adult`, alembic `0083`).
 
 ## 4. What crosses the socket and reaches the log [code]
 
@@ -75,9 +110,18 @@ stamps. Never a routine's name, a step's words or a how-to. One log line: `ZOE_O
 ## 5. The card API [code; `routers/routines.py`]
 
 Behind `ZOE_ROUTINES=on` (404 otherwise): `GET /api/routines/today` (the caller's routines for today with their lines; a
-signed-out panel sees household ones) and `POST /api/routines/steps/act` (`done` / `skip` / `snooze` / `undo` on one line).
+signed-out panel sees household ones, and ticks nothing: owner 2026-11-30, ticking is for anyone recognised) and `POST /api/routines/steps/act` (`done` / `skip` / `snooze` / `undo` on one line).
 A tap is a tick: it goes through `routines_store.act_tapped`, so every store rule and the door apply. A medicine line is
-ticked from the card only in its subject's own signed-in session. No panel UI is built.
+ticked from the card only in its subject's own signed-in session. Every day carries `paused`; `?for=<routine id>` reads one
+routine the caller MANAGES (an adult's view of a child's routine), and any member's own session may tick an ordinary line of someone else's routine (a
+medicine line only as its verified subject, as on main: undecided for a carer).
+
+The management routes (own signed-in session only, a PIN sign-in at the panel included; the bare panel, a device and a guest
+get 403): `GET /api/routines/manage`, `POST /api/routines`, `PATCH` / `DELETE /api/routines/{id}`, `POST /api/routines/{id}/steps`,
+`DELETE /api/routines/{id}/steps/{step}`, `POST /api/routines/{id}/steps/{step}/move`, `POST` / `DELETE /api/routines/{id}/pause`.
+The panel's card: `POST /api/routines/card` (`routines_card.py`; the token a voice turn pushed, in `X-Panel-Card`; the panel or
+the card's member's own session), which acts only on the step Zoe just named. Panel UI: the Routines screen
+(`js/touch-routines-space.js`) and the routine card (`js/touch-routine-card.js`).
 
 Who is asking: a member's own session, or the panel with nobody identified, PROVED by the request (`_at_the_panel`: the strict
 `registered` test of `panel_principal.is_panel_guest`; a device token never over the Cloudflare tunnel). A device token bound
@@ -102,4 +146,8 @@ session" (401) reads as nobody identified. Pinned on the real path by
 * With the door OFF the store still lets a child subject add steps to a routine an adult set up, and still hides a child's
   personal routine from the adult who created it (so the adult cannot edit it): both are main's behaviour, listed as faults.
 * The routines feature programme beyond this (carer links and consent, the missed-step alert, readings, the how-to check,
-  the scorecard) is not part of this change.
+  the scorecard) is not part of this change. The missed-step alert and rewards are DESIGNED only
+  ([routines-usable-design.md](../architecture/routines-usable-design.md), slice E).
+* Production does not yet write carers into the kernel roster's `guardians`, and named guests are not on the roster: until it
+  does, the kernel records a carer's tick for an adult (and any named guest's) as objected. The carer settings screen and its
+  kernel door belong to the permissions work (#2739).

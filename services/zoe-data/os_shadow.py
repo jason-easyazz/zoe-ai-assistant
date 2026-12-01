@@ -1211,7 +1211,7 @@ MESSAGES_FLAG = "ZOE_OS_MESSAGES"        # ``kernel`` = a member asking Zoe to s
 MESSAGE_DOOR_VERBS = ("send.panel", "send.telegram", "send.push", "send.external")
 ROUTINES_FLAG = "ZOE_OS_ROUTINES"        # ``kernel`` = a routine's changes ask first; its ticks are told afterwards (routine_door.py)
 ROUTINE_DOOR_VERBS = ("routine.create", "routine.edit", "routine.delete", "routine.edit_given", "routine.delete_given",
-                      "routine.add_given", "routine.tick", "routine.skip", "routine.snooze", "routine.undo")
+                      "routine.add_given", "routine.pause", "routine.tick", "routine.skip", "routine.snooze", "routine.undo")
 PEOPLE_DOOR_VERBS = ("contact.create", "contact.edit", "contact.delete")
 #: The two ACTION areas (``labs/zoe-os/zoe_os/music_door.py`` / ``home_door.py``; the service doors are ``action_doors``, called
 #: by the one sender of each: ``music_service._ma_response``, ``home_control.send``). Nothing is stored for either. Ids and closed
@@ -1589,11 +1589,7 @@ async def _ask(area: str, verb: str, user_id: str, *, panel: bool, target: Optio
                     # a member the roster does not name yet (added to Zoe since it was written): the roster is rewritten from
                     # the accounts in a task of its own, and THIS ask waits for it only inside its own budget, so the kernel
                     # (which reads the file again when it changes) can decide this very ask. The stamps were read before it.
-                    syncing = _roster_wanted(tuple(stamps))
-                    if syncing is not None:
-                        with contextlib.suppress(asyncio.TimeoutError, TimeoutError):
-                            await asyncio.wait_for(asyncio.shield(syncing), timeout=min(
-                                deadline * ROSTER_WAIT_SHARE, max(0.001, until - time.monotonic())))
+                    await _roster_settle(tuple(stamps), area, min(until, time.monotonic() + deadline * ROSTER_WAIT_SHARE))
                     _door_q.put_nowait(("ask", verb, uid or "panel", args, until, fut, spec.ask_op))
                     out = await asyncio.wait_for(asyncio.wrap_future(fut), timeout=max(0.001, until - time.monotonic()))
                 except queue.Full:
@@ -2493,6 +2489,13 @@ async def roster_after_miss(member: str, area: str, *, until: Optional[float] = 
     let stand in the way) may have read the accounts before ``member`` existed, so if ``member`` is still missing after it, ONE
     more is begun for them (``_roster_force``, bounded). A rewrite that began after the miss is judged as it is. A rewrite that
     is not due, fails or is slow leaves the roster as it was: the caller decides on that."""
+    return await _roster_settle((member,), area, until)
+
+
+async def _roster_settle(members: tuple, area: str, until: Optional[float] = None) -> Optional[frozenset]:
+    """The body of ``roster_after_miss`` for one or more ids (an ask names its actor AND a list's owner): begin the rewrite that
+    is due, wait for it inside ``until``, and for each id still missing after a rewrite that began BEFORE the miss begin ONE more
+    (``_roster_force``). Memory only until it waits; never raises; returns the roster as seen NOW."""
     t_miss = _mono()
     if until is None:
         until = time.monotonic() + ask_deadline_s(area) * ROSTER_WAIT_SHARE
@@ -2503,15 +2506,17 @@ async def roster_after_miss(member: str, area: str, *, until: Optional[float] = 
 
     with contextlib.suppress(Exception):         # never more than the caller's own decision on the roster as seen
         before = _roster_task
-        syncing = _roster_wanted((member,))
+        syncing = _roster_wanted(tuple(members))
         began_after_miss = _roster_task is not before
         if syncing is not None:
             await settle(syncing)
-        seen = _roster_seen()
-        if seen is not None and member not in seen and not began_after_miss:
-            forced = _roster_force(member, t_miss)
-            if forced is not None:
-                await settle(forced)
+        if not began_after_miss:
+            for member in members:
+                seen = _roster_seen()
+                if seen is not None and member not in seen:
+                    forced = _roster_force(member, t_miss)
+                    if forced is not None:
+                        await settle(forced)
     return _roster_seen()
 
 

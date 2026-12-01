@@ -900,3 +900,15 @@ The turn digest, every post-turn pass's palace rows, the nightly digest and idle
 - A page whose script thread is hung cannot run the idle reload either. The reload prevents the slow decay; a page that is already stuck still needs the panel agent or a person to reload it.
 - Not verified on the panel: the reload and the ack are proven in node harnesses against the real page source only.
 
+## Routines: who may pause or tick whose routine (2026-11-30, claude/routines-usable)
+
+* **Pausing and ticking are open to anyone recognised, by decision.** Any member RECOGNISED as an adult or a child of the house (an own
+  session or a verified voice) may pause ANY routine and tick an ordinary line of anyone's routine (`routines_store._pausable`,
+  `may_tick_for`; the kernel's `routine.pause` and told rows agree). Owner, 2026-11-30: "I think we allowed it for anyone recognised with the future step of permissions in settings". Follow-up: per-person cells in the
+  permissions record (#2739, e.g. `routines.pause` / `routines.tick_for`, set by an admin per profile: "own routines only", "own
+  and their children's", "any") so an admin can narrow them.
+* **Open question: medicine lines.** Undecided (owner, confirmed 2026-11-30 to the landing review of a9c99b31). They stay exactly
+  as on main: only the subject, verified. A carer's grant does not cover them, and "it" / "their tablets" by voice never ticks
+  another line. When the owner decides, the one place to change is `routines_store.may_tick_for`.
+  Not built; nothing reads such a cell yet.
+

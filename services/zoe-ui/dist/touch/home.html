@@ -173,6 +173,10 @@
   /* ends above the dock (top 605px at 720): nothing scrolls under it, so no Forget is ever half-covered */
   .memf{position:absolute;left:0;right:0;top:0;bottom:116px;padding:100px 110px 24px;display:flex;flex-direction:column;overflow-y:auto;scrollbar-width:none;overscroll-behavior:contain}
   .memf::-webkit-scrollbar{width:0}
+  /* Routines (js/touch-routines-space.js): the same bounded, scrollable area above the dock as Memories, so every step and control
+     stays reachable by touch however long the list. */
+  .rtnf{position:absolute;left:0;right:0;top:0;bottom:116px;padding:100px 110px 24px;display:flex;flex-direction:column;overflow-y:auto;scrollbar-width:none;overscroll-behavior:contain}
+  .rtnf::-webkit-scrollbar{width:0}
   .memwrap{display:flex;flex-direction:column;gap:18px}
   .memcols{columns:2;column-gap:22px}
   .memgrp{break-inside:avoid;margin-bottom:22px;background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.09);border-radius:22px;padding:18px 22px}
@@ -1360,6 +1364,10 @@
       html:'<div class="chttl">What Zoe knows about you</div><div class="chmeta" id="memMeta"></div><div class="memf" id="memBody"></div>'},
     // The words last night's re-pass could not settle (ZOE_TRANSCRIPT_CHECK). js/touch-transcript-check.js renders what the server gives this
     // session and nothing else; a guest gets the sign-in prompt and no sentence.
+    // Routines the signed-in member sets up and changes (ZOE_ROUTINES). js/touch-routines-space.js renders what
+    // the server's manage list gives this session; a guest gets the sign-in prompt and no rows. Chips and "Say it", no keyboard.
+    routines:{home:true, bg:GROUND, canvas:false,
+      html:'<div class="chttl">Routines</div><div class="rtnf" id="rtnBody"></div>'},
     checks:{home:true, bg:GROUND, canvas:false,
       html:'<div class="chttl">Transcript check</div><div class="chmeta" id="tcMeta"></div><div class="tcf" id="tcBody"></div>'},
     weather:{home:true, bg:DUSK, canvas:true,
@@ -1655,6 +1663,7 @@
     cancelAutoHome();_voiceScreen=false;_userTookOver=false;
     // Leaving (or re-entering) Memories drops its privacy timer and any in-flight read: private rows never outlive the screen.
     if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();
+    if(window.ZoeRoutinesSpace)window.ZoeRoutinesSpace.unmount();       // routine rows never outlive the screen
     if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();   // the sentences never outlive the screen
     var _tn=document.getElementById('tcNote');if(_tn)_tn.classList.remove('on');
     // An overlay card never outlives the screen it was drawn over - except through its OWN turn's answer moving to Ask (askShowAnswer).
@@ -1682,6 +1691,7 @@
       if(id==='calendar')wireCalendar();
       if(id==='person')wireContacts();
       if(id==='memories')wireMemories();
+      if(id==='routines')wireRoutines();
       if(id==='checks')wireChecks();
       if(id==='settings')wireSettings();
       if(id==='work')wireWork();
@@ -1861,6 +1871,26 @@
     }catch(e){return null;}
   }
   function _pcCacheWrite(d){try{localStorage.setItem(_pcCacheKey(),JSON.stringify(d));}catch(e){}}
+  // ROUTINES (ZOE_ROUTINES): every routines piece of the kiosk loads ONLY when the panel's own config says the server has routines
+  // on (``routines: true``, added by the server only then). Flag off: no key, so no script is fetched, no tile is drawn and no
+  // request is made: the kiosk is as it was. Once on, the two modules load (the screen and the voice-session card) and the tile
+  // joins the launcher; the launcher's click handler already opens any data-id screen.
+  var _routinesOn=false;
+  function routinesOn(){
+    if(_routinesOn)return;_routinesOn=true;
+    ['/js/touch-routines-space.js?v=rtn-4','/js/touch-routine-card.js?v=rt-3'].forEach(function(u){
+      var sc=document.createElement('script');sc.src=u;
+      // The tile appears only once the screen's module has loaded: a tap can never open a screen with nothing to mount it
+      // (review thread: a tap while loading opened a blank screen).
+      if(u.indexOf('touch-routines-space.js')>=0)sc.onload=routinesTile;
+      document.body.appendChild(sc);});
+  }
+  function routinesTile(){
+    var g=document.getElementById('lgrid');if(!g||g.querySelector('.ltile[data-id="routines"]'))return;
+    var i=g.children.length,t=document.createElement('div');t.className='ltile';t.setAttribute('data-id','routines');t.style.setProperty('--i',i);
+    t.innerHTML='<div class="lti" style="background:linear-gradient(150deg,#6fd6b0,#2fa07a)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+LIC.routines+'</svg></div><div class="lcap">Routines</div>';
+    var set=g.querySelector('.ltile[data-id="settings"]');g.insertBefore(t,set||null);
+  }
   function loadPanelCfg(cb){
     // A malformed 200 and a failed request are the SAME situation — we did not
     // learn this panel's config — so they share one recovery path. Keep
@@ -1872,7 +1902,9 @@
     function unknown(){if(!_pcfg)_pcfg=_pcCacheRead();_pcfgLoaded=true;cb&&cb();}
     apiGet('/api/panels/'+encodeURIComponent(_panelDevId())+'/config').then(function(d){
       if(!d||!Array.isArray(d.pinned)){unknown();return;}
-      _pcfg=d;_pcCacheWrite(d);_pcfgLoaded=true;cb&&cb();
+      _pcfg=d;_pcCacheWrite(d);_pcfgLoaded=true;
+      if(d.routines===true)routinesOn();   // ZOE_ROUTINES on: the server says so in the config it already sends; off: no key, nothing runs
+      cb&&cb();
     }).catch(unknown);
   }
   var _ha={loaded:false,ok:false,lights:[],climate:null,scenes:[]};
@@ -2076,6 +2108,7 @@
     timer:'<circle cx="12" cy="13" r="8"/><path d="M12 13V8.5M9.5 2.5h5"/>',
     sleep:'<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>',
     memories:'<path d="M6 3.5h12A1.5 1.5 0 0 1 19.5 5v15.5L12 16.6 4.5 20.5V5A1.5 1.5 0 0 1 6 3.5z"/><path d="M12 12.4s-3.2-1.9-3.2-4.2a1.8 1.8 0 0 1 3.2-1.1 1.8 1.8 0 0 1 3.2 1.1c0 2.3-3.2 4.2-3.2 4.2z"/>',
+    routines:'<path d="M5 6.5l1.6 1.6L9.5 5"/><path d="M5 12.5l1.6 1.6 2.9-3.1"/><path d="M5 18.5l1.6 1.6 2.9-3.1"/><path d="M12.5 7h6.5M12.5 13h6.5M12.5 19h6.5"/>',
     settings:'<circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v2.6M12 18.9v2.6M4.9 4.9l1.9 1.9M17.2 17.2l1.9 1.9M2.5 12h2.6M18.9 12h2.6M4.9 19.1l1.9-1.9M17.2 6.8l1.9-1.9"/>'
   };
   // Home is the estate's own screen (real data). The deeper functions link to the
@@ -2168,10 +2201,10 @@
   // the dock's timer chips go too.
   var PRIVATE_BOXES={home:['hToday'],day:['dayEvents','dayRems','dayCommsList'],calendar:['calBody'],reminder:['remList','remMeta'],
     list:['lstTabs','lstItems','lstCount'],person:['ctGrid','ctAZ','ctDetail'],work:['wkBody','wkMeta'],timer:['tmRings','tmMore','alFull'],
-    settings:['setSecs'],memories:['memBody'],checks:['tcBody']};
+    settings:['setSecs'],memories:['memBody'],routines:['rtnBody'],checks:['tcBody']};
   function clearPrivate(){
     // the Memories / Transcript check modules own their hosts: unmount EMPTIES the host and drops their timers and late answers
-    try{if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();}catch(e){}
+    try{if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();if(window.ZoeRoutinesSpace)window.ZoeRoutinesSpace.unmount();if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();}catch(e){}
     Object.keys(PRIVATE_BOXES).forEach(function(s){PRIVATE_BOXES[s].forEach(function(id){var el=document.getElementById(id);if(el){el.innerHTML='';el.onclick=null;}});});
     if(typeof _evd!=='undefined')_evd=null;
     estClose();
@@ -3960,6 +3993,26 @@
     });
   }
 
+  // ---- Routines: the routines the signed-in member sets up and changes ----
+  // All logic lives in js/touch-routines-space.js (pinned by dist/test_touch_routines_space.js). This hands it the estate's
+  // session helpers, the confirm modal, the who+PIN card and the listen path ("Say it" opens the mic with the words to say; Zoe's
+  // voice dialogue confirms before anything is saved). No keyboard.
+  function wireRoutines(){
+    var host=document.getElementById('rtnBody');
+    if(!host||!window.ZoeRoutinesSpace)return;
+    window.ZoeRoutinesSpace.mount(host,{
+      apiGet:apiGet,apiJson:apiJson,toast:toast,
+      signIn:function(){if(window.__showAuthCard)window.__showAuthCard();},
+      say:function(cue){panelVoice(cue);},
+      confirm:function(o,onYes){
+        estOpen('<h3>'+esc(o.title)+'</h3><div class="memconfirm">'+esc(o.body)+'</div><div class="btns"><button data-x="no">'+esc(o.no)+'</button><button class="del" data-x="yes">'+esc(o.yes)+'</button></div>');
+        var m=document.getElementById('estModal');
+        m.querySelector('[data-x="no"]').onclick=estClose;
+        m.querySelector('[data-x="yes"]').onclick=function(){estClose();onYes();};
+      }
+    });
+  }
+
   // ---- Transcript check: the words the night re-pass could not settle ----
   // All logic lives in js/touch-transcript-check.js (pinned by dist/test_touch_transcript_check.js). This hands it the estate's session
   // (X-Session-ID) and, when a voice "yes" opened the screen, the card token minted for THIS panel's open voice session (X-Panel-Card);
@@ -5645,7 +5698,7 @@
 })();
 </script>
 <script src="/js/touch-event-detail.js?v=ed-3"></script>
-<script src="/js/touch-voice-session.js?v=vs-3"></script>
+<script src="/js/touch-voice-session.js?v=vs-4"></script>
 <script src="/js/touch-review-cards.js?v=rc-2"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
 <script src="/js/touch-ui-executor.js?v=estate-13-voice-screen"></script>
