@@ -77,13 +77,15 @@ def test_the_stage_runs_after_the_last_12b_job_inside_the_sleep_and_before_the_r
 
 
 def test_the_stage_stops_and_starts_no_service_itself(tmp_path):
-    """From the 12B's unload (the stage path's first act: just BEFORE the stage) through the stage and up to the brain start (just AFTER it), nothing
+    """From the 12B's unload (the stage path's first act: just BEFORE the stage) through the stage and up to the restore's explicit speech stop (just AFTER it), nothing
     stops, starts or restarts speech, router, zoe-data or the brain: those belong to the window's own sleep and restore."""
     w, host, _, seen = run_night(tmp_path)
     assert w.run() == nw.EXIT_OK
     cmds = host.joined()
     first = max(i for i, c in enumerate(cmds[:seen["--night-train"]["cmds_before"]]) if "--user stop zoe-night-12b" in c)       # the unload that opens the stage path
-    last = host.idx(f"--user start {nw.BRAIN}")
+    stage_at = seen["--night-train"]["cmds_before"]
+    last = host.idx("--user stop kokoro-tts", stage_at)      # the RESTORE's own first act (its explicit speech stop) ends the stage path; the brain start follows it
+    assert last < host.idx(f"--user start {nw.BRAIN}", stage_at)
     assert first < seen["--night-train"]["cmds_before"] < last
     between = cmds[first:last]
     units = (nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA)
@@ -233,7 +235,7 @@ def restore_trace(host, after_idx):
     for c in host.joined()[after_idx:]:
         if "compact_memory" in c:
             out.append("compact")
-        elif m := re.search(r"--user (start|restart|reset-failed) (llama-server|kokoro-tts|functiongemma-router|zoe-data)\.service", c):
+        elif m := re.search(r"--user (stop|start|restart|reset-failed) (llama-server|kokoro-tts|functiongemma-router|zoe-data)\.service", c):
             out.append(f"{m.group(1)} {m.group(2).replace('.service', '')}")
         elif c.startswith("curl") and "/health" in c and re.search(r":(11434|10201|11436|8000)/health", c):
             out.append("health " + re.search(r":(\d+)/health", c).group(1))
@@ -246,6 +248,23 @@ def test_the_restore_after_the_router_stage_compacts_retries_the_brain_checks_he
     trace = restore_trace(host, seen["--night-train"]["cmds_before"])
     # literal, collapsed (health polls repeat while a unit loads): the brain compacts, starts, FAILS its health, is reset, compacted again and restarted until its
     # health answers - and only THEN speech, the router (compacted before its try) and zoe-data, each with its own health check
-    assert trace[:14] == ["compact", "start llama-server", "health 11434", "reset-failed llama-server", "compact", "restart llama-server", "health 11434",
+    assert trace[:15] == ["stop kokoro-tts", "compact", "start llama-server", "health 11434", "reset-failed llama-server", "compact", "restart llama-server", "health 11434",
                           "start kokoro-tts", "health 10201", "compact", "start functiongemma-router", "health 11436", "start zoe-data", "health 8000"], trace
     assert w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.BRAIN]["attempts"] == 2
+
+
+def test_a_brain_that_never_gets_healthy_takes_the_loud_failure_path_with_speech_not_started(tmp_path):
+    """Deliberate behaviour (2026-12-01): speech is NEVER started on top of a brain that did not come back (the brain's own retries use that memory); the router sidecar and
+    zoe-data are still woken (they do not need the brain's memory) and everything is listed in the alarm; no 'restored' claim is made and the marker stays for --restore-only."""
+    w, host, cfg, seen = run_night(tmp_path, unhealthy=(nw.BRAIN,))
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    after = host.joined()[seen["--night-train"]["cmds_before"]:]
+    assert any("--user stop kokoro-tts" in c for c in after) and not any("--user start kokoro-tts" in c for c in after), "speech stopped, never started on a dead brain"
+    assert sum("--user restart llama-server" in c for c in after) == 1, "the brain had its retry"
+    assert any("--user start functiongemma-router" in c for c in after) and any("--user start zoe-data" in c for c in after)
+    alarm = (cfg.report_dir / "ALARM").read_text()
+    assert "llama-server.service" in alarm and "kokoro-tts.service" in alarm and "RESTORE FAILED" in alarm
+    assert w.restore_status.startswith("NOT HEALTHY") and w.restore_ok is False and "everything back and healthy" not in w.restore_status
+    assert w.outcome.startswith("failed: the restore did not complete")
+    assert cfg.marker.exists(), "the marker stays so --restore-only can finish the job"
+    assert not w.rec["restore"][nw.KOKORO]["ok"] and "brain" in w.rec["restore"][nw.KOKORO]["skipped"]

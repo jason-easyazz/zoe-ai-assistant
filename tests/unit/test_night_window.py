@@ -1039,7 +1039,8 @@ def test_the_marker_lists_each_unit_before_it_is_stopped(tmp_path):
         return real(argv, timeout, mutating, env)
     host.run = spy
     w.run()
-    assert [(u, u in lst) for u, lst in seen] == [(u, True) for u in nw.STOP_ORDER]
+    assert [(u, u in lst) for u, lst in seen[:len(nw.STOP_ORDER)]] == [(u, True) for u in nw.STOP_ORDER]
+    assert [(u, u in lst) for u, lst in seen[len(nw.STOP_ORDER):]] == [(nw.KOKORO, True)], "the only later stop is the restore's explicit speech stop (2026-12-01), still listed in the marker"
 
 
 # ── the 12B that will not load ───────────────────────────────────────────────
