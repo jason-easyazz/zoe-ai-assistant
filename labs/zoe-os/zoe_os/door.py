@@ -31,7 +31,9 @@ the person, as actor or owner, so there is nothing left to close), and one that 
 Scoped forgets (entity, topic, seqs) set no mark: an ask holds ids only, so it cannot write back what they erased.
 An AREA forget (``spine.forget(area=...)``: the person's records of one area's door, ``Door.records``) keeps its stamp as
 their mark FOR THAT AREA: a later ask of that area naming them, stamped not strictly newer, writes nothing that names anyone,
-exactly as above; other areas are untouched, and a verb that records a forget already made (``Area.forgets``) is not held back.
+exactly as above; other areas are untouched, and a verb that records a forget already made (``Area.forgets``) is not held back
+when it names no thing. A person the kernel holds records of beyond the door (a watch-only shadow's) is forgotten WHOLE instead
+(``Spine._beyond_doors``): decided by what is held, never by the caller's flags.
 
 The rules are household rules by ROLE (``capability.Person.role``), not a consent a skill collected: a thing belongs to its owner
 or to the house, whatever skill carried the request. The calling skill is still bounded by its manifest (it must name the verb).
@@ -91,7 +93,7 @@ class Area:
     target_shape: Callable | None = None
     #: the verbs that RECORD a forget production has already made (memory: ``memory.forget``). Such a record told with no
     #: target holds nothing of what was forgotten, so an AREA forget keeps it (``Door.records``) and the area's erase mark does
-    #: not hold it back (``ask``): a forget's own report is never erased by that forget.
+    #: not hold it back (``ask``): a forget's own report is never erased by that forget. One that NAMES a thing gets neither.
     forgets: tuple = ()
 
 
@@ -147,8 +149,11 @@ class Door:
             people = self.enforcer.store.people
             # made before a forget of the acting person or the owner: decided, but nothing that names anyone is written
             named = [m for m in (None if via == PANEL else person, owner) if m]
-            stale = any(self.spine.erased_after(m, stamps.get(m)) for m in named) or (verb not in spec.forgets and any(
-                self.spine.area_erased_after(m, spec.name, stamps.get(m)) for m in named))   # ... or before an AREA forget of theirs
+            # ... or before an AREA forget of theirs: only a told forget that names no thing is let through (one naming a row
+            # would put a content-derived id back after that row's forget)
+            stale = any(self.spine.erased_after(m, stamps.get(m)) for m in named) or (
+                (verb not in spec.forgets or target is not None) and any(
+                    self.spine.area_erased_after(m, spec.name, stamps.get(m)) for m in named))
             known = via != PANEL and person in people and not stale
             manifest = self.enforcer.store.manifests.get(skill)
             acting = self._acting(people, spec)

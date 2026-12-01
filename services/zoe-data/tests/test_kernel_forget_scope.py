@@ -258,3 +258,40 @@ async def test_the_forget_a_row_forget_sends(monkeypatch, doors_on, shadow, want
     finally:
         os_shadow._reset_for_tests()
         k.close()
+
+
+def test_what_the_kernel_holds_decides_a_member_the_shadow_recorded_is_forgotten_whole_after_the_shadow_is_off(doors, monkeypatch, caplog):
+    """The shadow recorded a list add (its words in the kernel's record) while it was on; then it was switched off. The flag
+    says nothing about what is HELD, so the member's row forget must still erase those words: the kernel escalates the area
+    forget to the whole member and says ``scope: person``. A member with door records only gets the area scope (their
+    reminder stays). Control run: with ``Spine._beyond_doors`` answering False (the decision left to the caller's current
+    flag) the words are still in the kernel's files and this fails."""
+    from test_os_shadow_contract import settle
+
+    words = "zqvortle-quince-item"
+    monkeypatch.setenv("ZOE_OS_LISTS", "off")                         # the list add hook is the shadow's while the lists door is off
+    monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "shadow")
+    os_shadow.revive()
+    os_shadow.note_add(MEMBER, source="spoken", list_type="shopping", list_name="list-zq9", item=words)
+    settle(1)
+    assert holds(doors, words, kernel=True)                            # the scan finds what is there
+    monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+    monkeypatch.setenv("ZOE_OS_LISTS", "kernel")
+
+    async def other_acts():
+        decision, _r, ask_id, stamps = await os_shadow.ask_door("reminders", "reminder.create", OTHER, target="rem-zq7", owner=OTHER)
+        assert decision == "allow"
+        os_shadow.report_door("reminders", ask_id, "done", stamps)
+        await asyncio.sleep(0.5)
+
+    asyncio.run(_request(other_acts()))
+    caplog.set_level(logging.INFO, logger="os_shadow")
+    erased = asyncio.run(os_shadow.forget_for_erase(MEMBER))
+    asyncio.run(os_shadow.forget_for_erase(OTHER))
+    assert holds(doors, words) == []                                   # the old shadow payload: in no file
+    assert erased >= 1
+    assert any("escalated scope=person" in r.getMessage() for r in caplog.records)
+    with closing(kernel_db(doors)) as db:
+        scopes = [json.loads(p)["scope"] for (p,) in db.execute("SELECT payload FROM events WHERE kind = 'forget'")]
+    assert "person" in scopes and "area" in scopes
+    assert len(_live(doors, "reminder.create")) == 2                   # the door-only member's other area: kept

@@ -131,7 +131,11 @@ mark for the memory area only, which never holds back a told forget, so the told
 one forget: `memory_door._first_told`), and one receipt naming no row (the row id is a hash of what was forgotten). A
 whole-member erase (`delete_user`) is unchanged: the member's whole record goes and the told forget is `not_checked
 reason=erased`. With every door off, or the watch-only shadow on, or a kernel without the area scope, a row forget is the
-whole member as before. Pinned by `test_a_members_row_forget_is_recorded_once_after_its_memory_area_forget` and, against the
+whole member as before. **What the kernel HOLDS decides, not the flag:** a member it holds anything of beyond door records
+(the watch-only shadow's events from any time it was on, which can hold a turn's words) is forgotten WHOLE by the same area
+forget, in the same step (`Spine._beyond_doors`; the reply says `scope: person`, logged `OS_SHADOW area forget escalated
+scope=person`); their told forget is then `not_checked reason=erased`. Only a member with door records alone gets the area
+scope. A told forget that NAMES a row (an older client's) is held back by the area mark like any other ask. Pinned by `test_a_members_row_forget_is_recorded_once_after_its_memory_area_forget` and, against the
 real kernel, `tests/test_kernel_forget_scope.py`; the kernel's half is `labs/zoe-os/tests/test_area_forget.py`.
 
 This is TODAY'S behaviour, moved as it is. **One switch, off** (`memory_door.STRICT` in the kernel): private = its owner only;

@@ -150,3 +150,38 @@ def test_the_wire_takes_an_area_and_an_area_mark_survives_a_restart(tmp_path):
     with pytest.raises(Refused):
         ask(k, memory_door.REMEMBER, stamps={OWNER: AT})
     k.close()
+
+
+def test_a_told_forget_that_names_a_row_is_held_back_by_the_area_mark_like_any_other_ask(tmp_path):
+    """An older client's told forget carries the row's id (a hash of what was forgotten). Stamped before the area forget and
+    arriving after it, it must not put that id back: ``erased``, a bare refusal. The targetless one is still recorded. Control
+    run: with the exemption back to the verb alone (``target is not None`` dropped from ``Door.ask``) the targeted forget is
+    recorded and its row id is in the database."""
+    k = kernel(tmp_path)
+    k.spine.forget(OWNER, actor=OWNER, area="memory", stamp=AT)
+    with pytest.raises(Refused) as exc:
+        ask(k, memory_door.FORGET, target=ROW, stamps={OWNER: OLD})
+    assert exc.value.wire == door.ERASED and k.spine._get(k.spine.last_seq).subject is None
+    assert ask(k, memory_door.FORGET, stamps={OWNER: OLD})["ask"]
+    k.close()
+    assert holds(tmp_path, ROW) == []
+
+
+def test_an_area_forget_of_a_person_with_records_beyond_the_door_forgets_them_whole(tmp_path):
+    """What the kernel HOLDS decides: a person with an event that is not a door record (a watch-only shadow's, words and all)
+    is forgotten whole, every area, and the result says ``person``; a person with door records only gets the area scope.
+    Control run: with ``_beyond_doors`` answering False the words are still in the database and this fails."""
+    from zoe_os.events import Event, Kind, Visibility
+
+    k = kernel(tmp_path)
+    reminder = done(k, "reminder.create", area="reminders", target="rem-0005")
+    k.spine._kernel_append(Event(Kind.UTTERANCE, "shadow", subject=OWNER, visibility=Visibility.PRIVATE,
+                                 payload={"text": "add zqvortle-plum to the list"}))
+    theirs = k.door.ask("door", "reminders", "reminder.create", ADULT2, target="rem-0006", owner=ADULT2, visibility="private")["seq"]
+    k.door.ask("door", "memory", memory_door.REMEMBER, ADULT2, owner=ADULT2, visibility="private")
+    assert k.spine.forget(OWNER, actor=OWNER, area="memory", stamp=AT).scope == "person"
+    assert not live(k, reminder)                                       # every area: the whole person
+    assert k.spine.forget(ADULT2, actor=ADULT2, area="memory", stamp=AT).scope == "area"
+    assert live(k, theirs)                                             # door records only: the area scope
+    k.close()
+    assert holds(tmp_path, "zqvortle") == []

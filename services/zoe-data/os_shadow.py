@@ -2090,17 +2090,18 @@ def _forget_call(kernel: _Kernel, member: str, scoped: dict) -> Any:
     kernel sets no mark for a scoped forget: a list ask holds ids only, so it cannot write back what one erased).
 
     ``scoped = {"area": ...}`` (``forget_for_erase``: a row or turn forget) is sent as an AREA forget, stamped, ONLY while a door
-    is on and the watch-only shadow is off: the kernel then holds door records only (ids, never words), so the member's records
-    of that area are all a row or turn forget can concern, and the stamp becomes their mark for that area. Otherwise (every door
-    off: byte for byte as before; the shadow on: its events may hold the turn's words) it is the whole member, as it always was.
-    A kernel from before the area scope ("unknown argument") or one that refuses it gets the whole member too: the safe side."""
+    is on and the watch-only shadow is off now (on, it may be recording this very turn). What the kernel HOLDS decides the rest,
+    in the kernel, in the same step: a member it holds anything of beyond door records (the shadow's events from when it was
+    on, which can hold a turn's words) is forgotten whole and the reply says ``scope: person``; a member with door records only
+    loses that area's (ids, never words) and the stamp becomes their mark for that area. Every door off: byte for byte as
+    before. A kernel from before the area scope ("unknown argument") or one that refuses it gets the whole member: the safe side."""
     area = scoped.get("area")
     if scoped and area is None:
         return kernel.call(SKILL_PANEL, "forget", subject=member, actor=member, **scoped)
     if not doors_on():                        # no door ask exists to order: the forget goes exactly as it always did (no stamp, so
         return kernel.call(SKILL_PANEL, "forget", subject=member, actor=member)    # the kernel writes no erase mark either)
     if area is not None and mode() == "shadow":
-        area = None
+        area = None                           # (the kernel's own check covers what the shadow recorded EARLIER, flag on or off)
     # The forget carries the CURRENT stamp; the count moves on only once the kernel has CONFIRMED it. So a stamp read at any time
     # before that (before the send, or while the call is outstanding: a row- or turn-scoped forget holds no erase span, the door
     # can ask meanwhile) is at most equal to the kernel's mark and is refused wherever it lands; one read after is strictly newer.
@@ -2133,13 +2134,20 @@ def _forget_call(kernel: _Kernel, member: str, scoped: dict) -> Any:
 FORGET_REPLY_KEYS = frozenset({"count", "upto"})
 
 
+#: an AREA forget's reply also says what it erased: ``area``, or ``person`` when the kernel held records of the member beyond the
+#: door (a watch-only shadow's) and forgot the member whole
+FORGET_SCOPES = ("area", "person")
+
+
 def forget_ack(out: Any) -> int:
     """The ONE place a kernel reply is read as "forgotten": ``count`` when ``out`` is exactly the documented reply, else
     ``KernelProtocol`` (so the delete is NOT confirmed and a parked forget STAYS parked). ``_kernel_forget`` is the only caller, and
     every path that confirms a forget or drops its durable marker goes through it: ``_do_forget`` (a delete, an entity or topic
     erase, the cascade's step and its whole-member retry) and ``_replay_pending``."""
-    if not isinstance(out, dict) or set(out) != FORGET_REPLY_KEYS:
+    if not isinstance(out, dict) or set(out) - {"scope"} != FORGET_REPLY_KEYS or out.get("scope", "area") not in FORGET_SCOPES:
         raise KernelProtocol("forget reply")
+    if out.get("scope") == "person":
+        logger.info("OS_SHADOW area forget escalated scope=person")      # a closed code: the kernel held more than door records
     for key in FORGET_REPLY_KEYS:
         v = out[key]
         if type(v) is not int or v < 0:

@@ -166,6 +166,7 @@ class Skeleton(NamedTuple):
 class ForgetResult(NamedTuple):
     count: int      # rows erased, including derived events, grants, refusals and scoped notices
     upto: int       # the forget covers everything up to this sequence number
+    scope: str = "person"   # what was erased: an AREA forget of a person who has records beyond the door is ``person``
 
 
 class EventCache:
@@ -321,6 +322,7 @@ class Spine:
         #: ``(seqs, area) -> the door records of that area among seqs`` (``Door.records``), or None for an area the door has not
         #: got: what an AREA forget erases. Installed by the kernel; None = area forgets are refused (``nothing to match``)
         self._area_records = None
+        self._door_verbs: frozenset = frozenset()   # every door verb (``Door.verbs``): what a door receipt's action may be
         self._epoch = 0     # bumped by every forget; a subscription re-checks its queue on a change
         key = self._db.execute("SELECT value FROM meta WHERE key = 'shield_key'").fetchone()
         if key is None:
@@ -534,6 +536,8 @@ class Spine:
             if (entity is not None and not key) or (topic is not None and not groups):
                 self._refuse(actor, "forget", "nothing to match")
             upto = self.last_seq
+            if area is not None and self._beyond_doors(subject, upto):
+                area = None     # they have records no area forget can sort (the shadow's, with words): the whole person
             selected = None if seqs is None else sorted(set(seqs))
             owner = self._owner(subject)
             whole = selected is None and not key and not groups and area is None
@@ -625,7 +629,7 @@ class Spine:
                 self._entities.pop(subject, None)
             self._epoch += 1
             self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            return ForgetResult(len(dead), upto)
+            return ForgetResult(len(dead), upto, scope)
 
     # ---- the erase mark: a late write of a caller must never land after that person's forget -----
     def _erase_mark(self, owner: bytes) -> tuple[int, int] | None:
@@ -641,6 +645,20 @@ class Spine:
         keyed hash (``_owner``, as the forget ledger is): nothing in it names them. Call under the lock."""
         mark = self._erase_mark(self._owner(person))
         return mark is not None and (stamp is None or erase_stamp(stamp) <= mark)
+
+    def _beyond_doors(self, subject: str, upto: int) -> bool:
+        """Does the kernel hold, about ``subject`` (theirs or naming them), anything but door records (a receipt of a door verb),
+        refusals (codes only), grant records and forget notices? A watch-only shadow's events and receipts do, and can hold the
+        words of a turn: an AREA forget of such a person is the whole person. Decided by what is HELD, never by a caller's
+        flag; a record whose kind or verb cannot be read (an expired skeleton) counts as beyond. Call under the lock."""
+        verbs = sorted(self._door_verbs)
+        inside = f"json_extract(payload, '$.action') IN ({','.join('?' * len(verbs))})" if verbs else "0"
+        return self._db.execute(
+            "SELECT 1 FROM events WHERE seq IN (SELECT seq FROM people WHERE person = ? AND seq <= ?"
+            " UNION SELECT seq FROM nested_people WHERE person = ? AND seq <= ?)"
+            " AND kind NOT IN ('refusal', 'grant_change', 'forget')"
+            f" AND NOT (kind = 'action_receipt' AND payload IS NOT NULL AND {inside}) LIMIT 1",
+            (subject, upto, subject, upto, *verbs)).fetchone() is not None
 
     def area_erased_after(self, person: str, area: str, stamp) -> bool:
         """``erased_after`` for an AREA forget of ``person``: their mark for that area only (``area_marks``). Call under the lock."""
