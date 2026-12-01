@@ -63,17 +63,28 @@ erased on purpose and cannot be recovered. Its entry points and the conversation
   carer ticks as their grant's PERMISSIONS say (below). A MEDICINE line is ticked for someone else only by a carer whose grant
   has `tick_medicine` (default off); for everyone else it stays its verified subject's, as on main. A guest, an unknown voice
   and the bare panel tick nothing for someone else. Every existing caller passes nothing, so their path is main's.
-* **Carer permissions (owner decisions, 2026-12-01).** "If someone is setup as a carer, they should be able to see all
-  routines, imagine me being to ask zoe, has dad taken his medication or is dad up yet etc etc as a carer this is valuable";
-  then "It should just be based off permissions in settings". Carers are not only for children: an adult can care for a parent.
-  So each grant carries four permissions an admin chooses per carer (alembic `0084`; `routines_store.CARER_PERMS`):
-  `see_routines` (see all of the person's routines and today's status, read only), `see_medicine` (medicine lines and their
-  status too), `tick_ordinary`, `tick_medicine`. The default template is see all, see medicine, tick ordinary, no medicine
-  tick. Every check reads the grant (`carer_permissions`): `may_tick_for`, `open_lines_for`'s `seen`, and the status
-  answers (`status_for`; by voice "has dad taken his medication?", "is dad up yet?", "has Sam done his walk?", recognised
-  voices only; a family word resolves only among the people the speaker cares for). A grant never takes away what the
-  household rule already allows a member. Set by an admin: `POST /api/routines/carers` (`permissions`), `PATCH
-  /api/routines/carers/{id}`.
+* **Carer, parent and guardian roles and their permissions (owner decisions, 2026-12-01).** "If someone is setup as a carer,
+  they should be able to see all routines, imagine me being to ask zoe, has dad taken his medication or is dad up yet etc etc as
+  a carer this is valuable"; then "It should just be based off permissions in settings"; then "I think it just needs to be a
+  permissions section with the ability to set a carer, parent or guardian", on the desktop and on the panel. Carers are not only
+  for children: an adult can care for a parent.
+  * A grant is (person, role, cared-for, permissions): `carer_grants` with `role` = carer | parent | guardian and four
+    permissions (alembic `0084`; `routines_store.CARER_PERMS`): `see_routines` (all of the person's routines and today's status,
+    read only), `see_medicine` (medicine lines and their status too), `tick_ordinary`, `tick_medicine`.
+  * Each role starts from a template (`ROLE_DEFAULTS`): a parent or guardian, all four; a carer, all but `tick_medicine`.
+    An admin adjusts each pair afterwards.
+  * Every check reads the grant (`carer_permissions`), never the role name: `may_tick_for`, `open_lines_for`'s `seen`, and the
+    status answers (`status_for`; by voice "has dad taken his medication?", "is dad up yet?", "has Sam done his walk?",
+    recognised voices only; a family word resolves only among the people the speaker has a grant for).
+  * How parent and guardian map onto the existing rules: the household rule that any adult manages (sees, changes, ticks
+    ordinary lines on) a child's routine (`can_manage`) and the `given` rule stay exactly as they are; they are the baseline for
+    everyone. A role grant only ADDS to it, never takes away: for a parent or guardian of a child it adds the medicine tick and
+    the status answers; for someone cared for who is an adult (a parent cared for by their grown child) it is the only thing
+    that lets anyone else see or tick their private routines. Changing a routine stays the household rule's.
+  * Set by an admin in ONE "Permissions" section: desktop `settings.html` (Admin) and the panel's Settings (an admin signed in
+    with their PIN), both mounting `js/household-permissions.js`; pick-lists and switches only, nothing typed. Routes:
+    `GET/POST /api/routines/carers` (`role`, `permissions`), `PATCH /api/routines/carers/{id}`, `DELETE ...`. The
+    permissions work (#2739) can extend the same section to other areas.
 * The erasers (`forget_user`, `erase_entity`) are automatic: not asked, not told.
 
 **Flag off is main exactly:** each entry point reads one flag; all 36 scenarios give main's record. Door on and the kernel
@@ -161,5 +172,5 @@ session" (401) reads as nobody identified. Pinned on the real path by
   the scorecard) is not part of this change. The missed-step alert and rewards are DESIGNED only
   ([routines-usable-design.md](../architecture/routines-usable-design.md), slice E).
 * Production does not yet write carers into the kernel roster's `guardians`, and named guests are not on the roster: until it
-  does, the kernel records a carer's tick for an adult (and any named guest's) as objected. The carer settings screen and its
-  kernel door belong to the permissions work (#2739).
+  does, the kernel records a carer's tick for an adult (and any named guest's) as objected. A kernel door for setting roles and
+  their permissions belongs to the permissions work (#2739).

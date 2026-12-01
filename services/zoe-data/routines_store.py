@@ -1371,6 +1371,14 @@ def guest_ref(person_id: str) -> str:
 #: the defaults are the default template (alembic 0084: an existing grant keeps what it allowed before)
 CARER_PERMS = ("see_routines", "see_medicine", "tick_ordinary", "tick_medicine")
 DEFAULT_CARER_PERMS = {"see_routines": True, "see_medicine": True, "tick_ordinary": True, "tick_medicine": False}
+#: the relationship roles an admin sets between two people (owner 2026-12-01: "a permissions section with the ability to set a
+#: carer, parent or guardian"), each with the template a new grant starts from; the admin adjusts each pair afterwards. A grant =
+#: (person, role, cared-for, permissions), so the permissions work (#2739) can extend the same section to other areas.
+ROLE_DEFAULTS = {
+    "carer": DEFAULT_CARER_PERMS,
+    "parent": {k: True for k in CARER_PERMS},
+    "guardian": {k: True for k in CARER_PERMS},
+}
 
 
 async def carer_permissions(carer_ref: Optional[str], cared_for: Optional[str], *,
@@ -1416,10 +1424,29 @@ async def carer_grants(admin: str) -> list[dict]:
     """Every grant (an admin's settings view). ``StoreError`` for anyone else."""
     await _require_admin(admin)
     async with _db() as db:
-        rows = await _rows(db, "SELECT id, user_id, carer_kind, carer_ref, created_at, expires_at, " + ", ".join(CARER_PERMS) +
+        rows = await _rows(db, "SELECT id, user_id, carer_kind, carer_ref, created_at, expires_at, role, " + ", ".join(CARER_PERMS) +
                                " FROM carer_grants ORDER BY created_at")
-    head = ("id", "cared_for", "carer_kind", "carer_ref", "created_at", "expires_at")
-    return [{**dict(zip(head, r[:6])), "permissions": {k: bool(int(v or 0)) for k, v in zip(CARER_PERMS, r[6:])}} for r in rows]
+    head = ("id", "cared_for", "carer_kind", "carer_ref", "created_at", "expires_at", "role")
+    return [{**dict(zip(head, r[:7])), "permissions": {k: bool(int(v or 0)) for k, v in zip(CARER_PERMS, r[7:])}} for r in rows]
+
+
+async def carer_people(admin: str) -> dict:
+    """Whom an admin may pick, never typed (desktop and panel settings): ``{"members": [{"id", "name"}], "guests": [{"id": people
+    id, "name"}]}``. Members from ``users`` (identity, not a memory; guest principals left out); named guests from
+    ``named_guests.kept_guests`` (none if that cannot be read: fail closed, members still listed). ``StoreError`` for anyone
+    but an admin."""
+    await _require_admin(admin)
+    async with _db() as db:
+        rows = await _rows(db, "SELECT id, name FROM users ORDER BY name, id")
+    members = [{"id": uid, "name": str(name or "").strip() or uid} for uid, name in rows
+               if not _guest(uid) and await member_role(uid) is not None]
+    try:
+        import named_guests
+
+        guests = await named_guests.kept_guests()
+    except Exception:  # noqa: BLE001
+        guests = []
+    return {"members": members, "guests": guests}
 
 
 def _carer_perms(given: Optional[dict], base: dict) -> dict:
@@ -1449,14 +1476,17 @@ async def _require_admin(actor: Optional[str]) -> None:
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
 @entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def grant_carer(admin: str, cared_for: str, carer_ref: str, *, expires_at: Optional[datetime] = None,
-                      permissions: Optional[dict] = None) -> dict:
+                      permissions: Optional[dict] = None, role: str = "carer") -> dict:
     """An admin sets ``carer_ref`` (a member id, or ``guest_ref(people id)`` for a named guest) as a carer of ``cared_for``. One
     grant per pair (a second replaces the first's expiry). ``expires_at`` None = until revoked (the spoken, time-limited hand-over
-    is deferred; the column is ready for it). ``permissions``: the admin's choices (``CARER_PERMS``), the rest the default
-    template (``DEFAULT_CARER_PERMS``). Not yet behind a kernel door: the permissions work owns that (design note)."""
+    is deferred; the column is ready for it). ``role``: carer | parent | guardian (``ROLE_DEFAULTS``); ``permissions``: the
+    admin's choices (``CARER_PERMS``), the rest the role's template. Not yet behind a kernel door: the permissions work owns
+    that (design note)."""
     seen = _start()
     await _require_admin(admin)
-    perms = _carer_perms(permissions, DEFAULT_CARER_PERMS)
+    if role not in ROLE_DEFAULTS:
+        raise StoreError("bad_field")
+    perms = _carer_perms(permissions, ROLE_DEFAULTS[role])
     if _guest(cared_for) or _is_guest_ref(cared_for) or not carer_ref or carer_ref == cared_for or _guest(carer_ref):
         raise StoreError("bad_field")
     kind = "guest" if _is_guest_ref(carer_ref) else "member"
@@ -1466,11 +1496,12 @@ async def grant_carer(admin: str, cared_for: str, carer_ref: str, *, expires_at:
     gid, now = str(uuid.uuid4()), _iso()
     async with _guarded_write(seen, subject=cared_for, actors=(admin, *(() if kind == "guest" else (carer_ref,)))) as w:
         await w.db.execute("DELETE FROM carer_grants WHERE user_id = ? AND carer_ref = ?", (cared_for, carer_ref))
-        await w.db.execute("INSERT INTO carer_grants (id, user_id, carer_kind, carer_ref, granted_by, created_at, expires_at, "
-                           + ", ".join(CARER_PERMS) + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                           (gid, cared_for, kind, carer_ref, admin, now, until, *(int(perms[k]) for k in CARER_PERMS)))
+        await w.db.execute("INSERT INTO carer_grants (id, user_id, carer_kind, carer_ref, granted_by, created_at, expires_at, role, "
+                           + ", ".join(CARER_PERMS) + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (gid, cared_for, kind, carer_ref, admin, now, until, role, *(int(perms[k]) for k in CARER_PERMS)))
     _log("carer_granted", member=cared_for, kind=kind)
-    return {"id": gid, "cared_for": cared_for, "carer_kind": kind, "carer_ref": carer_ref, "expires_at": until, "permissions": perms}
+    return {"id": gid, "cared_for": cared_for, "carer_kind": kind, "carer_ref": carer_ref, "expires_at": until, "role": role,
+            "permissions": perms}
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own

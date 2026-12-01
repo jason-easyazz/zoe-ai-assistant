@@ -1664,6 +1664,7 @@
     // Leaving (or re-entering) Memories drops its privacy timer and any in-flight read: private rows never outlive the screen.
     if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();
     if(window.ZoeRoutinesSpace)window.ZoeRoutinesSpace.unmount();       // routine rows never outlive the screen
+    if(window.ZoePermissions)window.ZoePermissions.unmount();           // nor who is whose carer / parent / guardian
     if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();   // the sentences never outlive the screen
     var _tn=document.getElementById('tcNote');if(_tn)_tn.classList.remove('on');
     // An overlay card never outlives the screen it was drawn over - except through its OWN turn's answer moving to Ask (askShowAnswer).
@@ -1878,7 +1879,7 @@
   var _routinesOn=false;
   function routinesOn(){
     if(_routinesOn)return;_routinesOn=true;
-    ['/js/touch-routines-space.js?v=rtn-4','/js/touch-routine-card.js?v=rt-3'].forEach(function(u){
+    ['/js/touch-routines-space.js?v=rtn-4','/js/touch-routine-card.js?v=rt-3','/js/household-permissions.js?v=1'].forEach(function(u){
       var sc=document.createElement('script');sc.src=u;
       // The tile appears only once the screen's module has loaded: a tap can never open a screen with nothing to mount it
       // (review thread: a tap while loading opened a blank screen).
@@ -2204,7 +2205,7 @@
     settings:['setSecs'],memories:['memBody'],routines:['rtnBody'],checks:['tcBody']};
   function clearPrivate(){
     // the Memories / Transcript check modules own their hosts: unmount EMPTIES the host and drops their timers and late answers
-    try{if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();if(window.ZoeRoutinesSpace)window.ZoeRoutinesSpace.unmount();if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();}catch(e){}
+    try{if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();if(window.ZoeRoutinesSpace)window.ZoeRoutinesSpace.unmount();if(window.ZoePermissions)window.ZoePermissions.unmount();if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();}catch(e){}
     Object.keys(PRIVATE_BOXES).forEach(function(s){PRIVATE_BOXES[s].forEach(function(id){var el=document.getElementById(id);if(el){el.innerHTML='';el.onclick=null;}});});
     if(typeof _evd!=='undefined')_evd=null;
     estClose();
@@ -4516,6 +4517,21 @@
           :'<div class="srow2"><span class="lderr">The notifications card isn’t switched on here.</span></div>'),s0);
     }).catch(function(e){_setErr('setNote','notifications',e,s0);});
   }
+  function wireSetPermissions(){
+    var h=document.getElementById('setPerms');
+    if(!window.ZoePermissions)return;
+    if(!h){window.ZoePermissions.unmount();return;}
+    window.ZoePermissions.mount(h,{
+      fetchJson:function(m,u,b){return m==='GET'?apiGet(u):apiJson(m,u,b);},
+      toast:toast,
+      confirm:function(o,onYes){
+        estOpen('<h3>'+esc(o.title)+'</h3><div class="memconfirm">'+esc(o.body)+'</div><div class="btns"><button data-x="no">'+esc(o.no)+'</button><button class="del" data-x="yes">'+esc(o.yes)+'</button></div>');
+        var m=document.getElementById('estModal');
+        m.querySelector('[data-x="no"]').onclick=estClose;
+        m.querySelector('[data-x="yes"]').onclick=function(){estClose();onYes();};
+      }
+    });
+  }
   function wireSettings(){
     var host=document.getElementById('setSecs');if(!host)return;
     var u=sessionMember(),who=(u&&(u.username||u.user_id))||'Guest',guest=!u,s0=sessKey();
@@ -4535,9 +4551,13 @@
       {t:'System',b:'<div id="setSys">'+LOAD+'</div><div class="srow2" id="setVer"><span>Software</span><span class="sv" style="min-width:0">…</span></div>'},
       {t:'Household',b:'<div class="srow2" data-act="contacts"><span>Contacts</span><span class="chev2">›</span></div><div class="srow2" data-act="rooms"><span>Rooms & devices</span><span class="chev2">›</span></div>'}
     ];
+    // Permissions: who is whose carer, parent or guardian (js/household-permissions.js, loaded only with routines on). Only for an
+    // ADMIN signed in at this panel with their PIN; pick-lists and switches, nothing typed. The server checks admin again.
+    if(!guest&&String(u.role||'').toLowerCase()==='admin'&&window.ZoePermissions)secs.push({t:'Permissions',b:'<div id="setPerms"></div>'});
     host.innerHTML=secs.map(function(sec,i){return '<div class="setsec"><div class="sh">'+esc(sec.t)+'<span class="caret">›</span></div><div class="sbody"><div class="inner">'+sec.b+'</div></div></div>';}).join('');
 
     wirePanelSettings();
+    wireSetPermissions();
     // Software: the build this page was served with (the service worker's version line); nginx serves it, so it shows even signed out.
     zfetch('/sw.js',{cache:'no-store'}).then(function(r){return r.text();}).then(function(t){
       var m=/SW_VERSION = '([^']+)'/.exec(t);var v=document.querySelector('#setVer .sv');if(v)v.textContent=m?'v'+m[1]:'unknown';})

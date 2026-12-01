@@ -910,7 +910,7 @@ The turn digest, every post-turn pass's palace rows, the nightly digest and idle
 * **Medicine lines: decided as a per-carer permission (owner, 2026-12-01: "It should just be based off permissions in
   settings").** For everyone but a carer they stay exactly as on main: only the subject, verified. A carer ticks one only when
   an admin turned on `tick_medicine` for that carer's grant (default off), and sees medicine status per `see_medicine`
-  (default on). See [zoe-os-routines-door.md](zoe-os-routines-door.md), "Carer permissions". Still open: the settings screen
-  for these toggles, and per-person cells for the household rule above.
+  (default on); a parent or guardian grant starts with both on. See [zoe-os-routines-door.md](zoe-os-routines-door.md),
+  "Carer, parent and guardian roles". Still open: per-person cells for the household rule above.
   Not built; nothing reads such a cell yet.
 

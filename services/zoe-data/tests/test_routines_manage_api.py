@@ -182,6 +182,17 @@ def test_an_admin_sets_a_carer_who_then_ticks_an_ordinary_line_and_not_the_medic
     assert api.c.post("/api/routines/steps/act", json={"step": med, "action": "done"}).json()["state"] == "done"
     api.caller.update(user={"user_id": ALEX, "role": "admin"}, panel=False)   # the admin's own session
     assert api.c.delete(f"/api/routines/carers/{gid}").json()["revoked"] is True
+    # a relationship ROLE (owner 2026-12-01: "set a carer, parent or guardian"): each starts from its own template. Control run:
+    # with ``grant_carer`` ignoring ``role`` (always the carer template) the parent cannot tick the medicine.
+    listing = api.c.get("/api/routines/carers").json()
+    assert {m["id"] for m in listing["members"]} >= {ALEX, SAM} and listing["guests"] == []    # picked from a list, never typed
+    assert api.c.post("/api/routines/carers", json={"cared_for": SAM, "carer": RILEY, "role": "uncle"}).status_code == 400
+    p = api.c.post("/api/routines/carers", json={"cared_for": SAM, "carer": RILEY, "role": "parent"}).json()
+    assert p["role"] == "parent" and all(p["permissions"].values())
+    api.db.conn.execute("UPDATE routine_day_steps SET state = 'pending' WHERE text = 'tablets'")
+    api.db.conn.commit()
+    _as(api, RILEY)
+    assert api.c.post("/api/routines/steps/act", json={"step": med, "action": "done"}).json()["state"] == "done"
 
 
 def test_an_existing_routines_days_change_and_only_who_may_rename_may_change_them(api):

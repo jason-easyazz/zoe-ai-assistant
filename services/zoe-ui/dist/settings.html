@@ -518,6 +518,7 @@ html.light-mode .topbar { background: rgba(244,244,248,0.90); }
 <script src="js/bluetooth-settings.js?v=2"></script>
 <script src="js/omi-pendant-settings.js?v=1"></script>
 <script src="js/reminder-phone-settings.js?v=1"></script>
+<script src="js/household-permissions.js?v=1"></script>
 <script>
 'use strict';
 
@@ -599,9 +600,11 @@ const NAV = [
     { id: 'system',     icon: '⚙️', label: 'System' },
     // Feature-flagged (ZOE_BLUETOOTH_SETTINGS): shown only when GET /api/bluetooth/config answers 200 for this admin (404 = flag off).
     { id: 'bluetooth',  icon: '🔵', label: 'Bluetooth devices', feature: 'bluetooth' },
+    // Who is someone's carer, parent or guardian (shown only when GET /api/routines/carers answers 200: an admin, ZOE_ROUTINES on).
+    { id: 'permissions', icon: '🛡️', label: 'Permissions', feature: 'permissions' },
   ]},
 ];
-const FEATURES = { bluetooth: false, pendant: false };
+const FEATURES = { bluetooth: false, pendant: false, permissions: false };
 
 let activeSection = 'profile';
 
@@ -1011,6 +1014,13 @@ function buildSections() {
     <div class="card"><div id="bt-root" style="padding:12px"><div class="empty"><span class="spinner"></span></div></div></div>
   </div>
 
+  <!-- Permissions (component js/household-permissions.js, shared with the panel's Settings; admin only, flag-dark ZOE_ROUTINES) -->
+  <div class="section" id="sec-permissions">
+    <div class="section-title">Permissions</div>
+    <div class="section-desc">Set who is someone's carer, parent or guardian, and what each may do for them. Each starts from its role and you can change any part.</div>
+    <div class="card"><div id="perm-root" style="padding:12px"><div class="empty"><span class="spinner"></span></div></div></div>
+  </div>
+
   <!-- My pendant (the member's OWN Omi pendant; shared component js/omi-pendant-settings.js; 404 = pendant sync off) -->
   <div class="section" id="sec-pendant">
     <div class="section-title">My pendant</div>
@@ -1055,6 +1065,7 @@ const sectionLoaders = {
   telegram:       loadTelegram,
   bluetooth:      loadBluetooth,
   pendant:        loadPendant,
+  permissions:    loadPermissions,
 };
 
 /* ── My pendant (shared component: js/omi-pendant-settings.js). Desktop never links (that is done at the panel). ── */
@@ -1066,6 +1077,16 @@ function loadPendant() {
     fetchJson: btFetch,
     panelId() { return null; },
     onUnavailable() { document.getElementById('pendant-root').textContent = 'Pendant sync is not switched on for this household.'; }
+  });
+}
+
+/* ── Permissions (shared component: js/household-permissions.js). Desktop never links to the panel. ── */
+function loadPermissions() {
+  if (!window.ZoePermissions) return;
+  ZoePermissions.mount(document.getElementById('perm-root'), {
+    fetchJson: btFetch,
+    toast: (msg) => toast(msg, 'error'),
+    confirm(o, yes) { if (window.confirm(o.title + '\n' + o.body)) yes(); }
   });
 }
 
@@ -1103,6 +1124,7 @@ async function probeFeatures() {
   }
   if (!currentUser || currentUser.role !== 'admin') return;
   try { await btFetch('GET', '/api/bluetooth/config'); FEATURES.bluetooth = true; } catch (e) { FEATURES.bluetooth = false; }
+  try { await btFetch('GET', '/api/routines/carers'); FEATURES.permissions = true; } catch (e) { FEATURES.permissions = false; }
 }
 
 /* ── Telegram linking ─────────────────────────────────────── */

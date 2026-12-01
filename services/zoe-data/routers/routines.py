@@ -19,8 +19,8 @@ own 404, as for a path nobody mounted, before the method, the body, auth or the 
   DELETE /api/routines/{id}/pause                  resume
 
   CARERS (an admin's own session; the settings home is the permissions work's): GET /api/routines/carers, POST
-  /api/routines/carers ``{"cared_for", "carer" (a member id) | "carer_guest" (a named guest's people id), "expires_at"?,
-  "permissions"?}``, PATCH /api/routines/carers/{grant id} ``{"permissions": {see_routines, see_medicine, tick_ordinary,
+  /api/routines/carers ``{"cared_for", "carer" (a member id) | "carer_guest" (a named guest's people id), "role"? (carer |
+  parent | guardian), "expires_at"?, "permissions"?}``, PATCH /api/routines/carers/{grant id} ``{"permissions": {see_routines, see_medicine, tick_ordinary,
   tick_medicine}}`` (any of them), DELETE /api/routines/carers/{grant id}.
 
   THE PANEL CARD (``routines_card``): POST /api/routines/card ``{"action": done|later}`` with the ``X-Panel-Card`` token a voice
@@ -473,7 +473,8 @@ class _Carer(BaseModel):
     carer: Optional[str] = None
     carer_guest: Optional[str] = None
     expires_at: Optional[str] = None
-    permissions: Optional[dict] = None             # any of ``rs.CARER_PERMS`` -> bool; the rest the default template
+    permissions: Optional[dict] = None             # any of ``rs.CARER_PERMS`` -> bool; the rest the role's template
+    role: str = "carer"                            # carer | parent | guardian (``rs.ROLE_DEFAULTS``)
 
 
 class _CarerPerms(BaseModel):
@@ -483,7 +484,7 @@ class _CarerPerms(BaseModel):
 @router.get("/carers")
 async def carers(actor: str = Depends(_manager)):
     try:
-        return {"grants": await rs.carer_grants(actor)}
+        return {"grants": await rs.carer_grants(actor), **await rs.carer_people(actor)}
     except rs.StoreError as exc:
         _store_error(exc)
 
@@ -500,7 +501,8 @@ async def grant_carer(body: _Carer, actor: str = Depends(_manager)):
         raise HTTPException(status_code=400, detail="bad_date") from None
     ref = body.carer or rs.guest_ref(str(body.carer_guest))
     try:
-        return await rs.grant_carer(actor, body.cared_for, ref, expires_at=until, permissions=body.permissions)
+        return await rs.grant_carer(actor, body.cared_for, ref, expires_at=until, permissions=body.permissions,
+                                     role=body.role)
     except rs.StoreError as exc:
         _store_error(exc)
 
