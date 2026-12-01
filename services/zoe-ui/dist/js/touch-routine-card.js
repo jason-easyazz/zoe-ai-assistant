@@ -91,6 +91,14 @@
                 if (!res.ok) { buttons.forEach(function (b) { b.disabled = false; }); showMsg(FAILED); return; }
                 state.token = String(j.card_token || '');
                 if (j.step && j.step.text) { showStep(j.step.text, j.ok ? '' : j.said); return; }
+                if (j.ok === false) {
+                    // Refused (e.g. ticked elsewhere first): the step stays, with Zoe's reason, never a silent close. With a
+                    // fresh token the buttons work again; with none there is nothing left to tap, so it closes as an end does.
+                    showMsg(j.said || FAILED);
+                    if (state.token) buttons.forEach(function (b) { b.disabled = false; });
+                    else setTimeout(close, END_MS);
+                    return;
+                }
                 if (j.end) { showEnd(j.end); return; }
                 close();                                   // "Not now" on the last step: nothing more to show
             }).catch(function () {

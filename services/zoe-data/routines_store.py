@@ -1476,18 +1476,26 @@ async def act_for(actor: str, day_step_id: str, action: str = "done", *, verifie
 @entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def open_lines_for(actor: str, subject: str) -> list[dict]:
     """Today's lines still to do on ``subject``'s routines that ``actor`` may tick for them (``may_tick_for``), re-read under the
-    gate and shielded: ``[{"id", "text", "kind"}]``. Used to find the one line a carer means; nothing is written but the copy."""
+    gate and shielded: ``[{"id", "text", "kind", "seen"}]``. Used to find the one line a carer means; nothing is written but the
+    copy. ``seen``: may ``actor`` SEE that routine (``can_see``, ``can_manage``, or the subject's carer)? A line they may tick but
+    not see is matched only by its whole words and never spoken back (landing review of 110234a7)."""
     out = []
+    carer = None
     for r in await list_routines(subject):
         if r["user_id"] != subject or not r.get("enabled", 1):
             continue
         d = await day_copy(subject, r["id"])
         if d is None or await names_forgotten({actor}, r["name"]):
             continue
+        seen = None
         for s in d["steps"]:
             if s["state"] in ("pending", "snoozed") and await may_tick_for(actor, r, s["kind"]) \
                     and not await names_forgotten({actor}, s["text"]):
-                out.append({"id": s["id"], "text": s["text"], "kind": s["kind"]})
+                if seen is None:
+                    if carer is None:
+                        carer = await is_carer(actor, subject)
+                    seen = carer or can_see(r, actor) or await can_manage(r, actor)
+                out.append({"id": s["id"], "text": s["text"], "kind": s["kind"], "seen": bool(seen)})
     return out
 
 
@@ -1512,6 +1520,10 @@ def _forget_caches(member: str) -> None:
     tier = sys.modules.get("routines_tier")
     if tier is not None:
         tier.forget_member(member)
+    if not enabled():
+        # Flag off: no dialogue or card can exist (a flag change needs a restart, which empties both), so main's erasers make
+        # no further call (landing review of f15fc096).
+        return
     for name in ("routines_dialogue", "routines_card"):     # the managing dialogue (the words said until "yes"); the panel card
         mod = sys.modules.get(name)
         if mod is not None:

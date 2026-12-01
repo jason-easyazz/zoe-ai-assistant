@@ -278,7 +278,7 @@ def test_a_recognised_child_ticks_an_adults_ordinary_step_by_voice_and_an_unknow
     run(rs.create_routine(SAM, "Morning", "waking", steps=[("run", "check"), ("tablets", "medicine")]))
     assert say("Sam has done his run", member=RILEY, verified=False) == rd.NOT_RECOGNISED
     assert on.q("SELECT state FROM routine_day_steps WHERE text = 'run'") == [("pending",)]
-    assert say("Sam has done his run", member=RILEY) == "Ticked run for Sam."
+    assert say("Sam has done his run", member=RILEY) == "Done."   # ticked; RILEY can't see SAM's routine, so nothing is said back
     assert say("Sam has taken his tablets", member=RILEY) is None                 # medicine stays his or his carer's
     assert on.q("SELECT state, actor_user_id FROM routine_day_steps WHERE text = 'run'") == [("done", RILEY)]
     assert on.q("SELECT state FROM routine_day_steps WHERE text = 'tablets'") == [("pending",)]
@@ -376,3 +376,36 @@ def test_a_pending_change_to_a_forgotten_childs_routine_ends_with_the_forget(on)
     run(rs.forget_user(RILEY))
     assert rd._open("s1") is None
     assert say("yes") is None
+
+
+def test_a_step_said_with_a_negation_or_an_exclusion_is_never_ticked(on, carers):
+    """Landing review of e8207b20. Control run: with the ``_negated`` filter dropped from ``_matches`` the walk is ticked by
+    "everything except his walk" and "not feed the cat" ticks the cat."""
+    assert say("Sam has done everything except his walk") is None
+    assert _state(on, "walk") == ("pending", None)
+    run(rs.create_routine(SAM, "Evening", "dinner", steps=[("feed the dog", "check"), ("feed the cat", "check")]))
+    assert say("tick feed for Sam") == "Which one: feed the dog or feed the cat?"
+    assert say("not feed the cat") is None
+    assert on.q("SELECT text, state FROM routine_day_steps WHERE text LIKE 'feed%' ORDER BY text") == \
+        [("feed the cat", "pending"), ("feed the dog", "pending")]
+    # a step whose own words hold a "no" is still that step
+    assert [x["text"] for x in rd._matches("no phone at dinner", [{"text": "no phone at dinner", "kind": "check"}])] == \
+        ["no phone at dinner"]
+    assert rd._matches("everything but the walk", [{"text": "walk", "kind": "check"}]) == []
+
+
+def test_a_fragment_probe_on_someone_elses_private_routine_reveals_nothing(on, carers):
+    """Landing review of 110234a7 (privacy). RILEY may tick SAM's ordinary lines (household) but may not SEE SAM's private
+    routine: a fragment finds nothing, the whole words tick it with a bare "Done.", and an ambiguity is never listed. SAM's carer
+    (ALEX) keeps the helpful replies. Control runs: with the ``seen`` filter dropped from ``_matches``'s fragment match, "tick a
+    for Sam" ticks the walk and says its words; with ``quiet`` dropped, the whole-words tick says "Ticked walk for Sam."."""
+    run(rs.create_routine(SAM, "Evening", "dinner", steps=[("stretch", "check")]))
+    for probe in ("tick a for Sam", "tick wal for Sam", "tick s for Sam"):
+        assert say(probe, member=RILEY) is None, probe                      # nothing claimed, nothing spoken
+    assert on.q("SELECT COUNT(*) FROM routine_day_steps WHERE state = 'done'")[0][0] == 0
+    assert say("tick walk for Sam", member=RILEY) == "Done."               # the whole words: ticked, nothing new said
+    assert _state(on, "walk") == ("done", RILEY)
+    run(rs.create_routine(SAM, "Later", "bed", steps=[("stretch", "check")]))
+    assert say("tick stretch for Sam", member=RILEY) == "I couldn't find that one."   # two of them: never a list
+    assert on.q("SELECT COUNT(*) FROM routine_day_steps WHERE state = 'done'")[0][0] == 1
+    assert say("tick stre for Sam") == "Which one: stretch or stretch?"     # the carer sees: the helpful reply stays

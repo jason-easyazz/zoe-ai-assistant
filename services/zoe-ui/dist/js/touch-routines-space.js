@@ -69,7 +69,9 @@
 
   function act(method, url, body) {
     var g = gen;
-    return opts.apiJson(method, url, body).then(function (j) { if (g === gen) load(); return j; }, function (e) {
+    // An answer that comes back after the screen was left or opened again resolves to nothing: no continuation acts on a screen
+    // that is gone or on a newer one (review thread: the creation's voice cue read ``data`` after unmount).
+    return opts.apiJson(method, url, body).then(function (j) { if (g !== gen) return null; load(); return j; }, function (e) {
       if (g !== gen) return;
       if (e && e.message === 'auth') { signInPrompt(); return; }
       opts.toast && opts.toast('That didn’t work. Try saying it instead.');

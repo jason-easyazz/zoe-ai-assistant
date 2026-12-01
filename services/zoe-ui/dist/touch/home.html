@@ -1878,9 +1878,15 @@
   var _routinesOn=false;
   function routinesOn(){
     if(_routinesOn)return;_routinesOn=true;
-    ['/js/touch-routines-space.js?v=rtn-3','/js/touch-routine-card.js?v=rt-2'].forEach(function(u){
-      var sc=document.createElement('script');sc.src=u;document.body.appendChild(sc);});
-    var g=document.getElementById('lgrid');if(!g)return;
+    ['/js/touch-routines-space.js?v=rtn-4','/js/touch-routine-card.js?v=rt-3'].forEach(function(u){
+      var sc=document.createElement('script');sc.src=u;
+      // The tile appears only once the screen's module has loaded: a tap can never open a screen with nothing to mount it
+      // (review thread: a tap while loading opened a blank screen).
+      if(u.indexOf('touch-routines-space.js')>=0)sc.onload=routinesTile;
+      document.body.appendChild(sc);});
+  }
+  function routinesTile(){
+    var g=document.getElementById('lgrid');if(!g||g.querySelector('.ltile[data-id="routines"]'))return;
     var i=g.children.length,t=document.createElement('div');t.className='ltile';t.setAttribute('data-id','routines');t.style.setProperty('--i',i);
     t.innerHTML='<div class="lti" style="background:linear-gradient(150deg,#6fd6b0,#2fa07a)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+LIC.routines+'</svg></div><div class="lcap">Routines</div>';
     var set=g.querySelector('.ltile[data-id="settings"]');g.insertBefore(t,set||null);
