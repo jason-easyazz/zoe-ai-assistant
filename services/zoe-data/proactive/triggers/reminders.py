@@ -44,18 +44,27 @@ def on_connection(db):
 
 # Registrations a locked, transactional caller defers until its transaction has committed (``defer_registration``).
 _DEFERRED: contextvars.ContextVar = contextvars.ContextVar("reminder_jobs_deferred", default=None)
+# Set by a locked reminder schedule (``defer_registration(guard_reminder=True)``): the row insert is then CONDITIONAL on the
+# reminder still existing, owned by the caller and live, in the same statement (see ``schedule_reminder``).
+_GUARD_REMINDER: contextvars.ContextVar = contextvars.ContextVar("reminder_insert_guarded", default=False)
+
+# ``schedule_reminder`` returns this when a guarded insert found the reminder gone / re-owned / no longer live: nothing was
+# written and no job will be registered.
+NOT_SCHEDULED = ""
 
 
 @contextlib.contextmanager
-def defer_registration():
+def defer_registration(guard_reminder: bool = False):
     """Inside this block ``schedule_reminder`` inserts its row but does NOT register the scheduler job; it yields the list of
     pending registrations (zero-argument coroutine functions). The caller awaits them AFTER its transaction commits, and drops
     them if it rolls back: a job never runs ahead of its row, and a rolled-back row leaves no job."""
     pending: list = []
     token = _DEFERRED.set(pending)
+    guard_token = _GUARD_REMINDER.set(guard_reminder)
     try:
         yield pending
     finally:
+        _GUARD_REMINDER.reset(guard_token)
         _DEFERRED.reset(token)
 
 
@@ -272,13 +281,34 @@ async def schedule_reminder(
     generation = await _reminder_generation(item_id)
 
     async with _get_compat_db() as db:
-        await db.execute(
-            """INSERT INTO proactive_scheduled
-               (id, user_id, message, trigger_type, send_at, apscheduler_job_id,
-                fired, item_id, schedule_generation)
-               VALUES (?, ?, ?, 'reminder', ?, ?, 0, ?, ?)""",
-            (row_id, user_id, message, send_str, job_id, item_id, generation),
-        )
+        if _GUARD_REMINDER.get() and item_id:
+            # The write is conditional on the reminder STILL being there, owned by this caller and live, decided in the SAME
+            # statement as the insert: a forget / delete that landed after the caller's re-read cannot be followed by this row
+            # (its text would come back). Zero rows inserted -> nothing written, no job. (On PostgreSQL the caller also holds
+            # the reminder row ``FOR UPDATE``, so a concurrent delete waits for this commit instead of racing the statement.)
+            async with db.execute(
+                """INSERT INTO proactive_scheduled
+                   (id, user_id, message, trigger_type, send_at, apscheduler_job_id,
+                    fired, item_id, schedule_generation)
+                   SELECT CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), 'reminder', CAST(? AS TEXT), CAST(? AS TEXT),
+                          0, CAST(? AS TEXT), CAST(? AS INTEGER)
+                   WHERE EXISTS (SELECT 1 FROM reminders WHERE id = ? AND user_id = ? AND is_active = 1
+                                 AND acknowledged = 0 AND deleted = 0)
+                   RETURNING id""",
+                (row_id, user_id, message, send_str, job_id, item_id, generation, item_id, user_id),
+            ) as cur:
+                inserted = await cur.fetchone()
+            if inserted is None:
+                log.info("schedule_reminder: reminder %s is gone or no longer live; nothing scheduled", item_id)
+                return NOT_SCHEDULED
+        else:
+            await db.execute(
+                """INSERT INTO proactive_scheduled
+                   (id, user_id, message, trigger_type, send_at, apscheduler_job_id,
+                    fired, item_id, schedule_generation)
+                   VALUES (?, ?, ?, 'reminder', ?, ?, 0, ?, ?)""",
+                (row_id, user_id, message, send_str, job_id, item_id, generation),
+            )
         await db.commit()
 
     # Register the scheduler job AFTER the row exists. Inside ``defer_registration`` (the locked, transactional schedule of

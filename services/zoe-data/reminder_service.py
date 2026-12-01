@@ -502,7 +502,7 @@ async def _reschedule_reminder_due_safe(db, reminder_id: str) -> None:
                 # Serialised and re-read INSIDE the lock (title, owner and snooze time come from the row then, not from ``r``).
                 from proactive.triggers.reminder_scan import schedule_snoozed_reminder
                 with _jobs_on(db):
-                    await schedule_snoozed_reminder(db, reminder_id, r.get("user_id"))
+                    await schedule_snoozed_reminder(db, reminder_id, r.get("user_id"), unlocked_row=r)
             return  # snooze in the past → reminder_scan will re-pick it up
         if r.get("due_time") or r.get("due_date"):
             from proactive.triggers.reminder_scan import schedule_due_reminder
@@ -604,6 +604,11 @@ async def delete_reminder_record(db, actor: Mapping[str, object], reminder_id: s
     async with _reported(asked):
         await db.execute("UPDATE reminders SET deleted = 1, updated_at = NOW() WHERE id = ?", [reminder_id])
         await db.commit()
+    # AFTER the row is marked deleted, again: a schedule that committed between the first cancel and this write (it holds the reminder
+    # row, so this write waited for it) left an unfired row carrying the title; the schedule's own re-read now sees the delete, so
+    # nothing new can follow, and this removes whatever slipped in before it.
+    with _jobs_on(db):
+        await _cancel_reminder_jobs_safe(reminder_id)
     await broadcaster.broadcast("reminders", "reminder_deleted", {"id": reminder_id}, user_id=str(actor["user_id"]))
     return {"ok": True, "id": reminder_id}
 

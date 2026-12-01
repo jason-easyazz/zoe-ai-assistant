@@ -101,3 +101,26 @@ async def test_a_rolled_back_schedule_leaves_no_row_and_no_job(world, monkeypatc
     with pytest.raises(RuntimeError):
         await scan.schedule_due_reminder(world.dbs[0], row)
     assert await _unfired(world, row["id"]) == 0 and world.jobs == []
+
+
+async def test_a_delete_between_the_reread_and_the_insert_waits_for_the_schedule(world, monkeypatch):
+    """The in-lock re-read holds the reminder row ``FOR UPDATE``: a delete (``UPDATE reminders SET deleted = 1``) that arrives
+    between the re-read and the insert BLOCKS until the schedule commits, so it cannot slip between them (and, ordered after the
+    schedule, its own cancel then removes the row the schedule wrote)."""
+    row = await _new_reminder(world)
+    seen: dict = {}
+    real_generation = rem._reminder_generation
+
+    async def _delete_arrives_now(item_id):
+        deleter = asyncio.ensure_future(
+            world.conns[2].execute("UPDATE reminders SET deleted = 1 WHERE id = $1", row["id"]))
+        await asyncio.sleep(0.5)
+        seen["blocked"] = not deleter.done()           # still waiting on our row lock
+        seen["deleter"] = deleter
+        return await real_generation(item_id)
+
+    monkeypatch.setattr(rem, "_reminder_generation", _delete_arrives_now)
+    assert await asyncio.wait_for(scan.schedule_due_reminder(world.dbs[0], row), 20) == row["id"]
+    await asyncio.wait_for(seen["deleter"], 20)
+    assert seen["blocked"] is True
+    assert await _unfired(world, row["id"]) == 1       # scheduled first; the delete's own cancel (not run here) removes it

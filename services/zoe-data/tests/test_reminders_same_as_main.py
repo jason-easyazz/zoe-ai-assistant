@@ -113,6 +113,19 @@ RE_READ_AFTER_COMMIT = ["sql", "SELECT * FROM reminders WHERE id = ? AND user_id
 CHANGED_HERE = {"maker_suggestion": RE_READ_AFTER_COMMIT}
 
 
+#: The SECOND deliberate change: a delete cancels the reminder's jobs AGAIN once the row is marked deleted (before the broadcast).
+#: Main cancelled only before the write, so a schedule that committed between that cancel and the write left an unfired
+#: ``proactive_scheduled`` row carrying the title of a deleted reminder. Main's record plus exactly that second cancel is the record here.
+CANCEL_AGAIN_AFTER_DELETE = ["cancel_jobs", [scenarios.RID], {}]
+CHANGED_DELETE = {"rest_delete", "rest_delete_family_row_by_another_member"}
+
+
+def _without_the_second_cancel(record):
+    at = next(i for i, e in enumerate(record) if e[:3] == ["broadcast", "reminders", "reminder_deleted"])
+    assert record[at - 1] == CANCEL_AGAIN_AFTER_DELETE and record.count(CANCEL_AGAIN_AFTER_DELETE) == 2
+    return record[:at - 1] + record[at:]
+
+
 @pytest.mark.parametrize("name", sorted(ON_MAIN))
 def test_every_moved_entry_point_does_exactly_what_main_did(here, name):
     if name in CHANGED_HERE:
@@ -122,6 +135,9 @@ def test_every_moved_entry_point_does_exactly_what_main_did(here, name):
         assert ["commit"] in record[:at] and record[at + 1][0] == "receipt"      # after the commit, before anything it vouches for
         del record[at]
         assert record == ON_MAIN[name]
+        return
+    if name in CHANGED_DELETE:
+        assert _without_the_second_cancel(list(here[name])) == ON_MAIN[name]
         return
     assert here[name] == ON_MAIN[name]
 

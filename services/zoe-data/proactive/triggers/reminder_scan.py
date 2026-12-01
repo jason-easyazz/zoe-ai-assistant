@@ -208,7 +208,7 @@ async def _schedule_recurring(row, rule: dict, now_utc: datetime) -> str | None:
     the rule's anchor (the write path sets it to the first occurrence), not a
     one-shot date, so it never goes "past-due". After an occurrence fires the
     next scan finds no unfired job and schedules the following one."""
-    from proactive.triggers.reminders import schedule_reminder  # deferred
+    from proactive.triggers.reminders import NOT_SCHEDULED, schedule_reminder  # deferred
 
     rid = row["id"]
     due_date = row["due_date"]
@@ -220,7 +220,8 @@ async def _schedule_recurring(row, rule: dict, now_utc: datetime) -> str | None:
     run_at = run_local.astimezone(timezone.utc)
     if run_at > now_utc + timedelta(hours=_LOOKAHEAD_HOURS):
         return None
-    await schedule_reminder(user_id=row["user_id"], message=row["title"], send_at=run_at, item_id=rid)
+    if await schedule_reminder(user_id=row["user_id"], message=row["title"], send_at=run_at, item_id=rid) == NOT_SCHEDULED:
+        return None                              # the reminder went while we were scheduling: nothing was written
     log.info("reminder_scan: scheduled recurring reminder %s at %s", rid, run_at.isoformat())
     return rid
 
@@ -267,7 +268,7 @@ async def _serialised(db, rid: str):
                 locked = False
                 log.critical("reminder_scan: scheduling reminder %s WITHOUT the advisory lock (UNLOCKED_SHIM_FOR_TESTS is on); "
                              "this must never happen in the running service", rid)
-        pending = stack.enter_context(rem.defer_registration())
+        pending = stack.enter_context(rem.defer_registration(guard_reminder=locked))
         stack.enter_context(rem.on_connection(db))
         if locked:
             async with db.transaction():
@@ -334,6 +335,13 @@ async def schedule_due_reminder(db, row, *, now_utc: datetime | None = None) -> 
         return await _schedule_due_reminder_locked(conn, row, now_utc=now_utc)
 
 
+def _for_update(db) -> str:
+    """`` FOR UPDATE`` on PostgreSQL (the asyncpg compat connection), nothing on the sqlite test double: the reminder row stays
+    locked to the end of the locked transaction, so a concurrent forget / delete / edit WAITS for our commit instead of landing
+    between our read and our insert (the same seam ``connected_accounts`` uses)."""
+    return " FOR UPDATE" if type(db).__name__ == "AsyncpgCompat" else ""
+
+
 async def _current_row(db, stale, now_utc: datetime, *, snoozed: bool = False) -> dict | None:
     """Re-read the reminder INSIDE the lock, on the held connection, and return it as the ONLY source of what is written next.
 
@@ -346,7 +354,7 @@ async def _current_row(db, stale, now_utc: datetime, *, snoozed: bool = False) -
     async with db.execute(
         "SELECT id, user_id, title, due_date, due_time, snoozed_until, recurring_pattern FROM reminders "
         "WHERE id = ? AND user_id = ? AND is_active = 1 AND acknowledged = 0 AND deleted = 0 "
-        + ("" if snoozed else "AND (snoozed_until IS NULL OR snoozed_until <= ?)"),
+        + ("" if snoozed else "AND (snoozed_until IS NULL OR snoozed_until <= ?)") + _for_update(db),
         (stale["id"], stale["user_id"]) + (() if snoozed else (now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),)),
     ) as cur:
         fresh = await cur.fetchone()
@@ -364,7 +372,7 @@ async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = N
     proactive_scheduled row already exists for this reminder, so it never
     double-schedules. Returns the reminder id if scheduled, else None.
     """
-    from proactive.triggers.reminders import schedule_reminder  # deferred
+    from proactive.triggers.reminders import NOT_SCHEDULED, schedule_reminder  # deferred
 
     now_utc = now_utc or datetime.now(timezone.utc)
     rid = row["id"]
@@ -454,26 +462,31 @@ async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = N
             log.debug("reminder_scan: reminder %s is past-due (%s), skipping", rid, run_at)
             return None
 
-    await schedule_reminder(
+    if await schedule_reminder(
         user_id=row["user_id"],
         message=row["title"],
         send_at=run_at,
         item_id=rid,
-    )
+    ) == NOT_SCHEDULED:
+        return None                              # the reminder went while we were scheduling: nothing was written
     # ids only — the title is private content and must not enter the app log.
     log.info("reminder_scan: scheduled reminder %s at %s", rid, run_at.isoformat())
     return rid
 
 
-async def schedule_snoozed_reminder(db, reminder_id: str, user_id: str) -> str | None:
+async def schedule_snoozed_reminder(db, reminder_id: str, user_id: str, *, unlocked_row: dict | None = None) -> str | None:
     """Schedule the reminder's CURRENT snooze time (a future ``snoozed_until``), serialised and re-read inside the lock like
     ``schedule_due_reminder``: the owner, title and snooze time written are the ones in the row NOW, so a forget / delete / re-own /
-    un-snooze that landed while this waited writes nothing and registers no job. Returns the reminder id when scheduled, else None."""
-    from proactive.triggers.reminders import schedule_reminder  # deferred
+    un-snooze that landed while this waited writes nothing and registers no job. Returns the reminder id when scheduled, else None.
+    ``unlocked_row`` is used ONLY by the test-only unlocked shim (a handle with no ``transaction``, so nothing to re-read)."""
+    from proactive.triggers.reminders import NOT_SCHEDULED, cancel_reminder_jobs, schedule_reminder  # deferred
 
     async with _serialised(db, reminder_id) as conn:
         now_utc = datetime.now(timezone.utc)
-        row = await _current_row(conn, {"id": reminder_id, "user_id": user_id}, now_utc, snoozed=True)
+        if callable(getattr(conn, "transaction", None)):        # the real, locked path
+            row = await _current_row(conn, {"id": reminder_id, "user_id": user_id}, now_utc, snoozed=True)
+        else:                                                   # the test-only unlocked shim: no table to re-read, the caller's row
+            row = unlocked_row
         if row is None or not row["snoozed_until"]:
             return None
         try:
@@ -484,7 +497,12 @@ async def schedule_snoozed_reminder(db, reminder_id: str, user_id: str) -> str |
             return None
         if snooze_at <= now_utc:
             return None                       # a past snooze: reminder_scan re-picks it up
-        await schedule_reminder(user_id=row["user_id"], message=row["title"] or "Reminder", send_at=snooze_at, item_id=reminder_id)
+        # ONE unfired row and ONE job per reminder: a concurrent (or earlier) snooze's row and job are replaced, not added to.
+        # Inside the lock and on the held connection (``cancel_reminder_jobs`` borrows nothing else).
+        await cancel_reminder_jobs(reminder_id)
+        if await schedule_reminder(user_id=row["user_id"], message=row["title"] or "Reminder", send_at=snooze_at,
+                                   item_id=reminder_id) == NOT_SCHEDULED:
+            return None
         return reminder_id
 
 

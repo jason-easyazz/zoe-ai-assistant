@@ -72,6 +72,7 @@ class _Db:
         self.borrowed_in_txn = 0      # pooled connections taken while the locked transaction was open
         self.borrowed = 0             # ALL pooled connections taken (the post-commit step included)
         self.after_commit = None      # awaited once, right after a transaction commits: the gap before the job registration
+        self.before_insert = None     # called once, right before the proactive_scheduled insert: between the re-read and the write
 
     _txn = contextvars.ContextVar("txn_locks", default=None)
 
@@ -104,6 +105,9 @@ class _Db:
     def execute(self, sql, params=()):
         if "pg_advisory_xact_lock" in sql:
             return _LockCur(self, params[0])
+        if self.before_insert is not None and "INSERT INTO proactive_scheduled" in sql:
+            hook, self.before_insert = self.before_insert, None
+            hook()
         cur = self.conn.execute(sql.replace("NOW()", "CURRENT_TIMESTAMP"), list(params))
         return _Cur(cur.fetchall() if cur.description else [])
 
@@ -755,6 +759,98 @@ async def test_negative_control_a_snooze_that_trusts_its_stale_read_brings_the_f
                 "snoozed_until": _snoozed_at.strftime("%Y-%m-%dT%H:%M:%SZ")}
 
     _snoozed_at = _snoozed_reminder(world)
+    monkeypatch.setattr(rem, "_GUARD_REMINDER", _GuardOff())     # (the guarded insert would catch a stale read on its own)
     monkeypatch.setattr(scan, "_current_row", _stale)
     await _snooze_waiting(world, lambda: world.db.conn.execute("DELETE FROM reminders WHERE id = 'rem-snz'"))
     assert [r["message"] for r in world.db.conn.execute("SELECT message FROM proactive_scheduled").fetchall()] == ["check the oven"]
+
+
+# ── a forget that lands BETWEEN the in-lock re-read and the insert ────────────────────────────────────────────────────────
+class _GuardOff:                       # the guarded insert switched off: the old, unconditional insert
+    def get(self):
+        return False
+
+    def set(self, _v):
+        return None
+
+    def reset(self, _t):
+        return None
+
+
+def _forget_now(world, rid):
+    def hook():
+        world.db.conn.execute("DELETE FROM reminders WHERE id = ?", [rid])
+    return hook
+
+
+def _stored_text(world):
+    return [r["message"] for r in world.db.conn.execute("SELECT message FROM proactive_scheduled").fetchall()]
+
+
+@pytest.mark.asyncio
+async def test_a_forget_between_the_reread_and_the_insert_leaves_no_row_and_no_job(world):
+    rid, row = await _due_unscheduled(world)
+    row = dict(row)
+    _forget_jobs(world)
+    world.db.conn.execute("DELETE FROM proactive_scheduled WHERE item_id = ?", [rid])
+    world.db.before_insert = _forget_now(world, rid)
+    assert await scan.schedule_due_reminder(world.db, row) is None
+    assert world.jobs == {} and _stored_text(world) == []
+
+
+@pytest.mark.asyncio
+async def test_negative_control_an_unguarded_insert_restores_the_forgotten_text(world, monkeypatch):
+    monkeypatch.setattr(rem, "_GUARD_REMINDER", _GuardOff())
+    rid, row = await _due_unscheduled(world)
+    row = dict(row)
+    _forget_jobs(world)
+    world.db.conn.execute("DELETE FROM proactive_scheduled WHERE item_id = ?", [rid])
+    world.db.before_insert = _forget_now(world, rid)
+    await scan.schedule_due_reminder(world.db, row)
+    assert _stored_text(world) == ["check the oven"]             # the forgotten text, back in the table
+
+
+@pytest.mark.asyncio
+async def test_a_forget_between_the_reread_and_the_insert_of_a_snooze_leaves_no_row_and_no_job(world):
+    _snoozed_reminder(world)
+    world.db.before_insert = _forget_now(world, "rem-snz")
+    assert await scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a") is None
+    assert world.jobs == {} and _stored_text(world) == []
+
+
+# ── a snooze replaces what is scheduled: one row, one job ────────────────────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_two_snoozes_at_once_make_one_row_and_one_job(world):
+    _snoozed_reminder(world)
+    await asyncio.gather(scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a"),
+                         scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a"))
+    assert len(world.db.unfired("rem-snz")) == 1 and len(world.jobs) == 1
+    await world.due()
+    assert len(world.deliveries) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_second_snooze_to_a_new_time_replaces_the_first(world):
+    first = _snoozed_reminder(world, hours=2)
+    await scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a")
+    later = first + timedelta(hours=3)
+    world.db.conn.execute("UPDATE reminders SET snoozed_until = ? WHERE id = 'rem-snz'", [later.strftime("%Y-%m-%dT%H:%M:%SZ")])
+    world.db.conn.commit()
+    await scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a")
+    assert len(world.db.unfired("rem-snz")) == 1 and _only_job(world) == later
+    await world.due(first + timedelta(hours=1))
+    assert world.deliveries == []                       # the old time never fires
+    await world.due()
+    assert len(world.deliveries) == 1
+
+
+@pytest.mark.asyncio
+async def test_negative_control_without_the_replace_two_snoozes_book_two_jobs(world, monkeypatch):
+    async def _keep(_rid):
+        return 0
+
+    monkeypatch.setattr(rem, "cancel_reminder_jobs", _keep)
+    _snoozed_reminder(world)
+    await asyncio.gather(scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a"),
+                         scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a"))
+    assert len(world.db.unfired("rem-snz")) == 2 and len(world.jobs) == 2
