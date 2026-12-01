@@ -44,7 +44,7 @@ LOGGERS = ("routines_store", "routines_tier")
 #: left OUT of the record (the column, the INSERT's column and value, and the key of a returned routine) so every other column,
 #: statement and reply is still compared with main's, and is pinned on its own by ``test_routines_kernel_door.py``. Anything but
 #: exactly this column and exactly this INSERT shape is NOT masked, and the INSERT rewrite below fails loudly if the shape moves.
-ADDED_AFTER_MAIN = {"routines": ("given",)}
+ADDED_AFTER_MAIN = {"routines": ("given",), "routine_steps": ("by_adult",)}   # by_adult: 0083, main writes leave it 0
 _INSERT_NOW = ("INSERT INTO routines (id, user_id, created_by, name, anchor, window_start, window_end, days_rule, visibility, "
                "prompt_mode, enabled, deleted, created_at, updated_at, given) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)")
 _INSERT_MAIN = _INSERT_NOW.replace(", updated_at, given)", ", updated_at)").replace("?, ?, ?)", "?, ?)")

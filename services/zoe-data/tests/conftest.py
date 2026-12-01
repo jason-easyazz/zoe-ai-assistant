@@ -203,15 +203,32 @@ _HERE = os.path.dirname(os.path.realpath(__file__))
 _TEST_DIRS = tuple(os.path.join(os.path.realpath(p), "") for p in (_HERE, os.path.join(_HERE, "..", "..", "..", "tests")))
 
 
+_SVC_DIR = os.path.dirname(_HERE)
+#: The thin snapshot-taking wrappers a caller is looked THROUGH, as (file, function name): a name alone would let any service
+#: function that happens to be called ``member`` or ``stamps_now`` hide the service code that called it from the strict guard.
+_TRANSPARENT = frozenset(
+    {(os.path.join(_SVC_DIR, f"{mod}.py"), "stamps_now") for mod in (
+        "calendar_service", "journal_service", "list_service", "message_door", "note_service", "people_service",
+        "reminder_service", "routine_door", "memory_door")}
+    | {(os.path.join(_SVC_DIR, "memory_actor.py"), "member")}
+)
+
+
 def _no_test_is_the_entry() -> bool:
     """``kernel_door.STRICT_SCOPE`` for the suite: an erase-stamp snapshot taken with a door on and NO request scope open raises,
-    unless a test's own code is on the stack (the test itself plays the entry point: it called the service directly). Code the
-    service ran on its own (an app driven over ASGI, a thread, a job) has no test frame, so a missing scope there fails loudly."""
+    unless the snapshot is taken by the TEST'S OWN code: starting from the first frame above the snapshot takers (kernel_door's
+    own frames and the thin ``stamps_now`` / ``member`` wrappers listed in ``_TRANSPARENT``, matched by file AND name, are looked
+    through), every frame up to a ``test*`` function is in a test file (the test, or a lambda / closure / helper it defined and
+    called, plays the entry point). The moment a frame OUTSIDE the test files is met first (a service call, an app driven over
+    ASGI, a thread, a job) strict applies: that code must open a scope or sit behind the middleware, and a missing scope fails."""
     import sys
 
+    kd = getattr(sys.modules.get("kernel_door"), "__file__", None)
     f = sys._getframe(1)
-    while f is not None:
-        if f.f_code.co_filename.startswith(_TEST_DIRS):
+    while f is not None and (f.f_code.co_filename == kd or (f.f_code.co_filename, f.f_code.co_name) in _TRANSPARENT):
+        f = f.f_back
+    while f is not None and f.f_code.co_filename.startswith(_TEST_DIRS):
+        if f.f_code.co_name.startswith("test"):
             return False
         f = f.f_back
     return True
