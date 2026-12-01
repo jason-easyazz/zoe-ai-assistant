@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import contextlib
 import logging
 from pathlib import Path
 
@@ -328,11 +329,23 @@ async def test_a_scheduled_job_runs_in_its_own_scope_from_its_first_statement(ma
     assert count(None) == 1
 
 
+def _wrapper_depth(fn) -> int:
+    """How many ``functools.wraps`` layers sit over the original (``__wrapped__`` links)."""
+    depth = 0
+    while hasattr(fn, "__wrapped__"):
+        fn = fn.__wrapped__
+        depth += 1
+    return depth
+
+
 async def test_with_every_door_off_a_scheduled_job_sets_no_scope(marks, tmp_path):
     doors_off()
     assert await _run_registered(_plain_job_probe, tmp_path) == {"held_at_start": False, "done": True}
     assert kernel_door.job(_plain_job_probe) is not _plain_job_probe
-    assert kernel_door.job(kernel_door.job(_plain_job_probe)).__name__ == "_plain_job_probe"      # idempotent, name kept
+    once = kernel_door.job(_plain_job_probe)
+    twice = kernel_door.job(once)
+    assert twice is once and twice.__name__ == "_plain_job_probe"      # idempotent, name kept
+    assert _wrapper_depth(twice) == 1                                   # exactly ONE wrapper (functools.wraps keeps the name when stacked)
 
 
 def test_the_request_scope_is_the_outermost_middleware_main_adds():
@@ -343,3 +356,67 @@ def test_the_request_scope_is_the_outermost_middleware_main_adds():
     assert added[-1] == "app.add_middleware(RequestScopeMiddleware)" and len(added) == 4
     mw = (SVC / "middleware" / "request_scope.py").read_text("utf-8")
     assert "BaseHTTPMiddleware" not in mw.split('"""')[2]
+
+
+class _FakeJob:
+    def __init__(self, func):
+        self.func = func
+
+
+def _submit_through_executor(monkeypatch, func):
+    """Run ``func`` through the scheduler's executor hook (its ``submit_job``) with the base executor stubbed out; return the job
+    as it would be handed to APScheduler, plus how many request scopes were opened."""
+    from apscheduler.executors.asyncio import AsyncIOExecutor
+    from proactive import scheduler as sched_mod
+
+    opened = []
+    real_fresh = kernel_door.fresh_scope
+
+    @contextlib.contextmanager
+    def spy():
+        opened.append(1)
+        with real_fresh():
+            yield
+
+    monkeypatch.setattr(kernel_door, "fresh_scope", spy)
+    monkeypatch.setattr(AsyncIOExecutor, "submit_job", lambda self, job, run_times: None)
+    job = _FakeJob(func)
+    sched_mod._FreshScopeExecutor().submit_job(job, [])
+    return job, opened
+
+
+def test_with_every_door_off_the_job_is_called_directly_and_no_scope_is_made(marks, monkeypatch):
+    doors_off()
+    job, opened = _submit_through_executor(monkeypatch, _plain_job_probe)
+    assert job.func is _plain_job_probe                      # not wrapped at all
+    job.func()
+    assert opened == []                                      # no scope created
+    assert _JOB_SEEN["held_at_start"] is False
+
+
+def test_with_a_door_on_the_job_is_wrapped_and_makes_a_scope(marks, monkeypatch):
+    doors_on()
+    job, opened = _submit_through_executor(monkeypatch, _plain_job_probe)
+    assert job.func is not _plain_job_probe
+    job.func()
+    assert opened == [1]
+    assert _JOB_SEEN["held_at_start"] is True
+
+
+def _function_defined_in(filename: str, name: str):
+    """A function called ``name`` whose code object claims to live in ``filename``; it asks the suite's strict guard."""
+    ns: dict = {}
+    exec(compile(f"def {name}(guard):\n    return guard()\n", filename, "exec"), ns)
+    return ns[name]
+
+
+def test_the_strict_guard_looks_through_a_wrapper_by_file_and_name_not_by_name_alone():
+    guard = kernel_door.STRICT_SCOPE
+    # control: the real wrapper (right file, right name) is looked through; the test is the entry, so strict is OFF
+    assert guard is not None
+    real = _function_defined_in(str(SVC / "memory_actor.py"), "member")
+    assert real(guard) is False
+    # a service function elsewhere that merely shares a transparent NAME is NOT looked through: strict stays ON
+    for name in ("member", "stamps_now", "held_or_now", "note_actor", "rebind_actor"):
+        impostor = _function_defined_in(str(SVC / "some_other_service.py"), name)
+        assert impostor(guard) is True, name

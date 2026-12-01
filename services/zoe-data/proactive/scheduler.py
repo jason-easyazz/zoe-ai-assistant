@@ -21,6 +21,7 @@ from apscheduler.jobstores.base import ConflictingIdError, JobLookupError
 from apscheduler.jobstores.sqlalchemy import SQLAlchemyJobStore
 
 import kernel_door
+import os_shadow
 from database import DB_PATH
 
 log = logging.getLogger(__name__)
@@ -114,7 +115,9 @@ class _FreshScopeExecutor(AsyncIOExecutor):
     wrapper put on at registration."""
 
     def submit_job(self, job, run_times):
-        job.func = kernel_door.job(job.func)
+        # Checked on every run, not once: with every door off the job is called as it is (no wrapper, no scope, no context var).
+        if os_shadow.doors_on():
+            job.func = kernel_door.job(job.func)
         super().submit_job(job, run_times)
 
 
