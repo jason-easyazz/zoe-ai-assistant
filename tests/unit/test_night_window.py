@@ -2885,3 +2885,130 @@ def test_a_brain_that_never_gets_healthy_takes_the_loud_failure_path_with_speech
     assert w.outcome.startswith("failed: the restore did not complete")
     assert cfg.marker.exists(), "the marker stays so --restore-only can finish the job"
     assert not w.rec["restore"][nw.KOKORO]["ok"] and "brain" in w.rec["restore"][nw.KOKORO]["skipped"]
+
+
+# ── the restore's FAILURE paths: every unit's step is isolated, the status is always set, speech never starts beside a brain that is down (2026-12-01 review of #2782) ──
+
+class FaultyRestoreHost(FakeHost):
+    """Injects faults into the RESTORE's own commands only (the sleep's stops stay normal): ``faults`` maps (verb, unit) to "rc" (non-zero result) or "raise"."""
+    def __init__(self, *a, faults=None, **kw):
+        super().__init__(*a, **kw)
+        self.faults, self.restoring = dict(faults or {}), False
+
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if "--user" in argv and "stop" in argv and argv[-1] == nw.NIGHT_UNITS["llm"]:
+            self.restoring = True
+        if self.restoring and argv[:2] == ["systemctl", "--user"] and len(argv) == 4:
+            how = self.faults.get((argv[2], argv[3]))
+            if how == "raise":
+                raise OSError(f"injected: {argv[2]} {argv[3]}")
+            if how == "rc":
+                self.cmds.append((list(argv), mutating))
+                return nw.bk.Result(1, "injected")
+        return super().run(argv, timeout, mutating, env)
+
+
+def _started(host, unit):
+    return any(f"--user start {unit}" in c or f"--user restart {unit}" in c for c in host.joined())
+
+
+def _assert_failed_restore_is_honest(w, host, cfg, *, named):
+    assert w.restore_ok is False and w.restore_status.startswith("NOT HEALTHY"), w.restore_status
+    assert all(u in w.restore_status for u in named), (named, w.restore_status)
+    assert "everything back and healthy" not in w.restore_status
+    assert not any("--user start kokoro-tts" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):]), "speech never started beside a brain that is down"
+    assert _started(host, nw.ROUTER) and _started(host, nw.ZOE_DATA), "the router sidecar and zoe-data are still woken"
+    assert cfg.marker.exists() and (cfg.report_dir / "ALARM").exists()
+
+
+def test_a_partial_sleep_abort_speech_stopped_brain_never_stopped_brain_down_does_not_start_speech(tmp_path):
+    w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
+    w.stopped, w.opened = [nw.KOKORO, nw.ROUTER, nw.ZOE_DATA], True            # the abort came after the speech stop and before the brain stop: the brain is NOT in the list
+    w.write_marker()
+    assert w.restore() is False
+    assert _started(host, nw.BRAIN), "the brain was restored first, whatever the list says"
+    _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
+
+
+def test_a_restore_only_with_marker_drift_speech_listed_brain_down_does_not_start_speech(tmp_path):
+    w, host, cfg = make(tmp_path, argv=["--restore-only"], unhealthy=(nw.BRAIN,))
+    cfg.night_dir.mkdir(parents=True, exist_ok=True)
+    host.files[str(cfg.marker)] = json.dumps({"pid": 1, "run_id": "x", "stopped": [nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]})
+    assert w.load_marker() and w.restore() is False
+    assert _started(host, nw.BRAIN)
+    _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
+
+
+def test_marker_drift_with_a_healthy_brain_starts_speech_without_touching_the_brain(tmp_path):
+    w, host, cfg = make(tmp_path, argv=["--restore-only"], active={u: u == nw.BRAIN for u in nw.STOP_ORDER})
+    cfg.night_dir.mkdir(parents=True, exist_ok=True)
+    host.files[str(cfg.marker)] = json.dumps({"pid": 1, "run_id": "x", "stopped": [nw.KOKORO, nw.ZOE_DATA]})
+    assert w.load_marker() and w.restore() is True
+    assert not _started(host, nw.BRAIN) and _started(host, nw.KOKORO) and w.restore_status == "everything back and healthy"
+
+
+@pytest.mark.parametrize("how", ["rc", "raise"])
+def test_a_speech_stop_that_fails_twice_or_raises_is_retried_recorded_and_the_brain_is_still_tried(tmp_path, how):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, faults={("stop", nw.KOKORO): how}, unhealthy=(nw.BRAIN,))
+    w.run()
+    stops = [c for c in host.joined()[host.idx("--user stop zoe-night-12b"):] if "--user stop kokoro-tts" in c]
+    if how == "rc":
+        assert len(stops) == 2, "one retry after a non-zero stop"
+    else:
+        assert sum("raised OSError" in e["msg"] for e in w.rec["events"]) == 2, "a stop that raises is a failed try, retried once"
+    assert _started(host, nw.BRAIN), "the brain is tried even though speech could not be stopped"
+    assert w.rec["restore"]["speech_stop"]["ok"] is False
+    assert "could not be stopped" in w.restore_status
+    assert "FAILED" in w.rec["restore"][nw.KOKORO]["skipped"]
+    _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
+
+
+def test_a_speech_stop_that_fails_while_the_brain_comes_back_is_recorded_but_not_fatal(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, faults={("stop", nw.KOKORO): "rc"})
+    assert w.run() == nw.EXIT_OK
+    assert w.rec["restore"]["speech_stop"]["ok"] is False and _started(host, nw.KOKORO)
+
+
+def test_a_brain_start_that_raises_does_not_abandon_the_restore(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, faults={("start", nw.BRAIN): "raise", ("restart", nw.BRAIN): "raise"})
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert "error" in w.rec["restore"][nw.BRAIN]
+    _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
+
+
+def test_a_unit_step_that_raises_never_skips_the_later_units_and_the_status_is_always_set(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, faults={("start", nw.ROUTER): "raise", ("restart", nw.ROUTER): "raise"})
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert _started(host, nw.ZOE_DATA) and nw.ROUTER in w.restore_status and w.restore_status.startswith("NOT HEALTHY")
+    assert w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.KOKORO]["ok"]
+
+
+def test_a_transient_stop_that_raises_does_not_abandon_the_restore(tmp_path):
+    w, host, cfg = make(tmp_path)
+    real = w.stop_transient
+    w.stop_transient = lambda key: (_ for _ in ()).throw(OSError("injected")) if key == "clone4" else real(key)
+    assert w.run() == nw.EXIT_OK
+    assert w.restore_status == "everything back and healthy" and _started(host, nw.ZOE_DATA)
+
+
+def test_restore_status_is_set_even_when_the_failure_report_itself_raises(tmp_path):
+    w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
+    calls = []
+    real = w.alarm
+    w.alarm = lambda failed: (calls.append(list(failed)), (_ for _ in ()).throw(OSError("injected")) if len(calls) == 1 else real(failed))[1]
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert w.restore_status.startswith("NOT HEALTHY") and w.restore_ok is False and len(calls) == 2
+
+
+def test_restore_status_is_set_when_the_restore_loop_itself_blows_up(tmp_path):
+    w, host, cfg = make(tmp_path)
+    real, n = w.event, [0]
+
+    def flaky(msg, *a, **k):
+        n[0] += 1
+        if n[0] == 1:
+            raise RuntimeError("injected: the very first event of the restore")
+        return real(msg, *a, **k)
+    w.event = flaky
+    assert w.restore() is False
+    assert w.restore_status.startswith("NOT HEALTHY") and w.restore_ok is False
