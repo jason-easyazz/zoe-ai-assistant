@@ -57,7 +57,10 @@ def door(monkeypatch):
     monkeypatch.setitem(os_shadow.AREAS, "toys", TOY)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.close()
@@ -212,7 +215,8 @@ def test_an_areas_callers_copy_nothing_while_only_other_areas_are_on(monkeypatch
         monkeypatch.setenv(name.flag, "off")
     monkeypatch.setenv(_FLAG[area], "kernel")
     monkeypatch.setattr(os_shadow, "stamp_snapshot", lambda: {"member-ova": 3})
-    assert _AREA_STAMPS[area]() == {"member-ova": 3}
+    with kernel_door.request_scope():                          # the test plays the request (strict scope): the caller runs inside it
+        assert _AREA_STAMPS[area]() == {"member-ova": 3}
 
 
 def test_a_snapshot_shared_by_two_doors_is_taken_when_either_is_on_and_no_caller_asks_for_every_area(monkeypatch):

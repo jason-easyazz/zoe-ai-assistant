@@ -59,7 +59,10 @@ def door(monkeypatch):
     os_shadow.start_doors()                 # as main's lifespan does at start-up: a told change never starts the worker
     user_erase_gate.reset()
     token, done = kernel_door._ACTOR.set(None), lookup_door._DONE.set(None)
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     kernel_door._ACTOR.reset(token)
     lookup_door._DONE.reset(done)
     os_shadow._reset_for_tests()
@@ -356,12 +359,14 @@ def _outbound(root: Path) -> tuple:
 
     counts, where, sent = collections.Counter(), collections.defaultdict(list), collections.defaultdict(list)
     requests, opened = collections.defaultdict(list), collections.defaultdict(set)
-    binders: set = set()
     for f in sorted(root.rglob("*.py")):
         rel = f.relative_to(root).as_posix()
         if rel.startswith("tests/"):
             continue
         tree = ast.parse(f.read_text("utf-8"))
+        # node ids of THIS file's client openings only: an id is unique only while its tree is alive, so a set kept across files
+        # could match a later file's request against a freed node's reused id and silently drop that request
+        binders: set = set()
         names: dict = {}
         for n in ast.walk(tree):
             if isinstance(n, ast.Import):
@@ -1331,6 +1336,40 @@ async def test_a_chat_research_turn_for_a_refused_caller_gets_an_honest_package_
                                              user_id=STRANGER, session_id="s-1")
     assert pkg["web_lookup"]["status"] == "refused" and pkg["web_lookup"]["detail"] == "unknown_person"
     assert pkg["web_lookup"]["message"] == lookup_door.LookupRefused.fallback and pkg["web_lookup"]["result_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_refused_research_turn_requests_no_screenshot_even_when_the_reply_cites_a_source(door, grown, monkeypatch):
+    """The browser is another way out of the box: after a ``LookupRefused`` the package must ask for NO screenshot, and the
+    weak spot is a reply that CITES a source of its own (``package.sources[0]`` is set, so only the ``refused`` early return
+    stands between the turn and a capture of that page). A recording stub stands in for ``_capture_research_screenshot``; the
+    same turn for a member the roster names DOES request one (so the stub is proven reachable and the cited source is real).
+    Control run: with the ``if refused: return pkg`` early return dropped from ``_build_research_package`` the stranger's
+    turn records one capture and the first assertion fails."""
+    import research_evidence
+    from routers import chat
+
+    captured: list = []
+
+    async def record_shot(**kw):
+        captured.append(kw.get("candidate_source"))
+        return "", ""
+
+    reply = "Boots cost twelve dollars, see https://example.invalid/womble-boots for the listing."
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", _never)
+    monkeypatch.setattr(chat, "package_needs_web_fallback", lambda pkg: True)
+    monkeypatch.setattr(chat, "_capture_research_screenshot", record_shot)
+    kernel_door.note_actor(STRANGER)
+    pkg = await chat._build_research_package(query="womble boots price", response_text=reply, backend="zoeAgent",
+                                             user_id=STRANGER, session_id="s-1")
+    assert pkg["web_lookup"]["status"] == "refused" and pkg["web_lookup"]["detail"] == "unknown_person"
+    assert pkg["sources"] and "example.invalid" in pkg["sources"][0]            # a cited source WAS there to photograph
+    assert captured == []                                                       # ... and nothing was requested
+    monkeypatch.setattr(chat, "fetch_web_fallback", lambda q: research_evidence.WebFallbackOutcome(research_evidence.WEB_LOOKUP_NO_RESULTS, "none"))
+    kernel_door.note_actor(ANN)
+    await chat._build_research_package(query="womble boots price", response_text=reply, backend="zoeAgent",
+                                       user_id=ANN, session_id="s-1")
+    assert len(captured) == 1 and "example.invalid" in captured[0]
 
 
 @pytest.mark.asyncio

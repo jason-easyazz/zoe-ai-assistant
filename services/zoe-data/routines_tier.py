@@ -30,13 +30,16 @@ SAFETY. ``medical_safety.detect`` runs before anything is claimed: when it fires
 red flag, an emergency-number question, a glucose reading) the tier returns None, the step is left alone, and the floor answers on
 the brain lane exactly as today. The child safety floor, where it exists, is consulted the same way. A ``medicine`` line is ticked by
 voice only for a VERIFIED speaker (``speaker_verified is True``) or on chat (the member's own signed-in session); otherwise Zoe says
-so and points to the panel, and nothing is ticked. A dry run (``allow_writes=False``, the replay harness) takes nothing. Zoe never
+so and points to the panel, and nothing is ticked. RECOGNISED ONLY (owner 2026-11-30): the same holds for EVERY line - an
+unverified voice hears answers ("what's next", "what's left", "start my ... routine") but ticks, skips, snoozes, undoes and adds a
+one-off nothing (``recognised_only`` on the store's said entry points; an unverified one-off steps aside). A dry run (``allow_writes=False``, the replay harness) takes nothing. Zoe never
 speaks first: every reply here answers words the person just said.
 """
 from __future__ import annotations
 
 import logging
 import re
+import sys
 from datetime import date, timedelta
 from typing import Any, Optional
 
@@ -66,6 +69,8 @@ _BARE = (
     ("stop", _rx(r"(?:stop|that(?:'|’)?s enough|that(?:'|’)?s all|stop the routine)")),
     ("undo", _rx(r"(?:no,? i haven(?:'|’)?t|no,? i have not|no,? i didn(?:'|’)?t|untick that|untick it|undo that)")),
 )
+#: a reply that says the routine is finished (``_summary`` with nothing left): the panel card then says "All done"
+_FINISHED = re.compile(r"^(?:Ticked\. |Skipped\. )?That(?:'|’)s .+ done\.$")
 _NEXT = _rx(r"(?:what(?:'|’)?s|what is|whats) (?:next|left)(?: on my (?:list|routine))?|next|next one|next step")
 _LEFT = re.compile(r"\bleft\b", re.I)
 _START = _rx(r"(?:start|begin|do|let(?:'|’)?s do) my (?P<name>[a-z][a-z ]{1,30}?) routine")
@@ -313,7 +318,7 @@ async def _which_line(session_id: str, member: str) -> Optional[str]:
 async def _bare(kind: str, session_id: str, member: str, verified: bool) -> Optional[str]:
     if kind == "undo":
         try:
-            out = await rs.undo_said(session_id, member, verified=verified)
+            out = await rs.undo_said(session_id, member, verified=verified, recognised_only=True)
         except rs.StoreError as exc:
             return None if exc.code == "nothing_to_undo" else MEDICINE_UNVERIFIED if exc.code == "unverified" else None
         text = out.get("text")                             # re-read and shielded by note_named; None = not named, not said
@@ -325,7 +330,7 @@ async def _bare(kind: str, session_id: str, member: str, verified: bool) -> Opti
         rs.close_walk(session_id)
         return "OK."
     try:
-        out = await rs.act_said(session_id, member, kind, verified=verified)
+        out = await rs.act_said(session_id, member, kind, verified=verified, recognised_only=True)
     except rs.StoreError as exc:
         if exc.code == "unverified":
             text = await rs.note_named(session_id, member, ds_id)     # re-named by THIS reply, or not at all
@@ -380,6 +385,13 @@ async def _start(parts: dict, session_id: str, member: str) -> Optional[str]:
     if day is None:
         return None
     todo = _open(day["steps"])
+    if not todo and (any(s["state"] == "paused" for s in day["steps"])
+                     or (not day["steps"] and await rs.paused_on(member, hits[0]["id"]))):
+        # Paused for today (a sick day, a holiday), never "done": a day copied before the pause shows it in its own lines
+        # (``paused``; no extra read); an EMPTY copy is asked once. Main's "all done" path is unchanged (review thread: a paused
+        # routine read as done, with an "All done" card; landing review: a day copied before the pause still walked its steps).
+        raw = await _said_name(member, hits[0])
+        return f"{'Your ' + _spoken_name(raw) if raw else 'That routine'} is paused today."
     if not todo:
         return await _summary(member, day)
     text = await rs.note_named(session_id, member, todo[0]["id"])
@@ -457,6 +469,7 @@ async def _one_off(parts: dict, member: str, *, channel: str, write: bool) -> Op
     return f"Added to {_day_label(day, today)} {_spoken_name(r['name'])}: {saved[0]['text']}."
 
 
+@rs.entry   # the erase-gate snapshot is taken first (it joins the turn's when called from one)
 async def answer(kind: str, parts: dict, session_id: str, member: str, *, verified: bool, channel: str) -> Optional[str]:
     if kind in ("done", "skip", "snooze", "stop", "undo"):
         return await _bare(kind, session_id, member, verified)
@@ -466,6 +479,8 @@ async def answer(kind: str, parts: dict, session_id: str, member: str, *, verifi
         return await _start(parts, session_id, member)
     if kind == "leaving":
         return await _leaving(session_id, member)
+    if not verified:
+        return None          # owner 2026-11-30, recognised only: an unverified voice adds no one-off (today's reminder path answers)
     return await _one_off(parts, member, channel=channel, write=True)
 
 
@@ -481,6 +496,63 @@ async def _would(kind: str, parts: dict, session_id: str, member: str) -> bool:
     return any(rs.in_window(r) for r in mine)
 
 
+def _named_guest(ch: str) -> Optional[str]:
+    """The named guest this VOICE turn was matched to (``named_guests.current``, bound by the voice route), as a carer ref."""
+    if ch != "voice":
+        return None
+    try:
+        import named_guests
+
+        g = named_guests.current()
+    except Exception:  # noqa: BLE001
+        return None
+    return rs.guest_ref(g.person_id) if g is not None and getattr(g, "person_id", None) else None
+
+
+async def _managing(text: str, user_id: str, session_id: str, ch: str, m: str, extra_ctx: Optional[dict]):
+    """Setting up, changing or pausing a routine (``routines_dialogue``): ``False`` = not this turn (the module does not WANT it:
+    no dialogue open and no starting shape, decided in memory, so every other turn is answered exactly as before), else the
+    tier's answer (a ``DispatchResult`` or None). The floor, the member and the last-word shield apply as for every reply."""
+    import routines_dialogue as rd
+
+    if not rd.wants(text, session_id):
+        return False
+    rs.close_walk(session_id)                              # a managing turn is not an answer to a step Zoe named
+    _LISTED.pop(session_id or "", None)
+    if _floor_owns(text, session_id, user_id):
+        rd.close(session_id)
+        logger.info("ROUTINE_TIER stepped_aside=floor kind=manage")
+        return None
+    member = _member(user_id, ch, extra_ctx)
+    guest = _named_guest(ch) if member is None else None    # a recognised named guest: only a carer's tick, under a grant
+    if member is None and guest is None:
+        rd.close(session_id)
+        return None
+    if m == "shadow":
+        logger.info("ROUTINE_TIER shadow would=manage channel=%s", ch)
+        return None
+    verified = ch == "chat" or (extra_ctx or {}).get("speaker_verified") is True
+    if ((rd.carer_shape(text) is not None or rd.ask_shape(text) is not None) and rd._open(session_id) is None) \
+            or rd.carer_pending(session_id, member or guest):
+        reply = await rd.carer_answer(text, member or guest, verified=verified if member else True, session_id=session_id)
+    elif member is None:
+        return None
+    else:
+        reply = await rd.answer(text, session_id, member, verified=verified)
+    who = member or guest
+    if reply and await rs.names_forgotten({who}, reply):
+        rd.close(session_id)                               # the last word: a forgotten name is never said
+        reply = None
+    if not reply:
+        return None
+    if (session_id or "") in _SEEN:
+        _SEEN[session_id or ""] = True                     # this tier answered the turn: the dialogue it holds stays current
+    import expert_dispatch as _xd
+
+    logger.info("ROUTINE_TIER claimed=manage channel=%s verified=%d", ch, int(verified))
+    return _xd.DispatchResult(domain="routines", reply=reply, intent="routine_manage", tier=TIER)
+
+
 #: session -> did THIS tier see the session's latest turn? (session ids only). A turn answered by a tier ABOVE this one never reaches
 #: ``tier``, so ``turn_begins`` (called by ``fast_tiers`` at the start of every turn, flags on) closes the walk when the previous turn
 #: was not ours: a step stays tickable only by the very next turn after Zoe named it.
@@ -493,12 +565,16 @@ def turn_begins(session_id: str) -> None:
     if _SEEN.get(sid) is False:
         rs.close_walk(sid)                                 # another tier answered the last turn: what Zoe named is no longer current
         _LISTED.pop(sid, None)
+        rd = sys.modules.get("routines_dialogue")          # loaded only if a dialogue ever ran (no import, no cycle)
+        if rd is not None:
+            rd.close(sid)                                  # ... nor is what Zoe asked: a later "yes" never answers an older question
     _SEEN.pop(sid, None)
     _SEEN[sid] = False
     while len(_SEEN) > _MAX_SEEN:
         _SEEN.pop(next(iter(_SEEN)), None)
 
 
+@rs.entry   # the erase-gate snapshot is taken first: no lookup in this turn can be outrun by a forget
 async def tier(text: str, user_id: str, session_id: str = "", *, channel: Optional[str] = None,
                extra_ctx: Optional[dict[str, Any]] = None, allow_writes: bool = True):
     """The fast-tier hook: a ``DispatchResult`` or None. Off = None before any work. NEVER raises."""
@@ -509,6 +585,9 @@ async def tier(text: str, user_id: str, session_id: str = "", *, channel: Option
         ch = (channel or "").strip().lower()
         if ch not in ("voice", "chat") or not allow_writes:
             return None
+        managed = await _managing(text, user_id, session_id, ch, m, extra_ctx)    # the managing dialogue (routines_dialogue)
+        if managed is not False:
+            return managed
         sh = shape(text)
         if sh is None or sh[0] != "done":
             listed = _LISTED.get(session_id or "")
@@ -551,6 +630,12 @@ async def tier(text: str, user_id: str, session_id: str = "", *, channel: Option
                                                            # unidentified or stepped-aside turn leaves it False, so the walk closes
         if not reply:
             return None
+        if ch == "voice" and (extra_ctx or {}).get("panel_id"):
+            import routines_card                           # the panel card: pushed only because Zoe is speaking about the routine
+
+            now = rs.walk_entry(session_id)
+            await routines_card.after_turn(str((extra_ctx or {})["panel_id"]), session_id, member, verified=verified,
+                                           named=now is not None and now is not before, finished=bool(_FINISHED.match(reply)))
         import expert_dispatch as _xd
 
         logger.info("ROUTINE_TIER claimed=%s channel=%s verified=%d", kind, ch, int(verified))

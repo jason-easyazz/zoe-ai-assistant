@@ -682,7 +682,13 @@ def test_a_contact_made_by_an_upload_is_asked_as_the_member_and_done_only_once_i
     monkeypatch.setenv("ZOE_OS_PEOPLE", "kernel")
     monkeypatch.setattr(os_shadow, "ask_door", ask_door)
     monkeypatch.setattr(os_shadow, "report_door", lambda area, ask, outcome, stamps=None: told.append((ask, outcome)))
-    assert run(cs.import_vcf(db, A, vcard(full_name="Womble Finch")))["created"] == 1
+    import kernel_door
+
+    async def upload(text):             # the test plays the upload request (strict scope): the import runs inside its scope
+        with kernel_door.request_scope():
+            return await cs.import_vcf(db, A, text)
+
+    assert run(upload(vcard(full_name="Womble Finch")))["created"] == 1
     made = db.q("SELECT id FROM people WHERE name = 'Womble Finch'")[0][0]
     assert asks == [("people", "contact.create", A, A, made)] and told == [(1, "done")]
 
@@ -691,7 +697,7 @@ def test_a_contact_made_by_an_upload_is_asked_as_the_member_and_done_only_once_i
 
     monkeypatch.setattr(cs, "_link", breaks)
     with pytest.raises(RuntimeError):
-        run(cs.import_vcf(db, A, vcard(full_name="Quib Wren")))
+        run(upload(vcard(full_name="Quib Wren")))
     assert told == [(1, "done"), (2, "failed")]
     for rel, fn in (("contacts_store.py", "resolve_review"), ("contacts_store.py", "import_card"), ("transcript_check.py", "_answer_who")):
         body = next(n for n in ast.walk(ast.parse((SVC / rel).read_text("utf-8")))

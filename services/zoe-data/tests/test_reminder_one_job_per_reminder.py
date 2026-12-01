@@ -459,17 +459,13 @@ def pool(world, monkeypatch):
     """db_pool's pool + wrapper doubles: ``acquire()`` lends the (one) sqlite handle and counts the loans."""
     loans = {"n": 0}
 
-    class _Acquire:
-        async def __aenter__(self):
+    class _Pool:                                         # db_pool's bounded borrow awaits ``acquire()`` and calls ``release``
+        async def acquire(self):
             loans["n"] += 1
             return "conn"
 
-        async def __aexit__(self, *_a):
-            return False
-
-    class _Pool:
-        def acquire(self):
-            return _Acquire()
+        async def release(self, _conn):
+            return None
 
     monkeypatch.setattr("db_pool.get_pool", lambda: _Pool())
     monkeypatch.setattr("db_pool.AsyncpgCompat", lambda _conn: world.db)
@@ -506,6 +502,35 @@ async def test_negative_control_the_old_unlocked_fallback_double_books_that_race
     monkeypatch.setattr(scan, "_serialised", _silent_no_lock)
     rid = await _accept_suggestion_racing_a_scan(world)
     assert len(world.jobs) == 2 and len(world.db.unfired(rid)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_full_pool_fails_the_locked_borrow_with_pool_exhausted_instead_of_waiting(world, monkeypatch):
+    """The locked section's borrow is db_pool's bounded one: with every connection out it raises PoolExhaustedError within the
+    acquire timeout. An unbounded ``pool.acquire()`` here would hang this test (the control: it then fails on the outer timeout)."""
+    import db_pool
+
+    class _FullPool:
+        async def acquire(self):
+            await asyncio.Event().wait()                 # never: every connection is out
+
+        async def release(self, _conn):
+            return None
+
+        def get_size(self):
+            return 1
+
+        def get_idle_size(self):
+            return 0
+
+    monkeypatch.setattr("db_pool.get_pool", lambda: _FullPool())
+    monkeypatch.setenv("ZOE_DB_ACQUIRE_TIMEOUT_S", "0.05")
+    rid = await _create(world)
+    _forget_jobs(world)
+    row = world.db.conn.execute("SELECT * FROM reminders WHERE id = ?", [rid]).fetchone()
+    with pytest.raises(db_pool.PoolExhaustedError):
+        await asyncio.wait_for(scan.schedule_due_reminder(_BriefHandle(world.db), row), timeout=3)
+    assert world.jobs == {}
 
 
 @pytest.mark.asyncio

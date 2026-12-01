@@ -45,7 +45,10 @@ OPS: dict[str, dict[str, tuple[tuple[type, ...], bool]]] = {
     "forget": {"subject": ((str,), True), "actor": ((str,), True), "seqs": ((list,), False),
                "entity": ((str,), False), "topic": ((str,), False),
                # the caller's erase stamp [boot, generation] for the subject, read when it sent this forget (``spine.erase_stamp``)
-               "stamp": ((list,), False)},
+               "stamp": ((list,), False),
+               # only the door records of one area (``spine.forget(area=...)``, ``Door.records``); an older kernel refuses it as
+               # an unknown argument and the caller then forgets the whole person
+               "area": ((str,), False)},
     "grant": {"person": ((str,), True), "skill": ((str,), True), "reads": ((dict,), False),
               "acts": ((list,), False), "guardian": (_OPT_STR, False)},
     "revoke": {"person": ((str,), True), "skill": ((str,), True)},
