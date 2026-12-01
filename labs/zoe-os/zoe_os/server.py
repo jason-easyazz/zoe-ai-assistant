@@ -242,8 +242,9 @@ class KernelServer:
     def _op_forget(self, conn: _Conn, a: dict) -> dict:
         self._person_op(conn, "forget")
         r = self.kernel.spine.forget(a["subject"], actor=a["actor"], seqs=a.get("seqs"),
-                                     entity=a.get("entity"), topic=a.get("topic"), stamp=a.get("stamp"))
-        return {"count": r.count, "upto": r.upto}
+                                     entity=a.get("entity"), topic=a.get("topic"), stamp=a.get("stamp"), area=a.get("area"))
+        # an AREA forget says what it erased (``person`` when the person had records beyond the door); no other forget's reply changes
+        return {"count": r.count, "upto": r.upto, **({"scope": r.scope} if a.get("area") is not None else {})}
 
     def _op_grant(self, conn: _Conn, a: dict) -> dict:
         self._person_op(conn, "grant")

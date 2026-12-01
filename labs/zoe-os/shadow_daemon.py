@@ -298,7 +298,10 @@ class ShadowServer(KernelServer):
         # the Keeper erases the driver rows (in memory) NOW, before the reply: left to the next pump tick, an act in between would
         # snapshot a forgotten row into its receipt (refused as forgotten arguments) and the rows would outlive a confirmed forget
         self.kernel.pump()
-        if a.get("seqs") is None and a.get("entity") is None and a.get("topic") is None:
+        # whole-person cleanup only for a forget that WAS whole: an area forget is one only when the spine escalated it (its
+        # reply's ``scope``), never because the request named no seqs, entity or topic
+        if a.get("seqs") is None and a.get("entity") is None and a.get("topic") is None and \
+                (a.get("area") is None or out.get("scope") == "person"):
             self.forgot(a["subject"])
         return out
 

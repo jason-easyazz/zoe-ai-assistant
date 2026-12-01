@@ -174,11 +174,12 @@ def test_the_client_constants_and_ops_agree_with_the_kernels_wire_module():
     assert os_shadow.WIRE_VERSION == wire.VERSION
     assert os_shadow.MAX_REPLY <= wire.MAX_REPLY
     sent = {"publish": {"kind", "subject", "payload"}, "act": {"action", "on_behalf_of", "args", "caused_by"},
-            "forget": {"subject", "actor", "entity", "topic", "stamp"}}
+            "forget": {"subject", "actor", "entity", "topic", "stamp", "area"}}
     for op, names in sent.items():
         assert op in wire.OPS and names <= set(wire.OPS[op]), op
         assert wire.check_args(op, {k: v for k, v in {"kind": "utterance", "subject": "s", "payload": {}, "action": "a", "on_behalf_of": "p",
-                                                      "args": {}, "caused_by": [1], "actor": "p", "stamp": os_shadow.erase_stamp("p")}.items()
+                                                      "args": {}, "caused_by": [1], "actor": "p", "stamp": os_shadow.erase_stamp("p"),
+                                                      "area": "memory"}.items()
                                          if k in wire.OPS[op]}) == ""
 
 

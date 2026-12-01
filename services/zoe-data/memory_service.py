@@ -4699,7 +4699,7 @@ class MemoryService:
         physical residue even when the rows already went, and raise if physical cleanup fails. Returns counts only."""
         memory_actor.check(acting)
         if _memory_door.on(acting):
-            # a member's forget with the door on: made first, told afterwards (the one row it names, when it names one). Only here
+            # a member's forget with the door on: made first, told afterwards (naming no row: ``memory_door.tell_after``). Only here
             # is ``ids`` copied: off, or for an automatic writer, it is read once below exactly as before the door existed.
             ids = list(ids)
             _memory_door.tell_after(acting, owner=user_id, row=ids[0] if len(ids) == 1 else None)
@@ -4718,8 +4718,9 @@ class MemoryService:
         # which must never be taken under the memory lock, and the member erase that triggered the undo clears the member's
         # whole registry itself (delete_user -> memory_value_registry.forget_user, fail closed).
         if reach_shadow:
-            # The Zoe OS shadow's record of this member (os_shadow.forget_for_erase): the turn behind these rows may have made shadowed
-            # list adds / reminders / alarms, and the kernel cannot target one turn, so the member's whole shadow record goes. FAIL
+            # The Zoe OS kernel's record of this member (os_shadow.forget_for_erase): the kernel cannot target one row or turn, so all
+            # of the member's MEMORY-area door records go (with a door on and the watch-only shadow off), else, as before, the
+            # member's whole record (the shadow's list adds / reminders / alarms may hold the turn's words). FAIL
             # CLOSED, flag on or off (a no-op only with no shadow state at all), OUTSIDE the memory lock like the registry step.
             # ``reach_shadow=False`` only for a system undo of rows the night itself just wrote (never shadowed): see the pin.
             try:

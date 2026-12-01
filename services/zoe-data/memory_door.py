@@ -7,7 +7,9 @@ The memory rows have one writer, ``memory_service.MemoryService``, and every mut
     written and ``MemoryRefused`` is raised. A kernel that is down, old or slow is ``not_checked``: the change proceeds.
   * forget (an erase, a rejected or archived row, a whole-member erase)  is MADE FIRST and the kernel is TOLD AFTERWARDS. It is
     never asked, never delayed, and nothing here stands in front of an erase. The existing fail-closed forget step
-    (``os_shadow.forget_for_erase`` / ``forget_user`` / the parked plan) is a different thing and is untouched.
+    (``os_shadow.forget_for_erase`` / ``forget_user`` / the parked plan) is a different thing and is untouched. The told
+    forget names NO row (the row id is a hash of what was forgotten), and it is told ONCE per request for the same actor and
+    owner (a "forget that" rejects a row and its twin, then erases them: one forget, one record).
 
 AUTOMATIC writers are neither asked nor told. With the flag off nothing here runs past one flag read.
 
@@ -16,6 +18,7 @@ id, household or private, and the erase stamps. NEVER memory text, a name, an ex
 """
 from __future__ import annotations
 
+import collections
 import contextvars
 import functools
 import re
@@ -30,6 +33,10 @@ REMEMBER, CORRECT, APPROVE, FORGET = "memory.remember", "memory.correct", "memor
 _ID = re.compile(r"[A-Za-z0-9._:@_-]{1,80}\Z")          # what the kernel accepts as an id; anything else is not sent
 #: per call of a mutating method: what was asked (to report) and what is to be told once the call has ended well
 _CALL: contextvars.ContextVar = contextvars.ContextVar("zoe_memory_door_call", default=None)
+#: id(the request's erase-stamp snapshot) -> (that snapshot, the (actor, owner, panel) already told a forget in that request).
+#: The snapshot is held so its id is not reused while it is remembered; bounded, oldest first out.
+_TOLD: "collections.OrderedDict" = collections.OrderedDict()
+TOLD_MAX = 256
 
 
 class MemoryRefused(kernel_door.Refused):
@@ -120,7 +127,24 @@ def tell_after(acting: Any, *, owner: Any, household: bool = False, row: Any = N
         return
     call = _CALL.get()
     if call is not None:
-        call.append((FORGET, *_ids(acting, row, owner, household)))
+        call.append((FORGET, *_ids(acting, None, owner, household)))      # never the row: its id is a hash of what is forgotten
+
+
+def _first_told(person: str, ids: dict) -> bool:
+    """Is this the request's first told forget by ``person`` of ``ids["owner"]``'s memory? (No request snapshot: always.)"""
+    snap = ids.get("stamps_at")
+    if not isinstance(snap, dict):
+        return True
+    held = _TOLD.get(id(snap))
+    if held is None or held[0] is not snap:
+        held = _TOLD[id(snap)] = (snap, set())
+        while len(_TOLD) > TOLD_MAX:
+            _TOLD.popitem(last=False)
+    key = (person, ids.get("owner"), ids.get("panel"))
+    if key in held[1]:
+        return False
+    held[1].add(key)
+    return True
 
 
 def _close(call: list, ok: bool) -> None:
@@ -129,7 +153,8 @@ def _close(call: list, ok: bool) -> None:
             kernel_door.wrote(item, "done" if ok else "failed")
         elif ok:
             verb, person, ids = item
-            os_shadow.record_door(AREA, verb, person, **ids)
+            if _first_told(person, ids):
+                os_shadow.record_door(AREA, verb, person, **ids)
 
 
 def _made(out: Any) -> bool:
