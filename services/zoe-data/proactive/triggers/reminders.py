@@ -53,12 +53,17 @@ _GUARD_REMINDER: contextvars.ContextVar = contextvars.ContextVar("reminder_inser
 NOT_SCHEDULED = ""
 
 
+class _Pending(list):
+    """The deferred registrations of one locked schedule; ``failed`` is set when a post-commit registration did not take."""
+    failed = False
+
+
 @contextlib.contextmanager
 def defer_registration(guard_reminder: bool = False):
     """Inside this block ``schedule_reminder`` inserts its row but does NOT register the scheduler job; it yields the list of
     pending registrations (zero-argument coroutine functions). The caller awaits them AFTER its transaction commits, and drops
     them if it rolls back: a job never runs ahead of its row, and a rolled-back row leaves no job."""
-    pending: list = []
+    pending = _Pending()
     token = _DEFERRED.set(pending)
     guard_token = _GUARD_REMINDER.set(guard_reminder)
     try:
@@ -323,7 +328,9 @@ async def schedule_reminder(
             if not await _row_still_scheduled(row_id):
                 log.info("schedule_reminder: row %s was cancelled before its job was registered; no job", row_id)
                 return
-            await _register_job_for(row_id, job_id, send_at, user_id, message, send_str, item_id)
+            # The row is COMMITTED (it may be all that is left of the reminder: an earlier row and job were replaced in that same
+            # transaction): a registration failure here never deletes it. It stays unfired, and the scan / startup reconcile re-arm it.
+            return await _register_job_for(row_id, job_id, send_at, user_id, message, send_str, item_id, post_commit=True)
 
         pending.append(_after_commit)
         return row_id
@@ -364,9 +371,17 @@ async def _row_still_scheduled(row_id: str) -> bool:
 
 
 async def _register_job_for(row_id: str, job_id: str, send_at: datetime, user_id: str, message: str, send_str: str,
-                            item_id: str = "") -> None:
-    # If registration fails the row would otherwise linger as a "scheduled" reminder that can never fire,
-    # so compensate by deleting the orphan row before re-raising.
+                            item_id: str = "", *, post_commit: bool = False) -> bool:
+    """Register the scheduler job of a row that exists. True when it took.
+
+    ``post_commit`` (the deferred registration of a locked reminder schedule): the row is committed and is the reminder's only
+    scheduled row, so a failure must NEVER delete it (that would lose the reminder, the earlier row and job having been replaced in
+    the same transaction): it stays unfired, the failure is logged (ids only), and the scan re-arms it (``_rearm_missing_jobs``;
+    startup reconcile as well). Returns False then; does not raise.
+
+    Every other caller (an insert then a register outside any lock: the brain's and the proactive route's one-shots, the quiet-hours
+    deferral of a non-reminder) is TOLD of the failure by the raise, so it deletes the orphan row it just made: nothing would ever
+    re-arm it before a restart, and a send its caller was told failed must not fire later."""
     try:
         await run_blocking(
             register_job,
@@ -376,6 +391,9 @@ async def _register_job_for(row_id: str, job_id: str, send_at: datetime, user_id
             kwargs={"pending_id": row_id},      # ids only: no reminder text in the job store
         )
     except Exception:
+        if post_commit:
+            log.exception("schedule_reminder: job registration failed for committed row %s; it stays unfired for the re-arm", row_id)
+            return False
         log.exception(
             "schedule_reminder: job registration failed for %s; removing orphan row", row_id
         )
@@ -391,6 +409,7 @@ async def _register_job_for(row_id: str, job_id: str, send_at: datetime, user_id
     # The job row id AND the reminder id it is for: the scan/create caller logs the reminder id on its own line, so the two
     # lines of one scheduling can be matched (two ids in one second once read as a double schedule).
     log.info("Scheduled reminder %s for user %s at %s (reminder %s)", row_id, user_id, send_str, item_id or "-")
+    return True
 
 
 async def cancel_reminder(scheduled_id: str) -> bool:

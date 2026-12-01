@@ -634,6 +634,7 @@ async def snooze_reminder_record(db, actor: Mapping[str, object], reminder_id: s
     # reported to the caller as a failure (below), never as a snooze that happened. The generation bump commits WITH the replacement,
     # so an old job already claimed by the scheduler still finds a newer generation and voids itself (``_reminder_job_superseded``).
     from proactive.triggers.reminder_scan import schedule_snoozed_reminder
+    report: dict = {}
     try:
         async with _reported(asked):          # told ``done`` only after the transaction committed, ``failed`` if it did not
             with _jobs_on(db):
@@ -644,13 +645,17 @@ async def snooze_reminder_record(db, actor: Mapping[str, object], reminder_id: s
                            lambda conn: _create_notification(conn, user_id=user_id, notif_type="reminder_snoozed", title="Reminder Snoozed",
                                                              message=f"Reminder snoozed for {minutes} minutes",
                                                              data={"reminder_id": reminder_id, "snoozed_until": snoozed_until})],
-                    unlocked_row={"user_id": owner_id, "title": title, "snoozed_until": snoozed_until})
+                    report=report, unlocked_row={"user_id": owner_id, "title": title, "snoozed_until": snoozed_until})
     except (kernel_door.Refused, HTTPException):
         raise
     except Exception as exc:
         logger.exception("reminder snooze failed for %s; nothing was changed", reminder_id)
         raise HTTPException(status_code=503, detail="Couldn't snooze that reminder; it is unchanged.") from exc
     reminder = await _reread(db, reminder_id)
+    if report.get("scheduling_pending") and isinstance(reminder, dict):
+        # COMMITTED, only the job is late (its registration failed after the commit; the row stays and the scan re-arms it): the
+        # snooze happened, so this is a success that says so, never the "unchanged" failure.
+        reminder = {**reminder, "scheduling_pending": True}
     await broadcaster.broadcast("reminders", "reminder_snoozed", reminder, user_id=user_id)
     return reminder
 

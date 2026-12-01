@@ -280,7 +280,8 @@ async def _serialised(db, rid: str):
         # the deferred registrations (their "row still there?" re-check, an orphan-row cleanup) run on IT through ``on_connection``,
         # never on a second pooled one.
         for register in pending:
-            await register()
+            if await register() is False:            # a committed row whose job did not register: it stays for the re-arm
+                pending.failed = True
 
 
 async def _rearm_missing_jobs(db, rid: str) -> None:
@@ -492,7 +493,8 @@ def _snooze_time(row, send_at, from_snooze: bool, now_utc: datetime):
 
 
 async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: datetime | None = None, *, from_snooze: bool = False,
-                               replace: bool = False, write=None, unlocked_row: dict | None = None) -> str | None:
+                               replace: bool = False, write=None, report: dict | None = None,
+                               unlocked_row: dict | None = None) -> str | None:
     """THE locked way to schedule a job for a row of ``reminders`` at an explicit time: serialised per reminder on ONE connection
     (``_serialised``), the reminder re-read INSIDE the lock, so the title, owner and (``from_snooze``) snooze time written are the
     ones in the row NOW. A reminder that is gone, re-owned or no longer live writes nothing and registers no job; the insert itself is
@@ -503,10 +505,14 @@ async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: date
     (the snooze's own UPDATE, its schedule-generation bump and its notification), so the re-read sees it and a failed schedule rolls
     it ALL back: the reminder is left exactly as it was and a job that was kept is still current. ``unlocked_row`` serves ONLY the
     test-only unlocked shim (a handle with no ``transaction``: nothing to re-read; its ``write`` is committed at once).
+    ``report``: a dict that gets ``scheduling_pending = True`` when the schedule COMMITTED but its job did not register (the row stays
+    unfired and the scan re-arms it): the caller's change happened, only the job is late.
     Returns the reminder id when scheduled, else None."""
+    from proactive.triggers import reminders as _rem
     from proactive.triggers.reminders import NOT_SCHEDULED, replace_unfired_rows, schedule_reminder  # deferred
 
     async with _serialised(db, reminder_id) as conn:
+        pending_registrations = _rem._DEFERRED.get()
         now_utc = datetime.now(timezone.utc)
         locked = callable(getattr(conn, "transaction", None))
         if write:
@@ -533,13 +539,17 @@ async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: date
         if await schedule_reminder(user_id=row["user_id"], message=row["title"] or "Reminder", send_at=send_at,
                                    item_id=reminder_id) == NOT_SCHEDULED:
             return None
-        return reminder_id
+    if report is not None and pending_registrations is not None and pending_registrations.failed:
+        report["scheduling_pending"] = True
+    return reminder_id
 
 
-async def schedule_snoozed_reminder(db, reminder_id: str, user_id: str, *, write=None, unlocked_row: dict | None = None) -> str | None:
+async def schedule_snoozed_reminder(db, reminder_id: str, user_id: str, *, write=None, report: dict | None = None,
+                                    unlocked_row: dict | None = None) -> str | None:
     """The reminder's CURRENT snooze time, replacing whatever was scheduled (see ``schedule_reminder_at``). ``write``: the snooze's own
     writes, made in the same locked transaction (see there)."""
-    return await schedule_reminder_at(db, reminder_id, user_id, from_snooze=True, replace=True, write=write, unlocked_row=unlocked_row)
+    return await schedule_reminder_at(db, reminder_id, user_id, from_snooze=True, replace=True, write=write, report=report,
+                                 unlocked_row=unlocked_row)
 
 
 class ReminderScanTrigger(ProactiveTrigger):
@@ -581,6 +591,21 @@ class ReminderScanTrigger(ProactiveTrigger):
                     scheduled_count += 1
             except Exception as exc:
                 log.warning("reminder_scan: failed to schedule %s: %s", row["id"], exc)
+
+        # A committed row whose job never registered (the registration failed after the commit) is re-armed for a reminder that is
+        # NOT in the list above too: a future SNOOZE is skipped by that query until it ends, and its row would otherwise wait for the
+        # next restart's reconcile. ``_rearm_missing_jobs`` is best-effort and leaves a row whose job exists alone.
+        try:
+            seen = {row["id"] for row in reminders}
+            async with db.execute(
+                "SELECT DISTINCT item_id FROM proactive_scheduled WHERE fired = 0 AND item_id != '' AND send_at > ?", (now_iso,),
+            ) as cur:
+                waiting = [r["item_id"] for r in await cur.fetchall()]
+            for item in waiting:
+                if item not in seen:
+                    await _rearm_missing_jobs(db, item)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("reminder_scan: waiting-row re-arm skipped (%s)", type(exc).__name__)
 
         if scheduled_count:
             log.info("reminder_scan: scheduled %d reminder(s) this cycle", scheduled_count)

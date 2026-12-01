@@ -141,6 +141,7 @@ class _World:
         self.jobs: dict[str, dict] = {}     # the scheduler: job id -> {run_at, kwargs}
         self.registrations = 0              # register_job calls (a re-arm of a job that exists would raise this)
         self.deliveries: list[str] = []     # fire_notification calls = what a panel would speak
+        self.delivered: list[tuple] = []    # ... and WHO it was for and WHAT it said (read from the claimed row at fire time)
 
     @property
     def gap_hook(self):                     # awaited once, between the commit and the job registration
@@ -191,6 +192,7 @@ def world(monkeypatch):
 
     async def _fire(**kw):
         w.deliveries.append(kw["pending_id"])
+        w.delivered.append((kw["user_id"], kw["message"]))
         db.conn.execute("UPDATE proactive_scheduled SET fired = 1 WHERE id = ?", [kw["pending_id"]])
         db.conn.commit()
 
@@ -541,7 +543,8 @@ async def test_a_job_holds_ids_only_never_the_reminder_text(world):
     assert len(world.jobs) == 1 and _no_text(world)
     assert list(next(iter(world.jobs.values()))["kwargs"]) == ["pending_id"]
     await world.due()
-    assert len(world.deliveries) == 1                  # the text and the member are read from the row at fire time
+    assert len(world.deliveries) == 1
+    assert world.delivered == [("user-a", "check the oven")]      # the member and the text come from the claimed ROW (the job held only its id)
 
 
 @pytest.mark.asyncio
@@ -858,7 +861,7 @@ async def test_negative_control_without_the_replace_two_snoozes_book_two_jobs(wo
 
 
 # ── the REAL snooze action (reminder_service.snooze_reminder_record), not only the scan helpers ─────────────────────────────
-async def _direct_snooze_schedule(_db, reminder_id, user_id, *, write=None, unlocked_row=None):
+async def _direct_snooze_schedule(_db, reminder_id, user_id, *, write=None, report=None, unlocked_row=None):
     """The old shape: the snooze's writes committed, then ``schedule_reminder`` called straight from the title read before any lock."""
     for step in write or ():
         await (step(_db) if callable(step) else _db.execute(*step))
@@ -1088,3 +1091,51 @@ async def test_a_snooze_into_the_past_removes_the_old_row_and_job(world):
     await _snoozed_once(world)
     await svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", -10)
     assert world.jobs == {} and world.db.unfired("rem-snz") == []
+
+
+# ── the job-store registration fails AFTER the commit: the committed row stays and the scan re-arms it ───────────────────────
+def _registration_fails(monkeypatch):
+    def _down(**_k):
+        raise RuntimeError("job store unavailable")
+
+    monkeypatch.setattr(rem, "register_job", _down)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_snooze_leaves_the_kept_job_delivering(world):
+    from fastapi import HTTPException
+
+    await _snoozed_once(world)
+    _fail_the_insert(world)
+    with pytest.raises(HTTPException):
+        await svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 45)
+    await world.due()                                          # the job that was kept fires...
+    assert world.delivered == [("user-a", "check the oven")]   # ...and DELIVERS (it is not superseded by a bump that was rolled back)
+
+
+@pytest.mark.asyncio
+async def test_a_registration_failure_after_the_snoozes_commit_is_a_success_and_the_scan_rearms_it(world, monkeypatch):
+    await _snoozed_once(world)
+    _registration_fails(monkeypatch)
+    result = await svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 45)           # the snooze HAPPENED: success, not "unchanged"
+    assert result["id"] == "rem-snz" and result["scheduling_pending"] is True
+    assert len(world.db.unfired("rem-snz")) == 1 and world.jobs == {}                    # the replacement row stays; no job yet
+    assert _state(world)[0] == result["snoozed_until"]
+    monkeypatch.setattr(rem, "register_job", world.register)
+    await _scan(world)                                                                   # the real scan pass re-arms it
+    assert len(world.jobs) == 1 and len(world.db.unfired("rem-snz")) == 1
+    await world.due()
+    assert world.delivered == [("user-a", "check the oven")]                             # once, with the current title
+
+
+@pytest.mark.asyncio
+async def test_a_registration_failure_after_the_due_schedules_commit_leaves_the_row_and_the_scan_rearms_it(world, monkeypatch):
+    rid, row = await _due_unscheduled(world)
+    _registration_fails(monkeypatch)
+    assert await scan.schedule_due_reminder(world.db, row) == rid
+    assert len(world.db.unfired(rid)) == 1 and world.jobs == {}
+    monkeypatch.setattr(rem, "register_job", world.register)
+    await _scan(world)
+    assert len(world.jobs) == 1 and len(world.db.unfired(rid)) == 1
+    await world.due()
+    assert world.delivered == [("user-a", "check the oven")]

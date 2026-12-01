@@ -182,7 +182,7 @@ def _wire(log):
     _set(trig, "cancel_reminder_jobs", rec("cancel_jobs"))
     _set(trig, "cancel_reminder", rec("cancel_job"))
     _set(trig, "schedule_reminder", rec("schedule"))
-    async def _snoozed(_db, reminder_id, user_id, *, write=None, unlocked_row=None):
+    async def _snoozed(_db, reminder_id, user_id, *, write=None, report=None, unlocked_row=None):
         """The snooze door's locked schedule, at the seam main had: ONE ``schedule_reminder`` call from the row's own fields (the lock
         and the in-lock re-read are proved in ``test_reminder_one_job_per_reminder.py``; this record is about what is scheduled)."""
         import datetime as _dt
