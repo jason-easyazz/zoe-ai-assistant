@@ -118,6 +118,30 @@ const ok200 = () => Promise.resolve({ routines: [ROUTINE], people: [ME, KID] });
   ok(t.says.length === 1 && /Now say/.test(t.says[0]), 'then the voice cue');
   ok(!t.made.some((e) => e.tagName === 'INPUT' || e.tagName === 'TEXTAREA'), 'no text input anywhere');
 
+  // 3c. a creation answered after the screen was left (or opened again) prompts nothing and throws nothing (review thread).
+  // Control run: RTN_SRC with act's generation check dropped throws reading data.people.
+  t = boot(ok200);
+  let answer;
+  t.opts.apiJson = (m, u, b) => { t.calls.push([m, u, b]); return new Promise((r) => { answer = r; }); };
+  t.ctx.ZoeRoutinesSpace.mount(t.host, t.opts);
+  await flush();
+  t.btn('New routine')[0].click();
+  t.btn('Kit')[0].click(); t.btn('Bedtime')[0].click(); t.btn('Weekends')[0].click();
+  t.btn('Create')[0].click();
+  t.ctx.ZoeRoutinesSpace.unmount();
+  answer({ id: 'r-2', name: 'Bedtime', for: 'member-k', household: false });
+  await flush(); await flush();
+  ok(t.says.length === 0, 'no voice cue after the screen was left');
+  t.ctx.ZoeRoutinesSpace.mount(t.host, t.opts);
+  await flush();
+  t.btn('New routine')[0].click();
+  t.btn('Kit')[0].click(); t.btn('Bedtime')[0].click(); t.btn('Weekends')[0].click();
+  t.btn('Create')[0].click();
+  t.ctx.ZoeRoutinesSpace.mount(t.host, t.opts);                       // opened again before the answer came
+  answer({ id: 'r-2', name: 'Bedtime', for: 'member-k', household: false });
+  await flush(); await flush();
+  ok(t.says.length === 0, 'and none on the screen opened again');
+
   // 4. unmount empties the host and drops a late answer
   let late;
   t = boot(() => new Promise((r) => { late = r; }));
@@ -141,6 +165,10 @@ const ok200 = () => Promise.resolve({ routines: [ROUTINE], people: [ME, KID] });
   ok(!/<script src="\/js\/touch-routines-space\.js/.test(homeHtml), 'no static script tag: fetched only when routines are on');
   ok(!/\{id:'routines'/.test(homeHtml), 'no launcher tile until routines are on');
   ok(/if\(d\.routines===true\)routinesOn\(\);/.test(homeHtml), 'the one switch: the panel config the kiosk already loads');
+  // The tile is added only once the screen's module has loaded (review thread: a tap while loading opened a blank screen).
+  // Control run: the tile added straight from routinesOn() again fails this.
+  ok(/if\(u\.indexOf\('touch-routines-space\.js'\)>=0\)sc\.onload=routinesTile;/.test(homeHtml) && !/routinesTile\(\);/.test(homeHtml)
+    && !/function routinesOn\(\)\{[^}]*lgrid/.test(homeHtml), 'the tile after the module loads, and only then');
   // The screen's host is a bounded, scrollable area above the dock (review thread: controls fell off-screen). Control run: with
   // the .rtnf rule removed from home.html this fails.
   ok(/\.rtnf\{position:absolute;[^}]*bottom:116px;[^}]*overflow-y:auto/.test(homeHtml), 'a bounded scroll area above the dock');

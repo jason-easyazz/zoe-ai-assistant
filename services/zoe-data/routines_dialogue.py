@@ -503,7 +503,21 @@ async def _display(uid: str) -> str:
     return (str(rows[0][0] or "").strip() if rows else "") or "them"
 
 
+#: a step said with one of these around it is EXCLUDED, never chosen ("everything except his walk", "not feed the cat")
+_NEGATED = re.compile(r"\b(?:not|no|never|except|excepting|but|without|apart|besides|other than|instead of)\b|n(?:'|’)?t\b",
+                      re.IGNORECASE)
+
+
+def _negated(said: str, line_text: str) -> bool:
+    """Is there a negation or exclusion in ``said`` OUTSIDE the line's own words? (A step named "no phone at dinner" is still
+    that step; "not feed the cat" is not "feed the cat".)"""
+    return bool(_NEGATED.search(said.lower().replace(line_text.lower(), " ")))
+
+
 def _matches(obj: str, lines: list) -> list:
+    """The open lines ``obj`` names. A line said with a negation or an exclusion outside its own words is never one of them
+    (landing review of e8207b20: "everything except his walk" ticked the walk; "not feed the cat" ticked the cat)."""
+    lines = [x for x in lines if not _negated(_clean(obj), x["text"])]
     o = re.sub(r"^(?:his|her|their|the|my) ", "", _clean(obj).lower()).strip()
     if _clean(obj).lower() in _GENERIC_MED or o in _GENERIC_MED:
         # Only ever a medicine line: "she's taken it" never ticks some other line the speaker did not name. No medicine line is

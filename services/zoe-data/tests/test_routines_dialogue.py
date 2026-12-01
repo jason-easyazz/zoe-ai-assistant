@@ -376,3 +376,19 @@ def test_a_pending_change_to_a_forgotten_childs_routine_ends_with_the_forget(on)
     run(rs.forget_user(RILEY))
     assert rd._open("s1") is None
     assert say("yes") is None
+
+
+def test_a_step_said_with_a_negation_or_an_exclusion_is_never_ticked(on, carers):
+    """Landing review of e8207b20. Control run: with the ``_negated`` filter dropped from ``_matches`` the walk is ticked by
+    "everything except his walk" and "not feed the cat" ticks the cat."""
+    assert say("Sam has done everything except his walk") is None
+    assert _state(on, "walk") == ("pending", None)
+    run(rs.create_routine(SAM, "Evening", "dinner", steps=[("feed the dog", "check"), ("feed the cat", "check")]))
+    assert say("tick feed for Sam") == "Which one: feed the dog or feed the cat?"
+    assert say("not feed the cat") is None
+    assert on.q("SELECT text, state FROM routine_day_steps WHERE text LIKE 'feed%' ORDER BY text") == \
+        [("feed the cat", "pending"), ("feed the dog", "pending")]
+    # a step whose own words hold a "no" is still that step
+    assert [x["text"] for x in rd._matches("no phone at dinner", [{"text": "no phone at dinner", "kind": "check"}])] == \
+        ["no phone at dinner"]
+    assert rd._matches("everything but the walk", [{"text": "walk", "kind": "check"}]) == []

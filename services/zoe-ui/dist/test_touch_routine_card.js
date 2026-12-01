@@ -124,6 +124,15 @@ const ok = (c, m) => { assert.ok(c, m); passed += 1; };
   t.fire('zoe:voice-session', { panel_id: P, state: 'renewed', member_id: 'member-a', display_name: 'A' });
   ok(!t.card(), 'the session changing member removes it');
 
+  // 2b. a refusal answered with HTTP 200 and ok:false (another session ticked it first) keeps the step and shows the reason,
+  // never a silent close (review threads). Control run: RT_SRC with the ok:false branch dropped removes the card.
+  t = boot(() => ({ status: 200, json: { ok: false, said: 'That one\'s already sorted.', step: null, end: '', card_token: '' } }));
+  t.fire('zoe:voice-card', frame());
+  t.buttons()[0].click();
+  await flush(); await flush();
+  ok(!!t.card() && /Brush teeth/.test(t.card().textContent) && /already sorted/.test(t.card().textContent), 'kept, with the reason');
+  ok(!/All done/.test(t.card().textContent), 'a refusal is never All done');
+
   // 4. home.html loads the module ONLY when the panel config says routines are on (flag off = main: no fetch, no code); no streak /
   // score words anywhere in it. Control run: the static <script> tag back fails the first check.
   ok(!/<script src="\/js\/touch-routine-card\.js/.test(homeHtml), 'no static script tag');
