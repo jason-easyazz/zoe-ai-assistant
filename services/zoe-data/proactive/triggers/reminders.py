@@ -338,12 +338,13 @@ async def schedule_reminder(
     return row_id
 
 
-async def replace_unfired_rows(item_id: str) -> None:
-    """Inside a locked schedule: delete this reminder's unfired rows IN THE TRANSACTION and cancel their scheduler jobs only AFTER
+async def replace_unfired_rows(item_id: str, owner: str) -> None:
+    """Inside a locked schedule: delete this member's unfired rows of the reminder IN THE TRANSACTION and cancel their scheduler jobs only AFTER
     it has committed (the deferred list). A failed insert then rolls the deletes back and the ORIGINAL job is still there; a job is
     never removed ahead of the row that replaces it. A job left behind by a failed cancel is id-only and its claim finds no row."""
     async with _get_compat_db() as db:
-        async with db.execute("SELECT id, apscheduler_job_id FROM proactive_scheduled WHERE item_id = ? AND fired = 0", (item_id,)) as cur:
+        async with db.execute("SELECT id, apscheduler_job_id FROM proactive_scheduled WHERE item_id = ? AND fired = 0 AND user_id = ?",
+                              (item_id, owner)) as cur:
             old = await cur.fetchall()
         for r in old:
             await db.execute("DELETE FROM proactive_scheduled WHERE id = ?", (r["id"],))

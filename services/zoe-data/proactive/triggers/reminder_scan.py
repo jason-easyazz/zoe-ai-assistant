@@ -284,7 +284,7 @@ async def _serialised(db, rid: str):
                 pending.failed = True
 
 
-async def _rearm_missing_jobs(db, rid: str, *, owner: str | None = None) -> None:
+async def _rearm_missing_jobs(db, rid: str, owner: str) -> None:
     """Best-effort heal: every UNFIRED, unclaimed (or stuck-claimed) scheduled row of this reminder whose scheduler job is missing
     gets its job back (``engine._ensure_reminder_job``, the startup reconcile's own step). Without this a crash between the commit
     and the job registration left a row that every later scan skipped for existing: the reminder was lost. A row whose job exists is
@@ -300,8 +300,8 @@ async def _rearm_missing_jobs(db, rid: str, *, owner: str | None = None) -> None
         async with db.execute(
             "SELECT id, user_id, message, item_id, send_at, apscheduler_job_id, fired, attempts FROM proactive_scheduled "
             "WHERE item_id = ? AND fired = 0 AND (claimed_at IS NULL OR claimed_at < ?)"
-            + (" AND user_id = ?" if owner else ""),            # ``owner``: only the rows of that member (an id that collides under another owner is not ours)
-            (rid, cutoff) + ((owner,) if owner else ()),
+            " AND user_id = ?",                                  # only the rows of ``owner`` (an id that collides under another member is not theirs)
+            (rid, cutoff, owner),
         ) as cur:
             rows = await cur.fetchall()
         for r in rows:
@@ -380,12 +380,13 @@ async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = N
     rid = row["id"]
 
     # Skip if an unfired job already exists for this reminder.
+    owner = row["user_id"]                           # the re-read row's owner (the caller's row in the unlocked test shim)
     async with db.execute(
-        "SELECT 1 FROM proactive_scheduled WHERE item_id = ? AND fired = 0",
-        (rid,),
+        "SELECT 1 FROM proactive_scheduled WHERE item_id = ? AND fired = 0 AND user_id = ?",
+        (rid, owner),
     ) as cur:
         if await cur.fetchone() is not None:
-            await _rearm_missing_jobs(db, rid)       # an unfired row whose job is gone (a crash after commit) is re-armed
+            await _rearm_missing_jobs(db, rid, owner)    # an unfired row whose job is gone (a crash after commit) is re-armed
             return None
 
     due_time = row["due_time"]
@@ -533,10 +534,10 @@ async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: date
             # Nothing to schedule (the reminder is gone / re-owned / done, or the snooze is not in the future): a replacing caller
             # still removes the old row and job (inside this transaction; the job after it commits), or they would linger.
             if replace and locked:
-                await replace_unfired_rows(reminder_id)
+                await replace_unfired_rows(reminder_id, user_id)       # only THIS member's rows (the reminder may have been re-owned)
             return None
         if replace and locked:                  # (the unlocked shim has no table to replace in)
-            await replace_unfired_rows(reminder_id)
+            await replace_unfired_rows(reminder_id, row["user_id"])
         if await schedule_reminder(user_id=row["user_id"], message=row["title"] or "Reminder", send_at=send_at,
                                    item_id=reminder_id) == NOT_SCHEDULED:
             return None
@@ -551,6 +552,61 @@ async def schedule_snoozed_reminder(db, reminder_id: str, user_id: str, *, write
     writes, made in the same locked transaction (see there)."""
     return await schedule_reminder_at(db, reminder_id, user_id, from_snooze=True, replace=True, write=write, report=report,
                                  unlocked_row=unlocked_row)
+
+
+# The recovery pass pages through the unfired reminder-backed rows by KEY (``ps.id``), a page at a time, and carries its place across
+# passes in memory (wrapping to the start once the table is exhausted), so no row can starve behind a prefix of healthy ones.
+_REARM_PAGE = 50          # rows per query
+_REARM_BUDGET = 200       # rows examined per pass: at most 4 page queries + 200 ``job_exists`` lookups, however large the table
+_REARM_AFTER = ""         # the last key examined; "" = start from the beginning
+
+
+async def _rearm_waiting_rows(db, now_utc: datetime, seen: set) -> None:
+    """A committed row whose job never registered (the registration failed after the commit) is re-armed for a reminder that the main
+    scan query does not list: a future SNOOZE is skipped by it until it ends, and a snoozed reminder with no due date or time is skipped
+    for good, so its row would otherwise wait for the next restart's reconcile. ONLY rows of a live reminder of the SAME owner: the
+    table also holds the quiet-hours deferrals of non-reminders (issue ids, "board", digest ids), which are not this pass's to re-arm.
+    Same claim condition as the startup reconcile (unclaimed, or the claim is stuck), so a row mid-delivery or fired is never armed a
+    second time. A row whose send_at has PASSED is armed too (``_ensure_reminder_job`` with ``catch_up=False`` runs a past ``send_at``
+    at once): it fires late, once, instead of never.
+
+    EVERY such row is checked, never just a prefix: keyset pages (``ps.id > last ORDER BY ps.id``), a per-pass budget of
+    ``_REARM_BUDGET`` rows, and a cursor kept across passes that wraps to the start when the table is exhausted. A table at or under the
+    budget (any real household: a few dozen unfired reminders) is covered whole in ONE pass; a bigger one in ``ceil(rows / budget)``
+    passes. Worst case per pass: ``_REARM_BUDGET / _REARM_PAGE`` indexed queries (the join is the reminders primary key, the filter
+    rides ``idx_proactive_scheduled_user``) and ``_REARM_BUDGET`` ``job_exists`` lookups, each off the event loop (``run_blocking``).
+    Never raises."""
+    global _REARM_AFTER
+    try:
+        from proactive.scheduler import job_exists, run_blocking
+        from proactive.triggers.reminders import _STUCK_CLAIM_SECONDS
+
+        stuck = (now_utc - timedelta(seconds=_STUCK_CLAIM_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        after, examined, exhausted, armed = _REARM_AFTER, 0, False, set()
+        while examined < _REARM_BUDGET:
+            async with db.execute(
+                "SELECT ps.id AS id, ps.item_id AS item_id, ps.user_id AS user_id, ps.apscheduler_job_id AS job_id "
+                "FROM proactive_scheduled ps JOIN reminders r ON r.id = ps.item_id AND r.user_id = ps.user_id "
+                "WHERE ps.fired = 0 AND ps.item_id != '' AND (ps.claimed_at IS NULL OR ps.claimed_at < ?) "
+                "AND r.is_active = 1 AND r.acknowledged = 0 AND r.deleted = 0 AND ps.id > ? ORDER BY ps.id LIMIT ?",
+                (stuck, after, _REARM_PAGE),
+            ) as cur:
+                page = await cur.fetchall()
+            for r in page:
+                examined += 1
+                after = r["id"]
+                key = (r["item_id"], r["user_id"])
+                if r["item_id"] in seen or key in armed:
+                    continue
+                if not await run_blocking(job_exists, r["job_id"] or f"reminder-{r['id']}"):
+                    armed.add(key)
+                    await _rearm_missing_jobs(db, r["item_id"], r["user_id"])
+            if len(page) < _REARM_PAGE:
+                exhausted = True
+                break
+        _REARM_AFTER = "" if exhausted else after
+    except Exception as exc:  # noqa: BLE001
+        log.debug("reminder_scan: waiting-row re-arm skipped (%s)", type(exc).__name__)
 
 
 class ReminderScanTrigger(ProactiveTrigger):
@@ -593,29 +649,7 @@ class ReminderScanTrigger(ProactiveTrigger):
             except Exception as exc:
                 log.warning("reminder_scan: failed to schedule %s: %s", row["id"], exc)
 
-        # A committed row whose job never registered (the registration failed after the commit) is re-armed for a reminder that is NOT
-        # in the list above too: a future SNOOZE is skipped by that query until it ends, and a snoozed reminder with no due date or time
-        # is skipped for good, so its row would otherwise wait for the next restart's reconcile. ONLY rows of a live reminder of the
-        # SAME owner: the table also holds the quiet-hours deferrals of non-reminders (issue ids, "board", digest ids), which are not
-        # this pass's to re-arm. Same claim condition as the startup reconcile (unclaimed, or the claim is stuck), so a row that is
-        # mid-delivery or fired is never armed a second time. A row whose send_at has PASSED is armed too (``_ensure_reminder_job``
-        # with ``catch_up=False`` runs a past ``send_at`` at once): it fires late, once, instead of never. One bounded query: the join is
-        # the reminders primary key, the filter rides ``idx_proactive_scheduled_user (user_id, fired)``, and unfired rows are few.
-        try:
-            from proactive.triggers.reminders import _STUCK_CLAIM_SECONDS
-            stuck = (now_utc - timedelta(seconds=_STUCK_CLAIM_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
-            seen = {row["id"] for row in reminders}
-            async with db.execute(
-                "SELECT DISTINCT ps.item_id AS item_id, ps.user_id AS user_id FROM proactive_scheduled ps JOIN reminders r ON r.id = ps.item_id "
-                "AND r.user_id = ps.user_id WHERE ps.fired = 0 AND ps.item_id != '' AND (ps.claimed_at IS NULL OR ps.claimed_at < ?) "
-                "AND r.is_active = 1 AND r.acknowledged = 0 AND r.deleted = 0 LIMIT 50", (stuck,),
-            ) as cur:
-                waiting = [(r["item_id"], r["user_id"]) for r in await cur.fetchall()]
-            for item, owner in waiting:
-                if item not in seen:
-                    await _rearm_missing_jobs(db, item, owner=owner)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("reminder_scan: waiting-row re-arm skipped (%s)", type(exc).__name__)
+        await _rearm_waiting_rows(db, now_utc, {row["id"] for row in reminders})
 
         if scheduled_count:
             log.info("reminder_scan: scheduled %d reminder(s) this cycle", scheduled_count)

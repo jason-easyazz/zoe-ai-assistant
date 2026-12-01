@@ -174,6 +174,7 @@ class _World:
 @pytest.fixture
 def world(monkeypatch):
     monkeypatch.setattr(scan, "UNLOCKED_SHIM_FOR_TESTS", False)     # this file proves the lock: no shim
+    monkeypatch.setattr(scan, "_REARM_AFTER", "")                   # the recovery pass's cursor starts at the beginning in every test
     db = _Db()
     w = _World(db)
 
@@ -607,7 +608,7 @@ async def test_a_crash_in_the_gap_is_healed_by_the_next_scan(world):
 
 @pytest.mark.asyncio
 async def test_negative_control_without_the_rearm_a_crash_loses_the_reminder(world, monkeypatch):
-    async def _skip(_db, _rid):
+    async def _skip(_db, _rid, _owner):
         return None
 
     monkeypatch.setattr(scan, "_rearm_missing_jobs", _skip)
@@ -850,7 +851,7 @@ async def test_a_second_snooze_to_a_new_time_replaces_the_first(world):
 
 @pytest.mark.asyncio
 async def test_negative_control_without_the_replace_two_snoozes_book_two_jobs(world, monkeypatch):
-    async def _keep(_rid):
+    async def _keep(_rid, _owner):
         return None
 
     monkeypatch.setattr(rem, "replace_unfired_rows", _keep)
@@ -933,10 +934,10 @@ async def test_a_failed_insert_leaves_the_original_row_and_job(world):
 
 @pytest.mark.asyncio
 async def test_negative_control_cancelling_inside_the_transaction_loses_the_original_job(world, monkeypatch):
-    async def _eager(item_id):                      # the old shape: the job is cancelled while the transaction is still open
+    async def _eager(item_id, owner):                      # the old shape: the job is cancelled while the transaction is still open
         async with rem._get_compat_db() as db:
-            async with db.execute("SELECT id, apscheduler_job_id FROM proactive_scheduled WHERE item_id = ? AND fired = 0",
-                                  (item_id,)) as cur:
+            async with db.execute("SELECT id, apscheduler_job_id FROM proactive_scheduled WHERE item_id = ? AND fired = 0 AND user_id = ?",
+                                  (item_id, owner)) as cur:
                 old = await cur.fetchall()
             for r in old:
                 await db.execute("DELETE FROM proactive_scheduled WHERE id = ?", (r["id"],))
@@ -1191,3 +1192,77 @@ async def test_a_reminders_row_mid_delivery_is_not_armed_a_second_time(world):
     world.db.conn.commit()
     await _scan(world)
     assert world.jobs == {}
+
+
+# ── EVERY waiting row is checked: no starvation behind a prefix of healthy ones ────────────────────────────────────────────
+def _many_rows(world, count=61, healthy=60):
+    """``count`` live reminders, each with one unfired row; the first ``healthy`` rows have a job, the rest (placed LAST in key order) not."""
+    for n in range(count):
+        rid, row = f"rem-{n:03d}", f"row-{n:03d}"
+        world.db.conn.execute("INSERT INTO reminders (id, user_id, title, is_active, acknowledged, deleted) VALUES (?, 'user-a', 't', 1, 0, 0)", [rid])
+        world.db.conn.execute(
+            "INSERT INTO proactive_scheduled (id, user_id, message, trigger_type, send_at, apscheduler_job_id, fired, item_id) "
+            "VALUES (?, 'user-a', 'x', 'reminder', ?, ?, 0, ?)", [row, _iso(5), f"reminder-{row}", rid])
+        if n < healthy:
+            world.jobs[f"reminder-{row}"] = {"run_at": datetime.now(timezone.utc) + timedelta(hours=5), "kwargs": {"pending_id": row}}
+    world.db.conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_missing_job_after_sixty_healthy_rows_is_armed_within_two_passes_and_healthy_rows_are_left_alone(world):
+    _many_rows(world)
+    before = world.registrations
+    passes = 0
+    while "reminder-row-060" not in world.jobs and passes < 5:
+        await _scan(world)
+        passes += 1
+    assert 1 <= passes <= 2 and "reminder-row-060" in world.jobs
+    assert world.registrations == before + 1                                  # ONLY the missing one was registered
+
+
+@pytest.mark.asyncio
+async def test_the_cursor_carries_a_small_budget_across_passes_until_every_row_has_been_checked(world, monkeypatch):
+    monkeypatch.setattr(scan, "_REARM_PAGE", 10)
+    monkeypatch.setattr(scan, "_REARM_BUDGET", 20)
+    _many_rows(world)
+    passes = 0
+    while "reminder-row-060" not in world.jobs and passes < 6:
+        await _scan(world)
+        passes += 1
+    assert passes <= 4                                                        # ceil(61 / 20)
+
+
+@pytest.mark.asyncio
+async def test_negative_control_a_plain_limit_never_reaches_the_row_behind_the_prefix(world, monkeypatch):
+    monkeypatch.setattr(scan, "_REARM_PAGE", 50)
+    monkeypatch.setattr(scan, "_REARM_BUDGET", 50)
+    _many_rows(world)
+    for _ in range(4):
+        scan._REARM_AFTER = ""                                                # no cursor carried: the old plain LIMIT
+        await _scan(world)
+    assert "reminder-row-060" not in world.jobs                               # starved, however many passes
+
+
+# ── every re-arm and replace is scoped to ITS member ────────────────────────────────────────────────────────────────────────
+def _two_members_one_item(world):
+    _live_bare_reminder(world, "rem-x", "user-a")
+    _orphan_row(world, "a-row", "rem-x", _iso(5), user="user-a")
+    _orphan_row(world, "b-row", "rem-x", _iso(5), user="user-b")                # the same item id under ANOTHER member
+
+
+@pytest.mark.asyncio
+async def test_the_due_path_rearms_only_its_own_members_row(world):
+    _two_members_one_item(world)
+    row = world.db.conn.execute("SELECT * FROM reminders WHERE id = 'rem-x'").fetchone()
+    assert await scan.schedule_due_reminder(world.db, row) is None            # A's row exists: idempotent, re-armed, not duplicated
+    assert set(world.jobs) == {"reminder-a-row"}                              # B's row is not A's to arm
+
+
+@pytest.mark.asyncio
+async def test_a_snooze_replaces_only_its_own_members_rows(world):
+    _snoozed_reminder(world)                                                  # rem-snz, owned by user-a
+    _orphan_row(world, "a-old", "rem-snz", _iso(9), user="user-a")
+    _orphan_row(world, "b-old", "rem-snz", _iso(9), user="user-b")            # another member's row under the same item id
+    await scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a")
+    left = {r["id"] for r in world.db.conn.execute("SELECT id FROM proactive_scheduled WHERE item_id = 'rem-snz'").fetchall()}
+    assert "b-old" in left and "a-old" not in left
