@@ -255,6 +255,8 @@ def _expected_router(base: dict[str, Any] | None, owner: dict[str, Any] | None) 
         return "owner", owner.get("router_tool"), owner.get("router_domain")
     if isinstance(base, dict) and base.get("verdict") == OK and isinstance(base.get("labels"), dict):
         lab = base["labels"]
+        if "router_tool" not in lab and "router_domain" not in lab:
+            return None          # a label that names no router field says nothing about the router
         return "baseline", lab.get("router_tool"), lab.get("router_domain")
     return None
 

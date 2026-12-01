@@ -302,19 +302,27 @@ def validate_call(name: Optional[str], args: dict[str, Any],
     return name, {k: v for k, v in args.items() if k in TOOL_ARGS[name]}
 
 
-def _post_sidecar(text: str, grammar: str) -> str:
-    payload = {
+def _sidecar_payload(text: str, grammar: str) -> dict:
+    """The routing request body. Legacy sends exactly this (pinned in tests)."""
+    return {
         "model": "functiongemma", "temperature": 0, "max_tokens": 64,
         "stop": ["<end_function_call>"], "grammar": grammar,
         "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                      {"role": "user", "content": text}],
     }
+
+
+def _post_payload(payload: dict) -> dict:
     req = urllib.request.Request(
         f"{sidecar_url()}/v1/chat/completions",
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout_s()) as r:
-        resp = json.load(r)
+        return json.load(r)
+
+
+def _post_sidecar(text: str, grammar: str) -> str:
+    resp = _post_payload(_sidecar_payload(text, grammar))
     return resp["choices"][0]["message"].get("content") or ""
 
 
@@ -390,6 +398,23 @@ AGREE_NO_EXECUTOR: dict[str, str] = {
 # labs/functiongemma-finetune/e2e_sweep2.py World.evaluate). Calibrated
 # probability, NOT comparable with the legacy 0.5/0.70 raw-probability gates.
 AGREE_MIN_CONF = 0.4
+# RETIRE GUARD. A "that has changed / forget X" utterance acted on as a STORING
+# memory tool stores the very fact being retired. When the chosen tool is one of
+# these and memory_retire's first-token logit is within AGREE_RETIRE_MARGIN of the
+# chosen tool's, hand back (reason retire_near). recall_memory is NOT guarded: a
+# read is harmless, and on the select + dev sets no retire row was acted as a recall
+# while guarding it would also hand back correct recalls. Margin in logit units,
+# chosen on eval_v2 SELECT + dev only, on the SERVED Q8 logprobs (the smallest
+# margin that catches select's retire-as-storing row, gap 3.52; the bf16 dumps put
+# it at 2.94) — docs/knowledge/router-promotion-2026-12.md → "Retire guard". The scores come from the SAME sidecar call: llama-server's
+# `logprobs`, which (post_sampling_probs unset) are the raw pre-grammar softmax over
+# the whole vocabulary, so a grammar that excludes memory_retire cannot hide it.
+AGREE_RETIRE_GUARDED = frozenset({"remember_fact", "remember_emotional_moment"})
+AGREE_RETIRE_MARGIN = 4.0
+AGREE_TOP_LOGPROBS = 20
+# Gemma's tokenizer places <unusedK> at token id K + 6 (pinned in the manifest and
+# checked per call: the first generated token's id must be the chosen tool's).
+AGREE_TOKEN_ID_BASE = 6
 
 _AGREE = None
 _AGREE_FAILED = False
@@ -474,6 +499,42 @@ def build_agree_grammar(tools: list[str], chat: bool) -> str:
 _ROUTING_TOKEN_RE = re.compile(r"<unused(\d+)>")
 
 
+def _post_sidecar_agree(text: str, grammar: str) -> tuple[str, Optional[dict]]:
+    """ONE agree request: the legacy body + `logprobs` for the routing token.
+    Returns (content, first generated token's logprob entry or None).
+    llama.cpp b9733: `logprobs: true` sets n_probs = top_logprobs
+    (tools/server/server-common.cpp); with post_sampling_probs unset the entry is
+    the raw-logit softmax over the full vocabulary BEFORE the grammar
+    (server-context.cpp populate_token_probs → get_token_probabilities), with token
+    ids ("id") even for special tokens whose text is not rendered."""
+    payload = {**_sidecar_payload(text, grammar),
+               "logprobs": True, "top_logprobs": AGREE_TOP_LOGPROBS}
+    choice = _post_payload(payload)["choices"][0]
+    content = choice["message"].get("content") or ""
+    lp = (choice.get("logprobs") or {}).get("content") or []
+    return content, (lp[0] if lp and isinstance(lp[0], dict) else None)
+
+
+def _retire_gap(first: Optional[dict], name: str) -> tuple[Optional[float], Optional[str]]:
+    """(logit gap chosen − memory_retire, problem). Logprob differences equal logit
+    differences (one softmax). memory_retire absent from the top list: the gap is at
+    least chosen − the lowest listed logprob, returned as that lower bound."""
+    if not first:
+        return None, "no_logprobs"
+    cid = AGREE_TOOL_INDEX[name] + AGREE_TOKEN_ID_BASE
+    rid = AGREE_TOOL_INDEX["memory_retire"] + AGREE_TOKEN_ID_BASE
+    if first.get("id") != cid:
+        return None, "token_mismatch"
+    top = {e.get("id"): float(e["logprob"]) for e in first.get("top_logprobs") or []
+           if isinstance(e, dict) and "logprob" in e}
+    chosen = top.get(cid, first.get("logprob"))
+    if chosen is None or not top:
+        return None, "no_logprobs"
+    if rid in top:
+        return float(chosen) - top[rid], None
+    return float(chosen) - min(top.values()), None
+
+
 def _decide_agree(text: str, vec) -> Optional[dict]:
     """`decide()` under ZOE_ROUTER_POLICY=agree. Same contract: never raises;
     None = infrastructure failure; tool None + domain chat = the brain answers.
@@ -482,8 +543,11 @@ def _decide_agree(text: str, vec) -> Optional[dict]:
       s2_chat     stage 2's unrestricted choice was the chat token
       disagree    stage 2 chose a tool outside stage 1's top non-chat area
       no_executor the chosen tool has no executor on this route (AGREE_NO_EXECUTOR)
+      retire_near a STORING memory tool was chosen with memory_retire within
+                  AGREE_RETIRE_MARGIN of it (or the logprobs were missing)
       malformed / token_mismatch  output not one legal call / token != name
-    `candidate_tool` names what stage 2 chose on a disagree / no_executor.
+    `candidate_tool` names what stage 2 chose on a disagree / no_executor /
+    retire_near (+ `retire_gap`).
     """
     try:
         import numpy as np
@@ -526,7 +590,7 @@ def _decide_agree(text: str, vec) -> Optional[dict]:
         else:
             legal, path = list(AGREE_TOOL_INDEX), "agree"
             grammar = build_agree_grammar(legal, chat=True)
-        raw = _post_sidecar(text, grammar)
+        raw, first = _post_sidecar_agree(text, grammar)
         name, args = parse_call(raw)
         if name is None:
             bare = (raw or "").strip()
@@ -538,13 +602,25 @@ def _decide_agree(text: str, vec) -> Optional[dict]:
         toks = _ROUTING_TOKEN_RE.findall(raw or "")
         if toks and int(toks[0]) != AGREE_TOOL_INDEX[name]:
             return handback("token_mismatch")
-        if path == "agree" and AGREE_TOOL_AREA[name] != nc_top:
-            return handback("disagree", candidate_tool=name)
+        # no_executor wins over disagree: the reason shows where an executor would help
         if name in AGREE_NO_EXECUTOR:
             return handback("no_executor", candidate_tool=name)
+        if path == "agree" and AGREE_TOOL_AREA[name] != nc_top:
+            return handback("disagree", candidate_tool=name)
+        if name in AGREE_RETIRE_GUARDED:
+            gap, problem = _retire_gap(first, name)
+            if problem == "token_mismatch":
+                return handback("token_mismatch")
+            if gap is None or gap < AGREE_RETIRE_MARGIN:
+                # retire is close (or cannot be ruled out): never store on a maybe-forget
+                return handback("retire_near", candidate_tool=name,
+                                retire_gap=None if gap is None else round(gap, 3))
+            extra = {"retire_gap": round(gap, 3)}
+        else:
+            extra = {}
         return done(tool=name, domain=AGREE_TOOL_AREA[name],
                     args={k: v for k, v in args.items() if k in TOOL_ARGS[name]},
-                    gated=False, path=path)
+                    gated=False, path=path, **extra)
     except Exception as exc:  # sidecar down/timeout/anything → brain fallback
         logger.warning("two_stage decide (agree) failed (non-fatal, → fallback): %s",
                        exc)

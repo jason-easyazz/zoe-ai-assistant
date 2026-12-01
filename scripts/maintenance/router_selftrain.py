@@ -893,10 +893,44 @@ def recover() -> int:
     return 1
 
 
+def swap_refusal() -> str | None:
+    """Why this loop must NOT swap the served stage-2 model, or None.
+
+    It trains, evaluates and swaps the r2 lineage (21 routing tokens, the r2
+    file name) under the legacy decision policy. Under ZOE_ROUTER_POLICY=agree the
+    sidecar must serve the gen3-r5 GGUF (25 tools + chat), and a swap would put a
+    21-token model under the agree grammar (docs/knowledge/router-promotion-2026-12.md).
+    So: refuse unless the policy is legacy AND the sidecar serves SERVED_GGUF."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services" / "zoe-data"))
+        import typed_env
+
+        policy = typed_env.flag("ZOE_ROUTER_POLICY")
+    except Exception as exc:  # cannot tell the policy: do not swap
+        return f"cannot read ZOE_ROUTER_POLICY ({exc})"
+    if policy != "legacy":
+        return "ZOE_ROUTER_POLICY is not legacy — self-train only promotes the r2 lineage under legacy"
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{LIVE_PORT}/props", timeout=10) as r:
+            served = json.load(r).get("model_path", "")
+    except (OSError, ValueError) as exc:
+        return f"cannot read the sidecar /props ({exc}) — the served lineage is unknown"
+    if not served or Path(served).resolve() != SERVED_GGUF.resolve():
+        return (f"the sidecar serves {Path(served).name or '?'!r}, not the r2-lineage file "
+                f"{SERVED_GGUF.name} this loop swaps")
+    return None
+
+
 def deploy(candidate_gguf: Path, stamp: str, baseline_live: EvalScore,
            journal: dict) -> int:
     """Swap the served model file, restart, verify, re-eval live. Rollback on any failure."""
     log("=== 6. DEPLOY ===")
+    # Before ANY file is touched: this loop may only swap the r2 lineage under legacy.
+    why = swap_refusal()
+    if why:
+        log(f"REFUSED swap: {why}")
+        journal["deploy"] = {"promoted": False, "rolled_back": False, "refused": why}
+        raise SystemExit(f"ABORT: refusing to deploy — {why}")
     # Never write anything but a real model onto the live served path.
     ok, why = validate_gguf(candidate_gguf)
     if not ok:

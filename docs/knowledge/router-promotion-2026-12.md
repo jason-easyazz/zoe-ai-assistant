@@ -38,7 +38,7 @@ infrastructure failure; tool None + domain chat = the brain answers) and adds `p
 (`shortcut | agree | handback`), `reason`, `head_margin` and, on a disagreement or a tool without an
 executor, `candidate_tool`. Hand-back reasons: `chat_top`, `below_gate` (both `gated`, the same meaning the
 Skybridge and keyword gates already read), `s2_chat`, `disagree`, `no_executor`, `malformed`,
-`token_mismatch`. `head_conf` is the CALIBRATED probability under `agree` (not comparable with the legacy
+`token_mismatch`, `retire_near` (see *Retire guard*). `head_conf` is the CALIBRATED probability under `agree` (not comparable with the legacy
 0.5 / 0.70 raw-probability gates, which do not apply to `agree`).
 
 **`head_verdict` (the keyword-lane gate) does not change under `agree`.** It stays on the legacy 13-class
@@ -46,6 +46,49 @@ head with its 0.5 gate and 0.70 floor: those gates were measured for keyword arb
 (`fast_tiers.intent_gate`, `_INTENT_ROUTER_DOMAINS`); the agree head's calibrated probabilities have no such
 measurement, and its four new areas are names no keyword lane knows. It also keeps the replay attributable
 to `decide()` alone. Moving it is a separate, measured change.
+
+## Retire guard
+
+A "that has changed / forget X" utterance acted on as a STORING memory tool stores the very fact being retired.
+Under `agree`, when the chosen tool is `remember_fact` or `remember_emotional_moment` and `memory_retire`'s
+first-token logit is within **4.0** of the chosen tool's (`AGREE_RETIRE_MARGIN`), the turn hands back
+(`reason: retire_near`, `candidate_tool`, `retire_gap`; an acted storing decision also logs its `retire_gap`
+so the margin can be re-measured). Both paths: the shortcut into the memory area and the agreement path.
+`recall_memory` is not guarded: a read is harmless and no retire row was acted as a recall on select + dev.
+Guarding every winner, not only storing tools, was measured too and rejected: on select + dev (bf16 dumps,
+margin 3.0) it catches the same one retire row and hands back 23 correct rows instead of 4, because a
+shortcut inside another area often has `memory_retire` scoring above its (correct) winner.
+
+Mechanism, ONE call: the agree request adds `logprobs: true, top_logprobs: 20` (legacy sends the old body,
+pinned). llama.cpp b9733: `logprobs` sets `n_probs = top_logprobs` (`tools/server/server-common.cpp`
+1121-1127); with `post_sampling_probs` unset (default false, `server-task.h:76`) the server keeps pre-sample
+logits (`server-context.cpp:1623`, `need_pre_sample_logits`) and `populate_token_probs` takes the
+`get_token_probabilities` branch (`server-context.cpp:1823-1846`; `server-common.cpp:1242-1285`): a softmax
+over the RAW logits of the whole vocabulary, before any grammar. So the shortcut grammar never hides
+`memory_retire` and does not have to change. Entries carry the token `id` (`server-task.cpp:288-325`);
+special-token text is not rendered (`--special` off), so the code matches by id: `<unusedK>` is id K + 6
+(`AGREE_TOKEN_ID_BASE`, in the manifest), and the first generated token's id must be the chosen tool's or the
+turn hands back `token_mismatch`. Logprob differences equal logit differences; `memory_retire` absent from
+the top 20 is bounded by the lowest listed logprob; missing logprobs hand back.
+
+**Margin, chosen on eval_v2 SELECT + dev only, on the SERVED Q8 logprobs** (lab server, the gap recorded on
+every storing decision; exam and eval_v3 only reported). Select + dev hold one retire row acted as a storing
+tool; served, its gap is 3.52 (the bf16 dumps said 2.94, so a margin picked on the dumps, 3.0, caught nothing
+when served). 4.0 is the smallest round margin that catches it:
+
+| margin | select + dev: retire caught / correct storing rows handed back | exam (reported) | eval_v3 (reported) |
+|---|---|---|---|
+| 2.0 | 0 / 4 | 0 / 0 | 0 / 0 |
+| 3.0 | 0 / 6 | 0 / 4 | 0 / 0 |
+| **4.0** | **1 / 7** | **1 / 4** | 0 / 0 |
+| 5.0 | 1 / 10 | 1 / 6 | 0 / 0 |
+| 8.0 | 1 / 21 | 1 / 9 | 0 / 2 |
+
+At 4.0, retire rows acted as a storing tool, before → after: select 1 → 0, dev 0 → 0, exam 1 → 0, eval_v3
+0 → 0 (eval_v3's one retire row acted on goes to `recall_memory`, unguarded). Correct rows newly handed back:
+`remember_fact` select 4, dev 2, exam 4, eval_v3 0; `remember_emotional_moment` dev 1, exam 1; `recall_memory`
+0 everywhere. The evidence is one row per half; treat the margin as provisional and re-measure from the logged
+`retire_gap` once real traffic exists.
 
 ## The five new tools: none can execute on this route yet
 
@@ -140,6 +183,28 @@ live unit's binary and flags (b9733, CPU, `--ctx-size 1024 --cache-ram 64 --para
   and the 20 legacy tools, and on the same sets it is wrong 30 / 20 times against r2's 92 / 69, with chat
   acted on 5 / 2 against 16 / 8. It hands back more (handled-right 61.6 / 54.2 vs 63.3 / 58.6).
 
+**With the retire guard** (`logprobs` on, margin 4.0; second lab-server run over all four sets; the guard
+applied to each decision's recorded gap):
+
+| set | acted | right | wrong | handed back | right when acts | chat acted on |
+|---|---|---|---|---|---|---|
+| eval_v3 (1,000) | 536 | 527 | 9 | 464 | **98.3%** | **7/250** |
+| exam (672) | 374 | 369 | 5 | 298 | 98.7% | 3/107 |
+| select (684) | 384 | 377 | 7 | 300 | 98.2% | 4/107 |
+| dev (314) | 204 | 204 | 0 | 110 | 100% | 0/27 |
+
+The stop lines hold. Hand-back reasons now put `no_executor` before `disagree` (a new tool chosen outside the
+top area reports `no_executor`): eval_v3 `chat_top` 246, `no_executor` 141, `disagree` 36, `s2_chat` 37,
+`below_gate` 3; exam 101 / 100 / 25 / 60 / 5 plus `retire_near` 6. One `malformed` on select (a journal entry
+whose arguments ran past the 64-token cap). The logprobs run acted on one exam case fewer than the first run
+(381 → 380 before the guard): with `n_probs` set the server disables backend sampling, a different numeric path.
+
+Latency with logprobs: `decide()` over all four sets p50 403 ms / p95 728 ms / max 1,558 ms (the max is past the
+1.5 s client timeout: such a turn falls back, as on main). On the turns that decode, p50/p95 rose from 400/645 ms
+(first run, no logprobs) to 454/765 ms: llama-server computes a full-vocabulary softmax for EVERY generated token
+once `n_probs` is set (there is no first-token-only option), plus box load between the runs. The legacy request
+carries no logprobs and is unaffected.
+
 Re-run (lab worktree holds the data; the lab server under the harness lock):
 `python3 labs/router-90-campaign/measure_served.py --policy agree --url http://127.0.0.1:11446
 --data-root <labs dir> --sim-dump v3=<r5>/dump_v3.jsonl,exam=<r5>/dump_v2.jsonl --out <json>`.
@@ -148,9 +213,10 @@ Re-run (lab worktree holds the data; the lab server under the harness lock):
 
 Preconditions: this PR merged and deployed (the live checkout has `router_head_agree.*`,
 `router_manifest.json` and the policy code); `ZOE_ROUTER_HEAD=active` as today; the self-train loop off
-(`ZOE_ROUTER_SELFTRAIN` unset/false — it warm-starts from the r2 lineage and swaps the file at the r2 path,
-`scripts/maintenance/router_selftrain.py` `SERVED_GGUF`; it must not run against the new sidecar until it
-is taught the new name). Respect the night window (`night_busy.sh deploy|voice`). Steps that restart a
+(`ZOE_ROUTER_SELFTRAIN` unset/false — it warm-starts from the r2 lineage and swaps the file at the r2 path).
+Its swap step now refuses on its own (`router_selftrain.deploy` → `swap_refusal`: `ABORT: refusing to
+deploy` before any file is touched) when `ZOE_ROUTER_POLICY` is not legacy or the sidecar's `/props` does
+not serve the r2-lineage file; it still trains for hours first, so keep it off. Respect the night window (`night_busy.sh deploy|voice`). Steps that restart a
 live unit are the operator's.
 
 ### Step 1 — new GGUF on the sidecar, policy still `legacy`
@@ -212,7 +278,8 @@ probe's **router watch** line / the artifact's `router_watch` block (information
 ## Known gaps
 
 - The five new tools hand back until executors exist (table above).
-- `router_selftrain.py` still names the r2 file as the served model; teach it the new name (and the agree
-  grammar for its evaluation) before ever turning `ZOE_ROUTER_SELFTRAIN` on.
+- `router_selftrain.py` still trains and evaluates the r2 lineage; its swap refuses under `agree` or on any
+  other served file, but teaching it the gen3 lineage (and the agree grammar) is separate work.
+- The retire guard rests on one select row; exam's retire-as-storing row (gap 3.5) is not caught.
 - `labs/functiongemma-finetune/export_gguf.sh` assumes a `tokenizer.model` in the merged dir (see recipe).
 - The Skybridge `router_unsure` floor compares the decision's `head_conf`, which is calibrated under `agree`.

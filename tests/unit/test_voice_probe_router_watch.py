@@ -109,14 +109,45 @@ def test_block_is_content_free():
                              "chat_now_tool_clips", "meaning"}
 
 
-def test_probe_block_and_line():
-    report = {"rows": ROWS}
-    w = vrp.router_watch_block(report, BASELINE, {}, "/nonexistent")
-    # _row_clip_id needs the corpus on disk; with none, every clip is unjudged - never an exception
-    assert w is not None and w["unjudged"] >= 0
+def _corpus(tmp_path, names_bytes):
+    """Invented clip files on disk -> {name: clip id} as the probe derives it (basename + size)."""
+    ids = {}
+    for name, n in names_bytes.items():
+        (tmp_path / name).write_bytes(b"\0" * n)
+        ids[name] = vrp.clip_id(name, n)
+    return ids
+
+
+def test_probe_block_derives_clip_ids_from_the_corpus(tmp_path):
+    ids = _corpus(tmp_path, {"a.wav": 10, "b.wav": 20, "c.wav": 30, "d.wav": 40})
+    base = _base({ids["a.wav"]: ("OK", _lab("recall_memory", "memory", "fast")),
+                  ids["b.wav"]: ("OK", _lab(None, "chat")),
+                  ids["c.wav"]: ("OK", _lab("get_time", "time", "fast")),
+                  ids["d.wav"]: ("OK", _lab(None, "chat"))})
+    base["summary"]["clip_ids"] = list(ids.values())
+    rows = [{"file": "a.wav", "verdict": "OK", "route": _lab()},                       # recall handed back
+            {"file": "b.wav", "verdict": "OK", "route": _lab("show_list", "lists")},   # chat now acting
+            {"file": "c.wav", "verdict": "OK", "route": _lab("get_time", "time")},
+            {"file": "gone.wav", "verdict": "OK", "route": _lab()}]                    # d.wav never replayed
+    w = vrp.router_watch_block({"rows": rows}, base, {}, str(tmp_path))
+    assert (w["recall_memory_expected"], w["recall_memory_handed_back"]) == (1, 1)
+    assert (w["chat_expected"], w["chat_now_tool"]) == (1, 1)
+    assert w["unjudged"] == 1 and w["handed_back_clips"] == [ids["a.wav"]]
+    assert "recall_memory handed back 1/1" in vrp.router_watch_line(w)
+
+
+def test_probe_block_line_and_empty_run():
     assert "recall_memory handed back 1/3" in vrp.router_watch_line(_watch())
     assert "n/a" in vrp.router_watch_line(None)
     assert vrp.router_watch_block({"rows": None}, None, {}, "/nonexistent")["unjudged"] == 0
+
+
+def test_baseline_label_without_router_fields_is_unknown():
+    """A baseline label that names no router field says nothing about the router: unjudged, never 'chat'."""
+    lab = {"lane": "brain", "tier": None, "domain": None, "intent": None, "tier0": None}
+    base = _base({"c-old": ("OK", lab)})
+    w = _watch([_row("c-old", "show_list", "lists")], base, ids=["c-old"])
+    assert w["unjudged"] == 1 and w["chat_expected"] == 0 and w["chat_now_tool"] == 0
 
 
 @pytest.mark.parametrize("status", ["pass", "fail"])

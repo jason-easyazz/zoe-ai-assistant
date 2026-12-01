@@ -96,6 +96,7 @@ def test_legacy_outputs_pinned_to_main(monkeypatch, value):
 def test_legacy_pin_control_agree_changes_outputs(monkeypatch):
     """Negative control of the pin: the same harness under agree must NOT match it."""
     monkeypatch.setenv("ZOE_ROUTER_POLICY", "agree")
+    monkeypatch.setattr(rts, "_post_sidecar_agree", lambda text, grammar: ("", None))   # never the network
     digest, recs = _legacy_digest(rts, monkeypatch)
     assert digest != LEGACY_DIGEST
     assert any(r[0].get("policy") == "agree" for r in recs)
@@ -140,7 +141,20 @@ class _Head:
         return self._p.reshape(1, -1)
 
 
-def _agree(monkeypatch, probs: dict, raw="", raises=None):
+def _first(name, retire_gap=20.0, first_id=None, with_retire=True, extra=()):
+    """The first-token logprob entry llama-server returns (ids only; special-token text is not rendered)."""
+    if name not in rts.AGREE_TOOL_INDEX:
+        return None
+    cid = rts.AGREE_TOOL_INDEX[name] + rts.AGREE_TOKEN_ID_BASE
+    rid = rts.AGREE_TOOL_INDEX["memory_retire"] + rts.AGREE_TOKEN_ID_BASE
+    top = [{"id": cid, "token": "", "logprob": -0.01}]
+    if with_retire and name != "memory_retire":
+        top.append({"id": rid, "token": "", "logprob": -0.01 - retire_gap})
+    top += [{"id": 900000 + i, "token": "x", "logprob": lp} for i, lp in enumerate(extra)]
+    return {"id": cid if first_id is None else first_id, "token": "", "logprob": -0.01, "top_logprobs": top}
+
+
+def _agree(monkeypatch, probs: dict, raw="", raises=None, first="auto"):
     monkeypatch.setenv("ZOE_ROUTER_POLICY", "agree")
     cal = {"classes": list(CLASSES), "temperature": 1.0, "floors": dict(FLOORS), "margin": 0.0}
     monkeypatch.setattr(rts, "_AGREE", (_Head(probs), cal))
@@ -151,9 +165,10 @@ def _agree(monkeypatch, probs: dict, raw="", raises=None):
         calls.append(grammar)
         if raises:
             raise raises
-        return raw
+        return raw, (_first(rts.parse_call(raw)[0]) if first == "auto" else first)
 
-    monkeypatch.setattr(rts, "_post_sidecar", post)
+    monkeypatch.setattr(rts, "_post_sidecar_agree", post)
+    monkeypatch.setattr(rts, "_post_sidecar", lambda *a: pytest.fail("agree must not use the legacy call"))
     return calls
 
 
@@ -191,6 +206,13 @@ def test_disagreement_hands_back(monkeypatch):
     d = rts.decide("invented", VEC)
     assert d["tool"] is None and d["domain"] == "chat" and d["path"] == "handback"
     assert d["reason"] == "disagree" and d["candidate_tool"] == "add_reminder" and d["gated"] is False
+
+
+def test_no_executor_wins_over_disagree(monkeypatch):
+    # a new tool chosen OUTSIDE stage 1's top area reports no_executor (where an executor would help)
+    _agree(monkeypatch, {"calendar": 0.6, "chat": 0.35}, raw=_call("web_search", inner="query:<escape>q<escape>"))
+    d = rts.decide("invented", VEC)
+    assert d["tool"] is None and d["reason"] == "no_executor" and d["candidate_tool"] == "web_search"
 
 
 @pytest.mark.parametrize("raw", ["", "<unused20>", "  "])
@@ -390,3 +412,120 @@ def test_manifest_gguf_check(tmp_path):
     other.write_bytes(b"\0")
     assert "name" in vm.check(gguf=str(other))[-1]
     assert vm.main(["--gguf", str(other)]) == 1
+
+
+# ── agree: retire guard (a maybe-forget never becomes a store) ────────────────
+def test_retire_guard_fires_on_shortcut_path(monkeypatch):
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact", inner="fact:<escape>x<escape>"),
+           first=_first("remember_fact", retire_gap=1.0))
+    d = rts.decide("invented", VEC)
+    assert d["tool"] is None and d["path"] == "handback" and d["reason"] == "retire_near"
+    assert d["candidate_tool"] == "remember_fact" and d["retire_gap"] == pytest.approx(1.0)
+
+
+def test_retire_guard_fires_on_agreement_path(monkeypatch):
+    calls = _agree(monkeypatch, {"memory": 0.6, "chat": 0.35}, raw=_call("remember_emotional_moment"),
+                   first=_first("remember_emotional_moment", retire_gap=2.0))
+    d = rts.decide("invented", VEC)
+    assert d["reason"] == "retire_near" and d["candidate_tool"] == "remember_emotional_moment"
+    assert "chat ::=" in calls[0]                       # it was the agreement (unrestricted) grammar
+
+
+@pytest.mark.parametrize("path_probs", [{"memory": 0.95}, {"memory": 0.6, "chat": 0.35}])
+def test_retire_guard_quiet_when_retire_far_below(monkeypatch, path_probs):
+    _agree(monkeypatch, path_probs, raw=_call("remember_fact", inner="fact:<escape>x<escape>"),
+           first=_first("remember_fact", retire_gap=rts.AGREE_RETIRE_MARGIN + 0.5))
+    d = rts.decide("invented", VEC)
+    assert d["tool"] == "remember_fact" and d["args"] == {"fact": "x"}
+    assert d["retire_gap"] == pytest.approx(rts.AGREE_RETIRE_MARGIN + 0.5)   # logged for re-tuning
+
+
+def test_retire_guard_absent_from_top_list(monkeypatch):
+    # memory_retire not among the top logprobs: the lowest listed one bounds the gap
+    far = _first("remember_fact", with_retire=False, extra=(-12.0,))
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=far)
+    assert rts.decide("invented", VEC)["tool"] == "remember_fact"
+    near = _first("remember_fact", with_retire=False, extra=(-1.0,))
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=near)
+    assert rts.decide("invented", VEC)["reason"] == "retire_near"
+
+
+def test_retire_guard_never_touches_recall(monkeypatch):
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("recall_memory"), first=_first("recall_memory", retire_gap=0.1))
+    assert rts.decide("invented", VEC)["tool"] == "recall_memory"
+    assert "recall_memory" not in rts.AGREE_RETIRE_GUARDED
+
+
+def test_retire_guard_missing_logprobs_hands_back(monkeypatch):
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=None)
+    d = rts.decide("invented", VEC)
+    assert d["reason"] == "retire_near" and d["retire_gap"] is None
+
+
+def test_retire_guard_first_token_id_must_match(monkeypatch):
+    bad = _first("remember_fact", first_id=rts.AGREE_TOOL_INDEX["recall_memory"] + rts.AGREE_TOKEN_ID_BASE)
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=bad)
+    assert rts.decide("invented", VEC)["reason"] == "token_mismatch"
+
+
+def test_retire_guard_constants():
+    assert rts.AGREE_RETIRE_GUARDED == frozenset({"remember_fact", "remember_emotional_moment"})
+    assert rts.AGREE_RETIRE_MARGIN == 4.0 and rts.AGREE_TOP_LOGPROBS == 20 and rts.AGREE_TOKEN_ID_BASE == 6
+    man = json.loads((MODELS / "router_manifest.json").read_text())
+    assert man["tool_map"]["token_id_base"] == rts.AGREE_TOKEN_ID_BASE
+
+
+# ── the request on the wire ───────────────────────────────────────────────────
+class _Resp:
+    def __init__(self, body):
+        self._b = json.dumps(body).encode()
+
+    def read(self, *a):
+        return self._b
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _wire(monkeypatch, body):
+    sent = []
+
+    def urlopen(req, timeout=None):
+        sent.append(json.loads(req.data.decode()))
+        return _Resp(body)
+
+    monkeypatch.setattr(rts.urllib.request, "urlopen", urlopen)
+    return sent
+
+
+LEGACY_KEYS = ["grammar", "max_tokens", "messages", "model", "stop", "temperature"]
+
+
+def test_legacy_payload_unchanged(monkeypatch):
+    sent = _wire(monkeypatch, {"choices": [{"message": {"content": "call:get_time{}"}}]})
+    assert rts._post_sidecar("invented", "root ::= chat") == "call:get_time{}"
+    assert sorted(sent[0]) == LEGACY_KEYS
+    assert sent[0] == {"model": "functiongemma", "temperature": 0, "max_tokens": 64,
+                       "stop": ["<end_function_call>"], "grammar": "root ::= chat",
+                       "messages": [{"role": "system", "content": rts.SYSTEM_PROMPT},
+                                    {"role": "user", "content": "invented"}]}
+
+
+def test_legacy_decide_sends_legacy_payload(monkeypatch):
+    sent = _wire(monkeypatch, {"choices": [{"message": {"content": ""}}]})
+    z = np.load(PARITY)
+    for v in z["vectors"][:20]:
+        rts.decide("invented", v.astype(np.float32))
+    assert sent and all(sorted(p) == LEGACY_KEYS for p in sent)
+
+
+def test_agree_payload_and_first_token_parse(monkeypatch):
+    entry = {"id": 24, "token": "", "logprob": -0.1, "top_logprobs": [{"id": 24, "token": "", "logprob": -0.1}]}
+    sent = _wire(monkeypatch, {"choices": [{"message": {"content": "call:remember_fact{}"},
+                                            "logprobs": {"content": [entry, {"id": 48, "logprob": 0.0}]}}]})
+    content, first = rts._post_sidecar_agree("invented", "root ::= t18")
+    assert content == "call:remember_fact{}" and first == entry
+    assert sent[0] == {**rts._sidecar_payload("invented", "root ::= t18"), "logprobs": True, "top_logprobs": 20}

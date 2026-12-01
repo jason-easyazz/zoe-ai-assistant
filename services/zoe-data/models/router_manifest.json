@@ -35,6 +35,7 @@
  },
  "tool_map": {
   "chat": 20,
+  "token_id_base": 6,
   "tool_area": {
    "add_calendar_event": "calendar",
    "add_reminder": "reminders",

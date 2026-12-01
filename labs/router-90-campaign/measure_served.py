@@ -57,6 +57,11 @@ def load_cases(root: Path, sets: list[str]) -> list[dict]:
         for r in jl(camp / "eval_v2.jsonl"):
             if r["id"] in want:
                 out.append(dict(r, set=want[r["id"]]))
+    if "dev" in sets:
+        ta = json.loads((root / "functiongemma-finetune" / "data" / "tool_areas_gen2.json").read_text())["tool_area"]
+        for i, r in enumerate(jl(root / "functiongemma-finetune" / "data" / "dev_v2.jsonl")):
+            out.append(dict(id=f"dev-{i}", set="dev", text=r["text"], tool=r["tool"],
+                            accept_areas=[ta[r["tool"]] if r["tool"] else "chat"], is_chat=not r["tool"]))
     return out
 
 
@@ -99,7 +104,18 @@ def score(rows: list[dict], tool_area: dict, view: str) -> dict:
         exact += tool == r["tool"]
         chat_fp += bool(r["is_chat"])
         t["right" if ok else "wrong"] += 1
-    return {"n": n, "acted": acted, "right": right, "wrong": acted - right, "handed_back": n - acted,
+    store = ("remember_fact", "remember_emotional_moment")
+    dec = [(r, r["decision"] or {}) for r in rows]
+    near = [(r, d) for r, d in dec if d.get("reason") == "retire_near"]
+    retire = {"retire_rows_acted_as_storing": sum(1 for r, d in dec if r["tool"] == "memory_retire"
+                                                  and d.get("tool") in store),
+              "retire_rows_caught_by_guard": sum(1 for r, _ in near if r["tool"] == "memory_retire"),
+              "guard_fired": len(near),
+              "guard_cost_correct_rows": {t: sum(1 for r, d in near if r["tool"] == t and d.get("candidate_tool") in store
+                                                 and tool_area.get(d.get("candidate_tool")) in r["accept_areas"])
+                                          for t in store + ("recall_memory",)}}
+    return {"retire_guard": retire,
+            "n": n, "acted": acted, "right": right, "wrong": acted - right, "handed_back": n - acted,
             "failed_none": failed, "right_when_acts": pct(right, acted), "handled_right": pct(cmd_right, n_cmd),
             "exact_tool": pct(exact, acted), "chat_acted_on": f"{chat_fp}/{n_chat}",
             "handback_reasons": dict(sorted(reasons.items())),
@@ -221,7 +237,7 @@ def main() -> int:
     print(json.dumps({k: v for k, v in res.items() if k != "sets"}))
     for s, d in res["sets"].items():
         for view, m in d.items():
-            print(s, view, json.dumps({k: m[k] for k in m if k not in ("watch_tools", "handback_reasons")}
+            print(s, view, json.dumps({k: m[k] for k in m if k not in ("watch_tools", "handback_reasons", "retire_guard")}
                                       if isinstance(m, dict) and "watch_tools" in m else m))
     return 0
 

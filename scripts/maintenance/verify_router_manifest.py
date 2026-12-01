@@ -70,6 +70,8 @@ def check(manifest_path: Path = MANIFEST, gguf: str | None = None, role: str = "
     tm = man["tool_map"]
     if tm["tools"] != rts.AGREE_TOOL_INDEX or tm["chat"] != rts.AGREE_CHAT_INDEX:
         problems.append("tool_map: manifest != router_two_stage.AGREE_TOOL_INDEX/AGREE_CHAT_INDEX")
+    if tm.get("token_id_base") != rts.AGREE_TOKEN_ID_BASE:
+        problems.append("tool_map: token_id_base != router_two_stage.AGREE_TOKEN_ID_BASE")
     if tm["tool_area"] != rts.AGREE_TOOL_AREA:
         problems.append("tool_map: tool_area != router_two_stage.AGREE_TOOL_AREA")
     if gguf:
