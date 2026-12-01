@@ -481,3 +481,27 @@ def test_the_panel_config_says_routines_only_when_the_flag_is_on(monkeypatch, fl
     if flag == "on":
         assert out.pop("routines") is True
     assert "routines" not in out and out == base
+
+
+def test_with_the_flag_off_the_panel_config_never_imports_or_calls_the_routines_store(monkeypatch):
+    """Landing review of a4761cf7, finding 3. Control run: with ``get_panel_config`` importing ``routines_store`` (and calling
+    ``enabled()``) before the flag is read, this fails on the import."""
+    import asyncio
+    import sys
+
+    from routers import panel_config as pc
+
+    async def none(*_a, **_k):
+        return None
+
+    async def index():
+        return {}
+
+    monkeypatch.setattr(pc, "_load_panel_row", none)
+    monkeypatch.setattr(pc, "_load_room", none)
+    monkeypatch.setattr(pc, "_entity_index", index)
+    monkeypatch.setattr(pc, "_global_default_player", lambda: None)
+    monkeypatch.setenv("ZOE_ROUTINES", "off")
+    monkeypatch.setitem(sys.modules, "routines_store", None)           # importing it now raises ImportError
+    out = asyncio.run(pc.get_panel_config("panel-1", db=None, caller={}))
+    assert "routines" not in out

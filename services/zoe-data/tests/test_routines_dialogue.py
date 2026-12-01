@@ -212,11 +212,13 @@ def test_a_carer_says_whom_and_the_one_line_is_ticked_with_them_as_actor_and_nev
 
 
 def test_a_pronoun_names_the_one_person_cared_for_and_several_are_asked_about(on, carers):
-    """Control run: with ``_matches`` taking "it" as the one open line again, "she's taken it" ticks the walk."""
+    """Control runs: with ``_matches`` taking "it" as the one open line again, "she's taken it" ticks the walk; with the
+    ``verified`` check dropped from the several-people branch the unknown voice hears "Who for: Riley or Sam?"."""
     assert say("she's taken it") is None                                  # "it" is a medicine word: never some other line
     assert say("she's done the walk") == "Ticked walk for Sam."
     run(rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=[("feed the cat", "check")]))
     run(rs.grant_carer(ALEX, RILEY, ALEX))
+    assert say("they've done feed the cat", verified=False) == rd.NOT_RECOGNISED   # an unknown voice never hears whom
     assert say("they've done feed the cat") == "Who for: Riley or Sam?"
     assert on.q("SELECT COUNT(*) FROM routine_day_steps WHERE state = 'done' AND text = 'feed the cat'")[0][0] == 0
 

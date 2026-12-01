@@ -516,6 +516,8 @@ async def carer_answer(text: str, actor: str, *, verified: bool) -> Optional[str
         if not whom:
             return None
         if len(whom) > 1:
+            if not verified:
+                return NOT_RECOGNISED                     # an unrecognised voice never hears whom the carer cares for
             names = [await _display(u) for u in whom]
             return "Who for: " + _listed(names).replace(" and ", " or ") + "?"
         subject = whom[0]

@@ -840,14 +840,22 @@ async def move_step(actor: str, routine_id: str, step_id: str, to: str) -> list[
     r = await _managed(actor, routine_id, change=True)
     if await _child_touching_adults_step(actor, r, [step_id]):
         raise StoreError("adults_only", 403)             # moving an adult's step is changing it
+    child = await member_role(actor) != "adult"
     async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
             _asked_change(w, at[0], actor, r, routine_door.EDIT):
-        order = [x["id"] for x in await _steps(w.db, routine_id)]
-        if step_id not in order:
+        before = [x["id"] for x in await _steps(w.db, routine_id)]
+        if step_id not in before:
             raise StoreError("not_found", 404)
-        i = order.index(step_id)
-        order.pop(i)
+        i = before.index(step_id)
+        order = before[:i] + before[i + 1:]
         order.insert({"up": max(0, i - 1), "down": min(len(order), i + 1), "first": 0, "last": len(order)}[to], step_id)
+        if child:
+            # A child's move must not shift an ADULT's step (its position is part of it; landing review of a4761cf7): moving
+            # their own step across one, or so that one is renumbered, is adults-only.
+            adults = {x[0] for x in await _rows(w.db, "SELECT id FROM routine_steps WHERE routine_id = ? AND deleted = 0 "
+                                                      "AND by_adult = 1", (routine_id,))}
+            if any(before.index(a) != order.index(a) for a in adults):
+                raise StoreError("adults_only", 403)
         await _renumber(w.db, routine_id, order)
         steps = await _steps(w.db, routine_id)
     _log("step_moved", member=r["user_id"], routine=routine_id)

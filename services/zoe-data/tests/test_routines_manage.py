@@ -487,7 +487,8 @@ def test_a_child_adds_to_a_household_routine_and_changes_nothing_on_it(store, ro
 def test_on_a_childs_own_routine_a_parents_step_is_the_parents(store, roles):
     """The same rule on the child's OWN routine, where a parent added a step (``routine_steps.by_adult``). Control runs: with the
     ``_child_touching_adults_step`` check dropped from ``remove_step`` the child removes "brush hair"; with ``by_adult`` stored 0
-    the delete below goes through."""
+    the delete below goes through; with the shift check dropped from ``move_step`` the child's move of "read" to the end
+    (which renumbers the parent's step) goes through (landing review of a4761cf7)."""
     own = run(rs.create_for(RILEY, RILEY, "Bedtime", "bed", steps=[("read", "check")]))
     run(rs.add_step_managed(ALEX, own["id"], "brush hair"))
     steps = {s["text"]: s["id"] for s in run(rs.get_routine(RILEY, own["id"]))["steps"]}
@@ -498,9 +499,17 @@ def test_on_a_childs_own_routine_a_parents_step_is_the_parents(store, roles):
         with pytest.raises(rs.StoreError) as exc:
             run(call())
         assert exc.value.code == "adults_only"
-    run(rs.move_step(RILEY, own["id"], steps["read"], "last"))                    # their own step is theirs
-    run(rs.rename_routine(RILEY, own["id"], "Night"))                             # and so is the routine
-    run(rs.add_step_managed(RILEY, own["id"], "lights off"))
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.move_step(RILEY, own["id"], steps["read"], "last"))                # their own step, but it would shift the parent's
+    assert exc.value.code == "adults_only"
+    run(rs.rename_routine(RILEY, own["id"], "Night"))                             # the routine's name is theirs
+    for text in ("lights off", "teddy"):
+        run(rs.add_step_managed(RILEY, own["id"], text))
     assert store.q("SELECT by_adult FROM routine_steps WHERE text = 'lights off'") == [(0,)]
+    ids = {s["text"]: s["id"] for s in run(rs.get_routine(RILEY, own["id"]))["steps"]}
+    run(rs.move_step(RILEY, own["id"], ids["teddy"], "up"))                       # their own steps, behind the parent's: theirs
+    assert [x[0] for x in store.q("SELECT text FROM routine_steps ORDER BY position")] == ["read", "brush hair", "teddy", "lights off"]
+    with pytest.raises(rs.StoreError):
+        run(rs.move_step(RILEY, own["id"], ids["teddy"], "first"))                # crossing the parent's step: no
     run(rs.remove_step(ALEX, own["id"], steps["brush hair"]))                     # the parent may take theirs away
     assert run(rs.delete_routine(RILEY, own["id"]))["deleted"] is True             # then it is all the child's again
