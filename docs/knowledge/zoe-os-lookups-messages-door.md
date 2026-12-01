@@ -52,7 +52,8 @@ new sender anywhere fails until it is listed, and a listed lookup must record af
   earlier) may have read the accounts before this member existed, so if they are still missing the door begins ONE more
   (`os_shadow._roster_force`): once per id per `ROSTER_MISS_S`, and at most `ROSTER_FORCE_MAX` (6) for everyone per
   `ROSTER_FORCE_WINDOW_S` (60 s), so a flood of unknown ids costs at most six extra reads of the accounts a minute (not counted
-  as roster events when they name nobody new). The wait is bounded to
+  as roster events when they name nobody new). The asked-first areas (lists, notes, journal, messages: `os_shadow._ask`) settle
+  through the same body (`_roster_settle`), so a member made just after someone else's rewrite is decided on a roster that names them. The wait is bounded to
   `ROSTER_WAIT_SHARE` of the lookups ask budget (one budget for all of it) and only an id off the roster ever waits. Entry points on the event loop
   `await lookup_door.acheck(<class>)`; the worker-thread entries (`research_evidence`, so the brain's web search too) call
   `lookup_door.check`, which hands the rewrite to the service's loop (noted by `kernel_door.note_actor` while the door is
