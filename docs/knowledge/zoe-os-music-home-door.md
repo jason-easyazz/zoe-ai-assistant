@@ -1,8 +1,8 @@
 ---
 type: Reference
 title: Zoe OS music and home-control doors - a member's ACTION asks the kernel at the one sender
-description: ZOE_OS_MUSIC=kernel and ZOE_OS_HOME=kernel (both default off). Two action areas, nothing stored. Every path to Music Assistant and to Home Assistant, the one sender of each, what is asked first, what is sent first and told afterwards (stop, turn down, lights off), what is never done unchecked (locks and covers, anything whose reach is unknown), home control's TWO LEVELS and the one table the restricted level is held to, what crosses the socket, and the switch-on steps.
-tags: [zoe-os, kernel, music, home, home-assistant, levels, door, safety, flag-dark]
+description: ZOE_OS_MUSIC=kernel and ZOE_OS_HOME=kernel (both default off). Two action areas, nothing stored. Every path to Music Assistant and to Home Assistant, the one sender of each, what is asked first, what is sent first and told afterwards (stop, turn down, lights off), what is never done unchecked (locks and covers, anything whose reach is unknown), home control's per-device "who may use it" setting and the one table it opens, what crosses the socket, and the switch-on steps.
+tags: [zoe-os, kernel, music, home, home-assistant, settings, door, safety, flag-dark, climate]
 timestamp: 2026-11-28T00:00:00Z
 ---
 
@@ -89,47 +89,50 @@ doors on and the kernel allowing, the outbound calls are the same.
 
 Anyone on the roster and the shared panel may control the music. Not on the roster: refused. The point is the record.
 
-## 4. Home control: TWO LEVELS, one table, and the household's word on each device [code; `labs/zoe-os/zoe_os/home_door.py`, `services/zoe-data/action_doors.py`, `home_devices.py`]
+## 4. Home control: who may use each device is a SETTING [code; `labs/zoe-os/zoe_os/home_door.py`, `services/zoe-data/action_doors.py`, `home_devices.py`]
 
-Owner's rule (2026-11-23): "treat kids and guests the same and fully logged in adults as full control".
-The kernel never takes the verb's word for what a thing is: for everyone but an adult the target id must be able to BE the
-verb's kind (its own domain says so, or it is a `switch.*` / `input_boolean.*`, which the household may call anything).
-`light.on.everyone` aimed at a lock id, an id with a domain neither table knows, or no id, is adults only (`fits`, the same
-in `home_door.py` and `action_doors.py`). A scene's, script's or automation's target crosses as `<domain>.any`.
+Owner's standing rule (2026-12-01): "permissions for individual items will be determined by settings, so it stops holding
+everything up, and that way if someone wants to allow children and guests to adjust the temperature they can". It replaces the
+fixed two levels of 2026-11-23 (which stay the DEFAULTS). The kernel never takes the verb's word for what a thing is: for
+everyone but an adult the target id must be able to BE the verb's kind (its own domain says so, or it is a `switch.*` /
+`input_boolean.*`, which the household may call anything). `light.on.everyone` aimed at a lock id, an id with a domain neither
+table knows, or no id, is adults only (`fits`, the same in `home_door.py` and `action_doors.py`). A scene's, script's or
+automation's target crosses as `<domain>.any`.
 
-| Level | Who | May control |
+| Who is asking | Level | May control |
 |---|---|---|
-| **FULL** | a signed-in adult member; the panel while an adult's VERIFIED VOICE SESSION is open on it (the kernel is asked as that adult, and its own roster must say she is one) | everything |
-| **RESTRICTED** | a child, a guest, the bare shared panel, a voice nobody recognised | only what the one rule allows |
-| nobody | an id that is not on the roster | nothing |
+| a signed-in adult member; the panel while an adult's VERIFIED VOICE SESSION is open on it (the kernel is asked as that adult, and its own roster must say she is one) | FULL | everything |
+| a child on the roster | `household` | what the one rule allows on a device set `household` or `everyone` |
+| a guest member, the bare shared panel, a voice nobody recognised | `guest` | what the one rule allows on a device set `everyone` |
+| an id that is not on the roster | nobody | nothing |
 
-**What a device IS and WHO may use it is the household's to say** (table `home_devices`, alembic 0082; one row per entity id):
+**What a device IS and WHO may use it is an admin's to set** (table `home_devices`, alembic 0085; one row per entity id):
 
 | Fact | Values | With nothing set |
 |---|---|---|
-| `kind` | light, fan, plug, heating, media, cover, lock, other | the entity's own domain; a `switch.*` / `input_boolean.*` is `other`, never guessed from its name |
-| `who` | everyone, adults | a light: everyone. Everything else: adults |
+| `kind` | light, fan, plug, heating, media, cover, lock, other | the entity's own domain (`climate.*` is `heating`); a `switch.*` / `input_boolean.*` is `other`, never guessed from its name |
+| `who` | everyone (guests and the bare panel too), household (members, children included), adults | a light (a switch called a light included): everyone. Everything else, the heating included: adults |
 
-Three rules nobody can set away (applied on every read and every write, so a hand-edited row cannot get round them): an
-entity whose own domain is a lock, an alarm panel, a cover or a valve IS that; a lock or a cover (by domain, or a switch the
-household MARKED as one, such as a relay on a garage door) is ALWAYS adults; and `everyone` is kept only for a kind the
-restricted level has something to do with (today: a light). It is its own table, not columns on `room_devices`: a device in
-no room must be settable, and a room edit deletes and re-inserts that room's rows.
+Two rules no setting gets round (applied on every read and every write, so a hand-edited row cannot get round them; the
+integrity rule that what opens the house needs a verified adult): an entity whose own domain is a lock, an alarm panel, a
+cover or a valve IS that; a lock or a cover (by domain, or a switch the household MARKED as one, such as a relay on a garage
+door) is ALWAYS adults. It is its own table, not columns on `room_devices`: a device in no room must be settable, and a room
+edit deletes and re-inserts that room's rows.
 
-**The one table and the one rule.** `RESTRICTED_MAY` is one line of `<kind>.<act>`: `light.on`, `light.off`, `light.set`
-(toggle, brightness, colour), `media.off`, `media.quieter`, `scene.lights`. A restricted person may do a command when its
-`<kind>.<act>` is in that line AND the device is for `everyone`; a media player's quiet stops do not depend on who it is for
-(`WHO_FREE`). So: a light that is for everyone (a wall light on a switch the household called a light included), a speaker
-paused, stopped, turned down or muted, and a scene Zoe has READ and proved lights-only. Not: anything secure, heating, a plug,
-a switch nobody called a light, a light kept for adults, a speaker started or turned up, any other scene, every automation,
-anything that names no target. To change what children and guests may do, change the line in
-`labs/zoe-os/zoe_os/home_door.py` (the kernel decides with it) and the same line in `services/zoe-data/action_doors.py` (used
-only while the kernel cannot be asked); `tests/test_os_shadow_contract.py` compares the two rules verb by verb.
+**The one table and the one rule.** `RESTRICTED_MAY` is one line of `<kind>.<act>` anyone but a full adult may EVER do: on,
+off and set of a light, fan, plug, the heating, a media player and an `other` device (set = a brightness, a temperature, a
+mode, a fan speed, a volume), `media.quieter`, and `scene.lights`. Never a lock or a cover, never `open`, never a scene Zoe has
+not proved lights-only, never anything that names no target. A command is allowed when its `<kind>.<act>` is in that line AND
+the device's setting opens it to the asker (`open_to(actor, level, kind, act, who)`: `everyone` to both levels, `household`
+to a child); a speaker's quiet stops (`QUIET_FREE`: pause, stop, off, turn down, mute) are open whoever it is for. The same
+lines are in `labs/zoe-os/zoe_os/home_door.py` (the kernel decides with them) and `services/zoe-data/action_doors.py` (used
+only while the kernel cannot be asked, and then at the STRICTEST level, `guest`); `tests/test_os_shadow_contract.py` compares
+the two verb by verb, at both levels.
 
 **How the kernel gets kind and who.** As CLOSED CODES inside the verb, `<kind>.<act>.<who>` (`light.on.everyone`,
-`plug.on.adults`). Nothing else about the device crosses: the target is the entity id, as before. `cover.*.everyone` and
-`lock.*.everyone` are not verbs, so an ask that claims one is a protocol fault the kernel rejects before reading or writing
-anything. Several devices in one command are for everyone only when every one of them is.
+`heating.set.household`). Nothing else about the device crosses: the target is the entity id, as before.
+`<cover|lock>.*.<everyone|household>` are not verbs, so an ask that claims one is a protocol fault the kernel rejects before
+reading or writing anything. Several devices in one command carry the STRICTEST setting among them.
 
 **Setting it** (`GET /api/rooms/devices`, `PUT /api/rooms/devices/{entity_id}` with `kind` / `who` / `room_id`): read by a
 member or the panel; SET ONLY BY AN ADULT identified on that request as strongly as for opening the house
@@ -145,30 +148,34 @@ which device), and is never made while the kernel cannot be asked.
 **Two interfaces, one API.** It is all picks, no typing, so THE PANEL does it: Settings > Manage rooms > Set up devices (in
 `touch/home.html`, touch-sized chips for room, what it is, who may use it). The PHONE page `setup-home.html` is the second way
 in (the code on that screen, "Use my phone"; sign in as an adult). Both redraw from the server's answer and send one field per
-write. A room's rows on the panel carry a small "adults" mark on an adults-only device when the viewer is restricted and the
-levels are on. Room NAMES are picked from the panel's list when a room is created, as before; RENAMING a room (typed) is on
+write. A room's rows on the panel carry a small "adults" mark on an adults-only device when the viewer is not a full adult and
+the home door is on. Room NAMES are picked from the panel's list when a room is created, as before; RENAMING a room (typed) is on
 the phone page (one `PUT /api/rooms/{id}` with the name, offered only when `can_edit`). There is no voice "rename the room"
 intent. EVERY ROOM WRITE (create, rename, delete, set or remove a room's devices) goes through ONE dependency,
-`routers/rooms.require_room_editor`, asked on every write: with the two levels ON (`ZOE_OS_HOME=kernel`) the same adult check
+`routers/rooms.require_room_editor`, asked on every write: with the home door ON (`ZOE_OS_HOME=kernel`) the same adult check
 as the device PUT (a child, a guest, the bare panel or an expired voice session: 403 with the one sentence); with them OFF,
 main's rule exactly (any signed-in member, never the panel). Reads are unchanged. A refused write on the panel reloads the
 screen: read-only with the server's line when the viewer can no longer change anything, else "nothing was changed" (the
 kernel could not be asked).
 
-**`who` is the device's DEFAULT, not the last word.** Whether a device is open to someone is answered by ONE function,
-`open_to(actor, kind, who)` (in `home_door.py` and, the same lines, `action_doors.py`), which the rule calls with the acting
-person. A per-person or per-profile grant or denial plugs in there, in front of the default, and nowhere else. `everyone`
-includes people nobody has identified, which is why a lock or a cover can never be set to it.
+**A per-person grant would plug in at ONE place**, `open_to` (in `home_door.py` and, the same lines, `action_doors.py`), which
+the rule calls with the acting person and their level. `everyone` includes people nobody has identified, which is why a lock or
+a cover can never be set to it.
 
 **Flag off, none of this restricts anyone**: the table is stored and shown, the page says "Not switched on yet", and who may
-switch what is main plus #2716 exactly.
+switch what is main plus #2716 exactly (only opening the house is adults-only).
 
-There is no settings screen yet, so until the settings path calls `set_level` (panel, phone, a verified adult's voice) every
-child has the default level. That is the restricted one, and it is a condition of switching `ZOE_OS_HOME` on, not of merging.
+**A refusal says where to change it**: "That one needs a grown-up, so I haven't done it. An adult can allow it in the device
+settings."
 
-**What the data model knows.** Classes: yes (the entity id's domain). Rooms: only for PANELS (a panel's room and its devices,
-used to resolve "the light" at that panel); there is no link from a member to a room, so "a child's own room" cannot be used
-and is not part of the levels.
+**The temperature** (an air conditioner, the heating; `smart_home_service`, `skybridge_service`; record in
+`services/zoe-data/AGENTS.md`): a temperature, a change, a mode or a fan speed is `heating.set.<who>` (turning the heating on or
+off is `heating.on` / `heating.off`), so the device's setting decides as for every other device. Kernel down: not SECURE, so a
+full adult's change is sent `not_checked`; anyone else only on a device set `everyone`.
+
+**What the data model knows.** Classes: yes (the entity id's domain). Rooms: the room table (a panel's room, and each device's
+room, set on the panel or the phone) resolves "the light" at that panel and "set the bedroom to 21"; there is no link from a
+member to a room, so "a child's own room" cannot be used and is not part of any setting.
 
 ## 5. What crosses the socket and reaches the log [code]
 
@@ -182,13 +189,17 @@ record says who ran a scene, not which. One log line:
 ## 6. Switch-on (owner steps; nothing here is done by the PR)
 
 1. This change deployed and **the kernel unit restarted on it** (an older kernel has neither area).
-2. The roster current, with roles. Only a member STATED as an adult has full control: a child, a guest and a member whose role is not stated are all the restricted level.
-3. Confirm the restricted table (section 4). On the phone page (panel > Rooms > Set up devices, signed in as an adult), call each wall-light switch a Light and check who each light is for.
+2. The roster current, with roles. Only a member STATED as an adult has full control; a member STATED as a child is `household`;
+   a guest and a member whose role is not stated are `guest`.
+3. Set up the devices (panel > Settings > Manage rooms > Set up devices, or the phone page; an adult signed in or verified by
+   voice): call each wall-light switch a Light, put each device in its room, and choose who may use each one (the air
+   conditioner / heating defaults to Adults only; pick The family to let children change it, Everyone for guests too).
 4. `ZOE_OS_MUSIC=kernel` and / or `ZOE_OS_HOME=kernel` in zoe-data's environment, then a zoe-data restart.
 5. Live check with a demo adult and a demo child: the child turns a light on (allowed) and tries a plug and the heating
-   (refused, "needs a grown-up"); an adult unlocks a test lock (allowed); stop the kernel unit and try the unlock again
-   (refused, nothing sent); with it still stopped, the child's light still works and the plug is still refused, the adult's
-   heating still works, and turning a light off and pausing the music both happen at once.
+   (refused, "an adult can allow it in the device settings"); an adult sets the heating to The family and the child's
+   "a bit warmer" now works; an adult unlocks a test lock (allowed); stop the kernel unit and try the unlock again (refused,
+   nothing sent); with it still stopped, the child's light still works, the child's heating (set The family) is refused,
+   the adult's heating still works, and turning a light off and pausing the music both happen at once.
 
 Turn off: remove the flag (or set `off`), restart zoe-data.
 

@@ -58,12 +58,12 @@ _LIGHT_PLURAL = {"lights", "lamps"}
 _SWITCH_WORDS = {"switch", "plug", "outlet", "fan", "switches", "plugs", "outlets", "fans"}
 _SWITCH_PLURAL = {"switches", "plugs", "outlets", "fans"}
 # A climate device (an air conditioner, a heat pump, a thermostat): Home Assistant's ``climate`` domain. Every way of saying
-# "air conditioner" is ONE token, ``aircon`` (``_tokens``), in a command and in a device's name alike, so "the air con",
-# "the air conditioning" and a unit called "Air Conditioner" all meet. A plug or switch the household NAMED an air
+# "air conditioner", and "the heating" / "heat pump", is ONE token, ``aircon`` (``_tokens``), in a command and in a device's
+# name alike, so "the air con", "the air conditioning", "the heating" and a unit called "Air Conditioner" all meet. A plug or switch the household NAMED an air
 # conditioner answers to the same word (``_in_class``).
 _CLIMATE_WORDS = {"aircon", "aircons"}
 _CLIMATE_PLURAL = {"aircons"}
-_AIRCON_RE = re.compile(r"\bair[\s-]*con(?:ditioner|ditioning)?(?P<s>s?)\b")
+_AIRCON_RE = re.compile(r"\b(?:air[\s-]*con(?:ditioner|ditioning)?|heat(?:ing)?\s+pump|heating)(?P<s>s?)\b")
 _CLASS_WORDS = _LIGHT_WORDS | _SWITCH_WORDS | _CLIMATE_WORDS
 _SWEEP_WORDS = {"all", "every", "everything"}
 
@@ -787,11 +787,91 @@ def checked_climate_setting(device: dict[str, Any], action: str, raw: Any) -> tu
     return setting, ""
 
 
+#: said when the house has no climate device at all
+NO_CLIMATE = "I can't find a heater or air conditioner to adjust."
+
+
+async def _rooms_of(entity_ids: set[str]) -> dict[str, str]:
+    """``{entity id: room name}`` from the household's own room table (``rooms`` / ``room_devices``, set on the panel or the
+    phone), for these ids. Empty on any failure: a room that cannot be read is no room, never a guess."""
+    if not entity_ids:
+        return {}
+    try:
+        from database import get_db_ctx
+
+        async with get_db_ctx() as db:
+            cursor = await db.execute(
+                "SELECT rd.entity_id, r.name FROM room_devices rd JOIN rooms r ON r.id = rd.room_id")
+            rows = await cursor.fetchall()
+        return {str(r[0]): str(r[1]) for r in rows if str(r[0]) in entity_ids and r[1]}
+    except Exception:  # noqa: BLE001 - no room table is no rooms
+        logger.warning("smart_home: room table read failed; climate rooms by name only")
+        return {}
+
+
+def _unit_room(device: dict[str, Any], rooms: dict[str, str]) -> str:
+    """The room a climate unit is in: the household's room table first, else a room word in its name ("Attic Air Con")."""
+    return rooms.get(str(device.get("entity_id"))) or _room_of(str(device.get("name") or "")) or ""
+
+
+def _climate_targets(units: list[dict[str, Any]], query: str, action: str, room_eids: set[str] | None,
+                     rooms: dict[str, str]) -> tuple[list[dict[str, Any]], bool]:
+    """The unit(s) a climate command means. Words that name a ROOM pick the units in that room (the room table, or the room
+    word in a unit's name); other words are matched as a device name; no words at all is the bare class command (the one unit,
+    else the one in the speaker's room, else a question). Never a guess across rooms."""
+    words = [t for t in _tokens(query) if t not in _CLIMATE_WORDS and t not in _SWEEP_WORDS]
+    if words:
+        in_room = [d for d in units if all(w in set(_tokens(_unit_room(d, rooms))) for w in words)]
+        if in_room:
+            return in_room, len(in_room) > 1
+    return _select_targets(units, query if _CLIMATE_WORDS & set(_tokens(query)) else f"{query} aircon", action, room_eids)
+
+
+def _which_room(targets: list[dict[str, Any]], rooms: dict[str, str]) -> str:
+    """ONE short question when several units could be meant: by room when each is in a different one, else by name."""
+    where = [_unit_room(d, rooms) for d in targets]
+    if all(where) and len(set(w.lower() for w in where)) == len(where):
+        names = [f"the {w.lower()}" for w in where]
+        return "Which room — " + (", ".join(names[:-1]) + " or " + names[-1]) + "?"
+    return _which_one(targets)
+
+
+def _target_degrees(device: dict[str, Any], intent: Any) -> tuple[Optional[float], str, str]:
+    """``(degrees to ask for, why not, note)``: an absolute setting as said, or a CHANGE (``intent.delta``) from what THIS unit
+    is set to now. Clamped to the unit's own range: the note says so ("that's as warm as it goes"). A unit already at its end
+    is told, and nothing is sent. Nothing is converted: the number is in whatever unit Home Assistant reports for the unit."""
+    name = device.get("name") or "that"
+    delta = _num(getattr(intent, "delta", None))
+    if delta is not None:
+        base = _num(device.get("target"))
+        if base is None:
+            return None, f"I can't tell what {name} is set to right now, so I haven't changed it.", ""
+        wanted = base + delta
+    else:
+        wanted = _num(getattr(intent, "degrees", None))
+        if wanted is None:
+            return None, "What temperature?", ""
+    low, high = _num(device.get("min")), _num(device.get("max"))
+    if high is not None and wanted > high:
+        if delta is not None and _num(device.get("target")) is not None and _num(device.get("target")) >= high:
+            return None, f"{name} is already as warm as it goes, {_say_degrees(high)} degrees.", ""
+        return high, "", "That's as warm as it goes. "
+    if low is not None and wanted < low:
+        if delta is not None and _num(device.get("target")) is not None and _num(device.get("target")) <= low:
+            return None, f"{name} is already as cool as it goes, {_say_degrees(low)} degrees.", ""
+        return low, "", "That's as cool as it goes. "
+    return wanted, "", ""
+
+
 async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], scenes: list[dict[str, Any]],
                                    room_eids: set[str] | None) -> dict[str, Any]:
-    """"Set the air con to 24" / "... to heat" / "... fan to low": ONE climate device, found exactly as a switch command finds
-    its device (an exact id from a tap, else ``_select_targets``: a named room or device wins, a bare command takes the unit
-    in the speaker's room, a tie is a question). A thing merely NAMED an air conditioner (a plug) has no temperature."""
+    """"Set the air con to 24" / "two degrees cooler" / "set the bedroom to 21" / "... to heat" / "... fan to low": ONE climate
+    device (``_climate_targets``: an exact id from a tap; a named room by the household's room table; else the light's own rule,
+    ``_select_targets``: a named device wins, a bare command takes the only unit or the one in the speaker's room, a tie is ONE
+    question). A thing merely NAMED an air conditioner (a plug) has no temperature. The value is checked against what THAT unit
+    takes (``checked_climate_setting``); a temperature is first clamped to the unit's range, and the reply says so. Sent through
+    the one sender (``_ha_post`` -> ``home_control.send``), so the adults-only check and the kernel's door (the device's "who
+    may use it" setting) decide before anything leaves."""
     action = getattr(intent, "action", "")
     entity_id = (getattr(intent, "entity_id", "") or "").strip()
     query = (getattr(intent, "query", "") or "").strip()
@@ -800,21 +880,30 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
         return _home_card(devices, scenes, status="Home", summary=summary)
 
     units = [d for d in devices if d.get("domain") == "climate"]
+    if not units:
+        return _result(NO_CLIMATE, card(NO_CLIMATE), action)
+    rooms = await _rooms_of({str(d.get("entity_id")) for d in units})
     if entity_id:
         targets, ambiguous = [d for d in units if d.get("entity_id") == entity_id], False
     else:
-        asked_for = query if _CLIMATE_WORDS & set(_tokens(query)) else f"{query} aircon"
-        targets, ambiguous = _select_targets(units, asked_for, action, room_eids)
+        targets, ambiguous = _climate_targets(units, query, action, room_eids, rooms)
     if len(targets) > 1:
-        return _result(_which_one(targets), card("Which one?"), action)
+        return _result(_which_room(targets, rooms), card("Which one?"), action)
     if not targets or ambiguous:
-        spoken = "I couldn't find an air conditioner to set." if not units else "I couldn't find that air conditioner."
+        words = [t for t in _tokens(query) if t not in _CLIMATE_WORDS]
+        spoken = f"I can't find a heater or air conditioner in the {' '.join(words)}." if words else NO_CLIMATE
         return _result(spoken, card("Pick a device."), action)
     device = targets[0]
     name = device.get("name") or "that"
     if not device.get("available"):
         return _result(f"{name} looks offline right now.", card(f"{name} is offline."), action)
-    value, why_not = _climate_value(device, action, intent)
+    note = ""
+    if action == "set_temperature":
+        degrees, why_not, note = _target_degrees(device, intent)
+        value, why = (None, why_not) if why_not else checked_climate_setting(device, action, degrees)
+        why_not = why_not or why
+    else:
+        value, why_not = _climate_value(device, action, intent)
     if why_not:
         return _result(why_not, card(why_not), action)
     eid = str(device.get("entity_id"))
@@ -828,7 +917,7 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
     _TIMED_OUT.set(timed_out)
     ok = _control_ok(await _ha_post(home_control.DEVICE, payload), eid)
     if action == "set_temperature":
-        done = f"Set {name} to {_say_degrees(value)} degrees." + ("" if device.get("on") else " It's off at the moment.")
+        done = note + f"Set {name} to {_say_degrees(value)} degrees." + ("" if device.get("on") else " It's off at the moment.")
     elif action == "set_hvac_mode":
         done = f"Set {name} to {str(value).replace('_', ' ')}."
     else:
@@ -921,6 +1010,10 @@ async def resolve_smart_home(
     # "set the temperature to 24" names no device: Zoe's only in a house that has a climate device to set.
     climate_guess = unverified and action in CLIMATE_SETTINGS
     if climate_guess and not any(d.get("domain") == "climate" for d in devices):
+        # "set the temperature to 22" / "two degrees warmer": plainly about the temperature, so said plainly. "Make it warmer"
+        # names nothing of the house (it could be a colour, a message): not Zoe's turn in a house with nothing to warm.
+        if getattr(intent, "temp_named", False):
+            return _result(NO_CLIMATE, _home_card(devices, scenes, status="Home", summary=NO_CLIMATE), action)
         return _not_a_device_command()
     if unverified and not climate_guess:
         # Only a device the house really has, matched on WHOLE words of its name: "turn the wash on" must not wake "Washer

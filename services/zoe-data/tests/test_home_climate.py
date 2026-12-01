@@ -115,8 +115,11 @@ def test_climate_row_reads_its_numbers_from_attributes_and_is_on_unless_off():
 class _Bridge:
     """Stands in for the reads and the one send of a settings turn. ``answer``: what the bridge said (None = no answer)."""
 
-    def __init__(self, monkeypatch, devices, answer="ok", timed_out=False):
+    def __init__(self, monkeypatch, devices, answer="ok", timed_out=False, rooms=None):
         self.sent = []
+
+        async def rooms_of(ids):
+            return {k: v for k, v in (rooms or {}).items() if k in ids}
 
         async def list_devices():
             return [dict(d) for d in devices]
@@ -137,6 +140,7 @@ class _Bridge:
         monkeypatch.setattr(smart_home_service, "list_devices", list_devices)
         monkeypatch.setattr(smart_home_service, "list_scenes", list_scenes)
         monkeypatch.setattr(smart_home_service, "_ha_post", post)
+        monkeypatch.setattr(smart_home_service, "_rooms_of", rooms_of)
         monkeypatch.setattr(smart_home_service, "_turn_refused", lambda what: False)
         monkeypatch.setattr(home_opening, "refused", not_refused)
 
@@ -157,17 +161,23 @@ def test_temperature_goes_to_the_one_unit_in_the_room(monkeypatch):
 
 
 def test_temperature_with_no_room_and_several_units_asks_and_sends_nothing(monkeypatch):
-    b = _Bridge(monkeypatch, HOUSE)
+    b = _Bridge(monkeypatch, HOUSE, rooms={"climate.demo_a": "Attic", "climate.demo_b": "Cellar"})
     out = _ask(_set("set_temperature", "", degrees=24.0, device_unverified=True))
-    assert b.sent == [] and out["spoken_summary"].startswith("Which one") and "Porch" not in out["spoken_summary"]
+    assert b.sent == [] and out["spoken_summary"] == "Which room — the attic or the cellar?" and "Porch" not in out["spoken_summary"]
+    b = _Bridge(monkeypatch, HOUSE)                     # no room table, and "cellar" is no room word: asked by name instead
+    out = _ask(_set("set_temperature", "", degrees=24.0, device_unverified=True))
+    assert b.sent == [] and out["spoken_summary"] == "Which one — Attic Air Conditioner or Cellar Air Conditioner?"
 
 
-@pytest.mark.parametrize("degrees", [5.0, 17.5, 30.5, 99.0])
-def test_temperature_outside_the_units_range_is_said_and_never_sent(monkeypatch, degrees):
+@pytest.mark.parametrize("degrees, sent, said", [(5.0, 18.0, "That's as cool as it goes. "), (17.5, 18.0, "That's as cool as it goes. "),
+                                                 (30.5, 30.0, "That's as warm as it goes. "), (99.0, 30.0, "That's as warm as it goes. ")])
+def test_temperature_outside_the_units_range_is_clamped_to_it_and_says_so(monkeypatch, degrees, sent, said):
+    """The owner's brief (2026-12-01): clamp to the unit's own min / max and say so. Control run: ``no_clamp`` (the range
+    check left to ``checked_climate_setting`` alone) answers "goes from 18 to 30" and sends nothing."""
     b = _Bridge(monkeypatch, [HOUSE[0]])
     out = _ask(_set("set_temperature", "air con", degrees=degrees))
-    assert b.sent == [] and out["spoken_summary"] == "Attic Air Conditioner goes from 18 to 30 degrees."
-    assert "controlled_entities" not in out
+    assert b.sent == [("/devices/control", {"entity_id": "climate.demo_a", "action": "set_temperature", "data": {"temperature": sent}})]
+    assert out["spoken_summary"] == f"{said}Set Attic Air Conditioner to {sent:g} degrees."
 
 
 def test_temperature_is_snapped_to_the_units_step(monkeypatch):
@@ -210,7 +220,7 @@ def test_a_mode_the_unit_does_not_list_is_said_and_never_sent(monkeypatch):
 def test_a_plug_named_an_air_conditioner_takes_no_temperature(monkeypatch):
     b = _Bridge(monkeypatch, [HOUSE[3]])
     out = _ask(_set("set_temperature", "air con", degrees=22.0))
-    assert b.sent == [] and out["spoken_summary"] == "I couldn't find an air conditioner to set."
+    assert b.sent == [] and out["spoken_summary"] == "I can't find a heater or air conditioner to adjust."
 
 
 def test_the_temperature_with_no_climate_device_is_not_zoes_turn(monkeypatch):

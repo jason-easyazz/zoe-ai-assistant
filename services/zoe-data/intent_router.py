@@ -6981,6 +6981,67 @@ async def _execute_greeting(intent: Intent, user_id: str) -> str:
     return greetings.get(tod, f"Hi{name_suffix}! How can I help?")
 
 
+#: the smart_home slots that ask for a climate SETTING (the brain's ``home`` tool; ``intent-dispatch``): an absolute
+#: ``temperature``, a signed change ``delta`` (warmer +, cooler -), an hvac ``mode`` and a ``fan`` speed
+_CLIMATE_SLOTS = ("temperature", "delta", "mode", "fan")
+_CLIMATE_MODE_SLOT = {"cool": "cool", "heat": "heat", "dry": "dry", "fan": "fan_only", "fan_only": "fan_only", "auto": "auto",
+                      "heat_cool": "heat_cool", "off": "off"}
+
+
+async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
+    """``smart_home`` with climate slots, through ``smart_home_service.resolve_smart_home`` (the one resolver, the one sender,
+    the kernel's door): a mode, then a fan speed, then a temperature or a change, each its own command, said in order. The
+    room slot names the room ("bedroom"); none = the house's one climate unit, else one question. Nothing is invented: a
+    value the unit does not take is said by the resolver, a number that is not a number is "What temperature?"."""
+    from smart_home_service import record_device_receipt, resolve_smart_home
+
+    room = str(slots.get("room") or "").replace("_", " ").strip()
+
+    def _number(value: Any) -> Optional[float]:
+        try:
+            out = float(value)
+        except (TypeError, ValueError):
+            return None
+        return out if out == out and abs(out) != float("inf") else None
+
+    class _I:
+        domain = "smart_home"
+        entity_id = ""
+        device_unverified = False
+        duration_seconds = 0
+        degrees = None
+        delta = None
+        setting = ""
+        temp_named = True
+
+    steps: list = []
+    mode = str(slots.get("mode") or "").strip().lower().replace(" ", "_")
+    if mode:
+        steps.append(("set_hvac_mode", {"setting": _CLIMATE_MODE_SLOT.get(mode, mode)}))
+    fan = str(slots.get("fan") or "").strip().lower()
+    if fan:
+        steps.append(("set_fan_mode", {"setting": fan}))
+    if slots.get("temperature") not in (None, ""):
+        steps.append(("set_temperature", {"degrees": _number(slots.get("temperature"))}))
+    elif slots.get("delta") not in (None, ""):
+        delta = _number(slots.get("delta"))
+        steps.append(("set_temperature", {"delta": delta} if delta is not None else {"degrees": None}))
+    said: list[str] = []
+    for action, fields in steps:
+        i = _I()
+        i.action, i.query = action, room
+        for key, value in fields.items():
+            setattr(i, key, value)
+        result = await resolve_smart_home(i)
+        record_device_receipt(user_id, result, "intent_router")
+        spoken = (result or {}).get("spoken_summary") or ""
+        if spoken:
+            said.append(spoken)
+        if not (result or {}).get("controlled_entities"):
+            break                           # a question, a refusal or a failure: the rest is not done behind it
+    return " ".join(said) or None
+
+
 async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[str]:
     """Route light-control intents through the REAL device resolver (ZOE-9).
 
@@ -7002,6 +7063,9 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
         from smart_home_service import record_device_receipt, resolve_smart_home
 
         slots = intent.slots or {}
+        if any(slots.get(k) not in (None, "") for k in _CLIMATE_SLOTS):
+            # a temperature / change / mode / fan speed (the brain's home tool): the SAME climate resolver a spoken one uses
+            return await _execute_climate_slots(slots, user_id)
         action = slots.get("action", "turn_off")
         room = slots.get("room")
 

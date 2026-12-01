@@ -82,7 +82,8 @@ class HomeRefused(kernel_door.Refused):
 
     area = "home"
     lines = {
-        "adults_only": "That one needs a grown-up, so I haven't done it.",
+        # who may use a device is a setting (``home_devices``): say where it is changed
+        "adults_only": "That one needs a grown-up, so I haven't done it. An adult can allow it in the device settings.",
         "unknown_person": "I don't know who is asking, so I can't control the house.",
         "unavailable": "I can't check who may open that right now, so I haven't done it.",
     }
