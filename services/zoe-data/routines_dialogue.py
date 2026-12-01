@@ -47,6 +47,7 @@ NEEDS_ADULT = "That one needs a grown-up, so I've left it as it is."
 CANCELLED = "OK, I've left it."
 NOT_FOUND = "I can't find that routine."
 NOT_FOUND_LINE = "I couldn't find that one."
+CANT_CHECK = "I can't check that."
 
 _LEAD = r"^\W*(?:(?:ok|okay|right|so|and|um|uh|oh|zoe|hey|please)[\s,]+)*"
 _TAIL = r"(?:[\s,]+(?:zoe|please|thanks|thank you|then|now))*\W*$"
@@ -81,6 +82,16 @@ _CARER = (    # the pronoun form FIRST; a name is never a pronoun (``_PERSON``)
     ("named", _rx(r"(?P<who>" + _PERSON + r") (?:has|(?:'|’)s|is) (?:taken|had|done|finished) (?P<obj>.+?)")),
     ("named", _rx(r"(?:tick|mark) (?:off )?(?P<obj>.+?) (?:off |done )?for (?P<who>" + _PERSON + r")")),
 )
+#: a carer ASKING how someone is getting on (READ only; owner decision 2026-12-01: "has dad taken his medication or is dad up yet")
+_MEDS = r"(?:his |her |their |the )?(?:medication|medicine|meds|tablets|pills)"
+_ASK = (
+    ("medicine", _rx(r"(?:has|did) (?P<who>[a-z]{2,20}) (?:taken|take|had|have) " + _MEDS + r"(?: yet| today| this morning)?")),
+    ("up", _rx(r"(?:is|was) (?P<who>[a-z]{2,20}) (?:up|awake|out of bed)(?: yet| already| now)?")),
+    ("step", _rx(r"(?:has|did) (?P<who>[a-z]{2,20}) (?:done|do|had|have|finished|finish) (?P<obj>.+?)(?: yet| today)?")),
+)
+#: who a question means when it is not a name: resolved ONLY among the people the speaker cares for
+_KIN = {"dad", "father", "mum", "mom", "mam", "mother", "ma", "pa", "grandma", "grandpa", "gran", "granny", "grandad", "granddad",
+        "nan", "nana", "nanna", "pop", "he", "she", "they"}
 #: words that mean "the medicine line" without naming it
 _GENERIC_MED = {"it", "them", "their tablets", "his tablets", "her tablets", "the tablets", "tablets", "their medicine", "his medicine",
                 "her medicine", "the medicine", "medicine", "their pills", "his pills", "her pills", "the pills", "pills", "meds",
@@ -182,9 +193,22 @@ def carer_shape(text: str) -> Optional[tuple[str, dict]]:
     return None
 
 
+def ask_shape(text: str) -> Optional[tuple[str, dict]]:
+    """A status question about someone ("has dad taken his medication?", "is dad up yet?", "has Sam done his walk?"), or None."""
+    t = (text or "").strip()
+    if not t or len(t) > 160:
+        return None
+    for kind, rx in _ASK:
+        m = rx.match(t)
+        if m:
+            return kind, {k: (v or "").strip() for k, v in m.groupdict().items()}
+    return None
+
+
 def wants(text: str, session_id: str) -> bool:
     """Should the tier hand this turn here? A dialogue open in the session, or a starting shape. Pure but for the in-memory state."""
-    return _open(session_id) is not None or start_shape(text) is not None or carer_shape(text) is not None
+    return (_open(session_id) is not None or start_shape(text) is not None or carer_shape(text) is not None
+            or ask_shape(text) is not None)
 
 
 #: a choice said with one of these around it is EXCLUDED, never chosen ("everything except his walk", "not feed the cat", "not Sam")
@@ -545,8 +569,8 @@ def _matches(obj: str, lines: list) -> list:
     lines = [x for x in lines if not _negated(_clean(obj), x["text"])]
     o = re.sub(r"^(?:his|her|their|the|my) ", "", _clean(obj).lower()).strip()
     if _clean(obj).lower() in _GENERIC_MED or o in _GENERIC_MED:
-        # Only ever a medicine line: "she's taken it" never ticks some other line the speaker did not name. No medicine line is
-        # tickable for someone else (as on main, while the owner's medicine question is open), so for a carer this is [].
+        # Only ever a medicine line: "she's taken it" never ticks some other line the speaker did not name. A medicine line is
+        # tickable for someone else only by a carer whose grant allows it (``tick_medicine``), so for anyone else this is [].
         return [x for x in lines if x["kind"] == "medicine" and x.get("seen", True)]
     exact = [x for x in lines if o and x["text"].lower() in (o, _clean(obj).lower())]
     if exact:
@@ -573,6 +597,11 @@ async def carer_answer(text: str, actor: str, *, verified: bool, session_id: str
         if not verified:
             return NOT_RECOGNISED
         d = pending.data
+        if pending.step == "carer_status_who":
+            picked = [u for u in d["whom"] if _pickable(_clean(text), await _display(u))]
+            if len(picked) != 1:
+                return None
+            return await _status_of(actor, d["kind"], d["parts"], picked[0], await _display(picked[0]))
         if pending.step == "carer_who":
             names = {u: (await _display(u)).lower() for u in d["whom"]}
             said = _clean(text).lower()
@@ -585,6 +614,9 @@ async def carer_answer(text: str, actor: str, *, verified: bool, session_id: str
         if len(found) != 1:
             return None
         return await _carer_tick_line(actor, d["subject"], found[0])
+    ask = ask_shape(text)
+    if ask is not None:
+        return await _status(actor, ask[0], ask[1], verified=verified, session_id=session_id)
     sh = carer_shape(text)
     if sh is None:
         return None
@@ -607,6 +639,115 @@ async def carer_answer(text: str, actor: str, *, verified: bool, session_id: str
             return None
         subject = hits[0]
     return await _carer_tick(actor, subject, parts["obj"], verified=verified, session_id=session_id)
+
+
+async def _status_whom(actor: str, who: str, *, medicine: bool):
+    """``(subject id, the word to say for them)``, ``("ask", names)`` when a family word fits several people, ``("none",)`` when
+    it fits only people the speaker may not be told about, or None. A family word ("dad", "she") is resolved ONLY among the
+    people the speaker has a grant for, and EVERY candidate is first filtered by ``routines_store.may_read_status`` (the grant's
+    ``see_routines``, plus ``see_medicine`` for a medicine question): a person the speaker may not see is never chosen, listed or
+    named (review of 154923ef). A name the speaker said is checked the same way."""
+    w = who.lower()
+    if w in _KIN:
+        whom = await rs.cared_for_by(actor)
+        if not whom:
+            return None                                   # not a carer of anyone: not this tier's question
+        ok = [u for u in whom if await rs.may_read_status(actor, u, medicine=medicine)]
+        if not ok:
+            return ("none",)
+        if len(ok) == 1:
+            return ok[0], (who.capitalize() if w not in ("he", "she", "they") else await _display(ok[0]))
+        return ("ask", ok)
+    hits = [u for u in await _named_member(who) if u != actor]
+    if len(hits) != 1:
+        return None
+    return (hits[0], await _display(hits[0])) if await rs.may_read_status(actor, hits[0], medicine=medicine) else None
+
+
+def _step_state(name: str, text: str, state: str) -> str:
+    if state == "done":
+        return f"Yes, {name} has done {text}."
+    if state == "skipped":
+        return f"{name} skipped {text} today."
+    if state == "paused":
+        return f"{text} is paused today."
+    return f"Not yet: {text} is still to do."
+
+
+async def _status(actor: str, kind: str, parts: dict, *, verified: bool, session_id: str = "") -> Optional[str]:
+    """A status question, READ ONLY (``routines_store.status_for``: what the speaker may see; a carer's grant decides, medicine
+    status included when it has ``see_medicine``). None = nothing the speaker may see (the turn goes on as before)."""
+    if not verified:
+        return NOT_RECOGNISED                             # status is personal: never told to a voice Zoe doesn't know
+    got = await _status_whom(actor, parts["who"], medicine=kind == "medicine")
+    if got is None:
+        return None
+    if got[0] == "none":
+        return CANT_CHECK
+    if got[0] == "ask":
+        # "Who do you mean?" keeps the question (its kind and the PERMITTED people only, ids), bound to this speaker and session;
+        # the name answered is matched against it and answered through this read-only path, every check again (review of
+        # d910af2b: the answer used to go nowhere).
+        if session_id:
+            _TALKS[session_id] = Talk(actor, "carer_status_who", _mono(), {"whom": list(got[1]), "kind": kind, "parts": dict(parts)})
+        return "Who do you mean: " + _listed([await _display(u) for u in got[1]]).replace(" and ", " or ") + "?"
+    subject, name = got
+    return await _status_of(actor, kind, parts, subject, name)
+
+
+async def _status_of(actor: str, kind: str, parts: dict, subject: str, name: str) -> Optional[str]:
+    """The answer about ONE person the speaker may be told about (``_status`` and the "Who do you mean?" answer)."""
+    if not await rs.may_read_status(actor, subject, medicine=kind == "medicine"):
+        return CANT_CHECK
+    routines = await rs.status_for(actor, subject)
+    if not routines:
+        return None
+    lines = [s for r in routines for s in r["steps"]]
+    if kind == "medicine":
+        if not all(r["medicine_visible"] for r in routines):
+            return None                                   # not this speaker's to know (their grant): never a wrong "no medicine"
+        meds = [s for s in lines if s["kind"] == "medicine"]
+        if not meds:
+            paused = [r for r in routines if r["paused"]]
+            if paused:                                    # a routine paused before its copy holds no lines: say so, not "none"
+                return f"{name}'s {paused[0]['name'].lower()} routine is paused today."
+            return f"{name} has no medicine on today's routines."
+        taken = [s["text"] for s in meds if s["state"] == "done"]
+        todo = [s["text"] for s in meds if s["state"] in ("pending", "snoozed")]
+        skipped = [s["text"] for s in meds if s["state"] == "skipped"]
+        paused = [s["text"] for s in meds if s["state"] == "paused"]
+        said = []
+        if taken and not todo:
+            said.append(f"Yes, {name} has taken {_listed(taken)}.")
+        elif taken:
+            said.append(f"{name} has taken {_listed(taken)}; {_listed(todo)} still to take.")
+        elif todo:
+            said.append(f"Not yet: {_listed(todo)} still to take.")
+        if skipped:
+            said.append(f"{name} skipped {_listed(skipped)} today.")
+        if paused:
+            said.append(f"{_listed(paused)} {'is' if len(paused) == 1 else 'are'} paused today.")
+        return " ".join(said)
+    if kind == "up":
+        waking = [r for r in routines if r["anchor"] == "waking"]
+        if not waking:
+            return f"I can't tell: {name} has no wake-up routine."
+        r = waking[0]
+        if r["paused"]:
+            return f"{name}'s {r['name'].lower()} routine is paused today."
+        done = [s["text"] for s in r["steps"] if s["state"] == "done"]
+        skipped = [s["text"] for s in r["steps"] if s["state"] == "skipped"]
+        sk = _listed(skipped) if skipped else ""
+        also = f" {sk[:1].upper() + sk[1:]} {'was' if len(skipped) == 1 else 'were'} skipped." if skipped else ""
+        if done:
+            return f"Yes, {name} has started the {r['name'].lower()} routine: {_listed(done)} done.{also}"
+        if skipped:                                       # a skipped step is not a sign they are up (review of 154923ef)
+            return f"Nothing on {name}'s {r['name'].lower()} routine is done yet, so I can't tell.{also}"
+        return f"Nothing on {name}'s {r['name'].lower()} routine is ticked yet, so I can't tell."
+    found = _matches(parts["obj"], [{**s, "id": i} for i, s in enumerate(lines)])
+    if not found:
+        return f"I can't see that on {name}'s routines today."
+    return " ".join(_step_state(name, s["text"], s["state"]) for s in found)
 
 
 async def _carer_tick(actor: str, subject: str, obj: str, *, verified: bool, session_id: str) -> Optional[str]:

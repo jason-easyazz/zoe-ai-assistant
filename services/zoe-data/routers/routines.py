@@ -10,7 +10,7 @@ own 404, as for a path nobody mounted, before the method, the body, auth or the 
   MANAGING (a member's own signed-in session only, a PIN sign-in at the panel included; never the bare panel or a device):
   GET    /api/routines/manage                      the routines the caller manages, whom they may set one up for, the choices
   POST   /api/routines                             ``{"for": <id>|"me"|"house", "name", "anchor", "days", "steps": [{text, kind}]}``
-  PATCH  /api/routines/{id}                        ``{"name"}``
+  PATCH  /api/routines/{id}                        ``{"name"?, "days"?}`` (days: one of ``rs.DAY_CHOICES``)
   DELETE /api/routines/{id}
   POST   /api/routines/{id}/steps                  ``{"text", "kind"}`` (a permanent step)
   DELETE /api/routines/{id}/steps/{step}
@@ -19,8 +19,9 @@ own 404, as for a path nobody mounted, before the method, the body, auth or the 
   DELETE /api/routines/{id}/pause                  resume
 
   CARERS (an admin's own session; the settings home is the permissions work's): GET /api/routines/carers, POST
-  /api/routines/carers ``{"cared_for", "carer" (a member id) | "carer_guest" (a named guest's people id), "expires_at"?}``,
-  DELETE /api/routines/carers/{grant id}.
+  /api/routines/carers ``{"cared_for", "carer" (a member id) | "carer_guest" (a named guest's people id), "role"? (carer |
+  parent | guardian), "expires_at"?, "permissions"?}``, PATCH /api/routines/carers/{grant id} ``{"permissions": {see_routines, see_medicine, tick_ordinary,
+  tick_medicine}}`` (any of them), DELETE /api/routines/carers/{grant id}.
 
   THE PANEL CARD (``routines_card``): POST /api/routines/card ``{"action": done|later}`` with the ``X-Panel-Card`` token a voice
   turn pushed; the panel or the card's member's own session; acts only on the step Zoe just named.
@@ -349,16 +350,25 @@ async def create(body: _Create, actor: str = Depends(_manager)):
     return _routine_json(r)
 
 
-class _Rename(BaseModel):
-    name: str
+class _Change(BaseModel):
+    name: Optional[str] = None
+    days: Optional[str] = None                     # one of ``rs.DAY_CHOICES``
 
 
 @router.patch("/{routine_id}", dependencies=[Depends(panel_principal.require_member)])
-async def rename(routine_id: str, body: _Rename, actor: str = Depends(_manager)):
+async def rename(routine_id: str, body: _Change, actor: str = Depends(_manager)):
+    """A new name and/or which days it runs; each its own store write, with its own permission and kernel ask."""
+    if body.name is None and body.days is None:
+        raise HTTPException(status_code=400, detail="nothing_to_change")
+    out: dict = {"id": routine_id}
     try:
-        return await rs.rename_routine(actor, routine_id, body.name)
+        if body.name is not None:
+            out.update(await rs.rename_routine(actor, routine_id, body.name))
+        if body.days is not None:
+            out.update(await rs.set_days(actor, routine_id, body.days))
     except rs.StoreError as exc:
         _store_error(exc)
+    return out
 
 
 @router.delete("/{routine_id}", dependencies=[Depends(panel_principal.require_member)])
@@ -463,12 +473,18 @@ class _Carer(BaseModel):
     carer: Optional[str] = None
     carer_guest: Optional[str] = None
     expires_at: Optional[str] = None
+    permissions: Optional[dict] = None             # any of ``rs.CARER_PERMS`` -> bool; the rest the role's template
+    role: str = "carer"                            # carer | parent | guardian (``rs.ROLE_DEFAULTS``)
 
 
-@router.get("/carers")
+class _CarerPerms(BaseModel):
+    permissions: dict
+
+
+@router.get("/carers", dependencies=[Depends(require_admin)])
 async def carers(actor: str = Depends(_manager)):
     try:
-        return {"grants": await rs.carer_grants(actor)}
+        return {"grants": await rs.carer_grants(actor), **await rs.carer_people(actor)}
     except rs.StoreError as exc:
         _store_error(exc)
 
@@ -485,7 +501,17 @@ async def grant_carer(body: _Carer, actor: str = Depends(_manager)):
         raise HTTPException(status_code=400, detail="bad_date") from None
     ref = body.carer or rs.guest_ref(str(body.carer_guest))
     try:
-        return await rs.grant_carer(actor, body.cared_for, ref, expires_at=until)
+        return await rs.grant_carer(actor, body.cared_for, ref, expires_at=until, permissions=body.permissions,
+                                     role=body.role)
+    except rs.StoreError as exc:
+        _store_error(exc)
+
+
+@router.patch("/carers/{grant_id}", dependencies=[Depends(require_admin)])
+async def set_carer_permissions(grant_id: str, body: _CarerPerms, actor: str = Depends(_manager)):
+    """An admin changes what one carer may do (owner 2026-12-01: carers are "based off permissions in settings")."""
+    try:
+        return await rs.set_carer_permissions(actor, grant_id, body.permissions)
     except rs.StoreError as exc:
         _store_error(exc)
 
