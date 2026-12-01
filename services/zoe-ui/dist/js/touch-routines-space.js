@@ -18,6 +18,7 @@
   var MANAGE = '/api/routines/manage';
   var MOMENT = { waking: 'Morning', breakfast: 'Breakfast', leaving: 'Leaving', lunch: 'Lunch', dinner: 'Dinner', bed: 'Bedtime' };
   var DAYS = { every_day: 'Every day', school_days: 'School days', weekends: 'Weekends', custom: 'Some days' };
+  var CHOOSE_DAYS = ['every_day', 'school_days', 'weekends'];
   var KIND = { check: 'Tick', take_with: 'Take', medicine: 'Medicine' };
   var gen = 0, shown = null, timer = null, opts = null, data = null;
 
@@ -127,6 +128,7 @@
     var tools = el('div', 'rtn-row', null);
     tools.appendChild(btn('', 'Add a step', function () { opts.say('Say “add … to ' + w + ' ' + n + ' routine every day”'); }));
     tools.appendChild(btn('', 'Rename', function () { opts.say('Say “rename ' + w + ' ' + n + ' routine to …”'); }));
+    tools.appendChild(btn('', 'Days', function () { editDays(r); }));
     tools.appendChild(paused ? btn('on', 'Back on', function () { act('DELETE', base + '/pause'); })
       : btn('', 'Pause today', function () { act('POST', base + '/pause', {}); }));
     tools.appendChild(btn('del', 'Delete', function () {
@@ -134,6 +136,24 @@
     }));
     card.appendChild(tools);
     return card;
+  }
+
+  // Which days an existing routine runs: the same three chips as creation, the current one lit; a pick is the change (PATCH).
+  // Days already set up stay as they are; the next new day follows the choice.
+  function editDays(r) {
+    clear(shown);
+    var sheet = el('div', 'rtn-r', null);
+    sheet.appendChild(el('div', 'rtn-t', r.name));
+    var row = chips('Which days?', CHOOSE_DAYS.map(function (k) { return [k, DAYS[k]]; }), function (v) {
+      if (v !== r.days) act('PATCH', '/api/routines/' + encodeURIComponent(r.id), { days: v }); else load();
+    });
+    CHOOSE_DAYS.forEach(function (k, i) { if (k === r.days) row.children[1].children[i].className = 'rtn-b on'; });
+    sheet.appendChild(row);
+    var tools = el('div', 'rtn-row', null);
+    tools.appendChild(btn('', 'Cancel', function () { load(); }));
+    sheet.appendChild(tools);
+    shown.appendChild(sheet);
+    arm();
   }
 
   function chips(label, items, pick) {
@@ -168,7 +188,7 @@
     sheet.appendChild(chips('Who is it for?', who, function (v) { choice.who = v; ready(); }));
     sheet.appendChild(chips('Which part of the day?', Object.keys(MOMENT).map(function (k) { return [k, MOMENT[k]]; }),
       function (v) { choice.anchor = v; ready(); }));
-    sheet.appendChild(chips('Which days?', ['every_day', 'school_days', 'weekends'].map(function (k) { return [k, DAYS[k]]; }),
+    sheet.appendChild(chips('Which days?', CHOOSE_DAYS.map(function (k) { return [k, DAYS[k]]; }),
       function (v) { choice.days = v; ready(); }));
     var row = el('div', 'rtn-row', null);
     row.appendChild(btn('', 'Cancel', function () { load(); }));

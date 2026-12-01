@@ -628,3 +628,34 @@ def test_a_removed_step_does_not_come_back_when_a_paused_day_resumes(store, role
     run(rs.remove_step(ALEX, r["id"], bag))
     run(rs.resume_routine(ALEX, r["id"]))
     assert [s["text"] for s in run(rs.day_copy(ALEX, r["id"]))["steps"]] == ["teeth"]
+
+
+def test_set_days_changes_the_rule_and_leaves_a_day_already_copied_as_it_is(store, roles):
+    """Landing review of f15fc096. Control run: with ``set_days`` writing ``days_rule`` NULL whatever the choice, the rule is
+    not the weekend rule."""
+    r = _kids()
+    run(rs.day_copy(RILEY, r["id"]))                                                   # today's copy exists
+    lines = "SELECT text, state FROM routine_day_steps ORDER BY text"
+    before = store.q(lines)
+    assert run(rs.set_days(ALEX, r["id"], "weekends")) == {"id": r["id"], "days": "weekends"}
+    assert store.q("SELECT days_rule FROM routines WHERE id = ?", (r["id"],))[0][0] == rs.DAY_CHOICES["weekends"]
+    assert before and store.q(lines) == before                                         # what was copied stays (history)
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.set_days(ALEX, r["id"], "fortnightly"))
+    assert exc.value.code == "bad_days_rule"
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.set_days(RILEY, r["id"], "every_day"))                                 # a child does not change an adult's
+    assert exc.value.code == "adults_only"
+
+
+def test_status_for_reads_what_the_speaker_may_see_and_ticks_nothing(store, roles):
+    """The read behind "has dad taken his medication?" (owner 2026-12-01), as the store answers it. An adult who manages a
+    child's routine sees today's status, medicine included; reading never ticks; nobody reads their own status this way.
+    Control run: with ``status_for``'s ``own`` check dropped (a grant only), the adult manager reads nothing."""
+    r = run(rs.create_for(ALEX, RILEY, "Morning", "waking", steps=[("teeth", "check"), ("tablets", "medicine")]))
+    got = run(rs.status_for(ALEX, RILEY))
+    assert [(x["name"], x["medicine_visible"], [(s["text"], s["state"]) for s in x["steps"]]) for x in got] == \
+        [("Morning", True, [("teeth", "pending"), ("tablets", "pending")])]
+    assert store.q("SELECT COUNT(*) FROM routine_day_steps WHERE state != 'pending'")[0][0] == 0
+    assert run(rs.status_for(RILEY, RILEY)) == [] and run(rs.status_for(None, RILEY)) == []
+    assert r["id"]
