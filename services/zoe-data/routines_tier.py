@@ -461,6 +461,7 @@ async def _one_off(parts: dict, member: str, *, channel: str, write: bool) -> Op
     return f"Added to {_day_label(day, today)} {_spoken_name(r['name'])}: {saved[0]['text']}."
 
 
+@rs.entry   # the erase-gate snapshot is taken first (it joins the turn's when called from one)
 async def answer(kind: str, parts: dict, session_id: str, member: str, *, verified: bool, channel: str) -> Optional[str]:
     if kind in ("done", "skip", "snooze", "stop", "undo"):
         return await _bare(kind, session_id, member, verified)
@@ -559,6 +560,7 @@ def turn_begins(session_id: str) -> None:
         _SEEN.pop(next(iter(_SEEN)), None)
 
 
+@rs.entry   # the erase-gate snapshot is taken first: no lookup in this turn can be outrun by a forget
 async def tier(text: str, user_id: str, session_id: str = "", *, channel: Optional[str] = None,
                extra_ctx: Optional[dict[str, Any]] = None, allow_writes: bool = True):
     """The fast-tier hook: a ``DispatchResult`` or None. Off = None before any work. NEVER raises."""

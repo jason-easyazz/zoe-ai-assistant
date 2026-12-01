@@ -485,10 +485,11 @@ def test_a_child_adds_to_a_household_routine_and_changes_nothing_on_it(store, ro
 
 
 def test_on_a_childs_own_routine_a_parents_step_is_the_parents(store, roles):
-    """The same rule on the child's OWN routine, where a parent added a step (``routine_steps.by_adult``). Control runs: with the
-    ``_child_touching_adults_step`` check dropped from ``remove_step`` the child removes "brush hair"; with ``by_adult`` stored 0
-    the delete below goes through; with the shift check dropped from ``move_step`` the child's move of "read" to the end
-    (which renumbers the parent's step) goes through (landing review of a4761cf7)."""
+    """The same rule on the child's OWN routine, where a parent added a step (``routine_steps.by_adult``): every child write goes
+    through ONE check (``_asked_change``, after the write, inside its transaction): an adult's step keeps its place, order and
+    existence (landing reviews of a4761cf7 and 0b05ff79). Control runs: with that check dropped the child removes "brush hair",
+    moves "read" to the end and removes "read" (each renumbering the parent's step); with ``by_adult`` stored 0 the delete
+    below goes through. Each refusal leaves the steps exactly as they were (the write is rolled back)."""
     own = run(rs.create_for(RILEY, RILEY, "Bedtime", "bed", steps=[("read", "check")]))
     run(rs.add_step_managed(ALEX, own["id"], "brush hair"))
     steps = {s["text"]: s["id"] for s in run(rs.get_routine(RILEY, own["id"]))["steps"]}
@@ -511,5 +512,83 @@ def test_on_a_childs_own_routine_a_parents_step_is_the_parents(store, roles):
     assert [x[0] for x in store.q("SELECT text FROM routine_steps ORDER BY position")] == ["read", "brush hair", "teddy", "lights off"]
     with pytest.raises(rs.StoreError):
         run(rs.move_step(RILEY, own["id"], ids["teddy"], "first"))                # crossing the parent's step: no
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.remove_step(RILEY, own["id"], steps["read"]))                      # their own step, but the parent's would move up
+    assert exc.value.code == "adults_only"
+    run(rs.remove_step(RILEY, own["id"], ids["lights off"]))                      # behind the parent's: nothing of theirs moves
+    assert [x[0] for x in store.q("SELECT text FROM routine_steps ORDER BY position")] == ["read", "brush hair", "teddy"]
     run(rs.remove_step(ALEX, own["id"], steps["brush hair"]))                     # the parent may take theirs away
     assert run(rs.delete_routine(RILEY, own["id"]))["deleted"] is True             # then it is all the child's again
+
+
+# -- forget order, as a class (landing review of 0b05ff79) --------------------------------------------------------------------------
+def _entry_violations():
+    """Every public function of the store that can reach ``_guarded_write``, and every public function of the voice / card turns
+    that can reach one of those, must be an ``entry`` (the erase-gate snapshot taken before its first statement)."""
+    import ast
+    from pathlib import Path
+
+    here = Path(rs.__file__).parent
+
+    def scan(path, writers, attr):
+        tree = ast.parse((here / path).read_text("utf-8"))
+        funcs = {n.name: n for n in tree.body if isinstance(n, (ast.AsyncFunctionDef, ast.FunctionDef))}
+
+        def calls(n):
+            out = set()
+            for c in ast.walk(n):
+                if isinstance(c, ast.Call):
+                    f = c.func
+                    if isinstance(f, ast.Name):
+                        out.add(f.id)
+                    elif isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id in ("rs", "rt"):
+                        out.add(f"{f.value.id}.{f.attr}")
+            return out
+        reach = {k for k, n in funcs.items() if calls(n) & writers}
+        changed = True
+        while changed:
+            changed = False
+            for k, n in funcs.items():
+                if k not in reach and calls(n) & reach:
+                    reach.add(k)
+                    changed = True
+        bad = []
+        for k in sorted(reach):
+            n = funcs[k]
+            if k.startswith("_") or not isinstance(n, ast.AsyncFunctionDef):
+                continue
+            decos = {ast.unparse(d) for d in n.decorator_list}
+            if attr not in decos:
+                bad.append(f"{path}:{k}")
+        return reach, bad
+    store_reach, bad = scan("routines_store.py", {"_guarded_write"}, "entry")
+    public = {f"rs.{k}" for k in store_reach if not k.startswith("_")}
+    for mod in ("routines_dialogue.py", "routines_card.py", "routines_tier.py"):
+        bad += scan(mod, public, "rs.entry")[1]
+    return public, bad
+
+
+def test_every_writer_entry_takes_the_erase_snapshot_first():
+    """Control run: with ``@entry`` removed from ``create_for`` (or ``@rs.entry`` from ``routines_dialogue.answer``) this lists it."""
+    public, bad = _entry_violations()
+    assert len(public) >= 15 and "rs.create_for" in public and "rs.act_tapped" in public
+    assert bad == []
+
+
+def test_a_forget_during_create_fors_lookups_refuses_the_write(store, monkeypatch):
+    """The snapshot is taken BEFORE ``create_for`` awaits its role lookups, so a forget of the subject that completes during them
+    makes the write stale (``erased``) instead of being outrun. Control run: with ``@entry`` removed from ``create_for`` the
+    routine below is created for the forgotten child."""
+    calls = []
+
+    async def role(uid):
+        if not calls:
+            calls.append(uid)
+            await rs.forget_user(RILEY)                  # the child is forgotten while the first lookup is in flight
+        return ROLES.get(uid)
+
+    monkeypatch.setattr(rs, "member_role", role)
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.create_for(ALEX, RILEY, "Morning", "waking", steps=[("teeth", "check")]))
+    assert exc.value.code == "erased"
+    assert store.q("SELECT COUNT(*) FROM routines") == [(0,)]

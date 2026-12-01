@@ -121,12 +121,15 @@
     function onSession(d) {
         d = d || {};
         if (d.state === 'open' || d.state === 'renewed') {
-            if (state.open && state.member_id && state.member_id !== d.member_id) clearCard();
             state.open = true;
             state.member_id = String(d.member_id || '');
             state.display_name = String(d.display_name || '');
             state.badge = String(d.badge || 'voice');
             if (cardEl && cardEl.getAttribute('data-private') === '0') clearCard();
+            // Whenever a session opens or changes member, in either arrival order (a card shown with no session open, or
+            // under a session of someone else), a private card that is not THIS member's goes: one member's rows never stay
+            // on screen under another member's session.
+            if (cardEl && cardEl.getAttribute('data-private') === '1' && cardEl.getAttribute('data-member') !== state.member_id) clearCard();
             // A card that arrived a moment before its session frame now lives as long as the session.
             if (cardEl && cardEl.getAttribute('data-member') === state.member_id && cardTimer) {
                 clearTimeout(cardTimer); cardTimer = null;

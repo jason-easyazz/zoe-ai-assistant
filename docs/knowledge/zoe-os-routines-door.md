@@ -57,9 +57,11 @@ erased on purpose and cannot be recovered. Its entry points and the conversation
   ([open-problems.md](open-problems.md), "Routines: who may pause or tick whose routine").
 * Ticking for someone else goes through `_apply(..., carer=True)` (`act_tapped` from a recognised own session, `act_for` by
   voice) and `may_tick_for`: the subject's CARER (an active `carer_grants` row, alembic `0083`: a member or a recognised named
-  guest, set by an admin, optional expiry) ticks any line, medicine included; any other recognised household member (adult or
-  child) ticks an ORDINARY line of anyone's routine (owner 2026-11-30, "I think we allowed it for anyone recognised with the future step of permissions in settings"); medicine stays the subject's or their
-  carer's (an open question); a guest, an unknown voice and the bare panel tick nothing for someone else. Every existing caller passes nothing, so their path is main's.
+  guest Zoe recognises by voice, set by an admin, optional expiry, and still known: `_carer_still_known`) and any other
+  recognised household member (adult or child) tick an ORDINARY line of anyone's routine (owner 2026-11-30, "I think we allowed
+  it for anyone recognised with the future step of permissions in settings"; the named-guest carer: owner 2026-12-01). A
+  MEDICINE line is never ticked for someone else, a carer's included: it stays its verified subject's, as on main (undecided by
+  the owner, an open question). A guest, an unknown voice and the bare panel tick nothing for someone else. Every existing caller passes nothing, so their path is main's.
 * The erasers (`forget_user`, `erase_entity`) are automatic: not asked, not told.
 
 **Flag off is main exactly:** each entry point reads one flag; all 36 scenarios give main's record. Door on and the kernel

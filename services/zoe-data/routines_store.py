@@ -221,12 +221,42 @@ def _wall() -> datetime:
     return datetime.now(timezone.utc)                # the real clock (``_now_utc`` is the household-day seam the tests freeze)
 
 
-def _start() -> "_Seen":
-    """Taken at the START of a write, before its first read. A member erase after this point makes the write stale for good
-    (``_guarded_write`` refuses it), however long it then waits."""
+def _fresh_seen() -> "_Seen":
     import user_erase_gate as erase_gate
 
     return _Seen(erase_gate.snapshot(), _wall())
+
+
+_ENTRY: "contextvars.ContextVar[Optional[_Seen]]" = contextvars.ContextVar("routines_entry_seen", default=None)
+
+
+def _start() -> "_Seen":
+    """Taken at the START of a write, before its first read. A member erase after this point makes the write stale for good
+    (``_guarded_write`` refuses it), however long it then waits. Inside an ``entry`` (every public writer, and the voice / card
+    turns that call them) it is the snapshot the OUTERMOST entry took as its first act, so no lookup an entry awaits before its
+    write can be outrun by a forget (landing review of 0b05ff79: forget order, as a class)."""
+    held = _ENTRY.get()
+    return held if held is not None else _fresh_seen()
+
+
+def entry(fn):
+    """Decorator for every public entry point that can reach ``_guarded_write`` (pinned by a scan in
+    ``tests/test_routines_manage.py``), and for the turns that call them (``routines_tier.tier``, ``routines_dialogue.answer`` /
+    ``carer_answer``, ``routines_card.tap``): the erase-gate snapshot is taken before the function's first statement runs, and a
+    nested entry joins the outer one. Nothing else changes: no read, no statement."""
+    import functools
+
+    @functools.wraps(fn)
+    async def wrapper(*args, **kwargs):
+        if _ENTRY.get() is not None:
+            return await fn(*args, **kwargs)
+        token = _ENTRY.set(_fresh_seen())
+        try:
+            return await fn(*args, **kwargs)
+        finally:
+            _ENTRY.reset(token)
+    wrapper.__routines_entry__ = True
+    return wrapper
 
 
 class _Write:
@@ -432,6 +462,7 @@ def can_tick(routine: dict, kind: str, actor: Optional[str], *, verified: bool) 
 
 # -- routines and steps ------------------------------------------------------------------------------------------------------------
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def create_routine(owner: str, name: str, anchor: str, *, created_by: Optional[str] = None, visibility: str = "personal",
                          window_start: Optional[str] = None, window_end: Optional[str] = None, days_rule: Optional[str] = None,
                          prompt_mode: str = "card", steps=()) -> dict:
@@ -550,6 +581,7 @@ async def names_forgotten(members, text) -> bool:
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def add_step(actor: str, routine_id: str, text: str, kind: str = "check") -> dict:
     stamps_at = routine_door.stamps_now()
     seen = _start()
@@ -649,21 +681,6 @@ async def _managed(actor: str, routine_id: str, *, change: bool) -> dict:
     return r
 
 
-async def _child_touching_adults_step(actor: str, r: dict, step_ids) -> bool:
-    """True when ``actor`` is not an adult and any of ``step_ids`` (None = every step of the routine) was added by an ADULT
-    (``routine_steps.by_adult``, 0083): the same rule on a child's OWN routine, where a parent may have added a step."""
-    if await member_role(actor) == "adult":
-        return False
-    async with _db() as db:
-        if step_ids is None:
-            rows = await _rows(db, "SELECT 1 FROM routine_steps WHERE routine_id = ? AND deleted = 0 AND by_adult = 1", (r["id"],))
-        else:
-            ids = list(step_ids)
-            rows = await _rows(db, f"SELECT 1 FROM routine_steps WHERE routine_id = ? AND by_adult = 1 AND id IN "
-                                   f"({', '.join('?' * len(ids))})", (r["id"], *ids))
-    return bool(rows)
-
-
 async def manageable_routines(actor: Optional[str]) -> list[dict]:
     """Every routine ``actor`` may manage, each with its template steps and its pause days from today: ``[{..., "steps": [...],
     "paused": ["YYYY-MM-DD", ...]}]``. A routine or step naming a forgotten entity is withheld (the same shield as the readers)."""
@@ -708,6 +725,7 @@ async def people_for(actor: Optional[str]) -> list[dict]:
     return out
 
 
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def day_for(actor: Optional[str], routine_id: str, day: Optional[date] = None) -> Optional[dict]:
     """Today's copy of a routine ``actor`` MANAGES (an adult reading a child's routine to tick for them), read as its subject would
     see it, then shielded for the actor too. None when they may not, or it does not run that day."""
@@ -723,6 +741,7 @@ async def day_for(actor: Optional[str], routine_id: str, day: Optional[date] = N
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def create_for(actor: str, subject: str, name: str, anchor: str, *, days: str = "every_day", household: bool = False,
                      steps=()) -> dict:
     """A GUIDED creation (voice or panel): ``actor`` makes a routine for ``subject``. Allowed: an adult for themself, for a child,
@@ -754,10 +773,24 @@ async def _asked_change(w, stamps_at: Optional[dict], actor: str, r: dict, verb:
         if int(n[0][0]) >= MAX_STEPS:
             raise StoreError("too_many_steps")
     v = routine_door.change(verb, r) if verb in (routine_door.EDIT, routine_door.DELETE) else verb
+    child = await member_role(actor) != "adult"
+    held = await _adult_positions(w.db, r["id"]) if child else None
     asked = await routine_door.ask(v, actor, r["id"], owner=r["user_id"], household=r["visibility"] == "family",
                                    stamps_at=stamps_at)
     async with kernel_door.reported(asked):
         yield
+        if held and await _adult_positions(w.db, r["id"]) != held:
+            # THE one check every child-actor management write goes through (inside its transaction, after the write: a
+            # remove, a move, a delete, an add, anything later): an adult's step keeps its place, its order and its
+            # existence. Owner rule: a child may add to a routine an adult made, but not take an adult's steps away or change
+            # them (landing review of 0b05ff79). Raising here rolls the whole write back.
+            raise StoreError("adults_only", 403)
+
+
+async def _adult_positions(db, routine_id: str) -> dict:
+    """``{step id: position}`` of the steps an ADULT added (``routine_steps.by_adult``, 0083)."""
+    return {sid: int(pos) for sid, pos in await _rows(
+        db, "SELECT id, position FROM routine_steps WHERE routine_id = ? AND deleted = 0 AND by_adult = 1", (routine_id,))}
 
 
 def _at() -> tuple:
@@ -766,6 +799,7 @@ def _at() -> tuple:
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def add_step_managed(actor: str, routine_id: str, text: str, kind: str = "check") -> dict:
     """A permanent step added through the management entry points: the same row as ``add_step``, reached by ``can_manage`` (an
     adult adds to a child's routine; a child may add to one set up for them, ``routine.add_given``). ``add_step`` keeps main's."""
@@ -786,6 +820,7 @@ async def add_step_managed(actor: str, routine_id: str, text: str, kind: str = "
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def rename_routine(actor: str, routine_id: str, name: str) -> dict:
     at = _at()
     _check_text(name, MAX_NAME)
@@ -798,12 +833,11 @@ async def rename_routine(actor: str, routine_id: str, name: str) -> dict:
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def delete_routine(actor: str, routine_id: str) -> dict:
     """Gone for good: the routine, its steps, its days and their lines are DELETED (not marked), so no text outlives it."""
     at = _at()
     r = await _managed(actor, routine_id, change=True)
-    if await _child_touching_adults_step(actor, r, None):
-        raise StoreError("adults_only", 403)             # deleting it would take an adult's steps away
     async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
             _asked_change(w, at[0], actor, r, routine_door.DELETE):
         await _delete_routines(w.db, [routine_id])
@@ -812,12 +846,11 @@ async def delete_routine(actor: str, routine_id: str) -> dict:
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def remove_step(actor: str, routine_id: str, step_id: str) -> dict:
     """The template step is DELETED; its copy on an open day that is still to do goes with it (a done line stays as the record)."""
     at = _at()
     r = await _managed(actor, routine_id, change=True)
-    if await _child_touching_adults_step(actor, r, [step_id]):
-        raise StoreError("adults_only", 403)
     async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
             _asked_change(w, at[0], actor, r, routine_door.EDIT):
         found = await _rows(w.db, "SELECT id FROM routine_steps WHERE id = ? AND routine_id = ? AND deleted = 0", (step_id, routine_id))
@@ -832,30 +865,21 @@ async def remove_step(actor: str, routine_id: str, step_id: str) -> dict:
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def move_step(actor: str, routine_id: str, step_id: str, to: str) -> list[dict]:
     """``to`` = up | down | first | last. Returns the steps in their new order."""
     at = _at()
     if to not in ("up", "down", "first", "last"):
         raise StoreError("bad_field")
     r = await _managed(actor, routine_id, change=True)
-    if await _child_touching_adults_step(actor, r, [step_id]):
-        raise StoreError("adults_only", 403)             # moving an adult's step is changing it
-    child = await member_role(actor) != "adult"
     async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
             _asked_change(w, at[0], actor, r, routine_door.EDIT):
-        before = [x["id"] for x in await _steps(w.db, routine_id)]
-        if step_id not in before:
+        order = [x["id"] for x in await _steps(w.db, routine_id)]
+        if step_id not in order:
             raise StoreError("not_found", 404)
-        i = before.index(step_id)
-        order = before[:i] + before[i + 1:]
+        i = order.index(step_id)
+        order.pop(i)
         order.insert({"up": max(0, i - 1), "down": min(len(order), i + 1), "first": 0, "last": len(order)}[to], step_id)
-        if child:
-            # A child's move must not shift an ADULT's step (its position is part of it; landing review of a4761cf7): moving
-            # their own step across one, or so that one is renumbered, is adults-only.
-            adults = {x[0] for x in await _rows(w.db, "SELECT id FROM routine_steps WHERE routine_id = ? AND deleted = 0 "
-                                                      "AND by_adult = 1", (routine_id,))}
-            if any(before.index(a) != order.index(a) for a in adults):
-                raise StoreError("adults_only", 403)
         await _renumber(w.db, routine_id, order)
         steps = await _steps(w.db, routine_id)
     _log("step_moved", member=r["user_id"], routine=routine_id)
@@ -894,6 +918,7 @@ async def pausable_routines(actor: Optional[str], subject: str) -> list[dict]:
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def pause_routine(actor: str, routine_id: str, start: date, end: Optional[date] = None) -> dict:
     """Pause ``start``..``end`` (inclusive; default one day; today or later; at most ``MAX_PAUSE_DAYS``). Each day the routine
     runs becomes a CLOSED day (``close_reason='paused'``): nothing on it is ticked and nothing on it is ever counted ``missed``.
@@ -926,6 +951,7 @@ async def pause_routine(actor: str, routine_id: str, start: date, end: Optional[
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def resume_routine(actor: str, routine_id: str) -> dict:
     """End every pause from today on: an empty paused day is deleted (it is made again, fresh, on first need); a paused day that
     already held lines is opened again as it was."""
@@ -996,6 +1022,7 @@ async def _settle_before(db, r: dict, day: date) -> None:
                          (_iso(), did))
 
 
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def day_copy(viewer: Optional[str], routine_id: str, day: Optional[date] = None, *, now: Optional[datetime] = None) -> Optional[dict]:
     """``viewer``'s view of one routine's copy for ``day`` (default today), made on first need. None = not visible / not found / the
     routine does not run that day / its name names a forgotten entity. ``{"routine", "day", "day_id", "steps": [...]}``, steps in
@@ -1029,6 +1056,7 @@ async def day_copy(viewer: Optional[str], routine_id: str, day: Optional[date] =
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def add_one_off(actor: str, routine_id: str, day: date, text: str, *, kind: str = "take_with", created_via: str = "voice",
                       now: Optional[datetime] = None) -> dict:
     """One extra line on ONE day's copy ("take the drill", tomorrow's morning). Refused for a past day, a day the routine does not run,
@@ -1100,6 +1128,7 @@ def _bounded(d: OrderedDict, key: str, value) -> None:
         d.popitem(last=False)
 
 
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def note_named(session_id: str, member: str, day_step_id: str) -> Optional[str]:
     """Zoe's reply is about to name ``day_step_id`` to ``member`` in ``session_id``: the ONLY step a bare "done" can now tick, for
     ``WALK_S``. Counts the prompt (``prompts`` + 1, ``event=prompted``). Returns the line's text AS IT IS NOW - re-read under the
@@ -1231,6 +1260,7 @@ async def _apply(ds_id: str, action: str, actor: Optional[str], *, via: str, ver
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def act_said(session_id: str, member: str, action: str, *, verified: bool, recognised_only: bool = False) -> dict:
     """A bare spoken reply ("done" / "skip" / "later") inside a walk: acts on the step Zoe JUST named, nothing else. No step was
     named (or it was > ``WALK_S`` ago, another person, another session) = ``StoreError("nothing_named")``: nothing is ticked."""
@@ -1243,6 +1273,7 @@ async def act_said(session_id: str, member: str, action: str, *, verified: bool,
     return out
 
 
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def undo_said(session_id: str, member: str, *, verified: bool, recognised_only: bool = False) -> dict:
     """"No, I haven't" / "untick that" right after a said change: put that one line back. ``quick=1`` = within ``QUICK_UNDO_S``."""
     last = _LAST.get(session_id or "")
@@ -1256,6 +1287,7 @@ async def undo_said(session_id: str, member: str, *, verified: bool, recognised_
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def act_tapped(actor: Optional[str], day_step_id: str, action: str, *, verified: bool, carer: bool = False) -> dict:
     """A tap on a card row. ``actor`` None = a household tap at the panel (nobody identified). ``verified`` = the subject's own member
     session or voice session holds the card. ``carer``: the caller is RECOGNISED (``may_tick_for``: any household member, or the
@@ -1352,6 +1384,7 @@ async def _require_admin(actor: Optional[str]) -> None:
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def grant_carer(admin: str, cared_for: str, carer_ref: str, *, expires_at: Optional[datetime] = None) -> dict:
     """An admin sets ``carer_ref`` (a member id, or ``guest_ref(people id)`` for a named guest) as a carer of ``cared_for``. One
     grant per pair (a second replaces the first's expiry). ``expires_at`` None = until revoked (the spoken, time-limited hand-over
@@ -1374,6 +1407,7 @@ async def grant_carer(admin: str, cared_for: str, carer_ref: str, *, expires_at:
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def revoke_carer(admin: str, grant_id: str) -> dict:
     seen = _start()
     await _require_admin(admin)
@@ -1404,11 +1438,13 @@ async def _carer_still_known(carer_ref: str) -> bool:
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def act_for(actor: str, day_step_id: str, action: str = "done", *, verified: bool) -> dict:
     """A SPOKEN tick for someone else ("they've taken their tablets"): the carer path of ``_apply`` (``may_tick_for``), said."""
     return await _apply(day_step_id, action, actor, via="said", verified=verified, carer=True)
 
 
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def open_lines_for(actor: str, subject: str) -> list[dict]:
     """Today's lines still to do on ``subject``'s routines that ``actor`` may tick for them (``may_tick_for``), re-read under the
     gate and shielded: ``[{"id", "text", "kind"}]``. Used to find the one line a carer means; nothing is written but the copy."""
@@ -1453,6 +1489,7 @@ def _forget_caches(member: str) -> None:
             mod.forget_member(member)
 
 
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def live_lines(viewer: Optional[str], day_step_ids) -> list[dict]:
     """The day lines ``day_step_ids`` as they are NOW, for a reply about to SPEAK them: each re-read by id under its subject's gate
     and transaction (``_guarded_write``, the same gate the card's ``day_copy`` takes; nothing is written) and dropped when gone,

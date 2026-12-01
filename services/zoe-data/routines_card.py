@@ -99,6 +99,7 @@ async def _named_frame(panel_id: str, session_id: str, member: str, verified: bo
     return _frame(panel_id, member, text=lines[0]["text"], token=mint(panel_id, member, session_id, ds_id, verified=verified))
 
 
+@rs.entry   # the erase-gate snapshot is taken first (it joins the turn's when called from one)
 async def after_turn(panel_id: str, session_id: str, member: str, *, verified: bool, named: bool, finished: bool) -> int:
     """Called by the tier after a claimed voice turn at ``panel_id``. ``named``: the reply named ONE step (the walk is open on it);
     ``finished``: the reply said the routine is done. Never raises; 0 = nothing pushed."""
@@ -138,6 +139,7 @@ def authorize(token: str) -> Card:
     return card
 
 
+@rs.entry   # the erase-gate snapshot is taken first: no lookup in this turn can be outrun by a forget
 async def tap(token: str, action: str) -> dict:
     """``action`` = done | later. The tier's own walk answer, then the next card (or the end). Raises ``CardError``."""
     if action not in ("done", "later"):

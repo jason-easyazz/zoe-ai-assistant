@@ -289,6 +289,7 @@ def _refusal(exc: Exception) -> str:
 
 
 # -- the answers -------------------------------------------------------------------------------------------------------------------
+@rs.entry   # the erase-gate snapshot is taken first: no lookup in this turn can be outrun by a forget
 async def answer(text: str, session_id: str, member: str, *, verified: bool) -> Optional[str]:
     """The reply for this turn (never None while a dialogue is open: the dialogue owns the turn), or None to step aside."""
     talk = _open(session_id)
@@ -504,6 +505,7 @@ def _matches(obj: str, lines: list) -> list:
     return [x for x in lines if o and (o in x["text"].lower() or x["text"].lower() in o)]
 
 
+@rs.entry   # the erase-gate snapshot is taken first: no lookup in this turn can be outrun by a forget
 async def carer_answer(text: str, actor: str, *, verified: bool) -> Optional[str]:
     """The reply for a carer's tick, or None (not one: the turn goes on as before). ``actor`` = a member id or a named guest's
     ``routines_store.guest_ref``; ``verified`` = recognised (a verified voice, the member's chat session, a voice-matched guest)."""

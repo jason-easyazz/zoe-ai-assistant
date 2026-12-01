@@ -109,6 +109,21 @@ const ok = (c, m) => { assert.ok(c, m); passed += 1; };
   t.fire('zoe:voice-session', { panel_id: P, state: 'closed' });
   ok(!t.card(), 'the session closing removes it');
 
+  // 3b. the OTHER arrival order (landing review of 0b05ff79): a private card shown while no session is open, then a DIFFERENT
+  // member's session opens: the card goes. The same member's session keeps it. Control run: with the member check dropped
+  // from onSession in touch-voice-session.js, the first member's card stays under the second member's session.
+  t = boot(() => ({ status: 200, json: {} }));
+  t.fire('zoe:voice-card', frame());
+  ok(!!t.card(), 'a private card with no session open is drawn');
+  t.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'member-a', display_name: 'A' });
+  ok(!t.card(), "another member's session opening removes it");
+  t = boot(() => ({ status: 200, json: {} }));
+  t.fire('zoe:voice-card', frame());
+  t.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: frame().member_id, display_name: 'K' });
+  ok(!!t.card(), "the card's own member's session keeps it");
+  t.fire('zoe:voice-session', { panel_id: P, state: 'renewed', member_id: 'member-a', display_name: 'A' });
+  ok(!t.card(), 'the session changing member removes it');
+
   // 4. home.html loads the module ONLY when the panel config says routines are on (flag off = main: no fetch, no code); no streak /
   // score words anywhere in it. Control run: the static <script> tag back fails the first check.
   ok(!/<script src="\/js\/touch-routine-card\.js/.test(homeHtml), 'no static script tag');
