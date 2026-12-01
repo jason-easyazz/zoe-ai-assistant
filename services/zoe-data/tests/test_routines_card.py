@@ -36,8 +36,10 @@ def on(store, monkeypatch):  # noqa: F811
         return 1
 
     monkeypatch.setattr(voice_cards, "push", push)
+    sessions = {"panel-1": ALEX}                          # the member's voice session open on the panel (closed: remove it)
+    monkeypatch.setattr(voice_session, "active_member", lambda panel_id: sessions.get(panel_id))
     rc.reset()
-    yield type("Env", (), {"db": store, "pushed": pushed})
+    yield type("Env", (), {"db": store, "pushed": pushed, "sessions": sessions})
     rc.reset()
 
 
@@ -173,3 +175,19 @@ def test_a_refused_tap_is_not_a_tick_and_never_all_done(on, monkeypatch):
     got = _tap(_api(monkeypatch, None, panel=True), tok).json()
     assert got["ok"] is False and got["end"] == ""
     assert dict(on.db.q("SELECT text, state FROM routine_day_steps"))["bag"] == "pending"
+
+
+def test_a_tap_from_another_panel_or_after_the_session_closed_acts_as_nobody(on, monkeypatch):
+    """Landing review of 4ece11ef. Control runs: with the same-panel check dropped from ``authorize`` the other panel's tap
+    ticks "teeth"; with the open-session check dropped the tap after the session closed ticks it."""
+    _morning()
+    say("start my morning routine")
+    tok = on.pushed[-1]["card_token"]
+    other = _api(monkeypatch, {"user_id": "guest", "role": "guest", "panel_id": "panel-2"}, panel=True)
+    r = _tap(other, tok)
+    assert r.status_code == 403 and r.json()["detail"] == "other_panel"
+    on.sessions.clear()                                   # the voice session on panel-1 closes
+    r = _tap(_api(monkeypatch, None, panel=True), tok)
+    assert r.status_code == 403 and r.json()["detail"] == "session_closed"
+    assert dict(on.db.q("SELECT text, state FROM routine_day_steps"))["teeth"] == "pending"
+    assert _tap(_api(monkeypatch, None, panel=True), tok).status_code == 404   # and the card is gone for good

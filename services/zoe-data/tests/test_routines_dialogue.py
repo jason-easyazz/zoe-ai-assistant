@@ -335,3 +335,44 @@ def test_a_dialogue_about_a_forgotten_child_ends_with_the_forget(on):
     run(rs.forget_user(RILEY))
     assert rd._open("s1") is None
     assert say("yes") is None and _count(on) == 0
+
+
+def test_every_pending_dialogue_carries_its_subject(on, carers):
+    """Every kind of pending dialogue that holds someone's content carries that person's id (``subject``, or ``whom`` for a
+    choice of people), so ``forget_member`` can drop it (landing review of 4ece11ef). Control run: with ``subject`` dropped from
+    the change confirmations, the first kinds below fail."""
+    _kids_routine()
+    kinds = {
+        "add": "add shoes to Riley's morning routine every day",
+        "remove": "take teeth off Riley's morning routine",
+        "move": "move bag to the start of Riley's morning routine",
+        "rename": "rename Riley's morning routine to school morning",
+        "delete": "delete Riley's morning routine",
+    }
+    for kind, text in kinds.items():
+        rd.close("s1")
+        assert say(text).endswith("?"), kind
+        assert rd._open("s1").data.get("subject") == RILEY, kind
+    rd.close("s1")
+    say("set up a new routine")
+    say("Riley")
+    assert rd._open("s1").data.get("subject") == RILEY                       # the creation, once it is for someone
+    rd.close("s1")
+    run(rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=[("feed the cat", "check")]))
+    run(rs.grant_carer(ALEX, RILEY, ALEX))
+    assert say("they've done feed the cat").startswith("Who for:")
+    assert set(rd._open("s1").data.get("whom")) == {RILEY, SAM}               # the carer's choice of people
+    rd.close("s1")
+    run(rs.create_routine(SAM, "Evening", "dinner", steps=[("feed the dog", "check"), ("feed the fish", "check")]))
+    assert say("tick feed for Sam").startswith("Which one:")
+    assert rd._open("s1").data.get("subject") == SAM                          # the carer's choice of lines
+
+
+def test_a_pending_change_to_a_forgotten_childs_routine_ends_with_the_forget(on):
+    """Landing review of 4ece11ef. Control run: with ``subject`` dropped from the change confirmation, the dialogue holding the
+    child's routine name and the new step's words survives the child's forget."""
+    _kids_routine()
+    assert say("add shoes to Riley's morning routine every day") == "Add shoes to Riley's morning routine every day?"
+    run(rs.forget_user(RILEY))
+    assert rd._open("s1") is None
+    assert say("yes") is None

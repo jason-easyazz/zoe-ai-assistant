@@ -435,7 +435,7 @@ async def card_tap(body: _CardTap, request: Request, caller: Optional[dict] = De
     if not mine and not await _at_the_panel(request, u):
         raise HTTPException(status_code=403, detail="not_your_card")
     try:
-        return await routines_card.tap(token, body.action)
+        return await routines_card.tap(token, body.action, caller=u)
     except routines_card.CardError as exc:
         raise HTTPException(status_code=exc.status, detail=exc.code) from exc
     except rs.StoreError as exc:

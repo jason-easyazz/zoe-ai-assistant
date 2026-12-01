@@ -105,6 +105,9 @@ _WEEK = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "su
 
 @dataclass
 class Talk:
+    """A pending dialogue. ``data`` holds the SUBJECT's id (``subject``, or ``whom`` for a choice of people) whenever it holds
+    anyone else's content - a routine's name, a step's words, a spoken name - so ``forget_member`` drops it by that id
+    (pinned by ``test_every_pending_dialogue_carries_its_subject``)."""
     member: str
     step: str                                    # who | anchor | days | text | kind | more | confirm | confirm_change
     at: float
@@ -345,10 +348,11 @@ async def answer(text: str, session_id: str, member: str, *, verified: bool) -> 
         if s is None:
             return "I can't find that step."
         to = "first" if parts["to"] in ("start", "top", "beginning") else "last"
-        change = {"kind": "move", "routine": r["id"], "whose": whose, "rname": r["name"], "step": s["id"], "text": s["text"], "to": to}
+        change = {"kind": "move", "routine": r["id"], "subject": r["user_id"], "whose": whose, "rname": r["name"], "step": s["id"],
+                  "text": s["text"], "to": to}
         _TALKS[session_id] = Talk(member, "confirm_change", _mono(), change)
         return f"Move {s['text']} to the {'start' if to == 'first' else 'end'} of {whose} {r['name'].lower()} routine?"
-    change = {"kind": kind, "routine": r["id"], "whose": whose, "rname": r["name"]}
+    change = {"kind": kind, "routine": r["id"], "subject": r["user_id"], "whose": whose, "rname": r["name"]}
     if kind == "add":
         change["text"] = _clean(parts["obj"])
         ask = f"Add {change['text']} to {whose} {r['name'].lower()} routine every day?"

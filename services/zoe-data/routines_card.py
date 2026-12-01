@@ -130,11 +130,31 @@ class CardError(Exception):
         self.status, self.code = status, code
 
 
-def authorize(token: str) -> Card:
+def authorize(token: str, caller: Optional[dict] = None) -> Card:
+    """The card a tap may act on. It exists and has not expired; Zoe has not moved on from its step; and EITHER the request is
+    that member's own signed-in session, OR it comes from the SAME panel the card was made for (a panel principal naming another
+    panel is refused) while that member's voice session on that panel is still OPEN. So a token kept after the session closed,
+    or carried to another panel, acts as nobody: a closed session voids every card of that member at once, server-side, by this
+    check (landing review of 4ece11ef; the same rule as ``panel_review_cards.authorize``, plus the same-panel check)."""
     card = _CARDS.get(str(token or ""))
     if card is None or card.expires < _mono():
         _CARDS.pop(str(token or ""), None)
         raise CardError(404, "card_gone")
+    u = caller or {}
+    own = (str(u.get("user_id") or "") == card.member and "device_token_role" not in u and not u.get("panel_id")
+           and not u.get("auth_degraded"))
+    if not own:
+        if u.get("panel_id") and str(u["panel_id"]) != card.panel_id:
+            raise CardError(403, "other_panel")
+        try:
+            import voice_session
+
+            live = voice_session.active_member(card.panel_id) == card.member
+        except Exception:  # noqa: BLE001 - fail closed
+            live = False
+        if not live:
+            _CARDS.pop(card.token, None)
+            raise CardError(403, "session_closed")
     if rs.named_step(card.session_id, card.member) != card.day_step_id:
         _CARDS.pop(card.token, None)
         raise CardError(409, "moved_on")                           # Zoe has named another step (or the walk ended)
@@ -142,11 +162,11 @@ def authorize(token: str) -> Card:
 
 
 @rs.entry   # the erase-gate snapshot is taken first: no lookup in this turn can be outrun by a forget
-async def tap(token: str, action: str) -> dict:
+async def tap(token: str, action: str, *, caller: Optional[dict] = None) -> dict:
     """``action`` = done | later. The tier's own walk answer, then the next card (or the end). Raises ``CardError``."""
     if action not in ("done", "later"):
         raise CardError(400, "bad_action")
-    card = authorize(token)
+    card = authorize(token, caller)
     if not card.verified:
         _CARDS.pop(card.token, None)
         raise CardError(403, "not_recognised")                     # never minted for one (``after_turn``); refused if it were
