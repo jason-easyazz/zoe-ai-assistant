@@ -628,9 +628,10 @@ async def snooze_reminder_record(db, actor: Mapping[str, object], reminder_id: s
     snoozed_until = (datetime.utcnow() + timedelta(minutes=minutes)).isoformat() + "Z"
     asked = await _gate("reminder.snooze", actor=actor, reminder_id=reminder_id, owner=row.get("user_id"),
                         visibility=row.get("visibility"), stamps_at=stamps_at)
-    # B2: cancel the OLD-time job before the state change commits; the generation bump voids an already-claimed one.
-    with _jobs_on(db):
-        await _cancel_reminder_jobs_safe(reminder_id)
+    # No job is cancelled here: the generation bump below voids an already-claimed old job, and the locked schedule after the commit
+    # REPLACES the old row and job (rows deleted in its transaction, jobs cancelled after it commits) or, when there is nothing to
+    # schedule (a past snooze, a reminder done or gone), just removes them. A cancel up front would lose the original job when that
+    # transaction fails.
     async with _reported(asked):
         await db.execute(
             "UPDATE reminders SET snoozed_until = ?, updated_at = NOW(), "

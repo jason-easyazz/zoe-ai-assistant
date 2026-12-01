@@ -126,6 +126,19 @@ def _without_the_second_cancel(record):
     return record[:at - 1] + record[at:]
 
 
+def _main_without_the_snooze_precancel(record):
+    """The THIRD deliberate change: the snooze no longer cancels the reminder's jobs BEFORE its write. Main did (``cancel_jobs`` then
+    ``UPDATE reminders SET snoozed_until``); here the locked schedule after the commit replaces the old row and job (rows deleted in
+    its transaction, jobs cancelled after it commits), so a failed insert cannot lose the original job. Main's record minus exactly
+    that one cancel, directly before the snooze UPDATE, is the record here."""
+    out = list(record)
+    for i, e in enumerate(out):
+        if e[0] == "sql" and str(e[1]).startswith("UPDATE reminders SET snoozed_until") and i and out[i - 1] == CANCEL_AGAIN_AFTER_DELETE:
+            del out[i - 1]
+            return out
+    return None
+
+
 @pytest.mark.parametrize("name", sorted(ON_MAIN))
 def test_every_moved_entry_point_does_exactly_what_main_did(here, name):
     if name in CHANGED_HERE:
@@ -138,6 +151,10 @@ def test_every_moved_entry_point_does_exactly_what_main_did(here, name):
         return
     if name in CHANGED_DELETE:
         assert _without_the_second_cancel(list(here[name])) == ON_MAIN[name]
+        return
+    snoozed = _main_without_the_snooze_precancel(ON_MAIN[name])
+    if snoozed is not None:
+        assert here[name] == snoozed
         return
     assert here[name] == ON_MAIN[name]
 

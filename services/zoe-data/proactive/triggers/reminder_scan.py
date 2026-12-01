@@ -474,6 +474,23 @@ async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = N
     return rid
 
 
+def _snooze_time(row, send_at, from_snooze: bool, now_utc: datetime):
+    """(send_at, row) to schedule; ``row`` None when there is nothing to schedule. Not ``from_snooze``: the caller's ``send_at``."""
+    if row is None:
+        return send_at, None
+    if not from_snooze:
+        return send_at, row
+    if not row["snoozed_until"]:
+        return send_at, None
+    try:
+        send_at = datetime.fromisoformat(str(row["snoozed_until"]).replace("Z", "+00:00"))
+        if send_at.tzinfo is None:
+            send_at = send_at.replace(tzinfo=timezone.utc)
+    except Exception:
+        return send_at, None
+    return (send_at, row) if send_at > now_utc else (send_at, None)      # a past snooze: reminder_scan re-picks it up
+
+
 async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: datetime | None = None, *, from_snooze: bool = False,
                                replace: bool = False, unlocked_row: dict | None = None) -> str | None:
     """THE locked way to schedule a job for a row of ``reminders`` at an explicit time: serialised per reminder on ONE connection
@@ -493,19 +510,13 @@ async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: date
             row = await _current_row(conn, {"id": reminder_id, "user_id": user_id}, now_utc, snoozed=True)
         else:
             row = unlocked_row
+        send_at, row = _snooze_time(row, send_at, from_snooze, now_utc)
         if row is None:
+            # Nothing to schedule (the reminder is gone / re-owned / done, or the snooze is not in the future): a replacing caller
+            # still removes the old row and job (inside this transaction; the job after it commits), or they would linger.
+            if replace and locked:
+                await replace_unfired_rows(reminder_id)
             return None
-        if from_snooze:
-            if not row["snoozed_until"]:
-                return None
-            try:
-                send_at = datetime.fromisoformat(str(row["snoozed_until"]).replace("Z", "+00:00"))
-                if send_at.tzinfo is None:
-                    send_at = send_at.replace(tzinfo=timezone.utc)
-            except Exception:
-                return None
-            if send_at <= now_utc:
-                return None                   # a past snooze: reminder_scan re-picks it up
         if replace and locked:                  # (the unlocked shim has no table to replace in)
             await replace_unfired_rows(reminder_id)
         if await schedule_reminder(user_id=row["user_id"], message=row["title"] or "Reminder", send_at=send_at,
