@@ -3199,7 +3199,7 @@ def test_a_raising_reset_failed_or_compaction_does_not_end_the_brain_retries(tmp
 import ast as _ast
 
 _NW_SRC = (REPO / "scripts" / "night" / "night_window.py").read_text()
-_OWNED = {"restore", "restore_all", "restore_unit", "settle_after_error", "start_speech", "restore_brain", "bring_back", "stop_speech", "compact_before_brain", "book_woken", "mark_marker",
+_OWNED = {"restore", "restore_all", "restore_unit", "settle_after_error", "handle_unit", "start_speech", "restore_brain", "bring_back", "stop_speech", "compact_before_brain", "book_woken", "mark_marker",
           "unit_healthy", "event_note"}
 _BOUNDARY = {"alarm", "cold_start_guard", "poll_health", "stop_transient", "write_marker", "remove_file", "record_restore", "log_frag", "sudo_ok", "wait_pid_gone", "compact_memory", "contiguous_ok"}
 _SINKS = {"attempt", "event", "safe_log"}
@@ -3310,6 +3310,30 @@ def _speech_violations(methods, reach):
     for name in ("restore_unit", "settle_after_error"):
         if "start_speech" not in _self_refs(methods[name]):
             bad.append(f"{name}: does not dispatch the speech unit to start_speech")
+    bad += _loop_and_probe_violations(methods, reach)
+    return bad
+
+
+def _loop_and_probe_violations(methods, reach):
+    """(1) The per-unit loop body of ``restore_all`` is the skip test plus ONE ``self.attempt(..., self.handle_unit, ...)`` call: nothing inside a unit's handling can break the loop.
+    (2) No single-probe verdict: an ``if`` that tests ``unit_healthy`` may ENTER a full path or return, never record a failure itself (no ``failed.append`` in its body)."""
+    bad = []
+    loop = next((n for n in _ast.walk(methods["restore_all"]) if isinstance(n, _ast.For) and _chain(n.iter) == ["RESTORE_ORDER"]), None)
+    if loop is None:
+        bad.append("restore_all: the loop over RESTORE_ORDER is missing")
+    else:
+        body = loop.body
+        okshape = (len(body) == 2 and isinstance(body[0], _ast.If) and any(isinstance(x, _ast.Continue) for x in body[0].body)
+                   and isinstance(body[1], _ast.Expr) and isinstance(body[1].value, _ast.Call) and _chain(body[1].value.func) == ["self", "attempt"]
+                   and any(isinstance(a, _ast.Attribute) and _chain(a) == ["self", "handle_unit"] for a in body[1].value.args))
+        if not okshape:
+            bad.append("restore_all: the per-unit loop body is not [skip test, one self.attempt(..., self.handle_unit, ...)]")
+    for name in sorted(reach):
+        for node in _ast.walk(methods[name]):
+            if isinstance(node, _ast.If) and any(isinstance(n, _ast.Attribute) and n.attr == "unit_healthy" for n in _ast.walk(node.test)):
+                for sub in (n for st in node.body for n in _ast.walk(st)):
+                    if isinstance(sub, _ast.Call) and _chain(sub.func) == ["failed", "append"]:
+                        bad.append(f"{name}: a single unit_healthy probe records a failure directly at line {sub.lineno} (it may only enter a full path)")
     return bad
 
 
@@ -3339,9 +3363,9 @@ def test_the_scan_catches_a_direct_call_a_try_and_an_unclassified_helper_negativ
         _, bad = _scan(mutated)
         assert any(needle in b for b in bad), (needle, bad)
     for old, new, needle in [
-        ('            elif unit == KOKORO:\n                self.attempt("the speech start", self.start_speech, failed)       # the brain gate lives in start_speech: never bring_back(KOKORO) from here\n', "", "does not dispatch KOKORO to start_speech first"),
+        ('        elif unit == KOKORO:\n            r = self.attempt("the speech start", self.start_speech, failed)       # the brain gate lives in start_speech: never bring_back(KOKORO) from here\n', "", "does not dispatch KOKORO to start_speech first"),
         ('        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n        return True', '        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n        return True', None),
-        ('        if not self.unit_healthy(BRAIN):\n            self.event(f"RESTORE: {KOKORO} NOT started', '        if False:\n            self.event(f"RESTORE: {KOKORO} NOT started', "does not ask unit_healthy(BRAIN) itself"),
+        ('        brain_ok = BRAIN not in failed and (self.unit_healthy(BRAIN) or bool(self.restore_brain(failed)["ok"]))', '        brain_ok = BRAIN not in failed', "does not ask unit_healthy(BRAIN) itself"),
         ('        if unit == KOKORO:\n            self.start_speech(failed)\n            return\n', '        if unit == KOKORO:\n            self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n            return\n', "bring_back(KOKORO) outside start_speech"),
         ('    def remove_file(self, path: Path) -> None:', '    def sneaky_speech(self) -> None:\n        self.host_start = ["systemctl", "--user", "start", KOKORO]\n\n    def remove_file(self, path: Path) -> None:', None),
     ]:
@@ -3353,6 +3377,14 @@ def test_the_scan_catches_a_direct_call_a_try_and_an_unclassified_helper_negativ
         if needle is None:
             continue                                                           # (a duplicate call inside start_speech itself is allowed: it IS the one place)
         _, bad = _scan(mutated)
+        assert any(needle in b for b in bad), (needle, bad)
+    for old, new, needle in [
+        ('            self.attempt(f"the {unit} handling", self.handle_unit, unit, failed)\n', '            self.event("x")\n            self.attempt(f"the {unit} handling", self.handle_unit, unit, failed)\n', "per-unit loop body is not"),
+        ('            self.attempt(f"the {unit} handling", self.handle_unit, unit, failed)\n', '            self.handle_unit(unit, failed)\n', "per-unit loop body is not"),
+        ('            if BRAIN not in self.stopped and self.unit_healthy(BRAIN):\n                return', '            if not self.unit_healthy(BRAIN):\n                failed.append(BRAIN)\n                return', "a single unit_healthy probe records a failure directly"),
+    ]:
+        assert old in src, old
+        _, bad = _scan(src.replace(old, new, 1))
         assert any(needle in b for b in bad), (needle, bad)
     helper = src.replace("    def event_note(self) -> str:", "    def event_note(self) -> str:\n        open('/tmp/x').read()", 1)
     assert any("direct open()" in b for b in _scan(helper)[1]), "a direct open() inside an owned helper is flagged"
@@ -3410,8 +3442,8 @@ def test_a_partial_restore_whose_brain_probe_raises_once_but_the_brain_is_health
     w, host, cfg = _partial_restore(tmp_path, raises=1)             # the brain is in fact up
     assert w.restore() is True
     assert host.raised == 1
-    assert w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.BRAIN]["attempts"] == 1
-    assert not any("--user restart llama-server" in c for c in host.joined()), "a healthy brain is never RESTARTED"
+    assert w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.BRAIN]["attempts"] == 0 and "re-probe" in w.rec["restore"][nw.BRAIN]["note"], "the full path re-probes first"
+    assert not any("--user restart llama-server" in c or "--user start llama-server" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):]), "a brain that answers is never restarted"
     assert _started(host, nw.KOKORO) and _started(host, nw.ZOE_DATA)
 
 
@@ -3476,3 +3508,92 @@ def test_a_speech_step_that_raises_with_a_healthy_brain_and_speech_down_is_start
     assert w.run() == nw.EXIT_OK, w.outcome
     assert hit and _started(host, nw.KOKORO) and w.rec["restore"][nw.KOKORO]["ok"]
     assert w.restore_ok is True and any("the speech start" in e or "the kokoro-tts.service step raised" in e for e in w.attempt_errors)
+
+
+# ── the speech gate is the brain's FULL path, never a single probe; and nothing inside one unit's handling can stop a later unit (2026-12-01) ──
+# Controls run while writing: the gate made a single probe (a failed probe skips speech) -> the first gate test fails; restore_brain without its re-probe (a healthy brain is restarted)
+# -> the no-restart test fails; the per-unit loop calling handle_unit directly (an exception ends the loop) -> the settle tests fail.
+
+class GateProbeHost(FaultyRestoreHost):
+    """From the moment ``armed`` (speech is about to start): the first brain probe RAISES; ``kill_brain``: the brain then really goes down (``heal_on_restart``: it answers again after a restart)."""
+    def __init__(self, *a, kill_brain=False, heal_on_restart=False, **kw):
+        super().__init__(*a, **kw)
+        self.armed, self.raised, self.kill_brain, self.heal_on_restart = False, 0, kill_brain, heal_on_restart
+
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if self.armed and argv[:1] == ["curl"] and argv[-1].endswith(":11434/health") and self.raised < 1:
+            self.raised += 1
+            if self.kill_brain:
+                self.unhealthy.add(nw.BRAIN)
+            raise OSError("injected: the gate's first brain probe failed")
+        if self.heal_on_restart and argv[:3] == ["systemctl", "--user", "restart"] and argv[-1] == nw.BRAIN:
+            self.unhealthy.discard(nw.BRAIN)
+        return super().run(argv, timeout, mutating, env)
+
+
+def _arm_at_the_speech_gate(w, host):
+    real = w.start_speech
+    w.start_speech = lambda failed: (setattr(host, "armed", True), real(failed))[1]
+
+
+def test_a_transient_failure_of_the_speech_gate_probe_with_a_healthy_brain_starts_speech_without_a_brain_restart(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=GateProbeHost)
+    _arm_at_the_speech_gate(w, host)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert host.raised == 1, "the injected gate-probe failure was actually hit"
+    after = host.joined()[host.idx("--user stop zoe-night-12b"):]
+    assert sum("--user start llama-server" in c for c in after) == 1 and not any("--user restart llama-server" in c for c in after), "a brain that answers is never restarted"
+    assert _started(host, nw.KOKORO) and w.restore_ok is True
+
+
+def test_the_speech_gate_probe_failing_with_the_brain_really_down_runs_the_full_retries_then_starts_speech_only_if_healthy(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=GateProbeHost, kill_brain=True, heal_on_restart=True)
+    _arm_at_the_speech_gate(w, host)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert host.raised == 1
+    info = w.rec["restore"][nw.BRAIN]
+    assert info["ok"] and info["attempts"] == nw.HEALTH[nw.BRAIN].attempts, "the gate entered restore_brain, whose retries ran (start, then restart)"
+    after = host.joined()
+    assert after.index(next(c for c in after if "--user restart llama-server" in c)) < host.idx("--user start kokoro-tts", host.idx("--user stop zoe-night-12b")), "speech only after the brain was healthy"
+    assert _started(host, nw.KOKORO)
+
+
+def test_the_speech_gate_with_a_brain_that_stays_down_runs_the_retries_and_never_starts_speech(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=GateProbeHost, kill_brain=True)
+    _arm_at_the_speech_gate(w, host)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert host.raised == 1
+    after = host.joined()[host.idx("--user stop zoe-night-12b"):]
+    assert sum("--user restart llama-server" in c for c in after) == 1, "the full path's retry ran once"
+    assert not any("--user start kokoro-tts" in c for c in after) and w.restore_status.startswith("NOT HEALTHY") and _started(host, nw.ZOE_DATA)
+
+
+@pytest.mark.parametrize("unit", [nw.BRAIN, nw.KOKORO, nw.ROUTER])
+def test_a_unit_whose_step_and_error_settlement_both_raise_never_stops_a_later_unit_and_the_status_is_not_healthy(tmp_path, unit):
+    w, host, cfg = make(tmp_path)
+    hit = []
+    real_step, real_settle, real_brain = w.restore_unit, w.settle_after_error, w.restore_brain
+
+    def step(u, failed):
+        if u == unit:
+            hit.append("step")
+            raise RuntimeError("injected: the unit's step")
+        return real_step(u, failed)
+
+    def settle(u, failed, err):
+        if u == unit:
+            hit.append("settle")
+            raise RuntimeError("injected: the unit's settlement")
+        return real_settle(u, failed, err)
+
+    def brain(failed):
+        if unit == nw.BRAIN:
+            hit.append("brain")
+            raise RuntimeError("injected: the brain's full path")
+        return real_brain(failed)
+    w.restore_unit, w.settle_after_error, w.restore_brain = step, settle, brain
+    w.run()
+    assert "step" in hit and "settle" in hit, "both injected raises were actually hit"
+    later = [u for u in nw.RESTORE_ORDER if nw.RESTORE_ORDER.index(u) > nw.RESTORE_ORDER.index(unit)]
+    assert all(_started(host, u) for u in later if u != nw.KOKORO or unit != nw.BRAIN), "every later unit is still woken"
+    assert w.restore_status and w.restore_status.startswith("NOT HEALTHY") and unit in w.restore_status and w.restore_ok is False

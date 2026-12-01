@@ -2694,6 +2694,10 @@ class NightWindow(bk.Window):
     def restore_brain(self, failed: "list[str]") -> "dict[str, Any]":
         """Stop speech (checked), compact, then start the brain with its retries until /health answers. Used for the brain's own step AND whenever the brain is not healthy before
         speech starts. A speech stop that FAILED is recorded and the brain is still tried (better than nothing); it is named in the report if the brain then fails."""
+        if BRAIN not in self.stopped and self.unit_healthy(BRAIN):
+            info = {"ok": True, "attempts": 0, "what": HEALTH[BRAIN].what, "note": "answered the re-probe: not restarted"}        # a brain that answers is NEVER restarted
+            self.book_woken(BRAIN, info, failed)
+            return info
         if KOKORO in self.stopped and not self.stop_speech():
             self.speech_stop_failed = True
             self.attempt("the speech-stop report entry", self.record_restore, "speech_stop", {"ok": False, "attempts": 2, "what": f"stopping {KOKORO} before the brain's compaction FAILED twice: it may still be running"})
@@ -2730,9 +2734,11 @@ class NightWindow(bk.Window):
             self.mark_marker()
 
     def start_speech(self, failed: "list[str]") -> bool:
-        """THE ONLY place speech is started (and the only caller of ``bring_back(KOKORO)``): it asks the brain's ACTUAL health itself, every time, and refuses (recording a skip, the unit
-        failed, still in the marker and the alarm) when the brain is not healthy. No caller can start speech beside a dead brain, whatever path (normal step, error settlement) got here."""
-        if not self.unit_healthy(BRAIN):
+        """THE ONLY place speech is started (and the only caller of ``bring_back(KOKORO)``): it asks the brain's ACTUAL health itself, every time. A brain that is not healthy gets the brain's
+        FULL path (``restore_brain``: it re-probes first and never restarts a brain that answers, then compaction + retries) - one transient failed probe cannot skip speech, and a brain that really
+        is down is never beside speech. If the brain's full path already ran and failed in this restore, speech is refused at once (no second round). Refusals are recorded as skips."""
+        brain_ok = BRAIN not in failed and (self.unit_healthy(BRAIN) or bool(self.restore_brain(failed)["ok"]))
+        if not brain_ok:
             self.event(f"RESTORE: {KOKORO} NOT started - {BRAIN} is not healthy (speech is only started once the brain answers)")
             if KOKORO not in failed:
                 failed.append(KOKORO)
@@ -2757,16 +2763,27 @@ class NightWindow(bk.Window):
         self.book_woken(unit, self.bring_back(unit), failed)
 
     def settle_after_error(self, unit: str, failed: "list[str]", err: str) -> None:
-        """A step that raised past every ``attempt`` (a bug, not a command): the verdict comes from the unit's ACTUAL health, and a unit that is down gets its full retries."""
-        if not self.unit_healthy(unit):
-            if unit == BRAIN:
-                self.attempt("the brain's full restore", self.restore_brain, failed)
-            elif unit == KOKORO:
-                self.attempt("the speech start", self.start_speech, failed)       # the brain gate lives in start_speech: never bring_back(KOKORO) from here
-            else:
-                self.attempt(f"the {unit} full bring-back", self.bring_back, unit)
-        healthy = self.unit_healthy(unit)
-        self.book_woken(unit, {"ok": healthy, "attempts": 0, "what": HEALTH[unit].what, "error": err}, failed)
+        """A step that raised past every ``attempt`` (a bug, not a command). ``unit_healthy`` False only ENTERS the unit's full path (brain: ``restore_brain``; speech: ``start_speech``, which
+        holds the brain gate; the rest: ``bring_back``), which books its own verdict; a probe that says healthy books the unit as it stands."""
+        if self.unit_healthy(unit):
+            self.book_woken(unit, {"ok": True, "attempts": 0, "what": HEALTH[unit].what, "error": err}, failed)
+            return
+        if unit == BRAIN:
+            r = self.attempt("the brain's full restore", self.restore_brain, failed)
+        elif unit == KOKORO:
+            r = self.attempt("the speech start", self.start_speech, failed)       # the brain gate lives in start_speech: never bring_back(KOKORO) from here
+        else:
+            r = self.attempt(f"the {unit} full bring-back", self.bring_back, unit)
+            if r.ok:
+                self.book_woken(unit, r.value, failed)
+        if not r.ok:
+            self.book_woken(unit, {"ok": False, "attempts": 0, "what": HEALTH[unit].what, "error": r.error}, failed)
+
+    def handle_unit(self, unit: str, failed: "list[str]") -> None:
+        """EVERYTHING one unit needs, as ONE call the loop makes through ``attempt``: its step, then the error settlement if the step raised. Nothing inside can break the loop over units."""
+        r = self.attempt(f"the {unit} step", self.restore_unit, unit, failed)
+        if not r.ok:
+            self.settle_after_error(unit, failed, r.error)
 
     def restore_all(self) -> bool:
         cfg = self.cfg
@@ -2781,9 +2798,11 @@ class NightWindow(bk.Window):
         for unit in RESTORE_ORDER:
             if unit not in self.stopped and not (unit == BRAIN and KOKORO in self.stopped):
                 continue                  # (the brain is also checked when only speech is left to wake)
-            r = self.attempt(f"the {unit} step", self.restore_unit, unit, failed)
-            if not r.ok:
-                self.settle_after_error(unit, failed, r.error)
+            self.attempt(f"the {unit} handling", self.handle_unit, unit, failed)
+        for unit in RESTORE_ORDER:                    # a unit still listed as stopped without a verdict (its handling blew up before booking one) is NOT healthy
+            if unit in self.stopped and unit not in failed:
+                self.event(f"RESTORE: {unit} ended without a verdict: counted as NOT healthy")
+                failed.append(unit)
         if failed:
             self.restore_status = "NOT HEALTHY: " + ", ".join(failed) + ("; " + KOKORO + " could not be stopped" if self.speech_stop_failed else "") + (f"; {self.marker_note}" if self.marker_note else "") + self.event_note()
             self.attempt("the restore alarm", self.alarm, failed)
