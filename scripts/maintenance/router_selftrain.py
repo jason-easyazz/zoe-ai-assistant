@@ -893,6 +893,69 @@ def recover() -> int:
     return 1
 
 
+_POLICY_KEY = "ZOE_ROUTER_POLICY"
+_ZOE_DATA_UNIT = "zoe-data.service"
+
+
+def _systemctl_show(prop: str) -> str | None:
+    try:
+        r = subprocess.run(["systemctl", "--user", "show", _ZOE_DATA_UNIT, "-p", prop, "--value"],
+                           capture_output=True, text=True, timeout=10)
+        return r.stdout if r.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _read_environ(pid: int) -> bytes:
+    return Path(f"/proc/{pid}/environ").read_bytes()
+
+
+def _policy_in(assignments) -> str:
+    """The router policy a list of KEY=VALUE strings leaves in force (last wins;
+    absent = the code default, legacy). Only the two policy words ever leave here."""
+    val = "legacy"
+    for a in assignments:
+        k, sep, v = a.partition("=")
+        if sep and k.strip() == _POLICY_KEY:
+            val = v.strip().strip('"').strip("'").strip().lower() or "legacy"
+    return "legacy" if val == "legacy" else "not-legacy"
+
+
+def zoe_data_policy() -> dict:
+    """ZOE_ROUTER_POLICY as zoe-data REALLY has it, per source ("legacy" | "not-legacy"
+    | None = unreadable). Not this process's own environment, which can differ:
+      running  /proc/<MainPID>/environ of the running zoe-data (what it decides with)
+      unit     the unit's Environment= then its EnvironmentFile list in systemd's own
+               order, later files winning (the switch-on file is a drop-in's; what a
+               restart would load). The value itself is never logged."""
+    out: dict = {"running": None, "unit": None}
+    pid = (_systemctl_show("MainPID") or "").strip()
+    if pid.isdigit() and int(pid) > 0:
+        try:
+            raw = _read_environ(int(pid))
+            out["running"] = _policy_in(x.decode("utf-8", "replace") for x in raw.split(b"\0"))
+        except OSError:
+            pass
+    env, files = _systemctl_show("Environment"), _systemctl_show("EnvironmentFiles")
+    if env is not None and files is not None:
+        try:
+            assigns = env.split()
+            for line in files.splitlines():
+                path = line.split(" (", 1)[0].strip()
+                if not path:
+                    continue
+                f = Path(path)
+                if f.exists():
+                    assigns += [x.strip() for x in f.read_text(errors="replace").splitlines()
+                                if x.strip() and not x.lstrip().startswith("#")]
+                elif "ignore_errors=yes" not in line:
+                    raise OSError(f"environment file {f.name} missing")
+            out["unit"] = _policy_in(assigns)
+        except OSError:
+            pass
+    return out
+
+
 def swap_refusal() -> str | None:
     """Why this loop must NOT swap the served stage-2 model, or None.
 
@@ -900,16 +963,17 @@ def swap_refusal() -> str | None:
     file name) under the legacy decision policy. Under ZOE_ROUTER_POLICY=agree the
     sidecar must serve the gen3-r5 GGUF (25 tools + chat), and a swap would put a
     21-token model under the agree grammar (docs/knowledge/router-promotion-2026-12.md).
-    So: refuse unless the policy is legacy AND the sidecar serves SERVED_GGUF."""
-    try:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "services" / "zoe-data"))
-        import typed_env
-
-        policy = typed_env.flag("ZOE_ROUTER_POLICY")
-    except Exception as exc:  # cannot tell the policy: do not swap
-        return f"cannot read ZOE_ROUTER_POLICY ({exc})"
-    if policy != "legacy":
-        return "ZOE_ROUTER_POLICY is not legacy — self-train only promotes the r2 lineage under legacy"
+    So: refuse unless zoe-data's policy is legacy AND the sidecar serves SERVED_GGUF.
+    The policy is read where zoe-data gets it (zoe_data_policy), never from this
+    process's environment; unreadable everywhere, or sources that disagree, refuse."""
+    src = {k: v for k, v in zoe_data_policy().items() if v is not None}
+    if not src:
+        return f"cannot read {_POLICY_KEY} for zoe-data (no running process, no unit environment)"
+    if len(set(src.values())) > 1:
+        return (f"{_POLICY_KEY} differs between the running zoe-data and its unit environment "
+                "(a change pending a restart) — not swapping")
+    if set(src.values()) != {"legacy"}:
+        return f"zoe-data's {_POLICY_KEY} is not legacy — self-train only promotes the r2 lineage under legacy"
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{LIVE_PORT}/props", timeout=10) as r:
             served = json.load(r).get("model_path", "")

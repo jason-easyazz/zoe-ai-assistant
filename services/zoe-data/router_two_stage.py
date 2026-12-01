@@ -544,6 +544,7 @@ def _retire_gap(first, name: str) -> tuple[Optional[float], Optional[str]]:
     and the winner is listed; json accepts NaN/Infinity, and a NaN gap would pass
     any comparison — so anything non-finite is a problem, never a gap:
       no_logprobs   no entry / no list / empty list / the winner is not listed
+      short_logprobs fewer entries than requested and memory_retire not among them
       bad_logprobs  a malformed entry, a non-int id, a non-finite score or gap"""
     if not isinstance(first, dict):
         return None, "no_logprobs"
@@ -564,6 +565,9 @@ def _retire_gap(first, name: str) -> tuple[Optional[float], Optional[str]]:
     rid = AGREE_TOOL_INDEX["memory_retire"] + AGREE_TOKEN_ID_BASE
     if cid not in top:
         return None, "no_logprobs"
+    if rid not in top and len(entries) < AGREE_TOP_LOGPROBS:
+        # a SHORT list says nothing about retire's real score: the lowest entry is no bound
+        return None, "short_logprobs"
     gap = top[cid] - (top[rid] if rid in top else min(top.values()))
     if not math.isfinite(gap):
         return None, "bad_logprobs"

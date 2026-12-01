@@ -467,14 +467,33 @@ def test_retire_guard_quiet_when_retire_far_below(monkeypatch, path_probs):
     assert d["retire_gap"] == pytest.approx(rts.AGREE_RETIRE_MARGIN + 0.5)   # logged for re-tuning
 
 
-def test_retire_guard_absent_from_top_list(monkeypatch):
-    # memory_retire not among the top logprobs: the lowest listed one bounds the gap
-    far = _first("remember_fact", with_retire=False, extra=(-12.0,))
+def test_retire_guard_absent_from_a_complete_list(monkeypatch):
+    # memory_retire not among a COMPLETE top-20: the lowest listed one bounds the gap
+    n = rts.AGREE_TOP_LOGPROBS - 1
+    far = _first("remember_fact", with_retire=False, extra=(-12.0,) * n)
     _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=far)
     assert rts.decide("invented", VEC)["tool"] == "remember_fact"
-    near = _first("remember_fact", with_retire=False, extra=(-1.0,))
+    near = _first("remember_fact", with_retire=False, extra=(-1.0,) * n)
     _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=near)
     assert rts.decide("invented", VEC)["reason"] == "retire_near"
+
+
+@pytest.mark.parametrize("listed", [2, rts.AGREE_TOP_LOGPROBS - 1])
+def test_short_list_without_retire_hands_back(monkeypatch, listed):
+    """Fewer entries than requested and retire absent: its real score is unknown, never a far bound."""
+    first = _first("remember_fact", with_retire=False, extra=(-30.0,) * (listed - 1))
+    assert len(first["top_logprobs"]) == listed
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=first)
+    d = rts.decide("invented", VEC)
+    assert d["tool"] is None and d["reason"] == "retire_unknown" and d["retire_problem"] == "short_logprobs"
+
+
+@pytest.mark.parametrize("gap,acts", [(1.0, False), (9.0, True)])
+def test_short_list_with_retire_uses_its_real_score(monkeypatch, gap, acts):
+    first = _first("remember_fact", retire_gap=gap)          # two entries: winner + retire
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=first)
+    d = rts.decide("invented", VEC)
+    assert (d["tool"] == "remember_fact") is acts and (acts or d["reason"] == "retire_near")
 
 
 def test_non_memory_winner_makes_exactly_one_call(monkeypatch):

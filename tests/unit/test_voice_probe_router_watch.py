@@ -162,3 +162,11 @@ def test_emit_result_carries_block_without_touching_status(tmp_path, status):
     out2 = vrp.emit_result(args, status=status, summary=dict(vrp.EMPTY_SUMMARY), said_vs_did=[],
                            speed_deltas={}, baseline={}, reason="t")
     assert out2["router_watch"] is None and out2["status"] == status
+
+
+def test_replay_row_without_router_fields_is_unjudged():
+    """A replay route dict that names no router field says nothing about the router: unjudged, never 'handed back'."""
+    row = {"cid": "c-recall-1", "verdict": "OK", "route": {"lane": "brain", "tier": None, "domain": None,
+                                                            "intent": None, "tier0": None}}
+    w = _watch([row], ids=["c-recall-1"])
+    assert w["unjudged"] == 1 and w["recall_memory_expected"] == 0 and w["recall_memory_handed_back"] == 0

@@ -278,6 +278,8 @@ def router_watch(rows: list[dict[str, Any]], baseline: dict[str, Any] | None,
         exp = _expected_router(prof.get(cid), owner_labels.get(cid))
         row = by_id.get(cid)
         now = _labels_of(row) if row is not None else None
+        if now is not None and "router_tool" not in now and "router_domain" not in now:
+            now = None           # a replay label with no router field says nothing about the router
         if exp is None or now is None:
             out["unjudged"] += 1
             continue

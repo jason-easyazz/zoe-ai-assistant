@@ -93,7 +93,8 @@ and never acts unguarded. A budget that is not a positive finite number makes th
 **Unusable scores never act.** `json` accepts NaN and Infinity, and a NaN gap passes no comparison, so the guard
 requires a list of well-formed entries (dict, int id, finite number), the winner listed, and a finite gap;
 anything else is `retire_unknown` (`no_logprobs`: nothing listed or the winner missing; `bad_logprobs`: a
-malformed entry or a non-finite score/gap). Stage 1 too: a non-finite raw head output or probability hands back
+malformed entry or a non-finite score/gap; `short_logprobs`: fewer entries than the 20 requested with
+`memory_retire` absent, so the lowest entry is no bound on its score). Stage 1 too: a non-finite raw head output or probability hands back
 `bad_scores` (gated) before any comparison, and a calibration with a non-finite number or a temperature <= 0 is
 refused at load (agree disabled, None).
 
@@ -258,8 +259,13 @@ Preconditions: this PR merged and deployed (the live checkout has `router_head_a
 `router_manifest.json` and the policy code); `ZOE_ROUTER_HEAD=active` as today; the self-train loop off
 (`ZOE_ROUTER_SELFTRAIN` unset/false — it warm-starts from the r2 lineage and swaps the file at the r2 path).
 Its swap step now refuses on its own (`router_selftrain.deploy` → `swap_refusal`: `ABORT: refusing to
-deploy` before any file is touched) when `ZOE_ROUTER_POLICY` is not legacy or the sidecar's `/props` does
-not serve the r2-lineage file; it still trains for hours first, so keep it off. Respect the night window (`night_busy.sh deploy|voice`). Steps that restart a
+deploy` before any file is touched) unless zoe-data's `ZOE_ROUTER_POLICY` is legacy and the sidecar's `/props`
+serves the r2-lineage file. The policy is read where zoe-data gets it, never from the self-train process's own
+environment: the RUNNING zoe-data's `/proc/<MainPID>/environ`, and the unit's `Environment=` plus its
+`EnvironmentFile` list in systemd's order (`systemctl --user show zoe-data.service -p EnvironmentFiles`; the
+switch-on file comes from the `90-switch-on.conf` drop-in, loaded last). Unreadable everywhere, or the two
+disagreeing (a change waiting for a restart), refuses; only the words legacy / not-legacy are ever logged. It
+still trains for hours first, so keep it off. Respect the night window (`night_busy.sh deploy|voice`). Steps that restart a
 live unit are the operator's.
 
 ### Step 1 — new GGUF on the sidecar, policy still `legacy`
