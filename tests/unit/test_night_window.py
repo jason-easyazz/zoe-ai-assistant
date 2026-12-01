@@ -3012,3 +3012,46 @@ def test_restore_status_is_set_when_the_restore_loop_itself_blows_up(tmp_path):
     w.event = flaky
     assert w.restore() is False
     assert w.restore_status.startswith("NOT HEALTHY") and w.restore_ok is False
+
+
+# ── the marker is bookkeeping: a failed write never decides whether a service starts (2026-12-01 review of #2782) ──
+# Wording: the status stays "everything back and healthy" for the units and gains "; the marker could not be updated (...)"; the report gets the same note.
+
+def _marker_that_fails(w, host, *, from_call=0):
+    n = [0]
+    real = w.write_marker
+
+    def flaky():
+        if getattr(host, "restoring", False):
+            n[0] += 1
+            if n[0] > from_call:
+                raise OSError("injected: the marker is on a full disk")
+        return real()
+    w.write_marker = flaky
+    return n
+
+
+def test_a_marker_write_that_raises_right_after_a_healthy_brain_still_starts_speech_router_and_zoe_data(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost)
+    n = _marker_that_fails(w, host)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert n[0] >= 1 and w.rec["restore"][nw.BRAIN]["ok"]
+    assert _started(host, nw.KOKORO) and _started(host, nw.ROUTER) and _started(host, nw.ZOE_DATA)
+    assert w.restore_ok is True and w.restore_status.startswith("everything back and healthy") and "the marker could not be updated" in w.restore_status
+    assert any("the marker could not be updated" in note for note in w.rec["notes"])
+
+
+def test_a_marker_write_that_raises_on_every_call_still_starts_every_unit_in_order(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost)
+    _marker_that_fails(w, host)
+    w.run()
+    assert wake_order(host) == [nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]
+    assert all(w.rec["restore"][u]["ok"] for u in nw.RESTORE_ORDER) and w.restore_ok is True
+
+
+def test_a_marker_write_that_raises_beside_a_dead_brain_still_ends_not_healthy_with_the_note(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, unhealthy=(nw.BRAIN,))
+    _marker_that_fails(w, host)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert w.restore_status.startswith("NOT HEALTHY") and not any("--user start kokoro-tts" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):])
+    assert _started(host, nw.ZOE_DATA)

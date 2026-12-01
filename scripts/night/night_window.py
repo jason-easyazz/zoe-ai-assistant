@@ -2627,14 +2627,35 @@ class NightWindow(bk.Window):
             self.event(f"RESTORE: {KOKORO} could NOT be stopped - the brain is tried anyway")
         self.compact_before_brain()
         info = self.bring_back(BRAIN)
-        self.rec["restore"][BRAIN] = info
-        if info["ok"]:
-            if BRAIN in self.stopped:
-                self.stopped.remove(BRAIN)
-            self.write_marker()
-        elif BRAIN not in failed:
-            failed.append(BRAIN)
+        self.book_woken(BRAIN, info, failed)
         return info
+
+    def mark_marker(self) -> None:
+        """The marker is BOOKKEEPING: a write that fails is noted (report + status) and never decides whether a service starts or flips a healthy unit to failed. Never raises."""
+        try:
+            self.write_marker()
+        except Exception as exc:  # noqa: BLE001
+            self.marker_note = f"the marker could not be updated ({type(exc).__name__}: {exc})"
+            try:
+                self.event(f"RESTORE: {self.marker_note}; going on")
+                self.rec["notes"].append(self.marker_note)
+            except Exception:  # noqa: BLE001 - even the note is best effort
+                pass
+
+    def book_woken(self, unit: str, info: "dict[str, Any]", failed: "list[str]") -> None:
+        """Record one unit's restore result. The VERDICT (the in-memory ``failed`` / ``stopped`` lists, from ``info["ok"]``) is settled FIRST; the report entry and the marker rewrite
+        come after it and can never change it. Never raises."""
+        if info["ok"]:
+            if unit in self.stopped:
+                self.stopped.remove(unit)
+        elif unit not in failed:
+            failed.append(unit)
+        try:
+            self.rec["restore"][unit] = info
+        except Exception:  # noqa: BLE001
+            pass
+        if info["ok"]:
+            self.mark_marker()
 
     def restore(self) -> bool:
         """Put everything back. Idempotent; wakes ONLY what this window stopped, and only the units that were active before; never raises. Order: brain, Kokoro, router, zoe-data.
@@ -2645,6 +2666,7 @@ class NightWindow(bk.Window):
         self.floor_armed = False
         failed: "list[str]" = []
         self.speech_stop_failed = False
+        self.marker_note = None
         try:
             self.event("RESTORE: stopping the 12B / 4B@32k clone / shim, then waking: " + (" > ".join(u for u in RESTORE_ORDER if u in self.stopped) or "(nothing was stopped)"))
             for key in ("llm", "clone4", "shim"):
@@ -2674,20 +2696,14 @@ class NightWindow(bk.Window):
                                                      + ("; its stop FAILED, it may still be running" if self.speech_stop_failed else "")}
                         failed.append(unit)
                         continue
-                    info = self.bring_back(unit)
-                    self.rec["restore"][unit] = info
-                    if info["ok"]:
-                        self.stopped.remove(unit)
-                        self.write_marker()
-                    else:
-                        failed.append(unit)
+                    self.book_woken(unit, self.bring_back(unit), failed)
                 except Exception as exc:  # noqa: BLE001 - one unit's step never stops the next unit
                     self.event(f"RESTORE: {unit} raised {type(exc).__name__}: {exc}; the next unit is still woken")
                     self.rec["restore"][unit] = {"ok": False, "attempts": 0, "what": HEALTH[unit].what, "error": f"{type(exc).__name__}: {exc}"}
                     if unit not in failed:
                         failed.append(unit)
             if failed:
-                self.restore_status = "NOT HEALTHY: " + ", ".join(failed) + ("; " + KOKORO + " could not be stopped" if self.speech_stop_failed else "")
+                self.restore_status = "NOT HEALTHY: " + ", ".join(failed) + ("; " + KOKORO + " could not be stopped" if self.speech_stop_failed else "") + (f"; {self.marker_note}" if self.marker_note else "")
                 self.alarm(failed)
                 self.restore_ok = False
                 return False
@@ -2698,7 +2714,7 @@ class NightWindow(bk.Window):
                             stale.unlink()
                     except OSError as exc:
                         self.event(f"RESTORE: could not remove {stale.name}: {exc}")
-            self.restore_status = "everything back and healthy"
+            self.restore_status = "everything back and healthy" + (f"; {self.marker_note}" if self.marker_note else "")
             self.restore_ok = True
             self.event("RESTORE: " + self.restore_status)
             return True
