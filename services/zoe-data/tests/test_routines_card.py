@@ -82,6 +82,7 @@ def _api(monkeypatch, caller, panel=False):
     app.add_middleware(RequestScopeMiddleware)   # as main.py: one erase-stamp snapshot per request
     app.include_router(rr.router)
     app.dependency_overrides[rr._caller] = lambda: caller
+    app.dependency_overrides[rr.get_current_user] = lambda: caller or {"user_id": "guest", "role": "guest"}   # the declared auth dependencies
     return TestClient(app)
 
 

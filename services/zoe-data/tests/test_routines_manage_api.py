@@ -38,6 +38,7 @@ def api(store, monkeypatch):  # noqa: F811
     app.add_middleware(RequestScopeMiddleware)   # as main.py: one erase-stamp snapshot per request
     app.include_router(rr.router)
     app.dependency_overrides[rr._caller] = lambda: caller["user"]
+    app.dependency_overrides[rr.get_current_user] = lambda: caller["user"] or {"user_id": "guest", "role": "guest"}   # the declared auth dependencies
     store.conn.execute("CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, name TEXT, role TEXT)")
     store.conn.executemany("INSERT INTO users VALUES (?, ?, ?)", [(ALEX, "Alex", "user"), (SAM, "Sam", "user"),
                                                                    (RILEY, "Riley", "user"), ("guest", "Guest", "guest")])
@@ -151,9 +152,11 @@ def test_an_admin_sets_a_carer_who_then_ticks_an_ordinary_line_and_not_the_medic
     api.db.conn.commit()
     _as(api, SAM)
     assert api.c.post("/api/routines/carers", json={"cared_for": SAM, "carer": SAM}).status_code in (400, 403)
-    assert api.c.post("/api/routines/carers", json={"cared_for": ALEX, "carer": SAM}).json()["detail"] == "admins_only"
+    r = api.c.post("/api/routines/carers", json={"cared_for": ALEX, "carer": SAM})
+    assert r.status_code == 403 and r.json()["detail"] == "Admin access required"      # the route's declared require_admin
+    assert api.db.q("SELECT COUNT(*) FROM carer_grants") == [(0,)]
     rid = _make(api, **{"for": "me", "steps": [{"text": "tablets", "kind": "medicine"}, {"text": "walk", "kind": "check"}]}).json()["id"]
-    _as(api, ALEX)
+    api.caller.update(user={"user_id": ALEX, "role": "admin"}, panel=False)   # the admin's own session
     g = api.c.post("/api/routines/carers", json={"cared_for": SAM, "carer": RILEY})
     assert g.status_code == 200 and api.c.get("/api/routines/carers").json()["grants"][0]["carer_ref"] == RILEY
     assert api.c.post("/api/routines/carers", json={"cared_for": SAM}).status_code == 400
@@ -166,5 +169,5 @@ def test_an_admin_sets_a_carer_who_then_ticks_an_ordinary_line_and_not_the_medic
     assert api.c.post("/api/routines/steps/act", json={"step": lines[0]["id"], "action": "done"}).json()["state"] == "done"
     med = api.db.q("SELECT id FROM routine_day_steps WHERE text = 'tablets'")[0][0]
     assert api.c.post("/api/routines/steps/act", json={"step": med, "action": "done"}).status_code == 404
-    _as(api, ALEX)
+    api.caller.update(user={"user_id": ALEX, "role": "admin"}, panel=False)   # the admin's own session
     assert api.c.delete(f"/api/routines/carers/{g.json()['id']}").json()["revoked"] is True

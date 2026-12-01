@@ -8,6 +8,8 @@ holds no SQL. Each test names the control that was run against it. Synthetic mem
 """
 from __future__ import annotations
 
+import re
+
 import json
 import shutil
 import tempfile
@@ -44,6 +46,7 @@ def api(store, monkeypatch):  # noqa: F811
     app = FastAPI()
     app.include_router(rr.router)
     app.dependency_overrides[rr._caller] = lambda: caller["user"]
+    app.dependency_overrides[rr.get_current_user] = lambda: caller["user"] or {"user_id": "guest", "role": "guest"}   # the declared auth dependencies
     mine = run(rs.create_routine(SAM, "Morning", "waking", steps=(("tablets", "medicine"), "stretch")))
     fam = run(rs.create_routine(ALEX, "Feed the dog", "dinner", visibility="family", steps=("feed the dog",)))
     return type("Env", (), {"c": TestClient(app), "caller": caller, "db": store, "mine": mine, "fam": fam})
@@ -216,7 +219,12 @@ def test_the_module_holds_no_sql_and_is_mounted_behind_its_flag():
     src = (SVC / "routers" / "routines.py").read_text("utf-8")
     assert not sql_scan.writes(src, sql_scan.write_pattern("routines", "routine_steps", "routine_days", "routine_day_steps"))
     assert "db.execute" not in src and "get_compat_db" not in src and "rs.act_tapped(" in src
-    assert "route_class=_Gated" in src and "dependencies=[" not in src
+    assert "route_class=_Gated" in src
+    # No ROUTER-level dependency (it would run before the flag gate). Each mutating route declares its own auth on its decorator
+    # (``test_mutating_routes_declare_auth``); a gated route matches nothing while the flag is off, so those never run then
+    # (``test_flag_off_every_route_is_404_before_anyone_is_identified`` records every auth call).
+    router_call = re.search(r"APIRouter\((.*?)\)\n", src, re.S).group(1)
+    assert "dependencies" not in router_call
     main = (SVC / "main.py").read_text("utf-8")
     assert "from routers.routines import router as routines_router" in main and "app.include_router(routines_router)" in main
 

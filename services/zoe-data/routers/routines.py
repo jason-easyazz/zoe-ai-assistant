@@ -56,7 +56,7 @@ from starlette.routing import Match
 
 import panel_principal
 import routines_store as rs
-from auth import get_current_user
+from auth import get_current_user, require_admin
 
 ACTIONS = ("done", "skip", "snooze", "undo")
 
@@ -323,7 +323,7 @@ class _Create(BaseModel):
     steps: list[_Step] = []
 
 
-@router.post("")
+@router.post("", dependencies=[Depends(panel_principal.require_member)])
 async def create(body: _Create, actor: str = Depends(_manager)):
     house = body.for_ == "house"
     subject = actor if body.for_ in ("me", "house") else body.for_
@@ -339,7 +339,7 @@ class _Rename(BaseModel):
     name: str
 
 
-@router.patch("/{routine_id}")
+@router.patch("/{routine_id}", dependencies=[Depends(panel_principal.require_member)])
 async def rename(routine_id: str, body: _Rename, actor: str = Depends(_manager)):
     try:
         return await rs.rename_routine(actor, routine_id, body.name)
@@ -347,7 +347,7 @@ async def rename(routine_id: str, body: _Rename, actor: str = Depends(_manager))
         _store_error(exc)
 
 
-@router.delete("/{routine_id}")
+@router.delete("/{routine_id}", dependencies=[Depends(panel_principal.require_member)])
 async def delete(routine_id: str, actor: str = Depends(_manager)):
     try:
         return await rs.delete_routine(actor, routine_id)
@@ -355,7 +355,7 @@ async def delete(routine_id: str, actor: str = Depends(_manager)):
         _store_error(exc)
 
 
-@router.post("/{routine_id}/steps")
+@router.post("/{routine_id}/steps", dependencies=[Depends(panel_principal.require_member)])
 async def add_step(routine_id: str, body: _Step, actor: str = Depends(_manager)):
     try:
         return await rs.add_step_managed(actor, routine_id, body.text, body.kind)
@@ -363,7 +363,7 @@ async def add_step(routine_id: str, body: _Step, actor: str = Depends(_manager))
         _store_error(exc)
 
 
-@router.delete("/{routine_id}/steps/{step_id}")
+@router.delete("/{routine_id}/steps/{step_id}", dependencies=[Depends(panel_principal.require_member)])
 async def remove_step(routine_id: str, step_id: str, actor: str = Depends(_manager)):
     try:
         return await rs.remove_step(actor, routine_id, step_id)
@@ -375,7 +375,7 @@ class _Move(BaseModel):
     to: str
 
 
-@router.post("/{routine_id}/steps/{step_id}/move")
+@router.post("/{routine_id}/steps/{step_id}/move", dependencies=[Depends(panel_principal.require_member)])
 async def move_step(routine_id: str, step_id: str, body: _Move, actor: str = Depends(_manager)):
     try:
         steps = await rs.move_step(actor, routine_id, step_id, body.to)
@@ -398,7 +398,7 @@ def _date(value: Optional[str]):
         raise HTTPException(status_code=400, detail="bad_date") from None
 
 
-@router.post("/{routine_id}/pause")
+@router.post("/{routine_id}/pause", dependencies=[Depends(panel_principal.require_member)])
 async def pause(routine_id: str, body: _Pause, actor: str = Depends(_manager)):
     start = _date(body.from_) or rs.household_today()
     try:
@@ -407,7 +407,7 @@ async def pause(routine_id: str, body: _Pause, actor: str = Depends(_manager)):
         _store_error(exc)
 
 
-@router.delete("/{routine_id}/pause")
+@router.delete("/{routine_id}/pause", dependencies=[Depends(panel_principal.require_member)])
 async def resume(routine_id: str, actor: str = Depends(_manager)):
     try:
         return await rs.resume_routine(actor, routine_id)
@@ -420,7 +420,7 @@ class _CardTap(BaseModel):
     action: str
 
 
-@router.post("/card")
+@router.post("/card", dependencies=[Depends(panel_principal.require_member_or_panel)])
 async def card_tap(body: _CardTap, request: Request, caller: Optional[dict] = Depends(_caller)):
     """``X-Panel-Card`` = the card's token (header only). The request must be the panel itself, or the card's member's own
     session; the tap then acts as that member on the one step Zoe named (``routines_card.tap``)."""
@@ -458,7 +458,7 @@ async def carers(actor: str = Depends(_manager)):
         _store_error(exc)
 
 
-@router.post("/carers")
+@router.post("/carers", dependencies=[Depends(require_admin)])
 async def grant_carer(body: _Carer, actor: str = Depends(_manager)):
     from datetime import datetime
 
@@ -475,7 +475,7 @@ async def grant_carer(body: _Carer, actor: str = Depends(_manager)):
         _store_error(exc)
 
 
-@router.delete("/carers/{grant_id}")
+@router.delete("/carers/{grant_id}", dependencies=[Depends(require_admin)])
 async def revoke_carer(grant_id: str, actor: str = Depends(_manager)):
     try:
         return await rs.revoke_carer(actor, grant_id)
