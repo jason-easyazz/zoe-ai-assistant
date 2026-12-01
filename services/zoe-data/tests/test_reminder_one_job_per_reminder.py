@@ -1300,3 +1300,44 @@ async def test_the_recovery_pass_borrows_nothing_while_it_holds_the_scans_connec
     await _scan(world)
     assert set(world.jobs) == {"reminder-rm-1"}                          # it was re-armed...
     assert world.db.borrowed == 0 and world.db.borrowed_in_txn == 0      # ...on the connection the scan already held
+
+
+# ── the pass re-checks the reminder INSIDE the lock; a short final page wraps ─────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_a_reminder_deleted_between_the_page_query_and_the_lock_is_not_rearmed(world):
+    _live_bare_reminder(world)
+    _orphan_row(world, "rm-1", "rem-bare", _iso(5))                      # committed, no job, listed by the page query
+    lk = world.db.locks.setdefault("reminder_sched|rem-bare", asyncio.Lock())
+    await lk.acquire()                                                   # the pass will wait at the reminder's lock...
+    scanning = asyncio.ensure_future(_scan(world))
+    for _ in range(40):
+        await asyncio.sleep(0)
+    assert not scanning.done()
+    world.db.conn.execute("UPDATE reminders SET deleted = 1 WHERE id = 'rem-bare'")        # ...and a delete lands in that gap
+    world.db.conn.commit()
+    lk.release()
+    await asyncio.wait_for(scanning, 5)
+    assert world.jobs == {}
+
+
+def _rows_with_one_missing(world, count, missing):
+    for n in range(count):
+        rid, row = f"rem-{n:03d}", f"row-{n:03d}"
+        world.db.conn.execute("INSERT INTO reminders (id, user_id, title, is_active, acknowledged, deleted) VALUES (?, 'user-a', 't', 1, 0, 0)", [rid])
+        world.db.conn.execute(
+            "INSERT INTO proactive_scheduled (id, user_id, message, trigger_type, send_at, apscheduler_job_id, fired, item_id) "
+            "VALUES (?, 'user-a', 'x', 'reminder', ?, ?, 0, ?)", [row, _iso(5), f"reminder-{row}", rid])
+        if n != missing:
+            world.jobs[f"reminder-{row}"] = {"run_at": datetime.now(timezone.utc) + timedelta(hours=5), "kwargs": {"pending_id": row}}
+    world.db.conn.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [0, 99, 199, 200])
+async def test_a_missing_job_among_201_rows_is_armed_within_two_passes(world, missing):
+    _rows_with_one_missing(world, 201, missing)
+    passes = 0
+    while f"reminder-row-{missing:03d}" not in world.jobs and passes < 4:
+        await _scan(world)
+        passes += 1
+    assert 1 <= passes <= 2
