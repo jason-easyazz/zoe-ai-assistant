@@ -10,6 +10,8 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
+import kernel_door
+import lookup_door
 from agent_safety import SSRFBlocked, assert_panel_host, is_allowed_panel_host
 from auth import (
     GUEST_USER_ID,
@@ -28,6 +30,7 @@ from research_evidence import (
     WEB_SEARCH_TOOL_PROVIDER_TIMEOUT_S,
     WebFallbackOutcome,
     fetch_web_fallback,
+    refused_outcome,
     web_lookup_status,
     web_search_tool_enabled,
     web_search_tool_payload,
@@ -2451,6 +2454,9 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
 class _WebSearchBody(BaseModel):
     query: str
     max_results: int = WEB_SEARCH_TOOL_MAX_RESULTS
+    #: the turn's member, as the brain's tool sends it (it sends none when it does not know whose turn it is: then nobody is
+    #: noted and the lookup is automatic to the Zoe OS lookups door, exactly as before this field existed)
+    user_id: Optional[str] = None
 
 
 @router.post("/web-search")
@@ -2464,6 +2470,12 @@ async def web_search(body: _WebSearchBody, _: None = Depends(require_intent_disp
     if not query:
         raise HTTPException(status_code=400, detail="query required")
     max_results = max(1, min(int(body.max_results or WEB_SEARCH_TOOL_MAX_RESULTS), WEB_SEARCH_TOOL_MAX_RESULTS))
+    if (body.user_id or "").strip():
+        # The Zoe OS lookups door: this search leaves the box for the turn's member (as intent-dispatch notes them). Noted
+        # BEFORE the thread hop: ``to_thread`` copies the context, so the door on that thread knows who is asking.
+        import panel_principal as _pp
+
+        _pp._note_actor({"user_id": body.user_id.strip()})
     # Blocking urllib/httpx under the hood — keep it off the event loop.
     # ONE end-to-end budget (Greptile + Codex #1702): the per-provider timeout
     # only bounds each socket wait, so the lookup also shares a monotonic
@@ -2473,6 +2485,7 @@ async def web_search(body: _WebSearchBody, _: None = Depends(require_intent_disp
     # fetches (the payload drops `price`). A thread cannot be killed, so an
     # in-flight provider call may still finish in the background, bounded by its
     # own (remaining-budget) socket timeout — but nothing new is started.
+    lookup_door.begin()      # ZOE_OS_LOOKUPS=kernel: this request's one record per class is made before the thread hop
     try:
         outcome = await asyncio.wait_for(
             asyncio.to_thread(
@@ -2489,6 +2502,8 @@ async def web_search(body: _WebSearchBody, _: None = Depends(require_intent_disp
         outcome = WebFallbackOutcome(
             WEB_LOOKUP_ERROR, "none", [], f"timeout: lookup exceeded {WEB_SEARCH_TOOL_DEADLINE_S:g}s deadline"
         )
+    except kernel_door.Refused as exc:      # the Zoe OS lookups door said no: nothing was sent; the tool is told so, as a
+        outcome = refused_outcome(exc)      # status of its own payload (not a 403 it would read as "search is down")
     return web_search_tool_payload(outcome)
 
 

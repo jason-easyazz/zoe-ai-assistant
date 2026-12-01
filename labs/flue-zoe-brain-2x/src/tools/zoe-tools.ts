@@ -1339,7 +1339,14 @@ const webSearch = defineTool({
       const res = await fetch(new URL('/api/system/web-search', zoeDataUrl()), {
         method: 'POST',
         headers: internalHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ query, max_results: 5 }),
+        // The turn's member rides along whenever one is known, with NO flag read here (ZOE_OS_LOOKUPS is zoe-data's alone:
+        // one flag, one place). zoe-data's lookups door uses it to refuse or record the search as theirs when its flag is
+        // on, and ignores it when off. Member unknown: the body is {query, max_results}.
+        body: JSON.stringify(
+          actingUserId(signal)
+            ? { query, max_results: 5, user_id: actingUserId(signal) }
+            : { query, max_results: 5 },
+        ),
         signal: fetchSignal(signal, Math.max(httpTimeoutMs(), WEB_SEARCH_TIMEOUT_FLOOR_MS)),
       });
       if (res.status === 404) return 'Web search is switched off on this box (ZOE_WEB_SEARCH_TOOL), so I can\'t look that up.';
