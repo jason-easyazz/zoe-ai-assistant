@@ -481,3 +481,11 @@ def scenes_anyone_may_run(monkeypatch, _no_test_reads_a_scene_from_the_real_brid
         return {"readable": True, "actions": [{"entity_id": "light.test_lamp", "service": "", "state": "on"}]}
 
     monkeypatch.setattr(home_runnables, "_read", _lights_only)
+
+
+@pytest.fixture(autouse=True)
+def reminder_scan_unlocked_shim(monkeypatch):
+    """Most reminder suites hand ``schedule_due_reminder`` a fake db with no ``transaction`` and there is no pool: let them run it
+    unlocked, LOUDLY (a CRITICAL log). The service never sets this; the suites that prove the lock turn it back off."""
+    import proactive.triggers.reminder_scan as _scan
+    monkeypatch.setattr(_scan, "UNLOCKED_SHIM_FOR_TESTS", True)

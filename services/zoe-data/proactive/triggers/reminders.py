@@ -42,6 +42,23 @@ def on_connection(db):
         _CALLERS_DB.reset(token)
 
 
+# Registrations a locked, transactional caller defers until its transaction has committed (``defer_registration``).
+_DEFERRED: contextvars.ContextVar = contextvars.ContextVar("reminder_jobs_deferred", default=None)
+
+
+@contextlib.contextmanager
+def defer_registration():
+    """Inside this block ``schedule_reminder`` inserts its row but does NOT register the scheduler job; it yields the list of
+    pending registrations (zero-argument coroutine functions). The caller awaits them AFTER its transaction commits, and drops
+    them if it rolls back: a job never runs ahead of its row, and a rolled-back row leaves no job."""
+    pending: list = []
+    token = _DEFERRED.set(pending)
+    try:
+        yield pending
+    finally:
+        _DEFERRED.reset(token)
+
+
 @contextlib.asynccontextmanager
 async def _get_compat_db():
     held = _CALLERS_DB.get()
@@ -253,8 +270,20 @@ async def schedule_reminder(
         )
         await db.commit()
 
-    # Register the scheduler job AFTER the row exists. If registration fails the
-    # row would otherwise linger as a "scheduled" reminder that can never fire,
+    # Register the scheduler job AFTER the row exists. Inside ``defer_registration`` (the locked, transactional schedule of
+    # ``reminder_scan.schedule_due_reminder``) the registration waits until the transaction has COMMITTED: a job must never
+    # run ahead of its row (the claim would find nothing and the reminder would be lost), and a rolled-back row must leave no job.
+    pending = _DEFERRED.get()
+    if pending is not None:
+        pending.append(lambda: _register_job_for(row_id, job_id, send_at, user_id, message, send_str, item_id))
+        return row_id
+    await _register_job_for(row_id, job_id, send_at, user_id, message, send_str, item_id)
+    return row_id
+
+
+async def _register_job_for(row_id: str, job_id: str, send_at: datetime, user_id: str, message: str, send_str: str,
+                            item_id: str = "") -> None:
+    # If registration fails the row would otherwise linger as a "scheduled" reminder that can never fire,
     # so compensate by deleting the orphan row before re-raising.
     try:
         await run_blocking(
@@ -280,7 +309,6 @@ async def schedule_reminder(
     # The job row id AND the reminder id it is for: the scan/create caller logs the reminder id on its own line, so the two
     # lines of one scheduling can be matched (two ids in one second once read as a double schedule).
     log.info("Scheduled reminder %s for user %s at %s (reminder %s)", row_id, user_id, send_str, item_id or "-")
-    return row_id
 
 
 async def cancel_reminder(scheduled_id: str) -> bool:

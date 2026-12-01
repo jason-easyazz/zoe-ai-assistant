@@ -68,16 +68,28 @@ class _Db:
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(_SCHEMA)
         self.locks: dict = {}
+        self.borrowed_in_txn = 0      # pooled connections taken while the locked transaction was open
 
     _txn = contextvars.ContextVar("txn_locks", default=None)
 
 
+    @property
+    def in_txn(self) -> bool:
+        """The CALLING task is inside a transaction (the one sqlite handle stands for two pooled connections here)."""
+        return self._txn.get() is not None
+
     @contextlib.asynccontextmanager
     async def transaction(self):
+        """asyncpg's: ``commit()`` inside is a no-op, the work lands at exit (or is rolled back on an error)."""
         held: list = []
         token = self._txn.set(held)
         try:
             yield
+        except BaseException:
+            self.conn.rollback()
+            raise
+        else:
+            self.conn.commit()
         finally:
             for lk in held:
                 lk.release()
@@ -90,7 +102,8 @@ class _Db:
         return _Cur(cur.fetchall() if cur.description else [])
 
     async def commit(self):
-        self.conn.commit()
+        if not self.in_txn:
+            self.conn.commit()
 
     def unfired(self, reminder_id):
         return self.conn.execute("SELECT id FROM proactive_scheduled WHERE item_id = ? AND fired = 0", [reminder_id]).fetchall()
@@ -118,6 +131,7 @@ class _World:
         self.deliveries: list[str] = []     # fire_notification calls = what a panel would speak
 
     def register(self, func, run_at, job_id=None, kwargs=None):
+        assert not self.db.in_txn, "a job was registered before its row was committed"
         self.jobs[job_id] = {"run_at": run_at, "kwargs": dict(kwargs or {})}   # replace_existing semantics
 
     def cancel(self, job_id):
@@ -137,6 +151,7 @@ class _World:
 
 @pytest.fixture
 def world(monkeypatch):
+    monkeypatch.setattr(scan, "UNLOCKED_SHIM_FOR_TESTS", False)     # this file proves the lock: no shim
     db = _Db()
     w = _World(db)
 
@@ -147,7 +162,9 @@ def world(monkeypatch):
         return fn(*a, **k)
 
     @contextlib.asynccontextmanager
-    async def _compat():
+    async def _pool():                  # db_compat.get_compat_db: a BORROWED pooled connection (here: the same sqlite handle)
+        if db.in_txn:
+            db.borrowed_in_txn += 1
         yield db
 
     async def _fire(**kw):
@@ -161,7 +178,7 @@ def world(monkeypatch):
     monkeypatch.setattr(rem, "run_blocking", _run)
     monkeypatch.setattr(rem, "register_job", w.register)
     monkeypatch.setattr(rem, "cancel_job", w.cancel)
-    monkeypatch.setattr(rem, "_get_compat_db", _compat)
+    monkeypatch.setattr("db_compat.get_compat_db", _pool)
     monkeypatch.setattr("proactive.engine.fire_notification", _fire)
     monkeypatch.setattr(svc, "stamps_now", lambda: None)            # kernel door off: the gate is a no-op
     return w
@@ -285,6 +302,13 @@ async def test_negative_control_two_unguarded_schedules_do_double_fire(world):
     assert len(world.deliveries) == 2
 
 
+def _forget_jobs(w):
+    """The reminder is due to be scheduled: no job, no unfired row (committed, so a later rollback cannot bring them back)."""
+    w.jobs.clear()
+    w.db.conn.execute("DELETE FROM proactive_scheduled")
+    w.db.conn.commit()
+
+
 async def _two_at_once(w, rid):
     row = w.db.conn.execute("SELECT * FROM reminders WHERE id = ?", [rid]).fetchone()
     return await asyncio.gather(scan.schedule_due_reminder(w.db, row), scan.schedule_due_reminder(w.db, row))
@@ -294,8 +318,7 @@ async def _two_at_once(w, rid):
 async def test_two_concurrent_schedules_for_one_reminder_make_one_job_and_one_delivery(world):
     rid = await _create(world)
     # forget the create-time job: the reminder is due to be scheduled, and two callers race to do it
-    world.jobs.clear()
-    world.db.conn.execute("DELETE FROM proactive_scheduled")
+    _forget_jobs(world)
     results = await _two_at_once(world, rid)
     assert sorted(r is not None for r in results) == [False, True]
     assert len(world.jobs) == 1 and len(world.db.unfired(rid)) == 1
@@ -307,11 +330,10 @@ async def test_two_concurrent_schedules_for_one_reminder_make_one_job_and_one_de
 async def test_negative_control_without_the_lock_two_concurrent_schedules_double_book(world, monkeypatch):
     @contextlib.asynccontextmanager
     async def _no_lock(db, rid):
-        yield
+        yield db
 
     rid = await _create(world)
-    world.jobs.clear()
-    world.db.conn.execute("DELETE FROM proactive_scheduled")
+    _forget_jobs(world)
     monkeypatch.setattr(scan, "_serialised", _no_lock)
     await _two_at_once(world, rid)
     assert len(world.jobs) == 2 and len(world.db.unfired(rid)) == 2     # the race the lock closes
@@ -330,3 +352,126 @@ async def test_a_recurring_reminder_schedules_its_next_occurrence_after_the_last
     assert len(world.deliveries) == 1 and world.db.unfired(rid) == []   # fired=1: nothing unfired
     await _scan(world)
     assert len(world.jobs) == 1 and len(world.db.unfired(rid)) == 1     # the next occurrence is booked
+
+
+@pytest.mark.asyncio
+async def test_the_locked_schedule_uses_the_one_connection_it_holds(world):
+    rid = await _create(world)
+    _forget_jobs(world)
+    await _two_at_once(world, rid)
+    assert world.db.borrowed_in_txn == 0, "the locked section borrowed a second pooled connection"
+    assert len(world.jobs) == 1
+
+
+@pytest.mark.asyncio
+async def test_negative_control_borrowing_a_second_connection_is_seen(world, monkeypatch):
+    @contextlib.contextmanager
+    def _not_on_the_callers_connection(_db):
+        yield                                   # the old shape: schedule_reminder borrows its own connection
+
+    rid = await _create(world)
+    _forget_jobs(world)
+    monkeypatch.setattr(rem, "on_connection", _not_on_the_callers_connection)
+    await _two_at_once(world, rid)
+    assert world.db.borrowed_in_txn > 0
+
+
+@pytest.mark.asyncio
+async def test_a_rolled_back_schedule_leaves_no_row_and_no_job(world, monkeypatch):
+    rid = await _create(world)
+    _forget_jobs(world)
+
+    class _Boom:                                # fails AFTER the insert, still inside the locked transaction
+        def info(self, *a, **k):
+            raise RuntimeError("induced failure after the insert")
+
+        def __getattr__(self, name):
+            return lambda *a, **k: None
+
+    monkeypatch.setattr(scan, "log", _Boom())
+    row = world.db.conn.execute("SELECT * FROM reminders WHERE id = ?", [rid]).fetchone()
+    with pytest.raises(RuntimeError):
+        await scan.schedule_due_reminder(world.db, row)
+    assert world.jobs == {} and world.db.unfired(rid) == []
+    monkeypatch.undo()
+
+
+class _BriefHandle:
+    """pending_suggestions._BriefDb's shape: NO ``transaction``, no connection held; every statement borrows its own."""
+
+    def __init__(self, db):
+        self._db = db
+
+    def execute(self, sql, params=()):
+        return self._db.execute(sql, params)
+
+    async def commit(self):
+        return None
+
+
+@pytest.fixture
+def pool(world, monkeypatch):
+    """db_pool's pool + wrapper doubles: ``acquire()`` lends the (one) sqlite handle and counts the loans."""
+    loans = {"n": 0}
+
+    class _Acquire:
+        async def __aenter__(self):
+            loans["n"] += 1
+            return "conn"
+
+        async def __aexit__(self, *_a):
+            return False
+
+    class _Pool:
+        def acquire(self):
+            return _Acquire()
+
+    monkeypatch.setattr("db_pool.get_pool", lambda: _Pool())
+    monkeypatch.setattr("db_pool.AsyncpgCompat", lambda _conn: world.db)
+    return loans
+
+
+async def _accept_suggestion_racing_a_scan(world):
+    """A member accepts a suggested reminder: the row is written, then the after-commit step schedules through the
+    connection-less handle, while the slow-loop scan passes over the same reminder."""
+    after: list = []
+    d, t = _at(1.0)
+    made = await svc.create_reminder_record(ReminderCreate(title="check the oven", due_date=d, due_time=t), user=_ACTOR,
+                                            db=world.db, after_commit=after)
+    assert world.jobs == {}                              # nothing is scheduled before the commit step
+    await asyncio.gather(*(later(_BriefHandle(world.db)) for later in after), _scan(world))
+    return made["id"]
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_suggestion_racing_the_scan_makes_one_job_and_one_delivery(world, pool):
+    rid = await _accept_suggestion_racing_a_scan(world)
+    assert len(world.jobs) == 1 and len(world.db.unfired(rid)) == 1
+    assert pool["n"] >= 1                                # the handle holds no connection, so the locked section borrowed ONE
+    await world.due()
+    assert len(world.deliveries) == 1
+
+
+@pytest.mark.asyncio
+async def test_negative_control_the_old_unlocked_fallback_double_books_that_race(world, pool, monkeypatch):
+    @contextlib.asynccontextmanager
+    async def _silent_no_lock(db, rid):                  # the removed fallback: a handle without ``transaction`` ran unlocked
+        yield db
+
+    monkeypatch.setattr(scan, "_serialised", _silent_no_lock)
+    rid = await _accept_suggestion_racing_a_scan(world)
+    assert len(world.jobs) == 2 and len(world.db.unfired(rid)) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_handle_with_no_connection_and_no_pool_is_an_error_not_an_unlocked_schedule(world, monkeypatch):
+    def _no_pool():
+        raise RuntimeError("db_pool not initialised")
+
+    monkeypatch.setattr("db_pool.get_pool", _no_pool)
+    rid = await _create(world)
+    _forget_jobs(world)
+    row = world.db.conn.execute("SELECT * FROM reminders WHERE id = ?", [rid]).fetchone()
+    with pytest.raises(RuntimeError):
+        await scan.schedule_due_reminder(_BriefHandle(world.db), row)
+    assert world.jobs == {} and world.db.unfired(rid) == []

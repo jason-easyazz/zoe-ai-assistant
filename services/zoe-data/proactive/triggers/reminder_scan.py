@@ -225,29 +225,65 @@ async def _schedule_recurring(row, rule: dict, now_utc: datetime) -> str | None:
     return rid
 
 
+# TEST-ONLY. Off in the service, always. ``tests/conftest.py`` turns it on for the suites whose fake db handles have no
+# ``transaction`` and no pool to borrow; the tests that PROVE the lock (and the Postgres ones) turn it off again.
+UNLOCKED_SHIM_FOR_TESTS = False
+
+
 @contextlib.asynccontextmanager
 async def _serialised(db, rid: str):
-    """ONE transaction holding a per-reminder advisory lock around "is there an unfired job? then schedule one".
+    """Yield the ONE connection to schedule on: a transaction on it, from lock to commit, holds a per-reminder advisory lock
+    around "is there an unfired job? then schedule one".
 
     The check and the insert are separate statements, so two callers for one reminder (the create-time schedule and the slow-loop
-    scan, or two scans in two processes) could both see "none" and both insert. The lock makes the second wait; when it gets in, its
-    re-check (a new statement, READ COMMITTED) sees the first one's committed row and skips. A unique index on ``item_id`` is NOT
-    used: the quiet-hours reschedule (``engine.fire_notification``) legitimately holds two unfired rows for one item for a moment.
-    A DB shim without ``transaction`` (the SQLite tests) runs unwrapped, as ``list_service.list_write_txn`` does."""
-    txn = getattr(db, "transaction", None)
-    if not callable(txn):
-        yield
-        return
-    async with txn():
-        await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (f"reminder_sched|{rid}",))
-        yield
+    scan, or two scans in two processes) could both see "none" and both insert. The lock makes the second wait; when it gets in,
+    its re-check (a new statement, READ COMMITTED) sees the first one's committed row and skips. A unique index on ``item_id`` is
+    NOT used: the quiet-hours reschedule (``engine.fire_notification``) legitimately holds two unfired rows for one item.
+
+    EVERY caller is locked. ``db`` is a real connection handle (it has ``transaction``): the lock and the work run on it. ``db`` is
+    a handle that holds NO connection (``pending_suggestions._BriefDb``, which borrows one per statement and is what a
+    member's accepted reminder suggestion schedules through after its transaction has committed): ONE connection is borrowed here
+    for the whole locked section, and the work runs on it. There is no unlocked path in the service: a handle that is neither, with
+    no pool to borrow from, is an error, not a silent skip of the lock (``UNLOCKED_SHIM_FOR_TESTS`` is the one explicit, loud,
+    test-only exception).
+
+    ONE CONNECTION. Everything the block does runs on the yielded handle: ``on_connection`` makes ``schedule_reminder``'s reads and
+    its insert use it instead of borrowing a second pooled connection (callers each holding one and waiting for another would starve
+    the pool). The scheduler job's store is a different resource (APScheduler's own engine, not the pool). The job is registered
+    only AFTER the transaction has committed, and not at all if it rolled back."""
+    from proactive.triggers import reminders as rem  # deferred (as schedule_due_reminder's own import)
+
+    async with contextlib.AsyncExitStack() as stack:
+        locked = True
+        if not callable(getattr(db, "transaction", None)):
+            from db_pool import AsyncpgCompat, get_pool
+
+            try:
+                conn = await stack.enter_async_context(get_pool().acquire())
+                db = AsyncpgCompat(conn)
+            except RuntimeError:                       # no pool: never in the service; only a unit test's fake handle
+                if not UNLOCKED_SHIM_FOR_TESTS:
+                    raise
+                locked = False
+                log.critical("reminder_scan: scheduling reminder %s WITHOUT the advisory lock (UNLOCKED_SHIM_FOR_TESTS is on); "
+                             "this must never happen in the running service", rid)
+        pending = stack.enter_context(rem.defer_registration())
+        stack.enter_context(rem.on_connection(db))
+        if locked:
+            async with db.transaction():
+                await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (f"reminder_sched|{rid}",))
+                yield db
+        else:
+            yield db
+    for register in pending:        # committed (and the borrowed connection back in the pool): now the jobs
+        await register()
 
 
 async def schedule_due_reminder(db, row, *, now_utc: datetime | None = None) -> str | None:
-    """Serialised per reminder (``_serialised``): never two unfired jobs from two concurrent callers. See
-    ``_schedule_due_reminder_locked`` for the rules."""
-    async with _serialised(db, row["id"]):
-        return await _schedule_due_reminder_locked(db, row, now_utc=now_utc)
+    """Serialised per reminder on ONE connection (``_serialised``): never two unfired jobs from two concurrent callers,
+    whichever handle the caller holds. See ``_schedule_due_reminder_locked`` for the rules."""
+    async with _serialised(db, row["id"]) as conn:
+        return await _schedule_due_reminder_locked(conn, row, now_utc=now_utc)
 
 
 async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = None) -> str | None:
