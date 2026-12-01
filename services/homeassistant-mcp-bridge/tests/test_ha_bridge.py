@@ -357,6 +357,10 @@ def _control(bridge_module, monkeypatch, body, unit=_UNIT):
     return resp, calls
 
 
+def test_the_shipped_cap_is_one_and_a_half_seconds(bridge_module):
+    assert bridge_module.CLIMATE_STATE_READ_S == 1.5
+
+
 def _assert_capped():
     """The slow read was cut off at the cap: cancelled, never finished, and the whole call well under the read's 1 s."""
     assert _SLOW.get("cancelled") is True and not _SLOW.get("finished"), _SLOW
@@ -407,7 +411,14 @@ def test_temperature_outside_the_units_own_range_is_refused_and_nothing_is_sent(
 
 
 @pytest.mark.parametrize("unit", [HTTPException(status_code=503, detail="down"), RuntimeError("boom"), "slow",
-                                  {"state": "cool", "attributes": {}}, None])
+                                  {"state": "cool", "attributes": {}}, None,
+                                  # a state of an unusable SHAPE is a state not read: sent as on main
+                                  {"state": "cool", "attributes": [18, 30]}, {"state": "cool", "attributes": "min 18"},
+                                  {"state": "cool", "attributes": None}, {"state": "cool", "attributes": 7},
+                                  {"state": "cool", "attributes": {"min_temp": "eighteen", "max_temp": "30C"}},
+                                  [{"state": "cool"}], "a string state"],
+                         ids=["503", "raises", "slow", "no-limits", "none", "attrs-list", "attrs-str", "attrs-none", "attrs-num",
+                              "limits-unparseable", "state-list", "state-str"])
 @pytest.mark.parametrize("data", [{"temperature": 24}, {"temperature": 99}])
 def test_the_pre_check_is_fail_open_a_setting_goes_out_as_on_main_when_the_unit_says_nothing(bridge_module, monkeypatch, unit, data):
     """A state read that fails, raises, is slower than ``CLIMATE_STATE_READ_S`` (here shortened), or reports no limits: the

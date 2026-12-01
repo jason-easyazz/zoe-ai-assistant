@@ -107,6 +107,28 @@ class Refused(Exception):
     (``home_control.send``); each entry point answers it in its own way, with ``REFUSAL``."""
 
 
+#: WHO SPOKE this voice turn, as the voice path established it: ``("verified", member id)`` when the speaker gate verified
+#: that member's voice ON THIS TURN; anything else (a named guest, an unverified or unknown voice, no verdict at all) is
+#: ``None``. A panel's voice session is the ADULT level for a voice turn only when this turn's speaker IS that session's
+#: member (``full_adult``): nobody else at the panel inherits it (the owner's rules: kids, guests and unknown voices are
+#: one restricted level; nothing unrecognised opens the house).
+_SPEAKER: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar("zoe_home_opening_speaker", default=None)
+_VOICE_PATHS = ("/api/voice",)
+
+
+def note_speaker(member: Optional[str]) -> None:
+    """The voice path: this turn's speaker was VERIFIED as ``member`` (None: nobody was: a guest, an unknown voice)."""
+    _SPEAKER.set(("verified", str(member)) if member else None)
+
+
+def _voice_turn(request: Any) -> bool:
+    """Is this the request of a VOICE turn (a spoken command), where who spoke decides, not who holds the panel?"""
+    try:
+        return str(request.url.path).startswith(_VOICE_PATHS)
+    except Exception:  # noqa: BLE001 - no request: not a voice turn
+        return False
+
+
 def note_turn(user: Optional[Mapping[str, Any]], request: Any = None) -> None:
     """Note this turn's caller and the request it came in on. Nothing is looked up here: WHICH panel the turn is from is
     resolved (``panel_principal.panel_of``) only if the turn asks to open something, and then once."""
@@ -228,7 +250,11 @@ async def full_adult(user: Any = "turn", request: Any = None, turn: Optional[dic
         if not panel:
             return None
         member = voice_session.active_member(panel)
-        return str(member) if await _adult(member) else None
+        if not await _adult(member):
+            return None
+        if _voice_turn(request) and _SPEAKER.get() != ("verified", str(member)):
+            return None          # a voice turn: only the session's adult, verified THIS turn, has the session's level
+        return str(member)
     except Exception:  # noqa: BLE001 - no session to read is no session
         return None
 

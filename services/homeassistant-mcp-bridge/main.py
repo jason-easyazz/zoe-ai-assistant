@@ -231,7 +231,7 @@ def _climate_refusal(action: str, data: Dict[str, Any], attrs: Dict[str, Any]) -
     list. Anything the unit does not report (no limits, no list, a value that is not a number) is not judged here: the
     command goes as it always did and Home Assistant decides."""
     if action == "set_temperature":
-        low, high = attrs.get("min_temp"), attrs.get("max_temp")
+        low, high = attrs.get("min_temp"), attrs.get("max_temp")      # only NUMBERS are limits: a string is no limit
         for key in (k for k in _CLIMATE_TEMPERATURES if k in data):
             value = data[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -408,7 +408,12 @@ async def control_device(request: DeviceControlRequest):
             except Exception:  # noqa: BLE001 - not knowing the unit's limits is not a reason to refuse
                 log.info("climate pre-check skipped for %s: state not read", action)
                 unit = None
-            why_not = _climate_refusal(action, data, (unit or {}).get("attributes") or {}) if isinstance(unit, dict) else ""
+            try:
+                attrs = unit.get("attributes") if isinstance(unit, dict) else None
+                why_not = _climate_refusal(action, data, attrs) if isinstance(attrs, dict) else ""
+            except Exception:  # noqa: BLE001 - a state of any unusable shape is a state not read: the command goes as before
+                log.info("climate pre-check skipped for %s: state not usable", action)
+                why_not = ""
             if why_not:
                 raise HTTPException(status_code=400, detail=why_not)
 

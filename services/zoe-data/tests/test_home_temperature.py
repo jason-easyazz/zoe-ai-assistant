@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import types
 
 import pytest
 
@@ -322,8 +323,11 @@ def house(state, monkeypatch):
 
     real_ask = os_shadow.ask_door
 
+    persons: list = []
+
     async def ask(area, verb, person, **kw):
         events.append(("ask", verb))
+        persons.append((verb, person or ("panel" if kw.get("panel") else "")))
         return await real_ask(area, verb, person, **kw)
 
     async def adult(user_id):                   # the account record says who is an adult (``manner_block.is_adult``)
@@ -345,7 +349,7 @@ def house(state, monkeypatch):
     monkeypatch.setattr(smart_home_service, "list_scenes", list_scenes)
     wire = _Wire(monkeypatch, events)
     try:
-        yield {"proc": proc, "events": events, "setting": setting, "wire": wire, "state": state}
+        yield {"proc": proc, "events": events, "setting": setting, "wire": wire, "state": state, "persons": persons}
     finally:
         kernel_door._ACTOR.set(None)
         stop(proc)                          # (a test may have stopped it already: stopping twice is harmless)
@@ -484,7 +488,8 @@ def test_a_plug_named_for_the_heating_is_a_plug_and_never_the_air_con(monkeypatc
 
 @pytest.mark.parametrize("devices, said, room_eids, reads", [
     ([TWO[0]], "a bit warmer", None, 0),                         # one unit: nothing to look up
-    ([TWO[0]], "set the den to 22", None, 0),                    # one unit and a room named: still no read
+    ([TWO[0]], "set the den to 22", None, 1),                    # one unit and a room named: ONE read (is it in that room?)
+    ([TWO[0]], "set the air con to 22", None, 0),                # one unit, no room named: no read
     (TWO, "set the air con to 22", {DEN}, 0),                    # the speaker's room settles it
     (TWO, "set the loft to 22", None, 1),                        # a named room: the room table, once
     (TWO, "set the temperature to 22", None, 1),                 # several, nothing said: the table, once, to ask by room
@@ -502,8 +507,8 @@ def test_a_named_room_nothing_matches(monkeypatch):
     _say("set the bedroom to 21")
     assert h.sent == [{"entity_id": "climate.demo_unit_c", "action": "set_temperature", "data": {"temperature": 21.0}}]
     h = _House(monkeypatch, [_unit("climate.demo_unit_c", "Den Unit C")], {})          # its NAME places it in the den
-    assert _say("set the bedroom to 21")["spoken_summary"] == "I can't find a heater or air conditioner in the bedroom."
-    assert h.room_reads == 0
+    assert _say("set the bedroom to 21")["spoken_summary"] == "The only one I can find is in the den. Set that one?"
+    assert h.sent == [] and h.room_reads == 1
     h = _House(monkeypatch, TWO, ROOMS)
     out = _say("set the bedroom to 21 degrees")
     assert h.sent == [] and out["spoken_summary"] == "I can't find one in the bedroom. Which room — the den or the loft?"
@@ -671,3 +676,143 @@ def test_a_switch_named_heating_and_a_climate_unit_in_one_house(monkeypatch):
     h = _House(monkeypatch, [heat_switch, TWO[0]], ROOMS)
     _say("put the den air con on heat")
     assert h.sent == [{"entity_id": DEN, "action": "set_hvac_mode", "data": {"hvac_mode": "heat"}}]
+
+
+
+# ── 7. SECURITY: a panel voice session is the adult level ONLY for the adult who spoke THIS turn ──────────────────────────────
+PANEL = "panel-demo-hall"
+LOCK, GARAGE, HALL = "lock.demo_front", "cover.demo_garage", "light.demo_hall"
+VOICE = types.SimpleNamespace(url=types.SimpleNamespace(path="/api/voice/command"), headers={})
+TOUCH = types.SimpleNamespace(url=types.SimpleNamespace(path="/api/ha/control"), headers={})
+
+
+@pytest.fixture
+def panel(house, monkeypatch):
+    """The house, plus: an ADULT's live voice session open on the panel, and the panel's own devices (a lock, a garage door, a
+    hall light for everyone, the den heater for adults)."""
+    import panel_principal
+    import voice_session
+
+    monkeypatch.setattr(voice_session, "active_member", lambda p: ADULT if p == PANEL else None)
+
+    async def panel_of(request, user):
+        return (user or {}).get("panel_id") or ""
+
+    monkeypatch.setattr(panel_principal, "panel_of", panel_of)
+
+    async def listing(climate=False):
+        lamp = {**_lamp(HALL, "Hall light")}
+        return [lamp, *([_unit(DEN, "Den Unit", target=22.0)] if climate else [])]
+
+    monkeypatch.setattr(smart_home_service, "list_devices", listing)
+    return house
+
+
+def _turn(actor, *, user, request, speaker, send=None, said=None):
+    """One turn as the voice path (or the panel route) leaves it: the actor the doors ask as, the turn's caller record and
+    request, and the speaker this turn VERIFIED (None: nobody). Then either a command straight to the one sender (``send``:
+    (entity, service)) or a spoken sentence. Returns "sent", the refusal reason, or the reply."""
+    async def turn():
+        kernel_door.note_actor(actor)
+        home_opening.note_turn(user, request)
+        home_opening.note_speaker(speaker)
+        if send:
+            try:
+                await home_control.send("http://127.0.0.1:9", home_control.DEVICE, {"entity_id": send[0], "action": send[1]})
+                return "sent"
+            except home_opening.Refused:
+                return "refused:adults_only_check"
+            except kernel_door.Refused as exc:
+                return "refused:" + exc.reason
+        i = classify_skybridge_intent(said, None)
+        try:
+            return (await smart_home_service.resolve_smart_home(i))["spoken_summary"]
+        except kernel_door.Refused as exc:
+            return exc.line()
+
+    return asyncio.run(_request(turn()))
+
+
+PANEL_USER = {"user_id": "guest", "role": "guest", "panel_id": PANEL}      # what the voice lanes record for a device turn
+
+
+@pytest.mark.parametrize("who", ["named_guest", "unknown_voice"])
+def test_during_an_adults_voice_session_a_guest_or_an_unknown_voice_gets_the_guest_level(panel, who):
+    """(i) a named guest and (ii) an unknown / unverified voice speak at the panel while an ADULT's voice session is open:
+    the voice path leaves the actor as the panel and verifies nobody this turn. Nothing that opens the house, and nothing kept
+    for adults, is done; a light for everyone is. The kernel is asked as the PANEL, never as the session's adult.
+    Control run: ``session_inherited`` (``full_adult`` ignoring who spoke this turn) -> the lock is sent:
+    ``assert 'sent' == 'refused:adults_only_check'``."""
+    for target in ((LOCK, "unlock"), (GARAGE, "open_cover")):
+        assert _turn("guest", user=PANEL_USER, request=VOICE, speaker=None, send=target) == "refused:adults_only_check", target
+    assert panel["wire"].posts == []
+    assert _turn("guest", user=PANEL_USER, request=VOICE, speaker=None, said="set the den air con to 21") == REFUSED
+    assert panel["wire"].posts == [] and panel["persons"][-1] == ("heating.set.adults", "panel")
+    assert _turn("guest", user=PANEL_USER, request=VOICE, speaker=None, send=(HALL, "turn_on")) == "sent"
+    assert panel["persons"][-1] == ("light.on.everyone", "panel")
+
+
+def test_during_an_adults_voice_session_a_recognised_child_is_the_child(panel):
+    """(iii) the child's voice is verified this turn: the doors ask as the child (household level), never as the adult."""
+    assert _turn(KID, user=PANEL_USER, request=VOICE, speaker=KID, send=(LOCK, "unlock")) == "refused:adults_only_check"
+    assert _turn(KID, user=PANEL_USER, request=VOICE, speaker=KID, said="set the den air con to 21") == REFUSED
+    panel["setting"]["who"] = "household"
+    assert _turn(KID, user=PANEL_USER, request=VOICE, speaker=KID, said="set the den air con to 21").startswith("Set ")
+    assert panel["persons"][-1] == ("heating.set.household", KID)
+
+
+def test_the_adult_verified_this_turn_has_the_adult_level(panel):
+    """(iv) the session's adult, verified this turn: allowed; the kernel is asked AS that adult."""
+    assert _turn(ADULT, user=PANEL_USER, request=VOICE, speaker=ADULT, send=(LOCK, "unlock")) == "sent"
+    assert panel["persons"][-1] == ("lock.open.adults", ADULT)
+    assert _turn(ADULT, user=PANEL_USER, request=VOICE, speaker=ADULT, said="set the den air con to 21").startswith("Set ")
+    assert panel["persons"][-1] == ("heating.set.adults", ADULT)
+
+
+def test_a_pin_session_touch_is_the_adult_and_an_unverified_voice_never_opens(panel, monkeypatch):
+    """(v) an adult signed in with a fresh PIN, a TOUCH on the panel: allowed, as that adult. (vi) the same PIN session and a
+    voice turn verified as nobody: the voice path keeps the PIN adult as the actor (owner decision 2026-11-30, "Follow the PIN
+    sign-in"), so an adults-only heater is that adult's; but nothing that OPENS the house goes through without positive
+    identification this turn (the adults-only check refuses: no verified speaker, no voice session)."""
+    import voice_session
+
+    adult = {"user_id": ADULT, "role": "member", "panel_id": PANEL}
+    assert _turn(ADULT, user=adult, request=TOUCH, speaker=None, send=(LOCK, "unlock")) == "sent"
+    monkeypatch.setattr(voice_session, "active_member", lambda p: None)        # an unverified voice closes the voice session
+    assert _turn(ADULT, user=PANEL_USER, request=VOICE, speaker=None, send=(LOCK, "unlock")) == "refused:adults_only_check"
+    assert _turn(ADULT, user=PANEL_USER, request=VOICE, speaker=None, send=(GARAGE, "open_cover")) == "refused:adults_only_check"
+    assert _turn(ADULT, user=PANEL_USER, request=VOICE, speaker=None, said="set the den air con to 21").startswith("Set ")
+    assert panel["persons"][-1] == ("heating.set.adults", ADULT)
+
+
+def test_a_guest_cannot_change_who_may_use_a_device_during_the_session(panel):
+    """(vii) a guest's own phone (an API caller who is a guest) and a guest's VOICE turn at the panel: neither is the adult
+    the settings writes need (``routers/rooms.acting_adult``), so neither can change a device's setting."""
+    from routers import rooms
+
+    async def acting(user, request, speaker):
+        home_opening.note_speaker(speaker)
+        return await rooms.acting_adult(request, user)
+
+    assert asyncio.run(acting({"user_id": VISITOR, "role": "guest"}, TOUCH, None)) is None
+    assert asyncio.run(acting(PANEL_USER, VOICE, None)) is None
+    assert asyncio.run(acting(PANEL_USER, VOICE, ADULT)) == ADULT           # the control: the adult, verified this turn
+    assert asyncio.run(acting(PANEL_USER, TOUCH, None)) == ADULT            # and a touch inside her session, as on main
+
+
+
+@pytest.mark.parametrize("rooms, named, sent, spoken", [
+    ({DEN: "Den"}, "set the bedroom to 22", False, "The only one I can find is in the den. Set that one?"),   # placed elsewhere: ask
+    ({DEN: "Bedroom"}, "set the bedroom to 22", True, None),                                                 # in that room: act
+    ({}, "set the bedroom to 22", True, None),                                                               # unplaced: act
+    ({DEN: "Den"}, "turn on the bedroom air con", False, "The only one I can find is in the den. Set that one?"),
+])
+def test_one_unit_and_a_named_room_is_checked_against_the_room_table(monkeypatch, rooms, named, sent, spoken):
+    """ONE climate unit and a room named: the room table is read (one read, only in this case). A unit the table places in a
+    DIFFERENT room is offered by a question and nothing is sent; one placed in that room, or in none, is the one. Control run:
+    ``one_unit_no_read`` (the read skipped for one unit) sends to the den unit for "the bedroom"."""
+    h = _House(monkeypatch, [_unit(DEN, "Unit A")], rooms)
+    out = _say(named)
+    assert bool(h.sent) is sent and h.room_reads == 1, (named, h.sent)
+    if spoken:
+        assert out["spoken_summary"] == spoken

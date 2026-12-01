@@ -4109,6 +4109,12 @@ async def voice_command(
         # A voice the server matched to a NAMED GUEST is that guest, whatever member session the panel holds (a fresh PIN, a
         # binding): never member scope, member data or a member's attribution for their turn (review #2339).
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+    # Unlocking or opening, and a panel voice session's adult level, need THIS turn's speaker verified as that adult: a named
+    # guest, an unverified or unknown voice never inherits the session (home_opening.note_speaker / full_adult).
+    import home_opening as _home_opening
+
+    _home_opening.note_speaker(identified_user_id if (_by_claim and _speaker_verified is True
+                                                      and _named_guests.current() is None) else None)
     # Home control: a turn whose member the server verified is a member's turn whatever the caller verdict said (a relayed panel).
     if _scope_identity_user and panel_principal.home_control_verdict() is False:
         panel_principal.record_home_control(True)

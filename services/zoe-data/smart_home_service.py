@@ -868,6 +868,17 @@ def _climate_targets(units: list[dict[str, Any]], query: str, action: str, room_
     return found
 
 
+def _not_in_that_room(units: list[dict[str, Any]], words: list[str], rooms: dict[str, str]) -> str:
+    """No unit in the room that was named: the ONLY unit, placed elsewhere, is offered by a question (nothing is sent);
+    otherwise it is said plainly."""
+    if not words:
+        return NO_CLIMATE
+    where = _unit_room(units[0], rooms) if len(units) == 1 else ""
+    if where:
+        return f"The only one I can find is in the {where.lower()}. Set that one?"
+    return f"I can't find a heater or air conditioner in the {' '.join(words)}."
+
+
 def _which_room(targets: list[dict[str, Any]], rooms: dict[str, str]) -> str:
     """ONE short question when several units could be meant: by room when each is in a different one, else by name."""
     where = [_unit_room(d, rooms) for d in targets]
@@ -930,7 +941,7 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
         return _result(NO_CLIMATE, card(NO_CLIMATE), action)
     rooms: dict[str, str] = {}
     words = _climate_words(query)
-    if not entity_id and words and len(units) > 1:      # one unit: that unit (unless its NAME says another room); no read
+    if not entity_id and words:        # a room was named: the room table says where each unit is (one read, only now)
         rooms = await _rooms_of({str(d.get("entity_id")) for d in units})
     if entity_id:
         targets, ambiguous = [d for d in units if d.get("entity_id") == entity_id], False
@@ -944,8 +955,7 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
             lead = f"I can't find one in the {' '.join(words)}. "
         return _result(lead + _which_room(targets, rooms), card("Which one?"), action)
     if not targets or ambiguous:
-        spoken = f"I can't find a heater or air conditioner in the {' '.join(words)}." if words else NO_CLIMATE
-        return _result(spoken, card("Pick a device."), action)
+        return _result(_not_in_that_room(units, words, rooms), card("Pick a device."), action)
     device = targets[0]
     name = device.get("name") or "that"
     if not device.get("available"):
@@ -1204,9 +1214,11 @@ async def resolve_smart_home(
                 return _not_a_device_command()
             if units:
                 devices, wants_climate = devices + units, True
-                rooms = await _rooms_of({str(d.get("entity_id")) for d in units}) \
-                    if len(units) > 1 and _climate_words(query) else {}
+                rooms = await _rooms_of({str(d.get("entity_id")) for d in units}) if _climate_words(query) else {}
                 targets, ambiguous = _climate_targets(units, query, action, room_eids, rooms)
+                if not targets and not ambiguous and _climate_words(query):
+                    return _result(_not_in_that_room(units, _climate_words(query), rooms),
+                                   _home_card(devices, scenes, status="Home", summary="Pick a device."), action)
                 if ambiguous or len(targets) > 1:
                     if not rooms and len(targets) > 1:
                         rooms = await _rooms_of({str(d.get("entity_id")) for d in targets})
