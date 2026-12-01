@@ -164,13 +164,15 @@ def gate_reason(top: str, conf: float) -> Optional[str]:
     """Why stage 1 abstains (→ chat lane), or None when it may call a tool.
 
       chat_top    the head's top class is chat
-      below_gate  conf < ZOE_ROUTER_TWO_STAGE_GATE (the 0.5 chat gate)
+      below_gate  conf < ZOE_ROUTER_TWO_STAGE_GATE (the 0.5 chat gate), or conf
+                  not a finite number (NaN compares false both ways and would
+                  otherwise slip through to a tool decode)
       low_conf    gate <= conf < ZOE_ROUTER_HEAD_MIN_CONF on a non-chat top —
                   too unsure to hand a deterministic tool the turn
     """
     if top == "chat":
         return "chat_top"
-    if conf < gate():
+    if not math.isfinite(conf) or conf < gate():
         return "below_gate"
     if conf < min_conf():
         return "low_conf"
