@@ -139,6 +139,7 @@ class _World:
     def __init__(self, db):
         self.db = db
         self.jobs: dict[str, dict] = {}     # the scheduler: job id -> {run_at, kwargs}
+        self.on_register = None             # called once, just before the next job is added: the gap after the registration's own checks
         self.registrations = 0              # register_job calls (a re-arm of a job that exists would raise this)
         self.deliveries: list[str] = []     # fire_notification calls = what a panel would speak
         self.delivered: list[tuple] = []    # ... and WHO it was for and WHAT it said (read from the claimed row at fire time)
@@ -153,6 +154,9 @@ class _World:
 
     def register(self, func, run_at, job_id=None, kwargs=None):
         assert not self.db.in_txn, "a job was registered before its row was committed"
+        if self.on_register is not None:          # a delete landing while the registration is in flight (after the callback's own checks)
+            hook, self.on_register = self.on_register, None
+            hook()
         self.registrations += 1
         self.jobs[job_id] = {"run_at": run_at, "kwargs": dict(kwargs or {})}   # replace_existing semantics
 
@@ -588,7 +592,11 @@ async def test_negative_control_without_the_recheck_a_gap_delete_leaves_a_job(wo
     async def _blind(_row_id):
         return True
 
+    async def _unchecked(*_a):                          # (the check after the registration would also remove this job: it is off too)
+        return None
+
     monkeypatch.setattr(rem, "_row_still_scheduled", _blind)
+    monkeypatch.setattr(rem, "_drop_job_if_unwanted", _unchecked)
     rid, row = await _due_unscheduled(world)
     world.gap_hook = lambda: svc.delete_reminder_record(world.db, _ACTOR, rid)
     await scan.schedule_due_reminder(world.db, row)
@@ -1341,3 +1349,62 @@ async def test_a_missing_job_among_201_rows_is_armed_within_two_passes(world, mi
         await _scan(world)
         passes += 1
     assert 1 <= passes <= 2
+
+
+# ── a delete landing AFTER both locks are gone, while the job is being registered: the check after the registration removes it ─
+def _delete_lands(world, rid):
+    def hook():
+        world.db.conn.execute("UPDATE reminders SET deleted = 1 WHERE id = ?", [rid])        # the soft delete...
+        world.db.conn.execute("DELETE FROM proactive_scheduled WHERE item_id = ?", [rid])    # ...and its cancel's removal of the rows
+        world.db.conn.commit()
+    return hook
+
+
+@pytest.mark.asyncio
+async def test_a_delete_during_the_recovery_passs_registration_leaves_no_job(world):
+    _live_bare_reminder(world)
+    _orphan_row(world, "rm-1", "rem-bare", _iso(5))
+    world.on_register = _delete_lands(world, "rem-bare")
+    await _scan(world)
+    assert world.jobs == {}
+
+
+@pytest.mark.asyncio
+async def test_a_delete_during_the_due_schedules_registration_leaves_no_job(world):
+    rid, row = await _due_unscheduled(world)
+    world.on_register = _delete_lands(world, rid)
+    await scan.schedule_due_reminder(world.db, row)
+    assert world.jobs == {}
+
+
+@pytest.mark.asyncio
+async def test_a_delete_during_the_snoozes_registration_leaves_no_job(world):
+    _live_reminder(world)
+    world.on_register = _delete_lands(world, "rem-snz")
+    await svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 30)
+    assert world.jobs == {}
+
+
+@pytest.mark.asyncio
+async def test_a_delete_after_the_post_registration_check_is_removed_by_the_deletes_own_cancel(world):
+    rid = await _create(world)
+    assert len(world.jobs) == 1
+    await svc.delete_reminder_record(world.db, _ACTOR, rid)
+    assert world.jobs == {} and world.db.unfired(rid) == []
+
+
+# ── one bad row does not stall the pass; the rows behind it are still armed ──────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_a_row_that_errors_is_skipped_and_the_next_missing_job_is_armed_in_the_same_pass(world, monkeypatch):
+    _rows_with_one_missing(world, 3, missing=-1)                      # three rows, all healthy...
+    world.jobs.clear()                                                # ...then none has a job
+    real = scan._current_row
+
+    async def _first_row_errors(conn, stale, *a, **k):
+        if stale["id"] == "rem-000":
+            raise RuntimeError("induced failure for one row")
+        return await real(conn, stale, *a, **k)
+
+    monkeypatch.setattr(scan, "_current_row", _first_row_errors)
+    await _scan(world)
+    assert set(world.jobs) == {"reminder-row-001", "reminder-row-002"}        # the erroring row is skipped, the rest are armed now

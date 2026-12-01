@@ -286,11 +286,12 @@ async def _serialised(db, rid: str):
                 pending.failed = True
 
 
-async def _rearm_missing_jobs(db, rid: str, owner: str) -> None:
+async def _rearm_missing_jobs(db, rid: str, owner: str) -> int:
     """Best-effort heal: every UNFIRED, unclaimed (or stuck-claimed) scheduled row of this reminder whose scheduler job is missing
     gets its job back (``engine._ensure_reminder_job``, the startup reconcile's own step). Without this a crash between the commit
     and the job registration left a row that every later scan skipped for existing: the reminder was lost. A row whose job exists is
-    left alone (no double fire), and the in-job claim is the final backstop. Never raises: scheduling must not depend on it."""
+    left alone (no double fire), and the in-job claim is the final backstop. Returns how many rows it looked at (the recovery pass counts
+    them against its budget). Never raises: scheduling must not depend on it."""
     try:
         from proactive import engine as _engine
         from proactive.triggers import reminders as rem
@@ -317,14 +318,17 @@ async def _rearm_missing_jobs(db, rid: str, owner: str) -> None:
                     return
                 if await rem._row_still_scheduled(r["id"]) and await _ensure_reminder_job(r, catch_up=False):
                     log.info("reminder_scan: re-armed the missing job of reminder %s (row %s)", rid, r["id"])
+                    await rem._drop_job_if_unwanted(r["id"], job_id, rid, owner)      # a delete may have landed after the checks above
 
             pending = rem._DEFERRED.get()
             if pending is not None:
                 pending.append(_rearm)
             else:
                 await _rearm()
+        return len(rows)
     except Exception as exc:  # noqa: BLE001
         log.debug("reminder_scan: re-arm check skipped for %s (%s)", rid, type(exc).__name__)
+        return 0
 
 
 async def schedule_due_reminder(db, row, *, now_utc: datetime | None = None) -> str | None:
@@ -606,24 +610,29 @@ async def _rearm_waiting_rows(db, now_utc: datetime, seen: set) -> None:
                     cycle_done = True
                     break
                 examined += 1
-                after = r["id"]
+                after = r["id"]                         # advance FIRST: a row that errors is skipped now and retried next cycle
                 key = (r["item_id"], r["user_id"])
                 if r["item_id"] in seen or key in armed:
                     continue
-                if not await run_blocking(job_exists, r["job_id"] or f"reminder-{r['id']}"):
-                    armed.add(key)
-                    # Scheduler state for a reminder changes under ITS lock, on the scan's HELD connection (``_serialised`` runs the
-                    # lock, the re-arm and its post-commit "row still there?" check on ``db`` itself): nothing borrows a second pooled
-                    # connection while the first is held, and two callers re-arming one reminder take turns.
-                    async with _serialised(db, r["item_id"]) as conn:
-                        # The page query's "live reminder of the same owner" join ran BEFORE this lock: a delete can land in between.
-                        # Re-read on the held connection (``snoozed=True``: this pass covers snoozed reminders) and re-arm nothing for
-                        # a reminder that is gone or no longer live. (A job armed anyway would fire nothing: ``_fire_reminder`` voids
-                        # a deleted reminder's job in ``_reminder_job_superseded``, reminders.py.)
-                        if callable(getattr(conn, "transaction", None)) and await _current_row(
-                                conn, {"id": r["item_id"], "user_id": r["user_id"]}, now_utc, snoozed=True) is None:
-                            continue
-                        await _rearm_missing_jobs(conn, r["item_id"], r["user_id"])
+                try:
+                    if not await run_blocking(job_exists, r["job_id"] or f"reminder-{r['id']}"):
+                        armed.add(key)
+                        # Scheduler state for a reminder changes under ITS lock, on the scan's HELD connection (``_serialised`` runs the
+                        # lock, the re-arm and its post-commit "row still there?" check on ``db`` itself): nothing borrows a second pooled
+                        # connection while the first is held, and two callers re-arming one reminder take turns.
+                        async with _serialised(db, r["item_id"]) as conn:
+                            # The page query's "live reminder of the same owner" join ran BEFORE this lock: a delete can land in between.
+                            # Re-read on the held connection (``snoozed=True``: this pass covers snoozed reminders) and re-arm nothing for
+                            # a reminder that is gone or no longer live. (A job armed anyway would fire nothing: ``_fire_reminder`` voids
+                            # a deleted reminder's job in ``_reminder_job_superseded``, reminders.py.) A delete landing AFTER the locks
+                            # are dropped is caught by the check after the registration (``_drop_job_if_unwanted``).
+                            if callable(getattr(conn, "transaction", None)) and await _current_row(
+                                    conn, {"id": r["item_id"], "user_id": r["user_id"]}, now_utc, snoozed=True) is None:
+                                continue
+                            handled = await _rearm_missing_jobs(conn, r["item_id"], r["user_id"])
+                            examined += max(0, (handled or 0) - 1)       # the reminder's other rows it re-armed count against the budget
+                except Exception as exc:  # noqa: BLE001 - one bad row must not stall the rows behind it
+                    log.warning("reminder_scan: re-arm of scheduled row %s failed (%s); skipped until the next cycle", r["id"], type(exc).__name__)
             if cycle_done:
                 break
             if len(page) < _REARM_PAGE:                 # the end of the table

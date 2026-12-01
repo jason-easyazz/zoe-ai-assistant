@@ -371,6 +371,32 @@ async def _row_still_scheduled(row_id: str) -> bool:
             return await cur.fetchone() is not None
 
 
+async def _drop_job_if_unwanted(row_id: str, job_id: str, item_id: str, user_id: str) -> None:
+    """AFTER a job has been registered (the locked paths' deferred registration runs once their transaction has committed and BOTH locks
+    are gone): is it still wanted? Re-read, on the held connection and as a plain read, the scheduled row (still there, unfired) and
+    the reminder it is for (exists, same owner, live). If either is gone or not live, REMOVE THE JOB JUST ADDED (that job id only).
+
+    This closes the gap no lock covers: a delete landing between the registration's own checks and the registration itself. The
+    ordering argument needs no lock: a delete committed BEFORE this re-read is seen here (we remove our job); one that commits AFTER it
+    runs its own cancel next, which finds our job. When the reminder is gone its delete already removed the scheduled row; when it is
+    merely not live (e.g. acknowledged) the row is left to the path that owns it (only the job is removed). Never raises."""
+    try:
+        async with _get_compat_db() as db:
+            async with db.execute("SELECT 1 FROM proactive_scheduled WHERE id = ? AND fired = 0", (row_id,)) as cur:
+                wanted = await cur.fetchone() is not None
+            if wanted and item_id:
+                async with db.execute(
+                    "SELECT 1 FROM reminders WHERE id = ? AND user_id = ? AND is_active = 1 AND acknowledged = 0 AND deleted = 0",
+                    (item_id, user_id),
+                ) as cur:
+                    wanted = await cur.fetchone() is not None
+        if not wanted:
+            await run_blocking(cancel_job, job_id)
+            log.info("schedule_reminder: row %s is gone or its reminder is no longer live; removed the job just registered", row_id)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("schedule_reminder: post-registration check skipped for %s (%s)", row_id, type(exc).__name__)
+
+
 async def _register_job_for(row_id: str, job_id: str, send_at: datetime, user_id: str, message: str, send_str: str,
                             item_id: str = "", *, post_commit: bool = False) -> bool:
     """Register the scheduler job of a row that exists. True when it took.
@@ -410,6 +436,8 @@ async def _register_job_for(row_id: str, job_id: str, send_at: datetime, user_id
     # The job row id AND the reminder id it is for: the scan/create caller logs the reminder id on its own line, so the two
     # lines of one scheduling can be matched (two ids in one second once read as a double schedule).
     log.info("Scheduled reminder %s for user %s at %s (reminder %s)", row_id, user_id, send_str, item_id or "-")
+    if post_commit:
+        await _drop_job_if_unwanted(row_id, job_id, item_id, user_id)
     return True
 
 
