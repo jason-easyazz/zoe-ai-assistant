@@ -182,7 +182,10 @@ def door(monkeypatch, quiet):
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.jobs = quiet
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.close()
@@ -398,7 +401,8 @@ async def test_a_caller_that_tells_the_door_who_the_reminder_is_for_hands_over_i
     os_shadow._forget_marks[KID] += 1                          # KID's forget is confirmed while the caller is on its way to the door
     await DOORS["create_reminder_record"][1](DB(owner=KID), KID, stamps_at=earlier)
     assert door.ops("door_ask")[0]["stamps"][KID] == before
-    await DOORS["create_reminder_record"][1](DB(owner=KID), KID)          # no caller snapshot: taken at the door's first statement
+    with kernel_door.fresh_scope():                                       # no caller snapshot: taken at the door's first statement,
+        await DOORS["create_reminder_record"][1](DB(owner=KID), KID)      # of the NEXT request (its own scope)
     assert door.ops("door_ask")[1]["stamps"][KID] == os_shadow.erase_stamp(KID)
 
 

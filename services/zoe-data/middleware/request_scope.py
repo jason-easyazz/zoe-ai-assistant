@@ -7,7 +7,11 @@ and straight through; nothing copied, nothing set. A websocket is NOT scoped her
 opened per inbound message by the handler that acts on it (``kernel_door.request_scope``)."""
 from __future__ import annotations
 
+import logging
+
 import kernel_door
+
+logger = logging.getLogger(__name__)
 
 
 class RequestScopeMiddleware:
@@ -18,5 +22,17 @@ class RequestScopeMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        with kernel_door.request_scope():
+        # The scope is opened by hand: a failure of its SET-UP must never change what sits inside this middleware (the access gate
+        # answers as it would have), so it falls through to the app unscoped; an error of the app itself propagates untouched and
+        # the app is called exactly once.
+        opened = kernel_door.request_scope()
+        try:
+            opened.__enter__()
+        except Exception as exc:
+            logger.warning("request scope not opened (%s); serving unscoped", type(exc).__name__)
             await self.app(scope, receive, send)
+            return
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            opened.__exit__(None, None, None)
