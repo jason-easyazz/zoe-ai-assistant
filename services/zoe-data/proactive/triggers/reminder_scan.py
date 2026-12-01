@@ -474,36 +474,49 @@ async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = N
     return rid
 
 
-async def schedule_snoozed_reminder(db, reminder_id: str, user_id: str, *, unlocked_row: dict | None = None) -> str | None:
-    """Schedule the reminder's CURRENT snooze time (a future ``snoozed_until``), serialised and re-read inside the lock like
-    ``schedule_due_reminder``: the owner, title and snooze time written are the ones in the row NOW, so a forget / delete / re-own /
-    un-snooze that landed while this waited writes nothing and registers no job. Returns the reminder id when scheduled, else None.
-    ``unlocked_row`` is used ONLY by the test-only unlocked shim (a handle with no ``transaction``, so nothing to re-read)."""
-    from proactive.triggers.reminders import NOT_SCHEDULED, cancel_reminder_jobs, schedule_reminder  # deferred
+async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: datetime | None = None, *, from_snooze: bool = False,
+                               replace: bool = False, unlocked_row: dict | None = None) -> str | None:
+    """THE locked way to schedule a job for a row of ``reminders`` at an explicit time: serialised per reminder on ONE connection
+    (``_serialised``), the reminder re-read INSIDE the lock, so the title, owner and (``from_snooze``) snooze time written are the
+    ones in the row NOW. A reminder that is gone, re-owned or no longer live writes nothing and registers no job; the insert itself is
+    conditional on the same (``schedule_reminder``'s guard). ``from_snooze``: the time is the row's own ``snoozed_until`` (must be in
+    the future). ``replace``: the reminder's earlier unfired rows go in the same transaction and their jobs are cancelled after the
+    commit (``replace_unfired_rows``), leaving ONE row and ONE job. ``db`` may be None (a pool connection is borrowed for the locked
+    section). ``unlocked_row`` serves ONLY the test-only unlocked shim (a handle with no ``transaction``: nothing to re-read).
+    Returns the reminder id when scheduled, else None."""
+    from proactive.triggers.reminders import NOT_SCHEDULED, replace_unfired_rows, schedule_reminder  # deferred
 
     async with _serialised(db, reminder_id) as conn:
         now_utc = datetime.now(timezone.utc)
-        if callable(getattr(conn, "transaction", None)):        # the real, locked path
+        locked = callable(getattr(conn, "transaction", None))
+        if locked:                                              # the real path
             row = await _current_row(conn, {"id": reminder_id, "user_id": user_id}, now_utc, snoozed=True)
-        else:                                                   # the test-only unlocked shim: no table to re-read, the caller's row
+        else:
             row = unlocked_row
-        if row is None or not row["snoozed_until"]:
+        if row is None:
             return None
-        try:
-            snooze_at = datetime.fromisoformat(str(row["snoozed_until"]).replace("Z", "+00:00"))
-            if snooze_at.tzinfo is None:
-                snooze_at = snooze_at.replace(tzinfo=timezone.utc)
-        except Exception:
-            return None
-        if snooze_at <= now_utc:
-            return None                       # a past snooze: reminder_scan re-picks it up
-        # ONE unfired row and ONE job per reminder: a concurrent (or earlier) snooze's row and job are replaced, not added to.
-        # Inside the lock and on the held connection (``cancel_reminder_jobs`` borrows nothing else).
-        await cancel_reminder_jobs(reminder_id)
-        if await schedule_reminder(user_id=row["user_id"], message=row["title"] or "Reminder", send_at=snooze_at,
+        if from_snooze:
+            if not row["snoozed_until"]:
+                return None
+            try:
+                send_at = datetime.fromisoformat(str(row["snoozed_until"]).replace("Z", "+00:00"))
+                if send_at.tzinfo is None:
+                    send_at = send_at.replace(tzinfo=timezone.utc)
+            except Exception:
+                return None
+            if send_at <= now_utc:
+                return None                   # a past snooze: reminder_scan re-picks it up
+        if replace and locked:                  # (the unlocked shim has no table to replace in)
+            await replace_unfired_rows(reminder_id)
+        if await schedule_reminder(user_id=row["user_id"], message=row["title"] or "Reminder", send_at=send_at,
                                    item_id=reminder_id) == NOT_SCHEDULED:
             return None
         return reminder_id
+
+
+async def schedule_snoozed_reminder(db, reminder_id: str, user_id: str, *, unlocked_row: dict | None = None) -> str | None:
+    """The reminder's CURRENT snooze time, replacing whatever was scheduled (see ``schedule_reminder_at``)."""
+    return await schedule_reminder_at(db, reminder_id, user_id, from_snooze=True, replace=True, unlocked_row=unlocked_row)
 
 
 class ReminderScanTrigger(ProactiveTrigger):

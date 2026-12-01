@@ -331,6 +331,31 @@ async def schedule_reminder(
     return row_id
 
 
+async def replace_unfired_rows(item_id: str) -> None:
+    """Inside a locked schedule: delete this reminder's unfired rows IN THE TRANSACTION and cancel their scheduler jobs only AFTER
+    it has committed (the deferred list). A failed insert then rolls the deletes back and the ORIGINAL job is still there; a job is
+    never removed ahead of the row that replaces it. A job left behind by a failed cancel is id-only and its claim finds no row."""
+    async with _get_compat_db() as db:
+        async with db.execute("SELECT id, apscheduler_job_id FROM proactive_scheduled WHERE item_id = ? AND fired = 0", (item_id,)) as cur:
+            old = await cur.fetchall()
+        for r in old:
+            await db.execute("DELETE FROM proactive_scheduled WHERE id = ?", (r["id"],))
+    job_ids = [r["apscheduler_job_id"] or f"reminder-{r['id']}" for r in old]
+
+    async def _drop_old_jobs() -> None:
+        for job_id in job_ids:
+            try:
+                await run_blocking(cancel_job, job_id)
+            except Exception:  # noqa: BLE001 - the row is gone: a surviving job fires nothing
+                log.exception("replace_unfired_rows: cancelling job %s failed", job_id)
+
+    pending = _DEFERRED.get()
+    if pending is not None:
+        pending.append(_drop_old_jobs)
+    else:
+        await _drop_old_jobs()
+
+
 async def _row_still_scheduled(row_id: str) -> bool:
     """The row exists and is unfired (read on a fresh connection, after the commit)."""
     async with _get_compat_db() as db:
@@ -407,30 +432,6 @@ async def cancel_reminder(scheduled_id: str) -> bool:
             job_id, scheduled_id,
         )
     return result is CancelResult.REMOVED
-
-
-async def reschedule_reminder(scheduled_id: str, new_send_at: datetime) -> bool:
-    """Snooze / reschedule a reminder. Returns True on success."""
-    # Read BEFORE cancelling (cancel deletes the DB row).
-    async with _get_compat_db() as db:
-        async with db.execute(
-            "SELECT user_id, message, item_id FROM proactive_scheduled WHERE id = ?",
-            (scheduled_id,),
-        ) as cur:
-            row = await cur.fetchone()
-
-    if row is None:
-        log.warning("reschedule_reminder: %s not found", scheduled_id)
-        return False
-
-    await cancel_reminder(scheduled_id)
-    await schedule_reminder(
-        user_id=row["user_id"],
-        message=row["message"],
-        send_at=new_send_at,
-        item_id=row["item_id"] or "",
-    )
-    return True
 
 
 async def cancel_reminder_jobs(reminder_id: str) -> int:

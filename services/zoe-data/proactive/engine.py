@@ -106,13 +106,19 @@ async def fire_notification(
         if next_ok <= now_local:
             next_ok += timedelta(days=1)
         try:
+            from proactive.triggers.reminder_scan import schedule_reminder_at
             from proactive.triggers.reminders import schedule_reminder
-            await schedule_reminder(
-                user_id=user_id,
-                message=message,
-                send_at=next_ok.astimezone(timezone.utc),
-                item_id=item_id,
-            )
+            if item_id:
+                # A reminder's follow-up: scheduled under the reminder's lock from the row as it is NOW (a forgotten or deleted
+                # reminder writes nothing; its text does not come back from the claimed row's copy).
+                await schedule_reminder_at(None, item_id, user_id, next_ok.astimezone(timezone.utc),
+                                           unlocked_row={"user_id": user_id, "title": message})
+            else:
+                await schedule_reminder(
+                    user_id=user_id,
+                    message=message,
+                    send_at=next_ok.astimezone(timezone.utc),
+                )
             # Only mark the OLD scheduled row fired once the follow-up job is
             # actually registered. If schedule_reminder fails, leave this row
             # unfired (and still claimed) rather than losing the notification:

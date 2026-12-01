@@ -191,6 +191,13 @@ def _wire(log):
                                      send_at=at if at.tzinfo else at.replace(tzinfo=_dt.timezone.utc), item_id=reminder_id)
 
     _set(reminder_scan, "schedule_snoozed_reminder", _snoozed)
+
+    async def _at(_db, reminder_id, user_id, send_at=None, *, unlocked_row=None, **_k):
+        """The locked schedule at an explicit time (a late-commitment nudge), at the seam main had: ONE ``schedule_reminder`` call."""
+        await trig.schedule_reminder(user_id=unlocked_row.get("user_id"), message=unlocked_row.get("title") or "Reminder",
+                                     send_at=send_at, item_id=reminder_id)
+
+    _set(reminder_scan, "schedule_reminder_at", _at)
     # the row a job is scheduled FROM, every field (a stale or wrong row scheduled used to pass as "<row>"), and what is announced
     _set(reminder_scan, "schedule_due_reminder", rec("schedule_due", lambda _db, row, **k: [dict(row), k]))
     _set(broadcaster, "broadcast", rec("broadcast", lambda channel, event, data, **k: [channel, event, data, k]))

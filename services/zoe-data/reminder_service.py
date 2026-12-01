@@ -642,12 +642,12 @@ async def snooze_reminder_record(db, actor: Mapping[str, object], reminder_id: s
                                    data={"reminder_id": reminder_id, "snoozed_until": snoozed_until})
         await db.commit()
     try:  # a one-shot at snoozed_until so the reminder re-fires when the snooze ends
-        from proactive.triggers.reminders import schedule_reminder
-        snooze_at = datetime.fromisoformat(snoozed_until.replace("Z", "+00:00"))
-        if snooze_at.tzinfo is None:
-            snooze_at = snooze_at.replace(tzinfo=timezone.utc)
+        # AFTER the commit above (so the in-lock re-read sees the new snoozed_until, and FOR UPDATE has no uncommitted row of ours to
+        # wait on): the ONE locked snooze schedule, which re-reads the reminder inside the lock and replaces any earlier row and job.
+        from proactive.triggers.reminder_scan import schedule_snoozed_reminder
         with _jobs_on(db):
-            await schedule_reminder(user_id=owner_id, message=title, send_at=snooze_at, item_id=reminder_id)
+            await schedule_snoozed_reminder(db, reminder_id, owner_id,
+                                            unlocked_row={"user_id": owner_id, "title": title, "snoozed_until": snoozed_until})
     except Exception:
         logger.exception("reminder snooze: reschedule at snoozed_until failed for %s", reminder_id)
     reminder = await _reread(db, reminder_id)

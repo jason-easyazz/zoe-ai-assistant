@@ -847,10 +847,105 @@ async def test_a_second_snooze_to_a_new_time_replaces_the_first(world):
 @pytest.mark.asyncio
 async def test_negative_control_without_the_replace_two_snoozes_book_two_jobs(world, monkeypatch):
     async def _keep(_rid):
-        return 0
+        return None
 
-    monkeypatch.setattr(rem, "cancel_reminder_jobs", _keep)
+    monkeypatch.setattr(rem, "replace_unfired_rows", _keep)
     _snoozed_reminder(world)
     await asyncio.gather(scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a"),
                          scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a"))
     assert len(world.db.unfired("rem-snz")) == 2 and len(world.jobs) == 2
+
+
+# ── the REAL snooze action (reminder_service.snooze_reminder_record), not only the scan helpers ─────────────────────────────
+async def _direct_snooze_schedule(_db, reminder_id, user_id, *, unlocked_row=None):
+    """The old shape: ``schedule_reminder`` called straight from the title read before the lock."""
+    at = datetime.fromisoformat(unlocked_row["snoozed_until"].replace("Z", "+00:00"))
+    await rem.schedule_reminder(user_id=user_id, message=unlocked_row["title"], send_at=at, item_id=reminder_id)
+
+
+def _live_reminder(world):
+    world.db.conn.execute(
+        "INSERT INTO reminders (id, user_id, title, is_active, acknowledged, deleted) "
+        "VALUES ('rem-snz', 'user-a', 'check the oven', 1, 0, 0)")
+    world.db.conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_delete_after_the_snooze_commit_leaves_no_row_with_the_title_and_no_job(world):
+    _live_reminder(world)
+    world.db.before_insert = lambda: world.db.conn.execute("UPDATE reminders SET deleted = 1 WHERE id = 'rem-snz'")
+    await svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 30)
+    assert world.jobs == {} and _stored_text(world) == []
+
+
+@pytest.mark.asyncio
+async def test_negative_control_a_direct_schedule_after_the_snooze_commit_restores_the_text(world, monkeypatch):
+    monkeypatch.setattr(scan, "schedule_snoozed_reminder", _direct_snooze_schedule)
+    monkeypatch.setattr(rem, "_GUARD_REMINDER", _GuardOff())
+    _live_reminder(world)
+    await svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 30)
+    world.db.conn.execute("UPDATE reminders SET deleted = 1 WHERE id = 'rem-snz'")          # the delete lands after the commit
+    assert _stored_text(world) == ["check the oven"]                                         # ...and the text is in the table
+
+
+@pytest.mark.asyncio
+async def test_two_concurrent_real_snoozes_leave_one_row_and_one_job(world):
+    _live_reminder(world)
+    await asyncio.gather(svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 30),
+                         svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 45))
+    assert len(world.db.unfired("rem-snz")) == 1 and len(world.jobs) == 1
+
+
+@pytest.mark.asyncio
+async def test_negative_control_two_concurrent_direct_snoozes_double_book(world, monkeypatch):
+    monkeypatch.setattr(scan, "schedule_snoozed_reminder", _direct_snooze_schedule)
+    _live_reminder(world)
+    await asyncio.gather(svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 30),
+                         svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 45))
+    assert len(world.db.unfired("rem-snz")) == 2 and len(world.jobs) == 2
+
+
+# ── a failed insert leaves the ORIGINAL job: jobs change only after the commit ───────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_a_failed_insert_leaves_the_original_row_and_job(world):
+    first = _snoozed_reminder(world, hours=2)
+    await scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a")
+    (original,) = world.jobs
+    world.db.conn.execute("UPDATE reminders SET snoozed_until = ? WHERE id = 'rem-snz'",
+                          [(first + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")])
+    world.db.conn.commit()
+
+    def boom():
+        raise RuntimeError("induced failure of the insert")
+
+    world.db.before_insert = boom
+    with pytest.raises(RuntimeError):
+        await scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a")
+    assert list(world.jobs) == [original] and len(world.db.unfired("rem-snz")) == 1 and _only_job(world) == first
+
+
+@pytest.mark.asyncio
+async def test_negative_control_cancelling_inside_the_transaction_loses_the_original_job(world, monkeypatch):
+    async def _eager(item_id):                      # the old shape: the job is cancelled while the transaction is still open
+        async with rem._get_compat_db() as db:
+            async with db.execute("SELECT id, apscheduler_job_id FROM proactive_scheduled WHERE item_id = ? AND fired = 0",
+                                  (item_id,)) as cur:
+                old = await cur.fetchall()
+            for r in old:
+                await db.execute("DELETE FROM proactive_scheduled WHERE id = ?", (r["id"],))
+                world.cancel(r["apscheduler_job_id"])
+
+    monkeypatch.setattr(rem, "replace_unfired_rows", _eager)
+    first = _snoozed_reminder(world, hours=2)
+    await scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a")
+    world.db.conn.execute("UPDATE reminders SET snoozed_until = ? WHERE id = 'rem-snz'",
+                          [(first + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")])
+    world.db.conn.commit()
+
+    def boom():
+        raise RuntimeError("induced failure of the insert")
+
+    world.db.before_insert = boom
+    with pytest.raises(RuntimeError):
+        await scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a")
+    assert world.jobs == {}                         # the row came back (rolled back), the job did not
