@@ -825,8 +825,10 @@ def test_the_adults_only_check_is_asked_by_the_one_sender_before_anything_else_a
                     asked[(rel, fn.name)] = n
     # ``ask_all`` (several devices of one spoken command, asked about in full before any is sent) runs the same check for each
     # body first; ``send`` then runs it again for each, so nothing it lets through skips the one in ``send``
+    # the climate resolver's one early ask is the same courtesy for a temperature, mode or fan setting (said plainly, nothing sent)
     assert asked == {("home_control.py", "send"): 1, ("home_control.py", "ask_all"): 1,
-                     ("smart_home_service.py", "resolve_smart_home"): 2}, asked
+                     ("smart_home_service.py", "resolve_smart_home"): 2,
+                     ("smart_home_service.py", "_resolve_climate_setting"): 1}, asked
 
 
 @pytest.mark.parametrize("value", [None, "kernel"])

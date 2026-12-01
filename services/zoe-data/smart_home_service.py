@@ -604,7 +604,7 @@ def _scene_query(scene: dict[str, Any]) -> str:
 
 
 def _tile(d: dict[str, Any]) -> dict[str, Any]:
-    return {
+    tile = {
         "name": d.get("name"),
         "entity_id": d.get("entity_id"),
         "domain": d.get("domain"),
@@ -617,10 +617,11 @@ def _tile(d: dict[str, Any]) -> dict[str, Any]:
         # as composed — tiles flow across the full width instead of a thin column.
         "room": _room_of(str(d.get("name") or "")) or "",
         "query": _device_query(d),
-        # a climate device's numbers ride on its tile (None for everything else): what it is set to, and the room's reading
-        "target": d.get("target"),
-        "current": d.get("current"),
     }
+    if d.get("domain") == "climate":
+        # a climate device's numbers ride on its tile: what it is set to, and the room's reading (every other tile as before)
+        tile["target"], tile["current"] = d.get("target"), d.get("current")
+    return tile
 
 
 def _home_card(

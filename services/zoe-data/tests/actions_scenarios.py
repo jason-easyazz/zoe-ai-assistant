@@ -517,7 +517,13 @@ def run_one(name: str, call=None) -> list:
             log.append(["raised", getattr(exc, "status_code", None), str(getattr(exc, "detail", None) or type(exc).__name__)])
     finally:
         _restore()
-    return log
+    return [e for e in log if not (e[0] == "http" and e[1] == "GET" and e[2] in ADDED_READS)]
+
+
+#: READS of the house added after main's record was captured, dropped from every record so the pin keeps comparing every
+#: COMMAND and every other read exactly: the device listing also reads the climate units (``smart_home_service.list_devices``,
+#: 2026-12-01: temperature by voice). A read changes nothing in the house; a new command would still fail the pin.
+ADDED_READS = frozenset({"/entities?domain=climate"})
 
 
 def run_all() -> dict:
