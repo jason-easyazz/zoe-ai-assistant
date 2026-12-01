@@ -127,7 +127,7 @@ _CARD_API = "the card's API, new with this PR: main has no such route to compare
 #: Writers added AFTER main (``docs/architecture/routines-usable-design.md``): main has no record of them, so no scenario of main's
 #: can reach them. Each is pinned by ``test_routines_manage.py`` instead (checked below: named there, and still a writer here), and
 #: their call sites are not "not run" (they have no main record to be compared with).
-AFTER_MAIN = frozenset({"create_for", "add_step_managed", "day_for", "forget_guest_refs", "act_for", "open_lines_for", "rename_routine", "delete_routine", "remove_step", "move_step", "pause_routine",
+AFTER_MAIN = frozenset({"create_for", "add_step_managed", "day_for", "act_for", "open_lines_for", "rename_routine", "delete_routine", "remove_step", "move_step", "pause_routine",
                         "resume_routine"})
 SITES_NOT_RUN = {
     ("memory_service.py", "delete_user", "forget_user"): _DELETE_USER,

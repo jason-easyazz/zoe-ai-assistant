@@ -74,6 +74,13 @@ allowing: the same record.
 | private | the subject's carer (a roster `guardians` entry), any subject | refuse (unless the row above) | recorded |
 | private | any other adult or child on the roster | refuse | recorded (owner decision 2026-11-30, "anyone recognised"; production keeps a medicine line for its verified subject, as on main) |
 | private | a guest on the roster (not a carer) | refuse | objected |
+
+Owner, 2026-12-01: a NAMED GUEST Zoe recognises by voice, set up in settings as someone's carer, may tick that person's ordinary steps (never medicine); an unknown voice still cannot. Production decides this (`routines_store.may_tick_for` with an active grant and `_carer_still_known`) before anything is
+told; the kernel records it as objected until carers are written into the roster's `guardians`. Deleting someone never rewrites
+routine history (owner, 2026-12-01: "it doesnt delete ticks off a routine that would be silly, its not like little timmy went back in time and didnt brush his teeth"): the ticks they made stay, and their leftover grant is inert on read.
+
+| Routine | Who | Create / edit / delete | Tick / skip / snooze / undo |
+|---|---|---|---|
 | household | an adult on the roster | allow | recorded |
 | household | a child on the roster | add (`routine.add_given`) and create only; edit / delete refused `adults_only` (owner rule, applied generally on the landing review of 93f4e77e: a child may ADD to a routine an adult made, but removing or changing an adult's steps is adults-only, whichever routine it is) | recorded |
 | household | the shared panel | refuse | recorded (main's fridge rule; production's card route no longer sends a tap with nobody identified: owner 2026-11-30, ticking is for anyone recognised) |

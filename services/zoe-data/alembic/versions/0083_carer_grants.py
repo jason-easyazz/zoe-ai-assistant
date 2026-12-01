@@ -15,8 +15,9 @@ ONE table, ids and times only (no words), and ONE column:
                        "a child may add to a routine a parent made, but not take a parent's steps away or change them" holds for it
                        on a child's own routine too, and survives the adult's erase. Main's writers leave it 0.
 
-FORGET. Reached by the member erase (``routines_store.forget_user``, in its own transaction: a grant FOR or BY the member goes;
-their id as granter is blanked) and by the named-guest erase (``routines_store.forget_guest_refs``, called from ``named_guest_memory.erase_people``).
+FORGET. Out of scope (``forget_reach``): ids and times only, no words. Deleting a person never writes here (owner, 2026-12-01:
+deleting someone does not rewrite routine history); a deleted carer's leftover grant is INERT ON READ
+(``routines_store._carer_still_known``: a member still on the roster, a named guest whose person is still kept).
 
 Guarded (``IF NOT EXISTS``), so a rerun is a no-op. CHAIN: 0083, on 0082. The downgrade drops the table and the column (the grants and the yes/no are lost).
 """

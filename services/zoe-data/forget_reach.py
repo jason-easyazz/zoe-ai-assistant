@@ -98,9 +98,10 @@ TABLES: tuple[Store, ...] = (
     _t("routine_steps", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),
     _t("routine_days", METADATA, REACHED, member=_ROUT_M),               # a date and open/closed times: deleted with the routine
     _t("routine_day_steps", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),   # the day's lines (one-offs too); actor blanked on others'
-    # carer grants (0083, routines_store.py): ids and times only; the member erase (``forget_user``, in its own transaction) takes every grant FOR or BY the member (a named
-    # guest carer's grants go with the guest, ``forget_guest_refs`` from ``named_guest_memory.erase_people``)
-    _t("carer_grants", METADATA, REACHED, "ids and times only: no words to forget by name", member="routines_store.forget_user"),
+    # carer grants (0083, routines_store.py): ids and times only. Deleting a person never writes here (owner, 2026-12-01: deleting
+    # someone does not rewrite routine history); a deleted carer's leftover grant is INERT ON READ (``_carer_still_known``).
+    _t("carer_grants", METADATA, OUT_OF_SCOPE, "ids and times only, no words; a deleted person's grant is inert on read "
+       "(routines_store._carer_still_known) and no erase writes here, as main's member erase is unchanged"),
     # the superseded-value registry (0080): ids, closed labels and numbers only, but an age is household content, so WORDS-grade.
     # Also erased by the topic forget, "forget that" and MemoryService.erase_rows (pinned in tests/test_memory_value_registry.py).
     _t("memory_value_registry", WORDS, REACHED, member="memory_value_registry.forget_user", entity="memory_value_registry.erase_entity"),

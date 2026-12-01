@@ -1294,7 +1294,8 @@ def guest_ref(person_id: str) -> str:
 
 
 async def is_carer(carer_ref: Optional[str], cared_for: Optional[str], *, now: Optional[datetime] = None) -> bool:
-    """An ACTIVE grant: not expired (``expires_at`` NULL or later than now). Unreadable = no (fail closed)."""
+    """An ACTIVE grant: not expired (``expires_at`` NULL or later than now), held by a carer Zoe still knows
+    (``_carer_still_known``). Unreadable = no (fail closed)."""
     if not carer_ref or not cared_for:
         return False
     try:
@@ -1303,7 +1304,7 @@ async def is_carer(carer_ref: Optional[str], cared_for: Optional[str], *, now: O
     except Exception:  # noqa: BLE001
         return False
     at = _iso(now)
-    return any(e is None or str(e) > at for (e,) in rows)
+    return any(e is None or str(e) > at for (e,) in rows) and await _carer_still_known(carer_ref)
 
 
 async def cared_for_by(carer_ref: Optional[str], *, now: Optional[datetime] = None) -> list[str]:
@@ -1316,7 +1317,8 @@ async def cared_for_by(carer_ref: Optional[str], *, now: Optional[datetime] = No
     except Exception:  # noqa: BLE001
         return []
     at = _iso(now)
-    return sorted({c for c, e in rows if e is None or str(e) > at})
+    live = sorted({c for c, e in rows if e is None or str(e) > at})
+    return live if live and await _carer_still_known(carer_ref) else []
 
 
 async def carer_grants(admin: str) -> list[dict]:
@@ -1377,57 +1379,20 @@ async def revoke_carer(admin: str, grant_id: str) -> dict:
     return {"id": grant_id, "revoked": True}
 
 
-_GRANTS_SP = "SAVEPOINT carer_grants_erase"
-
-
-async def _erase_grants(db, uid: str) -> None:
-    """Inside ``forget_user``'s OWN transaction (no gate, connection or transaction of its own; owner direction 2026-12-01 via the
-    landing review): every carer grant FOR the member or held BY them goes, and their id as the granter is blanked (the grant
-    stays, it says nothing about them). A store without ``carer_grants`` (0083 not applied yet) is a no-op and the member erase
-    goes on: inside a real transaction (production's ``AsyncpgCompat``) behind a savepoint, so the failed statement cannot abort
-    the erase; on a connection without one (each statement its own) the statement simply fails alone. Any other failure raises
-    (fail closed)."""
-    in_txn = callable(getattr(db, "transaction", None))
-    if in_txn:
-        await db.execute(_GRANTS_SP)
-    try:
-        await db.execute("DELETE FROM carer_grants WHERE user_id = ? OR carer_ref = ?", (uid, uid))
-        await db.execute("UPDATE carer_grants SET granted_by = NULL WHERE granted_by = ?", (uid,))
-    except Exception as exc:  # noqa: BLE001
-        if not _missing(exc, "carer_grants"):
-            raise
-        if in_txn:
-            await db.execute("ROLLBACK TO SAVEPOINT carer_grants_erase")
-    if in_txn:
-        await db.execute("RELEASE SAVEPOINT carer_grants_erase")
-
-
-def _missing(exc: BaseException, table: str) -> bool:
-    return table in str(exc) and ("no such table" in str(exc) or "does not exist" in str(exc))
-
-
-async def forget_guest_refs(db, person_ids) -> int:
-    """A named guest erased (``named_guest_memory.erase_people``): their id is blanked as the ACTOR of any line they ticked and their
-    carer grants go. Two statements on THAT erase's own connection, inside whatever transaction it holds: no gate, lock, connection
-    or transaction of their own (landing review of 93f4e77e). A missing table (0081 / 0083 not applied) is nothing to erase; any
-    other failure RAISES (fail closed: the guest erase is retried)."""
-    refs = sorted({guest_ref(p) for p in (person_ids or ()) if p})
-    if not refs:
-        return 0
-    ph = ", ".join("?" * len(refs))
-    n = 0
-    try:
-        await db.execute(f"UPDATE routine_day_steps SET actor_user_id = NULL WHERE actor_user_id IN ({ph})", tuple(refs))
-    except Exception as exc:  # noqa: BLE001
-        if not _missing(exc, "routine_day_steps"):
-            raise
-    try:
-        cur = await db.execute(f"DELETE FROM carer_grants WHERE carer_ref IN ({ph})", tuple(refs))
-        n = int(getattr(cur, "rowcount", 0) or 0)
-    except Exception as exc:  # noqa: BLE001
-        if not _missing(exc, "carer_grants"):
-            raise
-    return n
+async def _carer_still_known(carer_ref: str) -> bool:
+    """Is the carer a grant names still someone Zoe knows? A member: still on the household roster (``member_role`` answers). A
+    named guest (``person:<people id>``): their person is still kept (not deleted). A deleted person's leftover grant is INERT ON
+    READ: deleting someone never writes here (owner, 2026-12-01: deleting someone does not rewrite routine history), so the grant
+    row may stay, but it grants nothing. Unreadable = no (fail closed)."""
+    if _is_guest_ref(carer_ref):
+        try:
+            async with _db() as db:
+                rows = await _rows(db, "SELECT 1 FROM people WHERE id = ? AND (deleted = 0 OR deleted IS NULL)",
+                                   (carer_ref[len(GUEST_REF):],))
+        except Exception:  # noqa: BLE001
+            return False
+        return bool(rows)
+    return await member_role(carer_ref) is not None
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
@@ -1540,7 +1505,6 @@ async def forget_user(user_id: str) -> int:
             # parents accounts being deleted and loosing all the routines that they set up for the kids"): they are the subject's
             # now, not a forget leak.
             await db.execute("UPDATE routines SET created_by = user_id WHERE created_by = ?", (uid,))
-            await _erase_grants(db, uid)                 # 0083: in this same transaction (no-op without the table)
     except Exception as exc:  # noqa: BLE001
         if _no_store(exc):
             return 0

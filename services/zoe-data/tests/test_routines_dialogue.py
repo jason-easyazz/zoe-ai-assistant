@@ -229,10 +229,14 @@ def test_an_unrecognised_carer_another_adult_and_a_stranger_tick_nothing(on, car
 
 
 def test_a_named_guest_carer_is_recognised_by_voice(on, carers, monkeypatch):
-    """Owner answer (c). Control run: with ``_named_guest`` returning None the guest's tick is not taken."""
+    """Owner, 2026-12-01: a named guest Zoe recognises by voice, set up as a carer, ticks an ordinary step (never medicine).
+    Control run: with ``_named_guest`` returning None the guest's tick is not taken."""
     import named_guests
 
     ref = rs.guest_ref("p-guest-9")
+    on.conn.execute("CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY, deleted INTEGER)")
+    on.conn.execute("INSERT INTO people VALUES ('p-guest-9', 0)")                 # the guest's person is kept
+    on.conn.commit()
     run(rs.grant_carer(ALEX, SAM, ref))
     monkeypatch.setattr(named_guests, "current", lambda: named_guests.Guest("p-guest-9", "Quinn", ALEX))
     res = run(rt.tier("Sam has done his walk", "panel-1", "s9", channel="voice",

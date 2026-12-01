@@ -152,10 +152,11 @@ bare panel with nobody identified sees the household's routines and ticks nothin
 * **The kernel:** its routines table records a tick by the subject's `guardians` (the roster's existing relation, reused) for any
   subject. Production does not yet write carers into the roster; until it does, a carer's tick for an ADULT is recorded there as
   objected (told verbs never block). A named guest is not on the roster yet either.
-* **Forget:** the member erase (main's `forget_user`) deletes every grant for or by the member and blanks them as granter,
-  inside its own transaction (`_erase_grants`; a store without the table is a no-op); a named guest's erase blanks them as the
-  actor of lines they ticked and deletes their grants, on that erase's own connection (`forget_guest_refs`, from
-  `named_guest_memory.erase_people`).
+* **Forget:** deleting a person never rewrites routine history (owner, 2026-12-01: "it doesnt delete ticks off a routine that would be silly, its not like little timmy went back in time and didnt brush his teeth"). The member erase is main's `forget_user`,
+  unchanged; the named-guest erase is main's, unchanged; neither writes `carer_grants` nor the ticks they made. A deleted
+  carer's leftover grant is INERT ON READ: `is_carer` / `cared_for_by` honour only a carer still known (`_carer_still_known`: a
+  member still on the roster, a named guest whose person is still kept).
+* **A named guest as a carer:** Owner, 2026-12-01: a NAMED GUEST Zoe recognises by voice, set up in settings as someone's carer, may tick that person's ordinary steps (never medicine); an unknown voice still cannot.
 * **A routine someone set up for another person SURVIVES the setter's erase**, with its name and its steps: it is the subject's.
   Only the creator id is swapped for the subject's (main's `forget_user`); `given` stays (owner, 2026-12-01: "think of something like a divorce and then one of the parents accounts being deleted and loosing all the routines that they set up for the kids"). This is
   deliberate, not a forget leak.

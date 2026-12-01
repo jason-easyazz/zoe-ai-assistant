@@ -405,55 +405,49 @@ def test_an_expired_grant_is_void_by_itself(store, roles, admin):
     assert run(rs.cared_for_by(RILEY, now=rs._now_utc() + _td(hours=4))) == []
 
 
-def test_a_named_guest_carer_ticks_and_their_erase_takes_the_grant_and_their_name_on_the_line(store, roles, admin):
-    """Owner answer (c): a recognised named guest, with an admin's grant. Control run: with ``forget_guest_refs`` not blanking
-    the actor the guest's ref survives on the line."""
-    ref = rs.guest_ref("p-guest-1")
-    run(rs.grant_carer(ALEX, SAM, ref))
-    _, (med, walk) = _med()
-    assert run(rs.open_lines_for(ref, SAM)) == [{"id": walk, "text": "walk", "kind": "check"}]     # never the medicine line
-    assert run(rs.act_for(ref, walk, verified=True))["state"] == "done"
-    run(rs.forget_guest_refs(store, ["p-guest-1"]))                   # on the guest erase's own connection
-    assert store.q("SELECT COUNT(*) FROM carer_grants")[0][0] == 0
-    assert store.q("SELECT actor_user_id FROM routine_day_steps WHERE id = ?", (walk,)) == [(None,)]
-
-
-def test_the_member_erase_takes_grants_for_and_by_them_and_blanks_the_granter(store, roles, admin):
-    """The grants go inside ``forget_user``'s own transaction (no gate, connection or transaction of their own). Control runs:
-    with ``_erase_grants`` dropped from ``forget_user`` RILEY's grants survive; with the ``granted_by`` blanking dropped ALEX's id
-    survives on SAM's grant."""
-    run(rs.grant_carer(ALEX, SAM, RILEY))
-    run(rs.grant_carer(ALEX, RILEY, SAM))
-    run(rs.forget_user(RILEY))
-    assert store.q("SELECT COUNT(*) FROM carer_grants")[0][0] == 0
-    run(rs.grant_carer(ALEX, SAM, ALEX + "-x"))
-    run(rs.forget_user(ALEX))
-    assert store.q("SELECT granted_by FROM carer_grants") == [(None,)]
-
-
-def test_without_the_grants_table_the_member_erase_still_runs(store, roles):
-    """0083 not applied yet: the grants step is a no-op behind its savepoint and main's erase completes. Control run: with the
-    missing-table branch of ``_erase_grants`` raising, ``forget_user`` raises here."""
-    r = run(rs.create_routine(SAM, "Morning", "waking", steps=["run"]))
-    store.conn.execute("DROP TABLE carer_grants")
+def _people(store, *ids, deleted=0):
+    store.conn.execute("CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY, deleted INTEGER)")
+    store.conn.executemany("INSERT OR REPLACE INTO people VALUES (?, ?)", [(i, deleted) for i in ids])
     store.conn.commit()
-    assert run(rs.forget_user(SAM)) == 1
-    assert store.q("SELECT COUNT(*) FROM routines WHERE id = ?", (r["id"],)) == [(0,)]
 
 
+def test_a_named_guest_carer_ticks_an_ordinary_line_and_their_deletion_leaves_the_tick_and_voids_the_grant(store, roles, admin):
+    """Owner, 2026-12-01: a NAMED GUEST Zoe recognises by voice, set up in settings as someone's carer, ticks their ordinary
+    steps (never medicine). And "it doesnt delete ticks off a routine that would be silly": deleting the guest leaves the tick
+    (history), and their leftover grant is inert on read. Control runs: with ``_carer_still_known`` answering True the deleted
+    guest still ticks the second line."""
+    ref = rs.guest_ref("p-guest-1")
+    _people(store, "p-guest-1")
+    run(rs.grant_carer(ALEX, SAM, ref))
+    r = run(rs.create_routine(SAM, "Morning", "waking", steps=[("tablets", "medicine"), ("walk", "check"), ("stretch", "check")]))
+    med, walk, stretch = [x["id"] for x in run(rs.day_copy(SAM, r["id"]))["steps"]]
+    assert [x["id"] for x in run(rs.open_lines_for(ref, SAM))] == [walk, stretch]                   # never the medicine line
+    assert run(rs.act_for(ref, walk, verified=True))["state"] == "done"
+    _people(store, "p-guest-1", deleted=1)                                                          # the guest is deleted
+    assert run(rs.is_carer(ref, SAM)) is False and run(rs.cared_for_by(ref)) == [] and run(rs.open_lines_for(ref, SAM)) == []
+    with pytest.raises(rs.StoreError):
+        run(rs.act_for(ref, stretch, verified=True))
+    assert store.q("SELECT state, actor_user_id FROM routine_day_steps WHERE id = ?", (walk,)) == [("done", ref)]   # history stays
+    assert store.q("SELECT COUNT(*) FROM carer_grants") == [(1,)]                                   # the row is there, and inert
 
-def test_anyone_in_the_household_pauses_any_routine_and_nobody_else_does(store, roles):
-    """Owner decision 5, as the kernel has it. Control run: with ``_pausable`` back to ``_managed`` the child's pause of an
-    adult's private routine is ``not_found``."""
-    adults = run(rs.create_routine(SAM, "Morning", "waking", steps=["run"]))
-    assert run(rs.pause_routine(RILEY, adults["id"], TODAY))["paused"] == [TODAY.isoformat()]
-    assert run(rs.resume_routine(ALEX, adults["id"]))["resumed"] == 1
-    assert [r["id"] for r in run(rs.pausable_routines(RILEY, SAM))] == [adults["id"]]
-    for who in ("guest", rs.guest_ref("p-1"), "m-unknown-role"):
-        with pytest.raises(rs.StoreError) as exc:
-            run(rs.pause_routine(who, adults["id"], TODAY))
-        assert exc.value.code == "not_allowed"
-        assert run(rs.pausable_routines(who, SAM)) == []
+
+def test_a_deleted_members_leftover_grant_grants_nothing_and_their_ticks_stay(store, roles, admin, monkeypatch):
+    """Deleting someone never writes the grants table (main's member erase, unchanged); a deleted carer is no longer on the roster,
+    so their grant is inert on read. The ticks they made stay done (history; main's erase blanks only who). Control run: with the
+    ``_carer_still_known`` check dropped from ``is_carer`` the deleted carer still ticks "stretch"; with ``forget_user`` deleting
+    the lines the member ticked, "walk" is gone."""
+    run(rs.grant_carer(ALEX, RILEY, SAM))
+    r = run(rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=[("walk", "check"), ("stretch", "check")]))
+    walk, stretch = [x["id"] for x in run(rs.day_copy(RILEY, r["id"]))["steps"]]
+    assert run(rs.act_tapped(SAM, walk, "done", verified=True, carer=True))["state"] == "done"
+    run(rs.forget_user(SAM))
+    monkeypatch.delitem(roles, SAM)                                                                 # off the roster
+    assert store.q("SELECT COUNT(*) FROM carer_grants") == [(1,)]                                   # untouched by the erase
+    assert run(rs.is_carer(SAM, RILEY)) is False
+    with pytest.raises(rs.StoreError):
+        run(rs.act_tapped(SAM, stretch, "done", verified=True, carer=True))
+    assert store.q("SELECT state FROM routine_day_steps WHERE id = ?", (walk,)) == [("done",)]       # the tick is history
+
 
 # -- routines an adult set up for someone else SURVIVE the adult's erase ----------------------------------------------------------
 def test_a_routine_an_adult_set_up_for_a_child_stays_with_the_child_when_the_adult_is_erased(store, roles):

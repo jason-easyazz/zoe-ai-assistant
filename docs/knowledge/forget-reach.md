@@ -138,7 +138,7 @@ Generated from `forget_reach.py`; do not edit by hand.
 
 <!-- BEGIN GENERATED: forget_reach.py -->
 
-143 stores: 75 reached, 30 out of scope, 38 known gaps (`GAPS` in `services/zoe-data/forget_reach.py`).
+143 stores: 74 reached, 31 out of scope, 38 known gaps (`GAPS` in `services/zoe-data/forget_reach.py`).
 
 | store | kind | holds | status | erased by | note |
 |---|---|---|---|---|---|
@@ -172,7 +172,7 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `routine_steps` | pg_table | words | reached | member: `routines_store.forget_user` / entity: `routines_store.erase_entity` | - |
 | `routine_days` | pg_table | metadata | reached | member: `routines_store.forget_user` | - |
 | `routine_day_steps` | pg_table | words | reached | member: `routines_store.forget_user` / entity: `routines_store.erase_entity` | - |
-| `carer_grants` | pg_table | metadata | reached | member: `routines_store.forget_user` | ids and times only: no words to forget by name |
+| `carer_grants` | pg_table | metadata | out_of_scope | - | ids and times only, no words; a deleted person's grant is inert on read (routines_store._carer_still_known) and no erase writes here, as main's member erase is unchanged |
 | `memory_value_registry` | pg_table | words | reached | member: `memory_value_registry.forget_user` / entity: `memory_value_registry.erase_entity` | - |
 | `contact_fields` | pg_table | words | reached | member: `contacts_store.forget_user` / entity: `contacts_store.forget_entity` | - |
 | `contact_sources` | pg_table | metadata | reached | member: `contacts_store.forget_user` / entity: `contacts_store.forget_entity` | - |
