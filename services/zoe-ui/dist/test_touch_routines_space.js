@@ -89,17 +89,53 @@ const ok200 = () => Promise.resolve({ routines: [ROUTINE], people: [ME, KID] });
   ok(/<b>teeth<\/b>/.test(t.host.textContent), 'a step is text, never markup');
   t.btn('↓')[0].click();
   ok(JSON.stringify(t.calls[1]) === JSON.stringify(['POST', '/api/routines/r-1/steps/s1/move', { to: 'down' }]), 'down sends the move');
+  await flush(); await flush();                                       // the move's answer redraws the screen
   const n = t.calls.length;
   t.btn('✕')[0].click();
   ok(t.calls.length === n && t.confirms.length === 1, 'nothing is removed before the confirm');
   t.confirms[0].yes();
   ok(t.calls[n][0] === 'DELETE' && t.calls[n][1] === '/api/routines/r-1/steps/s1', 'removed after yes');
+  await flush(); await flush();
   t.btn('Delete')[0].click();
   ok(t.confirms.length === 2 && !t.calls.some((c) => c[0] === 'DELETE' && c[1] === '/api/routines/r-1'), 'delete asks first');
   t.btn('Pause today')[0].click();
   ok(t.calls.some((c) => c[0] === 'POST' && c[1] === '/api/routines/r-1/pause'), 'pause today');
+  await flush(); await flush();
   t.btn('Add a step')[0].click();
   ok(/add … to Kit’s morning routine every day/.test(t.says[0]), 'Say it opens the listen path with the words');
+
+  // 2b. a double tap is ONE change, for every kind (review thread on f60f4958: a double tap on Create made two routines). The
+  // answer is held back, so the first change is in flight when the second tap comes. Control run: RTN_SRC with act's in-flight
+  // check dropped sends two of each.
+  const held = () => {
+    const tt = boot(ok200);
+    tt.opts.apiJson = (m, u, b) => { tt.calls.push([m, u, b]); return new Promise(() => {}); };   // never answers: in flight
+    return tt;
+  };
+  const sent = (tt, m, u) => tt.calls.filter((c) => c[0] === m && c[1] === u).length;
+  for (const [label, m, u, confirm] of [['↓', 'POST', '/api/routines/r-1/steps/s1/move'], ['✕', 'DELETE', '/api/routines/r-1/steps/s1', true],
+    ['Pause today', 'POST', '/api/routines/r-1/pause'], ['Delete', 'DELETE', '/api/routines/r-1', true]]) {
+    const tt = held();
+    tt.ctx.ZoeRoutinesSpace.mount(tt.host, tt.opts);
+    await flush();
+    const b = tt.btn(label)[0];
+    b.click(); b.click();
+    if (confirm) { tt.confirms.forEach((c) => c.yes()); }
+    await flush();
+    ok(sent(tt, m, u) === 1, `a double tap on ${label} is one change`);
+    ok(tt.btn('↑').concat(tt.btn('↓'), tt.btn('Delete')).every((x) => x.disabled), `every button waits while ${label} is in flight`);
+  }
+  {
+    const tt = held();
+    tt.ctx.ZoeRoutinesSpace.mount(tt.host, tt.opts);
+    await flush();
+    tt.btn('New routine')[0].click();
+    tt.btn('Kit')[0].click(); tt.btn('Bedtime')[0].click(); tt.btn('Weekends')[0].click();
+    const go = tt.btn('Create')[0];
+    go.click(); go.click();
+    await flush();
+    ok(sent(tt, 'POST', '/api/routines') === 1, 'a double tap on Create makes ONE routine');
+  }
 
   // 3. a new routine from three chips only
   t = boot(ok200);

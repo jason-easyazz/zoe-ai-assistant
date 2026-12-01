@@ -56,11 +56,17 @@ def _rx(body: str) -> re.Pattern:
     return re.compile(_LEAD + body + _TAIL, re.IGNORECASE)
 
 
-_WHOSE = r"(?P<whose>my|the house(?:'|’)?s|[a-z][a-z]{1,20}(?:'|’)s)"
+#: a pronoun is NEVER a person's name, in any pattern (review thread: "he has done his walk" read "he" as a name). Every name
+#: capture uses ``_PERSON``; the pronoun forms are matched first where a pattern has one.
+PRONOUNS = ("he", "she", "they", "him", "her", "them", "his", "hers", "their", "theirs", "it", "its", "i", "me", "my", "you", "your",
+            "we", "us", "our")
+_NOT_PRONOUN = r"(?!(?:" + "|".join(PRONOUNS) + r")\b)"
+_PERSON = _NOT_PRONOUN + r"[a-z]{2,20}"
+_WHOSE = r"(?P<whose>my|the house(?:'|’)?s|" + _NOT_PRONOUN + r"[a-z][a-z]{1,20}(?:'|’)s)"
 _NAME = r"(?P<name>[a-z][a-z ]{1,30}?)"
 _DAYW = r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
 _START = (
-    ("create", _rx(r"(?:make|create|set up) (?:a )?(?:new )?routine(?: for (?P<who>me|myself|the house|everyone|[a-z]{2,20}))?")),
+    ("create", _rx(r"(?:make|create|set up) (?:a )?(?:new )?routine(?: for (?P<who>me|myself|the house|everyone|" + _PERSON + r"))?")),
     ("add", _rx(r"add (?P<obj>.+?) to " + _WHOSE + " " + _NAME + r" routine (?:every day|for good|permanently|every time)")),
     ("remove", _rx(r"(?:take|remove) (?P<obj>.+?) (?:off|from|out of) " + _WHOSE + " " + _NAME + r" routine")),
     ("move", _rx(r"move (?P<obj>.+?) to the (?P<to>start|top|beginning|end|bottom) of " + _WHOSE + " " + _NAME + r" routine")),
@@ -70,10 +76,10 @@ _START = (
                   r"this week|(?:until|till|til) " + _DAYW + r"))?")),
     ("resume", _rx(r"(?:resume|unpause|turn back on|switch back on) " + _WHOSE + " " + _NAME + r" routine")),
 )
-_CARER = (
-    ("named", _rx(r"(?P<who>[a-z]{2,20}) (?:has|(?:'|’)s|is) (?:taken|had|done|finished) (?P<obj>.+?)")),
-    ("named", _rx(r"(?:tick|mark) (?:off )?(?P<obj>.+?) (?:off |done )?for (?P<who>[a-z]{2,20})")),
+_CARER = (    # the pronoun form FIRST; a name is never a pronoun (``_PERSON``)
     ("pronoun", _rx(r"(?:they|he|she)(?: have| has|(?:'|’)ve|(?:'|’)s) (?:taken|had|done|finished) (?P<obj>.+?)")),
+    ("named", _rx(r"(?P<who>" + _PERSON + r") (?:has|(?:'|’)s|is) (?:taken|had|done|finished) (?P<obj>.+?)")),
+    ("named", _rx(r"(?:tick|mark) (?:off )?(?P<obj>.+?) (?:off |done )?for (?P<who>" + _PERSON + r")")),
 )
 #: words that mean "the medicine line" without naming it
 _GENERIC_MED = {"it", "them", "their tablets", "his tablets", "her tablets", "the tablets", "tablets", "their medicine", "his medicine",
@@ -181,11 +187,40 @@ def wants(text: str, session_id: str) -> bool:
     return _open(session_id) is not None or start_shape(text) is not None or carer_shape(text) is not None
 
 
+#: a choice said with one of these around it is EXCLUDED, never chosen ("everything except his walk", "not feed the cat", "not Sam")
+_NEGATED = re.compile(r"\b(?:not|no|never|except|excepting|but|without|apart|besides|other than|instead of)\b|n(?:'|’)?t\b",
+                      re.IGNORECASE)
+
+
+def _negated(said: str, words: str) -> bool:
+    """Is there a negation or exclusion in ``said`` OUTSIDE ``words`` (the option's own words)? (A step named "no phone at
+    dinner" is still that step; "not feed the cat" is not "feed the cat".)"""
+    w = (words or "").lower().strip()
+    s = (said or "").lower()
+    return bool(_NEGATED.search(s.replace(w, " ") if w else s))
+
+
+def _pickable(said: str, words: str) -> bool:
+    """THE one rule for every pending choice (who it is for, who for, which one, the part of the day, the days, the kind, a yes):
+    the option's own ``words`` are said as whole words, and nothing in the answer outside them negates or excludes it ("not
+    Sam", "anyone but Sam", "Riley, no, not Riley"). An answer that names an option AND a negation picks nothing (Zoe asks
+    again): never a guess (review thread on f60f4958)."""
+    w = (words or "").lower().strip()
+    if not w or not re.search(r"(?<!\w)" + re.escape(w) + r"(?!\w)", (said or "").lower()):
+        return False
+    return not _negated(said, w)
+
+
+def _affirmed(text: str) -> bool:
+    """A confirmation's yes: one of the yes words, with no negation anywhere ("yes, don't" is not a yes)."""
+    return bool(_YES.match(text or "")) and not _negated(text, "")
+
+
 def _pick(text: str, table) -> Optional[str]:
     t = re.sub(r"[^\w' ]+", " ", (text or "").lower()).strip()
     t = re.sub(r"^(?:the |for |on |at |um |uh |it's |its |it is |make it |i'd say )+", "", t).strip()
     for code, words in table:
-        if t in words:
+        if t in words and _pickable(t, t):
             return code
     return None
 
@@ -213,10 +248,8 @@ async def _whom(member: str, word: str) -> Optional[tuple[str, bool, str]]:
         return member, False, "you"
     if w in ("the house", "everyone", "the whole house", "the family", "all of us", "everybody", "house"):
         return member, True, "the house"
-    for p in await _people(member):
-        if not p["me"] and str(p["name"]).lower() in (w, w.split(" ")[0]):
-            return p["id"], False, p["name"]
-    return None
+    hits = [p for p in await _people(member) if not p["me"] and _pickable(w, str(p["name"]))]
+    return (hits[0]["id"], False, hits[0]["name"]) if len(hits) == 1 else None
 
 
 async def _subject_of(member: str, whose: str) -> Optional[str]:
@@ -397,7 +430,7 @@ async def _pause(kind: str, parts: dict, member: str) -> str:
 async def _continue(talk: Talk, text: str, session_id: str, member: str, *, verified: bool) -> str:
     d = talk.data
     if talk.step == "confirm_change":
-        if _YES.match(text or ""):
+        if _affirmed(text):
             close(session_id)
             return await _apply_change(d, member)
         close(session_id)
@@ -447,7 +480,7 @@ async def _continue(talk: Talk, text: str, session_id: str, member: str, *, veri
         return "Got it. Next step, or say that's all."
     if talk.step == "confirm":
         close(session_id)
-        if not _YES.match(text or ""):
+        if not _affirmed(text):
             return "OK, I haven't saved it."
         try:
             r = await rs.create_for(member, d["subject"], DEFAULT_NAMES[d["anchor"]], d["anchor"], days=d["days"],
@@ -492,6 +525,8 @@ async def _apply_change(d: dict, member: str) -> str:
 
 # -- a carer's spoken tick ----------------------------------------------------------------------------------------------------------
 async def _named_member(name: str) -> list[str]:
+    if (name or "").strip().lower() in PRONOUNS:
+        return []                                         # a pronoun is never a name, whatever a pattern captured
     async with rs._db() as db:
         rows = await rs._rows(db, "SELECT id, name FROM users")
     n = name.lower()
@@ -502,17 +537,6 @@ async def _display(uid: str) -> str:
     async with rs._db() as db:
         rows = await rs._rows(db, "SELECT name FROM users WHERE id = ?", (uid,))
     return (str(rows[0][0] or "").strip() if rows else "") or "them"
-
-
-#: a step said with one of these around it is EXCLUDED, never chosen ("everything except his walk", "not feed the cat")
-_NEGATED = re.compile(r"\b(?:not|no|never|except|excepting|but|without|apart|besides|other than|instead of)\b|n(?:'|’)?t\b",
-                      re.IGNORECASE)
-
-
-def _negated(said: str, line_text: str) -> bool:
-    """Is there a negation or exclusion in ``said`` OUTSIDE the line's own words? (A step named "no phone at dinner" is still
-    that step; "not feed the cat" is not "feed the cat".)"""
-    return bool(_NEGATED.search(said.lower().replace(line_text.lower(), " ")))
 
 
 def _matches(obj: str, lines: list) -> list:
@@ -552,7 +576,7 @@ async def carer_answer(text: str, actor: str, *, verified: bool, session_id: str
         if pending.step == "carer_who":
             names = {u: (await _display(u)).lower() for u in d["whom"]}
             said = _clean(text).lower()
-            picked = [u for u, n in names.items() if n and (n == said or n in said.split())]
+            picked = [u for u, n in names.items() if n and _pickable(said, n)]
             if len(picked) != 1 or picked[0] not in await rs.cared_for_by(actor):
                 return None
             return await _carer_tick(actor, picked[0], d["obj"], verified=True, session_id=session_id)

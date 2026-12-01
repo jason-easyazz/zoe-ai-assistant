@@ -409,3 +409,45 @@ def test_a_fragment_probe_on_someone_elses_private_routine_reveals_nothing(on, c
     assert say("tick stretch for Sam", member=RILEY) == "I couldn't find that one."   # two of them: never a list
     assert on.q("SELECT COUNT(*) FROM routine_day_steps WHERE state = 'done'")[0][0] == 1
     assert say("tick stre for Sam") == "Which one: stretch or stretch?"     # the carer sees: the helpful reply stays
+
+
+def test_every_pending_choice_refuses_a_negated_or_excluded_option(on, carers):
+    """Review thread on f60f4958, fixed as a class: every choice goes through ONE helper (``_pickable`` / ``_affirmed``), and an
+    answer that negates or excludes an option never picks it; Zoe asks again or leaves it. One case per choice kind. Control
+    run: with ``_pickable`` ignoring ``_negated``, "not Sam" ticks Sam's walk and "Riley, no, not Riley" sets the routine up for
+    Riley. (The yes words must be the WHOLE answer, so "yes, don't" was never a yes; ``_affirmed``'s negation check keeps it so
+    if a yes word is ever added that a negation could ride along with. No control can bite on it today, and none is claimed.)"""
+    # who for (a carer's choice)
+    run(rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=[("walk", "check")]))
+    run(rs.grant_carer(ALEX, RILEY, ALEX))
+    assert say("they've done the walk") == "Who for: Riley or Sam?"
+    assert say("not Sam") is None
+    assert on.q("SELECT COUNT(*) FROM routine_day_steps WHERE state = 'done'")[0][0] == 0
+    # which one (a carer's choice): covered with its own test, "not feed the cat"
+    # who it is for, the part of the day, the days, the kind, and the yes (the guided creation)
+    assert say("set up a new routine").startswith("Who is it for")
+    assert say("Riley, no, not Riley").startswith("Sorry, who is it for")
+    assert say("Riley").startswith("Which part of the day")
+    assert say("not bedtime").startswith("Which part of the day")
+    assert say("bedtime").startswith("Which days")
+    assert say("not weekends").startswith("Which days")
+    assert say("every day") == "What's the first step?"
+    say("read a book")
+    assert say("not medicine").startswith("Is that a tick")
+    say("a tick")
+    say("that's all")
+    assert say("yes, don't") == "OK, I haven't saved it."
+    assert _count(on) == 2                                               # the two made above: "yes, don't" saved nothing
+
+
+def test_a_pronoun_is_never_a_name(on, carers):
+    """Review thread on f60f4958, fixed as a class: "he has done his walk" / "she has done her walk" are the pronoun form (the
+    one person ALEX cares for), never a member called "he" or "she". Control run: with ``_CARER``'s named form first again and
+    ``_PERSON`` taking any word, "he has done his walk" ticks nothing."""
+    assert rd.carer_shape("he has done his walk")[0] == "pronoun"
+    assert rd.carer_shape("tick walk for him") is None
+    assert say("he has done his walk") == "Ticked walk for Sam."
+    on.conn.execute("UPDATE routine_day_steps SET state = 'pending', actor_user_id = NULL WHERE text = 'walk'")
+    on.conn.commit()
+    assert say("she has done her walk") == "Ticked walk for Sam."
+    assert run(rd._named_member("she")) == []
