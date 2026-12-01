@@ -1139,3 +1139,55 @@ async def test_a_registration_failure_after_the_due_schedules_commit_leaves_the_
     assert len(world.jobs) == 1 and len(world.db.unfired(rid)) == 1
     await world.due()
     assert world.delivered == [("user-a", "check the oven")]
+
+
+# ── the scan's recovery pass re-arms ONLY a live reminder's own committed row ───────────────────────────────────────────────
+def _orphan_row(world, row_id, item_id, send_at, user="user-a"):
+    world.db.conn.execute(
+        "INSERT INTO proactive_scheduled (id, user_id, message, trigger_type, send_at, apscheduler_job_id, fired, item_id) "
+        "VALUES (?, ?, 'x', 'reminder', ?, ?, 0, ?)", [row_id, user, send_at, f"reminder-{row_id}", item_id])
+    world.db.conn.commit()
+
+
+def _live_bare_reminder(world, rid="rem-bare", owner="user-a"):
+    world.db.conn.execute("INSERT INTO reminders (id, user_id, title, is_active, acknowledged, deleted) "
+                          "VALUES (?, ?, 'check the oven', 1, 0, 0)", [rid, owner])
+    world.db.conn.commit()
+
+
+def _iso(hours):
+    return (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.asyncio
+async def test_the_recovery_pass_rearms_a_reminders_row_but_never_a_non_reminders_deferral(world):
+    for n, item in enumerate(("issue-42", "board", "morning_checkin_manual")):          # quiet-hours deferrals of non-reminders
+        _orphan_row(world, f"nr-{n}", item, _iso(5))
+    _live_bare_reminder(world)
+    _orphan_row(world, "rm-1", "rem-bare", _iso(5))
+    _orphan_row(world, "col-1", "rem-bare", _iso(5), user="user-b")                       # an id that collides, under ANOTHER owner
+    await _scan(world)
+    assert set(world.jobs) == {"reminder-rm-1"}                                           # only the live reminder's own row
+
+
+@pytest.mark.asyncio
+async def test_a_reminders_row_whose_send_at_has_passed_is_armed_once_and_not_again(world):
+    _live_bare_reminder(world)
+    _orphan_row(world, "late-1", "rem-bare", _iso(-3))                                    # unfired, no job, send_at already passed
+    await _scan(world)
+    assert set(world.jobs) == {"reminder-late-1"}                                         # armed (it fires at once), not skipped
+    await world.due()
+    assert world.delivered == [("user-a", "x")] and len(world.deliveries) == 1            # delivered once, late
+    before = world.registrations
+    await _scan(world)                                                                    # the next pass: the row is fired
+    assert world.registrations == before and world.jobs == {}
+
+
+@pytest.mark.asyncio
+async def test_a_reminders_row_mid_delivery_is_not_armed_a_second_time(world):
+    _live_bare_reminder(world)
+    _orphan_row(world, "busy-1", "rem-bare", _iso(-1))
+    world.db.conn.execute("UPDATE proactive_scheduled SET claimed_at = ? WHERE id = 'busy-1'", [_iso(0)])    # claimed just now
+    world.db.conn.commit()
+    await _scan(world)
+    assert world.jobs == {}

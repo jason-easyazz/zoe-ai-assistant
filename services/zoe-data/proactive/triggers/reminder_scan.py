@@ -284,7 +284,7 @@ async def _serialised(db, rid: str):
                 pending.failed = True
 
 
-async def _rearm_missing_jobs(db, rid: str) -> None:
+async def _rearm_missing_jobs(db, rid: str, *, owner: str | None = None) -> None:
     """Best-effort heal: every UNFIRED, unclaimed (or stuck-claimed) scheduled row of this reminder whose scheduler job is missing
     gets its job back (``engine._ensure_reminder_job``, the startup reconcile's own step). Without this a crash between the commit
     and the job registration left a row that every later scan skipped for existing: the reminder was lost. A row whose job exists is
@@ -299,8 +299,9 @@ async def _rearm_missing_jobs(db, rid: str) -> None:
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=_STUCK_CLAIM_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
         async with db.execute(
             "SELECT id, user_id, message, item_id, send_at, apscheduler_job_id, fired, attempts FROM proactive_scheduled "
-            "WHERE item_id = ? AND fired = 0 AND (claimed_at IS NULL OR claimed_at < ?)",
-            (rid, cutoff),
+            "WHERE item_id = ? AND fired = 0 AND (claimed_at IS NULL OR claimed_at < ?)"
+            + (" AND user_id = ?" if owner else ""),            # ``owner``: only the rows of that member (an id that collides under another owner is not ours)
+            (rid, cutoff) + ((owner,) if owner else ()),
         ) as cur:
             rows = await cur.fetchall()
         for r in rows:
@@ -592,18 +593,27 @@ class ReminderScanTrigger(ProactiveTrigger):
             except Exception as exc:
                 log.warning("reminder_scan: failed to schedule %s: %s", row["id"], exc)
 
-        # A committed row whose job never registered (the registration failed after the commit) is re-armed for a reminder that is
-        # NOT in the list above too: a future SNOOZE is skipped by that query until it ends, and its row would otherwise wait for the
-        # next restart's reconcile. ``_rearm_missing_jobs`` is best-effort and leaves a row whose job exists alone.
+        # A committed row whose job never registered (the registration failed after the commit) is re-armed for a reminder that is NOT
+        # in the list above too: a future SNOOZE is skipped by that query until it ends, and a snoozed reminder with no due date or time
+        # is skipped for good, so its row would otherwise wait for the next restart's reconcile. ONLY rows of a live reminder of the
+        # SAME owner: the table also holds the quiet-hours deferrals of non-reminders (issue ids, "board", digest ids), which are not
+        # this pass's to re-arm. Same claim condition as the startup reconcile (unclaimed, or the claim is stuck), so a row that is
+        # mid-delivery or fired is never armed a second time. A row whose send_at has PASSED is armed too (``_ensure_reminder_job``
+        # with ``catch_up=False`` runs a past ``send_at`` at once): it fires late, once, instead of never. One bounded query: the join is
+        # the reminders primary key, the filter rides ``idx_proactive_scheduled_user (user_id, fired)``, and unfired rows are few.
         try:
+            from proactive.triggers.reminders import _STUCK_CLAIM_SECONDS
+            stuck = (now_utc - timedelta(seconds=_STUCK_CLAIM_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
             seen = {row["id"] for row in reminders}
             async with db.execute(
-                "SELECT DISTINCT item_id FROM proactive_scheduled WHERE fired = 0 AND item_id != '' AND send_at > ?", (now_iso,),
+                "SELECT DISTINCT ps.item_id AS item_id, ps.user_id AS user_id FROM proactive_scheduled ps JOIN reminders r ON r.id = ps.item_id "
+                "AND r.user_id = ps.user_id WHERE ps.fired = 0 AND ps.item_id != '' AND (ps.claimed_at IS NULL OR ps.claimed_at < ?) "
+                "AND r.is_active = 1 AND r.acknowledged = 0 AND r.deleted = 0 LIMIT 50", (stuck,),
             ) as cur:
-                waiting = [r["item_id"] for r in await cur.fetchall()]
-            for item in waiting:
+                waiting = [(r["item_id"], r["user_id"]) for r in await cur.fetchall()]
+            for item, owner in waiting:
                 if item not in seen:
-                    await _rearm_missing_jobs(db, item)
+                    await _rearm_missing_jobs(db, item, owner=owner)
         except Exception as exc:  # noqa: BLE001
             log.debug("reminder_scan: waiting-row re-arm skipped (%s)", type(exc).__name__)
 
