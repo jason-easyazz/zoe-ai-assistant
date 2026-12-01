@@ -653,7 +653,7 @@ async def snooze_reminder_record(db, actor: Mapping[str, object], reminder_id: s
         raise HTTPException(status_code=503, detail="Couldn't snooze that reminder; it is unchanged.") from exc
     reminder = await _reread(db, reminder_id)
     if report.get("scheduling_pending") and isinstance(reminder, dict):
-        # COMMITTED, only the job is late (its registration failed after the commit; the row stays and the scan re-arms it): the
+        # COMMITTED, only the job is late (its registration failed after the commit; the row stays; the next scan re-arms a due reminder's, the startup reconcile any): the
         # snooze happened, so this is a success that says so, never the "unchanged" failure.
         reminder = {**reminder, "scheduling_pending": True}
     await broadcaster.broadcast("reminders", "reminder_snoozed", reminder, user_id=user_id)

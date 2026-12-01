@@ -508,7 +508,7 @@ async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: date
     it ALL back: the reminder is left exactly as it was and a job that was kept is still current. ``unlocked_row`` serves ONLY the
     test-only unlocked shim (a handle with no ``transaction``: nothing to re-read; its ``write`` is committed at once).
     ``report``: a dict that gets ``scheduling_pending = True`` when the schedule COMMITTED but its job did not register (the row stays
-    unfired and the scan re-arms it): the caller's change happened, only the job is late.
+    unfired; the next scan re-arms a due reminder's, the startup reconcile any): the caller's change happened, only the job is late.
     Returns the reminder id when scheduled, else None."""
     from proactive.triggers import reminders as _rem
     from proactive.triggers.reminders import NOT_SCHEDULED, replace_unfired_rows, schedule_reminder  # deferred
@@ -554,61 +554,6 @@ async def schedule_snoozed_reminder(db, reminder_id: str, user_id: str, *, write
                                  unlocked_row=unlocked_row)
 
 
-# The recovery pass pages through the unfired reminder-backed rows by KEY (``ps.id``), a page at a time, and carries its place across
-# passes in memory (wrapping to the start once the table is exhausted), so no row can starve behind a prefix of healthy ones.
-_REARM_PAGE = 50          # rows per query
-_REARM_BUDGET = 200       # rows examined per pass: at most 4 page queries + 200 ``job_exists`` lookups, however large the table
-_REARM_AFTER = ""         # the last key examined; "" = start from the beginning
-
-
-async def _rearm_waiting_rows(db, now_utc: datetime, seen: set) -> None:
-    """A committed row whose job never registered (the registration failed after the commit) is re-armed for a reminder that the main
-    scan query does not list: a future SNOOZE is skipped by it until it ends, and a snoozed reminder with no due date or time is skipped
-    for good, so its row would otherwise wait for the next restart's reconcile. ONLY rows of a live reminder of the SAME owner: the
-    table also holds the quiet-hours deferrals of non-reminders (issue ids, "board", digest ids), which are not this pass's to re-arm.
-    Same claim condition as the startup reconcile (unclaimed, or the claim is stuck), so a row mid-delivery or fired is never armed a
-    second time. A row whose send_at has PASSED is armed too (``_ensure_reminder_job`` with ``catch_up=False`` runs a past ``send_at``
-    at once): it fires late, once, instead of never.
-
-    EVERY such row is checked, never just a prefix: keyset pages (``ps.id > last ORDER BY ps.id``), a per-pass budget of
-    ``_REARM_BUDGET`` rows, and a cursor kept across passes that wraps to the start when the table is exhausted. A table at or under the
-    budget (any real household: a few dozen unfired reminders) is covered whole in ONE pass; a bigger one in ``ceil(rows / budget)``
-    passes. Worst case per pass: ``_REARM_BUDGET / _REARM_PAGE`` indexed queries (the join is the reminders primary key, the filter
-    rides ``idx_proactive_scheduled_user``) and ``_REARM_BUDGET`` ``job_exists`` lookups, each off the event loop (``run_blocking``).
-    Never raises."""
-    global _REARM_AFTER
-    try:
-        from proactive.scheduler import job_exists, run_blocking
-        from proactive.triggers.reminders import _STUCK_CLAIM_SECONDS
-
-        stuck = (now_utc - timedelta(seconds=_STUCK_CLAIM_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
-        after, examined, exhausted, armed = _REARM_AFTER, 0, False, set()
-        while examined < _REARM_BUDGET:
-            async with db.execute(
-                "SELECT ps.id AS id, ps.item_id AS item_id, ps.user_id AS user_id, ps.apscheduler_job_id AS job_id "
-                "FROM proactive_scheduled ps JOIN reminders r ON r.id = ps.item_id AND r.user_id = ps.user_id "
-                "WHERE ps.fired = 0 AND ps.item_id != '' AND (ps.claimed_at IS NULL OR ps.claimed_at < ?) "
-                "AND r.is_active = 1 AND r.acknowledged = 0 AND r.deleted = 0 AND ps.id > ? ORDER BY ps.id LIMIT ?",
-                (stuck, after, _REARM_PAGE),
-            ) as cur:
-                page = await cur.fetchall()
-            for r in page:
-                examined += 1
-                after = r["id"]
-                key = (r["item_id"], r["user_id"])
-                if r["item_id"] in seen or key in armed:
-                    continue
-                if not await run_blocking(job_exists, r["job_id"] or f"reminder-{r['id']}"):
-                    armed.add(key)
-                    await _rearm_missing_jobs(db, r["item_id"], r["user_id"])
-            if len(page) < _REARM_PAGE:
-                exhausted = True
-                break
-        _REARM_AFTER = "" if exhausted else after
-    except Exception as exc:  # noqa: BLE001
-        log.debug("reminder_scan: waiting-row re-arm skipped (%s)", type(exc).__name__)
-
-
 class ReminderScanTrigger(ProactiveTrigger):
     """
     Tier 2 trigger that scans the reminders table and auto-schedules
@@ -648,8 +593,6 @@ class ReminderScanTrigger(ProactiveTrigger):
                     scheduled_count += 1
             except Exception as exc:
                 log.warning("reminder_scan: failed to schedule %s: %s", row["id"], exc)
-
-        await _rearm_waiting_rows(db, now_utc, {row["id"] for row in reminders})
 
         if scheduled_count:
             log.info("reminder_scan: scheduled %d reminder(s) this cycle", scheduled_count)

@@ -377,7 +377,7 @@ async def _register_job_for(row_id: str, job_id: str, send_at: datetime, user_id
 
     ``post_commit`` (the deferred registration of a locked reminder schedule): the row is committed and is the reminder's only
     scheduled row, so a failure must NEVER delete it (that would lose the reminder, the earlier row and job having been replaced in
-    the same transaction): it stays unfired, the failure is logged (ids only), and the scan re-arms it (``_rearm_missing_jobs``;
+    the same transaction): it stays unfired, the failure is logged (ids only), and the next scan re-arms a due reminder's (``_rearm_missing_jobs``;
     startup reconcile as well). Returns False then; does not raise.
 
     Every other caller (an insert then a register outside any lock: the brain's and the proactive route's one-shots, the quiet-hours
