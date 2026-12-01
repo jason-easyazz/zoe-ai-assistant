@@ -1,0 +1,93 @@
+{
+ "_doc": "Pinned artefacts of ZOE_ROUTER_POLICY=agree. Verify with scripts/maintenance/verify_router_manifest.py [--gguf PATH]. Runbook: docs/knowledge/router-promotion-2026-12.md. GGUFs are never committed.",
+ "format": "zoe-router-manifest/1",
+ "gguf": {
+  "bytes": 291557728,
+  "file": "functiongemma-270m-zoe-functok-gen3r5-Q8_0.gguf",
+  "recipe": "llama.cpp b9733 (f449e0553) convert_hf_to_gguf.py --outtype q8_0 on the merged dir with the base functiongemma-270m-it tokenizer files (tokenizer.model etc.; vocab identical) beside it; GGUF metadata equals r2's except general.name",
+  "sha256": "9b73c1cb60d85f366b7d9dc45da269fac04446049675fcb145650edcb8c057b3",
+  "source": "labs/functiongemma-finetune/runs/gen3/r5/merged (FunctionGemma-270M functok, gen3 round 5)"
+ },
+ "head_files": [
+  {
+   "bytes": 385668,
+   "file": "router_head_agree.npz",
+   "sha256": "ae4b205c6d4e3fe1e285b804330f7ec194f2c4e9320ca9301d2e2546b57799a9"
+  },
+  {
+   "bytes": 1985,
+   "file": "router_head_agree.json",
+   "sha256": "aa31c1b2344b16486d569ede2e7c967c3528faae5a54c2a32d1d4d502f94e109"
+  },
+  {
+   "bytes": 1529933,
+   "file": "router_head_agree.joblib",
+   "sha256": "41e034782352c15e1ad0f1cdb2a7c00b7a2368001be9bfa7420fc5de73d1fdca"
+  }
+ ],
+ "head_source": "labs/setfit-router/artifacts_gen4 (gen4_h256) head_mlp.joblib + calibration.json, exported by scripts/maintenance/export_router_heads.py --heads agree --calibration",
+ "policy": "agree",
+ "rollback_gguf": {
+  "bytes": 291557728,
+  "file": "functiongemma-270m-zoe-functok-r2-Q8_0.gguf",
+  "sha256": "c0f3f20e0d412c9a27687c6294082f2e1be49c5240477f23c20f0c76d34fad68",
+  "source": "the r2 GGUF served on :11436 today"
+ },
+ "tool_map": {
+  "chat": 20,
+  "tool_area": {
+   "add_calendar_event": "calendar",
+   "add_reminder": "reminders",
+   "add_to_list": "lists",
+   "alarm": "alarms",
+   "create_note": "notes",
+   "get_time": "time",
+   "get_weather": "weather",
+   "home": "smart_home",
+   "journal": "journal",
+   "list_reminders": "reminders",
+   "list_remove": "lists",
+   "media": "music",
+   "memory_retire": "memory",
+   "note_search": "notes",
+   "people": "people",
+   "recall_memory": "memory",
+   "remember_emotional_moment": "memory",
+   "remember_fact": "memory",
+   "routine": "routines",
+   "send_message": "messages",
+   "set_timer": "timers",
+   "shopping_list_add": "lists",
+   "show_calendar": "calendar",
+   "show_list": "lists",
+   "web_search": "lookups"
+  },
+  "tools": {
+   "add_calendar_event": 9,
+   "add_reminder": 8,
+   "add_to_list": 11,
+   "alarm": 21,
+   "create_note": 10,
+   "get_time": 0,
+   "get_weather": 3,
+   "home": 17,
+   "journal": 14,
+   "list_reminders": 4,
+   "list_remove": 12,
+   "media": 16,
+   "memory_retire": 22,
+   "note_search": 13,
+   "people": 15,
+   "recall_memory": 1,
+   "remember_emotional_moment": 19,
+   "remember_fact": 18,
+   "routine": 25,
+   "send_message": 24,
+   "set_timer": 7,
+   "shopping_list_add": 2,
+   "show_calendar": 5,
+   "show_list": 6,
+   "web_search": 23
+  }
+ }
+}

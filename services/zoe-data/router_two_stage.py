@@ -40,6 +40,20 @@ Env (defaults = the proven config):
   ZOE_ROUTER_HEAD_MLP_PATH        services/zoe-data/models/router_head_mlp.joblib
                                   (numpy backend reads the .npz/.json beside it)
   ZOE_ROUTER_HEADS_BACKEND        numpy (default) | joblib (one-release fallback)
+  ZOE_ROUTER_POLICY               legacy (default) | agree. `legacy` is everything
+                                  above, unchanged. `agree` = the 2026-12 promotion
+                                  (docs/knowledge/router-promotion-2026-12.md):
+                                  the 17-area calibrated head
+                                  models/router_head_agree.{npz,json}, a 0.4
+                                  confidence gate, a per-area floor SHORTCUT, and
+                                  stage 2 over 25 tools + chat with a MANDATORY
+                                  routing token; it acts only when stage 2's
+                                  unrestricted choice agrees with stage 1's area.
+                                  Needs the gen3-r5 GGUF on the sidecar (indices
+                                  0-20 identical to r2, so `legacy` stays safe on
+                                  it). Unknown value → WARNING + legacy. The
+                                  legacy-only knobs (GATE, HEAD_MIN_CONF,
+                                  HEAD_MLP_PATH) do not apply to `agree`.
 """
 from __future__ import annotations
 
@@ -313,6 +327,230 @@ def sidecar_healthy(timeout: float = 2.0) -> bool:
         return False
 
 
+# ── ZOE_ROUTER_POLICY=agree (2026-12 promotion) ─────────────────────────────
+POLICY_DEFAULT = "legacy"
+POLICIES = ("legacy", "agree")
+
+
+def policy() -> str:
+    """ZOE_ROUTER_POLICY through the flag registry (typed_env.flag): call-time,
+    case-insensitive; an unknown value logs one typed_env warning and runs
+    `legacy`, so a typo can never switch the new rule on."""
+    try:
+        import typed_env
+
+        val = typed_env.flag("ZOE_ROUTER_POLICY")
+    except Exception as exc:  # registry/env trouble must never break routing
+        logger.warning("ZOE_ROUTER_POLICY unreadable (%s) — using %r", exc, POLICY_DEFAULT)
+        return POLICY_DEFAULT
+    return val if val in POLICIES else POLICY_DEFAULT
+
+
+# Stage-2 routing tokens of the gen3-r5 checkpoint
+# (labs/functiongemma-finetune/data/tool_map_gen2.json): tool -> K of <unusedK>.
+# 0-19 and chat=20 are IDENTICAL to r2 (the legacy grammar's range(21)); the
+# five tools added in gen2 take 21-25.
+AGREE_CHAT_INDEX = 20
+AGREE_TOOL_INDEX: dict[str, int] = {
+    "get_time": 0, "recall_memory": 1, "shopping_list_add": 2, "get_weather": 3,
+    "list_reminders": 4, "show_calendar": 5, "show_list": 6, "set_timer": 7,
+    "add_reminder": 8, "add_calendar_event": 9, "create_note": 10,
+    "add_to_list": 11, "list_remove": 12, "note_search": 13, "journal": 14,
+    "people": 15, "media": 16, "home": 17, "remember_fact": 18,
+    "remember_emotional_moment": 19,
+    "alarm": 21, "memory_retire": 22, "web_search": 23, "send_message": 24,
+    "routine": 25,
+}
+# Tool -> stage-1 area (labs/functiongemma-finetune/data/tool_areas_gen2.json).
+# For the 20 legacy tools this equals TOOL_DOMAIN (pinned in tests), so every
+# area a decision can ACT in is a domain the callers already know.
+AGREE_TOOL_AREA: dict[str, str] = {
+    **TOOL_DOMAIN,
+    "alarm": "alarms", "memory_retire": "memory", "web_search": "lookups",
+    "send_message": "messages", "routine": "routines",
+}
+AGREE_AREA_TOOLS: dict[str, list[str]] = {}
+for _t in sorted(AGREE_TOOL_INDEX, key=AGREE_TOOL_INDEX.get):
+    AGREE_AREA_TOOLS.setdefault(AGREE_TOOL_AREA[_t], []).append(_t)
+del _t
+# Tools stage 2 can now NAME but the two-stage route cannot EXECUTE: the route
+# dispatches by area through expert_dispatch, which has no plan for alarms /
+# lookups / messages / routines, and its memory plan is recall/store, not a
+# retire (a forget command there runs forget-LAST, the wrong row). Choosing one
+# hands the turn back to the brain (reason no_executor) — never a silent no-op,
+# never a confident "no tool". Wire one here only together with its executor.
+AGREE_NO_EXECUTOR: dict[str, str] = {
+    "alarm": "no alarms plan in expert_dispatch",
+    "memory_retire": "memory plan stores/recalls; it never retires a named fact",
+    "web_search": "no lookups plan in expert_dispatch (brain web tool is flag-gated)",
+    "send_message": "no messages plan in expert_dispatch; no brain send tool yet",
+    "routine": "no routines plan in expert_dispatch; no brain routine tool yet",
+}
+# Stage-1 confidence gate of the chosen rule ("P6, top-1, shortcut, c>=0.4",
+# labs/functiongemma-finetune/e2e_sweep2.py World.evaluate). Calibrated
+# probability, NOT comparable with the legacy 0.5/0.70 raw-probability gates.
+AGREE_MIN_CONF = 0.4
+
+_AGREE = None
+_AGREE_FAILED = False
+
+
+def _agree_head_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "models", "router_head_agree.joblib")
+
+
+def _ensure_agree():
+    """Lazy-load (head, calibration) for `agree`; a failure disables it for
+    good (decide() then returns None → the caller's fallback, as on main)."""
+    global _AGREE, _AGREE_FAILED
+    if _AGREE is not None or _AGREE_FAILED:
+        return _AGREE
+    with _LOCK:
+        if _AGREE is not None or _AGREE_FAILED:
+            return _AGREE
+        try:
+            import router_heads_numpy
+
+            path = _agree_head_path()
+            head = router_heads_numpy.load_head(path)
+            with open(router_heads_numpy.sidecar_paths(path)[1], encoding="utf-8") as fh:
+                cal = json.load(fh)["calibration"]
+            classes = [str(c) for c in head.classes_]
+            if [str(c) for c in cal["classes"]] != classes or "chat" not in classes:
+                raise ValueError("calibration classes != head classes_")
+            unknown = sorted(set(AGREE_AREA_TOOLS) - set(classes))
+            if unknown:
+                raise ValueError(f"tool areas missing from the head: {unknown}")
+            cal = {"classes": classes, "temperature": float(cal["temperature"]),
+                   "floors": {str(k): float(v) for k, v in cal["floors"].items()},
+                   "margin": float(cal["margin"])}
+            _AGREE = (head, cal)
+            logger.info("two_stage agree head loaded %s (%d areas, T=%.3g, backend=%s)",
+                        path, len(classes), cal["temperature"],
+                        router_heads_numpy.backend())
+        except Exception as exc:
+            _AGREE_FAILED = True
+            logger.warning("two_stage agree head load failed (agree disabled, "
+                           "non-fatal): %s", exc)
+    return _AGREE
+
+
+def agree_proba(head, cal: dict, vec):
+    """Calibrated stage-1 probabilities in cal["classes"] order — the exact
+    computation of e2e_sweep2.stage1_probs: softmax(log(clip(p, 1e-12, 1)) / T)."""
+    import numpy as np
+
+    p = head.predict_proba(np.asarray(vec, dtype=np.float32).reshape(1, -1))[0]
+    z = np.log(np.clip(np.asarray(p, dtype=np.float64), 1e-12, 1)) / cal["temperature"]
+    z -= z.max()
+    P = np.exp(z)
+    return P / P.sum()
+
+
+def build_agree_grammar(tools: list[str], chat: bool) -> str:
+    """GBNF for `agree`: one alternative PER TOOL whose routing token is forced
+    together with its own name, so token and `call:name` cannot disagree and the
+    first sampled token is the routing token. Greedy decoding (temperature 0)
+    under this grammar is the argmax over exactly these routing tokens — the lab
+    rule's choice: `chat=True` + all 25 tools = the unrestricted choice;
+    `chat=False` + one area's tools = the shortcut's restricted choice.
+    """
+    tools = sorted(tools, key=AGREE_TOOL_INDEX.__getitem__)
+    alts = (["chat"] if chat else []) + [f"t{AGREE_TOOL_INDEX[t]}" for t in tools]
+    lines = [f"root ::= {' | '.join(alts)}"]
+    if chat:
+        lines.append(f'chat ::= "<unused{AGREE_CHAT_INDEX}>"')
+    for t in tools:
+        k = AGREE_TOOL_INDEX[t]
+        lines.append(f't{k} ::= "<unused{k}>" "<start_function_call>call:{t}" '
+                     '"{" inner "}" "<end_function_call>"')
+    # INVARIANT (same as build_grammar): inner stays brace-free — _CALL_RE's
+    # greedy `(.*)` depends on it. Change the two together.
+    lines.append("inner ::= [^{}]*")
+    return "\n".join(lines)
+
+
+_ROUTING_TOKEN_RE = re.compile(r"<unused(\d+)>")
+
+
+def _decide_agree(text: str, vec) -> Optional[dict]:
+    """`decide()` under ZOE_ROUTER_POLICY=agree. Same contract: never raises;
+    None = infrastructure failure; tool None + domain chat = the brain answers.
+    Every no-tool outcome carries path "handback" and a reason:
+      chat_top / below_gate (gated: stage 1 said chat / under the 0.4 gate)
+      s2_chat     stage 2's unrestricted choice was the chat token
+      disagree    stage 2 chose a tool outside stage 1's top non-chat area
+      no_executor the chosen tool has no executor on this route (AGREE_NO_EXECUTOR)
+      malformed / token_mismatch  output not one legal call / token != name
+    `candidate_tool` names what stage 2 chose on a disagree / no_executor.
+    """
+    try:
+        import numpy as np
+
+        loaded = _ensure_agree()
+        if loaded is None:
+            return None
+        head, cal = loaded
+        t0 = time.perf_counter()
+        classes = cal["classes"]
+        P = agree_proba(head, cal, vec)
+        order = np.argsort(-P)                       # == e2e_sweep2 World.stage1
+        top, conf = classes[order[0]], float(P[order[0]])
+        margin = conf - float(P[order[1]])
+        nc_top = next(classes[i] for i in order if classes[i] != "chat")
+        base = {"policy": "agree", "shortlist": [nc_top], "head_top": top,
+                "head_conf": round(conf, 4), "head_margin": round(margin, 4)}
+
+        def done(**kw) -> dict:
+            return {**base, **kw, "ms": round((time.perf_counter() - t0) * 1000, 1)}
+
+        def handback(reason: str, gated: bool = False, **kw) -> dict:
+            return done(tool=None, domain="chat", args={}, gated=gated,
+                        reason=reason, path="handback", **kw)
+
+        if top == "chat":
+            return handback("chat_top", gated=True)
+        shortcut = (conf >= cal["floors"].get(top, 1.0) and margin >= cal["margin"])
+        if not shortcut and conf < AGREE_MIN_CONF:
+            return handback("below_gate", gated=True)
+        if shortcut:
+            legal, path = AGREE_AREA_TOOLS.get(top, []), "shortcut"
+            if not legal:
+                return handback("malformed")
+            if all(t in AGREE_NO_EXECUTOR for t in legal):
+                # the restricted choice can only be a tool the route cannot run:
+                # hand back without paying for the decode
+                return handback("no_executor", candidate_tool=legal[0])
+            grammar = build_agree_grammar(legal, chat=False)
+        else:
+            legal, path = list(AGREE_TOOL_INDEX), "agree"
+            grammar = build_agree_grammar(legal, chat=True)
+        raw = _post_sidecar(text, grammar)
+        name, args = parse_call(raw)
+        if name is None:
+            bare = (raw or "").strip()
+            if path == "agree" and bare in ("", f"<unused{AGREE_CHAT_INDEX}>"):
+                return handback("s2_chat")
+            return handback("malformed")
+        if name not in legal:
+            return handback("malformed")
+        toks = _ROUTING_TOKEN_RE.findall(raw or "")
+        if toks and int(toks[0]) != AGREE_TOOL_INDEX[name]:
+            return handback("token_mismatch")
+        if path == "agree" and AGREE_TOOL_AREA[name] != nc_top:
+            return handback("disagree", candidate_tool=name)
+        if name in AGREE_NO_EXECUTOR:
+            return handback("no_executor", candidate_tool=name)
+        return done(tool=name, domain=AGREE_TOOL_AREA[name],
+                    args={k: v for k, v in args.items() if k in TOOL_ARGS[name]},
+                    gated=False, path=path)
+    except Exception as exc:  # sidecar down/timeout/anything → brain fallback
+        logger.warning("two_stage decide (agree) failed (non-fatal, → fallback): %s",
+                       exc)
+        return None
+
+
 def head_verdict(vec) -> Optional[dict]:
     """Stage 1 ONLY (no sidecar call): the head's verdict on `vec`.
 
@@ -322,6 +560,13 @@ def head_verdict(vec) -> Optional[dict]:
     keyword lanes (fast_tiers.intent_gate) so the head is the authority over a
     keyword claim without paying the ~400 ms decode. None when the head is
     unavailable. NEVER raises.
+
+    Policy-independent on purpose: under ZOE_ROUTER_POLICY=agree this is still
+    the legacy 13-class head with its 0.5 gate + 0.70 floor. Those gates were
+    measured for keyword arbitration on THAT head; the agree head's calibrated
+    probabilities have no such measurement, and its four new areas (alarms,
+    lookups, messages, routines) are names no keyword lane knows. Keeping it
+    fixed also leaves the promotion's replay attributable to decide() alone.
     """
     try:
         import numpy as np
@@ -351,8 +596,11 @@ def decide(text: str, vec) -> Optional[dict]:
     plus "reason" (chat_top | below_gate | low_conf) on a gated decision.
     tool None + domain "chat" = confident no-tool (gate abstain or the
     decoder's chat escape). None = infrastructure failure → brain fallback.
-    NEVER raises.
+    NEVER raises. ZOE_ROUTER_POLICY=agree → `_decide_agree` (same contract,
+    additive fields); legacy (the default) is the body below, unchanged.
     """
+    if policy() == "agree":
+        return _decide_agree(text, vec)
     try:
         import numpy as np
 

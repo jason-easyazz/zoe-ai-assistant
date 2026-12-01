@@ -897,6 +897,7 @@ _ENTRIES = (
     _f('ZOE_ROUTER_MODE', 'str', 'shadow', doc='docs/knowledge/feature-audit-2026-09-25.md'),
     _f('ZOE_ROUTER_MODEL', 'str', 'BAAI/bge-small-en-v1.5', doc='docs/knowledge/restraint.md'),
     _f('ZOE_ROUTER_MODEL_DIR', 'str', '/home/zoe/models/functiongemma-router'),
+    _f('ZOE_ROUTER_POLICY', 'str', 'legacy', allowed=('legacy', 'agree'), doc='docs/knowledge/router-promotion-2026-12.md', note='legacy = the two-stage decision exactly as before (13-class head, 0.5 gate, 0.70 floor, 21-token grammar); agree = the gen4 17-area head + calibrated 0.4 gate + floor shortcut + stage-2 agreement over 25 tools, needs the gen3-r5 GGUF on the sidecar; unknown value = legacy + one warning'),
     _f('ZOE_ROUTER_RETRAIN_DELTA_REPEAT', 'int', 2),
     _f('ZOE_ROUTER_RETRAIN_DIR', 'str', '', doc='docs/architecture/struggle-detector.md'),
     _f('ZOE_ROUTER_RETRAIN_EPOCHS', 'float', 1.0),
