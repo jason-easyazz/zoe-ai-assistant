@@ -914,7 +914,8 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
     kernel's door (the device's "who may use it" setting) decide before anything leaves.
 
     The room table is read (``_rooms_of``, one database read) ONLY when it can decide something: several units and a named
-    room, or several units to ask about. One unit, a tap, or a bare command the speaker's room settles: no read."""
+    room, or several units to ask about. One unit (even with a room named: it is that unit unless a room word in its own name
+    says otherwise), a tap, or a bare command the speaker's room settles: no read."""
     action = getattr(intent, "action", "")
     entity_id = (getattr(intent, "entity_id", "") or "").strip()
     query = (getattr(intent, "query", "") or "").strip()
@@ -928,7 +929,7 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
         return _result(NO_CLIMATE, card(NO_CLIMATE), action)
     rooms: dict[str, str] = {}
     words = _climate_words(query)
-    if not entity_id and words:
+    if not entity_id and words and len(units) > 1:      # one unit: that unit (unless its NAME says another room); no read
         rooms = await _rooms_of({str(d.get("entity_id")) for d in units})
     if entity_id:
         targets, ambiguous = [d for d in units if d.get("entity_id") == entity_id], False
@@ -1027,16 +1028,32 @@ def _listing(climate: bool):
 
 
 def _wants_climate(intent: Any) -> bool:
-    """Is this a CLIMATE command, so the device listing must read the climate units? A climate setting; an on / off that names
-    the air con, the heating, the cooling or a heat pump; a tap or a follow-up on a ``climate.*`` id. Nothing else (a light,
-    a switch, a scene, media, the overview): those make exactly the bridge requests they always made."""
-    action = getattr(intent, "action", "")
-    if action in CLIMATE_SETTINGS:
+    """Is this a CLIMATE-ONLY command, so the device listing reads the climate units from the start? A climate setting
+    (temperature, mode, fan, preset, swing) or a tap / follow-up on a ``climate.*`` id: nothing else can be meant. An on / off
+    is NOT decided here from its words (a plug can be NAMED "Heating Pad"): see ``_climate_on_off``."""
+    if getattr(intent, "action", "") in CLIMATE_SETTINGS:
         return True
     ids = [str(getattr(intent, "entity_id", "") or ""), *(str(i) for i in (getattr(intent, "entity_ids", ()) or ()))]
-    if any(i.startswith("climate.") for i in ids):
-        return True
-    return action in ("turn_on", "turn_off") and bool(_CLIMATE_WORDS & set(_tokens(getattr(intent, "query", "") or "")))
+    return any(i.startswith("climate.") for i in ids)
+
+
+def _climate_on_off(intent: Any, devices: list[dict[str, Any]]) -> bool:
+    """An on / off that may mean a climate unit, decided AFTER main's own listing: its words carry a climate noun (the air con,
+    the heating, the cooling, a heat pump) AND no ordinary device is named by them (``_named_outside_the_class``: every word
+    said is a whole word of that device's name, and a word beyond the climate nouns was said). "Turn on the heating pad" names
+    the pad: main's requests exactly, no climate read. "Turn on the heating" / "the bedroom air con": one climate read."""
+    if getattr(intent, "action", "") not in ("turn_on", "turn_off") or getattr(intent, "entity_id", "") \
+            or getattr(intent, "entity_ids", ()):
+        return False
+    query = getattr(intent, "query", "") or ""
+    return bool(_CLIMATE_WORDS & set(_tokens(query))) and not _named_outside_the_class(devices, query)
+
+
+async def _climate_devices() -> list[dict[str, Any]]:
+    """The climate units alone (one bridge read): for an on / off that ``_climate_on_off`` says may mean one."""
+    data = await _ha_get("/entities?domain=climate")
+    rows = (data or {}).get("entities", []) if isinstance(data, dict) else []
+    return [_device_from_climate(row) for row in rows if isinstance(row, dict)]
 
 
 async def resolve_smart_home(
@@ -1091,6 +1108,10 @@ async def resolve_smart_home(
         if unverified:
             return _not_a_device_command()
         return _result("I couldn't reach the home hub.", _offline_card(), action)
+    if not wants_climate and _climate_on_off(intent, devices):
+        seen = {d.get("entity_id") for d in devices}
+        devices = devices + [d for d in await _climate_devices() if d.get("entity_id") not in seen]
+        wants_climate = True
     # "set the temperature to 24" names no device: Zoe's only in a house that has a climate device to set.
     climate_guess = unverified and action in CLIMATE_SETTINGS
     if climate_guess and not any(d.get("domain") == "climate" for d in devices):

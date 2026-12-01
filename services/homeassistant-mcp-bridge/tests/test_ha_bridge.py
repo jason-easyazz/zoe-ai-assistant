@@ -1,3 +1,4 @@
+import asyncio
 import importlib.util
 from pathlib import Path
 
@@ -327,6 +328,9 @@ def _control(bridge_module, monkeypatch, body, unit=_UNIT):
 
     async def fake_make_request(method, endpoint, data=None):
         assert (method, endpoint) == ("GET", f"states/{body['entity_id']}")
+        if unit == "slow":
+            await asyncio.sleep(1.0)
+            return _UNIT
         if isinstance(unit, Exception):
             raise unit
         return unit
@@ -372,12 +376,35 @@ def test_climate_setting_without_its_field_is_refused_and_nothing_is_sent(bridge
     assert calls == []
 
 
-@pytest.mark.parametrize("data", [{"temperature": 17.5}, {"temperature": 30.5}, {"temperature": "24"}, {"temperature": True},
-                                  {"target_temp_low": 20, "target_temp_high": 31}, {}])
+@pytest.mark.parametrize("data", [{"temperature": 17.5}, {"temperature": 30.5}, {"target_temp_low": 20, "target_temp_high": 31}])
 def test_temperature_outside_the_units_own_range_is_refused_and_nothing_is_sent(bridge_module, monkeypatch, data):
     resp, calls = _control(bridge_module, monkeypatch, {"entity_id": "climate.demo", "action": "set_temperature", "data": data})
-    assert resp.status_code == 400
+    assert resp.status_code == 400 and "outside this unit's range" in resp.json()["detail"]
     assert calls == []
+
+
+@pytest.mark.parametrize("unit", [HTTPException(status_code=503, detail="down"), RuntimeError("boom"), "slow",
+                                  {"state": "cool", "attributes": {}}, None])
+@pytest.mark.parametrize("data", [{"temperature": 24}, {"temperature": 99}])
+def test_the_pre_check_is_fail_open_a_setting_goes_out_as_on_main_when_the_unit_says_nothing(bridge_module, monkeypatch, unit, data):
+    """A state read that fails, raises, is slower than ``CLIMATE_STATE_READ_S`` (here shortened), or reports no limits: the
+    set_temperature call is made with main's payload exactly and Home Assistant decides. Control run: ``fail_closed`` (the
+    read's failure refusing, as before) fails the raise, slow and no-limits rows."""
+    monkeypatch.setattr(bridge_module, "CLIMATE_STATE_READ_S", 0.05)
+    resp, calls = _control(bridge_module, monkeypatch,
+                           {"entity_id": "climate.demo", "action": "set_temperature", "data": data}, unit=unit)
+    assert resp.status_code == 200, resp.text
+    assert calls == [("climate", "set_temperature", "climate.demo", {"entity_id": "climate.demo", **data})]
+
+
+@pytest.mark.parametrize(("action", "field", "value"), [("set_hvac_mode", "hvac_mode", "heat"), ("set_fan_mode", "fan_mode", "low"),
+                                                        ("set_swing_mode", "swing_mode", "on"), ("set_preset_mode", "preset_mode", "eco")])
+def test_the_new_settings_are_fail_open_the_same_way(bridge_module, monkeypatch, action, field, value):
+    monkeypatch.setattr(bridge_module, "CLIMATE_STATE_READ_S", 0.05)
+    for unit in (RuntimeError("boom"), "slow", {"state": "cool", "attributes": {}}):
+        resp, calls = _control(bridge_module, monkeypatch, {"entity_id": "climate.demo", "action": action, "data": {field: value}},
+                               unit=unit)
+        assert resp.status_code == 200 and calls == [("climate", action, "climate.demo", {"entity_id": "climate.demo", field: value})]
 
 
 @pytest.mark.parametrize("value", [18, 24, 30])
@@ -396,18 +423,3 @@ def test_a_mode_the_unit_does_not_list_is_refused_and_nothing_is_sent(bridge_mod
     assert resp.status_code == 400
     assert calls == []
 
-
-def test_a_unit_that_lists_no_modes_takes_none(bridge_module, monkeypatch):
-    resp, calls = _control(bridge_module, monkeypatch,
-                           {"entity_id": "climate.demo", "action": "set_fan_mode", "data": {"fan_mode": "low"}},
-                           unit={"state": "cool", "attributes": {}})
-    assert resp.status_code == 400
-    assert calls == []
-
-
-def test_a_unit_that_cannot_be_read_gets_no_setting(bridge_module, monkeypatch):
-    resp, calls = _control(bridge_module, monkeypatch,
-                           {"entity_id": "climate.demo", "action": "set_temperature", "data": {"temperature": 24}},
-                           unit=HTTPException(status_code=503, detail="down"))
-    assert resp.status_code >= 400
-    assert calls == []

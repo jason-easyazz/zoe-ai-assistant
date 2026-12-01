@@ -127,6 +127,10 @@ class _House:
         async def list_scenes():
             return []
 
+        async def climate_devices():                    # the one climate read an on / off may make (``_climate_on_off``)
+            self.listings.append("climate-only")
+            return [dict(d) for d in devices if d.get("domain") == "climate"]
+
         async def rooms_of(ids):
             self.room_reads += 1
             return {k: v for k, v in (rooms or {}).items() if k in ids}
@@ -139,7 +143,12 @@ class _House:
         monkeypatch.setattr(smart_home_service, "list_scenes", list_scenes)
         monkeypatch.setattr(smart_home_service, "_rooms_of", rooms_of)
         monkeypatch.setattr(smart_home_service, "_ha_post", post)
+        monkeypatch.setattr(smart_home_service, "_climate_devices", climate_devices)
         monkeypatch.setattr(smart_home_service, "_turn_refused", lambda what: False)
+
+    @property
+    def read_climate(self) -> bool:
+        return any(c is True or c == "climate-only" for c in self.listings)
 
 
 def _say(text, room_eids=None):
@@ -474,6 +483,7 @@ def test_a_plug_named_for_the_heating_is_a_plug_and_never_the_air_con(monkeypatc
 
 @pytest.mark.parametrize("devices, said, room_eids, reads", [
     ([TWO[0]], "a bit warmer", None, 0),                         # one unit: nothing to look up
+    ([TWO[0]], "set the den to 22", None, 0),                    # one unit and a room named: still no read
     (TWO, "set the air con to 22", {DEN}, 0),                    # the speaker's room settles it
     (TWO, "set the loft to 22", None, 1),                        # a named room: the room table, once
     (TWO, "set the temperature to 22", None, 1),                 # several, nothing said: the table, once, to ask by room
@@ -490,8 +500,9 @@ def test_a_named_room_nothing_matches(monkeypatch):
     h = _House(monkeypatch, [_unit("climate.demo_unit_c", "Unit C")], {})
     _say("set the bedroom to 21")
     assert h.sent == [{"entity_id": "climate.demo_unit_c", "action": "set_temperature", "data": {"temperature": 21.0}}]
-    h = _House(monkeypatch, [_unit("climate.demo_unit_c", "Unit C")], {"climate.demo_unit_c": "Den"})
+    h = _House(monkeypatch, [_unit("climate.demo_unit_c", "Den Unit C")], {})          # its NAME places it in the den
     assert _say("set the bedroom to 21")["spoken_summary"] == "I can't find a heater or air conditioner in the bedroom."
+    assert h.room_reads == 0
     h = _House(monkeypatch, TWO, ROOMS)
     out = _say("set the bedroom to 21 degrees")
     assert h.sent == [] and out["spoken_summary"] == "I can't find one in the bedroom. Which room — the den or the loft?"
@@ -559,12 +570,13 @@ def test_preset_and_swing_through_the_same_path(monkeypatch, said, offered, sent
 def test_only_a_climate_command_reads_the_climate_units(monkeypatch, said, climate):
     """The device listing reads the climate units ONLY for a climate command; a light, switch or scene turn makes exactly the
     requests main made (pinned in full by ``test_actions_same_as_main`` and, door on, ``test_actions_kernel_door``).
-    Control run: ``always_list_climate`` (``_listing`` always asking for climate) fails the light, scene and plug rows here and
-    ``test_every_music_and_home_entry_point_sends_exactly_what_main_sent[home_spoken_turn_on]``."""
+    Control runs: ``always_list_climate`` (``_listing`` always asking for climate) fails the light, scene and plug rows here and
+    ``test_every_music_and_home_entry_point_sends_exactly_what_main_sent[home_spoken_turn_on]``; ``words_only`` (the climate
+    read decided from the words alone) fails ``test_a_device_named_with_a_climate_word_makes_mains_requests`` below."""
     h = _House(monkeypatch, [_lamp("light.demo_kitchen_lamp", "Kitchen lamp"), TWO[0]], ROOMS)
     i = classify_skybridge_intent(said, None)
     asyncio.run(smart_home_service.resolve_smart_home(i))
-    assert h.listings and all(c is climate for c in h.listings), (said, h.listings)
+    assert h.listings and h.read_climate is climate, (said, h.listings)
 
 
 def test_the_real_listing_asks_the_bridge_for_climate_only_when_told(monkeypatch):
@@ -617,3 +629,23 @@ def test_a_preset_or_swing_the_unit_does_not_list_sends_nothing_and_asks_nobody(
         return
     assert house["wire"].posts == [] and house["events"] == [], (said, reply)
     assert "has these" in reply, reply
+
+
+
+@pytest.mark.parametrize("said, sent", [
+    ("turn on the heating pad", {"entity_id": PAD, "action": "turn_on"}),
+    ("turn off the cooling rack switch", {"entity_id": "switch.demo_cooling_rack", "action": "turn_off"}),
+    ("turn on the fan light", {"entity_id": "light.demo_fan_light", "action": "turn_on"}),
+])
+def test_a_device_named_with_a_climate_word_makes_mains_requests(monkeypatch, said, sent):
+    """An on / off for a device that is NOT a climate unit never reads the climate units, whatever its name says: the climate
+    read is decided after main's own listing (``_climate_on_off``). The full request lists against main are pinned by the
+    ``home_said_*_named_*`` scenarios in ``test_actions_same_as_main``. A real climate on / off still reads them (the control)."""
+    devices = [_pad(), {**_pad(), "entity_id": "switch.demo_cooling_rack", "name": "Cooling Rack Switch"},
+               _lamp("light.demo_fan_light", "Fan light"), TWO[0]]
+    h = _House(monkeypatch, devices, ROOMS)
+    _say(said)
+    assert h.sent == [sent] and not h.read_climate, (said, h.listings)
+    h = _House(monkeypatch, devices, ROOMS)
+    _say("turn on the air con")
+    assert h.read_climate and h.sent == [{"entity_id": DEN, "action": "turn_on"}]

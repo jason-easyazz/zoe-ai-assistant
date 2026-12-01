@@ -178,6 +178,10 @@ ASKS = {
     "home_spoken_turn_off": ("light.off.everyone", "light.hall_lamp"),
     "home_spoken_brightness": ("light.on.everyone", "light.hall_lamp"),
     "home_said_turn_on": ("light.on.everyone", "light.kitchen_lamp"),
+    # devices NAMED with a climate word that are not climate devices: their own kind, never "heating"
+    "home_said_named_heating_pad_on": ("other.on.adults", "switch.heating_pad"),
+    "home_said_named_cooling_rack_off": ("other.off.adults", "switch.cooling_rack"),
+    "home_said_named_fan_light_on": ("light.on.everyone", "light.fan_light"),
     "home_said_open_a_cover": ("cover.on.adults", "cover.garage_door"),
     "home_tool_turn_on": ("light.on.everyone", "light.kitchen_lamp"),
     "home_tool_unlock": ("lock.open.adults", "lock.front_door"),

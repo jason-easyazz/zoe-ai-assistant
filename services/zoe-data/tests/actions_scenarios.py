@@ -334,6 +334,18 @@ def scenarios() -> dict:
             return await call(w)
         return run
 
+    def with_named(call):
+        """``call`` in a house that also has devices NAMED with a climate word but that are not climate devices: a plug called
+        "Heating Pad", a switch called "Cooling Rack", a light called "Fan light" (each must be met exactly as on main)."""
+        async def run(w):
+            w.ha_answers["/switches"] = {"switches": [*HA_ANSWERS["/switches"]["switches"],
+                {"entity_id": "switch.heating_pad", "state": "off", "attributes": {"friendly_name": "Heating Pad"}},
+                {"entity_id": "switch.cooling_rack", "state": "on", "attributes": {"friendly_name": "Cooling Rack Switch"}}]}
+            w.ha_answers["/lights"] = {"lights": [*HA_ANSWERS["/lights"]["lights"],
+                {"entity_id": "light.fan_light", "state": "off", "attributes": {"friendly_name": "Fan light"}}]}
+            return await call(w)
+        return run
+
     def helper_scene(scene_id):
         async def run(w):
             import smart_home_service
@@ -439,6 +451,10 @@ def scenarios() -> dict:
         "home_spoken_scene": said_home("activate_scene", "movie time"),
         # the overview ("show me the home"): reads only, its temperature strip included; pinned so no new read joins it
         "home_spoken_overview": said_home("status"),
+        # HOME: devices NAMED with a climate word that are not climate devices: exactly main's requests (no climate read)
+        "home_said_named_heating_pad_on": with_named(said("turn on the heating pad")),
+        "home_said_named_cooling_rack_off": with_named(said("turn off the cooling rack switch")),
+        "home_said_named_fan_light_on": with_named(said("turn on the fan light")),
         "home_spoken_nothing_matches": said_home("turn_on", "nothing like it"),
         # HOME: spoken through Skybridge's own entry point (its routing, the user id on the device receipt, its whole answer)
         "home_said_turn_on": said("turn on the kitchen lamp"),

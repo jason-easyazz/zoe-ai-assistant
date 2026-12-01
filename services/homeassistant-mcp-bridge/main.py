@@ -8,6 +8,7 @@ from fastapi import FastAPI, HTTPException, Query, Depends
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 from datetime import datetime
+import asyncio
 import httpx
 import re
 from urllib.parse import quote
@@ -220,24 +221,28 @@ _CLIMATE_LISTS = {"hvac_mode": "hvac_modes", "fan_mode": "fan_modes", "swing_mod
 _CLIMATE_TEMPERATURES = ("temperature", "target_temp_high", "target_temp_low")
 
 
+#: how long the pre-send read of the unit's state may take before the setting is sent unchecked, as it always was
+CLIMATE_STATE_READ_S = 1.5
+
+
 def _climate_refusal(action: str, data: Dict[str, Any], attrs: Dict[str, Any]) -> str:
-    """Why this climate setting must not be sent to this unit, or "". Judged only against what the unit itself reports."""
+    """Why this climate setting must not be sent to this unit, or "". Judged ONLY against what the unit itself reports, and
+    only where it reports something: a value outside its reported min / max, or a mode / fan / preset / swing not in its own
+    list. Anything the unit does not report (no limits, no list, a value that is not a number) is not judged here: the
+    command goes as it always did and Home Assistant decides."""
     if action == "set_temperature":
-        given = [k for k in _CLIMATE_TEMPERATURES if k in data]
-        if not given:
-            return "set_temperature needs a temperature"
         low, high = attrs.get("min_temp"), attrs.get("max_temp")
-        for key in given:
+        for key in (k for k in _CLIMATE_TEMPERATURES if k in data):
             value = data[key]
             if isinstance(value, bool) or not isinstance(value, (int, float)):
-                return f"{key} must be a number"
+                continue
             if isinstance(low, (int, float)) and value < low or isinstance(high, (int, float)) and value > high:
                 return f"{key} {value:g} is outside this unit's range ({low} to {high})"
         return ""
     field = _CLIMATE_SETTING_FIELD[action]
     offered = attrs.get(_CLIMATE_LISTS[field])
     if not isinstance(offered, list) or not offered:
-        return f"this unit lists no {_CLIMATE_LISTS[field]}"
+        return ""
     if data[field] not in offered:
         return f"{field} '{data[field]}' is not one of this unit's: {', '.join(str(m) for m in offered)}"
     return ""
@@ -394,10 +399,16 @@ async def control_device(request: DeviceControlRequest):
         if needed and not isinstance(data.get(needed), str):
             raise HTTPException(status_code=400, detail=f"{action} needs a '{needed}' string")
         if action in _CLIMATE_ONLY_ACTIONS:
-            # Checked against the unit's own state BEFORE the call: a temperature outside its range or a mode it does not
-            # list is refused here with the reason. A unit that cannot be read is an error from _make_request: nothing is sent.
-            unit = await ha_bridge._make_request("GET", f"states/{entity_id}")
-            why_not = _climate_refusal(action, data, (unit or {}).get("attributes") or {})
+            # Checked against the unit's own state BEFORE the call, FAIL-OPEN: a temperature outside its reported range or a
+            # mode / fan / preset / swing not in its own list is refused with the reason; a state read that fails, is slower
+            # than CLIMATE_STATE_READ_S or reports nothing to judge by sends the command exactly as before (Home Assistant
+            # decides). A slow or failing read never blocks a control that used to work.
+            try:
+                unit = await asyncio.wait_for(ha_bridge._make_request("GET", f"states/{entity_id}"), CLIMATE_STATE_READ_S)
+            except Exception:  # noqa: BLE001 - not knowing the unit's limits is not a reason to refuse
+                log.info("climate pre-check skipped for %s: state not read", action)
+                unit = None
+            why_not = _climate_refusal(action, data, (unit or {}).get("attributes") or {}) if isinstance(unit, dict) else ""
             if why_not:
                 raise HTTPException(status_code=400, detail=why_not)
 

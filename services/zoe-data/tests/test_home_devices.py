@@ -398,8 +398,8 @@ def _room_write(db, which, user, *, request_user_check=True):
         handler = {"create": rooms.create_room, "rename": rooms.update_room, "delete": rooms.delete_room,
                    "set_devices": rooms.set_room_devices, "remove_device": rooms.unlink_device}[which]
         deps = [d.dependency for d in handler.__defaults__ if hasattr(d, "dependency")]
-        assert rooms.require_room_editor in deps, which
-        caller = await rooms.require_room_editor(_Request(), dict(user))
+        gate = next(d for d in deps if getattr(d, "__name__", "").startswith("require"))
+        caller = await gate(_Request(), dict(user))           # the route's OWN dependency, whatever it is
         if which == "create":
             return await rooms.create_room(_Request({"name": "Den"}), user=caller, db=db)
         if which == "rename":
@@ -453,8 +453,11 @@ def test_with_the_levels_on_a_child_is_refused_every_room_write_and_an_adult_is_
 @pytest.mark.parametrize("which", ROOM_WRITES)
 def test_with_the_levels_on_the_panel_writes_rooms_only_inside_an_adults_voice_session(levels_on, which):
     """The bare panel, and the panel after the adult's voice session has closed, are refused with the one sentence; inside
-    the adult's session the write goes through (the control in the test: the same caller, the same route, allowed while the
-    session is open). Control run: ``room_writes_stay_members_only`` (the panel then gets main's sentence, not this one)."""
+    the adult's session the write goes through (the control in the test: the same caller, the SAME route, allowed while the
+    session is open, its own effect seen in the rooms table). Control runs: ``room_writes_stay_members_only`` (the panel then
+    gets main's sentence, not this one); ``create_room_not_adult_only`` (``create_room``'s dependency swapped for
+    ``require_member_or_panel``): the bare panel's create goes through and the ``create`` case fails (before this fix every
+    case called rename, so it passed)."""
     db = levels_on
     before = _rooms_now(db)
     for session in (None, KIP):
@@ -465,7 +468,9 @@ def test_with_the_levels_on_the_panel_writes_rooms_only_inside_an_adults_voice_s
             _room_write(db, which, BARE_PANEL)
         assert exc.value.status_code == 403 and exc.value.detail == rooms.NEEDS_ADULT
     db.sessions[PANEL] = ANN
-    _room_write(db, "rename", BARE_PANEL)                                                     # inside her session: allowed
+    assert _rooms_now(db) == before                                                            # nothing refused changed anything
+    _room_write(db, which, BARE_PANEL)                                                         # inside her session: THIS route
+    assert _rooms_now(db) != before                                                            # ... and its own effect landed
     db.sessions.pop(PANEL)                                                                     # ... and then it expires
     with pytest.raises(HTTPException) as exc:
         _room_write(db, which, BARE_PANEL)

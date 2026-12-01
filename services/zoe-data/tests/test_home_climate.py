@@ -143,6 +143,11 @@ class _Bridge:
         monkeypatch.setattr(smart_home_service, "list_scenes", list_scenes)
         monkeypatch.setattr(smart_home_service, "_ha_post", post)
         monkeypatch.setattr(smart_home_service, "_rooms_of", rooms_of)
+
+        async def climate_devices():
+            return [dict(d) for d in devices if d.get("domain") == "climate"]
+
+        monkeypatch.setattr(smart_home_service, "_climate_devices", climate_devices)
         monkeypatch.setattr(smart_home_service, "_turn_refused", lambda what: False)
         monkeypatch.setattr(home_opening, "refused", not_refused)
 
