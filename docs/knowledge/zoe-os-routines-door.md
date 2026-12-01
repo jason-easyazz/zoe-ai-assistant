@@ -74,7 +74,8 @@ allowing: the same record.
 | private | the subject's carer (a roster `guardians` entry), any subject | refuse (unless the row above) | recorded |
 | private | any other adult or child on the roster | refuse | recorded (owner decision 2026-11-30, "anyone recognised"; production keeps a medicine line for its verified subject, as on main) |
 | private | a guest on the roster (not a carer) | refuse | objected |
-| household | anyone on the roster | allow | recorded |
+| household | an adult on the roster | allow | recorded |
+| household | a child on the roster | add (`routine.add_given`) and create only; edit / delete refused `adults_only` (owner rule, applied generally on the landing review of 93f4e77e: a child may ADD to a routine an adult made, but removing or changing an adult's steps is adults-only, whichever routine it is) | recorded |
 | household | the shared panel | refuse | recorded (main's fridge rule; production's card route no longer sends a tap with nobody identified: owner 2026-11-30, ticking is for anyone recognised) |
 | any | not on the roster | refuse | objected |
 
@@ -87,8 +88,10 @@ split is the verb `routine.add_given`, allowed, against `routine.edit_given` / `
 add still holds after the adult who made the routine is erased, because `given` is stored). This follows the owner's acceptance words ([routines.md](routines.md), acceptance line 10:
 "Riley's routine can be ticked by Riley. Only a parent (admin) can change who is told or what the how-to says"), NOT the
 store's looser code, which lets the subject edit their own routine whoever made it. One line restores the looser rule
-(`CHILD_MAY_CHANGE_GIVEN = True`). A second switch, off, is the stricter household rule (`HOUSEHOLD_CHANGE_STRICT`: only a
-household routine's subject or an adult edits or deletes it).
+(`CHILD_MAY_CHANGE_GIVEN = True`). A second switch, ON as shipped, is the strict household rule (`HOUSEHOLD_CHANGE_STRICT`: only an adult edits or deletes a
+household routine; anyone still creates one or adds to it, and production sends an add to a household routine as
+`routine.add_given`). Production applies the same rule in the store, and on a child's own routine per step
+(`routine_steps.by_adult`, alembic `0083`).
 
 ## 4. What crosses the socket and reaches the log [code]
 

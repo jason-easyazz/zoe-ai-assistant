@@ -641,7 +641,27 @@ async def _managed(actor: str, routine_id: str, *, change: bool) -> dict:
         raise StoreError("not_found", 404)
     if change and r["given"] and actor == r["user_id"] and await member_role(actor) != "adult":
         raise StoreError("adults_only", 403)
+    if change and r["visibility"] == "family" and await member_role(actor) != "adult":
+        # Owner rule (2026-11-30, applied generally on the landing review of 93f4e77e): a child may ADD to a routine an adult
+        # made, but taking an adult's steps away or changing them is adults-only, whichever routine it is. A household routine
+        # is always an adult's (a child does not set one up), so a child changes, removes, moves and deletes nothing on it.
+        raise StoreError("adults_only", 403)
     return r
+
+
+async def _child_touching_adults_step(actor: str, r: dict, step_ids) -> bool:
+    """True when ``actor`` is not an adult and any of ``step_ids`` (None = every step of the routine) was added by an ADULT
+    (``routine_steps.by_adult``, 0083): the same rule on a child's OWN routine, where a parent may have added a step."""
+    if await member_role(actor) == "adult":
+        return False
+    async with _db() as db:
+        if step_ids is None:
+            rows = await _rows(db, "SELECT 1 FROM routine_steps WHERE routine_id = ? AND deleted = 0 AND by_adult = 1", (r["id"],))
+        else:
+            ids = list(step_ids)
+            rows = await _rows(db, f"SELECT 1 FROM routine_steps WHERE routine_id = ? AND by_adult = 1 AND id IN "
+                                   f"({', '.join('?' * len(ids))})", (r["id"], *ids))
+    return bool(rows)
 
 
 async def manageable_routines(actor: Optional[str]) -> list[dict]:
@@ -753,13 +773,14 @@ async def add_step_managed(actor: str, routine_id: str, text: str, kind: str = "
     _check_text(text)
     r = await _managed(actor, routine_id, change=False)
     _check_kind(kind, r["visibility"])
+    by_adult = int(actor != r["user_id"] and await member_role(actor) == "adult")   # an adult's step on someone else's routine
     sid, now = str(uuid.uuid4()), _iso()
     async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,), texts=(text,)) as w, \
             _asked_change(w, at[0], actor, r, routine_door.add(r), count_first=True):
         top = await _rows(w.db, "SELECT COALESCE(MAX(position), 0) FROM routine_steps WHERE routine_id = ? AND deleted = 0",
                           (routine_id,))
-        await w.db.execute("INSERT INTO routine_steps (id, routine_id, position, text, kind, deleted, created_at, updated_at) "
-                           "VALUES (?, ?, ?, ?, ?, 0, ?, ?)", (sid, routine_id, int(top[0][0]) + 1, text, kind, now, now))
+        await w.db.execute("INSERT INTO routine_steps (id, routine_id, position, text, kind, deleted, created_at, updated_at, by_adult) "
+                           "VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)", (sid, routine_id, int(top[0][0]) + 1, text, kind, now, now, by_adult))
     _log("step_added", kind=kind, member=r["user_id"], routine=routine_id)
     return {"id": sid, "text": text, "kind": kind}
 
@@ -781,6 +802,8 @@ async def delete_routine(actor: str, routine_id: str) -> dict:
     """Gone for good: the routine, its steps, its days and their lines are DELETED (not marked), so no text outlives it."""
     at = _at()
     r = await _managed(actor, routine_id, change=True)
+    if await _child_touching_adults_step(actor, r, None):
+        raise StoreError("adults_only", 403)             # deleting it would take an adult's steps away
     async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
             _asked_change(w, at[0], actor, r, routine_door.DELETE):
         await _delete_routines(w.db, [routine_id])
@@ -793,6 +816,8 @@ async def remove_step(actor: str, routine_id: str, step_id: str) -> dict:
     """The template step is DELETED; its copy on an open day that is still to do goes with it (a done line stays as the record)."""
     at = _at()
     r = await _managed(actor, routine_id, change=True)
+    if await _child_touching_adults_step(actor, r, [step_id]):
+        raise StoreError("adults_only", 403)
     async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
             _asked_change(w, at[0], actor, r, routine_door.EDIT):
         found = await _rows(w.db, "SELECT id FROM routine_steps WHERE id = ? AND routine_id = ? AND deleted = 0", (step_id, routine_id))
@@ -813,6 +838,8 @@ async def move_step(actor: str, routine_id: str, step_id: str, to: str) -> list[
     if to not in ("up", "down", "first", "last"):
         raise StoreError("bad_field")
     r = await _managed(actor, routine_id, change=True)
+    if await _child_touching_adults_step(actor, r, [step_id]):
+        raise StoreError("adults_only", 403)             # moving an adult's step is changing it
     async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
             _asked_change(w, at[0], actor, r, routine_door.EDIT):
         order = [x["id"] for x in await _steps(w.db, routine_id)]
@@ -1380,32 +1407,26 @@ def _missing(exc: BaseException, table: str) -> bool:
 
 
 async def forget_guest_refs(db, person_ids) -> int:
-    """A named guest erased (``named_guest_memory.erase_people``), on THAT erase's own connection (no connection or transaction of
-    its own): their id is blanked as the ACTOR of any line they ticked and their carer grants go. Each guest's erase gate is
-    bumped while it runs (in memory, no database), so a tick by them already in flight is refused rather than landing after it.
-    A missing table (0081 / 0083 not applied) is nothing to erase; any other failure RAISES (fail closed: the guest erase is
-    retried)."""
-    import user_erase_gate as erase_gate
-
+    """A named guest erased (``named_guest_memory.erase_people``): their id is blanked as the ACTOR of any line they ticked and their
+    carer grants go. Two statements on THAT erase's own connection, inside whatever transaction it holds: no gate, lock, connection
+    or transaction of their own (landing review of 93f4e77e). A missing table (0081 / 0083 not applied) is nothing to erase; any
+    other failure RAISES (fail closed: the guest erase is retried)."""
     refs = sorted({guest_ref(p) for p in (person_ids or ()) if p})
     if not refs:
         return 0
     ph = ", ".join("?" * len(refs))
     n = 0
-    async with contextlib.AsyncExitStack() as stack:
-        for ref in refs:
-            await stack.enter_async_context(erase_gate.erasing(ref, bump=True))
-        try:
-            await db.execute(f"UPDATE routine_day_steps SET actor_user_id = NULL WHERE actor_user_id IN ({ph})", tuple(refs))
-        except Exception as exc:  # noqa: BLE001
-            if not _missing(exc, "routine_day_steps"):
-                raise
-        try:
-            cur = await db.execute(f"DELETE FROM carer_grants WHERE carer_ref IN ({ph})", tuple(refs))
-            n = int(getattr(cur, "rowcount", 0) or 0)
-        except Exception as exc:  # noqa: BLE001
-            if not _missing(exc, "carer_grants"):
-                raise
+    try:
+        await db.execute(f"UPDATE routine_day_steps SET actor_user_id = NULL WHERE actor_user_id IN ({ph})", tuple(refs))
+    except Exception as exc:  # noqa: BLE001
+        if not _missing(exc, "routine_day_steps"):
+            raise
+    try:
+        cur = await db.execute(f"DELETE FROM carer_grants WHERE carer_ref IN ({ph})", tuple(refs))
+        n = int(getattr(cur, "rowcount", 0) or 0)
+    except Exception as exc:  # noqa: BLE001
+        if not _missing(exc, "carer_grants"):
+            raise
     return n
 
 

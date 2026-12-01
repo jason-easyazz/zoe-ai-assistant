@@ -78,11 +78,13 @@ the launcher as before). The same routes as below.
 | create for a child | yes | no | no |
 | create for another adult | no | no | no |
 | create a household routine | yes | no | no |
-| change own routine | yes | yes, unless an adult set it up (then add only) | no |
+| change own routine | yes | yes, unless an adult set it up (then add only); never a step an adult added to it (`routine_steps.by_adult`), and not delete it while it holds one | no |
+| change a household routine | yes | add only | no |
 | change a child's routine | yes | - | no |
 | delete | as "change", never a child on a given routine | | no |
 
-The existing entry points keep main's looser behaviour byte for byte (`test_routines_same_as_main.py`); the new ones apply the
+A child may add to a routine an adult made, but removing or changing an adult's steps is adults-only, whichever routine it is
+(owner rule, applied generally on the landing review of 93f4e77e). The existing entry points keep main's looser behaviour byte for byte (`test_routines_same_as_main.py`); the new ones apply the
 table above in the store too, so they are safe with the door off.
 
 **Said back:** every change is read back before it is saved and confirmed after ("Saved. Sam's morning routine has 2 steps.").

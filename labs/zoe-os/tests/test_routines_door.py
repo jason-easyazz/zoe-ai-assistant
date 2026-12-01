@@ -37,7 +37,7 @@ def refused(reason):
 @pytest.fixture(autouse=True)
 def as_shipped(monkeypatch):
     monkeypatch.setattr(R, "CHILD_MAY_CHANGE_GIVEN", False)
-    monkeypatch.setattr(R, "HOUSEHOLD_CHANGE_STRICT", False)
+    monkeypatch.setattr(R, "HOUSEHOLD_CHANGE_STRICT", True)
 
 
 @pytest.mark.parametrize("verb", OWN + R.TOLD_VERBS)
@@ -50,9 +50,9 @@ def test_a_member_does_everything_to_their_own_routine(verb, who, visibility):
 
 def test_a_child_ticks_a_routine_set_up_for_them_and_does_not_change_it_and_the_switch_restores_the_looser_rule(monkeypatch):
     """The owner's acceptance words (routines.md line 10), ON as shipped. Control run: with ``CHILD_MAY_CHANGE_GIVEN`` True
-    by default, or ``HOUSEHOLD_CHANGE_STRICT`` True by default, the shipped-values assertion fails; with the switch ignored
+    by default, or ``HOUSEHOLD_CHANGE_STRICT`` False by default, the shipped-values assertion fails; with the switch ignored
     in ``decide`` the second half fails."""
-    assert SHIPPED == (False, False)
+    assert SHIPPED == (False, True)
     for verb in R.GIVEN:
         assert decided(verb, KID, owner=KID) == refused(door.ADULTS_ONLY)
         assert decided(verb, OWNER, owner=OWNER) == ALLOW and decided(verb, VISITOR, owner=VISITOR) == ALLOW      # not a child
@@ -67,7 +67,7 @@ def test_a_child_may_add_to_a_routine_set_up_for_them_and_may_not_change_or_remo
     """Owner decision 2026-11-30 ("add only"): ``routine.add_given`` is allowed for the child, ``routine.edit_given`` and
     ``routine.delete_given`` are refused ``adults_only``; the switch is not what allows the add, and a child still cannot add to
     another member's private routine. Control run: with ``ADD_GIVEN`` put into ``GIVEN`` the first assertion fails."""
-    assert R.ADD_GIVEN not in R.GIVEN and SHIPPED == (False, False)
+    assert R.ADD_GIVEN not in R.GIVEN and SHIPPED == (False, True)
     assert decided(R.ADD_GIVEN, KID, owner=KID) == ALLOW
     for verb in (R.EDIT_GIVEN, R.DELETE_GIVEN):
         assert decided(verb, KID, owner=KID) == refused(door.ADULTS_ONLY)
@@ -150,17 +150,20 @@ def test_a_guest_and_a_stranger_tick_nobodys_private_routine(verb):
 
 @pytest.mark.parametrize("verb", R.VERBS)
 @pytest.mark.parametrize("who", [ADULT2, KID2, VISITOR])
-def test_anyone_in_the_house_changes_and_ticks_a_household_routine(verb, who):
-    """Today's rule, kept (that it is the SHIPPED value is asserted with the other switch above). Control run: with the
-    household rule answering ``not_owner`` this fails. A guest does not pause one (``test_a_guest_the_panel_...``)."""
+def test_with_the_loose_switch_anyone_in_the_house_changes_and_ticks_a_household_routine(verb, who, monkeypatch):
+    """The old rule, kept behind the switch (the shipped value is strict, asserted above). Control run: with the household rule
+    answering ``not_owner`` this fails. A guest does not pause one (``test_a_guest_the_panel_...``)."""
+    monkeypatch.setattr(R, "HOUSEHOLD_CHANGE_STRICT", False)
     if verb == R.PAUSE and who == VISITOR:
         return
     assert decided(verb, who, owner=OWNER, visibility="household") == ALLOW
 
 
-def test_the_strict_switch_leaves_a_household_routine_to_its_subject_or_an_adult(monkeypatch):
-    """Control run: with the switch ignored in ``decide`` a child still edits the house's routine."""
-    monkeypatch.setattr(R, "HOUSEHOLD_CHANGE_STRICT", True)
+def test_as_shipped_a_child_adds_to_a_household_routine_and_changes_nothing_on_it():
+    """Owner rule, applied generally (2026-12-01): a child may add to a routine an adult made, but taking an adult's steps away or
+    changing them is adults-only. Control runs: with the switch ignored in ``decide`` a child still edits the house's routine;
+    with ``ADD_GIVEN`` dropped from the exemption the child's add is refused."""
+    assert decided(R.ADD_GIVEN, KID2, owner=OWNER, visibility="household") == ALLOW
     for verb in (R.EDIT, R.DELETE, R.EDIT_GIVEN, R.DELETE_GIVEN):
         assert decided(verb, KID2, owner=OWNER, visibility="household") == refused(door.ADULTS_ONLY)
         assert decided(verb, VISITOR, owner=OWNER, visibility="household") == refused(door.ADULTS_ONLY)

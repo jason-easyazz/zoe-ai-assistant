@@ -469,3 +469,44 @@ def test_a_routine_an_adult_set_up_for_a_child_stays_with_the_child_when_the_adu
     assert store.q("SELECT name, user_id, created_by, given FROM routines") == [("School morning", RILEY, RILEY, 1)]
     assert sorted(x[0] for x in store.q("SELECT text FROM routine_steps")) == ["bag", "shoes", "teeth"]
     assert store.q("SELECT COUNT(*) FROM routine_day_steps")[0][0] == 3
+
+
+# -- a child adds, but never takes away or changes an adult's step, on any routine ------------------------------------------------
+def test_a_child_adds_to_a_household_routine_and_changes_nothing_on_it(store, roles):
+    """Owner rule, applied generally (landing review of 93f4e77e): a child may add to a routine an adult made, but removing or
+    changing an adult's steps is adults-only, whichever routine it is. Control run: with the household check in ``_managed``
+    dropped the child's removal of "bins out" goes through."""
+    house = run(rs.create_for(ALEX, ALEX, "Bins", "dinner", household=True, steps=[("bins out", "check")]))
+    run(rs.add_step_managed(RILEY, house["id"], "recycling"))                     # adding is allowed
+    steps = {s["text"]: s["id"] for s in run(rs.get_routine(ALEX, house["id"]))["steps"]}
+    for call in (lambda: rs.remove_step(RILEY, house["id"], steps["bins out"]),
+                 lambda: rs.move_step(RILEY, house["id"], steps["bins out"], "last"),
+                 lambda: rs.rename_routine(RILEY, house["id"], "Rubbish"),
+                 lambda: rs.delete_routine(RILEY, house["id"])):
+        with pytest.raises(rs.StoreError) as exc:
+            run(call())
+        assert exc.value.code == "adults_only"
+    assert [s["text"] for s in run(rs.get_routine(ALEX, house["id"]))["steps"]] == ["bins out", "recycling"]
+    run(rs.remove_step(SAM, house["id"], steps["recycling"]))                    # an adult still changes it
+
+
+def test_on_a_childs_own_routine_a_parents_step_is_the_parents(store, roles):
+    """The same rule on the child's OWN routine, where a parent added a step (``routine_steps.by_adult``). Control runs: with the
+    ``_child_touching_adults_step`` check dropped from ``remove_step`` the child removes "brush hair"; with ``by_adult`` stored 0
+    the delete below goes through."""
+    own = run(rs.create_for(RILEY, RILEY, "Bedtime", "bed", steps=[("read", "check")]))
+    run(rs.add_step_managed(ALEX, own["id"], "brush hair"))
+    steps = {s["text"]: s["id"] for s in run(rs.get_routine(RILEY, own["id"]))["steps"]}
+    assert store.q("SELECT text, by_adult FROM routine_steps ORDER BY position") == [("read", 0), ("brush hair", 1)]
+    for call in (lambda: rs.remove_step(RILEY, own["id"], steps["brush hair"]),
+                 lambda: rs.move_step(RILEY, own["id"], steps["brush hair"], "first"),
+                 lambda: rs.delete_routine(RILEY, own["id"])):
+        with pytest.raises(rs.StoreError) as exc:
+            run(call())
+        assert exc.value.code == "adults_only"
+    run(rs.move_step(RILEY, own["id"], steps["read"], "last"))                    # their own step is theirs
+    run(rs.rename_routine(RILEY, own["id"], "Night"))                             # and so is the routine
+    run(rs.add_step_managed(RILEY, own["id"], "lights off"))
+    assert store.q("SELECT by_adult FROM routine_steps WHERE text = 'lights off'") == [(0,)]
+    run(rs.remove_step(ALEX, own["id"], steps["brush hair"]))                     # the parent may take theirs away
+    assert run(rs.delete_routine(RILEY, own["id"]))["deleted"] is True             # then it is all the child's again

@@ -57,8 +57,9 @@ def change(verb: str, routine: dict) -> str:
 def add(routine: dict) -> str:
     """The verb for ADDING a template step or a one-off line: ``routine.edit`` on a routine its subject made, ``routine.add_given``
     on one set up for them (owner decision 2026-11-30: a child may add to it; changing or removing a step is ``change(EDIT, ...)``,
-    ``routine.edit_given``, which the kernel refuses a child). Same stored ``given`` flag as ``change``."""
-    return ADD_GIVEN if routine.get("given") else EDIT
+    ``routine.edit_given``, which the kernel refuses a child). Same stored ``given`` flag as ``change``. An add to a HOUSEHOLD routine is
+    ``routine.add_given`` too (an adult's routine; the kernel's strict household rule lets a child add, not change)."""
+    return ADD_GIVEN if routine.get("given") or routine.get("visibility") == "family" else EDIT
 
 
 async def ask(verb: str, actor: Any, routine_id: str, *, owner: Any, household: bool,
