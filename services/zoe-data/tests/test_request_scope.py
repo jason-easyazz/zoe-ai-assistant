@@ -194,13 +194,15 @@ def test_an_unscoped_snapshot_raises_in_the_tests_and_is_counted_in_production(m
         assert pool.submit(kernel_door.stamps_now).result() is None
 
 
-# ---- (f2) the suite's strict check: only a test function that asks DIRECTLY is excused --------------------------------------------
-def test_strict_scope_excuses_only_a_test_function_that_asks_directly(marks):
+# ---- (f2) the suite's strict check: only the test's OWN code (the test, or a lambda / helper it defined) is excused --------------------------------------------
+def test_strict_scope_excuses_only_the_tests_own_code(marks):
     import memory_door
 
     doors_on()
     assert count(kernel_door.stamps_now("memory")) == 0                       # the test itself is the entry point: allowed
     assert count(memory_actor.member(MEMBER).stamps) == 0
+    helper = lambda: count(kernel_door.stamps_now("memory"))                   # noqa: E731  a closure the test defined and calls: still the test
+    assert helper() == 0
     with pytest.raises(kernel_door.UnscopedSnapshot):                          # app code between the test and the snapshot
         memory_door._ids(memory_actor.Member(MEMBER, None), "r1", MEMBER, False)
 

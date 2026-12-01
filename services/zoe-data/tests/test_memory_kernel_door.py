@@ -61,7 +61,10 @@ def door(monkeypatch):
     os_shadow.start_doors()                 # as main's lifespan does at start-up: a told change never starts the worker
     user_erase_gate.reset()
     k.state = state
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     scenarios._restore()
     os_shadow._reset_for_tests()
     user_erase_gate.reset()

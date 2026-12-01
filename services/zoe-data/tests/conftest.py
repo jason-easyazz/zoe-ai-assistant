@@ -205,11 +205,11 @@ _TEST_DIRS = tuple(os.path.join(os.path.realpath(p), "") for p in (_HERE, os.pat
 
 def _no_test_is_the_entry() -> bool:
     """``kernel_door.STRICT_SCOPE`` for the suite: an erase-stamp snapshot taken with a door on and NO request scope open raises,
-    unless the snapshot's IMMEDIATE caller is a test FUNCTION (``test*`` in a test file: the test itself plays the entry point; a
-    helper or app handler defined in a test file is not one, it must open a scope or sit behind the middleware). The
-    immediate caller is the first frame above the snapshot takers: kernel_door's own frames and the thin ``stamps_now`` /
-    ``held_or_now`` / ``member`` / ``note_actor`` / ``rebind_actor`` wrappers are looked through. Any app code between a test and
-    the snapshot (an app driven over ASGI, a service call, a thread, a job) means strict applies: a missing scope there fails."""
+    unless the snapshot is taken by the TEST'S OWN code: starting from the first frame above the snapshot takers (kernel_door's
+    own frames and the thin ``stamps_now`` / ``held_or_now`` / ``member`` / ``note_actor`` / ``rebind_actor`` wrappers are looked
+    through), every frame up to a ``test*`` function is in a test file (the test, or a lambda / closure / helper it defined and
+    called, plays the entry point). The moment a frame OUTSIDE the test files is met first (a service call, an app driven over
+    ASGI, a thread, a job) strict applies: that code must open a scope or sit behind the middleware, and a missing scope fails."""
     import sys
 
     transparent = {"stamps_now", "held_or_now", "member", "note_actor", "rebind_actor"}
@@ -217,7 +217,11 @@ def _no_test_is_the_entry() -> bool:
     f = sys._getframe(1)
     while f is not None and (f.f_code.co_filename == kd or f.f_code.co_name in transparent):
         f = f.f_back
-    return f is None or not (f.f_code.co_filename.startswith(_TEST_DIRS) and f.f_code.co_name.startswith("test"))
+    while f is not None and f.f_code.co_filename.startswith(_TEST_DIRS):
+        if f.f_code.co_name.startswith("test"):
+            return False
+        f = f.f_back
+    return True
 
 
 @pytest.fixture(autouse=True)
