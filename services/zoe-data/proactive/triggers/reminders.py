@@ -106,7 +106,7 @@ async def _claim_scheduled_for_fire(scheduled_id: str):
         async with db.execute(
             "UPDATE proactive_scheduled SET claimed_at = ? "
             "WHERE id = ? AND fired = 0 AND (claimed_at IS NULL OR claimed_at < ?) "
-            "RETURNING id, item_id, schedule_generation",
+            "RETURNING id, user_id, message, item_id, schedule_generation",
             (_utc_iso(now), scheduled_id, stuck_cutoff),
         ) as cur:
             row = await cur.fetchone()
@@ -186,7 +186,14 @@ async def _record_fire_failure_and_release(scheduled_id: str, exc: Exception) ->
         log.error("could not record fire failure for %s", scheduled_id)
 
 
-async def _fire_reminder(pending_id: str, user_id: str, message: str) -> None:
+def _col(row, key: str) -> str:
+    try:
+        return row[key] or ""
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
+async def _fire_reminder(pending_id: str, user_id: str = "", message: str = "") -> None:
     """
     Called by APScheduler at the scheduled time (and by listener/reconcile-
     registered catch-up jobs). Imports engine here to avoid circular imports.
@@ -214,6 +221,10 @@ async def _fire_reminder(pending_id: str, user_id: str, message: str) -> None:
         log.info("reminder %s already claimed/fired elsewhere — skipping duplicate", pending_id)
         return
 
+    # The job store holds only the row id (a forgotten reminder's text must never sit in APScheduler's persistent store): who it is
+    # for and what it says are read from the claimed row. A job registered by an older build still carries both as arguments.
+    user_id = user_id or _col(claim, "user_id")
+    message = message or _col(claim, "message")
     item_id = claim["item_id"] or ""
     job_generation = claim["schedule_generation"] or 0
     if item_id and await _reminder_job_superseded(item_id, job_generation):
@@ -275,10 +286,26 @@ async def schedule_reminder(
     # run ahead of its row (the claim would find nothing and the reminder would be lost), and a rolled-back row must leave no job.
     pending = _DEFERRED.get()
     if pending is not None:
-        pending.append(lambda: _register_job_for(row_id, job_id, send_at, user_id, message, send_str, item_id))
+        async def _after_commit() -> None:
+            # The row is committed, but a delete / forget / edit may have landed in the gap and cancelled it (finding no job to
+            # remove): register only if the row is still there and unfired. A cancel that lands after THIS check leaves an
+            # id-only job whose claim finds no row, so it fires nothing and holds no text.
+            if not await _row_still_scheduled(row_id):
+                log.info("schedule_reminder: row %s was cancelled before its job was registered; no job", row_id)
+                return
+            await _register_job_for(row_id, job_id, send_at, user_id, message, send_str, item_id)
+
+        pending.append(_after_commit)
         return row_id
     await _register_job_for(row_id, job_id, send_at, user_id, message, send_str, item_id)
     return row_id
+
+
+async def _row_still_scheduled(row_id: str) -> bool:
+    """The row exists and is unfired (read on a fresh connection, after the commit)."""
+    async with _get_compat_db() as db:
+        async with db.execute("SELECT 1 FROM proactive_scheduled WHERE id = ? AND fired = 0", (row_id,)) as cur:
+            return await cur.fetchone() is not None
 
 
 async def _register_job_for(row_id: str, job_id: str, send_at: datetime, user_id: str, message: str, send_str: str,
@@ -291,7 +318,7 @@ async def _register_job_for(row_id: str, job_id: str, send_at: datetime, user_id
             func=_fire_reminder,
             run_at=send_at,
             job_id=job_id,
-            kwargs={"pending_id": row_id, "user_id": user_id, "message": message},
+            kwargs={"pending_id": row_id},      # ids only: no reminder text in the job store
         )
     except Exception:
         log.exception(

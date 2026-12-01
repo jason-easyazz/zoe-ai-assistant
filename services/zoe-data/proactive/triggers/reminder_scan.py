@@ -279,6 +279,42 @@ async def _serialised(db, rid: str):
         await register()
 
 
+async def _rearm_missing_jobs(db, rid: str) -> None:
+    """Best-effort heal: every UNFIRED, unclaimed (or stuck-claimed) scheduled row of this reminder whose scheduler job is missing
+    gets its job back (``engine._ensure_reminder_job``, the startup reconcile's own step). Without this a crash between the commit
+    and the job registration left a row that every later scan skipped for existing: the reminder was lost. A row whose job exists is
+    left alone (no double fire), and the in-job claim is the final backstop. Never raises: scheduling must not depend on it."""
+    try:
+        from proactive import engine as _engine
+        from proactive.triggers import reminders as rem
+        _ensure_reminder_job = _engine._ensure_reminder_job
+        from proactive.scheduler import job_exists, run_blocking
+        from proactive.triggers.reminders import _STUCK_CLAIM_SECONDS
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=_STUCK_CLAIM_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        async with db.execute(
+            "SELECT id, user_id, message, item_id, send_at, apscheduler_job_id, fired, attempts FROM proactive_scheduled "
+            "WHERE item_id = ? AND fired = 0 AND (claimed_at IS NULL OR claimed_at < ?)",
+            (rid, cutoff),
+        ) as cur:
+            rows = await cur.fetchall()
+        for r in rows:
+            job_id = r["apscheduler_job_id"] or f"reminder-{r['id']}"
+            if not await run_blocking(job_exists, job_id):
+                async def _rearm(r=r) -> None:
+                    # After the locked section (like a new job): only if the row is still there and unfired by then.
+                    if await rem._row_still_scheduled(r["id"]) and await _ensure_reminder_job(r, catch_up=False):
+                        log.info("reminder_scan: re-armed the missing job of reminder %s (row %s)", rid, r["id"])
+
+                pending = rem._DEFERRED.get()
+                if pending is not None:
+                    pending.append(_rearm)
+                else:
+                    await _rearm()
+    except Exception as exc:  # noqa: BLE001
+        log.debug("reminder_scan: re-arm check skipped for %s (%s)", rid, type(exc).__name__)
+
+
 async def schedule_due_reminder(db, row, *, now_utc: datetime | None = None) -> str | None:
     """Serialised per reminder on ONE connection (``_serialised``): never two unfired jobs from two concurrent callers,
     whichever handle the caller holds. See ``_schedule_due_reminder_locked`` for the rules."""
@@ -306,6 +342,7 @@ async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = N
         (rid,),
     ) as cur:
         if await cur.fetchone() is not None:
+            await _rearm_missing_jobs(db, rid)       # an unfired row whose job is gone (a crash after commit) is re-armed
             return None
 
     due_time = row["due_time"]
@@ -426,19 +463,9 @@ class ReminderScanTrigger(ProactiveTrigger):
         ) as cur:
             reminders = await cur.fetchall()
 
-        # Fetch reminder IDs already scheduled but not yet fired — fast-path skip.
-        # Using item_id so recurring reminders (no due_date) get rescheduled
-        # each day after the previous day's job fires. schedule_due_reminder
-        # re-checks this per row, so it stays correct even without this set.
-        async with db.execute(
-            "SELECT item_id FROM proactive_scheduled WHERE fired = 0 AND item_id != ''"
-        ) as cur:
-            already_scheduled_items = {row[0] for row in await cur.fetchall()}
-
         scheduled_count = 0
         for row in reminders:
-            if row["id"] in already_scheduled_items:
-                continue
+            # NO skip on "an unfired row exists": schedule_due_reminder re-arms a row whose job is missing (crash heal).
             try:
                 if await schedule_due_reminder(db, row, now_utc=now_utc):
                     scheduled_count += 1

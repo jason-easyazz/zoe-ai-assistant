@@ -128,10 +128,13 @@ class _World:
     def __init__(self, db):
         self.db = db
         self.jobs: dict[str, dict] = {}     # the scheduler: job id -> {run_at, kwargs}
+        self.registrations = 0              # register_job calls (a re-arm of a job that exists would raise this)
+        self.gap_hook = None                # awaited once, the first time a pooled connection is borrowed after a commit
         self.deliveries: list[str] = []     # fire_notification calls = what a panel would speak
 
     def register(self, func, run_at, job_id=None, kwargs=None):
         assert not self.db.in_txn, "a job was registered before its row was committed"
+        self.registrations += 1
         self.jobs[job_id] = {"run_at": run_at, "kwargs": dict(kwargs or {})}   # replace_existing semantics
 
     def cancel(self, job_id):
@@ -165,6 +168,9 @@ def world(monkeypatch):
     async def _pool():                  # db_compat.get_compat_db: a BORROWED pooled connection (here: the same sqlite handle)
         if db.in_txn:
             db.borrowed_in_txn += 1
+        elif w.gap_hook is not None:       # the gap between the commit and the job registration
+            hook, w.gap_hook = w.gap_hook, None
+            await hook()
         yield db
 
     async def _fire(**kw):
@@ -179,6 +185,9 @@ def world(monkeypatch):
     monkeypatch.setattr(rem, "register_job", w.register)
     monkeypatch.setattr(rem, "cancel_job", w.cancel)
     monkeypatch.setattr("db_compat.get_compat_db", _pool)
+    monkeypatch.setattr("proactive.scheduler.register_job", w.register)
+    monkeypatch.setattr("proactive.scheduler.run_blocking", _run)
+    monkeypatch.setattr("proactive.scheduler.job_exists", lambda jid: jid in w.jobs)
     monkeypatch.setattr("proactive.engine.fire_notification", _fire)
     monkeypatch.setattr(svc, "stamps_now", lambda: None)            # kernel door off: the gate is a no-op
     return w
@@ -475,3 +484,127 @@ async def test_a_handle_with_no_connection_and_no_pool_is_an_error_not_an_unlock
     with pytest.raises(RuntimeError):
         await scan.schedule_due_reminder(_BriefHandle(world.db), row)
     assert world.jobs == {} and world.db.unfired(rid) == []
+
+
+# ── the gap between the commit and the job registration ──────────────────────────────────────────────────────────────────
+class _Crash(BaseException):
+    """The process dying: nothing after it runs."""
+
+
+async def _due_unscheduled(world):
+    rid = await _create(world)
+    _forget_jobs(world)
+    row = world.db.conn.execute("SELECT * FROM reminders WHERE id = ?", [rid]).fetchone()
+    return rid, row
+
+
+def _no_text(world):
+    return "check the oven" not in repr(world.jobs)
+
+
+@pytest.mark.asyncio
+async def test_a_job_holds_ids_only_never_the_reminder_text(world):
+    await _create(world)
+    assert len(world.jobs) == 1 and _no_text(world)
+    assert list(next(iter(world.jobs.values()))["kwargs"]) == ["pending_id"]
+    await world.due()
+    assert len(world.deliveries) == 1                  # the text and the member are read from the row at fire time
+
+
+@pytest.mark.asyncio
+async def test_a_delete_in_the_gap_leaves_no_job_and_no_text(world):
+    rid, row = await _due_unscheduled(world)
+    world.gap_hook = lambda: svc.delete_reminder_record(world.db, _ACTOR, rid)
+    await scan.schedule_due_reminder(world.db, row)
+    assert world.jobs == {} and world.db.unfired(rid) == [] and _no_text(world)
+    await world.due()
+    assert world.deliveries == []
+
+
+@pytest.mark.asyncio
+async def test_negative_control_without_the_recheck_a_gap_delete_leaves_a_job(world, monkeypatch):
+    async def _blind(_row_id):
+        return True
+
+    monkeypatch.setattr(rem, "_row_still_scheduled", _blind)
+    rid, row = await _due_unscheduled(world)
+    world.gap_hook = lambda: svc.delete_reminder_record(world.db, _ACTOR, rid)
+    await scan.schedule_due_reminder(world.db, row)
+    assert len(world.jobs) == 1                         # the orphan the re-check prevents (id-only, so harmless once it fires)
+    await world.due()
+    assert world.deliveries == []                       # ...and its claim finds no row
+
+
+@pytest.mark.asyncio
+async def test_a_forget_in_the_gap_leaves_no_job_and_no_text(world):
+    rid, row = await _due_unscheduled(world)
+
+    async def forget():                                 # the member's erase removes the rows; it knows nothing of the scheduler
+        world.db.conn.execute("DELETE FROM proactive_scheduled WHERE item_id = ?", [rid])
+        world.db.conn.execute("DELETE FROM reminders WHERE id = ?", [rid])
+        world.db.conn.commit()
+
+    world.gap_hook = forget
+    await scan.schedule_due_reminder(world.db, row)
+    assert world.jobs == {} and _no_text(world)
+    await world.due()
+    assert world.deliveries == []
+
+
+@pytest.mark.asyncio
+async def test_a_crash_in_the_gap_is_healed_by_the_next_scan(world):
+    rid, row = await _due_unscheduled(world)
+
+    async def crash():
+        raise _Crash()
+
+    world.gap_hook = crash
+    with pytest.raises(_Crash):
+        await scan.schedule_due_reminder(world.db, row)
+    assert world.jobs == {} and len(world.db.unfired(rid)) == 1       # committed, never registered
+    await _scan(world)                                                 # the slow loop heals it
+    assert len(world.jobs) == 1 and len(world.db.unfired(rid)) == 1
+    await _scan(world)
+    await world.due()
+    assert len(world.deliveries) == 1
+
+
+@pytest.mark.asyncio
+async def test_negative_control_without_the_rearm_a_crash_loses_the_reminder(world, monkeypatch):
+    async def _skip(_db, _rid):
+        return None
+
+    monkeypatch.setattr(scan, "_rearm_missing_jobs", _skip)
+    rid, row = await _due_unscheduled(world)
+
+    async def crash():
+        raise _Crash()
+
+    world.gap_hook = crash
+    with pytest.raises(_Crash):
+        await scan.schedule_due_reminder(world.db, row)
+    await _scan(world)
+    assert world.jobs == {}                                            # skipped for existing, forever
+    await world.due()
+    assert world.deliveries == []
+
+
+@pytest.mark.asyncio
+async def test_a_rearm_does_not_touch_a_job_that_exists(world):
+    await _create(world)
+    before = world.registrations
+    await _scan(world)
+    await _scan(world)
+    assert world.registrations == before and len(world.jobs) == 1
+    await world.due()
+    assert len(world.deliveries) == 1
+
+
+@pytest.mark.asyncio
+async def test_negative_control_a_blind_rearm_registers_again(world, monkeypatch):
+    monkeypatch.setattr("proactive.scheduler.job_exists", lambda _jid: False)
+    await _create(world)
+    before = world.registrations
+    await _scan(world)
+    assert world.registrations == before + 1            # harmless here (same id, replaced), but the existence check is what stops it
+    assert len(world.jobs) == 1

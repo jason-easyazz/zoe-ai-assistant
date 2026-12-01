@@ -734,7 +734,7 @@ async def _ensure_reminder_job(row, *, catch_up: bool, delay: timedelta | None =
         func=_fire_reminder,
         run_at=run_at,
         job_id=job_id,
-        kwargs={"pending_id": row["id"], "user_id": row["user_id"], "message": row["message"]},
+        kwargs={"pending_id": row["id"]},   # ids only: no reminder text in the job store
     )
     log.info("reminder job %s (re)registered for %s (catch_up=%s)", job_id, run_at.isoformat(), catch_up)
     return True
