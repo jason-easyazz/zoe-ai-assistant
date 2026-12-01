@@ -912,5 +912,8 @@ The turn digest, every post-turn pass's palace rows, the nightly digest and idle
   an admin turned on `tick_medicine` for that carer's grant (default off), and sees medicine status per `see_medicine`
   (default on); a parent or guardian grant starts with both on. See [zoe-os-routines-door.md](zoe-os-routines-door.md),
   "Carer, parent and guardian roles". Still open: per-person cells for the household rule above.
+* **Open question: medicine lines.** Undecided (owner, confirmed 2026-11-30 to the landing review of a9c99b31). They stay exactly
+  as on main: only the subject, verified. A carer's grant does not cover them, and "it" / "their tablets" by voice never ticks
+  another line. When the owner decides, the one place to change is `routines_store.may_tick_for`.
   Not built; nothing reads such a cell yet.
 
