@@ -246,12 +246,15 @@ class Level:
 
 
 async def decide(user: Any = "turn", request: Any = None, turn: Optional[dict] = None, *, secure: bool) -> Level:
-    """THE ONE RULE for who a home-control caller is, for a command of one class: ``secure`` = it could OPEN the house or
+    """THE ONE RULE for who a home-control caller is, for a command of one class (rows in ORDER; the first that applies wins): ``secure`` = it could OPEN the house or
     reach something unseen (a lock, a cover, a valve, an alarm panel; ``action_doors.home_secure`` / the adults-only check's
     own class). Used by the kernel ask (``action_doors.before_home``), the kernel-down fallback, the adults-only check
     (``refused``) and the settings writes (``routers/rooms.acting_adult``). Never raises.
 
         this turn                                                         asker            full
+        a member's OWN authenticated session (not the panel / kiosk)      that member      that member if an adult, openings
+                                                                                           included (as main; a child's own
+                                                                                           session: the panel rule below, as main)
         voice verified as an ADULT (any session or none)                  that adult       that adult, openings included
         voice verified as a child / another non-adult member              that member      no
         voice of a NAMED GUEST (whatever session or PIN is open)          the panel        no
@@ -266,10 +269,17 @@ async def decide(user: Any = "turn", request: Any = None, turn: Optional[dict] =
         turn = _TURN.get()
         user, request = (turn or {}).get("user"), (turn or {}).get("request")
     u = user or {}
+    # A member's OWN authenticated session (their phone, their desktop, a member token: the request's record is a member,
+    # never the shared panel / kiosk account by main's own test, ``kernel_door.is_panel``): that member, exactly as main
+    # treats an authenticated caller today; an adult is FULL, openings included. It comes BEFORE the voice rows: a voice
+    # claim on someone's own session does not change whose session it is (a known limit, as on main).
+    own = None if u.get("unauthenticated_override") else _own_member(u.get("user_id"))
+    if own and await _adult(own):
+        return Level(own, own)
     voice = _VOICE.get()
-    if voice is None and _voice_turn(request):
+    if voice is None and _voice_turn(request) and not own:
         voice = VoiceTurn()                    # a voice lane that noted nobody: nobody identified, no PIN known
-    if voice is not None:
+    if voice is not None and not own:
         if voice.named_guest:
             return Level(None, None)
         if voice.speaker:
@@ -280,8 +290,6 @@ async def decide(user: Any = "turn", request: Any = None, turn: Optional[dict] =
         return Level(None, None)
     if u.get("unauthenticated_override"):      # a header-less caller promoted by a legacy setting is nobody, whatever its id
         u = {"user_id": "guest", "role": "guest", "panel_id": u.get("panel_id")}
-    elif await _adult(u.get("user_id")):
-        return Level(str(u.get("user_id")), str(u.get("user_id")))
     try:
         import panel_principal
         import voice_session
@@ -296,10 +304,24 @@ async def decide(user: Any = "turn", request: Any = None, turn: Optional[dict] =
             panel = str(u.get("panel_id") or "").strip()
         member = voice_session.active_member(panel) if panel else None
         if member and await _adult(member):
-            return Level(str(member), str(member))
+            return Level(own or str(member), str(member))     # main: the panel inside an adult's voice session is FULL
     except Exception:  # noqa: BLE001 - no session to read is no session
         pass
-    return Level(None, None)
+    return Level(own, None)
+
+
+def _own_member(user_id: Any) -> Optional[str]:
+    """The member whose OWN session this request is, or None: no id, or the shared panel / kiosk / guest account (main's own
+    test for "nobody identified: the shared panel", ``kernel_door.is_panel``)."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return None
+    try:
+        import kernel_door
+
+        return None if kernel_door.is_panel(uid) else uid
+    except Exception:  # noqa: BLE001 - cannot tell: not a member
+        return None
 
 
 async def full_adult(user: Any = "turn", request: Any = None, turn: Optional[dict] = None) -> Optional[str]:

@@ -78,13 +78,18 @@ def test_a_named_room_wins_over_the_room_the_speaker_is_in():
     assert not ambiguous and [d["entity_id"] for d in targets] == ["climate.demo_a"]
 
 
-def test_a_named_room_never_lands_on_that_rooms_lamp():
-    """Real invented units and a lamp in the attic: "the attic air con" picks the attic UNIT; the lamp is not a candidate
-    (only climate units are ever handed to the climate matcher) and a room with no unit picks nothing."""
-    targets, ambiguous = smart_home_service._climate_select(UNITS, "attic air con")
-    assert not ambiguous and [d["entity_id"] for d in targets] == ["climate.demo_a"]
-    assert "light.demo_attic" not in {d["entity_id"] for d in UNITS}
-    assert smart_home_service._climate_select(UNITS, "garage air con") == ([], False)
+def test_a_named_room_never_lands_on_that_rooms_lamp(monkeypatch):
+    """Through the REAL entry (the resolver, with a listing that holds the attic LAMP beside the two units): "the attic air
+    con" goes to the attic UNIT, never to the attic lamp, and a room with no unit sends nothing. Control run:
+    ``lamp_in_the_pool`` (``_resolve_climate_setting`` handing every device to the climate matcher) ties the lamp with the
+    unit and asks instead: ``assert [] == [...climate.demo_a...]``."""
+    b = _Bridge(monkeypatch, HOUSE)
+    _ask(_set("set_temperature", "attic air con", degrees=22.0))
+    assert b.sent == [("/devices/control", {"entity_id": "climate.demo_a", "action": "set_temperature",
+                                            "data": {"temperature": 22.0}})]
+    b = _Bridge(monkeypatch, HOUSE)
+    _ask(_set("set_temperature", "garage air con", degrees=22.0))
+    assert b.sent == []
 
 
 def test_a_plug_named_an_air_conditioner_is_mains_to_resolve():

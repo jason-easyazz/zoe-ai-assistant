@@ -109,8 +109,9 @@ automation's target crosses as `<domain>.any`.
 **Who the caller is, decided once** (`home_opening.decide`; the kernel ask and its kernel-down fallback, the adults-only
 check and the settings writes all call it; `secure` = the command could open the house):
 
-| This turn | Asked as | Openings (lock, cover, valve, alarm) | Non-secure adults-only (heating) |
+| This turn (in order; the first row that applies) | Asked as | Openings (lock, cover, valve, alarm) | Non-secure adults-only (heating) |
 |---|---|---|---|
+| A member's OWN authenticated session (their phone / desktop / member token, not the panel or kiosk account), by voice or touch | that member | yes if an adult (as main) | yes if an adult; a child: their own level |
 | Adult voice-verified this turn (any session or none) | that adult | yes | yes |
 | Fresh adult PIN + touch (their signed-in record) | that adult | yes | yes |
 | Fresh adult PIN + voice identified as nobody | that adult (the panel for an opening) | no | yes |
@@ -119,7 +120,7 @@ check and the settings writes all call it; `secure` = the command could open the
 | Voice-only session (no PIN) + voice not verified as that adult | the panel (guest level) | no | no |
 | Touch / typed with no voice inside an adult's voice session | that adult (as on main) | yes | yes |
 
-The voice inputs come from one per-turn note (`home_opening.note_voice_turn`, set by `routers/voice_tts`) that only the
+A voice claim on a member's own session does not change whose session it is (as on main: a known limit). The voice inputs come from one per-turn note (`home_opening.note_voice_turn`, set by `routers/voice_tts`) that only the
 HOME door reads; every other door (music included, it is live) sees exactly main's shared actor. Kernel down: an opening is
 refused for everyone (`unavailable`); the rest follows the table above. Pinned cell by cell by
 `tests/test_home_temperature.py::test_the_table`.

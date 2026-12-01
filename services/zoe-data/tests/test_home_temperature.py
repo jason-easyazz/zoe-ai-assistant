@@ -853,7 +853,11 @@ def test_during_a_fresh_adult_pin_a_speaker_identified_as_someone_else_keeps_the
 # ── 8. THE TABLE (the PR text's): every row x {real kernel, kernel down} x {everyone light, adults-only heater, lock, cover} ──
 #: row -> (shared actor main's voice path leaves, caller record, request, PIN member, verified speaker, named guest,
 #:         adult whose voice session is open)
+OWN_ADULT = {"user_id": ADULT, "role": "member"}          # a member's OWN session (their phone): no panel
+OWN_CHILD = {"user_id": KID, "role": "member"}
 ROWS = {
+    "own_adult_session_voice":   (ADULT, OWN_ADULT, "voice", None, None, False, None),
+    "own_child_session_voice":   (KID, OWN_CHILD, "voice", None, None, False, None),
     "adult_verified_no_session": (ADULT, PANEL_USER, "voice", None, ADULT, False, None),
     "pin_touch":                 (ADULT, {"user_id": ADULT, "role": "member", "panel_id": PANEL}, "touch", ADULT, None, False, None),
     "pin_voice_nobody":          (ADULT, PANEL_USER, "voice", ADULT, None, False, None),
@@ -866,6 +870,12 @@ S, AC, AO = "sent", "refused:adults_only_check", "refused:adults_only"
 UN = "refused:unavailable"
 #: row -> mode -> {device: (outcome, recorded asker: a member id, "panel", or "-" when the kernel was never asked)}
 TABLE = {
+    "own_adult_session_voice": {
+        "kernel": {"light": (S, ADULT), "heating": (S, ADULT), "lock": (S, ADULT), "cover": (S, ADULT)},
+        "down":   {"light": (S, ADULT), "heating": (S, ADULT), "lock": (UN, ADULT), "cover": (UN, ADULT)}},
+    "own_child_session_voice": {
+        "kernel": {"light": (S, KID), "heating": (AO, KID), "lock": (AC, "-"), "cover": (AC, "-")},
+        "down":   {"light": (S, KID), "heating": (AO, KID), "lock": (AC, "-"), "cover": (AC, "-")}},
     "adult_verified_no_session": {
         "kernel": {"light": (S, ADULT), "heating": (S, ADULT), "lock": (S, ADULT), "cover": (S, ADULT)},
         "down":   {"light": (S, ADULT), "heating": (S, ADULT), "lock": (UN, ADULT), "cover": (UN, ADULT)}},
@@ -897,8 +907,9 @@ DEVICES = {"light": (HALL, "turn_on", None), "heating": (DEN, "set_temperature",
 def test_the_table(panel, monkeypatch, row, mode):
     """Read against the PR text's table. Every cell: what happened (sent, or refused by whom) and who the kernel was asked as.
     ONE rule decides every cell (``home_opening.decide``): the kernel ask, the kernel-down fallback and the adults-only check.
-    Controls run: ``pin_ignored`` (``decide`` not reading the PIN member) -> ``pin_voice_nobody`` / ``down`` / heating is
-    refused ``adults_only``; ``verified_needs_session`` (a verified adult FULL only with a voice session open) ->
+    Controls run: ``own_session_ignored`` (``decide`` not reading the request's own member) -> ``own_adult_session_voice`` /
+    ``kernel`` / lock refused by the adults-only check; ``pin_ignored`` (``decide`` not reading the PIN member) ->
+    ``pin_voice_nobody`` / ``down`` / heating is refused ``adults_only``; ``verified_needs_session`` (a verified adult FULL only with a voice session open) ->
     ``adult_verified_no_session`` / ``kernel`` / lock is refused by the adults-only check."""
     import voice_session
 
@@ -926,3 +937,46 @@ def test_the_table(panel, monkeypatch, row, mode):
 
         got[device] = asyncio.run(_request(turn()))
     assert got == TABLE[row][mode], (row, mode, got)
+
+
+
+@pytest.mark.parametrize("user, unlock, open_cover, light", [
+    (OWN_ADULT, False, False, False),       # a signed-in adult's own voice request: not refused (main: an adult record is FULL)
+    (OWN_CHILD, True, True, False),         # a signed-in child's own: refused the openings (main: not an adult, no panel)
+    (PANEL_USER, True, True, False),        # the panel account, no voice session open: refused (main: the same)
+])
+def test_the_adults_only_check_gives_mains_answer_for_a_members_own_voice_request(panel, monkeypatch, user, unlock, open_cover,
+                                                                                  light):
+    """Flag OFF (the adults-only check runs whatever the flag): the answers main's ``home_opening.refused`` gives for these
+    callers, read from main's code (``may_open``: an adult record is FULL; otherwise the panel's voice session, none open
+    here). Control run: ``own_session_ignored`` (``decide`` not reading the request's own member) refuses the adult's unlock."""
+    import voice_session
+
+    monkeypatch.delenv("ZOE_OS_HOME")
+    monkeypatch.setattr(voice_session, "active_member", lambda p: None)
+
+    async def ask(entity, service):
+        home_opening.note_turn(user, VOICE)
+        home_opening.note_voice_turn(None, None, False)
+        return await home_opening.refused(entity, service, via="spoken")
+
+    assert asyncio.run(ask(LOCK, "unlock")) is unlock
+    assert asyncio.run(ask(GARAGE, "open_cover")) is open_cover
+    assert asyncio.run(ask(HALL, "turn_on")) is light
+
+
+def test_the_brains_dispatch_acts_as_the_turns_member(panel):
+    """``POST /api/system/intent-dispatch`` notes the turn's member as the actor and no turn record: the home door asks as that
+    member (a child's household heater: the child, sent; an adult's: the adult)."""
+    async def dispatch(member):
+        kernel_door.note_actor(member)
+        try:
+            await home_control.send("http://127.0.0.1:9", home_control.DEVICE,
+                                    {"entity_id": DEN, "action": "set_temperature", "data": {"temperature": 21}})
+            return "sent"
+        except kernel_door.Refused as exc:
+            return "refused:" + exc.reason
+
+    panel["setting"]["who"] = "household"
+    assert asyncio.run(_request(dispatch(KID))) == "sent" and panel["persons"][-1] == ("heating.set.household", KID)
+    assert asyncio.run(_request(dispatch(ADULT))) == "sent" and panel["persons"][-1] == ("heating.set.household", ADULT)
