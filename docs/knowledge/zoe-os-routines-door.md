@@ -79,7 +79,9 @@ erased on purpose and cannot be recovered. Its entry points and the conversation
     An admin adjusts each pair afterwards.
   * Every check reads the grant (`carer_permissions`), never the role name: `may_tick_for`, `open_lines_for`'s `seen`, and the
     status answers (`status_for`; by voice "has dad taken his medication?", "is dad up yet?", "has Sam done his walk?",
-    recognised voices only; a family word resolves only among the people the speaker has a grant for).
+    recognised voices only; a family word resolves only among the people the speaker has a grant for). Every candidate is first
+    filtered by what the speaker may be told (`may_read_status`: `see_routines`, plus `see_medicine` for medicine), so a person
+    they may not see is never chosen, listed or named; with none left the answer is "I can't check that.".
   * How parent and guardian map onto the existing rules: the household rule that any adult manages (sees, changes, ticks
     ordinary lines on) a child's routine (`can_manage`) and the `given` rule stay exactly as they are; they are the baseline for
     everyone. A role grant only ADDS to it, never takes away: for a parent or guardian of a child it adds the medicine tick and

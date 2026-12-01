@@ -47,6 +47,7 @@ NEEDS_ADULT = "That one needs a grown-up, so I've left it as it is."
 CANCELLED = "OK, I've left it."
 NOT_FOUND = "I can't find that routine."
 NOT_FOUND_LINE = "I couldn't find that one."
+CANT_CHECK = "I can't check that."
 
 _LEAD = r"^\W*(?:(?:ok|okay|right|so|and|um|uh|oh|zoe|hey|please)[\s,]+)*"
 _TAIL = r"(?:[\s,]+(?:zoe|please|thanks|thank you|then|now))*\W*$"
@@ -635,17 +636,27 @@ async def carer_answer(text: str, actor: str, *, verified: bool, session_id: str
     return await _carer_tick(actor, subject, parts["obj"], verified=verified, session_id=session_id)
 
 
-async def _status_whom(actor: str, who: str):
-    """``(subject id, the word to say for them)``, ``("ask", names)`` when a family word fits several people the speaker cares
-    for, or None. A family word ("dad", "she") is resolved ONLY among the people the speaker cares for; a name among members."""
+async def _status_whom(actor: str, who: str, *, medicine: bool):
+    """``(subject id, the word to say for them)``, ``("ask", names)`` when a family word fits several people, ``("none",)`` when
+    it fits only people the speaker may not be told about, or None. A family word ("dad", "she") is resolved ONLY among the
+    people the speaker has a grant for, and EVERY candidate is first filtered by ``routines_store.may_read_status`` (the grant's
+    ``see_routines``, plus ``see_medicine`` for a medicine question): a person the speaker may not see is never chosen, listed or
+    named (review of 154923ef). A name the speaker said is checked the same way."""
     w = who.lower()
     if w in _KIN:
         whom = await rs.cared_for_by(actor)
-        if len(whom) == 1:
-            return whom[0], (who.capitalize() if w not in ("he", "she", "they") else await _display(whom[0]))
-        return ("ask", [await _display(u) for u in whom]) if whom else None
+        if not whom:
+            return None                                   # not a carer of anyone: not this tier's question
+        ok = [u for u in whom if await rs.may_read_status(actor, u, medicine=medicine)]
+        if not ok:
+            return ("none",)
+        if len(ok) == 1:
+            return ok[0], (who.capitalize() if w not in ("he", "she", "they") else await _display(ok[0]))
+        return ("ask", [await _display(u) for u in ok])
     hits = [u for u in await _named_member(who) if u != actor]
-    return (hits[0], await _display(hits[0])) if len(hits) == 1 else None
+    if len(hits) != 1:
+        return None
+    return (hits[0], await _display(hits[0])) if await rs.may_read_status(actor, hits[0], medicine=medicine) else None
 
 
 def _step_state(name: str, text: str, state: str) -> str:
@@ -663,9 +674,11 @@ async def _status(actor: str, kind: str, parts: dict, *, verified: bool) -> Opti
     status included when it has ``see_medicine``). None = nothing the speaker may see (the turn goes on as before)."""
     if not verified:
         return NOT_RECOGNISED                             # status is personal: never told to a voice Zoe doesn't know
-    got = await _status_whom(actor, parts["who"])
+    got = await _status_whom(actor, parts["who"], medicine=kind == "medicine")
     if got is None:
         return None
+    if got[0] == "none":
+        return CANT_CHECK
     if got[0] == "ask":
         return "Who do you mean: " + _listed(got[1]).replace(" and ", " or ") + "?" if len(got[1]) > 1 else None
     subject, name = got
@@ -702,9 +715,14 @@ async def _status(actor: str, kind: str, parts: dict, *, verified: bool) -> Opti
         r = waking[0]
         if r["paused"]:
             return f"{name}'s {r['name'].lower()} routine is paused today."
-        done = [s["text"] for s in r["steps"] if s["state"] in ("done", "skipped")]
+        done = [s["text"] for s in r["steps"] if s["state"] == "done"]
+        skipped = [s["text"] for s in r["steps"] if s["state"] == "skipped"]
+        sk = _listed(skipped) if skipped else ""
+        also = f" {sk[:1].upper() + sk[1:]} {'was' if len(skipped) == 1 else 'were'} skipped." if skipped else ""
         if done:
-            return f"Yes, {name} has started the {r['name'].lower()} routine: {_listed(done)} done."
+            return f"Yes, {name} has started the {r['name'].lower()} routine: {_listed(done)} done.{also}"
+        if skipped:                                       # a skipped step is not a sign they are up (review of 154923ef)
+            return f"Nothing on {name}'s {r['name'].lower()} routine is done yet, so I can't tell.{also}"
         return f"Nothing on {name}'s {r['name'].lower()} routine is ticked yet, so I can't tell."
     found = _matches(parts["obj"], [{**s, "id": i} for i, s in enumerate(lines)])
     if not found:

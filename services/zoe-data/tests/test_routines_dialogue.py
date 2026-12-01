@@ -512,3 +512,33 @@ def test_a_pronoun_is_never_a_name(on, carers):
     on.conn.commit()
     assert say("she has done her walk") == "Ticked walk for Sam."
     assert run(rd._named_member("she")) == []
+
+
+def test_a_person_the_speaker_may_not_see_is_never_named(on, carers, monkeypatch):
+    """Review of 154923ef (privacy), fixed as a class: every status path filters the people a question could mean by what the
+    speaker may be told (``may_read_status``: ``see_routines``, plus ``see_medicine`` for medicine) BEFORE choosing, listing or
+    naming anyone; with none left the answer is "I can't check that.". Control run: with ``_status_whom`` taking every cared-for
+    person again, "is she up yet" asks "Who do you mean: Robin or Sam?" and so names Robin."""
+    robin = "m-robin"                                                         # a second ADULT ALEX cares for, not seen
+    monkeypatch.setitem(ROLES, robin, "adult")
+    on.conn.execute("INSERT INTO users VALUES (?, ?, ?)", (robin, "Robin", "user"))
+    on.conn.commit()
+    run(rs.create_routine(robin, "Morning", "waking", steps=[("stretch", "check")]))
+    run(rs.grant_carer(ALEX, robin, ALEX, permissions={"see_routines": False}))
+    assert say("is she up yet") == "Nothing on Sam's morning routine is ticked yet, so I can't tell."   # only Sam fits
+    assert "Robin" not in (say("has she taken her medication") or "")
+    run(rs.set_carer_permissions(ALEX, _grant_id_for(on, ALEX, SAM), {"see_routines": False}))
+    assert say("is dad up yet") == rd.CANT_CHECK                               # nobody left: nobody named
+    assert say("is Robin up yet") is None                                      # a name said: not told, nothing named back
+
+
+def test_a_skipped_waking_step_is_not_a_sign_they_are_up(on, carers):
+    """Review of 154923ef (non-blocking). Control run: with ``skipped`` counted as done again, the answer says Sam has started."""
+    run(rs.day_copy(SAM, carers["id"]))                                        # today's copy
+    walk = on.q("SELECT id FROM routine_day_steps WHERE text = 'walk'")[0][0]
+    run(rs.act_tapped(SAM, walk, "skip", verified=True))
+    assert say("is Sam up yet") == "Nothing on Sam's morning routine is done yet, so I can't tell. Walk was skipped."
+
+
+def _grant_id_for(on, carer, subject):
+    return on.q("SELECT id FROM carer_grants WHERE carer_ref = ? AND user_id = ?", (carer, subject))[0][0]

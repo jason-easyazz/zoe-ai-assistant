@@ -1591,6 +1591,19 @@ def _carer_sees(perms: Optional[dict], kind: str) -> bool:
     return bool(perms and perms.get("see_routines") and (kind != "medicine" or perms.get("see_medicine")))
 
 
+async def may_read_status(actor: Optional[str], subject: Optional[str], *, medicine: bool = False) -> bool:
+    """May ``actor`` be told how ``subject`` is getting on (the status answers)? The same visibility ``status_for`` applies to a
+    private routine: an adult managing a child's (``can_manage``), or the subject's carer, parent or guardian whose grant has
+    ``see_routines`` (and ``see_medicine`` for a medicine question). Asked BEFORE anyone is chosen, listed or named (review of
+    154923ef: a person the speaker may not see is never named). Reads only; no day copy is made."""
+    if not actor or not subject or actor == subject or _guest(actor) or _guest(subject):
+        return False
+    perms = await carer_permissions(actor, subject)
+    if perms and perms.get("see_routines") and (not medicine or perms.get("see_medicine")):
+        return True
+    return await member_role(actor) == "adult" and await member_role(subject) == "child"
+
+
 @entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it (it reaches day_copy's gate)
 async def status_for(actor: Optional[str], subject: str) -> list[dict]:
     """Today's status of ``subject``'s routines that ``actor`` may SEE, READ ONLY. The subject's carer sees ALL of them, medicine
