@@ -1463,6 +1463,15 @@ class NightWindow(bk.Window):
                 return False
             self.host.sleep(2.0)
 
+    def probe_once(self, unit: str) -> bool:
+        """ONE health request for ``unit`` (the same URL and expected answer as ``unit_healthy``, ``curl -m 3``): no loop, no sleep, so it costs at most about 3 s. True only on an answer
+        ``HEALTH[unit].ok`` accepts. Boundary method: hand it to ``self.attempt``."""
+        if self.dry:
+            self.log(f"DRY-RUN: would probe {HEALTH[unit].url} once")
+            return True
+        r = self.host.run(["curl", "-sf", "-m", "3", HEALTH[unit].url], mutating=False)
+        return bool(r.rc == 0 and HEALTH[unit].ok(r.out))
+
     # ── preflight ──
     def preflight(self) -> None:
         cfg, host = self.cfg, self.host
@@ -2724,12 +2733,13 @@ class NightWindow(bk.Window):
     def start_speech(self, failed: "list[str]") -> bool:
         """THE ONLY place speech is started (and the only caller of ``bring_back(KOKORO)``): it asks the brain's ACTUAL health itself, every time. A brain that is not healthy gets the brain's
         FULL path (``restore_brain``: it re-probes first and never restarts a brain that answers, then compaction + retries) - one transient failed probe cannot skip speech, and a brain that really
-        is down is never beside speech. If the brain's full path already ran and failed in this restore there is no second round of retries, only ONE late probe: a brain that answers it is corrected to healthy and gets speech. Refusals are recorded as skips."""
+        is down is never beside speech. If the brain's full path already ran and failed in this restore there is no second round of retries, only ONE late probe (a single short health request, no polling): a brain that answers it is corrected to healthy and gets speech. Refusals are recorded as skips."""
         if BRAIN in failed:
-            # the brain's full path already ran and failed in this restore: ONE late probe (no new retries). A brain that came back after its last retry still gets speech, and its verdict is corrected.
-            brain_ok = self.unit_healthy(BRAIN)
+            # the brain's full path already ran and failed in this restore: ONE late probe: a single ~3 s health request (no polling, no new retries), so a brain that stays down delays the later units by seconds, not by a 20 s poll. A brain that came back after its last retry still gets speech, and its verdict is corrected.
+            late = self.attempt(f"the {BRAIN} late probe", self.probe_once, BRAIN)
+            brain_ok = bool(late.ok and late.value)
             if brain_ok:
-                self.event(f"RESTORE: {BRAIN} answered a late probe after its retries failed: its verdict is corrected to healthy")
+                self.event(f"RESTORE: {BRAIN} answered one late health request after its retries failed: its verdict is corrected to healthy")
                 self.book_woken(BRAIN, {"ok": True, "attempts": 0, "what": HEALTH[BRAIN].what, "note": "answered the late probe after its retries failed"}, failed)
         else:
             brain_ok = self.unit_healthy(BRAIN) or bool(self.restore_brain(failed)["ok"])

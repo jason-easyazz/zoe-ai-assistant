@@ -3211,7 +3211,7 @@ import ast as _ast
 _NW_SRC = (REPO / "scripts" / "night" / "night_window.py").read_text()
 _OWNED = {"restore", "restore_all", "restore_unit", "settle_after_error", "handle_unit", "start_speech", "restore_brain", "bring_back", "stop_speech", "compact_before_brain", "book_woken", "mark_marker",
           "unit_healthy", "event_note"}
-_BOUNDARY = {"alarm", "cold_start_guard", "poll_health", "stop_transient", "write_marker", "remove_file", "record_restore", "log_frag", "sudo_ok", "wait_pid_gone", "compact_memory", "contiguous_ok"}
+_BOUNDARY = {"alarm", "cold_start_guard", "poll_health", "stop_transient", "write_marker", "remove_file", "record_restore", "log_frag", "sudo_ok", "wait_pid_gone", "compact_memory", "contiguous_ok", "probe_once"}
 _SINKS = {"attempt", "event", "safe_log"}
 _FORBIDDEN_NAMES = {"open", "urlopen"}
 _FORBIDDEN_ATTRS = {"write_text", "read_text", "write_bytes", "unlink", "mkdir", "touch", "rename", "replace", "open", "rmtree", "urlopen", "run", "check_output", "Popen", "system"}
@@ -3646,8 +3646,16 @@ class LateBrainHost(FakeHost):
     def __init__(self, *a, stay_down=False, **kw):
         super().__init__(*a, **kw)
         self.armed, self.stay_down = False, stay_down
+        self.counting, self.brain_health_requests, self.sleeps = False, 0, []      # scoped to the speech gate's late check (inside start_speech)
+
+    def sleep(self, s):
+        if self.counting:
+            self.sleeps.append(s)
+        super().sleep(s)
 
     def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if self.counting and argv[:1] == ["curl"] and argv[-1].endswith(":11434/health"):
+            self.brain_health_requests += 1
         if self.armed and not self.stay_down and argv[:1] == ["curl"] and argv[-1].endswith(":11434/health"):
             self.unhealthy.discard(nw.BRAIN)
         return super().run(argv, timeout, mutating, env)
@@ -3655,7 +3663,14 @@ class LateBrainHost(FakeHost):
 
 def _arm_at_the_late_probe(w, host):
     real = w.start_speech
-    w.start_speech = lambda failed: (setattr(host, "armed", True), real(failed))[1]
+
+    def gated(failed):
+        host.armed = host.counting = True            # counting is scoped to start_speech: the late check is the only brain /health request there
+        try:
+            return real(failed)
+        finally:
+            host.counting = False
+    w.start_speech = gated
 
 
 def test_a_brain_that_answers_the_late_probe_after_its_retries_failed_gets_speech_and_a_corrected_verdict(tmp_path):
@@ -3668,6 +3683,7 @@ def test_a_brain_that_answers_the_late_probe_after_its_retries_failed_gets_speec
     after = host.joined()[host.idx("--user stop zoe-night-12b"):]
     assert sum("--user restart llama-server" in c for c in after) == 1, "the late probe is a probe only: no new retries"
     assert _started(host, nw.KOKORO) and not cfg.marker.exists()
+    assert host.brain_health_requests == 1, "the late check is ONE health request, not a poll"
 
 
 def test_a_brain_still_down_at_the_late_probe_gets_no_speech_and_the_status_stays_not_healthy(tmp_path):
@@ -3677,3 +3693,4 @@ def test_a_brain_still_down_at_the_late_probe_gets_no_speech_and_the_status_stay
     assert host.armed and w.restore_status.startswith("NOT HEALTHY") and nw.BRAIN in w.restore_status and nw.KOKORO in w.restore_status
     after = host.joined()[host.idx("--user stop zoe-night-12b"):]
     assert not any("--user start kokoro-tts" in c for c in after) and sum("--user restart llama-server" in c for c in after) == 1
+    assert host.brain_health_requests == 1 and host.sleeps == [], "ONE health request and no ~20 s poll (no sleeps) while the brain stays down"
