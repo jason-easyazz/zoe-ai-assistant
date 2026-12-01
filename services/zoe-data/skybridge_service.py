@@ -74,10 +74,16 @@ class SkybridgeIntent:
     alarm: Any = None  # alarm/*: the parsed alarm_voice.AlarmCommand (docs/architecture/alarms.md)
     device_unverified: bool = False  # smart_home: the device NOUN is not one Zoe knows ("the kettle"): the resolver must find a real
     # device by that name or the turn is NOT hers (handled False -> the brain), never "I couldn't find ..."
-    degrees: float | None = None  # smart_home/set_temperature: the temperature asked for
-    setting: str = ""  # smart_home/set_hvac_mode | set_fan_mode: the mode or fan speed asked for (a Home Assistant value)
-    delta: float | None = None  # smart_home/set_temperature: a CHANGE ("two degrees cooler": -2.0) instead of ``degrees``
-    temp_named: bool = False  # smart_home/set_temperature: the words said "temperature" / "degrees" / "thermostat" outright
+
+
+@dataclass(frozen=True)
+class ClimateIntent(SkybridgeIntent):
+    """A climate setting (``_classify_climate_setting``): the SkybridgeIntent plus what is being set. Its own class, so every
+    other intent keeps exactly main's fields (the same-as-main pins record an intent whole)."""
+    degrees: float | None = None  # set_temperature: the temperature asked for
+    setting: str = ""  # set_hvac_mode | set_fan_mode | set_preset_mode | set_swing_mode: the value asked for (Home Assistant's)
+    delta: float | None = None  # set_temperature: a CHANGE ("two degrees cooler": -2.0) instead of ``degrees``
+    temp_named: bool = False  # set_temperature: the words said "temperature" / "degrees" / "thermostat" outright
 
 
 # ── Timers ───────────────────────────────────────────────────────────────────
@@ -3565,7 +3571,7 @@ def _classify_climate_change(text: str) -> "SkybridgeIntent | None":
             return None                     # "make the colours warmer": not the temperature
         words = re.sub(r"\b(?:temperature|thermostat)\b", " ", f"{dev} {m.groupdict().get('room') or ''}")
         sign = 1.0 if m.group("dir") in ("warmer", "hotter", "up") else -1.0
-        return SkybridgeIntent(domain="smart_home", action="set_temperature", query=_clean_device(words),
+        return ClimateIntent(domain="smart_home", action="set_temperature", query=_clean_device(words),
                                delta=sign * _climate_amount(m), device_unverified=not named,
                                temp_named=bool(re.search(r"\b(?:temperature|thermostat|degrees?)\b", m.group(0))))
     for rx in _CLIMATE_ROOM_SET_RES:
@@ -3577,7 +3583,7 @@ def _classify_climate_change(text: str) -> "SkybridgeIntent | None":
             return None
         if not room and not m.group("unit"):
             return None
-        return SkybridgeIntent(domain="smart_home", action="set_temperature", query=_clean_device(room),
+        return ClimateIntent(domain="smart_home", action="set_temperature", query=_clean_device(room),
                                degrees=float(m.group("deg")), device_unverified=True, temp_named=bool(m.group("unit")))
     return None
 
@@ -3585,19 +3591,19 @@ def _classify_climate_change(text: str) -> "SkybridgeIntent | None":
 def _classify_climate_setting(text: str) -> "SkybridgeIntent | None":
     m = _CLIMATE_SWING_RE.match(text)
     if m:
-        return SkybridgeIntent(domain="smart_home", action="set_swing_mode", query=_clean_device(m.group("dev")),
+        return ClimateIntent(domain="smart_home", action="set_swing_mode", query=_clean_device(m.group("dev")),
                                setting=m.group("swing"))
     m = _CLIMATE_PRESET_RE.match(text)
     if m:
-        return SkybridgeIntent(domain="smart_home", action="set_preset_mode", query=_clean_device(m.group("dev")),
+        return ClimateIntent(domain="smart_home", action="set_preset_mode", query=_clean_device(m.group("dev")),
                                setting=m.group("preset"))
     m = _CLIMATE_FAN_RE.match(text)
     if m:
-        return SkybridgeIntent(domain="smart_home", action="set_fan_mode", query=_clean_device(m.group("dev")),
+        return ClimateIntent(domain="smart_home", action="set_fan_mode", query=_clean_device(m.group("dev")),
                                setting=_FAN_MODE_OF[m.group("fan")])
     m = _CLIMATE_MODE_RE.match(text)
     if m:
-        return SkybridgeIntent(domain="smart_home", action="set_hvac_mode", query=_clean_device(m.group("dev")),
+        return ClimateIntent(domain="smart_home", action="set_hvac_mode", query=_clean_device(m.group("dev")),
                                setting=_HVAC_MODE_OF[re.sub(r"\s+", " ", m.group("mode"))])
     m = _CLIMATE_TEMP_RE.match(text)
     if m:
@@ -3605,7 +3611,7 @@ def _classify_climate_setting(text: str) -> "SkybridgeIntent | None":
         # "the temperature" / "the thermostat" names no device: Zoe's only if the house HAS a climate device (the resolver
         # hands the turn on untouched otherwise), and the device words are whatever came before the noun ("bedroom").
         dev = re.sub(r"\b(?:temperature|thermostat)\b", " ", m.group("dev")) if loose else m.group("dev")
-        return SkybridgeIntent(domain="smart_home", action="set_temperature", query=_clean_device(dev),
+        return ClimateIntent(domain="smart_home", action="set_temperature", query=_clean_device(dev),
                                degrees=float(m.group("deg")), device_unverified=loose, temp_named=loose)
     return _classify_climate_change(text)
 

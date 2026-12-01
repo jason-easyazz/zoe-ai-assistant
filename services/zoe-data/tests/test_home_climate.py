@@ -20,7 +20,7 @@ import home_opening
 import smart_home_service
 
 from routers import panel_config
-from skybridge_service import SkybridgeIntent, classify_skybridge_intent
+from skybridge_service import ClimateIntent, SkybridgeIntent, classify_skybridge_intent
 
 pytestmark = pytest.mark.ci_safe
 
@@ -168,7 +168,7 @@ def _ask(intent, room=None):
 
 
 def _set(action, query="", **fields):
-    return SkybridgeIntent(domain="smart_home", action=action, query=query, **fields)
+    return ClimateIntent(domain="smart_home", action=action, query=query, **fields)
 
 
 def test_temperature_goes_to_the_one_unit_in_the_room(monkeypatch):

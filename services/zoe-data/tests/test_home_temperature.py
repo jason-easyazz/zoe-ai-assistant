@@ -30,7 +30,7 @@ import home_opening
 import kernel_door
 import os_shadow
 import smart_home_service
-from skybridge_service import SkybridgeIntent, classify_skybridge_intent
+from skybridge_service import ClimateIntent, SkybridgeIntent, classify_skybridge_intent
 from test_os_shadow_contract import DAEMON, _request, start, state, stop  # noqa: F401 - ``state`` is a fixture
 
 pytestmark = pytest.mark.ci_safe
@@ -520,7 +520,7 @@ def test_half_degree_steps_are_kept_and_said_as_zoe_says_numbers(monkeypatch):
     out = _say("a bit warmer")
     assert h.sent[-1]["data"] == {"temperature": 23.5} and out["spoken_summary"] == "Set Den Unit to 23 point 5 degrees."
     asyncio.run(smart_home_service.resolve_smart_home(
-        SkybridgeIntent(domain="smart_home", action="set_temperature", query="den air con", degrees=21.3)))
+        ClimateIntent(domain="smart_home", action="set_temperature", query="den air con", degrees=21.3)))
     assert h.sent[-1]["data"] == {"temperature": 21.5}
 
 
