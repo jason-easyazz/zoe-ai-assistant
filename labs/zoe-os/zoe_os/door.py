@@ -80,7 +80,7 @@ class Area:
     turn: bool = True
     former: bool = False
     #: True: ``decide`` is also handed ``target=`` (the id asked about), because its table depends on WHAT the thing is and
-    #: must not take the caller's verb for it (home control: the class is the entity id's, ``home_door.class_of``).
+    #: must not take the caller's verb for it (home control: the target must be able to be the verb's kind, ``home_door.fits``).
     sees_target: bool = False
     #: ``(target, owner) -> bool``: what a REAL id of this area looks like, for an area whose ids a caller could fill with text
     #: (memory: ``memory_door.is_row_id``). A target that is not one is DROPPED before the ask is decided or recorded (the

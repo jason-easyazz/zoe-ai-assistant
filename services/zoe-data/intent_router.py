@@ -6404,13 +6404,14 @@ async def _post_music_ha_control(client, ha_url: str, payload: dict) -> Optional
         return _pp.HOME_CONTROL_REFUSAL
     import home_opening as _ho
 
-    # the same door as every other sender to the bridge: a "play <an address>" is adult-only (home_opening.unlisted)
-    if await _ho.refused(payload.get("entity_id"), payload.get("action"), payload.get("data"), via="music"):
-        return _ho.REFUSAL
     try:
         import home_control
 
-        response = await home_control.send(ha_url, home_control.DEVICE, payload, client=client)
+        # the same door as every other sender to the bridge: ``send`` asks the adults-only check ("play <an address>" is
+        # adult-only, home_opening.unlisted) for the caller of this turn
+        response = await home_control.send(ha_url, home_control.DEVICE, payload, client=client, via="music")
+    except _ho.Refused:                     # adults only: nothing was sent
+        return _ho.REFUSAL
     except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): nothing was sent
         return exc.line()
     except Exception as exc:

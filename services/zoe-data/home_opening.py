@@ -25,11 +25,16 @@ RUNNING A SCENE, A SCRIPT OR AN AUTOMATION is the same question (``home_runnable
 Zoe cannot read, and every automation run by hand, is adult-only; one that touches nothing of the kind is for anyone.
 
 The shared panel with nobody identified, and a guest, are refused. Lock, close and arm stay open to everyone who may control
-the house today. Every member-driven sender asks ``refused(...)`` right before it sends; a refusal sends nothing.
+the house today.
 
-The Zoe OS kernel's home door (``ZOE_OS_HOME=kernel``) decides the same classes when it is on. It does NOT replace this
-check: this one stays on whatever the flag says and runs first, the door (in ``home_control.send``) is asked only for a
-command this has let through, and both must agree before anything is sent.
+ONE PLACE ASKS: ``home_control.send``, the one sender of every command to the bridge, asks ``refused(...)`` before it does
+anything else, on whatever any flag says, and raises ``Refused`` (nothing is sent). A sender cannot skip it. The spoken
+resolver also asks BEFORE it starts on a group of devices (``smart_home_service.resolve_smart_home``), so that a refusal is
+said plainly and no device of the group is switched; that early ask is a courtesy, the one in ``send`` is the rule.
+
+The Zoe OS kernel's home door (``ZOE_OS_HOME=kernel``) decides by the household's TWO LEVELS when it is on (``action_doors``).
+It does NOT replace this check: this one runs first, the door is asked only for a command this has let through, and both must
+agree before anything is sent.
 """
 from __future__ import annotations
 
@@ -95,6 +100,11 @@ _URI_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):")
 _PLAIN_ID = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
 #: the caller of THIS turn (chat, voice, the brain's dispatch), noted where the turn's home-control verdict is recorded
 _TURN: contextvars.ContextVar[Optional[Mapping[str, Any]]] = contextvars.ContextVar("zoe_home_opening_turn", default=None)
+
+
+class Refused(Exception):
+    """This command needs an adult and its caller is not one (``refused``). FINAL: nothing was sent. Raised by the one sender
+    (``home_control.send``); each entry point answers it in its own way, with ``REFUSAL``."""
 
 
 def note_turn(user: Optional[Mapping[str, Any]], request: Any = None) -> None:
@@ -189,15 +199,20 @@ async def _adult(user_id: Any) -> bool:
         return False
 
 
-async def may_open(user: Optional[Mapping[str, Any]], request: Any = None, turn: Optional[dict] = None) -> bool:
-    """Is this caller an adult member, or a panel whose open verified voice session belongs to one? Never raises.
-    With a ``request`` the panel is whatever ``panel_principal.panel_of`` proves it to be (kept on ``turn``, so a turn resolves
-    it once); without one, the record's own ``panel_id``."""
+async def full_adult(user: Any = "turn", request: Any = None, turn: Optional[dict] = None) -> Optional[str]:
+    """The id of the ADULT this caller is (the household's FULL level): an adult member, or the adult whose verified voice
+    session is open on the panel the caller is. None for everyone else (a child, a guest, the bare panel, nobody). Never raises.
+    ``user``: the caller's record, or (default) the caller of this turn. With a ``request`` the panel is whatever
+    ``panel_principal.panel_of`` proves it to be (kept on ``turn``, so a turn resolves it once); without one, the record's own
+    ``panel_id``."""
+    if user == "turn":
+        turn = _TURN.get()
+        user, request = (turn or {}).get("user"), (turn or {}).get("request")
     u = user or {}
     if u.get("unauthenticated_override"):      # a header-less caller promoted by a legacy setting is nobody, whatever its id
         u = {"user_id": "guest", "role": "guest", "panel_id": u.get("panel_id")}
     elif await _adult(u.get("user_id")):
-        return True
+        return str(u.get("user_id"))
     try:
         import panel_principal
         import voice_session
@@ -211,10 +226,16 @@ async def may_open(user: Optional[Mapping[str, Any]], request: Any = None, turn:
         else:
             panel = str(u.get("panel_id") or "").strip()
         if not panel:
-            return False
-        return await _adult(voice_session.active_member(panel))
+            return None
+        member = voice_session.active_member(panel)
+        return str(member) if await _adult(member) else None
     except Exception:  # noqa: BLE001 - no session to read is no session
-        return False
+        return None
+
+
+async def may_open(user: Optional[Mapping[str, Any]], request: Any = None, turn: Optional[dict] = None) -> bool:
+    """Is this caller an adult member, or a panel whose open verified voice session belongs to one? Never raises."""
+    return await full_adult(user, request, turn) is not None
 
 
 async def refused(entity_id: Any, action: Any, data: Any = None, *, user: Any = "turn", request: Any = None,
