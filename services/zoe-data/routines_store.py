@@ -859,7 +859,7 @@ async def remove_step(actor: str, routine_id: str, step_id: str) -> dict:
         async with _asked_change(w, at[0], actor, r, routine_door.EDIT):
             await w.db.execute("DELETE FROM routine_steps WHERE id = ?", (step_id,))
             # its copy still to do goes from every open day AND every paused one (a resume reopens a paused day as it is)
-            await w.db.execute("DELETE FROM routine_day_steps WHERE step_id = ? AND state IN ('pending', 'snoozed') AND day_id IN "
+            await w.db.execute("DELETE FROM routine_day_steps WHERE step_id = ? AND state IN ('pending', 'snoozed', 'paused') AND day_id IN "
                                "(SELECT id FROM routine_days WHERE routine_id = ? AND (closed_at IS NULL OR close_reason = 'paused'))",
                                (step_id, routine_id))
             await _renumber(w.db, routine_id, [x["id"] for x in await _steps(w.db, routine_id)])
@@ -926,7 +926,9 @@ async def pausable_routines(actor: Optional[str], subject: str) -> list[dict]:
 async def pause_routine(actor: str, routine_id: str, start: date, end: Optional[date] = None) -> dict:
     """Pause ``start``..``end`` (inclusive; default one day; today or later; at most ``MAX_PAUSE_DAYS``). Each day the routine
     runs becomes a CLOSED day (``close_reason='paused'``): nothing on it is ticked and nothing on it is ever counted ``missed``.
-    A day not yet copied gets no lines; one already copied keeps them as they are. Anyone in the household (``_pausable``; the
+    A day not yet copied gets no lines; on one already copied, every line still to do (pending or snoozed) becomes ``paused``:
+    not to do, never ticked, and how a reader tells the day is paused from the lines it already holds (no extra read on main's
+    start path). Ticked lines are history and stay as they are. Anyone in the household (``_pausable``; the
     kernel asks ``routine.pause``)."""
     at = _at()
     end = end or start
@@ -948,6 +950,10 @@ async def pause_routine(actor: str, routine_id: str, start: date, end: Optional[
                                    (did, routine_id, r["user_id"], day.isoformat(), now, now, now))
                 await w.db.execute("UPDATE routine_days SET closed_at = ?, close_reason = 'paused' WHERE id = ? AND closed_at IS NULL",
                                    (now, did))
+                # only a day that IS paused now (never one closed for another reason, e.g. settled at its end)
+                await w.db.execute("UPDATE routine_day_steps SET state = 'paused', snooze_until = NULL, updated_at = ? "
+                                   "WHERE day_id = ? AND state IN ('pending', 'snoozed') AND day_id IN "
+                                   "(SELECT id FROM routine_days WHERE id = ? AND close_reason = 'paused')", (now, did, did))
                 days.append(day.isoformat())
             day += timedelta(days=1)
     _log("paused", member=r["user_id"], routine=routine_id, days=len(days))
@@ -958,7 +964,7 @@ async def pause_routine(actor: str, routine_id: str, start: date, end: Optional[
 @entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def resume_routine(actor: str, routine_id: str) -> dict:
     """End every pause from today on: an empty paused day is deleted (it is made again, fresh, on first need); a paused day that
-    already held lines is opened again as it was."""
+    already held lines is opened again as it was, its ``paused`` lines to do again (``pending``)."""
     at = _at()
     r = await _pausable(actor, routine_id)
     today = household_today().isoformat()
@@ -971,6 +977,8 @@ async def resume_routine(actor: str, routine_id: str) -> dict:
                 await w.db.execute("DELETE FROM routine_days WHERE id = ?", (did,))
             else:
                 await w.db.execute("UPDATE routine_days SET closed_at = NULL, close_reason = NULL WHERE id = ?", (did,))
+                await w.db.execute("UPDATE routine_day_steps SET state = 'pending', updated_at = ? WHERE day_id = ? AND state = 'paused'",
+                                   (_iso(), did))
     _log("resumed", member=r["user_id"], routine=routine_id, days=len(rows))
     return {"id": routine_id, "resumed": len(rows)}
 
