@@ -674,7 +674,7 @@ def test_the_panel_harness_passes():
     Controls: the mutations below, each run and each red."""
     proc = _panel_harness()
     assert proc.returncode == 0, f"panel harness failed:\n{proc.stdout}\n{proc.stderr}"
-    assert "9 checks passed" in proc.stdout
+    assert "10 checks passed" in proc.stdout
 
 
 @pytest.mark.parametrize("old,new", [

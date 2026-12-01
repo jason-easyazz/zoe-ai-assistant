@@ -346,6 +346,16 @@ def scenarios() -> dict:
             return await call(w)
         return run
 
+    def named_exactly(kind, entity_id, name, message):
+        """``message`` in a house with ONE more device of ``kind`` ("switch" / "light") whose friendly name IS a climate word
+        ("Heating", "Cooling", "Air Con", "Fan"): main resolves it, and so must this branch, with main's requests exactly."""
+        async def run(w):
+            key = f"/{kind}es" if kind == "switch" else f"/{kind}s"
+            w.ha_answers[key] = {key[1:]: [*HA_ANSWERS[key][key[1:]],
+                                           {"entity_id": entity_id, "state": "off", "attributes": {"friendly_name": name}}]}
+            return await said(message)(w)
+        return run
+
     def helper_scene(scene_id):
         async def run(w):
             import smart_home_service
@@ -455,6 +465,13 @@ def scenarios() -> dict:
         "home_said_named_heating_pad_on": with_named(said("turn on the heating pad")),
         "home_said_named_cooling_rack_off": with_named(said("turn off the cooling rack switch")),
         "home_said_named_fan_light_on": with_named(said("turn on the fan light")),
+        **{f"home_said_exactly_{key}": named_exactly(kind, eid, name, message) for key, kind, eid, name, message in (
+            ("heating_on", "switch", "switch.heating", "Heating", "turn on the heating"),
+            ("heating_off", "switch", "switch.heating", "Heating", "turn off the heating"),
+            ("heating_switch_on", "switch", "switch.heating", "Heating", "turn on the heating switch"),
+            ("cooling_on", "switch", "switch.cooling", "Cooling", "turn on the cooling"),
+            ("air_con_on", "switch", "switch.air_con", "Air Con", "turn on the air con"),
+            ("fan_on", "light", "light.fan", "Fan", "turn on the fan"))},
         "home_spoken_nothing_matches": said_home("turn_on", "nothing like it"),
         # HOME: spoken through Skybridge's own entry point (its routing, the user id on the device receipt, its whole answer)
         "home_said_turn_on": said("turn on the kitchen lamp"),

@@ -58,14 +58,14 @@ _LIGHT_WORDS = {"light", "lamp", "lights", "lamps"}
 _LIGHT_PLURAL = {"lights", "lamps"}
 _SWITCH_WORDS = {"switch", "plug", "outlet", "fan", "switches", "plugs", "outlets", "fans"}
 _SWITCH_PLURAL = {"switches", "plugs", "outlets", "fans"}
-# A climate device (an air conditioner, a heat pump, a thermostat): Home Assistant's ``climate`` domain. Every way of saying
-# "air conditioner", and "the heating" / "heat pump", is ONE token, ``aircon`` (``_tokens``), in a command and in a device's
-# name alike, so "the air con", "the air conditioning", "the heating" and a unit called "Air Conditioner" all meet. A plug or switch the household NAMED an air
-# conditioner answers to the same word (``_in_class``).
+_CLASS_WORDS = _LIGHT_WORDS | _SWITCH_WORDS
+# A climate device (an air conditioner, the heating, a heat pump): Home Assistant's ``climate`` domain, matched by its OWN
+# matcher (``_climate_tokens`` / ``_climate_select``), never by the one every other device goes through (``_tokens`` /
+# ``_select_targets``, main's exactly): every way of saying "air conditioner", and "the heating" / "the cooling" / "heat pump",
+# is ONE token, ``aircon``, for climate units only.
 _CLIMATE_WORDS = {"aircon", "aircons"}
 _CLIMATE_PLURAL = {"aircons"}
 _AIRCON_RE = re.compile(r"\b(?:air[\s-]*con(?:ditioner|ditioning)?|heat(?:ing)?\s+pump|heating|cooling)(?P<s>s?)\b")
-_CLASS_WORDS = _LIGHT_WORDS | _SWITCH_WORDS | _CLIMATE_WORDS
 _SWEEP_WORDS = {"all", "every", "everything"}
 
 
@@ -451,31 +451,7 @@ def _control_ok(result: Any, entity_id: str) -> bool:
 # ── Target matching ──────────────────────────────────────────────────────────
 
 def _tokens(text: str) -> list[str]:
-    text = _AIRCON_RE.sub(lambda m: f" aircon{m.group('s')} ", (text or "").lower())
-    return [t for t in re.split(r"[^a-z0-9]+", text) if t and t not in _MATCH_STOPWORDS]
-
-
-def _in_class(device: dict[str, Any], domains: set[str]) -> bool:
-    """Is this device of the class a command named? Its DOMAIN says, and nothing else: the climate class (the air con, the
-    heating, a heat pump) is only ever a ``climate.*`` device. A plug or switch whose NAME has such a word in it ("Heating
-    Pad") is not one; it answers to its own name (``_named_outside_the_class``), never to "the air con"."""
-    return device.get("domain") in domains
-
-
-def _raw_tokens(text: str) -> list[str]:
-    """``_tokens`` without the climate fold: the words as said."""
     return [t for t in re.split(r"[^a-z0-9]+", (text or "").lower()) if t and t not in _MATCH_STOPWORDS]
-
-
-def _named_outside_the_class(devices: list[dict[str, Any]], query: str) -> list[dict[str, Any]]:
-    """A command whose climate word is part of a device's NAME ("turn on the heating pad"): the devices whose name holds every
-    word said, as whole words, among those that are NOT climate devices. Only when the words go beyond the climate nouns:
-    "the air con" alone never lands on a plug."""
-    said = [t for t in _raw_tokens(query) if t not in _SWEEP_WORDS]
-    if not set(_tokens(query)) - _CLASS_WORDS - _SWEEP_WORDS:
-        return []
-    return [d for d in devices if d.get("domain") != "climate"
-            and set(said) <= set(_raw_tokens(f"{d.get('name', '')} {d.get('entity_id', '')}"))]
 
 
 def _room_subset(
@@ -523,11 +499,9 @@ def _select_targets(
     if not want:
         return [], False
     q = set(want)
-    is_plural = bool((q & _LIGHT_PLURAL) or (q & _SWITCH_PLURAL) or (q & _CLIMATE_PLURAL) or (q & _SWEEP_WORDS))
+    is_plural = bool((q & _LIGHT_PLURAL) or (q & _SWITCH_PLURAL) or (q & _SWEEP_WORDS))
     if q & _LIGHT_WORDS:
         domains = {"light"}
-    elif q & _CLIMATE_WORDS:
-        domains = {"climate"}
     elif q & _SWITCH_WORDS:
         domains = {"switch", "fan"}
     else:
@@ -556,7 +530,7 @@ def _select_targets(
             if len(exact) > 1:
                 return exact, True
         # Bare class command: "the lamp" / "the lights" / "all lights".
-        pool = [d for d in devices if _in_class(d, domains)] if domains else list(devices)
+        pool = [d for d in devices if d.get("domain") in domains] if domains else list(devices)
         pool = _dimmable_only(pool)
         if is_plural or len(pool) <= 1:
             return pool, False
@@ -575,20 +549,48 @@ def _select_targets(
     # A name/room was given — score by token overlap within the named class.
     scored: list[tuple[int, dict[str, Any]]] = []
     for d in devices:
-        if domains and not _in_class(d, domains):
+        if domains and d.get("domain") not in domains:
             continue
         hay = f"{d.get('name', '')} {d.get('entity_id', '')}".lower()
         hits = sum(1 for tok in name_tokens if tok in hay)
         if hits:
             scored.append((hits, d))
     if not scored:
-        if domains == {"climate"}:
-            named = _dimmable_only(_named_outside_the_class(devices, query))
-            return named, len(named) > 1
         return [], False
     best = max(s for s, _ in scored)
     pool = _dimmable_only([d for s, d in scored if s == best])
     return (pool, False) if len(pool) <= 1 else (pool, True)
+
+
+def _climate_tokens(text: str) -> list[str]:
+    """``_tokens`` with the climate fold (every way of saying air con / the heating / the cooling / heat pump is ``aircon``)."""
+    return _tokens(_AIRCON_RE.sub(lambda m: f" aircon{m.group('s')} ", (text or "").lower()))
+
+
+def _has_climate_noun(query: str) -> bool:
+    return bool(_CLIMATE_WORDS & set(_climate_tokens(query)))
+
+
+def _climate_select(units: list[dict[str, Any]], query: str, room_eids: set[str] | None = None
+                    ) -> tuple[list[dict[str, Any]], bool]:
+    """Which CLIMATE units (only ``climate.*`` ones are ever passed) a query means: words beyond the climate nouns are scored
+    against each unit's name; none: the only unit, the one in the speaker's room, or every unit as a question."""
+    want = [t for t in _climate_tokens(query) if t not in _CLIMATE_WORDS and t not in _SWEEP_WORDS]
+    plural = bool(set(_climate_tokens(query)) & (_CLIMATE_PLURAL | _SWEEP_WORDS))
+    if not want:
+        if plural or len(units) <= 1:
+            return list(units), False
+        in_room = _room_subset(units, room_eids)
+        if len(in_room) == 1:
+            return in_room, False
+        return (in_room, True) if in_room else (list(units), True)
+    scored = [(sum(1 for w in want if w in set(_climate_tokens(f"{d.get('name', '')} {d.get('entity_id', '')}"))), d)
+              for d in units]
+    best = max((n for n, _ in scored), default=0)
+    if not best:
+        return [], False
+    pool = [d for n, d in scored if n == best]
+    return pool, len(pool) > 1
 
 
 def _match_scene(scenes: list[dict[str, Any]], query: str) -> Optional[dict[str, Any]]:
@@ -716,9 +718,8 @@ def _offline_card() -> dict[str, Any]:
     }
 
 
-# (An air conditioner is a CLASS, ``_CLIMATE_WORDS``: the class filter in ``_select_targets`` already holds a command for one
-# to climate devices and to things named one, so it is not listed here.)
-_STRICT_NOUNS = frozenset({"heater", "kettle", "diffuser", "humidifier", "dehumidifier", "lantern"})
+_STRICT_NOUNS = frozenset({"heater", "kettle", "aircon", "airconditioner", "conditioner", "diffuser", "humidifier",
+                           "dehumidifier", "lantern"})
 
 
 def _noun_stem(word: str) -> str:
@@ -843,7 +844,7 @@ def _unit_room(device: dict[str, Any], rooms: dict[str, str]) -> str:
 
 
 def _climate_words(query: str) -> list[str]:
-    return [t for t in _tokens(query) if t not in _CLIMATE_WORDS and t not in _SWEEP_WORDS]
+    return [t for t in _climate_tokens(query) if t not in _CLIMATE_WORDS and t not in _SWEEP_WORDS]
 
 
 def _climate_targets(units: list[dict[str, Any]], query: str, action: str, room_eids: set[str] | None,
@@ -855,10 +856,10 @@ def _climate_targets(units: list[dict[str, Any]], query: str, action: str, room_
     bridge returns), else every unit, as a question. Never a guess across rooms, never silent."""
     words = _climate_words(query)
     if words:
-        in_room = [d for d in units if all(w in set(_tokens(_unit_room(d, rooms))) for w in words)]
+        in_room = [d for d in units if all(w in set(_climate_tokens(_unit_room(d, rooms))) for w in words)]
         if in_room:
             return in_room, len(in_room) > 1
-    found = _select_targets(units, query if _CLIMATE_WORDS & set(_tokens(query)) else f"{query} aircon", action, room_eids)
+    found = _climate_select(units, query, room_eids)
     if words and not found[0]:
         if len(units) == 1 and not _unit_room(units[0], rooms):
             return units, False
@@ -939,7 +940,7 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
         if not words:
             rooms = await _rooms_of({str(d.get("entity_id")) for d in targets})      # to ask by room
         lead = ""
-        if words and not any(all(w in set(_tokens(_unit_room(d, rooms))) for w in words) for d in targets):
+        if words and not any(all(w in set(_climate_tokens(_unit_room(d, rooms))) for w in words) for d in targets):
             lead = f"I can't find one in the {' '.join(words)}. "
         return _result(lead + _which_room(targets, rooms), card("Which one?"), action)
     if not targets or ambiguous:
@@ -1030,27 +1031,17 @@ def _listing(climate: bool):
 def _wants_climate(intent: Any) -> bool:
     """Is this a CLIMATE-ONLY command, so the device listing reads the climate units from the start? A climate setting
     (temperature, mode, fan, preset, swing) or a tap / follow-up on a ``climate.*`` id: nothing else can be meant. An on / off
-    is NOT decided here from its words (a plug can be NAMED "Heating Pad"): see ``_climate_on_off``."""
+    is NOT decided here: it is resolved exactly as on main first, and the climate units are read only if that found nothing
+    (``resolve_smart_home``)."""
     if getattr(intent, "action", "") in CLIMATE_SETTINGS:
         return True
     ids = [str(getattr(intent, "entity_id", "") or ""), *(str(i) for i in (getattr(intent, "entity_ids", ()) or ()))]
     return any(i.startswith("climate.") for i in ids)
 
 
-def _climate_on_off(intent: Any, devices: list[dict[str, Any]]) -> bool:
-    """An on / off that may mean a climate unit, decided AFTER main's own listing: its words carry a climate noun (the air con,
-    the heating, the cooling, a heat pump) AND no ordinary device is named by them (``_named_outside_the_class``: every word
-    said is a whole word of that device's name, and a word beyond the climate nouns was said). "Turn on the heating pad" names
-    the pad: main's requests exactly, no climate read. "Turn on the heating" / "the bedroom air con": one climate read."""
-    if getattr(intent, "action", "") not in ("turn_on", "turn_off") or getattr(intent, "entity_id", "") \
-            or getattr(intent, "entity_ids", ()):
-        return False
-    query = getattr(intent, "query", "") or ""
-    return bool(_CLIMATE_WORDS & set(_tokens(query))) and not _named_outside_the_class(devices, query)
-
-
 async def _climate_devices() -> list[dict[str, Any]]:
-    """The climate units alone (one bridge read): for an on / off that ``_climate_on_off`` says may mean one."""
+    """The climate units alone (one bridge read): for an on / off that main's own resolution found NOTHING for, whose words
+    carry a climate noun (``resolve_smart_home``)."""
     data = await _ha_get("/entities?domain=climate")
     rows = (data or {}).get("entities", []) if isinstance(data, dict) else []
     return [_device_from_climate(row) for row in rows if isinstance(row, dict)]
@@ -1108,10 +1099,6 @@ async def resolve_smart_home(
         if unverified:
             return _not_a_device_command()
         return _result("I couldn't reach the home hub.", _offline_card(), action)
-    if not wants_climate and _climate_on_off(intent, devices):
-        seen = {d.get("entity_id") for d in devices}
-        devices = devices + [d for d in await _climate_devices() if d.get("entity_id") not in seen]
-        wants_climate = True
     # "set the temperature to 24" names no device: Zoe's only in a house that has a climate device to set.
     climate_guess = unverified and action in CLIMATE_SETTINGS
     if climate_guess and not any(d.get("domain") == "climate" for d in devices):
@@ -1128,8 +1115,8 @@ async def resolve_smart_home(
             d for d in devices
             if want and all(w in set(_tokens(f"{d.get('name', '')} {d.get('entity_id', '')}")) for w in want)
         ]
-        if not devices_by_word:
-            return _not_a_device_command()
+        if not devices_by_word and not (action in ("turn_on", "turn_off") and _has_climate_noun(query)):
+            return _not_a_device_command()      # (a climate noun: main found nothing; the climate units are tried below)
 
     if action == "activate_scene":
         # A scene chip tap carries the exact scene id — activate that one directly.
@@ -1208,6 +1195,23 @@ async def resolve_smart_home(
                 targets = [d for d in targets
                            if need <= {_noun_stem(w) for w in _tokens(f"{d.get('name', '')} {d.get('entity_id', '')}")}]
                 ambiguous = ambiguous and len(targets) > 1
+        # Main's own resolution found NOTHING and the words carry a climate noun: only now are the climate units read (one
+        # bridge read). Anything main resolves (a switch called "Heating", a "Heating Pad" plug) is main's, requests and reply.
+        if (not targets and not ambiguous and action in ("turn_on", "turn_off") and not entity_id and not entity_ids
+                and _has_climate_noun(query)):
+            units = await _climate_devices()
+            if not units and unverified:
+                return _not_a_device_command()
+            if units:
+                devices, wants_climate = devices + units, True
+                rooms = await _rooms_of({str(d.get("entity_id")) for d in units}) \
+                    if len(units) > 1 and _climate_words(query) else {}
+                targets, ambiguous = _climate_targets(units, query, action, room_eids, rooms)
+                if ambiguous or len(targets) > 1:
+                    if not rooms and len(targets) > 1:
+                        rooms = await _rooms_of({str(d.get("entity_id")) for d in targets})
+                    return _result(_which_room(targets, rooms),
+                                   _home_card(devices, scenes, status="Home", summary="Which one?"), action)
         # "Turn on the heating" / "the cooling": a climate unit is asked for THAT mode (``set_hvac_mode`` turns it on in that
         # mode), never switched on in whatever mode it was last in. "The air con" alone keeps ``turn_on`` (the last mode).
         mode_word = _MODE_WORD.search(query or "") if action == "turn_on" and not entity_id and not entity_ids else None

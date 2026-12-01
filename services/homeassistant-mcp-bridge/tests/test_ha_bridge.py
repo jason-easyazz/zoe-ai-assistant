@@ -1,4 +1,5 @@
 import asyncio
+import time
 import importlib.util
 from pathlib import Path
 
@@ -317,6 +318,13 @@ _UNIT = {"state": "cool", "attributes": {
     "swing_modes": ["on", "off"], "preset_modes": ["none", "eco"]}}
 
 
+#: a state that WOULD refuse every setting the slow tests send (out of range, nothing listed that they ask for), returned
+#: only after the cap: if the cap were not applied the command would be refused
+_REFUSING = {"state": "cool", "attributes": {"min_temp": 40, "max_temp": 41, "hvac_modes": ["dry"], "fan_modes": ["auto"],
+                                             "swing_modes": ["both"], "preset_modes": ["away"]}}
+_SLOW: dict = {}
+
+
 def _control(bridge_module, monkeypatch, body, unit=_UNIT):
     """POST /devices/control with Home Assistant faked: ``unit`` is the state the bridge reads first (an exception class
     there = the unit cannot be read). ``calls`` is every service call that went out."""
@@ -329,15 +337,30 @@ def _control(bridge_module, monkeypatch, body, unit=_UNIT):
     async def fake_make_request(method, endpoint, data=None):
         assert (method, endpoint) == ("GET", f"states/{body['entity_id']}")
         if unit == "slow":
-            await asyncio.sleep(1.0)
-            return _UNIT
+            try:
+                await asyncio.sleep(1.0)
+            except asyncio.CancelledError:
+                _SLOW["cancelled"] = True
+                raise
+            _SLOW["finished"] = True
+            return _REFUSING
         if isinstance(unit, Exception):
             raise unit
         return unit
 
     monkeypatch.setattr(bridge_module.ha_bridge, "call_service", fake_call_service)
     monkeypatch.setattr(bridge_module.ha_bridge, "_make_request", fake_make_request)
-    return TestClient(bridge_module.app).post("/devices/control", json=body), calls
+    _SLOW.clear()
+    started = time.monotonic()
+    resp = TestClient(bridge_module.app).post("/devices/control", json=body)
+    _SLOW["elapsed"] = time.monotonic() - started
+    return resp, calls
+
+
+def _assert_capped():
+    """The slow read was cut off at the cap: cancelled, never finished, and the whole call well under the read's 1 s."""
+    assert _SLOW.get("cancelled") is True and not _SLOW.get("finished"), _SLOW
+    assert _SLOW["elapsed"] < 0.05 + 0.5, _SLOW
 
 
 @pytest.mark.parametrize(
@@ -395,6 +418,8 @@ def test_the_pre_check_is_fail_open_a_setting_goes_out_as_on_main_when_the_unit_
                            {"entity_id": "climate.demo", "action": "set_temperature", "data": data}, unit=unit)
     assert resp.status_code == 200, resp.text
     assert calls == [("climate", "set_temperature", "climate.demo", {"entity_id": "climate.demo", **data})]
+    if unit == "slow":                      # the late answer would have REFUSED: only the cap lets it through
+        _assert_capped()
 
 
 @pytest.mark.parametrize(("action", "field", "value"), [("set_hvac_mode", "hvac_mode", "heat"), ("set_fan_mode", "fan_mode", "low"),
@@ -405,6 +430,8 @@ def test_the_new_settings_are_fail_open_the_same_way(bridge_module, monkeypatch,
         resp, calls = _control(bridge_module, monkeypatch, {"entity_id": "climate.demo", "action": action, "data": {field: value}},
                                unit=unit)
         assert resp.status_code == 200 and calls == [("climate", action, "climate.demo", {"entity_id": "climate.demo", field: value})]
+        if unit == "slow":                  # the late answer would have REFUSED (not in its list): only the cap lets it through
+            _assert_capped()
 
 
 @pytest.mark.parametrize("value", [18, 24, 30])

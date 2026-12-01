@@ -182,6 +182,13 @@ ASKS = {
     "home_said_named_heating_pad_on": ("other.on.adults", "switch.heating_pad"),
     "home_said_named_cooling_rack_off": ("other.off.adults", "switch.cooling_rack"),
     "home_said_named_fan_light_on": ("light.on.everyone", "light.fan_light"),
+    # a device whose friendly name IS a climate word: main resolves it, never the climate units
+    "home_said_exactly_heating_on": ("other.on.adults", "switch.heating"),
+    "home_said_exactly_heating_off": ("other.off.adults", "switch.heating"),
+    "home_said_exactly_heating_switch_on": ("other.on.adults", "switch.heating"),
+    "home_said_exactly_cooling_on": ("other.on.adults", "switch.cooling"),
+    "home_said_exactly_air_con_on": ("other.on.adults", "switch.air_con"),
+    "home_said_exactly_fan_on": ("other.on.adults", "switch.kettle_plug"),      # main's own pick for "the fan" (a switch word)
     "home_said_open_a_cover": ("cover.on.adults", "cover.garage_door"),
     "home_tool_turn_on": ("light.on.everyone", "light.kitchen_lamp"),
     "home_tool_unlock": ("lock.open.adults", "lock.front_door"),

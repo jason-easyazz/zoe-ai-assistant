@@ -4145,16 +4145,25 @@
   // HOMEDEV-BEGIN (run for real by dist/test_touch_home_devices.js)
   // What each device IS and WHO may use it (/api/rooms/devices), for the small "adults" mark on a room's rows (the Devices
   // screen below is where it is set). null = not known: no mark is drawn.
-  var _devWho=null;
+  var _devWho=null,_devWhoAsked=false;
 
+  // The rooms load EXACTLY as before: nothing else is fetched or waited on before the screen draws.
   function _rmLoad(then){
     apiGet('/api/rooms').then(function(d){
-      _rooms=(d&&d.rooms)||[];
-      return apiGet('/api/rooms/devices').then(function(f){
-        _devWho={enforced:!!(f&&f.enforced),full:!!(f&&f.viewer_full),who:{}};
-        ((f&&f.devices)||[]).forEach(function(x){_devWho.who[x.entity_id]=x.who;});
-      }).catch(function(){_devWho=null;});
-    }).then(function(){then&&then();}).catch(function(){_rooms=null;then&&then();});
+      _rooms=(d&&d.rooms)||[];_devWhoAsked=false;then&&then();
+    }).catch(function(){_rooms=null;then&&then();});
+  }
+  // Who each device is for, fetched only once a room's rows are ON SCREEN (never awaited by the rooms view), once per load of
+  // the rooms. If it changes a mark, ``redraw`` draws the room again; if it fails or never answers, nothing happens.
+  function _rmWhoLater(redraw){
+    if(_devWhoAsked)return;
+    _devWhoAsked=true;
+    apiGet('/api/rooms/devices').then(function(f){
+      var was=JSON.stringify(_devWho);
+      _devWho={enforced:!!(f&&f.enforced),full:!!(f&&f.viewer_full),who:{}};
+      ((f&&f.devices)||[]).forEach(function(x){_devWho.who[x.entity_id]=x.who;});
+      if(redraw&&JSON.stringify(_devWho)!==was&&_devWho.enforced&&!_devWho.full)redraw();
+    }).catch(function(){});
   }
   // The small "adults" mark: only where it is TRUE for whoever is looking (the two levels are on, the viewer is not a full
   // adult, and the device is adults-only).
@@ -4368,6 +4377,7 @@
     var m=document.getElementById('estModal');
     m.querySelector('[data-x="back"]').onclick=_rmList;
     m.querySelector('[data-x="add"]').onclick=function(){_rmPickDevice(rid);};
+    _rmWhoLater(function(){if(document.getElementById('estModal')===m)_rmRoom(rid);});      // after the rows are drawn
     _rmOnce(m.querySelector('[data-x="del"]'), function(){
       // Deleting a room does NOT delete its devices — they just become
       // unassigned — so this needs no scarier confirmation than saying so.

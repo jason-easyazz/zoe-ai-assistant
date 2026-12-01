@@ -47,50 +47,51 @@ HOUSE = [
 ]
 
 
-# ── one word for an air conditioner ─────────────────────────────────────────────
+# ── one word for an air conditioner (the CLIMATE matcher only; every other device keeps main's) ─────────────────
 
 @pytest.mark.parametrize("said", ["air con", "aircon", "air-con", "air conditioner", "air conditioning", "Air Conditioner"])
 def test_every_way_of_saying_it_is_one_token(said):
-    assert smart_home_service._tokens(f"the attic {said}") == ["attic", "aircon"]
+    assert smart_home_service._climate_tokens(f"the attic {said}") == ["attic", "aircon"]
+    assert smart_home_service._tokens("the attic air con") == ["attic", "air", "con"]          # main's matcher: no fold
 
 
 def test_plural_keeps_its_plural():
-    assert smart_home_service._tokens("all the air conditioners") == ["all", "aircons"]
+    assert smart_home_service._climate_tokens("all the air conditioners") == ["all", "aircons"]
 
 
 # ── which unit ──────────────────────────────────────────────────────────────────
+UNITS = [d for d in HOUSE if d["domain"] == "climate"]
+
 
 def test_bare_command_with_several_units_is_a_question_without_a_room():
-    targets, ambiguous = smart_home_service._select_targets(HOUSE, "air con", "turn_on")
-    assert ambiguous and {d["entity_id"] for d in targets} == {"climate.demo_a", "climate.demo_b"}      # never the plug
+    targets, ambiguous = smart_home_service._climate_select(UNITS, "air con")
+    assert ambiguous and {d["entity_id"] for d in targets} == {"climate.demo_a", "climate.demo_b"}
 
 
 def test_bare_command_takes_the_unit_in_the_speakers_room():
-    targets, ambiguous = smart_home_service._select_targets(HOUSE, "air conditioning", "turn_on", {"climate.demo_b", "light.demo_attic"})
+    targets, ambiguous = smart_home_service._climate_select(UNITS, "air conditioning", {"climate.demo_b", "light.demo_attic"})
     assert not ambiguous and [d["entity_id"] for d in targets] == ["climate.demo_b"]
 
 
 def test_a_named_room_wins_over_the_room_the_speaker_is_in():
-    targets, ambiguous = smart_home_service._select_targets(HOUSE, "attic air con", "turn_off", {"climate.demo_b"})
+    targets, ambiguous = smart_home_service._climate_select(UNITS, "attic air con", {"climate.demo_b"})
     assert not ambiguous and [d["entity_id"] for d in targets] == ["climate.demo_a"]
 
 
 def test_a_named_room_never_lands_on_that_rooms_lamp():
-    only_lamp = [_lamp("light.demo_attic", "Attic Lamp")]
-    assert smart_home_service._select_targets(only_lamp, "attic air con", "turn_on") == ([], False)
+    assert smart_home_service._climate_select([], "attic air con") == ([], False)       # only climate units are ever passed
 
 
-def test_a_plug_named_an_air_conditioner_is_never_the_air_con_but_answers_to_its_own_name():
-    """Review 2026-12-02: the climate class is the DOMAIN only (a plug NAMED "Porch Aircon Plug" is a plug)."""
+def test_a_plug_named_an_air_conditioner_is_mains_to_resolve():
+    """Review 2026-12-03 (flag-off parity, decided by what main RESOLVES): main's matcher still finds a plug named "Porch Aircon
+    Plug" for "the air con"; the climate units are read only when main finds nothing."""
     plug_only = [HOUSE[3], HOUSE[2]]
-    targets, ambiguous = smart_home_service._select_targets(plug_only, "air con", "turn_on")
-    assert targets == [] and not ambiguous
-    targets, ambiguous = smart_home_service._select_targets(plug_only, "porch aircon plug", "turn_on")
-    assert not ambiguous and [d["entity_id"] for d in targets] == ["switch.demo_plug"]
+    targets, _ = smart_home_service._select_targets(plug_only, "air con", "turn_on")
+    assert [d["entity_id"] for d in targets] == ["switch.demo_plug"]
 
 
 def test_plural_sweeps_the_class_and_only_the_class():
-    targets, ambiguous = smart_home_service._select_targets(HOUSE, "all air conditioners", "turn_off")
+    targets, ambiguous = smart_home_service._climate_select(UNITS, "all air conditioners")
     assert not ambiguous and {d["entity_id"] for d in targets} == {"climate.demo_a", "climate.demo_b"}
 
 

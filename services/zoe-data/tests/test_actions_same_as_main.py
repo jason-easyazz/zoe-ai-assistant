@@ -68,7 +68,9 @@ HOME_RECORDED = {
 HOME_RECORDED[("smart_home_service.py", "_ha_post", "send")] += ("home_spoken_turn_off", "home_spoken_brightness", "home_said_turn_on",
                                                                   "home_said_open_a_cover", "home_said_open_a_cover_guest",
                                                                   "home_helper_lamp_guest", "home_said_named_heating_pad_on",
-                                                                  "home_said_named_cooling_rack_off", "home_said_named_fan_light_on")
+                                                                  "home_said_named_cooling_rack_off", "home_said_named_fan_light_on",
+                                                                  *(f"home_said_exactly_{k}" for k in ("heating_on", "heating_off",
+                                                                    "heating_switch_on", "cooling_on", "air_con_on", "fan_on")))
 HOME_RECORDED[("routers/ha_control.py", "_bridge_post", "send")] += (
     "home_screen_off", "home_screen_toggle_a_switch", "home_screen_unlock_panel_adult_voice_session", "home_screen_lock_bare_panel",
     "home_screen_close_a_cover_guest", "home_screen_media_pause", "home_screen_bridge_refuses", "home_screen_unlock_child",

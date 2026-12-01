@@ -201,10 +201,30 @@ async function check(name, fn) {
         for (const [over, want] of [[{ can_edit: false, viewer_full: false }, true], [{}, false], [{ can_edit: false, viewer_full: false, enforced: false }, false]]) {
             const b = panel(over);
             b.apiGet = (url) => Promise.resolve(url === '/api/rooms' ? { rooms: [] } : b.state);
-            vm.runInContext('_rmLoad()', b); await settle(); await settle();
+            let redrawn = 0;
+            b.__redraw = () => { redrawn += 1; };
+            vm.runInContext('_rmLoad()', b); await settle();
+            vm.runInContext('_rmWhoLater(__redraw)', b); await settle(); await settle();
             assert.strictEqual(vm.runInContext("_rmAdultsMark('switch.bed_wall')", b).includes('padults'), want, JSON.stringify(over));
             assert(!vm.runInContext("_rmAdultsMark('light.bed_lamp')", b).includes('padults'));
+            assert.strictEqual(redrawn, want ? 1 : 0, 'the room is drawn again only when a mark appears');
         }
+    });
+    await check('the Rooms screen loads from main\'s request alone: the device settings are never awaited, and may never answer', async () => {
+        const b = panel({ can_edit: false, viewer_full: false });
+        const asked = [];
+        b.apiGet = (url) => { asked.push(url); return url === '/api/rooms' ? Promise.resolve({ rooms: [{ id: 'r1', name: 'Den' }] }) : new Promise(() => {}); };
+        let painted = 0;
+        b.__paint = () => { painted += 1; };
+        vm.runInContext('_rmLoad(__paint)', b); await settle();
+        assert.strictEqual(painted, 1, 'the rooms drew without waiting on anything else');
+        assert.deepStrictEqual(asked, ['/api/rooms'], 'loading the rooms asks exactly what main asked');
+        let redrawn = 0;
+        b.__redraw = () => { redrawn += 1; };
+        vm.runInContext('_rmWhoLater(__redraw)', b); vm.runInContext('_rmWhoLater(__redraw)', b); await settle();
+        assert.deepStrictEqual(asked, ['/api/rooms', '/api/rooms/devices'], 'asked once, after the rows were drawn');
+        assert.strictEqual(redrawn, 0);
+        assert.strictEqual(vm.runInContext("_rmAdultsMark('switch.bed_wall')", b), '', 'no answer: no mark, no error');
     });
 
     if (failures.length) {

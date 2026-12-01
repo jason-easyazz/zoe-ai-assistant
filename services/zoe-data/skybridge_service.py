@@ -3330,8 +3330,8 @@ def _calendar_followup_intent(raw_message: str, context: dict[str, Any] | None) 
 # device. A control verb ("turn on") is only treated as smart_home when paired
 # with one of these, so "turn on charm" / "turn off the news" never steal it.
 _HOME_DEVICE_NOUN = re.compile(
-    r"\b(lights?|lamps?|switch(?:es)?|plugs?|outlets?|fans?|heaters?|kettles?|air\s?con(?:ditioner|ditioning)?s?|diffusers?|humidifiers?"
-    r"|dehumidifiers?|lanterns?|fairy\s+lights?|heating|cooling|heat\s+pumps?)\b")
+    r"\b(lights?|lamps?|switch(?:es)?|plugs?|outlets?|fans?|heaters?|kettles?|air\s?con(?:ditioner)?s?|diffusers?|humidifiers?"
+    r"|dehumidifiers?|lanterns?|fairy\s+lights?)\b")
 _NOT_BRIGHTNESS_RE = re.compile(r"\b(?:speed|position|volume|temperature|temp|colou?r|humidity|mode)\b")
 
 

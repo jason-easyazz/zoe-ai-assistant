@@ -89,9 +89,10 @@ def test_mode_and_fan(said, action, setting):
 
 @pytest.mark.parametrize("said, action", [("turn the heating off", "turn_off"), ("turn on the heating", "turn_on")])
 def test_the_heating_on_and_off_is_a_device_command(said, action):
+    """Classified exactly as on main (an unverified device word); the resolver tries main's devices first, then climate."""
     i = classify_skybridge_intent(said, None)
     assert i is not None and (i.domain, i.action, i.query) == ("smart_home", action, "heating"), said
-    assert smart_home_service._tokens("the heating") == ["aircon"]          # the heating is the climate class
+    assert smart_home_service._climate_tokens("the heating") == ["aircon"]          # the heating is the climate class
 
 
 @pytest.mark.parametrize("said", [
@@ -649,3 +650,24 @@ def test_a_device_named_with_a_climate_word_makes_mains_requests(monkeypatch, sa
     h = _House(monkeypatch, devices, ROOMS)
     _say("turn on the air con")
     assert h.read_climate and h.sent == [{"entity_id": DEN, "action": "turn_on"}]
+
+
+def test_a_switch_named_heating_and_a_climate_unit_in_one_house(monkeypatch):
+    """Main resolves an on / off first (``_select_targets``, main's code), and a device it finds is main's: a switch called
+    "Heating" is turned on by "turn on the heating", with main's requests and no climate read, whatever ``ZOE_OS_HOME`` says
+    (the flag changes who may, never which device). The climate unit stays reachable by its own words: "the air con", a
+    setting ("set the heating to 22", "put the heat pump on heat"), or its name. Control run: ``words_only`` (climate read
+    decided from the climate noun alone) reads the climate units here and the ``home_said_exactly_heating_*`` main pins fail."""
+    heat_switch = {**_pad(), "entity_id": "switch.demo_heating", "name": "Heating"}
+    h = _House(monkeypatch, [heat_switch, TWO[0]], ROOMS)
+    _say("turn on the heating")
+    assert h.sent == [{"entity_id": "switch.demo_heating", "action": "turn_on"}] and not h.read_climate
+    h = _House(monkeypatch, [heat_switch, TWO[0]], ROOMS)
+    _say("turn on the heating switch")
+    assert h.sent == [{"entity_id": "switch.demo_heating", "action": "turn_on"}] and not h.read_climate
+    h = _House(monkeypatch, [heat_switch, TWO[0]], ROOMS)
+    _say("set the heating to 22")
+    assert h.sent == [{"entity_id": DEN, "action": "set_temperature", "data": {"temperature": 22.0}}]
+    h = _House(monkeypatch, [heat_switch, TWO[0]], ROOMS)
+    _say("put the den air con on heat")
+    assert h.sent == [{"entity_id": DEN, "action": "set_hvac_mode", "data": {"hvac_mode": "heat"}}]
