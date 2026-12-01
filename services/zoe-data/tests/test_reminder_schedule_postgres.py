@@ -35,10 +35,15 @@ async def world(monkeypatch):
     uid = "pgtest-" + uuid.uuid4().hex[:10]
     conns = [await asyncpg.connect(URL) for _ in range(3)]
     await conns[0].execute("INSERT INTO users (id, name) VALUES ($1, 'pg test')", uid)
-    jobs: list[str] = []
+    from proactive.scheduler import CancelResult
 
-    def register(func, run_at, job_id=None, kwargs=None):
-        jobs.append(job_id)
+    jobs: set[str] = set()                  # the scheduler, stubbed: the job ids registered (the real one is not started in CI)
+
+    def register(func=None, run_at=None, job_id=None, kwargs=None, **_k):
+        jobs.add(job_id)                    # ``replace_existing`` semantics: a second registration of one id is still ONE job
+
+    def cancel(job_id):
+        return CancelResult.REMOVED if job_id in jobs and not jobs.discard(job_id) else CancelResult.ABSENT
 
     async def _no_pool():                   # the locked section must never borrow from the pool: any attempt fails loudly
         raise AssertionError("borrowed a second pooled connection inside the locked section")
@@ -50,7 +55,13 @@ async def world(monkeypatch):
         async def __aexit__(self, *a):
             return False
 
+    # EVERY scheduler touch the locked path can reach (the post-commit registration, the "is its job there?" re-arm check, the engine's
+    # re-arm, the cancel of a replaced job) goes to the stub: ``Proactive scheduler not started`` is what the real ones raise in CI.
     monkeypatch.setattr(rem, "register_job", register)
+    monkeypatch.setattr(rem, "cancel_job", cancel)
+    monkeypatch.setattr("proactive.scheduler.register_job", register)
+    monkeypatch.setattr("proactive.scheduler.cancel_job", cancel)
+    monkeypatch.setattr("proactive.scheduler.job_exists", lambda job_id: job_id in jobs)
     monkeypatch.setattr("db_compat.get_compat_db", lambda: _Boom())
     dbs = [db_pool.AsyncpgCompat(c) for c in conns]
     yield type("W", (), {"uid": uid, "conns": conns, "dbs": dbs, "jobs": jobs})
@@ -79,7 +90,7 @@ async def _unfired(w, rid) -> int:
 async def test_concurrent_schedules_for_one_reminder_make_one_row_and_one_job(world):
     for _ in range(12):      # many rounds: a single race can be won by luck, twelve cannot
         row = await _new_reminder(world)
-        before = len(world.jobs)
+        before = len(world.jobs)          # distinct job ids: one reminder is one job, however often a re-arm re-registers its id
         a, b = await asyncio.wait_for(
             asyncio.gather(scan.schedule_due_reminder(world.dbs[0], row), scan.schedule_due_reminder(world.dbs[1], row)), 20)
         assert sorted(x is not None for x in (a, b)) == [False, True]
@@ -100,7 +111,7 @@ async def test_a_rolled_back_schedule_leaves_no_row_and_no_job(world, monkeypatc
     monkeypatch.setattr(scan, "log", _Boom())
     with pytest.raises(RuntimeError):
         await scan.schedule_due_reminder(world.dbs[0], row)
-    assert await _unfired(world, row["id"]) == 0 and world.jobs == []
+    assert await _unfired(world, row["id"]) == 0 and world.jobs == set()
 
 
 async def test_a_delete_between_the_reread_and_the_insert_waits_for_the_schedule(world, monkeypatch):
