@@ -27,8 +27,9 @@ jobs:
       # restarts zoe-data next to the loaded 12B and eats the RAM the window was
       # arranged around (open problem 2026-10-11, deploy run 38101787795 / #1983).
       # So: before anything is pulled, reset or restarted, wait while the marker
-      # exists. The window's cap is ~65 min and its end-by is 03:55, so the bound is
-      # 75 min (150 x 30 s). If the window is STILL open after that, fail loudly
+      # exists. The window's cap is 95 min (it grew from 65 with the router-train
+      # stage, 2026-12-01) and its end-by is 03:55, so the bound is
+      # 100 min (200 x 30 s). If the window is STILL open after that, fail loudly
       # instead of restarting beside it: nothing has been touched yet, so a re-run
       # once the window is over is always safe. (A marker also outlives a window
       # whose restore failed — that is an ALARM the operator must clear with
@@ -36,11 +37,11 @@ jobs:
       # Placed BEFORE the memory-headroom gate: an open window is why memory looks
       # short, and that gate's 9-minute budget would only mask the real reason.
       - name: Wait out an open night window (do not deploy beside the 12B)
-        timeout-minutes: 80
+        timeout-minutes: 105
         run: |
           MARKER="$HOME/.zoe/night-window/WINDOW_OPEN"
           POLL_S=30
-          MAX_MIN=75
+          MAX_MIN=100
           MAX_POLLS=$(( MAX_MIN * 60 / POLL_S ))
           if [ ! -e "${MARKER}" ]; then
             echo "No night window open (${MARKER} absent): deploying."
@@ -58,7 +59,7 @@ jobs:
             echo "Night window closed: deploying."
             exit 0
           fi
-          echo "::error::night window still open after ${MAX_MIN} min: nothing deployed. ${MARKER} still exists, so the 12B window (cap ~65 min, end-by 03:55) has not finished or its restore failed (check ~/.zoe/night-reports/ALARM and run scripts/night/night_window.sh --restore-only). Nothing was pulled or restarted; re-run this deploy once the window is over."
+          echo "::error::night window still open after ${MAX_MIN} min: nothing deployed. ${MARKER} still exists, so the 12B window (cap 95 min, end-by 03:55) has not finished or its restore failed (check ~/.zoe/night-reports/ALARM and run scripts/night/night_window.sh --restore-only). Nothing was pulled or restarted; re-run this deploy once the window is over."
           exit 1
 
       # MEMORY-HEADROOM GATE (self-hosted only — same Jetson as the live
@@ -585,13 +586,13 @@ jobs:
           # samantha bar hold for hours (a deploy blocked on it would stall behind them, and a
           # lock held here would make a timer-started window REFUSE instead of waiting).
           NIGHT_MARKER="$HOME/.zoe/night-window/WINDOW_OPEN"
-          for attempt in $(seq 1 150); do
+          for attempt in $(seq 1 200); do
             [ -e "${NIGHT_MARKER}" ] || break
-            echo "Night window opened during this deploy (${NIGHT_MARKER}); NOT restarting zoe-data beside the 12B. Waiting 30s (${attempt}/150)."
+            echo "Night window opened during this deploy (${NIGHT_MARKER}); NOT restarting zoe-data beside the 12B. Waiting 30s (${attempt}/200)."
             sleep 30
           done
           if [ -e "${NIGHT_MARKER}" ]; then
-            echo "::error::night window still open after 75 min: zoe-data was NOT restarted (the new code is pulled but not running). ${NIGHT_MARKER} still exists; check ~/.zoe/night-reports/ALARM and run scripts/night/night_window.sh --restore-only if the window is over, then re-run this deploy."
+            echo "::error::night window still open after 100 min: zoe-data was NOT restarted (the new code is pulled but not running). ${NIGHT_MARKER} still exists; check ~/.zoe/night-reports/ALARM and run scripts/night/night_window.sh --restore-only if the window is over, then re-run this deploy."
             exit 1
           fi
           systemctl --user restart zoe-data.service

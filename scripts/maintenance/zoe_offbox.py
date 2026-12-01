@@ -37,7 +37,7 @@ age-encrypted (``index.json.age``). The stage holds ciphertext only.
 Commands (all print no secret; read-only towards the box's data):
 
     zoe_offbox.py check            # config + tools + guards, no network
-    zoe_offbox.py backup           # nightly (zoe-offbox-backup.timer)
+    zoe_offbox.py backup           # nightly: a post-restore stage of the night flow (zoe-offbox-backup.service; no timer since 2026-12-01)
     zoe_offbox.py drill [--force]  # monthly restore + checksum + retention check (zoe-backup-verify)
     zoe_offbox.py restore --identity FILE --tier T --target DIR [--snapshot ID]   # OWNER, disaster recovery
 
@@ -574,7 +574,18 @@ def load_config(p: Paths) -> Config:
                   limit_upload_kib=int(vals.get("ZOE_BACKUP_LIMIT_UPLOAD_KIB", "2048") or 0))
 
 
+def night_flow_stage() -> bool:
+    """True while the night flow's post-restore stage runs this process (the flow sets NIGHT_FLOW_STAGE=1 in the user manager for the length of the stage; docs/knowledge/night-flow-plan-2026-12-01.md).
+    The 12B is gone and everything is restored by then, so the clock and the night unit being active no longer mean "the 12B owns the box" - but an OPEN sleep (the WINDOW_OPEN marker) still does."""
+    if os.environ.get("NIGHT_FLOW_STAGE") != "1":
+        return False
+    marker = Path(os.environ.get("NIGHT_DIR", str(Path.home() / ".zoe" / "night-window"))) / "WINDOW_OPEN"
+    return not marker.exists()
+
+
 def in_quiet_hours(now: datetime) -> bool:
+    if night_flow_stage():
+        return False
     t = (now.hour, now.minute)
     return QUIET_START <= t < QUIET_END
 

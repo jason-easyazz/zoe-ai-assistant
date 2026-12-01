@@ -1,0 +1,208 @@
+"""The router self-train as a STAGE of the night window (owner 2026-12-01: one flow, no separate window).
+
+Where it sits: after the last 12B job, with the 12B unloaded and memory compacted, INSIDE the sleep and BEFORE the restore (`--post-jobs router_train` ->
+`router_selftrain.py --night-train`); the ratchet half (`--finish-pending`) runs after the restore. Uses the Host-seam doubles of test_night_window.py; the real
+window logic runs, nothing real is touched, no clock is read.
+"""
+from __future__ import annotations
+
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.ci_safe
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(REPO / "scripts" / "perf"))
+sys.path.insert(0, str(REPO / "scripts" / "night"))
+sys.path.insert(0, str(REPO / "scripts" / "maintenance"))
+
+import night_window as nw  # noqa: E402
+from test_night_window import _private_locks, at, make, wake_order  # noqa: E402,F401 - the window's own doubles and autouse lock fixture
+
+_spec = importlib.util.spec_from_file_location("router_selftrain_for_stage_test", REPO / "scripts" / "maintenance" / "router_selftrain.py")
+rs = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = rs
+_spec.loader.exec_module(rs)
+
+POST = ["--post-jobs", "router_train"]
+STAGE = "router_selftrain.py"
+
+
+def stage_kw(tmp_path, pending=False):
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    script = tmp_path / STAGE
+    script.write_text("# stand-in")
+    p = tmp_path / "pending.json"
+    if pending:
+        p.write_text("{}")
+    return {"selftrain_script": script, "selftrain_pending": p}
+
+
+def run_night(tmp_path, *, pending=False, job_s=300.0, **kw):
+    """A night starting 02:00 (the window proper opens a little later); the 12B jobs are quick unless job_s says otherwise."""
+    w, host, cfg = make(tmp_path, argv=POST + ["--after-stages", "router_finish"], cfg_kw=stage_kw(tmp_path, pending), start=at(2, 0), job_s=job_s, **kw)
+    seen: dict = {}
+    orig = host.run_watched
+
+    def spy(argv, timeout, env, tick, log_path, interval=5.0):
+        if argv[0] != "curl" and STAGE in " ".join(argv):
+            seen.setdefault(" ".join(a for a in argv[2:] if a.startswith("--") and a != "--budget-s"), {"llm_up": host.llm_up, "cmds_before": len(host.cmds), "t": host.t})
+        return orig(argv, timeout, env, tick, log_path, interval)
+
+    host.run_watched = spy
+    return w, host, cfg, seen
+
+
+def stage_runs(host):
+    return [j for j in host.jobs_run if j["name"] == STAGE]
+
+
+def test_the_stage_runs_after_the_last_12b_job_inside_the_sleep_and_before_the_restore(tmp_path):
+    w, host, _, seen = run_night(tmp_path)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    names = [j["name"] for j in host.jobs_run]
+    assert names.index(STAGE) > names.index("zoe-nightly-dreaming.py")                       # AFTER the last 12B job
+    job_at = host.idx(STAGE)
+    assert host.idx("--user stop", 0) < job_at < host.idx(f"--user start {nw.BRAIN}")        # asleep first, the restore only after
+    assert seen["--night-train"]["llm_up"] is False                                          # the 12B was unloaded BEFORE the trainer started
+    assert host.idx("compact_memory", host.idx("zoe-nightly-dreaming.py")) < job_at          # ... and memory compacted
+    rec = next(j for j in w.jobs if j["name"] == "router_train")
+    assert rec["backend"] == "post" and rec["status"] == "ok" and rec["best_effort"]
+    assert wake_order(host) == list(nw.RESTORE_ORDER)                                        # the window's own restore, in its own order
+
+
+def test_the_stage_stops_and_starts_no_service_itself(tmp_path):
+    w, host, _, seen = run_night(tmp_path)
+    assert w.run() == nw.EXIT_OK
+    between = host.joined()[seen["--night-train"]["cmds_before"]:host.idx(f"--user start {nw.BRAIN}")]
+    units = (nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA)
+    assert not [c for c in between if any(f"--user {verb} {u}" in c for verb in ("stop", "start", "restart") for u in units)], between
+
+
+def test_the_stage_is_budgeted_by_what_is_left_before_the_restore_reserve(tmp_path):
+    w, host, cfg, _ = run_night(tmp_path)
+    assert w.run() == nw.EXIT_OK
+    j = stage_runs(host)[0]
+    budget = float(j["argv"][j["argv"].index("--budget-s") + 1])
+    assert "--night-train" in j["argv"] and j["timeout"] <= 3300.0
+    assert j["timeout"] >= nw.ROUTER_TRAIN_MIN_S                                             # it only started because the minimum was there
+    assert budget == pytest.approx(max(30.0, j["timeout"] - nw.BUDGET_MARGIN_S), abs=1.0)
+    # what is handed over still leaves the restore reserve and the report margin before the cap
+    assert j["t"] + j["timeout"] <= w.t0_epoch + (w.cap_min - cfg.reserve_min) * 60.0 + 1
+
+
+def test_too_little_time_skips_the_stage_with_a_clear_line_and_never_unloads_early(tmp_path):
+    w, host, _, _ = run_night(tmp_path, job_s=1500.0)                                        # two 25-minute jobs: ~28 min are left, the stage needs 49
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert stage_runs(host) == []
+    rec = next(j for j in w.jobs if j["name"] == "router_train")
+    assert rec["status"] == "skipped" and "min left" in rec["notes"][0] and "needs 49" in rec["notes"][0]
+    assert any("router_train: skipped - only" in e["msg"] for e in w.rec["events"])
+    assert not any("unloading the 12B and compacting for router_train" in e["msg"] for e in w.rec["events"])
+
+
+def test_the_window_does_not_read_the_flag_the_script_is_the_authority():
+    """A ZOE_* read in night_window.py would breach docs/knowledge/flag-ratchet.json; with the flag off the script prints one NIGHT_JOB line and exits 0
+    (tests/unit/test_router_selftrain_gpu_window.py pins that half)."""
+    src = (REPO / "scripts" / "night" / "night_window.py").read_text()
+    assert not re.search(r"environ(\.get)?\W+[\"']ZOE_ROUTER", src) and "getenv(\"ZOE_ROUTER" not in src
+
+
+def test_without_post_jobs_nothing_changes(tmp_path):
+    w, host, _ = make(tmp_path, cfg_kw=stage_kw(tmp_path), start=at(2, 0), job_s=300.0)
+    assert w.run() == nw.EXIT_OK
+    assert stage_runs(host) == [] and not any(j["name"] == "router_train" for j in w.jobs)
+
+
+def test_a_failed_stage_never_prevents_the_restore(tmp_path):
+    w, host, _, _ = run_night(tmp_path, job_rc={STAGE: 1})
+    rc = w.run()
+    assert rc == nw.EXIT_JOBS_FAILED and rc != nw.EXIT_RESTORE_FAILED                        # visible, but the box is back
+    assert wake_order(host) == list(nw.RESTORE_ORDER)
+
+
+def test_a_stage_that_has_nothing_to_do_is_degraded_not_a_red_night(tmp_path):
+    w, host, _, _ = run_night(tmp_path, job_rc={STAGE: 3})
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert next(j for j in w.jobs if j["name"] == "router_train")["status"] == "degraded"
+    assert wake_order(host) == list(nw.RESTORE_ORDER)
+
+
+def test_a_stage_that_is_killed_or_raises_still_restores_in_order(tmp_path):
+    w, host, _, _ = run_night(tmp_path)
+    orig = host.run_watched
+
+    def boom(argv, timeout, env, tick, log_path, interval=5.0):
+        if STAGE in " ".join(argv):
+            raise nw.Aborted("signal 15")
+        return orig(argv, timeout, env, tick, log_path, interval)
+
+    host.run_watched = boom
+    rc = w.run()
+    assert rc != nw.EXIT_RESTORE_FAILED
+    assert wake_order(host) == list(nw.RESTORE_ORDER)
+    assert any("post-jobs: FAILED" in e["msg"] for e in w.rec["events"])
+
+
+def test_the_ratchet_half_runs_after_the_restore_and_only_with_a_candidate_pending(tmp_path):
+    w, host, _, _ = run_night(tmp_path, pending=True)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    runs = stage_runs(host)
+    assert ["--night-train" in j["argv"] for j in runs] == [True, False] and "--finish-pending" in runs[1]["argv"]
+    finish_at = [i for i, c in enumerate(host.joined()) if STAGE in c and "--finish-pending" in c][0]
+    assert finish_at > host.idx(f"--user start {nw.ZOE_DATA}")                               # brain, speech, router sidecar and zoe-data are all back first
+    rec = next(j for j in w.jobs if j["name"] == "router_finish")
+    assert rec["backend"] == "after" and rec["status"] == "ok"
+    w2, host2, _, _ = run_night(tmp_path / "b", pending=False)
+    assert w2.run() == nw.EXIT_OK
+    assert not any("--finish-pending" in " ".join(j["argv"]) for j in host2.jobs_run)        # nothing pending: nothing to finish
+
+
+def test_the_dry_run_names_the_post_job(tmp_path):
+    w, host, cfg = make(tmp_path, argv=POST + ["--after-stages", "router_finish", "--dry-run"], cfg_kw=stage_kw(tmp_path), start=at(2, 0))
+    lines: list = []
+    w.log = lines.append
+    w.dry_plan()
+    assert any("post-job router_train" in ln and "INSIDE the sleep" in ln and "BEFORE the restore" in ln for ln in lines)
+    assert any("after-restore stage 8 router_finish" in ln and "needs brain" in ln for ln in lines)
+
+
+def test_an_unknown_post_job_is_refused_at_configuration(tmp_path):
+    with pytest.raises(nw.Refused):
+        make(tmp_path, argv=["--post-jobs", "nonsense"])
+
+
+# ── the numbers that must agree ─────────────────────────────────────────────────────────────────────────────────
+
+def test_the_windows_minimum_equals_the_scripts_own_arithmetic():
+    """49 min = the 33 min the trainer needs + the 15 min kept for export and scoring + the 60 s budget margin: the window must not start a stage the script would refuse."""
+    assert nw.ROUTER_TRAIN_MIN_S == rs.NIGHT_MIN_TRAIN_S + rs.NIGHT_AFTER_TRAIN_RESERVE_S + nw.BUDGET_MARGIN_S
+    assert nw.NightCfg().selftrain_pending == rs.PENDING
+
+
+def test_the_default_cap_is_what_a_02_00_start_leaves_before_end_by():
+    cfg = nw.NightCfg()
+    start, presleep = 2 * 60, 20                    # the timer, and the pre-sleep phase (backup ~10 + export ~5 + margin)
+    assert cfg.cap_min == 95.0 and cfg.end_by == 3 * 60 + 55
+    assert cfg.end_by - (start + presleep) >= cfg.cap_min
+    assert cfg.end_by <= cfg.blackouts[0][0] - 10   # voice is back at least 10 min before the 04:10 blackout
+
+
+def test_the_unit_carries_the_post_job_and_the_script_accepts_it():
+    body = "\n".join(ln for ln in (REPO / "scripts/night/systemd/zoe-night-window.service").read_text().splitlines() if not ln.lstrip().startswith("#"))
+    line = next(ln for ln in body.splitlines() if ln.startswith("ExecStart="))
+    assert "--post-jobs router_train" in line
+    parsed = nw.build_parser().parse_args(line.split("night_window.sh", 1)[1].split())
+    assert nw.configure(parsed).post_jobs == ("router_train",)
+
+
+def test_the_router_stage_adds_no_timer_and_no_second_window():
+    timers = sorted(p.name for p in (REPO / "scripts/night/systemd").glob("*.timer"))
+    assert "zoe-night-window.timer" in timers and not [t for t in timers if "router" in t]
+    assert not list((REPO / "scripts/setup/systemd").glob("zoe-router-selftrain*"))
+    assert re.findall(r"^OnCalendar=(.*)$", (REPO / "scripts/night/systemd/zoe-night-window.timer").read_text(), re.M) == ["*-*-* 02:00:00", "*-*-* 03:05:00", "*-*-* 03:15:00"]

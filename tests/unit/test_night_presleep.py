@@ -66,7 +66,7 @@ def test_the_window_report_carries_the_presleep_result(tmp_path):
 
 def test_the_unit_runs_presleep_before_the_window_and_ignores_its_failure():
     body = "\n".join(ln for ln in (SYSTEMD / "zoe-night-window.service").read_text().splitlines() if not ln.lstrip().startswith("#"))
-    pre = re.search(r"^ExecStartPre=(-?)(\S+) --presleep$", body, re.M)
+    pre = re.search(r"^ExecStartPre=(-?)(\S+) --presleep --presleep-extra zoe-training\.service$", body, re.M)
     assert pre and pre.group(1) == "-", "the leading '-' keeps the backup independent of the window: it never blocks, and a window that refuses still leaves the backup taken"
     assert body.index("ExecStartPre=") < body.index("ExecStart=")
 
@@ -131,7 +131,8 @@ def test_the_unit_start_timeout_covers_the_pre_sleep_phase_plus_the_whole_window
     body = "\n".join(ln for ln in (SYSTEMD / "zoe-night-window.service").read_text().splitlines() if not ln.lstrip().startswith("#"))
     t = int(re.search(r"^TimeoutStartSec=(\d+)", body, re.M).group(1))
     cfg = nw.NightCfg()
-    assert t >= (cfg.end_by - (2 * 60 + 30) + 15) * 60            # from the 02:30 start to end-by (the pre-sleep phase + the window + its restore) plus 15 minutes of slack
+    assert t >= (cfg.end_by - (2 * 60) + 15) * 60                 # from the 02:00 start to end-by (the pre-sleep phase + the window + its restore) plus 15 minutes of slack
+    assert t >= (nw.NightCfg().flow_end - (2 * 60) + 15) * 60     # ... and, since the post-restore stages are part of the same unit, to the flow's 05:50 end
 
 
 def test_the_boot_catchup_runs_only_when_no_backup_succeeded_in_the_last_day(tmp_path):

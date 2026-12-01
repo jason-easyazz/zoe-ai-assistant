@@ -4,7 +4,7 @@ Open problem 2026-10-11 'Deploy x night window': while the nightly window is ope
 has STOPPED zoe-data, the 4B, Kokoro and the router (it writes
 ~/.zoe/night-window/WINDOW_OPEN). A deploy landing then either false-failed the Health
 check or restarted zoe-data next to the loaded 12B (RAM). The first step now polls the
-marker every 30 s for up to 75 min and FAILS LOUDLY after that.
+marker every 30 s for up to 100 min (the window's cap is 95 min since the router-train stage) and FAILS LOUDLY after that.
 
 Two kinds of test, as in test_deploy_docs_only_skip.py:
   * structural: the step exists, is FIRST, and so sits before every pull / reset /
@@ -62,8 +62,8 @@ def test_it_precedes_every_pull_reset_and_restart_step():
 
 def test_its_timeout_covers_the_window_cap_and_the_loop_bound():
     step = next(s for s in _steps() if s.get("name") == STEP_NAME)
-    # the window's cap is ~65 min (end-by 03:55); the loop waits 75 min; the step must not be killed first
-    assert step["timeout-minutes"] >= 75
+    # the window's cap is 95 min (end-by 03:55); the loop waits 100 min; the step must not be killed first
+    assert step["timeout-minutes"] >= 100
     # the JOB has no timeout of its own that could undercut it (default 360 min)
     assert _job().get("timeout-minutes", 360) >= step["timeout-minutes"] + 60
 
@@ -112,23 +112,23 @@ def test_an_open_window_is_waited_out_polling_every_30s_and_logging_why(world):
     assert r.returncode == 0, r.stdout + r.stderr
     assert _sleeps(world) == ["30", "30", "30"]
     assert "Night window is OPEN" in r.stdout and "20261011-020000" in r.stdout and "deploying" in r.stdout.splitlines()[-1]
-    assert "(3/150)" in r.stdout                                  # 75 min / 30 s
+    assert "(3/200)" in r.stdout                                  # 100 min / 30 s
 
 
-def test_a_window_that_never_closes_fails_loudly_after_75_minutes_having_touched_nothing(world):
+def test_a_window_that_never_closes_fails_loudly_after_100_minutes_having_touched_nothing(world):
     world["marker"].write_text('{"pid": 1, "run_id": "stuck"}')
     r = _run(world)
     assert r.returncode == 1
-    assert len(_sleeps(world)) == 150 and set(_sleeps(world)) == {"30"}          # 150 x 30 s = 75 min
-    assert "::error::night window still open after 75 min: nothing deployed" in r.stdout
+    assert len(_sleeps(world)) == 200 and set(_sleeps(world)) == {"30"}          # 200 x 30 s = 100 min
+    assert "::error::night window still open after 100 min: nothing deployed" in r.stdout
     assert "--restore-only" in r.stdout
 
 
 def test_a_window_that_closes_on_the_last_poll_still_deploys(world):
     world["marker"].write_text("{}")
-    r = _run(world, CLOSE_AFTER="150")
+    r = _run(world, CLOSE_AFTER="200")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert len(_sleeps(world)) == 150 and "nothing deployed" not in r.stdout
+    assert len(_sleeps(world)) == 200 and "nothing deployed" not in r.stdout
 
 
 # --- the re-check right before the zoe-data restart (review on #1992) --------------------
@@ -166,7 +166,7 @@ def test_a_window_that_stays_open_never_gets_a_restart_beside_the_12b(world, tmp
     world["marker"].write_text("{}")
     r, restarted = _run_restart(world, tmp_path)
     assert r.returncode == 1 and not restarted
-    assert len(_sleeps(world)) == 150 and "zoe-data was NOT restarted" in r.stdout
+    assert len(_sleeps(world)) == 200 and "zoe-data was NOT restarted" in r.stdout
 
 
 def test_the_recheck_sits_immediately_before_the_restart_command():

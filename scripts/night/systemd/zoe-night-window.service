@@ -5,8 +5,8 @@
 # context (the nightly digest, zoe-nightly-dreaming, the night-mind pass), and everything is woken again, brain first, each one's /health polled.
 # Unavailable while it runs: voice, the panel's replies, the app, the Flue sidecar's brain (so Telegram replies), anything that calls zoe-data.
 #
-# Ordering: after the other nightly timer jobs (training 02:00, backup 02:30, memory export 02:40) so it never contends with them (the script also refuses
-# while any of them runs). NOT After=/Requires= zoe-data.service or llama-server.service: this unit STOPS them and starts them again.
+# Ordering: the backup and the memory export are folded into this unit's pre-sleep phase (docs section 19); zoe-training (02:00, LoRA off: ~20 s of data prep) fires as this unit starts and the
+# script waits for it (the script also refuses while any of them runs). NOT After=/Requires= zoe-data.service or llama-server.service: this unit STOPS them and starts them again.
 #
 # Type=oneshot with a long TimeoutStartSec: the default user-manager start timeout (90 s) would kill the window in the middle of the night.
 # ExecStopPost runs the restore on EVERY way out (success, failure, timeout, kill): the last safety net behind the script's own restore-on-every-exit path.
@@ -26,15 +26,20 @@ Environment=MALLOC_ARENA_MAX=2
 Environment=PYTHONDONTWRITEBYTECODE=1
 #   --pre-jobs omi_repass               the pendant night re-pass (docs/knowledge/omi-night-repass.md): runs AFTER the stops and BEFORE the 12B loads; a no-op (flag_off, ~3 s) while ZOE_OMI_NIGHT_REPASS is off
 # The REAL night, every lever written out (these equal the code's defaults; a test pins the two together, so a changed default cannot silently change the night):
+#   --post-jobs router_train            the router self-train, INSIDE the sleep after the last 12B job (12B unloaded, memory compacted, brain/Kokoro/router/zoe-data still stopped) and BEFORE the restore, on the graphics
+#                                       processor, on whatever is left before end-by (skipped, with a line in the report, under 49 min); it promotes nothing - the replay gate + ratchet run AFTER the restore. A no-op while ZOE_ROUTER_SELFTRAIN is off
 #   --jobs digest,extract_prepass,dreaming,night_mind,struggle_proposals,self_review,omi_cleanread,omi_day_review   the window's own order (docs/knowledge/night-window.md section 5); dreaming runs here, the installer disables zoe-dreaming.timer
 #   --ngl 34 --ctx 8192 --kv q8_0       the layer count that LOADS on a fragmented Tegra (38 was refused twice on 2026-10-09), the context the jobs' 3-8k prompts need, the KV that fits
 #   --skip-if-done                      the 03:05 / 03:15 retry slots of the timer exit 0 at once on a night whose window already RAN (only a REFUSED one is retried)
 #   --end-by 03:55                      zoe-data and the voice stack are back before the Sunday 04:00 consolidation loop and the 04:10 voice-gate blackout; the household wakes after
-# The hard cap (65 min), the batch sizes (512 / 128), UMA and mlock are the code's measured defaults.
+# The hard cap (95 min), the batch sizes (512 / 128), UMA and mlock are the code's measured defaults.
 # ONE ORCHESTRATOR for the night (docs/knowledge/night-window.md section 19): the backup and the memory export run FIRST, sequenced by the same program, before the window's own preflight.
 # The leading "-" makes them independent of the window: a refused or failed window still leaves tonight's backup taken, and a failed backup never blocks the sleep (it is in the report).
-ExecStartPre=-%h/assistant/scripts/night/night_window.sh --presleep
-ExecStart=%h/assistant/scripts/night/night_window.sh --pre-jobs omi_repass --jobs digest,extract_prepass,dreaming,night_mind,struggle_proposals,self_review,omi_cleanread,omi_day_review --ngl 34 --ctx 8192 --kv q8_0 --end-by 03:55 --skip-if-done
+# THE WHOLE NIGHT IS THIS ONE UNIT (docs/knowledge/night-flow-plan-2026-12-01.md): --presleep-extra zoe-training.service (the old 02:00 timer's job) runs first, then the backup, then the memory export (the copy BEFORE the digest
+# mutates the store); the sleep; then, after the single restore, --after-stages in flow order until 05:50: the router ratchet (only with a candidate pending), the voice regression probe, the Serena restart behind it, the
+# off-box backup and the restore drill. Each stage is isolated; none can touch the restore. The units behind those stages have NO timers any more.
+ExecStartPre=-%h/assistant/scripts/night/night_window.sh --presleep --presleep-extra zoe-training.service
+ExecStart=%h/assistant/scripts/night/night_window.sh --pre-jobs omi_repass --post-jobs router_train --after-stages router_finish,voice_regression,serena_restart,offbox_backup,backup_verify --jobs digest,extract_prepass,dreaming,night_mind,struggle_proposals,self_review,omi_cleanread,omi_day_review --ngl 34 --ctx 8192 --kv q8_0 --end-by 03:55 --skip-if-done
 # Restore on EVERY way out first (success, failure, timeout, kill), then ONE journal line about the night (`journalctl --user -t zoe-night-window`; priority err when the unit failed).
 ExecStopPost=%h/assistant/scripts/night/night_window.sh --restore-only
 ExecStopPost=-/bin/sh -c 'p=info; [ "$$SERVICE_RESULT" = success ] || p=err; %h/assistant/scripts/night/night_window.sh --summary | /usr/bin/systemd-cat -t zoe-night-window -p $$p'
@@ -42,8 +47,8 @@ ExecStopPost=-/bin/sh -c 'p=info; [ "$$SERVICE_RESULT" = success ] || p=err; %h/
 # with MemorySwapMax=0 and LimitMEMLOCK=infinity; this covers the job processes (the digest, dreaming and night-mind runners). No MemoryMax: a hard ceiling plus no swap would
 # turn a RAM spike into a kill of a job that the script's own 1,200 MiB MemAvailable floor handles more gracefully.
 MemorySwapMax=0
-# ExecStartPre (the pre-sleep phase, clipped so the window proper can begin by end-by minus 47 min) counts against this too: 02:30 to end-by 03:55 is 85 min, plus slack
-TimeoutStartSec=7200
+# ExecStartPre (the pre-sleep phase, clipped so the window proper can begin by end-by minus 47 min) counts against this too, and so do the post-restore stages (they end by 05:50): 02:00 to 05:50 is 230 min, plus 15 min of slack
+TimeoutStartSec=14700
 TimeoutStopSec=900
 StandardOutput=append:%h/.zoe-logs/night-window.log
 StandardError=append:%h/.zoe-logs/night-window.log

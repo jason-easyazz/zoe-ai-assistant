@@ -136,8 +136,8 @@ def test_voice_paused_while_the_regression_service_is_active(rig):
 # ---- deploy / test ----------------------------------------------------------------------------------------------
 
 def test_deploy_windows(rig):
-    assert busy(rig, "deploy", "02:24") == RUN
-    assert busy(rig, "deploy", "02:25") == PAUSE
+    assert busy(rig, "deploy", "01:54") == RUN
+    assert busy(rig, "deploy", "01:55") == PAUSE
     assert busy(rig, "deploy", "03:29") == PAUSE
     assert busy(rig, "deploy", "03:30") == RUN
     assert busy(rig, "deploy", "12:00") == RUN
@@ -163,27 +163,28 @@ def deadline(rig, hhmm, day=DAY):
     return int(r.stdout.strip())
 
 
-def test_deadline_is_the_next_0220(rig):
-    assert deadline(rig, "12:00") == epoch("2026-10-30", "02:20")
-    assert deadline(rig, "23:59") == epoch("2026-10-30", "02:20")
-    assert deadline(rig, "00:05") == epoch(DAY, "02:20")
-    assert deadline(rig, "01:50") == epoch(DAY, "02:20")
+def test_deadline_is_the_next_0150(rig):
+    # ten minutes before the window's 02:00 start (it was 02:20 while the window started at 02:30)
+    assert deadline(rig, "12:00") == epoch("2026-10-30", "01:50")
+    assert deadline(rig, "23:59") == epoch("2026-10-30", "01:50")
+    assert deadline(rig, "00:05") == epoch(DAY, "01:50")
+    assert deadline(rig, "01:20") == epoch(DAY, "01:50")
 
 
-def test_deadline_rolls_to_tomorrow_at_exactly_0220(rig):
-    assert deadline(rig, "02:19") == epoch(DAY, "02:20")
-    assert deadline(rig, "02:20") == epoch("2026-10-30", "02:20")
+def test_deadline_rolls_to_tomorrow_at_exactly_0150(rig):
+    assert deadline(rig, "01:49") == epoch(DAY, "01:50")
+    assert deadline(rig, "01:50") == epoch("2026-10-30", "01:50")
 
 
 def test_deadline_crosses_month_end(rig):
-    assert deadline(rig, "12:00", day="2026-10-31") == epoch("2026-11-01", "02:20")
+    assert deadline(rig, "12:00", day="2026-10-31") == epoch("2026-11-01", "01:50")
 
 
 def test_deadline_ignores_an_active_night_window(rig):
     # `deadline` answers before the busy checks - a lander computing its deadline must always get a number
     r = rig.run("night_busy.sh", "deadline", ZOE_LANDING_NOW_EPOCH=str(epoch(DAY, "02:55")),
                 FAKE_ACTIVE="zoe-night-window.service")
-    assert r.returncode == 0 and r.stdout.strip() == str(epoch("2026-10-30", "02:20"))
+    assert r.returncode == 0 and r.stdout.strip() == str(epoch("2026-10-30", "01:50"))
 
 
 # ---- night-skip: the owner's one-night lift of the "never ran tonight" fall-backs (2026-11-28) -------------------
@@ -204,7 +205,7 @@ def night_skip(rig, value):
 
 @pytest.mark.parametrize("value", [NIGHT, NIGHT + "\n", f"  {NIGHT} \t\n"])
 @pytest.mark.parametrize("kind,hhmm", [("voice", "02:00"), ("voice", "02:30"), ("voice", "03:00"),
-                                       ("deploy", "02:25"), ("deploy", "02:30"), ("deploy", "03:00")])
+                                       ("deploy", "01:55"), ("deploy", "02:30"), ("deploy", "03:00")])
 def test_night_skip_for_today_lifts_the_fallback_pause(rig, kind, hhmm, value):
     night_skip(rig, value)
     assert busy(rig, kind, hhmm, day=NIGHT) == RUN
@@ -251,18 +252,18 @@ def test_night_skip_never_lifts_the_replay_slot(rig, hhmm):
 
 def test_night_skip_for_today_hops_the_deadline_once(rig):
     night_skip(rig, NIGHT)
-    assert deadline(rig, "01:00", day=NIGHT) == epoch("2026-10-30", "02:20")
-    assert deadline(rig, "12:00", day=NIGHT) == epoch("2026-10-30", "02:20")   # already tomorrow's: no second hop
+    assert deadline(rig, "01:00", day=NIGHT) == epoch("2026-10-30", "01:50")
+    assert deadline(rig, "12:00", day=NIGHT) == epoch("2026-10-30", "01:50")   # already tomorrow's: no second hop
 
 
 def test_night_skip_deadline_unchanged_when_timer_armed(rig):
     night_skip(rig, NIGHT)
     r = rig.run("night_busy.sh", "deadline", ZOE_LANDING_NOW_EPOCH=str(epoch(NIGHT, "01:00")), **ARMED)
-    assert int(r.stdout.strip()) == epoch(NIGHT, "02:20")
+    assert int(r.stdout.strip()) == epoch(NIGHT, "01:50")
 
 
 @pytest.mark.parametrize("value", ["2026-10-28", "2026-10-30"])
 def test_night_skip_yesterday_or_future_leaves_the_deadline_alone(rig, value):
     night_skip(rig, value)
-    assert deadline(rig, "01:00", day=NIGHT) == epoch(NIGHT, "02:20")
-    assert deadline(rig, "22:00", day="2026-10-28") == epoch(NIGHT, "02:20")   # a file for tomorrow skips nothing tonight
+    assert deadline(rig, "01:00", day=NIGHT) == epoch(NIGHT, "01:50")
+    assert deadline(rig, "22:00", day="2026-10-28") == epoch(NIGHT, "01:50")   # a file for tomorrow skips nothing tonight
