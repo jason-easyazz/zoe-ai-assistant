@@ -628,29 +628,28 @@ async def snooze_reminder_record(db, actor: Mapping[str, object], reminder_id: s
     snoozed_until = (datetime.utcnow() + timedelta(minutes=minutes)).isoformat() + "Z"
     asked = await _gate("reminder.snooze", actor=actor, reminder_id=reminder_id, owner=row.get("user_id"),
                         visibility=row.get("visibility"), stamps_at=stamps_at)
-    # No job is cancelled here: the generation bump below voids an already-claimed old job, and the locked schedule after the commit
-    # REPLACES the old row and job (rows deleted in its transaction, jobs cancelled after it commits) or, when there is nothing to
-    # schedule (a past snooze, a reminder done or gone), just removes them. A cancel up front would lose the original job when that
-    # transaction fails.
-    async with _reported(asked):
-        await db.execute(
-            "UPDATE reminders SET snoozed_until = ?, updated_at = NOW(), "
-            "schedule_generation = COALESCE(schedule_generation, 0) + 1 WHERE id = ?",
-            [snoozed_until, reminder_id],
-        )
-        await _create_notification(db, user_id=user_id, notif_type="reminder_snoozed", title="Reminder Snoozed",
-                                   message=f"Reminder snoozed for {minutes} minutes",
-                                   data={"reminder_id": reminder_id, "snoozed_until": snoozed_until})
-        await db.commit()
-    try:  # a one-shot at snoozed_until so the reminder re-fires when the snooze ends
-        # AFTER the commit above (so the in-lock re-read sees the new snoozed_until, and FOR UPDATE has no uncommitted row of ours to
-        # wait on): the ONE locked snooze schedule, which re-reads the reminder inside the lock and replaces any earlier row and job.
-        from proactive.triggers.reminder_scan import schedule_snoozed_reminder
-        with _jobs_on(db):
-            await schedule_snoozed_reminder(db, reminder_id, owner_id,
-                                            unlocked_row={"user_id": owner_id, "title": title, "snoozed_until": snoozed_until})
-    except Exception:
-        logger.exception("reminder snooze: reschedule at snoozed_until failed for %s", reminder_id)
+    # ONE locked transaction does the whole snooze: the snooze write, the schedule-generation bump and the notification, then the
+    # replacement of the old row (the job it had is cancelled after the commit). A failure anywhere rolls ALL of it back: the reminder
+    # is left exactly as it was (not snoozed, generation unchanged), so a job that was kept is still current and delivers; it is
+    # reported to the caller as a failure (below), never as a snooze that happened. The generation bump commits WITH the replacement,
+    # so an old job already claimed by the scheduler still finds a newer generation and voids itself (``_reminder_job_superseded``).
+    from proactive.triggers.reminder_scan import schedule_snoozed_reminder
+    try:
+        async with _reported(asked):          # told ``done`` only after the transaction committed, ``failed`` if it did not
+            with _jobs_on(db):
+                await schedule_snoozed_reminder(
+                    db, reminder_id, owner_id,
+                    write=[("UPDATE reminders SET snoozed_until = ?, updated_at = NOW(), "
+                            "schedule_generation = COALESCE(schedule_generation, 0) + 1 WHERE id = ?", [snoozed_until, reminder_id]),
+                           lambda conn: _create_notification(conn, user_id=user_id, notif_type="reminder_snoozed", title="Reminder Snoozed",
+                                                             message=f"Reminder snoozed for {minutes} minutes",
+                                                             data={"reminder_id": reminder_id, "snoozed_until": snoozed_until})],
+                    unlocked_row={"user_id": owner_id, "title": title, "snoozed_until": snoozed_until})
+    except (kernel_door.Refused, HTTPException):
+        raise
+    except Exception as exc:
+        logger.exception("reminder snooze failed for %s; nothing was changed", reminder_id)
+        raise HTTPException(status_code=503, detail="Couldn't snooze that reminder; it is unchanged.") from exc
     reminder = await _reread(db, reminder_id)
     await broadcaster.broadcast("reminders", "reminder_snoozed", reminder, user_id=user_id)
     return reminder

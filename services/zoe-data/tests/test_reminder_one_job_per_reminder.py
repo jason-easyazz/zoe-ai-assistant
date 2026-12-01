@@ -858,8 +858,11 @@ async def test_negative_control_without_the_replace_two_snoozes_book_two_jobs(wo
 
 
 # ── the REAL snooze action (reminder_service.snooze_reminder_record), not only the scan helpers ─────────────────────────────
-async def _direct_snooze_schedule(_db, reminder_id, user_id, *, unlocked_row=None):
-    """The old shape: ``schedule_reminder`` called straight from the title read before the lock."""
+async def _direct_snooze_schedule(_db, reminder_id, user_id, *, write=None, unlocked_row=None):
+    """The old shape: the snooze's writes committed, then ``schedule_reminder`` called straight from the title read before any lock."""
+    for step in write or ():
+        await (step(_db) if callable(step) else _db.execute(*step))
+    _db.conn.commit()
     at = datetime.fromisoformat(unlocked_row["snoozed_until"].replace("Z", "+00:00"))
     await rem.schedule_reminder(user_id=user_id, message=unlocked_row["title"], send_at=at, item_id=reminder_id)
 
@@ -1024,19 +1027,51 @@ async def _snoozed_once(world):
     return original
 
 
-@pytest.mark.asyncio
-async def test_a_failed_insert_in_the_real_snooze_keeps_the_original_row_and_job(world):
-    original = await _snoozed_once(world)
-
+def _fail_the_insert(world):
     def boom():
         raise RuntimeError("induced failure of the insert")
 
     world.db.before_insert = boom
-    reminder = await svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 45)       # the caller sees what it always saw: no raise
-    assert reminder["id"] == "rem-snz"
+
+
+def _state(world):
+    r = world.db.conn.execute("SELECT snoozed_until, schedule_generation FROM reminders WHERE id = 'rem-snz'").fetchone()
+    return r["snoozed_until"], r["schedule_generation"]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_insert_in_the_real_snooze_fails_loudly_and_leaves_the_reminder_exactly_as_it_was(world):
+    from fastapi import HTTPException
+
+    original = await _snoozed_once(world)
+    before = _state(world)
+    _fail_the_insert(world)
+    with pytest.raises(HTTPException) as err:                                       # the caller is told it FAILED, not given a snooze
+        await svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 45)
+    assert err.value.status_code == 503 and "unchanged" in err.value.detail
+    assert _state(world) == before                                                  # not re-snoozed, generation unchanged (rolled back)
     assert list(world.jobs) == [original]
     rows = world.db.conn.execute("SELECT apscheduler_job_id FROM proactive_scheduled WHERE item_id = 'rem-snz' AND fired = 0").fetchall()
     assert [r["apscheduler_job_id"] for r in rows] == [original]
+    await world.due()                                                               # the KEPT job fires: it is still current
+    assert len(world.deliveries) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_successful_snooze_voids_an_old_job_that_was_already_claimed(world, monkeypatch):
+    """The property an early generation bump protected: a job the scheduler has ALREADY claimed (so a cancel cannot stop it) still finds
+    a newer generation and voids itself. The bump now commits WITH the replacement, so this holds from the moment the snooze is visible."""
+    await _snoozed_once(world)
+    real = rem._reminder_job_superseded
+
+    async def _snooze_lands_after_the_claim(item_id, generation):
+        monkeypatch.setattr(rem, "_reminder_job_superseded", real)
+        await svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 90)           # the member snoozes again while it is being fired
+        return await real(item_id, generation)
+
+    monkeypatch.setattr(rem, "_reminder_job_superseded", _snooze_lands_after_the_claim)
+    await world.due(datetime.now(timezone.utc) + timedelta(days=30))                  # the old job runs: claimed, then checked
+    assert world.deliveries == []                                                     # voided: nothing delivered at the old time
 
 
 @pytest.mark.asyncio
