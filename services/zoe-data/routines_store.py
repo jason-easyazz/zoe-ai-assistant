@@ -760,19 +760,8 @@ async def add_step_managed(actor: str, routine_id: str, text: str, kind: str = "
                           (routine_id,))
         await w.db.execute("INSERT INTO routine_steps (id, routine_id, position, text, kind, deleted, created_at, updated_at) "
                            "VALUES (?, ?, ?, ?, ?, 0, ?, ?)", (sid, routine_id, int(top[0][0]) + 1, text, kind, now, now))
-        await _contributed(w.db, actor, r, sid)
     _log("step_added", kind=kind, member=r["user_id"], routine=routine_id)
     return {"id": sid, "text": text, "kind": kind}
-
-
-async def _contributed(db, actor: str, r: dict, step_id: Optional[str]) -> None:
-    """``actor`` wrote words (a step, or the routine's name when ``step_id`` is None) into SOMEONE ELSE's personal routine: recorded
-    (ids only, 0083) so their erase takes those words with them (``forget_contributions``). A family routine's words are the
-    household's, as on main; one's own routine needs no record."""
-    if actor == r["user_id"] or r.get("visibility") == "family":
-        return
-    await db.execute("INSERT INTO routine_contributions (id, user_id, routine_id, step_id, created_at) VALUES (?, ?, ?, ?, ?)",
-                     (str(uuid.uuid4()), actor, r["id"], step_id, _iso()))
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
@@ -783,7 +772,6 @@ async def rename_routine(actor: str, routine_id: str, name: str) -> dict:
     async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,), texts=(name,)) as w, \
             _asked_change(w, at[0], actor, r, routine_door.EDIT):
         await w.db.execute("UPDATE routines SET name = ?, updated_at = ? WHERE id = ?", (name, _iso(), routine_id))
-        await _contributed(w.db, actor, r, None)
     _log("renamed", member=r["user_id"], routine=routine_id)
     return {"id": routine_id, "name": name}
 
@@ -1149,7 +1137,8 @@ def last_entry(session_id: str):
     return _LAST.get(session_id or "")
 
 
-async def _apply(ds_id: str, action: str, actor: Optional[str], *, via: str, verified: bool, carer: bool = False) -> dict:
+async def _apply(ds_id: str, action: str, actor: Optional[str], *, via: str, verified: bool, carer: bool = False,
+                 recognised_only: bool = False) -> dict:
     """Change one day line: done | skip | snooze (from pending / snoozed) or undo (back to pending). Every visibility and medicine
     rule is checked HERE, so neither the voice tier nor a card route can skip them. A closed day is settled: nothing on it changes
     (``day_closed``). The write is gated on the SUBJECT's and the ACTOR's erasure (``_guarded_write``)."""
@@ -1172,6 +1161,11 @@ async def _apply(ds_id: str, action: str, actor: Optional[str], *, via: str, ver
     refusal = can_tick(r, kind, actor, verified=verified)
     if refusal in ("not_the_subject", "unverified") and for_child:
         refusal = None                                       # a recognised member or carer, an ORDINARY line (never medicine)
+    if refusal is None and recognised_only and not verified:
+        # ``recognised_only`` (the voice tier, which runs only with ``ZOE_ROUTINES`` on; off for every main caller): owner
+        # 2026-11-30, acting on a routine is for anyone RECOGNISED. An unverified voice hears answers and changes nothing, an
+        # ordinary line included. No read is added: main's recorded statements are unchanged for every main caller.
+        refusal = "unverified"
     if refusal:
         _log("refused", kind=kind, via=via, verified=verified, member=r["user_id"], routine=r["id"], reason=refusal)
         raise StoreError(refusal, 403)
@@ -1202,24 +1196,24 @@ async def _apply(ds_id: str, action: str, actor: Optional[str], *, via: str, ver
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
-async def act_said(session_id: str, member: str, action: str, *, verified: bool) -> dict:
+async def act_said(session_id: str, member: str, action: str, *, verified: bool, recognised_only: bool = False) -> dict:
     """A bare spoken reply ("done" / "skip" / "later") inside a walk: acts on the step Zoe JUST named, nothing else. No step was
     named (or it was > ``WALK_S`` ago, another person, another session) = ``StoreError("nothing_named")``: nothing is ticked."""
     ds_id = named_step(session_id, member)
     if ds_id is None:
         raise StoreError("nothing_named", 409)
-    out = await _apply(ds_id, action, member, via="said", verified=verified)
+    out = await _apply(ds_id, action, member, via="said", verified=verified, recognised_only=recognised_only)
     _bounded(_LAST, session_id, (ds_id, member, _mono(), out["previous"]))
     close_walk(session_id, keep_last=True)              # this change is what "untick that" on the NEXT turn may undo
     return out
 
 
-async def undo_said(session_id: str, member: str, *, verified: bool) -> dict:
+async def undo_said(session_id: str, member: str, *, verified: bool, recognised_only: bool = False) -> dict:
     """"No, I haven't" / "untick that" right after a said change: put that one line back. ``quick=1`` = within ``QUICK_UNDO_S``."""
     last = _LAST.get(session_id or "")
     if last is None or last[1] != member or _mono() - last[2] > WALK_S:
         raise StoreError("nothing_to_undo", 409)
-    out = await _apply(last[0], "undo", member, via="said", verified=verified)
+    out = await _apply(last[0], "undo", member, via="said", verified=verified, recognised_only=recognised_only)
     _LAST.pop(session_id, None)
     out["text"] = await note_named(session_id, member, last[0])   # named again ONLY through note_named: its current text, or None
     logger.info("ROUTINE event=undo_window quick=%d", int(_mono() - last[2] <= QUICK_UNDO_S))
@@ -1356,110 +1350,62 @@ async def revoke_carer(admin: str, grant_id: str) -> dict:
     return {"id": grant_id, "revoked": True}
 
 
-async def _nothing_to_erase(checks) -> bool:
-    """Flag off = main on the erase paths (review of 6fad7bea, finding 2): the erasers this branch added run their gate and
-    transaction only when there is something of theirs to erase. True ONLY while ``ZOE_ROUTINES`` is off AND every ``(sql, params)``
-    in ``checks`` finds no row (or its table is not there): then the eraser returns at once and the member erase is main's
-    sequence. Flag on, a row found, or any other failure: False, and the eraser runs as before (fail closed). With the flag off no
-    writer reaches these tables, so nothing can appear between this read and the return."""
-    if enabled():
-        return False
+_GRANTS_SP = "SAVEPOINT carer_grants_erase"
+
+
+async def _erase_grants(db, uid: str) -> None:
+    """Inside ``forget_user``'s OWN transaction (no gate, connection or transaction of its own; owner direction 2026-12-01 via the
+    landing review): every carer grant FOR the member or held BY them goes, and their id as the granter is blanked (the grant
+    stays, it says nothing about them). A store without ``carer_grants`` (0083 not applied yet) is a no-op and the member erase
+    goes on: inside a real transaction (production's ``AsyncpgCompat``) behind a savepoint, so the failed statement cannot abort
+    the erase; on a connection without one (each statement its own) the statement simply fails alone. Any other failure raises
+    (fail closed)."""
+    in_txn = callable(getattr(db, "transaction", None))
+    if in_txn:
+        await db.execute(_GRANTS_SP)
     try:
-        async with _db() as db:
-            for sql, params in checks:
-                if await _rows(db, sql, params):
-                    return False
-        return True
+        await db.execute("DELETE FROM carer_grants WHERE user_id = ? OR carer_ref = ?", (uid, uid))
+        await db.execute("UPDATE carer_grants SET granted_by = NULL WHERE granted_by = ?", (uid,))
     except Exception as exc:  # noqa: BLE001
-        return _no_store(exc) or "no such table" in str(exc) or "does not exist" in str(exc)
-
-
-async def forget_contributions(user_id: str) -> int:
-    """The member erase (``MemoryService.delete_user``), run BEFORE ``forget_user`` (which hands an erased creator's routines to
-    their subject): the member's WORDS in anyone else's personal routine go, so they never stay readable after them (review of
-    a9c99b31, finding 4). Every routine they set up for someone else (``created_by``) or named (a ``routine_contributions`` row
-    without a step) is deleted whole, with its steps, days and lines; every step they added to one is deleted with its day lines.
-    The record rows by the member, and those about the member's own routines, go too. A family routine's words are the
-    household's and stay, as on main. RAISES on a failure (fail closed). Returns how many routines and steps went."""
-    uid = str(user_id or "").strip()
-    if not uid:
-        return 0
-    if await _nothing_to_erase([
-            ("SELECT 1 FROM routine_contributions WHERE user_id = ? LIMIT 1", (uid,)),
-            ("SELECT 1 FROM routines WHERE created_by = ? AND user_id <> ? AND visibility <> 'family' LIMIT 1", (uid, uid))]):
-        return 0
-    subjects: set = set()
-    try:
-        async with _guarded_erase(uid, whole=False) as db:
-            whole = await _rows(db, "SELECT id, user_id FROM routines WHERE created_by = ? AND user_id <> ? AND visibility <> 'family'",
-                                (uid, uid))
-            named = await _rows(db, "SELECT r.id, r.user_id FROM routine_contributions c JOIN routines r ON r.id = c.routine_id "
-                                    "WHERE c.user_id = ? AND c.step_id IS NULL", (uid,))
-            ids = sorted({rid for rid, _ in (*whole, *named)})
-            subjects |= {sub for _, sub in (*whole, *named)}
-            n = await _delete_routines(db, ids)
-            for sid, sub in await _rows(db, "SELECT c.step_id, r.user_id FROM routine_contributions c JOIN routines r ON r.id = c.routine_id "
-                                            "WHERE c.user_id = ? AND c.step_id IS NOT NULL", (uid,)):
-                await db.execute("DELETE FROM routine_day_steps WHERE step_id = ?", (sid,))
-                cur = await db.execute("DELETE FROM routine_steps WHERE id = ?", (sid,))
-                n += int(getattr(cur, "rowcount", 0) or 0)
-                subjects.add(sub)
-            await db.execute("DELETE FROM routine_contributions WHERE user_id = ? OR routine_id IN "
-                             "(SELECT id FROM routines WHERE user_id = ?)", (uid, uid))
-    except Exception as exc:  # noqa: BLE001
-        if _no_store(exc) or "routine_contributions" in str(exc) and ("no such table" in str(exc) or "does not exist" in str(exc)):
-            return 0
-        logger.error("ROUTINE event=forget_contributions_failed error=%s", type(exc).__name__)
-        raise
-    for sub in sorted(subjects):
-        _forget_caches(sub)                              # a walk that named one of those lines is closed (ids only)
-    _forget_caches(uid)
-    logger.info("ROUTINE event=forget_contributions removed=%d", n)
-    return n
-
-
-async def forget_carer_grants(user_id: str) -> int:
-    """The member erase (``MemoryService.delete_user``): every grant FOR the member or held BY them goes; their id as the granter
-    is blanked on the others (the grant stays, it says nothing about them). RAISES on a failure (fail closed)."""
-    uid = str(user_id or "").strip()
-    if not uid:
-        return 0
-    if await _nothing_to_erase([("SELECT 1 FROM carer_grants WHERE user_id = ? OR carer_ref = ? OR granted_by = ? LIMIT 1",
-                                 (uid, uid, uid))]):
-        return 0
-    try:
-        async with _guarded_erase(uid, whole=False) as db:
-            cur = await db.execute("DELETE FROM carer_grants WHERE user_id = ? OR carer_ref = ?", (uid, uid))
-            n = int(getattr(cur, "rowcount", 0) or 0)
-            await db.execute("UPDATE carer_grants SET granted_by = NULL WHERE granted_by = ?", (uid,))
-    except Exception as exc:  # noqa: BLE001
-        if _no_store(exc) or "carer_grants" in str(exc) and ("no such table" in str(exc) or "does not exist" in str(exc)):
-            return 0
-        logger.error("ROUTINE event=forget_carers_failed error=%s", type(exc).__name__)
-        raise
-    logger.info("ROUTINE event=forget_carers removed=%d", n)
-    return n
-
-
-async def forget_guest_refs(person_ids) -> int:
-    """A named guest erased (``named_guest_memory.erase_people``): their carer grants go and their id is blanked as the ACTOR of
-    any line they ticked. RAISES on a failure (fail closed: the guest erase is retried)."""
-    n = 0
-    for pid in [p for p in (person_ids or ()) if p]:
-        ref = guest_ref(pid)
-        if await _nothing_to_erase([("SELECT 1 FROM carer_grants WHERE carer_ref = ? LIMIT 1", (ref,)),
-                                    ("SELECT 1 FROM routine_day_steps WHERE actor_user_id = ? LIMIT 1", (ref,))]):
-            continue
-        try:
-            async with _guarded_erase(ref, whole=True) as db:
-                cur = await db.execute("DELETE FROM carer_grants WHERE carer_ref = ?", (ref,))
-                n += int(getattr(cur, "rowcount", 0) or 0)
-                await db.execute("UPDATE routine_day_steps SET actor_user_id = NULL WHERE actor_user_id = ?", (ref,))
-        except Exception as exc:  # noqa: BLE001
-            if _no_store(exc) or ("no such table" in str(exc) or "does not exist" in str(exc)):
-                continue
-            logger.error("ROUTINE event=forget_guest_refs_failed error=%s", type(exc).__name__)
+        if not _missing(exc, "carer_grants"):
             raise
+        if in_txn:
+            await db.execute("ROLLBACK TO SAVEPOINT carer_grants_erase")
+    if in_txn:
+        await db.execute("RELEASE SAVEPOINT carer_grants_erase")
+
+
+def _missing(exc: BaseException, table: str) -> bool:
+    return table in str(exc) and ("no such table" in str(exc) or "does not exist" in str(exc))
+
+
+async def forget_guest_refs(db, person_ids) -> int:
+    """A named guest erased (``named_guest_memory.erase_people``), on THAT erase's own connection (no connection or transaction of
+    its own): their id is blanked as the ACTOR of any line they ticked and their carer grants go. Each guest's erase gate is
+    bumped while it runs (in memory, no database), so a tick by them already in flight is refused rather than landing after it.
+    A missing table (0081 / 0083 not applied) is nothing to erase; any other failure RAISES (fail closed: the guest erase is
+    retried)."""
+    import user_erase_gate as erase_gate
+
+    refs = sorted({guest_ref(p) for p in (person_ids or ()) if p})
+    if not refs:
+        return 0
+    ph = ", ".join("?" * len(refs))
+    n = 0
+    async with contextlib.AsyncExitStack() as stack:
+        for ref in refs:
+            await stack.enter_async_context(erase_gate.erasing(ref, bump=True))
+        try:
+            await db.execute(f"UPDATE routine_day_steps SET actor_user_id = NULL WHERE actor_user_id IN ({ph})", tuple(refs))
+        except Exception as exc:  # noqa: BLE001
+            if not _missing(exc, "routine_day_steps"):
+                raise
+        try:
+            cur = await db.execute(f"DELETE FROM carer_grants WHERE carer_ref IN ({ph})", tuple(refs))
+            n = int(getattr(cur, "rowcount", 0) or 0)
+        except Exception as exc:  # noqa: BLE001
+            if not _missing(exc, "carer_grants"):
+                raise
     return n
 
 
@@ -1568,8 +1514,12 @@ async def forget_user(user_id: str) -> int:
             await db.execute("DELETE FROM routine_day_steps WHERE day_id IN (SELECT id FROM routine_days WHERE user_id = ?)", (uid,))
             await db.execute("DELETE FROM routine_days WHERE user_id = ?", (uid,))
             await db.execute("UPDATE routine_day_steps SET actor_user_id = NULL WHERE actor_user_id = ?", (uid,))
-            # The erased creator's id goes; the stored ``given`` flag (a yes/no, no identity) is left as it is.
+            # The erased creator's id goes; the stored ``given`` flag (a yes/no, no identity) is left as it is. The routine, its
+            # name and its steps STAY with their subject (owner, 2026-12-01: "think of something like a divorce and then one of the
+            # parents accounts being deleted and loosing all the routines that they set up for the kids"): they are the subject's
+            # now, not a forget leak.
             await db.execute("UPDATE routines SET created_by = user_id WHERE created_by = ?", (uid,))
+            await _erase_grants(db, uid)                 # 0083: in this same transaction (no-op without the table)
     except Exception as exc:  # noqa: BLE001
         if _no_store(exc):
             return 0

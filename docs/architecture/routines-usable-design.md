@@ -150,12 +150,13 @@ bare panel with nobody identified sees the household's routines and ticks nothin
 * **The kernel:** its routines table records a tick by the subject's `guardians` (the roster's existing relation, reused) for any
   subject. Production does not yet write carers into the roster; until it does, a carer's tick for an ADULT is recorded there as
   objected (told verbs never block). A named guest is not on the roster yet either.
-* **Forget:** the member erase deletes every grant for or by the member and blanks them as granter
-  (`forget_carer_grants`, from `MemoryService.delete_user`); a named guest's erase deletes their grants and blanks them as the
-  actor of lines they ticked (`forget_guest_refs`, from `named_guest_memory.erase_people`). A member's WORDS in someone else's
-  personal routine go with them (`forget_contributions`, run before `forget_user`): a routine they set up or named for someone
-  else is deleted whole, and a step they added to one is deleted with its day lines (`routine_contributions`, alembic `0083`, ids
-  only). A household routine's words are the household's and stay, as on main.
+* **Forget:** the member erase (main's `forget_user`) deletes every grant for or by the member and blanks them as granter,
+  inside its own transaction (`_erase_grants`; a store without the table is a no-op); a named guest's erase blanks them as the
+  actor of lines they ticked and deletes their grants, on that erase's own connection (`forget_guest_refs`, from
+  `named_guest_memory.erase_people`).
+* **A routine someone set up for another person SURVIVES the setter's erase**, with its name and its steps: it is the subject's.
+  Only the creator id is swapped for the subject's (main's `forget_user`); `given` stays (owner, 2026-12-01: "think of something like a divorce and then one of the parents accounts being deleted and loosing all the routines that they set up for the kids"). This is
+  deliberate, not a forget leak.
 * **Depends on the permissions work (#2739):** the settings screen for carers and the kernel door for setting one belong there;
   this branch has the data, the rule and a minimal admin route. **Deferred:** the spoken, time-limited hand-over ("the sitter is
   in charge for the next few hours"): `expires_at` is already honoured, so it needs a phrase and a default length, not a redesign.

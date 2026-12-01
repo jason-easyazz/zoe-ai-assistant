@@ -30,7 +30,9 @@ SAFETY. ``medical_safety.detect`` runs before anything is claimed: when it fires
 red flag, an emergency-number question, a glucose reading) the tier returns None, the step is left alone, and the floor answers on
 the brain lane exactly as today. The child safety floor, where it exists, is consulted the same way. A ``medicine`` line is ticked by
 voice only for a VERIFIED speaker (``speaker_verified is True``) or on chat (the member's own signed-in session); otherwise Zoe says
-so and points to the panel, and nothing is ticked. A dry run (``allow_writes=False``, the replay harness) takes nothing. Zoe never
+so and points to the panel, and nothing is ticked. RECOGNISED ONLY (owner 2026-11-30): the same holds for EVERY line - an
+unverified voice hears answers ("what's next", "what's left", "start my ... routine") but ticks, skips, snoozes, undoes and adds a
+one-off nothing (``recognised_only`` on the store's said entry points; an unverified one-off steps aside). A dry run (``allow_writes=False``, the replay harness) takes nothing. Zoe never
 speaks first: every reply here answers words the person just said.
 """
 from __future__ import annotations
@@ -315,7 +317,7 @@ async def _which_line(session_id: str, member: str) -> Optional[str]:
 async def _bare(kind: str, session_id: str, member: str, verified: bool) -> Optional[str]:
     if kind == "undo":
         try:
-            out = await rs.undo_said(session_id, member, verified=verified)
+            out = await rs.undo_said(session_id, member, verified=verified, recognised_only=True)
         except rs.StoreError as exc:
             return None if exc.code == "nothing_to_undo" else MEDICINE_UNVERIFIED if exc.code == "unverified" else None
         text = out.get("text")                             # re-read and shielded by note_named; None = not named, not said
@@ -327,7 +329,7 @@ async def _bare(kind: str, session_id: str, member: str, verified: bool) -> Opti
         rs.close_walk(session_id)
         return "OK."
     try:
-        out = await rs.act_said(session_id, member, kind, verified=verified)
+        out = await rs.act_said(session_id, member, kind, verified=verified, recognised_only=True)
     except rs.StoreError as exc:
         if exc.code == "unverified":
             text = await rs.note_named(session_id, member, ds_id)     # re-named by THIS reply, or not at all
@@ -468,6 +470,8 @@ async def answer(kind: str, parts: dict, session_id: str, member: str, *, verifi
         return await _start(parts, session_id, member)
     if kind == "leaving":
         return await _leaving(session_id, member)
+    if not verified:
+        return None          # owner 2026-11-30, recognised only: an unverified voice adds no one-off (today's reminder path answers)
     return await _one_off(parts, member, channel=channel, write=True)
 
 

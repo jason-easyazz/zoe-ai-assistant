@@ -19,7 +19,8 @@ subject); `created_by` is who set it up; `visibility` is `personal` or `family`.
 "someone else set this up for its subject", written at create (`created_by` is not the subject) and read by `routine_door.change`
 (change or remove: `routine.edit_given` / `routine.delete_given`) and `routine_door.add` (`routine.add_given`). It is a flag, never the creator's id, so it survives the member erase, which replaces an erased
 creator's id on other members' routines with the subject's (a `created_by`-based decision would have let a child change a given
-routine once the adult was erased). Routines whose creator was erased BEFORE `0082` ran read `given = 0`: that information was
+routine once the adult was erased). The routine itself, its name and its steps STAY with the subject: they are the subject's,
+not the erased creator's, so their surviving words are not a forget leak (owner, 2026-12-01: "think of something like a divorce and then one of the parents accounts being deleted and loosing all the routines that they set up for the kids"). Routines whose creator was erased BEFORE `0082` ran read `given = 0`: that information was
 erased on purpose and cannot be recovered. Its entry points and the conversation tier are pinned against main by 49 scenarios
 (`tests/fixtures/routines_as_on_main.json`; the scenarios leave out only the one column `given`, which main did not have).
 

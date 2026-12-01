@@ -50,6 +50,14 @@ _INSERT_NOW = ("INSERT INTO routines (id, user_id, created_by, name, anchor, win
 _INSERT_MAIN = _INSERT_NOW.replace(", updated_at, given)", ", updated_at)").replace("?, ?, ?)", "?, ?)")
 
 
+#: ``forget_user`` gained ONE step after main, inside its own transaction: the member's carer grants (0083), behind a savepoint so
+#: a store without the table is a no-op (``routines_store._erase_grants``). Exactly these statements, and nothing else, are left
+#: out of the record, so every statement main sent is still compared with main's.
+ERASE_GRANTS = ("SAVEPOINT carer_grants_erase", "DELETE FROM carer_grants WHERE user_id = ? OR carer_ref = ?",
+                "UPDATE carer_grants SET granted_by = NULL WHERE granted_by = ?", "ROLLBACK TO SAVEPOINT carer_grants_erase",
+                "RELEASE SAVEPOINT carer_grants_erase")
+
+
 def _as_main(sql: str, params: list) -> tuple:
     """The statement as main sent it: only the one INSERT that gained ``given`` is rewritten (its last value dropped)."""
     if sql.startswith("INSERT INTO routines ("):
@@ -125,7 +133,9 @@ class _Connection:
     def execute(self, sql, params=()):
         from db_pool import _Cursor, _ExecResult
 
-        self.log.append(["sql", *_as_main(" ".join(str(sql).split()), list(params or ()))])
+        text = " ".join(str(sql).split())
+        if text not in ERASE_GRANTS:                  # added after main (``ERASE_GRANTS``): run, not recorded
+            self.log.append(["sql", *_as_main(text, list(params or ()))])
 
         async def _run():
             await asyncio.sleep(0)

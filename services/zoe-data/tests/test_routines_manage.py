@@ -413,20 +413,32 @@ def test_a_named_guest_carer_ticks_and_their_erase_takes_the_grant_and_their_nam
     _, (med, walk) = _med()
     assert run(rs.open_lines_for(ref, SAM)) == [{"id": walk, "text": "walk", "kind": "check"}]     # never the medicine line
     assert run(rs.act_for(ref, walk, verified=True))["state"] == "done"
-    run(rs.forget_guest_refs(["p-guest-1"]))
+    run(rs.forget_guest_refs(store, ["p-guest-1"]))                   # on the guest erase's own connection
     assert store.q("SELECT COUNT(*) FROM carer_grants")[0][0] == 0
     assert store.q("SELECT actor_user_id FROM routine_day_steps WHERE id = ?", (walk,)) == [(None,)]
 
 
 def test_the_member_erase_takes_grants_for_and_by_them_and_blanks_the_granter(store, roles, admin):
-    """Control run: with the ``granted_by`` blanking dropped ALEX's id survives on SAM's grant."""
+    """The grants go inside ``forget_user``'s own transaction (no gate, connection or transaction of their own). Control runs:
+    with ``_erase_grants`` dropped from ``forget_user`` RILEY's grants survive; with the ``granted_by`` blanking dropped ALEX's id
+    survives on SAM's grant."""
     run(rs.grant_carer(ALEX, SAM, RILEY))
     run(rs.grant_carer(ALEX, RILEY, SAM))
-    run(rs.forget_carer_grants(RILEY))
+    run(rs.forget_user(RILEY))
     assert store.q("SELECT COUNT(*) FROM carer_grants")[0][0] == 0
     run(rs.grant_carer(ALEX, SAM, ALEX + "-x"))
-    run(rs.forget_carer_grants(ALEX))
+    run(rs.forget_user(ALEX))
     assert store.q("SELECT granted_by FROM carer_grants") == [(None,)]
+
+
+def test_without_the_grants_table_the_member_erase_still_runs(store, roles):
+    """0083 not applied yet: the grants step is a no-op behind its savepoint and main's erase completes. Control run: with the
+    missing-table branch of ``_erase_grants`` raising, ``forget_user`` raises here."""
+    r = run(rs.create_routine(SAM, "Morning", "waking", steps=["run"]))
+    store.conn.execute("DROP TABLE carer_grants")
+    store.conn.commit()
+    assert run(rs.forget_user(SAM)) == 1
+    assert store.q("SELECT COUNT(*) FROM routines WHERE id = ?", (r["id"],)) == [(0,)]
 
 
 
@@ -443,71 +455,17 @@ def test_anyone_in_the_household_pauses_any_routine_and_nobody_else_does(store, 
         assert exc.value.code == "not_allowed"
         assert run(rs.pausable_routines(who, SAM)) == []
 
-
-# -- the member erase takes their words in someone else's routine (review of a9c99b31, finding 4) ----------------------------------
-def test_an_erased_adults_words_in_a_childs_routine_go_with_them_and_the_childs_own_stay(store, roles):
-    """The member erase runs ``forget_contributions`` BEFORE ``forget_user`` (``MemoryService.delete_user``). Control runs: with
-    ``forget_contributions`` skipped, the routine the adult set up stays readable under the child (``forget_user`` only hands it
-    over); with the step loop dropped, "brush hair" stays; with the named-routine query dropped, "Afternoon" stays."""
-    given = _kids()                                                                  # set up BY the adult FOR the child
-    own = run(rs.create_for(RILEY, RILEY, "Bedtime", "bed", steps=[("read", "check")]))
-    play = run(rs.create_for(RILEY, RILEY, "Play", "lunch", steps=[("lego", "check")]))
-    house = run(rs.create_for(SAM, SAM, "Bins", "dinner", household=True))     # the household's, owned by SAM
-    run(rs.add_step_managed(ALEX, house["id"], "bins out"))                          # the adult's words on a household routine
-    run(rs.add_step_managed(ALEX, own["id"], "brush hair"))                          # the adult's words in the child's own routine
-    run(rs.rename_routine(ALEX, play["id"], "Afternoon"))                            # the adult's name on it
-    run(rs.add_step_managed(RILEY, given["id"], "shoes"))                            # the child's word in the adult's routine
-    for r in (given, own, play):
-        run(rs.day_copy(RILEY, r["id"]))                                             # today's lines carry the words too
-    assert store.q("SELECT COUNT(*) FROM routine_contributions WHERE user_id = ?", (ALEX,)) == [(2,)]
-    run(rs.forget_contributions(ALEX))
+# -- routines an adult set up for someone else SURVIVE the adult's erase ----------------------------------------------------------
+def test_a_routine_an_adult_set_up_for_a_child_stays_with_the_child_when_the_adult_is_erased(store, roles):
+    """Owner, 2026-12-01: "think of something like a divorce and then one of the parents accounts being deleted and loosing all
+    the routines that they set up for the kids". The routine, its name and its steps are the child's: only the creator id is
+    swapped (main's ``forget_user``); the given flag stays. Control run: with ``forget_user`` deleting every routine the member
+    CREATED, the child's routine is gone and this fails."""
+    given = _kids()
+    run(rs.add_step_managed(ALEX, given["id"], "shoes"))
+    run(rs.rename_routine(ALEX, given["id"], "School morning"))
+    run(rs.day_copy(RILEY, given["id"]))
     run(rs.forget_user(ALEX))
-    names = sorted(x[0] for x in store.q("SELECT name FROM routines"))
-    assert names == ["Bedtime", "Bins"]                                              # the given routine and the renamed one: gone
-    texts = sorted(x[0] for x in store.q("SELECT text FROM routine_steps"))
-    assert texts == ["bins out", "read"]                                             # the household's and the child's own stay
-    assert sorted(x[0] for x in store.q("SELECT text FROM routine_day_steps")) == ["read"]
-    assert "Bins" in names and house["visibility"] == "family"                       # a household routine's words are the house's
-    assert store.q("SELECT COUNT(*) FROM routine_contributions") == [(0,)]
-    assert store.q("SELECT COUNT(*) FROM routines WHERE created_by = ?", (ALEX,)) == [(0,)]
-
-
-def test_ones_own_routine_and_a_family_routine_record_no_contribution(store, roles):
-    """Control run: with ``_contributed``'s family check dropped the family step below is recorded."""
-    mine = run(rs.create_for(ALEX, ALEX, "Mine", "bed"))
-    house = run(rs.create_for(ALEX, ALEX, "Bins", "dinner", household=True))
-    run(rs.add_step_managed(ALEX, mine["id"], "stretch"))
-    run(rs.add_step_managed(SAM, house["id"], "recycling"))
-    run(rs.rename_routine(ALEX, mine["id"], "Evening"))
-    assert store.q("SELECT COUNT(*) FROM routine_contributions") == [(0,)]
-
-
-def test_flag_off_the_new_erasers_open_no_gate_when_there_is_nothing_of_theirs(store, roles, monkeypatch):
-    """Flag off = main's member erase (review of 6fad7bea, finding 2): with ``ZOE_ROUTINES`` off and nothing of theirs to erase,
-    ``forget_contributions``, ``forget_carer_grants`` and ``forget_guest_refs`` return without the erase gate or a transaction, so
-    the member erase runs main's ``forget_user`` alone. With a row of theirs present they still erase, flag off or on. Control
-    runs: with ``_nothing_to_erase`` answering False the first block opens gates; answering True, the given routine survives."""
-    import contextlib
-
-    opened = []
-    real = rs._guarded_erase
-
-    @contextlib.asynccontextmanager
-    async def spy(member, *, whole):
-        opened.append(member)
-        async with real(member, whole=whole) as db:
-            yield db
-
-    monkeypatch.setattr(rs, "_guarded_erase", spy)
-    monkeypatch.setenv("ZOE_ROUTINES", "off")
-    run(rs.create_for(ALEX, ALEX, "Mine", "bed"))                        # rows exist, none of them the new erasers'
-    assert run(rs.forget_contributions(ALEX)) == 0 and run(rs.forget_carer_grants(ALEX)) == 0
-    assert run(rs.forget_guest_refs(["p-1"])) == 0
-    assert opened == []
-    _kids()                                                              # now ALEX has set one up for RILEY
-    run(rs.forget_contributions(ALEX))
-    assert opened == [ALEX] and store.q("SELECT COUNT(*) FROM routines WHERE user_id = ?", (RILEY,)) == [(0,)]
-    monkeypatch.setenv("ZOE_ROUTINES", "on")
-    opened.clear()
-    run(rs.forget_carer_grants(SAM))
-    assert opened == [SAM]                                               # flag on: as before, the gate is always taken
+    assert store.q("SELECT name, user_id, created_by, given FROM routines") == [("School morning", RILEY, RILEY, 1)]
+    assert sorted(x[0] for x in store.q("SELECT text FROM routine_steps")) == ["bag", "shoes", "teeth"]
+    assert store.q("SELECT COUNT(*) FROM routine_day_steps")[0][0] == 3
