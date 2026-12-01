@@ -85,9 +85,10 @@ erased on purpose and cannot be recovered. Its entry points and the conversation
     everyone. A role grant only ADDS to it, never takes away: for a parent or guardian of a child it adds the medicine tick and
     the status answers; for someone cared for who is an adult (a parent cared for by their grown child) it is the only thing
     that lets anyone else see or tick their private routines. Changing a routine stays the household rule's.
-  * Set by an admin in ONE "Permissions" section: desktop `settings.html` (Admin) and the panel's Settings (an admin signed in
-    with their PIN), both mounting `js/household-permissions.js`; pick-lists and switches only, nothing typed. Routes:
-    `GET/POST /api/routines/carers` (`role`, `permissions`), `PATCH /api/routines/carers/{id}`, `DELETE ...`. The
+  * Set by an admin in ONE "Permissions" section, `js/household-permissions.js`: today in the panel's Settings (an admin signed
+    in with their PIN), pick-lists and switches only, nothing typed. The DESKTOP entry the owner asked for is not built yet and
+    must land before `ZOE_ROUTINES` is switched on ([open-problems.md](open-problems.md), routines switch-on prerequisites).
+    Routes: `GET/POST /api/routines/carers` (`role`, `permissions`), `PATCH /api/routines/carers/{id}`, `DELETE ...`. The
     permissions work (#2739) can extend the same section to other areas.
 * The erasers (`forget_user`, `erase_entity`) are automatic: not asked, not told.
 

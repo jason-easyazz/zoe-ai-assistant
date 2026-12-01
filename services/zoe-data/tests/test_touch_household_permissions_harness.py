@@ -2,7 +2,7 @@
 
 Pins, against the REAL js/household-permissions.js (no browser, no network): "<who> is <whom>'s <role>" with its four switches,
 one PATCH per switch, remove only after the confirm, adding by three picks (never typed), unmount drops late answers, and the
-desktop and panel wiring (the panel: an admin only, loaded with routines on; no link between the two).
+panel's wiring (an admin only, loaded with routines on), and that the desktop Settings page loads and asks nothing of it.
 """
 import shutil
 import subprocess

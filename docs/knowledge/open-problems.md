@@ -912,6 +912,11 @@ The turn digest, every post-turn pass's palace rows, the nightly digest and idle
   an admin turned on `tick_medicine` for that carer's grant (default off), and sees medicine status per `see_medicine`
   (default on); a parent or guardian grant starts with both on. See [zoe-os-routines-door.md](zoe-os-routines-door.md),
   "Carer, parent and guardian roles". Still open: per-person cells for the household rule above.
+* **SWITCH-ON PREREQUISITE: the desktop Permissions entry (2026-12-01).** The owner asked for the Permissions section on the
+  desktop AND the panel. The panel's ships with the follow-up to #2771; the desktop entry was taken out because the desktop
+  Settings page has no routines feature signal, and with `ZOE_ROUTINES` off it must load and ask nothing. It lands, mounting
+  the same `js/household-permissions.js`, either in the permissions work's settings page (#2739) or in its own small PR with a
+  proper feature signal, BEFORE `ZOE_ROUTINES` is switched on.
 * **Open question: medicine lines.** Undecided (owner, confirmed 2026-11-30 to the landing review of a9c99b31). They stay exactly
   as on main: only the subject, verified. A carer's grant does not cover them, and "it" / "their tablets" by voice never ticks
   another line. When the owner decides, the one place to change is `routines_store.may_tick_for`.

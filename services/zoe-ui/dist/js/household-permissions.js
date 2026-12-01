@@ -5,8 +5,9 @@
  * Owner decisions 2026-12-01: "a permissions section with the ability to set a carer, parent or guardian"; what each may do is
  * "based off permissions in settings", on the desktop and on the panel. A grant is (person, role, cared-for, permissions): each
  * role starts from its own template (a parent or guardian: everything; a carer: everything but ticking medicine) and the admin
- * adjusts each pair. ONE component for both screens, mounted by each page with its own fetch helper (desktop settings.html, the
- * panel's Settings in touch/home.html); neither links to the other. Today it covers routines; the permissions work (#2739) can
+ * adjusts each pair. ONE component, mounted with the page's own fetch helper: today the panel's Settings (touch/home.html); the
+ * desktop entry is to come (a switch-on prerequisite, docs/knowledge/open-problems.md) and will mount the same component. It
+ * links nowhere. Today it covers routines; the permissions work (#2739) can
  * add other areas to the same section.
  *
  * No typing anywhere: both people are PICKED from the household's members and the named guests Zoe knows by voice; the role is

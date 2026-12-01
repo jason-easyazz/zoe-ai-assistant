@@ -1431,7 +1431,7 @@ async def carer_grants(admin: str) -> list[dict]:
 
 
 async def carer_people(admin: str) -> dict:
-    """Whom an admin may pick, never typed (desktop and panel settings): ``{"members": [{"id", "name"}], "guests": [{"id": people
+    """Whom an admin may pick, never typed (the Permissions section): ``{"members": [{"id", "name"}], "guests": [{"id": people
     id, "name"}]}``. Members from ``users`` (identity, not a memory; guest principals left out); named guests from
     ``named_guests.kept_guests`` (none if that cannot be read: fail closed, members still listed). ``StoreError`` for anyone
     but an admin."""

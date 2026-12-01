@@ -1,13 +1,13 @@
 /*
- * The Permissions section (js/household-permissions.js) on the desktop Settings page and the panel's Settings - no browser, no
- * network. Owner decisions 2026-12-01: "a permissions section with the ability to set a carer, parent or guardian", "based off
- * permissions in settings", "Desktop and panel".
+ * The Permissions section (js/household-permissions.js) in the panel's Settings - no browser, no network. Owner decisions
+ * 2026-12-01: "a permissions section with the ability to set a carer, parent or guardian", "based off permissions in settings",
+ * "Desktop and panel" (the desktop entry is a switch-on prerequisite, not in this change: open-problems.md).
  *
  * Runs the REAL module against a DOM shim whose innerHTML setter throws (every server string is textContent) and a fake fetch.
  * Pins: a refused read says so; each pair reads "<who> is <whom>'s <role>" with its four switches lit as the grant says; a switch
  * sends ONE PATCH of that permission only; Remove asks first; adding is three picks (who, the role, for whom), never typed, with
  * Add off until all three; no text input anywhere; a late answer after unmount paints nothing; settings.html and home.html mount
- * it (panel: an admin only, loaded with routines), and neither links to the other.
+ * it (panel: an admin only, loaded with routines), the desktop page loads nothing of it, and it links nowhere.
  * Negative controls: PERM_SRC=<mutated copy> (e.g. a switch that PATCHes every permission, or Add on with two picks) -> red.
  */
 const fs = require('fs');
@@ -138,10 +138,10 @@ const ok = (c, m) => { assert.ok(c, m); passed += 1; };
   await flush();
   ok(t.host.children.length === 0, 'unmounted host stays empty');
 
-  // 5. the two pages: each mounts it; the panel only for an admin and only with routines on; no link between them
-  ok(/<script src="js\/household-permissions\.js\?v=\d+"><\/script>/.test(desk) && /ZoePermissions\.mount\(document\.getElementById\('perm-root'\)/.test(desk),
-    'desktop mounts it');
-  ok(/FEATURES\.permissions = true/.test(desk) && /feature: 'permissions'/.test(desk), 'desktop shows it only when the route answers');
+  // 5. the pages. The desktop Settings page loads NOTHING of it and asks nothing (flag off = main: it has no routines signal of its
+  // own yet; its entry comes with #2739's settings page, a prerequisite before ZOE_ROUTINES is switched on). The panel loads it
+  // only with routines on, and only for an admin. Control run: the desktop's script tag or carers probe back fails this.
+  ok(!/household-permissions|ZoePermissions|\/api\/routines/.test(desk), 'the desktop page loads and asks nothing of it');
   ok(/'\/js\/household-permissions\.js\?v=\d+'\]\.forEach/.test(homeHtml) && !/<script src="\/js\/household-permissions/.test(homeHtml),
     'the panel loads it only with routines on');
   ok(/if\(sessionAdmin\(\)&&typeof ZoePermissions!=='undefined'\)secs\.push\(\{t:'Permissions'/.test(homeHtml)
