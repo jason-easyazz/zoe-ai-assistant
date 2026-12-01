@@ -295,3 +295,101 @@ def test_what_the_kernel_holds_decides_a_member_the_shadow_recorded_is_forgotten
         scopes = [json.loads(p)["scope"] for (p,) in db.execute("SELECT payload FROM events WHERE kind = 'forget'")]
     assert "person" in scopes and "area" in scopes
     assert len(_live(doors, "reminder.create")) == 2                   # the door-only member's other area: kept
+
+
+@pytest.mark.asyncio
+async def test_an_area_forget_answered_without_its_scope_is_followed_by_the_whole_member(monkeypatch):
+    """A kernel that took ``area`` but answers without ``scope`` did not check what it holds of the member beyond door records,
+    so the narrow answer is not trusted: the whole member is forgotten next, stamped. Control run: without that follow-up in
+    ``_forget_call`` only the area forget is sent and this fails."""
+    import tempfile
+    from pathlib import Path
+
+    from test_lists_kernel_door import DoorKernel
+
+    class Unscoped(DoorKernel):
+        def _answer(self, conn, skill, req):
+            if req["op"] == "forget":                       # (the fake records every call itself)
+                return self._ok(conn, req, {"count": 3, "upto": 0})
+            return super()._answer(conn, skill, req)
+
+    k = Unscoped()
+    state = Path(tempfile.mkdtemp(prefix="osf"))
+    (state / "creds.json").write_text(json.dumps({"socket": k.path, "creds": {s: c.hex() for s, c in k.creds.items()}}))
+    (state / "people.json").write_text(json.dumps({"people": [MEMBER]}))
+    monkeypatch.setenv("ZOE_OS_SHADOW_DIR", str(state))
+    monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+    monkeypatch.setenv("ZOE_OS_MEMORY", "kernel")
+    os_shadow._reset_for_tests()
+    try:
+        with kernel_door.request_scope():
+            assert await os_shadow.forget_for_erase(MEMBER) == 3
+        assert [sorted(a) for a in k.ops("forget")] == [["actor", "area", "stamp", "subject"], ["actor", "stamp", "subject"]]
+    finally:
+        os_shadow._reset_for_tests()
+        k.close()
+
+
+def test_an_area_forget_of_a_former_member_keeps_them_forgettable_and_the_whole_forget_then_cleans_up(state, monkeypatch):
+    """The daemon's whole-person cleanup (``ShadowServer.forgot``: drop a former member from the kernel's people) follows what the
+    forget DID, not what was asked. A memory-area forget of a member taken off the roster, who has a record in another area,
+    keeps them known; their whole-member forget then succeeds and removes them. Control run: with ``_op_forget`` back to the
+    request's arguments (an area forget counted as whole) the area forget drops them from the kernel's people (and the whole
+    forget would then answer "never knew them" with their reminder record left): this fails at the first ``known`` check."""
+    from test_os_shadow_contract import known
+
+    def doors_on():
+        monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+        for flag in ("ZOE_OS_MEMORY", "ZOE_OS_REMINDERS"):
+            monkeypatch.setenv(flag, "kernel")
+        monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 2.0)
+
+    proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": OTHER, "role": "adult"}], monkeypatch)
+    try:
+        doors_on()
+        os_shadow.start_doors()
+
+        async def acts():
+            decision, _r, ask_id, stamps = await os_shadow.ask_door("reminders", "reminder.create", OTHER, target="rem-zq8", owner=OTHER)
+            assert decision == "allow"
+            os_shadow.report_door("reminders", ask_id, "done", stamps)
+            await asyncio.sleep(0.5)
+
+        asyncio.run(_request(acts()))
+    finally:
+        stop(proc)
+    proc = start(state, [{"id": MEMBER, "role": "adult"}], monkeypatch)            # OTHER is a former member now
+    try:
+        doors_on()
+        assert OTHER in known(state)
+        asyncio.run(os_shadow.forget_for_erase(OTHER))
+        assert OTHER in known(state)                                                 # an area forget is not a whole one
+        assert len(_live(state, "reminder.create")) == 2
+        assert asyncio.run(os_shadow.forget_user(OTHER)) >= 1
+        assert OTHER not in known(state) and _live(state, "reminder.create") == []
+        assert holds(state, OTHER, kernel=True) == []
+    finally:
+        stop(proc)
+
+
+def test_an_escalated_area_forget_of_a_former_member_does_the_whole_person_cleanup(state, monkeypatch):
+    """A former member the shadow recorded: their area forget is escalated by the kernel (``scope: person``), so the daemon
+    drops them as for any whole forget. Control run: with ``_op_forget`` never cleaning up after an area request (the reply's
+    scope ignored) they stay known and this fails."""
+    from test_os_shadow_contract import known, settle
+
+    proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": OTHER, "role": "adult"}], monkeypatch)
+    try:
+        os_shadow.note_add(OTHER, source="spoken", list_type="shopping", list_name="list-zq3", item="zqvortle-fig-item")
+        settle(1)
+    finally:
+        stop(proc)
+    proc = start(state, [{"id": MEMBER, "role": "adult"}], monkeypatch)
+    try:
+        monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+        monkeypatch.setenv("ZOE_OS_MEMORY", "kernel")
+        assert OTHER in known(state)
+        assert asyncio.run(os_shadow.forget_for_erase(OTHER)) >= 1
+        assert OTHER not in known(state) and holds(state, "zqvortle-fig-item") == []
+    finally:
+        stop(proc)

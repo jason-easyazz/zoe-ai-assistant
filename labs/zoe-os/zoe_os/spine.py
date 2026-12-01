@@ -11,9 +11,10 @@
 * FORGET is a property of the log, not of each feature (``Spine.forget``): a person's events,
   everything derived from them and their bytes on disk are gone from replay, export and every
   queue, every subscriber is told, and a skill cannot publish the forgotten words again.
-  A forget is one of four scopes: everything about the person, named events, an ENTITY
+  A forget is one of five scopes: everything about the person, named events, an ENTITY
   ("forget Dana": their events that name it, plus a keyed hash of the name so a skill cannot
-  write the name about them again), or a TOPIC (their events that hold every topic word).
+  write the name about them again), a TOPIC (their events that hold every topic word), or an
+  AREA (their records of one door area; the whole person when the kernel holds more of them).
 
 Trust boundary: this is an in-process prototype. Python cannot stop a skill in the same
 process from calling a private method; the real boundary is a process and a socket.
@@ -201,12 +202,19 @@ MAX_TOPIC_EVENTS = 12   # a topic forget matching more first-hand events than th
 MAX_NOTICE_SEQS = 256   # batch size, never a limit on forget coverage
 
 
+#: the scopes a forget notice may carry; ``SELECTED`` are the ones whose ``seqs`` list IS what was erased (``area``: the person's
+#: records of one door area, never anything derived from another member's)
+SCOPES = frozenset({'person', 'seqs', 'entity', 'topic', 'area'})
+SELECTED = frozenset({'seqs', 'entity', 'topic', 'area'})
+
+
 def forget_affects(notice: Event, seq: int) -> bool:
-    """Unknown/legacy purge scopes fail closed; an explicit empty selection is a no-op."""
+    """Legacy purge scopes fail closed; an explicit empty selection is a no-op. (A scope that is present but not in ``SCOPES``
+    never reaches this through ``provenance.erased``: it refuses the notice.)"""
     p = notice.payload
     if p.get('scope') == 'person':
         return seq <= p.get('upto', float('inf'))
-    if p.get('scope') in {'seqs', 'entity', 'topic'} and 'seqs' in p:
+    if p.get('scope') in SELECTED and 'seqs' in p:
         return seq in p['seqs']
     return True
 

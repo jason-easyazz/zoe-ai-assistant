@@ -185,3 +185,50 @@ def test_an_area_forget_of_a_person_with_records_beyond_the_door_forgets_them_wh
     assert live(k, theirs)                                             # door records only: the area scope
     k.close()
     assert holds(tmp_path, "zqvortle") == []
+
+
+def _stores():
+    from zoe_os.brain.drivers import Alarms, Lists, Reminders
+
+    lists, reminders, alarms = Lists(), Reminders(lambda: 0), Alarms()
+    lists.rows = {OWNER: [{"list": "shopping", "item": "x", "asked": 90001}], ADULT2: [{"list": "shopping", "item": "y", "asked": 90002}]}
+    reminders.rows = {OWNER: [{"note": "n", "due": 0, "asked": 90001}], ADULT2: [{"note": "m", "due": 0, "asked": 90002}]}
+    alarms.at = {OWNER: {"time": "07:00", "asked": 90001}, ADULT2: {"time": "08:00", "asked": 90002}}
+    return lists, reminders, alarms
+
+
+def test_the_keeper_reads_an_area_notice_by_its_seqs_and_wipes_no_one_elses_rows(tmp_path):
+    """A real Keeper pass over the area forget's notice: the shadow driver rows (lists, reminders, alarms) of the other member AND
+    of the forgotten one stay, because an area notice affects only what its ``seqs`` list. Control run: with ``area`` left out
+    of ``spine.SELECTED`` the notice falls through ``forget_affects`` to "everything" and every member's rows are wiped."""
+    from zoe_os.brain.drivers import Keeper
+
+    k = kernel(tmp_path)
+    lists, reminders, alarms = _stores()
+    k.install(Keeper(lists, reminders, alarms))
+    done(k, memory_door.REMEMBER)
+    done(k, "reminder.create", area="reminders", target="rem-0007")
+    assert k.spine.forget(OWNER, actor=OWNER, area="memory", stamp=AT).scope == "area"
+    k.pump()
+    assert set(lists.rows) == set(reminders.rows) == set(alarms.at) == {OWNER, ADULT2}
+    k.close()
+
+
+def test_a_forget_notice_of_a_scope_the_keeper_does_not_know_never_reaches_another_members_rows():
+    """Safe for the Keeper is NEITHER "everything" (it would wipe other members' rows) NOR "nothing" (the forgotten member's would
+    stay): every row of the member the notice NAMES goes, the other member's stay; a notice naming nobody it can resolve is
+    refused (not acknowledged, retried; the kernel's registered store purge ran before the notice existed). Control run: with
+    the scope check removed from ``provenance.erased`` the unknown scope falls through to "everything": the other member's rows
+    are wiped and this fails."""
+    from zoe_os.brain.drivers import Keeper
+    from zoe_os.events import Event, Kind
+
+    lists, reminders, alarms = _stores()
+    notice = Event(Kind.FORGET, "kernel", visibility="kernel", payload={"subject": OWNER, "scope": "galaxy", "seqs": [], "upto": 9})
+    Keeper(lists, reminders, alarms).on_event(notice, None)
+    assert set(lists.rows) == set(reminders.rows) == set(alarms.at) == {ADULT2}
+    lists, reminders, alarms = _stores()
+    nameless = Event(Kind.FORGET, "kernel", visibility="kernel", payload={"scope": "galaxy", "seqs": [], "upto": 9})
+    with pytest.raises(Refused):
+        Keeper(lists, reminders, alarms).on_event(nameless, None)
+    assert set(lists.rows) == set(reminders.rows) == set(alarms.at) == {OWNER, ADULT2}

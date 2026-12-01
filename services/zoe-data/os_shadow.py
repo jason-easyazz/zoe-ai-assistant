@@ -2118,6 +2118,10 @@ def _forget_call(kernel: _Kernel, member: str, scoped: dict) -> Any:
         forget_ack(out)                       # CONFIRMED means the documented reply: a malformed "success" raises here, unmoved
         with _stamp_guard:
             _forget_marks[member] += 1
+        if area is not None and isinstance(out, dict) and "scope" not in out:
+            # an area forget answered WITHOUT saying its scope: a kernel that took ``area`` but did not check what it holds of
+            # the member beyond door records (the shadow's). Never trusted as narrow: the whole member, stamped, now
+            return _forget_call(kernel, member, {})
         return out
     except KernelProtocol as exc:
         if exc.args[:1] != ("bad_request",):

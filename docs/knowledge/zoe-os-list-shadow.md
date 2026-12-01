@@ -68,7 +68,7 @@ of a member it names. A check in zoe-data cannot close that, so the order is the
 | ask `stamps` | `{member id: [boot, count]}` for the acting member and the owner, read when the ask is made | the area's door in the kernel |
 | report `stamps` | the same stamps the ask carried | the same door |
 | `forget` `stamp` | `[boot, count]` for the subject, whole-member and area forgets only | `spine.forget`, kept as the member's erase mark (an area forget: their mark for that area) |
-| `forget` `area` | `memory`: a row or turn forget (`os_shadow.forget_for_erase`) while a door is on and the shadow is off | `spine.forget`, `Door.records`: only that area's records of the member; a member the kernel holds anything of beyond door records (the shadow's, from any time) is forgotten WHOLE instead, and the reply adds `scope` (`area` / `person`) |
+| `forget` `area` | `memory`: a row or turn forget (`os_shadow.forget_for_erase`) while a door is on and the shadow is off | `spine.forget`, `Door.records`: only that area's records of the member; a member the kernel holds anything of beyond door records (the shadow's, from any time) is forgotten WHOLE instead, and the reply adds `scope` (`area` / `person`); a reply to an area forget WITHOUT `scope` (a kernel that took `area` but did not check) is followed by the whole member, stamped |
 
 - `boot` is when this zoe-data process started; `count` is the number of whole-member forgets of that member the kernel has
   confirmed to this process (`os_shadow.erase_stamp`). Compared as a pair, so a later process is always newer.
