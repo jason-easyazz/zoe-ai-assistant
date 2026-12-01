@@ -67,7 +67,10 @@ def _serve(monkeypatch, kernel):
     os_shadow._reset_for_tests()
     os_shadow.start_doors()                 # as main's lifespan does at start-up: a told change never starts the worker
     user_erase_gate.reset()
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.close()
@@ -161,7 +164,7 @@ async def test_creating_and_changing_a_routine_ask_first_with_ids_only_and_repor
     assert [(a["verb"], a["person"], a["owner"], a["target"], a.get("visibility")) for a in asks] == [
         ("routine.create", ALEX, ALEX, mine["id"], "private"), ("routine.create", ALEX, RILEY, kids["id"], "private"),
         ("routine.create", ALEX, ALEX, house["id"], "household"), ("routine.edit", ALEX, ALEX, mine["id"], "private"),
-        ("routine.add_given", RILEY, RILEY, kids["id"], "private"), ("routine.edit", SAM, ALEX, house["id"], "household")]
+        ("routine.add_given", RILEY, RILEY, kids["id"], "private"), ("routine.add_given", SAM, ALEX, house["id"], "household")]   # an add to a household routine (round 4)
     assert all(set(a) <= {"area", "verb", "person", "target", "owner", "visibility", "stamps"} for a in asks)
     sent = json.dumps(door.calls, default=str) + " ".join(r.getMessage() for r in caplog.records if "ZOE_OS_ACT" in r.getMessage())
     assert not [word for word in WORDS if word.lower() in sent.lower()]

@@ -464,5 +464,8 @@ async def test_with_the_door_on_the_stamps_are_taken_before_the_store_and_an_unr
         yield  # pragma: no cover
 
     monkeypatch.setattr("database.get_db_ctx", unreachable)
-    assert await run(Intent("note_create" if module == "note_service" else "journal_create", slots), "member-ova") is None
+    import kernel_door
+
+    with kernel_door.request_scope():                       # the test plays the voice request (strict scope): the executor runs inside it
+        assert await run(Intent("note_create" if module == "note_service" else "journal_create", slots), "member-ova") is None
     assert events == ["stamps", "store"] and taken == [{"member-ova": 3}]

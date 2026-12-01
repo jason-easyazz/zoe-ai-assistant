@@ -1463,6 +1463,15 @@ class NightWindow(bk.Window):
                 return False
             self.host.sleep(2.0)
 
+    def probe_once(self, unit: str) -> bool:
+        """ONE health request for ``unit`` (the same URL and expected answer as ``unit_healthy``, ``curl -m 3``): no loop, no sleep, so it costs at most about 3 s. True only on an answer
+        ``HEALTH[unit].ok`` accepts. Boundary method: hand it to ``self.attempt``."""
+        if self.dry:
+            self.log(f"DRY-RUN: would probe {HEALTH[unit].url} once")
+            return True
+        r = self.host.run(["curl", "-sf", "-m", "3", HEALTH[unit].url], mutating=False)
+        return bool(r.rc == 0 and HEALTH[unit].ok(r.out))
+
     # ── preflight ──
     def preflight(self) -> None:
         cfg, host = self.cfg, self.host
@@ -2534,19 +2543,6 @@ class NightWindow(bk.Window):
         return m if m <= 600 else m - 1440        # a late-evening clock reads as 'before' the early-morning end_by
 
     # ── wake ──
-    def compact_before_brain(self) -> None:
-        """Before the 4B starts again: the 12B that just died may have left RAM fragmented, and a brain that fails on NvMap error 12 is the worst morning. Never raises."""
-        try:
-            self.log_frag("before restarting the brain")
-            if self.sudo_ok():
-                self.wait_pid_gone(NIGHT_UNITS["llm"])
-                self.compact_memory("before restarting the brain")
-            elif not self.contiguous_ok():
-                self.event(f"RESTORE ALARM: RAM is fragmented and passwordless sudo is not available: {BRAIN} is likely to fail with cudaMalloc out of memory / NvMap error 12. "
-                           f"Run: {bk.operator_compact_command(self.cfg.drop_caches)} and then: systemctl --user start {BRAIN}")
-        except Exception as exc:  # noqa: BLE001 - restore never raises
-            self.event(f"RESTORE ALARM: compaction before the brain start errored ({type(exc).__name__}: {exc})")
-
     def cold_start_guard(self) -> None:
         """Before the 4B starts: the page-cache drop loop that keeps a cold start off NvMap error 12 (``scripts/maintenance/brain_cold_start.sh``). When the installed unit already
         wires it as ``ExecStartPre`` (the tracked drop-in ``llama-server.service.d/50-cold-start.conf``) systemd runs it on this very start, so this does nothing (no double work); on a
@@ -2674,6 +2670,7 @@ class NightWindow(bk.Window):
         for n in (1, 2):
             r = self.attempt(f"stopping {KOKORO} (try {n}/2)", self.host.run, ["systemctl", "--user", "stop", KOKORO], timeout=90)
             if r.ok and r.value.rc == 0:
+                self.event(f"RESTORE: {KOKORO} stopped before the brain ({n} try{'' if n == 1 else 's'})")
                 return True
             if r.ok:
                 self.event(f"RESTORE: stopping {KOKORO} failed (try {n}/2)")
@@ -2736,8 +2733,16 @@ class NightWindow(bk.Window):
     def start_speech(self, failed: "list[str]") -> bool:
         """THE ONLY place speech is started (and the only caller of ``bring_back(KOKORO)``): it asks the brain's ACTUAL health itself, every time. A brain that is not healthy gets the brain's
         FULL path (``restore_brain``: it re-probes first and never restarts a brain that answers, then compaction + retries) - one transient failed probe cannot skip speech, and a brain that really
-        is down is never beside speech. If the brain's full path already ran and failed in this restore, speech is refused at once (no second round). Refusals are recorded as skips."""
-        brain_ok = BRAIN not in failed and (self.unit_healthy(BRAIN) or bool(self.restore_brain(failed)["ok"]))
+        is down is never beside speech. If the brain's full path already ran and failed in this restore there is no second round of retries, only ONE late probe (a single short health request, no polling): a brain that answers it is corrected to healthy and gets speech. Refusals are recorded as skips."""
+        if BRAIN in failed:
+            # the brain's full path already ran and failed in this restore: ONE late probe: a single ~3 s health request (no polling, no new retries), so a brain that stays down delays the later units by seconds, not by a 20 s poll. A brain that came back after its last retry still gets speech, and its verdict is corrected.
+            late = self.attempt(f"the {BRAIN} late probe", self.probe_once, BRAIN)
+            brain_ok = bool(late.ok and late.value)
+            if brain_ok:
+                self.event(f"RESTORE: {BRAIN} answered one late health request after its retries failed: its verdict is corrected to healthy")
+                self.book_woken(BRAIN, {"ok": True, "attempts": 0, "what": HEALTH[BRAIN].what, "note": "answered the late probe after its retries failed"}, failed)
+        else:
+            brain_ok = self.unit_healthy(BRAIN) or bool(self.restore_brain(failed)["ok"])
         if not brain_ok:
             self.event(f"RESTORE: {KOKORO} NOT started - {BRAIN} is not healthy (speech is only started once the brain answers)")
             if KOKORO not in failed:

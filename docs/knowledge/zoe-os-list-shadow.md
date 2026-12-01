@@ -67,7 +67,8 @@ of a member it names. A check in zoe-data cannot close that, so the order is the
 |---|---|---|
 | ask `stamps` | `{member id: [boot, count]}` for the acting member and the owner, read when the ask is made | the area's door in the kernel |
 | report `stamps` | the same stamps the ask carried | the same door |
-| `forget` `stamp` | `[boot, count]` for the subject, whole-member forgets only | `spine.forget`, kept as the member's erase mark |
+| `forget` `stamp` | `[boot, count]` for the subject, whole-member and area forgets only | `spine.forget`, kept as the member's erase mark (an area forget: their mark for that area) |
+| `forget` `area` | `memory`: a row or turn forget (`os_shadow.forget_for_erase`) while a door is on and the shadow is off | `spine.forget`, `Door.records`: only that area's records of the member; a member the kernel holds anything of beyond door records (the shadow's, from any time) is forgotten WHOLE instead, and the reply adds `scope` (`area` / `person`); a reply to an area forget WITHOUT `scope` (a kernel that took `area` but did not check) is followed by the whole member, stamped |
 
 - `boot` is when this zoe-data process started; `count` is the number of whole-member forgets of that member the kernel has
   confirmed to this process (`os_shadow.erase_stamp`). Compared as a pair, so a later process is always newer.
@@ -77,6 +78,8 @@ of a member it names. A check in zoe-data cannot close that, so the order is the
   If the kernel would have allowed it the answer is `erased`, which zoe-data logs as `not_checked reason=erased` and lets the
   change proceed; a refusal by the permission table stands.
 - A whole-member forget carries its stamp while any door is on, not only the lists door. Entity and topic forgets carry none.
+  A row or turn forget is an AREA forget of `memory`, stamped; an older kernel answers it `bad_request` and is sent the whole
+  member, stamped, instead (the safe side).
 - An older kernel answers `bad_request` to a stamped forget; the client re-sends it without a stamp, and stamped asks then end
   `not_checked reason=protocol`.
 - Limit: if the wall clock was ahead when an earlier zoe-data process started, a member forgotten by that process reads as
