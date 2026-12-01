@@ -22,6 +22,10 @@ ALLOWED = {
     ("proactive/triggers/reminder_scan.py", "_schedule_recurring"),
     ("proactive/triggers/reminder_scan.py", "_schedule_due_reminder_locked"),
     ("proactive/triggers/reminder_scan.py", "schedule_reminder_at"),
+    # The quiet-hours deferral of every NON-reminder notification (item ids that are not rows of ``reminders``: an issue id, "board",
+    # a digest id), byte-for-byte what main did. The reminder notification takes ``schedule_reminder_at`` in the same function
+    # (``test_the_quiet_hours_branch_...`` pins the split).
+    ("proactive/engine.py", "fire_notification"),
 }
 
 

@@ -19,6 +19,7 @@ import db_compat
 import pytest
 
 import proactive.triggers.reminder_scan as scan
+from proactive.engine import fire_notification as _real_fire_notification   # the world fixture swaps the module's for a recorder
 import proactive.triggers.reminders as rem
 import reminder_service as svc
 from models import ReminderCreate
@@ -949,3 +950,67 @@ async def test_negative_control_cancelling_inside_the_transaction_loses_the_orig
     with pytest.raises(RuntimeError):
         await scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a")
     assert world.jobs == {}                         # the row came back (rolled back), the job did not
+
+
+# ── engine.fire_notification's quiet-hours deferral: ONLY a reminder notification takes the locked path ──────────────────────
+@pytest.fixture
+def quiet(world, monkeypatch):
+    import proactive.engine as engine
+    monkeypatch.setattr(engine, "_is_in_quiet_hours", lambda: True)
+    monkeypatch.setattr(engine, "_get_compat_db", db_compat.get_compat_db)      # the engine bound the real one at import; the world's lends the double
+    return type("Q", (), {"fire_notification": staticmethod(_real_fire_notification)})
+
+
+def _deferred_rows(world, item_id):
+    return world.db.conn.execute("SELECT message, item_id, apscheduler_job_id FROM proactive_scheduled WHERE item_id = ?",
+                                 [item_id]).fetchall()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("trigger,item", [("needs_human_review", "issue-42"), ("needs_human_review", "board"),
+                                          ("morning_checkin", "morning_checkin_manual"), ("evening_windown", "evening-digest")])
+async def test_a_non_reminder_notification_in_quiet_hours_is_deferred_exactly_as_on_main(world, quiet, trigger, item):
+    await quiet.fire_notification(user_id="user-a", message="needs a look", trigger_type=trigger, item_id=item)
+    (row,) = _deferred_rows(world, item)                         # a row, carrying the message, for the end of quiet hours...
+    assert row["message"] == "needs a look" and len(world.jobs) == 1 and row["apscheduler_job_id"] in world.jobs   # ...and its job
+
+
+def _quiet_reminder(world, title="check the oven"):
+    world.db.conn.execute("INSERT INTO reminders (id, user_id, title, is_active, acknowledged, deleted) "
+                          "VALUES ('rem-q', 'user-a', ?, 1, 0, 0)", [title])
+    world.db.conn.execute("INSERT INTO proactive_scheduled (id, user_id, message, trigger_type, send_at, apscheduler_job_id, fired, item_id) "
+                          "VALUES ('old-1', 'user-a', 'stale words', 'reminder', '2026-01-01T00:00:00Z', 'reminder-old-1', 0, 'rem-q')")
+    world.db.conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_reminder_notification_in_quiet_hours_takes_the_locked_path_on_one_connection(world, quiet, pool):
+    _quiet_reminder(world)
+    await quiet.fire_notification(user_id="user-a", message="stale words", trigger_type="reminder", item_id="rem-q", pending_id="old-1")
+    new = [r for r in _deferred_rows(world, "rem-q") if r["apscheduler_job_id"] != "reminder-old-1"]
+    assert [r["message"] for r in new] == ["check the oven"]           # the row's title NOW (re-read inside the lock), not the claimed copy
+    assert len(world.jobs) == 1
+    assert pool["n"] == 1                                              # ONE pooled connection borrowed for the locked section (the caller held none)
+    assert world.db.borrowed_in_txn == 0                               # and nothing else borrowed while it was held
+    assert world.db.conn.execute("SELECT fired FROM proactive_scheduled WHERE id = 'old-1'").fetchone()["fired"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_reminder_deleted_meanwhile_schedules_nothing_in_quiet_hours(world, quiet, pool):
+    _quiet_reminder(world)
+    world.db.conn.execute("UPDATE reminders SET deleted = 1 WHERE id = 'rem-q'")
+    world.db.conn.commit()
+    await quiet.fire_notification(user_id="user-a", message="stale words", trigger_type="reminder", item_id="rem-q", pending_id="old-1")
+    assert [r["apscheduler_job_id"] for r in _deferred_rows(world, "rem-q")] == ["reminder-old-1"] and world.jobs == {}
+    assert world.db.conn.execute("SELECT fired FROM proactive_scheduled WHERE id = 'old-1'").fetchone()["fired"] == 1   # consumed, nothing left
+
+
+@pytest.mark.asyncio
+async def test_negative_control_a_reminder_followup_that_borrows_again_is_seen(world, quiet, pool, monkeypatch):
+    @contextlib.contextmanager
+    def _no_hold(_db):
+        yield                                       # the old shape: the locked section's reads borrow a second pooled connection
+    monkeypatch.setattr(rem, "on_connection", _no_hold)
+    _quiet_reminder(world)
+    await quiet.fire_notification(user_id="user-a", message="stale words", trigger_type="reminder", item_id="rem-q", pending_id="old-1")
+    assert world.db.borrowed_in_txn > 0
