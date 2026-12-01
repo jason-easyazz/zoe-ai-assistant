@@ -50,45 +50,69 @@ to `decide()` alone. Moving it is a separate, measured change.
 ## Retire guard
 
 A "that has changed / forget X" utterance acted on as a STORING memory tool stores the very fact being retired.
-Under `agree`, when the chosen tool is `remember_fact` or `remember_emotional_moment` and `memory_retire`'s
-first-token logit is within **4.0** of the chosen tool's (`AGREE_RETIRE_MARGIN`), the turn hands back
-(`reason: retire_near`, `candidate_tool`, `retire_gap`; an acted storing decision also logs its `retire_gap`
-so the margin can be re-measured). Both paths: the shortcut into the memory area and the agreement path.
-`recall_memory` is not guarded: a read is harmless and no retire row was acted as a recall on select + dev.
-Guarding every winner, not only storing tools, was measured too and rejected: on select + dev (bf16 dumps,
-margin 3.0) it catches the same one retire row and hands back 23 correct rows instead of 4, because a
-shortcut inside another area often has `memory_retire` scoring above its (correct) winner.
+Under `agree`, when the winner's AREA is memory (`recall_memory`, `remember_fact`,
+`remember_emotional_moment`; `AGREE_RETIRE_GUARDED`) and `memory_retire`'s first-token logit is within **4.0**
+of the winner's (`AGREE_RETIRE_MARGIN`), the turn hands back (`reason: retire_near`, `candidate_tool`,
+`retire_gap`; an acted memory decision also logs its `retire_gap`, and the shadow record carries both, so the
+margin can be re-measured from real use). Both paths: the shortcut into the memory area and the agreement path.
 
-Mechanism, ONE call: the agree request adds `logprobs: true, top_logprobs: 20` (legacy sends the old body,
-pinned). llama.cpp b9733: `logprobs` sets `n_probs = top_logprobs` (`tools/server/server-common.cpp`
-1121-1127); with `post_sampling_probs` unset (default false, `server-task.h:76`) the server keeps pre-sample
-logits (`server-context.cpp:1623`, `need_pre_sample_logits`) and `populate_token_probs` takes the
-`get_token_probabilities` branch (`server-context.cpp:1823-1846`; `server-common.cpp:1242-1285`): a softmax
-over the RAW logits of the whole vocabulary, before any grammar. So the shortcut grammar never hides
-`memory_retire` and does not have to change. Entries carry the token `id` (`server-task.cpp:288-325`);
-special-token text is not rendered (`--special` off), so the code matches by id: `<unusedK>` is id K + 6
-(`AGREE_TOKEN_ID_BASE`, in the manifest), and the first generated token's id must be the chosen tool's or the
-turn hands back `token_mismatch`. Logprob differences equal logit differences; `memory_retire` absent from
-the top 20 is bounded by the lowest listed logprob; missing logprobs hand back.
+**Why every memory-area winner, recall included.** The route dispatches by AREA, not by tool:
+`semantic_router.route()` puts the decision's domain on the turn, `fast_tiers.resolve` hands it to
+`expert_dispatch.dispatch("memory", …)` (fast_tiers.py:778), whose `_plan` maps memory to the `"expert"` kind
+(expert_dispatch.py:427-428), which runs `store_fact` (expert_dispatch.py:248-253). `store_fact` re-reads the
+words itself: a statement is STORED and a forget command runs `forget_last` (expert_dispatch.py:717-753),
+whichever memory tool stage 2 picked. Pinned end to end in `tests/test_router_retire_guard_route.py` (a recall
+pick near retire never enters the memory expert; the control does). The voice channel already defers the
+memory domain to the brain (`fast_tiers.CHANNEL_PROFILES["voice"]["defer_domains"]`), so the exposure is chat,
+Telegram and LiveKit. Guarding EVERY winner (any area) was measured and rejected: on select + dev it catches the
+same retire row and hands back 23 correct rows instead of 4, because a shortcut in another area often has
+`memory_retire` scoring above its correct winner.
 
-**Margin, chosen on eval_v2 SELECT + dev only, on the SERVED Q8 logprobs** (lab server, the gap recorded on
-every storing decision; exam and eval_v3 only reported). Select + dev hold one retire row acted as a storing
-tool; served, its gap is 3.52 (the bf16 dumps said 2.94, so a margin picked on the dumps, 3.0, caught nothing
-when served). 4.0 is the smallest round margin that catches it:
+**The scores cost a second, short call, made only for a memory-area winner.** The decode is exactly the
+legacy request body (no logprobs). For a memory winner `_first_token_logprobs` then sends the same messages
+with `max_tokens: 1, temperature: 0, logprobs: true, top_logprobs: 20` and NO grammar. llama.cpp b9733:
+`logprobs` sets `n_probs = top_logprobs` (`tools/server/server-common.cpp` 1121-1127); with
+`post_sampling_probs` unset (default false, `server-task.h:76`) the server keeps pre-sample logits
+(`server-context.cpp:1623`) and `populate_token_probs` takes the `get_token_probabilities` branch
+(`server-context.cpp:1823-1846`; `server-common.cpp:1242-1285`): a softmax over the RAW logits of the whole
+vocabulary, which no grammar touches, so the second call needs none. `cache_prompt` defaults to true
+(`server-task.h:53`, `common/common.h:609`; the live unit does not disable it) and the slot reuses the longest
+common prefix (`server-context.cpp:2834-2836`), so with `--parallel 1` the second call re-evaluates only the
+last prompt token. Entries carry token ids (`server-task.cpp:288-325`); `<unusedK>` is id K + 6
+(`AGREE_TOKEN_ID_BASE`, in the manifest). The winner's token must be in the top 20, otherwise the answer is
+unusable; `memory_retire` absent from the list is bounded by the lowest listed logprob.
 
-| margin | select + dev: retire caught / correct storing rows handed back | exam (reported) | eval_v3 (reported) |
-|---|---|---|---|
-| 2.0 | 0 / 4 | 0 / 0 | 0 / 0 |
-| 3.0 | 0 / 6 | 0 / 4 | 0 / 0 |
-| **4.0** | **1 / 7** | **1 / 4** | 0 / 0 |
-| 5.0 | 1 / 10 | 1 / 6 | 0 / 0 |
-| 8.0 | 1 / 21 | 1 / 9 | 0 / 2 |
+**Timeout rule.** One client budget, `ZOE_ROUTER_TWO_STAGE_TIMEOUT_S` (1.5 s), measured from the start of
+`decide()`: the second call gets what is left of it. With 50 ms or less left, a failed or timed-out second call,
+or an unusable answer, the memory turn HANDS BACK (`reason: retire_unknown`, `retire_problem`): it fails safe
+toward the brain and never acts unguarded. A failed DECODE still returns None, as before.
 
-At 4.0, retire rows acted as a storing tool, before → after: select 1 → 0, dev 0 → 0, exam 1 → 0, eval_v3
-0 → 0 (eval_v3's one retire row acted on goes to `recall_memory`, unguarded). Correct rows newly handed back:
-`remember_fact` select 4, dev 2, exam 4, eval_v3 0; `remember_emotional_moment` dev 1, exam 1; `recall_memory`
-0 everywhere. The evidence is one row per half; treat the margin as provisional and re-measure from the logged
-`retire_gap` once real traffic exists.
+**Equivalence, measured on the lab server.** For all 120 storing-winner rows of the single-call logprobs run,
+the second call's gap equals the recorded one: max |difference| 0.0 inside full `decide()` runs, 0.0005 in a
+separate probe; no row's guard decision changes. The probe also sent the second call WITH the decode's grammar
+and with a cold slot (another prompt in between): the same max |difference| 0.0005, and the winner's token was in
+the top 20 on 120 of 120 rows. Second-call time: no grammar p50/p95 105/179 ms, with grammar 106/191 ms, cold
+104/169 ms. The prompts are ~60 tokens, so the prompt cache is not where the time goes; no request field is
+needed for it.
+
+**Margin, chosen on eval_v2 SELECT + dev only, on the SERVED Q8 logprobs**; exam and eval_v3 are reported,
+never used. Select + dev hold one retire row acted in the memory area; served, its gap is 3.52 (the bf16 dumps
+said 2.94). 4.0 is the smallest round margin that catches it. With recall winners now guarded, select + dev show
+4.0 is not wrong for them (one correct recall handed back):
+
+| margin | select + dev: retire caught / correct `recall_memory` / correct `remember_*` handed back |
+|---|---|
+| 2.0 | 0 / 0 / 4 |
+| 3.0 | 0 / 0 / 6 |
+| **4.0** | **1 / 1 / 7** |
+| 5.0 | 1 / 2 / 10 |
+| 6.0 | 1 / 4 / 12 |
+
+At 4.0 (served, the second-call build): retire rows acted in the memory area, before → after: eval_v3 1 → 0
+(its retire row went to `recall_memory`; now caught), exam 1 → 0, select 1 → 0, dev 0 → 0. Correct rows newly
+handed back: `recall_memory` eval_v3 1, select 1; `remember_fact` exam 4, select 4, dev 2;
+`remember_emotional_moment` exam 1, dev 1 (the guard fired 3 / 6 / 8 / 3 times on eval_v3 / exam / select / dev; the rest were wrong or chat rows). No `retire_unknown` in 2,670 requests. The evidence is one retire row per half;
+treat the margin as provisional and re-measure it from the logged `retire_gap` once real traffic exists.
 
 ## The five new tools: none can execute on this route yet
 
@@ -183,27 +207,36 @@ live unit's binary and flags (b9733, CPU, `--ctx-size 1024 --cache-ram 64 --para
   and the 20 legacy tools, and on the same sets it is wrong 30 / 20 times against r2's 92 / 69, with chat
   acted on 5 / 2 against 16 / 8. It hands back more (handled-right 61.6 / 54.2 vs 63.3 / 58.6).
 
-**With the retire guard** (`logprobs` on, margin 4.0; second lab-server run over all four sets; the guard
-applied to each decision's recorded gap):
+**With the retire guard** (second-call build, margin 4.0; the no-guard comparison and the guarded run back to
+back on one lab-server session, 2026-12-01 late evening, so box load is comparable):
 
-| set | acted | right | wrong | handed back | right when acts | chat acted on |
-|---|---|---|---|---|---|---|
-| eval_v3 (1,000) | 536 | 527 | 9 | 464 | **98.3%** | **7/250** |
-| exam (672) | 374 | 369 | 5 | 298 | 98.7% | 3/107 |
-| select (684) | 384 | 377 | 7 | 300 | 98.2% | 4/107 |
-| dev (314) | 204 | 204 | 0 | 110 | 100% | 0/27 |
+| set | run | acted | right | wrong | handed back | right when acts | chat acted on | memory-area winners |
+|---|---|---|---|---|---|---|---|---|
+| eval_v3 | no guard | 536 | 527 | 9 | 464 | 98.3% | 7/250 | 6.7% |
+| eval_v3 | **guard** | 534 | 526 | 8 | 466 | **98.5%** | **6/250** | 6.7% |
+| exam | no guard | 381 | 376 | 5 | 291 | 98.7% | 3/107 | 7.7% |
+| exam | guard | 375 | 370 | 5 | 297 | 98.7% | 3/107 | 7.7% |
+| select | no guard | 392 | 385 | 7 | 292 | 98.2% | 4/107 | 8.3% |
+| select | guard | 385 | 379 | 6 | 299 | 98.4% | 3/107 | 8.3% |
+| dev | no guard | 213 | 213 | 0 | 101 | 100% | 0/27 | 8.0% |
+| dev | guard | 210 | 210 | 0 | 104 | 100% | 0/27 | 8.0% |
 
-The stop lines hold. Hand-back reasons now put `no_executor` before `disagree` (a new tool chosen outside the
-top area reports `no_executor`): eval_v3 `chat_top` 246, `no_executor` 141, `disagree` 36, `s2_chat` 37,
-`below_gate` 3; exam 101 / 100 / 25 / 60 / 5 plus `retire_near` 6. One `malformed` on select (a journal entry
-whose arguments ran past the 64-token cap). The logprobs run acted on one exam case fewer than the first run
-(381 → 380 before the guard): with `n_probs` set the server disables backend sampling, a different numeric path.
+The stop lines hold. Hand-back reasons, guarded eval_v3: `chat_top` 246, `no_executor` 141 (it now wins over `disagree`), `s2_chat` 37, `disagree` 36, `retire_near` 3, `below_gate` 3; exam 101 / 100 / 60 / 25 / 6 / 5. One `malformed` on select (a journal entry whose arguments ran past the 64-token cap).
 
-Latency with logprobs: `decide()` over all four sets p50 403 ms / p95 728 ms / max 1,558 ms (the max is past the
-1.5 s client timeout: such a turn falls back, as on main). On the turns that decode, p50/p95 rose from 400/645 ms
-(first run, no logprobs) to 454/765 ms: llama-server computes a full-vocabulary softmax for EVERY generated token
-once `n_probs` is set (there is no first-token-only option), plus box load between the runs. The legacy request
-carries no logprobs and is unaffected.
+Latency of `decide()` on turns that decode, p50 / p95 / max ms (no guard → guard):
+
+| set | (a) winner not in memory, one call | (b) memory-area winner, guard = two calls |
+|---|---|---|
+| eval_v3 | 390/631/1,100 → 371/562/851 | 463/677/828 → 491/787/901 |
+| exam | 385/622/988 → 380/594/967 | 456/811/989 → 554/857/1,120 |
+| select | 387/649/1,063 → 379/611/1,138 | 457/797/868 → 539/891/971 |
+| dev | 421/729/825 → 413/653/997 | 459/858/979 → 529/791/805 |
+
+Group (a) is unchanged (no logprobs, the same single request); group (b), 7-8% of turns, pays the second call
+(~105 ms p50 in isolation). Over all 2,670 requests: no guard p50/p95/max 365/641/1,540 ms, guard 356/630/1,138 ms.
+One decode in the no-guard run took 1,540 ms, past the 1.5 s client timeout (that turn falls back, as on main).
+The earlier single-call logprobs build (every decode paid a full-vocabulary softmax per token) measured
+454/765 ms on decoded turns.
 
 Re-run (lab worktree holds the data; the lab server under the harness lock):
 `python3 labs/router-90-campaign/measure_served.py --policy agree --url http://127.0.0.1:11446

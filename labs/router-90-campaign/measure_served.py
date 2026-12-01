@@ -104,16 +104,17 @@ def score(rows: list[dict], tool_area: dict, view: str) -> dict:
         exact += tool == r["tool"]
         chat_fp += bool(r["is_chat"])
         t["right" if ok else "wrong"] += 1
-    store = ("remember_fact", "remember_emotional_moment")
+    store = ("recall_memory", "remember_fact", "remember_emotional_moment")   # memory-area acts (guarded)
     dec = [(r, r["decision"] or {}) for r in rows]
     near = [(r, d) for r, d in dec if d.get("reason") == "retire_near"]
-    retire = {"retire_rows_acted_as_storing": sum(1 for r, d in dec if r["tool"] == "memory_retire"
+    retire = {"retire_unknown": sum(1 for _, d in dec if d.get("reason") == "retire_unknown"),
+              "retire_rows_acted_in_memory_area": sum(1 for r, d in dec if r["tool"] == "memory_retire"
                                                   and d.get("tool") in store),
               "retire_rows_caught_by_guard": sum(1 for r, _ in near if r["tool"] == "memory_retire"),
               "guard_fired": len(near),
               "guard_cost_correct_rows": {t: sum(1 for r, d in near if r["tool"] == t and d.get("candidate_tool") in store
                                                  and tool_area.get(d.get("candidate_tool")) in r["accept_areas"])
-                                          for t in store + ("recall_memory",)}}
+                                          for t in store}}
     return {"retire_guard": retire,
             "n": n, "acted": acted, "right": right, "wrong": acted - right, "handed_back": n - acted,
             "failed_none": failed, "right_when_acts": pct(right, acted), "handled_right": pct(cmd_right, n_cmd),
@@ -172,12 +173,16 @@ def main() -> int:
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--per-case", type=Path, default=None, help="ids + decisions (never text)")
+    ap.add_argument("--no-retire-guard", action="store_true",
+                    help="LAB comparison only: run agree with the retire guard switched off (no second call)")
     a = ap.parse_args()
 
     os.environ["ZOE_ROUTER_POLICY"] = a.policy
     os.environ["ZOE_ROUTER_SIDECAR_URL"] = a.url
     sys.path.insert(0, str(SVC))
     import router_two_stage as rts
+    if a.no_retire_guard:
+        rts.AGREE_RETIRE_GUARDED = frozenset()
 
     root = a.data_root
     tool_area = json.loads((root / "functiongemma-finetune" / "data" / "tool_areas_gen2.json").read_text())["tool_area"]
