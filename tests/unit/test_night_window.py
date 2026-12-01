@@ -1039,7 +1039,8 @@ def test_the_marker_lists_each_unit_before_it_is_stopped(tmp_path):
         return real(argv, timeout, mutating, env)
     host.run = spy
     w.run()
-    assert [(u, u in lst) for u, lst in seen] == [(u, True) for u in nw.STOP_ORDER]
+    assert [(u, u in lst) for u, lst in seen[:len(nw.STOP_ORDER)]] == [(u, True) for u in nw.STOP_ORDER]
+    assert [(u, u in lst) for u, lst in seen[len(nw.STOP_ORDER):]] == [(nw.KOKORO, True)], "the only later stop is the restore's explicit speech stop (2026-12-01), still listed in the marker"
 
 
 # ── the 12B that will not load ───────────────────────────────────────────────
@@ -2828,3 +2829,59 @@ def test_the_restore_retry_timer_is_tracked_and_installed_and_runs_only_for_a_st
     assert "OnUnitInactiveSec=" in (d / "zoe-night-window-restore-retry.timer").read_text()
     inst = (REPO / "scripts/night/install_night_window.sh").read_text()
     assert "zoe-night-window-restore-retry.timer" in inst and "zoe-night-window-restore-retry.service" in inst
+
+
+# ── the restore order, literal, stops included (2026-12-01): speech stopped, compact, the brain with retries until healthy, ONLY THEN speech, router, zoe-data ──
+
+class BrainSecondTryHost(FakeHost):
+    """The brain answers /health only after a RESTART (its first start fails, as a fragmented NvMap does)."""
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if argv[:3] == ["systemctl", "--user", "start"] and argv[-1] == nw.BRAIN:
+            self.unhealthy.add(nw.BRAIN)
+        if argv[:3] == ["systemctl", "--user", "restart"] and argv[-1] == nw.BRAIN:
+            self.unhealthy.discard(nw.BRAIN)
+        return super().run(argv, timeout, mutating, env)
+
+
+def restore_trace(host, after_idx):
+    """The restore's events after ``after_idx`` as short literal tokens: compaction, unit verbs (stops included) and the /health probes, repeated polls collapsed."""
+    out = []
+    for c in host.joined()[after_idx:]:
+        if "compact_memory" in c:
+            out.append("compact")
+        elif m := re.search(r"--user (stop|start|restart|reset-failed) (llama-server|kokoro-tts|functiongemma-router|zoe-data)\.service", c):
+            out.append(f"{m.group(1)} {m.group(2)}")
+        elif c.startswith("curl") and re.search(r":(11434|10201|11436|8000)/health", c):
+            out.append("health " + re.search(r":(\d+)/health", c).group(1))
+    return [t for i, t in enumerate(out) if not (i and t == out[i - 1] and t.startswith("health"))]
+
+
+def _restore_start(host):
+    """Index of the 12B's stop: the restore's first act (everything before it is the sleep)."""
+    return max(i for i, c in enumerate(host.joined()) if "--user stop zoe-night-12b" in c)
+
+
+def test_the_restore_stops_speech_compacts_retries_the_brain_checks_health_then_speech_router_zoe_data(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=BrainSecondTryHost)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    trace = restore_trace(host, _restore_start(host))
+    assert trace[:15] == ["stop kokoro-tts", "compact", "start llama-server", "health 11434", "reset-failed llama-server", "compact", "restart llama-server", "health 11434",
+                          "start kokoro-tts", "health 10201", "compact", "start functiongemma-router", "health 11436", "start zoe-data", "health 8000"], trace
+    assert w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.BRAIN]["attempts"] == 2 and not cfg.marker.exists()
+
+
+def test_a_brain_that_never_gets_healthy_takes_the_loud_failure_path_with_speech_not_started(tmp_path):
+    """Deliberate: speech is NEVER started on top of a brain that did not come back; the router sidecar and zoe-data still are (zoe-data serves lists and the panel without the brain);
+    everything is listed in the alarm, no 'restored' claim is made and the marker stays for --restore-only."""
+    w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    after = host.joined()[_restore_start(host):]
+    assert any("--user stop kokoro-tts" in c for c in after) and not any("--user start kokoro-tts" in c for c in after), "speech stopped, never started on a dead brain"
+    assert sum("--user restart llama-server" in c for c in after) == 1, "the brain had its retry"
+    assert any("--user start functiongemma-router" in c for c in after) and any("--user start zoe-data" in c for c in after)
+    alarm = (cfg.report_dir / "ALARM").read_text()
+    assert "llama-server.service" in alarm and "kokoro-tts.service" in alarm and "RESTORE FAILED" in alarm
+    assert w.restore_status.startswith("NOT HEALTHY") and w.restore_ok is False and "everything back and healthy" not in w.restore_status
+    assert w.outcome.startswith("failed: the restore did not complete")
+    assert cfg.marker.exists(), "the marker stays so --restore-only can finish the job"
+    assert not w.rec["restore"][nw.KOKORO]["ok"] and "brain" in w.rec["restore"][nw.KOKORO]["skipped"]

@@ -2619,7 +2619,16 @@ class NightWindow(bk.Window):
             for unit in RESTORE_ORDER:
                 if unit not in self.stopped:
                     continue
+                if unit == KOKORO and BRAIN in failed:
+                    # NEVER speech on top of a brain that did not come back: Kokoro holds ~2.3 GB the brain's next start (--restore-only, the retry timer) needs. It stays in the
+                    # marker (self.stopped) and in the alarm, so the operator's recovery wakes it in order once the brain is healthy.
+                    self.event(f"RESTORE: {KOKORO} NOT started - {BRAIN} is not healthy (speech is only started once the brain answers)")
+                    self.rec["restore"][unit] = {"ok": False, "attempts": 0, "what": HEALTH[unit].what, "skipped": "the brain is not healthy"}
+                    failed.append(unit)
+                    continue
                 if unit == BRAIN:
+                    if KOKORO in self.stopped:      # speech is stopped EXPLICITLY (a restart policy or an earlier stage may have woken it) before the compaction and the brain's start
+                        self.host.run(["systemctl", "--user", "stop", KOKORO], timeout=90)
                     self.compact_before_brain()
                 info = self.bring_back(unit)
                 self.rec["restore"][unit] = info
