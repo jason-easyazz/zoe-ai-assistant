@@ -238,3 +238,27 @@ def test_the_restart_recheck_never_restarts_beside_an_active_or_unreadable_unit(
     world["unit"].unlink()
     r, restarted = _run_restart(world, tmp_path)
     assert r.returncode == 1 and not restarted
+
+
+# --- every bounded wait is outlasted by its step timeout (2026-12-01 review) ---------------------------------------
+# Control run while writing: the restart step's timeout shrunk to 200 -> the test fails; restored.
+
+def _loop_minutes(run: str) -> list[float]:
+    return [int(n) * 30 / 60 for n in re.findall(r"seq 1 (\d+)\)", run)] + [float(n) for n in re.findall(r"MAX_MIN=(\d+)", run)]
+
+
+@pytest.mark.parametrize("name", [STEP_NAME, "Restart zoe-data (user service)"])
+def test_a_step_that_waits_on_the_night_unit_has_a_timeout_that_outlasts_its_loop(name):
+    step = next(s for s in _steps() if s.get("name") == name)
+    waits = _loop_minutes(step["run"])
+    assert waits and max(waits) >= 250, "the loop is the 250-minute unit wait"
+    assert step.get("timeout-minutes") is not None, "an explicit step timeout, never the job default"
+    assert step["timeout-minutes"] >= max(waits) + 5, "the runner must not kill the step before its own fail-loud path"
+
+
+def test_the_household_wait_step_timeout_outlasts_the_sum_of_its_scripts_waits():
+    step = next(s for s in _steps() if s.get("name", "").startswith("Wait for a quiet household"))
+    text = (REPO / "scripts" / "maintenance" / "wait_household_quiet.sh").read_text()
+    defaults = [int(m) for m in re.findall(r'num \d+ "\$\{ZOE_DEPLOY_(?:QUIET_MAX_WAIT_MIN|NIGHT_WAIT_MAX_MIN|PROBE_WAIT_MAX_MIN):-(\d+)\}"', text)]
+    assert len(defaults) == 3
+    assert step["timeout-minutes"] >= sum(defaults) + 10

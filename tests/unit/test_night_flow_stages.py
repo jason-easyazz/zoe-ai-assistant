@@ -267,3 +267,57 @@ def test_a_failed_restore_still_reddens_the_unit_and_runs_no_awake_stage(tmp_pat
     w, host, cfg = run_flow(tmp_path, unhealthy=(nw.BRAIN,))
     assert w.run() == nw.EXIT_RESTORE_FAILED
     assert not any("night-flow-stage" in c for c in host.joined())
+
+
+# ── router_finish: --recover on EVERY timeout / failure path (2026-12-01 review) ─────────────────────────────────────
+# Controls run while writing: the recovery call removed (the timeout / failure / raise tests fail); the failure of the recovery made silent (the loud-failure test fails); restored.
+
+def recover_calls(host):
+    return [c for c in host.joined() if c.endswith("router_selftrain.py --recover")]
+
+
+@pytest.mark.parametrize("rc", [124, 1, 2])
+def test_router_finish_that_times_out_or_fails_runs_recover(tmp_path, rc):
+    w, host, _ = run_flow(tmp_path, job_rc={"router_selftrain.py": rc})
+    w.run()
+    rec = next(j for j in w.jobs if j["name"] == "router_finish")
+    assert rec["status"] != "ok"
+    assert len(recover_calls(host)) == 1
+    assert host.idx("--finish-pending") < host.idx("--recover"), "recovery follows the stage that may have been cut off"
+
+
+def test_router_finish_that_is_killed_runs_recover_and_the_next_stage_still_runs(tmp_path):
+    w, host, _ = run_flow(tmp_path)
+    orig = host.run_watched
+
+    def boom(argv, timeout, env, tick, log_path, interval=5.0):
+        if "--finish-pending" in argv:
+            raise nw.Aborted("signal 15")
+        return orig(argv, timeout, env, tick, log_path, interval)
+    host.run_watched = boom
+    w.run()
+    assert len(recover_calls(host)) == 1
+    assert any("zoe-voice-regression.service" in c for c in host.joined())
+
+
+def test_router_finish_that_ends_clean_or_has_nothing_to_do_runs_no_recover(tmp_path):
+    w, host, _ = run_flow(tmp_path)                                  # a candidate pending, the stage exits 0
+    w.run()
+    assert recover_calls(host) == []
+    w2, host2, _ = run_flow(tmp_path / "idle", pending=False)
+    w2.run()
+    assert recover_calls(host2) == []
+    w3, host3, _ = run_flow(tmp_path / "deg", job_rc={"router_selftrain.py": 3})      # exit 3 = nothing to do: no deploy was in flight
+    w3.run()
+    assert recover_calls(host3) == []
+
+
+def test_a_failed_recovery_is_loud_and_does_not_stop_the_night(tmp_path):
+    w, host, cfg = run_flow(tmp_path, job_rc={"router_selftrain.py": 124}, fail_run=("--recover",))
+    w.run()
+    assert len(recover_calls(host)) == 1
+    assert any("ROUTER RECOVERY FAILED" in e["msg"] and "OPERATOR ACTION REQUIRED" in e["msg"] for e in w.rec["events"])
+    assert any("ROUTER RECOVERY FAILED" in n for n in w.rec["notes"])
+    assert "--recover" in (cfg.report_dir / "ALARM-router-recovery").read_text()
+    assert any("zoe-offbox-backup.service" in c for c in host.joined()), "the later stages still ran"
+    assert wake_order(host) == list(nw.RESTORE_ORDER)

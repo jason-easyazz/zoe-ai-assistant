@@ -555,6 +555,9 @@ jobs:
       # zoe-data is a user service — no sudo needed.
       # XDG_RUNTIME_DIR is required so systemctl --user can reach the user session bus.
       - name: Restart zoe-data (user service)
+        # the re-check below waits up to 250 min (500 x 30 s) for the night unit, plus the restart itself: the step timeout must outlast it so the
+        # explicit "NOT restarted" failure path runs instead of the runner killing the step (pinned in tests/unit/test_deploy_night_window_wait.py)
+        timeout-minutes: 270
         run: |
           # Every other step cd's into the live checkout; this one did not, so its git
           # commands ran in the runner's WORKSPACE clone (a stale second repo under

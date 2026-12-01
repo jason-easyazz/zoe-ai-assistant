@@ -2338,12 +2338,43 @@ class NightWindow(bk.Window):
             except Exception as exc:  # noqa: BLE001 - one stage never stops the next
                 self.event(f"job {job.name}: raised {type(exc).__name__}: {exc}; the next stage goes on")
                 rec = {"status": "killed"}
+            if job.name == "router_finish" and str(rec.get("status")) not in ("ok", "idle", "degraded", "skipped", "no time", "not run"):
+                self.recover_router(job, rec)                  # every timeout / kill / failure path: the deploy may have been cut off mid-swap
             if job.unit and rec.get("status") in ("timeout", "killed"):
                 try:
                     self.host.run(["systemctl", "--user", "stop", job.unit], timeout=120.0)
                     self.host.run(["systemctl", "--user", "unset-environment", "NIGHT_FLOW_STAGE"], timeout=30.0)
                 except Exception as exc:  # noqa: BLE001
                     self.event(f"job {job.name}: could not stop {job.unit} after its timeout ({type(exc).__name__})")
+
+    def recover_router(self, job: "JobSpec", rec: "dict[str, Any]") -> None:
+        """``router_selftrain.py --recover`` after a router_finish that did not end cleanly (timeout, kill, raise, failure). The stage can be cut off AFTER the served model was swapped
+        but BEFORE the new one passed its live checks, which leaves the sidecar on an UNVERIFIED model; --recover is the idempotent cleanup (brain up, restore the last-known-good GGUF if
+        the on-disk deploy marker says a swap was in flight; safe when nothing is broken). A recovery that itself fails is LOUD: an event, a report note and an operator alarm file."""
+        cfg = self.cfg
+        why = f"router_finish ended {rec.get('status')}: running --recover (the served router model may be unverified)"
+        self.event(why)
+        try:
+            res = self.host.run([cfg.py, str(cfg.selftrain_script), "--recover"], timeout=900.0, mutating=True)
+            ok = res.rc == 0
+            detail = f"rc {res.rc}"
+        except Exception as exc:  # noqa: BLE001 - nothing here may stop the next stage
+            ok, detail = False, f"{type(exc).__name__}: {exc}"
+        if ok:
+            self.event("router_finish: --recover ok")
+            rec.setdefault("notes", []).append("router --recover ran after the stage ended " + str(rec.get("status")))
+            return
+        msg = (f"ROUTER RECOVERY FAILED ({detail}) after router_finish ended {rec.get('status')}: OPERATOR ACTION REQUIRED - the router sidecar may be serving an UNVERIFIED model; "
+               f"run: python3 {cfg.selftrain_script} --recover")
+        self.event(msg)
+        self.rec["notes"].append(msg)
+        rec.setdefault("notes", []).append(msg)
+        if not self.dry:
+            try:
+                cfg.report_dir.mkdir(parents=True, exist_ok=True)
+                (cfg.report_dir / "ALARM-router-recovery").write_text(msg + "\n")
+            except OSError as exc:
+                self.log(f"could not write the router recovery alarm: {exc}")
 
     # ── the trial ──
     def start_shim(self) -> None:

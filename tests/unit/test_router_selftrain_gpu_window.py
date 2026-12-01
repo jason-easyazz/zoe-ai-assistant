@@ -174,11 +174,29 @@ def test_all_clear_passes():
     {"zoe_data": lambda: None},                                          # cannot tell whether the household is talking
     {"zoe_data": lambda: {"last_voice_turn_age_s": 60.0}},               # spoke a minute ago
 ])
-def test_each_guard_refuses_and_nothing_is_stopped(over):
+def test_each_guard_refuses_and_nothing_is_stopped(over, monkeypatch):
     host = FakeHost()
+    # the host is the ONLY door to systemd and to the shell here: the module's own helpers are pointed at it, and the unit probe goes through it, so a guard (or a
+    # probe) that tried to stop, start or compact anything would land in host.calls. (Before 2026-12-01 `host` never reached the code and this assertion was vacuous.)
+    monkeypatch.setattr(gw, "_systemctl", host.systemctl)
+    monkeypatch.setattr(gw, "_run", lambda cmd, timeout=120: (1, "") if cmd[:1] == ["pgrep"] else host.run(cmd, timeout))
+    scripted = over.get("unit_active", lambda u: False)
+    over = {**over, "unit_active": lambda u: (host.systemctl("is-active", "--quiet", u), scripted(u))[1]}     # the verdict stays the case's; the call goes through the host
     with pytest.raises(gw.GuardRefusal):
         gw.check_guards(_clock(), _probes(**over), now=NIGHT, log=lambda m: None)
-    assert host.mutations() == []          # guards take no seam that can stop anything; the window was never entered
+    assert any(c[:2] == ("systemctl", "is-active") for c in host.calls), "the host WAS reached: the guards probed the units through it"
+    assert host.mutations() == []          # nothing stopped, started or compacted: the window was never entered
+
+
+def test_the_no_stop_assertion_can_fail_a_guard_that_stops_a_unit_is_seen(monkeypatch):
+    """Control kept in the suite: the same wiring, with a guard that DOES stop the brain, shows up in mutations()."""
+    host = FakeHost()
+    monkeypatch.setattr(gw, "_systemctl", host.systemctl)
+    real = gw.band_conflict
+    monkeypatch.setattr(gw, "band_conflict", lambda *a, **k: (gw._systemctl("stop", gw.BRAIN_UNIT), real(*a, **k))[1])
+    with pytest.raises(gw.GuardRefusal):
+        gw.check_guards(_clock(), _probes(brain_healthy=lambda: False), now=NIGHT, log=lambda m: None)
+    assert host.mutations() == [("systemctl", "stop", gw.BRAIN_UNIT)]
 
 
 def test_unknown_voice_turn_age_is_not_a_refusal():

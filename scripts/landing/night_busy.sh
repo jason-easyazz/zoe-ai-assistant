@@ -15,7 +15,9 @@
 . "$(dirname "${BASH_SOURCE[0]}")/landing_lib.sh"
 kind=${1:-deploy}
 now=$(landing_now); hm=$(date -d "@$now" +%H%M); today=$(date -d "@$now" +%F)
-active(){ s=$(systemctl --user is-active "$1" 2>/dev/null); [ "$s" = active ] || [ "$s" = activating ] || [ "$s" = deactivating ]; }
+# FAIL CLOSED: a unit is idle ONLY when systemd says so (`inactive` / `failed`). An empty answer, a bus error or any other word (activating, deactivating,
+# reloading, ...) counts as BUSY - an unreadable night unit must never release a lander or a deploy into a running flow.
+active(){ s=$(systemctl --user is-active "$1" 2>/dev/null); [ "$s" != inactive ] && [ "$s" != failed ]; }
 # Has tonight's window finished SUCCESSFULLY? (its last exit is after 01:55 today and it exited 0). 2026-10-26: a REFUSED
 # window (exit 2, e.g. "a voice-PR landing is running") used to count as finished and released every lander - so the night
 # stays paused until the 03:30 fallback, leaving room for a re-run.
@@ -43,7 +45,9 @@ finished_tonight(){
 # (2026-10-26, a lost 12B night). The window's busy check pgreps `land_voice_pr.sh` and probes /tmp/zoe-brain-window.lock,
 # so BOTH must be gone by this instant.
 if [ "$kind" = deadline ]; then
-  d=$(date -d "$today 01:50" +%s); [ "$now" -ge "$d" ] && d=$(date -d "$(date -d "$today +1 day" +%F) 01:50" +%s)
+  # The deadline rolls to tomorrow only when the voice PAUSE (01:55) has begun: between 01:50 and 01:55 `voice` still says "may run", and a lander asking then must get
+  # today's (already past) 01:50, i.e. no budget, never ~24 hours.
+  d=$(date -d "$today 01:50" +%s); [ "$now" -ge "$(date -d "$today 01:55" +%s)" ] && d=$(date -d "$(date -d "$today +1 day" +%F) 01:50" +%s)
   # a night lifted by night-skip (today's date, timer inactive) has no 01:50 deadline: print the next real one, tomorrow's (one hop)
   skip_night && d=$(date -d "$(date -d "$today +1 day" +%F) 01:50" +%s)
   echo "$d"; exit 0

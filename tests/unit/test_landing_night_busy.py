@@ -211,9 +211,17 @@ def test_deadline_is_the_next_0150(rig):
     assert deadline(rig, "01:20") == epoch(DAY, "01:50")
 
 
-def test_deadline_rolls_to_tomorrow_at_exactly_0150(rig):
+def test_deadline_rolls_to_tomorrow_only_when_the_voice_pause_begins_at_0155(rig):
     assert deadline(rig, "01:49") == epoch(DAY, "01:50")
-    assert deadline(rig, "01:50") == epoch("2026-10-30", "01:50")
+    assert deadline(rig, "01:54") == epoch(DAY, "01:50")
+    assert deadline(rig, "01:55") == epoch("2026-10-30", "01:50")
+
+
+def test_a_lander_asking_between_0150_and_0155_gets_no_budget_not_24_hours(rig):
+    # `voice` still says "may run" until 01:55, so the deadline must not already be tomorrow's: it stays today's 01:50 (already past)
+    assert busy(rig, "voice", "01:52") == RUN
+    now = epoch(DAY, "01:52")
+    assert deadline(rig, "01:52") - now < 0
 
 
 def test_deadline_crosses_month_end(rig):
@@ -307,3 +315,21 @@ def test_night_skip_yesterday_or_future_leaves_the_deadline_alone(rig, value):
     night_skip(rig, value)
     assert deadline(rig, "01:00", day=NIGHT) == epoch(NIGHT, "01:50")
     assert deadline(rig, "22:00", day="2026-10-28") == epoch(NIGHT, "01:50")   # a file for tomorrow skips nothing tonight
+
+
+# ---- fail closed: an unreadable night unit is BUSY (2026-12-01 review) ------------------------------------------
+# Negative control run while writing: `active()` made fail-open again (idle unless active/activating/deactivating) - the
+# unreadable-state tests fail; restored.
+
+@pytest.mark.parametrize("kind,hhmm", [("voice", "12:00"), ("deploy", "12:00"), ("test", "12:00"), ("voice", "04:20"), ("deploy", "05:20")])
+@pytest.mark.parametrize("text", ["", "reloading", "garbage"])
+def test_an_unreadable_or_odd_night_unit_state_is_busy_never_idle(rig, kind, hhmm, text):
+    day_ok(rig, "always")
+    kw = dict(FAKE_STATE_UNIT="zoe-night-window.service", FAKE_STATE_TEXT=text)
+    assert busy(rig, kind, hhmm, **kw) == PAUSE
+
+
+@pytest.mark.parametrize("text", ["inactive", "failed"])
+def test_only_inactive_or_failed_counts_as_idle(rig, text):
+    day_ok(rig, "always")
+    assert busy(rig, "deploy", "12:00", FAKE_STATE_UNIT="zoe-night-window.service", FAKE_STATE_TEXT=text) == RUN
