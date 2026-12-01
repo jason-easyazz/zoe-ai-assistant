@@ -188,7 +188,10 @@ record says who ran a scene, not which. One log line:
 
 ## 6. Switch-on (owner steps; nothing here is done by the PR)
 
-1. This change deployed and **the kernel unit restarted on it** (an older kernel has neither area).
+1. Deploy in this order: the migration (0085), **the kernel unit restarted on this code** (an older kernel has neither area),
+   **the Home Assistant bridge image rebuilt and restarted** (an older bridge refuses a mode, fan, preset or swing setting:
+   only the new one maps them, and checks a value against the unit before calling Home Assistant), and only THEN the flag
+   (step 4).
 2. The roster current, with roles. Only a member STATED as an adult has full control; a member STATED as a child is `household`;
    a guest and a member whose role is not stated are `guest`.
 3. Set up the devices (panel > Settings > Manage rooms > Set up devices, or the phone page; an adult signed in or verified by
@@ -200,6 +203,12 @@ record says who ran a scene, not which. One log line:
    "a bit warmer" now works; an adult unlocks a test lock (allowed); stop the kernel unit and try the unlock again (refused,
    nothing sent); with it still stopped, the child's light still works, the child's heating (set The family) is refused,
    the adult's heating still works, and turning a light off and pausing the music both happen at once.
+
+6. Temperature proof on a real unit, leaving it as it was found: read the unit's current state first (mode, target, fan);
+   change the target by ONE step (as an adult, then as a child with the setting at The family); poll the target for up to
+   about 10 seconds until it shows the new value; a unit that answers `unavailable` on the first try (an idle unit can) is
+   retried once, never more; then RESTORE exactly what was read (target, and mode if a mode was tried). A unit may report no
+   temperature unit and no `hvac_action`, and in dry or fan mode no target at all: the proof must not depend on them.
 
 Turn off: remove the flag (or set `off`), restart zoe-data.
 

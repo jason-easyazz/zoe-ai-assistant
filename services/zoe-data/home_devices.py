@@ -185,14 +185,18 @@ def describe(entity_id: str, fact: tuple) -> Mapping[str, Any]:
 
 
 RETIRED_LEVELS_FILE = "home-levels.json"      # the per-child levels of #2703, read by nothing since the per-device setting
+#: the prefix of the retired writer's temp file (``tempfile.mkstemp(dir=<the levels file's directory>, prefix=...)`` in the
+#: removed ``home_level._write``): a writer that died between writing and renaming left a full copy of the levels behind
+RETIRED_LEVELS_TMP = ".home-levels-"
 
 
 async def forget_retired_levels(member: str) -> int:
-    """A member is forgotten: the retired per-child levels file (``home-levels.json`` beside the roster; it held member ids
-    and a level name, and nothing reads or writes it any more) is removed WHOLE if it is still there, so no member id can
-    outlive a forget in it. Returns 1 when a file was removed, else 0. Raises on a file it cannot remove (``delete_user``
-    fails closed). Off the event loop."""
+    """A member is forgotten: the retired per-child levels file (``home-levels.json`` beside the roster; member ids and a level
+    name, read and written by nothing any more) and every orphaned temp copy of it (``.home-levels-*`` in the same directory)
+    are removed WHOLE, so no member id can outlive a forget in them. Returns how many files were removed. Raises on one it
+    cannot remove (``delete_user`` fails closed). Off the event loop."""
     import asyncio
+    import os
 
     import os_shadow
 
@@ -200,10 +204,19 @@ async def forget_retired_levels(member: str) -> int:
         return 0
 
     def drop() -> int:
+        where = os_shadow.state_dir()
         try:
-            (os_shadow.state_dir() / RETIRED_LEVELS_FILE).unlink()
+            names = [e.name for e in os.scandir(where)
+                     if e.name == RETIRED_LEVELS_FILE or e.name.startswith(RETIRED_LEVELS_TMP)]
         except FileNotFoundError:
             return 0
-        return 1
+        gone = 0
+        for name in names:
+            try:
+                (where / name).unlink()
+                gone += 1
+            except FileNotFoundError:
+                continue
+        return gone
 
     return await asyncio.to_thread(drop)

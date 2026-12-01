@@ -115,21 +115,25 @@ def test_these_never_change_a_temperature(said):
 class _House:
     """The reads of a settings turn, faked; the one SEND is faked too (``_ha_post``) for the resolver's own tests."""
 
-    def __init__(self, monkeypatch, devices, rooms=None):
+    def __init__(self, monkeypatch, devices, rooms=None, answer="ok"):
         self.sent: list = []
+        self.room_reads = 0
+        self.listings: list = []
 
-        async def list_devices():
-            return [dict(d) for d in devices]
+        async def list_devices(climate=False):        # as the real one: climate units only when a climate command asks
+            self.listings.append(climate)
+            return [dict(d) for d in devices if climate or d.get("domain") != "climate"]
 
         async def list_scenes():
             return []
 
         async def rooms_of(ids):
+            self.room_reads += 1
             return {k: v for k, v in (rooms or {}).items() if k in ids}
 
         async def post(path, payload, **asked):
             self.sent.append(payload)
-            return {"message": "Successfully executed"}
+            return {"message": "Successfully executed"} if answer == "ok" else None
 
         monkeypatch.setattr(smart_home_service, "list_devices", list_devices)
         monkeypatch.setattr(smart_home_service, "list_scenes", list_scenes)
@@ -179,7 +183,7 @@ def test_the_speakers_room_breaks_the_tie(monkeypatch):
 def test_a_room_with_no_unit_is_said_plainly(monkeypatch):
     h = _House(monkeypatch, TWO, ROOMS)
     out = _say("set the bedroom to 21 degrees")
-    assert h.sent == [] and out["spoken_summary"] == "I can't find a heater or air conditioner in the bedroom."
+    assert h.sent == [] and out["spoken_summary"] == "I can't find one in the bedroom. Which room — the den or the loft?"
 
 
 @pytest.mark.parametrize("said, sent", [("a bit warmer", 23.0), ("two degrees cooler", 20.0), ("turn the heating up", 23.0),
@@ -188,7 +192,7 @@ def test_a_change_is_from_what_the_unit_is_set_to_now(monkeypatch, said, sent):
     h = _House(monkeypatch, [TWO[0]], ROOMS)
     out = _say(said)
     assert h.sent == [{"entity_id": DEN, "action": "set_temperature", "data": {"temperature": sent}}]
-    assert out["spoken_summary"] == f"Set Den Unit to {sent:g} degrees."
+    assert out["spoken_summary"] == f"Set Den Unit to {smart_home_service._say_degrees(sent)} degrees."
 
 
 def test_a_change_with_no_current_target_is_said_and_never_sent(monkeypatch):
@@ -321,7 +325,7 @@ def house(state, monkeypatch):
     monkeypatch.setattr(smart_home_service, "_rooms_of", lambda ids: asyncio.sleep(0, {DEN: "Den"}))
     monkeypatch.setattr(smart_home_service, "_turn_refused", lambda what: False)
 
-    async def list_devices():
+    async def list_devices(climate=False):
         return [_unit(DEN, "Den Unit", target=22.0)]
 
     async def list_scenes():
@@ -417,3 +421,162 @@ def test_the_flag_off_asks_nobody_and_the_adults_only_check_still_runs(house, mo
     monkeypatch.setattr(home_opening, "refused", spy)
     assert _as(KID) == "Set Den Unit to 21 degrees."
     assert house["events"] == ["send"] and (DEN, "set_temperature") in asked
+
+
+# ── 5. review round: heating / cooling words, the class is the DOMAIN, rooms read only when needed, real-unit shapes ──────────
+PAD = "switch.demo_heating_pad"
+
+
+def _pad():
+    return {"entity_id": PAD, "name": "Heating Pad", "domain": "switch", "state": "off", "on": False, "available": True,
+            "dimmable": False, "brightness": None}
+
+
+@pytest.mark.parametrize("said, sent, spoken", [
+    ("turn on the heating", {"entity_id": DEN, "action": "set_hvac_mode", "data": {"hvac_mode": "heat"}},
+     "Turned Den Unit on, set to heat."),
+    ("turn on the cooling", {"entity_id": DEN, "action": "set_hvac_mode", "data": {"hvac_mode": "cool"}},
+     "Turned Den Unit on, set to cool."),
+    ("turn on the air con", {"entity_id": DEN, "action": "turn_on"}, None),        # no heating / cooling word: its last mode
+    ("turn the heating off", {"entity_id": DEN, "action": "turn_off"}, None),
+])
+def test_the_heating_and_the_cooling_ask_for_their_mode(monkeypatch, said, sent, spoken):
+    """"Turn on the heating" on a unit last used cooling must not come on COOLING: it asks for ``set_hvac_mode heat`` (which
+    Home Assistant also turns on). Control run: ``mode_word_ignored`` (``_MODE_WORD`` never matching) sends ``turn_on``."""
+    h = _House(monkeypatch, [TWO[0]], ROOMS)
+    out = _say(said)
+    assert h.sent == [sent], h.sent
+    if spoken:
+        assert out["spoken_summary"] == spoken
+
+
+def test_no_heat_mode_is_said_and_it_is_not_turned_on(monkeypatch):
+    h = _House(monkeypatch, [_unit(DEN, "Den Unit", modes=["off", "cool", "dry", "fan_only"])], ROOMS)
+    out = _say("turn on the heating")
+    assert h.sent == [] and out["spoken_summary"] == "Den Unit has no heating mode, so I haven't turned it on."
+
+
+def test_a_plug_named_for_the_heating_is_a_plug_and_never_the_air_con(monkeypatch):
+    """The climate class is the DOMAIN only. "Heating Pad" (a plug) answers to its own name through the switch path, and is
+    never "the air con". Control run: ``name_fold_back`` (``_in_class`` matching a climate word in a device's NAME, as before)
+    sends "turn on the air con" to the pad in the pad-only house."""
+    h = _House(monkeypatch, [_pad(), TWO[0]], ROOMS)
+    _say("turn on the heating pad")
+    assert h.sent == [{"entity_id": PAD, "action": "turn_on"}]
+    h = _House(monkeypatch, [_pad(), TWO[0]], ROOMS)
+    _say("turn on the air con")
+    assert h.sent == [{"entity_id": DEN, "action": "turn_on"}]
+    h = _House(monkeypatch, [_pad()], ROOMS)
+    for said in ("turn on the air con", "set the air con to 22"):
+        _say(said)
+    assert h.sent == []
+
+
+@pytest.mark.parametrize("devices, said, room_eids, reads", [
+    ([TWO[0]], "a bit warmer", None, 0),                         # one unit: nothing to look up
+    (TWO, "set the air con to 22", {DEN}, 0),                    # the speaker's room settles it
+    (TWO, "set the loft to 22", None, 1),                        # a named room: the room table, once
+    (TWO, "set the temperature to 22", None, 1),                 # several, nothing said: the table, once, to ask by room
+])
+def test_the_room_table_is_read_only_when_it_can_decide_something(monkeypatch, devices, said, room_eids, reads):
+    h = _House(monkeypatch, devices, ROOMS)
+    _say(said, room_eids)
+    assert h.room_reads == reads
+
+
+def test_a_named_room_nothing_matches(monkeypatch):
+    """The room table and Home Assistant's area may disagree, or the unit may be in no room at all (the bridge's entity payload
+    carries no area). One unit that nothing places: it is that unit. Several: ONE question, nothing sent, never silent."""
+    h = _House(monkeypatch, [_unit("climate.demo_unit_c", "Unit C")], {})
+    _say("set the bedroom to 21")
+    assert h.sent == [{"entity_id": "climate.demo_unit_c", "action": "set_temperature", "data": {"temperature": 21.0}}]
+    h = _House(monkeypatch, [_unit("climate.demo_unit_c", "Unit C")], {"climate.demo_unit_c": "Den"})
+    assert _say("set the bedroom to 21")["spoken_summary"] == "I can't find a heater or air conditioner in the bedroom."
+    h = _House(monkeypatch, TWO, ROOMS)
+    out = _say("set the bedroom to 21 degrees")
+    assert h.sent == [] and out["spoken_summary"] == "I can't find one in the bedroom. Which room — the den or the loft?"
+
+
+def test_half_degree_steps_are_kept_and_said_as_zoe_says_numbers(monkeypatch):
+    """A step of 0.5: "a bit" is one degree; the result is a multiple of the step, said "23 point 5" (the weather's way)."""
+    h = _House(monkeypatch, [_unit(DEN, "Den Unit", target=22.5)], ROOMS)
+    out = _say("a bit warmer")
+    assert h.sent[-1]["data"] == {"temperature": 23.5} and out["spoken_summary"] == "Set Den Unit to 23 point 5 degrees."
+    asyncio.run(smart_home_service.resolve_smart_home(
+        SkybridgeIntent(domain="smart_home", action="set_temperature", query="den air con", degrees=21.3)))
+    assert h.sent[-1]["data"] == {"temperature": 21.5}
+
+
+def test_no_unit_attribute_and_no_hvac_action_still_answer(monkeypatch):
+    """A unit that reports no temperature unit and no ``hvac_action``: the row still reads, the reply says "degrees" and
+    claims nothing about what the unit is doing now."""
+    row = {"entity_id": DEN, "state": "cool", "attributes": {"friendly_name": "Den Unit", "temperature": 22, "min_temp": 16,
+                                                             "max_temp": 30, "hvac_modes": ["off", "cool", "heat"]}}
+    unit = smart_home_service._device_from_climate(row)
+    assert (unit["target"], unit["available"], unit["step"]) == (22.0, True, None)
+    h = _House(monkeypatch, [unit], ROOMS)
+    out = _say("two degrees cooler")
+    assert h.sent == [{"entity_id": DEN, "action": "set_temperature", "data": {"temperature": 20.0}}]
+    assert out["spoken_summary"] == "Set Den Unit to 20 degrees." and "heating now" not in out["spoken_summary"]
+
+
+def test_dry_or_fan_mode_with_no_target(monkeypatch):
+    """No target in dry / fan mode: a change cannot be worked out (never a guessed base); an absolute is sent, and a refusal
+    from the unit is said as that, not as "couldn't reach"."""
+    dry = _unit(DEN, "Den Unit", state="dry", target=None)
+    h = _House(monkeypatch, [dry], ROOMS)
+    assert _say("a bit cooler")["spoken_summary"] == "I can't tell what Den Unit is set to right now, so I haven't changed it."
+    assert h.sent == []
+    _say("set the den air con to 22")
+    assert h.sent == [{"entity_id": DEN, "action": "set_temperature", "data": {"temperature": 22.0}}]
+    _House(monkeypatch, [dry], ROOMS, answer=None)
+    assert _say("set the den air con to 22")["spoken_summary"] == (
+        "Den Unit is in dry mode, so it didn't take a temperature. Set it to cool or heat first.")
+
+
+def test_an_unavailable_unit_is_not_responding_and_nothing_is_sent(monkeypatch):
+    h = _House(monkeypatch, [_unit(DEN, "Den Unit", state="unavailable", on=False, available=False)], ROOMS)
+    assert _say("set the den air con to 22")["spoken_summary"] == "Den Unit isn't responding right now." and h.sent == []
+
+
+@pytest.mark.parametrize("said, offered, sent, spoken", [
+    ("put the den air con on eco", {"preset_modes": ["eco", "boost"]},
+     {"entity_id": DEN, "action": "set_preset_mode", "data": {"preset_mode": "eco"}}, "Set Den Unit to eco mode."),
+    ("set the den air con swing to vertical", {"swing_modes": ["off", "vertical"]},
+     {"entity_id": DEN, "action": "set_swing_mode", "data": {"swing_mode": "vertical"}}, "Set the swing on Den Unit to vertical."),
+    ("put the den air con on eco", {}, None, "I can't tell which presets Den Unit has."),
+    ("set the den air con swing to vertical", {"swing_modes": ["off"]}, None, "Den Unit has these swing settings: off."),
+])
+def test_preset_and_swing_through_the_same_path(monkeypatch, said, offered, sent, spoken):
+    h = _House(monkeypatch, [_unit(DEN, "Den Unit", **offered)], ROOMS)
+    assert _say(said)["spoken_summary"] == spoken
+    assert h.sent == ([sent] if sent else [])
+
+
+@pytest.mark.parametrize("said, climate", [("turn on the kitchen lamp", False), ("activate the movie time scene", False),
+                                           ("turn on the kettle plug", False), ("set the air con to 22", True),
+                                           ("a bit warmer", True), ("turn on the heating", True)])
+def test_only_a_climate_command_reads_the_climate_units(monkeypatch, said, climate):
+    """The device listing reads the climate units ONLY for a climate command; a light, switch or scene turn makes exactly the
+    requests main made (pinned in full by ``test_actions_same_as_main`` and, door on, ``test_actions_kernel_door``).
+    Control run: ``always_list_climate`` (``_listing`` always asking for climate) fails the light, scene and plug rows here and
+    ``test_every_music_and_home_entry_point_sends_exactly_what_main_sent[home_spoken_turn_on]``."""
+    h = _House(monkeypatch, [_lamp("light.demo_kitchen_lamp", "Kitchen lamp"), TWO[0]], ROOMS)
+    i = classify_skybridge_intent(said, None)
+    asyncio.run(smart_home_service.resolve_smart_home(i))
+    assert h.listings and all(c is climate for c in h.listings), (said, h.listings)
+
+
+def test_the_real_listing_asks_the_bridge_for_climate_only_when_told(monkeypatch):
+    paths: list = []
+
+    async def get(path):
+        paths.append(path)
+        return {}
+
+    monkeypatch.setattr(smart_home_service, "_ha_get", get)
+    asyncio.run(smart_home_service.list_devices())
+    assert paths == ["/lights", "/switches", "/entities?domain=input_boolean"]
+    paths.clear()
+    asyncio.run(smart_home_service.list_devices(climate=True))
+    assert paths == ["/lights", "/switches", "/entities?domain=input_boolean", "/entities?domain=climate"]

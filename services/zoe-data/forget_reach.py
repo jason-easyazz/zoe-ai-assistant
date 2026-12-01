@@ -303,8 +303,9 @@ OTHER: tuple[Store, ...] = (
           member="reminder_delivery.forget_user", markers=("reminder_phone:",)),
     Store("home_levels", "file", METADATA, REACHED, "home-levels.json beside the roster: the RETIRED per-child home-control levels (member "
           "ids and a level name, no words). Nothing reads or writes it since who may use a device became a per-device setting "
-          "(home_devices); delete_user removes the whole file if an older install left one.",
-          member="home_devices.forget_retired_levels", markers=("home-levels.json",)),
+          "(home_devices); delete_user removes the whole file, and every orphaned temp copy of it (.home-levels-*, the old writer's "
+          "mkstemp prefix in the same directory), if an older install left them.",
+          member="home_devices.forget_retired_levels", markers=("home-levels.json", ".home-levels-")),
     Store("omi_audio_files", "file", BIOMETRIC, REACHED, "Pendant audio on disk goes with the recording (omi_recordings.forget_user removes rows and files).",
           member=_OMI_M, entity="omi_recordings.erase_entity", markers=("omi-audit.jsonl",)),
     Store("device_audit_logs", "file", METADATA, OUT_OF_SCOPE, "Audit trails of device/bluetooth/model-profile changes: ids and actions, no household words.",

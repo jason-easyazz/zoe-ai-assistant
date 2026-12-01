@@ -62,7 +62,7 @@ def test_plural_keeps_its_plural():
 
 def test_bare_command_with_several_units_is_a_question_without_a_room():
     targets, ambiguous = smart_home_service._select_targets(HOUSE, "air con", "turn_on")
-    assert ambiguous and {d["entity_id"] for d in targets} == {"climate.demo_a", "climate.demo_b", "switch.demo_plug"}
+    assert ambiguous and {d["entity_id"] for d in targets} == {"climate.demo_a", "climate.demo_b"}      # never the plug
 
 
 def test_bare_command_takes_the_unit_in_the_speakers_room():
@@ -80,15 +80,18 @@ def test_a_named_room_never_lands_on_that_rooms_lamp():
     assert smart_home_service._select_targets(only_lamp, "attic air con", "turn_on") == ([], False)
 
 
-def test_a_plug_the_household_named_an_air_conditioner_still_answers():
+def test_a_plug_named_an_air_conditioner_is_never_the_air_con_but_answers_to_its_own_name():
+    """Review 2026-12-02: the climate class is the DOMAIN only (a plug NAMED "Porch Aircon Plug" is a plug)."""
     plug_only = [HOUSE[3], HOUSE[2]]
     targets, ambiguous = smart_home_service._select_targets(plug_only, "air con", "turn_on")
+    assert targets == [] and not ambiguous
+    targets, ambiguous = smart_home_service._select_targets(plug_only, "porch aircon plug", "turn_on")
     assert not ambiguous and [d["entity_id"] for d in targets] == ["switch.demo_plug"]
 
 
 def test_plural_sweeps_the_class_and_only_the_class():
     targets, ambiguous = smart_home_service._select_targets(HOUSE, "all air conditioners", "turn_off")
-    assert not ambiguous and "light.demo_attic" not in {d["entity_id"] for d in targets} and len(targets) == 3
+    assert not ambiguous and {d["entity_id"] for d in targets} == {"climate.demo_a", "climate.demo_b"}
 
 
 def test_the_light_commands_are_untouched_by_the_new_class():
@@ -120,7 +123,7 @@ class _Bridge:
         async def rooms_of(ids):
             return {k: v for k, v in (rooms or {}).items() if k in ids}
 
-        async def list_devices():
+        async def list_devices(climate=False):
             return [dict(d) for d in devices]
 
         async def list_scenes():
@@ -231,7 +234,7 @@ def test_the_temperature_with_no_climate_device_is_not_zoes_turn(monkeypatch):
 def test_an_offline_unit_is_said_to_be_offline_and_nothing_is_sent(monkeypatch):
     b = _Bridge(monkeypatch, [_unit("climate.demo_a", "Attic Air Conditioner", state="unavailable", on=False, available=False)])
     out = _ask(_set("set_temperature", "air con", degrees=22.0))
-    assert b.sent == [] and "offline" in out["spoken_summary"]
+    assert b.sent == [] and out["spoken_summary"] == "Attic Air Conditioner isn't responding right now."
 
 
 # ── the sentence classifier ─────────────────────────────────────────────────────

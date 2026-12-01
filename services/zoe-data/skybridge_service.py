@@ -3331,7 +3331,7 @@ def _calendar_followup_intent(raw_message: str, context: dict[str, Any] | None) 
 # with one of these, so "turn on charm" / "turn off the news" never steal it.
 _HOME_DEVICE_NOUN = re.compile(
     r"\b(lights?|lamps?|switch(?:es)?|plugs?|outlets?|fans?|heaters?|kettles?|air\s?con(?:ditioner|ditioning)?s?|diffusers?|humidifiers?"
-    r"|dehumidifiers?|lanterns?|fairy\s+lights?|heating|heat\s+pumps?)\b")
+    r"|dehumidifiers?|lanterns?|fairy\s+lights?|heating|cooling|heat\s+pumps?)\b")
 _NOT_BRIGHTNESS_RE = re.compile(r"\b(?:speed|position|volume|temperature|temp|colou?r|humidity|mode)\b")
 
 
@@ -3471,7 +3471,7 @@ _NEGATED_OR_REPORTED_SWITCH_RE = re.compile(
 _CLIMATE_LEAD = r"^\s*(?:(?:please|kindly|just|hey|ok|okay|zoe|zoey|can you|could you|would you|will you)[,\s]+)*"
 _CLIMATE_VERB = r"(?:set|turn|put|switch|change|make)\s+(?:the\s+|my\s+|our\s+)?"
 #: a climate device by its NOUN: an air conditioner (every way of saying it), the heating, a heat pump
-_CLIMATE_NOUN = r"(?:air[\s-]?con(?:ditioner|ditioning)?|heat(?:ing)?\s+pump|heating)"
+_CLIMATE_NOUN = r"(?:air[\s-]?con(?:ditioner|ditioning)?|heat(?:ing)?\s+pump|heating|cooling)"
 _AIRCON_PHRASE = rf"(?:[a-z']+\s+){{0,3}}?{_CLIMATE_NOUN}"
 _CLIMATE_TAIL = r"(?:\s+please)?\s*[.!?]*\s*$"
 _CLIMATE_TEMP_RE = re.compile(
@@ -3484,6 +3484,15 @@ _CLIMATE_FAN_RE = re.compile(
 _CLIMATE_MODE_RE = re.compile(
     _CLIMATE_LEAD + _CLIMATE_VERB + rf"(?P<dev>{_AIRCON_PHRASE})\s+(?:to|on|onto|into)\s+"
     r"(?P<mode>cool(?:ing)?|heat(?:ing)?|dry|fan(?:\s+only)?|auto(?:matic)?)(?:\s+mode)?" + _CLIMATE_TAIL)
+# A PRESET ("put the air con on eco", "set the heat pump to boost mode") and a SWING setting ("set the air con swing to
+# vertical"): Home Assistant's own words for them vary by unit, so the word said is sent as it is and the resolver checks it
+# against the unit's own ``preset_modes`` / ``swing_modes`` (nothing is sent for one it does not list).
+_CLIMATE_PRESET_RE = re.compile(
+    _CLIMATE_LEAD + _CLIMATE_VERB + rf"(?P<dev>{_AIRCON_PHRASE})\s+(?:to|on|onto|into)\s+"
+    r"(?P<preset>eco|boost|sleep|comfort|away|home|quiet|turbo|powerful)(?:\s+mode)?" + _CLIMATE_TAIL)
+_CLIMATE_SWING_RE = re.compile(
+    _CLIMATE_LEAD + _CLIMATE_VERB + rf"(?P<dev>{_AIRCON_PHRASE})\s+swing\s+(?:to|on)\s+"
+    r"(?P<swing>off|on|vertical|horizontal|both|auto)" + _CLIMATE_TAIL)
 _HVAC_MODE_OF = {"cool": "cool", "cooling": "cool", "heat": "heat", "heating": "heat", "dry": "dry", "fan": "fan_only",
                  "fan only": "fan_only", "auto": "auto", "automatic": "auto"}
 _FAN_MODE_OF = {"quiet": "quiet", "low": "low", "medium": "medium", "mid": "medium", "high": "high", "auto": "auto",
@@ -3574,6 +3583,14 @@ def _classify_climate_change(text: str) -> "SkybridgeIntent | None":
 
 
 def _classify_climate_setting(text: str) -> "SkybridgeIntent | None":
+    m = _CLIMATE_SWING_RE.match(text)
+    if m:
+        return SkybridgeIntent(domain="smart_home", action="set_swing_mode", query=_clean_device(m.group("dev")),
+                               setting=m.group("swing"))
+    m = _CLIMATE_PRESET_RE.match(text)
+    if m:
+        return SkybridgeIntent(domain="smart_home", action="set_preset_mode", query=_clean_device(m.group("dev")),
+                               setting=m.group("preset"))
     m = _CLIMATE_FAN_RE.match(text)
     if m:
         return SkybridgeIntent(domain="smart_home", action="set_fan_mode", query=_clean_device(m.group("dev")),

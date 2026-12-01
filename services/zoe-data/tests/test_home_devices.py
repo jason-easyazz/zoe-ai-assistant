@@ -711,14 +711,20 @@ def test_every_route_the_page_and_the_panel_call_is_served_and_the_page_is_not_p
 def test_a_forget_removes_the_retired_levels_file_and_delete_user_fails_closed_on_it(tmp_path, monkeypatch):
     """The per-child levels (``home-levels.json``, member ids + a level) are read by nothing since who may use a device became
     a per-device setting. An older install may still have the file, so a forget removes it WHOLE (no member id outlives a
-    forget in it), and ``delete_user`` fails closed when it cannot. Control run: ``forget_retired_levels`` returning 0 without
-    removing the file fails the second line."""
+    forget in it), with every orphaned temp copy the old writer could leave (``.home-levels-*``), and ``delete_user`` fails
+    closed when it cannot. Controls run: ``forget_retired_levels`` returning 0 without removing the file fails the count line;
+    ``orphan_not_swept`` (only ``home-levels.json`` matched) fails the count line (1 != 2) and the orphan is still there."""
     import os_shadow
 
     monkeypatch.setattr(os_shadow, "state_dir", lambda: tmp_path)
     where = tmp_path / home_devices.RETIRED_LEVELS_FILE
     where.write_text(json.dumps({"levels": {"member-kip": "most"}}))
-    assert asyncio.run(home_devices.forget_retired_levels("member-kip")) == 1 and not where.exists()
+    orphan = tmp_path / ".home-levels-k3x9q1"           # a copy the old writer left when it died before its rename
+    orphan.write_text(json.dumps({"levels": {"member-kip": "most", "member-kop": "lights"}}))
+    keep = tmp_path / "people.json"
+    keep.write_text("{}")
+    assert asyncio.run(home_devices.forget_retired_levels("member-kip")) == 2
+    assert not where.exists() and not orphan.exists() and keep.exists()     # only the levels and its copies
     assert asyncio.run(home_devices.forget_retired_levels("member-kip")) == 0                       # nothing there: nothing done
     assert asyncio.run(home_devices.forget_retired_levels("")) == 0
     src = (SVC / "memory_service.py").read_text("utf-8")
