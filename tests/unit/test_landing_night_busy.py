@@ -125,6 +125,46 @@ def test_voice_paused_while_the_nightly_regression_owns_the_artifact_slot(rig, h
     assert busy(rig, "voice", hhmm) == PAUSE
 
 
+# ---- the pause follows the night FLOW, not the clock (2026-12-01: the replay is a stage inside the unit) ---------------
+# Negative controls run while writing these (each failed, then the code was restored): the `active zoe-night-window.service`
+# check removed (the active-at-05:20 and the replay-stage tests fail); the finished-tonight release removed from the
+# 04:00-04:55 slot (the released-at-04:20 test fails).
+
+@pytest.mark.parametrize("kind", ["voice", "deploy", "test"])
+def test_a_lander_or_deploy_is_paused_while_the_unit_runs_to_its_last_stage_at_0520(rig, kind):
+    assert busy(rig, kind, "05:20", FAKE_ACTIVE="zoe-night-window.service") == PAUSE
+
+
+@pytest.mark.parametrize("kind", ["voice", "deploy"])
+def test_unit_inactive_after_a_finished_flow_releases_at_once_not_at_a_clock_time(rig, kind):
+    kw = dict(FAKE_NW_EXIT_TS=f"Thu {DAY} 04:10:00 UTC", FAKE_NW_STATUS="0")
+    assert busy(rig, kind, "04:20", **kw) == RUN
+    assert busy(rig, kind, "04:20", FAKE_ACTIVE="zoe-night-window.service", **kw) == PAUSE
+
+
+def test_the_slot_is_still_held_when_the_unit_did_not_finish_tonight(rig):
+    # the old regression-service path: no flow ran the replay, so the clock keeps the slot
+    assert busy(rig, "voice", "04:20") == PAUSE
+    assert busy(rig, "voice", "04:20", FAKE_NW_EXIT_TS=f"Thu {DAY} 03:00:00 UTC", FAKE_NW_STATUS="1") == PAUSE
+    assert busy(rig, "voice", "04:20", FAKE_NW_EXIT_TS="Wed 2026-10-28 04:10:00 UTC", FAKE_NW_STATUS="0") == PAUSE
+
+
+@pytest.mark.parametrize("kind", ["voice", "deploy"])
+def test_a_lander_asking_during_the_replay_stage_is_refused(rig, kind):
+    # the replay stage runs INSIDE the unit: only the unit-active check stands between it and a lander (the deploy kind
+    # has no regression-service check at all), and the stage's own service is active beside it
+    assert busy(rig, kind, "04:20", FAKE_ACTIVE="zoe-night-window.service") == PAUSE
+    assert busy(rig, kind, "04:20", FAKE_ACTIVE="zoe-night-window.service zoe-voice-regression.service") == PAUSE
+
+
+def test_night_skip_lifts_nothing_of_the_flow_pauses(rig):
+    night_skip(rig, NIGHT)
+    for kind in ("voice", "deploy"):
+        assert busy(rig, kind, "05:20", day=NIGHT, FAKE_ACTIVE="zoe-night-window.service") == PAUSE
+    assert busy(rig, "voice", "04:20", day=NIGHT, FAKE_ACTIVE="zoe-voice-regression.service") == PAUSE
+    assert busy(rig, "voice", "04:20", day=NIGHT) == PAUSE            # no finished unit: the slot, as before
+
+
 def test_voice_resumes_after_0455(rig):
     assert busy(rig, "voice", "04:56") == RUN
 

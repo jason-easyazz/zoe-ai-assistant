@@ -4,8 +4,9 @@
 # The window is ONE orchestrator since 2026-11-09: it starts 02:00 (+<=2 min jitter; 02:30 until the router-train stage, 2026-12-01), runs the backup and the memory export, sleeps Zoe ~02:20,
 # re-passes the pendant audio, runs the 12B jobs, trains the router on the GPU if time allows, and is over by 03:55. (Measured 10-12..10-18, before the fold: started 02:50 and FINISHED 02:52-03:10.)
 #   voice : a voice landing holds the brain-window lock up to ~45 min, and the window REFUSES (a lost night) if it is
-#           held when it sleeps Zoe -> no voice landing STARTS from 01:55 until tonight's window has finished; and 04:00-04:55
-#           the nightly voice-regression (a stage of the night flow since 2026-12-01, usually ~04:00-04:30; the active-unit check below covers it whenever the flow runs later) owns the single voice-gate artifact slot.
+#           held when it sleeps Zoe -> no voice landing STARTS from 01:55 until tonight's window has finished; the unit-active check pauses the WHOLE flow (start to last stage,
+#           the replay is a stage inside it since 2026-12-01) and releases the moment the unit goes inactive; the fixed 04:00-04:55 slot (the replay owns the single voice-gate
+#           artifact) is held only on a night the unit did not finish.
 #   deploy: a deploy restarts zoe-data, which collides with the backup/export it runs first and the window's stops -> pause 01:55 until it has finished.
 #   test  : RAM -> pause while the night window or the backup is running.
 # `night_busy.sh deadline` prints the epoch second a voice lander must be GONE by (see below).
@@ -26,7 +27,7 @@ active(){ s=$(systemctl --user is-active "$1" 2>/dev/null); [ "$s" = active ] ||
 # then run through 01:55-03:30, so the night costs its 12B jobs and backup. Deliberately NO `always` token: a standing skip
 # would silently lose every 12B night.
 # It never lifts: an ACTIVE zoe-night-window.service, an active zoe-voice-regression.service, the backup pause for `test`,
-# the daytime voice gate (voice-day-ok), the lander's household-quiet gate, or the 04:00-04:55 slot held for the nightly replay.
+# the daytime voice gate (voice-day-ok), the lander's household-quiet gate, or the 04:00-04:55 slot held for the nightly replay when the night unit did not run it.
 skip_night(){
   local f; f=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$LANDING_HOME/night-skip" 2>/dev/null)
   [[ $f =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] && [ "$f" = "$today" ] || return 1
@@ -65,7 +66,10 @@ case "$kind" in
       # never ran tonight (box was busy/refused?) - stay paused until 03:30 at the latest, then let work resume
       [ "$hm" -lt 0330 ] && exit 0 || exit 1
     fi
-    [ "$hm" -ge 0400 ] && [ "$hm" -le 0455 ] && exit 0
+    # The 04:00-04:55 replay slot is held ONLY when the night unit did not run tonight's replay (it is a stage INSIDE the unit now, and the unit-active check above
+    # already pauses for the whole flow, start to last stage, then releases the moment the unit goes inactive). A unit that finished tonight (exit 0, after 01:55) ran
+    # it, so the clock holds nothing; a night that never ran, was skipped or failed keeps the old slot for the old regression-service path.
+    if [ "$hm" -ge 0400 ] && [ "$hm" -le 0455 ]; then finished_tonight && exit 1; exit 0; fi
     exit 1 ;;
   deploy)
     if [ "$hm" -ge 0155 ] && [ "$hm" -lt 0400 ]; then

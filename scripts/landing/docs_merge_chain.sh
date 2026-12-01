@@ -15,6 +15,8 @@ for PR in "$@"; do
   landing_is_held "$PR" && { log "#$PR is on HOLD (hold list) - skipping"; continue; }
   log "=== #$PR"; updated=0; holds=0; vheld=""
   for i in $(seq 1 "$PASSES"); do
+    # NOTE: this fixed 03:50-04:55 pause is a conservative FALLBACK, not the night rule (the night is one flow run by zoe-night-window.service;
+    # night_busy.sh deploy below pauses for it). What actually protects the flow from a deploy is deploy.yml's wait on the unit, bounded at 250 min.
     h=$(date -d "@$(landing_now)" +%H%M); if [ "$h" -ge 0350 ] && [ "$h" -le 0455 ]; then log "nightly voice gate window - chain paused (no update/arm until 04:55)"; sleep 300; continue; fi
     stale=$(landing_window_open); wrc=$?
     [ "$wrc" = 0 ] && { log "#$PR night window open (WINDOW_OPEN) - chain paused, no update/arm until it closes"; sleep 120; continue; }

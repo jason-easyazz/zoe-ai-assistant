@@ -22,7 +22,7 @@ sys.path.insert(0, str(REPO / "scripts" / "night"))
 sys.path.insert(0, str(REPO / "scripts" / "maintenance"))
 
 import night_window as nw  # noqa: E402
-from test_night_window import _private_locks, at, make, wake_order  # noqa: E402,F401 - the window's own doubles and autouse lock fixture
+from test_night_window import FakeHost, _private_locks, at, make, wake_order  # noqa: E402,F401 - the window's own doubles and autouse lock fixture
 
 _spec = importlib.util.spec_from_file_location("router_selftrain_for_stage_test", REPO / "scripts" / "maintenance" / "router_selftrain.py")
 rs = importlib.util.module_from_spec(_spec)
@@ -77,11 +77,18 @@ def test_the_stage_runs_after_the_last_12b_job_inside_the_sleep_and_before_the_r
 
 
 def test_the_stage_stops_and_starts_no_service_itself(tmp_path):
+    """From the 12B's unload (the stage path's first act: just BEFORE the stage) through the stage and up to the brain start (just AFTER it), nothing
+    stops, starts or restarts speech, router, zoe-data or the brain: those belong to the window's own sleep and restore."""
     w, host, _, seen = run_night(tmp_path)
     assert w.run() == nw.EXIT_OK
-    between = host.joined()[seen["--night-train"]["cmds_before"]:host.idx(f"--user start {nw.BRAIN}")]
+    cmds = host.joined()
+    first = max(i for i, c in enumerate(cmds[:seen["--night-train"]["cmds_before"]]) if "--user stop zoe-night-12b" in c)       # the unload that opens the stage path
+    last = host.idx(f"--user start {nw.BRAIN}")
+    assert first < seen["--night-train"]["cmds_before"] < last
+    between = cmds[first:last]
     units = (nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA)
     assert not [c for c in between if any(f"--user {verb} {u}" in c for verb in ("stop", "start", "restart") for u in units)], between
+    assert not [c for c in between if "--user disable" in c or "--user mask" in c], between
 
 
 def test_the_stage_is_budgeted_by_what_is_left_before_the_restore_reserve(tmp_path):
@@ -206,3 +213,39 @@ def test_the_router_stage_adds_no_timer_and_no_second_window():
     assert "zoe-night-window.timer" in timers and not [t for t in timers if "router" in t]
     assert not list((REPO / "scripts/setup/systemd").glob("zoe-router-selftrain*"))
     assert re.findall(r"^OnCalendar=(.*)$", (REPO / "scripts/night/systemd/zoe-night-window.timer").read_text(), re.M) == ["*-*-* 02:00:00", "*-*-* 03:05:00", "*-*-* 03:15:00"]
+
+
+# ── the restore after the router stage: compaction, the brain's retry, health, then speech - literal orders ──────────
+
+class BrainSecondTryHost(FakeHost):
+    """The brain answers /health only after a RESTART (its first start after the GPU stage fails, as a fragmented NvMap does)."""
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if argv[:3] == ["systemctl", "--user", "start"] and argv[-1] == nw.BRAIN:
+            self.unhealthy.add(nw.BRAIN)
+        if argv[:3] == ["systemctl", "--user", "restart"] and argv[-1] == nw.BRAIN:
+            self.unhealthy.discard(nw.BRAIN)
+        return super().run(argv, timeout, mutating, env)
+
+
+def restore_trace(host, after_idx):
+    """The restore's own events after the stage, as short literal tokens: compaction, unit verbs, and the /health probes."""
+    out = []
+    for c in host.joined()[after_idx:]:
+        if "compact_memory" in c:
+            out.append("compact")
+        elif m := re.search(r"--user (start|restart|reset-failed) (llama-server|kokoro-tts|functiongemma-router|zoe-data)\.service", c):
+            out.append(f"{m.group(1)} {m.group(2).replace('.service', '')}")
+        elif c.startswith("curl") and "/health" in c and re.search(r":(11434|10201|11436|8000)/health", c):
+            out.append("health " + re.search(r":(\d+)/health", c).group(1))
+    return [t for i, t in enumerate(out) if not (i and t == out[i - 1] and t.startswith("health"))]
+
+
+def test_the_restore_after_the_router_stage_compacts_retries_the_brain_checks_health_then_speech(tmp_path):
+    w, host, _, seen = run_night(tmp_path, host_cls=BrainSecondTryHost)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    trace = restore_trace(host, seen["--night-train"]["cmds_before"])
+    # literal, collapsed (health polls repeat while a unit loads): the brain compacts, starts, FAILS its health, is reset, compacted again and restarted until its
+    # health answers - and only THEN speech, the router (compacted before its try) and zoe-data, each with its own health check
+    assert trace[:14] == ["compact", "start llama-server", "health 11434", "reset-failed llama-server", "compact", "restart llama-server", "health 11434",
+                          "start kokoro-tts", "health 10201", "compact", "start functiongemma-router", "health 11436", "start zoe-data", "health 8000"], trace
+    assert w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.BRAIN]["attempts"] == 2

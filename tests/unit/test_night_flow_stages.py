@@ -249,3 +249,21 @@ def test_the_telegram_watchdog_stands_down_while_the_window_marker_exists():
 def test_the_health_check_already_skips_the_spine_while_the_marker_exists():
     src = (REPO / "scripts/maintenance/zoe_health.py").read_text()
     assert "NIGHT_MARKER" in src and "night_open" in src and "night window open: spine probes skipped" in src
+
+
+# ── a failing AWAKE stage degrades the night, never reddens it ──────────────────────────────────────────────────────
+
+def test_a_failing_awake_stage_marks_the_night_degraded_not_failed(tmp_path):
+    w, host, _ = run_flow(tmp_path, job_rc={"-c": 1})            # every unit stage's wrapper exits 1
+    rc = w.run()
+    assert rc == nw.EXIT_OK, (rc, w.outcome)
+    after = [j for j in w.jobs if j["backend"] == "after"]
+    assert any(str(j["status"]).startswith("failed") for j in after), "the failure is still recorded per stage"
+    assert w.outcome.startswith("degraded:") and "voice_regression@after" in w.outcome, w.outcome
+    assert wake_order(host) == list(nw.RESTORE_ORDER)
+
+
+def test_a_failed_restore_still_reddens_the_unit_and_runs_no_awake_stage(tmp_path):
+    w, host, cfg = run_flow(tmp_path, unhealthy=(nw.BRAIN,))
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert not any("night-flow-stage" in c for c in host.joined())
