@@ -106,6 +106,24 @@ automation's target crosses as `<domain>.any`.
 | a guest member, the bare shared panel, a voice nobody recognised | `guest` | what the one rule allows on a device set `everyone` |
 | an id that is not on the roster | nobody | nothing |
 
+**Who the caller is, decided once** (`home_opening.decide`; the kernel ask and its kernel-down fallback, the adults-only
+check and the settings writes all call it; `secure` = the command could open the house):
+
+| This turn | Asked as | Openings (lock, cover, valve, alarm) | Non-secure adults-only (heating) |
+|---|---|---|---|
+| Adult voice-verified this turn (any session or none) | that adult | yes | yes |
+| Fresh adult PIN + touch (their signed-in record) | that adult | yes | yes |
+| Fresh adult PIN + voice identified as nobody | that adult (the panel for an opening) | no | yes |
+| Voice identified this turn as a named guest (whatever is open) | the panel (guest level) | no | no |
+| Voice identified this turn as a child / another non-adult member | that speaker (their level) | no | no (unless the device is set for them) |
+| Voice-only session (no PIN) + voice not verified as that adult | the panel (guest level) | no | no |
+| Touch / typed with no voice inside an adult's voice session | that adult (as on main) | yes | yes |
+
+The voice inputs come from one per-turn note (`home_opening.note_voice_turn`, set by `routers/voice_tts`) that only the
+HOME door reads; every other door (music included, it is live) sees exactly main's shared actor. Kernel down: an opening is
+refused for everyone (`unavailable`); the rest follows the table above. Pinned cell by cell by
+`tests/test_home_temperature.py::test_the_table`.
+
 **What a device IS and WHO may use it is an admin's to set** (table `home_devices`, alembic 0085; one row per entity id):
 
 | Fact | Values | With nothing set |

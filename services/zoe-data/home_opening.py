@@ -39,6 +39,7 @@ agree before anything is sent.
 from __future__ import annotations
 
 import contextvars
+from dataclasses import dataclass
 import logging
 import re
 from typing import Any, Mapping, Optional
@@ -105,28 +106,6 @@ _TURN: contextvars.ContextVar[Optional[Mapping[str, Any]]] = contextvars.Context
 class Refused(Exception):
     """This command needs an adult and its caller is not one (``refused``). FINAL: nothing was sent. Raised by the one sender
     (``home_control.send``); each entry point answers it in its own way, with ``REFUSAL``."""
-
-
-#: WHO SPOKE this voice turn, as the voice path established it: ``("verified", member id)`` when the speaker gate verified
-#: that member's voice ON THIS TURN; anything else (a named guest, an unverified or unknown voice, no verdict at all) is
-#: ``None``. A panel's voice session is the ADULT level for a voice turn only when this turn's speaker IS that session's
-#: member (``full_adult``): nobody else at the panel inherits it (the owner's rules: kids, guests and unknown voices are
-#: one restricted level; nothing unrecognised opens the house).
-_SPEAKER: contextvars.ContextVar[Optional[tuple]] = contextvars.ContextVar("zoe_home_opening_speaker", default=None)
-_VOICE_PATHS = ("/api/voice",)
-
-
-def note_speaker(member: Optional[str]) -> None:
-    """The voice path: this turn's speaker was VERIFIED as ``member`` (None: nobody was: a guest, an unknown voice)."""
-    _SPEAKER.set(("verified", str(member)) if member else None)
-
-
-def _voice_turn(request: Any) -> bool:
-    """Is this the request of a VOICE turn (a spoken command), where who spoke decides, not who holds the panel?"""
-    try:
-        return str(request.url.path).startswith(_VOICE_PATHS)
-    except Exception:  # noqa: BLE001 - no request: not a voice turn
-        return False
 
 
 def note_turn(user: Optional[Mapping[str, Any]], request: Any = None) -> None:
@@ -221,20 +200,88 @@ async def _adult(user_id: Any) -> bool:
         return False
 
 
-async def full_adult(user: Any = "turn", request: Any = None, turn: Optional[dict] = None) -> Optional[str]:
-    """The id of the ADULT this caller is (the household's FULL level): an adult member, or the adult whose verified voice
-    session is open on the panel the caller is. None for everyone else (a child, a guest, the bare panel, nobody). Never raises.
-    ``user``: the caller's record, or (default) the caller of this turn. With a ``request`` the panel is whatever
-    ``panel_principal.panel_of`` proves it to be (kept on ``turn``, so a turn resolves it once); without one, the record's own
-    ``panel_id``."""
+#: THIS VOICE TURN, as the voice path established it, for the HOME DOOR ALONE (set once per turn by ``routers/voice_tts``;
+#: no other door reads it, and the shared actor ``kernel_door._ACTOR`` stays exactly what main sets): the fresh PIN sign-in
+#: on this panel (its member, or None), the speaker VERIFIED this turn (a member id, or None), and whether the voice was a
+#: NAMED GUEST. ``decide`` turns it into who the home door asks as and whether the caller is FULL.
+@dataclass(frozen=True)
+class VoiceTurn:
+    pin_member: Optional[str] = None
+    speaker: Optional[str] = None
+    named_guest: bool = False
+
+
+_VOICE: contextvars.ContextVar[Optional[VoiceTurn]] = contextvars.ContextVar("zoe_home_opening_voice", default=None)
+_VOICE_PATHS = ("/api/voice",)
+
+
+def note_voice_turn(pin_member: Optional[str], speaker: Optional[str], named_guest: bool) -> None:
+    """The voice path, once per turn: the fresh PIN member, the speaker verified THIS turn, and a named guest's match."""
+    _VOICE.set(VoiceTurn(str(pin_member) if pin_member else None, str(speaker) if speaker else None, bool(named_guest)))
+
+
+def voice_turn_noted(request: Any = "turn") -> bool:
+    """Is this turn a VOICE turn (the voice path noted it, or the request is a voice lane's)? ``request="turn"``: this turn's."""
+    if _VOICE.get() is not None:
+        return True
+    if request == "turn" or request is None:
+        request = (_TURN.get() or {}).get("request")
+    return _voice_turn(request)
+
+
+def _voice_turn(request: Any) -> bool:
+    """Is this the request of a VOICE turn (a spoken command), where who spoke decides, not who holds the panel?"""
+    try:
+        return str(request.url.path).startswith(_VOICE_PATHS)
+    except Exception:  # noqa: BLE001 - no request: not a voice turn
+        return False
+
+
+@dataclass(frozen=True)
+class Level:
+    """``asker``: the member the home door asks the kernel as (None: the shared panel). ``full``: the adult whose FULL level
+    this caller has for the command class asked about (None: not full)."""
+    asker: Optional[str]
+    full: Optional[str]
+
+
+async def decide(user: Any = "turn", request: Any = None, turn: Optional[dict] = None, *, secure: bool) -> Level:
+    """THE ONE RULE for who a home-control caller is, for a command of one class: ``secure`` = it could OPEN the house or
+    reach something unseen (a lock, a cover, a valve, an alarm panel; ``action_doors.home_secure`` / the adults-only check's
+    own class). Used by the kernel ask (``action_doors.before_home``), the kernel-down fallback, the adults-only check
+    (``refused``) and the settings writes (``routers/rooms.acting_adult``). Never raises.
+
+        this turn                                                         asker            full
+        voice verified as an ADULT (any session or none)                  that adult       that adult, openings included
+        voice verified as a child / another non-adult member              that member      no
+        voice of a NAMED GUEST (whatever session or PIN is open)          the panel        no
+        voice identified as NOBODY + a fresh ADULT PIN on this panel      the PIN adult    that adult for NON-secure only
+                                                                          (panel if secure)
+        voice identified as nobody, no PIN (a voice session or none)      the panel        no
+        touch / typed: a signed-in adult (a fresh PIN's own session)      that adult       that adult, openings included
+        touch / typed on the panel inside an adult's voice session        that adult       that adult (as on main)
+        anyone else                                                       their record     no
+    """
     if user == "turn":
         turn = _TURN.get()
         user, request = (turn or {}).get("user"), (turn or {}).get("request")
     u = user or {}
+    voice = _VOICE.get()
+    if voice is None and _voice_turn(request):
+        voice = VoiceTurn()                    # a voice lane that noted nobody: nobody identified, no PIN known
+    if voice is not None:
+        if voice.named_guest:
+            return Level(None, None)
+        if voice.speaker:
+            adult = await _adult(voice.speaker)
+            return Level(voice.speaker, voice.speaker if adult else None)
+        if voice.pin_member and await _adult(voice.pin_member):
+            return Level(None, None) if secure else Level(voice.pin_member, voice.pin_member)
+        return Level(None, None)
     if u.get("unauthenticated_override"):      # a header-less caller promoted by a legacy setting is nobody, whatever its id
         u = {"user_id": "guest", "role": "guest", "panel_id": u.get("panel_id")}
     elif await _adult(u.get("user_id")):
-        return str(u.get("user_id"))
+        return Level(str(u.get("user_id")), str(u.get("user_id")))
     try:
         import panel_principal
         import voice_session
@@ -247,20 +294,21 @@ async def full_adult(user: Any = "turn", request: Any = None, turn: Optional[dic
                 turn["panel"] = panel
         else:
             panel = str(u.get("panel_id") or "").strip()
-        if not panel:
-            return None
-        member = voice_session.active_member(panel)
-        if not await _adult(member):
-            return None
-        if _voice_turn(request) and _SPEAKER.get() != ("verified", str(member)):
-            return None          # a voice turn: only the session's adult, verified THIS turn, has the session's level
-        return str(member)
+        member = voice_session.active_member(panel) if panel else None
+        if member and await _adult(member):
+            return Level(str(member), str(member))
     except Exception:  # noqa: BLE001 - no session to read is no session
-        return None
+        pass
+    return Level(None, None)
+
+
+async def full_adult(user: Any = "turn", request: Any = None, turn: Optional[dict] = None) -> Optional[str]:
+    """The adult this caller is FULL as, for anything that could open the house (``decide(secure=True)``). Never raises."""
+    return (await decide(user, request, turn, secure=True)).full
 
 
 async def may_open(user: Optional[Mapping[str, Any]], request: Any = None, turn: Optional[dict] = None) -> bool:
-    """Is this caller an adult member, or a panel whose open verified voice session belongs to one? Never raises."""
+    """Is this caller FULL for something that opens the house (``decide``)? Never raises."""
     return await full_adult(user, request, turn) is not None
 
 

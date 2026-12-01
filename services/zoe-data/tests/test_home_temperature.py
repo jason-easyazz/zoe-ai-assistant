@@ -708,14 +708,15 @@ def panel(house, monkeypatch):
     return house
 
 
-def _turn(actor, *, user, request, speaker, send=None, said=None):
+def _turn(actor, *, user, request, speaker, send=None, said=None, pin=None, guest=False):
     """One turn as the voice path (or the panel route) leaves it: the actor the doors ask as, the turn's caller record and
     request, and the speaker this turn VERIFIED (None: nobody). Then either a command straight to the one sender (``send``:
     (entity, service)) or a spoken sentence. Returns "sent", the refusal reason, or the reply."""
     async def turn():
         kernel_door.note_actor(actor)
         home_opening.note_turn(user, request)
-        home_opening.note_speaker(speaker)
+        if request is VOICE:                                 # what the voice path notes, once per turn, for the home door
+            home_opening.note_voice_turn(pin, speaker, guest)
         if send:
             try:
                 await home_control.send("http://127.0.0.1:9", home_control.DEVICE, {"entity_id": send[0], "action": send[1]})
@@ -744,7 +745,8 @@ def test_during_an_adults_voice_session_a_guest_or_an_unknown_voice_gets_the_gue
     Control run: ``session_inherited`` (``full_adult`` ignoring who spoke this turn) -> the lock is sent:
     ``assert 'sent' == 'refused:adults_only_check'``."""
     for target in ((LOCK, "unlock"), (GARAGE, "open_cover")):
-        assert _turn("guest", user=PANEL_USER, request=VOICE, speaker=None, send=target) == "refused:adults_only_check", target
+        assert _turn("guest", user=PANEL_USER, request=VOICE, speaker=None, guest=who == "named_guest",
+                     send=target) == "refused:adults_only_check", target
     assert panel["wire"].posts == []
     assert _turn("guest", user=PANEL_USER, request=VOICE, speaker=None, said="set the den air con to 21") == REFUSED
     assert panel["wire"].posts == [] and panel["persons"][-1] == ("heating.set.adults", "panel")
@@ -779,9 +781,10 @@ def test_a_pin_session_touch_is_the_adult_and_an_unverified_voice_never_opens(pa
     adult = {"user_id": ADULT, "role": "member", "panel_id": PANEL}
     assert _turn(ADULT, user=adult, request=TOUCH, speaker=None, send=(LOCK, "unlock")) == "sent"
     monkeypatch.setattr(voice_session, "active_member", lambda p: None)        # an unverified voice closes the voice session
-    assert _turn(ADULT, user=PANEL_USER, request=VOICE, speaker=None, send=(LOCK, "unlock")) == "refused:adults_only_check"
-    assert _turn(ADULT, user=PANEL_USER, request=VOICE, speaker=None, send=(GARAGE, "open_cover")) == "refused:adults_only_check"
-    assert _turn(ADULT, user=PANEL_USER, request=VOICE, speaker=None, said="set the den air con to 21").startswith("Set ")
+    assert _turn(ADULT, user=PANEL_USER, request=VOICE, speaker=None, pin=ADULT, send=(LOCK, "unlock")) == "refused:adults_only_check"
+    assert _turn(ADULT, user=PANEL_USER, request=VOICE, speaker=None, pin=ADULT, send=(GARAGE, "open_cover")) == "refused:adults_only_check"
+    assert _turn(ADULT, user=PANEL_USER, request=VOICE, speaker=None, pin=ADULT,
+                 said="set the den air con to 21").startswith("Set ")
     assert panel["persons"][-1] == ("heating.set.adults", ADULT)
 
 
@@ -791,7 +794,8 @@ def test_a_guest_cannot_change_who_may_use_a_device_during_the_session(panel):
     from routers import rooms
 
     async def acting(user, request, speaker):
-        home_opening.note_speaker(speaker)
+        if request is VOICE:
+            home_opening.note_voice_turn(None, speaker, False)
         return await rooms.acting_adult(request, user)
 
     assert asyncio.run(acting({"user_id": VISITOR, "role": "guest"}, TOUCH, None)) is None
@@ -820,8 +824,8 @@ def test_one_unit_and_a_named_room_is_checked_against_the_room_table(monkeypatch
 
 @pytest.mark.parametrize("who, actor, speaker, asked_as", [
     ("named_guest", "guest", None, "panel"),     # (a) a named guest recognised this turn: the panel, the guest level
-    ("child", KID, KID, KID),                    # (b) a recognised child, verified this turn: the child, household level
-    ("member_below_adult", VISITOR, VISITOR, VISITOR),     # (c) another member below adult (no adult role): their own level
+    ("child", "guest", KID, KID),                # (b) a recognised child, verified this turn: the child, household level
+    ("member_below_adult", "guest", VISITOR, VISITOR),     # (c) another member below adult (no adult role): their own level
 ])
 def test_during_a_fresh_adult_pin_a_speaker_identified_as_someone_else_keeps_their_own_level(panel, monkeypatch, who, actor,
                                                                                                speaker, asked_as):
@@ -834,10 +838,91 @@ def test_during_a_fresh_adult_pin_a_speaker_identified_as_someone_else_keeps_the
 
     monkeypatch.setattr(voice_session, "active_member", lambda p: None)          # a PIN sign-in, not a voice session
     for target in ((LOCK, "unlock"), (GARAGE, "open_cover")):
-        assert _turn(actor, user=PANEL_USER, request=VOICE, speaker=speaker, send=target) == "refused:adults_only_check"
-    assert _turn(actor, user=PANEL_USER, request=VOICE, speaker=speaker, said="set the den air con to 21") == REFUSED
+        assert _turn(actor, user=PANEL_USER, request=VOICE, speaker=speaker, pin=ADULT, guest=who == "named_guest",
+                     send=target) == "refused:adults_only_check"
+    assert _turn(actor, user=PANEL_USER, request=VOICE, speaker=speaker, pin=ADULT, guest=who == "named_guest",
+                 said="set the den air con to 21") == REFUSED
     assert panel["persons"][-1] == ("heating.set.adults", asked_as)
-    assert _turn(actor, user=PANEL_USER, request=VOICE, speaker=speaker, send=(HALL, "turn_on")) == "sent"
+    assert _turn(actor, user=PANEL_USER, request=VOICE, speaker=speaker, pin=ADULT, guest=who == "named_guest",
+                 send=(HALL, "turn_on")) == "sent"
     assert panel["persons"][-1] == ("light.on.everyone", asked_as)
     assert panel["wire"].posts == [{"entity_id": HALL, "action": "turn_on"}]
     assert ADULT not in {p for _, p in panel["persons"]}
+
+
+# ── 8. THE TABLE (the PR text's): every row x {real kernel, kernel down} x {everyone light, adults-only heater, lock, cover} ──
+#: row -> (shared actor main's voice path leaves, caller record, request, PIN member, verified speaker, named guest,
+#:         adult whose voice session is open)
+ROWS = {
+    "adult_verified_no_session": (ADULT, PANEL_USER, "voice", None, ADULT, False, None),
+    "pin_touch":                 (ADULT, {"user_id": ADULT, "role": "member", "panel_id": PANEL}, "touch", ADULT, None, False, None),
+    "pin_voice_nobody":          (ADULT, PANEL_USER, "voice", ADULT, None, False, None),
+    "named_guest":               ("guest", PANEL_USER, "voice", ADULT, None, True, ADULT),
+    "child_verified":            ("guest", PANEL_USER, "voice", ADULT, KID, False, None),
+    "session_voice_unverified":  ("guest", PANEL_USER, "voice", None, None, False, ADULT),
+    "touch_in_voice_session":    ("guest", PANEL_USER, "touch", None, None, False, ADULT),
+}
+S, AC, AO = "sent", "refused:adults_only_check", "refused:adults_only"
+UN = "refused:unavailable"
+#: row -> mode -> {device: (outcome, recorded asker: a member id, "panel", or "-" when the kernel was never asked)}
+TABLE = {
+    "adult_verified_no_session": {
+        "kernel": {"light": (S, ADULT), "heating": (S, ADULT), "lock": (S, ADULT), "cover": (S, ADULT)},
+        "down":   {"light": (S, ADULT), "heating": (S, ADULT), "lock": (UN, ADULT), "cover": (UN, ADULT)}},
+    "pin_touch": {
+        "kernel": {"light": (S, ADULT), "heating": (S, ADULT), "lock": (S, ADULT), "cover": (S, ADULT)},
+        "down":   {"light": (S, ADULT), "heating": (S, ADULT), "lock": (UN, ADULT), "cover": (UN, ADULT)}},
+    "pin_voice_nobody": {
+        "kernel": {"light": (S, ADULT), "heating": (S, ADULT), "lock": (AC, "-"), "cover": (AC, "-")},
+        "down":   {"light": (S, ADULT), "heating": (S, ADULT), "lock": (AC, "-"), "cover": (AC, "-")}},
+    "named_guest": {
+        "kernel": {"light": (S, "panel"), "heating": (AO, "panel"), "lock": (AC, "-"), "cover": (AC, "-")},
+        "down":   {"light": (S, "panel"), "heating": (AO, "panel"), "lock": (AC, "-"), "cover": (AC, "-")}},
+    "child_verified": {
+        "kernel": {"light": (S, KID), "heating": (AO, KID), "lock": (AC, "-"), "cover": (AC, "-")},
+        "down":   {"light": (S, KID), "heating": (AO, KID), "lock": (AC, "-"), "cover": (AC, "-")}},
+    "session_voice_unverified": {
+        "kernel": {"light": (S, "panel"), "heating": (AO, "panel"), "lock": (AC, "-"), "cover": (AC, "-")},
+        "down":   {"light": (S, "panel"), "heating": (AO, "panel"), "lock": (AC, "-"), "cover": (AC, "-")}},
+    "touch_in_voice_session": {
+        "kernel": {"light": (S, ADULT), "heating": (S, ADULT), "lock": (S, ADULT), "cover": (S, ADULT)},
+        "down":   {"light": (S, ADULT), "heating": (S, ADULT), "lock": (UN, ADULT), "cover": (UN, ADULT)}},
+}
+DEVICES = {"light": (HALL, "turn_on", None), "heating": (DEN, "set_temperature", {"temperature": 21}),
+           "lock": (LOCK, "unlock", None), "cover": (GARAGE, "open_cover", None)}
+
+
+@pytest.mark.parametrize("mode", ["kernel", "down"])
+@pytest.mark.parametrize("row", list(ROWS))
+def test_the_table(panel, monkeypatch, row, mode):
+    """Read against the PR text's table. Every cell: what happened (sent, or refused by whom) and who the kernel was asked as.
+    ONE rule decides every cell (``home_opening.decide``): the kernel ask, the kernel-down fallback and the adults-only check.
+    Controls run: ``pin_ignored`` (``decide`` not reading the PIN member) -> ``pin_voice_nobody`` / ``down`` / heating is
+    refused ``adults_only``; ``verified_needs_session`` (a verified adult FULL only with a voice session open) ->
+    ``adult_verified_no_session`` / ``kernel`` / lock is refused by the adults-only check."""
+    import voice_session
+
+    actor, user, how, pin, speaker, guest, session = ROWS[row]
+    monkeypatch.setattr(voice_session, "active_member", lambda p: session if p == PANEL else None)
+    if mode == "down":
+        stop(panel["proc"])
+    got = {}
+    for device, (eid, service, data) in DEVICES.items():
+        async def turn():
+            kernel_door.note_actor(actor)
+            home_opening.note_turn(user, VOICE if how == "voice" else TOUCH)
+            if how == "voice":
+                home_opening.note_voice_turn(pin, speaker, guest)
+            asked = len(panel["persons"])
+            try:
+                await home_control.send("http://127.0.0.1:9", home_control.DEVICE,
+                                        {"entity_id": eid, "action": service, **({"data": data} if data else {})})
+                out = S
+            except home_opening.Refused:
+                out = AC
+            except kernel_door.Refused as exc:
+                out = "refused:" + exc.reason
+            return out, (panel["persons"][-1][1] if len(panel["persons"]) > asked else "-")
+
+        got[device] = asyncio.run(_request(turn()))
+    assert got == TABLE[row][mode], (row, mode, got)

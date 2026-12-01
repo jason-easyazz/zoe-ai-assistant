@@ -1307,7 +1307,7 @@ async def test_a_voice_turn_asks_as_the_speaker_the_server_identified_not_as_the
                             client=Client())
     assert asks == [(person, panel, began)]
     src = (SVC / "routers" / "voice_tts.py").read_text("utf-8")
-    at = src.index("_kernel_door.rebind_actor(_verified_speaker or _scope_identity_user)")      # a voice verified THIS turn first
+    at = src.index("_kernel_door.rebind_actor(_scope_identity_user)")
     assert src.rindex("_scope_identity_user, _has_scope_identity, effective_user = None, False", 0, at) < at     # after the last word on who it is
     assert at < src.index("_note_voice_speaker(panel_id, _scope_identity_user", at)                                # and before the turn is acted on
 

@@ -4109,26 +4109,24 @@ async def voice_command(
         # A voice the server matched to a NAMED GUEST is that guest, whatever member session the panel holds (a fresh PIN, a
         # binding): never member scope, member data or a member's attribution for their turn (review #2339).
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
-    # Unlocking or opening, and a panel voice session's adult level, need THIS turn's speaker verified as that adult: a named
-    # guest, an unverified or unknown voice never inherits the session (home_opening.note_speaker / full_adult).
+    # The HOME door's own per-turn note (home_opening.decide, read by no other door): the fresh PIN member, the speaker
+    # verified THIS turn and a named guest's match. Who may open the house or use an adults-only device is decided from it.
     import home_opening as _home_opening
 
-    _verified_speaker = (identified_user_id if (_by_claim and _speaker_verified is True and _named_guests.current() is None)
-                         else None)
-    _home_opening.note_speaker(_verified_speaker)
+    _home_opening.note_voice_turn(
+        _recent_real_user,
+        identified_user_id if (_by_claim and _speaker_verified is True and _named_guests.current() is None) else None,
+        _named_guests.current() is not None)
     # Home control: a turn whose member the server verified is a member's turn whatever the caller verdict said (a relayed panel).
     if _scope_identity_user and panel_principal.home_control_verdict() is False:
         panel_principal.record_home_control(True)
-    if _verified_speaker or _scope_identity_user:
+    if _scope_identity_user:
         # The Zoe OS action doors (music, home control): this turn entered as the shared PANEL, and the server has now said
         # who is speaking. From here the doors ask as that member, so a child's home-control level applies to a child at the
         # panel (asked as the panel, a recognised child would have the panel's reach). The turn's erase stamps are kept.
-        # A voice VERIFIED this turn is the actor even while another member's PIN sign-in is fresh (the voice session then
-        # gives that speaker no data scope, but a child is still the child, never the PIN adult and never the bare panel);
-        # only a voice identified as nobody follows the PIN sign-in.
         import kernel_door as _kernel_door
 
-        _kernel_door.rebind_actor(_verified_speaker or _scope_identity_user)
+        _kernel_door.rebind_actor(_scope_identity_user)
 
     logger.info(
         "voice/command panel=%s session=%s user=%s len=%d "

@@ -325,17 +325,23 @@ async def before_home(path: str, body: dict, *, user: Any = "turn", request: Any
     import home_opening
 
     actor, stamps_at = who
-    panel = kernel_door.is_panel(actor)
-    known: list = []                        # the caller's level, worked out at most once and only when it decides something
+    # WHO the kernel is asked as, and whether the caller is FULL, is ONE rule: ``home_opening.decide`` (the same call the
+    # adults-only check and the settings writes make), for this command's class (``secure``: it could open the house).
+    level = await home_opening.decide(user, request, secure=False)
 
     async def full() -> Any:
-        if not known:
-            known.append(await home_opening.full_adult(user, request))
-        return known[0]
+        return level.full
 
-    if panel and await full():              # an adult's verified voice session on this panel: the kernel is asked as that adult
-        actor, panel = await full(), False
     verb, target = await home_command(path, body, full=full)
+    if home_secure(verb):
+        level = await home_opening.decide(user, request, secure=True)
+    if home_opening.voice_turn_noted(request):
+        # a VOICE turn: the speaker the voice path verified (or the PIN it follows) is the home door's asker, read from the
+        # home door's OWN per-turn note; the shared actor (what every other door reads) stays exactly main's
+        actor = level.asker or "guest"
+    elif kernel_door.is_panel(actor) and level.full:       # touch on the panel inside an adult's voice session (as on main)
+        actor = level.full
+    panel = kernel_door.is_panel(actor)
     ids = {"panel": panel, "target": target if isinstance(target, str) and _ID.match(target) else None, "owner": None,
            "household": True, "stamps_at": stamps_at if stamps_at is not None else kernel_door.held_or_now()}
     person = "" if panel else str(actor)
@@ -347,7 +353,7 @@ async def before_home(path: str, body: dict, *, user: Any = "turn", request: Any
     if decision != "allow":                 # the kernel could not be asked
         if home_secure(verb):
             raise HomeRefused("unavailable")
-        if not restricted_may(verb, None if panel else str(actor), target) and not await full():
+        if not restricted_may(verb, None if panel else str(actor), target) and not level.full:
             raise HomeRefused("adults_only")
     return kernel_door.Decision(decision, reason, ask, stamps=stamps, area="home")
 

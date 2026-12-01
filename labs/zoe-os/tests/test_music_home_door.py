@@ -166,9 +166,17 @@ def test_the_temperature_follows_the_devices_setting():
 
 
 def test_nothing_secure_and_nothing_that_opens_is_open_to_anyone_but_an_adult():
-    """What no setting can open. Control run: ``restricted_table_widened``."""
-    for verb in _CHILD_MAY | _GUEST_MAY:
+    """What no setting can open, walked over the REAL table (``home_door.RESTRICTED_MAY``) and every verb any level is
+    allowed, and the test's own expectations must cover every entry of the real table. Control run:
+    ``restricted_table_widened`` (``lock.close`` added to the table) fails the first loop."""
+    for kind_act in home_door.RESTRICTED_MAY:
+        kind, _, act = kind_act.partition(".")
+        assert kind not in home_door.SECURE_KINDS and act != "open" and not home_door.opens(f"{kind_act}.adults"), kind_act
+    allowed = {v for v in home_door.VERBS for lv in ("household", "guest") if home_door.restricted_may(v, target=aimed(v), level=lv)}
+    for verb in allowed:
         assert verb.split(".")[0] not in home_door.SECURE_KINDS and not home_door.opens(verb), verb
+    assert allowed == _CHILD_MAY | _GUEST_MAY
+    assert {".".join(v.split(".")[:2]) for v in allowed} == set(home_door.RESTRICTED_MAY)      # every entry is exercised
     assert home_door.opens("cover.set.adults") and home_door.opens("lock.on.adults") and home_door.opens("unseen.open") and home_door.opens("scene.open")
     assert not home_door.opens("lock.close.adults") and not home_door.opens("light.on.everyone") and not home_door.opens("scene.lights")
     assert not any(home_door.restricted_may(v, target=aimed(v), level=lv) for v in home_door.SET_VERBS for lv in ("household", "guest"))
