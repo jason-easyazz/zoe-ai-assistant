@@ -2191,6 +2191,8 @@
     if(!live||!u||String(u.session_id||'')!==live)return null;
     var role=String(u.role||'').toLowerCase(),uid=String(u.user_id||'').toLowerCase();
     return (!role||role==='guest'||!uid||uid==='guest')?null:u;}
+  // The signed-in member is an ADMIN (a PIN session at this panel); the server checks admin again on every change.
+  function sessionAdmin(){var u=sessionMember();return !!u&&String(u.role||'').toLowerCase()==='admin';}
   // MEMBER-END
   // SESSCHECK-BEGIN - a screen showing a member's data is painted for ONE session. sessLive(s0) is false once the session changed
   // since the request started (s0 = sid() then), so a late answer for member A never paints for member B or a guest; sessionCheck()
@@ -4518,10 +4520,12 @@
     }).catch(function(e){_setErr('setNote','notifications',e,s0);});
   }
   function wireSetPermissions(){
+    // the component is a page global, loaded only with routines on (typeof: safe wherever it was never loaded)
+    var P=typeof ZoePermissions!=='undefined'?ZoePermissions:null;
+    if(!P)return;
     var h=document.getElementById('setPerms');
-    if(!window.ZoePermissions)return;
-    if(!h){window.ZoePermissions.unmount();return;}
-    window.ZoePermissions.mount(h,{
+    if(!h){P.unmount();return;}
+    P.mount(h,{
       fetchJson:function(m,u,b){return m==='GET'?apiGet(u):apiJson(m,u,b);},
       toast:toast,
       confirm:function(o,onYes){
@@ -4553,7 +4557,7 @@
     ];
     // Permissions: who is whose carer, parent or guardian (js/household-permissions.js, loaded only with routines on). Only for an
     // ADMIN signed in at this panel with their PIN; pick-lists and switches, nothing typed. The server checks admin again.
-    if(!guest&&String(u.role||'').toLowerCase()==='admin'&&window.ZoePermissions)secs.push({t:'Permissions',b:'<div id="setPerms"></div>'});
+    if(sessionAdmin()&&typeof ZoePermissions!=='undefined')secs.push({t:'Permissions',b:'<div id="setPerms"></div>'});
     host.innerHTML=secs.map(function(sec,i){return '<div class="setsec"><div class="sh">'+esc(sec.t)+'<span class="caret">›</span></div><div class="sbody"><div class="inner">'+sec.b+'</div></div></div>';}).join('');
 
     wirePanelSettings();

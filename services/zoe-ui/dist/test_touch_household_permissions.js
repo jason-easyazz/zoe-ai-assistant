@@ -144,9 +144,11 @@ const ok = (c, m) => { assert.ok(c, m); passed += 1; };
   ok(/FEATURES\.permissions = true/.test(desk) && /feature: 'permissions'/.test(desk), 'desktop shows it only when the route answers');
   ok(/'\/js\/household-permissions\.js\?v=\d+'\]\.forEach/.test(homeHtml) && !/<script src="\/js\/household-permissions/.test(homeHtml),
     'the panel loads it only with routines on');
-  ok(/String\(u\.role\|\|''\)\.toLowerCase\(\)==='admin'&&window\.ZoePermissions\)secs\.push\(\{t:'Permissions'/.test(homeHtml),
+  ok(/if\(sessionAdmin\(\)&&typeof ZoePermissions!=='undefined'\)secs\.push\(\{t:'Permissions'/.test(homeHtml)
+    && /function sessionAdmin\(\)\{var u=sessionMember\(\);return !!u&&String\(u\.role\|\|''\)\.toLowerCase\(\)==='admin';\}/.test(homeHtml),
     'the panel shows it only to a signed-in admin');
-  ok((homeHtml.match(/ZoePermissions\.unmount\(\)/g) || []).length >= 3, 'unmounted on navigation, clearPrivate and a non-admin Settings');
+  ok((homeHtml.match(/window\.ZoePermissions\)window\.ZoePermissions\.unmount\(\)/g) || []).length >= 2
+    && /if\(!h\)\{P\.unmount\(\);return;\}/.test(homeHtml), 'unmounted on navigation, clearPrivate and a non-admin Settings');
   const code = src.replace(/\/\*[\s\S]*?\*\//g, '');
   ok(!/touch\/|settings\.html|href|location/.test(code), 'no link anywhere in the component');
   console.log(`household permissions: ${passed} checks passed`);

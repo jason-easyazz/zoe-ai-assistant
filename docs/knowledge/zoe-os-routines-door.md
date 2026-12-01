@@ -50,8 +50,12 @@ erased on purpose and cannot be recovered. Its entry points and the conversation
   subject) and refuse a CHILD changing or removing what someone else set up for them IN THE STORE (`adults_only`), so that rule
   holds with the door off too. A step's text, a new name: the forgotten-words shield. Delete and remove are hard deletes.
 * A PAUSE is `routine_days` rows closed with `close_reason='paused'` (no lines copied into a day not yet made): a closed day is
-  settled, nothing on it is ticked, and `missed` is logged only for open days, so a paused day never reads as a failure.
-  Resume deletes the empty paused days from today and reopens one that held lines. Who: anyone RECOGNISED as a household member
+  settled, nothing on it is ticked, and `missed` is logged only for open days, so a paused day never reads as a failure. On a
+  day already copied when the pause comes, every line still to do becomes `paused` (ticked lines are history and stay), so the
+  voice answers "... is paused today." from the lines it already reads, with no new read on main's start path. Resume deletes
+  the empty paused days from today and reopens one that held lines, its `paused` lines to do again; a step removed during the
+  pause does not come back. Which days a routine runs can be changed afterwards (`set_days`; `PATCH /api/routines/{id}`
+  `{"days"}`; the Routines screen's Days button): lines already copied stay as history. Who: anyone RECOGNISED as a household member
   (an adult or a child; by voice, a verified voice), for ANY routine (`_pausable`, the kernel's `routine.pause` row); a guest, a named guest, an unknown role: no. Owner decision 2026-11-30:
   "I think we allowed it for anyone recognised with the future step of permissions in settings"; the follow-up is a per-person pause setting in the permissions record
   ([open-problems.md](open-problems.md), "Routines: who may pause or tick whose routine").

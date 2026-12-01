@@ -446,6 +446,7 @@ def test_what_a_carer_may_see_and_tick_is_the_admins_choice_per_carer(on, carers
     assert _state(on, "tablets") == ("done", ALEX)
     run(rs.set_carer_permissions(ALEX, gid, {"see_medicine": False}))
     assert say("has Sam taken his tablets") is None                              # not told, and never a wrong "no medicine"
+    assert say("has Sam done his tablets") == "I can't see that on Sam's routines today."   # nor by asking for the step
     assert say("has Sam done his walk") == "Not yet: walk is still to do."
     run(rs.set_carer_permissions(ALEX, gid, {"see_routines": False}))
     assert say("is Sam up yet") is None

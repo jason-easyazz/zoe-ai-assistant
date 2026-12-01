@@ -1591,6 +1591,7 @@ def _carer_sees(perms: Optional[dict], kind: str) -> bool:
     return bool(perms and perms.get("see_routines") and (kind != "medicine" or perms.get("see_medicine")))
 
 
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it (it reaches day_copy's gate)
 async def status_for(actor: Optional[str], subject: str) -> list[dict]:
     """Today's status of ``subject``'s routines that ``actor`` may SEE, READ ONLY. The subject's carer sees ALL of them, medicine
     included (owner decision 2026-12-01: "if someone is setup as a carer, they should be able to see all routines ... has dad

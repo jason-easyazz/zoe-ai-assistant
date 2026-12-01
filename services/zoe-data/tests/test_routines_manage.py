@@ -646,3 +646,16 @@ def test_set_days_changes_the_rule_and_leaves_a_day_already_copied_as_it_is(stor
     with pytest.raises(rs.StoreError) as exc:
         run(rs.set_days(RILEY, r["id"], "every_day"))                                 # a child does not change an adult's
     assert exc.value.code == "adults_only"
+
+
+def test_status_for_reads_what_the_speaker_may_see_and_ticks_nothing(store, roles):
+    """The read behind "has dad taken his medication?" (owner 2026-12-01), as the store answers it. An adult who manages a
+    child's routine sees today's status, medicine included; reading never ticks; nobody reads their own status this way.
+    Control run: with ``status_for``'s ``own`` check dropped (a grant only), the adult manager reads nothing."""
+    r = run(rs.create_for(ALEX, RILEY, "Morning", "waking", steps=[("teeth", "check"), ("tablets", "medicine")]))
+    got = run(rs.status_for(ALEX, RILEY))
+    assert [(x["name"], x["medicine_visible"], [(s["text"], s["state"]) for s in x["steps"]]) for x in got] == \
+        [("Morning", True, [("teeth", "pending"), ("tablets", "pending")])]
+    assert store.q("SELECT COUNT(*) FROM routine_day_steps WHERE state != 'pending'")[0][0] == 0
+    assert run(rs.status_for(RILEY, RILEY)) == [] and run(rs.status_for(None, RILEY)) == []
+    assert r["id"]

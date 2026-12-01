@@ -170,8 +170,9 @@ def test_an_admin_sets_a_carer_who_then_ticks_an_ordinary_line_and_not_the_medic
     med = api.db.q("SELECT id FROM routine_day_steps WHERE text = 'tablets'")[0][0]
     assert api.c.post("/api/routines/steps/act", json={"step": med, "action": "done"}).status_code == 404
     gid = g.json()["id"]
-    # the carer's permissions are an admin's choice (owner 2026-12-01); the defaults are the template. Control run: with the
-    # PATCH route not declaring require_admin, the carer's own PATCH below is not 403.
+    # the carer's permissions are an admin's choice (owner 2026-12-01); the defaults are the template. A non-admin's PATCH is
+    # refused by the route (require_admin) AND by the store (_require_admin); the route's declaration is pinned by
+    # test_mutating_routes_declare_auth (control: the declaration dropped fails that scan).
     assert g.json()["permissions"] == {"see_routines": True, "see_medicine": True, "tick_ordinary": True, "tick_medicine": False}
     assert api.c.patch(f"/api/routines/carers/{gid}", json={"permissions": {"tick_medicine": True}}).status_code == 403
     api.caller.update(user={"user_id": ALEX, "role": "admin"}, panel=False)
