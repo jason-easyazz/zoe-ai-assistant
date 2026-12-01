@@ -118,6 +118,22 @@ const ok200 = () => Promise.resolve({ routines: [ROUTINE], people: [ME, KID] });
   ok(t.says.length === 1 && /Now say/.test(t.says[0]), 'then the voice cue');
   ok(!t.made.some((e) => e.tagName === 'INPUT' || e.tagName === 'TEXTAREA'), 'no text input anywhere');
 
+  // 3b. an existing routine's days: the three chips, the current one lit; a pick is a PATCH of the days only (landing review of
+  // f15fc096). Control run: RTN_SRC with the Days button removed fails this.
+  t = boot(ok200);
+  t.ctx.ZoeRoutinesSpace.mount(t.host, t.opts);
+  await flush();
+  t.btn('Days')[0].click();
+  ok(/\bon\b/.test(t.btn('School days')[0].className) && !/\bon\b/.test(t.btn('Weekends')[0].className), 'the current days are lit');
+  const before = t.calls.length;
+  t.btn('School days')[0].click();
+  ok(t.calls.length === before + 1 && t.calls[before][0] === 'GET', 'the same days again changes nothing');
+  await flush();
+  t.btn('Days')[0].click();
+  t.btn('Every day')[0].click();
+  ok(JSON.stringify(t.calls[t.calls.length - 1]) === JSON.stringify(['PATCH', '/api/routines/r-1', { days: 'every_day' }]), 'PATCH days');
+  ok(!t.made.some((e) => e.tagName === 'INPUT' || e.tagName === 'TEXTAREA'), 'still no text input');
+
   // 4. unmount empties the host and drops a late answer
   let late;
   t = boot(() => new Promise((r) => { late = r; }));

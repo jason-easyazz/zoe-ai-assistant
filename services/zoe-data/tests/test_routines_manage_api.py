@@ -171,3 +171,20 @@ def test_an_admin_sets_a_carer_who_then_ticks_an_ordinary_line_and_not_the_medic
     assert api.c.post("/api/routines/steps/act", json={"step": med, "action": "done"}).status_code == 404
     api.caller.update(user={"user_id": ALEX, "role": "admin"}, panel=False)   # the admin's own session
     assert api.c.delete(f"/api/routines/carers/{g.json()['id']}").json()["revoked"] is True
+
+
+def test_an_existing_routines_days_change_and_only_who_may_rename_may_change_them(api):
+    """Landing review of f15fc096: PATCH takes the days too. Control runs: with the route ignoring ``days`` the list still says
+    school days; with ``set_days`` asking ``_managed`` without ``change=True`` the child changes the days of a routine an adult
+    made for them."""
+    _as(api, ALEX)
+    rid = _make(api).json()["id"]
+    got = api.c.patch(f"/api/routines/{rid}", json={"days": "weekends"})
+    assert got.status_code == 200 and got.json()["days"] == "weekends", got.text
+    assert [r["days"] for r in api.c.get("/api/routines/manage").json()["routines"]] == ["weekends"]
+    assert api.c.patch(f"/api/routines/{rid}", json={"days": "fortnightly"}).status_code == 400
+    assert api.c.patch(f"/api/routines/{rid}", json={}).json()["detail"] == "nothing_to_change"
+    _as(api, RILEY)                                                      # the child may not change an adult's routine
+    assert api.c.patch(f"/api/routines/{rid}", json={"days": "every_day"}).json()["detail"] == "adults_only"
+    _as(api, ALEX)
+    assert [r["days"] for r in api.c.get("/api/routines/manage").json()["routines"]] == ["weekends"]

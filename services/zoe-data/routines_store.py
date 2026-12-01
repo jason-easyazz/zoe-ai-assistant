@@ -834,6 +834,23 @@ async def rename_routine(actor: str, routine_id: str, name: str) -> dict:
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
 @entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
+async def set_days(actor: str, routine_id: str, days: str) -> dict:
+    """Which days the routine runs: one of ``DAY_CHOICES`` (the same closed choices as a guided creation). Who may: as a rename
+    (``_managed(change=True)``; the kernel asks ``routine.edit``). Lines already copied stay in the store as they are (history,
+    never rewritten); which days the routine is shown and copied on follows the new rule from now on."""
+    if days not in DAY_CHOICES:
+        raise StoreError("bad_days_rule")
+    at = _at()
+    r = await _managed(actor, routine_id, change=True)
+    async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
+            _asked_change(w, at[0], actor, r, routine_door.EDIT):
+        await w.db.execute("UPDATE routines SET days_rule = ?, updated_at = ? WHERE id = ?", (DAY_CHOICES[days], _iso(), routine_id))
+    _log("days_set", member=r["user_id"], routine=routine_id)
+    return {"id": routine_id, "days": days}
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def delete_routine(actor: str, routine_id: str) -> dict:
     """Gone for good: the routine, its steps, its days and their lines are DELETED (not marked), so no text outlives it."""
     at = _at()

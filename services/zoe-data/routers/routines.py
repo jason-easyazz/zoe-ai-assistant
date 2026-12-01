@@ -10,7 +10,7 @@ own 404, as for a path nobody mounted, before the method, the body, auth or the 
   MANAGING (a member's own signed-in session only, a PIN sign-in at the panel included; never the bare panel or a device):
   GET    /api/routines/manage                      the routines the caller manages, whom they may set one up for, the choices
   POST   /api/routines                             ``{"for": <id>|"me"|"house", "name", "anchor", "days", "steps": [{text, kind}]}``
-  PATCH  /api/routines/{id}                        ``{"name"}``
+  PATCH  /api/routines/{id}                        ``{"name"?, "days"?}`` (days: one of ``rs.DAY_CHOICES``)
   DELETE /api/routines/{id}
   POST   /api/routines/{id}/steps                  ``{"text", "kind"}`` (a permanent step)
   DELETE /api/routines/{id}/steps/{step}
@@ -349,16 +349,25 @@ async def create(body: _Create, actor: str = Depends(_manager)):
     return _routine_json(r)
 
 
-class _Rename(BaseModel):
-    name: str
+class _Change(BaseModel):
+    name: Optional[str] = None
+    days: Optional[str] = None                     # one of ``rs.DAY_CHOICES``
 
 
 @router.patch("/{routine_id}", dependencies=[Depends(panel_principal.require_member)])
-async def rename(routine_id: str, body: _Rename, actor: str = Depends(_manager)):
+async def rename(routine_id: str, body: _Change, actor: str = Depends(_manager)):
+    """A new name and/or which days it runs; each its own store write, with its own permission and kernel ask."""
+    if body.name is None and body.days is None:
+        raise HTTPException(status_code=400, detail="nothing_to_change")
+    out: dict = {"id": routine_id}
     try:
-        return await rs.rename_routine(actor, routine_id, body.name)
+        if body.name is not None:
+            out.update(await rs.rename_routine(actor, routine_id, body.name))
+        if body.days is not None:
+            out.update(await rs.set_days(actor, routine_id, body.days))
     except rs.StoreError as exc:
         _store_error(exc)
+    return out
 
 
 @router.delete("/{routine_id}", dependencies=[Depends(panel_principal.require_member)])

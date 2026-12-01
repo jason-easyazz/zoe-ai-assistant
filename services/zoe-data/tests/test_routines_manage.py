@@ -628,3 +628,21 @@ def test_a_removed_step_does_not_come_back_when_a_paused_day_resumes(store, role
     run(rs.remove_step(ALEX, r["id"], bag))
     run(rs.resume_routine(ALEX, r["id"]))
     assert [s["text"] for s in run(rs.day_copy(ALEX, r["id"]))["steps"]] == ["teeth"]
+
+
+def test_set_days_changes_the_rule_and_leaves_a_day_already_copied_as_it_is(store, roles):
+    """Landing review of f15fc096. Control run: with ``set_days`` writing ``days_rule`` NULL whatever the choice, the rule is
+    not the weekend rule."""
+    r = _kids()
+    run(rs.day_copy(RILEY, r["id"]))                                                   # today's copy exists
+    lines = "SELECT text, state FROM routine_day_steps ORDER BY text"
+    before = store.q(lines)
+    assert run(rs.set_days(ALEX, r["id"], "weekends")) == {"id": r["id"], "days": "weekends"}
+    assert store.q("SELECT days_rule FROM routines WHERE id = ?", (r["id"],))[0][0] == rs.DAY_CHOICES["weekends"]
+    assert before and store.q(lines) == before                                         # what was copied stays (history)
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.set_days(ALEX, r["id"], "fortnightly"))
+    assert exc.value.code == "bad_days_rule"
+    with pytest.raises(rs.StoreError) as exc:
+        run(rs.set_days(RILEY, r["id"], "every_day"))                                 # a child does not change an adult's
+    assert exc.value.code == "adults_only"
