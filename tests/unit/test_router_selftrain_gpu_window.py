@@ -533,14 +533,20 @@ def test_the_night_stages_combine_with_nothing_else(argv):
             rs.main()
 
 
-def test_the_night_stages_are_noops_while_the_flag_is_off(argv, monkeypatch):
+def test_the_night_stages_are_noops_while_the_flag_is_off(argv, monkeypatch, tmp_path):
+    """Through main(), with a REAL pending candidate on disk (a stub that hid it made this pass with the flag check removed): nothing is locked, touched or decided,
+    and the pending file is left byte-for-byte as it was (the script returns before it ever reads it)."""
     monkeypatch.delenv("ZOE_ROUTER_SELFTRAIN", raising=False)
+    monkeypatch.setattr(rs, "PENDING", tmp_path / "pending.json")
+    rs.write_pending({"stamp": "S1", "created": time.time(), "attempts": 0, "candidate_gguf": str(tmp_path / "cand.gguf")})
+    before = rs.PENDING.read_bytes()
     for flag in ("--night-train", "--finish-pending"):
         monkeypatch.setattr(rs, "take_run_lock", lambda *a, **k: pytest.fail("must not take the lock when the flag is off"))
         monkeypatch.setattr(rs, "systemctl", lambda *a, **k: pytest.fail("must not touch a service"))
-        monkeypatch.setattr(rs, "load_pending", lambda: None)
+        monkeypatch.setattr(rs, "load_pending", lambda: pytest.fail("must not even read the pending candidate when the flag is off"))
         argv(flag)
         assert rs.main() == 0
+    assert rs.PENDING.read_bytes() == before
 
 
 # --------------------------------------------------------------------------------------------------- the night window's two halves
@@ -675,6 +681,17 @@ def finish(tmp_path, monkeypatch):
     monkeypatch.setattr(rs, "deploy", lambda gguf, stamp, base, journal: state.deployed.append((gguf, stamp, base)) or 0)
     monkeypatch.setattr(rs, "scoreboard_append", lambda row: state.board.append(row))
     return state
+
+
+def test_finish_with_the_flag_off_evaluates_replays_decides_and_deploys_nothing_and_leaves_the_candidate(finish, monkeypatch):
+    """The fixture seeds a real pending candidate that WOULD promote; with the flag off none of the guarded branch may run."""
+    monkeypatch.delenv("ZOE_ROUTER_SELFTRAIN", raising=False)
+    for name in ("run_eval", "replay_gate", "deploy", "scoreboard_append", "recover"):
+        monkeypatch.setattr(rs, name, lambda *a, _n=name, **k: pytest.fail(f"{_n} ran with the flag off"))
+    monkeypatch.setattr(rs, "decide_promotion", lambda *a, **k: pytest.fail("the ratchet ran with the flag off"))
+    before = rs.PENDING.read_bytes()
+    assert rs.finish_pending(SimpleNamespace()) == 0
+    assert rs.PENDING.read_bytes() == before and finish.deployed == [] and finish.decided == [] and finish.board == []
 
 
 def test_finish_promotes_through_the_unchanged_ratchet_and_clears_pending(finish):

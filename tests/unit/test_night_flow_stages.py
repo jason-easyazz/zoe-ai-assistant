@@ -321,3 +321,17 @@ def test_a_failed_recovery_is_loud_and_does_not_stop_the_night(tmp_path):
     assert "--recover" in (cfg.report_dir / "ALARM-router-recovery").read_text()
     assert any("zoe-offbox-backup.service" in c for c in host.joined()), "the later stages still ran"
     assert wake_order(host) == list(nw.RESTORE_ORDER)
+
+
+# ── the router recovery is bounded by the flow end ──────────────────────────────────────────────────────────────────
+# Control run while writing: the old fixed 900 s timeout restored -> the near-the-end cases fail.
+
+@pytest.mark.parametrize("mins_before_end,expected", [(60, 900.0), (10, 600.0), (3, 180.0), (0, 120.0), (-20, 120.0)])
+def test_the_router_recovery_timeout_is_bounded_by_the_flow_end_with_a_floor(tmp_path, monkeypatch, mins_before_end, expected):
+    w, host, cfg = run_flow(tmp_path)
+    monkeypatch.setattr(w, "minutes_now", lambda: cfg.flow_end - mins_before_end)
+    seen = []
+    orig = host.run
+    host.run = lambda argv, timeout=60.0, mutating=True, env=None: (seen.append((list(argv), timeout)), orig(argv, timeout, mutating, env))[1]
+    w.recover_router(next(j for j in nw.build_after_jobs(cfg) if j.name == "router_finish"), {"status": "timeout"})
+    assert [t for a, t in seen if a[-1] == "--recover"] == [expected], seen

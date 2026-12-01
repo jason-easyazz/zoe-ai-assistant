@@ -15,14 +15,17 @@ for PR in "$@"; do
   landing_is_held "$PR" && { log "#$PR is on HOLD (hold list) - skipping"; continue; }
   log "=== #$PR"; updated=0; holds=0; vheld=""
   for i in $(seq 1 "$PASSES"); do
-    # NOTE: this fixed 03:50-04:55 pause is a conservative FALLBACK, not the night rule (the night is one flow run by zoe-night-window.service;
-    # night_busy.sh deploy below pauses for it). What actually protects the flow from a deploy is deploy.yml's wait on the unit, bounded at 250 min.
-    h=$(date -d "@$(landing_now)" +%H%M); if [ "$h" -ge 0350 ] && [ "$h" -le 0455 ]; then log "nightly voice gate window - chain paused (no update/arm until 04:55)"; sleep 300; continue; fi
     stale=$(landing_window_open); wrc=$?
     [ "$wrc" = 0 ] && { log "#$PR night window open (WINDOW_OPEN) - chain paused, no update/arm until it closes"; sleep 120; continue; }
     [ -n "$stale" ] && log "#$PR WARNING: WINDOW_OPEN is STALE ($stale, owner gone): a failed night restore was never cleared - NOT pausing; wake the box: scripts/night/night_window.sh --restore-only"
     landing_is_held "$PR" && { log "#$PR went on HOLD - skipping"; break; }
-    bash "$LANDING_DIR/night_busy.sh" deploy && { log "deploy pause (night_busy deploy) - chain paused, no update/arm"; sleep "$NIGHT_S"; continue; }
+    # The night rule is night_busy.sh deploy (the same gate land_queue.sh / land_voice_pr.sh call): it pauses while the night unit runs, start to last stage, and releases the moment it
+    # goes inactive - no fixed clock span here any more. FAIL CLOSED: exit 0 = pause, exit 1 = may run, ANYTHING else (script missing, crashed, unreadable) = pause.
+    bash "$LANDING_DIR/night_busy.sh" deploy; nbrc=$?
+    if [ "$nbrc" != 1 ]; then
+      [ "$nbrc" = 0 ] && log "deploy pause (night_busy deploy) - chain paused, no update/arm" || log "night_busy.sh deploy unusable (rc $nbrc) - treating it as BUSY, chain paused, no update/arm"
+      sleep "$NIGHT_S"; continue
+    fi
     st=$(gh pr view "$PR" --json state,mergeStateStatus,autoMergeRequest,isDraft,headRefOid --jq '"\(.state) \(.mergeStateStatus) \(.autoMergeRequest!=null) \(.isDraft) \(.headRefOid)"'); set -- $st; state=$1; ms=$2; armed=$3; draft=${4:-unknown}; head=${5:-}
     [ "$state" = MERGED ] && { log "#$PR MERGED"; break; }
     [ "$state" = CLOSED ] && { log "#$PR CLOSED"; break; }

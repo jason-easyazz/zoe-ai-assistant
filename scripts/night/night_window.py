@@ -2347,6 +2347,16 @@ class NightWindow(bk.Window):
                 except Exception as exc:  # noqa: BLE001
                     self.event(f"job {job.name}: could not stop {job.unit} after its timeout ({type(exc).__name__})")
 
+    RECOVER_CAP_S = 900.0     #: the recovery's own cap (what the removed zoe-data scheduler gave it)
+    RECOVER_FLOOR_S = 120.0   #: ...and the least it is ever given, even at or past the flow end: it is idempotent and normally takes seconds
+
+    def recover_timeout_s(self) -> float:
+        """The recovery runs even when the stage's timeout ate the flow, but its kill time is bounded by the flow end (never past it by more than the floor), so the unit - and with it
+        every lander / deploy pause that follows the unit - ends at ``flow_end`` and not 15 minutes after. A recovery cut off by this bound is safe: it keeps the deploy marker on disk
+        (see router_selftrain.py), so the next ``--recover`` or the next night's finish stage completes it, and the failure is loud (see ``recover_router``)."""
+        left = (self.cfg.flow_end - self.minutes_now()) * 60.0
+        return max(self.RECOVER_FLOOR_S, min(self.RECOVER_CAP_S, left))
+
     def recover_router(self, job: "JobSpec", rec: "dict[str, Any]") -> None:
         """``router_selftrain.py --recover`` after a router_finish that did not end cleanly (timeout, kill, raise, failure). The stage can be cut off AFTER the served model was swapped
         but BEFORE the new one passed its live checks, which leaves the sidecar on an UNVERIFIED model; --recover is the idempotent cleanup (brain up, restore the last-known-good GGUF if
@@ -2355,7 +2365,7 @@ class NightWindow(bk.Window):
         why = f"router_finish ended {rec.get('status')}: running --recover (the served router model may be unverified)"
         self.event(why)
         try:
-            res = self.host.run([cfg.py, str(cfg.selftrain_script), "--recover"], timeout=900.0, mutating=True)
+            res = self.host.run([cfg.py, str(cfg.selftrain_script), "--recover"], timeout=self.recover_timeout_s(), mutating=True)
             ok = res.rc == 0
             detail = f"rc {res.rc}"
         except Exception as exc:  # noqa: BLE001 - nothing here may stop the next stage
