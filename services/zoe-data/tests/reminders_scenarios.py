@@ -182,6 +182,26 @@ def _wire(log):
     _set(trig, "cancel_reminder_jobs", rec("cancel_jobs"))
     _set(trig, "cancel_reminder", rec("cancel_job"))
     _set(trig, "schedule_reminder", rec("schedule"))
+    async def _snoozed(_db, reminder_id, user_id, *, write=None, report=None, unlocked_row=None):
+        """The snooze door's locked schedule, at the seam main had: ONE ``schedule_reminder`` call from the row's own fields (the lock
+        and the in-lock re-read are proved in ``test_reminder_one_job_per_reminder.py``; this record is about what is scheduled)."""
+        import datetime as _dt
+        if write:                              # the snooze's own writes, then the commit (what the unlocked path does), then the schedule
+            for step in write:
+                await (step(_db) if callable(step) else _db.execute(*step))
+            await _db.commit()
+        at = _dt.datetime.fromisoformat(str(unlocked_row["snoozed_until"]).replace("Z", "+00:00"))
+        await trig.schedule_reminder(user_id=unlocked_row.get("user_id"), message=unlocked_row.get("title") or "Reminder",
+                                     send_at=at if at.tzinfo else at.replace(tzinfo=_dt.timezone.utc), item_id=reminder_id)
+
+    _set(reminder_scan, "schedule_snoozed_reminder", _snoozed)
+
+    async def _at(_db, reminder_id, user_id, send_at=None, *, unlocked_row=None, **_k):
+        """The locked schedule at an explicit time (a late-commitment nudge), at the seam main had: ONE ``schedule_reminder`` call."""
+        await trig.schedule_reminder(user_id=unlocked_row.get("user_id"), message=unlocked_row.get("title") or "Reminder",
+                                     send_at=send_at, item_id=reminder_id)
+
+    _set(reminder_scan, "schedule_reminder_at", _at)
     # the row a job is scheduled FROM, every field (a stale or wrong row scheduled used to pass as "<row>"), and what is announced
     _set(reminder_scan, "schedule_due_reminder", rec("schedule_due", lambda _db, row, **k: [dict(row), k]))
     _set(broadcaster, "broadcast", rec("broadcast", lambda channel, event, data, **k: [channel, event, data, k]))
