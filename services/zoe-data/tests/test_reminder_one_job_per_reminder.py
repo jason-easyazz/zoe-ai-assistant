@@ -1408,3 +1408,35 @@ async def test_a_row_that_errors_is_skipped_and_the_next_missing_job_is_armed_in
     monkeypatch.setattr(scan, "_current_row", _first_row_errors)
     await _scan(world)
     assert set(world.jobs) == {"reminder-row-001", "reminder-row-002"}        # the erroring row is skipped, the rest are armed now
+
+
+# ── the pass is per ROW: every row counted once, the work per pass bounded by the budget ────────────────────────────────────
+@pytest.mark.asyncio
+async def test_400_rows_with_one_reminder_holding_100_are_all_examined_within_two_passes_and_never_over_budget(world, monkeypatch):
+    big = range(150, 250)                                                    # one reminder holds rows 150..249
+    missing = {10, 240, 241, 300, 399}                                       # some in the big reminder, late in key order; some elsewhere
+    for n in range(400):
+        rid, row = ("rem-big" if n in big else f"rem-{n:03d}"), f"row-{n:03d}"
+        if n in (150,):
+            world.db.conn.execute("INSERT INTO reminders (id, user_id, title, is_active, acknowledged, deleted) VALUES ('rem-big', 'user-a', 't', 1, 0, 0)")
+        elif n not in big:
+            world.db.conn.execute("INSERT INTO reminders (id, user_id, title, is_active, acknowledged, deleted) VALUES (?, 'user-a', 't', 1, 0, 0)", [rid])
+        world.db.conn.execute(
+            "INSERT INTO proactive_scheduled (id, user_id, message, trigger_type, send_at, apscheduler_job_id, fired, item_id) "
+            "VALUES (?, 'user-a', 'x', 'reminder', ?, ?, 0, ?)", [row, _iso(5), f"reminder-{row}", rid])
+        if n not in missing:
+            world.jobs[f"reminder-{row}"] = {"run_at": datetime.now(timezone.utc) + timedelta(hours=5), "kwargs": {"pending_id": row}}
+    world.db.conn.commit()
+    lookups = {"n": 0}
+    real_exists = lambda jid: jid in world.jobs                             # noqa: E731
+    def counting(jid):
+        lookups["n"] += 1
+        return real_exists(jid)
+    monkeypatch.setattr("proactive.scheduler.job_exists", counting)
+    wanted = {f"reminder-row-{n:03d}" for n in missing}
+    for pass_no in (1, 2):
+        before_regs, before_lookups = world.registrations, lookups["n"]
+        await _scan(world)
+        assert world.registrations - before_regs <= scan._REARM_BUDGET                      # registrations per pass
+        assert lookups["n"] - before_lookups <= scan._REARM_BUDGET + (world.registrations - before_regs)   # the pass's lookups (+ one per re-arm)
+    assert wanted <= set(world.jobs) and world.registrations == len(missing)               # every missing job armed within 2 passes, once each

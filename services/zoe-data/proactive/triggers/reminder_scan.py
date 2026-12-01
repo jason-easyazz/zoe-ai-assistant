@@ -286,12 +286,13 @@ async def _serialised(db, rid: str):
                 pending.failed = True
 
 
-async def _rearm_missing_jobs(db, rid: str, owner: str) -> int:
+async def _rearm_missing_jobs(db, rid: str, owner: str, row_id: str | None = None) -> int:
     """Best-effort heal: every UNFIRED, unclaimed (or stuck-claimed) scheduled row of this reminder whose scheduler job is missing
     gets its job back (``engine._ensure_reminder_job``, the startup reconcile's own step). Without this a crash between the commit
     and the job registration left a row that every later scan skipped for existing: the reminder was lost. A row whose job exists is
-    left alone (no double fire), and the in-job claim is the final backstop. Returns how many rows it looked at (the recovery pass counts
-    them against its budget). Never raises: scheduling must not depend on it."""
+    left alone (no double fire), and the in-job claim is the final backstop. ``row_id``: look at that ONE row (the recovery pass, which
+    counts exactly one row per step); without it, every unfired row of the reminder (the locked due path: a reminder normally has ONE
+    unfired row, a recurring one a few, so the work is bounded by that reminder's rows). Never raises: scheduling must not depend on it."""
     try:
         from proactive import engine as _engine
         from proactive.triggers import reminders as rem
@@ -303,8 +304,8 @@ async def _rearm_missing_jobs(db, rid: str, owner: str) -> int:
         async with db.execute(
             "SELECT id, user_id, message, item_id, send_at, apscheduler_job_id, fired, attempts FROM proactive_scheduled "
             "WHERE item_id = ? AND fired = 0 AND (claimed_at IS NULL OR claimed_at < ?)"
-            " AND user_id = ?",                                  # only the rows of ``owner`` (an id that collides under another member is not theirs)
-            (rid, cutoff, owner),
+            " AND user_id = ?" + (" AND id = ?" if row_id else ""),    # only ``owner``'s rows (an id that collides under another member is not theirs)
+            (rid, cutoff, owner) + ((row_id,) if row_id else ()),
         ) as cur:
             rows = await cur.fetchall()
         for r in rows:
@@ -576,6 +577,12 @@ async def _rearm_waiting_rows(db, now_utc: datetime, seen: set) -> None:
     second time. A row whose send_at has PASSED is armed too (``_ensure_reminder_job`` with ``catch_up=False`` runs a past ``send_at``
     at once): it fires late, once, instead of never.
 
+    GUARANTEE: the pass is per ROW. Each step looks at exactly one scheduled row (its own job lookup, its own lock, in-lock re-read and
+    re-arm of THAT row), counts one against the budget and moves the cursor past it, and the page loop stops the moment the budget is
+    spent, mid-page. So every unfired reminder-backed row is examined within ``ceil(N / _REARM_BUDGET)`` passes (N = such rows; one
+    pass when N <= 200), each row exactly once per cycle, and one pass costs at most ``_REARM_BUDGET`` job lookups, ``_REARM_BUDGET``
+    lock-and-re-arm steps (so at most that many registrations) and ``ceil(_REARM_BUDGET / _REARM_PAGE) + 1`` page queries.
+
     EVERY such row is checked, never just a prefix: keyset pages (``ps.id > last ORDER BY ps.id``), a per-pass budget of
     ``_REARM_BUDGET`` rows, and a cursor kept across passes that wraps to the start when the table's end is reached (a short final page
     wraps and carries on with the rest of the budget, stopping after one full cycle). A table at or under the
@@ -595,7 +602,7 @@ async def _rearm_waiting_rows(db, now_utc: datetime, seen: set) -> None:
 
         stuck = (now_utc - timedelta(seconds=_STUCK_CLAIM_SECONDS)).strftime("%Y-%m-%dT%H:%M:%SZ")
         start = _REARM_AFTER
-        after, examined, armed, wrapped, cycle_done = start, 0, set(), False, False
+        after, examined, wrapped, cycle_done = start, 0, False, False
         while examined < _REARM_BUDGET and not cycle_done:
             async with db.execute(
                 "SELECT ps.id AS id, ps.item_id AS item_id, ps.user_id AS user_id, ps.apscheduler_job_id AS job_id "
@@ -606,17 +613,17 @@ async def _rearm_waiting_rows(db, now_utc: datetime, seen: set) -> None:
             ) as cur:
                 page = await cur.fetchall()
             for r in page:
+                if examined >= _REARM_BUDGET:           # the budget is spent MID-PAGE: the cursor stays on the last row handled
+                    break
                 if wrapped and r["id"] > start:         # back at where this pass began: every row has been looked at once
                     cycle_done = True
                     break
                 examined += 1
                 after = r["id"]                         # advance FIRST: a row that errors is skipped now and retried next cycle
-                key = (r["item_id"], r["user_id"])
-                if r["item_id"] in seen or key in armed:
+                if r["item_id"] in seen:
                     continue
                 try:
                     if not await run_blocking(job_exists, r["job_id"] or f"reminder-{r['id']}"):
-                        armed.add(key)
                         # Scheduler state for a reminder changes under ITS lock, on the scan's HELD connection (``_serialised`` runs the
                         # lock, the re-arm and its post-commit "row still there?" check on ``db`` itself): nothing borrows a second pooled
                         # connection while the first is held, and two callers re-arming one reminder take turns.
@@ -629,11 +636,10 @@ async def _rearm_waiting_rows(db, now_utc: datetime, seen: set) -> None:
                             if callable(getattr(conn, "transaction", None)) and await _current_row(
                                     conn, {"id": r["item_id"], "user_id": r["user_id"]}, now_utc, snoozed=True) is None:
                                 continue
-                            handled = await _rearm_missing_jobs(conn, r["item_id"], r["user_id"])
-                            examined += max(0, (handled or 0) - 1)       # the reminder's other rows it re-armed count against the budget
+                            await _rearm_missing_jobs(conn, r["item_id"], r["user_id"], row_id=r["id"])     # THIS row only
                 except Exception as exc:  # noqa: BLE001 - one bad row must not stall the rows behind it
                     log.warning("reminder_scan: re-arm of scheduled row %s failed (%s); skipped until the next cycle", r["id"], type(exc).__name__)
-            if cycle_done:
+            if cycle_done or examined >= _REARM_BUDGET:
                 break
             if len(page) < _REARM_PAGE:                 # the end of the table
                 if wrapped or not start:                # from the beginning (or already wrapped): the whole table has been covered
