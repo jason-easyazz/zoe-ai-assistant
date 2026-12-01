@@ -636,3 +636,125 @@ async def test_negative_control_a_blind_rearm_registers_again(world, monkeypatch
     await _scan(world)
     assert world.registrations == before + 1            # harmless here (same id, replaced), but the existence check is what stops it
     assert len(world.jobs) == 1
+
+
+# ── a caller that waited for the lock must write what is true NOW, not the copy it read before waiting ───────────────────
+async def _waiter_behind_a_held_lock(world, rid, row, change):
+    """Hold the reminder's lock (a stand-in for another writer), start a scheduler call that must wait for it, let ``change``
+    land while it waits (a forget / an edit), then release. Returns once the waiting call has finished."""
+    key = f"reminder_sched|{rid}"
+    lk = world.db.locks.setdefault(key, asyncio.Lock())
+    await lk.acquire()
+    waiter = asyncio.ensure_future(scan.schedule_due_reminder(world.db, row))
+    for _ in range(20):
+        await asyncio.sleep(0)                          # the waiter is now parked on the lock
+    assert not waiter.done()
+    change()
+    world.db.conn.commit()
+    lk.release()
+    return await asyncio.wait_for(waiter, 5)
+
+
+@pytest.mark.asyncio
+async def test_a_forget_while_waiting_for_the_lock_writes_nothing(world):
+    rid, row = await _due_unscheduled(world)
+    row = dict(row)                                     # the copy read BEFORE the lock
+    _forget_jobs(world)
+    world.db.conn.execute("DELETE FROM proactive_scheduled WHERE item_id = ?", [rid])
+
+    def forget():
+        world.db.conn.execute("DELETE FROM reminders WHERE id = ?", [rid])
+
+    assert await _waiter_behind_a_held_lock(world, rid, row, forget) is None
+    assert world.jobs == {}
+    rows = world.db.conn.execute("SELECT message FROM proactive_scheduled").fetchall()
+    assert not [r for r in rows if "check the oven" in (r["message"] or "")] and rows == []
+
+
+@pytest.mark.asyncio
+async def test_a_title_changed_while_waiting_for_the_lock_schedules_the_new_title(world):
+    rid, row = await _due_unscheduled(world)
+    row = dict(row)
+    _forget_jobs(world)
+    world.db.conn.execute("DELETE FROM proactive_scheduled WHERE item_id = ?", [rid])
+
+    def edit():
+        world.db.conn.execute("UPDATE reminders SET title = 'water the plants' WHERE id = ?", [rid])
+
+    assert await _waiter_behind_a_held_lock(world, rid, row, edit) == rid
+    msgs = [r["message"] for r in world.db.conn.execute("SELECT message FROM proactive_scheduled").fetchall()]
+    assert msgs == ["water the plants"] and "check the oven" not in repr(msgs)
+    assert len(world.jobs) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_reminder_no_longer_the_callers_while_waiting_writes_nothing(world):
+    rid, row = await _due_unscheduled(world)
+    row = dict(row)
+    _forget_jobs(world)
+    world.db.conn.execute("DELETE FROM proactive_scheduled WHERE item_id = ?", [rid])
+
+    def reassign():
+        world.db.conn.execute("UPDATE reminders SET user_id = 'user-b' WHERE id = ?", [rid])
+
+    assert await _waiter_behind_a_held_lock(world, rid, row, reassign) is None
+    assert world.jobs == {} and world.db.conn.execute("SELECT 1 FROM proactive_scheduled").fetchall() == []
+
+
+# ── the snooze door: the same rule (re-read inside the lock) ──────────────────────────────────────────────────────────────
+def _snoozed_reminder(world, hours=2):
+    when = (datetime.now(timezone.utc) + timedelta(hours=hours)).replace(microsecond=0)
+    world.db.conn.execute(
+        "INSERT INTO reminders (id, user_id, title, due_date, due_time, is_active, acknowledged, deleted, snoozed_until) "
+        "VALUES ('rem-snz', 'user-a', 'check the oven', NULL, NULL, 1, 0, 0, ?)", [when.strftime("%Y-%m-%dT%H:%M:%SZ")])
+    world.db.conn.commit()
+    return when
+
+
+async def _snooze_waiting(world, change):
+    lk = world.db.locks.setdefault("reminder_sched|rem-snz", asyncio.Lock())
+    await lk.acquire()
+    waiter = asyncio.ensure_future(svc._reschedule_reminder_due_safe(world.db, "rem-snz"))
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert not waiter.done()
+    change()
+    world.db.conn.commit()
+    lk.release()
+    await asyncio.wait_for(waiter, 5)
+
+
+@pytest.mark.asyncio
+async def test_a_snooze_of_a_live_reminder_schedules_one_job_at_the_snoozed_time_with_the_current_title(world):
+    when = _snoozed_reminder(world)
+    await svc._reschedule_reminder_due_safe(world.db, "rem-snz")
+    assert _only_job(world) == when
+    assert [r["message"] for r in world.db.conn.execute("SELECT message FROM proactive_scheduled").fetchall()] == ["check the oven"]
+    assert world.db.borrowed_in_txn == 0
+
+
+@pytest.mark.asyncio
+async def test_a_title_changed_while_the_snooze_waits_schedules_the_new_title(world):
+    _snoozed_reminder(world)
+    await _snooze_waiting(world, lambda: world.db.conn.execute("UPDATE reminders SET title = 'water the plants' WHERE id = 'rem-snz'"))
+    assert [r["message"] for r in world.db.conn.execute("SELECT message FROM proactive_scheduled").fetchall()] == ["water the plants"]
+    assert len(world.jobs) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_forget_while_the_snooze_waits_writes_nothing_and_registers_no_job(world):
+    _snoozed_reminder(world)
+    await _snooze_waiting(world, lambda: world.db.conn.execute("DELETE FROM reminders WHERE id = 'rem-snz'"))
+    assert world.jobs == {} and world.db.conn.execute("SELECT 1 FROM proactive_scheduled").fetchall() == []
+
+
+@pytest.mark.asyncio
+async def test_negative_control_a_snooze_that_trusts_its_stale_read_brings_the_forgotten_text_back(world, monkeypatch):
+    async def _stale(_db, stale, _now, *, snoozed=False):    # the old shape: believe the copy read before the lock
+        return {"id": stale["id"], "user_id": stale["user_id"], "title": "check the oven",
+                "snoozed_until": _snoozed_at.strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+    _snoozed_at = _snoozed_reminder(world)
+    monkeypatch.setattr(scan, "_current_row", _stale)
+    await _snooze_waiting(world, lambda: world.db.conn.execute("DELETE FROM reminders WHERE id = 'rem-snz'"))
+    assert [r["message"] for r in world.db.conn.execute("SELECT message FROM proactive_scheduled").fetchall()] == ["check the oven"]

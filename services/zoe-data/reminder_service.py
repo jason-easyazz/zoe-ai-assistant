@@ -499,10 +499,10 @@ async def _reschedule_reminder_due_safe(db, reminder_id: str) -> None:
             except Exception:
                 snooze_at = None
             if snooze_at and snooze_at > datetime.now(timezone.utc):
-                from proactive.triggers.reminders import schedule_reminder
+                # Serialised and re-read INSIDE the lock (title, owner and snooze time come from the row then, not from ``r``).
+                from proactive.triggers.reminder_scan import schedule_snoozed_reminder
                 with _jobs_on(db):
-                    await schedule_reminder(user_id=r.get("user_id"), message=r.get("title") or "Reminder",
-                                            send_at=snooze_at, item_id=reminder_id)
+                    await schedule_snoozed_reminder(db, reminder_id, r.get("user_id"))
             return  # snooze in the past → reminder_scan will re-pick it up
         if r.get("due_time") or r.get("due_date"):
             from proactive.triggers.reminder_scan import schedule_due_reminder

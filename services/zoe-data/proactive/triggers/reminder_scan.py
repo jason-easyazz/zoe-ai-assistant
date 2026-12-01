@@ -303,17 +303,21 @@ async def _rearm_missing_jobs(db, rid: str) -> None:
             rows = await cur.fetchall()
         for r in rows:
             job_id = r["apscheduler_job_id"] or f"reminder-{r['id']}"
-            if not await run_blocking(job_exists, job_id):
-                async def _rearm(r=r) -> None:
-                    # After the locked section (like a new job): only if the row is still there and unfired by then.
-                    if await rem._row_still_scheduled(r["id"]) and await _ensure_reminder_job(r, catch_up=False):
-                        log.info("reminder_scan: re-armed the missing job of reminder %s (row %s)", rid, r["id"])
 
-                pending = rem._DEFERRED.get()
-                if pending is not None:
-                    pending.append(_rearm)
-                else:
-                    await _rearm()
+            async def _rearm(r=r, job_id=job_id) -> None:
+                # The decision is made HERE, after the locked section's commit and right before our own registration, not before
+                # it: a concurrent caller's deferred registration may have landed across the commit, and a missing-job check made
+                # earlier would register the same job a second time. Then only if the row is still there and unfired.
+                if await run_blocking(job_exists, job_id):
+                    return
+                if await rem._row_still_scheduled(r["id"]) and await _ensure_reminder_job(r, catch_up=False):
+                    log.info("reminder_scan: re-armed the missing job of reminder %s (row %s)", rid, r["id"])
+
+            pending = rem._DEFERRED.get()
+            if pending is not None:
+                pending.append(_rearm)
+            else:
+                await _rearm()
     except Exception as exc:  # noqa: BLE001
         log.debug("reminder_scan: re-arm check skipped for %s (%s)", rid, type(exc).__name__)
 
@@ -322,7 +326,33 @@ async def schedule_due_reminder(db, row, *, now_utc: datetime | None = None) -> 
     """Serialised per reminder on ONE connection (``_serialised``): never two unfired jobs from two concurrent callers,
     whichever handle the caller holds. See ``_schedule_due_reminder_locked`` for the rules."""
     async with _serialised(db, row["id"]) as conn:
+        now_utc = now_utc or datetime.now(timezone.utc)
+        if callable(getattr(conn, "transaction", None)):        # the real, locked path (a test-only unlocked shim has no table to read)
+            row = await _current_row(conn, row, now_utc)
+            if row is None:
+                return None
         return await _schedule_due_reminder_locked(conn, row, now_utc=now_utc)
+
+
+async def _current_row(db, stale, now_utc: datetime, *, snoozed: bool = False) -> dict | None:
+    """Re-read the reminder INSIDE the lock, on the held connection, and return it as the ONLY source of what is written next.
+
+    The row the caller passed was read before the lock was taken; a caller that waited for the lock can hold a copy that a
+    forget, a delete or an edit has since made stale. Writing from it would bring forgotten text back into ``proactive_scheduled``
+    (or schedule an old title/time). ``None`` when the reminder is gone, is no longer this owner's, or no longer qualifies (inactive,
+    acknowledged, deleted, snoozed past now: the scan's own conditions): nothing is written and no job is registered.
+    ``snoozed=True`` (the snooze door, which schedules a FUTURE time) drops only the snooze condition; the existence, owner and
+    active checks stay."""
+    async with db.execute(
+        "SELECT id, user_id, title, due_date, due_time, snoozed_until, recurring_pattern FROM reminders "
+        "WHERE id = ? AND user_id = ? AND is_active = 1 AND acknowledged = 0 AND deleted = 0 "
+        + ("" if snoozed else "AND (snoozed_until IS NULL OR snoozed_until <= ?)"),
+        (stale["id"], stale["user_id"]) + (() if snoozed else (now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),)),
+    ) as cur:
+        fresh = await cur.fetchone()
+    if fresh is None:
+        return None
+    return {k: _row_get(fresh, k) for k in ("id", "user_id", "title", "due_date", "due_time", "snoozed_until", "recurring_pattern")}
 
 
 async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = None) -> str | None:
@@ -433,6 +463,29 @@ async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = N
     # ids only — the title is private content and must not enter the app log.
     log.info("reminder_scan: scheduled reminder %s at %s", rid, run_at.isoformat())
     return rid
+
+
+async def schedule_snoozed_reminder(db, reminder_id: str, user_id: str) -> str | None:
+    """Schedule the reminder's CURRENT snooze time (a future ``snoozed_until``), serialised and re-read inside the lock like
+    ``schedule_due_reminder``: the owner, title and snooze time written are the ones in the row NOW, so a forget / delete / re-own /
+    un-snooze that landed while this waited writes nothing and registers no job. Returns the reminder id when scheduled, else None."""
+    from proactive.triggers.reminders import schedule_reminder  # deferred
+
+    async with _serialised(db, reminder_id) as conn:
+        now_utc = datetime.now(timezone.utc)
+        row = await _current_row(conn, {"id": reminder_id, "user_id": user_id}, now_utc, snoozed=True)
+        if row is None or not row["snoozed_until"]:
+            return None
+        try:
+            snooze_at = datetime.fromisoformat(str(row["snoozed_until"]).replace("Z", "+00:00"))
+            if snooze_at.tzinfo is None:
+                snooze_at = snooze_at.replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+        if snooze_at <= now_utc:
+            return None                       # a past snooze: reminder_scan re-picks it up
+        await schedule_reminder(user_id=row["user_id"], message=row["title"] or "Reminder", send_at=snooze_at, item_id=reminder_id)
+        return reminder_id
 
 
 class ReminderScanTrigger(ProactiveTrigger):
