@@ -1266,3 +1266,12 @@ async def test_a_snooze_replaces_only_its_own_members_rows(world):
     await scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a")
     left = {r["id"] for r in world.db.conn.execute("SELECT id FROM proactive_scheduled WHERE item_id = 'rem-snz'").fetchall()}
     assert "b-old" in left and "a-old" not in left
+
+
+@pytest.mark.asyncio
+async def test_the_recovery_pass_borrows_nothing_while_it_holds_the_scans_connection(world):
+    _live_bare_reminder(world)
+    _orphan_row(world, "rm-1", "rem-bare", _iso(5))                      # a committed row of a live reminder: no job, not listed by the scan
+    await _scan(world)
+    assert set(world.jobs) == {"reminder-rm-1"}                          # it was re-armed...
+    assert world.db.borrowed == 0 and world.db.borrowed_in_txn == 0      # ...on the connection the scan already held

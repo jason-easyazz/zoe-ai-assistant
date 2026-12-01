@@ -600,7 +600,11 @@ async def _rearm_waiting_rows(db, now_utc: datetime, seen: set) -> None:
                     continue
                 if not await run_blocking(job_exists, r["job_id"] or f"reminder-{r['id']}"):
                     armed.add(key)
-                    await _rearm_missing_jobs(db, r["item_id"], r["user_id"])
+                    # Scheduler state for a reminder changes under ITS lock, on the scan's HELD connection (``_serialised`` runs the
+                    # lock, the re-arm and its post-commit "row still there?" check on ``db`` itself): nothing borrows a second pooled
+                    # connection while the first is held, and two callers re-arming one reminder take turns.
+                    async with _serialised(db, r["item_id"]) as conn:
+                        await _rearm_missing_jobs(conn, r["item_id"], r["user_id"])
             if len(page) < _REARM_PAGE:
                 exhausted = True
                 break
