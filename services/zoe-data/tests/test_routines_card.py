@@ -146,3 +146,30 @@ def test_the_erasers_void_the_members_cards(on):
     say("start my morning routine")
     run(rs.forget_user(ALEX))
     assert rc._CARDS == {}
+
+
+def test_a_paused_routine_says_paused_and_pushes_no_all_done(on, monkeypatch):
+    """Round 8. Control run: with the paused branch dropped from ``routines_tier._start`` the reply is "That's your morning
+    routine done." and an "All done" card is pushed."""
+    async def role(uid):
+        return "adult"
+
+    monkeypatch.setattr(rs, "member_role", role)
+    r = _morning()
+    run(rs.pause_routine(ALEX, r["id"], rs.household_today()))
+    pushed = len(on.pushed)
+    assert say("start my morning routine") == "Your morning routine is paused today."
+    assert len(on.pushed) == pushed
+
+
+def test_a_refused_tap_is_not_a_tick_and_never_all_done(on, monkeypatch):
+    """Round 8: another session ticked the named step first. Control run: with ``ok`` back to "any reply but the medicine
+    refusal", the tap answers ok with "All done" while "bag" is still to do."""
+    _morning()
+    say("start my morning routine")
+    tok = on.pushed[-1]["card_token"]
+    teeth = on.db.q("SELECT id FROM routine_day_steps WHERE text = 'teeth'")[0][0]
+    run(rs.act_tapped(ALEX, teeth, "done", verified=True))                         # ticked elsewhere first
+    got = _tap(_api(monkeypatch, None, panel=True), tok).json()
+    assert got["ok"] is False and got["end"] == ""
+    assert dict(on.db.q("SELECT text, state FROM routine_day_steps"))["bag"] == "pending"

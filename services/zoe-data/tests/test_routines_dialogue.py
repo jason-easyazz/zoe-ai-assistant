@@ -213,14 +213,16 @@ def test_a_carer_says_whom_and_the_one_line_is_ticked_with_them_as_actor_and_nev
 
 def test_a_pronoun_names_the_one_person_cared_for_and_several_are_asked_about(on, carers):
     """Control runs: with ``_matches`` taking "it" as the one open line again, "she's taken it" ticks the walk; with the
-    ``verified`` check dropped from the several-people branch the unknown voice hears "Who for: Riley or Sam?"."""
+    ``verified`` check dropped from the several-people branch the unknown voice hears "Who for: Riley or Sam?"; with no pending
+    choice kept, "Riley" ticks nothing."""
     assert say("she's taken it") is None                                  # "it" is a medicine word: never some other line
     assert say("she's done the walk") == "Ticked walk for Sam."
     run(rs.create_routine(RILEY, "Morning", "waking", created_by=ALEX, steps=[("feed the cat", "check")]))
     run(rs.grant_carer(ALEX, RILEY, ALEX))
     assert say("they've done feed the cat", verified=False) == rd.NOT_RECOGNISED   # an unknown voice never hears whom
     assert say("they've done feed the cat") == "Who for: Riley or Sam?"
-    assert on.q("SELECT COUNT(*) FROM routine_day_steps WHERE state = 'done' AND text = 'feed the cat'")[0][0] == 0
+    assert say("Riley") == "Ticked feed the cat for Riley."                       # the answer to Zoe's question (round 8)
+    assert on.q("SELECT COUNT(*) FROM routine_day_steps WHERE state = 'done' AND text = 'feed the cat'")[0][0] == 1
 
 
 def test_an_unrecognised_carer_another_adult_and_a_stranger_tick_nothing(on, carers):
@@ -298,3 +300,38 @@ def test_recognition_is_checked_on_every_turn_and_an_unrecognised_yes_saves_noth
     assert _count(on) == 2
     assert say("cancel", verified=False) == rd.CANCELLED               # a cancel is harmless: anyone may end it
     assert say("yes") is None and _count(on) == 2
+
+
+def test_which_one_keeps_the_choice_and_the_answer_ticks_that_line(on, carers):
+    """Round 8. Control run: with the ``carer_which`` choice not kept, "feed the cat" ticks nothing."""
+    run(rs.create_routine(SAM, "Evening", "dinner", steps=[("feed the dog", "check"), ("feed the cat", "check")]))
+    assert say("tick feed for Sam") == "Which one: feed the dog or feed the cat?"
+    assert say("feed the cat") == "Ticked feed the cat for Sam."
+    assert on.q("SELECT state FROM routine_day_steps WHERE text = 'feed the dog'") == [("pending",)]
+
+
+def test_a_pending_confirmation_ends_when_another_tier_answers_a_turn(on):
+    """Round 8. Control run: with ``rd.close`` dropped from ``turn_begins`` the late "yes" deletes Riley's routine."""
+    _kids_routine()
+    rt.turn_begins("s1")
+    assert say("delete Riley's morning routine") == "Delete Riley's morning routine?"
+    rt.turn_begins("s1")                                  # the next turn: answered by a tier above this one ("who is logged in?")
+    rt.turn_begins("s1")                                  # and the one after it
+    assert say("yes") is None
+    assert _count(on) == 1
+    rt.turn_begins("s1")
+    assert say("delete Riley's morning routine") == "Delete Riley's morning routine?"
+    rt.turn_begins("s1")
+    assert say("yes") == "Deleted Riley's morning routine."  # answered on the very next turn: as before
+
+
+def test_a_dialogue_about_a_forgotten_child_ends_with_the_forget(on):
+    """Round 8 (forget class). Control run: with ``forget_member`` matching only the speaker, the adult's "yes" recreates the
+    forgotten child's routine."""
+    say("set up a new routine")
+    for word in ("Riley", "bedtime", "every day", "read a book", "tick"):
+        say(word)
+    assert say("that's all").endswith("Shall I save it?")
+    run(rs.forget_user(RILEY))
+    assert rd._open("s1") is None
+    assert say("yes") is None and _count(on) == 0

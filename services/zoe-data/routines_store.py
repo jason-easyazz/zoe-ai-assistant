@@ -848,18 +848,21 @@ async def delete_routine(actor: str, routine_id: str) -> dict:
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
 @entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
 async def remove_step(actor: str, routine_id: str, step_id: str) -> dict:
-    """The template step is DELETED; its copy on an open day that is still to do goes with it (a done line stays as the record)."""
+    """The template step is DELETED; its copy still to do goes with it from every open or PAUSED day (a done line stays as the
+    record)."""
     at = _at()
     r = await _managed(actor, routine_id, change=True)
-    async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
-            _asked_change(w, at[0], actor, r, routine_door.EDIT):
+    async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w:
         found = await _rows(w.db, "SELECT id FROM routine_steps WHERE id = ? AND routine_id = ? AND deleted = 0", (step_id, routine_id))
         if not found:
-            raise StoreError("not_found", 404)
-        await w.db.execute("DELETE FROM routine_steps WHERE id = ?", (step_id,))
-        await w.db.execute("DELETE FROM routine_day_steps WHERE step_id = ? AND state IN ('pending', 'snoozed') AND day_id IN "
-                           "(SELECT id FROM routine_days WHERE routine_id = ? AND closed_at IS NULL)", (step_id, routine_id))
-        await _renumber(w.db, routine_id, [x["id"] for x in await _steps(w.db, routine_id)])
+            raise StoreError("not_found", 404)           # the store's own check, under the lock, BEFORE the kernel is asked
+        async with _asked_change(w, at[0], actor, r, routine_door.EDIT):
+            await w.db.execute("DELETE FROM routine_steps WHERE id = ?", (step_id,))
+            # its copy still to do goes from every open day AND every paused one (a resume reopens a paused day as it is)
+            await w.db.execute("DELETE FROM routine_day_steps WHERE step_id = ? AND state IN ('pending', 'snoozed') AND day_id IN "
+                               "(SELECT id FROM routine_days WHERE routine_id = ? AND (closed_at IS NULL OR close_reason = 'paused'))",
+                               (step_id, routine_id))
+            await _renumber(w.db, routine_id, [x["id"] for x in await _steps(w.db, routine_id)])
     _log("step_removed", member=r["user_id"], routine=routine_id)
     return {"id": step_id, "removed": True}
 
@@ -872,16 +875,17 @@ async def move_step(actor: str, routine_id: str, step_id: str, to: str) -> list[
     if to not in ("up", "down", "first", "last"):
         raise StoreError("bad_field")
     r = await _managed(actor, routine_id, change=True)
-    async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w, \
-            _asked_change(w, at[0], actor, r, routine_door.EDIT):
+    async with _asking(at[0]), _guarded_write(at[1], subject=r["user_id"], actors=(actor,)) as w:
         order = [x["id"] for x in await _steps(w.db, routine_id)]
         if step_id not in order:
-            raise StoreError("not_found", 404)
-        i = order.index(step_id)
-        order.pop(i)
-        order.insert({"up": max(0, i - 1), "down": min(len(order), i + 1), "first": 0, "last": len(order)}[to], step_id)
-        await _renumber(w.db, routine_id, order)
-        steps = await _steps(w.db, routine_id)
+            raise StoreError("not_found", 404)           # the store's own check, under the lock, BEFORE the kernel is asked
+        async with _asked_change(w, at[0], actor, r, routine_door.EDIT):
+            i = order.index(step_id)
+            order.pop(i)
+            order.insert({"up": max(0, i - 1), "down": min(len(order), i + 1), "first": 0, "last": len(order)}[to], step_id)
+            await _renumber(w.db, routine_id, order)
+            steps = await _steps(w.db, routine_id)
+        steps = [x for x in steps if not w.forgotten(x["text"])]   # the forget shield on the reply, as ``manageable_routines``
     _log("step_moved", member=r["user_id"], routine=routine_id)
     return steps
 

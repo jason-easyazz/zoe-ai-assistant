@@ -23,11 +23,14 @@ TODAY = date(2026, 11, 12)          # routines_support.THU
 
 @pytest.fixture
 def roles(monkeypatch):
+    """Each test gets its OWN copy of the role table (review thread: a test's change must not survive its teardown)."""
+    table = dict(ROLES)
+
     async def role(uid):
-        return ROLES.get(uid)
+        return table.get(uid)
 
     monkeypatch.setattr(rs, "member_role", role)
-    return ROLES
+    return table
 
 
 def _kids(actor=ALEX, subject=RILEY, **kw):
@@ -79,11 +82,10 @@ def test_a_child_sets_up_their_own_routine_and_may_change_it(store, roles):
 def test_an_unknown_role_is_neither_adult_nor_child(store, roles, monkeypatch):
     """A lookup that fails says None: the adult cannot set up a routine for a member of unknown role. Control run: treating
     None as a child creates it."""
-    roles.pop(RILEY)
+    roles.pop(RILEY)                                     # this test's own copy (the ``roles`` fixture)
     with pytest.raises(rs.StoreError) as exc:
         _kids()
     assert exc.value.code == "not_allowed"
-    roles[RILEY] = "child"
 
 
 # -- changes ----------------------------------------------------------------------------------------------------------------------
@@ -592,3 +594,37 @@ def test_a_forget_during_create_fors_lookups_refuses_the_write(store, monkeypatc
         run(rs.create_for(ALEX, RILEY, "Morning", "waking", steps=[("teeth", "check")]))
     assert exc.value.code == "erased"
     assert store.q("SELECT COUNT(*) FROM routines") == [(0,)]
+
+
+# -- review threads (round 8) -------------------------------------------------------------------------------------------------------
+def test_a_move_reply_is_shielded_and_a_missing_step_is_refused_before_the_kernel_is_asked(store, roles, monkeypatch):
+    """Control runs: with the shield dropped from ``move_step``'s reply "visit Quinn" is in it; with the step checks back inside
+    ``_asked_change`` the kernel is asked about a step that does not exist."""
+    r = run(rs.create_routine(ALEX, "Morning", "waking", steps=["visit Quinn", "bag"]))
+    ids = {s["text"]: s["id"] for s in run(rs.get_routine(ALEX, r["id"]))["steps"]}
+    assert run(memory_forgotten.add(ALEX, "Quinn"))
+    out = run(rs.move_step(ALEX, r["id"], ids["bag"], "first"))
+    assert [s["text"] for s in out] == ["bag"]                                    # the forgotten words never come back
+    asked = []
+
+    async def ask(verb, *a, **k):
+        asked.append(verb)
+        return None
+
+    monkeypatch.setattr(rs.routine_door, "ask", ask)
+    for call in (lambda: rs.remove_step(ALEX, r["id"], "no-such-step"), lambda: rs.move_step(ALEX, r["id"], "no-such-step", "up")):
+        with pytest.raises(rs.StoreError) as exc:
+            run(call())
+        assert exc.value.code == "not_found"
+    assert asked == []
+
+
+def test_a_removed_step_does_not_come_back_when_a_paused_day_resumes(store, roles):
+    """Control run: with the paused days left out of ``remove_step``'s day-line delete, "bag" is back after the resume."""
+    r = run(rs.create_routine(ALEX, "Morning", "waking", steps=["teeth", "bag"]))
+    run(rs.day_copy(ALEX, r["id"]))                                                # today's copy made first
+    run(rs.pause_routine(ALEX, r["id"], TODAY))
+    bag = {s["text"]: s["id"] for s in run(rs.get_routine(ALEX, r["id"]))["steps"]}["bag"]
+    run(rs.remove_step(ALEX, r["id"], bag))
+    run(rs.resume_routine(ALEX, r["id"]))
+    assert [s["text"] for s in run(rs.day_copy(ALEX, r["id"]))["steps"]] == ["teeth"]

@@ -31,6 +31,8 @@ import routines_store as rs
 logger = logging.getLogger(__name__)
 
 ENDPOINT = "/api/routines/card"
+#: the heads of ``routines_tier._bare``'s replies when it CHANGED the line (ticked, skipped, kept on the list, or done with no day)
+_DONE_HEADS = ("Ticked.", "Skipped.", "OK, I'll keep it on the list.", "Done.")
 DONE_LABEL, LATER_LABEL = "Done", "Not now"
 ALL_DONE = "All done"
 
@@ -153,7 +155,9 @@ async def tap(token: str, action: str) -> dict:
 
     said = await rt._bare("done" if action == "done" else "snooze", card.session_id, card.member, card.verified)
     nxt = await _named_frame(card.panel_id, card.session_id, card.member, card.verified)
-    ok = bool(said) and not said.startswith("I can only tick")        # an unverified medicine "done" ticks nothing
+    # Success is what the walk answer says it DID (its fixed heads), never "any reply": a refusal ("That one's already sorted."
+    # when another session ticked it first, "I can only tick ...") is not a tick, and never reads as the end of the routine.
+    ok = bool(said) and said.startswith(_DONE_HEADS)
     end = ALL_DONE if (nxt is None and ok and action == "done") else ""
     return {"ok": ok, "said": said or "", "step": nxt["step"] if nxt else None, "card_token": nxt["card_token"] if nxt else "",
             "end": end}

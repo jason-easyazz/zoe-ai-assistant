@@ -132,8 +132,11 @@ def close(session_id: str) -> None:
 
 
 def forget_member(member: str) -> None:
-    """Both erasers: nothing a member said in a dialogue outlives their forget (the step words are held here until "yes")."""
-    for k in [k for k, v in _TALKS.items() if v.member == member]:
+    """Both erasers: nothing a member said in a dialogue outlives their forget (the step words are held here until "yes"), and
+    no dialogue ABOUT them does either: one whose subject, or whose pending choice of people, names the forgotten member goes
+    too, so a later "yes" can never recreate what their forget erased (review thread: a forgotten child's routine)."""
+    for k in [k for k, v in _TALKS.items()
+              if member in (v.member, v.data.get("subject")) or member in (v.data.get("whom") or ())]:
         _TALKS.pop(k, None)
 
 
@@ -502,13 +505,42 @@ def _matches(obj: str, lines: list) -> list:
         # Only ever a medicine line: "she's taken it" never ticks some other line the speaker did not name. No medicine line is
         # tickable for someone else (as on main, while the owner's medicine question is open), so for a carer this is [].
         return [x for x in lines if x["kind"] == "medicine"]
+    exact = [x for x in lines if o and x["text"].lower() in (o, _clean(obj).lower())]
+    if exact:
+        return exact                                      # the line's own words win over a longer line that contains them
     return [x for x in lines if o and (o in x["text"].lower() or x["text"].lower() in o)]
 
 
+def carer_pending(session_id: str, actor: str) -> bool:
+    """A carer's question ("Who for: ...?" / "Which one: ...?") is waiting for THIS speaker's answer in this session."""
+    t = _open(session_id)
+    return t is not None and t.step.startswith("carer_") and t.member == actor
+
+
 @rs.entry   # the erase-gate snapshot is taken first: no lookup in this turn can be outrun by a forget
-async def carer_answer(text: str, actor: str, *, verified: bool) -> Optional[str]:
+async def carer_answer(text: str, actor: str, *, verified: bool, session_id: str = "") -> Optional[str]:
     """The reply for a carer's tick, or None (not one: the turn goes on as before). ``actor`` = a member id or a named guest's
-    ``routines_store.guest_ref``; ``verified`` = recognised (a verified voice, the member's chat session, a voice-matched guest)."""
+    ``routines_store.guest_ref``; ``verified`` = recognised (a verified voice, the member's chat session, a voice-matched guest).
+    "Who for: ...?" and "Which one: ...?" keep a short-lived choice bound to this speaker and session (``TTL_S``, ids only); the
+    answer is matched against it and every permission is checked again (review thread: the carer's answer did nothing)."""
+    pending = _open(session_id) if session_id else None
+    if pending is not None and pending.step.startswith("carer_") and pending.member == actor:
+        close(session_id)                                 # one answer only: matched or not, the question is over
+        if not verified:
+            return NOT_RECOGNISED
+        d = pending.data
+        if pending.step == "carer_who":
+            names = {u: (await _display(u)).lower() for u in d["whom"]}
+            said = _clean(text).lower()
+            picked = [u for u, n in names.items() if n and (n == said or n in said.split())]
+            if len(picked) != 1 or picked[0] not in await rs.cared_for_by(actor):
+                return None
+            return await _carer_tick(actor, picked[0], d["obj"], verified=True, session_id=session_id)
+        lines = [x for x in await rs.open_lines_for(actor, d["subject"]) if x["id"] in d["ids"]]
+        found = _matches(text, lines)
+        if len(found) != 1:
+            return None
+        return await _carer_tick_line(actor, d["subject"], found[0])
     sh = carer_shape(text)
     if sh is None:
         return None
@@ -521,6 +553,8 @@ async def carer_answer(text: str, actor: str, *, verified: bool) -> Optional[str
             if not verified:
                 return NOT_RECOGNISED                     # an unrecognised voice never hears whom the carer cares for
             names = [await _display(u) for u in whom]
+            if session_id:
+                _TALKS[session_id] = Talk(actor, "carer_who", _mono(), {"whom": list(whom), "obj": parts["obj"]})
             return "Who for: " + _listed(names).replace(" and ", " or ") + "?"
         subject = whom[0]
     else:
@@ -528,18 +562,28 @@ async def carer_answer(text: str, actor: str, *, verified: bool) -> Optional[str
         if len(hits) != 1:
             return None
         subject = hits[0]
+    return await _carer_tick(actor, subject, parts["obj"], verified=verified, session_id=session_id)
+
+
+async def _carer_tick(actor: str, subject: str, obj: str, *, verified: bool, session_id: str) -> Optional[str]:
     lines = await rs.open_lines_for(actor, subject)
     if not lines:
         return None
-    found = _matches(parts["obj"], lines)
+    found = _matches(obj, lines)
     if not found:
         return None
     if not verified:
         return NOT_RECOGNISED
     if len(found) > 1:
+        if session_id:
+            _TALKS[session_id] = Talk(actor, "carer_which", _mono(), {"subject": subject, "ids": [x["id"] for x in found]})
         return "Which one: " + _listed([x["text"] for x in found]).replace(" and ", " or ") + "?"
+    return await _carer_tick_line(actor, subject, found[0])
+
+
+async def _carer_tick_line(actor: str, subject: str, line: dict) -> str:
     try:
-        await rs.act_for(actor, found[0]["id"], "done", verified=True)
+        await rs.act_for(actor, line["id"], "done", verified=True)
     except (rs.StoreError, rs.kernel_door.Refused) as exc:
         return _refusal(exc)
-    return f"Ticked {found[0]['text']} for {await _display(subject)}."
+    return f"Ticked {line['text']} for {await _display(subject)}."

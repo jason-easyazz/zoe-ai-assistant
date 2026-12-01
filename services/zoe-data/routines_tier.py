@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 from datetime import date, timedelta
 from typing import Any, Optional
 
@@ -384,6 +385,11 @@ async def _start(parts: dict, session_id: str, member: str) -> Optional[str]:
     if day is None:
         return None
     todo = _open(day["steps"])
+    if not day["steps"] and await rs.paused_on(member, hits[0]["id"]):
+        # Paused for today (a sick day, a holiday): an EMPTY copy, never "done". Asked only when the day holds no line at all,
+        # so main's "all done" path is unchanged (review thread: a paused routine read as done, with an "All done" card).
+        raw = await _said_name(member, hits[0])
+        return f"{'Your ' + _spoken_name(raw) if raw else 'That routine'} is paused today."
     if not todo:
         return await _summary(member, day)
     text = await rs.note_named(session_id, member, todo[0]["id"])
@@ -524,8 +530,8 @@ async def _managing(text: str, user_id: str, session_id: str, ch: str, m: str, e
         logger.info("ROUTINE_TIER shadow would=manage channel=%s", ch)
         return None
     verified = ch == "chat" or (extra_ctx or {}).get("speaker_verified") is True
-    if rd.carer_shape(text) is not None and rd._open(session_id) is None:
-        reply = await rd.carer_answer(text, member or guest, verified=verified if member else True)
+    if (rd.carer_shape(text) is not None and rd._open(session_id) is None) or rd.carer_pending(session_id, member or guest):
+        reply = await rd.carer_answer(text, member or guest, verified=verified if member else True, session_id=session_id)
     elif member is None:
         return None
     else:
@@ -536,6 +542,8 @@ async def _managing(text: str, user_id: str, session_id: str, ch: str, m: str, e
         reply = None
     if not reply:
         return None
+    if (session_id or "") in _SEEN:
+        _SEEN[session_id or ""] = True                     # this tier answered the turn: the dialogue it holds stays current
     import expert_dispatch as _xd
 
     logger.info("ROUTINE_TIER claimed=manage channel=%s verified=%d", ch, int(verified))
@@ -554,6 +562,9 @@ def turn_begins(session_id: str) -> None:
     if _SEEN.get(sid) is False:
         rs.close_walk(sid)                                 # another tier answered the last turn: what Zoe named is no longer current
         _LISTED.pop(sid, None)
+        rd = sys.modules.get("routines_dialogue")          # loaded only if a dialogue ever ran (no import, no cycle)
+        if rd is not None:
+            rd.close(sid)                                  # ... nor is what Zoe asked: a later "yes" never answers an older question
     _SEEN.pop(sid, None)
     _SEEN[sid] = False
     while len(_SEEN) > _MAX_SEEN:

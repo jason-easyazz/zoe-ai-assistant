@@ -173,6 +173,10 @@
   /* ends above the dock (top 605px at 720): nothing scrolls under it, so no Forget is ever half-covered */
   .memf{position:absolute;left:0;right:0;top:0;bottom:116px;padding:100px 110px 24px;display:flex;flex-direction:column;overflow-y:auto;scrollbar-width:none;overscroll-behavior:contain}
   .memf::-webkit-scrollbar{width:0}
+  /* Routines (js/touch-routines-space.js): the same bounded, scrollable area above the dock as Memories, so every step and control
+     stays reachable by touch however long the list. */
+  .rtnf{position:absolute;left:0;right:0;top:0;bottom:116px;padding:100px 110px 24px;display:flex;flex-direction:column;overflow-y:auto;scrollbar-width:none;overscroll-behavior:contain}
+  .rtnf::-webkit-scrollbar{width:0}
   .memwrap{display:flex;flex-direction:column;gap:18px}
   .memcols{columns:2;column-gap:22px}
   .memgrp{break-inside:avoid;margin-bottom:22px;background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.09);border-radius:22px;padding:18px 22px}

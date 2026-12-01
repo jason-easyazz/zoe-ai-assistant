@@ -141,6 +141,9 @@ const ok200 = () => Promise.resolve({ routines: [ROUTINE], people: [ME, KID] });
   ok(!/<script src="\/js\/touch-routines-space\.js/.test(homeHtml), 'no static script tag: fetched only when routines are on');
   ok(!/\{id:'routines'/.test(homeHtml), 'no launcher tile until routines are on');
   ok(/if\(d\.routines===true\)routinesOn\(\);/.test(homeHtml), 'the one switch: the panel config the kiosk already loads');
+  // The screen's host is a bounded, scrollable area above the dock (review thread: controls fell off-screen). Control run: with
+  // the .rtnf rule removed from home.html this fails.
+  ok(/\.rtnf\{position:absolute;[^}]*bottom:116px;[^}]*overflow-y:auto/.test(homeHtml), 'a bounded scroll area above the dock');
   ok(!/\/api\/routines\//.test(homeHtml), 'the kiosk itself never calls a routines route');
   console.log(`routines space: ${passed} checks passed`);
 })().catch((e) => { console.error(e); process.exit(1); });
