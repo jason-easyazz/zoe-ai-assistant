@@ -1337,15 +1337,20 @@ async def may_tick_for(actor: Optional[str], routine: dict, kind: str) -> bool:
     """May a RECOGNISED ``actor`` (the caller has checked recognition) tick a line of ``kind`` on someone else's routine?
 
     Owner decision 2026-11-30, "I think we allowed it for anyone recognised with the future step of permissions in settings": any
-    recognised member of the household (an adult or a child) ticks an ORDINARY line of anyone's routine; the subject's carer (an
-    active ``carer_grants`` row: a member or a recognised named guest) does too. A per-person setting is the follow-up.
+    recognised member of the household (an adult or a child) ticks an ORDINARY line of anyone's routine. The subject's CARER (an
+    active ``carer_grants`` row: a member or a recognised named guest) ticks as their grant's permissions say, which an admin
+    chooses per carer (owner 2026-12-01: "It should just be based off permissions in settings"): ``tick_ordinary`` (default on)
+    and ``tick_medicine`` (default off).
 
-    A MEDICINE line is never ticked for someone else, a carer's included: it stays exactly as on main (its subject, verified)
-    while the owner's medicine question is open (``docs/knowledge/open-problems.md``). A guest principal, an unknown voice and
-    the bare panel never reach this (``actor`` None / a guest id)."""
-    if not actor or _guest(actor) or actor == routine.get("user_id") or kind == "medicine":
+    A MEDICINE line is ticked for someone else ONLY by a carer whose grant has ``tick_medicine``; for everyone else it stays as on
+    main (its subject, verified). A guest principal, an unknown voice and the bare panel never reach this (``actor`` None / a
+    guest id)."""
+    if not actor or _guest(actor) or actor == routine.get("user_id"):
         return False
-    if await is_carer(actor, routine.get("user_id")):
+    perms = await carer_permissions(actor, routine.get("user_id"))
+    if kind == "medicine":
+        return bool(perms and perms["tick_medicine"])        # only a carer an admin allowed it (default: no)
+    if perms and perms["tick_ordinary"]:
         return True
     return await _household_member(actor)
 
@@ -1362,18 +1367,35 @@ def guest_ref(person_id: str) -> str:
     return GUEST_REF + str(person_id)
 
 
-async def is_carer(carer_ref: Optional[str], cared_for: Optional[str], *, now: Optional[datetime] = None) -> bool:
-    """An ACTIVE grant: not expired (``expires_at`` NULL or later than now), held by a carer Zoe still knows
-    (``_carer_still_known``). Unreadable = no (fail closed)."""
+#: what a carer may do, chosen by an admin per grant (owner 2026-12-01: "It should just be based off permissions in settings");
+#: the defaults are the default template (alembic 0084: an existing grant keeps what it allowed before)
+CARER_PERMS = ("see_routines", "see_medicine", "tick_ordinary", "tick_medicine")
+DEFAULT_CARER_PERMS = {"see_routines": True, "see_medicine": True, "tick_ordinary": True, "tick_medicine": False}
+
+
+async def carer_permissions(carer_ref: Optional[str], cared_for: Optional[str], *,
+                            now: Optional[datetime] = None) -> Optional[dict]:
+    """The ACTIVE grant's permissions (``CARER_PERMS`` -> bool), or None: no grant, expired (``expires_at`` NULL or later than now
+    is active), or held by a carer Zoe no longer knows (``_carer_still_known``). Every carer check reads this, never a fixed
+    rule. Unreadable = None (fail closed)."""
     if not carer_ref or not cared_for:
-        return False
+        return None
     try:
         async with _db() as db:
-            rows = await _rows(db, "SELECT expires_at FROM carer_grants WHERE carer_ref = ? AND user_id = ?", (carer_ref, cared_for))
+            rows = await _rows(db, "SELECT expires_at, " + ", ".join(CARER_PERMS) + " FROM carer_grants "
+                                   "WHERE carer_ref = ? AND user_id = ?", (carer_ref, cared_for))
     except Exception:  # noqa: BLE001
-        return False
+        return None
     at = _iso(now)
-    return any(e is None or str(e) > at for (e,) in rows) and await _carer_still_known(carer_ref)
+    live = [x for x in rows if x[0] is None or str(x[0]) > at]
+    if not live or not await _carer_still_known(carer_ref):
+        return None
+    return {k: bool(int(v or 0)) for k, v in zip(CARER_PERMS, live[0][1:])}
+
+
+async def is_carer(carer_ref: Optional[str], cared_for: Optional[str], *, now: Optional[datetime] = None) -> bool:
+    """An ACTIVE grant (``carer_permissions``), whatever it permits."""
+    return await carer_permissions(carer_ref, cared_for, now=now) is not None
 
 
 async def cared_for_by(carer_ref: Optional[str], *, now: Optional[datetime] = None) -> list[str]:
@@ -1394,8 +1416,20 @@ async def carer_grants(admin: str) -> list[dict]:
     """Every grant (an admin's settings view). ``StoreError`` for anyone else."""
     await _require_admin(admin)
     async with _db() as db:
-        rows = await _rows(db, "SELECT id, user_id, carer_kind, carer_ref, created_at, expires_at FROM carer_grants ORDER BY created_at")
-    return [dict(zip(("id", "cared_for", "carer_kind", "carer_ref", "created_at", "expires_at"), r)) for r in rows]
+        rows = await _rows(db, "SELECT id, user_id, carer_kind, carer_ref, created_at, expires_at, " + ", ".join(CARER_PERMS) +
+                               " FROM carer_grants ORDER BY created_at")
+    head = ("id", "cared_for", "carer_kind", "carer_ref", "created_at", "expires_at")
+    return [{**dict(zip(head, r[:6])), "permissions": {k: bool(int(v or 0)) for k, v in zip(CARER_PERMS, r[6:])}} for r in rows]
+
+
+def _carer_perms(given: Optional[dict], base: dict) -> dict:
+    """``base`` with the admin's choices from ``given`` (only ``CARER_PERMS`` keys, each a bool); anything else is ``bad_field``."""
+    out = dict(base)
+    for k, v in (given or {}).items():
+        if k not in CARER_PERMS or not isinstance(v, bool):
+            raise StoreError("bad_field")
+        out[k] = v
+    return out
 
 
 async def _require_admin(actor: Optional[str]) -> None:
@@ -1414,12 +1448,15 @@ async def _require_admin(actor: Optional[str]) -> None:
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
 @entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
-async def grant_carer(admin: str, cared_for: str, carer_ref: str, *, expires_at: Optional[datetime] = None) -> dict:
+async def grant_carer(admin: str, cared_for: str, carer_ref: str, *, expires_at: Optional[datetime] = None,
+                      permissions: Optional[dict] = None) -> dict:
     """An admin sets ``carer_ref`` (a member id, or ``guest_ref(people id)`` for a named guest) as a carer of ``cared_for``. One
     grant per pair (a second replaces the first's expiry). ``expires_at`` None = until revoked (the spoken, time-limited hand-over
-    is deferred; the column is ready for it). Not yet behind a kernel door: the permissions work owns that (design note)."""
+    is deferred; the column is ready for it). ``permissions``: the admin's choices (``CARER_PERMS``), the rest the default
+    template (``DEFAULT_CARER_PERMS``). Not yet behind a kernel door: the permissions work owns that (design note)."""
     seen = _start()
     await _require_admin(admin)
+    perms = _carer_perms(permissions, DEFAULT_CARER_PERMS)
     if _guest(cared_for) or _is_guest_ref(cared_for) or not carer_ref or carer_ref == cared_for or _guest(carer_ref):
         raise StoreError("bad_field")
     kind = "guest" if _is_guest_ref(carer_ref) else "member"
@@ -1429,10 +1466,30 @@ async def grant_carer(admin: str, cared_for: str, carer_ref: str, *, expires_at:
     gid, now = str(uuid.uuid4()), _iso()
     async with _guarded_write(seen, subject=cared_for, actors=(admin, *(() if kind == "guest" else (carer_ref,)))) as w:
         await w.db.execute("DELETE FROM carer_grants WHERE user_id = ? AND carer_ref = ?", (cared_for, carer_ref))
-        await w.db.execute("INSERT INTO carer_grants (id, user_id, carer_kind, carer_ref, granted_by, created_at, expires_at) "
-                           "VALUES (?, ?, ?, ?, ?, ?, ?)", (gid, cared_for, kind, carer_ref, admin, now, until))
+        await w.db.execute("INSERT INTO carer_grants (id, user_id, carer_kind, carer_ref, granted_by, created_at, expires_at, "
+                           + ", ".join(CARER_PERMS) + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                           (gid, cared_for, kind, carer_ref, admin, now, until, *(int(perms[k]) for k in CARER_PERMS)))
     _log("carer_granted", member=cared_for, kind=kind)
-    return {"id": gid, "cared_for": cared_for, "carer_kind": kind, "carer_ref": carer_ref, "expires_at": until}
+    return {"id": gid, "cared_for": cared_for, "carer_kind": kind, "carer_ref": carer_ref, "expires_at": until, "permissions": perms}
+
+
+@kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
+@entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it
+async def set_carer_permissions(admin: str, grant_id: str, permissions: dict) -> dict:
+    """An admin changes what one carer may do (any of ``CARER_PERMS``; the others stay as they are). At once: every check reads
+    the grant on its next use."""
+    seen = _start()
+    await _require_admin(admin)
+    async with _db() as db:
+        rows = await _rows(db, "SELECT user_id, " + ", ".join(CARER_PERMS) + " FROM carer_grants WHERE id = ?", (grant_id,))
+    if not rows:
+        raise StoreError("not_found", 404)
+    perms = _carer_perms(permissions, {k: bool(int(v or 0)) for k, v in zip(CARER_PERMS, rows[0][1:])})
+    async with _guarded_write(seen, subject=rows[0][0], actors=(admin,)) as w:
+        await w.db.execute("UPDATE carer_grants SET " + ", ".join(f"{k} = ?" for k in CARER_PERMS) + " WHERE id = ?",
+                           (*(int(perms[k]) for k in CARER_PERMS), grant_id))
+    _log("carer_permissions_set", member=rows[0][0])
+    return {"id": grant_id, "permissions": perms}
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
@@ -1480,22 +1537,53 @@ async def open_lines_for(actor: str, subject: str) -> list[dict]:
     copy. ``seen``: may ``actor`` SEE that routine (``can_see``, ``can_manage``, or the subject's carer)? A line they may tick but
     not see is matched only by its whole words and never spoken back (landing review of 110234a7)."""
     out = []
-    carer = None
+    perms = None
     for r in await list_routines(subject):
         if r["user_id"] != subject or not r.get("enabled", 1):
             continue
         d = await day_copy(subject, r["id"])
         if d is None or await names_forgotten({actor}, r["name"]):
             continue
-        seen = None
+        own = None
         for s in d["steps"]:
             if s["state"] in ("pending", "snoozed") and await may_tick_for(actor, r, s["kind"]) \
                     and not await names_forgotten({actor}, s["text"]):
-                if seen is None:
-                    if carer is None:
-                        carer = await is_carer(actor, subject)
-                    seen = carer or can_see(r, actor) or await can_manage(r, actor)
-                out.append({"id": s["id"], "text": s["text"], "kind": s["kind"], "seen": bool(seen)})
+                if own is None:
+                    perms = perms if perms is not None else (await carer_permissions(actor, subject) or {})
+                    own = can_see(r, actor) or await can_manage(r, actor)
+                out.append({"id": s["id"], "text": s["text"], "kind": s["kind"], "seen": bool(own or _carer_sees(perms, s["kind"]))})
+    return out
+
+
+def _carer_sees(perms: Optional[dict], kind: str) -> bool:
+    """Does a carer's grant let them SEE a line of ``kind``? (``see_routines``; a medicine line also needs ``see_medicine``.)"""
+    return bool(perms and perms.get("see_routines") and (kind != "medicine" or perms.get("see_medicine")))
+
+
+async def status_for(actor: Optional[str], subject: str) -> list[dict]:
+    """Today's status of ``subject``'s routines that ``actor`` may SEE, READ ONLY. The subject's carer sees ALL of them, medicine
+    included (owner decision 2026-12-01: "if someone is setup as a carer, they should be able to see all routines ... has dad
+    taken his medication or is dad up yet"), as far as the grant's permissions allow (``see_routines``; medicine lines also
+    ``see_medicine``); anyone else only what ``can_see`` / ``can_manage`` allow. Reading never grants a tick (``may_tick_for``).
+    ``[{"name", "anchor", "paused", "medicine_visible", "steps": [{"text", "kind", "state"}]}]`` (a medicine line the speaker
+    may not see is left out, and ``medicine_visible`` says so), shielded on read; nothing is written but the copy."""
+    if not actor or _guest(actor) or actor == subject:
+        return []
+    perms = await carer_permissions(actor, subject) or {}
+    out = []
+    for r in await list_routines(subject):
+        if r["user_id"] != subject or not r.get("enabled", 1):
+            continue
+        own = can_see(r, actor) or await can_manage(r, actor)
+        if not (own or perms.get("see_routines")):
+            continue
+        d = await day_copy(subject, r["id"])
+        if d is None or await names_forgotten({actor}, r["name"]):
+            continue
+        steps = [{"text": x["text"], "kind": x["kind"], "state": x["state"]} for x in d["steps"]
+                 if (own or _carer_sees(perms, x["kind"])) and not await names_forgotten({actor}, x["text"])]
+        out.append({"name": r["name"], "anchor": r["anchor"], "paused": await paused_on(subject, r["id"]), "steps": steps,
+                    "medicine_visible": bool(own or perms.get("see_medicine"))})
     return out
 
 

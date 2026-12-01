@@ -19,8 +19,9 @@ own 404, as for a path nobody mounted, before the method, the body, auth or the 
   DELETE /api/routines/{id}/pause                  resume
 
   CARERS (an admin's own session; the settings home is the permissions work's): GET /api/routines/carers, POST
-  /api/routines/carers ``{"cared_for", "carer" (a member id) | "carer_guest" (a named guest's people id), "expires_at"?}``,
-  DELETE /api/routines/carers/{grant id}.
+  /api/routines/carers ``{"cared_for", "carer" (a member id) | "carer_guest" (a named guest's people id), "expires_at"?,
+  "permissions"?}``, PATCH /api/routines/carers/{grant id} ``{"permissions": {see_routines, see_medicine, tick_ordinary,
+  tick_medicine}}`` (any of them), DELETE /api/routines/carers/{grant id}.
 
   THE PANEL CARD (``routines_card``): POST /api/routines/card ``{"action": done|later}`` with the ``X-Panel-Card`` token a voice
   turn pushed; the panel or the card's member's own session; acts only on the step Zoe just named.
@@ -472,6 +473,11 @@ class _Carer(BaseModel):
     carer: Optional[str] = None
     carer_guest: Optional[str] = None
     expires_at: Optional[str] = None
+    permissions: Optional[dict] = None             # any of ``rs.CARER_PERMS`` -> bool; the rest the default template
+
+
+class _CarerPerms(BaseModel):
+    permissions: dict
 
 
 @router.get("/carers")
@@ -494,7 +500,16 @@ async def grant_carer(body: _Carer, actor: str = Depends(_manager)):
         raise HTTPException(status_code=400, detail="bad_date") from None
     ref = body.carer or rs.guest_ref(str(body.carer_guest))
     try:
-        return await rs.grant_carer(actor, body.cared_for, ref, expires_at=until)
+        return await rs.grant_carer(actor, body.cared_for, ref, expires_at=until, permissions=body.permissions)
+    except rs.StoreError as exc:
+        _store_error(exc)
+
+
+@router.patch("/carers/{grant_id}", dependencies=[Depends(require_admin)])
+async def set_carer_permissions(grant_id: str, body: _CarerPerms, actor: str = Depends(_manager)):
+    """An admin changes what one carer may do (owner 2026-12-01: carers are "based off permissions in settings")."""
+    try:
+        return await rs.set_carer_permissions(actor, grant_id, body.permissions)
     except rs.StoreError as exc:
         _store_error(exc)
 

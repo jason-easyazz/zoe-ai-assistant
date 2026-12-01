@@ -532,7 +532,8 @@ async def _managing(text: str, user_id: str, session_id: str, ch: str, m: str, e
         logger.info("ROUTINE_TIER shadow would=manage channel=%s", ch)
         return None
     verified = ch == "chat" or (extra_ctx or {}).get("speaker_verified") is True
-    if (rd.carer_shape(text) is not None and rd._open(session_id) is None) or rd.carer_pending(session_id, member or guest):
+    if ((rd.carer_shape(text) is not None or rd.ask_shape(text) is not None) and rd._open(session_id) is None) \
+            or rd.carer_pending(session_id, member or guest):
         reply = await rd.carer_answer(text, member or guest, verified=verified if member else True, session_id=session_id)
     elif member is None:
         return None

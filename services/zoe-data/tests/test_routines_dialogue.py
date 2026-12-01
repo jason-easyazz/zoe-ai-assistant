@@ -409,3 +409,64 @@ def test_a_fragment_probe_on_someone_elses_private_routine_reveals_nothing(on, c
     assert say("tick stretch for Sam", member=RILEY) == "I couldn't find that one."   # two of them: never a list
     assert on.q("SELECT COUNT(*) FROM routine_day_steps WHERE state = 'done'")[0][0] == 1
     assert say("tick stre for Sam") == "Which one: stretch or stretch?"     # the carer sees: the helpful reply stays
+
+
+def _grant_id(on, carer):
+    return on.q("SELECT id FROM carer_grants WHERE carer_ref = ?", (carer,))[0][0]
+
+
+def test_a_carer_asks_how_the_person_they_care_for_is_getting_on_and_nothing_is_ticked(on, carers):
+    """Owner decision 2026-12-01: "if someone is setup as a carer, they should be able to see all routines, imagine me being to
+    ask zoe, has dad taken his medication or is dad up yet". READ only, medicine status included. Control runs: with
+    ``status_for`` ignoring the carer's grant (``can_see`` / ``can_manage`` only) the carer's questions are not answered; with
+    the ``verified`` check dropped from ``_status`` an unknown voice hears the medicine status."""
+    assert say("has Sam taken his tablets", verified=False) == rd.NOT_RECOGNISED
+    assert say("has Sam taken his tablets") == "Not yet: tablets still to take."
+    assert say("is Sam up yet") == "Nothing on Sam's morning routine is ticked yet, so I can't tell."
+    tablets = on.q("SELECT id FROM routine_day_steps WHERE text = 'tablets'")[0][0]
+    run(rs.act_tapped(SAM, tablets, "done", verified=True))                    # Sam ticks his own
+    assert say("has Sam taken his tablets") == "Yes, Sam has taken tablets."
+    assert say("has dad taken his medication") == "Yes, Dad has taken tablets."  # a family word: the one person ALEX cares for
+    assert say("is Sam up yet") == "Yes, Sam has started the morning routine: tablets done."
+    assert say("has Sam done his walk") == "Not yet: walk is still to do."
+    assert _state(on, "walk") == ("pending", None)                              # asking never ticks
+    assert say("has Sam taken his tablets", member=RILEY) is None               # not RILEY's to see: nothing said
+
+
+def test_what_a_carer_may_see_and_tick_is_the_admins_choice_per_carer(on, carers):
+    """Owner decision 2026-12-01: "It should just be based off permissions in settings". The defaults are today's template (see
+    all, tick ordinary, no medicine tick); each check reads the grant. Control runs: with ``may_tick_for``'s medicine branch back
+    to "never", the allowed carer's medicine tick is refused; with ``_carer_sees`` ignoring ``see_medicine`` the carer still
+    hears the medicine status after it was turned off."""
+    gid = _grant_id(on, ALEX)
+    assert run(rs.carer_grants(ALEX))[0]["permissions"] == rs.DEFAULT_CARER_PERMS
+    assert say("Sam has taken his tablets") is None                              # default: no medicine tick
+    run(rs.set_carer_permissions(ALEX, gid, {"tick_medicine": True}))
+    assert say("Sam has taken his tablets") == "Ticked tablets for Sam."
+    assert _state(on, "tablets") == ("done", ALEX)
+    run(rs.set_carer_permissions(ALEX, gid, {"see_medicine": False}))
+    assert say("has Sam taken his tablets") is None                              # not told, and never a wrong "no medicine"
+    assert say("has Sam done his walk") == "Not yet: walk is still to do."
+    run(rs.set_carer_permissions(ALEX, gid, {"see_routines": False}))
+    assert say("is Sam up yet") is None
+    with pytest.raises(rs.StoreError):
+        run(rs.set_carer_permissions(ALEX, gid, {"tick_everything": True}))     # only the four permissions
+    with pytest.raises(rs.StoreError):
+        run(rs.set_carer_permissions(SAM, gid, {"see_routines": True}))         # an admin's choice only
+
+
+def test_a_guest_carer_without_tick_ordinary_ticks_nothing(on, carers, monkeypatch):
+    """A named guest is not a household member, so the grant alone decides. Control run: with ``may_tick_for`` ignoring
+    ``tick_ordinary`` the guest's tick is taken."""
+    import named_guests
+
+    ref = rs.guest_ref("p-guest-9")
+    on.conn.execute("CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY, deleted INTEGER)")
+    on.conn.execute("INSERT INTO people VALUES ('p-guest-9', 0)")
+    on.conn.commit()
+    run(rs.grant_carer(ALEX, SAM, ref, permissions={"tick_ordinary": False}))
+    monkeypatch.setattr(named_guests, "current", lambda: named_guests.Guest("p-guest-9", "Quinn", ALEX))
+    res = run(rt.tier("Sam has done his walk", "panel-1", "s9", channel="voice",
+                      extra_ctx={"panel_id": "panel-1", "scope_user": None, "speaker_verified": False}))
+    assert res is None or res.reply != "Ticked walk for Sam."
+    assert _state(on, "walk") == ("pending", None)
