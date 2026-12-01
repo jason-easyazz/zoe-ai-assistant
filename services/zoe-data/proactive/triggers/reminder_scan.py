@@ -45,6 +45,7 @@ Rules:
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import re
@@ -224,7 +225,32 @@ async def _schedule_recurring(row, rule: dict, now_utc: datetime) -> str | None:
     return rid
 
 
+@contextlib.asynccontextmanager
+async def _serialised(db, rid: str):
+    """ONE transaction holding a per-reminder advisory lock around "is there an unfired job? then schedule one".
+
+    The check and the insert are separate statements, so two callers for one reminder (the create-time schedule and the slow-loop
+    scan, or two scans in two processes) could both see "none" and both insert. The lock makes the second wait; when it gets in, its
+    re-check (a new statement, READ COMMITTED) sees the first one's committed row and skips. A unique index on ``item_id`` is NOT
+    used: the quiet-hours reschedule (``engine.fire_notification``) legitimately holds two unfired rows for one item for a moment.
+    A DB shim without ``transaction`` (the SQLite tests) runs unwrapped, as ``list_service.list_write_txn`` does."""
+    txn = getattr(db, "transaction", None)
+    if not callable(txn):
+        yield
+        return
+    async with txn():
+        await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (f"reminder_sched|{rid}",))
+        yield
+
+
 async def schedule_due_reminder(db, row, *, now_utc: datetime | None = None) -> str | None:
+    """Serialised per reminder (``_serialised``): never two unfired jobs from two concurrent callers. See
+    ``_schedule_due_reminder_locked`` for the rules."""
+    async with _serialised(db, row["id"]):
+        return await _schedule_due_reminder_locked(db, row, now_utc=now_utc)
+
+
+async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = None) -> str | None:
     """Schedule ONE reminder row into APScheduler (Tier 1) if it has a parseable,
     in-window, future due time and isn't already scheduled.
 
