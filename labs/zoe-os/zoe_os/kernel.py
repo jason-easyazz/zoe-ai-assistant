@@ -66,6 +66,7 @@ class Kernel:
                                                      calendar_door.AREA, notes_door.NOTES, notes_door.JOURNAL,
                                                      people_door.AREA, music_door.AREA, self.home.area, memory_door.AREA, lookups_door.AREA,
                                                      messages_door.AREA, routines_door.AREA))
+        self.spine._area_records = self.door.records         # what an AREA forget erases (``spine.forget(area=...)``)
         self.lists = lists.ListDoor(self.door)
         self.auditor = ClaimAuditor(self.spine, self.enforcer)
         self.attention = Attention(self.spine, self.grants.people)

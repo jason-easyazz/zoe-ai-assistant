@@ -72,4 +72,4 @@ def is_row_id(target: str, owner: str | None) -> bool:
     return owner is not None and re.fullmatch(rf"zoe_{re.escape(owner)}_[0-9a-f]{{24}}", target) is not None
 
 
-AREA = Area("memory", VERBS, decide, target="memory", target_shape=is_row_id)
+AREA = Area("memory", VERBS, decide, target="memory", target_shape=is_row_id, forgets=TOLD_VERBS)

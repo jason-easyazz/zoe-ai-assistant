@@ -121,15 +121,18 @@ metadata). With the door on and the kernel allowing, the same record.
 | any | the panel, nobody identified | refuse `not_owner` | objected |
 | any | not on the roster | refuse `unknown_person` | objected |
 
-**What the forget column means on a real box.** `recorded` / `objected` is what the kernel's table answers. It is the line
-logged only for a forget that does NOT also forget the member in the kernel: a plain `review(reject / archive)` (a
-guardian's reject, an archive). A forget that erases (`erase_rows`: the member's own "forget that", and a curator's removal,
-which forgets the member in the kernel first and then rejects the row) wipes the member's kernel record BEFORE the kernel
-is told, so the told forget carries a stamp no newer than their erase mark and the kernel writes nothing for it. The one
-line is then `ZOE_OS_ACT area=memory verb=memory.forget decision=not_checked reason=erased`, never `recorded`, whoever
-asked. Kept on purpose: no new line naming a member is written straight after their record was wiped. So the kernel holds no
-record of who forgot whose row; zoe-data's own audit rows do. Pinned by
-`test_a_members_row_forget_is_logged_not_checked_erased_never_recorded`.
+**What the forget column means on a real box (changed 2026-12-01, owner decision after the switch-on rehearsal).** A row or
+turn forget ("forget that", a topic forget, a memories-screen or curator removal: every caller of `os_shadow.forget_for_erase`)
+forgets in the kernel only the member's MEMORY-area records (`forget` with `area="memory"`, stamped), never another area's.
+The kernel cannot tell one fact's records from another's (a remember receipt carries no row id), so EVERY memory receipt and
+refusal of the member goes, theirs or naming them, with their open memory asks: the safe side of that gap. Its stamp is their
+mark for the memory area only, which never holds back a told forget, so the told forget is recorded: ONE line
+`ZOE_OS_ACT area=memory verb=memory.forget decision=recorded` per request (a reject of a row and its twin, then their erase, are
+one forget: `memory_door._first_told`), and one receipt naming no row (the row id is a hash of what was forgotten). A
+whole-member erase (`delete_user`) is unchanged: the member's whole record goes and the told forget is `not_checked
+reason=erased`. With every door off, or the watch-only shadow on, or a kernel without the area scope, a row forget is the
+whole member as before. Pinned by `test_a_members_row_forget_is_recorded_once_after_its_memory_area_forget` and, against the
+real kernel, `tests/test_kernel_forget_scope.py`; the kernel's half is `labs/zoe-os/tests/test_area_forget.py`.
 
 This is TODAY'S behaviour, moved as it is. **One switch, off** (`memory_door.STRICT` in the kernel): private = its owner only;
 a household row is remembered by anyone on the roster and corrected or approved only by its author or an adult. It never
@@ -161,8 +164,8 @@ is the `acting=` argument on a write call.
 2. The roster current, with roles.
 3. `ZOE_OS_MEMORY=kernel` in zoe-data's environment, then a zoe-data restart.
 4. Live check with a demo adult and a demo child: each remembers a fact (allowed, `done`); the child corrects the adult's
-   private fact (refused, unchanged); the adult forgets a fact (gone at once; the log line is
-   `verb=memory.forget decision=not_checked reason=erased`, NOT `recorded`: section 4); stop the kernel unit: a remember
+   private fact (refused, unchanged); the adult forgets a fact (gone at once; ONE log line
+   `verb=memory.forget decision=recorded`; the adult's receipts in other areas keep their payloads: section 4); stop the kernel unit: a remember
    still works (`not_checked`), and a forget behaves exactly as it does today with the kernel down.
 
 Turn off: remove the flag (or set `off`), restart zoe-data.

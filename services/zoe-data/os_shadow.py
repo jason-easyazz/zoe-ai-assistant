@@ -940,7 +940,7 @@ def _run() -> None:
             if job[0] == "act":
                 _do_act(kernel, *job[1:])
             else:
-                _do_forget(kernel, job[1], job[2], job[3], job[4])
+                _do_forget(kernel, job[1], job[2], job[3], job[4], *job[5:])
         except Exception as exc:  # noqa: BLE001 - the worker never dies and never raises into a turn
             logger.warning("OS_SHADOW worker error=%s", type(exc).__name__)
             if job[0] == "forget" and not job[4].done():
@@ -2067,16 +2067,18 @@ def _pending_read_locked() -> frozenset:
 NEVER_KNOWN = "only a person can ask to forget"
 
 
-def _kernel_forget(kernel: _Kernel, member: str, entity: Optional[str], topic: Optional[str]) -> int:
+def _kernel_forget(kernel: _Kernel, member: str, entity: Optional[str], topic: Optional[str], area: Optional[str] = None) -> int:
     """Forget by the member's id, ALWAYS: the current roster says who may be PROPOSED now, not who has records (a member taken off
-    ``people.json`` may still have events from before). Only the kernel's own "never knew them" is read as nothing to forget."""
-    scoped: dict = {"entity": entity} if entity is not None else ({"topic": topic} if topic is not None else {})
+    ``people.json`` may still have events from before). Only the kernel's own "never knew them" is read as nothing to forget.
+    ``area``: only the member's records of that area's door, when ``_forget_call`` may narrow it (else the whole member)."""
+    scoped: dict = {"entity": entity} if entity is not None else ({"topic": topic} if topic is not None else
+                                                                  ({"area": area} if area is not None else {}))
     try:
         out = _forget_call(kernel, member, scoped)
     except KernelRefused as exc:
         if NEVER_KNOWN in (exc.reason or "").lower():
             return 0
-        if not scoped:
+        if not scoped or "area" in scoped:      # (an area forget the kernel refused fell back inside ``_forget_call``)
             raise
         out = _forget_call(kernel, member, {})    # unmatchable scope: over-forget, the safe error
     return forget_ack(out)
@@ -2085,11 +2087,20 @@ def _kernel_forget(kernel: _Kernel, member: str, entity: Optional[str], topic: O
 def _forget_call(kernel: _Kernel, member: str, scoped: dict) -> Any:
     """One kernel forget. While any door is on (``doors_on``) a WHOLE-member one carries the member's erase stamp, read now, at the send
     (``erase_stamp``): the kernel keeps it as their erase mark and records nothing for a list ask stamped before it. An entity or topic forget carries none (the
-    kernel sets no mark for a scoped forget: a list ask holds ids only, so it cannot write back what one erased)."""
-    if scoped:
+    kernel sets no mark for a scoped forget: a list ask holds ids only, so it cannot write back what one erased).
+
+    ``scoped = {"area": ...}`` (``forget_for_erase``: a row or turn forget) is sent as an AREA forget, stamped, ONLY while a door
+    is on and the watch-only shadow is off: the kernel then holds door records only (ids, never words), so the member's records
+    of that area are all a row or turn forget can concern, and the stamp becomes their mark for that area. Otherwise (every door
+    off: byte for byte as before; the shadow on: its events may hold the turn's words) it is the whole member, as it always was.
+    A kernel from before the area scope ("unknown argument") or one that refuses it gets the whole member too: the safe side."""
+    area = scoped.get("area")
+    if scoped and area is None:
         return kernel.call(SKILL_PANEL, "forget", subject=member, actor=member, **scoped)
     if not doors_on():                        # no door ask exists to order: the forget goes exactly as it always did (no stamp, so
         return kernel.call(SKILL_PANEL, "forget", subject=member, actor=member)    # the kernel writes no erase mark either)
+    if area is not None and mode() == "shadow":
+        area = None
     # The forget carries the CURRENT stamp; the count moves on only once the kernel has CONFIRMED it. So a stamp read at any time
     # before that (before the send, or while the call is outstanding: a row- or turn-scoped forget holds no erase span, the door
     # can ask meanwhile) is at most equal to the kernel's mark and is refused wherever it lands; one read after is strictly newer.
@@ -2097,7 +2108,12 @@ def _forget_call(kernel: _Kernel, member: str, scoped: dict) -> Any:
     # moves nothing; two in flight send the same stamp and each confirmation moves on.
     stamp = erase_stamp(member)
     try:
-        out = kernel.call(SKILL_PANEL, "forget", subject=member, actor=member, stamp=stamp)
+        try:
+            out = kernel.call(SKILL_PANEL, "forget", subject=member, actor=member, stamp=stamp, **({"area": area} if area else {}))
+        except KernelRefused as exc:
+            if area is None or NEVER_KNOWN in (exc.reason or "").lower():
+                raise
+            return _forget_call(kernel, member, {})   # an area this kernel will not forget: the whole member, stamped
         forget_ack(out)                       # CONFIRMED means the documented reply: a malformed "success" raises here, unmoved
         with _stamp_guard:
             _forget_marks[member] += 1
@@ -2105,6 +2121,8 @@ def _forget_call(kernel: _Kernel, member: str, scoped: dict) -> Any:
     except KernelProtocol as exc:
         if exc.args[:1] != ("bad_request",):
             raise
+        if area is not None:                  # a kernel from before the area scope: the whole member, stamped (the safe side)
+            return _forget_call(kernel, member, {})
         # a kernel from before the stamp ("unknown argument"): a forget never waits for a kernel restart. Sent as before; that
         # kernel does not serve stamped list asks either (they end ``not_checked reason=protocol``), so nothing is left unordered.
         return kernel.call(SKILL_PANEL, "forget", subject=member, actor=member)
@@ -2129,17 +2147,18 @@ def forget_ack(out: Any) -> int:
     return out["count"]
 
 
-def _do_forget(kernel: _Kernel, member: str, entity: Optional[str], topic: Optional[str], fut: "concurrent.futures.Future") -> None:
+def _do_forget(kernel: _Kernel, member: str, entity: Optional[str], topic: Optional[str], fut: "concurrent.futures.Future",
+               area: Optional[str] = None) -> None:
     kernel.down_until = 0.0           # a forget never waits out the circuit an earlier failed add opened
     try:
-        fut.set_result(_kernel_forget(kernel, member, entity, topic))
+        fut.set_result(_kernel_forget(kernel, member, entity, topic, area))
     except KernelRefused as exc:
         fut.set_exception(ShadowForgetUnavailable(f"kernel refused ({reason_code(exc.reason)})"))
     except Exception as exc:  # noqa: BLE001
         fut.set_exception(ShadowForgetUnavailable(type(exc).__name__))
 
 
-async def _forget(user_id: str, entity: Optional[str], topic: Optional[str]) -> int:
+async def _forget(user_id: str, entity: Optional[str], topic: Optional[str], area: Optional[str] = None) -> int:
     """Never blocks the event loop: the job goes on the queue with ``put_nowait``; a full queue (or a worker that cannot start) PARKS
     the forget durably (the blocking park runs in an executor) instead of waiting.
 
@@ -2165,7 +2184,7 @@ async def _forget(user_id: str, entity: Optional[str], topic: Optional[str]) -> 
     try:
         # Thread.start() waits for the new thread to come up: in a thread, never on the turn's loop (a forget is awaited by the turn)
         await asyncio.to_thread(_ensure_worker)
-        _q.put_nowait(("forget", user_id, entity, topic, fut))
+        _q.put_nowait(("forget", user_id, entity, topic, fut, *((area,) if area else ())))
     except Exception as exc:  # noqa: BLE001 - queue.Full above all: park, never wait on the loop
         code = "queue_full" if isinstance(exc, queue.Full) else type(exc).__name__
     if not code:
@@ -2201,17 +2220,17 @@ async def forget_for_erase(user_id: str) -> int:
     ``forget_user``: confirmed or it RAISES (``ShadowForgetUnavailable``, parked), whatever the flag; a no-op only with no shadow
     state at all.
 
-    What the kernel's ``forget`` can target today (``labs/zoe-os/zoe_os/server.py`` ``_op_forget`` -> ``spine.forget``): a whole
-    member (``subject``), event sequence numbers (``seqs``), an ``entity`` name (also shielded), a ``topic``'s words. NOT a request,
-    turn or production row: zoe-data keeps no map from a turn to the kernel events its writes produced (the cause event carries fixed
-    text, never a turn id). So a row- or turn-scoped forget cannot name the turn's shadow records; the nearest CORRECT op is the
-    member's whole shadow record (the documented safe over-forget: a shadow copy is disposable). Narrowing it needs the shadow to
-    record its seqs per turn first (an open item).
+    What it reaches in the kernel: the member's MEMORY-area door records only (``area="memory"``: every remember / correct /
+    approve receipt and refusal of theirs or naming them, and their open asks, but no other area and not a told forget's own
+    record), while a door is on and the watch-only shadow is off (``_forget_call``). The kernel cannot target one row or turn (a
+    remember receipt carries no row id), so every memory record of the member goes: the safe side of that gap, never another
+    area. With every door off, or the shadow on (its events may hold the turn's words), or a kernel without the area scope:
+    the member's whole record, as before. A replayed (parked) forget is always the whole member.
 
     When this raises, the erasers that called it park what they were about to erase (``park_unconfirmed``: the row eraser its row
     ids, the word erasers their index turn ids), so the replay finishes it: the erasers are the one place every row and words
     forget goes through, and a caller that had already hidden rows cannot leave them behind."""
-    return await _forget(user_id, None, None)
+    return await _forget(user_id, None, None, "memory")
 
 
 async def forget_user(user_id: str) -> int:

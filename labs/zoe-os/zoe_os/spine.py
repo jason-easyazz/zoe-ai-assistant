@@ -84,6 +84,9 @@ CREATE INDEX IF NOT EXISTS forget_subject ON forget_ledger(subject);
 CREATE TABLE IF NOT EXISTS erase_stamps (
   owner BLOB PRIMARY KEY, boot INTEGER NOT NULL, gen INTEGER NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS area_marks (
+  owner BLOB NOT NULL, area TEXT NOT NULL, boot INTEGER NOT NULL, gen INTEGER NOT NULL, PRIMARY KEY (owner, area)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS shield (fp BLOB PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS scoped_shield (
   owner BLOB NOT NULL, fp BLOB NOT NULL, PRIMARY KEY (fp, owner)
@@ -315,6 +318,9 @@ class Spine:
         """)
         self._subs: list[Subscription] = []
         self._before_forget = None  # trusted kernel store cleanup, never a skill/wire operation
+        #: ``(seqs, area) -> the door records of that area among seqs`` (``Door.records``), or None for an area the door has not
+        #: got: what an AREA forget erases. Installed by the kernel; None = area forgets are refused (``nothing to match``)
+        self._area_records = None
         self._epoch = 0     # bumped by every forget; a subscription re-checks its queue on a change
         key = self._db.execute("SELECT value FROM meta WHERE key = 'shield_key'").fetchone()
         if key is None:
@@ -495,25 +501,32 @@ class Spine:
 
     # ---- forget -------------------------------------------------------------------
     def forget(self, subject: str, *, actor: str, seqs: Iterable[int] | None = None,
-               entity: str | None = None, topic: str | None = None, stamp=None) -> ForgetResult:
+               entity: str | None = None, topic: str | None = None, stamp=None, area: str | None = None) -> ForgetResult:
         """Erase a person's events and all that derives from them.
 
         With nothing else: every event about them. ``seqs``: only the named ones. ``entity``:
         only their events that name it, and the name is shielded for them from then on.
         ``topic``: only their events that hold every topic word. An entity or topic with no
         words is REFUSED: a scope that matches nothing never widens to "everything".
+        ``area``: only the door records of that area that are theirs or name them (``Door.records``:
+        every receipt and refusal of the area's verbs, but a told forget's own record), their open
+        asks among them, and what derives from them; never another area's. An area the door does not
+        have is REFUSED.
 
         ``stamp`` (``erase_stamp``): the caller's erase stamp for ``subject`` when it sent this
         forget. A WHOLE-person forget keeps it as the person's erase mark, in the same
-        transaction as the erase (``erased_after``); a scoped forget ignores it.
+        transaction as the erase (``erased_after``); an AREA forget keeps it as their mark for
+        that area (``area_erased_after``); any other scoped forget ignores it.
         """
         stamp = erase_stamp(stamp)
         with self._lock:
             verdict = self.authorizer.may_forget(actor, subject)
             if not verdict.allowed:
                 self._refuse(actor, "forget", verdict.reason or "not theirs to forget")
-            if entity is not None and topic is not None:
+            if (entity is not None and topic is not None) or (area is not None and (entity, topic, seqs) != (None, None, None)):
                 self._refuse(actor, "forget", "one scope at a time")
+            if area is not None and (self._area_records is None or self._area_records(set(), area) is None):
+                self._refuse(actor, "forget", "nothing to match")
             key = fm.entity_key(entity) if entity is not None else ""
             if entity is not None and len(fm.words(entity)) > fm.MAX_KEY_TOKENS:
                 self._refuse(actor, "forget", "entity has too many words")
@@ -523,10 +536,10 @@ class Spine:
             upto = self.last_seq
             selected = None if seqs is None else sorted(set(seqs))
             owner = self._owner(subject)
-            whole = selected is None and not key and not groups
+            whole = selected is None and not key and not groups and area is None
             dead: list[int] = []
             notices: list[Event] = []
-            scope = "entity" if key else "topic" if groups else "seqs" if seqs is not None else "person"
+            scope = "entity" if key else "topic" if groups else "seqs" if seqs is not None else "area" if area else "person"
 
             def prepare():
                 # Select under the same write transaction as erasure and every notice.
@@ -534,7 +547,7 @@ class Spine:
                 if selected is None:
                     seed.update(r[0] for r in self._db.execute(
                         "SELECT seq FROM people WHERE person = ? AND seq <= ?", (subject, upto)))
-                    if whole:     # an event about someone else whose payload names this member
+                    if whole or area:     # an event about someone else whose payload names this member
                         seed.update(r[0] for r in self._db.execute(
                             "SELECT seq FROM nested_people WHERE person = ? AND seq <= ?", (subject, upto)))
                 else:
@@ -543,6 +556,8 @@ class Spine:
                         seed.update(r[0] for r in self._db.execute(
                             f"SELECT seq FROM people INDEXED BY people_seq WHERE person = ?"
                             f" AND seq <= ? AND seq IN ({marks})", [subject, upto, *chunk]))
+                if area:
+                    seed = self._area_records(seed, area)
                 if key or groups:
                     seed = self._matching(seed, key, groups)
                     if groups and len(seed) > MAX_TOPIC_EVENTS:
@@ -582,6 +597,11 @@ class Spine:
                                      (owner, self._fp(key)))
                 if records:
                     self._tombstone(sorted(records))
+                if area:      # (their open asks among the erased records went with them: ``_scrub_intents``)
+                    held = self._db.execute("SELECT boot, gen FROM area_marks WHERE owner = ? AND area = ?",
+                                            (owner, area)).fetchone()
+                    if stamp is not None and (held or stamp) <= stamp:
+                        self._db.execute("INSERT OR REPLACE INTO area_marks VALUES (?,?,?,?)", (owner, area, *stamp))
                 if whole:
                     self._db.execute('DELETE FROM intents WHERE person=?', (subject,))
                     self._db.execute('DELETE FROM cursors WHERE reader=?', (subject,))
@@ -621,6 +641,11 @@ class Spine:
         keyed hash (``_owner``, as the forget ledger is): nothing in it names them. Call under the lock."""
         mark = self._erase_mark(self._owner(person))
         return mark is not None and (stamp is None or erase_stamp(stamp) <= mark)
+
+    def area_erased_after(self, person: str, area: str, stamp) -> bool:
+        """``erased_after`` for an AREA forget of ``person``: their mark for that area only (``area_marks``). Call under the lock."""
+        row = self._db.execute("SELECT boot, gen FROM area_marks WHERE owner = ? AND area = ?", (self._owner(person), area)).fetchone()
+        return row is not None and (stamp is None or erase_stamp(stamp) <= tuple(row))
 
     def _carried(self, dead: list[int]) -> set[int]:
         """The ids listed by the forget notices among ``dead`` (primary-key reads of those rows)."""

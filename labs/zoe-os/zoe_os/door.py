@@ -29,6 +29,9 @@ this kernel has confirmed the forget, so equal means "read before that forget wa
 (an older caller) is treated as older. A report needs no stamp to be safe (a whole-person forget removes every open ask that names
 the person, as actor or owner, so there is nothing left to close), and one that carries a stale stamp is refused the same way.
 Scoped forgets (entity, topic, seqs) set no mark: an ask holds ids only, so it cannot write back what they erased.
+An AREA forget (``spine.forget(area=...)``: the person's records of one area's door, ``Door.records``) keeps its stamp as
+their mark FOR THAT AREA: a later ask of that area naming them, stamped not strictly newer, writes nothing that names anyone,
+exactly as above; other areas are untouched, and a verb that records a forget already made (``Area.forgets``) is not held back.
 
 The rules are household rules by ROLE (``capability.Person.role``), not a consent a skill collected: a thing belongs to its owner
 or to the house, whatever skill carried the request. The calling skill is still bounded by its manifest (it must name the verb).
@@ -86,6 +89,10 @@ class Area:
     #: (memory: ``memory_door.is_row_id``). A target that is not one is DROPPED before the ask is decided or recorded (the
     #: act is still decided and recorded, with no target), so nothing but a real id is ever written. None: any id (``_ID``).
     target_shape: Callable | None = None
+    #: the verbs that RECORD a forget production has already made (memory: ``memory.forget``). Such a record told with no
+    #: target holds nothing of what was forgotten, so an AREA forget keeps it (``Door.records``) and the area's erase mark does
+    #: not hold it back (``ask``): a forget's own report is never erased by that forget.
+    forgets: tuple = ()
 
 
 def _id(value, *, optional: bool = True) -> str | None:
@@ -139,7 +146,9 @@ class Door:
         with self.spine._lock:
             people = self.enforcer.store.people
             # made before a forget of the acting person or the owner: decided, but nothing that names anyone is written
-            stale = any(self.spine.erased_after(m, stamps.get(m)) for m in (None if via == PANEL else person, owner) if m)
+            named = [m for m in (None if via == PANEL else person, owner) if m]
+            stale = any(self.spine.erased_after(m, stamps.get(m)) for m in named) or (verb not in spec.forgets and any(
+                self.spine.area_erased_after(m, spec.name, stamps.get(m)) for m in named))   # ... or before an AREA forget of theirs
             known = via != PANEL and person in people and not stale
             manifest = self.enforcer.store.manifests.get(skill)
             acting = self._acting(people, spec)
@@ -177,6 +186,25 @@ class Door:
 
             record = self.spine._kernel_append(self._event(person if known else None, payload), open_ask)
             return {"ask": opened[0], "seq": record.seq}
+
+    def records(self, seqs: set, area: str) -> set | None:
+        """Of ``seqs`` (a person's events), the records of ``area``'s door: every receipt and refusal of its verbs, except a
+        told forget's own record that names no thing (``Area.forgets``). What an AREA forget erases (``spine.forget(area=)``),
+        with what derives from them. None: the door has no such area. Call under the lock."""
+        spec = self.areas.get(area) if isinstance(area, str) else None
+        if spec is None:
+            return None
+        out: set = set()
+        for chunk in [sorted(seqs)[i:i + 500] for i in range(0, len(seqs), 500)]:
+            for seq, kind, raw in self.spine._db.execute(
+                    f"SELECT seq, kind, payload FROM events WHERE tombstoned = 0 AND kind IN ('action_receipt', 'refusal')"
+                    f" AND seq IN ({','.join('?' * len(chunk))})", chunk):
+                body = json.loads(raw or "{}")
+                tried = body.get("attempted") or ""
+                verb = body.get("action") if kind == "action_receipt" else tried[4:] if tried.startswith("act ") else None
+                if verb in spec.verbs and not (verb in spec.forgets and not body.get(spec.target or "")):
+                    out.add(seq)
+        return out
 
     def _acting(self, people: dict, spec: Area) -> dict:
         """The people an area's table is decided from: the CURRENT roster only, unless the area says a former member still acts
