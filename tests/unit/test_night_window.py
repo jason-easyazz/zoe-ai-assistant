@@ -2997,10 +2997,11 @@ def test_a_transient_stop_that_raises_does_not_abandon_the_restore(tmp_path):
 def test_restore_status_is_set_even_when_the_failure_report_itself_raises(tmp_path):
     w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
     calls = []
-    real = w.alarm
-    w.alarm = lambda failed: (calls.append(list(failed)), (_ for _ in ()).throw(OSError("injected")) if len(calls) == 1 else real(failed))[1]
+    w.alarm = lambda failed: (calls.append(list(failed)), (_ for _ in ()).throw(OSError("injected")))[1]
     assert w.run() == nw.EXIT_RESTORE_FAILED
-    assert w.restore_status.startswith("NOT HEALTHY") and w.restore_ok is False and len(calls) == 2
+    assert len(calls) == 1, "the alarm was attempted (and its failure was absorbed by the wrapper, recorded)"
+    assert any("the restore alarm raised OSError" in e for e in w.attempt_errors)
+    assert w.restore_status.startswith("NOT HEALTHY") and w.restore_ok is False
 
 
 def test_restore_status_is_set_when_the_restore_loop_itself_blows_up(tmp_path):
@@ -3186,3 +3187,185 @@ def test_a_raising_reset_failed_or_compaction_does_not_end_the_brain_retries(tmp
     kinds = " ".join(w.rec["restore"][nw.BRAIN]["errors"])
     assert "reset-failed" in kinds and "compaction" in kinds, "both injected raises were hit and recorded"
     assert any("compaction before the brain raised" in e["msg"] for e in w.rec["events"]), "the restore_brain compaction raise was hit too"
+
+
+# ── STRUCTURAL: the restore path makes every external call through the one wrapper (2026-12-01) ──────────────────────────────────────────────────────────
+# The scan FOLLOWS CALLS from ``NightWindow.restore`` over the OWNED functions (it does not trust a hand-kept list for what is reachable), then checks every owned function:
+# no try/except, no direct subprocess / urlopen / open / os.* / Path file call, no direct ``self.host.*`` call (clock reads ``mono`` / ``now`` excepted: no I/O), and no direct call
+# of a BOUNDARY method (a primitive that does the I/O: it may only be handed to ``self.attempt(...)`` as a callable). A second check pins the classification: every method an
+# owned function references must be OWNED, BOUNDARY or a SINK (``attempt`` / ``event`` / ``safe_log`` - the wrapper family, the only places that catch), so a new helper cannot
+# slip in unclassified.
+
+import ast as _ast
+
+_NW_SRC = (REPO / "scripts" / "night" / "night_window.py").read_text()
+_OWNED = {"restore", "restore_all", "restore_unit", "settle_after_error", "restore_brain", "bring_back", "stop_speech", "compact_before_brain", "book_woken", "mark_marker",
+          "unit_healthy", "event_note"}
+_BOUNDARY = {"alarm", "cold_start_guard", "poll_health", "stop_transient", "write_marker", "remove_file", "log_frag", "sudo_ok", "wait_pid_gone", "compact_memory", "contiguous_ok"}
+_SINKS = {"attempt", "event", "safe_log"}
+_FORBIDDEN_NAMES = {"open", "urlopen"}
+_FORBIDDEN_ATTRS = {"write_text", "read_text", "write_bytes", "unlink", "mkdir", "touch", "rename", "replace", "open", "rmtree", "urlopen", "run", "check_output", "Popen", "system"}
+_FORBIDDEN_ROOTS = {"subprocess", "os", "urllib", "shutil", "socket", "requests"}
+_CLOCK_OK = {"mono", "now"}
+
+
+def _nightwindow_methods(src=_NW_SRC):
+    tree = _ast.parse(src)
+    cls = next(n for n in tree.body if isinstance(n, _ast.ClassDef) and n.name == "NightWindow")
+    return {f.name: f for f in cls.body if isinstance(f, _ast.FunctionDef)}
+
+
+def _self_refs(fn):
+    return {n.attr for n in _ast.walk(fn) if isinstance(n, _ast.Attribute) and isinstance(n.value, _ast.Name) and n.value.id == "self"}
+
+
+def _chain(node):
+    out = []
+    while isinstance(node, _ast.Attribute):
+        out.append(node.attr)
+        node = node.value
+    if isinstance(node, _ast.Name):
+        out.append(node.id)
+    return list(reversed(out))
+
+
+def _scan(src=_NW_SRC):
+    """-> (reachable owned set, list of violations)."""
+    methods = _nightwindow_methods(src)
+    classified = _OWNED | _BOUNDARY | _SINKS
+    reach, todo, bad = set(), ["restore"], []
+    while todo:
+        name = todo.pop()
+        if name in reach:
+            continue
+        reach.add(name)
+        fn = methods[name]
+        for ref in _self_refs(fn):
+            if ref in methods and ref not in classified:
+                bad.append(f"{name}: references the unclassified method self.{ref}")
+            if ref in _OWNED and ref not in reach:
+                todo.append(ref)
+    for name in sorted(reach):
+        fn = methods[name]
+        for node in _ast.walk(fn):
+            if isinstance(node, (_ast.Try, _ast.ExceptHandler)):
+                bad.append(f"{name}: try/except at line {node.lineno}")
+            if not isinstance(node, _ast.Call):
+                continue
+            ch = _chain(node.func)
+            tail = ch[-1] if ch else ""
+            if isinstance(node.func, _ast.Name) and node.func.id in _FORBIDDEN_NAMES:
+                bad.append(f"{name}: direct {node.func.id}() at line {node.lineno}")
+            if ch[:1] and ch[0] in _FORBIDDEN_ROOTS:
+                bad.append(f"{name}: direct {'.'.join(ch)}() at line {node.lineno}")
+            if isinstance(node.func, _ast.Attribute) and tail in _FORBIDDEN_ATTRS and ch[:2] != ["self", "attempt"]:
+                bad.append(f"{name}: direct .{tail}() at line {node.lineno}")
+            if ch[:2] == ["self", "host"] and len(ch) >= 3 and ch[2] not in _CLOCK_OK:
+                bad.append(f"{name}: direct self.host.{ch[2]}() at line {node.lineno}")
+            if ch[:1] == ["self"] and len(ch) == 2 and ch[1] in _BOUNDARY:
+                bad.append(f"{name}: direct call of the boundary method self.{ch[1]}() at line {node.lineno} (hand it to self.attempt)")
+    return reach, bad
+
+
+def test_the_restore_path_makes_every_external_call_through_the_one_wrapper():
+    reach, bad = _scan()
+    assert not bad, bad
+    assert reach == _OWNED, f"the functions the scan reached from restore() are not exactly the owned set: {sorted(reach ^ _OWNED)}"
+    meths = _nightwindow_methods()
+    assert (_OWNED | _SINKS) <= set(meths) and {"alarm", "cold_start_guard", "poll_health", "stop_transient", "write_marker", "remove_file"} <= set(meths)
+
+
+def test_the_scan_catches_a_direct_call_a_try_and_an_unclassified_helper_negative_controls():
+    src = _NW_SRC
+    for old, new, needle in [
+        ('        for n in (1, 2):\n            r = self.attempt(f"stopping {KOKORO} (try {n}/2)", self.host.run, ["systemctl", "--user", "stop", KOKORO], timeout=90)',
+         '        for n in (1, 2):\n            r = self.host.run(["systemctl", "--user", "stop", KOKORO], timeout=90)', "direct self.host.run"),
+        ('        self.attempt("compaction before the brain", self.compact_before_brain)\n        info = self.bring_back(BRAIN)',
+         '        try:\n            self.compact_before_brain()\n        except Exception:\n            pass\n        info = self.bring_back(BRAIN)', "try/except"),
+        ('        r = self.attempt("the marker write", self.write_marker)', '        r = self.write_marker()', "boundary method self.write_marker()"),
+        ('    def remove_file(self, path: Path) -> None:', '    def sneaky_helper(self) -> None:\n        pass\n\n    def remove_file(self, path: Path) -> None:', "unchanged"),
+    ]:
+        assert old in src, old
+        mutated = src.replace(old, new, 1)
+        if needle == "unchanged":      # an unclassified helper referenced from an owned function
+            mutated = mutated.replace("        self.rec[\"restore\"][unit] = info\n        if info[\"ok\"]:\n            self.mark_marker()", "        self.rec[\"restore\"][unit] = info\n        self.sneaky_helper()\n        if info[\"ok\"]:\n            self.mark_marker()", 1)
+            needle = "unclassified method self.sneaky_helper"
+        _, bad = _scan(mutated)
+        assert any(needle in b for b in bad), (needle, bad)
+    helper = src.replace("    def event_note(self) -> str:", "    def event_note(self) -> str:\n        open('/tmp/x').read()", 1)
+    assert any("direct open()" in b for b in _scan(helper)[1]), "a direct open() inside an owned helper is flagged"
+
+
+# ── a PARTIAL restore (speech listed, brain not) whose initial brain probe RAISES: False always means restore_brain with its full retries ──
+# Controls run while writing: the probe's raise treated as "healthy" (the brain is never restored) -> the first test fails; the probe's raise treated as a dead brain that skips the
+# retries (restore_brain not called) -> both fail.
+
+class ProbeRaisesHost(FaultyRestoreHost):
+    """The first ``raises`` brain /health probes made by the restore RAISE; ``heal_on_restart``: the brain only answers after a restart."""
+    def __init__(self, *a, raises=1, heal_on_restart=False, **kw):
+        super().__init__(*a, **kw)
+        self.raises, self.raised, self.heal_on_restart = raises, 0, heal_on_restart
+
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if self.restoring and argv[:1] == ["curl"] and argv[-1].endswith(":11434/health") and self.raised < self.raises:
+            self.raised += 1
+            raise OSError("injected: the brain's health probe blew up")
+        if self.heal_on_restart and argv[:3] == ["systemctl", "--user", "start"] and argv[-1] == nw.BRAIN:
+            self.unhealthy.add(nw.BRAIN)
+        if self.heal_on_restart and argv[:3] == ["systemctl", "--user", "restart"] and argv[-1] == nw.BRAIN:
+            self.unhealthy.discard(nw.BRAIN)
+        return super().run(argv, timeout, mutating, env)
+
+
+def _partial_restore(tmp_path, **kw):
+    w, host, cfg = make(tmp_path, host_cls=ProbeRaisesHost, **kw)
+    w.stopped, w.opened = [nw.KOKORO, nw.ROUTER, nw.ZOE_DATA], True          # the marker lists speech (and the rest) but NOT the brain
+    w.write_marker()
+    host.restoring = True                                                   # the faults apply from here (no sleep ran in this test)
+    return w, host, cfg
+
+
+def test_a_partial_restore_whose_brain_probe_raises_and_the_brain_is_down_runs_the_full_retries(tmp_path):
+    w, host, cfg = _partial_restore(tmp_path, unhealthy=(nw.BRAIN,), raises=1)
+    assert w.restore() is False
+    assert host.raised == 1, "the injected probe raise was actually hit"
+    info = w.rec["restore"][nw.BRAIN]
+    assert info["attempts"] == nw.HEALTH[nw.BRAIN].attempts and not info["ok"], "restore_brain ran with every retry"
+    assert any("--user restart llama-server" in c for c in host.joined())
+    assert any("health probe raised OSError" in e for e in w.attempt_errors)
+    assert not any("--user start kokoro-tts" in c for c in host.joined()) and w.restore_status.startswith("NOT HEALTHY")
+    assert _started(host, nw.ROUTER) and _started(host, nw.ZOE_DATA)
+
+
+def test_a_partial_restore_whose_brain_probe_raises_and_the_brain_comes_back_on_the_retry_starts_speech(tmp_path):
+    w, host, cfg = _partial_restore(tmp_path, unhealthy=(nw.BRAIN,), raises=1, heal_on_restart=True)
+    assert w.restore() is True
+    assert host.raised == 1 and w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.BRAIN]["attempts"] == 2
+    assert _started(host, nw.KOKORO) and w.restore_ok is True
+
+
+def test_a_partial_restore_whose_brain_probe_raises_once_but_the_brain_is_healthy_needs_no_restart(tmp_path):
+    w, host, cfg = _partial_restore(tmp_path, raises=1)             # the brain is in fact up
+    assert w.restore() is True
+    assert host.raised == 1
+    assert w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.BRAIN]["attempts"] == 1
+    assert not any("--user restart llama-server" in c for c in host.joined()), "a healthy brain is never RESTARTED"
+    assert _started(host, nw.KOKORO) and _started(host, nw.ZOE_DATA)
+
+
+# ── the wake order, derived from the RECORDED COMMAND SEQUENCE (the constant it is compared with is not consulted) ──
+# Control run while writing: two units swapped in RESTORE_ORDER -> this test fails (``wake_order`` above cannot see it: it iterates the same constant).
+
+def recorded_wake_order(host):
+    out = []
+    for c in host.joined()[host.idx("--user stop zoe-night-12b"):]:
+        m = re.search(r"--user start (llama-server|kokoro-tts|functiongemma-router|zoe-data)\.service", c)
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def test_the_restore_wakes_brain_speech_router_zoe_data_in_that_literal_order_from_the_recorded_commands(tmp_path):
+    w, host, cfg = make(tmp_path)
+    assert w.run() == nw.EXIT_OK
+    assert recorded_wake_order(host) == ["llama-server", "kokoro-tts", "functiongemma-router", "zoe-data"]
