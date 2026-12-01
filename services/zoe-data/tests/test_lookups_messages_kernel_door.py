@@ -1334,6 +1334,40 @@ async def test_a_chat_research_turn_for_a_refused_caller_gets_an_honest_package_
 
 
 @pytest.mark.asyncio
+async def test_a_refused_research_turn_requests_no_screenshot_even_when_the_reply_cites_a_source(door, grown, monkeypatch):
+    """The browser is another way out of the box: after a ``LookupRefused`` the package must ask for NO screenshot, and the
+    weak spot is a reply that CITES a source of its own (``package.sources[0]`` is set, so only the ``refused`` early return
+    stands between the turn and a capture of that page). A recording stub stands in for ``_capture_research_screenshot``; the
+    same turn for a member the roster names DOES request one (so the stub is proven reachable and the cited source is real).
+    Control run: with the ``if refused: return pkg`` early return dropped from ``_build_research_package`` the stranger's
+    turn records one capture and the first assertion fails."""
+    import research_evidence
+    from routers import chat
+
+    captured: list = []
+
+    async def record_shot(**kw):
+        captured.append(kw.get("candidate_source"))
+        return "", ""
+
+    reply = "Boots cost twelve dollars, see https://example.invalid/womble-boots for the listing."
+    monkeypatch.setattr(research_evidence, "guarded_urlopen", _never)
+    monkeypatch.setattr(chat, "package_needs_web_fallback", lambda pkg: True)
+    monkeypatch.setattr(chat, "_capture_research_screenshot", record_shot)
+    kernel_door.note_actor(STRANGER)
+    pkg = await chat._build_research_package(query="womble boots price", response_text=reply, backend="zoeAgent",
+                                             user_id=STRANGER, session_id="s-1")
+    assert pkg["web_lookup"]["status"] == "refused" and pkg["web_lookup"]["detail"] == "unknown_person"
+    assert pkg["sources"] and "example.invalid" in pkg["sources"][0]            # a cited source WAS there to photograph
+    assert captured == []                                                       # ... and nothing was requested
+    monkeypatch.setattr(chat, "fetch_web_fallback", lambda q: research_evidence.WebFallbackOutcome(research_evidence.WEB_LOOKUP_NO_RESULTS, "none"))
+    kernel_door.note_actor(ANN)
+    await chat._build_research_package(query="womble boots price", response_text=reply, backend="zoeAgent",
+                                       user_id=ANN, session_id="s-1")
+    assert len(captured) == 1 and "example.invalid" in captured[0]
+
+
+@pytest.mark.asyncio
 async def test_the_brokers_search_and_page_reader_say_refused_and_never_raise(door, monkeypatch):
     """``browser_broker.search_web`` and ``fetch_page_text`` both promise never to raise; a refused caller made them raise.
     They answer ``status: refused`` and nothing is sent. The "are you sure?" check (a chat and voice tier, ``verify_on_challenge``)
