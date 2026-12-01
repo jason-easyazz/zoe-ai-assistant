@@ -1061,7 +1061,12 @@ async def day_copy(viewer: Optional[str], routine_id: str, day: Optional[date] =
     day = day or today
     async with _db() as db:
         r = await _load(db, routine_id)
-    if r is None or not can_see(r, viewer) or not r["enabled"] or not runs_on(r, day):
+        # A day no longer on the schedule (its days were changed, ``set_days``) still shows a copy made before the change: what
+        # was copied, and ticked, is history. Read only when the day is off the schedule, so a day that runs adds nothing to
+        # main's statements; an empty paused day (no ``snapshot_at``) is not a copy and is never copied now.
+        copied = r is not None and not runs_on(r, day) and bool(await _rows(
+            db, "SELECT 1 FROM routine_days WHERE id = ? AND snapshot_at IS NOT NULL", (_day_id(routine_id, day),)))
+    if r is None or not can_see(r, viewer) or not r["enabled"] or not (copied or runs_on(r, day)):
         return None
     try:
         async with _guarded_write(seen, subject=r["user_id"], actors=(viewer,)) as w:
