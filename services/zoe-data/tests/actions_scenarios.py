@@ -437,6 +437,8 @@ def scenarios() -> dict:
         "home_spoken_turn_off": said_home("turn_off", "hall lamp"),
         "home_spoken_brightness": said_home("set_brightness", "hall lamp", 40),
         "home_spoken_scene": said_home("activate_scene", "movie time"),
+        # the overview ("show me the home"): reads only, its temperature strip included; pinned so no new read joins it
+        "home_spoken_overview": said_home("status"),
         "home_spoken_nothing_matches": said_home("turn_on", "nothing like it"),
         # HOME: spoken through Skybridge's own entry point (its routing, the user id on the device receipt, its whole answer)
         "home_said_turn_on": said("turn on the kitchen lamp"),

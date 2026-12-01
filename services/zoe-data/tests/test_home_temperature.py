@@ -326,7 +326,7 @@ def house(state, monkeypatch):
     monkeypatch.setattr(smart_home_service, "_turn_refused", lambda what: False)
 
     async def list_devices(climate=False):
-        return [_unit(DEN, "Den Unit", target=22.0)]
+        return [_unit(DEN, "Den Unit", target=22.0, preset_modes=["eco", "boost"], swing_modes=["off", "vertical"])]
 
     async def list_scenes():
         return []
@@ -580,3 +580,40 @@ def test_the_real_listing_asks_the_bridge_for_climate_only_when_told(monkeypatch
     paths.clear()
     asyncio.run(smart_home_service.list_devices(climate=True))
     assert paths == ["/lights", "/switches", "/entities?domain=input_boolean", "/entities?domain=climate"]
+
+
+
+# ── 6. preset and swing: the same sender, the same kernel ask, the same per-device setting ─────────────────────────────────────
+@pytest.mark.parametrize("said, sent", [
+    ("put the den air con on eco", {"entity_id": DEN, "action": "set_preset_mode", "data": {"preset_mode": "eco"}}),
+    ("set the den air con swing to vertical", {"entity_id": DEN, "action": "set_swing_mode", "data": {"swing_mode": "vertical"}}),
+])
+def test_preset_and_swing_are_asked_as_heating_set_and_decided_by_the_setting(house, said, sent):
+    """A preset or a swing setting goes through ``home_control.send`` and asks the kernel ``heating.set.<who>`` (any service
+    that is not on / off / open / close is the ``set`` act), BEFORE anything is sent; the device's "who may use it" setting
+    decides: a child is refused by default and allowed once an adult sets the unit to the household. Control run:
+    ``sender_bypass`` (``home_control.send`` posting without ``before_home``) -> ``events`` is ``["send"]`` for the adult and
+    the child's preset is sent."""
+    house["events"].clear()
+    assert _as(ADULT, said).startswith("Set ") and house["events"] == [("ask", "heating.set.adults"), "send"]
+    assert house["wire"].posts == [sent]
+    house["events"].clear()
+    house["wire"].posts.clear()
+    assert _as(KID, said) == REFUSED
+    assert house["events"] == [("ask", "heating.set.adults")] and house["wire"].posts == []
+    house["setting"]["who"] = "household"
+    house["events"].clear()
+    assert _as(KID, said).startswith("Set ") and house["events"] == [("ask", "heating.set.household"), "send"]
+    assert house["wire"].posts == [sent]
+
+
+@pytest.mark.parametrize("said", ["put the den air con on boost mode", "set the den air con swing to horizontal",
+                                  "put the den air con on turbo"])
+def test_a_preset_or_swing_the_unit_does_not_list_sends_nothing_and_asks_nobody(house, said):
+    house["events"].clear()
+    reply = _as(ADULT, said)
+    if said.endswith("boost mode"):                           # listed: the control for this test (it IS sent)
+        assert house["wire"].posts and house["events"][-1] == "send"
+        return
+    assert house["wire"].posts == [] and house["events"] == [], (said, reply)
+    assert "has these" in reply, reply

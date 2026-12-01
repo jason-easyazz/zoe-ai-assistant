@@ -375,10 +375,6 @@ async def get_climate() -> Optional[dict[str, Any]]:
     """Read-only comfort strip: the current room temperature + the thermostat
     set-point, if the home exposes them. Adjusting the thermostat is deferred to a
     later slice — this only surfaces the numbers so the card reads as a real home."""
-    for row in await _entities_in("climate"):
-        unit_dev = _device_from_climate(row)
-        if unit_dev["available"] and (unit_dev["current"] is not None or unit_dev["target"] is not None):
-            return {"current": unit_dev["current"], "target": unit_dev["target"], "unit": "°"}
     numbers = await _entities_in("input_number")
     sensors = await _ha_get("/sensors")
     target = None
