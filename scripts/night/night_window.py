@@ -1220,6 +1220,8 @@ class NightWindow(bk.Window):
 
     def __init__(self, cfg: NightCfg, host: bk.Host, log: "Callable[[str], None]", *, dry: bool = False, run_id: str = "", mode: str = "night"):
         super().__init__(cfg, host, log, dry=dry, run_id=run_id)
+        self.event_failures = 0
+        self.log = self.safe_log(self.log)             # a log write that fails never raises into a step (the restore's verdicts above all)
         self.test_lane_fd: "Optional[int]" = None
         self.cfg: NightCfg = cfg
         self.mode = mode
@@ -1252,11 +1254,36 @@ class NightWindow(bk.Window):
         self.night_lost = ""                           # non-empty = the 12B never loaded on this night (after the one retry): the morning ALARM says why
 
     # ── bookkeeping ──
+    def safe_log(self, fn: "Callable[..., None]") -> "Callable[..., None]":
+        """``fn`` that never raises: a failed write falls back to one stderr line and is counted in ``event_failures`` (the restore's status says so)."""
+        def wrapped(msg, *a, **k):
+            try:
+                return fn(msg, *a, **k)
+            except Exception as exc:  # noqa: BLE001
+                self.event_failures = getattr(self, "event_failures", 0) + 1
+                try:
+                    print(f"night_window: could not write a log line ({type(exc).__name__}): {str(msg)[:200]}", file=sys.stderr, flush=True)
+                except Exception:  # noqa: BLE001
+                    pass
+        return wrapped
+
     def event(self, msg: str) -> None:
-        self.log(msg)
-        ev = self.rec["events"]
-        if len(ev) < 400:
-            ev.append({"t_min": round(self.elapsed_min(), 1), "msg": msg[:400]})
+        """Log + remember one event. NEVER raises: an event is bookkeeping and must not decide any unit's fate (a log write that fails used to bubble into a restore step and mark a healthy
+        brain failed). A failed write falls back to a plain stderr line and is counted in ``event_failures`` so the restore's status can say so."""
+        try:
+            self.log(msg)
+        except Exception as exc:  # noqa: BLE001
+            self.event_failures = getattr(self, "event_failures", 0) + 1
+            try:
+                print(f"night_window: could not write an event ({type(exc).__name__}): {msg[:200]}", file=sys.stderr, flush=True)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            ev = self.rec["events"]
+            if len(ev) < 400:
+                ev.append({"t_min": round(self.elapsed_min(), 1), "msg": msg[:400]})
+        except Exception:  # noqa: BLE001
+            self.event_failures = getattr(self, "event_failures", 0) + 1
 
     def time_left_s(self) -> float:
         return max(0.0, (self.cap_min - self.cfg.reserve_min - self.elapsed_min()) * 60.0)
@@ -2630,6 +2657,11 @@ class NightWindow(bk.Window):
         self.book_woken(BRAIN, info, failed)
         return info
 
+    def event_note(self) -> str:
+        """``"; N event(s) could not be written (stderr has them)"`` when the restore lost any, else empty."""
+        n = getattr(self, "event_failures", 0)
+        return f"; {n} event(s) could not be written (stderr has them)" if n else ""
+
     def mark_marker(self) -> None:
         """The marker is BOOKKEEPING: a write that fails is noted (report + status) and never decides whether a service starts or flips a healthy unit to failed. Never raises."""
         try:
@@ -2667,6 +2699,7 @@ class NightWindow(bk.Window):
         failed: "list[str]" = []
         self.speech_stop_failed = False
         self.marker_note = None
+        self.event_failures = 0
         try:
             self.event("RESTORE: stopping the 12B / 4B@32k clone / shim, then waking: " + (" > ".join(u for u in RESTORE_ORDER if u in self.stopped) or "(nothing was stopped)"))
             for key in ("llm", "clone4", "shim"):
@@ -2698,12 +2731,19 @@ class NightWindow(bk.Window):
                         continue
                     self.book_woken(unit, self.bring_back(unit), failed)
                 except Exception as exc:  # noqa: BLE001 - one unit's step never stops the next unit
-                    self.event(f"RESTORE: {unit} raised {type(exc).__name__}: {exc}; the next unit is still woken")
-                    self.rec["restore"][unit] = {"ok": False, "attempts": 0, "what": HEALTH[unit].what, "error": f"{type(exc).__name__}: {exc}"}
-                    if unit not in failed:
-                        failed.append(unit)
+                    # The exception is recorded, but the VERDICT comes from the unit's ACTUAL health: anything that blew up after the unit came up (bookkeeping or otherwise) must not mark
+                    # a healthy unit failed (and keep speech down), and a unit that really is down is failed whatever the exception was.
+                    self.event(f"RESTORE: {unit} raised {type(exc).__name__}: {exc}; probing its health for the verdict, the next unit is still woken")
+                    try:
+                        healthy = bool(self.poll_health(HEALTH[unit].url, HEALTH[unit].ok, 20.0, guard=False))
+                    except Exception:  # noqa: BLE001
+                        healthy = False
+                    info = {"ok": healthy, "attempts": 0, "what": HEALTH[unit].what, "error": f"{type(exc).__name__}: {exc}"}
+                    self.book_woken(unit, info, failed)
+                    if unit == BRAIN:
+                        brain_confirmed = healthy
             if failed:
-                self.restore_status = "NOT HEALTHY: " + ", ".join(failed) + ("; " + KOKORO + " could not be stopped" if self.speech_stop_failed else "") + (f"; {self.marker_note}" if self.marker_note else "")
+                self.restore_status = "NOT HEALTHY: " + ", ".join(failed) + ("; " + KOKORO + " could not be stopped" if self.speech_stop_failed else "") + (f"; {self.marker_note}" if self.marker_note else "") + self.event_note()
                 self.alarm(failed)
                 self.restore_ok = False
                 return False
@@ -2714,7 +2754,7 @@ class NightWindow(bk.Window):
                             stale.unlink()
                     except OSError as exc:
                         self.event(f"RESTORE: could not remove {stale.name}: {exc}")
-            self.restore_status = "everything back and healthy" + (f"; {self.marker_note}" if self.marker_note else "")
+            self.restore_status = "everything back and healthy" + (f"; {self.marker_note}" if self.marker_note else "") + self.event_note()
             self.restore_ok = True
             self.event("RESTORE: " + self.restore_status)
             return True
@@ -2723,7 +2763,10 @@ class NightWindow(bk.Window):
             self.restore_ok = False
             left = failed or list(self.stopped) or [BRAIN]
             self.restore_status = "NOT HEALTHY: " + ", ".join(left)
-            self.alarm(left)
+            try:
+                self.alarm(left)
+            except Exception as exc2:  # noqa: BLE001 - restore never raises, whatever the alarm does
+                print(f"night_window: the restore alarm could not be written ({type(exc2).__name__})", file=sys.stderr, flush=True)
             return False
 
     # ── the night reports, and a slow night ──

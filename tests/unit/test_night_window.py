@@ -2985,9 +2985,11 @@ def test_a_unit_step_that_raises_never_skips_the_later_units_and_the_status_is_a
 
 def test_a_transient_stop_that_raises_does_not_abandon_the_restore(tmp_path):
     w, host, cfg = make(tmp_path)
-    real = w.stop_transient
-    w.stop_transient = lambda key: (_ for _ in ()).throw(OSError("injected")) if key == "clone4" else real(key)
+    real, hit = w.stop_transient, []
+    w.stop_transient = lambda key: (hit.append(key), (_ for _ in ()).throw(OSError("injected")))[1] if key == "clone4" else real(key)
     assert w.run() == nw.EXIT_OK
+    assert hit == ["clone4"], "the injected failure was actually hit"
+    assert any("clone4 transient raised" in e["msg"] for e in w.rec["events"])
     assert w.restore_status == "everything back and healthy" and _started(host, nw.ZOE_DATA)
 
 
@@ -3011,6 +3013,7 @@ def test_restore_status_is_set_when_the_restore_loop_itself_blows_up(tmp_path):
         return real(msg, *a, **k)
     w.event = flaky
     assert w.restore() is False
+    assert n[0] >= 2, "the injected failure was actually hit (and later events still ran)"
     assert w.restore_status.startswith("NOT HEALTHY") and w.restore_ok is False
 
 
@@ -3043,15 +3046,95 @@ def test_a_marker_write_that_raises_right_after_a_healthy_brain_still_starts_spe
 
 def test_a_marker_write_that_raises_on_every_call_still_starts_every_unit_in_order(tmp_path):
     w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost)
-    _marker_that_fails(w, host)
+    n = _marker_that_fails(w, host)
     w.run()
+    assert n[0] >= 4, "the injected marker failure was hit on every unit"
+    assert "the marker could not be updated" in w.restore_status
     assert wake_order(host) == [nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]
     assert all(w.rec["restore"][u]["ok"] for u in nw.RESTORE_ORDER) and w.restore_ok is True
 
 
 def test_a_marker_write_that_raises_beside_a_dead_brain_still_ends_not_healthy_with_the_note(tmp_path):
     w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, unhealthy=(nw.BRAIN,))
-    _marker_that_fails(w, host)
+    n = _marker_that_fails(w, host)
     assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert n[0] >= 1, "the injected marker failure was actually hit (router / zoe-data came up and wrote it)"
+    assert "the marker could not be updated" in w.restore_status and any("the marker could not be updated" in note for note in w.rec["notes"])
     assert w.restore_status.startswith("NOT HEALTHY") and not any("--user start kokoro-tts" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):])
     assert _started(host, nw.ZOE_DATA)
+
+
+# ── events are bookkeeping too: a log write that raises never decides a unit's fate (2026-12-01 review of #2782) ──
+# Wording: the status stays "everything back and healthy" (or NOT HEALTHY) and gains "; N event(s) could not be written (stderr has them)".
+
+def _log_that_fails(w, host, when):
+    real, n = w.log, [0]
+
+    def flaky(msg, *a, **k):
+        if getattr(host, "restoring", False) and when(msg):
+            n[0] += 1
+            raise OSError("injected: the log is unwritable")
+        return real(msg, *a, **k)
+    w.log = w.safe_log(flaky)          # the same never-raises wrapper the constructor puts around the real writer
+    return n
+
+
+def test_an_event_that_raises_right_after_a_healthy_brain_still_confirms_it_and_starts_the_rest(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost)
+    n = _log_that_fails(w, host, lambda m: f"{nw.BRAIN} HEALTHY" in m)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert n[0] >= 1 and w.rec["restore"][nw.BRAIN]["ok"]
+    assert _started(host, nw.KOKORO) and _started(host, nw.ROUTER) and _started(host, nw.ZOE_DATA)
+    assert w.restore_ok is True and w.restore_status.startswith("everything back and healthy") and "event(s) could not be written" in w.restore_status
+
+
+def test_an_event_that_raises_on_every_call_still_starts_every_unit_in_order_and_sets_the_status(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost)
+    n = _log_that_fails(w, host, lambda m: True)
+    w.run()
+    assert n[0] > 4
+    assert wake_order(host) == [nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]
+    assert w.restore_ok is True and w.restore_status.startswith("everything back and healthy")
+
+
+def test_an_event_that_raises_on_every_call_beside_a_dead_brain_is_still_not_healthy(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, unhealthy=(nw.BRAIN,))
+    n = _log_that_fails(w, host, lambda m: True)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert n[0] > 4 and "event(s) could not be written" in w.restore_status, "the injected log failure was actually hit and reported"
+    assert w.restore_status.startswith("NOT HEALTHY") and not any("--user start kokoro-tts" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):])
+    assert _started(host, nw.ZOE_DATA)
+
+
+# ── an exception in a unit's step is followed by a health probe of that unit: the verdict comes from the probe ──
+
+def _raise_after_the_brain_is_up(w):
+    """Any exception thrown AFTER the brain came up (here: its bookkeeping) - the brain really is healthy."""
+    real, hit = w.book_woken, []
+
+    def boom(unit, info, failed):
+        if unit == nw.BRAIN and not hit:
+            hit.append(info)
+            raise RuntimeError("injected: something after the brain came up")
+        return real(unit, info, failed)
+    w.book_woken = boom
+    return hit
+
+
+def test_an_exception_after_the_brain_is_healthy_leaves_it_confirmed_and_speech_starts(tmp_path):
+    w, host, cfg = make(tmp_path)
+    hit = _raise_after_the_brain_is_up(w)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert hit and hit[0]["ok"], "the injection was hit with a healthy brain"
+    assert w.rec["restore"][nw.BRAIN]["ok"] and "RuntimeError" in w.rec["restore"][nw.BRAIN]["error"], "the exception is still recorded"
+    assert _started(host, nw.KOKORO) and _started(host, nw.ROUTER) and _started(host, nw.ZOE_DATA) and w.restore_ok is True
+
+
+def test_an_exception_with_the_brain_really_down_fails_it_and_speech_is_not_started(tmp_path):
+    w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
+    hit = _raise_after_the_brain_is_up(w)                    # the exception arrives, but the brain is NOT healthy
+    # (book_woken is only reached when bring_back returned; with the brain unhealthy it returns ok False and the injected raise is still the first BRAIN call)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert hit and not hit[0]["ok"]
+    assert w.rec["restore"][nw.BRAIN]["ok"] is False and nw.BRAIN in w.restore_status
+    _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
