@@ -325,8 +325,18 @@ def _private_locks(tmp_path, monkeypatch):
     monkeypatch.setattr(bk.Window, "HARNESS_LOCK", str(tmp_path / "harness.lock"))
 
 
+_FOUR = ("llama-server.service", "kokoro-tts.service", "functiongemma-router.service", "zoe-data.service")
+
+
 def wake_order(host):
-    return [u for u in nw.RESTORE_ORDER if any(f"--user start {u}" in c for c in host.joined())]
+    """The units STARTED, in the order the commands were RECORDED (first start of each). Derived from the command sequence, not from ``nw.RESTORE_ORDER``: a helper that iterates the
+    constant it is compared with can never see a reversed order (control: swap two units in RESTORE_ORDER and the wake-order assertions fail)."""
+    out = []
+    for c in host.joined():
+        m = re.search(r"--user start (\S+)", c)
+        if m and m.group(1) in _FOUR and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
 
 
 # ── the arithmetic ───────────────────────────────────────────────────────────
@@ -3365,10 +3375,14 @@ def test_the_scan_catches_a_direct_call_a_try_and_an_unclassified_helper_negativ
     for old, new, needle in [
         ('        elif unit == KOKORO:\n            r = self.attempt("the speech start", self.start_speech, failed)       # the brain gate lives in start_speech: never bring_back(KOKORO) from here\n', "", "does not dispatch KOKORO to start_speech first"),
         ('        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n        return True', '        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n        return True', None),
-        ('        brain_ok = BRAIN not in failed and (self.unit_healthy(BRAIN) or bool(self.restore_brain(failed)["ok"]))', '        brain_ok = BRAIN not in failed', "does not ask unit_healthy(BRAIN) itself"),
+        (None, None, "does not ask unit_healthy(BRAIN) itself"),
         ('        if unit == KOKORO:\n            self.start_speech(failed)\n            return\n', '        if unit == KOKORO:\n            self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n            return\n', "bring_back(KOKORO) outside start_speech"),
         ('    def remove_file(self, path: Path) -> None:', '    def sneaky_speech(self) -> None:\n        self.host_start = ["systemctl", "--user", "start", KOKORO]\n\n    def remove_file(self, path: Path) -> None:', None),
     ]:
+        if old is None:      # the speech gate removed entirely: from the late-probe branch to the end of the full-path branch
+            tail = '            brain_ok = self.unit_healthy(BRAIN) or bool(self.restore_brain(failed)["ok"])\n'
+            i = src.index("        if BRAIN in failed:\n            # the brain's full path already ran")
+            old, new = src[i:src.index(tail) + len(tail)], "        brain_ok = True\n"
         assert old in src, old
         mutated = src.replace(old, new, 1)
         if needle is None and "sneaky_speech" in new:
@@ -3597,3 +3611,69 @@ def test_a_unit_whose_step_and_error_settlement_both_raise_never_stops_a_later_u
     later = [u for u in nw.RESTORE_ORDER if nw.RESTORE_ORDER.index(u) > nw.RESTORE_ORDER.index(unit)]
     assert all(_started(host, u) for u in later if u != nw.KOKORO or unit != nw.BRAIN), "every later unit is still woken"
     assert w.restore_status and w.restore_status.startswith("NOT HEALTHY") and unit in w.restore_status and w.restore_ok is False
+
+
+# ── follow-up (2026-12-01): no duplicate method names; the speech stop is logged; the late brain probe ──
+
+def test_no_class_or_module_defines_a_function_name_twice():
+    """A second ``def`` of the same name silently replaces the first (the dead early ``compact_before_brain`` did). Scans EVERY class and the module of night_window.py."""
+    def dups(tree):
+        out = []
+        scopes = [tree] + [n for n in _ast.walk(tree) if isinstance(n, _ast.ClassDef)]
+        for sc in scopes:
+            names = [f.name for f in sc.body if isinstance(f, (_ast.FunctionDef, _ast.AsyncFunctionDef))]
+            out += [(getattr(sc, "name", "<module>"), n) for n in set(names) if names.count(n) > 1]
+        return out
+    assert dups(_ast.parse(_NW_SRC)) == []
+    mutated = _NW_SRC.replace("    def event_note(self) -> str:", "    def attempt(self, *a, **k):\n        pass\n\n    def event_note(self) -> str:", 1)
+    assert ("NightWindow", "attempt") in dups(_ast.parse(mutated)), "control: a duplicated method is found"
+
+
+def test_the_explicit_speech_stop_is_logged_with_its_result(tmp_path):
+    w, host, cfg = make(tmp_path)
+    assert w.run() == nw.EXIT_OK
+    assert any(e["msg"] == "RESTORE: kokoro-tts.service stopped before the brain (1 try)" for e in w.rec["events"])
+    (tmp_path / "rc").mkdir()
+    w2, host2, cfg2 = make(tmp_path / "rc", host_cls=FaultyRestoreHost, faults={("stop", nw.KOKORO): "rc"})
+    w2.run()
+    msgs = [e["msg"] for e in w2.rec["events"]]
+    assert "RESTORE: stopping kokoro-tts.service failed (try 1/2)" in msgs and "RESTORE: stopping kokoro-tts.service failed (try 2/2)" in msgs
+    assert not any("stopped before the brain" in m for m in msgs)
+
+
+class LateBrainHost(FakeHost):
+    """The brain never answers during its retries; from the moment ``armed`` (the speech gate's late probe) it does - unless ``stay_down``."""
+    def __init__(self, *a, stay_down=False, **kw):
+        super().__init__(*a, **kw)
+        self.armed, self.stay_down = False, stay_down
+
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if self.armed and not self.stay_down and argv[:1] == ["curl"] and argv[-1].endswith(":11434/health"):
+            self.unhealthy.discard(nw.BRAIN)
+        return super().run(argv, timeout, mutating, env)
+
+
+def _arm_at_the_late_probe(w, host):
+    real = w.start_speech
+    w.start_speech = lambda failed: (setattr(host, "armed", True), real(failed))[1]
+
+
+def test_a_brain_that_answers_the_late_probe_after_its_retries_failed_gets_speech_and_a_corrected_verdict(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=LateBrainHost, unhealthy=(nw.BRAIN,))
+    _arm_at_the_late_probe(w, host)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert w.restore_status == "everything back and healthy" and w.restore_ok is True      # wording: the brain's failed verdict is replaced, the status is the normal healthy one
+    info = w.rec["restore"][nw.BRAIN]
+    assert info["ok"] and "late probe" in info["note"], "the report entry is corrected"
+    after = host.joined()[host.idx("--user stop zoe-night-12b"):]
+    assert sum("--user restart llama-server" in c for c in after) == 1, "the late probe is a probe only: no new retries"
+    assert _started(host, nw.KOKORO) and not cfg.marker.exists()
+
+
+def test_a_brain_still_down_at_the_late_probe_gets_no_speech_and_the_status_stays_not_healthy(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=LateBrainHost, unhealthy=(nw.BRAIN,), stay_down=True)
+    _arm_at_the_late_probe(w, host)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert host.armed and w.restore_status.startswith("NOT HEALTHY") and nw.BRAIN in w.restore_status and nw.KOKORO in w.restore_status
+    after = host.joined()[host.idx("--user stop zoe-night-12b"):]
+    assert not any("--user start kokoro-tts" in c for c in after) and sum("--user restart llama-server" in c for c in after) == 1
