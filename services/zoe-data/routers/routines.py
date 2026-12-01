@@ -216,6 +216,20 @@ async def _at_the_panel(request: Request, u: dict) -> bool:
         return False
 
 
+async def _which_panel(request: Request, u: dict) -> str:
+    """WHICH panel this request is (``panel_principal.panel_of``, judged as the anonymous device it is, as ``_at_the_panel``):
+    a concrete panel id, or "" when it cannot be resolved. Never raises."""
+    try:
+        if u.get("auth_degraded"):
+            return ""
+        device = {"user_id": "guest", "role": "guest"}
+        if u.get("panel_id"):
+            device["panel_id"] = u["panel_id"]
+        return str(await panel_principal.panel_of(request, device, None) or "")
+    except Exception:  # noqa: BLE001 - fail closed
+        return ""
+
+
 async def _who(request: Request, caller: Optional[dict] = Depends(_caller)) -> Who:
     u = caller or {}
     if _own_session(u):
@@ -434,8 +448,9 @@ async def card_tap(body: _CardTap, request: Request, caller: Optional[dict] = De
     mine = _own_session(u) and str(u.get("user_id")) == card.member
     if not mine and not await _at_the_panel(request, u):
         raise HTTPException(status_code=403, detail="not_your_card")
+    panel = "" if mine else await _which_panel(request, u)
     try:
-        return await routines_card.tap(token, body.action, caller=u)
+        return await routines_card.tap(token, body.action, caller=u, panel=panel)
     except routines_card.CardError as exc:
         raise HTTPException(status_code=exc.status, detail=exc.code) from exc
     except rs.StoreError as exc:

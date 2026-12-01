@@ -57,6 +57,7 @@ class Card:
     day_step_id: str
     verified: bool
     expires: float
+    voice_sid: Optional[int] = None              # the EXACT voice session it was minted in (``voice_session.session_id``)
 
 
 _CARDS: "dict[str, Card]" = {}
@@ -72,7 +73,13 @@ def mint(panel_id: str, member: str, session_id: str, day_step_id: str, *, verif
     for t in [t for t, c in _CARDS.items() if c.panel_id == panel_id or c.expires < now]:
         _CARDS.pop(t, None)
     tok = secrets.token_urlsafe(24)
-    _CARDS[tok] = Card(tok, panel_id, member, session_id, day_step_id, verified, now + rs.WALK_S)
+    try:
+        import voice_session
+
+        vsid = voice_session.session_id(panel_id)
+    except Exception:  # noqa: BLE001 - no session id: the card is honoured only for the member's own session
+        vsid = None
+    _CARDS[tok] = Card(tok, panel_id, member, session_id, day_step_id, verified, now + rs.WALK_S, vsid)
     return tok
 
 
@@ -130,10 +137,10 @@ class CardError(Exception):
         self.status, self.code = status, code
 
 
-def authorize(token: str, caller: Optional[dict] = None) -> Card:
+def authorize(token: str, caller: Optional[dict] = None, *, panel: str = "") -> Card:
     """The card a tap may act on. It exists and has not expired; Zoe has not moved on from its step; and EITHER the request is
-    that member's own signed-in session, OR it comes from the SAME panel the card was made for (a panel principal naming another
-    panel is refused) while that member's voice session on that panel is still OPEN. So a token kept after the session closed,
+    that member's own signed-in session, OR it comes from the EXACT panel the card was made for (resolved to a concrete panel id;
+    unresolved or another panel is refused) within the EXACT voice session it was minted in, still open for that member. So a token kept after the session closed,
     or carried to another panel, acts as nobody: a closed session voids every card of that member at once, server-side, by this
     check (landing review of 4ece11ef; the same rule as ``panel_review_cards.authorize``, plus the same-panel check)."""
     card = _CARDS.get(str(token or ""))
@@ -144,12 +151,17 @@ def authorize(token: str, caller: Optional[dict] = None) -> Card:
     own = (str(u.get("user_id") or "") == card.member and "device_token_role" not in u and not u.get("panel_id")
            and not u.get("auth_degraded"))
     if not own:
-        if u.get("panel_id") and str(u["panel_id"]) != card.panel_id:
+        # ``panel`` = WHICH panel this request is (``panel_principal.panel_of``: a device token's panel, the kiosk credential's,
+        # or the one panel registered at its address); "" = not resolvable. Only the exact panel the card was made for taps it:
+        # "some panel" is never "this panel" (landing review of e426f675).
+        if not panel or panel != card.panel_id:
             raise CardError(403, "other_panel")
         try:
             import voice_session
 
-            live = voice_session.active_member(card.panel_id) == card.member
+            # ... and only within the EXACT voice session it was minted in: closing and reopening voids every older card.
+            live = (card.voice_sid is not None and voice_session.session_id(card.panel_id) == card.voice_sid
+                    and voice_session.active_member(card.panel_id) == card.member)
         except Exception:  # noqa: BLE001 - fail closed
             live = False
         if not live:
@@ -162,11 +174,11 @@ def authorize(token: str, caller: Optional[dict] = None) -> Card:
 
 
 @rs.entry   # the erase-gate snapshot is taken first: no lookup in this turn can be outrun by a forget
-async def tap(token: str, action: str, *, caller: Optional[dict] = None) -> dict:
+async def tap(token: str, action: str, *, caller: Optional[dict] = None, panel: str = "") -> dict:
     """``action`` = done | later. The tier's own walk answer, then the next card (or the end). Raises ``CardError``."""
     if action not in ("done", "later"):
         raise CardError(400, "bad_action")
-    card = authorize(token, caller)
+    card = authorize(token, caller, panel=panel)
     if not card.verified:
         _CARDS.pop(card.token, None)
         raise CardError(403, "not_recognised")                     # never minted for one (``after_turn``); refused if it were
