@@ -52,7 +52,7 @@ to `decide()` alone. Moving it is a separate, measured change.
 A "that has changed / forget X" utterance acted on as a STORING memory tool stores the very fact being retired.
 Under `agree`, when the winner's AREA is memory (`recall_memory`, `remember_fact`,
 `remember_emotional_moment`; `AGREE_RETIRE_GUARDED`) and `memory_retire`'s first-token logit is within **4.0**
-of the winner's (`AGREE_RETIRE_MARGIN`), the turn hands back (`reason: retire_near`, `candidate_tool`,
+of the winner's (gap <= `AGREE_RETIRE_MARGIN`; a gap of exactly 4.0 hands back too, the safe side), the turn hands back (`reason: retire_near`, `candidate_tool`,
 `retire_gap`; an acted memory decision also logs its `retire_gap`, and the shadow record carries both, so the
 margin can be re-measured from real use). Both paths: the shortcut into the memory area and the agreement path.
 
@@ -82,10 +82,20 @@ last prompt token. Entries carry token ids (`server-task.cpp:288-325`); `<unused
 (`AGREE_TOKEN_ID_BASE`, in the manifest). The winner's token must be in the top 20, otherwise the answer is
 unusable; `memory_retire` absent from the list is bounded by the lowest listed logprob.
 
-**Timeout rule.** One client budget, `ZOE_ROUTER_TWO_STAGE_TIMEOUT_S` (1.5 s), measured from the start of
-`decide()`: the second call gets what is left of it. With 50 ms or less left, a failed or timed-out second call,
-or an unusable answer, the memory turn HANDS BACK (`reason: retire_unknown`, `retire_problem`): it fails safe
-toward the brain and never acts unguarded. A failed DECODE still returns None, as before.
+**Timeout rule.** One client budget, `ZOE_ROUTER_TWO_STAGE_TIMEOUT_S` (1.5 s), started at the ENTRY of the agree
+decision, so a first head load or a wait on its lock spends it too. The decode gets what is left (with 50 ms or
+less left, `decide()` returns None, as a timed-out decode does: the caller's fallback); the retire guard's call gets
+what is left after the decode. With 50 ms or less left there, a failed or timed-out second call, or an unusable
+answer, the memory turn HANDS BACK (`reason: retire_unknown`, `retire_problem`): it fails safe toward the brain
+and never acts unguarded. A budget that is not a positive finite number makes the agree decision return None.
+(Legacy keeps main's shape exactly: its clock starts after the head load and the decode gets the full timeout.)
+
+**Unusable scores never act.** `json` accepts NaN and Infinity, and a NaN gap passes no comparison, so the guard
+requires a list of well-formed entries (dict, int id, finite number), the winner listed, and a finite gap;
+anything else is `retire_unknown` (`no_logprobs`: nothing listed or the winner missing; `bad_logprobs`: a
+malformed entry or a non-finite score/gap). Stage 1 too: a non-finite raw head output or probability hands back
+`bad_scores` (gated) before any comparison, and a calibration with a non-finite number or a temperature <= 0 is
+refused at load (agree disabled, None).
 
 **Equivalence, measured on the lab server.** For all 120 storing-winner rows of the single-call logprobs run,
 the second call's gap equals the recorded one: max |difference| 0.0 inside full `decide()` runs, 0.0005 in a

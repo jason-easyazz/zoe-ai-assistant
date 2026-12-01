@@ -18,6 +18,7 @@ import json
 import logging
 import shutil
 import socket
+import types
 from pathlib import Path
 
 import pytest
@@ -165,8 +166,9 @@ def _agree(monkeypatch, probs: dict, raw="", raises=None, first="auto", second_r
     monkeypatch.setattr(rts, "_AGREE_FAILED", False)
     calls = _Calls()
 
-    def post(text, grammar):
+    def post(text, grammar, timeout=None):
         calls.append(grammar)
+        calls.decode_timeouts.append(timeout)
         if raises:
             raise raises
         return raw
@@ -186,6 +188,7 @@ class _Calls(list):
     def __init__(self):
         super().__init__()
         self.second: list = []
+        self.decode_timeouts: list = []
 
 
 def _call(name, k=None, inner=""):
@@ -497,15 +500,139 @@ def test_retire_guard_second_call_failure_hands_back(monkeypatch, exc):
     assert d["retire_problem"] == type(exc).__name__ and d["candidate_tool"] == "remember_fact"
 
 
-def test_retire_guard_second_call_gets_the_rest_of_the_budget(monkeypatch):
-    calls = _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"))
-    monkeypatch.setenv("ZOE_ROUTER_TWO_STAGE_TIMEOUT_S", "1.5")
-    rts.decide("invented", VEC)
-    assert 0.05 < calls.second[0] <= 1.5
-    monkeypatch.setenv("ZOE_ROUTER_TWO_STAGE_TIMEOUT_S", "0.01")      # nothing left: no call, hand back
-    calls = _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"))
+class _Clock:
+    """A controlled perf_counter: the stubs advance it to spend the budget."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def perf_counter(self):
+        return self.now
+
+
+def _clocked(monkeypatch, probs, raw, head_s=0.0, decode_s=0.0, budget="1.5"):
+    calls = _agree(monkeypatch, probs, raw=raw)
+    clock = _Clock()
+    monkeypatch.setattr(rts, "time", types.SimpleNamespace(perf_counter=clock.perf_counter))
+    monkeypatch.setenv("ZOE_ROUTER_TWO_STAGE_TIMEOUT_S", budget)
+    loaded = rts._AGREE
+
+    def load():                       # the head load (or a wait on its lock) spends the clock
+        clock.now += head_s
+        return loaded
+
+    monkeypatch.setattr(rts, "_ensure_agree", load)
+    decode = rts._post_sidecar
+
+    def slow_decode(text, grammar, timeout=None):
+        out = decode(text, grammar, timeout=timeout)
+        clock.now += decode_s
+        return out
+
+    monkeypatch.setattr(rts, "_post_sidecar", slow_decode)
+    return calls
+
+
+def test_budget_head_load_leaves_the_decode_the_remainder(monkeypatch):
+    calls = _clocked(monkeypatch, {"lists": 0.95}, _call("add_to_list"), head_s=1.3)
+    assert rts.decide("invented", VEC)["tool"] == "add_to_list"
+    assert calls.decode_timeouts == [pytest.approx(0.2)]
+
+
+def test_budget_decode_spends_the_rest_memory_winner_hands_back_without_second_call(monkeypatch):
+    calls = _clocked(monkeypatch, {"memory": 0.95}, _call("remember_fact"), head_s=0.1, decode_s=1.39)
     d = rts.decide("invented", VEC)
     assert d["reason"] == "retire_unknown" and d["retire_problem"] == "no_time" and calls.second == []
+    assert calls.decode_timeouts == [pytest.approx(1.4)]
+
+
+def test_budget_second_call_gets_what_is_left_after_the_decode(monkeypatch):
+    calls = _clocked(monkeypatch, {"memory": 0.95}, _call("remember_fact"), head_s=0.2, decode_s=0.5)
+    assert rts.decide("invented", VEC)["tool"] == "remember_fact"
+    assert calls.second == [pytest.approx(0.8)]
+
+
+def test_budget_spent_by_the_head_load_returns_none_without_a_call(monkeypatch):
+    calls = _clocked(monkeypatch, {"lists": 0.95}, _call("add_to_list"), head_s=1.5)
+    assert rts.decide("invented", VEC) is None and list(calls) == [] and calls.second == []
+
+
+@pytest.mark.parametrize("budget", ["nan", "inf", "-1", "0"])
+def test_unusable_budget_returns_none(monkeypatch, budget):
+    calls = _clocked(monkeypatch, {"lists": 0.95}, _call("add_to_list"), budget=budget)
+    assert rts.decide("invented", VEC) is None and list(calls) == []
+
+
+# ── non-finite / malformed logprobs never act ─────────────────────────────────
+_NONFINITE = [float("nan"), float("inf"), float("-inf")]
+_WIN = rts.AGREE_TOOL_INDEX["remember_fact"] + rts.AGREE_TOKEN_ID_BASE
+_RET = rts.AGREE_TOOL_INDEX["memory_retire"] + rts.AGREE_TOKEN_ID_BASE
+
+
+def _entry(win_lp, ret_lp, extra=()):
+    return {"id": _WIN, "logprob": -0.1,
+            "top_logprobs": [{"id": _WIN, "logprob": win_lp}, {"id": _RET, "logprob": ret_lp}, *extra]}
+
+
+@pytest.mark.parametrize("win_lp,ret_lp", [(x, -9.0) for x in _NONFINITE] + [(-0.1, x) for x in _NONFINITE]
+                         + [(x, y) for x in _NONFINITE for y in _NONFINITE])
+def test_non_finite_logprobs_hand_back(monkeypatch, win_lp, ret_lp):
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=_entry(win_lp, ret_lp))
+    d = rts.decide("invented", VEC)
+    assert d["tool"] is None and d["reason"] == "retire_unknown" and d["retire_problem"] == "bad_logprobs"
+
+
+@pytest.mark.parametrize("bad", ["not a dict", {"id": "24", "logprob": -1.0}, {"id": True, "logprob": -1.0},
+                                 {"id": 99, "logprob": "-1.0"}, {"id": 99}, {"logprob": -1.0}])
+def test_malformed_entry_hands_back(monkeypatch, bad):
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=_entry(-0.1, -9.0, extra=(bad,)))
+    d = rts.decide("invented", VEC)
+    assert d["reason"] == "retire_unknown" and d["retire_problem"] == "bad_logprobs"
+
+
+def test_top_list_not_a_list_hands_back(monkeypatch):
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"),
+           first={"id": _WIN, "logprob": -0.1, "top_logprobs": {"id": _WIN, "logprob": -0.1}})
+    assert rts.decide("invented", VEC)["retire_problem"] == "no_logprobs"
+
+
+def test_margin_edge_hands_back_at_exactly_the_margin(monkeypatch):
+    m = rts.AGREE_RETIRE_MARGIN
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=_entry(-0.5, -0.5 - m))
+    d = rts.decide("invented", VEC)
+    assert d["reason"] == "retire_near" and d["retire_gap"] == m
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=_entry(-0.5, -0.5 - m - 0.001))
+    assert rts.decide("invented", VEC)["tool"] == "remember_fact"
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_non_finite_stage1_probabilities_hand_back(monkeypatch, bad):
+    calls = _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"))
+    head, cal = rts._AGREE
+
+    class _BadHead:
+        classes_ = head.classes_
+
+        def predict_proba(self, X):
+            p = head.predict_proba(X).copy()
+            p[0, 0] = bad
+            return p
+
+    monkeypatch.setattr(rts, "_AGREE", (_BadHead(), cal))
+    d = rts.decide("invented", VEC)
+    assert d["tool"] is None and d["reason"] == "bad_scores" and d["gated"] is True and list(calls) == []
+
+
+def test_non_finite_calibration_refused_at_load(monkeypatch, tmp_path):
+    for k in ("router_head_agree.npz", "router_head_agree.json", "router_head_agree.joblib"):
+        shutil.copy(MODELS / k, tmp_path / k)
+    meta = json.loads((tmp_path / "router_head_agree.json").read_text())
+    meta["calibration"]["temperature"] = float("nan")
+    (tmp_path / "router_head_agree.json").write_text(json.dumps(meta))
+    monkeypatch.setattr(rts, "_agree_head_path", lambda: str(tmp_path / "router_head_agree.joblib"))
+    monkeypatch.setattr(rts, "_AGREE", None)
+    monkeypatch.setattr(rts, "_AGREE_FAILED", False)
+    assert rts._ensure_agree() is None and rts._AGREE_FAILED is True
 
 
 def test_retire_guard_constants():

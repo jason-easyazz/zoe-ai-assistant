@@ -321,8 +321,10 @@ def _post_payload(payload: dict, timeout: Optional[float] = None) -> dict:
         return json.load(r)
 
 
-def _post_sidecar(text: str, grammar: str) -> str:
-    resp = _post_payload(_sidecar_payload(text, grammar))
+def _post_sidecar(text: str, grammar: str, timeout: Optional[float] = None) -> str:
+    # legacy calls it without `timeout` (the full client timeout); agree passes what is
+    # left of its one budget. The request body is the same either way.
+    resp = _post_payload(_sidecar_payload(text, grammar), timeout=timeout)
     return resp["choices"][0]["message"].get("content") or ""
 
 
@@ -423,6 +425,9 @@ AGREE_RETIRE_MARGIN = 4.0
 AGREE_TOP_LOGPROBS = 20
 # Gemma's tokenizer places <unusedK> at token id K + 6 (pinned in the manifest).
 AGREE_TOKEN_ID_BASE = 6
+# A sidecar call with this little of the budget left is not made (the decode: None;
+# the guard's call: hand back retire_unknown / no_time).
+AGREE_MIN_CALL_S = 0.05
 
 _AGREE = None
 _AGREE_FAILED = False
@@ -458,6 +463,9 @@ def _ensure_agree():
             cal = {"classes": classes, "temperature": float(cal["temperature"]),
                    "floors": {str(k): float(v) for k, v in cal["floors"].items()},
                    "margin": float(cal["margin"])}
+            nums = [cal["temperature"], cal["margin"], *cal["floors"].values()]
+            if not all(math.isfinite(x) for x in nums) or cal["temperature"] <= 0:
+                raise ValueError("calibration holds a non-finite number or temperature <= 0")
             _AGREE = (head, cal)
             logger.info("two_stage agree head loaded %s (%d areas, T=%.3g, backend=%s)",
                         path, len(classes), cal["temperature"],
@@ -474,7 +482,11 @@ def agree_proba(head, cal: dict, vec):
     computation of e2e_sweep2.stage1_probs: softmax(log(clip(p, 1e-12, 1)) / T)."""
     import numpy as np
 
-    p = head.predict_proba(np.asarray(vec, dtype=np.float32).reshape(1, -1))[0]
+    p = np.asarray(head.predict_proba(np.asarray(vec, dtype=np.float32).reshape(1, -1))[0],
+                   dtype=np.float64)
+    if not np.all(np.isfinite(p)):
+        # the clip below would turn inf into a confident 1.0: report it as unusable
+        return np.full(p.shape, np.nan)
     z = np.log(np.clip(np.asarray(p, dtype=np.float64), 1e-12, 1)) / cal["temperature"]
     z -= z.max()
     P = np.exp(z)
@@ -524,20 +536,38 @@ def _first_token_logprobs(text: str, timeout: float) -> Optional[dict]:
     return lp[0] if lp and isinstance(lp[0], dict) else None
 
 
-def _retire_gap(first: Optional[dict], name: str) -> Optional[float]:
-    """Logit gap chosen − memory_retire from a first-token logprob entry, or None when
-    it cannot be read (no list, or the chosen tool's token is not in it). Logprob
-    differences equal logit differences (one softmax). memory_retire absent from the
-    list: the gap is at least chosen − the lowest listed logprob (that bound is returned)."""
-    if not first:
-        return None
-    top = {e.get("id"): float(e["logprob"]) for e in first.get("top_logprobs") or []
-           if isinstance(e, dict) and "logprob" in e}
+def _retire_gap(first, name: str) -> tuple[Optional[float], Optional[str]]:
+    """(logit gap winner − memory_retire, problem) from a first-token logprob entry.
+    Logprob differences equal logit differences (one softmax); memory_retire absent
+    from the list is bounded by the lowest listed logprob (that bound is returned).
+    Usable only when every listed entry is well formed (dict, int id, finite number)
+    and the winner is listed; json accepts NaN/Infinity, and a NaN gap would pass
+    any comparison — so anything non-finite is a problem, never a gap:
+      no_logprobs   no entry / no list / empty list / the winner is not listed
+      bad_logprobs  a malformed entry, a non-int id, a non-finite score or gap"""
+    if not isinstance(first, dict):
+        return None, "no_logprobs"
+    entries = first.get("top_logprobs")
+    if not isinstance(entries, list) or not entries:
+        return None, "no_logprobs"
+    top: dict[int, float] = {}
+    for e in entries:
+        if not isinstance(e, dict):
+            return None, "bad_logprobs"
+        tid, lp = e.get("id"), e.get("logprob")
+        if (not isinstance(tid, int) or isinstance(tid, bool)
+                or not isinstance(lp, (int, float)) or isinstance(lp, bool)
+                or not math.isfinite(lp)):
+            return None, "bad_logprobs"
+        top[tid] = float(lp)
     cid = AGREE_TOOL_INDEX[name] + AGREE_TOKEN_ID_BASE
     rid = AGREE_TOOL_INDEX["memory_retire"] + AGREE_TOKEN_ID_BASE
     if cid not in top:
-        return None
-    return top[cid] - (top[rid] if rid in top else min(top.values()))
+        return None, "no_logprobs"
+    gap = top[cid] - (top[rid] if rid in top else min(top.values()))
+    if not math.isfinite(gap):
+        return None, "bad_logprobs"
+    return gap, None
 
 
 def _decide_agree(text: str, vec) -> Optional[dict]:
@@ -549,20 +579,31 @@ def _decide_agree(text: str, vec) -> Optional[dict]:
       disagree    stage 2 chose a tool outside stage 1's top non-chat area
       no_executor the chosen tool has no executor on this route (AGREE_NO_EXECUTOR)
       retire_near a memory-area tool was chosen with memory_retire within
-                  AGREE_RETIRE_MARGIN of it
+                  AGREE_RETIRE_MARGIN of it (gap <= margin)
+      bad_scores  stage 1 produced a non-finite probability (gated)
       retire_unknown  the guard's second call failed, timed out or was unusable
       malformed / token_mismatch  output not one legal call / token != name
     `candidate_tool` names what stage 2 chose on a disagree / no_executor /
     retire_near / retire_unknown (+ `retire_gap`, `retire_problem`).
     """
+    # ONE client budget for the whole decision, started at ENTRY: a first head load,
+    # or a wait on the load lock, spends it too. The decode gets what is left (none
+    # left = None, as a timed-out decode); the retire guard's call gets the rest.
+    t0 = time.perf_counter()
     try:
         import numpy as np
+
+        budget = timeout_s()
+        if not (math.isfinite(budget) and budget > 0):
+            raise ValueError("ZOE_ROUTER_TWO_STAGE_TIMEOUT_S is not a positive finite number")
+
+        def left() -> float:
+            return budget - (time.perf_counter() - t0)
 
         loaded = _ensure_agree()
         if loaded is None:
             return None
         head, cal = loaded
-        t0 = time.perf_counter()
         classes = cal["classes"]
         P = agree_proba(head, cal, vec)
         order = np.argsort(-P)                       # == e2e_sweep2 World.stage1
@@ -579,6 +620,9 @@ def _decide_agree(text: str, vec) -> Optional[dict]:
             return done(tool=None, domain="chat", args={}, gated=gated,
                         reason=reason, path="handback", **kw)
 
+        if not (np.all(np.isfinite(P)) and math.isfinite(margin)):
+            # a NaN/inf probability passes no comparison below: never decide on it
+            return handback("bad_scores", gated=True)
         if top == "chat":
             return handback("chat_top", gated=True)
         shortcut = (conf >= cal["floors"].get(top, 1.0) and margin >= cal["margin"])
@@ -596,7 +640,12 @@ def _decide_agree(text: str, vec) -> Optional[dict]:
         else:
             legal, path = list(AGREE_TOOL_INDEX), "agree"
             grammar = build_agree_grammar(legal, chat=True)
-        raw = _post_sidecar(text, grammar)
+        remaining = left()
+        if remaining <= AGREE_MIN_CALL_S:
+            logger.warning("two_stage decide (agree): budget spent before the decode "
+                           "(non-fatal, → fallback)")
+            return None
+        raw = _post_sidecar(text, grammar, timeout=remaining)
         name, args = parse_call(raw)
         if name is None:
             bare = (raw or "").strip()
@@ -616,17 +665,17 @@ def _decide_agree(text: str, vec) -> Optional[dict]:
         if name in AGREE_RETIRE_GUARDED:     # a memory-area act
             # the second call gets what is left of the one client budget; any failure
             # hands back: never store on a maybe-forget it could not rule out
-            left = timeout_s() - (time.perf_counter() - t0)
-            if left <= 0.05:
+            remaining = left()
+            if remaining <= AGREE_MIN_CALL_S:
                 return handback("retire_unknown", candidate_tool=name, retire_problem="no_time")
             try:
-                gap = _retire_gap(_first_token_logprobs(text, left), name)
+                gap, problem = _retire_gap(_first_token_logprobs(text, remaining), name)
             except Exception as exc:  # timeout / sidecar error / bad JSON
                 return handback("retire_unknown", candidate_tool=name,
                                 retire_problem=type(exc).__name__)
             if gap is None:
-                return handback("retire_unknown", candidate_tool=name, retire_problem="no_logprobs")
-            if gap < AGREE_RETIRE_MARGIN:
+                return handback("retire_unknown", candidate_tool=name, retire_problem=problem)
+            if gap <= AGREE_RETIRE_MARGIN:     # AT the margin hands back too (the safe side)
                 return handback("retire_near", candidate_tool=name, retire_gap=round(gap, 3))
             extra = {"retire_gap": round(gap, 3)}
         else:

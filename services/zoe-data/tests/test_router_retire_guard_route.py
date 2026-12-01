@@ -67,7 +67,7 @@ def house(monkeypatch, tmp_path):
     monkeypatch.setattr(rts, "_AGREE", (_Head(), cal))
     monkeypatch.setattr(rts, "_AGREE_FAILED", False)
     monkeypatch.setattr(rts, "_post_sidecar",
-                        lambda text, grammar: "<unused1><start_function_call>call:recall_memory{}<end_function_call>")
+                        lambda text, grammar, timeout=None: "<unused1><start_function_call>call:recall_memory{}<end_function_call>")
     monkeypatch.setattr(rts, "_first_token_logprobs", lambda text, timeout: _first("recall_memory", 1.0))
 
     entered: list = []
