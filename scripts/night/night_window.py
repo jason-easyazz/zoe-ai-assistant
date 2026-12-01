@@ -2566,19 +2566,29 @@ class NightWindow(bk.Window):
                 self.event(f"RESTORE: {unit} out of time ({spec.budget_s:.0f}s budget) after {attempt - 1} try(s): the units behind it must still be woken")
                 break
             info["attempts"] = attempt
+
+            def step(what: str, fn: "Callable[[], Any]") -> Any:
+                """One command of this try. A RAISED command is a failed command (recorded, never an exit from the retry loop): the next try still runs, up to the limit."""
+                try:
+                    return fn()
+                except Exception as exc:  # noqa: BLE001
+                    info.setdefault("errors", []).append(f"try {attempt} {what}: {type(exc).__name__}: {exc}")
+                    self.event(f"RESTORE: {unit} {what} raised {type(exc).__name__}: {exc} (try {attempt}); the retries go on")
+                    return None
+
             if attempt >= 2:
                 self.event(f"RESTORE: {unit} not healthy after {spec.wait_s:.0f}s - retrying with a restart (try {attempt}/{spec.attempts})")
                 if pause:
-                    self.host.sleep(pause)
-                self.host.run(["systemctl", "--user", "reset-failed", unit], timeout=30)     # a start-limit-hit would refuse the next start outright
+                    step("backoff", lambda: self.host.sleep(pause))
+                step("reset-failed", lambda: self.host.run(["systemctl", "--user", "reset-failed", unit], timeout=30))     # a start-limit-hit would refuse the next start outright
             if unit == BRAIN:
                 if attempt >= 2:
-                    self.compact_before_brain()
-                self.cold_start_guard()
+                    step("compaction", self.compact_before_brain)
+                step("cold-start guard", self.cold_start_guard)
             elif spec.compact:
-                self.compact_memory(f"before {unit} try {attempt}")
-            self.host.run(["systemctl", "--user", verb, unit], timeout=spec.wait_s + 60)
-            if self.poll_health(spec.url, spec.ok, spec.wait_s, unit=unit, guard=False):
+                step("compaction", lambda: self.compact_memory(f"before {unit} try {attempt}"))
+            step(verb, lambda: self.host.run(["systemctl", "--user", verb, unit], timeout=spec.wait_s + 60))
+            if step("health poll", lambda: self.poll_health(spec.url, spec.ok, spec.wait_s, unit=unit, guard=False)):
                 info["ok"] = True
                 info["down_s"] = round(self.host.mono() - self.t_down[unit], 0) if unit in self.t_down else None
                 self.up_s[unit] = self.host.now()
@@ -2652,7 +2662,10 @@ class NightWindow(bk.Window):
             self.speech_stop_failed = True
             self.rec["restore"]["speech_stop"] = {"ok": False, "attempts": 2, "what": f"stopping {KOKORO} before the brain's compaction FAILED twice: it may still be running"}
             self.event(f"RESTORE: {KOKORO} could NOT be stopped - the brain is tried anyway")
-        self.compact_before_brain()
+        try:
+            self.compact_before_brain()
+        except Exception as exc:  # noqa: BLE001 - a compaction that raises never skips the brain's start and its retries
+            self.event(f"RESTORE: compaction before the brain raised {type(exc).__name__}: {exc}; starting the brain anyway")
         info = self.bring_back(BRAIN)
         self.book_woken(BRAIN, info, failed)
         return info

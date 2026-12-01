@@ -2972,7 +2972,8 @@ def test_a_speech_stop_that_fails_while_the_brain_comes_back_is_recorded_but_not
 def test_a_brain_start_that_raises_does_not_abandon_the_restore(tmp_path):
     w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, faults={("start", nw.BRAIN): "raise", ("restart", nw.BRAIN): "raise"})
     assert w.run() == nw.EXIT_RESTORE_FAILED
-    assert "error" in w.rec["restore"][nw.BRAIN]
+    errs = w.rec["restore"][nw.BRAIN]["errors"]
+    assert any("try 1 start" in e for e in errs) and any("try 2 restart" in e for e in errs), "start raised, the restart was still attempted (and raised too) and both are recorded"
     _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
 
 
@@ -3138,3 +3139,50 @@ def test_an_exception_with_the_brain_really_down_fails_it_and_speech_is_not_star
     assert hit and not hit[0]["ok"]
     assert w.rec["restore"][nw.BRAIN]["ok"] is False and nw.BRAIN in w.restore_status
     _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
+
+
+# ── bring_back's retry loop: a RAISED command is a failed command, the retries always run to their limit (2026-12-01 review of #2782) ──
+# Control run while writing: the per-command catch removed (a raising start leaves the loop) -> the first two tests fail; restored.
+
+class RaisingStartHost(FaultyRestoreHost):
+    """The brain's start/restart commands raise for the first ``n`` calls (``n`` None = always); everything else is normal. A call that does not raise really starts the unit."""
+    def __init__(self, *a, raises=1, **kw):
+        super().__init__(*a, **kw)
+        self.raises, self.raised = raises, 0
+
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if self.restoring and argv[:2] == ["systemctl", "--user"] and argv[2:3] and argv[2] in ("start", "restart") and argv[-1] == nw.BRAIN:
+            if self.raises is None or self.raised < self.raises:
+                self.raised += 1
+                self.cmds.append((list(argv), mutating))
+                raise OSError("injected: systemctl start blew up")
+        return super().run(argv, timeout, mutating, env)
+
+
+def test_a_brain_start_that_raises_once_is_retried_with_a_restart_and_the_brain_comes_back(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=RaisingStartHost, raises=1)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert host.raised == 1, "the injected raise was actually hit"
+    after = host.joined()[host.idx("--user stop zoe-night-12b"):]
+    assert any("--user start llama-server" in c for c in after) and any("--user restart llama-server" in c for c in after), "start raised, the restart was still attempted"
+    assert w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.BRAIN]["attempts"] >= 2 and w.rec["restore"][nw.BRAIN]["errors"]
+    assert _started(host, nw.KOKORO) and w.restore_ok is True
+
+
+def test_a_brain_start_that_raises_on_every_try_gets_every_retry_then_the_failure_path(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=RaisingStartHost, raises=None)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    limit = nw.HEALTH[nw.BRAIN].attempts
+    assert host.raised == limit, f"every one of the {limit} tries ran and raised"
+    assert w.rec["restore"][nw.BRAIN]["attempts"] == limit and len(w.rec["restore"][nw.BRAIN]["errors"]) >= limit
+    _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
+
+
+def test_a_raising_reset_failed_or_compaction_does_not_end_the_brain_retries(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, faults={("reset-failed", nw.BRAIN): "raise"}, unhealthy=(nw.BRAIN,))
+    w.compact_before_brain = lambda: (_ for _ in ()).throw(OSError("injected: compaction blew up"))
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert w.rec["restore"][nw.BRAIN]["attempts"] == nw.HEALTH[nw.BRAIN].attempts
+    kinds = " ".join(w.rec["restore"][nw.BRAIN]["errors"])
+    assert "reset-failed" in kinds and "compaction" in kinds, "both injected raises were hit and recorded"
+    assert any("compaction before the brain raised" in e["msg"] for e in w.rec["events"]), "the restore_brain compaction raise was hit too"
