@@ -597,6 +597,11 @@ async def carer_answer(text: str, actor: str, *, verified: bool, session_id: str
         if not verified:
             return NOT_RECOGNISED
         d = pending.data
+        if pending.step == "carer_status_who":
+            picked = [u for u in d["whom"] if _pickable(_clean(text), await _display(u))]
+            if len(picked) != 1:
+                return None
+            return await _status_of(actor, d["kind"], d["parts"], picked[0], await _display(picked[0]))
         if pending.step == "carer_who":
             names = {u: (await _display(u)).lower() for u in d["whom"]}
             said = _clean(text).lower()
@@ -611,7 +616,7 @@ async def carer_answer(text: str, actor: str, *, verified: bool, session_id: str
         return await _carer_tick_line(actor, d["subject"], found[0])
     ask = ask_shape(text)
     if ask is not None:
-        return await _status(actor, ask[0], ask[1], verified=verified)
+        return await _status(actor, ask[0], ask[1], verified=verified, session_id=session_id)
     sh = carer_shape(text)
     if sh is None:
         return None
@@ -652,7 +657,7 @@ async def _status_whom(actor: str, who: str, *, medicine: bool):
             return ("none",)
         if len(ok) == 1:
             return ok[0], (who.capitalize() if w not in ("he", "she", "they") else await _display(ok[0]))
-        return ("ask", [await _display(u) for u in ok])
+        return ("ask", ok)
     hits = [u for u in await _named_member(who) if u != actor]
     if len(hits) != 1:
         return None
@@ -669,7 +674,7 @@ def _step_state(name: str, text: str, state: str) -> str:
     return f"Not yet: {text} is still to do."
 
 
-async def _status(actor: str, kind: str, parts: dict, *, verified: bool) -> Optional[str]:
+async def _status(actor: str, kind: str, parts: dict, *, verified: bool, session_id: str = "") -> Optional[str]:
     """A status question, READ ONLY (``routines_store.status_for``: what the speaker may see; a carer's grant decides, medicine
     status included when it has ``see_medicine``). None = nothing the speaker may see (the turn goes on as before)."""
     if not verified:
@@ -680,8 +685,20 @@ async def _status(actor: str, kind: str, parts: dict, *, verified: bool) -> Opti
     if got[0] == "none":
         return CANT_CHECK
     if got[0] == "ask":
-        return "Who do you mean: " + _listed(got[1]).replace(" and ", " or ") + "?" if len(got[1]) > 1 else None
+        # "Who do you mean?" keeps the question (its kind and the PERMITTED people only, ids), bound to this speaker and session;
+        # the name answered is matched against it and answered through this read-only path, every check again (review of
+        # d910af2b: the answer used to go nowhere).
+        if session_id:
+            _TALKS[session_id] = Talk(actor, "carer_status_who", _mono(), {"whom": list(got[1]), "kind": kind, "parts": dict(parts)})
+        return "Who do you mean: " + _listed([await _display(u) for u in got[1]]).replace(" and ", " or ") + "?"
     subject, name = got
+    return await _status_of(actor, kind, parts, subject, name)
+
+
+async def _status_of(actor: str, kind: str, parts: dict, subject: str, name: str) -> Optional[str]:
+    """The answer about ONE person the speaker may be told about (``_status`` and the "Who do you mean?" answer)."""
+    if not await rs.may_read_status(actor, subject, medicine=kind == "medicine"):
+        return CANT_CHECK
     routines = await rs.status_for(actor, subject)
     if not routines:
         return None
@@ -691,6 +708,9 @@ async def _status(actor: str, kind: str, parts: dict, *, verified: bool) -> Opti
             return None                                   # not this speaker's to know (their grant): never a wrong "no medicine"
         meds = [s for s in lines if s["kind"] == "medicine"]
         if not meds:
+            paused = [r for r in routines if r["paused"]]
+            if paused:                                    # a routine paused before its copy holds no lines: say so, not "none"
+                return f"{name}'s {paused[0]['name'].lower()} routine is paused today."
             return f"{name} has no medicine on today's routines."
         taken = [s["text"] for s in meds if s["state"] == "done"]
         todo = [s["text"] for s in meds if s["state"] in ("pending", "snoozed")]

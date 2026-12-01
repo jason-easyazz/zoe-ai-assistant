@@ -481,7 +481,7 @@ class _CarerPerms(BaseModel):
     permissions: dict
 
 
-@router.get("/carers")
+@router.get("/carers", dependencies=[Depends(require_admin)])
 async def carers(actor: str = Depends(_manager)):
     try:
         return {"grants": await rs.carer_grants(actor), **await rs.carer_people(actor)}

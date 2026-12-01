@@ -542,3 +542,59 @@ def test_a_skipped_waking_step_is_not_a_sign_they_are_up(on, carers):
 
 def _grant_id_for(on, carer, subject):
     return on.q("SELECT id FROM carer_grants WHERE carer_ref = ? AND user_id = ?", (carer, subject))[0][0]
+
+
+def _adult(on, monkeypatch, uid="m-robin", name="Robin"):
+    monkeypatch.setitem(ROLES, uid, "adult")
+    on.conn.execute("INSERT INTO users VALUES (?, ?, ?)", (uid, name, "user"))
+    on.conn.commit()
+    return uid
+
+
+def test_who_do_you_mean_keeps_the_question_and_the_name_answers_it(on, carers, monkeypatch):
+    """Review of d910af2b: "Who do you mean?" keeps the status question (its kind and the PERMITTED people, ids), bound to the
+    speaker and session; the name answered goes through the same read-only path. Control run: with the pending question not
+    kept, "Sam" answers nothing."""
+    robin = _adult(on, monkeypatch)
+    run(rs.create_routine(robin, "Morning", "waking", steps=[("stretch", "check")]))
+    run(rs.grant_carer(ALEX, robin, ALEX))
+    assert say("is she up yet") == "Who do you mean: Robin or Sam?"
+    assert say("not Sam") is None                                              # a negated name picks nobody
+    assert say("is she up yet") == "Who do you mean: Robin or Sam?"
+    assert say("Sam") == "Nothing on Sam's morning routine is ticked yet, so I can't tell."
+    assert say("Sam") is None                                                  # one answer only
+
+
+def test_a_household_member_may_ask_about_anothers_shared_routine_and_nothing_private(on, carers):
+    """Review of d910af2b: a SHARED (household) routine is any member's to ask about, as ``can_see`` has it; a private one is
+    not, and a medicine question never rides on it. Control run: with the shared clause dropped from ``may_read_status``, the
+    shared step's question goes unanswered."""
+    run(rs.create_routine(SAM, "Evening", "dinner", visibility="family", steps=[("feed the dog", "check")]))
+    assert say("has Sam done feed the dog", member=RILEY) == "Not yet: feed the dog is still to do."
+    assert say("has Sam done his walk", member=RILEY) == "I can't see that on Sam's routines today."   # private: not shown
+    assert say("has Sam taken his tablets", member=RILEY) is None             # medicine never rides on a shared routine
+
+
+def test_a_medicine_routine_paused_before_its_copy_says_paused(on, carers):
+    """Review of d910af2b. Control run: with the paused branch dropped, the carer hears "Sam has no medicine on today's
+    routines."."""
+    run(rs.pause_routine(SAM, carers["id"], rs.household_today()))
+    assert say("has Sam taken his tablets") == "Sam's morning routine is paused today."
+
+
+def test_two_overlapping_permission_changes_both_stick(on, carers):
+    """Review of d910af2b (security): two changes at once never put back a permission the other turned off. Control run: with
+    ``set_carer_permissions`` reading all four before the gate and writing all four, tick_ordinary comes back on."""
+    import asyncio
+
+    gid = _grant_id(on, ALEX)
+
+    async def both():
+        await asyncio.gather(rs.set_carer_permissions(ALEX, gid, {"tick_ordinary": False}),
+                             rs.set_carer_permissions(ALEX, gid, {"see_medicine": False}))
+
+    run(both())
+    perms = run(rs.carer_grants(ALEX))[0]["permissions"]
+    assert perms["tick_ordinary"] is False and perms["see_medicine"] is False and perms["see_routines"] is True
+    with pytest.raises(rs.StoreError):
+        run(rs.set_carer_permissions(ALEX, gid, {}))                          # nothing to change

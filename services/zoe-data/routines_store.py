@@ -1511,16 +1511,23 @@ async def set_carer_permissions(admin: str, grant_id: str, permissions: dict) ->
     the grant on its next use."""
     seen = _start()
     await _require_admin(admin)
+    change = _carer_perms(permissions, {})              # only the permissions the admin changed (anything else: bad_field)
+    if not change:
+        raise StoreError("bad_field")
     async with _db() as db:
-        rows = await _rows(db, "SELECT user_id, " + ", ".join(CARER_PERMS) + " FROM carer_grants WHERE id = ?", (grant_id,))
+        rows = await _rows(db, "SELECT user_id FROM carer_grants WHERE id = ?", (grant_id,))
     if not rows:
         raise StoreError("not_found", 404)
-    perms = _carer_perms(permissions, {k: bool(int(v or 0)) for k, v in zip(CARER_PERMS, rows[0][1:])})
+    # Read and write INSIDE the gate, and write ONLY the changed columns: two overlapping changes never put back a permission
+    # the other one turned off (review of d910af2b: a read-all-then-write-all could re-grant tick_medicine).
     async with _guarded_write(seen, subject=rows[0][0], actors=(admin,)) as w:
-        await w.db.execute("UPDATE carer_grants SET " + ", ".join(f"{k} = ?" for k in CARER_PERMS) + " WHERE id = ?",
-                           (*(int(perms[k]) for k in CARER_PERMS), grant_id))
+        cur = await w.db.execute("UPDATE carer_grants SET " + ", ".join(f"{k} = ?" for k in change) + " WHERE id = ?",
+                                 (*(int(v) for v in change.values()), grant_id))
+        now = await _rows(w.db, "SELECT " + ", ".join(CARER_PERMS) + " FROM carer_grants WHERE id = ?", (grant_id,))
+        if not now or int(getattr(cur, "rowcount", 1) or 0) == 0:
+            raise StoreError("not_found", 404)
     _log("carer_permissions_set", member=rows[0][0])
-    return {"id": grant_id, "permissions": perms}
+    return {"id": grant_id, "permissions": {k: bool(int(v or 0)) for k, v in zip(CARER_PERMS, now[0])}}
 
 
 @kernel_door.scoped      # an entry point of the one writer: joins its caller's request scope, or opens its own
@@ -1595,13 +1602,24 @@ async def may_read_status(actor: Optional[str], subject: Optional[str], *, medic
     """May ``actor`` be told how ``subject`` is getting on (the status answers)? The same visibility ``status_for`` applies to a
     private routine: an adult managing a child's (``can_manage``), or the subject's carer, parent or guardian whose grant has
     ``see_routines`` (and ``see_medicine`` for a medicine question). Asked BEFORE anyone is chosen, listed or named (review of
-    154923ef: a person the speaker may not see is never named). Reads only; no day copy is made."""
+    154923ef: a person the speaker may not see is never named). A subject's SHARED (household) routines are any member's to ask
+    about, as ``can_see`` has them (review of d910af2b), never for a medicine question (a household routine holds no medicine)
+    and only for what is shared (``status_for`` still shows nothing private). Reads only; no day copy is made."""
     if not actor or not subject or actor == subject or _guest(actor) or _guest(subject):
         return False
     perms = await carer_permissions(actor, subject)
     if perms and perms.get("see_routines") and (not medicine or perms.get("see_medicine")):
         return True
-    return await member_role(actor) == "adult" and await member_role(subject) == "child"
+    if await member_role(actor) == "adult" and await member_role(subject) == "child":
+        return True
+    if medicine or _is_guest_ref(actor) or await member_role(actor) is None:
+        return False
+    try:
+        async with _db() as db:
+            shared = await _rows(db, "SELECT 1 FROM routines WHERE user_id = ? AND visibility = 'family' LIMIT 1", (subject,))
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(shared)
 
 
 @entry   # takes the erase-gate snapshot FIRST, before anything is awaited; nested entries join it (it reaches day_copy's gate)
