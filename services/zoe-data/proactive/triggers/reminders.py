@@ -277,7 +277,9 @@ async def schedule_reminder(
         except Exception:
             log.error("schedule_reminder: failed to remove orphan row %s", row_id)
         raise
-    log.info("Scheduled reminder %s for user %s at %s", row_id, user_id, send_str)
+    # The job row id AND the reminder id it is for: the scan/create caller logs the reminder id on its own line, so the two
+    # lines of one scheduling can be matched (two ids in one second once read as a double schedule).
+    log.info("Scheduled reminder %s for user %s at %s (reminder %s)", row_id, user_id, send_str, item_id or "-")
     return row_id
 
 
