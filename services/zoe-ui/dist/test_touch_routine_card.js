@@ -133,6 +133,18 @@ const ok = (c, m) => { assert.ok(c, m); passed += 1; };
   ok(!!t.card() && /Brush teeth/.test(t.card().textContent) && /already sorted/.test(t.card().textContent), 'kept, with the reason');
   ok(!/All done/.test(t.card().textContent), 'a refusal is never All done');
 
+  // 2c. a double tap on Done or Not now is ONE tap (review thread on f60f4958, the class: every mutating button has an in-flight
+  // guard). The answer is held back. Control run: RT_SRC with the ``state.busy`` check and the disabling dropped sends two.
+  for (const i of [0, 1]) {
+    t = boot(() => ({ status: 200, json: {} }));
+    t.fire('zoe:voice-card', frame());
+    const b = t.buttons()[i];
+    const fetchHeld = t.calls;                                   // the boot's fetch records here; hold the answer by not flushing
+    b.click(); b.click();
+    ok(fetchHeld.length === 1, `a double tap on ${i ? 'Not now' : 'Done'} is one tap`);
+    ok(t.buttons().every((x) => x.disabled), 'both buttons wait for the answer');
+  }
+
   // 4. home.html loads the module ONLY when the panel config says routines are on (flag off = main: no fetch, no code); no streak /
   // score words anywhere in it. Control run: the static <script> tag back fails the first check.
   ok(!/<script src="\/js\/touch-routine-card\.js/.test(homeHtml), 'no static script tag');

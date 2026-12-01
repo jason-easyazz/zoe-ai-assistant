@@ -72,11 +72,29 @@
     return 'I can’t load permissions right now.';
   }
 
-  // A change: its answer is dropped when the screen was left or opened again before it came (null), and a failure says so.
+  // A change: ONE in flight at a time, with every button disabled until its answer (a double tap is one change: the class from
+  // the review of f60f4958); its answer is dropped when the screen was left or opened again before it came (null), and a
+  // failure says so and gives the buttons back.
+  var busy = null;
+  function buttons(node, out) {
+    Array.prototype.forEach.call((node && node.children) || [], function (c) { if (c.tagName === 'BUTTON') out.push(c); buttons(c, out); });
+    return out;
+  }
+  function lock(on) { buttons(shown, []).forEach(function (b) { b.disabled = on; }); }
   function call(method, url, body) {
     var g = gen;
-    return opts.fetchJson(method, url, body).then(function (j) { return g === gen ? j : null; }, function (e) {
-      if (g === gen && opts.toast) opts.toast('That didn’t save. Try again.');
+    if (busy === g) return Promise.resolve(null);
+    busy = g;
+    lock(true);
+    return opts.fetchJson(method, url, body).then(function (j) {
+      if (busy === g) busy = null;
+      return g === gen ? j : null;
+    }, function (e) {
+      if (busy === g) busy = null;
+      if (g === gen) {
+        lock(false);
+        if (opts.toast) opts.toast('That didn’t save. Try again.');
+      }
       throw e;
     });
   }

@@ -67,12 +67,31 @@
     return p && p.me ? 'For you' : 'For ' + (p ? p.name : 'someone');
   }
 
+  // EVERY change on this screen goes through act() (create, delete, remove, move, pause / back on): ONE in flight at a time.
+  // While one is in flight every button on the screen is disabled and a second tap does nothing, so a double tap never makes
+  // two routines or two moves (review thread on f60f4958); the answer redraws the screen, a failure gives the buttons back.
+  var busy = null;
+  function buttons(node, out) {
+    Array.prototype.forEach.call((node && node.children) || [], function (c) { if (c.tagName === 'BUTTON') out.push(c); buttons(c, out); });
+    return out;
+  }
+  function lock(on) { buttons(shown, []).forEach(function (b) { b.disabled = on; }); }
   function act(method, url, body) {
     var g = gen;
+    if (busy === g) return Promise.resolve(null);
+    busy = g;
+    lock(true);
     // An answer that comes back after the screen was left or opened again resolves to nothing: no continuation acts on a screen
     // that is gone or on a newer one (review thread: the creation's voice cue read ``data`` after unmount).
-    return opts.apiJson(method, url, body).then(function (j) { if (g !== gen) return null; load(); return j; }, function (e) {
+    return opts.apiJson(method, url, body).then(function (j) {
+      if (busy === g) busy = null;
+      if (g !== gen) return null;
+      load();
+      return j;
+    }, function (e) {
+      if (busy === g) busy = null;
       if (g !== gen) return;
+      lock(false);
       if (e && e.message === 'auth') { signInPrompt(); return; }
       opts.toast && opts.toast('That didn’t work. Try saying it instead.');
     });

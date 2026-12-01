@@ -98,6 +98,20 @@ const ok = (c, m) => { assert.ok(c, m); passed += 1; };
   await flush();
   ok(t.calls.some((c) => c[0] === 'DELETE' && c[1] === '/api/routines/carers/g-1'), 'removed after yes');
 
+  // 2b. a double tap is ONE change (the class from the review of f60f4958). The answer is held back. Control run: PERM_SRC with
+  // call()'s in-flight check dropped sends two removals.
+  {
+    const tt = boot(() => Promise.resolve(DATA()));
+    tt.opts.fetchJson = (m, u, b) => { tt.calls.push([m, u, b]); return m === 'GET' ? Promise.resolve(DATA()) : new Promise(() => {}); };
+    tt.ctx.ZoePermissions.mount(tt.host, tt.opts);
+    await flush();
+    tt.btn('Remove')[0].click(); tt.btn('Remove')[0].click();
+    tt.confirms.forEach((c) => c.yes());
+    await flush();
+    ok(tt.calls.filter((c) => c[0] === 'DELETE').length === 1, 'a double tap on Remove is one removal');
+    ok(tt.btn('Ticks their medicine')[0].disabled, 'every button waits while it is in flight');
+  }
+
   // 3. adding: three picks, never typed
   t = boot(() => Promise.resolve(DATA()));
   t.ctx.ZoePermissions.mount(t.host, t.opts);
