@@ -124,6 +124,11 @@ def here():
 _DELETE_USER = ("the whole-member erase (MemoryService.delete_user) runs some thirty stores before this one and needs the memory "
                 "service's own database: its routines call is the store's forget_user, recorded by the forget_user scenario")
 _CARD_API = "the card's API, new with this PR: main has no such route to compare with; pinned by tests/test_routines_card_api.py"
+#: Writers added AFTER main (``docs/architecture/routines-usable-design.md``): main has no record of them, so no scenario of main's
+#: can reach them. Each is pinned by ``test_routines_manage.py`` instead (checked below: named there, and still a writer here), and
+#: their call sites are not "not run" (they have no main record to be compared with).
+AFTER_MAIN = frozenset({"create_for", "add_step_managed", "day_for", "act_for", "open_lines_for", "rename_routine", "delete_routine", "remove_step", "move_step", "pause_routine",
+                        "resume_routine"})
 SITES_NOT_RUN = {
     ("memory_service.py", "delete_user", "forget_user"): _DELETE_USER,
     ("routers/routines.py", "act", "act_tapped"): _CARD_API, ("routers/routines.py", "today", "day_copy"): _CARD_API,
@@ -148,9 +153,12 @@ def test_the_fixture_covers_every_scenario(here):
     assert set(ON_MAIN) == set(scenarios.scenarios()) and len(ON_MAIN) >= 49
     writers = store_writers()
     public = {w for w in writers if not w.startswith("_")}
-    assert len(public) >= 10 and sorted(public - set(REACHED)) == []
+    assert len(public) >= 10 and sorted(public - set(REACHED) - AFTER_MAIN) == []
+    assert AFTER_MAIN <= public and not AFTER_MAIN & set(REACHED)
+    manage_tests = (Path(__file__).parent / "test_routines_manage.py").read_text("utf-8")
+    assert all(f"rs.{fn}(" in manage_tests for fn in AFTER_MAIN)
     sites = {(module, fn.split(".")[-1], door) for (module, fn), doors in door_callers.entry_points(ROOT, "routines_store", writers).items()
-             for door in doors}
+             for door in doors if door not in AFTER_MAIN}
     not_run = {site for site in sites if (site[0], site[1]) not in REACHED.get(site[2], set())}
     assert not_run == set(SITES_NOT_RUN), {"not run, not listed": sorted(not_run - set(SITES_NOT_RUN)),
                                            "listed, but run or gone": sorted(set(SITES_NOT_RUN) - not_run)}
