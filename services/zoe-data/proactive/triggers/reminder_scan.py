@@ -257,11 +257,13 @@ async def _serialised(db, rid: str):
     async with contextlib.AsyncExitStack() as stack:
         locked = True
         if not callable(getattr(db, "transaction", None)):
-            from db_pool import AsyncpgCompat, get_pool
+            from db_pool import PoolExhaustedError, get_db_ctx
 
             try:
-                conn = await stack.enter_async_context(get_pool().acquire())
-                db = AsyncpgCompat(conn)
+                # the shared BOUNDED borrow (ZOE_DB_ACQUIRE_TIMEOUT_S): a full pool raises PoolExhaustedError, it never waits forever
+                db = await stack.enter_async_context(get_db_ctx())
+            except PoolExhaustedError:                 # a RuntimeError too, but never "no pool": the schedule fails loudly
+                raise
             except RuntimeError:                       # no pool: never in the service; only a unit test's fake handle
                 if not UNLOCKED_SHIM_FOR_TESTS:
                     raise
