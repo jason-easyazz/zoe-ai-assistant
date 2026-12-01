@@ -275,8 +275,11 @@ async def _serialised(db, rid: str):
                 yield db
         else:
             yield db
-    for register in pending:        # committed (and the borrowed connection back in the pool): now the jobs
-        await register()
+        # COMMITTED (a raise above skips this, and the rolled-back row gets no job). The connection is still held and now idle:
+        # the deferred registrations (their "row still there?" re-check, an orphan-row cleanup) run on IT through ``on_connection``,
+        # never on a second pooled one.
+        for register in pending:
+            await register()
 
 
 async def _rearm_missing_jobs(db, rid: str) -> None:

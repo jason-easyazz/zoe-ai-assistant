@@ -15,6 +15,7 @@ import contextvars
 import sqlite3
 from datetime import datetime, timedelta, timezone
 
+import db_compat
 import pytest
 
 import proactive.triggers.reminder_scan as scan
@@ -69,6 +70,8 @@ class _Db:
         self.conn.executescript(_SCHEMA)
         self.locks: dict = {}
         self.borrowed_in_txn = 0      # pooled connections taken while the locked transaction was open
+        self.borrowed = 0             # ALL pooled connections taken (the post-commit step included)
+        self.after_commit = None      # awaited once, right after a transaction commits: the gap before the job registration
 
     _txn = contextvars.ContextVar("txn_locks", default=None)
 
@@ -94,6 +97,9 @@ class _Db:
             for lk in held:
                 lk.release()
             self._txn.reset(token)
+        if self.after_commit is not None:       # committed, lock released, the caller's connection still held
+            hook, self.after_commit = self.after_commit, None
+            await hook()
 
     def execute(self, sql, params=()):
         if "pg_advisory_xact_lock" in sql:
@@ -129,8 +135,15 @@ class _World:
         self.db = db
         self.jobs: dict[str, dict] = {}     # the scheduler: job id -> {run_at, kwargs}
         self.registrations = 0              # register_job calls (a re-arm of a job that exists would raise this)
-        self.gap_hook = None                # awaited once, the first time a pooled connection is borrowed after a commit
         self.deliveries: list[str] = []     # fire_notification calls = what a panel would speak
+
+    @property
+    def gap_hook(self):                     # awaited once, between the commit and the job registration
+        return self.db.after_commit
+
+    @gap_hook.setter
+    def gap_hook(self, hook):
+        self.db.after_commit = hook
 
     def register(self, func, run_at, job_id=None, kwargs=None):
         assert not self.db.in_txn, "a job was registered before its row was committed"
@@ -166,11 +179,9 @@ def world(monkeypatch):
 
     @contextlib.asynccontextmanager
     async def _pool():                  # db_compat.get_compat_db: a BORROWED pooled connection (here: the same sqlite handle)
+        db.borrowed += 1
         if db.in_txn:
             db.borrowed_in_txn += 1
-        elif w.gap_hook is not None:       # the gap between the commit and the job registration
-            hook, w.gap_hook = w.gap_hook, None
-            await hook()
         yield db
 
     async def _fire(**kw):
@@ -367,8 +378,10 @@ async def test_a_recurring_reminder_schedules_its_next_occurrence_after_the_last
 async def test_the_locked_schedule_uses_the_one_connection_it_holds(world):
     rid = await _create(world)
     _forget_jobs(world)
+    world.db.borrowed = world.db.borrowed_in_txn = 0
     await _two_at_once(world, rid)
     assert world.db.borrowed_in_txn == 0, "the locked section borrowed a second pooled connection"
+    assert world.db.borrowed == 0, "the post-commit registration step borrowed a pooled connection while one was held"
     assert len(world.jobs) == 1
 
 
@@ -383,6 +396,21 @@ async def test_negative_control_borrowing_a_second_connection_is_seen(world, mon
     monkeypatch.setattr(rem, "on_connection", _not_on_the_callers_connection)
     await _two_at_once(world, rid)
     assert world.db.borrowed_in_txn > 0
+
+
+@pytest.mark.asyncio
+async def test_negative_control_a_post_commit_recheck_that_borrows_is_seen(world, monkeypatch):
+    async def _borrowing_recheck(row_id):       # the old shape: the re-check borrows a pooled connection of its own
+        async with db_compat.get_compat_db() as db:
+            async with db.execute("SELECT 1 FROM proactive_scheduled WHERE id = ? AND fired = 0", (row_id,)) as cur:
+                return await cur.fetchone() is not None
+
+    rid = await _create(world)
+    _forget_jobs(world)
+    monkeypatch.setattr(rem, "_row_still_scheduled", _borrowing_recheck)
+    world.db.borrowed = world.db.borrowed_in_txn = 0
+    await _two_at_once(world, rid)
+    assert world.db.borrowed_in_txn == 0 and world.db.borrowed > 0
 
 
 @pytest.mark.asyncio
