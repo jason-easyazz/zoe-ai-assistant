@@ -212,3 +212,28 @@ def test_a_card_from_an_older_voice_session_acts_as_nobody_after_a_reopen(on, mo
     r = _tap(_api(monkeypatch, None, panel=True), tok)
     assert r.status_code == 403 and r.json()["detail"] == "session_closed"
     assert dict(on.db.q("SELECT text, state FROM routine_day_steps"))["teeth"] == "pending"
+
+
+def test_a_day_copied_before_the_pause_is_paused_too_and_a_resume_gives_it_back(on, monkeypatch):
+    """Landing review of f15fc096 (follow-up): the day was already copied (the walk began) when the pause came. Control runs: with
+    the pause's line update dropped, the start walks "teeth" again; with the resume's dropped, the resumed day says done; with
+    ``paused`` dropped from ``remove_step``, a step removed during the pause comes back on the resume."""
+    async def role(uid):
+        return "adult"
+
+    monkeypatch.setattr(rs, "member_role", role)
+    r = _morning()
+    assert say("start my morning routine").endswith("First, teeth.")                  # today's copy exists
+    say("stop")
+    run(rs.pause_routine(ALEX, r["id"], rs.household_today()))
+    pushed = len(on.pushed)
+    assert say("start my morning routine") == "Your morning routine is paused today."
+    assert len(on.pushed) == pushed                                                    # no card, no "All done"
+    teeth = on.db.q("SELECT id FROM routine_day_steps WHERE text = 'teeth'")[0][0]
+    with pytest.raises(rs.StoreError):
+        run(rs.act_tapped(ALEX, teeth, "done", verified=True))                         # nothing on a paused day is ticked
+    bag = on.db.q("SELECT id FROM routine_steps WHERE text = 'bag'")[0][0]
+    run(rs.remove_step(ALEX, r["id"], bag))
+    run(rs.resume_routine(ALEX, r["id"]))
+    assert dict(on.db.q("SELECT text, state FROM routine_day_steps")) == {"teeth": "pending"}
+    assert say("start my morning routine").endswith("First, teeth.")

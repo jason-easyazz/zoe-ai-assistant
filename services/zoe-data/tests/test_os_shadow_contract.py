@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+kernel_door = pytest.importorskip("kernel_door")
 os_shadow = pytest.importorskip("os_shadow", reason="the zoe-data shadow client (os_shadow.py) is not in this tree: nothing to hold to the wire")
 
 pytestmark = pytest.mark.ci_safe
@@ -110,6 +111,12 @@ needs_forget = pytest.mark.skipif(
     not hasattr(os_shadow, "forget_user"),
     reason="this os_shadow has no forget_user (it arrives with the shadow train, #2631): the forget half of the contract runs again "
            "on its own once that is on main")
+
+
+async def _request(coro):
+    """The test plays the request (strict scope): the awaited work runs inside the ONE snapshot the middleware takes as it begins."""
+    with kernel_door.request_scope():
+        return await coro
 
 
 def forget(member: str) -> int:
@@ -383,7 +390,7 @@ def test_the_lists_door_client_and_the_real_kernel_agree_on_verbs_codes_and_the_
                 out.append(exc.value.reason)
             return ok.writes, panel.writes, refused.writes, out
 
-        assert asyncio.run(run()) == (["UPDATE"], ["INSERT"], [], ["adults_only", "unknown_person"])
+        assert asyncio.run(_request(run())) == (["UPDATE"], ["INSERT"], [], ["adults_only", "unknown_person"])
         end = time.monotonic() + 10
         rows: list = []
         while time.monotonic() < end and len(rows) < 2:
@@ -473,7 +480,7 @@ def test_the_reminders_door_client_and_the_real_kernel_agree_on_verbs_codes_and_
                 out.append((exc.value.reason, db.writes))
             return ok.writes, own.writes, out
 
-        assert asyncio.run(run()) == (["UPDATE"], ["UPDATE", "INSERT"], [("adults_only", []), ("unknown_person", []), ("unknown_person", [])])
+        assert asyncio.run(_request(run())) == (["UPDATE"], ["UPDATE", "INSERT"], [("adults_only", []), ("unknown_person", []), ("unknown_person", [])])
         end = time.monotonic() + 10
         rows: list = []
         while time.monotonic() < end and len(rows) < 2:
@@ -550,7 +557,7 @@ def test_the_calendar_door_client_and_the_real_kernel_agree_on_verbs_codes_and_t
                 out.append((exc.value.reason, db.writes))
             return ok.writes, own.writes, out
 
-        assert asyncio.run(run()) == (["UPDATE"], ["UPDATE"], [("adults_only", []), ("adults_only", []), ("not_owner", []),
+        assert asyncio.run(_request(run())) == (["UPDATE"], ["UPDATE"], [("adults_only", []), ("adults_only", []), ("not_owner", []),
                                                                ("unknown_person", []), ("unknown_person", [])])
         end = time.monotonic() + 10
         rows: list = []
@@ -628,7 +635,7 @@ def test_the_notes_and_journal_doors_and_the_real_kernel_agree_on_verbs_codes_an
                 out.append((exc.value.reason, db.writes))
             return ok.writes, out
 
-        assert asyncio.run(run()) == (["UPDATE"] * 3, [("not_owner", []), ("adults_only", []), ("not_owner", []), ("unknown_person", []),
+        assert asyncio.run(_request(run())) == (["UPDATE"] * 3, [("not_owner", []), ("adults_only", []), ("not_owner", []), ("unknown_person", []),
                                                        ("not_owner", []), ("unknown_person", [])])
         end = time.monotonic() + 10
         rows: list = []
@@ -695,7 +702,7 @@ def test_the_contacts_door_and_the_real_kernel_agree_on_verbs_codes_and_the_deci
                 out.append((exc.value.reason, db.writes))
             return ok.writes, out
 
-        assert asyncio.run(run()) == (["UPDATE", "INSERT"], [("not_owner", []), ("not_owner", []), ("unknown_person", [])])
+        assert asyncio.run(_request(run())) == (["UPDATE", "INSERT"], [("not_owner", []), ("not_owner", []), ("unknown_person", [])])
         end = time.monotonic() + 10
         rows: list = []
         while time.monotonic() < end and len(rows) < 2:
@@ -760,7 +767,7 @@ def test_the_action_doors_and_the_real_kernel_agree_on_verbs_levels_and_the_deci
                     await may("member-nobody", "music", "music.play", "ply0001")]
             return out
 
-        assert asyncio.run(run()) == ["adults_only", "level:adults_only", "allow", "allow", "adults_only", "adults_only", "allow",
+        assert asyncio.run(_request(run())) == ["adults_only", "level:adults_only", "allow", "allow", "adults_only", "adults_only", "allow",
                                       "allow", "unknown_person"]
         assert holds(state, "kettle", kernel=False) == [] and holds(state, "member-nobody") == []
     finally:
@@ -819,7 +826,7 @@ def test_the_memory_door_and_the_real_kernel_agree_on_verbs_codes_and_the_decisi
             return out
 
         try:
-            assert asyncio.run(run()) == ["not_owner", "approved", "made", "unknown_person", "made"]
+            assert asyncio.run(_request(run())) == ["not_owner", "approved", "made", "unknown_person", "made"]
         finally:
             scenarios._restore()
             scenarios._fresh(done=True)
@@ -850,14 +857,14 @@ def test_the_real_kernel_orders_the_clients_asks_and_reports_against_its_forget(
             return os_shadow._door_call(os_shadow._Kernel(), "item.add", OTHER, {"list": "list-zqx", "owner": MEMBER,
                                         "visibility": "household", "stamps": stamps}, time.monotonic() + 2)
 
-        decision, _, first, stamps = asyncio.run(ask(OTHER))        # another adult, on MEMBER's household list
+        decision, _, first, stamps = asyncio.run(_request(ask(OTHER)))        # another adult, on MEMBER's household list
         assert decision == "allow" and set(stamps) == {MEMBER, OTHER}
         assert "action_receipt" in what_still_names(state, MEMBER)["event_payload_kinds"]       # the control: the owner is named
         assert forget(MEMBER) >= 1                                  # the owner is forgotten, on the forget worker's connection
         assert what_still_names(state, MEMBER) == NOTHING_NAMES
         assert late(stamps) == ("not_checked", "erased", None)      # race 1
         os_shadow.report_list(first, "done", stamps)                # race 2: the queued report of the earlier ask
-        again = asyncio.run(ask(OTHER))                             # same door thread, after the report: it has been answered
+        again = asyncio.run(_request(ask(OTHER)))                             # same door thread, after the report: it has been answered
         assert what_still_names(state, MEMBER)["intents"] == 0
         with closing(kernel_db(state)) as con:
             assert con.execute("SELECT COUNT(*) FROM events WHERE kind = 'action_receipt' AND payload LIKE '%\"done\"%'").fetchone()[0] == 0
@@ -927,7 +934,7 @@ def test_a_forget_confirmed_during_a_corrections_lookups_leaves_the_real_kernel_
             return at_entry, changed
 
         try:
-            at_entry, changed = asyncio.run(run())
+            at_entry, changed = asyncio.run(_request(run()))
         finally:
             scenarios._restore()
             scenarios._fresh(done=True)
@@ -971,7 +978,7 @@ def test_a_member_added_after_the_kernel_started_is_decided_by_the_real_kernel_i
             theirs = await os_shadow.ask_list("item.add", MEMBER, list_id="list-zqy", owner=OTHER, household=True)
             return add[:2], delete[:2], own[:2], theirs[:2]
 
-        assert asyncio.run(run()) == (("allow", ""), ("refuse", "adults_only"), ("allow", ""), ("allow", ""))
+        assert asyncio.run(_request(run())) == (("allow", ""), ("refuse", "adults_only"), ("allow", ""), ("allow", ""))
         assert json.loads((state / "people.json").read_text()) == {"people": [{"id": OTHER, "role": "child"},
                                                                               {"id": MEMBER, "role": "adult"}]}
         assert os_shadow.roster_counters() == {"written": 1} and proc.poll() is None

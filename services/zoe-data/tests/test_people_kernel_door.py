@@ -57,7 +57,10 @@ def door(monkeypatch):
     monkeypatch.setattr(os_shadow, "OP_TIMEOUT_S", 0.3)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     scenarios._restore()
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
@@ -503,7 +506,9 @@ async def test_the_spoken_rename_and_the_pet_correction_carry_the_stamps_taken_b
 
     monkeypatch.setattr(contacts_conversation, "linked_memory_ids", no_links)
     monkeypatch.setenv("ZOE_CONTACTS_CONVERSATIONAL", "1")
-    await w.router._execute_people_create_direct(w.router.Intent("people_create", {"name": "Plover Tansy", "relationship": "neighbour"}), ANN)
+    with kernel_door.fresh_scope():                           # the spoken request: its own snapshot, taken as it begins
+        before = os_shadow.erase_stamp(ANN)
+        await w.router._execute_people_create_direct(w.router.Intent("people_create", {"name": "Plover Tansy", "relationship": "neighbour"}), ANN)
     (rename,) = _wait(door, "door_ask", 1)
     assert (rename["verb"], rename["target"]) == ("contact.edit", "p-ann-stub") and _people(w)["p-ann-stub"]["name"] == "Plover Tansy"
     assert rename["stamps"][ANN] == before and os_shadow.erase_stamp(ANN) > before
@@ -518,7 +523,9 @@ async def test_the_spoken_rename_and_the_pet_correction_carry_the_stamps_taken_b
         return rows
 
     monkeypatch.setattr(correction_apply, "_people_rows", read_then_forget)
-    res = await correction_apply.apply_pet_correction("Plover is their dog", ANN, svc=_NoNotes(), db=w.db)
+    with kernel_door.fresh_scope():                           # the correction request: its own snapshot, taken as it begins
+        before = os_shadow.erase_stamp(ANN)
+        res = await correction_apply.apply_pet_correction("Plover is their dog", ANN, svc=_NoNotes(), db=w.db)
     asks = _wait(door, "door_ask", 2)
     assert res is not None and res.kind == "pet" and len(asks) == 2
     assert (asks[1]["verb"], asks[1]["target"]) == ("contact.edit", "p-ann-stub") and asks[1]["stamps"][ANN] == before

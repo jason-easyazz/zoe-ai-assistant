@@ -411,6 +411,67 @@ def test_a_fragment_probe_on_someone_elses_private_routine_reveals_nothing(on, c
     assert say("tick stre for Sam") == "Which one: stretch or stretch?"     # the carer sees: the helpful reply stays
 
 
+def _grant_id(on, carer):
+    return on.q("SELECT id FROM carer_grants WHERE carer_ref = ?", (carer,))[0][0]
+
+
+def test_a_carer_asks_how_the_person_they_care_for_is_getting_on_and_nothing_is_ticked(on, carers):
+    """Owner decision 2026-12-01: "if someone is setup as a carer, they should be able to see all routines, imagine me being to
+    ask zoe, has dad taken his medication or is dad up yet". READ only, medicine status included. Control runs: with
+    ``status_for`` ignoring the carer's grant (``can_see`` / ``can_manage`` only) the carer's questions are not answered; with
+    the ``verified`` check dropped from ``_status`` an unknown voice hears the medicine status."""
+    assert say("has Sam taken his tablets", verified=False) == rd.NOT_RECOGNISED
+    assert say("has Sam taken his tablets") == "Not yet: tablets still to take."
+    assert say("is Sam up yet") == "Nothing on Sam's morning routine is ticked yet, so I can't tell."
+    tablets = on.q("SELECT id FROM routine_day_steps WHERE text = 'tablets'")[0][0]
+    run(rs.act_tapped(SAM, tablets, "done", verified=True))                    # Sam ticks his own
+    assert say("has Sam taken his tablets") == "Yes, Sam has taken tablets."
+    assert say("has dad taken his medication") == "Yes, Dad has taken tablets."  # a family word: the one person ALEX cares for
+    assert say("is Sam up yet") == "Yes, Sam has started the morning routine: tablets done."
+    assert say("has Sam done his walk") == "Not yet: walk is still to do."
+    assert _state(on, "walk") == ("pending", None)                              # asking never ticks
+    assert say("has Sam taken his tablets", member=RILEY) is None               # not RILEY's to see: nothing said
+
+
+def test_what_a_carer_may_see_and_tick_is_the_admins_choice_per_carer(on, carers):
+    """Owner decision 2026-12-01: "It should just be based off permissions in settings". The defaults are today's template (see
+    all, tick ordinary, no medicine tick); each check reads the grant. Control runs: with ``may_tick_for``'s medicine branch back
+    to "never", the allowed carer's medicine tick is refused; with ``_carer_sees`` ignoring ``see_medicine`` the carer still
+    hears the medicine status after it was turned off."""
+    gid = _grant_id(on, ALEX)
+    assert run(rs.carer_grants(ALEX))[0]["permissions"] == rs.DEFAULT_CARER_PERMS
+    assert say("Sam has taken his tablets") is None                              # default: no medicine tick
+    run(rs.set_carer_permissions(ALEX, gid, {"tick_medicine": True}))
+    assert say("Sam has taken his tablets") == "Ticked tablets for Sam."
+    assert _state(on, "tablets") == ("done", ALEX)
+    run(rs.set_carer_permissions(ALEX, gid, {"see_medicine": False}))
+    assert say("has Sam taken his tablets") is None                              # not told, and never a wrong "no medicine"
+    assert say("has Sam done his tablets") == "I can't see that on Sam's routines today."   # nor by asking for the step
+    assert say("has Sam done his walk") == "Not yet: walk is still to do."
+    run(rs.set_carer_permissions(ALEX, gid, {"see_routines": False}))
+    assert say("is Sam up yet") is None
+    with pytest.raises(rs.StoreError):
+        run(rs.set_carer_permissions(ALEX, gid, {"tick_everything": True}))     # only the four permissions
+    with pytest.raises(rs.StoreError):
+        run(rs.set_carer_permissions(SAM, gid, {"see_routines": True}))         # an admin's choice only
+
+
+def test_a_guest_carer_without_tick_ordinary_ticks_nothing(on, carers, monkeypatch):
+    """A named guest is not a household member, so the grant alone decides. Control run: with ``may_tick_for`` ignoring
+    ``tick_ordinary`` the guest's tick is taken."""
+    import named_guests
+
+    ref = rs.guest_ref("p-guest-9")
+    on.conn.execute("CREATE TABLE IF NOT EXISTS people (id TEXT PRIMARY KEY, deleted INTEGER)")
+    on.conn.execute("INSERT INTO people VALUES ('p-guest-9', 0)")
+    on.conn.commit()
+    run(rs.grant_carer(ALEX, SAM, ref, permissions={"tick_ordinary": False}))
+    monkeypatch.setattr(named_guests, "current", lambda: named_guests.Guest("p-guest-9", "Quinn", ALEX))
+    res = run(rt.tier("Sam has done his walk", "panel-1", "s9", channel="voice",
+                      extra_ctx={"panel_id": "panel-1", "scope_user": None, "speaker_verified": False}))
+    assert res is None or res.reply != "Ticked walk for Sam."
+    assert _state(on, "walk") == ("pending", None)
+
 def test_every_pending_choice_refuses_a_negated_or_excluded_option(on, carers):
     """Review thread on f60f4958, fixed as a class: every choice goes through ONE helper (``_pickable`` / ``_affirmed``), and an
     answer that negates or excludes an option never picks it; Zoe asks again or leaves it. One case per choice kind. Control
@@ -451,3 +512,89 @@ def test_a_pronoun_is_never_a_name(on, carers):
     on.conn.commit()
     assert say("she has done her walk") == "Ticked walk for Sam."
     assert run(rd._named_member("she")) == []
+
+
+def test_a_person_the_speaker_may_not_see_is_never_named(on, carers, monkeypatch):
+    """Review of 154923ef (privacy), fixed as a class: every status path filters the people a question could mean by what the
+    speaker may be told (``may_read_status``: ``see_routines``, plus ``see_medicine`` for medicine) BEFORE choosing, listing or
+    naming anyone; with none left the answer is "I can't check that.". Control run: with ``_status_whom`` taking every cared-for
+    person again, "is she up yet" asks "Who do you mean: Robin or Sam?" and so names Robin."""
+    robin = "m-robin"                                                         # a second ADULT ALEX cares for, not seen
+    monkeypatch.setitem(ROLES, robin, "adult")
+    on.conn.execute("INSERT INTO users VALUES (?, ?, ?)", (robin, "Robin", "user"))
+    on.conn.commit()
+    run(rs.create_routine(robin, "Morning", "waking", steps=[("stretch", "check")]))
+    run(rs.grant_carer(ALEX, robin, ALEX, permissions={"see_routines": False}))
+    assert say("is she up yet") == "Nothing on Sam's morning routine is ticked yet, so I can't tell."   # only Sam fits
+    assert "Robin" not in (say("has she taken her medication") or "")
+    run(rs.set_carer_permissions(ALEX, _grant_id_for(on, ALEX, SAM), {"see_routines": False}))
+    assert say("is dad up yet") == rd.CANT_CHECK                               # nobody left: nobody named
+    assert say("is Robin up yet") is None                                      # a name said: not told, nothing named back
+
+
+def test_a_skipped_waking_step_is_not_a_sign_they_are_up(on, carers):
+    """Review of 154923ef (non-blocking). Control run: with ``skipped`` counted as done again, the answer says Sam has started."""
+    run(rs.day_copy(SAM, carers["id"]))                                        # today's copy
+    walk = on.q("SELECT id FROM routine_day_steps WHERE text = 'walk'")[0][0]
+    run(rs.act_tapped(SAM, walk, "skip", verified=True))
+    assert say("is Sam up yet") == "Nothing on Sam's morning routine is done yet, so I can't tell. Walk was skipped."
+
+
+def _grant_id_for(on, carer, subject):
+    return on.q("SELECT id FROM carer_grants WHERE carer_ref = ? AND user_id = ?", (carer, subject))[0][0]
+
+
+def _adult(on, monkeypatch, uid="m-robin", name="Robin"):
+    monkeypatch.setitem(ROLES, uid, "adult")
+    on.conn.execute("INSERT INTO users VALUES (?, ?, ?)", (uid, name, "user"))
+    on.conn.commit()
+    return uid
+
+
+def test_who_do_you_mean_keeps_the_question_and_the_name_answers_it(on, carers, monkeypatch):
+    """Review of d910af2b: "Who do you mean?" keeps the status question (its kind and the PERMITTED people, ids), bound to the
+    speaker and session; the name answered goes through the same read-only path. Control run: with the pending question not
+    kept, "Sam" answers nothing."""
+    robin = _adult(on, monkeypatch)
+    run(rs.create_routine(robin, "Morning", "waking", steps=[("stretch", "check")]))
+    run(rs.grant_carer(ALEX, robin, ALEX))
+    assert say("is she up yet") == "Who do you mean: Robin or Sam?"
+    assert say("not Sam") is None                                              # a negated name picks nobody
+    assert say("is she up yet") == "Who do you mean: Robin or Sam?"
+    assert say("Sam") == "Nothing on Sam's morning routine is ticked yet, so I can't tell."
+    assert say("Sam") is None                                                  # one answer only
+
+
+def test_a_household_member_may_ask_about_anothers_shared_routine_and_nothing_private(on, carers):
+    """Review of d910af2b: a SHARED (household) routine is any member's to ask about, as ``can_see`` has it; a private one is
+    not, and a medicine question never rides on it. Control run: with the shared clause dropped from ``may_read_status``, the
+    shared step's question goes unanswered."""
+    run(rs.create_routine(SAM, "Evening", "dinner", visibility="family", steps=[("feed the dog", "check")]))
+    assert say("has Sam done feed the dog", member=RILEY) == "Not yet: feed the dog is still to do."
+    assert say("has Sam done his walk", member=RILEY) == "I can't see that on Sam's routines today."   # private: not shown
+    assert say("has Sam taken his tablets", member=RILEY) is None             # medicine never rides on a shared routine
+
+
+def test_a_medicine_routine_paused_before_its_copy_says_paused(on, carers):
+    """Review of d910af2b. Control run: with the paused branch dropped, the carer hears "Sam has no medicine on today's
+    routines."."""
+    run(rs.pause_routine(SAM, carers["id"], rs.household_today()))
+    assert say("has Sam taken his tablets") == "Sam's morning routine is paused today."
+
+
+def test_two_overlapping_permission_changes_both_stick(on, carers):
+    """Review of d910af2b (security): two changes at once never put back a permission the other turned off. Control run: with
+    ``set_carer_permissions`` reading all four before the gate and writing all four, tick_ordinary comes back on."""
+    import asyncio
+
+    gid = _grant_id(on, ALEX)
+
+    async def both():
+        await asyncio.gather(rs.set_carer_permissions(ALEX, gid, {"tick_ordinary": False}),
+                             rs.set_carer_permissions(ALEX, gid, {"see_medicine": False}))
+
+    run(both())
+    perms = run(rs.carer_grants(ALEX))[0]["permissions"]
+    assert perms["tick_ordinary"] is False and perms["see_medicine"] is False and perms["see_routines"] is True
+    with pytest.raises(rs.StoreError):
+        run(rs.set_carer_permissions(ALEX, gid, {}))                          # nothing to change

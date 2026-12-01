@@ -50,8 +50,12 @@ erased on purpose and cannot be recovered. Its entry points and the conversation
   subject) and refuse a CHILD changing or removing what someone else set up for them IN THE STORE (`adults_only`), so that rule
   holds with the door off too. A step's text, a new name: the forgotten-words shield. Delete and remove are hard deletes.
 * A PAUSE is `routine_days` rows closed with `close_reason='paused'` (no lines copied into a day not yet made): a closed day is
-  settled, nothing on it is ticked, and `missed` is logged only for open days, so a paused day never reads as a failure.
-  Resume deletes the empty paused days from today and reopens one that held lines. Who: anyone RECOGNISED as a household member
+  settled, nothing on it is ticked, and `missed` is logged only for open days, so a paused day never reads as a failure. On a
+  day already copied when the pause comes, every line still to do becomes `paused` (ticked lines are history and stay), so the
+  voice answers "... is paused today." from the lines it already reads, with no new read on main's start path. Resume deletes
+  the empty paused days from today and reopens one that held lines, its `paused` lines to do again; a step removed during the
+  pause does not come back. Which days a routine runs can be changed afterwards (`set_days`; `PATCH /api/routines/{id}`
+  `{"days"}`; the Routines screen's Days button): lines already copied stay as history. Who: anyone RECOGNISED as a household member
   (an adult or a child; by voice, a verified voice), for ANY routine (`_pausable`, the kernel's `routine.pause` row); a guest, a named guest, an unknown role: no. Owner decision 2026-11-30:
   "I think we allowed it for anyone recognised with the future step of permissions in settings"; the follow-up is a per-person pause setting in the permissions record
   ([open-problems.md](open-problems.md), "Routines: who may pause or tick whose routine").
@@ -60,8 +64,34 @@ erased on purpose and cannot be recovered. Its entry points and the conversation
   guest Zoe recognises by voice, set by an admin, optional expiry, and still known: `_carer_still_known`) and any other
   recognised household member (adult or child) tick an ORDINARY line of anyone's routine (owner 2026-11-30, "I think we allowed
   it for anyone recognised with the future step of permissions in settings"; the named-guest carer: owner 2026-12-01). A
-  MEDICINE line is never ticked for someone else, a carer's included: it stays its verified subject's, as on main (undecided by
-  the owner, an open question). A guest, an unknown voice and the bare panel tick nothing for someone else. Every existing caller passes nothing, so their path is main's.
+  carer ticks as their grant's PERMISSIONS say (below). A MEDICINE line is ticked for someone else only by a carer whose grant
+  has `tick_medicine` (default off); for everyone else it stays its verified subject's, as on main. A guest, an unknown voice
+  and the bare panel tick nothing for someone else. Every existing caller passes nothing, so their path is main's.
+* **Carer, parent and guardian roles and their permissions (owner decisions, 2026-12-01).** "If someone is setup as a carer,
+  they should be able to see all routines, imagine me being to ask zoe, has dad taken his medication or is dad up yet etc etc as
+  a carer this is valuable"; then "It should just be based off permissions in settings"; then "I think it just needs to be a
+  permissions section with the ability to set a carer, parent or guardian", on the desktop and on the panel. Carers are not only
+  for children: an adult can care for a parent.
+  * A grant is (person, role, cared-for, permissions): `carer_grants` with `role` = carer | parent | guardian and four
+    permissions (alembic `0084`; `routines_store.CARER_PERMS`): `see_routines` (all of the person's routines and today's status,
+    read only), `see_medicine` (medicine lines and their status too), `tick_ordinary`, `tick_medicine`.
+  * Each role starts from a template (`ROLE_DEFAULTS`): a parent or guardian, all four; a carer, all but `tick_medicine`.
+    An admin adjusts each pair afterwards.
+  * Every check reads the grant (`carer_permissions`), never the role name: `may_tick_for`, `open_lines_for`'s `seen`, and the
+    status answers (`status_for`; by voice "has dad taken his medication?", "is dad up yet?", "has Sam done his walk?",
+    recognised voices only; a family word resolves only among the people the speaker has a grant for). Every candidate is first
+    filtered by what the speaker may be told (`may_read_status`: `see_routines`, plus `see_medicine` for medicine), so a person
+    they may not see is never chosen, listed or named; with none left the answer is "I can't check that.".
+  * How parent and guardian map onto the existing rules: the household rule that any adult manages (sees, changes, ticks
+    ordinary lines on) a child's routine (`can_manage`) and the `given` rule stay exactly as they are; they are the baseline for
+    everyone. A role grant only ADDS to it, never takes away: for a parent or guardian of a child it adds the medicine tick and
+    the status answers; for someone cared for who is an adult (a parent cared for by their grown child) it is the only thing
+    that lets anyone else see or tick their private routines. Changing a routine stays the household rule's.
+  * Set by an admin in ONE "Permissions" section, `js/household-permissions.js`: today in the panel's Settings (an admin signed
+    in with their PIN), pick-lists and switches only, nothing typed. The DESKTOP entry the owner asked for is not built yet and
+    must land before `ZOE_ROUTINES` is switched on ([open-problems.md](open-problems.md), routines switch-on prerequisites).
+    Routes: `GET/POST /api/routines/carers` (`role`, `permissions`), `PATCH /api/routines/carers/{id}`, `DELETE ...`. The
+    permissions work (#2739) can extend the same section to other areas.
 * The erasers (`forget_user`, `erase_entity`) are automatic: not asked, not told.
 
 **Flag off is main exactly:** each entry point reads one flag; all 36 scenarios give main's record. Door on and the kernel
@@ -77,7 +107,7 @@ allowing: the same record.
 | private | any other adult or child on the roster | refuse | recorded (owner decision 2026-11-30, "anyone recognised"; production keeps a medicine line for its verified subject, as on main) |
 | private | a guest on the roster (not a carer) | refuse | objected |
 
-Owner, 2026-12-01: a NAMED GUEST Zoe recognises by voice, set up in settings as someone's carer, may tick that person's ordinary steps (never medicine); an unknown voice still cannot. Production decides this (`routines_store.may_tick_for` with an active grant and `_carer_still_known`) before anything is
+Owner, 2026-12-01: a NAMED GUEST Zoe recognises by voice, set up in settings as someone's carer, may tick that person's ordinary steps (medicine only if their grant has `tick_medicine`); an unknown voice still cannot. Production decides this (`routines_store.may_tick_for` with an active grant and `_carer_still_known`) before anything is
 told; the kernel records it as objected until carers are written into the roster's `guardians`. Deleting someone never rewrites
 routine history (owner, 2026-12-01: "it doesnt delete ticks off a routine that would be silly, its not like little timmy went back in time and didnt brush his teeth"): the ticks they made stay, and their leftover grant is inert on read.
 
@@ -114,7 +144,7 @@ signed-out panel sees household ones, and ticks nothing: owner 2026-11-30, ticki
 A tap is a tick: it goes through `routines_store.act_tapped`, so every store rule and the door apply. A medicine line is
 ticked from the card only in its subject's own signed-in session. Every day carries `paused`; `?for=<routine id>` reads one
 routine the caller MANAGES (an adult's view of a child's routine), and any member's own session may tick an ordinary line of someone else's routine (a
-medicine line only as its verified subject, as on main: undecided for a carer).
+medicine line only as its verified subject, or as a carer whose grant has `tick_medicine`).
 
 The management routes (own signed-in session only, a PIN sign-in at the panel included; the bare panel, a device and a guest
 get 403): `GET /api/routines/manage`, `POST /api/routines`, `PATCH` / `DELETE /api/routines/{id}`, `POST /api/routines/{id}/steps`,
@@ -149,5 +179,5 @@ session" (401) reads as nobody identified. Pinned on the real path by
   the scorecard) is not part of this change. The missed-step alert and rewards are DESIGNED only
   ([routines-usable-design.md](../architecture/routines-usable-design.md), slice E).
 * Production does not yet write carers into the kernel roster's `guardians`, and named guests are not on the roster: until it
-  does, the kernel records a carer's tick for an adult (and any named guest's) as objected. The carer settings screen and its
-  kernel door belong to the permissions work (#2739).
+  does, the kernel records a carer's tick for an adult (and any named guest's) as objected. A kernel door for setting roles and
+  their permissions belongs to the permissions work (#2739).

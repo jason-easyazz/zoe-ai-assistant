@@ -398,8 +398,10 @@ def test_the_migration_chain_has_one_head_and_this_revision_hangs_off_a_real_par
     assert me.down_revision == "0080" and script.get_revision(me.down_revision) is not None
     assert "on 0080" in Path(me.path).read_text()                                    # the docstring tells the same chain
     given = script.get_revision("0082")                                              # routines.given: the head, on 0081
-    carers = script.get_revision("0083")                                             # carer_grants: the head, on 0082
-    assert heads == ["0083"] and given.down_revision == "0081" and "on 0081" in Path(given.path).read_text()
+    carers = script.get_revision("0083")                                             # carer_grants, on 0082
+    perms = script.get_revision("0084")                                              # care roles and permissions: the head, on 0083
+    assert perms.down_revision == "0083" and "on 0083" in Path(perms.path).read_text()
+    assert heads == ["0084"] and given.down_revision == "0081" and "on 0081" in Path(given.path).read_text()
     assert carers.down_revision == "0082" and "on 0082" in Path(carers.path).read_text()
 
 

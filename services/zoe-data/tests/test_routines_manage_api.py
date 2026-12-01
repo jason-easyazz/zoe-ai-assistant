@@ -169,5 +169,45 @@ def test_an_admin_sets_a_carer_who_then_ticks_an_ordinary_line_and_not_the_medic
     assert api.c.post("/api/routines/steps/act", json={"step": lines[0]["id"], "action": "done"}).json()["state"] == "done"
     med = api.db.q("SELECT id FROM routine_day_steps WHERE text = 'tablets'")[0][0]
     assert api.c.post("/api/routines/steps/act", json={"step": med, "action": "done"}).status_code == 404
+    gid = g.json()["id"]
+    # the carer's permissions are an admin's choice (owner 2026-12-01); the defaults are the template. A non-admin's PATCH is
+    # refused by the route (require_admin) AND by the store (_require_admin); the route's declaration is pinned by
+    # test_mutating_routes_declare_auth (control: the declaration dropped fails that scan).
+    assert g.json()["permissions"] == {"see_routines": True, "see_medicine": True, "tick_ordinary": True, "tick_medicine": False}
+    assert api.c.patch(f"/api/routines/carers/{gid}", json={"permissions": {"tick_medicine": True}}).status_code == 403
+    api.caller.update(user={"user_id": ALEX, "role": "admin"}, panel=False)
+    assert api.c.patch(f"/api/routines/carers/{gid}", json={"permissions": {"tick_medicine": "yes"}}).status_code == 400
+    assert api.c.patch(f"/api/routines/carers/{gid}", json={"permissions": {"tick_medicine": True}}).json()["permissions"][
+        "tick_medicine"] is True
+    _as(api, RILEY)
+    assert api.c.post("/api/routines/steps/act", json={"step": med, "action": "done"}).json()["state"] == "done"
     api.caller.update(user={"user_id": ALEX, "role": "admin"}, panel=False)   # the admin's own session
-    assert api.c.delete(f"/api/routines/carers/{g.json()['id']}").json()["revoked"] is True
+    assert api.c.delete(f"/api/routines/carers/{gid}").json()["revoked"] is True
+    # a relationship ROLE (owner 2026-12-01: "set a carer, parent or guardian"): each starts from its own template. Control run:
+    # with ``grant_carer`` ignoring ``role`` (always the carer template) the parent cannot tick the medicine.
+    listing = api.c.get("/api/routines/carers").json()
+    assert {m["id"] for m in listing["members"]} >= {ALEX, SAM} and listing["guests"] == []    # picked from a list, never typed
+    assert api.c.post("/api/routines/carers", json={"cared_for": SAM, "carer": RILEY, "role": "uncle"}).status_code == 400
+    p = api.c.post("/api/routines/carers", json={"cared_for": SAM, "carer": RILEY, "role": "parent"}).json()
+    assert p["role"] == "parent" and all(p["permissions"].values())
+    api.db.conn.execute("UPDATE routine_day_steps SET state = 'pending' WHERE text = 'tablets'")
+    api.db.conn.commit()
+    _as(api, RILEY)
+    assert api.c.post("/api/routines/steps/act", json={"step": med, "action": "done"}).json()["state"] == "done"
+
+
+def test_an_existing_routines_days_change_and_only_who_may_rename_may_change_them(api):
+    """Landing review of f15fc096: PATCH takes the days too. Control runs: with the route ignoring ``days`` the list still says
+    school days; with ``set_days`` asking ``_managed`` without ``change=True`` the child changes the days of a routine an adult
+    made for them."""
+    _as(api, ALEX)
+    rid = _make(api).json()["id"]
+    got = api.c.patch(f"/api/routines/{rid}", json={"days": "weekends"})
+    assert got.status_code == 200 and got.json()["days"] == "weekends", got.text
+    assert [r["days"] for r in api.c.get("/api/routines/manage").json()["routines"]] == ["weekends"]
+    assert api.c.patch(f"/api/routines/{rid}", json={"days": "fortnightly"}).status_code == 400
+    assert api.c.patch(f"/api/routines/{rid}", json={}).json()["detail"] == "nothing_to_change"
+    _as(api, RILEY)                                                      # the child may not change an adult's routine
+    assert api.c.patch(f"/api/routines/{rid}", json={"days": "every_day"}).json()["detail"] == "adults_only"
+    _as(api, ALEX)
+    assert [r["days"] for r in api.c.get("/api/routines/manage").json()["routines"]] == ["weekends"]
