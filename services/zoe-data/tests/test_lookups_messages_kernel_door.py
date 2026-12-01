@@ -356,12 +356,14 @@ def _outbound(root: Path) -> tuple:
 
     counts, where, sent = collections.Counter(), collections.defaultdict(list), collections.defaultdict(list)
     requests, opened = collections.defaultdict(list), collections.defaultdict(set)
-    binders: set = set()
     for f in sorted(root.rglob("*.py")):
         rel = f.relative_to(root).as_posix()
         if rel.startswith("tests/"):
             continue
         tree = ast.parse(f.read_text("utf-8"))
+        # node ids of THIS file's client openings only: an id is unique only while its tree is alive, so a set kept across files
+        # could match a later file's request against a freed node's reused id and silently drop that request
+        binders: set = set()
         names: dict = {}
         for n in ast.walk(tree):
             if isinstance(n, ast.Import):
