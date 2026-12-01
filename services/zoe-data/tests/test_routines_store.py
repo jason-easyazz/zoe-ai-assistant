@@ -814,3 +814,22 @@ def test_every_entry_point_taking_an_id_checks_visibility():
     rogue = src + ("\n\nasync def peek(viewer, day_step_id):\n    async with _db() as db:\n"
                    "        return await _rows(db, \"SELECT text FROM routine_day_steps WHERE id = ?\", (day_step_id,))\n")
     assert _unchecked_id_takers(rogue) == ["peek"]                                  # negative control
+
+
+def test_with_the_flag_off_the_erasers_never_reach_the_dialogue_or_the_card(store, monkeypatch):  # noqa: F811
+    """Landing review of f15fc096: main's erasers make no call into the routines dialogue or card while ``ZOE_ROUTINES`` is off.
+    Control run: with the ``enabled()`` gate dropped from ``_forget_caches``, the flag-off forget calls both."""
+    import sys
+    import types
+
+    calls = []
+    for name in ("routines_dialogue", "routines_card"):
+        mod = types.ModuleType(name)
+        mod.forget_member = lambda member, _n=name: calls.append((_n, member))
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setenv("ZOE_ROUTINES", "off")
+    run(rs.forget_user(ALEX))
+    assert calls == []
+    monkeypatch.setenv("ZOE_ROUTINES", "on")
+    run(rs.forget_user(ALEX))
+    assert sorted(calls) == [("routines_card", ALEX), ("routines_dialogue", ALEX)]

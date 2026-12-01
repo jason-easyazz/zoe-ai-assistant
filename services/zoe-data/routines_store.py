@@ -1487,6 +1487,10 @@ def _forget_caches(member: str) -> None:
     tier = sys.modules.get("routines_tier")
     if tier is not None:
         tier.forget_member(member)
+    if not enabled():
+        # Flag off: no dialogue or card can exist (a flag change needs a restart, which empties both), so main's erasers make
+        # no further call (landing review of f15fc096).
+        return
     for name in ("routines_dialogue", "routines_card"):     # the managing dialogue (the words said until "yes"); the panel card
         mod = sys.modules.get(name)
         if mod is not None:
