@@ -3199,9 +3199,9 @@ def test_a_raising_reset_failed_or_compaction_does_not_end_the_brain_retries(tmp
 import ast as _ast
 
 _NW_SRC = (REPO / "scripts" / "night" / "night_window.py").read_text()
-_OWNED = {"restore", "restore_all", "restore_unit", "settle_after_error", "restore_brain", "bring_back", "stop_speech", "compact_before_brain", "book_woken", "mark_marker",
+_OWNED = {"restore", "restore_all", "restore_unit", "settle_after_error", "start_speech", "restore_brain", "bring_back", "stop_speech", "compact_before_brain", "book_woken", "mark_marker",
           "unit_healthy", "event_note"}
-_BOUNDARY = {"alarm", "cold_start_guard", "poll_health", "stop_transient", "write_marker", "remove_file", "log_frag", "sudo_ok", "wait_pid_gone", "compact_memory", "contiguous_ok"}
+_BOUNDARY = {"alarm", "cold_start_guard", "poll_health", "stop_transient", "write_marker", "remove_file", "record_restore", "log_frag", "sudo_ok", "wait_pid_gone", "compact_memory", "contiguous_ok"}
 _SINKS = {"attempt", "event", "safe_log"}
 _FORBIDDEN_NAMES = {"open", "urlopen"}
 _FORBIDDEN_ATTRS = {"write_text", "read_text", "write_bytes", "unlink", "mkdir", "touch", "rename", "replace", "open", "rmtree", "urlopen", "run", "check_output", "Popen", "system"}
@@ -3264,7 +3264,53 @@ def _scan(src=_NW_SRC):
                 bad.append(f"{name}: direct self.host.{ch[2]}() at line {node.lineno}")
             if ch[:1] == ["self"] and len(ch) == 2 and ch[1] in _BOUNDARY:
                 bad.append(f"{name}: direct call of the boundary method self.{ch[1]}() at line {node.lineno} (hand it to self.attempt)")
+    bad += _speech_violations(methods, reach)
     return reach, bad
+
+
+def _bring_back_args(fn):
+    """The argument nodes passed to ``self.bring_back`` in ``fn``, called directly or handed to ``self.attempt(label, self.bring_back, ARG, ...)``."""
+    out = []
+    for node in _ast.walk(fn):
+        if not isinstance(node, _ast.Call):
+            continue
+        if _chain(node.func) == ["self", "bring_back"] and node.args:
+            out.append(node.args[0])
+        for i, a in enumerate(node.args):
+            if isinstance(a, _ast.Attribute) and _chain(a) == ["self", "bring_back"] and i + 1 < len(node.args):
+                out.append(node.args[i + 1])
+    return out
+
+
+def _speech_violations(methods, reach):
+    """Speech starts in ONE place. ``start_speech`` asks the brain's health itself and is the only caller of ``bring_back`` that can receive the speech unit: every other caller passes
+    the literal BRAIN, or a variable ONLY in a function that dispatches the speech unit to ``start_speech`` first. No list literal anywhere starts / restarts kokoro-tts."""
+    bad = []
+    ss = methods["start_speech"]
+    if not any(_chain(n.func) == ["self", "unit_healthy"] and n.args and isinstance(n.args[0], _ast.Name) and n.args[0].id == "BRAIN" for n in _ast.walk(ss) if isinstance(n, _ast.Call)):
+        bad.append("start_speech does not ask unit_healthy(BRAIN) itself")
+    if not any(isinstance(a, _ast.Name) and a.id == "KOKORO" for a in _bring_back_args(ss)):
+        bad.append("start_speech does not bring_back(KOKORO)")
+    for name in sorted(reach - {"start_speech", "bring_back"}):
+        fn = methods[name]
+        for a in _bring_back_args(fn):
+            if isinstance(a, _ast.Name) and a.id == "KOKORO":
+                bad.append(f"{name}: bring_back(KOKORO) outside start_speech")
+            elif isinstance(a, _ast.Name) and a.id != "BRAIN":                      # a variable that can BE the speech unit: needs the dispatch in the same function
+                refs = _self_refs(fn)
+                guarded = any(isinstance(n, _ast.Compare) and any(isinstance(x, _ast.Name) and x.id == "KOKORO" for x in _ast.walk(n)) for n in _ast.walk(fn))
+                if "start_speech" not in refs or not guarded:
+                    bad.append(f"{name}: bring_back({a.id}) can receive the speech unit but the function does not dispatch KOKORO to start_speech first")
+            elif not isinstance(a, _ast.Name):
+                bad.append(f"{name}: bring_back called with an unreadable argument at line {a.lineno}")
+        for node in _ast.walk(fn):
+            if isinstance(node, _ast.List) and any(isinstance(e, _ast.Constant) and e.value in ("start", "restart") for e in node.elts) \
+                    and any((isinstance(e, _ast.Name) and e.id == "KOKORO") or (isinstance(e, _ast.Constant) and e.value == "kokoro-tts.service") for e in node.elts):
+                bad.append(f"{name}: a direct start/restart of the speech unit at line {node.lineno}")
+    for name in ("restore_unit", "settle_after_error"):
+        if "start_speech" not in _self_refs(methods[name]):
+            bad.append(f"{name}: does not dispatch the speech unit to start_speech")
+    return bad
 
 
 def test_the_restore_path_makes_every_external_call_through_the_one_wrapper():
@@ -3288,8 +3334,24 @@ def test_the_scan_catches_a_direct_call_a_try_and_an_unclassified_helper_negativ
         assert old in src, old
         mutated = src.replace(old, new, 1)
         if needle == "unchanged":      # an unclassified helper referenced from an owned function
-            mutated = mutated.replace("        self.rec[\"restore\"][unit] = info\n        if info[\"ok\"]:\n            self.mark_marker()", "        self.rec[\"restore\"][unit] = info\n        self.sneaky_helper()\n        if info[\"ok\"]:\n            self.mark_marker()", 1)
+            mutated = mutated.replace("        self.attempt(f\"the {unit} report entry\", self.record_restore, unit, info)\n        if info[\"ok\"]:\n            self.mark_marker()", "        self.attempt(f\"the {unit} report entry\", self.record_restore, unit, info)\n        self.sneaky_helper()\n        if info[\"ok\"]:\n            self.mark_marker()", 1)
             needle = "unclassified method self.sneaky_helper"
+        _, bad = _scan(mutated)
+        assert any(needle in b for b in bad), (needle, bad)
+    for old, new, needle in [
+        ('            elif unit == KOKORO:\n                self.attempt("the speech start", self.start_speech, failed)       # the brain gate lives in start_speech: never bring_back(KOKORO) from here\n', "", "does not dispatch KOKORO to start_speech first"),
+        ('        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n        return True', '        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n        return True', None),
+        ('        if not self.unit_healthy(BRAIN):\n            self.event(f"RESTORE: {KOKORO} NOT started', '        if False:\n            self.event(f"RESTORE: {KOKORO} NOT started', "does not ask unit_healthy(BRAIN) itself"),
+        ('        if unit == KOKORO:\n            self.start_speech(failed)\n            return\n', '        if unit == KOKORO:\n            self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n            return\n', "bring_back(KOKORO) outside start_speech"),
+        ('    def remove_file(self, path: Path) -> None:', '    def sneaky_speech(self) -> None:\n        self.host_start = ["systemctl", "--user", "start", KOKORO]\n\n    def remove_file(self, path: Path) -> None:', None),
+    ]:
+        assert old in src, old
+        mutated = src.replace(old, new, 1)
+        if needle is None and "sneaky_speech" in new:
+            mutated = mutated.replace("        self.attempt(f\"the {unit} report entry\", self.record_restore, unit, info)\n        if info[\"ok\"]:\n            self.mark_marker()", "        self.attempt(f\"the {unit} report entry\", self.record_restore, unit, info)\n        x = [\"systemctl\", \"--user\", \"restart\", KOKORO]\n        if info[\"ok\"]:\n            self.mark_marker()", 1)
+            needle = "a direct start/restart of the speech unit"
+        if needle is None:
+            continue                                                           # (a duplicate call inside start_speech itself is allowed: it IS the one place)
         _, bad = _scan(mutated)
         assert any(needle in b for b in bad), (needle, bad)
     helper = src.replace("    def event_note(self) -> str:", "    def event_note(self) -> str:\n        open('/tmp/x').read()", 1)
@@ -3369,3 +3431,48 @@ def test_the_restore_wakes_brain_speech_router_zoe_data_in_that_literal_order_fr
     w, host, cfg = make(tmp_path)
     assert w.run() == nw.EXIT_OK
     assert recorded_wake_order(host) == ["llama-server", "kokoro-tts", "functiongemma-router", "zoe-data"]
+
+
+# ── speech starts in ONE place, which asks the brain itself (2026-12-01) ──
+# Control run while writing: settle_after_error routed straight to bring_back for the speech unit -> the dead-brain test fails (and the scan does).
+
+def test_a_speech_step_that_raises_beside_a_dead_brain_never_starts_speech_in_the_error_settlement(tmp_path):
+    w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
+    real, hit = w.start_speech, []
+
+    def flaky(failed):
+        if not hit:
+            hit.append(1)
+            raise RuntimeError("injected: the speech step blew up before it decided anything")     # past every attempt: only settle_after_error can answer
+        return real(failed)
+    w.start_speech = flaky
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert hit, "the injected raise was actually hit"
+    assert any("the kokoro-tts.service step raised RuntimeError" in e for e in w.attempt_errors)
+    assert not any("--user start kokoro-tts" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):]), "speech never started beside a dead brain"
+    assert w.restore_status.startswith("NOT HEALTHY") and nw.KOKORO in w.restore_status and _started(host, nw.ZOE_DATA)
+
+
+def test_a_failing_report_entry_for_the_speech_skip_is_absorbed_and_speech_stays_down(tmp_path):
+    w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
+    real, hits = w.record_restore, []
+    w.record_restore = lambda unit, info: (hits.append(unit), (_ for _ in ()).throw(OSError("injected: the report entry cannot be written")))[1] if unit == nw.KOKORO else real(unit, info)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert nw.KOKORO in hits, "the injected raise was actually hit"
+    assert not any("--user start kokoro-tts" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):])
+    assert w.restore_status.startswith("NOT HEALTHY") and nw.KOKORO in w.restore_status
+
+
+def test_a_speech_step_that_raises_with_a_healthy_brain_and_speech_down_is_started_by_start_speech(tmp_path):
+    w, host, cfg = make(tmp_path)
+    real, hit = w.start_speech, []
+
+    def flaky(failed):
+        if not hit:
+            hit.append(1)
+            raise RuntimeError("injected: the speech step blew up before it started anything")
+        return real(failed)
+    w.start_speech = flaky
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert hit and _started(host, nw.KOKORO) and w.rec["restore"][nw.KOKORO]["ok"]
+    assert w.restore_ok is True and any("the speech start" in e or "the kokoro-tts.service step raised" in e for e in w.attempt_errors)
