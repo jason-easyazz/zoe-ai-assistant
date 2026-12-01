@@ -64,9 +64,6 @@ _REFUSED = "Sign in, or use the wall panel, to control the house"
 # Home Assistant entity ids are ``domain.object_id`` (lower-case, digits, underscore). Anything else is refused before it can
 # reach the loopback-only bridge as a path (``/entities/{id}``).
 _ENTITY_ID_RE = re.compile(r"^[a-z0-9_]+\.[a-z0-9_]+$")
-#: climate settings this route checks against the unit before sending (the same names as ``smart_home_service.CLIMATE_SETTING_FIELDS``,
-#: pinned equal by ``tests/test_home_climate.py``; spelled here so the route does not import the resolver to read five names)
-_CLIMATE_SETTING_SERVICES = frozenset({"set_temperature", "set_hvac_mode", "set_fan_mode", "set_swing_mode", "set_preset_mode"})
 
 
 async def _require_caller(request: Request, user: dict = Depends(get_current_user)) -> dict:
@@ -96,32 +93,6 @@ async def _bridge_post(path: str, body: dict) -> dict:
     r = await home_control.send(_HA_BRIDGE, path, body, timeout=_TIMEOUT, via="panel_route")
     r.raise_for_status()
     return r.json()
-
-
-async def _checked_climate_params(entity_id: str, service: str, params: dict) -> dict:
-    """A climate setting from the panel, checked against the unit's OWN range, step and mode lists BEFORE anything is sent
-    (``smart_home_service.checked_climate_setting``, the one check). The unit is read fresh; a unit that cannot be read, or is
-    offline, or a value it does not take, is refused with the reason and nothing is sent. Returns the params to send (the
-    temperature snapped to the unit's step)."""
-    import smart_home_service
-
-    if not _ENTITY_ID_RE.match(entity_id):
-        raise HTTPException(status_code=400, detail="Invalid entity_id")
-    field = smart_home_service.CLIMATE_SETTING_FIELDS[service]
-    try:
-        row = await _bridge_get(f"/entities/{entity_id}")
-    except httpx.ConnectError:
-        raise HTTPException(status_code=503, detail="HA bridge offline")
-    except Exception as exc:
-        log_upstream_failure(logger, f"ha/control climate read error entity={_ent(entity_id)}", exc)
-        raise HTTPException(status_code=502, detail="Couldn't check what that unit takes, so nothing was sent")
-    unit = smart_home_service._device_from_climate(row if isinstance(row, dict) else {})
-    if not unit["available"]:
-        raise HTTPException(status_code=409, detail="That unit is offline, so nothing was sent")
-    value, why_not = smart_home_service.checked_climate_setting(unit, service, (params or {}).get(field))
-    if why_not:
-        raise HTTPException(status_code=422, detail=why_not)
-    return {**(params or {}), field: value}
 
 
 # ── routes ────────────────────────────────────────────────────────────────────
@@ -201,8 +172,6 @@ async def ha_control(payload: HAControlPayload, caller: dict = Depends(_require_
     # Known and left as is: on main the bridge has no mapping for lock, unlock, open, close or arm / disarm, so today those
     # reach Home Assistant for NOBODY (400 from the bridge, a 502 here). This decides who MAY ask; the mapping comes in a later
     # PR.
-    if entity_id.partition(".")[0] == "climate" and service in _CLIMATE_SETTING_SERVICES:
-        params = await _checked_climate_params(entity_id, service, params)
     home_opening.note_turn(caller, request)
     try:
         body = {"entity_id": entity_id, "action": service, "data": params}

@@ -18,9 +18,8 @@ import action_doors
 import home_devices
 import home_opening
 import smart_home_service
-from fastapi import HTTPException
 
-from routers import ha_control, panel_config
+from routers import panel_config
 from skybridge_service import SkybridgeIntent, classify_skybridge_intent
 
 pytestmark = pytest.mark.ci_safe
@@ -342,59 +341,3 @@ def test_a_climate_command_is_a_heating_verb_never_quiet_never_secure(monkeypatc
     assert (verb, target) == (f"heating.{act}.adults", "climate.demo_a")
     assert not action_doors.home_quiet(verb, target) and not action_doors.home_secure(verb)
     assert not action_doors.restricted_may(verb, None, target), "the restricted level has nothing to do with heating"
-
-
-# ── the panel's control route checks the unit before it sends ───────────────────
-
-def _route_unit(monkeypatch, row):
-    async def bridge_get(path):
-        assert path == "/entities/climate.demo_a"
-        if isinstance(row, Exception):
-            raise row
-        return row
-
-    monkeypatch.setattr(ha_control, "_bridge_get", bridge_get)
-
-
-def _checked(service, params):
-    return asyncio.run(ha_control._checked_climate_params("climate.demo_a", service, params))
-
-
-def test_the_route_checks_the_same_five_settings_the_resolver_knows():
-    assert ha_control._CLIMATE_SETTING_SERVICES == frozenset(smart_home_service.CLIMATE_SETTING_FIELDS)
-
-
-@pytest.mark.parametrize("params", [{"temperature": 17.5}, {"temperature": 31}, {"temperature": "warm"}, {}, None])
-def test_the_route_refuses_a_temperature_the_unit_does_not_take(monkeypatch, params):
-    _route_unit(monkeypatch, {**_climate_entity(), "attributes": {**_climate_entity()["attributes"], "hvac_modes": ["off", "cool"]}})
-    with pytest.raises(HTTPException) as refused:
-        _checked("set_temperature", params)
-    assert refused.value.status_code == 422
-
-
-def test_the_route_lets_a_temperature_in_range_through_snapped_to_the_step(monkeypatch):
-    """The control for the refusals above: the same unit, a value it takes."""
-    _route_unit(monkeypatch, _climate_entity())
-    assert _checked("set_temperature", {"temperature": 22.3}) == {"temperature": 22.5}
-    assert _checked("set_temperature", {"temperature": 18}) == {"temperature": 18.0}
-
-
-def test_the_route_refuses_a_mode_the_unit_does_not_list_and_passes_one_it_does(monkeypatch):
-    row = _climate_entity()
-    row["attributes"]["hvac_modes"] = ["off", "cool"]
-    _route_unit(monkeypatch, row)
-    with pytest.raises(HTTPException) as refused:
-        _checked("set_hvac_mode", {"hvac_mode": "heat"})
-    assert refused.value.status_code == 422
-    assert _checked("set_hvac_mode", {"hvac_mode": "cool"}) == {"hvac_mode": "cool"}
-
-
-def test_the_route_sends_nothing_to_a_unit_it_cannot_read_or_that_is_offline(monkeypatch):
-    _route_unit(monkeypatch, RuntimeError("bridge"))
-    with pytest.raises(HTTPException) as unread:
-        _checked("set_temperature", {"temperature": 22})
-    assert unread.value.status_code == 502
-    _route_unit(monkeypatch, _climate_entity("unavailable"))
-    with pytest.raises(HTTPException) as offline:
-        _checked("set_temperature", {"temperature": 22})
-    assert offline.value.status_code == 409
