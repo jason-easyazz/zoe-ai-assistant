@@ -46,6 +46,7 @@ NOT_RECOGNISED = "I need to know it's you first. Say it again so I know your voi
 NEEDS_ADULT = "That one needs a grown-up, so I've left it as it is."
 CANCELLED = "OK, I've left it."
 NOT_FOUND = "I can't find that routine."
+NOT_FOUND_LINE = "I couldn't find that one."
 
 _LEAD = r"^\W*(?:(?:ok|okay|right|so|and|um|uh|oh|zoe|hey|please)[\s,]+)*"
 _TAIL = r"(?:[\s,]+(?:zoe|please|thanks|thank you|then|now))*\W*$"
@@ -522,11 +523,12 @@ def _matches(obj: str, lines: list) -> list:
     if _clean(obj).lower() in _GENERIC_MED or o in _GENERIC_MED:
         # Only ever a medicine line: "she's taken it" never ticks some other line the speaker did not name. No medicine line is
         # tickable for someone else (as on main, while the owner's medicine question is open), so for a carer this is [].
-        return [x for x in lines if x["kind"] == "medicine"]
+        return [x for x in lines if x["kind"] == "medicine" and x.get("seen", True)]
     exact = [x for x in lines if o and x["text"].lower() in (o, _clean(obj).lower())]
     if exact:
         return exact                                      # the line's own words win over a longer line that contains them
-    return [x for x in lines if o and (o in x["text"].lower() or x["text"].lower() in o)]
+    # a part of the words finds only a line the speaker may SEE: a routine private to someone else is never probed by a fragment
+    return [x for x in lines if x.get("seen", True) and o and (o in x["text"].lower() or x["text"].lower() in o)]
 
 
 def carer_pending(session_id: str, actor: str) -> bool:
@@ -592,16 +594,20 @@ async def _carer_tick(actor: str, subject: str, obj: str, *, verified: bool, ses
         return None
     if not verified:
         return NOT_RECOGNISED
+    hidden = any(not x.get("seen", True) for x in found)
     if len(found) > 1:
+        if hidden:
+            return NOT_FOUND_LINE                         # never a list holding words the speaker may not see
         if session_id:
             _TALKS[session_id] = Talk(actor, "carer_which", _mono(), {"subject": subject, "ids": [x["id"] for x in found]})
         return "Which one: " + _listed([x["text"] for x in found]).replace(" and ", " or ") + "?"
-    return await _carer_tick_line(actor, subject, found[0])
+    return await _carer_tick_line(actor, subject, found[0], quiet=hidden)
 
 
-async def _carer_tick_line(actor: str, subject: str, line: dict) -> str:
+async def _carer_tick_line(actor: str, subject: str, line: dict, *, quiet: bool = False) -> str:
+    """``quiet``: the speaker may not see the routine, so the reply holds none of its words (only "Done.")."""
     try:
         await rs.act_for(actor, line["id"], "done", verified=True)
     except (rs.StoreError, rs.kernel_door.Refused) as exc:
         return _refusal(exc)
-    return f"Ticked {line['text']} for {await _display(subject)}."
+    return "Done." if quiet else f"Ticked {line['text']} for {await _display(subject)}."
