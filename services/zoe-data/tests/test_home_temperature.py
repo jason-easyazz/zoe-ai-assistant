@@ -816,3 +816,28 @@ def test_one_unit_and_a_named_room_is_checked_against_the_room_table(monkeypatch
     assert bool(h.sent) is sent and h.room_reads == 1, (named, h.sent)
     if spoken:
         assert out["spoken_summary"] == spoken
+
+
+@pytest.mark.parametrize("who, actor, speaker, asked_as", [
+    ("named_guest", "guest", None, "panel"),     # (a) a named guest recognised this turn: the panel, the guest level
+    ("child", KID, KID, KID),                    # (b) a recognised child, verified this turn: the child, household level
+    ("member_below_adult", VISITOR, VISITOR, VISITOR),     # (c) another member below adult (no adult role): their own level
+])
+def test_during_a_fresh_adult_pin_a_speaker_identified_as_someone_else_keeps_their_own_level(panel, monkeypatch, who, actor,
+                                                                                               speaker, asked_as):
+    """An ADULT's fresh PIN sign-in on the panel (no voice session open), and this turn's voice POSITIVELY identified as
+    someone else: the voice path makes THEM the doors' actor (a named guest stays the panel) and notes who spoke. They are
+    refused the adults-only heater and anything that opens the house, allowed a light for everyone, and the kernel's record
+    names them, never the PIN adult. Only a voice identified as nobody follows the PIN
+    (``test_a_pin_session_touch_is_the_adult_and_an_unverified_voice_never_opens``)."""
+    import voice_session
+
+    monkeypatch.setattr(voice_session, "active_member", lambda p: None)          # a PIN sign-in, not a voice session
+    for target in ((LOCK, "unlock"), (GARAGE, "open_cover")):
+        assert _turn(actor, user=PANEL_USER, request=VOICE, speaker=speaker, send=target) == "refused:adults_only_check"
+    assert _turn(actor, user=PANEL_USER, request=VOICE, speaker=speaker, said="set the den air con to 21") == REFUSED
+    assert panel["persons"][-1] == ("heating.set.adults", asked_as)
+    assert _turn(actor, user=PANEL_USER, request=VOICE, speaker=speaker, send=(HALL, "turn_on")) == "sent"
+    assert panel["persons"][-1] == ("light.on.everyone", asked_as)
+    assert panel["wire"].posts == [{"entity_id": HALL, "action": "turn_on"}]
+    assert ADULT not in {p for _, p in panel["persons"]}

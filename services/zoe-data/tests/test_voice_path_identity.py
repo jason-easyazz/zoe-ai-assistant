@@ -517,3 +517,59 @@ async def test_enrolment_and_adaptation_are_refused_over_the_relay(monkeypatch):
         with pytest.raises(HTTPException) as exc:
             await call
         assert exc.value.status_code == 403 and "relay" in exc.value.detail
+
+
+# ── 5. who the home doors ask as, while an adult's PIN sign-in on the panel is fresh ──────────────────────────────────────────
+@pytest.mark.parametrize("speaker, want_actor, want_verified", [
+    ("child", "kip", "kip"),          # (b) a recognised child, verified this turn: the child, never the PIN adult
+    ("member", "remy", "remy"),       # (c) another member below adult, verified this turn: that member
+    ("guest", "guest", None),         # (a) a named guest recognised this turn: the panel (the guest level)
+    ("nobody", "alice", None),        # a voice identified as NOBODY: follows the PIN sign-in (owner decision 2026-11-30)
+])
+async def test_a_voice_identified_this_turn_is_the_doors_actor_even_with_a_fresh_pin(monkeypatch, speaker, want_actor,
+                                                                                      want_verified):
+    """With ``ZOE_VOICE_SESSION`` on, a verified voice of B on a panel A signed into with a PIN gets no data scope
+    (``voice_session.observe_turn``), and the voice path used to leave the doors' actor as the bare panel then. Now a voice
+    VERIFIED this turn is the actor (``rebind_actor(_verified_speaker or _scope_identity_user)``) and the speaker note
+    (``home_opening.note_speaker``) says who spoke; a named guest stays the panel and only an unidentified voice follows the
+    PIN. Control run: ``pin_wins`` (rebinding to ``_scope_identity_user`` only, as before) makes the child and the member the
+    bare panel: ``assert 'guest' == 'kip'``."""
+    import home_opening
+    import kernel_door
+    import named_guests
+
+    monkeypatch.setenv("ZOE_VOICE_SESSION", "1")
+    store = _KeyedStore()
+    seen = _wire(monkeypatch, store)
+    store.sessions[PANEL_A] = {"user_id": "alice", "last_seen_at": _ts(30)}           # Alice's fresh PIN sign-in
+    acted: list = []
+
+    async def record(text, user_id, *, context=None, db=None, **_kw):
+        acted.append(((kernel_door.acting() or ("-",))[0], home_opening._SPEAKER.get()))
+        return {"handled": True, "spoken_summary": "Done.", "intent": {"domain": "smart_home", "action": "turn_on"},
+                "skybridge_context": {"domain": "smart_home"}, "cards": []}
+
+    monkeypatch.setitem(sys.modules, "skybridge_service", types.SimpleNamespace(resolve_skybridge_request=record))
+    member = {"child": "kip", "member": "remy"}.get(speaker)
+
+    async def accepted(payload, caller):
+        return member
+
+    monkeypatch.setattr(voice_tts, "_accepted_voice_claim", accepted)
+    guest = named_guests.Guest(person_id="p-quinn", name="Quinn", owner_user_id="alice") if speaker == "guest" else None
+
+    async def accept(payload, caller, *, member_identified):
+        return guest
+
+    monkeypatch.setattr(named_guests, "accept", accept)
+    kernel_door.note_actor("guest")                                   # the device turn enters as the shared panel
+    payload = {"panel_id": PANEL_A, "text": "turn on the heating"}
+    if member:
+        payload.update(_claim(member))
+    await voice_tts.voice_command({"text": "turn on the heating", **payload}, caller=_device(PANEL_A), stream=False, db=object())
+    if seen["spawned"]:
+        await asyncio.gather(*seen["spawned"], return_exceptions=True)
+    assert acted, "the turn never reached the resolver"
+    actor, verified = acted[-1]
+    assert actor == want_actor, (speaker, acted)
+    assert verified == (("verified", want_verified) if want_verified else None), (speaker, acted)
