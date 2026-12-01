@@ -31,6 +31,10 @@ _EPOCH = re.compile(r"(?<![\w.])1\d{9}(?:\.\d+)?(?![\w.])")
 #: stamps of WHICH BUILD of a derived classifier judged the row (a version, a digest of its word lists): they follow what the
 #: process has loaded, not what a writer did. The judgement itself (``sensitivity``, ``gate_t``) stays in the record.
 _VERSIONS = ("sensitivity_v", "sensitivity_h", "gate_v", "gate_h")
+#: a measured DURATION, not a store statement: the physical erase reports how long its scrub took (``memory_service``
+#: ``report["seconds"] = round(time.monotonic() - t0, 3)``), which reads 0.0 or 0.001 depending on how busy the machine is. It was
+#: recorded raw and failed the same-as-main pins intermittently on loaded CI shards (``member_forget_row``). Masked, as times are.
+_DURATIONS = ("seconds",)
 _OPS = {"$eq": lambda a, b: a == b, "$ne": lambda a, b: a != b, "$in": lambda a, b: a in b, "$nin": lambda a, b: a not in b,
         "$gt": lambda a, b: a is not None and a > b, "$gte": lambda a, b: a is not None and a >= b,
         "$lt": lambda a, b: a is not None and a < b, "$lte": lambda a, b: a is not None and a <= b}
@@ -155,7 +159,8 @@ def _mask(value):
     if isinstance(value, int):
         return "<t>" if value > 10 ** 9 else value
     if isinstance(value, dict):
-        return {str(k): ("<v>" if k in _VERSIONS else _mask(v)) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+        return {str(k): ("<v>" if k in _VERSIONS else "<s>" if k in _DURATIONS and isinstance(v, (int, float)) else _mask(v))
+                for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
     if isinstance(value, (list, tuple, set, frozenset)):
         return [_mask(v) for v in value]
     return _mask(str(value))
