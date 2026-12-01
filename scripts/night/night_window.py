@@ -100,6 +100,14 @@ def _json(text: str) -> dict:
 
 
 @dataclasses.dataclass(frozen=True)
+class Res:
+    """The result of ONE external call made through ``NightWindow.attempt``: it never raises, a failure is a value (``ok`` False, ``error`` says what)."""
+    ok: bool
+    value: Any = None
+    error: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
 class UnitSpec:
     """How to know a unit is REALLY back: its /health answer, never ``systemctl is-active`` (it lies while a model is still loading)."""
     unit: str
@@ -1336,6 +1344,9 @@ class NightWindow(bk.Window):
 
     def __init__(self, cfg: NightCfg, host: bk.Host, log: "Callable[[str], None]", *, dry: bool = False, run_id: str = "", mode: str = "night"):
         super().__init__(cfg, host, log, dry=dry, run_id=run_id)
+        self.event_failures = 0
+        self.attempt_errors: "list[str]" = []
+        self.log = self.safe_log(self.log)             # a log write that fails never raises into a step (the restore's verdicts above all)
         self.test_lane_fd: "Optional[int]" = None
         self.cfg: NightCfg = cfg
         self.mode = mode
@@ -1368,11 +1379,36 @@ class NightWindow(bk.Window):
         self.night_lost = ""                           # non-empty = the 12B never loaded on this night (after the one retry): the morning ALARM says why
 
     # ── bookkeeping ──
+    def safe_log(self, fn: "Callable[..., None]") -> "Callable[..., None]":
+        """``fn`` that never raises: a failed write falls back to one stderr line and is counted in ``event_failures`` (the restore's status says so)."""
+        def wrapped(msg, *a, **k):
+            try:
+                return fn(msg, *a, **k)
+            except Exception as exc:  # noqa: BLE001
+                self.event_failures = getattr(self, "event_failures", 0) + 1
+                try:
+                    print(f"night_window: could not write a log line ({type(exc).__name__}): {str(msg)[:200]}", file=sys.stderr, flush=True)
+                except Exception:  # noqa: BLE001
+                    pass
+        return wrapped
+
     def event(self, msg: str) -> None:
-        self.log(msg)
-        ev = self.rec["events"]
-        if len(ev) < 400:
-            ev.append({"t_min": round(self.elapsed_min(), 1), "msg": msg[:400]})
+        """Log + remember one event. NEVER raises: an event is bookkeeping and must not decide any unit's fate (a log write that fails used to bubble into a restore step and mark a healthy
+        brain failed). A failed write falls back to a plain stderr line and is counted in ``event_failures`` so the restore's status can say so."""
+        try:
+            self.log(msg)
+        except Exception as exc:  # noqa: BLE001
+            self.event_failures = getattr(self, "event_failures", 0) + 1
+            try:
+                print(f"night_window: could not write an event ({type(exc).__name__}): {msg[:200]}", file=sys.stderr, flush=True)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            ev = self.rec["events"]
+            if len(ev) < 400:
+                ev.append({"t_min": round(self.elapsed_min(), 1), "msg": msg[:400]})
+        except Exception:  # noqa: BLE001
+            self.event_failures = getattr(self, "event_failures", 0) + 1
 
     def time_left_s(self) -> float:
         return max(0.0, (self.cap_min - self.cfg.reserve_min - self.elapsed_min()) * 60.0)
@@ -2772,19 +2808,27 @@ class NightWindow(bk.Window):
                 self.event(f"RESTORE: {unit} out of time ({spec.budget_s:.0f}s budget) after {attempt - 1} try(s): the units behind it must still be woken")
                 break
             info["attempts"] = attempt
+
+            def step(what: str, fn: "Callable[..., Any]", *args: Any, **kwargs: Any) -> Any:
+                """One command of this try, through the one wrapper: a RAISED command is a failed command (recorded in ``info["errors"]``), never an exit from the retry loop."""
+                r = self.attempt(f"{unit} {what} (try {attempt})", fn, *args, **kwargs)
+                if not r.ok:
+                    info.setdefault("errors", []).append(f"try {attempt} {what}: {r.error}")
+                return r.value if r.ok else None
+
             if attempt >= 2:
                 self.event(f"RESTORE: {unit} not healthy after {spec.wait_s:.0f}s - retrying with a restart (try {attempt}/{spec.attempts})")
                 if pause:
-                    self.host.sleep(pause)
-                self.host.run(["systemctl", "--user", "reset-failed", unit], timeout=30)     # a start-limit-hit would refuse the next start outright
+                    step("backoff", self.host.sleep, pause)
+                step("reset-failed", self.host.run, ["systemctl", "--user", "reset-failed", unit], timeout=30)     # a start-limit-hit would refuse the next start outright
             if unit == BRAIN:
                 if attempt >= 2:
-                    self.compact_before_brain()
-                self.cold_start_guard()
+                    step("compaction", self.compact_before_brain)
+                step("cold-start guard", self.cold_start_guard)
             elif spec.compact:
-                self.compact_memory(f"before {unit} try {attempt}")
-            self.host.run(["systemctl", "--user", verb, unit], timeout=spec.wait_s + 60)
-            if self.poll_health(spec.url, spec.ok, spec.wait_s, unit=unit, guard=False):
+                step("compaction", self.compact_memory, f"before {unit} try {attempt}")
+            step(verb, self.host.run, ["systemctl", "--user", verb, unit], timeout=spec.wait_s + 60)
+            if step("health poll", self.poll_health, spec.url, spec.ok, spec.wait_s, unit=unit, guard=False):
                 info["ok"] = True
                 info["down_s"] = round(self.host.mono() - self.t_down[unit], 0) if unit in self.t_down else None
                 self.up_s[unit] = self.host.now()
@@ -2840,54 +2884,190 @@ class NightWindow(bk.Window):
         except OSError as exc:
             self.log(f"could not write the ALARM file: {exc}")
 
-    def restore(self) -> bool:
-        """Put everything back. Idempotent; wakes ONLY what this window stopped, and only the units that were active before; never raises. Order: brain, Kokoro, router, zoe-data."""
+    # ── the restore: EVERY external call goes through ``attempt`` (one wrapper that never raises); no try/except below decides which unit runs next ──
+    # tests/unit/test_night_window.py::test_the_restore_path_makes_every_external_call_through_the_one_wrapper scans this block.
+    def attempt(self, what: str, fn: "Callable[..., Any]", *args: Any, **kwargs: Any) -> Res:
+        """Call ``fn`` and return a ``Res``; an exception is recorded (event + ``attempt_errors``) and becomes ``Res(ok=False)``. THE wrapper: nothing else in the restore path catches."""
+        try:
+            return Res(True, fn(*args, **kwargs))
+        except Exception as exc:  # noqa: BLE001
+            err = f"{what} raised {type(exc).__name__}: {exc}"
+            self.attempt_errors.append(err)
+            self.event(f"RESTORE: {err}; going on")
+            return Res(False, None, err)
+
+    def unit_healthy(self, unit: str, wait_s: float = 20.0) -> bool:
+        """THE health question, for every unit: True only on a real, answering /health. A probe that raises, or cannot be read, is False - and False always leads to the unit's full
+        ``bring_back`` (the brain: ``restore_brain``) with its retries."""
+        r = self.attempt(f"the {unit} health probe", self.poll_health, HEALTH[unit].url, HEALTH[unit].ok, wait_s, guard=False)
+        return bool(r.ok and r.value)
+
+    def stop_speech(self) -> bool:
+        """The restore's EXPLICIT speech stop (before the compaction and the brain's start): checked, one retry; a raised command is a failed try. True = stopped."""
+        for n in (1, 2):
+            r = self.attempt(f"stopping {KOKORO} (try {n}/2)", self.host.run, ["systemctl", "--user", "stop", KOKORO], timeout=90)
+            if r.ok and r.value.rc == 0:
+                return True
+            if r.ok:
+                self.event(f"RESTORE: stopping {KOKORO} failed (try {n}/2)")
+        return False
+
+    def compact_before_brain(self) -> None:
+        """Before the 4B starts again: the 12B that just died may have left RAM fragmented, and a brain that fails on NvMap error 12 is the worst morning. Every step is an ``attempt``."""
+        self.attempt("the fragmentation log", self.log_frag, "before restarting the brain")
+        if self.attempt("the sudo check", self.sudo_ok).value is True:
+            self.attempt("the wait for the 12B to exit", self.wait_pid_gone, NIGHT_UNITS["llm"])
+            self.attempt("the compaction", self.compact_memory, "before restarting the brain")
+        else:
+            r = self.attempt("the contiguity check", self.contiguous_ok)
+            if not (r.ok and r.value):
+                self.event(f"RESTORE ALARM: RAM is fragmented and passwordless sudo is not available: {BRAIN} is likely to fail with cudaMalloc out of memory / NvMap error 12. "
+                           f"Run: {bk.operator_compact_command(self.cfg.drop_caches)} and then: systemctl --user start {BRAIN}")
+
+    def restore_brain(self, failed: "list[str]") -> "dict[str, Any]":
+        """Stop speech (checked), compact, then start the brain with its retries until /health answers. Used for the brain's own step AND whenever the brain is not healthy before
+        speech starts. A speech stop that FAILED is recorded and the brain is still tried (better than nothing); it is named in the report if the brain then fails."""
+        if BRAIN not in self.stopped and self.unit_healthy(BRAIN):
+            info = {"ok": True, "attempts": 0, "what": HEALTH[BRAIN].what, "note": "answered the re-probe: not restarted"}        # a brain that answers is NEVER restarted
+            self.book_woken(BRAIN, info, failed)
+            return info
+        if KOKORO in self.stopped and not self.stop_speech():
+            self.speech_stop_failed = True
+            self.attempt("the speech-stop report entry", self.record_restore, "speech_stop", {"ok": False, "attempts": 2, "what": f"stopping {KOKORO} before the brain's compaction FAILED twice: it may still be running"})
+            self.event(f"RESTORE: {KOKORO} could NOT be stopped - the brain is tried anyway")
+        self.attempt("compaction before the brain", self.compact_before_brain)
+        info = self.bring_back(BRAIN)
+        self.book_woken(BRAIN, info, failed)
+        return info
+
+    def mark_marker(self) -> None:
+        """The marker is BOOKKEEPING: a write that fails is noted (report + status) and never decides whether a service starts or flips a healthy unit to failed."""
+        r = self.attempt("the marker write", self.write_marker)
+        if not r.ok:
+            self.marker_note = f"the marker could not be updated ({r.error})"
+            self.rec["notes"].append(self.marker_note)
+
+    def event_note(self) -> str:
+        """``"; N event(s) could not be written (stderr has them)"`` when the restore lost any, else empty."""
+        n = getattr(self, "event_failures", 0)
+        return f"; {n} event(s) could not be written (stderr has them)" if n else ""
+
+    def book_woken(self, unit: str, info: "dict[str, Any]", failed: "list[str]") -> None:
+        """Record one unit's restore result. The VERDICT (the in-memory ``failed`` / ``stopped`` lists, from ``info["ok"]``) is settled FIRST; the report entry and the marker rewrite
+        come after it and can never change it."""
+        if info["ok"]:
+            if unit in self.stopped:
+                self.stopped.remove(unit)
+            if unit in failed:
+                failed.remove(unit)
+        elif unit not in failed:
+            failed.append(unit)
+        self.attempt(f"the {unit} report entry", self.record_restore, unit, info)
+        if info["ok"]:
+            self.mark_marker()
+
+    def start_speech(self, failed: "list[str]") -> bool:
+        """THE ONLY place speech is started (and the only caller of ``bring_back(KOKORO)``): it asks the brain's ACTUAL health itself, every time. A brain that is not healthy gets the brain's
+        FULL path (``restore_brain``: it re-probes first and never restarts a brain that answers, then compaction + retries) - one transient failed probe cannot skip speech, and a brain that really
+        is down is never beside speech. If the brain's full path already ran and failed in this restore, speech is refused at once (no second round). Refusals are recorded as skips."""
+        brain_ok = BRAIN not in failed and (self.unit_healthy(BRAIN) or bool(self.restore_brain(failed)["ok"]))
+        if not brain_ok:
+            self.event(f"RESTORE: {KOKORO} NOT started - {BRAIN} is not healthy (speech is only started once the brain answers)")
+            if KOKORO not in failed:
+                failed.append(KOKORO)
+            self.attempt("the speech skip report entry", self.record_restore, KOKORO, {"ok": False, "attempts": 0, "what": HEALTH[KOKORO].what, "skipped": "the brain is not healthy"
+                                                                                      + ("; its stop FAILED, it may still be running" if self.speech_stop_failed else "")})
+            return False
+        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)
+        return True
+
+    def restore_unit(self, unit: str, failed: "list[str]") -> None:
+        """One unit's restore step. Brain: not in the marker -> probe; ANY not-healthy answer (including a probe that raised) -> ``restore_brain`` with its full retries."""
+        if unit == BRAIN:
+            if BRAIN not in self.stopped and self.unit_healthy(BRAIN):
+                return                                 # marker drift: the brain is not listed but IS healthy
+            if BRAIN not in self.stopped:
+                self.event(f"RESTORE: {BRAIN} is not in the marker but does not answer: restoring it before speech")
+            self.restore_brain(failed)
+            return
+        if unit == KOKORO:
+            self.start_speech(failed)
+            return
+        self.book_woken(unit, self.bring_back(unit), failed)
+
+    def settle_after_error(self, unit: str, failed: "list[str]", err: str) -> None:
+        """A step that raised past every ``attempt`` (a bug, not a command). ``unit_healthy`` False only ENTERS the unit's full path (brain: ``restore_brain``; speech: ``start_speech``, which
+        holds the brain gate; the rest: ``bring_back``), which books its own verdict; a probe that says healthy books the unit as it stands."""
+        if self.unit_healthy(unit):
+            self.book_woken(unit, {"ok": True, "attempts": 0, "what": HEALTH[unit].what, "error": err}, failed)
+            return
+        if unit == BRAIN:
+            r = self.attempt("the brain's full restore", self.restore_brain, failed)
+        elif unit == KOKORO:
+            r = self.attempt("the speech start", self.start_speech, failed)       # the brain gate lives in start_speech: never bring_back(KOKORO) from here
+        else:
+            r = self.attempt(f"the {unit} full bring-back", self.bring_back, unit)
+            if r.ok:
+                self.book_woken(unit, r.value, failed)
+        if not r.ok:
+            self.book_woken(unit, {"ok": False, "attempts": 0, "what": HEALTH[unit].what, "error": r.error}, failed)
+
+    def handle_unit(self, unit: str, failed: "list[str]") -> None:
+        """EVERYTHING one unit needs, as ONE call the loop makes through ``attempt``: its step, then the error settlement if the step raised. Nothing inside can break the loop over units."""
+        r = self.attempt(f"the {unit} step", self.restore_unit, unit, failed)
+        if not r.ok:
+            self.settle_after_error(unit, failed, r.error)
+
+    def restore_all(self) -> bool:
         cfg = self.cfg
         self.floor_armed = False
-        try:
-            self.event("RESTORE: stopping the 12B / 4B@32k clone / shim, then waking: " + (" > ".join(u for u in RESTORE_ORDER if u in self.stopped) or "(nothing was stopped)"))
-            for key in ("llm", "clone4", "shim"):
-                self.stop_transient(key)
-            failed: "list[str]" = []
-            for unit in RESTORE_ORDER:
-                if unit not in self.stopped:
-                    continue
-                if unit == KOKORO and BRAIN in failed:
-                    # NEVER speech on top of a brain that did not come back: Kokoro holds ~2.3 GB the brain's next start (--restore-only, the retry timer) needs. It stays in the
-                    # marker (self.stopped) and in the alarm, so the operator's recovery wakes it in order once the brain is healthy.
-                    self.event(f"RESTORE: {KOKORO} NOT started - {BRAIN} is not healthy (speech is only started once the brain answers)")
-                    self.rec["restore"][unit] = {"ok": False, "attempts": 0, "what": HEALTH[unit].what, "skipped": "the brain is not healthy"}
-                    failed.append(unit)
-                    continue
-                if unit == BRAIN:
-                    if KOKORO in self.stopped:      # speech is stopped EXPLICITLY (a restart policy or an earlier stage may have woken it) before the compaction and the brain's start
-                        self.host.run(["systemctl", "--user", "stop", KOKORO], timeout=90)
-                    self.compact_before_brain()
-                info = self.bring_back(unit)
-                self.rec["restore"][unit] = info
-                if info["ok"]:
-                    self.stopped.remove(unit)
-                    self.write_marker()
-                else:
-                    failed.append(unit)
-            if failed:
-                self.restore_status = "NOT HEALTHY: " + ", ".join(failed)
-                self.alarm(failed)
-                self.restore_ok = False
-                return False
-            if not self.dry:
-                for stale in (cfg.marker, cfg.report_dir / "ALARM"):
-                    if stale.exists():
-                        stale.unlink()
-            self.restore_status = "everything back and healthy"
-            self.restore_ok = True
-            self.event("RESTORE: " + self.restore_status)
-            return True
-        except Exception as exc:  # noqa: BLE001 - restore never raises
-            self.event(f"RESTORE FAILED with {type(exc).__name__}: {exc}")
+        failed: "list[str]" = []
+        self.speech_stop_failed = False
+        self.marker_note = None
+        self.event_failures = 0
+        self.event("RESTORE: stopping the 12B / 4B@32k clone / shim, then waking: " + (" > ".join(u for u in RESTORE_ORDER if u in self.stopped) or "(nothing was stopped)"))
+        for key in ("llm", "clone4", "shim"):
+            self.attempt(f"stopping the {key} transient", self.stop_transient, key)
+        for unit in RESTORE_ORDER:
+            if unit not in self.stopped and not (unit == BRAIN and KOKORO in self.stopped):
+                continue                  # (the brain is also checked when only speech is left to wake)
+            self.attempt(f"the {unit} handling", self.handle_unit, unit, failed)
+        for unit in RESTORE_ORDER:                    # a unit still listed as stopped without a verdict (its handling blew up before booking one) is NOT healthy
+            if unit in self.stopped and unit not in failed:
+                self.event(f"RESTORE: {unit} ended without a verdict: counted as NOT healthy")
+                failed.append(unit)
+        if failed:
+            self.restore_status = "NOT HEALTHY: " + ", ".join(failed) + ("; " + KOKORO + " could not be stopped" if self.speech_stop_failed else "") + (f"; {self.marker_note}" if self.marker_note else "") + self.event_note()
+            self.attempt("the restore alarm", self.alarm, failed)
             self.restore_ok = False
-            self.alarm(list(self.stopped) or [BRAIN])
             return False
+        if not self.dry:
+            for stale in (cfg.marker, cfg.report_dir / "ALARM"):
+                self.attempt(f"removing {stale.name}", self.remove_file, stale)
+        self.restore_status = "everything back and healthy" + (f"; {self.marker_note}" if self.marker_note else "") + self.event_note()
+        self.restore_ok = True
+        self.event("RESTORE: " + self.restore_status)
+        return True
+
+    def record_restore(self, unit: str, info: "dict[str, Any]") -> None:
+        self.rec["restore"][unit] = info
+
+    def remove_file(self, path: Path) -> None:
+        if path.exists():
+            path.unlink()
+
+    def restore(self) -> bool:
+        """Put everything back. Idempotent; wakes ONLY what this window stopped, and only the units that were active before; never raises. Order: brain, Kokoro, router, zoe-data.
+        Speech is stopped explicitly, RAM compacted, the brain started with retries until its /health answers, and ONLY THEN speech, the router, zoe-data. Speech is never started on a brain
+        whose ACTUAL health was not confirmed in this restore (whatever the marker lists). EVERY external call goes through ``attempt``; ``restore_status`` is always set."""
+        r = self.attempt("the restore", self.restore_all)
+        if r.ok:
+            return bool(r.value)
+        self.restore_ok = False                              # the safety net: only a bug in the restore's own code gets here
+        left = list(self.stopped) or [BRAIN]
+        self.restore_status = "NOT HEALTHY: " + ", ".join(left)
+        self.attempt("the restore alarm", self.alarm, left)
+        return False
 
     # ── the night reports, and a slow night ──
     def night_reports(self) -> "list[dict[str, Any]]":
