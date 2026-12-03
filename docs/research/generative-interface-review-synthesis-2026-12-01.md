@@ -1,7 +1,7 @@
 ---
 type: record
 title: "Generative interface for Zoe: synthesis (2026-12-01)"
-description: The joined conclusion of the four-report generative-interface review: code-held data, a closed catalog, seven ordered steps, and what stays out.
+description: "The joined conclusion of the four-report generative-interface review: code-held data, a closed catalog, seven ordered steps, and what stays out."
 tags: [generative-ui, synthesis, roadmap]
 timestamp: 2026-12-01T00:00:00Z
 ---

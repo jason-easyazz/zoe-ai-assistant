@@ -1,7 +1,7 @@
 ---
 type: record
 title: "A2UI versus Zoe's card format, deep dive (2026-12-01)"
-description: Google's A2UI v1.0 against Zoe's closed card catalog: shape, size, safety, what to take (a stable card identity, in-place updates) and a small lab trial for compatibility.
+description: "Google's A2UI v1.0 against Zoe's closed card catalog: shape, size, safety, what to take (a stable card identity, in-place updates) and a small lab trial for compatibility."
 tags: [generative-ui, a2ui, cards, research]
 timestamp: 2026-12-01T00:00:00Z
 ---

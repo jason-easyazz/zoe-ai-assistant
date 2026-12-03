@@ -1,7 +1,7 @@
 ---
 type: record
 title: "oh-my-openagent: what Zoe's engineering fleet can learn (2026-12-01)"
-description: Ideas from a multi-agent coding harness for the agents that build Zoe: fixed tool lists, done-means-evidence, turn caps; why it is not adopted.
+description: "Ideas from a multi-agent coding harness for the agents that build Zoe: fixed tool lists, done-means-evidence, turn caps; why it is not adopted."
 tags: [agents, guard-rails, research]
 timestamp: 2026-12-01T00:00:00Z
 ---

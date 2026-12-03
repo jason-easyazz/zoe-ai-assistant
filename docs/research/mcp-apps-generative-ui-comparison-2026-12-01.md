@@ -1,7 +1,7 @@
 ---
 type: record
 title: "MCP Apps, CopilotKit and space-agent versus Zoe's cards (2026-12-01)"
-description: A follow-up to the A2UI deep dive: MCP Apps, a pattern guide and an agent that writes its own interface, compared with Zoe's card catalog, with a lab trial.
+description: "A follow-up to the A2UI deep dive: MCP Apps, a pattern guide and an agent that writes its own interface, compared with Zoe's card catalog, with a lab trial."
 tags: [generative-ui, mcp-apps, cards, research]
 timestamp: 2026-12-01T00:00:00Z
 ---

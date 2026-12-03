@@ -53,7 +53,7 @@ checked on the real box and measured, not when its pull request merges.
    comes before any new panel feature. Scope: Kiosk Satellite gaps 1, 2 and 10. Record: [Kiosk Satellite deep dive](research/kiosk-satellite-deep-dive-2026-12-01.md).
 5. **Updates.** Outcome: a clearly better llama.cpp, Node and panel browser, or no change. State: candidate llama.cpp build compared
    against the current one with five Gemma checks (the drafter with fast attention on the Orin, draft length 2, 3 and 4, the chat
-   template against the July one, the tool-call error rate, the compressed cache kept off). Keep whatever is not clearly better. Records:
+   template against the July one, the tool-call error rate, the compressed cache kept off). Keep the current version unless the candidate is clearly better. Records:
    the llama.cpp update prep and update sweep of 2026-11-30 (working notes, not in this repository yet).
 
 ## Owner decisions waiting (recommendation first)
@@ -113,7 +113,7 @@ In order. Each gets one owner yes or a replay before it goes live.
    a maintained library, the model only as a fallback. Not built. Gate: decide the store first (the Mealie lab trial below). Record:
    [recipes deep dive](research/recipes-deep-dive-2026-12-01.md); pin in [IDEAS.md](IDEAS.md).
 6. **Cards that change in place, and one look.** Outcome: a card keeps a stable identity and takes small data updates (the idea taken
-   from A2UI), and built, templated and composed cards share one set of colours and motion (three renderers share one set today).
+   from A2UI), and built, templated and composed cards share one set of colours and motion (the three renderers do not share one yet; that is the goal).
    Records: [A2UI deep dive](research/a2ui-deep-dive-2026-12-01.md), [Zoe today](research/generative-interface-review-2-zoe-today-2026-12-01.md).
 7. **Saved recipes; then Table, Timeline and Total blocks and a trip plan** kept as a typed list on the lists store. Not built.
    Records: [recipes deep dive](research/recipes-deep-dive-2026-12-01.md), [synthesis](research/generative-interface-review-synthesis-2026-12-01.md).
@@ -147,7 +147,7 @@ Records: [recipes](research/recipes-deep-dive-2026-12-01.md), [MCP Apps comparis
 - **Pages written by the model at run time, and space-agent:** model-written code on a household screen is slow and unsafe, and people
   still prefer built pages. ([MCP Apps comparison](research/mcp-apps-generative-ui-comparison-2026-12-01.md))
 - **oh-my-openagent as a tool:** its licence, its weight, and the risk to the subscription that builds Zoe. Ideas taken.
-- **Any Kiosk Satellite code, and its AGPL voice add-on:** the licences forbid it in a public repository.
+- **Any Kiosk Satellite code, and its AGPL voice add-on:** we chose not to take on its terms.
 - **Tandoor:** a licence restriction. ([recipes deep dive](research/recipes-deep-dive-2026-12-01.md))
 - **The harness-adapters training method:** it needs cloud graphics cards and targets many-step coding agents.
 - **api-anything live with signed-in accounts, or self-repair on the box:** account bans, credentials outside the vault, rules changing at run time.

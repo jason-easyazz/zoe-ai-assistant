@@ -1,7 +1,7 @@
 ---
 type: record
 title: "Recipes: find, cook hands-free, save, scan from photos (2026-12-01)"
-description: Recommendation and lab plan for recipe cards: a small own table, a maintained scraper library, guided cooking with timers, photo-to-card with a confirm step.
+description: "Recommendation and lab plan for recipe cards: a small own table, a maintained scraper library, guided cooking with timers, photo-to-card with a confirm step."
 tags: [recipes, cooking, cards, research]
 timestamp: 2026-12-01T00:00:00Z
 ---
