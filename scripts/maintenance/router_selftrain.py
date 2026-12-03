@@ -902,8 +902,9 @@ def _systemctl_show(prop: str) -> str | None:
         # through systemctl(): a scheduled run has no login session, and without its XDG_RUNTIME_DIR the query fails and the
         # guard would refuse every swap, legacy included
         r = systemctl("show", _ZOE_DATA_UNIT, "-p", prop, "--value", check=False, timeout=10)
-        return r.stdout if r.returncode == 0 else None
-    except (OSError, subprocess.SubprocessError):
+        out = getattr(r, "stdout", None)
+        return out if getattr(r, "returncode", None) == 0 and isinstance(out, str) else None
+    except Exception:  # noqa: BLE001 - NEVER raises: any failure is "unreadable", which the guard refuses on
         return None
 
 

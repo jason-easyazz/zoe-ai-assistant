@@ -18,7 +18,8 @@ from the dump + the committed agree head and reports where the served decision d
 
 Sequential requests only (the sidecar runs --parallel 1); --gap-ms leaves room for live traffic when --url is
 the production sidecar. Eval TEXT is never printed or written: the output holds aggregates (and, with
---per-case, ids + decisions, no text).
+--per-case, ids + the decision's STRUCTURAL fields: tool argument VALUES can quote the eval wording, so only
+their keys and count are written - per_case_record).
 
   python3 labs/router-90-campaign/measure_served.py --policy agree --url http://127.0.0.1:11446 \\
       --data-root <dir holding router-90-campaign/ and functiongemma-finetune/data/> \\
@@ -67,6 +68,24 @@ def load_cases(root: Path, sets: list[str]) -> list[dict]:
 
 def pct(a: int, b: int):
     return round(100.0 * a / b, 2) if b else None
+
+
+# Decision fields a per-case record may carry: names, numbers and flags only - never a tool argument VALUE.
+PER_CASE_FIELDS = ("tool", "domain", "path", "reason", "policy", "head_top", "head_conf", "head_margin", "gated", "ms",
+                   "candidate_tool", "retire_gap", "retire_problem", "shortlist")
+
+
+def per_case_record(case: dict) -> dict:
+    """One --per-case line: id, set, expected tool and the decision's structural fields; ``args`` becomes its KEYS
+    and their count (an argument value can quote the eval wording: a note's content, a memory query)."""
+    d = case.get("decision")
+    rec = {"id": case["id"], "set": case["set"], "tool": case["tool"], "decision": None}
+    if isinstance(d, dict):
+        dec = {k: d[k] for k in PER_CASE_FIELDS if k in d}
+        args = d.get("args") if isinstance(d.get("args"), dict) else {}
+        dec["arg_keys"], dec["n_args"] = sorted(str(k) for k in args), len(args)
+        rec["decision"] = dec
+    return rec
 
 
 def score(rows: list[dict], tool_area: dict, view: str) -> dict:
@@ -172,7 +191,8 @@ def main() -> int:
     ap.add_argument("--gap-ms", type=float, default=0.0, help="sleep between requests")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--out", type=Path, required=True)
-    ap.add_argument("--per-case", type=Path, default=None, help="ids + decisions (never text)")
+    ap.add_argument("--per-case", type=Path, default=None,
+                    help="ids + the decisions' structural fields (argument keys only, never a value or text)")
     ap.add_argument("--no-retire-guard", action="store_true",
                     help="LAB comparison only: run agree with the retire guard switched off (no second call)")
     a = ap.parse_args()
@@ -237,8 +257,7 @@ def main() -> int:
                                                       "tool_differs_when_both_act": diff_tool}
     a.out.write_text(json.dumps(res, indent=1, sort_keys=True) + "\n")
     if a.per_case:
-        a.per_case.write_text("\n".join(json.dumps({"id": c["id"], "set": c["set"], "tool": c["tool"],
-                                                    "decision": c["decision"]}) for c in kept) + "\n")
+        a.per_case.write_text("\n".join(json.dumps(per_case_record(c)) for c in kept) + "\n")
     print(json.dumps({k: v for k, v in res.items() if k != "sets"}))
     for s, d in res["sets"].items():
         for view, m in d.items():
