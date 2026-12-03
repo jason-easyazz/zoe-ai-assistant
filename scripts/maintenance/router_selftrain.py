@@ -389,7 +389,7 @@ def read_env_var(env_file: Path, key: str) -> str | None:
     return None
 
 
-def systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+def systemctl(*args: str, check: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess:
     # This runs from a scheduled zoe-data subprocess with no login session, so the
     # user bus must be pointed at explicitly or `systemctl --user` fails — and the
     # brain-restore path would then only log a warning while leaving the brain
@@ -398,7 +398,7 @@ def systemctl(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     return subprocess.run(["systemctl", "--user", *args],
-                          capture_output=True, text=True, check=check, env=env)
+                          capture_output=True, text=True, check=check, env=env, timeout=timeout)
 
 
 def unit_active(unit: str) -> bool:
@@ -899,8 +899,9 @@ _ZOE_DATA_UNIT = "zoe-data.service"
 
 def _systemctl_show(prop: str) -> str | None:
     try:
-        r = subprocess.run(["systemctl", "--user", "show", _ZOE_DATA_UNIT, "-p", prop, "--value"],
-                           capture_output=True, text=True, timeout=10)
+        # through systemctl(): a scheduled run has no login session, and without its XDG_RUNTIME_DIR the query fails and the
+        # guard would refuse every swap, legacy included
+        r = systemctl("show", _ZOE_DATA_UNIT, "-p", prop, "--value", check=False, timeout=10)
         return r.stdout if r.returncode == 0 else None
     except (OSError, subprocess.SubprocessError):
         return None

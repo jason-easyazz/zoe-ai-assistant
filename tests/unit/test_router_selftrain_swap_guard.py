@@ -161,3 +161,21 @@ def test_reader_systemctl_unavailable(monkeypatch):
 def test_reader_never_returns_the_value(monkeypatch, tmp_path):
     _unit(monkeypatch, tmp_path, environ=b"ZOE_ROUTER_POLICY=something-odd", files=["ZOE_ROUTER_POLICY=Agree\n"])
     assert set(rs.zoe_data_policy().values()) <= {"legacy", "not-legacy", None}
+
+
+def test_the_unit_query_points_at_the_user_bus_when_there_is_no_login_session(monkeypatch):
+    """A scheduled run has no XDG_RUNTIME_DIR. The guard's unit query goes through ``systemctl()``, which sets it; a bare
+    ``subprocess.run`` would fail there and the guard would refuse every swap, legacy included."""
+    seen = {}
+
+    def _run(cmd, **kw):
+        seen["cmd"], seen["env"], seen["timeout"] = cmd, kw.get("env"), kw.get("timeout")
+        return rs.subprocess.CompletedProcess(cmd, 0, stdout="4242\n", stderr="")
+
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.setattr(rs.subprocess, "run", _run)
+    assert rs._systemctl_show("MainPID") == "4242\n"
+    assert seen["cmd"][:3] == ["systemctl", "--user", "show"]
+    assert seen["env"] is not None and seen["env"].get("XDG_RUNTIME_DIR", "").startswith("/run/user/")
+    assert seen["timeout"] == 10
+
