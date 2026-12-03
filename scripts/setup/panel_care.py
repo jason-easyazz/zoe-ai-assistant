@@ -576,7 +576,10 @@ def cmd_backup(a: argparse.Namespace) -> int:
 
 def _drift_module():
     spec = importlib.util.spec_from_file_location("panel_env_drift", REPO / "scripts/maintenance/panel_env_drift.py")
+    if "panel_env_drift" in sys.modules:
+        return sys.modules["panel_env_drift"]
     mod = importlib.util.module_from_spec(spec)
+    sys.modules["panel_env_drift"] = mod      # its dataclasses resolve annotations through sys.modules
     spec.loader.exec_module(mod)
     return mod
 
