@@ -320,7 +320,9 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     session(a, 'casey'); a.fire('zoe:voice-card', MINE); words(a, 'n2').click();
     assert.strictEqual(full(a), 1, 'the card\'s member, voice session open');
     const b = boot(null, src);                            // casey's card arrived with no session; someone else's session opens
-    b.fire('zoe:voice-card', MINE); session(b, 'dana'); words(b, 'n2').click();
+    b.fire('zoe:voice-card', MINE);
+    b.window.ZoeVoiceSession = { state: () => ({ open: true, member_id: 'dana' }) };   // the voice script itself now closes casey's card on dana's session
+    words(b, 'n2').click();                               // (#2762); stand in for a session state the card outlived, so THIS check still reads it
     assert.strictEqual(full(b), 0, 'another member\'s session never opens casey\'s row out');
     const c = boot(null, src);                            // no session at all, and the page does not say the card is its member's
     c.fire('zoe:voice-card', MINE); words(c, 'n2').click();
