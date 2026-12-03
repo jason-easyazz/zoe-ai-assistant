@@ -1,0 +1,448 @@
+"""scripts/setup/panel_care.py against a FAKE panel - nothing here reaches a network or a real panel.
+
+A fake ``ssh`` on PATH runs each remote command with bash inside a temp "panel home", beside a fake
+``systemctl`` (a restart "starts" the daemon file now in place and writes /health + log lines the way
+the real daemon would) and a fake ``curl``. Markers inside the deployed daemon file choose its fate:
+FAKE_NO_START, FAKE_NO_HEALTH, FAKE_TRACEBACK, FAKE_NO_LISTEN, FAKE_DEGRADED. The backup copy never
+carries a marker, so a revert really brings back a healthy daemon. The fake ssh refuses any command
+naming /etc or /opt, so no test can read this box's real files. Each failure test has a control: the
+same assertion fails on the happy path, or the opposite run passes.
+"""
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.ci_safe
+
+REPO = Path(__file__).resolve().parents[2]
+SETUP = REPO / "scripts" / "setup"
+spec = importlib.util.spec_from_file_location("panel_care", SETUP / "panel_care.py")
+pc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pc)
+ALIAS = "test-panel-alias"
+
+FAKE_SSH = r"""#!/usr/bin/env bash
+while [ $# -gt 0 ]; do case "$1" in -o) shift 2;; -*) shift;; *) break;; esac; done
+host="$1"; shift
+printf '%s\n' "$*" >> "$FAKE_STATE/ssh.log"
+[ "${FAKE_SSH_DOWN:-0}" = 1 ] && exit 255
+[ "$host" = "test-panel-alias" ] || { echo "unknown host" >&2; exit 255; }
+case "$*" in *" /etc/"*|*" /opt/"*|*"/etc/"*|*"/opt/"*) echo "fake ssh: refused a real-host path" >&2; exit 99;; esac
+cd "$FAKE_HOME" || exit 255
+export HOME="$FAKE_HOME" PATH="$FAKE_RBIN:$PATH"
+if [ "${FAKE_CORRUPT_STAGE:-0}" = 1 ] && [[ "$*" == "cat > "*".new"* ]]; then
+  { cat; echo "# corrupted in transit"; } | bash -c "$*"; exit $?
+fi
+exec bash -c "$*"
+"""
+
+FAKE_SYSTEMCTL = r"""#!/usr/bin/env bash
+S="$FAKE_STATE"; d="$HOME/.zoe-voice/zoe_voice_daemon.py"; log="$HOME/.zoe-voice/voice.log"
+case "$2" in
+  is-active) a="$(cat "$S/active" 2>/dev/null || echo inactive)"; echo "$a"; [ "$a" = active ] ;;
+  daemon-reload) echo daemon-reload >> "$S/events" ;;
+  restart)
+    echo restart >> "$S/events"; rm -f "$S/health.json"
+    if [ "${FAKE_RESTART_BROKEN:-0}" = 1 ] || grep -q FAKE_NO_START "$d" \
+       || grep -q FAKE_BREAK "$HOME/.zoe-voice/.env.voice" 2>/dev/null; then echo failed > "$S/active"; exit 1; fi
+    echo active > "$S/active"
+    if grep -q FAKE_TRACEBACK "$d"; then
+      printf 'Traceback (most recent call last):\n  File "x", line 1\nRuntimeError: words someone said\n' >> "$log"
+    fi
+    if ! grep -q FAKE_NO_HEALTH "$d"; then
+      sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("sha","unknown"))' "$HOME/.zoe-voice/BUILD.json" 2>/dev/null || echo unknown)"
+      st=ok; grep -q FAKE_DEGRADED "$d" && st=degraded
+      printf '{"status": "%s", "build": "%s", "code_sha256": "%s", "uptime_s": 1}' "$st" "$sha" "$(sha256sum < "$d" | cut -c1-64)" > "$S/health.json"
+    fi
+    grep -q FAKE_NO_LISTEN "$d" || echo "INFO Listening on panel=test | wake phrase: x" >> "$log" ;;
+esac
+"""
+
+FAKE_CURL = r"""#!/usr/bin/env bash
+[ -f "$FAKE_STATE/health.json" ] && cat "$FAKE_STATE/health.json" && exit 0
+exit 7
+"""
+
+
+def _sources(daemon: str, req: str = "requests>=2\n") -> dict[str, str]:
+    files = {n: f"# {n}\nVALUE = 1\n" for n in pc.SHIPPED_FILES if n.endswith(".py")}
+    files.update({"zoe_voice_daemon.py": daemon, "zoe_speaker_resnet34_artifacts.json": '{"a": 1}\n',
+                  "fetch_speaker_models.sh": "#!/usr/bin/env bash\necho fetch\n", "pi-requirements.txt": req})
+    return files
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+class World:
+    def __init__(self, tmp: Path, monkeypatch):
+        self.tmp, self.mp = tmp, monkeypatch
+        self.repo, self.home, self.state = tmp / "repo", tmp / "panel", tmp / "state"
+        self.setup = self.repo / "scripts" / "setup"
+        for d in (self.setup, self.home / ".zoe-voice" / "venv" / "bin", self.state, tmp / "bin", tmp / "rbin"):
+            d.mkdir(parents=True)
+        for name, body, where in (("ssh", FAKE_SSH, "bin"), ("systemctl", FAKE_SYSTEMCTL, "rbin"), ("curl", FAKE_CURL, "rbin")):
+            (tmp / where / name).write_text(body)
+            (tmp / where / name).chmod(0o755)
+        (self.home / ".zoe-voice" / "venv" / "bin" / "python3").symlink_to(sys.executable)
+        _git(self.tmp, "init", "-q", str(self.repo))
+        _git(self.repo, "config", "user.email", "t@example.invalid")
+        _git(self.repo, "config", "user.name", "t")
+        self.v1 = self.commit(_sources('print("v1")\n'), "v1")
+        for n, body in _sources('print("v1")\n').items():       # the panel runs v1, deployed by this tool
+            (self.home / ".zoe-voice" / n).write_text(body)
+        (self.home / ".zoe-voice" / "BUILD.json").write_text(json.dumps({"sha": self.v1}))
+        (self.home / ".zoe-voice" / "voice.log").write_text("INFO old line\n")
+        for k, v in {"FAKE_STATE": self.state, "FAKE_HOME": self.home, "FAKE_RBIN": tmp / "rbin",
+                     "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}"}.items():
+            monkeypatch.setenv(k, str(v))
+        for k in ("FAKE_SSH_DOWN", "FAKE_CORRUPT_STAGE", "FAKE_RESTART_BROKEN", "PANEL_SSH_HOST"):
+            monkeypatch.delenv(k, raising=False)
+        self.restart_fake()
+
+    def commit(self, files: dict[str, str], msg: str) -> str:
+        for n, body in files.items():
+            (self.setup / n).write_text(body)
+        _git(self.repo, "add", "-A")
+        _git(self.repo, "-c", "commit.gpgsign=false", "commit", "-q", "--no-verify", "-m", msg)
+        return _git(self.repo, "rev-parse", "HEAD")
+
+    def restart_fake(self):
+        subprocess.run(["bash", str(self.tmp / "rbin" / "systemctl"), "--user", "restart", "zoe-voice"],
+                       env={**os.environ, "HOME": str(self.home), "FAKE_RESTART_BROKEN": "0"}, check=True)
+        (self.state / "events").write_text("")
+        (self.state / "ssh.log").write_text("")
+
+    def run(self, *args: str) -> int:
+        return pc.main(["--host", ALIAS, "--repo", str(self.repo), "--health-port", "9", "--verify-timeout", "1",
+                        "--ready-timeout", "1", "--log-timeout", "1", "--poll", "0.05",
+                        "--backup-root", str(self.tmp / "backups"), *args])
+
+    def panel(self, name: str = "zoe_voice_daemon.py") -> str:
+        p = self.home / ".zoe-voice" / name
+        return p.read_text() if p.exists() else "<missing>"
+
+    def build(self) -> str:
+        return json.loads(self.panel("BUILD.json"))["sha"]
+
+    def restarts(self) -> int:
+        return (self.state / "events").read_text().count("restart")
+
+    def ssh_log(self) -> str:
+        return (self.state / "ssh.log").read_text()
+
+    def healthy(self) -> bool:
+        return (self.state / "active").read_text().strip() == "active" and (self.state / "health.json").exists()
+
+    def leftovers(self) -> list[str]:
+        return [p.name for p in (self.home / ".zoe-voice").iterdir() if p.name.endswith(".new")]
+
+
+@pytest.fixture()
+def w(tmp_path, monkeypatch):
+    return World(tmp_path, monkeypatch)
+
+
+def _v2(w, daemon='print("v2")\n', **kw):
+    return w.commit(_sources(daemon, **kw), "v2")
+
+
+# ── deploy ──────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_happy_path_ships_restarts_verifies_and_keeps_a_backup(w, capsys):
+    v2 = _v2(w)
+    assert w.panel() == 'print("v1")\n'                                  # control: the panel starts on v1
+    assert w.run("deploy") == 0
+    assert w.panel() == 'print("v2")\n' and w.build() == v2 and w.healthy() and w.restarts() == 1
+    baks = sorted(p.name for p in (w.home / ".zoe-voice").glob("*.bak-*"))
+    assert [b.split(".bak-")[0] for b in baks] == ["BUILD.json", "zoe_voice_daemon.py"]   # only what changed
+    assert w.leftovers() == [] and not (w.home / ".zoe-voice" / pc.LOCK).exists()
+    out = capsys.readouterr().out
+    assert "deployed and verified" in out and v2[:12] in out
+
+
+def test_parse_failure_swaps_nothing_and_restarts_nothing(w, capsys):
+    _v2(w, daemon="def broken(:\n")
+    assert w.run("deploy") == 4
+    assert "does not parse" in capsys.readouterr().out
+    assert w.panel() == 'print("v1")\n' and w.build() == w.v1
+    assert w.restarts() == 0 and w.leftovers() == [] and not list((w.home / ".zoe-voice").glob("*.bak-*"))
+
+
+@pytest.mark.parametrize("marker, says", [
+    ("FAKE_NO_START", "is not active"),
+    ("FAKE_NO_HEALTH", "/health on port 9 did not answer"),
+    ("FAKE_TRACEBACK", "traceback after the restart (RuntimeError)"),
+    ("FAKE_NO_LISTEN", "no 'Listening on panel=' line"),
+    ("FAKE_DEGRADED", "did not reach 'ok'"),
+])
+def test_a_failed_verification_reverts_to_the_old_healthy_version(w, capsys, marker, says):
+    (w.home / ".zoe-voice" / "zoe_enroll_flow.py").unlink()            # a file the panel never had...
+    _v2(w, daemon=f'print("v2")  # {marker}\n')
+    assert w.run("deploy") == 4
+    out = capsys.readouterr().out
+    assert says in out and "back on the previous version" in out
+    assert "words someone said" not in out                               # the traceback's message is never printed
+    assert w.panel() == 'print("v1")\n' and w.build() == w.v1 and w.healthy()
+    assert w.panel("zoe_enroll_flow.py") == "<missing>"                 # ...is removed again by the revert
+    assert w.restarts() == 2 and w.leftovers() == []
+
+
+def test_control_the_same_files_without_a_marker_deploy_fine(w):
+    (w.home / ".zoe-voice" / "zoe_enroll_flow.py").unlink()
+    _v2(w, daemon='print("v2")  # no marker\n')
+    assert w.run("deploy") == 0 and w.panel("zoe_enroll_flow.py") != "<missing>"
+
+
+def test_md5_mismatch_after_copy_swaps_nothing(w, monkeypatch, capsys):
+    _v2(w)
+    monkeypatch.setenv("FAKE_CORRUPT_STAGE", "1")
+    assert w.run("deploy") == 4
+    assert "md5 mismatch after copy" in capsys.readouterr().out
+    assert w.panel() == 'print("v1")\n' and w.restarts() == 0 and w.leftovers() == []
+
+
+def test_a_failed_revert_is_loud_and_names_the_panel_state(w, monkeypatch, capsys):
+    _v2(w)
+    monkeypatch.setenv("FAKE_RESTART_BROKEN", "1")
+    assert w.run("deploy") == 5
+    out = capsys.readouterr().out
+    assert "AND the revert failed" in out and "PANEL STATE AFTER THE FAILED REVERT" in out
+    assert re.search(r"zoe_voice_daemon\.py\s+the OLD version", out)    # the files did go back...
+    assert "unit zoe-voice: failed" in out and "/health: no answer" in out  # ...the daemon did not come up
+    assert "by hand, on the panel:" in out and ".bak-" in out
+
+
+def test_drift_refusal_protects_a_local_edit_unless_forced(w, capsys):
+    _v2(w)
+    (w.home / ".zoe-voice" / "zoe_voice_daemon.py").write_text('print("hand edit on the panel")\n')
+    assert w.run("deploy") == 3
+    assert "match no commit" in capsys.readouterr().out
+    assert w.panel() == 'print("hand edit on the panel")\n' and w.restarts() == 0
+    assert w.run("deploy", "--force-drift") == 0 and w.panel() == 'print("v2")\n'     # control
+
+
+def test_an_older_committed_version_on_the_panel_is_not_drift(w, capsys):
+    _v2(w)                                                              # the panel runs v1: known, so no refusal
+    assert w.run("deploy", "--dry-run") == 0
+    assert "older: matches" in capsys.readouterr().out
+
+
+def test_deploying_the_same_version_again_is_a_no_op(w, capsys):
+    _v2(w)
+    assert w.run("deploy") == 0 and w.restarts() == 1
+    capsys.readouterr()
+    assert w.run("deploy") == 0
+    assert "nothing to do" in capsys.readouterr().out and w.restarts() == 1
+
+
+def test_dry_run_runs_only_read_only_commands(w, capsys):
+    _v2(w)
+    assert w.run("deploy", "--dry-run") == 0
+    log = w.ssh_log()
+    assert "dry run: nothing was changed" in capsys.readouterr().out
+    assert w.panel() == 'print("v1")\n' and w.restarts() == 0
+    writers = re.compile(r"(^|[;&|] *)(cat > |mv |cp |rm |mkdir |rmdir |systemctl --user restart)", re.M)
+    assert not writers.search(log), log
+    w.run("deploy")                                                     # control: a real deploy trips the pattern
+    assert writers.search(w.ssh_log())
+
+
+def test_uncommitted_source_is_refused_unless_allowed(w, capsys):
+    _v2(w)
+    (w.setup / "zoe_voice_daemon.py").write_text('print("v3 not committed")\n')
+    assert w.run("deploy") == 3 and w.restarts() == 0
+    assert "uncommitted changes" in capsys.readouterr().out
+    head = _git(w.repo, "rev-parse", "HEAD")
+    assert w.run("deploy", "--allow-dirty") == 0 and w.build() == head + "-dirty"   # control
+
+
+def test_a_requirements_change_stops_before_anything_is_touched(w, capsys):
+    _v2(w, req="requests>=2\nnewthing==1.0\n")
+    assert w.run("deploy") == 6
+    out = capsys.readouterr().out
+    assert "+ newthing==1.0" in out and "--requirements-installed" in out
+    assert w.panel() == 'print("v1")\n' and w.restarts() == 0
+    assert w.run("deploy", "--requirements-installed") == 0                         # control
+    assert "newthing" in w.panel("pi-requirements.txt")
+
+
+def test_old_backup_sets_are_pruned_to_keep_n_and_nothing_else_is_touched(w):
+    d = w.home / ".zoe-voice"
+    for i in range(6):
+        (d / f"zoe_voice_daemon.py.bak-2026010{i}-000000").write_text("old")
+    (d / ".env.voice.bak-20260101-000000").write_text("not ours")
+    _v2(w)
+    assert w.run("deploy", "--keep", "3") == 0
+    stamps = {p.name.split(".bak-")[1] for p in d.glob("zoe_voice_daemon.py.bak-*")}
+    assert len(stamps) == 3 and "20260105-000000" in stamps and "20260102-000000" not in stamps
+    assert (d / ".env.voice.bak-20260101-000000").exists()
+
+
+def test_a_held_lock_refuses_and_is_not_removed(w, capsys):
+    _v2(w)
+    (w.home / ".zoe-voice" / pc.LOCK).mkdir()
+    assert w.run("deploy") == 3 and w.restarts() == 0
+    assert (w.home / ".zoe-voice" / pc.LOCK).exists() and "in progress" in capsys.readouterr().out
+
+
+def test_check_reports_drift_then_clean(w, capsys):
+    _v2(w)
+    assert w.run("check") == 1
+    out = capsys.readouterr().out
+    assert "DRIFT" in out and "older: matches" in out
+    w.run("deploy")
+    capsys.readouterr()
+    assert w.run("check") == 0 and "no drift, healthy" in capsys.readouterr().out
+    assert w.restarts() == 1                                            # check itself restarted nothing
+
+
+def test_unreachable_panel_and_missing_alias_are_exit_2(w, monkeypatch, capsys):
+    assert pc.main(["check"]) == 2 and "PANEL_SSH_HOST" in capsys.readouterr().out
+    monkeypatch.setenv("FAKE_SSH_DOWN", "1")
+    assert w.run("check") == 2 and "cannot reach the panel" in capsys.readouterr().out
+
+
+# ── settings ────────────────────────────────────────────────────────────────────────────────────────────
+
+SECRET = "zdt_" + "k9" * 16   # made up; must never appear in any output
+
+
+@pytest.fixture()
+def settings(w, monkeypatch):
+    """Relative stand-ins for the real paths (the fake ssh refuses /etc and /opt)."""
+    env, root_env = ".zoe-voice/.env.voice", "sys/etc-standin/zoe-voice.env"
+    monkeypatch.setattr(pc, "SETTINGS", (env, root_env, ".config/systemd/user/zoe-voice.service",
+                                         "kiosk/config.json", ".config/autostart/*.desktop", "sys/locked.conf"))
+    monkeypatch.setattr(pc, "ENV_FILES", (env, root_env))
+    h = w.home
+    (h / env).write_text(f"ZOE_URL=https://zoe.local\nDEVICE_TOKEN={SECRET}\nNOT_A_REAL_KEY=1\n")
+    (h / env).chmod(0o600)
+    (h / "sys/etc-standin").mkdir(parents=True)
+    (h / root_env).write_text("PANEL_ID=x\nZOE_URL=https://zoe.local\n")
+    (h / ".config/systemd/user").mkdir(parents=True)
+    (h / ".config/systemd/user/zoe-voice.service").write_text("[Service]\nExecStart=x\n")
+    (h / ".config/autostart").mkdir(parents=True)
+    (h / ".config/autostart/a.desktop").write_text("[Desktop Entry]\n")
+    (h / "kiosk").mkdir()
+    (h / "kiosk/config.json").write_text('{"url": "x"}')
+    (h / "sys/locked.conf").write_text("root only")
+    (h / "sys/locked.conf").chmod(0o000)
+    yield env
+    (h / "sys/locked.conf").chmod(0o600)
+
+
+def test_backup_is_private_complete_and_prints_no_values(w, settings, capsys):
+    assert w.run("backup") == 0
+    out = capsys.readouterr().out
+    (dest,) = list((w.tmp / "backups").iterdir())
+    assert (dest / "home" / settings).read_text().count(SECRET) == 1       # the value IS kept, in the private copy
+    assert SECRET not in out and SECRET not in (dest / "manifest.json").read_text()
+    manifest = json.loads((dest / "manifest.json").read_text())
+    assert {f["path"] for f in manifest["files"]} == {settings, "sys/etc-standin/zoe-voice.env", "kiosk/config.json",
+                                                      ".config/systemd/user/zoe-voice.service", ".config/autostart/a.desktop"}
+    assert manifest["unreadable"] == ["sys/locked.conf"] and "NOT READABLE" in out
+    for p in [dest, *dest.rglob("*")]:
+        assert (p.stat().st_mode & 0o777) == (0o700 if p.is_dir() else 0o600), p
+    assert (w.tmp / "backups").stat().st_mode & 0o777 == 0o700
+
+
+def test_backup_refuses_a_directory_inside_the_repo(w, settings, capsys):
+    assert pc.main(["--host", ALIAS, "--backup-root", str(REPO / "tmp-panel-backup"), "backup"]) == 2
+    assert "inside the repository" in capsys.readouterr().out and not (REPO / "tmp-panel-backup").exists()
+
+
+def test_env_diff_lists_names_only(w, settings, capsys):
+    w.run("backup")
+    capsys.readouterr()
+    assert w.run("env-diff") == 1
+    out = capsys.readouterr().out
+    assert SECRET not in out and "https://zoe.local" not in out
+    dead = out.split("read by NO panel code")[1].splitlines()[1]
+    assert "NOT_A_REAL_KEY" in dead and "ZOE_URL" in out.split("set in BOTH env files")[1]
+    unset = out.split("NOT set on the panel")[1].splitlines()[1]
+    assert "VERIFY_SSL" in unset and "ZOE_URL" not in unset and "DEVICE_TOKEN" not in unset
+
+
+def test_env_diff_control_a_panel_matching_the_example_is_clean(w, settings, capsys):
+    tmpl = pc._drift_module().parse_template((SETUP / "zoe-voice.env.example").read_text())
+    (w.home / settings).write_text("".join(f"{k}=v\n" for k, e in tmpl.items() if e.active))
+    (w.home / "sys/etc-standin/zoe-voice.env").unlink()
+    w.run("backup")
+    capsys.readouterr()
+    assert w.run("env-diff") == 0 and "no drift" in capsys.readouterr().out
+
+
+def test_restore_puts_settings_back_and_verifies(w, settings, capsys):
+    w.run("backup")
+    (dest,) = list((w.tmp / "backups").iterdir())
+    (w.home / settings).write_text("ZOE_URL=https://changed\n")
+    capsys.readouterr()
+    assert w.run("restore", str(dest)) == 0
+    assert SECRET in (w.home / settings).read_text() and w.restarts() == 1 and w.healthy()
+    assert (w.home / settings).stat().st_mode & 0o777 == 0o600
+    assert "restored and verified" in capsys.readouterr().out
+    assert len(list((w.tmp / "backups").glob("*-pre-restore"))) == 1
+    assert w.run("restore", str(dest)) == 0 and w.restarts() == 1        # idempotent: nothing to restore
+
+
+def test_restore_that_breaks_the_daemon_is_reverted(w, settings, capsys):
+    (w.home / settings).write_text("FAKE_BREAK=1\n")
+    w.run("backup")
+    (dest,) = list((w.tmp / "backups").iterdir())
+    (w.home / settings).write_text("ZOE_URL=https://good\n")
+    capsys.readouterr()
+    assert w.run("restore", str(dest)) == 4
+    assert "previous settings are back" in capsys.readouterr().out
+    assert (w.home / settings).read_text() == "ZOE_URL=https://good\n" and w.healthy()
+
+
+def test_restore_dry_run_changes_nothing_and_unwritable_files_are_left_to_a_human(w, settings, capsys):
+    w.run("backup")
+    (dest,) = list((w.tmp / "backups").iterdir())
+    (w.home / settings).write_text("ZOE_URL=https://changed\n")
+    (w.home / "kiosk/config.json").write_text('{"url": "changed"}')
+    (w.home / "kiosk/config.json").chmod(0o444)
+    (w.home / "kiosk").chmod(0o555)
+    try:
+        capsys.readouterr()
+        assert w.run("restore", str(dest), "--dry-run") == 0
+        out = capsys.readouterr().out
+        assert "NOT writable" in out and "kiosk/config.json" in out and SECRET not in out
+        assert (w.home / settings).read_text() == "ZOE_URL=https://changed\n" and w.restarts() == 0
+    finally:
+        (w.home / "kiosk").chmod(0o755)
+
+
+# ── the shipped set ─────────────────────────────────────────────────────────────────────────────────────
+
+def test_the_shipped_set_covers_every_sibling_module_the_daemon_imports():
+    siblings = {p.stem for p in SETUP.glob("*.py")} - {"zoe_voice_daemon"}
+    imported = set()
+    for node in ast.walk(ast.parse((SETUP / "zoe_voice_daemon.py").read_text())):
+        if isinstance(node, ast.Import):
+            imported |= {a.name.split(".")[0] for a in node.names}
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            imported.add(node.module.split(".")[0])
+    needed = imported & siblings
+    assert {"zoe_voice_announce", "zoe_voice_enroll_mode", "zoe_speaker_resnet34"} <= needed
+    assert not {f"{m}.py" for m in needed} - set(pc.SHIPPED_FILES)
+    assert all((SETUP / n).is_file() for n in pc.SHIPPED_FILES)
+    assert "zoe-voice.service" not in pc.SHIPPED_FILES                   # the Jetson unit template never ships
+
+
+def test_the_tool_names_no_address_user_or_alias():
+    text = (SETUP / "panel_care.py").read_text()
+    assert not re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", text.replace("127.0.0.1", ""))
+    assert "zoe-pi" not in text and "/home/pi" not in text
+    assert re.search(r'"--host", default=os\.environ\.get\("PANEL_SSH_HOST", ""\)', text)   # no baked-in target
