@@ -84,6 +84,72 @@ Run by day with `voice-day-ok` set for today (the landing gate allows voice work
 6. **Failure isolation**: stop one unit mid-run (`systemctl --user stop zoe-offbox-backup.service` while it runs) and repeat step 5 in order - the next stage still starts; the unit tests `tests/unit/test_night_flow_stages.py` pin the same.
 7. Write the outcome in the morning-report folder or this note; only then take step 8 of the runbook.
 
+## Rehearsal runbook: downtime, preconditions, aborts, and running it from the worktree
+
+Everything below is read from the code (named in each line); nothing here was run. It fills in the recipe above for a daytime slot (10:00 to 12:00). Steps 1 and 5 to 7 of the recipe never take voice down; steps 2 to 4 are covered here.
+
+### Can it run before the PR has landed, without installing anything?
+
+Yes, for steps 1 to 4. The scripts derive `REPO` from their own file location (`night_window.py`, `router_selftrain.py`, `gpu_train_window.py` all use `Path(__file__).resolve().parents[2]`), so run them by absolute path from the worktree; no timer, unit or flag needs to change. The backup, export and training services in step 2 are existing installed units the PR does not change.
+
+| Runbook step | What it changes on the box | Needed for the rehearsal? | Undo |
+|---|---|---|---|
+| 1 snapshot | writes `~/.zoe/night-migration/` | no | `rm -r` that folder |
+| 2 disable replaced timers | stops 5 timers | no (they do not fire at 10:00 to 12:00 except as scheduled) | `systemctl --user enable --now <timer>` per `enabled-before.txt` |
+| 3 remove old timer files | deletes 4-5 timer files | no | re-copy from the snapshot |
+| 4 install the new unit | `install_night_window.sh` copies the unit and timer templates, disables `zoe-dreaming.timer`, `zoe-backup.timer`, `zoe-memory-export.timer` | no: steps 2 to 4 of the recipe call the scripts directly; only the post-stage services in recipe step 5 are installed units | `install_night_window.sh --uninstall` |
+| 5 watchdog copy | replaces one service file | no | re-copy the old file |
+| 6 dry run | nothing | yes (recipe step 1) | n/a |
+
+Worktree caveats found in the code:
+- `NightCfg.unit_env_file` is `REPO/services/zoe-data/.env`. The worktree has no such file, so `load_unit_env` loads nothing and `repass_preflight` refuses the rehearsal ("POSTGRES_URL is not set", exit 2, nothing stopped). To run recipe step 3 from the worktree, put the unit's environment in the process (for example `set -a; . /home/zoe/assistant/services/zoe-data/.env; set +a`, never print it) or run the live checkout's identical `night_window.sh` once the PR has landed.
+- `router_selftrain.py` keeps `pending.json` and `gpu_window_open.json` under `REPO/data/router_selftrain` of the worktree, so a worktree rehearsal cannot disturb the live candidate; its candidate dataset and base model must still be reachable from there (unverified).
+- Recipe step 5 runs the installed `.service` files. Run it only if `diff -q` shows each installed copy equals the repo's (`scripts/setup/systemd/`); otherwise re-copy that one service first.
+
+### Preconditions (all must hold; each is a command)
+
+| Check | Command | Expected |
+|---|---|---|
+| No harness or replay is running | `flock -n /tmp/zoe-voice-harness.lock true; echo $?` | `0` (the lock is `HARNESS_LOCK` in `gpu_train_window.py`) |
+| Night gate says voice work may run | `bash scripts/landing/night_busy.sh voice; echo $?` and the same with `deploy` | both print `1` (exit 0 means "pause", `rehearse` refuses on it in `NightWindow.preflight`) |
+| Today is cleared for daytime voice work | `cat ~/.zoe/agent-tools/voice-day-ok` | today's date or `always` (else `date +%F > ~/.zoe/agent-tools/voice-day-ok`, delete it afterwards) |
+| No lander queued | `wc -c < ~/.zoe/agent-tools/voice-pending.txt` | `0` |
+| No voice landing or harness process | `pgrep -af 'land_voice_pr.sh\|voice_regression_probe.py\|measure_voice.py\|measure_tts.py'` | no output (these four patterns are checked by `check_guards`) |
+| Night window and rivals idle, no marker | `systemctl --user is-active zoe-night-window.service zoe-router-retrain.service zoe-voice-regression.service zoe-backup.service; ls ~/.zoe/night-window/WINDOW_OPEN` | four `inactive`; `ls` says no such file (`RIVAL_UNITS`, `NIGHT_MARKER`) |
+| Clock outside the night band | `date +%H:%M` | not 01:50 to 04:55 (`night_window.py` refuses a rehearsal there; `FORBIDDEN_BANDS = ((1, 50, 5, 0),)` in `gpu_train_window.py`) |
+| Nobody mid-conversation | `curl -sf -m 3 http://127.0.0.1:8000/health` | `last_voice_turn_age_s` of 600 or more (`QUIET_MINUTES = 10`) or absent |
+| Memory | `awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo` | informational only: the code measures after the stops. `NightCfg.min_avail_mb` is 1200 (`NIGHT_MIN_AVAIL_MB`, the night window's floor, with a hard abort under `FLOOR_HARD_FRACTION` of it); the trainer refuses below `MIN_TRAIN_MEM_MB = 2048` MemAvailable with brain and speech stopped (and `MIN_FREE_DISK_MB = 4096` free disk) and restores |
+| Everything healthy | `for u in 11434 10201 11436 8000; do curl -sf -m 3 http://127.0.0.1:$u/health >/dev/null; echo $u rc=$?; done` | four `rc=0` (`HEALTH` in `night_window.py`: brain 11434, speech 10201, router 11436, zoe-data 8000; the trainer's guard refuses when the brain is not healthy) |
+| Passwordless sudo for compaction | `sudo -n true; echo $?` | `0`; without it the restore only logs the compaction command to run |
+
+### Worst-case voice downtime
+
+Voice means the brain plus speech. Numbers are bounds from the constants, not measurements.
+
+| Step | What stops | Bound | From |
+|---|---|---|---|
+| 2 pre-sleep | nothing (the household stays served; load only) | 0 min | `--presleep` runs `presleep_units` with `presleep_timeout_s` = 1500 s per unit; no stop is issued |
+| 3 `--rehearse-repass` | zoe-data (when `stop_zoe_data`), router, speech, brain, in `STOP_ORDER` | stop + compaction under 8 min worst (4 stops x 90 s command timeout; up to 6 compaction retries of 3 s plus the compaction); then the pre-job, bounded by `cfg.cap_min` forced to 25 min for a rehearsal (the `omi_repass` job timeout is 2400 s, the cap wins); then the restore: brain at most `attempts` 2 x (`wait_s` 240 s + 60 s start timeout) about 10 min with compaction, speech the same again, so voice is back no later than about 23 min after the restore starts | `sleep_units`, `cfg.cap_min`, `HEALTH`, `bring_back`, `restore_all` |
+| 4 `router_selftrain.py --rehearse` | brain and speech (zoe-data and router stay) | voice back at or before 40 min after the start: `REHEARSE_PLANNED_MIN = 45` minus `REHEARSE_VOICE_MARGIN_MIN = 5` sets `voice_back_by`; the trainer is killed `RESTORE_BUDGET_S` (12 min) before that (`RunClock.train_budget_s`), and `check_guards` refuses to start with under 20 min of training budget; the restore is `BRAIN_TRIES = 4` x `BRAIN_HEALTH_TIMEOUT_S` = 180 s plus `KOKORO_HEALTH_TIMEOUT_S` = 150 s, inside that 12 | `gpu_train_window.py`, `plan_clock`, `GpuWindow.restore` |
+
+Whole rehearsal: steps 2 to 4 never overlap, so the worst case is the two stops added together, about 50 min (step 3) plus 40 min (step 4) of voice downtime, in two separate stretches, never more than one at a time; typical, with the box healthy, is a few minutes each way for the stops and restores plus a short job. Run step 3 and step 4 as separate slots, confirm voice is back between them.
+
+### Abort and recover (each step)
+
+First, always: confirm what is down with the health loop above. Then:
+
+| Step | Stop it | Restore voice | Confirm |
+|---|---|---|---|
+| 2 pre-sleep | `systemctl --user stop zoe-training.service zoe-backup.service zoe-memory-export.service` (a stopped unit leaves nothing down; this step stops no household service) | nothing to restore | `systemctl --user is-active` on the three prints `inactive`; `~/.zoe/night-window/presleep-<date>.json` shows what ran |
+| 3 `--rehearse-repass` | Ctrl-C the foreground command (SIGINT/SIGTERM: `night_window.sh` traps them, exits 130/143 and its EXIT trap runs `--restore-only` if `WINDOW_OPEN` is present); the job is bounded by the cap anyway | `bash /home/zoe/.worktrees/router-nightly/scripts/night/night_window.sh --restore-only` (the same command from the live checkout after landing). It takes the brain lock, reads `WINDOW_OPEN`, stops speech, compacts, starts the brain, then speech, router and zoe-data in `RESTORE_ORDER`, removes the marker only when all are healthy, is idempotent, and with NO marker file logs "no marker file, so this tool has stopped nothing" and only stops leftover night units (it starts nothing); if a live window owns the marker it does nothing | the four-port health loop all `rc=0`; `ls ~/.zoe/night-window/WINDOW_OPEN` says no such file; the last `restore-*.log` in `~/.zoe/night-window/` ends `everything back and healthy` |
+| 4 router `--rehearse` | Ctrl-C the command (its handler turns SIGINT into a `SystemExit` that unwinds `GpuWindow.__exit__`, which restores); the trainer is killed by its own deadline anyway | `python3 /home/zoe/.worktrees/router-nightly/scripts/maintenance/router_selftrain.py --recover` heals both a stale `gpu_window_open.json` (`recover_from_marker`: stop speech, compact, brain up to 4 tries, speech) and an interrupted deploy marker; with no marker it does nothing. A re-run of `--rehearse` also recovers a stale marker first | the health loop all `rc=0`; `ls data/router_selftrain/gpu_window_open.json` says no such file |
+
+If the brain does not come back after either restore, the log prints the operator command: `sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'` then `systemctl --user start llama-server.service kokoro-tts.service`.
+
+### What proves success
+
+Step 3: exit 0 (or the documented degraded 3) from `night_window.sh --rehearse-repass`, `WINDOW_OPEN` gone, the report file named `<date>-rehearse*` in `cfg.report_dir` with the restore line `everything back and healthy`. Step 4: exit 0 from `router_selftrain.py --rehearse`, journal under `data/router_selftrain/runs/`, nothing promoted, `gpu_window_open.json` gone.
+
 ## What this change did not do
 
 The self-improver, the struggle retrain's split, the weekly consolidation and music discovery are not stages (table above). The household's dream window (`dream_window`) still does not choose the start; the timer is fixed at 02:00. Nothing in the runbook or the rehearsal was run.

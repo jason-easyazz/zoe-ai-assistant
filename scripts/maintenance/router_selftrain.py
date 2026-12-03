@@ -712,8 +712,20 @@ def finish_pending(args) -> int:
             log("REJECTED - incumbent keeps serving. Candidate discarded.")
             journal["outcome"] = "rejected"
         else:
-            rc = deploy(candidate_gguf, stamp, incumbent, journal)
-            journal["outcome"] = "promoted" if rc == 0 else "rolled_back"
+            try:
+                rc = deploy(candidate_gguf, stamp, incumbent, journal)
+                journal["outcome"] = "promoted" if rc == 0 else "rolled_back"
+            except SystemExit as exc:
+                # deploy() refuses BEFORE touching any file ("ABORT: refusing to deploy - ..."; e.g. the swap guard: policy not legacy, or the
+                # served file is not the r2 lineage). That is "skipped: swap refused", not a failure of the night: the candidate is dropped
+                # (it can never swap while the guard refuses) and the stage ends exit 3 (degraded, no --recover). Any other abort stays fatal.
+                if not str(exc).startswith("ABORT: refusing to deploy"):
+                    raise
+                log(f"skipped: swap refused ({exc})")
+                journal["outcome"] = "skipped_swap_refused"
+                journal["swap_refused"] = str(exc)
+                PENDING.unlink(missing_ok=True)
+                return 3
         scoreboard_append({
             "stamp": stamp, "outcome": journal["outcome"], "examples": pend.get("examples"),
             "candidate_dataset": pend.get("candidate_dataset"),

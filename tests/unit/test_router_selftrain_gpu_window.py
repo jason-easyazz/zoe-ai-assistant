@@ -702,6 +702,26 @@ def test_finish_promotes_through_the_unchanged_ratchet_and_clears_pending(finish
     assert finish.board[0]["outcome"] == "promoted" and not rs.PENDING.exists()
 
 
+def test_a_refused_swap_is_skipped_not_fatal_and_the_night_goes_on(finish, monkeypatch):
+    """deploy() raising "ABORT: refusing to deploy" (the swap guard) ends the stage exit 3 with a journalled skip, drops the candidate, never scoreboards a promotion."""
+    def refuse(gguf, stamp, base, journal):
+        raise SystemExit("ABORT: refusing to deploy \u2014 zoe-data's ZOE_ROUTER_POLICY is not legacy")
+    monkeypatch.setattr(rs, "deploy", refuse)
+    written = []
+    monkeypatch.setattr(rs, "write_journal", lambda j: written.append(dict(j)) or "j")
+    assert rs.finish_pending(SimpleNamespace()) == 3
+    assert written[-1]["outcome"] == "skipped_swap_refused" and "not legacy" in written[-1]["swap_refused"]
+    assert not rs.PENDING.exists() and finish.board == []
+
+
+def test_any_other_deploy_abort_stays_fatal(finish, monkeypatch):
+    def broken(gguf, stamp, base, journal):
+        raise SystemExit("ABORT: archived last-known-good is unusable \u2014 x")
+    monkeypatch.setattr(rs, "deploy", broken)
+    with pytest.raises(SystemExit):
+        rs.finish_pending(SimpleNamespace())
+
+
 @pytest.mark.parametrize("what", ["accuracy", "chat_fp", "replay_failed"])
 def test_finish_rejects_when_any_gate_fails_and_deploys_nothing(finish, what):
     if what == "accuracy":
