@@ -35,8 +35,9 @@ for ``everyone``), because production does not keep the roster's roles.
 A command becomes a verb by what it IS (``home_command``), never by a device's name, and only a command that is exactly a
 restricted kind gets a restricted verb: every device it names has the same kind, it names them one by one (no area, no
 "all"), and its (domain, service) pair is a listed one (``home_opening.OWN_STATE_SERVICES``). Several devices in one command
-carry the STRICTEST ``who`` among them. A scene or a script gets ``scene.lights`` only when Zoe has READ it and
-every step names a light (``home_runnables.lights_only``).
+carry the STRICTEST ``who`` among them. A scene or a script gets ``scene.lights.<who>`` only when Zoe has READ it and
+every step names a light (``home_runnables.lights_only``); ``<who>`` is the strictest setting of those lights, so a scene is
+never a way round a lamp kept for adults.
 
 WHAT HAPPENS, in order, for a command somebody is acting for:
   1. ``home_opening.refused`` (in ``home_control.send``, on whatever this flag says) has already let it through.
@@ -142,7 +143,7 @@ QUIET_FREE = frozenset({"media.off", "media.quieter"})
 WHOS = ("everyone", "household", "adults")
 HOUSEHOLD, GUEST_LEVEL = "household", "guest"
 #: could not tell what it reaches, or it could open something: never sent while the kernel cannot be asked (``home_secure``)
-UNSEEN, MIXED, SCENE_OPENS, SCENE_LIGHTS = "unseen.open", "mixed.set", "scene.open", "scene.lights"
+UNSEEN, MIXED, SCENE_OPENS, SCENE_LIGHTS = "unseen.open", "mixed.set", "scene.open", "scene.lights"   # + ".<who>"
 
 
 def open_to(actor: Optional[str], level: str, kind: str, act: str, who: str) -> bool:
@@ -224,7 +225,8 @@ async def _home_command(path: str, body: dict, *, full: Any = None) -> tuple[str
     ``home_opening.reaches_unnamed``) or whose (domain, service) pair is not a listed one, or that carries a payload
     (``home_opening.unlisted``), is ``unseen.open``: what it reaches is not known. One that names devices of more than one kind
     is ``mixed.set``. A scene, script or automation is read (``home_runnables``): ``scene.open`` when it opens something, cannot
-    be read, or is asked for anything but a plain run; ``scene.lights`` when it is turned on and proved lights-only; else
+    be read, or is asked for anything but a plain run; ``scene.lights.<who>`` when it is turned on and proved lights-only (the
+    STRICTEST setting of the lights it touches, ``home_runnables.light_members``; a member it cannot list: adults); else
     ``scene.<act>``. A FULL ADULT's scene is NOT read (the adults-only check reads none for an adult either; no extra call to
     the bridge): it is ``scene.open``, "may open, not read", so it is asked first and never run while the kernel cannot be
     asked. The rest is ``<kind>.<act>.<who>``, for ``everyone`` only when every device named is."""
@@ -258,7 +260,17 @@ async def _home_command(path: str, body: dict, *, full: Any = None) -> tuple[str
                 return SCENE_OPENS, _closed(entity)
             lights = lights and await home_runnables.lights_only(i)
         if lights and action == "turn_on":
-            return SCENE_LIGHTS, _closed(entity)
+            # every light it touches, by its OWN setting: the scene carries the STRICTEST of them, so a lights-only scene
+            # is never a way round an adults-only lamp (a member Zoe cannot list makes it adults)
+            members: set = set()
+            for i in ids:
+                got = await home_runnables.light_members(i)
+                if not got:
+                    return f"{SCENE_LIGHTS}.adults", _closed(entity)
+                members.update(got)
+            settings = await home_devices.facts(sorted(members))
+            who = max((settings[m][1] for m in settings), key=WHOS.index, default="adults")
+            return f"{SCENE_LIGHTS}.{who}", _closed(entity)
         return f"scene.{_ACT_OF.get(action, 'set')}", _closed(entity)
     who = max((known[i][1] for i in ids), key=WHOS.index)      # the STRICTEST of the devices named
     if kind == "media" and _quieter(action, data):

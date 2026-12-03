@@ -136,12 +136,20 @@ Two rules no setting gets round (applied on every read and every write, so a han
 integrity rule that what opens the house needs a verified adult): an entity whose own domain is a lock, an alarm panel, a
 cover or a valve IS that; a lock or a cover (by domain, or a switch the household MARKED as one, such as a relay on a garage
 door) is ALWAYS adults. It is its own table, not columns on `room_devices`: a device in no room must be settable, and a room
-edit deletes and re-inserts that room's rows.
+edit deletes and re-inserts that room's rows. A device can only be SET to a kind the home door reads it as (`kind_choices`:
+its own domain's kind, or any kind for a `switch` / `input_boolean`; a lamp is a light, a vacuum is `other` and adults only),
+and the screens offer exactly those. Each save is ONE statement (`home_devices.UPSERT`; a room move `rooms.MOVE_DEVICE`): on
+the production database every statement commits on its own, so a delete-then-insert had a moment with no saved setting (read
+as the kind's default) and an interrupted one lost the row; a failed read of the table makes every device adults.
 
 **The one table and the one rule.** `RESTRICTED_MAY` is one line of `<kind>.<act>` anyone but a full adult may EVER do: on,
 off and set of a light, fan, plug, the heating, a media player and an `other` device (set = a brightness, a temperature, a
 mode, a fan speed, a volume), `media.quieter`, and `scene.lights`. Never a lock or a cover, never `open`, never a scene Zoe has
-not proved lights-only, never anything that names no target. A command is allowed when its `<kind>.<act>` is in that line AND
+not proved lights-only, never anything that names no target. A lights-only scene or script is asked as
+`scene.lights.<who>`: `<who>` is the STRICTEST setting among the lights it turns on (`home_runnables.light_members`; a member
+it cannot list makes it `adults`), so a scene is never a way round a lamp kept for adults. Several devices in one spoken
+command are all asked before any is sent (`home_control.ask_all`): one refusal and none is switched; an area or a group is
+`unseen.open`, an adult's only. A command is allowed when its `<kind>.<act>` is in that line AND
 the device's setting opens it to the asker (`open_to(actor, level, kind, act, who)`: `everyone` to both levels, `household`
 to a child); a speaker's quiet stops (`QUIET_FREE`: pause, stop, off, turn down, mute) are open whoever it is for. The same
 lines are in `labs/zoe-os/zoe_os/home_door.py` (the kernel decides with them) and `services/zoe-data/action_doors.py` (used

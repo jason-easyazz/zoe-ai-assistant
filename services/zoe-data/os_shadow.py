@@ -1226,7 +1226,7 @@ HOME_SECURE_KINDS = ("lock", "cover")       # always adults: ``<secure kind>.*.<
 HOME_DOOR_VERBS = (
     *(f"{k}.{a}.{w}" for k in HOME_KINDS for a in (*HOME_ACTS, *(("quieter",) if k == "media" else ()))
       for w in HOME_WHOS if w == "adults" or k not in HOME_SECURE_KINDS),
-    *(f"scene.{a}" for a in HOME_ACTS), "scene.lights", "unseen.open", "mixed.set",
+    *(f"scene.{a}" for a in HOME_ACTS), *(f"scene.lights.{w}" for w in HOME_WHOS), "unseen.open", "mixed.set",
     *(f"device.set.{k}.{w}" for k in HOME_KINDS for w in HOME_WHOS if w == "adults" or k not in HOME_SECURE_KINDS))
 AREAS = {"lists": _Area(LISTS_FLAG, LISTS_ASK_MS_FLAG, DOOR_VERBS, LIST_SHADOW_VERBS, "list_ask", "list_report", "list", "items", False),
          "reminders": _Area(REMINDERS_FLAG, None, REMINDER_DOOR_VERBS, REMINDER_SHADOW_VERBS, "door_ask", "door_report", "target",

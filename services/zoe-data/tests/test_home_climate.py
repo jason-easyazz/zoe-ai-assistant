@@ -201,7 +201,36 @@ def test_temperature_outside_the_units_range_is_clamped_to_it_and_says_so(monkey
 def test_temperature_is_snapped_to_the_units_step(monkeypatch):
     b = _Bridge(monkeypatch, [_unit("climate.demo_a", "Attic Air Conditioner", step=1.0)])
     _ask(_set("set_temperature", "air con", degrees=22.5))
-    assert b.sent[0][1]["data"] == {"temperature": 22.0}
+    assert b.sent[0][1]["data"] == {"temperature": 23.0}      # a half rounds UP, as the panel's own dial does (``_tsnap``)
+
+
+@pytest.mark.parametrize("low, high, step, asked, sent", [
+    (17, 30, 2, 20, 21), (17, 30, 2, 19.9, 19), (17, 30, 2, 18, 19), (17, 30, 2, 17, 17), (17, 30, 2, 30, 29),
+    (17, 30, 2, 29.5, 29),
+    (17, 31, 2, 17, 17), (17, 31, 2, 31, 31), (17, 31, 2, 21, 21),          # the reviewer's own unit: both ends, and 21
+    (18, 30, 0.5, 21.2, 21.0), (18, 30, 0.5, 21.25, 21.5), (18, 30, 0.5, 18.1, 18.0), (18, 30, 0.5, 30, 30),
+    (16, 30, 1, 22.5, 23), (16, 30, 1, 22.4, 22), (16, 30, 1, 16, 16),
+    (16, 30, None, 22.37, 22.37), (16, 30, 0, 22.37, 22.37),
+])
+def test_the_step_grid_starts_at_the_units_minimum(low, high, step, asked, sent):
+    """Review 1 December (F3): a unit with min 17 and step 2 takes 17, 19, 21 ... 29, never 18, 20 or 30. THE ONE step rule
+    (``snap_degrees``) anchors the grid at the unit's minimum, rounds a half up and stays inside the range; no step sends the
+    value as said. Control run: ``grid_from_zero`` (``round(v / step) * step``, the code before this review) -> the min-17
+    rows send 20, 18 and 30: fails."""
+    unit = _unit("climate.demo_a", "Attic Air Conditioner", min=low, max=high, step=step)
+    assert smart_home_service.checked_climate_setting(unit, "set_temperature", asked) == (sent, "")
+    assert smart_home_service.snap_degrees(asked, low, high, step) == sent
+
+
+def test_a_change_beyond_the_top_of_the_grid_is_the_highest_value_the_unit_takes(monkeypatch):
+    """Min 17, max 30, step 2: "warmer" from 28 is 29 (the top of its grid), said as as warm as it goes; from 29 it is
+    already there and nothing is sent."""
+    b = _Bridge(monkeypatch, [_unit("climate.demo_a", "Attic Air Conditioner", min=17.0, max=30.0, step=2.0, target=28.0)])
+    out = _ask(_set("set_temperature", "air con", delta=3.0))
+    assert b.sent[0][1]["data"] == {"temperature": 29.0} and out["spoken_summary"].startswith("That's as warm as it goes.")
+    b = _Bridge(monkeypatch, [_unit("climate.demo_a", "Attic Air Conditioner", min=17.0, max=30.0, step=2.0, target=29.0)])
+    out = _ask(_set("set_temperature", "air con", delta=1.0))
+    assert b.sent == [] and out["spoken_summary"] == "Attic Air Conditioner is already as warm as it goes, 29 degrees."
 
 
 def test_a_unit_that_is_off_is_said_to_be_off(monkeypatch):
@@ -233,6 +262,29 @@ def test_a_mode_the_unit_does_not_list_is_said_and_never_sent(monkeypatch):
     b = _Bridge(monkeypatch, [_unit("climate.demo_a", "Attic Air Conditioner", modes=["off", "cool"])])
     out = _ask(_set("set_hvac_mode", "air con", setting="heat"))
     assert b.sent == [] and out["spoken_summary"] == "Attic Air Conditioner has these modes: off, cool."
+
+
+def test_a_unit_that_spells_its_settings_its_own_way_is_sent_its_own_spelling(monkeypatch):
+    """Review 1 December (F1): Home Assistant hands each unit's lists over as the unit spells them ("Low", "Auto", "Eco"). What
+    was said is matched without regard to case, and the unit's EXACT value is sent (the bridge checks it against the same list,
+    exactly). Zoe says it in lower case. Control run: ``lowered_list`` (the listing lower-casing the lists, the code before this
+    review) -> ``fan_mode`` "low" is sent where the unit listed "Low": the payload assertion fails."""
+    row = {"entity_id": "climate.demo_a", "state": "cool", "attributes": {
+        "friendly_name": "Attic Air Conditioner", "temperature": 22, "min_temp": 16, "max_temp": 30, "target_temp_step": 1,
+        "hvac_modes": ["off", "Cool", "HEAT"], "fan_modes": ["Low", "Medium", "Auto"], "preset_modes": ["Eco", "Boost"],
+        "swing_modes": ["Off", "Vertical"]}}
+    unit = smart_home_service._device_from_climate(row)
+    assert unit["fan_modes"] == ["Low", "Medium", "Auto"] and unit["modes"] == ["off", "Cool", "HEAT"]
+    b = _Bridge(monkeypatch, [unit])
+    said = [_ask(_set(a, "air con", setting=v))["spoken_summary"] for a, v in
+            (("set_fan_mode", "low"), ("set_hvac_mode", "heat"), ("set_preset_mode", "ECO"), ("set_swing_mode", "vertical"))]
+    assert [p["data"] for _, p in b.sent] == [{"fan_mode": "Low"}, {"hvac_mode": "HEAT"}, {"preset_mode": "Eco"},
+                                             {"swing_mode": "Vertical"}]
+    assert said == ["Set the fan on Attic Air Conditioner to low.", "Set Attic Air Conditioner to heat.",
+                    "Set Attic Air Conditioner to eco mode.", "Set the swing on Attic Air Conditioner to vertical."]
+    b.sent.clear()
+    out = _ask(_set("set_fan_mode", "air con", setting="turbo"))
+    assert b.sent == [] and out["spoken_summary"] == "Attic Air Conditioner has these fan speeds: low, medium, auto."
 
 
 def test_a_plug_named_an_air_conditioner_takes_no_temperature(monkeypatch):

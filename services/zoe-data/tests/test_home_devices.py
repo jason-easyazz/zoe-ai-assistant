@@ -187,6 +187,11 @@ def test_the_two_rules_hold_whatever_is_stored():
     assert home_devices.settle("switch.bedroom_light", "light", "everyone") == ("light", "everyone")
     assert home_devices.settle("switch.bedroom_light", "light", "nonsense") == ("light", "everyone")      # the kind's default
     assert home_devices.settle("light.study_lamp", "light", "adults") == ("light", "adults")
+    # review 1 December (F2): a kind the door would never read this entity as counts as nothing stored, and an entity no door
+    # kind fits is adults only whatever is stored
+    assert home_devices.settle("light.study_lamp", "plug", "everyone") == ("light", "everyone")
+    assert home_devices.settle("climate.hall", "light", "everyone") == ("heating", "everyone")
+    assert home_devices.settle("vacuum.robo", "other", "everyone") == ("other", "adults")
 
 
 def test_every_kind_that_cannot_open_the_house_offers_all_three_settings():
@@ -196,6 +201,23 @@ def test_every_kind_that_cannot_open_the_house_offers_all_three_settings():
     for kind in ("light", "fan", "plug", "heating", "media", "other"):
         assert home_devices.who_choices(kind) == ("everyone", "household", "adults"), kind
     assert home_devices.who_choices("lock") == home_devices.who_choices("cover") == ("adults",)
+    assert home_devices.who_choices("other", "vacuum.robo") == ("adults",)                      # no door kind fits it
+    assert home_devices.who_choices("light", "switch.bedroom_wall") == ("everyone", "household", "adults")
+
+
+def test_the_kinds_offered_for_a_device_are_the_kinds_the_home_door_reads_it_as():
+    """Review 1 December (F2): the screens offer, and the API stores, only a kind the home door will read THIS entity as
+    (``action_doors.fits``: its own domain's kind, or anything for a switch or a helper). The table is the door's, pinned
+    equal here. Control run: ``any_kind_for_any_domain`` (``kind_choices`` returning every kind) -> the lamp row fails."""
+    assert home_devices.kind_choices("light.study_lamp") == ("light",)
+    assert home_devices.kind_choices("climate.hall") == ("heating",) and home_devices.kind_choices("fan.hall") == ("fan",)
+    assert home_devices.kind_choices("media_player.lounge") == ("media",) and home_devices.kind_choices("lock.front") == ("lock",)
+    assert home_devices.kind_choices("switch.kettle_plug") == home_devices.KINDS == home_devices.kind_choices("input_boolean.x")
+    assert home_devices.kind_choices("vacuum.robo") == ("other",)
+    assert home_devices.ASSIGNABLE_DOMAINS == action_doors.ASSIGNABLE_DOMAINS
+    for entity in ("light.a", "fan.a", "climate.a", "water_heater.a", "media_player.a", "cover.a", "lock.a", "switch.a", "vacuum.a"):
+        for kind in home_devices.KINDS:
+            assert home_devices.door_takes(kind, entity) is action_doors.fits(kind, entity), (kind, entity)
     assert {k: home_devices.default_who(k) for k in home_devices.KINDS} == {
         "light": "everyone", "fan": "adults", "plug": "adults", "heating": "adults", "media": "adults", "cover": "adults",
         "lock": "adults", "other": "adults"}
@@ -205,7 +227,12 @@ def test_every_kind_that_cannot_open_the_house_offers_all_three_settings():
     ("switch.bedroom_light", ("other", "adults"), "light", None, ("light", "everyone")),       # called a light: its default who
     ("switch.bedroom_light", ("light", "everyone"), None, "adults", ("light", "adults")),
     ("light.kitchen_lamp", ("light", "adults"), None, "everyone", ("light", "everyone")),
-    ("light.kitchen_lamp", ("light", "everyone"), "plug", None, ("plug", "adults")),            # no longer a light: adults
+    ("light.kitchen_lamp", ("light", "everyone"), "plug", None, "kind_not_for_device"),         # a lamp is a light: the door
+    ("light.kitchen_lamp", ("light", "everyone"), "heating", "everyone", "kind_not_for_device"),  # reads nothing else of it
+    ("climate.hall", ("heating", "adults"), "light", None, "kind_not_for_device"),
+    ("switch.kettle_plug", ("other", "adults"), "heating", "household", ("heating", "household")),  # a switch may be anything
+    ("vacuum.robo", ("other", "adults"), None, "everyone", "adults_only_device"),               # no door kind fits a vacuum
+    ("vacuum.robo", ("other", "adults"), "light", None, "kind_not_for_device"),
     ("switch.garage_relay", ("other", "adults"), "cover", None, ("cover", "adults")),          # a relay marked as a door
     ("switch.kettle_plug", ("other", "adults"), "plug", "adults", ("plug", "adults")),
     ("lock.front_door", ("lock", "adults"), "lock", "adults", ("lock", "adults")),
@@ -226,7 +253,9 @@ def test_every_kind_that_cannot_open_the_house_offers_all_three_settings():
 ])
 def test_what_may_be_set_and_what_is_refused(entity, now, kind, who, want):
     """Controls run: ``secure_kind_can_be_everyone`` (the ``always_adults`` refusal dropped from ``wanted``) -> the four
-    always-adults rows store ``adults`` silently instead of refusing; ``lock_can_be_renamed`` (``fixed_kind`` refusal dropped)."""
+    always-adults rows store ``adults`` silently instead of refusing; ``lock_can_be_renamed`` (``fixed_kind`` refusal dropped);
+    ``any_kind_for_any_domain`` (the ``kind_choices`` refusal dropped, review 1 December F2) -> the lamp is stored as a plug and
+    the heater as a light: the three ``kind_not_for_device`` rows fail."""
     if isinstance(want, tuple):
         assert home_devices.wanted(entity, now, kind, who) == want
     else:
@@ -245,6 +274,8 @@ def test_the_list_gives_every_device_its_room_kind_and_who_and_says_who_is_looki
     assert (by["switch.bedroom_light"]["room_id"], by["switch.bedroom_light"]["kind"], by["switch.bedroom_light"]["who"]) == ("r-bed", "other", "adults")
     assert by["switch.kettle_plug"]["room_id"] is None and by["switch.kettle_plug"]["name"] == "Kettle plug"
     assert by["lock.front_door"]["kind_fixed"] is True and by["lock.front_door"]["who_choices"] == ["adults"]
+    assert by["light.kitchen_lamp"]["kind_choices"] == ["light"] and by["light.kitchen_lamp"]["kind_fixed"] is True
+    assert by["switch.kettle_plug"]["kind_choices"] == list(home_devices.KINDS) and by["switch.kettle_plug"]["kind_fixed"] is False
     assert (by["light.kitchen_lamp"]["who_default"], by["switch.kettle_plug"]["who_default"], by["lock.front_door"]["who_default"]) == ("everyone", "adults", "adults")
     assert by["light.kitchen_lamp"]["who_choices"] == ["everyone", "household", "adults"] == by["media_player.lounge"]["who_choices"]
     assert out["kinds"] == list(home_devices.KINDS) and out["rooms"] == [{"id": "r-bed", "name": "Bedroom"}, {"id": "r-kit", "name": "Kitchen"}]
@@ -353,6 +384,89 @@ def test_an_adult_calls_a_switch_a_light_opens_it_to_everyone_and_moves_it(db):
     assert _row(db, "switch.bedroom_light") == ("fan", "adults")
 
 
+class _AutoDb(_Db):
+    """The production database's semantics (``db_pool.AsyncpgCompat``): every statement commits as it runs and ``commit`` is a
+    no-op, so another connection sees each statement's result at once. ``before``: called with each write statement just before
+    it runs (a reader slipping in between statements); ``fail_on``: a statement prefix that raises instead of running (the
+    save interrupted there)."""
+
+    def __init__(self, path, before=None, fail_on=None):
+        super().__init__(path)
+        self._conn.isolation_level = None
+        self.before, self.fail_on = before, fail_on
+
+    async def execute(self, sql, params=()):
+        head = sql.lstrip().split()[0].upper()
+        if head in ("INSERT", "UPDATE", "DELETE"):
+            if self.before:
+                await self.before(sql)
+            if self.fail_on and sql.lstrip().upper().startswith(self.fail_on):
+                raise sqlite3.OperationalError("induced: the connection dropped mid-save")
+        return await super().execute(sql, params)
+
+    async def commit(self):
+        return None
+
+
+def _seen_between(db, tmp_path, entity_id):
+    """``(a db whose every write first reads the device's setting on ANOTHER connection, the settings read)``."""
+    reader = _AutoDb(str(tmp_path / "home.db"))
+    seen: list = []
+
+    async def read(sql):
+        seen.append((await home_devices.facts([entity_id], reader))[entity_id])
+
+    return _AutoDb(str(tmp_path / "home.db"), before=read), seen
+
+
+def test_a_saved_setting_is_never_missing_while_it_is_changed(db, tmp_path):
+    """SECURITY (review 1 December, S1): a lamp kept for ADULTS is changed to the household. A command evaluated at ANY moment of
+    the save (a reader on another connection, before every write statement, on the production database's autocommit semantics)
+    sees the old setting or the new one, never no row (which reads as the kind's default: a light for EVERYONE). One statement
+    replaces the row (``home_devices.UPSERT``). Control run: ``delete_then_insert`` (the save as two statements, DELETE then
+    INSERT, the code before this review) -> a reader between them sees ``("light", "everyone")``: the first assertion fails."""
+    db._conn.execute("INSERT INTO home_devices VALUES ('light.study_lamp', 'light', 'adults', '2026-01-01')")
+    db._conn.commit()
+    auto, seen = _seen_between(db, tmp_path, "light.study_lamp")
+    assert _run(home_devices.set_facts(auto, "light.study_lamp", actor=ANN, who="household")) == ("light", "household")
+    assert seen and all(s in {("light", "adults"), ("light", "household")} for s in seen), seen
+    assert _row(db, "light.study_lamp") == ("light", "household")
+
+
+def test_an_interrupted_save_keeps_the_old_setting(db, tmp_path):
+    """SECURITY (S1): the connection drops in the middle of the save: the device keeps the setting it had (still adults), the
+    error reaches the caller, and nothing reads as the default. Control run: ``delete_then_insert`` -> the DELETE has run when the
+    INSERT fails: the row is gone and the lamp reads as for everyone: the second assertion fails."""
+    db._conn.execute("INSERT INTO home_devices VALUES ('light.study_lamp', 'light', 'adults', '2026-01-01')")
+    db._conn.commit()
+    auto = _AutoDb(str(tmp_path / "home.db"), fail_on="INSERT")
+    with pytest.raises(sqlite3.OperationalError):
+        _run(home_devices.set_facts(auto, "light.study_lamp", actor=ANN, who="everyone"))
+    assert _row(db, "light.study_lamp") == ("light", "adults")
+    assert _run(home_devices.facts(["light.study_lamp"], db))["light.study_lamp"] == ("light", "adults")
+
+
+def test_a_move_to_another_room_is_one_statement_and_an_interrupted_one_keeps_the_room(db, tmp_path):
+    """The room move (``rooms.MOVE_DEVICE``) is the same: one statement, so the device is never in no room, and a move that
+    fails leaves it where it was. Control run: ``move_as_delete_then_insert`` -> the lamp is in no room afterwards."""
+    auto = _AutoDb(str(tmp_path / "home.db"), fail_on="INSERT")
+    with pytest.raises(sqlite3.OperationalError):
+        _run(rooms.set_device("light.kitchen_lamp", _Request({"room_id": "r-bed"}), user=dict(ADULT, acting_adult=ANN), db=auto))
+    assert [r[0] for r in db._conn.execute("SELECT room_id FROM room_devices WHERE entity_id = 'light.kitchen_lamp'")] == ["r-kit"]
+    assert _put(db, "light.kitchen_lamp", {"room_id": "r-bed"})["device"]["room_id"] == "r-bed"
+
+
+def test_a_settings_read_that_fails_is_adults_for_every_device(db, monkeypatch):
+    """The read side fails closed: when the table cannot be read every device is adults (its kind by its domain)."""
+    async def broken(ids, db=None):
+        raise sqlite3.OperationalError("induced: no table")
+
+    monkeypatch.setattr(home_devices, "_read", broken)
+    got = _run(home_devices.facts(["light.kitchen_lamp", "switch.bedroom_light", "climate.hall"]))
+    assert got == {"light.kitchen_lamp": ("light", "adults"), "switch.bedroom_light": ("other", "adults"),
+                   "climate.hall": ("heating", "adults")}
+
+
 @pytest.mark.parametrize("entity, body, sentence", [
     ("lock.front_door", {"who": "everyone"}, "always for adults"),
     ("cover.garage_door", {"who": "everyone"}, "always for adults"),
@@ -363,6 +477,9 @@ def test_an_adult_calls_a_switch_a_light_opens_it_to_everyone_and_moves_it(db):
     ("light.kitchen_lamp", {"who": "kids"}, "who must be everyone, household or adults"),
     ("scene.movie_time", {"who": "everyone"}, "not a device"),
     ("light.kitchen_lamp", {"room_id": "r-nowhere"}, "room not found"),
+    ("light.kitchen_lamp", {"kind": "plug"}, "can't be called that"),
+    ("climate.hall", {"kind": "light", "who": "everyone"}, "can't be called that"),
+    ("vacuum.robo", {"who": "everyone"}, "stays adults only"),
 ])
 def test_the_api_refuses_what_cannot_be_set_and_stores_nothing(db, entity, body, sentence):
     """The always-adults kinds, by the adult herself. Control run: ``secure_kind_can_be_everyone`` -> the first three rows
@@ -580,7 +697,7 @@ def test_the_two_levels_read_what_was_set_through_the_api(db, monkeypatch):
 
 
 # ---- the migration ---------------------------------------------------------------------------------------------------------------
-def test_the_migration_makes_the_table_the_code_reads_and_stores_no_member():
+def test_the_migration_makes_the_table_the_code_reads_and_stores_no_member(monkeypatch):
     """Control run: a ``updated_by`` column added to the migration fails the column assertion (a member id would need a
     forget path)."""
     import importlib.util
@@ -590,13 +707,10 @@ def test_the_migration_makes_the_table_the_code_reads_and_stores_no_member():
     statements: list = []
     import alembic
 
-    real = alembic.op
-    try:
-        alembic.op = type("Op", (), {"execute": staticmethod(statements.append)})
-        spec.loader.exec_module(mod)
-        mod.upgrade()
-    finally:
-        alembic.op = real
+    # restored by pytest whatever happens (a direct assignment would leak a fake ``op`` into every later test on a failure)
+    monkeypatch.setattr(alembic, "op", type("Op", (), {"execute": staticmethod(statements.append)}))
+    spec.loader.exec_module(mod)
+    mod.upgrade()
     assert (mod.revision, mod.down_revision) == ("0085", "0084") and len(statements) == 1
     conn = sqlite3.connect(":memory:")
     conn.execute(statements[0])
@@ -627,7 +741,7 @@ def _harness(src: Path | None = None) -> subprocess.CompletedProcess:
 def test_the_phone_page_harness_passes():
     proc = _harness()
     assert proc.returncode == 0, f"harness failed:\n{proc.stdout}\n{proc.stderr}"
-    assert "10 checks passed" in proc.stdout
+    assert "11 checks passed" in proc.stdout
 
 
 @pytest.mark.parametrize("old,new", [
@@ -647,6 +761,8 @@ def test_the_phone_page_harness_passes():
      "await api('PUT', '/api/rooms/' + encodeURIComponent(room.id), { name: name, id: room.id });"),  # rename sends more than the name
     ("if (busy || !state || !state.can_edit) return;\n            name = String", "if (busy || !state) return;\n            name = String"),  # a viewer renames
     ("(d.who_default === w[0] ? ' (default)' : '')", "''"),                                        # the default is not said
+    ("(d.kind_choices || [d.kind])", "(state.kinds || [])"),                                       # every kind offered on a lamp
+    ("return Promise.race([promise, late])", "return promise"),                                    # no deadline: a hung server hangs it
 ])
 def test_negative_controls_turn_the_page_harness_red(tmp_path, old, new):
     src = MODULE.read_text(encoding="utf-8")
@@ -674,7 +790,7 @@ def test_the_panel_harness_passes():
     Controls: the mutations below, each run and each red."""
     proc = _panel_harness()
     assert proc.returncode == 0, f"panel harness failed:\n{proc.stdout}\n{proc.stderr}"
-    assert "10 checks passed" in proc.stdout
+    assert "11 checks passed" in proc.stdout
 
 
 @pytest.mark.parametrize("old,new", [
@@ -687,6 +803,7 @@ def test_the_panel_harness_passes():
     ("[w,DV_WHO[w]+(d.who_default===w?' (default)':''),(d.who_choices||[]).indexOf(w)>=0]",
      "[w,DV_WHO[w]+(d.who_default===w?' (default)':''),true]"),                                     # Everyone offered on a lock
     ("return (_devWho&&_devWho.enforced&&!_devWho.full&&", "return (_devWho&&_devWho.enforced&&"),    # the mark for an adult too
+    ("var kinds=(d.kind_choices||[d.kind]).map(", "var kinds=(_devs.kinds||[]).map("),              # every kind offered on a lamp
 ])
 def test_negative_controls_turn_the_panel_harness_red(tmp_path, old, new):
     src = PANEL_PAGE.read_text(encoding="utf-8")

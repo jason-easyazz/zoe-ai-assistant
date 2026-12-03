@@ -76,9 +76,9 @@ function world(over) {
         kinds: ['light', 'fan', 'plug', 'heating', 'media', 'cover', 'lock', 'other'],
         ha_available: true, can_edit: true, viewer_full: true, enforced: true, needs_adult: 'Say “Zoe, it’s me” or sign in to change these.',
         devices: [
-            { entity_id: 'light.bed_lamp', name: 'Bed lamp', room_id: 'r-bed', room_name: 'Bedroom', kind: 'light', who: 'everyone', kind_fixed: false, who_choices: ['everyone', 'household', 'adults'], who_default: 'everyone' },
-            { entity_id: 'switch.bed_wall', name: HOSTILE, room_id: 'r-bed', room_name: 'Bedroom', kind: 'other', who: 'adults', kind_fixed: false, who_choices: ['everyone', 'household', 'adults'], who_default: 'adults' },
-            { entity_id: 'lock.front_door', name: 'Front door', room_id: null, room_name: null, kind: 'lock', who: 'adults', kind_fixed: true, who_choices: ['adults'], who_default: 'adults' },
+            { entity_id: 'light.bed_lamp', name: 'Bed lamp', room_id: 'r-bed', room_name: 'Bedroom', kind: 'light', who: 'everyone', kind_fixed: true, kind_choices: ['light'], who_choices: ['everyone', 'household', 'adults'], who_default: 'everyone' },
+            { entity_id: 'switch.bed_wall', name: HOSTILE, room_id: 'r-bed', room_name: 'Bedroom', kind: 'other', who: 'adults', kind_fixed: false, kind_choices: ['light', 'fan', 'plug', 'heating', 'media', 'cover', 'lock', 'other'], who_choices: ['everyone', 'household', 'adults'], who_default: 'adults' },
+            { entity_id: 'lock.front_door', name: 'Front door', room_id: null, room_name: null, kind: 'lock', who: 'adults', kind_fixed: true, kind_choices: ['lock'], who_choices: ['adults'], who_default: 'adults' },
         ],
     }, over || {});
 }
@@ -138,7 +138,7 @@ async function check(name, fn) {
         const b = panel({ can_edit: false, viewer_full: false });
         vm.runInContext('_dvList()', b); await settle();
         assert.strictEqual(b.modal.querySelector('.dvneed').textContent, 'Say “Zoe, it’s me” or sign in to change these.');
-        await openOne(b, 'light.bed_lamp');
+        await openOne(b, 'switch.bed_wall');      // a switch: every kind offered, so every kind of pick is on the screen
         assert.strictEqual(b.modal.querySelector('.dvneed').textContent, 'Say “Zoe, it’s me” or sign in to change these.');
         const all = b.modal.querySelectorAll('.dvchips button');
         assert(all.length > 8 && all.every((x) => x.disabled), 'every pick is disabled for a viewer who may not change it');
@@ -155,6 +155,18 @@ async function check(name, fn) {
         assert(chip(b, 'kind', 'light').classList.contains('on'), 'redrawn with what the server stored');
         await tap(b, 'room_id', '');
         assert.deepStrictEqual(b.sent.filter((s) => s[0] === 'PUT')[1], ['PUT', '/api/rooms/devices/switch.bed_wall', { room_id: null }], '"No room yet" is null');
+    });
+    await check('only the kinds the home door can read a device as are offered: a lamp is a light, a switch is anything', async () => {
+        // Review 1 December (F2). Control run: ``every_kind_offered`` (the picks from the global ``kinds``) -> the lamp offers
+        // eight kinds: fails.
+        const b = panel();
+        await openOne(b, 'light.bed_lamp');
+        assert.deepStrictEqual(chips(b, 'kind').querySelectorAll('button').map((x) => x.getAttribute('data-v')), ['light']);
+        assert(chips(b, 'kind').querySelectorAll('button').every((x) => x.disabled), 'and it cannot be changed');
+        await openOne(b, 'switch.bed_wall');
+        assert.deepStrictEqual(chips(b, 'kind').querySelectorAll('button').map((x) => x.getAttribute('data-v')), world().kinds);
+        await openOne(b, 'lock.front_door');
+        assert.deepStrictEqual(chips(b, 'kind').querySelectorAll('button').map((x) => x.getAttribute('data-v')), ['lock']);
     });
     await check('the screen shows what the SERVER stored, not what was tapped', async () => {
         const b = panel(undefined, (m) => (m === 'GET' ? world() : world()));      // the server stores nothing

@@ -95,8 +95,8 @@ _QUIET = {"media.off", "media.quieter"}                       # a speaker stoppe
 def _expected(level):
     """The verbs the one rule allows someone at ``level`` (``household``: a child; ``guest``: a guest or the bare panel),
     written out from the owner's rule rather than read from the door: the device's setting opens it (``everyone`` to both,
-    ``household`` to a child), a speaker's quiet stops whoever it is for, and a lights-only scene."""
-    out = {"scene.lights"}
+    ``household`` to a child), a speaker's quiet stops whoever it is for, and a lights-only scene by the strictest of its lights."""
+    out = {"scene.lights.everyone", *(("scene.lights.household",) if level == "household" else ())}
     for k in _EVERYDAY:
         for a in ("on", "off", "set", *(("quieter",) if k == "media" else ())):
             if f"{k}.{a}" not in _RESTRICTED_MAY:
@@ -117,11 +117,13 @@ def test_the_restricted_table_is_exactly_the_built_default_and_the_verbs_are_clo
     assert home_door.RESTRICTED_MAY == _RESTRICTED_MAY and home_door.QUIET_FREE == _QUIET
     assert {v for v in home_door.VERBS if home_door.restricted_may(v, target=aimed(v), level="household")} == _CHILD_MAY
     assert {v for v in home_door.VERBS if home_door.restricted_may(v, target=aimed(v))} == _GUEST_MAY      # default: strictest
-    assert len(home_door.VERBS) == len(set(home_door.VERBS)) == 103 + 8 + 20
+    assert len(home_door.VERBS) == len(set(home_door.VERBS)) == 103 + 10 + 20      # the others: scene.lights is one verb per setting (3, was 1)
     for verb in home_door.VERBS:
         parts = verb.split(".")
         if verb.startswith("device.set."):
             assert parts[2] in home_door.KINDS and parts[3] in home_door.WHOS and len(parts) == 4, verb
+        elif verb.startswith("scene.lights."):
+            assert parts[2] in home_door.WHOS and len(parts) == 3, verb      # a lights-only scene by its strictest light
         elif len(parts) == 3:
             assert parts[0] in home_door.KINDS and parts[2] in home_door.WHOS, verb
         else:
@@ -178,7 +180,7 @@ def test_nothing_secure_and_nothing_that_opens_is_open_to_anyone_but_an_adult():
     assert allowed == _CHILD_MAY | _GUEST_MAY
     assert {".".join(v.split(".")[:2]) for v in allowed} == set(home_door.RESTRICTED_MAY)      # every entry is exercised
     assert home_door.opens("cover.set.adults") and home_door.opens("lock.on.adults") and home_door.opens("unseen.open") and home_door.opens("scene.open")
-    assert not home_door.opens("lock.close.adults") and not home_door.opens("light.on.everyone") and not home_door.opens("scene.lights")
+    assert not home_door.opens("lock.close.adults") and not home_door.opens("light.on.everyone") and not home_door.opens("scene.lights.everyone")
     assert not any(home_door.restricted_may(v, target=aimed(v), level=lv) for v in home_door.SET_VERBS for lv in ("household", "guest"))
     assert not [v for v in home_door.VERBS if v.split(".")[0] in home_door.SECURE_KINDS and v.split(".")[-1] != "adults"]
 
@@ -202,10 +204,26 @@ def test_who_a_device_is_open_to_is_answered_in_one_place_that_is_told_the_actor
                     (None, "guest", "light", "on", "everyone"), (VISITOR, "guest", "light", "on", "everyone")]
 
 
-@pytest.mark.parametrize("verb", ["light.on.everyone", "light.off.everyone", "lock.open.adults", "scene.lights", "device.set.light.everyone"])
+@pytest.mark.parametrize("verb", ["light.on.everyone", "light.off.everyone", "lock.open.adults", "scene.lights.everyone", "device.set.light.everyone"])
 def test_someone_not_on_the_roster_controls_nothing(verb):
     """Control run: with the roster check dropped a stranger falls to the restricted rule and may turn a light on."""
     assert home(verb, STRANGER) == refused(door.UNKNOWN_PERSON)
+
+
+def test_a_lights_only_scene_is_asked_by_the_strictest_of_its_lights():
+    """SECURITY (#2789 review, 1 December): a lights-only scene is never a way round a lamp kept for adults. Production sends
+    ``scene.lights.<who>``, ``<who>`` the STRICTEST setting among the lights the scene touches, and the kernel answers it with
+    the same ``open_to`` as one lamp: a scene with an adults-only lamp in it is an adult's only (not a child, a guest or the
+    bare panel); one whose strictest lamp is the household's is a child's too, not a guest's; one of lamps for everyone is
+    anyone's. Control run: ``scene_who_ignored`` (``restricted_may`` skipping ``open_to`` for a scene) fails the first loop."""
+    for who, via in ((KID, None), (VISITOR, None), ("kiosk", "panel")):
+        assert home("scene.lights.adults", who, via=via, target="scene.any") == refused(door.ADULTS_ONLY), who
+        assert home("scene.lights.everyone", who, via=via, target="scene.any") == ALLOW, who
+    assert home("scene.lights.household", KID, target="scene.any") == ALLOW
+    assert home("scene.lights.household", VISITOR, target="scene.any") == refused(door.ADULTS_ONLY)
+    assert home("scene.lights.household", "kiosk", via="panel", target="scene.any") == refused(door.ADULTS_ONLY)
+    assert home("scene.lights.adults", OWNER, target="scene.any") == ALLOW
+    assert "scene.lights" not in home_door.VERBS      # the bare verb is gone: every lights-only scene says whose its lights are
 
 
 def _off_the_roster(tmp_path, roster=frozenset(PEOPLE) - {ADULT2, VISITOR}):
@@ -228,10 +246,10 @@ def test_the_kind_is_never_taken_on_the_callers_word_alone(who, via):
         for verb in ("light.on.everyone", "light.off.everyone", "light.set.everyone"):
             assert home(verb, who, via=via, target=target) == refused(door.ADULTS_ONLY), (verb, target)
     assert home("media.off.adults", who, via=via, target="light.demo_lamp_0001") == refused(door.ADULTS_ONLY)
-    assert home("scene.lights", who, via=via, target="lock.demo_0001") == refused(door.ADULTS_ONLY)
+    assert home("scene.lights.everyone", who, via=via, target="lock.demo_0001") == refused(door.ADULTS_ONLY)
     for target in ("light.demo_lamp_0001", "switch.demo_wall_0001", "input_boolean.demo_0001"):      # the controls
         assert home("light.on.everyone", who, via=via, target=target) == ALLOW, target
-    assert home("scene.lights", who, via=via, target="script.any") == ALLOW
+    assert home("scene.lights.everyone", who, via=via, target="script.any") == ALLOW
     for target in ("lock.demo_0001", "vacuum.demo_0001", None):
         assert home("light.on.everyone", OWNER, target=target) == ALLOW                          # an adult: everything
 
@@ -281,7 +299,7 @@ def test_a_member_taken_off_the_roster_may_not_control_the_music(tmp_path, verb)
         k.close()
 
 
-@pytest.mark.parametrize("verb", ["light.on.everyone", "media.off.adults", "scene.lights", "media.quieter.adults"])
+@pytest.mark.parametrize("verb", ["light.on.everyone", "media.off.adults", "scene.lights.everyone", "media.quieter.adults"])
 def test_a_member_taken_off_the_roster_controls_nothing_in_the_house_and_is_not_a_guest(tmp_path, verb):
     """A removed member is kept as a least-access person, which is the GUEST role: read as a guest they could still turn a light
     on. They are not on the roster, so they control nothing. Named control, in the test: with no roster installed the removed
@@ -391,7 +409,7 @@ def test_the_daemon_serves_music_and_home_control_by_the_two_levels(tmp_path, mo
         assert d.brain.call("door_report", ask=out["ask"], outcome="done")["outcome"] == "done"
         assert call("home", "light.set.everyone", KID, target="light.hall_lamp")["ask"]
         assert call("home", "media.quieter.adults", VISITOR, target="media_player.lounge")["ask"]
-        assert call("home", "scene.lights", "kiosk-1", via="panel", target="scene.movie_time")["ask"]
+        assert call("home", "scene.lights.everyone", "kiosk-1", via="panel", target="scene.movie_time")["ask"]
         assert call("home", "lock.open.adults", OWNER, target="lock.front_door")["ask"]
         assert call("home", "heating.set.household", KID, target="climate.hall")["ask"]           # opened to the household
         assert call("home", "heating.set.everyone", VISITOR, target="climate.hall")["ask"]        # opened to everyone

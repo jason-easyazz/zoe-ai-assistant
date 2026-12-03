@@ -760,7 +760,8 @@ def test_the_action_doors_and_the_real_kernel_agree_on_verbs_the_two_levels_and_
                 == home_door.decide({"k": kid_person}, verb, "k", target=target).allowed, (verb, target)
             assert not action_doors.home_quiet(verb, target) or home_door.restricted_may(verb, None, target), (verb, target)
         assert action_doors.home_secure(verb) == home_door.opens(verb) or verb.startswith("device.set."), verb
-    assert {action_doors.UNSEEN, action_doors.MIXED, action_doors.SCENE_OPENS, action_doors.SCENE_LIGHTS} <= set(home_door.VERBS)
+    assert {action_doors.UNSEEN, action_doors.MIXED, action_doors.SCENE_OPENS,
+            *(f"{action_doors.SCENE_LIGHTS}.{w}" for w in action_doors.WHOS)} <= set(home_door.VERBS)
     assert not any(v.split(".")[-2] in home_door.SECURE_KINDS and not v.endswith(".adults") for v in home_door.VERBS)
     kid = "member-kid"
     proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": kid, "role": "child", "guardians": [MEMBER]}], monkeypatch)
@@ -785,7 +786,10 @@ def test_the_action_doors_and_the_real_kernel_agree_on_verbs_the_two_levels_and_
                 (kid, "light.on.everyone", "light.kitchen_lamp", False, "allow"),
                 (kid, "light.set.everyone", "switch.bedroom_wall", False, "allow"),
                 (kid, "media.quieter.adults", "media_player.lounge", False, "allow"),
-                (kid, "scene.lights", "scene.movie_time", False, "allow"),
+                (kid, "scene.lights.everyone", "scene.movie_time", False, "allow"),
+                (kid, "scene.lights.household", "scene.movie_time", False, "allow"),
+                (kid, "scene.lights.adults", "scene.movie_time", False, "adults_only"),      # a scene with an adults-only lamp
+                ("guest", "scene.lights.household", "scene.movie_time", False, "adults_only"),
                 (kid, "heating.set.household", "climate.hall", False, "allow"),       # the household may change the heating
                 (kid, "media.on.everyone", "media_player.lounge", False, "allow"),
                 (kid, "light.on.adults", "light.study_lamp", False, "adults_only"),

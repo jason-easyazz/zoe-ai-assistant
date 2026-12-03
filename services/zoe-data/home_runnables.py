@@ -31,7 +31,7 @@ is re-read at most ``TTL_S`` later.
 from __future__ import annotations
 
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Optional
 
 import httpx
 
@@ -58,6 +58,7 @@ LIGHT_SERVICES = frozenset({"turn_on", "turn_off", "toggle"})
 
 _CACHE: dict[str, tuple[str, float]] = {}
 _LIGHTS: dict[str, bool] = {}      # entity id -> lights only; written with, and only good while, that id's ``_CACHE`` entry
+_MEMBERS: dict[str, tuple] = {}    # entity id -> the lights a lights-only one touches; written with that id's ``_CACHE`` entry
 _clock = time.monotonic
 
 
@@ -140,17 +141,22 @@ async def _judged(entity_id: Any) -> tuple:
     hit = _CACHE.get(eid)
     if hit and hit[1] > now:
         return hit[0], hit[0] == SAFE and _LIGHTS.get(eid, False)
+    members: tuple = ()
     try:
         body = await _read(eid)
         v = classify(body)
         lights = v == SAFE and names_only_lights(body)
+        if lights:
+            members = tuple(sorted({a["entity_id"].strip().lower() for a in body["actions"]}))
     except Exception:  # noqa: BLE001 - a timeout, no bridge, a body that is not JSON: Zoe cannot tell
         v, lights = UNREADABLE, False
     if len(_CACHE) >= MAX_ENTRIES:
         _CACHE.clear()
         _LIGHTS.clear()
+        _MEMBERS.clear()
     _CACHE[eid] = (v, now + (UNREADABLE_TTL_S if v == UNREADABLE else TTL_S))
     _LIGHTS[eid] = lights
+    _MEMBERS[eid] = members
     return v, lights
 
 
@@ -162,3 +168,12 @@ async def verdict(entity_id: Any) -> str:
 async def lights_only(entity_id: Any) -> bool:
     """Is this scene or script PROVED to touch lights and nothing else? False for anything Zoe cannot read. Never raises."""
     return (await _judged(entity_id))[1]
+
+
+async def light_members(entity_id: Any) -> Optional[tuple]:
+    """The lights a PROVED lights-only scene or script touches (entity ids), read with the same cached read; None when it is
+    not one (unreadable, or touching anything else). Never raises. The home door checks each member's own setting."""
+    _, lights = await _judged(entity_id)
+    if not lights:
+        return None
+    return _MEMBERS.get(str(entity_id or "").strip().lower()) or None

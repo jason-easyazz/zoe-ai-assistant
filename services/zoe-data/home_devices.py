@@ -46,10 +46,14 @@ DEFAULT_WHO = {"light": EVERYONE}
 #: an entity's own domain -> its kind. Anything not here (and ``switch`` / ``input_boolean`` on purpose) is ``other``.
 _KIND_OF_DOMAIN = {"light": "light", "fan": "fan", "climate": "heating", "water_heater": "heating", "humidifier": "heating",
                    "media_player": "media", "cover": "cover", "valve": "cover", "lock": "lock", "alarm_control_panel": "lock"}
+#: domains the household may call ANY kind (a wall light on a smart switch is a ``switch.*``): the same table as the home door's
+#: (``action_doors.ASSIGNABLE_DOMAINS``, the kernel's ``home_door.ASSIGNABLE_DOMAINS``; pinned equal by the tests)
+ASSIGNABLE_DOMAINS = ("switch", "input_boolean")
 
 
 class DeviceError(ValueError):
-    """What was asked cannot be set. ``code`` is closed: bad_entity | bad_kind | bad_who | fixed_kind | always_adults."""
+    """What was asked cannot be set. ``code`` is closed: bad_entity | bad_kind | bad_who | fixed_kind | always_adults |
+    kind_not_for_device | adults_only_device."""
 
     def __init__(self, code: str) -> None:
         super().__init__(code)
@@ -71,6 +75,21 @@ def fixed_kind(entity_id: Any) -> Optional[str]:
     return kind if kind in SECURE_KINDS else None
 
 
+def door_takes(kind: str, entity_id: Any) -> bool:
+    """Can the home door ever read this entity AS this kind? The door's own rule (``action_doors.fits``): its domain is that
+    kind, or the household may call it any kind (``ASSIGNABLE_DOMAINS``). A kind the door would not take is never offered,
+    never stored and never settled to: it would look set while the door treated the device as an adult's only."""
+    domain = _domain(entity_id)
+    return domain in ASSIGNABLE_DOMAINS or _KIND_OF_DOMAIN.get(domain) == kind
+
+
+def kind_choices(entity_id: Any) -> tuple:
+    """The kinds this entity may be SET to (the screens offer exactly these, ``describe``): every kind for a switch or a
+    helper; the one kind its own domain is (a ``light.*`` is a light) otherwise; ``other`` for a domain the door has no kind
+    for (a vacuum, a remote)."""
+    return tuple(k for k in KINDS if door_takes(k, entity_id)) or (default_kind(entity_id),)
+
+
 def default_who(kind: str) -> str:
     return ADULTS if kind in SECURE_KINDS else DEFAULT_WHO.get(kind, ADULTS)
 
@@ -78,15 +97,24 @@ def default_who(kind: str) -> str:
 def settle(entity_id: Any, kind: Any = None, who: Any = None) -> tuple:
     """``(kind, who)`` for this entity given what is stored (or nothing), with the two rules applied (module docstring).
     Anything stored that is not a known code counts as nothing stored."""
-    kind = fixed_kind(entity_id) or (kind if kind in KINDS else default_kind(entity_id))
-    if kind in SECURE_KINDS:
+    kind = fixed_kind(entity_id) or (kind if kind in kind_choices(entity_id) else default_kind(entity_id))
+    if kind not in who_open(entity_id, kind):
         return kind, ADULTS
     return kind, who if who in WHOS else default_who(kind)
 
 
-def who_choices(kind: str) -> tuple:
-    """What ``who`` may be set to for a device of this kind."""
-    return (ADULTS,) if kind in SECURE_KINDS else WHOS
+def who_open(entity_id: Any, kind: str) -> tuple:
+    """The kinds of this entity that may be opened beyond adults: ``(kind,)`` when the door would ever let someone who is not
+    a full adult use it as that kind (not a lock or a cover, and ``door_takes``), else ``()``."""
+    return (kind,) if kind not in SECURE_KINDS and door_takes(kind, entity_id) else ()
+
+
+def who_choices(kind: str, entity_id: Any = None) -> tuple:
+    """What ``who`` may be set to for a device of this kind (this entity, when given): adults only for a lock or a cover, and
+    for an entity the home door could never open to anyone else as that kind (a vacuum: no door kind fits it)."""
+    if kind in SECURE_KINDS or (entity_id is not None and not door_takes(kind, entity_id)):
+        return (ADULTS,)
+    return WHOS
 
 
 async def stored(db: Any, entity_ids: Optional[Iterable[str]] = None) -> dict:
@@ -135,12 +163,21 @@ def wanted(entity_id: str, now: tuple, kind: Any = None, who: Any = None) -> tup
     fixed = fixed_kind(entity_id)
     if kind is not None and fixed and kind != fixed:
         raise DeviceError("fixed_kind")
+    if kind is not None and kind not in kind_choices(entity_id):
+        raise DeviceError("kind_not_for_device")       # a kind the door would never read this entity as
     new_kind = kind if kind is not None else now[0]
     if who is not None and who != ADULTS and new_kind in SECURE_KINDS:
         raise DeviceError("always_adults")
+    if who is not None and who not in who_choices(new_kind, entity_id):
+        raise DeviceError("adults_only_device")        # the door could never open it to anyone else
     if who is None:
         who = default_who(new_kind) if (kind is not None and kind != now[0]) else now[1]
     return settle(entity_id, new_kind, who)
+
+
+#: the one write of a device's facts: insert or replace, in a single statement (PostgreSQL and SQLite share this syntax)
+UPSERT = ("INSERT INTO home_devices (entity_id, kind, who, updated_at) VALUES (?, ?, ?, ?) "
+          "ON CONFLICT (entity_id) DO UPDATE SET kind = excluded.kind, who = excluded.who, updated_at = excluded.updated_at")
 
 
 async def set_facts(db: Any, entity_id: str, *, actor: str, kind: Any = None, who: Any = None) -> tuple:
@@ -166,9 +203,9 @@ async def set_facts(db: Any, entity_id: str, *, actor: str, kind: Any = None, wh
             raise action_doors.HomeRefused(reason if decision == "refuse" else "unavailable")
         asked = kernel_door.Decision(decision, reason, ask, stamps=stamps, area="home")
     try:
-        await db.execute("DELETE FROM home_devices WHERE entity_id = ?", (entity_id,))
-        await db.execute("INSERT INTO home_devices (entity_id, kind, who, updated_at) VALUES (?, ?, ?, ?)",
-                         (entity_id, new[0], new[1], datetime.now(timezone.utc).isoformat()))
+        # ONE statement replaces the row (an upsert): no moment exists in which the device has no saved setting (it would
+        # read as its kind's default, an adults-only light as everyone), and a save that fails leaves the old row whole.
+        await db.execute(UPSERT, (entity_id, new[0], new[1], datetime.now(timezone.utc).isoformat()))
         await db.commit()
     except BaseException:
         kernel_door.wrote(asked, "failed")
@@ -180,8 +217,9 @@ async def set_facts(db: Any, entity_id: str, *, actor: str, kind: Any = None, wh
 def describe(entity_id: str, fact: tuple) -> Mapping[str, Any]:
     """The render-ready facts of one device for the API."""
     kind, who = fact
-    return {"kind": kind, "who": who, "kind_fixed": fixed_kind(entity_id) is not None, "who_choices": list(who_choices(kind)),
-            "who_default": settle(entity_id, kind, None)[1]}
+    choices = kind_choices(entity_id)
+    return {"kind": kind, "who": who, "kind_fixed": len(choices) == 1, "kind_choices": list(choices),
+            "who_choices": list(who_choices(kind, entity_id)), "who_default": settle(entity_id, kind, None)[1]}
 
 
 RETIRED_LEVELS_FILE = "home-levels.json"      # the per-child levels of #2703, read by nothing since the per-device setting

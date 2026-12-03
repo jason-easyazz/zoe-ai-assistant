@@ -43,10 +43,10 @@ function world(over) {
         kinds: ['light', 'fan', 'plug', 'heating', 'media', 'cover', 'lock', 'other'],
         ha_available: true, can_edit: true, viewer_full: true, enforced: true,
         devices: [
-            { entity_id: 'light.bed_lamp', name: 'Bed lamp', available: true, room_id: 'r-bed', room_name: 'Bedroom', kind: 'light', who: 'everyone', kind_fixed: false, who_choices: ['everyone', 'household', 'adults'], who_default: 'everyone' },
-            { entity_id: 'switch.bed_wall', name: HOSTILE, available: true, room_id: 'r-bed', room_name: 'Bedroom', kind: 'other', who: 'adults', kind_fixed: false, who_choices: ['everyone', 'household', 'adults'], who_default: 'adults' },
-            { entity_id: 'lock.front_door', name: 'Front door', available: true, room_id: null, room_name: null, kind: 'lock', who: 'adults', kind_fixed: true, who_choices: ['adults'], who_default: 'adults' },
-            { entity_id: 'media_player.lounge', name: 'Lounge speaker', available: false, room_id: null, room_name: null, kind: 'media', who: 'adults', kind_fixed: false, who_choices: ['everyone', 'household', 'adults'], who_default: 'adults' },
+            { entity_id: 'light.bed_lamp', name: 'Bed lamp', available: true, room_id: 'r-bed', room_name: 'Bedroom', kind: 'light', who: 'everyone', kind_fixed: true, kind_choices: ['light'], who_choices: ['everyone', 'household', 'adults'], who_default: 'everyone' },
+            { entity_id: 'switch.bed_wall', name: HOSTILE, available: true, room_id: 'r-bed', room_name: 'Bedroom', kind: 'other', who: 'adults', kind_fixed: false, kind_choices: ['light', 'fan', 'plug', 'heating', 'media', 'cover', 'lock', 'other'], who_choices: ['everyone', 'household', 'adults'], who_default: 'adults' },
+            { entity_id: 'lock.front_door', name: 'Front door', available: true, room_id: null, room_name: null, kind: 'lock', who: 'adults', kind_fixed: true, kind_choices: ['lock'], who_choices: ['adults'], who_default: 'adults' },
+            { entity_id: 'media_player.lounge', name: 'Lounge speaker', available: false, room_id: null, room_name: null, kind: 'media', who: 'adults', kind_fixed: true, kind_choices: ['media'], who_choices: ['everyone', 'household', 'adults'], who_default: 'adults' },
         ],
     }, over || {});
 }
@@ -91,7 +91,9 @@ const whoButtons = (n) => n.all(x => x.tagName === 'BUTTON' && x.getAttribute('d
         const [room, kind] = selects(card(doc, 'light.bed_lamp'));
         assert.strictEqual(room.value, 'r-bed');
         assert.strictEqual(kind.value, 'light');
-        assert.deepStrictEqual(kind.children.map(o => o.value), world().kinds);
+        assert.deepStrictEqual(kind.children.map(o => o.value), ['light'], 'a lamp is a light: no other kind is offered');
+        assert(kind.disabled, 'and its kind cannot be changed');
+        assert.deepStrictEqual(selects(card(doc, 'switch.bed_wall'))[1].children.map(o => o.value), world().kinds, 'a switch may be any kind');
         const [everyone, household, adults] = whoButtons(card(doc, 'light.bed_lamp'));
         assert(everyone.className.includes('on') && !adults.className.includes('on') && !everyone.disabled && !household.disabled && !adults.disabled);
         assert.strictEqual(everyone.textContent, 'Everyone, guests too (default)');
@@ -210,6 +212,7 @@ const whoButtons = (n) => n.all(x => x.tagName === 'BUTTON' && x.getAttribute('d
         assert(block.includes("esc(_devs.needs_adult||'Sign in to change these.')"));
         assert(block.includes("if(!b||b.disabled||b.classList.contains('on')||_dvBusy)return;"), 'a disabled pick sends nothing');
         assert(block.includes("[k,DV_KINDS[k]||k,!d.kind_fixed]") && block.includes("(d.who_choices||[]).indexOf(w)>=0]"), 'a lock cannot be renamed or opened');
+        assert(block.includes("var kinds=(d.kind_choices||[d.kind]).map("), 'only the kinds the door can read this device as');
         assert(block.includes("_dvLoad(function(){") && block.includes('var locked=!_devs||!_devs.can_edit;'), 'a refused write reloads what the server says now');
         assert(!/voice_session|full_adult|is_adult|role\s*===/.test(block), 'the panel never works out who is looking');
         // the phone stays the second way in; the small mark is only for a restricted viewer while the levels are on
@@ -217,6 +220,45 @@ const whoButtons = (n) => n.all(x => x.tagName === 'BUTTON' && x.getAttribute('d
         assert(panel.includes('class="padults"') && /_devWho\.enforced&&!_devWho\.full&&_devWho\.who\[eid\]==='adults'/.test(panel));
         const labels = (src) => (src.match(/light:\s*'Light'[\s\S]*?other:\s*'Something else'/) || [''])[0].replace(/\s+/g, '');
         assert(labels(block) && labels(block) === labels(fs.readFileSync(SRC, 'utf8')), 'the two interfaces call the kinds the same');
+    });
+
+    await check('a server that never answers: the page stops waiting after its deadline and says so; nothing hangs', async () => {
+        // Review 1 December (F4). Control run: ``no_deadline`` (``deadline`` returning the fetch as it is) -> the load never
+        // settles, the race below takes "hung", and this check fails.
+        const timers = [], aborted = [];
+        const doc = { ids: {}, createElement: (t) => new Node(t), getElementById: (id) => doc.ids[id] || null };
+        for (const id of ['homeDevices', 'homeNote', 'homeToast']) doc.ids[id] = new Node('div');
+        let hang = true, sent = 0;
+        const win = {
+            setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; }, clearTimeout: () => {},
+            AbortController: class { constructor() { this.signal = {}; } abort() { aborted.push(true); } },
+            fetch: (url, opts) => { sent++; return hang ? new Promise(() => {}) : Promise.resolve({ ok: true, status: 200, json: async () => world() }); },
+        };
+        vm.runInNewContext(fs.readFileSync(SRC, 'utf8'), { window: win, globalThis: win, JSON, Object, Number, String, encodeURIComponent, Promise });
+        assert.strictEqual(win.ZoeSetupHome.DEADLINE_MS, 10000);
+        const loading = win.ZoeSetupHome.init(doc);
+        await new Promise(r => setImmediate(r));
+        const deadline = timers.find(t => t.ms === 10000);
+        assert(deadline, 'the load has a 10 s deadline');
+        deadline.fn();
+        const out = await Promise.race([loading.then(() => 'settled'), new Promise(r => setTimeout(() => r('hung'), 200))]);
+        assert.strictEqual(out, 'settled');
+        assert(doc.ids.homeDevices.textContent.includes('Zoe took too long to answer'), doc.ids.homeDevices.textContent);
+        assert.strictEqual(aborted.length, 1, 'the request itself is aborted');
+        hang = false;                                    // the server is back: a fresh load draws the devices
+        await win.ZoeSetupHome.init(doc);
+        assert(doc.ids.homeDevices.textContent.includes('Bed lamp'));
+        hang = true;                                     // a save that never comes back: busy is released, the toast says so
+        timers.length = 0;
+        const saving = whoButtons(card(doc, 'light.bed_lamp'))[2].click();
+        await new Promise(r => setImmediate(r));
+        timers.find(t => t.ms === 10000).fn();
+        await saving;
+        assert(doc.ids.homeToast.textContent.includes('Zoe took too long to answer'));
+        hang = false;
+        const before = sent;
+        await whoButtons(card(doc, 'light.bed_lamp'))[2].click();
+        assert.strictEqual(sent, before + 1, 'the next save is sent: nothing was left busy');
     });
 
     if (failures.length) {

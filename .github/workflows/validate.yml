@@ -217,8 +217,9 @@ jobs:
           POSTGRES_URL: postgresql://zoe:${{ env.CI_DB_PASSWORD }}@localhost:5432/zoe
 
       # The people graph's invariants (advisory locks, transactional supersede + rollback, the 0043 timestamp trigger
-      # and indexes) only exist on REAL PostgreSQL. The file is deliberately NOT ci_safe (the slim lane has no
-      # database), so the marker lanes never select it: this step runs it by path against the service container
+      # and indexes), the reminder scheduler's lock and the one-statement saves of a device's settings only exist on REAL
+      # PostgreSQL. The files are deliberately NOT ci_safe (the slim lane has no
+      # database), so the marker lanes never select them: this step runs them by path against the service container
       # the Alembic step just migrated to head. ZOE_REQUIRE_PG_TESTS turns a missing database / driver into a FAILURE
       # here instead of a silent skip. It still skips cleanly everywhere else (no URL -> skipped).
       - name: People graph invariants on CI PostgreSQL
@@ -230,6 +231,7 @@ jobs:
             -o faulthandler_timeout=240 \
             services/zoe-data/tests/test_people_graph_postgres.py \
             services/zoe-data/tests/test_reminder_schedule_postgres.py \
+            services/zoe-data/tests/test_home_devices_postgres.py \
             -q -rs \
             --override-ini="asyncio_mode=auto"
         env:

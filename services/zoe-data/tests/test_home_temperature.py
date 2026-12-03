@@ -822,6 +822,27 @@ def test_one_unit_and_a_named_room_is_checked_against_the_room_table(monkeypatch
         assert out["spoken_summary"] == spoken
 
 
+def test_a_unit_moved_to_another_room_is_not_the_room_its_old_name_says(monkeypatch):
+    """Review 1 December (outdated thread, the wrong room by a device's name): "Bedroom Air Conditioner" that the room table
+    places in the STUDY is not "the bedroom's": the saved room wins over the name, nothing is sent, and Zoe asks. A name that
+    is not a room word still picks the unit ("the dyson"); a unit with no saved room is still found by the room word in its
+    name. Control run: ``name_beats_the_table`` (the room-word filter dropped from ``_climate_targets``) -> the study unit is
+    set: the first assertion fails."""
+    moved = _unit(DEN, "Bedroom Air Conditioner")
+    h = _House(monkeypatch, [moved], {DEN: "Study"})
+    out = _say("set the bedroom to 22")
+    assert h.sent == [] and out["spoken_summary"] == "The only one I can find is in the study. Set that one?"
+    h = _House(monkeypatch, [moved, _unit(LOFT, "Unit B")], {DEN: "Study", LOFT: "Loft"})
+    out = _say("set the bedroom air con to 22")
+    assert h.sent == [] and "bedroom" in out["spoken_summary"].lower()
+    h = _House(monkeypatch, [_unit(DEN, "Dyson Cooler"), _unit(LOFT, "Unit B")], {DEN: "Study", LOFT: "Loft"})
+    _say("set the dyson to 22")
+    assert h.sent == [{"entity_id": DEN, "action": "set_temperature", "data": {"temperature": 22.0}}]
+    h = _House(monkeypatch, [_unit(DEN, "Bedroom Air Conditioner"), _unit(LOFT, "Unit B")], {LOFT: "Loft"})
+    _say("set the bedroom to 22")
+    assert h.sent == [{"entity_id": DEN, "action": "set_temperature", "data": {"temperature": 22.0}}]
+
+
 @pytest.mark.parametrize("who, actor, speaker, asked_as", [
     ("named_guest", "guest", None, "panel"),     # (a) a named guest recognised this turn: the panel, the guest level
     ("child", "guest", KID, KID),                # (b) a recognised child, verified this turn: the child, household level
@@ -980,3 +1001,102 @@ def test_the_brains_dispatch_acts_as_the_turns_member(panel):
     panel["setting"]["who"] = "household"
     assert asyncio.run(_request(dispatch(KID))) == "sent" and panel["persons"][-1] == ("heating.set.household", KID)
     assert asyncio.run(_request(dispatch(ADULT))) == "sent" and panel["persons"][-1] == ("heating.set.household", ADULT)
+
+
+# ── review 1 December (S2, SECURITY): a scene, an area or several lights is never a way round one device's setting ─────────
+STUDY, HALL_LAMP = "light.demo_study_lamp", "light.demo_hall_lamp"
+MOOD, GLOW = "scene.demo_study_mood", "script.demo_hall_glow"
+SCENES = {MOOD: {"readable": True, "actions": [{"entity_id": HALL_LAMP, "service": "", "state": "on"},
+                                               {"entity_id": STUDY, "service": "light.turn_on", "state": ""}]},
+          GLOW: {"readable": True, "actions": [{"entity_id": HALL_LAMP, "service": "light.turn_on", "state": ""}]}}
+
+
+@pytest.fixture
+def lamps(house, monkeypatch):
+    """The house, with a study lamp the household keeps for ADULTS and a hall lamp for everyone (a light's default); a scene
+    that turns both on, and a script that turns only the hall lamp on. The bridge reads each as lights only."""
+    import home_runnables
+
+    async def rows(ids, db=None):
+        return {i: ("light", "adults") for i in ids if i == STUDY}
+
+    async def read(entity_id):
+        return SCENES.get(entity_id)
+
+    monkeypatch.setattr(home_devices, "_read", rows)
+    monkeypatch.setattr(home_runnables, "_read", read)
+    monkeypatch.setattr(home_runnables, "_CACHE", {})
+
+    async def listing(climate=False):
+        return [_lamp(STUDY, "Study lamp"), _lamp(HALL_LAMP, "Hall lamp")]
+
+    monkeypatch.setattr(smart_home_service, "list_devices", listing)
+    return house
+
+
+def _send_as(who, body, via=None):
+    """One command straight to the one sender as ``who`` (``guest``: the bare panel): "sent", or the refusal."""
+    async def turn():
+        kernel_door.note_actor(who)
+        home_opening.note_turn({"user_id": who}, None)
+        try:
+            await home_control.send("http://127.0.0.1:9", home_control.DEVICE, body)
+            return "sent"
+        except home_opening.Refused:
+            return "refused:adults_only_check"
+        except kernel_door.Refused as exc:
+            return "refused:" + exc.reason
+
+    return asyncio.run(_request(turn()))
+
+
+@pytest.mark.parametrize("who", [KID, VISITOR, "guest"])
+def test_a_lights_only_scene_with_an_adults_only_lamp_is_refused_and_nothing_is_sent(lamps, who):
+    """A scene that turns on a lamp kept for adults is asked as ``scene.lights.adults`` (the STRICTEST of its lights), so the
+    real kernel refuses it for a child, a guest and the bare panel and nothing reaches the bridge; the adult runs it. Control
+    run: ``scene_members_ignored`` (``_home_command`` returning ``scene.lights.everyone`` for any lights-only scene, the code
+    before this review) -> the scene is SENT for each of them: the first assertion fails."""
+    lamps["wire"].posts.clear()
+    assert _send_as(who, {"entity_id": MOOD, "action": "turn_on"}) == "refused:adults_only", who
+    assert lamps["wire"].posts == [] and lamps["persons"][-1][0] == "scene.lights.adults"
+    assert _send_as(ADULT, {"entity_id": MOOD, "action": "turn_on"}) == "sent"
+    assert lamps["wire"].posts == [{"entity_id": MOOD, "action": "turn_on"}]
+
+
+@pytest.mark.parametrize("who", [KID, VISITOR, "guest"])
+def test_a_lights_only_script_of_lamps_for_everyone_is_anyones(lamps, who):
+    """The named control of the test above: a script whose only light is for everyone is ``scene.lights.everyone`` and runs
+    for a child, a guest and the bare panel."""
+    lamps["wire"].posts.clear()
+    assert _send_as(who, {"entity_id": GLOW, "action": "turn_on"}) == "sent", who
+    assert lamps["persons"][-1][0] == "scene.lights.everyone"
+
+
+def test_a_scene_whose_lights_cannot_be_listed_is_an_adults(lamps, monkeypatch):
+    """A lights-only scene whose member lights Zoe cannot list is ``scene.lights.adults``: not knowing is adults."""
+    import home_runnables
+
+    async def none(entity_id):
+        return None
+
+    monkeypatch.setattr(home_runnables, "light_members", none)
+    lamps["wire"].posts.clear()
+    assert _send_as(KID, {"entity_id": GLOW, "action": "turn_on"}) == "refused:adults_only"
+    assert lamps["wire"].posts == [] and lamps["persons"][-1][0] == "scene.lights.adults"
+
+
+def test_an_area_command_is_an_adults_and_several_lights_are_all_or_nothing(lamps):
+    """An area command (no device named one by one) is an adult's only: main's adults-only check (``home_opening``: a command
+    that names no target) refuses it for the child before any kernel ask, nothing sent. "Turn on the lamps" said by the child names the adults-only study lamp with the hall lamp: the kernel is asked about
+    ALL before any is sent (``home_control.ask_all``), refuses the study lamp (the asking stops there), and NEITHER is switched; the adult switches
+    both. (The quiet-first rule sends nothing here: turning a lamp ON is never quiet.)"""
+    lamps["wire"].posts.clear()
+    area = {"entity_id": HALL_LAMP, "action": "turn_on", "data": {"area_id": "demo_upstairs"}}
+    asked = len(lamps["persons"])
+    assert _send_as(KID, area) == "refused:adults_only_check" and lamps["wire"].posts == []      # main's rule refuses it first
+    assert len(lamps["persons"]) == asked                                                         # never even asked
+    assert _as(KID, "turn on the lamps") == REFUSED
+    assert lamps["wire"].posts == []
+    assert ("light.on.adults", KID) in lamps["persons"]          # the study lamp was asked about, and refused, before any send
+    assert _as(ADULT, "turn on the lamps") == "Turned 2 devices on."
+    assert sorted(p["entity_id"] for p in lamps["wire"].posts) == [HALL_LAMP, STUDY]

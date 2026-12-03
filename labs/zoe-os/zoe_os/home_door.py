@@ -11,7 +11,8 @@ THE VERB IS CLOSED CODES ONLY. For a device: ``<kind>.<act>.<who>``.
 A ``cover`` or a ``lock`` is ALWAYS for adults: ``cover.*.everyone`` / ``.household`` and ``lock.*.everyone`` / ``.household``
 are not verbs, so an ask that claims one is a protocol fault, rejected before anything is read or written (the integrity rule
 no setting loosens: what opens the house needs a verified adult). Beside the devices: ``scene.<act>`` (a scene or
-script), ``scene.lights`` (one production has READ and proved to touch lights only), ``scene.open`` (one that opens something
+script), ``scene.lights.<who>`` (one production has READ and proved to touch lights only, with the strictest setting of
+its lights), ``scene.open`` (one that opens something
 or was not read), ``unseen.open`` (a command whose reach production could not tell: no target named, or not a known kind) and
 ``mixed.set`` (devices of more than one kind in one command).
 
@@ -73,7 +74,9 @@ def _settable(kind: str, who: str) -> bool:
 #: a device's verbs, the others' (scenes; reach unknown; more than one kind), and the setting of a device's kind and who
 DEVICE_VERBS = tuple(f"{k}.{a}.{w}" for k in KINDS for a in (*ACTS, *(("quieter",) if k == "media" else ()))
                      for w in WHOS if _settable(k, w))
-OTHER_VERBS = (*(f"scene.{a}" for a in ACTS), "scene.lights", "unseen.open", "mixed.set")
+#: ``scene.lights.<who>``: a scene or script production READ and proved to touch lights only, carrying the STRICTEST setting
+#: of the lights it touches (so a lights-only scene is never a way round an adults-only lamp)
+OTHER_VERBS = (*(f"scene.{a}" for a in ACTS), *(f"scene.lights.{w}" for w in WHOS), "unseen.open", "mixed.set")
 SET_VERBS = tuple(f"{SET_DEVICE}.{k}.{w}" for k in KINDS for w in WHOS if _settable(k, w))
 VERBS = (*DEVICE_VERBS, *OTHER_VERBS, *SET_VERBS)
 #: THE ONE TABLE: the ``<kind>.<act>`` someone who is not a full adult may EVER do, when the device's setting lets them

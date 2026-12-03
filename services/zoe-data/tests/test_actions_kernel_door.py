@@ -198,13 +198,13 @@ ASKS = {
     "home_helper_lamp_guest": ("light.on.everyone", "light.kitchen_lamp"),
     "home_tool_bridge_offline": ("light.on.everyone", "light.kitchen_lamp"),
     # scenes and scripts: read, and asked by what they DO
-    "home_screen_scene_guest_lights_only": ("scene.lights", "scene.any"),
+    "home_screen_scene_guest_lights_only": ("scene.lights.everyone", "scene.any"),
     "home_screen_scene_child_warms_the_house": ("scene.on", "scene.any"),
     "home_screen_scene_adult_opens": ("scene.open", "scene.any"),
     "home_spoken_scene_adult": ("scene.open", "scene.any"),
-    "home_spoken_scene_guest_lights_only": ("scene.lights", "scene.any"),
+    "home_spoken_scene_guest_lights_only": ("scene.lights.everyone", "scene.any"),
     "home_helper_scene_adult": ("scene.open", "scene.any"),
-    "home_helper_scene_child_lights_only": ("scene.lights", "scene.any"),
+    "home_helper_scene_child_lights_only": ("scene.lights.everyone", "scene.any"),
     "home_tool_script_adult": ("scene.open", "script.any"),
     # no target named one by one, or not a listed pair: reach unknown
     "home_screen_area_adult": ("unseen.open", "light.kitchen_lamp"),
@@ -1369,11 +1369,16 @@ WALL, HELPER, STUDY = "switch.bedroom_wall", "input_boolean.porch_light", "light
 #: have written
 SET = {WALL: ("light", "everyone"), HELPER: ("light", "everyone"), STUDY: ("light", "adults"), "switch.garage_relay": ("cover", "adults"),
        "fan.hall": ("fan", "household"), "switch.kettle_plug": ("plug", "adults"),
-       "climate.den": ("heating", "everyone"), "climate.lounge": ("heating", "household"),
+       "climate.den": ("heating", "everyone"), "climate.lounge": ("heating", "household"), "light.den_glow": ("light", "household"),
        "lock.front_door": ("light", "everyone"), "switch.gate_relay": ("lock", "everyone"), "switch.odd": ("rocket", "everybody")}
-#: what the bridge says each scene / script does (anything not here cannot be read)
+STUDY_MOOD = "scene.study_mood"
+#: what the bridge says each scene / script does (anything not here cannot be read): two lights for everyone; the same with the
+#: adults-only study lamp; a lamp opened to the household (a switch the household calls a light)
 DEFINED = {MOVIE: scenarios.LIGHTS_ONLY, "script.bedtime": scenarios.LIGHTS_ONLY, "scene.warm": scenarios.WARM_HOUSE,
-           "scene.leaving": scenarios.OPENS_UP}
+           "scene.leaving": scenarios.OPENS_UP,
+           STUDY_MOOD: {"readable": True, "actions": [{"entity_id": LAMP, "service": "", "state": "on"},
+                                                      {"entity_id": STUDY, "service": "light.turn_on", "state": ""}]},
+           "scene.den_glow": {"readable": True, "actions": [{"entity_id": "light.den_glow", "service": "", "state": "on"}]}}
 
 
 def _reads(monkeypatch) -> None:
@@ -1410,7 +1415,8 @@ COMMANDS = [
     (_cmd(SPEAKER, "turn_off"), "media.off.adults"), (_cmd(SPEAKER, "media_pause"), "media.off.adults"), (_cmd(SPEAKER, "media_stop"), "media.off.adults"),
     (_cmd(SPEAKER, "volume_down"), "media.quieter.adults"), (_cmd(SPEAKER, "volume_mute", {"is_volume_muted": True}), "media.quieter.adults"),
     # a scene or script PROVED lights-only, turned on
-    (_cmd(MOVIE, "turn_on"), "scene.lights"), (_cmd("script.bedtime", "turn_on"), "scene.lights"), ({"scene_id": MOVIE}, "scene.lights"),
+    (_cmd(MOVIE, "turn_on"), "scene.lights.everyone"), (_cmd("script.bedtime", "turn_on"), "scene.lights.everyone"),
+    ({"scene_id": MOVIE}, "scene.lights.everyone"),
     # a heater an admin opened to EVERYONE: its temperature and its mode
     (_cmd("climate.den", "set_temperature", {"temperature": 21}), "heating.set.everyone"),
     (_cmd("climate.den", "set_hvac_mode", {"hvac_mode": "cool"}), "heating.set.everyone"),
@@ -1420,6 +1426,11 @@ COMMANDS = [
     # a light the household keeps for ADULTS; a lamp for everyone together with one for adults
     (_cmd(STUDY, "turn_on"), "light.on.adults"), (_cmd(STUDY, "turn_off"), "light.off.adults"),
     (_cmd(LAMP, "turn_on", {"entity_id": [STUDY]}), "light.on.adults"),
+    # a lights-only scene or script that touches that lamp: the STRICTEST of its lights (one alone, or with lamps for everyone)
+    (_cmd(STUDY_MOOD, "turn_on"), "scene.lights.adults"), ({"scene_id": STUDY_MOOD}, "scene.lights.adults"),
+    (_cmd(MOVIE, "turn_on", {"entity_id": [STUDY_MOOD]}), "scene.lights.adults"),
+    # a scene opened to the HOUSEHOLD by its lights (a child: yes; a guest: no)
+    (_cmd("scene.den_glow", "turn_on"), "scene.lights.household"),
     # a speaker made louder, started, or set to a level whose direction is not known; an unmute
     (_cmd(SPEAKER, "volume_up"), "media.set.adults"), (_cmd(SPEAKER, "volume_set", {"volume_level": 0.1}), "media.set.adults"),
     (_cmd(SPEAKER, "volume_mute", {"is_volume_muted": False}), "media.set.adults"), (_cmd(SPEAKER, "volume_mute"), "media.set.adults"),
@@ -1473,6 +1484,8 @@ async def test_each_command_gets_the_verb_its_kind_and_who_have_and_only_the_bui
       ``unlisted_pair_ignored`` (the ``unlisted`` test dropped) -> ``strobe``, the payload and the address rows;
       ``mixed_kinds_ignored`` (the path's kind used whatever else is named) -> the lamp-and-plug row;
       ``any_safe_scene_is_lights`` (``scene.lights`` for every ``safe`` scene) -> ``scene.warm``;
+      ``scene_members_ignored`` (a lights-only scene always ``scene.lights.everyone``) -> the study-mood rows and ``scene.den_glow``;
+      ``loosest_member_wins`` (``min`` for the strictest of a scene's lights) -> the study-mood rows;
       ``scene_off_is_lights`` (``scene.lights`` for any run service) -> the scene ``turn_off`` row;
       ``who_ignored`` (every device read as for everyone) -> the study lamp rows;
       ``one_everyone_is_enough`` (several devices are for everyone when ANY is) -> the lamp-with-the-study-lamp row;
@@ -1499,9 +1512,9 @@ def test_the_one_rule_over_every_verb():
     verbs = os_shadow.AREAS["home"].verbs
     table = [f"{k}.{a}" for k in ("light", "fan", "plug", "heating", "media", "other") for a in ("on", "off", "set")] + ["media.quieter"]
     quiet = {f"media.{a}.{w}" for a in ("off", "quieter") for w in ("everyone", "household", "adults")}
-    guest = {f"{ka}.everyone" for ka in table} | quiet | {"scene.lights"}
+    guest = {f"{ka}.everyone" for ka in table} | quiet | {"scene.lights.everyone"}
     assert {v for v in verbs if _may(v)} == guest
-    assert {v for v in verbs if _may(v, level="household")} == guest | {f"{ka}.household" for ka in table}
+    assert {v for v in verbs if _may(v, level="household")} == guest | {f"{ka}.household" for ka in [*table, "scene.lights"]}
     assert not any(v.startswith(("cover.", "lock.")) and not v.endswith(".adults") for v in verbs)
     assert not any(v.startswith(("device.set.cover.", "device.set.lock.")) and not v.endswith(".adults") for v in verbs)
     assert not any(action_doors.home_secure(v) for v in guest) and all(_quiet(v) is False or v in guest for v in verbs)
@@ -1512,8 +1525,8 @@ def test_who_a_device_is_open_to_is_answered_in_one_place_that_is_told_the_actor
     """Whether a device is open to someone is answered by ONE function, ``open_to(actor, level, kind, act, who)``, which the
     one rule calls with the acting person and their level, so a per-person grant or denial can sit in front of the device's
     setting there and nowhere else. Shown by planting one: a denial for one child takes the everyone-lamp from that child
-    only, and a grant gives that child an adults-only lamp; it never widens the TABLE (a lock stays shut) and is never
-    consulted for a verb with no device (a lights-only scene).
+    only, and a grant gives that child an adults-only lamp; it never widens the TABLE (a lock stays shut), and a lights-only
+    scene is asked there too, by the strictest setting of its lights.
     Control run: ``who_read_outside_the_one_place`` (``restricted_may`` comparing ``who`` itself) fails this."""
     seen: list = []
 
@@ -1525,9 +1538,10 @@ def test_who_a_device_is_open_to_is_answered_in_one_place_that_is_told_the_actor
     monkeypatch.setattr(action_doors, "open_to", planted)
     assert not _may("light.on.everyone", "member-kip") and _may("light.on.adults", "member-kip")
     assert _may("light.on.everyone", "member-kop") and not _may("light.on.adults", None)
-    assert not _may("lock.close.adults", "member-kip") and _may("scene.lights", "member-kip")
+    assert not _may("lock.close.adults", "member-kip") and _may("scene.lights.adults", "member-kip")
     assert seen == [("member-kip", "guest", "light", "on", "everyone"), ("member-kip", "guest", "light", "on", "adults"),
-                    ("member-kop", "guest", "light", "on", "everyone"), (None, "guest", "light", "on", "adults")]
+                    ("member-kop", "guest", "light", "on", "everyone"), (None, "guest", "light", "on", "adults"),
+                    ("member-kip", "guest", "scene", "lights", "adults")]
 
 
 @pytest.mark.asyncio

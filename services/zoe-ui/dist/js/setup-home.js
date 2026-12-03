@@ -25,13 +25,36 @@
     }
     function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
 
+    //: every request has a deadline: a server that accepts the connection and never answers must not leave the page saying
+    //: "Loading" or a save hanging (the busy flag) for ever. The fetch is aborted AND the wait is raced, so a browser with no
+    //: AbortController still stops waiting.
+    var DEADLINE_MS = 10000;
+
+    function deadline(promise, ctl) {
+        var timer;
+        var late = new Promise(function (_ok, fail) {
+            timer = root.setTimeout(function () {
+                if (ctl) { try { ctl.abort(); } catch (_e) { /* already settled */ } }
+                var slow = new Error('Zoe took too long to answer. Nothing was changed.');
+                slow.status = 0;
+                fail(slow);
+            }, DEADLINE_MS);
+        });
+        return Promise.race([promise, late]).finally(function () { if (root.clearTimeout) root.clearTimeout(timer); });
+    }
+
     async function api(method, path, body) {
         var opts = { method: method, headers: {} };
         if (body !== undefined) { opts.headers['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }
+        var ctl = typeof root.AbortController === 'function' ? new root.AbortController() : null;
+        if (ctl) opts.signal = ctl.signal;
         var res;
-        try { res = await root.fetch(path, opts); } catch (e) { var off = new Error('Could not reach Zoe.'); off.status = 0; throw off; }
+        try { res = await deadline(root.fetch(path, opts), ctl); } catch (e) {
+            if (e && e.status === 0 && /too long/.test(e.message)) throw e;
+            var off = new Error('Could not reach Zoe.'); off.status = 0; throw off;
+        }
         var data = null;
-        try { data = await res.json(); } catch (_e) { data = null; }
+        try { data = await deadline(res.json(), ctl); } catch (_e) { data = null; }
         if (!res.ok) {
             var err = new Error((data && (data.line || data.detail || data.error)) || ('Something went wrong (' + res.status + ').'));
             err.status = res.status;
@@ -91,7 +114,9 @@
             var edit = !!state.can_edit;
             var rooms = [[NO_ROOM, 'No room yet']].concat((state.rooms || []).map(function (r) { return [r.id, r.name]; }));
             c.appendChild(picker('Room', rooms, d.room_id || NO_ROOM, edit, function (v) { return save(d, { room_id: v === NO_ROOM ? null : v }); }));
-            var kinds = (state.kinds || []).map(function (k) { return [k, KIND_LABELS[k] || k]; });
+            // only the kinds the home door can read THIS device as (the server's ``kind_choices``): a lamp is a light, a switch
+            // may be anything
+            var kinds = (d.kind_choices || [d.kind]).map(function (k) { return [k, KIND_LABELS[k] || k]; });
             c.appendChild(picker('What it is', kinds, d.kind, edit && !d.kind_fixed, function (v) { return save(d, { kind: v }); }));
             var who = el(doc, 'div', 'row');
             who.appendChild(el(doc, 'span', 'lab', 'Who may use it'));
@@ -175,5 +200,5 @@
         });
     }
 
-    root.ZoeSetupHome = { init: init, KIND_LABELS: KIND_LABELS };
+    root.ZoeSetupHome = { init: init, KIND_LABELS: KIND_LABELS, DEADLINE_MS: DEADLINE_MS };
 })(typeof window !== 'undefined' ? window : globalThis);

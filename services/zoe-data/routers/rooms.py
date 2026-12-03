@@ -245,12 +245,18 @@ async def _device_ids(db, room_id: str) -> list[str]:
 #: entities that RUN other things are not devices with a kind: who may run one is decided by what it does (home_runnables.py)
 _NOT_DEVICES = {"scene", "script", "automation"}
 NEEDS_ADULT = "Say “Zoe, it’s me” or sign in to change these."
+#: a device moved to a room in ONE statement (an upsert on its unique entity id): never briefly in no room, and a move that
+#: fails leaves it where it was (PostgreSQL and SQLite share this syntax; ``tests/test_home_devices_postgres.py``)
+MOVE_DEVICE = ("INSERT INTO room_devices (room_id, entity_id, sort, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
+               "ON CONFLICT (entity_id) DO UPDATE SET room_id = excluded.room_id, sort = excluded.sort")
 _DEVICE_ERRORS = {
     "bad_entity": "That is not a device id.",
     "bad_kind": "kind must be one of: " + ", ".join(home_devices.KINDS),
     "bad_who": "who must be everyone, household or adults",
     "fixed_kind": "A lock or a cover is always that: it cannot be called something else.",
     "always_adults": "A lock or a cover is always for adults only.",
+    "kind_not_for_device": "That device can't be called that: only a switch can be set to be something else.",
+    "adults_only_device": "Zoe can't let anyone but an adult use that kind of device yet, so it stays adults only.",
 }
 
 
@@ -354,12 +360,14 @@ async def set_device(entity_id: str, request: Request, user: dict = Depends(requ
         except home_devices.DeviceError as exc:
             raise HTTPException(status_code=400, detail=_DEVICE_ERRORS.get(exc.code, "That cannot be set."))
     if room_id is not False:
-        await db.execute("DELETE FROM room_devices WHERE entity_id = ?", (entity_id,))
-        if room_id is not None:
+        # ONE statement moves the device (an upsert on its unique entity id), so it is never briefly in no room; taking it out
+        # of every room is one DELETE
+        if room_id is None:
+            await db.execute("DELETE FROM room_devices WHERE entity_id = ?", (entity_id,))
+        else:
             cursor = await db.execute("SELECT COALESCE(MAX(sort), -1) + 1 AS next FROM room_devices WHERE room_id = ?", (room_id,))
             row = await cursor.fetchone()
-            await db.execute("INSERT INTO room_devices (room_id, entity_id, sort, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
-                             (room_id, entity_id, int(row["next"] or 0)))
+            await db.execute(MOVE_DEVICE, (room_id, entity_id, int(row["next"] or 0)))
         await db.commit()
     payload = await _devices_payload(db, user, request)
     return {"device": next((d for d in payload["devices"] if d["entity_id"] == entity_id), None), **payload}

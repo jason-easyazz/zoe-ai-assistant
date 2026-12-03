@@ -18,6 +18,7 @@ import asyncio
 import types
 import contextvars
 import logging
+import math
 import os
 import re
 from typing import Any, Optional
@@ -239,7 +240,9 @@ def _num(value: Any) -> Optional[float]:
 
 def _device_from_climate(row: dict[str, Any]) -> dict[str, Any]:
     """A ``climate.*`` entity. Its state IS its mode ("off", "cool", "heat" ...): anything but off counts as on. What it can
-    be set to (range, step, modes, fan speeds) is read from the unit's own attributes on every listing and never stored."""
+    be set to (range, step, modes, fan speeds) is read from the unit's own attributes on every listing and never stored. The
+    lists keep the unit's OWN spelling ("Low", "Auto"): a setting is matched to them without regard to case and the unit's
+    exact value is what is sent (``checked_climate_setting``)."""
     attrs = row.get("attributes") if isinstance(row.get("attributes"), dict) else {}
     state = _norm_state(row.get("state"))
     available = state not in ("", "unavailable", "unknown")
@@ -257,10 +260,10 @@ def _device_from_climate(row: dict[str, Any]) -> dict[str, Any]:
         "min": _num(attrs.get("min_temp")),
         "max": _num(attrs.get("max_temp")),
         "step": _num(attrs.get("target_temp_step")),
-        "modes": [str(m).lower() for m in (attrs.get("hvac_modes") or []) if isinstance(m, str)],
-        "fan_modes": [str(m).lower() for m in (attrs.get("fan_modes") or []) if isinstance(m, str)],
-        "swing_modes": [str(m).lower() for m in (attrs.get("swing_modes") or []) if isinstance(m, str)],
-        "preset_modes": [str(m).lower() for m in (attrs.get("preset_modes") or []) if isinstance(m, str)],
+        "modes": [m for m in (attrs.get("hvac_modes") or []) if isinstance(m, str) and m.strip()],
+        "fan_modes": [m for m in (attrs.get("fan_modes") or []) if isinstance(m, str) and m.strip()],
+        "swing_modes": [m for m in (attrs.get("swing_modes") or []) if isinstance(m, str) and m.strip()],
+        "preset_modes": [m for m in (attrs.get("preset_modes") or []) if isinstance(m, str) and m.strip()],
     }
 
 
@@ -778,6 +781,32 @@ _OFFERED = {"set_hvac_mode": ("modes", "modes"), "set_fan_mode": ("fan_modes", "
             "set_swing_mode": ("swing_modes", "swing settings"), "set_preset_mode": ("preset_modes", "presets")}
 
 
+def snap_degrees(value: float, low: Optional[float], high: Optional[float], step: Optional[float]) -> float:
+    """``value`` on the unit's own grid: THE ONE step rule for every climate sender (the spoken resolver, the brain's slots,
+    which run the same resolver). The grid starts at the unit's MINIMUM (min 17, step 2: 17, 19, 21 ...; never 18 or 20), a
+    half rounds up, and the result never leaves the range: above it, the highest grid value at or under the maximum (min 17,
+    max 30, step 2: 29). No step (or none above zero): the value as it is, kept in the range. No minimum: the grid from 0."""
+    step = _num(step) or 0.0
+    low, high = _num(low), _num(high)
+    out = float(value)
+    if step > 0:
+        base = low if low is not None else 0.0
+        out = base + math.floor((out - base) / step + 0.5) * step
+        if high is not None and out > high + 1e-9:
+            out = base + math.floor((high - base) / step + 1e-9) * step
+    if low is not None and out < low:
+        out = low
+    if high is not None and out > high and step <= 0:
+        out = high
+    return round(out, 4)
+
+
+def _top_degrees(device: dict[str, Any]) -> Optional[float]:
+    """The warmest value the unit can actually be SET to: its maximum, on its own grid (``snap_degrees``)."""
+    high = _num(device.get("max"))
+    return None if high is None else snap_degrees(high, device.get("min"), high, device.get("step"))
+
+
 def _climate_value(device: dict[str, Any], action: str, intent: Any) -> tuple[Any, str]:
     raw = getattr(intent, "degrees", None) if action == "set_temperature" else getattr(intent, "setting", "")
     return checked_climate_setting(device, action, raw)
@@ -785,30 +814,29 @@ def _climate_value(device: dict[str, Any], action: str, intent: Any) -> tuple[An
 
 def checked_climate_setting(device: dict[str, Any], action: str, raw: Any) -> tuple[Any, str]:
     """``(value to send, "")`` or ``(None, why not)``, judged against what THIS unit says it takes (``_device_from_climate``).
-    THE ONE CHECK for every sender of a climate setting (the spoken resolver and the panel's control route): nothing is sent
-    for a temperature outside the unit's range or a mode it does not list. Zoe never leaves that to Home Assistant."""
+    THE ONE CHECK for every sender of a climate setting (the spoken resolver, and the brain's slots through it): nothing is
+    sent for a temperature outside the unit's range or a mode it does not list, and a temperature goes on the unit's own grid
+    (``snap_degrees``). Zoe never leaves that to Home Assistant."""
     name = device.get("name") or "that"
     if action == "set_temperature":
         degrees = _num(raw)
         if degrees is None:
             return None, "What temperature?"
-        step = device.get("step") or 0
-        if step and step > 0:
-            degrees = round(round(degrees / step) * step, 2)
-        low, high = device.get("min"), device.get("max")
+        low, high = _num(device.get("min")), _num(device.get("max"))
         if (low is not None and degrees < low) or (high is not None and degrees > high):
             if low is not None and high is not None:
-                return None, f"{name} goes from {_say_degrees(low)} to {_say_degrees(high)} degrees."
+                return None, f"{name} goes from {_say_degrees(low)} to {_say_degrees(_top_degrees(device))} degrees."
             return None, f"{name} can't be set to {_say_degrees(degrees)} degrees."
-        return degrees, ""
+        return snap_degrees(degrees, low, high, device.get("step")), ""
     key, what = _OFFERED[action]
     setting = raw.strip().lower() if isinstance(raw, str) else ""
-    offered = device.get(key) or []
+    offered = [m for m in (device.get(key) or []) if isinstance(m, str)]
     if not offered:      # the unit lists none: what it takes is not known, so nothing is sent
         return None, f"I can't tell which {what} {name} has."
-    if setting not in offered:
-        return None, f"{name} has these {what}: {', '.join(m.replace('_', ' ') for m in offered)}."
-    return setting, ""
+    exact = [m for m in offered if m.strip().lower() == setting]      # matched without case; sent as the UNIT spells it
+    if not setting or not exact:
+        return None, f"{name} has these {what}: {', '.join(m.replace('_', ' ').lower() for m in offered)}."
+    return exact[0], ""
 
 
 #: said when the house has no climate device at all
@@ -851,7 +879,8 @@ def _climate_targets(units: list[dict[str, Any]], query: str, action: str, room_
                      rooms: dict[str, str]) -> tuple[list[dict[str, Any]], bool]:
     """The unit(s) a climate command means. Words that name a ROOM pick the units in that room (the room table, or the room
     word in a unit's name); other words are matched as a device name; no words at all is the bare class command (the one unit,
-    else the one in the speaker's room, else a question). A named room that matches NO unit: the only unit in the house when
+    else the one in the speaker's room, else a question). The room table wins over a room word in a unit's NAME: a unit it places
+    in another room is never the named room's. A named room that matches NO unit: the only unit in the house when
     nothing says where it is (no room in the table, no room word in its name: Home Assistant's own area is not in what the
     bridge returns), else every unit, as a question. Never a guess across rooms, never silent."""
     words = _climate_words(query)
@@ -860,6 +889,12 @@ def _climate_targets(units: list[dict[str, Any]], query: str, action: str, room_
         if in_room:
             return in_room, len(in_room) > 1
     found = _climate_select(units, query, room_eids)
+    said = " ".join(words)
+    if found[0] and words and (_room_of(said) or said in {r.lower() for r in rooms.values()}):
+        # the words name a ROOM and no unit is in it: a unit the room table places ELSEWHERE is never picked by an old room word
+        # in its name ("Bedroom Air Conditioner" moved to the study is not the bedroom's); the saved room wins
+        kept = [d for d in found[0] if not rooms.get(str(d.get("entity_id")))]
+        found = (kept, found[1] and len(kept) > 1)
     if words and not found[0]:
         if len(units) == 1 and not _unit_room(units[0], rooms):
             return units, False
@@ -903,7 +938,7 @@ def _target_degrees(device: dict[str, Any], intent: Any) -> tuple[Optional[float
         wanted = _num(getattr(intent, "degrees", None))
         if wanted is None:
             return None, "What temperature?", ""
-    low, high = _num(device.get("min")), _num(device.get("max"))
+    low, high = _num(device.get("min")), _top_degrees(device)       # the warmest it can be SET to, on its own grid
     if high is not None and wanted > high:
         if delta is not None and _num(device.get("target")) is not None and _num(device.get("target")) >= high:
             return None, f"{name} is already as warm as it goes, {_say_degrees(high)} degrees.", ""
@@ -982,7 +1017,7 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
     timed_out: list = []
     _TIMED_OUT.set(timed_out)
     ok = _control_ok(await _ha_post(home_control.DEVICE, payload), eid)
-    said = str(value).replace("_", " ")
+    said = str(value).replace("_", " ").lower()       # the unit's own spelling is sent; Zoe says it in her own
     if action == "set_temperature":
         done = note + f"Set {name} to {_say_degrees(value)} degrees." + ("" if device.get("on") else " It's off at the moment.")
     elif turn_on_word:

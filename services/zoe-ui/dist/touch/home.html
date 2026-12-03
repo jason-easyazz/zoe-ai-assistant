@@ -4217,7 +4217,8 @@
     if(!d){_dvList();return;}
     var ok=!!_devs.can_edit;
     var rooms=[['','No room yet']].concat((_devs.rooms||[]).map(function(r){return [r.id,r.name];}));
-    var kinds=(_devs.kinds||[]).map(function(k){return [k,DV_KINDS[k]||k,!d.kind_fixed];});
+    // only the kinds the home door can read THIS device as (the server's kind_choices): a lamp is a light, a switch anything
+    var kinds=(d.kind_choices||[d.kind]).map(function(k){return [k,DV_KINDS[k]||k,!d.kind_fixed];});
     var who=['everyone','household','adults'].map(function(w){
       return [w,DV_WHO[w]+(d.who_default===w?' (default)':''),(d.who_choices||[]).indexOf(w)>=0];});
     var why=_dvWhy(d);
