@@ -78,8 +78,30 @@ def start(state: Path, people: list, monkeypatch) -> subprocess.Popen:
     monkeypatch.setenv("ZOE_OS_SHADOW_DIR", str(state))
     monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "shadow")
     os_shadow._reset_for_tests()
+    _wait_accepting(proc)
     getattr(os_shadow, "revive", lambda: True)()                      # what zoe-data's start-up does (a turn never starts the worker)
     return proc
+
+
+def _wait_accepting(proc: subprocess.Popen, timeout: float = 10.0) -> None:
+    """The daemon's "up" line says it has BUILT, not that it answers: wait for one authenticated round trip (``describe``, a read) on
+    a throwaway connection, so the first real call (a forget, which has no budget but the client's 0.5 s per socket operation) never
+    meets a daemon still loading. Bounded; a daemon that never answers fails here, loudly, rather than as a parked forget."""
+    end = time.monotonic() + timeout
+    last: BaseException | None = None
+    while time.monotonic() < end:
+        k = os_shadow._Kernel()
+        try:
+            k.call("panel", "describe")
+            return
+        except (OSError, os_shadow.KernelUnavailable, os_shadow.KernelProtocol) as exc:
+            last = exc
+            time.sleep(0.05)
+        finally:
+            for skill in list(k.conns):
+                k.drop(skill)
+    stop(proc)
+    raise AssertionError(f"the kernel daemon never answered a round trip in {timeout}s: {type(last).__name__}")
 
 
 def stop(proc: subprocess.Popen) -> None:

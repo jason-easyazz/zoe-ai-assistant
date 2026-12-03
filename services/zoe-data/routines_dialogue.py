@@ -717,10 +717,10 @@ async def _status_of(actor: str, kind: str, parts: dict, subject: str, name: str
         skipped = [s["text"] for s in meds if s["state"] == "skipped"]
         paused = [s["text"] for s in meds if s["state"] == "paused"]
         said = []
-        if taken and not todo:
+        if taken and not (todo or skipped or paused):
             said.append(f"Yes, {name} has taken {_listed(taken)}.")
-        elif taken:
-            said.append(f"{name} has taken {_listed(taken)}; {_listed(todo)} still to take.")
+        elif taken:                                       # never "Yes" while another line is to do, skipped or paused
+            said.append(f"Not all: {name} has taken {_listed(taken)}" + (f"; {_listed(todo)} still to take." if todo else "."))
         elif todo:
             said.append(f"Not yet: {_listed(todo)} still to take.")
         if skipped:
