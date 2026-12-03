@@ -500,6 +500,9 @@ async def curated_locked(user_id: str, meta: Optional[dict]) -> bool:
     return not adult
 
 
+#: the statuses of a row a correction or a consolidation retired: still the member's words, so a forget asked by one of their
+#: ids (a page loaded before the correction) takes it, and with it the whole history
+RETIRED_STATUSES = ("superseded", "archived")
 #: how far ``_head_is_live`` follows a let-go row's successors before it hides the row (a display check: fail closed = not shown)
 CHAIN_MAX = 64
 #: a forget's history walk that finds more rows than this is REFUSED (:class:`ChainIncomplete`), never cut short: a safety bound
@@ -687,9 +690,9 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     if ref is None or not pa._owns(ref.metadata or {}, user_id):
         return "gone"
     status = str((ref.metadata or {}).get("status") or "approved").lower()
-    if status not in ("approved", "rejected"):
-        return "gone"          # pending / disputed / archived rows are not on the screen: nothing here to forget
-    if await curated_locked(user_id, ref.metadata):
+    if status not in ("approved", "rejected", *RETIRED_STATUSES):
+        return "gone"          # pending / disputed rows are not on the screen: nothing here to forget
+    if await curated_locked(user_id, ref.metadata):     # a retired version gets the same ownership + protection checks
         return "protected"
     # the WHOLE history and every twin's history, read before anything changes (raises: retryable, nothing changed)
     twins, chain = await history_of(user_id, ref, svc=svc)
@@ -699,7 +702,7 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     plan = await pa._plan_forget(user_id, [ref.id, *(tw.id for tw in twins), *(c.id for c in chain)], exp, ref.text or "",
                                  *_chain_words([*twins, *chain]),
                                  turn_ids=_chain_turns([*twins, *chain]))   # PARK FIRST (os_shadow.plan_erase)
-    if status == "approved":
+    if status != "rejected":      # approved, or a retired version the page still showed (a correction landed after it loaded)
         if await svc.review(ref.id, decision="reject", actor=user_id, note="forget_memory_space", acting=acting) is None:
             await plan.drop()
             raise RuntimeError("memory store refused the forget")

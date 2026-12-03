@@ -452,6 +452,41 @@ def test_correct_then_forget_takes_the_earlier_version(svc, monkeypatch):
     assert "milky" not in body and "green tea" not in body
 
 
+def test_forgetting_by_an_old_id_after_a_correction_takes_the_whole_history(svc, monkeypatch):
+    """Greptile P1 on #2766: the page was loaded, then a correction retired the row; "Forget" on the OLD id used to answer 404 and
+    leave the current fact. Now a superseded or archived own row is a target like any other (same ownership and protection walls),
+    and the walk takes the successor too. Control run: ``RETIRED_STATUSES`` removed from the status check in ``forget_row`` -> red."""
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    old = row_id(svc, ME, "milky")
+    c = as_member()
+    _correct(c, old, TEA_2)
+    new = row_id(svc, ME, "green")
+    assert _status(svc, old) == "superseded" and _status(svc, new) == "approved"
+    r = c.post(f"/api/memories/mine/{old}/forget", headers=H)
+    assert r.status_code == 200, r.text
+    assert _status(svc, old) == "rejected" and _status(svc, new) == "rejected"
+    body = c.get("/api/memories/mine", headers=H).text
+    assert "milky" not in body and "green tea" not in body
+    assert c.post(f"/api/memories/mine/{old}/forget", headers=H).status_code == 404, "a second forget is the one 'gone' answer"
+
+
+def test_an_archived_old_id_is_forgotten_and_another_members_retired_row_is_not(svc, monkeypatch):
+    """An archived own row forgets like a superseded one; someone else's retired row stays the one 404 (no oracle)."""
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    mine = row_id(svc, ME, "milky")
+    _set_meta(svc, mine, status="archived")
+    c = as_member()
+    assert c.post(f"/api/memories/mine/{mine}/forget", headers=H).status_code == 200
+    assert _status(svc, mine) == "rejected"
+    put(svc, SHED, user=OTHER)
+    theirs = row_id(svc, OTHER, "bike")
+    _set_meta(svc, theirs, status="superseded")
+    assert c.post(f"/api/memories/mine/{theirs}/forget", headers=H).status_code == 404
+    assert _status(svc, theirs) == "superseded"
+
+
 def test_two_corrections_then_forget_the_newest_takes_the_whole_chain(svc, monkeypatch):
     """Correct twice, forget the newest: both earlier versions go. Control run: ``chain_of`` walking ONE step only
     (``frontier = []`` after the first pass) -> red (the first version stayed)."""
