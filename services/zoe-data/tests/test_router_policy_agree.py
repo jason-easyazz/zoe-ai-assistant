@@ -248,8 +248,13 @@ def test_below_conf_hands_back_without_decode(monkeypatch):
 
 
 def test_conf_at_gate_is_not_below_it(monkeypatch):
-    _agree(monkeypatch, {"calendar": 0.41, "chat": 0.3, "reminders": 0.29}, raw=_call("show_calendar"))
-    assert rts.decide("invented", VEC)["tool"] == "show_calendar"
+    # EXACTLY the 0.4 gate: calibrated probabilities pinned so a `<` → `<=` change is caught
+    _agree(monkeypatch, {"calendar": 0.4}, raw=_call("show_calendar"))
+    P = np.zeros(len(CLASSES))
+    P[CLASSES.index("calendar")], P[CLASSES.index("chat")], P[CLASSES.index("reminders")] = 0.4, 0.3, 0.3
+    monkeypatch.setattr(rts, "agree_proba", lambda head, cal, vec: P.copy())
+    d = rts.decide("invented", VEC)
+    assert d["head_conf"] == 0.4 and d["tool"] == "show_calendar"
 
 
 def test_chat_top_hands_back_without_decode(monkeypatch):
@@ -607,6 +612,39 @@ def test_malformed_entry_hands_back(monkeypatch, bad):
     _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=_entry(-0.1, -9.0, extra=(bad,)))
     d = rts.decide("invented", VEC)
     assert d["reason"] == "retire_unknown" and d["retire_problem"] == "bad_logprobs"
+
+
+def test_repeated_token_ids_hand_back(monkeypatch):
+    """Twenty copies of the winner (retire missing) would pass the completeness check: a repeated id is unusable."""
+    first = {"id": _WIN, "logprob": -0.1,
+             "top_logprobs": [{"id": _WIN, "logprob": -0.1}] * rts.AGREE_TOP_LOGPROBS}
+    _agree(monkeypatch, {"memory": 0.95}, raw=_call("remember_fact"), first=first)
+    d = rts.decide("invented", VEC)
+    assert d["tool"] is None and d["reason"] == "retire_unknown" and d["retire_problem"] == "bad_logprobs"
+
+
+def test_budget_decode_answering_late_hands_back(monkeypatch):
+    calls = _clocked(monkeypatch, {"lists": 0.95}, _call("add_to_list"), head_s=0.1, decode_s=2.0)
+    d = rts.decide("invented", VEC)
+    assert d["tool"] is None and d["path"] == "handback" and d["reason"] == "no_time" and calls.second == []
+
+
+def test_budget_guard_call_answering_late_hands_back(monkeypatch):
+    calls = _clocked(monkeypatch, {"memory": 0.95}, _call("remember_fact"), head_s=0.1, decode_s=0.4)
+    clock_fn = rts.time.perf_counter
+    t_end = {"v": None}
+
+    def late_second(text, timeout):
+        calls.second.append(timeout)
+        t_end["v"] = clock_fn() + 5.0
+        return _first("remember_fact", retire_gap=20.0)          # far: it would act if the deadline were ignored
+
+    monkeypatch.setattr(rts, "_first_token_logprobs", late_second)
+    monkeypatch.setattr(rts, "time", types.SimpleNamespace(
+        perf_counter=lambda: t_end["v"] if t_end["v"] is not None else clock_fn()))
+    d = rts.decide("invented", VEC)
+    assert d["tool"] is None and d["reason"] == "retire_unknown" and d["retire_problem"] == "no_time"
+    assert len(calls.second) == 1
 
 
 def test_top_list_not_a_list_hands_back(monkeypatch):

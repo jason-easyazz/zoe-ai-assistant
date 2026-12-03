@@ -544,6 +544,7 @@ def _retire_gap(first, name: str) -> tuple[Optional[float], Optional[str]]:
     and the winner is listed; json accepts NaN/Infinity, and a NaN gap would pass
     any comparison — so anything non-finite is a problem, never a gap:
       no_logprobs   no entry / no list / empty list / the winner is not listed
+      (bad_logprobs also covers a repeated token id)
       short_logprobs fewer entries than requested and memory_retire not among them
       bad_logprobs  a malformed entry, a non-int id, a non-finite score or gap"""
     if not isinstance(first, dict):
@@ -560,6 +561,8 @@ def _retire_gap(first, name: str) -> tuple[Optional[float], Optional[str]]:
                 or not isinstance(lp, (int, float)) or isinstance(lp, bool)
                 or not math.isfinite(lp)):
             return None, "bad_logprobs"
+        if tid in top:
+            return None, "bad_logprobs"      # a repeated id could pad the list to "complete"
         top[tid] = float(lp)
     cid = AGREE_TOOL_INDEX[name] + AGREE_TOKEN_ID_BASE
     rid = AGREE_TOOL_INDEX["memory_retire"] + AGREE_TOKEN_ID_BASE
@@ -585,6 +588,7 @@ def _decide_agree(text: str, vec) -> Optional[dict]:
       retire_near a memory-area tool was chosen with memory_retire within
                   AGREE_RETIRE_MARGIN of it (gap <= margin)
       bad_scores  stage 1 produced a non-finite probability (gated)
+      no_time     the decode answered after the one client budget ran out
       retire_unknown  the guard's second call failed, timed out or was unusable
       malformed / token_mismatch  output not one legal call / token != name
     `candidate_tool` names what stage 2 chose on a disagree / no_executor /
@@ -650,6 +654,9 @@ def _decide_agree(text: str, vec) -> Optional[dict]:
                            "(non-fatal, → fallback)")
             return None
         raw = _post_sidecar(text, grammar, timeout=remaining)
+        # urlopen's timeout bounds each socket operation, not the whole call: re-check the deadline
+        if left() <= 0:
+            return handback("no_time")
         name, args = parse_call(raw)
         if name is None:
             bare = (raw or "").strip()
@@ -677,6 +684,8 @@ def _decide_agree(text: str, vec) -> Optional[dict]:
             except Exception as exc:  # timeout / sidecar error / bad JSON
                 return handback("retire_unknown", candidate_tool=name,
                                 retire_problem=type(exc).__name__)
+            if left() <= 0:                # answered, but past the deadline: never act late
+                return handback("retire_unknown", candidate_tool=name, retire_problem="no_time")
             if gap is None:
                 return handback("retire_unknown", candidate_tool=name, retire_problem=problem)
             if gap <= AGREE_RETIRE_MARGIN:     # AT the margin hands back too (the safe side)
