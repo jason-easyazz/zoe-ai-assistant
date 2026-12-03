@@ -2499,6 +2499,8 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         except HTTPException as exc:
             if exc.status_code == 404:
                 return {"error": f"Reminder {rid} not found"}
+            if exc.status_code >= 500:      # the snooze failed and was rolled back: never a confirmation
+                return {"error": str(exc.detail), "status": "failed"}
             return {"error": str(exc.detail), "status": "refused"}
         result = {"id": rid, "snoozed_until": (reminder or {}).get("snoozed_until")}
         if _STDIO_WORKER:      # the store's broadcast reaches panels only in the zoe-data process (as for reminder_create)

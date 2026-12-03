@@ -189,7 +189,8 @@ class FakeKernel:
             if self.forget_mode.startswith("reply:"):          # the forget's result as raw JSON text
                 body = ('{"v":1,"id":%d,"ok":true,"result":%s}' % (req["id"], self.forget_mode.split(":", 1)[1])).encode()
                 return conn.sendall(struct.pack(">I", len(body)) + body)
-            return self._ok(conn, req, {"count": 3, "upto": self._seq})
+            # as the lab kernel answers: an AREA forget's reply also says what it erased
+            return self._ok(conn, req, {"count": 3, "upto": self._seq, **({"scope": "area"} if "area" in a else {})})
         if op != "act":
             return self._refuse(conn, req, "unknown op")
         mode = self.act_mode

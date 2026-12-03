@@ -336,7 +336,7 @@ async def test_the_refuse_test_has_teeth_a_door_whose_ask_always_allows_writes_t
     monkeypatch.setattr(os_shadow, "ask_door", always)
     db = DB(owner=KID)
     await DOORS["delete_reminder_record"][1](db, KID)
-    assert db.writes and door.jobs == [("cancel", RID)]
+    assert db.writes and door.jobs == [("cancel", RID), ("cancel", RID)]      # before the write, and again once the row is marked deleted
     for name in sorted(n for n in DOORS if n.startswith("tool_")):
         db = DB(owner=KID)
         await DOORS[name][1](db, KID)
