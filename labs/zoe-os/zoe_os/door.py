@@ -29,6 +29,11 @@ this kernel has confirmed the forget, so equal means "read before that forget wa
 (an older caller) is treated as older. A report needs no stamp to be safe (a whole-person forget removes every open ask that names
 the person, as actor or owner, so there is nothing left to close), and one that carries a stale stamp is refused the same way.
 Scoped forgets (entity, topic, seqs) set no mark: an ask holds ids only, so it cannot write back what they erased.
+An AREA forget (``spine.forget(area=...)``: the person's records of one area's door, ``Door.records``) keeps its stamp as
+their mark FOR THAT AREA: a later ask of that area naming them, stamped not strictly newer, writes nothing that names anyone,
+exactly as above; other areas are untouched, and a verb that records a forget already made (``Area.forgets``) is not held back
+when it names no thing. A person the kernel holds records of beyond the door (a watch-only shadow's) is forgotten WHOLE instead
+(``Spine._beyond_doors``): decided by what is held, never by the caller's flags.
 
 The rules are household rules by ROLE (``capability.Person.role``), not a consent a skill collected: a thing belongs to its owner
 or to the house, whatever skill carried the request. The calling skill is still bounded by its manifest (it must name the verb).
@@ -60,6 +65,9 @@ _ID = re.compile(r"[A-Za-z0-9._:@_-]{1,80}\Z")   # the id shapes Zoe uses: uuids
 class Area:
     """One area of the door. ``decide(people, verb, actor, *, via, owner, visibility) -> Decision`` is its whole permission table;
     ``target`` is the record's key for the id of the thing changed, ``parts`` the key for the ids of its parts (None: it has none).
+    An area whose acts change no THING (lookups, messages) has ``target=None``, and may also refuse ``owner`` and ``turn``
+    (``owner=False`` / ``turn=False``): an ask for it that supplies any field the area does not have is malformed and rejected
+    BEFORE anything is read or written, so no caller text (a query, an address) can ride in on an id-shaped field.
 
     ``former``: who ACTS in this area, and whose things can be changed in it. False (the default, every area but lists): only
     the CURRENT roster; a member taken off it whom the kernel still holds a record for (kept so they can be forgotten) is nobody
@@ -71,9 +79,22 @@ class Area:
     name: str
     verbs: tuple
     decide: Callable
-    target: str
+    target: str | None
     parts: str | None = None
+    owner: bool = True
+    turn: bool = True
     former: bool = False
+    #: True: ``decide`` is also handed ``target=`` (the id asked about), because its table depends on WHAT the thing is and
+    #: must not take the caller's verb for it (home control: the class is the entity id's, ``home_door.class_of``).
+    sees_target: bool = False
+    #: ``(target, owner) -> bool``: what a REAL id of this area looks like, for an area whose ids a caller could fill with text
+    #: (memory: ``memory_door.is_row_id``). A target that is not one is DROPPED before the ask is decided or recorded (the
+    #: act is still decided and recorded, with no target), so nothing but a real id is ever written. None: any id (``_ID``).
+    target_shape: Callable | None = None
+    #: the verbs that RECORD a forget production has already made (memory: ``memory.forget``). Such a record told with no
+    #: target holds nothing of what was forgotten, so an AREA forget keeps it (``Door.records``) and the area's erase mark does
+    #: not hold it back (``ask``): a forget's own report is never erased by that forget. One that NAMES a thing gets neither.
+    forgets: tuple = ()
 
 
 def _id(value, *, optional: bool = True) -> str | None:
@@ -115,21 +136,30 @@ class Door:
         if spec is None or verb not in spec.verbs or via not in (None, PANEL) or visibility not in (None, HOUSEHOLD, PRIVATE):
             raise ValueError("unknown area, verb, surface or visibility")
         if not isinstance(person, str) or not isinstance(parts, (list, tuple)) or len(parts) > MAX_PARTS \
-                or (parts and spec.parts is None):
-            raise ValueError("malformed ask")
+                or (parts and spec.parts is None) or (target is not None and spec.target is None) \
+                or (owner is not None and not spec.owner) or (turn is not None and not spec.turn):
+            raise ValueError("malformed ask")       # a field this area does not have: rejected, nothing read or written
         target, owner, turn = _id(target), _id(owner), _id(turn)
+        if target is not None and spec.target_shape is not None and not spec.target_shape(target, owner):
+            target = None                # not a real id of this area (it could be caller text): never decided on, never written
         parts = [_id(i, optional=False) for i in parts]
         visibility = visibility or PRIVATE
         stamps = _stamps(stamps)
         with self.spine._lock:
             people = self.enforcer.store.people
             # made before a forget of the acting person or the owner: decided, but nothing that names anyone is written
-            stale = any(self.spine.erased_after(m, stamps.get(m)) for m in (None if via == PANEL else person, owner) if m)
+            named = [m for m in (None if via == PANEL else person, owner) if m]
+            # ... or before an AREA forget of theirs: only a told forget that names no thing is let through (one naming a row
+            # would put a content-derived id back after that row's forget)
+            stale = any(self.spine.erased_after(m, stamps.get(m)) for m in named) or (
+                (verb not in spec.forgets or target is not None) and any(
+                    self.spine.area_erased_after(m, spec.name, stamps.get(m)) for m in named))
             known = via != PANEL and person in people and not stale
             manifest = self.enforcer.store.manifests.get(skill)
             acting = self._acting(people, spec)
             verdict = Decision(False, NOT_IN_MANIFEST) if manifest is None or verb not in manifest.acts else \
-                spec.decide(acting, verb, person, via=via, owner=owner, visibility=visibility)
+                spec.decide(acting, verb, person, via=via, owner=owner, visibility=visibility,
+                            **({"target": target} if spec.sees_target else {}))
             if verdict.allowed and owner is not None and owner not in acting:
                 # Not on the roster = refused, for an OWNER as for an actor, and by the SAME roster (``_acting``: the current
                 # one, unless the area is ``former``): a member taken off it, kept only so their records can be forgotten, owns
@@ -137,7 +167,12 @@ class Door:
                 # it). An owner the kernel does not know at all is besides not a person it could later FORGET: never written.
                 verdict = Decision(False, UNKNOWN_PERSON)
             if not verdict.allowed:
-                self._refuse(skill, verb, verdict.reason, person if known else None, spec.target, target)
+                # THE ONE RULE for every area: a refusal keeps the thing's id only when the asker is known and the thing is
+                # nobody else's (no owner told, or the asker's own). An owner off the roster means the id is caller text with
+                # nobody behind it; an id of ANOTHER member's thing can carry that member's id inside it (a memory row id
+                # does), and a refusal is linked to the asker only, so it would outlive its owner's forget.
+                tied = known and (owner is None or owner == person)
+                self._refuse(skill, verb, verdict.reason, person if known else None, spec.target, target if tied else None)
             if stale:
                 self._refuse(skill, verb, ERASED, None, spec.target, None)
             grant = self.enforcer.store.of(skill, person) if known else None
@@ -156,6 +191,25 @@ class Door:
 
             record = self.spine._kernel_append(self._event(person if known else None, payload), open_ask)
             return {"ask": opened[0], "seq": record.seq}
+
+    def records(self, seqs: set, area: str) -> set | None:
+        """Of ``seqs`` (a person's events), the records of ``area``'s door: every receipt and refusal of its verbs, except a
+        told forget's own record that names no thing (``Area.forgets``). What an AREA forget erases (``spine.forget(area=)``),
+        with what derives from them. None: the door has no such area. Call under the lock."""
+        spec = self.areas.get(area) if isinstance(area, str) else None
+        if spec is None:
+            return None
+        out: set = set()
+        for chunk in [sorted(seqs)[i:i + 500] for i in range(0, len(seqs), 500)]:
+            for seq, kind, raw in self.spine._db.execute(
+                    f"SELECT seq, kind, payload FROM events WHERE tombstoned = 0 AND kind IN ('action_receipt', 'refusal')"
+                    f" AND seq IN ({','.join('?' * len(chunk))})", chunk):
+                body = json.loads(raw or "{}")
+                tried = body.get("attempted") or ""
+                verb = body.get("action") if kind == "action_receipt" else tried[4:] if tried.startswith("act ") else None
+                if verb in spec.verbs and not (verb in spec.forgets and not body.get(spec.target or "")):
+                    out.add(seq)
+        return out
 
     def _acting(self, people: dict, spec: Area) -> dict:
         """The people an area's table is decided from: the CURRENT roster only, unless the area says a former member still acts
@@ -195,7 +249,8 @@ class Door:
                      visibility=Visibility.PRIVATE if person else Visibility.HOUSEHOLD)
 
     def _refuse(self, skill: str, verb: str, reason: str, person: str | None, key: str, target: str | None) -> None:
-        """A refusal event with fixed codes. An unknown id is never recorded (it is caller text, not a person)."""
+        """A refusal event with fixed codes. ``ask`` passes a target only for a known asker and a thing that is nobody
+        else's; caller text with nobody behind it, and another member's id, are never recorded."""
         self.spine.refusals += 1
         payload = {"who": skill, "attempted": f"act {verb}", "reason": reason}
         if person and target:

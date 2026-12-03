@@ -394,7 +394,7 @@ const run = (box, code) => vm.runInContext(code, box);
   const SC_MEM = /\/\/ MEMBER-BEGIN[\s\S]*?\/\/ MEMBER-END/.exec(HOME)[0], SC_TG = /var TIMERS_MEMO_MS=[\s\S]*?\n  function timersGet\(now\)\{[\s\S]*?\n  \}/.exec(HOME)[0];
   const BOX_IDS = { home: ['hToday'], day: ['dayEvents', 'dayRems', 'dayCommsList'], calendar: ['calBody'], reminder: ['remList', 'remMeta'],
     list: ['lstTabs', 'lstItems', 'lstCount'], person: ['ctGrid', 'ctAZ', 'ctDetail'], work: ['wkBody', 'wkMeta'], timer: ['tmRings', 'tmMore', 'alFull'], settings: ['setSecs'],
-    memories: ['memBody'], checks: ['tcBody'] };   // voice-unlocks-screens: the Memories / Transcript check hosts are cleared too
+    memories: ['memBody'], routines: ['rtnBody'], checks: ['tcBody'] };   // voice-unlocks-screens: the Memories / Routines / Transcript check hosts are cleared too
   function scBox(text, cur, opts) {
     opts = opts || {};
     const sc = /\/\/ SESSCHECK-BEGIN[\s\S]*?\/\/ SESSCHECK-END/.exec(text);

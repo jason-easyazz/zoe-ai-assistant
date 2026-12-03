@@ -182,7 +182,10 @@ def door(monkeypatch, quiet):
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.jobs = quiet
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.close()
@@ -333,7 +336,7 @@ async def test_the_refuse_test_has_teeth_a_door_whose_ask_always_allows_writes_t
     monkeypatch.setattr(os_shadow, "ask_door", always)
     db = DB(owner=KID)
     await DOORS["delete_reminder_record"][1](db, KID)
-    assert db.writes and door.jobs == [("cancel", RID)]
+    assert db.writes and door.jobs == [("cancel", RID), ("cancel", RID)]      # before the write, and again once the row is marked deleted
     for name in sorted(n for n in DOORS if n.startswith("tool_")):
         db = DB(owner=KID)
         await DOORS[name][1](db, KID)
@@ -398,7 +401,8 @@ async def test_a_caller_that_tells_the_door_who_the_reminder_is_for_hands_over_i
     os_shadow._forget_marks[KID] += 1                          # KID's forget is confirmed while the caller is on its way to the door
     await DOORS["create_reminder_record"][1](DB(owner=KID), KID, stamps_at=earlier)
     assert door.ops("door_ask")[0]["stamps"][KID] == before
-    await DOORS["create_reminder_record"][1](DB(owner=KID), KID)          # no caller snapshot: taken at the door's first statement
+    with kernel_door.fresh_scope():                                       # no caller snapshot: taken at the door's first statement,
+        await DOORS["create_reminder_record"][1](DB(owner=KID), KID)      # of the NEXT request (its own scope)
     assert door.ops("door_ask")[1]["stamps"][KID] == os_shadow.erase_stamp(KID)
 
 
@@ -449,7 +453,10 @@ def test_the_rest_routes_answer_403_with_the_plain_sentence(door, monkeypatch):
 
     door.door = "refuse:adults_only"
     db = DB(owner=KID)
+    from middleware.request_scope import RequestScopeMiddleware
+
     app = FastAPI()
+    app.add_middleware(RequestScopeMiddleware)                      # as main.app: the request's one snapshot
     app.include_router(reminders.router)
     app.add_exception_handler(kernel_door.Refused, kernel_door.refused_response)
     app.dependency_overrides[reminders.get_current_user] = lambda: _actor(KID)
@@ -653,20 +660,67 @@ def test_nobody_but_a_door_puts_an_ask_to_the_kernel_and_the_service_never_impor
         out = []
         for node in ast.walk(ast.parse(src)):
             if isinstance(node, ast.ImportFrom) and node.module in ("os_shadow", "kernel_door"):
-                out += [a.name for a in node.names if a.name in ("ask_door", "ask_list", "_ask", "report_door", "report_list")]
-            elif isinstance(node, ast.Attribute) and node.attr in ("ask_door", "ask_list", "_ask") and getattr(node.value, "id", "") != "self":
+                out += [a.name for a in node.names if a.name in ("ask_door", "ask_list", "_ask", "report_door", "report_list", "record_door")]
+            elif isinstance(node, ast.Attribute) and node.attr in ("ask_door", "ask_list", "_ask", "record_door") \
+                    and getattr(node.value, "id", "") != "self":
                 out.append(node.attr)
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 names = [node.module or ""] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]
                 out += [n for n in names if n.split(".")[0] in ("labs", "zoe_os")]
         return out
 
-    doors = {"list_service.py", "reminder_service.py", "os_shadow.py", "kernel_door.py"}
+    # the doors, by their path from the service root (``routers/alarms.py`` shares a file name with a door and is NOT one)
+    doors = {"list_service.py", "reminder_service.py", "alarms.py", "skybridge_service.py", "calendar_service.py", "os_shadow.py",
+             "kernel_door.py", "action_doors.py", "home_level.py", "memory_door.py", "lookup_door.py", "message_door.py", "routine_door.py"}      # (``note_service.py`` / ``journal_service.py`` ask through ``kernel_door.gate``: no exemption needed)
     for path in _modules():
-        if path.name not in doors:
+        if path.relative_to(SVC).as_posix() not in doors:
             assert offends(path.read_text("utf-8")) == [], path.name
     assert offends("from os_shadow import ask_door as a\n") == ["ask_door"]
     assert offends("import os_shadow as o\nasync def f():\n    await o.ask_door('reminders', 'v', 'u')\n") == ["ask_door"]
+    assert offends("import os_shadow\ndef f():\n    os_shadow.record_door('timers', 'timer.stop', 'u')\n") == ["record_door"]
     assert offends("from labs.zoe_os import door\nimport zoe_os.wire\n") == ["labs.zoe_os", "zoe_os.wire"]
     for name in doors:                                          # ... and a door module itself never reaches into the lab
         assert [o for o in offends((SVC / name).read_text("utf-8")) if o.split(".")[0] in ("labs", "zoe_os")] == [], name
+
+
+# ---- an accepted anticipation offer, alarms door off -------------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_with_alarms_off_a_leave_by_offer_reports_its_reminder_as_the_write_returns(door, monkeypatch):
+    """``anticipation.answer`` holds door reports until its block ends ONLY while the alarms door is on (that is the alarms
+    work). With ``ZOE_OS_ALARMS`` off and this door on, a "yes" to a leave-by offer reports its reminder as the reminder write
+    returns, exactly as before alarms had a door. (Review of #2689: the reports were held whatever the alarms flag said.)
+    Control run: with ``answer`` entering ``kernel_door.reports_after()`` whatever the alarms flag, no report is seen inside."""
+    import anticipation
+
+    monkeypatch.delenv("ZOE_OS_ALARMS", raising=False)
+    offer = {"id": "sug-0001", "resolved": anticipation.OPEN, "kind": "leave", "expires": None,
+             "slots": {"start_date": "2099-06-16", "leave_time": "15:00", "label": WORD}}
+
+    async def own_row(conn, uid, row_id):
+        return dict(offer)
+
+    async def offered(conn, uid, slots):
+        return object()
+
+    async def done(*a, **k):
+        return True
+
+    async def users(conn, sql, params):
+        return [(KID, "user", "Kip")]
+
+    for name, fake in (("_own_row", own_row), ("_offered", offered), ("_set", done), ("_edge", done), ("_all", users)):
+        monkeypatch.setattr(anticipation, name, fake)
+    monkeypatch.setattr(anticipation, "_log_outcome", lambda *a, **k: None)
+    seen = {}
+    real = rs.create_reminder_record
+
+    async def create(*a, **k):
+        out = await real(*a, **k)
+        seen["inside"] = [o for _, o in _reports(door, 1, timeout=1.5)]
+        return out
+
+    monkeypatch.setattr(rs, "create_reminder_record", create)
+    reply = await anticipation.answer(KID, "sug-0001", True, db=DB(owner=KID), now=FROZEN)
+    assert reply.startswith("Done - I'll remind you to leave")
+    assert seen["inside"] == ["done"] and [o for _, o in _reports(door, 1)] == ["done"]
+    assert [a["verb"] for a in door.ops("door_ask")] == ["reminder.create"]

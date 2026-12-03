@@ -24,9 +24,10 @@ The verbs it serves: ``list.add``, ``list.remove`` (registered HERE, over the sa
 ``ZOE_OS_SHADOW_VERBS``; the kernel serves all four.
 
 It ALSO serves the door (``zoe_os/door.py``): there the kernel DECIDES a change by the roster's roles and records ids only; the
-thing changed stays in production's store. Two areas: lists (``list_ask`` / ``list_report``, ``zoe_os/lists.py``) and reminders
-(``door_ask`` / ``door_report`` with ``area="reminders"``, ``zoe_os/remind_door.py``). Same socket, same credentials (the
-``brain`` one).
+thing changed stays in production's store. Areas: lists (``list_ask`` / ``list_report``, ``zoe_os/lists.py``), and on ``door_ask`` /
+``door_report`` reminders (``zoe_os/remind_door.py``), alarms and timers (``zoe_os/alarm_door.py``), the calendar
+(``zoe_os/calendar_door.py``), notes and the journal (``zoe_os/notes_door.py``), contacts
+(``zoe_os/people_door.py``). Same socket, same credentials (the ``brain`` one).
 
 What it grants itself, and why that is honest only in shadow: every roster member gets a RECORD-ONLY grant of the ``brain``
 skill's four acts at start (``GrantStore.grant(record_only=True)``, refused anywhere but a store marked ``shadow``), with no consent
@@ -58,6 +59,16 @@ from zoe_os.brain.drivers import ASKED, BRAIN, Alarms, Keeper, Lists, Reminders 
 from zoe_os.capability import Person, person_from_entry  # noqa: E402
 from zoe_os.kernel import Kernel  # noqa: E402
 from zoe_os.lists import VERBS as LIST_DOOR_VERBS  # noqa: E402
+from zoe_os.alarm_door import ALARM_VERBS as ALARM_DOOR_VERBS, TIMER_VERBS as TIMER_DOOR_VERBS  # noqa: E402
+from zoe_os.calendar_door import VERBS as CALENDAR_DOOR_VERBS  # noqa: E402
+from zoe_os.notes_door import JOURNAL_VERBS as JOURNAL_DOOR_VERBS, NOTE_VERBS as NOTE_DOOR_VERBS  # noqa: E402
+from zoe_os.people_door import VERBS as PEOPLE_DOOR_VERBS  # noqa: E402
+from zoe_os.music_door import VERBS as MUSIC_DOOR_VERBS  # noqa: E402
+from zoe_os import home_door  # noqa: E402
+from zoe_os.memory_door import VERBS as MEMORY_DOOR_VERBS  # noqa: E402
+from zoe_os.lookups_door import VERBS as LOOKUP_DOOR_VERBS  # noqa: E402
+from zoe_os.messages_door import VERBS as MESSAGE_DOOR_VERBS  # noqa: E402
+from zoe_os.routines_door import VERBS as ROUTINE_DOOR_VERBS  # noqa: E402
 from zoe_os.remind_door import VERBS as REMINDER_DOOR_VERBS  # noqa: E402
 from zoe_os.server import KernelServer  # noqa: E402
 from zoe_os import shadow_state  # noqa: E402
@@ -69,9 +80,12 @@ ADAPTERS = ({"skill": "voice", "emits": ["utterance"], "origin": True},
 PUMP_S = 0.5
 #: the brain manifest's ceiling plus the shadow-only ``list.remove``
 ACTS = (*BRAIN["acts"], "list.remove")       # the acts every roster member is given record-only, and the brain may propose
-#: the manifest also names the door's verbs, every area's (``zoe_os/lists.py``, ``zoe_os/remind_door.py``): a ceiling for
-#: ``list_ask`` / ``door_ask``, decided by role, granted to nobody
-SHADOW_BRAIN = {**BRAIN, "acts": [*ACTS, *LIST_DOOR_VERBS, *REMINDER_DOOR_VERBS]}
+#: the manifest also names the door's verbs, every area's (``zoe_os/lists.py``, ``remind_door.py``, ``alarm_door.py``,
+#: ``calendar_door.py``): a ceiling for ``list_ask`` / ``door_ask``, decided by role, granted to nobody
+SHADOW_BRAIN = {**BRAIN, "acts": [*ACTS, *LIST_DOOR_VERBS, *REMINDER_DOOR_VERBS, *ALARM_DOOR_VERBS, *TIMER_DOOR_VERBS,
+                                   *CALENDAR_DOOR_VERBS, *NOTE_DOOR_VERBS, *JOURNAL_DOOR_VERBS, *PEOPLE_DOOR_VERBS, *MUSIC_DOOR_VERBS, *home_door.VERBS,
+                                   *MEMORY_DOOR_VERBS, *LOOKUP_DOOR_VERBS, *MESSAGE_DOOR_VERBS,
+                                   *ROUTINE_DOOR_VERBS]}
 
 
 def register_list_remove(kernel, lists: Lists) -> None:
@@ -284,7 +298,10 @@ class ShadowServer(KernelServer):
         # the Keeper erases the driver rows (in memory) NOW, before the reply: left to the next pump tick, an act in between would
         # snapshot a forgotten row into its receipt (refused as forgotten arguments) and the rows would outlive a confirmed forget
         self.kernel.pump()
-        if a.get("seqs") is None and a.get("entity") is None and a.get("topic") is None:
+        # whole-person cleanup only for a forget that WAS whole: an area forget is one only when the spine escalated it (its
+        # reply's ``scope``), never because the request named no seqs, entity or topic
+        if a.get("seqs") is None and a.get("entity") is None and a.get("topic") is None and \
+                (a.get("area") is None or out.get("scope") == "person"):
             self.forgot(a["subject"])
         return out
 
@@ -386,6 +403,8 @@ def build(state: Path):
     # stays in the kernel's people (forgettable) and changes nothing of anyone's. Per kernel: this server's roster, which
     # ``apply_roster`` replaces on each re-read.
     k.door.roster = lambda: srv.roster
+    # each child's home-control level, beside THIS roster: this kernel's reader (``Kernel.home``), never another daemon's
+    k.home.levels = home_door.file_levels(state / home_door.LEVELS_FILE)
     creds = {"voice": srv.issue("voice"), "brain": srv.issue("brain"), "panel": srv.issue("panel", surface=True)}
     return k, srv, creds
 

@@ -1181,6 +1181,14 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing zoe-data database...")
     await init_db()
     logger.info("Database initialized. zoe-data is ready.")
+    try:  # Zoe OS door: its worker starts HERE (in a thread, bounded), so silencing an alarm never starts a thread on a turn.
+        import os_shadow  # With every door flag off nothing is started and no thread is used: flag reads only.
+
+        if os_shadow.doors_on():        # never awaited: start-up does not wait for the roster read (start-up time is main's)
+            asyncio.create_task(asyncio.to_thread(os_shadow.start_doors), name="zoe_os_door_start").add_done_callback(
+                os_shadow.door_start_done)   # nothing awaits it: a failed start is logged, never lost
+    except Exception:  # noqa: BLE001 - never raises into lifespan; the next asked change starts the door off the loop
+        logger.warning("ZOE_OS door worker not started at start-up (non-fatal)")
     asyncio.create_task(_wait_for_brain_startup(), name="brain_startup_readiness_probe")
     try:  # A6: FastAPI builds included routers' route tables (pydantic) on the first request; build them now, off the loop
         import startup_warmups
@@ -2321,6 +2329,11 @@ app.add_middleware(
 # Relay ingress gate (flag-dark, ZOE_RELAY_INGRESS - a no-op while it is off). Added LAST so it is the OUTERMOST middleware: a
 # relayed request without a bound client certificate AND a matching device credential is refused before CORS or any route runs.
 app.add_middleware(relay_ingress.RelayIngressMiddleware)
+# The Zoe OS request scope (middleware/request_scope.py): the ONE erase-stamp snapshot of an HTTP request, taken before anything
+# else runs (the relay gate included; it only takes a small copy, and only while a door is on). Added last = outermost.
+from middleware.request_scope import RequestScopeMiddleware  # noqa: E402
+
+app.add_middleware(RequestScopeMiddleware)
 
 app.include_router(calendar_router)
 app.include_router(lists_router)
@@ -2386,6 +2399,10 @@ from routers.music_ma_ui import router as music_ma_ui_router
 app.include_router(music_ma_ui_router)
 from routers.handoff import router as handoff_router
 app.include_router(handoff_router)
+from routers.routines import router as routines_router      # flag-dark (ZOE_ROUTINES): every route 404 while off
+app.include_router(routines_router)
+from routers.routines import follow_flag_in_openapi
+follow_flag_in_openapi(app)          # the cached /openapi.json follows ZOE_ROUTINES when it flips
 from routers.smart_home_setup import router as smart_home_setup_router
 app.include_router(smart_home_setup_router)
 app.include_router(skybridge_router)

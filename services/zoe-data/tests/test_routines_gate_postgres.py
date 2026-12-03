@@ -115,6 +115,7 @@ async def world(monkeypatch):
     watch = await asyncpg.connect(URL)
     for f, t in _TABLES:
         await admin.execute(_create_sql(f, t))
+    await admin.execute("ALTER TABLE routines ADD COLUMN IF NOT EXISTS given INTEGER NOT NULL DEFAULT 0")   # 0082_routines_given.py
     pool = await asyncpg.create_pool(URL, min_size=3, max_size=8,
                                      server_settings={"search_path": schema, "application_name": schema})
 

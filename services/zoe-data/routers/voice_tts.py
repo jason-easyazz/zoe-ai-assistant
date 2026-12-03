@@ -3487,6 +3487,9 @@ async def _handle_introduce_intent(
     if _is_unidentified(user_id):
         logger.info("GUEST_MEMORY_DISCARD lane=voice writer=people_introduce")
         return person_id
+    import people_service
+
+    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before anything is awaited
     try:
         # Try to find existing person
         cursor = await db.execute(
@@ -3500,11 +3503,13 @@ async def _handle_introduce_intent(
             # Create a new contact
             import uuid as _uuid
             person_id = str(_uuid.uuid4())
-            await db.execute(
-                "INSERT INTO people (id, user_id, name, relationship, circle, context, visibility) VALUES (?,?,?,?,?,?,?)",
-                (person_id, user_id, name, "contact", "circle", "personal", "family"),
-            )
+            await people_service.write_contact(db, "introduced", (person_id, user_id, name, "contact", "circle", "personal", "family"),
+                                               actor=user_id, person_id=person_id, owner=user_id, visibility="family",
+                                               stamps_at=stamps_at)
             await db.commit()
+    except people_service.ContactRefused as exc:      # the Zoe OS kernel said no: no contact is filed and there is no card to open
+        logger.info("_handle_introduce_intent: contact not filed (kernel: %s)", exc.reason)
+        return ""
     except Exception as exc:
         logger.warning("_handle_introduce_intent: DB error: %s", exc)
         import uuid as _uuid2
@@ -4107,6 +4112,13 @@ async def voice_command(
     # Home control: a turn whose member the server verified is a member's turn whatever the caller verdict said (a relayed panel).
     if _scope_identity_user and panel_principal.home_control_verdict() is False:
         panel_principal.record_home_control(True)
+    if _scope_identity_user:
+        # The Zoe OS action doors (music, home control): this turn entered as the shared PANEL, and the server has now said
+        # who is speaking. From here the doors ask as that member, so a child's home-control level applies to a child at the
+        # panel (asked as the panel, a recognised child would have the panel's reach). The turn's erase stamps are kept.
+        import kernel_door as _kernel_door
+
+        _kernel_door.rebind_actor(_scope_identity_user)
 
     logger.info(
         "voice/command panel=%s session=%s user=%s len=%d "

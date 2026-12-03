@@ -173,6 +173,10 @@
   /* ends above the dock (top 605px at 720): nothing scrolls under it, so no Forget is ever half-covered */
   .memf{position:absolute;left:0;right:0;top:0;bottom:116px;padding:100px 110px 24px;display:flex;flex-direction:column;overflow-y:auto;scrollbar-width:none;overscroll-behavior:contain}
   .memf::-webkit-scrollbar{width:0}
+  /* Routines (js/touch-routines-space.js): the same bounded, scrollable area above the dock as Memories, so every step and control
+     stays reachable by touch however long the list. */
+  .rtnf{position:absolute;left:0;right:0;top:0;bottom:116px;padding:100px 110px 24px;display:flex;flex-direction:column;overflow-y:auto;scrollbar-width:none;overscroll-behavior:contain}
+  .rtnf::-webkit-scrollbar{width:0}
   .memwrap{display:flex;flex-direction:column;gap:18px}
   .memcols{columns:2;column-gap:22px}
   .memgrp{break-inside:avoid;margin-bottom:22px;background:rgba(255,255,255,.045);border:1px solid rgba(255,255,255,.09);border-radius:22px;padding:18px 22px}
@@ -1360,6 +1364,10 @@
       html:'<div class="chttl">What Zoe knows about you</div><div class="chmeta" id="memMeta"></div><div class="memf" id="memBody"></div>'},
     // The words last night's re-pass could not settle (ZOE_TRANSCRIPT_CHECK). js/touch-transcript-check.js renders what the server gives this
     // session and nothing else; a guest gets the sign-in prompt and no sentence.
+    // Routines the signed-in member sets up and changes (ZOE_ROUTINES). js/touch-routines-space.js renders what
+    // the server's manage list gives this session; a guest gets the sign-in prompt and no rows. Chips and "Say it", no keyboard.
+    routines:{home:true, bg:GROUND, canvas:false,
+      html:'<div class="chttl">Routines</div><div class="rtnf" id="rtnBody"></div>'},
     checks:{home:true, bg:GROUND, canvas:false,
       html:'<div class="chttl">Transcript check</div><div class="chmeta" id="tcMeta"></div><div class="tcf" id="tcBody"></div>'},
     weather:{home:true, bg:DUSK, canvas:true,
@@ -1655,8 +1663,12 @@
     cancelAutoHome();_voiceScreen=false;_userTookOver=false;
     // Leaving (or re-entering) Memories drops its privacy timer and any in-flight read: private rows never outlive the screen.
     if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();
+    if(window.ZoeRoutinesSpace)window.ZoeRoutinesSpace.unmount();       // routine rows never outlive the screen
+    if(window.ZoePermissions)window.ZoePermissions.unmount();           // nor who is whose carer / parent / guardian
     if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();   // the sentences never outlive the screen
     var _tn=document.getElementById('tcNote');if(_tn)_tn.classList.remove('on');
+    // An overlay card never outlives the screen it was drawn over - except through its OWN turn's answer moving to Ask (askShowAnswer).
+    if(!_keepTurnCard&&window.ZoeVoiceSession&&window.ZoeVoiceSession.clearCard)window.ZoeVoiceSession.clearCard();
     _cur=id; clearScreenTimers(); armIdleSleep();
     var _orb=document.getElementById('orb');if(_orb)_orb.classList.toggle('hide',id==='sleep');  // the orb is distracting on the sleep clock
     var cb=document.getElementById('cmdbar');if(cb)cb.classList.remove('on');
@@ -1680,6 +1692,7 @@
       if(id==='calendar')wireCalendar();
       if(id==='person')wireContacts();
       if(id==='memories')wireMemories();
+      if(id==='routines')wireRoutines();
       if(id==='checks')wireChecks();
       if(id==='settings')wireSettings();
       if(id==='work')wireWork();
@@ -1859,6 +1872,26 @@
     }catch(e){return null;}
   }
   function _pcCacheWrite(d){try{localStorage.setItem(_pcCacheKey(),JSON.stringify(d));}catch(e){}}
+  // ROUTINES (ZOE_ROUTINES): every routines piece of the kiosk loads ONLY when the panel's own config says the server has routines
+  // on (``routines: true``, added by the server only then). Flag off: no key, so no script is fetched, no tile is drawn and no
+  // request is made: the kiosk is as it was. Once on, the two modules load (the screen and the voice-session card) and the tile
+  // joins the launcher; the launcher's click handler already opens any data-id screen.
+  var _routinesOn=false;
+  function routinesOn(){
+    if(_routinesOn)return;_routinesOn=true;
+    ['/js/touch-routines-space.js?v=rtn-5','/js/touch-routine-card.js?v=rt-3','/js/household-permissions.js?v=1'].forEach(function(u){
+      var sc=document.createElement('script');sc.src=u;
+      // The tile appears only once the screen's module has loaded: a tap can never open a screen with nothing to mount it
+      // (review thread: a tap while loading opened a blank screen).
+      if(u.indexOf('touch-routines-space.js')>=0)sc.onload=routinesTile;
+      document.body.appendChild(sc);});
+  }
+  function routinesTile(){
+    var g=document.getElementById('lgrid');if(!g||g.querySelector('.ltile[data-id="routines"]'))return;
+    var i=g.children.length,t=document.createElement('div');t.className='ltile';t.setAttribute('data-id','routines');t.style.setProperty('--i',i);
+    t.innerHTML='<div class="lti" style="background:linear-gradient(150deg,#6fd6b0,#2fa07a)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+LIC.routines+'</svg></div><div class="lcap">Routines</div>';
+    var set=g.querySelector('.ltile[data-id="settings"]');g.insertBefore(t,set||null);
+  }
   function loadPanelCfg(cb){
     // A malformed 200 and a failed request are the SAME situation — we did not
     // learn this panel's config — so they share one recovery path. Keep
@@ -1870,7 +1903,9 @@
     function unknown(){if(!_pcfg)_pcfg=_pcCacheRead();_pcfgLoaded=true;cb&&cb();}
     apiGet('/api/panels/'+encodeURIComponent(_panelDevId())+'/config').then(function(d){
       if(!d||!Array.isArray(d.pinned)){unknown();return;}
-      _pcfg=d;_pcCacheWrite(d);_pcfgLoaded=true;cb&&cb();
+      _pcfg=d;_pcCacheWrite(d);_pcfgLoaded=true;
+      if(d.routines===true)routinesOn();   // ZOE_ROUTINES on: the server says so in the config it already sends; off: no key, nothing runs
+      cb&&cb();
     }).catch(unknown);
   }
   var _ha={loaded:false,ok:false,lights:[],climate:null,scenes:[]};
@@ -2074,6 +2109,7 @@
     timer:'<circle cx="12" cy="13" r="8"/><path d="M12 13V8.5M9.5 2.5h5"/>',
     sleep:'<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>',
     memories:'<path d="M6 3.5h12A1.5 1.5 0 0 1 19.5 5v15.5L12 16.6 4.5 20.5V5A1.5 1.5 0 0 1 6 3.5z"/><path d="M12 12.4s-3.2-1.9-3.2-4.2a1.8 1.8 0 0 1 3.2-1.1 1.8 1.8 0 0 1 3.2 1.1c0 2.3-3.2 4.2-3.2 4.2z"/>',
+    routines:'<path d="M5 6.5l1.6 1.6L9.5 5"/><path d="M5 12.5l1.6 1.6 2.9-3.1"/><path d="M5 18.5l1.6 1.6 2.9-3.1"/><path d="M12.5 7h6.5M12.5 13h6.5M12.5 19h6.5"/>',
     settings:'<circle cx="12" cy="12" r="3.2"/><path d="M12 2.5v2.6M12 18.9v2.6M4.9 4.9l1.9 1.9M17.2 17.2l1.9 1.9M2.5 12h2.6M18.9 12h2.6M4.9 19.1l1.9-1.9M17.2 6.8l1.9-1.9"/>'
   };
   // Home is the estate's own screen (real data). The deeper functions link to the
@@ -2155,6 +2191,8 @@
     if(!live||!u||String(u.session_id||'')!==live)return null;
     var role=String(u.role||'').toLowerCase(),uid=String(u.user_id||'').toLowerCase();
     return (!role||role==='guest'||!uid||uid==='guest')?null:u;}
+  // The signed-in member is an ADMIN (a PIN session at this panel); the server checks admin again on every change.
+  function sessionAdmin(){var u=sessionMember();return !!u&&String(u.role||'').toLowerCase()==='admin';}
   // MEMBER-END
   // SESSCHECK-BEGIN - a screen showing a member's data is painted for ONE session. sessLive(s0) is false once the session changed
   // since the request started (s0 = sid() then), so a late answer for member A never paints for member B or a guest; sessionCheck()
@@ -2166,10 +2204,10 @@
   // the dock's timer chips go too.
   var PRIVATE_BOXES={home:['hToday'],day:['dayEvents','dayRems','dayCommsList'],calendar:['calBody'],reminder:['remList','remMeta'],
     list:['lstTabs','lstItems','lstCount'],person:['ctGrid','ctAZ','ctDetail'],work:['wkBody','wkMeta'],timer:['tmRings','tmMore','alFull'],
-    settings:['setSecs'],memories:['memBody'],checks:['tcBody']};
+    settings:['setSecs'],memories:['memBody'],routines:['rtnBody'],checks:['tcBody']};
   function clearPrivate(){
     // the Memories / Transcript check modules own their hosts: unmount EMPTIES the host and drops their timers and late answers
-    try{if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();}catch(e){}
+    try{if(window.ZoeMemoriesSpace)window.ZoeMemoriesSpace.unmount();if(window.ZoeRoutinesSpace)window.ZoeRoutinesSpace.unmount();if(window.ZoePermissions)window.ZoePermissions.unmount();if(window.ZoeTranscriptCheck)window.ZoeTranscriptCheck.unmount();}catch(e){}
     Object.keys(PRIVATE_BOXES).forEach(function(s){PRIVATE_BOXES[s].forEach(function(id){var el=document.getElementById(id);if(el){el.innerHTML='';el.onclick=null;}});});
     if(typeof _evd!=='undefined')_evd=null;
     estClose();
@@ -3962,6 +4000,26 @@
     });
   }
 
+  // ---- Routines: the routines the signed-in member sets up and changes ----
+  // All logic lives in js/touch-routines-space.js (pinned by dist/test_touch_routines_space.js). This hands it the estate's
+  // session helpers, the confirm modal, the who+PIN card and the listen path ("Say it" opens the mic with the words to say; Zoe's
+  // voice dialogue confirms before anything is saved). No keyboard.
+  function wireRoutines(){
+    var host=document.getElementById('rtnBody');
+    if(!host||!window.ZoeRoutinesSpace)return;
+    window.ZoeRoutinesSpace.mount(host,{
+      apiGet:apiGet,apiJson:apiJson,toast:toast,
+      signIn:function(){if(window.__showAuthCard)window.__showAuthCard();},
+      say:function(cue){panelVoice(cue);},
+      confirm:function(o,onYes){
+        estOpen('<h3>'+esc(o.title)+'</h3><div class="memconfirm">'+esc(o.body)+'</div><div class="btns"><button data-x="no">'+esc(o.no)+'</button><button class="del" data-x="yes">'+esc(o.yes)+'</button></div>');
+        var m=document.getElementById('estModal');
+        m.querySelector('[data-x="no"]').onclick=estClose;
+        m.querySelector('[data-x="yes"]').onclick=function(){estClose();onYes();};
+      }
+    });
+  }
+
   // ---- Transcript check: the words the night re-pass could not settle ----
   // All logic lives in js/touch-transcript-check.js (pinned by dist/test_touch_transcript_check.js). This hands it the estate's session
   // (X-Session-ID) and, when a voice "yes" opened the screen, the card token minted for THIS panel's open voice session (X-Panel-Card);
@@ -4465,6 +4523,23 @@
           :'<div class="srow2"><span class="lderr">The notifications card isn’t switched on here.</span></div>'),s0);
     }).catch(function(e){_setErr('setNote','notifications',e,s0);});
   }
+  function wireSetPermissions(){
+    // the component is a page global, loaded only with routines on (typeof: safe wherever it was never loaded)
+    var P=typeof ZoePermissions!=='undefined'?ZoePermissions:null;
+    if(!P)return;
+    var h=document.getElementById('setPerms');
+    if(!h){P.unmount();return;}
+    P.mount(h,{
+      fetchJson:function(m,u,b){return m==='GET'?apiGet(u):apiJson(m,u,b);},
+      toast:toast,
+      confirm:function(o,onYes){
+        estOpen('<h3>'+esc(o.title)+'</h3><div class="memconfirm">'+esc(o.body)+'</div><div class="btns"><button data-x="no">'+esc(o.no)+'</button><button class="del" data-x="yes">'+esc(o.yes)+'</button></div>');
+        var m=document.getElementById('estModal');
+        m.querySelector('[data-x="no"]').onclick=estClose;
+        m.querySelector('[data-x="yes"]').onclick=function(){estClose();onYes();};
+      }
+    });
+  }
   function wireSettings(){
     var host=document.getElementById('setSecs');if(!host)return;
     var u=sessionMember(),who=(u&&(u.username||u.user_id))||'Guest',guest=!u,s0=sessKey();
@@ -4484,9 +4559,13 @@
       {t:'System',b:'<div id="setSys">'+LOAD+'</div><div class="srow2" id="setVer"><span>Software</span><span class="sv" style="min-width:0">…</span></div>'},
       {t:'Household',b:'<div class="srow2" data-act="contacts"><span>Contacts</span><span class="chev2">›</span></div><div class="srow2" data-act="rooms"><span>Rooms & devices</span><span class="chev2">›</span></div>'}
     ];
+    // Permissions: who is whose carer, parent or guardian (js/household-permissions.js, loaded only with routines on). Only for an
+    // ADMIN signed in at this panel with their PIN; pick-lists and switches, nothing typed. The server checks admin again.
+    if(sessionAdmin()&&typeof ZoePermissions!=='undefined')secs.push({t:'Permissions',b:'<div id="setPerms"></div>'});
     host.innerHTML=secs.map(function(sec,i){return '<div class="setsec"><div class="sh">'+esc(sec.t)+'<span class="caret">›</span></div><div class="sbody"><div class="inner">'+sec.b+'</div></div></div>';}).join('');
 
     wirePanelSettings();
+    wireSetPermissions();
     // Software: the build this page was served with (the service worker's version line); nginx serves it, so it shows even signed out.
     zfetch('/sw.js',{cache:'no-store'}).then(function(r){return r.text();}).then(function(t){
       var m=/SW_VERSION = '([^']+)'/.exec(t);var v=document.querySelector('#setVer .sv');if(v)v.textContent=m?'v'+m[1]:'unknown';})
@@ -4981,6 +5060,27 @@
   // Same resolver the voice pipeline uses, so typed and spoken commands behave
   // identically; voice-pushed server actions are handled by touch-ui-executor.js.
   var DOMAIN_SCREEN={smart_home:'rooms',calendar:'day',lists:'list',weather:'weather',music:'music',reminders:'reminder',timers:'timer',chat:'ask'};
+  // A private lists / calendar read opens the hand-built screen (list / day), never the generic overlay card. The screen paints from THIS
+  // page's own session, so this only navigates (and selects a list the screen already shows): it is opened when (a) the page's signed-in
+  // member IS the verified speaker, or (b) a LISTS card says the list is household (visibility 'family': the fridge rule, which the lists
+  // API shows to a guest/kiosk page session too) and the page has a session. A personal list on a kiosk, and calendar on a kiosk (the guest
+  // day screen has only household/busy events, never the member's own), keep the overlay card (session-bound, with a lifetime).
+  // A calendar read opens the day screen only when it is about TODAY (the frame's start_date / end_date); any other day keeps the card.
+  window.__zoeVoiceCardScreen=function(d){
+    if(!d||!d.private||(d.kind!=='lists'&&d.kind!=='calendar'))return false;
+    var dest=DOMAIN_SCREEN[d.kind],m=sessionMember();
+    if(!dest||!(FULL[dest]||CARD[dest])||!d.member_id)return false;
+    var mine=!!m&&String(m.user_id||'').toLowerCase()===String(d.member_id).toLowerCase();
+    var house=d.kind==='lists'&&d.household===true&&!!sid();
+    if(!mine&&!house)return false;
+    // The day screen shows TODAY. A read about any other day (or a range, or a frame that does not say) keeps the card, which
+    // holds the rows that were asked for: tomorrow's answer is never shown beside today's schedule.
+    if(d.kind==='calendar'){var n=new Date(),td=n.getFullYear()+'-'+('0'+(n.getMonth()+1)).slice(-2)+'-'+('0'+n.getDate()).slice(-2);
+      if(String(d.start_date||'')!==td||String(d.end_date||d.start_date||'')!==td)return false;}
+    if(d.kind==='lists'&&d.list_id)_lst.sel=String(d.list_id);   // the list the card is about; the screen revalidates it against what it loads
+    // Opening the screen IS this turn's voice arrival: its spoken answer goes in the dock, not to Ask (which would flip the screen
+    // away about a second later). show() cleared the drift flags, so re-arm as the other voice arrivals do.
+    show(dest);window.__voiceArrivedAt=Date.now();_voiceScreen=true;armAutoHome();return true;};
   // The typed "Ask Zoe" bar is a DESKTOP-BROWSER fallback only (voice needs the panel's own daemon). On the kiosk the field is never
   // built: the wall panel has no keyboard, so its page holds no text field at all - a failed voice pull says so instead.
   var cmdbar=document.getElementById('cmdbar');
@@ -5271,7 +5371,9 @@
   // Voice answer display on the Ask surface (used by URL-arrival + live voice events)
   function askShowAnswer(q,a){
     FULL.ask.html=askShell('<div class="aa" id="askOut"></div>');
-    if(_cur!=='ask')show('ask');   // show() clears the drift flags…
+    // A read that KEPT its card (another day's calendar, a personal list on a guest page) is still this turn: its answer moving to
+    // Ask must not delete it. Later navigation, the next turn, or the card's own lifetime clears it.
+    if(_cur!=='ask'){_keepTurnCard=true;try{show('ask');}finally{_keepTurnCard=false;}}   // show() clears the drift flags…
     var o=document.getElementById('askOut');if(o){o.textContent=a||'';o.classList.toggle('long',(a||'').length>220);}
     if(q)dockHeard(q);
     // …so re-arm here. Only the VOICE paths call askShowAnswer (a typed ask
@@ -5282,7 +5384,7 @@
   // Live voice state → estate surfaces. touch-ui-executor.js checks for this
   // object and routes its voice events here INSTEAD of building the legacy
   // skybridge overlay box (which never auto-dismissed on the estate).
-  var _lisT=null,_askFallT=null,_turnTxt='';
+  var _lisT=null,_askFallT=null,_turnTxt='',_keepTurnCard=false;
   window.ZoeEstateVoice={
     // Listening is shown on the ORB (fast breathe + bright glow), not by
     // taking over the dock — the dock keeps its pinned controls until a
@@ -5304,6 +5406,7 @@
       if(_lisT)clearTimeout(_lisT);_lisT=setTimeout(function(){orb.classList.remove('listening');},20000);},
     transcript:function(t){if(window.__evdVoiceClose&&window.__evdVoiceClose(t))return;orb.classList.remove('listening');if(_lisT)clearTimeout(_lisT);_turnTxt='';
       window.__voiceArrivedAt=0;   // new turn — see listening()
+      if(window.ZoeVoiceSession&&window.ZoeVoiceSession.clearCard)window.ZoeVoiceSession.clearCard();   // the last turn's card does not sit over this turn
       _userTookOver=false;
       voiceConvTouch();
       cancelAutoHome();
@@ -5689,7 +5792,7 @@
 })();
 </script>
 <script src="/js/touch-event-detail.js?v=ed-3"></script>
-<script src="/js/touch-voice-session.js?v=vs-3"></script>
+<script src="/js/touch-voice-session.js?v=vs-5"></script>
 <script src="/js/touch-review-cards.js?v=rc-3"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
 <script src="/js/touch-ui-executor.js?v=estate-13-voice-screen"></script>
