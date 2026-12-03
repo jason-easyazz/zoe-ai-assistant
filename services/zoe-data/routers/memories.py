@@ -10,6 +10,7 @@ See `docs/architecture/memory.md` for the full design.
 
 from __future__ import annotations
 
+import memory_actor
 import datetime
 import json
 import logging
@@ -170,6 +171,7 @@ async def create_memory_proposal(
     other proposals land as `status='pending'` and surface in the review
     queue. The write goes straight into MemPalace — no SQLite mirror.
     """
+    acting = memory_actor.member(user["user_id"])
     await require_feature_access(db, user, feature="memories", action="write")
     if len(body.content or "") > PROPOSAL_MAX_CHARS or len(body.source_excerpt or "") > PROPOSAL_MAX_CHARS:
         raise HTTPException(status_code=413, detail=f"content too long (max {PROPOSAL_MAX_CHARS} characters)")
@@ -193,6 +195,7 @@ async def create_memory_proposal(
             tags=tags,
             entity_type=body.entity_type,
             entity_id=body.entity_id,
+            acting=acting,
         )
     except MemoryServiceError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -237,6 +240,7 @@ async def review_memory(
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    acting = memory_actor.member(user["user_id"])
     await require_feature_access(db, user, feature="memories", action="review")
     action = (body.action or "").lower().strip()
     if action not in {"approve", "reject", "edit"}:
@@ -262,7 +266,7 @@ async def review_memory(
         # the twins one utterance left go with it, so a feeling cannot survive in a sibling row (memory_space.guardian_forget).
         # A row an earlier guardian forget rejected but did not finish resumes here too (guardian_forget_open).
         try:
-            outcome = await memory_space.guardian_forget(owner, memory_id, actor=user["user_id"], svc=svc)
+            outcome = await memory_space.guardian_forget(owner, memory_id, actor=user["user_id"], svc=svc, acting=acting)
         except memory_space.ChainIncomplete:   # nothing was changed: say so plainly
             logger.warning("memories review: guardian forget refused, history unreadable")
             raise HTTPException(status_code=503, detail=CHAIN_UNREAD_DETAIL)
@@ -283,6 +287,7 @@ async def review_memory(
             # an admin reviewing ANOTHER user's row acts as an operator, not as the account
             # (memory_authority: only the account itself is user_confirmed on its own rows)
             origin="admin" if (is_admin and owner and owner != user["user_id"]) else None,
+            acting=acting,
         )
     except MemoryServiceError as exc:
         # ValueErrors from bad input become 400, missing-row becomes 404.
@@ -418,6 +423,7 @@ async def correct_my_memory(
     wall and the same no-oracle 404 as the forget."""
     _memories_voice_on()
     uid = _member_or_refuse(request, user)
+    acting = memory_actor.member(uid)      # the member's one snapshot: before the feature check is awaited, carried to every ask below
     await require_feature_access(db, user, feature="memories", action="review")
     text = " ".join(str((body or {}).get("text") or "").split())
     if not text or len(text) > 280:
@@ -425,7 +431,7 @@ async def correct_my_memory(
     import memory_space
 
     try:
-        outcome = await memory_space.correct_row(uid, memory_id, text, utterance=text, svc=_svc())
+        outcome = await memory_space.correct_row(uid, memory_id, text, utterance=text, svc=_svc(), acting=acting)
     except Exception as exc:  # noqa: BLE001
         logger.warning("memories/mine correct failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="I couldn't change that just now. Try again in a moment.")
@@ -1564,8 +1570,9 @@ async def forget_user(
     Audited to `mempalace_audit`. Idempotent — a second call returns
     `{removed: 0}`.
     """
+    acting = memory_actor.member(admin["user_id"])
     try:
-        removed = await _svc().delete_user(target_user, actor=admin["user_id"])
+        removed = await _svc().delete_user(target_user, actor=admin["user_id"], acting=acting)
     except MemoryServiceError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"user_id": target_user, "removed": removed, **_physical_note()}
@@ -1667,7 +1674,7 @@ async def forget_synthetic_user(target_user: str, request: Request):
                    "real users need the admin forget",
         )
     try:
-        removed = await _svc().delete_user(target_user, actor="internal:forget-synthetic")
+        removed = await _svc().delete_user(target_user, actor="internal:forget-synthetic", acting=memory_actor.AUTOMATIC)
     except MemoryServiceError as exc:
         # delete_user removes memory rows before audit rows, so a raise here can
         # be a PARTIAL delete — it must be visible in the audit log, not just a 400.

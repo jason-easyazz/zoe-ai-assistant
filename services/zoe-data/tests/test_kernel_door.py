@@ -57,7 +57,10 @@ def door(monkeypatch):
     monkeypatch.setitem(os_shadow.AREAS, "toys", TOY)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.close()
@@ -186,8 +189,12 @@ def test_one_handler_turns_every_areas_refusal_into_a_403_with_its_own_sentence(
 _AREA_STAMPS = {"lists": lambda: __import__("list_service").stamps_now(),
                 "reminders": lambda: __import__("reminder_service").stamps_now(),
                 "calendar": lambda: __import__("calendar_service").stamps_now(),
+                "notes": lambda: __import__("note_service").stamps_now(),
+                "journal": lambda: __import__("journal_service").stamps_now(),
+                "people": lambda: __import__("people_service").stamps_now(),
                 "alarms": lambda: __import__("alarms").Viewer(user_id="member-ova").stamps_at}
-_FLAG = {"lists": "ZOE_OS_LISTS", "reminders": "ZOE_OS_REMINDERS", "calendar": "ZOE_OS_CALENDAR", "alarms": "ZOE_OS_ALARMS"}
+_FLAG = {"lists": "ZOE_OS_LISTS", "reminders": "ZOE_OS_REMINDERS", "calendar": "ZOE_OS_CALENDAR", "alarms": "ZOE_OS_ALARMS",
+         "notes": "ZOE_OS_NOTES", "journal": "ZOE_OS_JOURNAL", "people": "ZOE_OS_PEOPLE"}
 
 
 @pytest.mark.parametrize("area", sorted(_AREA_STAMPS))
@@ -208,7 +215,8 @@ def test_an_areas_callers_copy_nothing_while_only_other_areas_are_on(monkeypatch
         monkeypatch.setenv(name.flag, "off")
     monkeypatch.setenv(_FLAG[area], "kernel")
     monkeypatch.setattr(os_shadow, "stamp_snapshot", lambda: {"member-ova": 3})
-    assert _AREA_STAMPS[area]() == {"member-ova": 3}
+    with kernel_door.request_scope():                          # the test plays the request (strict scope): the caller runs inside it
+        assert _AREA_STAMPS[area]() == {"member-ova": 3}
 
 
 def test_a_snapshot_shared_by_two_doors_is_taken_when_either_is_on_and_no_caller_asks_for_every_area(monkeypatch):
@@ -237,4 +245,4 @@ def test_a_snapshot_shared_by_two_doors_is_taken_when_either_is_on_and_no_caller
     assert not offenders, offenders
     assert bare("import kernel_door\ndef f():\n    a = kernel_door.stamps_now()\n    b = kernel_door.stamps_now('lists')\n") == [3]
     tools = (root / "mcp_server.py").read_text("utf-8")
-    assert 'stamps_at = kernel_door.stamps_now("reminders", "calendar")' in tools
+    assert 'stamps_at = kernel_door.stamps_now("reminders", "calendar", "notes", "journal", "people", "memory", "lists", "messages")' in tools

@@ -98,6 +98,10 @@ TABLES: tuple[Store, ...] = (
     _t("routine_steps", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),
     _t("routine_days", METADATA, REACHED, member=_ROUT_M),               # a date and open/closed times: deleted with the routine
     _t("routine_day_steps", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),   # the day's lines (one-offs too); actor blanked on others'
+    # carer grants (0083, routines_store.py): ids and times only. Deleting a person never writes here (owner, 2026-12-01: deleting
+    # someone does not rewrite routine history); a deleted carer's leftover grant is INERT ON READ (``_carer_still_known``).
+    _t("carer_grants", METADATA, OUT_OF_SCOPE, "ids and times only, no words; a deleted person's grant is inert on read "
+       "(routines_store._carer_still_known) and no erase writes here, as main's member erase is unchanged"),
     # the superseded-value registry (0080): ids, closed labels and numbers only, but an age is household content, so WORDS-grade.
     # Also erased by the topic forget, "forget that" and MemoryService.erase_rows (pinned in tests/test_memory_value_registry.py).
     _t("memory_value_registry", WORDS, REACHED, member="memory_value_registry.forget_user", entity="memory_value_registry.erase_entity"),
@@ -297,6 +301,10 @@ OTHER: tuple[Store, ...] = (
     Store("reminder_phone_ledger", "db", METADATA, REACHED, "app_settings rows reminder_phone:<member>:<hash>:<channel> = an outcome class: the "
           "at-most-once claim of a reminder's phone send (reminder_delivery.py). Ids only, no words; delete_user removes the member's rows.",
           member="reminder_delivery.forget_user", markers=("reminder_phone:",)),
+    Store("home_levels", "file", METADATA, REACHED, "home-levels.json beside the roster (home_level.py): a child's member id -> the home-control "
+          "level an adult stated for them. Ids and a level name, no words; zoe-data is the file's only writer, and delete_user removes the "
+          "member's entry under the member's erase gate, so a change begun before the forget cannot put it back.",
+          member="home_level.forget_user", markers=("home-levels.json",)),
     Store("omi_audio_files", "file", BIOMETRIC, REACHED, "Pendant audio on disk goes with the recording (omi_recordings.forget_user removes rows and files).",
           member=_OMI_M, entity="omi_recordings.erase_entity", markers=("omi-audit.jsonl",)),
     Store("device_audit_logs", "file", METADATA, OUT_OF_SCOPE, "Audit trails of device/bluetooth/model-profile changes: ids and actions, no household words.",

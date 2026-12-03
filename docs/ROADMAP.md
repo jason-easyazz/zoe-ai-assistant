@@ -29,7 +29,7 @@ Now; (4) triage the week's new [`knowledge/open-problems.md`](knowledge/open-pro
 
 **Zoe OS migration (owner, 2026-11-18):** Move each area directly behind one fall-back flag; the kernel decides and records while data stays in its existing store. Complete the live checks, forget by record, delay measurement and cleanup for each area.
 
-- **Lists:** one door, kernel rules and `ZOE_OS_LISTS=kernel`.
+- **Lists:** one door, kernel rules and `ZOE_OS_LISTS=kernel`; live since 2026-11-19. Notes and journal live since 2026-11-30.
 - **Reminders:** move after lists, carrying the parked fixes.
 - **Alarms and timers:** move after reminders.
 - **Routines:** built on the kernel (old-style store parked).

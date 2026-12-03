@@ -25,6 +25,7 @@ from pathlib import Path
 import pytest
 
 import list_service
+import kernel_door
 import os_shadow
 import user_erase_gate
 from lists_door_scenarios import DB, DOORS, KID, NAME, OWNER, WORD, TxDB, _Cur, pin_db  # noqa: F401 - re-exported to other tests
@@ -72,7 +73,10 @@ def door(monkeypatch):
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.state = state
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.close()
@@ -379,7 +383,8 @@ async def test_a_forget_reads_its_stamp_then_moves_on_so_every_earlier_ask_is_at
     assert forget["subject"] == OWNER and _is_stamp(forget["stamp"])
     assert before <= forget["stamp"] and outstanding == [forget["stamp"]]
     assert os_shadow.erase_stamp(OWNER) > forget["stamp"]                          # moved on by the send
-    await DOORS["remove_item_record"][1](_db(), OWNER)
+    with kernel_door.fresh_scope():                                                # the member's NEXT request: its own snapshot
+        await DOORS["remove_item_record"][1](_db(), OWNER)
     assert door.ops("list_ask")[1]["stamps"][OWNER] > forget["stamp"]              # the member acting again: strictly newer
 
 
@@ -712,7 +717,10 @@ def test_rest_answers_a_refusal_with_403_and_the_plain_sentence(door, monkeypatc
         monkeypatch.setattr(lists, name, _noop)
     monkeypatch.setattr(lists.broadcaster, "broadcast", _noop)
     db = Row()
+    from middleware.request_scope import RequestScopeMiddleware
+
     app = FastAPI()
+    app.add_middleware(RequestScopeMiddleware)                      # as main.app: the request's one snapshot
     app.include_router(lists.router)
     app.add_exception_handler(lists.ListRefused, lists.list_refused_response)
     app.dependency_overrides[lists.get_current_user] = lambda: {"user_id": KID, "role": "member"}

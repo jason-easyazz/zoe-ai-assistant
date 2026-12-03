@@ -608,7 +608,7 @@ async def get_panel_config(
     """
     row = await _load_panel_row(db, device_id)
     entity_index = await _entity_index()
-    return build_config_payload(
+    out = build_config_payload(
         device_id=device_id,
         location=_row_value(row, "location"),
         stored_default_player=_row_value(row, "default_player"),
@@ -617,6 +617,14 @@ async def get_panel_config(
         entity_index=entity_index,
         room=await _load_room(db, _row_value(row, "room_id")),
     )
+    from typed_env import flag
+
+    # The same typed read as ``routines_store.enabled`` (which this never imports): off, nothing routines-shaped runs here.
+    if str(flag("ZOE_ROUTINES") or "off").strip().lower() == "on":
+        # ZOE_ROUTINES on: the ONE signal the kiosk uses to load its routines pieces (js/touch-routines-space.js, the tile,
+        # js/touch-routine-card.js). Off: the payload is exactly as before, and the kiosk loads and runs none of them.
+        out["routines"] = True
+    return out
 
 
 @router.get("/{device_id}/sleep-gate")

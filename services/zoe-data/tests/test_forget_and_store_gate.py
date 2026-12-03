@@ -113,7 +113,7 @@ def lane(monkeypatch):
     monkeypatch.setattr(memory_service, "get_memory_service", lambda: svc)
     executed: list[str] = []
 
-    async def _fake_execute(intent, user_id):
+    async def _fake_execute(intent, user_id, **_kw):
         executed.append(intent.name)
         return "FORGOT"
 

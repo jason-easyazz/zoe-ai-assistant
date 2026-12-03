@@ -21,6 +21,7 @@ Pure of HTTP: the router (``routers/memories.py``) turns :class:`SpaceRefused` i
 """
 from __future__ import annotations
 
+import memory_actor
 import asyncio
 import datetime
 import logging
@@ -645,13 +646,14 @@ async def history_of(user_id: str, ref: Any, *, svc: Any) -> tuple:
     return list(twins.values()), chain
 
 
-async def _reject_versions(user_id: str, chain: list, svc: Any, *, actor: str, note: str, origin: Optional[str] = None) -> list:
+async def _reject_versions(user_id: str, chain: list, svc: Any, *, actor: str, note: str, acting: "memory_actor.Acting",
+                           origin: Optional[str] = None) -> list:
     """Reject every chain row not already rejected; their ids. RAISES when one is refused (the retry finishes it)."""
     gone = []
     for row in chain:
         if str((row.metadata or {}).get("status") or "").lower() != "rejected":
             kw = {"origin": origin} if origin else {}
-            if await svc.review(row.id, decision="reject", actor=actor, note=note, **kw) is None:
+            if await svc.review(row.id, decision="reject", actor=actor, note=note, acting=acting, **kw) is None:
                 raise RuntimeError("memory store refused an earlier version's forget")
         gone.append(row.id)
     return gone
@@ -676,6 +678,7 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     be hidden): calling again redoes EVERY remaining step - a row that is already rejected is finished the same way, twins and
     erase included - so the caller must not report a forget that did not hold.
     """
+    acting = memory_actor.member(user_id)
     svc = svc or pa._svc_default()
     rid = str(row_id or "").strip()
     if not rid:
@@ -697,23 +700,23 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
                                  *_chain_words([*twins, *chain]),
                                  turn_ids=_chain_turns([*twins, *chain]))   # PARK FIRST (os_shadow.plan_erase)
     if status == "approved":
-        if await svc.review(ref.id, decision="reject", actor=user_id, note="forget_memory_space") is None:
+        if await svc.review(ref.id, decision="reject", actor=user_id, note="forget_memory_space", acting=acting) is None:
             await plan.drop()
             raise RuntimeError("memory store refused the forget")
     gone = [ref.id]
     for tw in twins:
-        if await svc.review(tw.id, decision="reject", actor=user_id, note="forget_memory_space") is None:
+        if await svc.review(tw.id, decision="reject", actor=user_id, note="forget_memory_space", acting=acting) is None:
             raise RuntimeError("memory store refused a twin's forget")
         gone.append(tw.id)
     chain_new = sum(1 for c in chain if str((c.metadata or {}).get("status") or "").lower() != "rejected")
-    gone.extend(await _reject_versions(user_id, chain, svc, actor=user_id, note="forget_memory_space"))
+    gone.extend(await _reject_versions(user_id, chain, svc, actor=user_id, note="forget_memory_space", acting=acting))
     physical = False
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
 
         if physical_erase_enabled():
             # a failed physical erase is NOT "forgotten": the text is still on disk. The rows stay rejected; a retry finishes it.
-            erased = await svc.erase_rows(user_id, gone, actor=user_id, reason="forgotten by request (memories screen)")
+            erased = await svc.erase_rows(user_id, gone, actor=user_id, reason="forgotten by request (memories screen)", acting=acting)
             plan.note_erase(result=erased)
             physical = True
     erased = await pa._erase_words(user_id, exp, ref.text or "")
@@ -757,13 +760,16 @@ def guardian_forget_open(meta: dict) -> bool:
     return status == "approved" or (status == "rejected" and (meta or {}).get("review_note") == "guardian_forget")
 
 
-async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = None) -> str:
+async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = None,
+                          acting: "Optional[memory_actor.Acting]" = None) -> str:
     """An ADMIN forgets ONE approved row of ANOTHER member on their behalf - the grown-up's one step for a child, whose own
     screen and voice forget are refused ("ask a grown-up"). The same steps as :func:`forget_row` (the row AND the twins one
     utterance left, physical erase when on, the member's verbatim words), but every reject is the admin's
     (``origin="admin"``, operator class), never the member's own. ``'forgotten'`` | ``'gone'`` (absent, not ``owner``'s, or
     not approved). RAISES when a step could not finish; calling again finishes it. Minor-affect safety cell (c),
     docs/governance/emotional-safety-note.md section 4.1: a feeling must not survive the guardian's forget in a twin."""
+    if acting is None:      # the admin route hands in the snapshot it took before its own lookups; only a direct call builds one here
+        acting = memory_actor.member(actor)
     svc = svc or pa._svc_default()
     rid = str(row_id or "").strip()
     ref = await _read_target(svc, rid) if rid else None
@@ -782,15 +788,15 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
         if str((row.metadata or {}).get("status") or "").lower() == "rejected":
             gone.append(row.id)                  # this row's reject already landed (an earlier, unfinished attempt): go on to the rest
             continue
-        if await svc.review(row.id, decision="reject", actor=actor, origin="admin", note="guardian_forget") is None:
+        if await svc.review(row.id, decision="reject", actor=actor, origin="admin", note="guardian_forget", acting=acting) is None:
             raise RuntimeError("memory store refused the guardian's forget")
         gone.append(row.id)
-    gone.extend(await _reject_versions(owner, chain, svc, actor=actor, note="guardian_forget", origin="admin"))
+    gone.extend(await _reject_versions(owner, chain, svc, actor=actor, note="guardian_forget", acting=acting, origin="admin"))
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
 
         if physical_erase_enabled():
-            erased = await svc.erase_rows(owner, gone, actor=actor, reason="forgotten by a guardian")
+            erased = await svc.erase_rows(owner, gone, actor=actor, reason="forgotten by a guardian", acting=acting)
             plan.note_erase(result=erased)
     await pa._erase_words(owner, _explained_for(rid, ref), ref.text or "")
     for c in (*twins, *chain):      # EVERY row taken: its own turn id, quote and text leave the index and the transcript too
@@ -802,7 +808,7 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
 
 
 async def correct_row(user_id: str, row_id: str, new_text: str, *, utterance: str = "", session_id: Optional[str] = None,
-                      svc: Any = None) -> str:
+                      svc: Any = None, acting: "Optional[memory_actor.Acting]" = None) -> str:
     """Correct ONE of the caller's rows to ``new_text`` through the EXISTING correction path
     (``correction_apply.apply_row_correction``: ``MemoryService.review(edit)`` supersedes - the old row is kept as history with
     ``superseded_by_id``, the new one carries the correcting words as its evidence under the user-class writer). The twin rows the
@@ -812,7 +818,13 @@ async def correct_row(user_id: str, row_id: str, new_text: str, *, utterance: st
     row, :func:`curated_locked`) | ``'off'`` (``ZOE_CORRECTION_APPLY`` is off) | ``'refused'`` (no change, an opt-out, or the
     store refused the edit - e.g. it names a forgotten entity). Raises when the store cannot be read, or when a twin could not be
     retired (the same call again finishes it: a superseded row whose successor already holds ``new_text`` retires the rest).
+
+    ``acting``: the member's snapshot when an entry point of the SAME request already built one (the screen's route, a spoken fix
+    finishing its twins): it is carried unchanged to every ask. Only a caller with none (a direct call) gets one built here, as
+    the first statement.
     """
+    if acting is None:
+        acting = memory_actor.member(user_id)
     import correction_apply
 
     svc = svc or pa._svc_default()
@@ -831,7 +843,7 @@ async def correct_row(user_id: str, row_id: str, new_text: str, *, utterance: st
         if (succ is not None and pa._owns(succ.metadata or {}, user_id)
                 and " ".join((succ.text or "").split()) == new and correction_apply.enabled()):
             twins = [tw for tw in await pa.twins_of(user_id, ref, svc=svc, strict=True) if tw.id != succ_id]
-            await retire_twins(user_id, twins, svc)
+            await retire_twins(user_id, twins, svc, acting=acting)
             logger.info("MEMORY_SPACE_CORRECT user=%s twins=%d (retry finished)", user_id, len(twins))
             return "corrected"
         return "gone"
@@ -845,22 +857,22 @@ async def correct_row(user_id: str, row_id: str, new_text: str, *, utterance: st
         return "refused"
     twins = await pa.twins_of(user_id, ref, svc=svc, strict=True)     # a failed lookup stops us BEFORE the edit: retryable, no blind write
     res = await correction_apply.apply_row_correction(user_id, rid, new, utterance=utterance or new, session_id=session_id,
-                                                      svc=svc)
+                                                      svc=svc, acting=acting)
     if res is None:
         return "refused"
-    await retire_twins(user_id, twins, svc)
+    await retire_twins(user_id, twins, svc, acting=acting)
     logger.info("MEMORY_SPACE_CORRECT user=%s twins=%d", user_id, len(twins))
     return "corrected"
 
 
-async def retire_twins(user_id: str, twins: list, svc: Any) -> None:
+async def retire_twins(user_id: str, twins: list, svc: Any, *, acting: "memory_actor.Acting") -> None:
     """Reject every twin that still holds the old value. RAISES when one could not be retired (the store refused or failed): a
     correction is not acknowledged while a sibling still recalls the old value; calling :func:`correct_row` again with the same
     words finishes the remaining twins (its superseded-retry path)."""
     failed = 0
     for tw in twins:
         try:
-            if await svc.review(tw.id, decision="reject", actor=user_id, note="superseded by a correction") is None:
+            if await svc.review(tw.id, decision="reject", actor=user_id, note="superseded by a correction", acting=acting) is None:
                 failed += 1
         except Exception as exc:  # noqa: BLE001 - counted; the caller hears "not finished"
             logger.warning("memory_space: twin retire failed (%s)", type(exc).__name__)

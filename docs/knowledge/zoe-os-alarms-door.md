@@ -80,7 +80,7 @@ an erase stamp per member named. Never a label, a time, a repeat rule or a sound
 
 ## 5. Ordered against a forget [code; lab against the real kernel table]
 
-The mechanism is the lists' ([zoe-os-list-shadow.md](zoe-os-list-shadow.md) section 4a). Specific here: every alarm writer is
+The mechanism is the lists' ([zoe-os-list-shadow.md](zoe-os-list-shadow.md) section 5). Specific here: every alarm writer is
 handed the alarm row by its caller, so the stamps must be older than that read. The actor (`alarms.Viewer`) is made first thing
 in a request and carries the erase stamps of that moment; a structural test holds every caller to passing its actor and making
 it before anything it awaits. A timer change is stamped as it is told (nothing is awaited between reading the timer and stamping).
@@ -98,7 +98,7 @@ Turn off: remove the flag (or set `off`), restart zoe-data. Nothing else to undo
 
 ## 7. Not done, not proven
 
-* Not run live; the voice replay gate has not been run (the spoken alarm and timer paths are touched).
+* Not run live; the voice replay for the spoken alarm and timer paths ran at landing.
 * Timers are recorded, not enforced (section 2).
 * The kernel's record of an alarm or timer change has no undo and no "explain" wording yet.
 * While the door is on, the watch-only `alarm_create` shadow comparison stops (the door is then the one record).

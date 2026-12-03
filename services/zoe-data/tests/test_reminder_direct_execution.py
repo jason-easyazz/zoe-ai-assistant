@@ -77,7 +77,7 @@ async def test_create_reminder_record_preserves_policy_write_notification_and_br
 async def test_execute_reminder_create_uses_direct_path(monkeypatch):
     calls = []
 
-    async def fake_direct(intent, user_id):
+    async def fake_direct(intent, user_id, **_kw):
         calls.append((intent.name, dict(intent.slots), user_id))
         return "Reminder set: check the oven."
 
@@ -111,7 +111,7 @@ async def test_execute_reminder_create_has_no_fallback_writer_when_direct_declin
 
     calls = []
 
-    async def fake_direct(intent, user_id):
+    async def fake_direct(intent, user_id, **_kw):
         calls.append(("direct", intent.name, user_id))
         return None
 
@@ -205,7 +205,7 @@ async def test_execute_reminder_list_real_failure_still_returns_none(monkeypatch
 
 @pytest.mark.asyncio
 async def test_execute_reminder_create_policy_denial_propagates(monkeypatch):
-    async def fake_direct(_intent, _user_id):
+    async def fake_direct(_intent, _user_id, **_kw):
         raise HTTPException(status_code=403, detail="Authentication required for this action.")
 
     monkeypatch.setattr("intent_router._execute_reminder_create_direct", fake_direct)

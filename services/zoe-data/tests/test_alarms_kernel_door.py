@@ -32,6 +32,7 @@ import kernel_door
 import os_shadow
 import user_erase_gate
 from alarms_timers_scenarios import ANN, BOB, NIGHT, PANEL, SEVEN
+from middleware.request_scope import RequestScopeMiddleware
 from test_kernel_door import AreaKernel
 from test_os_shadow import SVC
 
@@ -55,7 +56,10 @@ def door(monkeypatch):
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     assert os_shadow.start_doors()                 # as main's lifespan does at start-up: the door's worker runs before any change
+    scope = kernel_door.request_scope()            # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     scenarios._restore()
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
@@ -199,6 +203,7 @@ async def test_a_kernel_refusal_is_final_nothing_is_written_and_each_caller_says
     app = FastAPI()
     app.include_router(w.rest.router)
     app.add_exception_handler(kernel_door.Refused, kernel_door.refused_response)
+    app.add_middleware(RequestScopeMiddleware)                      # as main.app: the request's one snapshot
     app.dependency_overrides[require_member_or_panel] = lambda: _member(ANN)
 
     async def _db():
@@ -591,15 +596,17 @@ async def test_an_ask_carries_the_stamps_of_the_moment_its_actor_was_made(door):
     fresh snapshot instead of the viewer's, the ask carries the moved-on stamp."""
     w = _world()
     a = await _create(w, user=_member(BOB))
-    actor = alarms.Viewer(user_id=ANN)                         # made BEFORE ...
-    before = os_shadow.erase_stamp(BOB)
-    os_shadow._forget_marks[BOB] += 1                          # ... the kernel confirms a whole-member forget of BOB
-    async with w.db() as db:
-        row = await alarms.get_alarm(db, a["id"])              # ... and before the row that names BOB is read
-        await alarms.update_alarm(db, row, {"label": WORD}, actor=actor)
+    with kernel_door.fresh_scope():                            # the SECOND request: its own snapshot, taken as it begins
+        actor = alarms.Viewer(user_id=ANN)                     # made BEFORE ...
+        before = os_shadow.erase_stamp(BOB)
+        os_shadow._forget_marks[BOB] += 1                      # ... the kernel confirms a whole-member forget of BOB
+        async with w.db() as db:
+            row = await alarms.get_alarm(db, a["id"])          # ... and before the row that names BOB is read
+            await alarms.update_alarm(db, row, {"label": WORD}, actor=actor)
     edit = _wait(door, "door_ask", 2)[1]
     assert edit["owner"] == BOB and edit["stamps"][BOB] == before and os_shadow.erase_stamp(BOB) > before
-    assert alarms.Viewer(user_id=ANN).stamps_at[BOB] == 1 and alarms.Viewer(user_id=ANN) == alarms.Viewer(user_id=ANN)
+    with kernel_door.fresh_scope():                            # a THIRD request, begun after the forget: its snapshot has the moved-on count
+        assert alarms.Viewer(user_id=ANN).stamps_at[BOB] == 1 and alarms.Viewer(user_id=ANN) == alarms.Viewer(user_id=ANN)
 
 
 @pytest.mark.asyncio
@@ -657,7 +664,8 @@ def test_a_viewer_copies_nothing_while_only_another_areas_door_is_on(monkeypatch
     monkeypatch.setenv("ZOE_OS_REMINDERS", "off")
     monkeypatch.setenv("ZOE_OS_ALARMS", "kernel")
     monkeypatch.setattr(os_shadow, "stamp_snapshot", lambda: {ANN: 3})
-    assert alarms.Viewer(user_id=ANN).stamps_at == {ANN: 3}
+    with kernel_door.request_scope():                          # the test plays the request (strict scope): the viewer is made inside it
+        assert alarms.Viewer(user_id=ANN).stamps_at == {ANN: 3}
     assert kernel_door.stamps_now("alarms", "timers") == {ANN: 3} and kernel_door.stamps_now("lists") is None
 
 
