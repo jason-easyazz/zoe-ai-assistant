@@ -59,7 +59,10 @@ def door(monkeypatch):
     monkeypatch.setattr(os_shadow, "OP_TIMEOUT_S", 0.3)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     scenarios._restore()
     os_shadow._reset_for_tests()
     user_erase_gate.reset()

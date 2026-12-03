@@ -59,7 +59,10 @@ def door(monkeypatch):
     os_shadow.start_doors()                 # as main's lifespan does at start-up: a told change never starts the worker
     user_erase_gate.reset()
     token, done = kernel_door._ACTOR.set(None), lookup_door._DONE.set(None)
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     kernel_door._ACTOR.reset(token)
     lookup_door._DONE.reset(done)
     os_shadow._reset_for_tests()
@@ -356,12 +359,14 @@ def _outbound(root: Path) -> tuple:
 
     counts, where, sent = collections.Counter(), collections.defaultdict(list), collections.defaultdict(list)
     requests, opened = collections.defaultdict(list), collections.defaultdict(set)
-    binders: set = set()
     for f in sorted(root.rglob("*.py")):
         rel = f.relative_to(root).as_posix()
         if rel.startswith("tests/"):
             continue
         tree = ast.parse(f.read_text("utf-8"))
+        # node ids of THIS file's client openings only: an id is unique only while its tree is alive, so a set kept across files
+        # could match a later file's request against a freed node's reused id and silently drop that request
+        binders: set = set()
         names: dict = {}
         for n in ast.walk(tree):
             if isinstance(n, ast.Import):

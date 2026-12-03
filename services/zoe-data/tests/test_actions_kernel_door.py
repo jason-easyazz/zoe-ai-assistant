@@ -67,7 +67,10 @@ def door(monkeypatch):
     user_erase_gate.reset()
     token = kernel_door._ACTOR.set(None)
     k.state = state
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     kernel_door._ACTOR.reset(token)
     scenarios._restore()
     os_shadow._reset_for_tests()

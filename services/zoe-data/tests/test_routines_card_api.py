@@ -8,6 +8,8 @@ holds no SQL. Each test names the control that was run against it. Synthetic mem
 """
 from __future__ import annotations
 
+import re
+
 import json
 import shutil
 import tempfile
@@ -44,6 +46,7 @@ def api(store, monkeypatch):  # noqa: F811
     app = FastAPI()
     app.include_router(rr.router)
     app.dependency_overrides[rr._caller] = lambda: caller["user"]
+    app.dependency_overrides[rr.get_current_user] = lambda: caller["user"] or {"user_id": "guest", "role": "guest"}   # the declared auth dependencies
     mine = run(rs.create_routine(SAM, "Morning", "waking", steps=(("tablets", "medicine"), "stretch")))
     fam = run(rs.create_routine(ALEX, "Feed the dog", "dinner", visibility="family", steps=("feed the dog",)))
     return type("Env", (), {"c": TestClient(app), "caller": caller, "db": store, "mine": mine, "fam": fam})
@@ -111,17 +114,22 @@ def test_a_member_sees_their_own_and_the_familys_routines_and_ticks_their_own_me
     assert _act(api, step, "dance").status_code == 400 and _act(api, "").status_code == 400
 
 
-def test_the_bare_panel_sees_family_routines_only_and_taps_them_as_the_household(api):
-    """The fridge rule. Control run: with the panel given a member's id in ``_who`` it sees the personal routine."""
+def test_the_bare_panel_sees_family_routines_only_and_ticks_nothing(api):
+    """Owner decision 2026-11-30: ticking is for anyone RECOGNISED (review of a9c99b31, finding 1). Control runs: with the panel
+    given a member's id in ``_who`` it sees the personal routine; with the ``who.actor is None`` refusal dropped from ``act`` the
+    family line is ticked as the household."""
     _member(api, SAM)
     personal = _today(api)["Morning"]["steps"]
     _panel(api)
     days = _today(api)
     assert set(days) == {"Feed the dog"}
-    assert _act(api, days["Feed the dog"]["steps"][0]["id"]).json()["state"] == "done"
-    for line in personal:                                                               # a personal line, the medicine one included
-        assert _act(api, line["id"]).status_code == 404
-    assert api.db.q("SELECT actor_user_id, verified FROM routine_day_steps WHERE state = 'done'") == [(None, 0)]
+    family = days["Feed the dog"]["steps"][0]["id"]
+    for line in (family, *(x["id"] for x in personal)):                                 # the family line, the medicine one too
+        for action in ("done", "skip", "snooze", "undo"):
+            assert _act(api, line, action).status_code == 403
+    assert api.db.q("SELECT COUNT(*) FROM routine_day_steps WHERE state != 'pending'") == [(0,)]
+    _member(api, SAM)
+    assert _act(api, family).json()["state"] == "done"                                 # a recognised member ticks it
 
 
 def test_nobody_reaches_another_members_routine_and_a_stranger_is_403(api):
@@ -211,7 +219,12 @@ def test_the_module_holds_no_sql_and_is_mounted_behind_its_flag():
     src = (SVC / "routers" / "routines.py").read_text("utf-8")
     assert not sql_scan.writes(src, sql_scan.write_pattern("routines", "routine_steps", "routine_days", "routine_day_steps"))
     assert "db.execute" not in src and "get_compat_db" not in src and "rs.act_tapped(" in src
-    assert "route_class=_Gated" in src and "dependencies=[" not in src
+    assert "route_class=_Gated" in src
+    # No ROUTER-level dependency (it would run before the flag gate). Each mutating route declares its own auth on its decorator
+    # (``test_mutating_routes_declare_auth``); a gated route matches nothing while the flag is off, so those never run then
+    # (``test_flag_off_every_route_is_404_before_anyone_is_identified`` records every auth call).
+    router_call = re.search(r"APIRouter\((.*?)\)\n", src, re.S).group(1)
+    assert "dependencies" not in router_call
     main = (SVC / "main.py").read_text("utf-8")
     assert "from routers.routines import router as routines_router" in main and "app.include_router(routines_router)" in main
 
@@ -265,7 +278,10 @@ def test_flag_on_a_malformed_body_is_still_422(api):
     422 as before (the request is never mistaken for a missing route), and a good one is answered. Control run: ``_Gated``
     gating whatever the flag says (``and not rs.enabled()`` dropped) -> 404 here and this fails."""
     _member(api, SAM)
-    writes = [(method, path) for method, path in _routes() if method in ("POST", "PUT", "PATCH", "DELETE")]
+    from fastapi.routing import APIRoute
+
+    bodied = {(m, r.path) for r in rr.router.routes if isinstance(r, APIRoute) and r.body_field is not None for m in r.methods}
+    writes = [(method, path) for method, path in _routes() if method in ("POST", "PUT", "PATCH", "DELETE") and (method, path) in bodied]
     assert writes
     for method, path in writes:
         bad = api.c.request(method, path, content=b'{"step": ', headers={"content-type": "application/json"})
@@ -445,3 +461,55 @@ def test_openapi_document_is_built_once_per_flag_value_and_then_served_from_cach
     assert served is not fresh.openapi_schema and served == fresh.openapi_schema
     served["paths"]["/mutated-on"] = {}
     assert "/mutated-on" not in fresh.openapi_schema["paths"] and fresh.openapi() is served
+
+
+@pytest.mark.parametrize("flag", ["off", "on"])
+def test_the_panel_config_says_routines_only_when_the_flag_is_on(monkeypatch, flag):
+    """Flag off = main for the kiosk (review of a9c99b31, finding 5): the panel's own config (which it already loads at boot) is
+    the ONE switch for every routines piece of the kiosk, and with the flag off it is exactly the payload it was. Control run:
+    with the ``enabled()`` check dropped from ``get_panel_config`` the "off" case carries ``routines``."""
+    import asyncio
+
+    from routers import panel_config as pc
+
+    async def none(*_a, **_k):
+        return None
+
+    async def index():
+        return {}
+
+    monkeypatch.setattr(pc, "_load_panel_row", none)
+    monkeypatch.setattr(pc, "_load_room", none)
+    monkeypatch.setattr(pc, "_entity_index", index)
+    monkeypatch.setattr(pc, "_global_default_player", lambda: None)
+    monkeypatch.setenv("ZOE_ROUTINES", flag)
+    out = asyncio.run(pc.get_panel_config("panel-1", db=None, caller={}))
+    monkeypatch.setenv("ZOE_ROUTINES", "off")
+    base = asyncio.run(pc.get_panel_config("panel-1", db=None, caller={}))
+    if flag == "on":
+        assert out.pop("routines") is True
+    assert "routines" not in out and out == base
+
+
+def test_with_the_flag_off_the_panel_config_never_imports_or_calls_the_routines_store(monkeypatch):
+    """Landing review of a4761cf7, finding 3. Control run: with ``get_panel_config`` importing ``routines_store`` (and calling
+    ``enabled()``) before the flag is read, this fails on the import."""
+    import asyncio
+    import sys
+
+    from routers import panel_config as pc
+
+    async def none(*_a, **_k):
+        return None
+
+    async def index():
+        return {}
+
+    monkeypatch.setattr(pc, "_load_panel_row", none)
+    monkeypatch.setattr(pc, "_load_room", none)
+    monkeypatch.setattr(pc, "_entity_index", index)
+    monkeypatch.setattr(pc, "_global_default_player", lambda: None)
+    monkeypatch.setenv("ZOE_ROUTINES", "off")
+    monkeypatch.setitem(sys.modules, "routines_store", None)           # importing it now raises ImportError
+    out = asyncio.run(pc.get_panel_config("panel-1", db=None, caller={}))
+    assert "routines" not in out

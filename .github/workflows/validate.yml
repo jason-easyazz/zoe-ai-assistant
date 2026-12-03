@@ -229,6 +229,7 @@ jobs:
           PYTHONPATH="${{ github.workspace }}/services/zoe-data" pytest \
             -o faulthandler_timeout=240 \
             services/zoe-data/tests/test_people_graph_postgres.py \
+            services/zoe-data/tests/test_reminder_schedule_postgres.py \
             -q -rs \
             --override-ini="asyncio_mode=auto"
         env:
