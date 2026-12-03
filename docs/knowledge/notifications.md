@@ -99,7 +99,7 @@ counted in a folded row and never cleared from the panel - its clears update onl
 **A tap on a row's words** (`open` / `detail` on the item, `zoe:card-open` in the page): `data.open` when the creator named an
 estate screen (`SCREENS`), else by kind (`OPEN_BY_TYPE`): `reminder` -> Reminders, `transcript_check` -> the checks screen,
 `omi_health` / `omi_sync` / `panel_speaker` -> Settings. EVERY row does one of the two: a kind with no screen
-(`ops_alerting_broken`, `distress_handoff`, a plain note however short) carries `detail` and opens out to its full words. On the panel's own card a member-private screen is never the target: the tap
+(`ops_alerting_broken`, `distress_handoff`, a plain note however short) carries `detail` and opens out to its full words (whole up to `NOTE_DETAIL_MAX`, 4000 characters, cut at that bound; the one-line `meta` stays short). On the panel's own card a member-private screen is never the target: the tap
 opens the mic instead. No creator writes calendar, list, message or timer notifications today; when one does it names its
 screen in `data.open`.
 
