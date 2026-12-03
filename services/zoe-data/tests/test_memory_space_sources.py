@@ -271,6 +271,45 @@ def test_a_loop_of_pointers_is_never_let_go(svc):
     assert as_member().get("/api/memories/mine", headers=H).json()["let_go"] == []
 
 
+def test_an_old_version_is_hidden_when_its_live_successor_names_a_forgotten_thing(svc, monkeypatch):
+    """A forget of an entity that MISSED an approved successor: the ledger hides that row from every read (the second wall,
+    ``_drop_forgotten``), so it is not "alive" and must not vouch for its older version. Control run: the approved batch added
+    to ``known`` without ``_drop_forgotten`` -> the old text is back."""
+    put(svc, SHED)
+    put(svc, LIKE)
+    old, new = row_id(svc, ME, "bike"), row_id(svc, ME, "coffee")
+    _set_meta(svc, old, status="superseded", superseded_by_id=new)
+    real = memory_space.pa._drop_forgotten
+
+    async def wall(user_id, items, text_of):            # the ledger names the thing the successor is about
+        return [i for i in await real(user_id, items, text_of) if "coffee" not in (text_of(i) or "")]
+
+    monkeypatch.setattr(memory_space.pa, "_drop_forgotten", wall)
+    data = as_member().get("/api/memories/mine", headers=H).json()
+    assert data["let_go"] == [] and "bike" not in str(data.get("let_go"))
+
+
+def test_a_note_archived_because_it_expired_is_let_go_as_expired(svc):
+    """Route level: an archived row whose ``expires_at`` has passed is left out of every ordinary read, and is exactly what the
+    "Expired" reason is for. Control run: ``read_let_go`` listing without ``include_expired`` -> the row never arrives."""
+    put(svc, SHED)
+    _retire(svc, "bike", status="archived", expires_at="2020-01-01T00:00:00+00:00")
+    data = as_member().get("/api/memories/mine", headers=H).json()
+    lg = data["let_go"]
+    assert len(lg) == 1 and "bike" in lg[0]["text"] and lg[0]["reason"] == "expired" and lg[0]["reason_label"] == "Expired"
+    assert not any("bike" in it["text"] for it in _items(data)), "an expired row is never a current one"
+
+
+def test_an_expired_live_successor_does_not_vouch_for_its_old_version(svc):
+    """The successor list is read the ordinary way: an approved row that has expired is not alive."""
+    put(svc, SHED)
+    put(svc, LIKE)
+    old, new = row_id(svc, ME, "bike"), row_id(svc, ME, "coffee")
+    _set_meta(svc, old, status="superseded", superseded_by_id=new)
+    _set_meta(svc, new, expires_at="2020-01-01T00:00:00+00:00")
+    assert as_member().get("/api/memories/mine", headers=H).json()["let_go"] == []
+
+
 def test_a_row_the_owner_archived_without_a_forget_is_still_let_go(svc):
     """Over-caution guard: an ordinary archive (no forget mark) keeps its place on the list."""
     put(svc, SHED)
