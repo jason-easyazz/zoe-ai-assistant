@@ -452,6 +452,23 @@ def test_correct_then_forget_takes_the_earlier_version(svc, monkeypatch):
     assert "milky" not in body and "green tea" not in body
 
 
+def test_an_earlier_version_that_is_no_twin_is_rejected_through_the_real_store_saying_who_acts(svc, monkeypatch):
+    """A version from ANOTHER saved turn is no twin (the twin rule needs one turn), so it is taken by the history walk alone and
+    rejected by ``_reject_versions``. (A missing ``acting=`` is NOT caught here: ``tests/conftest.py`` fills it in for any test that
+    calls the service, so the guard is the static ``test_memory_one_writer``: control run, ``acting=acting`` removed from
+    ``_reject_versions``'s review and from the replay's reject -> its call-site test went red.)"""
+    _forget_env(monkeypatch)
+    put(svc, TEA_1)
+    old = row_id(svc, ME, "milky")
+    c = as_member()
+    _correct(c, old, TEA_2)
+    new = row_id(svc, ME, "green")
+    _set_meta(svc, old, user_turn_id="demo-turn-old")
+    _set_meta(svc, new, user_turn_id="demo-turn-new")
+    assert c.post(f"/api/memories/mine/{new}/forget", headers=H).status_code == 200
+    assert _status(svc, new) == "rejected" and _status(svc, old) == "rejected"
+
+
 def test_forgetting_by_an_old_id_after_a_correction_takes_the_whole_history(svc, monkeypatch):
     """Greptile P1 on #2766: the page was loaded, then a correction retired the row; "Forget" on the OLD id used to answer 404 and
     leave the current fact. Now a superseded or archived own row is a target like any other (same ownership and protection walls),
