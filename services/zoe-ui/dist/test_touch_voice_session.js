@@ -220,15 +220,17 @@ function bootVs(src) {
   assert.strictEqual(s.byId('zvs-card'), null);
 }
 
-// The card's member is readable (the estate drops another member's card when a voice session opens, behind its flag); THIS
-// script leaves such a card alone, exactly as before - flag off, nothing here changes what stays on screen.
+// The card's member is readable (the panel's own list is no member's; a member's card names them). Since #2762 THIS script drops
+// a member's card when ANOTHER member's session opens, and keeps it when the same member's does.
 {
   const P = 'zoe-touch-pi';
   const s = bootVs();
   s.fire('zoe:voice-card', { panel_id: P, member_id: 'casey', kind: 'reminders', private: true, title: 'r', items: [{ text: 'Dentist' }] });
   assert.strictEqual(s.window.ZoeVoiceSession.cardMember(), 'casey');
+  s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'casey', display_name: 'Casey' });
+  assert(s.byId('zvs-card'), 'the same member\'s session keeps their card');
   s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'dana', display_name: 'Dana' });
-  assert(s.byId('zvs-card'), 'this script itself never drops the card (flag-off behaviour is unchanged)');
+  assert.strictEqual(s.byId('zvs-card'), null, 'another member\'s session closes the card (main, #2762)');
   const t = bootVs();
   t.fire('zoe:voice-card', { panel_id: P, kind: 'locked', private: false, title: 't', body: 'b' });
   assert.strictEqual(t.window.ZoeVoiceSession.cardMember(), '', 'a card that is no member\'s has no member');
