@@ -31,6 +31,7 @@ import pytest
 
 import db_compat
 import list_service
+import kernel_door
 import os_shadow
 import test_os_shadow_account_roster as accounts_fake
 import user_erase_gate
@@ -104,7 +105,10 @@ def house(monkeypatch):
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.state = state
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.close()

@@ -197,6 +197,16 @@ def fresh(fn):
     return _wrap(fn, fresh_scope)
 
 
+def job(fn):
+    """A scheduled job run as its OWN unit of work, from its first statement (``fresh``). Idempotent: a callable already wrapped by
+    it comes back as it is."""
+    if getattr(fn, "_zoe_job_scoped", False):
+        return fn
+    run = fresh(fn)
+    run._zoe_job_scoped = True
+    return run
+
+
 def detached(fn):
     """Decorator for a LONG-LIVED loop spawned from a request: it drops the inherited snapshot and opens none (it lives for hours;
     each unit of work it starts opens its own, ``fresh``)."""

@@ -419,6 +419,16 @@ def active_member(panel_id: str) -> Optional[str]:
     return s.member_id if s else None
 
 
+def session_id(panel_id: str) -> Optional[int]:
+    """The id of the voice session open on ``panel_id`` now (the generation it OPENED at; a renew keeps it, a new session gets a
+    new one), else None. Read-only: for a token bound to the exact session it was minted in (``routines_card``)."""
+    if not enabled():
+        return None
+    _expire(panel_id, _clock())
+    s = _SESSIONS.get(panel_id)
+    return s.sid if s else None
+
+
 def grant_for(panel_id: str, member_id: str) -> str:
     """The screens grant of the OPEN session of ``member_id`` on ``panel_id`` (minted on first ask), or "" when that member's
     session is not open there. The caller decides eligibility (flag on, adult) before asking."""

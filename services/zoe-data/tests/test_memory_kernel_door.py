@@ -61,7 +61,10 @@ def door(monkeypatch):
     os_shadow.start_doors()                 # as main's lifespan does at start-up: a told change never starts the worker
     user_erase_gate.reset()
     k.state = state
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     scenarios._restore()
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
@@ -338,7 +341,8 @@ async def test_a_forget_happens_exactly_as_with_the_door_off_whatever_the_kernel
 
     with caplog.at_level(logging.INFO, logger="os_shadow"):
         row, ended, rows, at_write, took, told_before, keep = await forget("kernel")
-        told = _wait(door, told_before + ended.count("made"), "memory.forget", timeout=2.0)[told_before:] if kernel != "gone" else []
+        # a reject and an erase in ONE request are one forget: told once (``memory_door._first_told``); waited for as two
+        told = _wait(door, told_before + 2, "memory.forget", timeout=1.0)[told_before:] if kernel != "gone" else []
         lines = await _settled(caplog, len(told), verb="memory.forget")
     _row, ended_off, rows_off, _w, took_off, _t, _k = await forget("off")
     assert ended == ended_off and [st for _i, st in rows] == [st for _i, st in rows_off]      # exactly as with the door off
@@ -347,9 +351,9 @@ async def test_a_forget_happens_exactly_as_with_the_door_off_whatever_the_kernel
     assert took < took_off + 0.5, (took, took_off)                                      # and the kernel was not waited for
     if kernel in ("allow", "refuse:unknown_person", "refuse:not_owner"):
         assert ended == ["made", "made"] and not any(i == row.id for i, _st in rows)
-        assert [(a["person"], a["target"], a["owner"]) for a in told] == [(ANN, row.id, ANN)] * 2
+        assert [(a["person"], a.get("target"), a["owner"]) for a in told] == [(ANN, None, ANN)]    # never the row (a hash of it)
         want = "recorded" if kernel == "allow" else "objected"
-        assert len(lines) == 2 and all(f"decision={want}" in l for l in lines), lines
+        assert len(lines) == 1 and all(f"decision={want}" in l for l in lines), lines
 
 
 @pytest.mark.asyncio
@@ -390,14 +394,17 @@ async def test_a_forget_that_removed_no_row_is_not_told(door, ids_of):
 
 def _orders_against_a_forget(door) -> None:
     """Make the fake kernel keep the REAL kernel's order (``labs/zoe-os/zoe_os/door.py``): a whole-member forget leaves that
-    member's erase mark, and an ask naming them whose stamp is not strictly newer is answered ``erased``, nothing written."""
-    real, marks = door._answer, {}
+    member's erase mark, an AREA forget their mark for that area, and an ask naming them whose stamp is not strictly newer than
+    a mark that holds it is answered ``erased``, nothing written. An area mark does not hold a told forget (``Area.forgets``)."""
+    real, marks, area_marks = door._answer, {}, {}
 
     def answer(conn, skill, req):
         args = req["args"]
         if req["op"] == "forget" and "stamp" in args:
-            marks[args["subject"]] = list(args["stamp"])
-        if req["op"] == "door_ask" and any(m in marks and list(st) <= marks[m] for m, st in (args.get("stamps") or {}).items()):
+            (area_marks if "area" in args else marks)[args["subject"]] = list(args["stamp"])
+        held = {**marks, **({} if args.get("verb") == "memory.forget" else
+                            {m: max(st, marks.get(m, st)) for m, st in area_marks.items()})}
+        if req["op"] == "door_ask" and any(m in held and list(st) <= held[m] for m, st in (args.get("stamps") or {}).items()):
             return door._refuse(conn, req, "erased")
         return real(conn, skill, req)
 
@@ -405,14 +412,14 @@ def _orders_against_a_forget(door) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_members_row_forget_is_logged_not_checked_erased_never_recorded(door, caplog):
-    """What is LOGGED for a member's forget of a row, against a kernel that keeps the real order (doc section 4 and switch-on
-    step 4 said ``recorded``): the erase forgets the member whole in the kernel BEFORE the kernel is told, so the told forget
-    carries a stamp no newer than their erase mark and the one line is ``decision=not_checked reason=erased``. Nothing
-    naming the member is written straight after their record was wiped: kept on purpose. The same for someone else's forget
-    of that member's row (a curator: the member is forgotten in the kernel first, then the reject is told).
-    Control run: with ``stamps_at`` dropped from ``memory_door._ids`` (the told forget stamped when it is told, not when the
-    entry point began) both lines say ``recorded`` and this fails.
+async def test_a_members_row_forget_is_recorded_once_after_its_memory_area_forget(door, caplog):
+    """What is LOGGED for a member's forget of a row, against a kernel that keeps the real order. Owner decision 2026-12-01
+    (the switch-on rehearsal: a single-turn forget wiped the member's record in EVERY area, and its own report was refused
+    ``erased``): a row forget now forgets only the member's MEMORY-area records in the kernel (``area="memory"``), and that
+    area's mark does not hold back the told forget, so each told forget is ``decision=recorded`` and names no row. The same
+    for someone else's forget of that member's row (a curator). The kernel's half: ``labs/zoe-os/tests/test_area_forget.py``.
+    Control run: with ``forget_for_erase`` back to the whole member (``"memory"`` dropped from its ``_forget`` call) the
+    forget carries no ``area`` and this fails.
     The two remembers before it are CAPTURED on purpose (the os_shadow logger lets INFO through from the start, as it does in
     a CI shard once another test has raised the root level). Control run: with the wait counting memory lines of any verb
     (the old ``_settled(caplog, 2)`` then filtering) the two remember lines end the wait at once and only the first told
@@ -424,12 +431,13 @@ async def test_a_members_row_forget_is_logged_not_checked_erased_never_recorded(
     with caplog.at_level(logging.INFO, logger="os_shadow"):
         curator = memory_actor.member(BEN)                       # built at the entry point, before the member is forgotten
         await os_shadow.forget_for_erase(ANN)
+        assert door.ops("forget")[-1]["area"] == "memory"
         assert await w.svc.review(theirs.id, decision="reject", actor=BEN, origin="curator", acting=curator) is not None
         await w.svc.erase_rows(ANN, [mine.id], actor=ANN, acting=memory_actor.member(ANN))
         lines = await _settled(caplog, 2, verb="memory.forget")
     told = _wait(door, 2, "memory.forget")
-    assert [(a["person"], a["owner"]) for a in told] == [(BEN, ANN), (ANN, ANN)]
-    assert len(lines) == 2 and all("decision=not_checked reason=erased" in l for l in lines), lines
+    assert [(a["person"], a["owner"], a.get("target")) for a in told] == [(BEN, ANN, None), (ANN, ANN, None)]
+    assert len(lines) == 2 and all("decision=recorded" in l for l in lines), lines
     assert mine.id not in w.col.rows                              # the forget itself happened
 
 
@@ -874,7 +882,7 @@ async def test_a_reject_or_archive_takes_no_contacts_stamps_and_an_approve_does(
     await w.svc.review(gone.id, decision="reject", actor=ANN, acting=acting)
     await w.svc.review(shelved.id, decision="archive", actor=ANN, acting=acting)
     assert w.col.rows[gone.id][1]["status"] == "rejected" and w.col.rows[shelved.id][1]["status"] == "archived"
-    assert len(_wait(door, 2, "memory.forget")) == 2
+    assert len(_wait(door, 2, "memory.forget", timeout=0.6)) == 1        # one request, one member, one owner: told once
     pending = await w.said(OTHER)
     await w.svc.review(pending.id, decision="approve", actor=ANN, acting=acting)   # not an edge dispute: no contact is touched
     assert memory_door.contacts_stamper(acting, "approve").stamps_now() is acting.stamps

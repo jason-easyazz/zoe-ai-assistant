@@ -5,6 +5,7 @@
   * create / edit (a template step, a one-off line) / delete  ASK the kernel before writing, and only AFTER every check of the
     store's own (who may edit, ``MAX_STEPS``, a closed day, the write gate's erase and forgotten-words checks): the kernel never
     hears, or refuses, a change the store itself would refuse. A "no" is final: nothing is written and ``RoutineRefused`` is raised. A kernel that is down, old or slow is ``not_checked``: the change proceeds.
+  * pause / resume (``routine.pause``) ASK first like a change; the kernel allows anyone in the household.
   * tick / skip / snooze / undo  are MADE FIRST and the kernel is TOLD afterwards: the person has already done the thing and a
     spoken walk has nowhere to wait. The store's own rules (a medicine line needs its verified subject; a closed day is
     settled; the said tick acts only on the step Zoe just named) run BEFORE the change and are not the kernel's.
@@ -25,6 +26,8 @@ import os_shadow
 AREA = "routines"
 CREATE, EDIT, DELETE = "routine.create", "routine.edit", "routine.delete"
 ADD_GIVEN = "routine.add_given"
+#: pausing or resuming a routine for some days (a sick day, a holiday): anyone in the household (owner decision 2026-11-30)
+PAUSE = "routine.pause"
 TOLD = {"done": "routine.tick", "skipped": "routine.skip", "snoozed": "routine.snooze", "pending": "routine.undo"}
 
 
@@ -54,8 +57,9 @@ def change(verb: str, routine: dict) -> str:
 def add(routine: dict) -> str:
     """The verb for ADDING a template step or a one-off line: ``routine.edit`` on a routine its subject made, ``routine.add_given``
     on one set up for them (owner decision 2026-11-30: a child may add to it; changing or removing a step is ``change(EDIT, ...)``,
-    ``routine.edit_given``, which the kernel refuses a child). Same stored ``given`` flag as ``change``."""
-    return ADD_GIVEN if routine.get("given") else EDIT
+    ``routine.edit_given``, which the kernel refuses a child). Same stored ``given`` flag as ``change``. An add to a HOUSEHOLD routine is
+    ``routine.add_given`` too (an adult's routine; the kernel's strict household rule lets a child add, not change)."""
+    return ADD_GIVEN if routine.get("given") or routine.get("visibility") == "family" else EDIT
 
 
 async def ask(verb: str, actor: Any, routine_id: str, *, owner: Any, household: bool,
