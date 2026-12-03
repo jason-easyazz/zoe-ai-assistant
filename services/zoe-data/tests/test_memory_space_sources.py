@@ -1187,8 +1187,9 @@ def test_a_twin_search_past_its_bound_fails_the_forget_and_changes_nothing(svc, 
 
 
 def test_the_twin_scan_of_a_complete_listing_runs_off_the_event_loop(svc, monkeypatch):
-    """With ``candidates`` given, ``pa.twins_of`` hands the scan to a worker thread. Control: the ``asyncio.to_thread`` call in
-    ``provenance_answers.twins_of`` replaced by a direct ``scan(...)`` -> red (no hand-off recorded)."""
+    """With a ``candidates`` listing longer than ``TWIN_INLINE_ROWS``, ``pa.twins_of`` hands the scan to a worker thread; a short one
+    runs inline (no hop at all). Control: the ``asyncio.to_thread`` call in ``provenance_answers.twins_of`` replaced by a direct
+    ``scan(...)`` -> red (no hand-off recorded); the inline branch removed -> the short-listing line goes red."""
     import asyncio
     import provenance_answers as pa
 
@@ -1203,5 +1204,8 @@ def test_the_twin_scan_of_a_complete_listing_runs_off_the_event_loop(svc, monkey
         handed.append(getattr(fn, "__name__", ""))
         return await real(fn, *a, **k)
     monkeypatch.setattr(pa.asyncio, "to_thread", spy)
+    got = run(pa.twins_of(ME, ref, svc=svc, strict=True, candidates=[ref, twin]))
+    assert [r.id for r in got] == ["demo-tw-thread"] and handed == [], "a short listing is scanned inline: no worker hop"
+    monkeypatch.setattr(pa, "TWIN_INLINE_ROWS", 1)
     got = run(pa.twins_of(ME, ref, svc=svc, strict=True, candidates=[ref, twin]))
     assert [r.id for r in got] == ["demo-tw-thread"] and handed == ["scan"]

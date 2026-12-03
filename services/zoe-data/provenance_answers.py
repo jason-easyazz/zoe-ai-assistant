@@ -1371,6 +1371,8 @@ async def _finish_superseded(user_id: str, session_id: str, utterance: str, valu
 
 _TWIN_WINDOW_S = 300.0
 _TWIN_OVERLAP = 0.5
+#: a twin scan over a caller-supplied listing of at most this many rows runs on the loop; a longer one in a worker thread
+TWIN_INLINE_ROWS = 2000
 
 
 async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = False, candidates: Optional[list] = None) -> list:
@@ -1431,7 +1433,11 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
             return out
 
         if candidates is not None:
-            # a complete listing can be long: the scan is pure CPU, so it runs OFF the event loop (the caller bounds the total)
+            # a complete listing can be long: the scan is pure CPU, so past TWIN_INLINE_ROWS it runs OFF the event loop (the caller
+            # bounds the total). A short one runs inline: a worker hop for a handful of rows costs more than the scan, and a forget
+            # with no shadow state makes NO executor hop (test_os_shadow_forget: the spy on the loop).
+            if len(candidates) <= TWIN_INLINE_ROWS:
+                return scan(list(candidates))
             return await asyncio.to_thread(scan, list(candidates))
         return scan(rows)
     except Exception as exc:  # noqa: BLE001
