@@ -48,11 +48,16 @@ the changed files as `<file>.new` and check their md5 -> parse-check each with t
 zoe-voice` -> verify. Verify = md5 of every shipped file equals the source; the unit is `active` (30 s);
 `/health` answers (30 s) and reaches `status: ok` (120 s; the daemon says `degraded` while an acting
 ResNet34 model is not ready) and names this build and the daemon's sha256; the log written since the
-restart has a `Listening on panel=` line (90 s) and no traceback. Any failure before the swap leaves the
-panel untouched (exit 4, "nothing was swapped"). Any failure after it puts the backups back (a file that
-was new is removed), restarts, and verifies the old version the same way: exit 4 "back on the previous
-version ... verified healthy". If that also fails: exit 5, a table of which version each file is now, the
-unit and `/health` state, and the exact commands. Success prunes backup sets beyond the last 5 (`--keep`);
+restart has a `Listening on panel=` line (90 s), and it is still active with no traceback after a short
+settle window (`--settle`, 5 s). `/health` MUST report `code_sha256`, and it must equal the shipped daemon's.
+Any failure before the swap leaves the panel untouched (exit 4, "nothing was swapped"). From the swap on,
+EVERY way out - a failed check, an ssh timeout or dropped connection (`--ssh-timeout`, 60 s), a hung restart
+(`--restart-timeout`, 90 s), Ctrl-C, any error - goes through one recovery: put the backups back (a file
+that was new is removed), restart, and verify the old version the same way, including its sha256 (read from
+the backup on the panel; only demanded when the running daemon reported `code_sha256` before the deploy, since
+an older daemon predates the field): exit 4 "back on the previous version ... verified healthy". If the
+recovery fails or hangs too: exit 5, a table of which version each file is now, the unit and `/health` state,
+and the exact commands. The lock is released on every path. Success prunes backup sets beyond the last 5 (`--keep`);
 only the shipped files' `.bak-*` are pruned. Only the exception CLASS of a traceback is printed, never its
 text. Shipped set (`SHIPPED_FILES`): the daemon, every sibling module it imports, the ResNet34 embedder +
 its public artifacts + fetch helper, the hand-run enrolment flow, `pi-requirements.txt`. The unit file is
@@ -97,8 +102,11 @@ daemon reads a name the example does not list. For values (non-secret only) use
 
 `restore` checks each backup copy against its manifest md5, skips files already identical, and lists files
 the panel user cannot write (`/etc`, `/opt`) with what to copy by hand with sudo. Before writing it takes a
-fresh `-pre-restore` backup. A changed env or unit file restarts `zoe-voice` and is verified as in deploy; on
-failure the pre-restore copies go back and are verified (exit 4), or exit 5. Kiosk files apply at the next
+fresh `-pre-restore` backup, and refuses (exit 3) if a file it would overwrite could not be saved. A changed
+env or unit file restarts `zoe-voice` and is verified as in deploy. From the first write on, every way out (a
+failed check, a dropped connection part-way through the files, a hung restart, Ctrl-C) puts the pre-restore
+copies back, removes files the restore created, reloads, restarts and verifies (exit 4), or exits 5 naming the
+pre-restore copy. Kiosk files apply at the next
 kiosk start; nothing restarts the kiosk.
 
 ## Read panel health

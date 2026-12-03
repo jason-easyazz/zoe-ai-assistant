@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
@@ -83,16 +84,30 @@ class Panel:
         self.unit, self.port, self.poll = a.unit, a.health_port, a.poll
         self.log = a.log_file or f"{self.dir}/voice.log"
         self.timeouts = (a.verify_timeout, a.ready_timeout, a.log_timeout)
+        self.settle = a.settle
+        self.ssh_timeout, self.restart_timeout = a.ssh_timeout, a.restart_timeout
 
-    def run(self, cmd: str, stdin: bytes | None = None, timeout: float = 60) -> subprocess.CompletedProcess:
+    def run(self, cmd: str, stdin: bytes | None = None, timeout: float | None = None) -> subprocess.CompletedProcess:
+        """One remote command. A timeout or a dropped connection raises Fail(2); the whole local process group
+        is killed first, so a hung remote command can never hold the tool (or its pipes) open."""
+        timeout = self.ssh_timeout if timeout is None else timeout
         argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", self.host, cmd]
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
         try:
-            r = subprocess.run(argv, input=stdin, capture_output=True, timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            raise Fail(2, f"ssh {self.host}: timed out after {timeout}s") from exc
-        if r.returncode == 255:
+            out, err = proc.communicate(input=stdin, timeout=timeout)
+        except BaseException as exc:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.communicate()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise Fail(2, f"ssh {self.host}: timed out after {timeout}s") from exc
+            raise
+        if proc.returncode == 255:
             raise Fail(2, f"cannot reach the panel over ssh alias '{self.host}' (ssh exit 255)")
-        return r
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
 
     def out(self, cmd: str, **kw) -> str:
         return self.run(cmd, **kw).stdout.decode("utf-8", "replace")
@@ -150,7 +165,11 @@ class Panel:
                         f"if [ \"$s\" -lt {offset} ]; then cat {lg}; else tail -c +{offset + 1} {lg}; fi")
 
     def restart(self) -> bool:
-        return self.run(f"systemctl --user restart {q(self.unit)}", timeout=90).returncode == 0
+        return self.run(f"systemctl --user restart {q(self.unit)}", timeout=self.restart_timeout).returncode == 0
+
+    def sha256(self, path: str) -> str | None:
+        out = self.out(f"[ -f {q(path)} ] && sha256sum < {q(path)} | cut -c1-64").strip()
+        return out if re.fullmatch(r"[0-9a-f]{64}", out) else None
 
 
 # ── the repo side ───────────────────────────────────────────────────────────────────────────────────────
@@ -258,8 +277,12 @@ def verify(panel: Panel, log_offset: int, expect_md5: dict[str, str | None] | No
             return f"/health status did not reach 'ok' within {ready_t}s (resnet34 not ready, or degraded)"
     if expect_build is not None and body.get("build") != expect_build:
         return f"/health reports build {body.get('build')!r}, not {expect_build!r} - the daemon answering is not this one"
-    if expect_code_sha and body.get("code_sha256") and body["code_sha256"] != expect_code_sha:
-        return "/health code_sha256 differs from the shipped daemon - the process did not load the new file"
+    if expect_code_sha:
+        got = body.get("code_sha256")
+        if not got:
+            return "/health does not report code_sha256 - cannot prove which daemon file the process loaded"
+        if got != expect_code_sha:
+            return "/health code_sha256 differs from the expected daemon - the process did not load that file"
     seen: dict[str, str] = {}
 
     def listening() -> bool:
@@ -272,8 +295,14 @@ def verify(panel: Panel, log_offset: int, expect_md5: dict[str, str | None] | No
         return f"the log shows a traceback after the restart ({_traceback_line(text)})"
     if LISTENING not in text:
         return f"no '{LISTENING}' line in the log within {log_t}s of the restart"
+    if panel.settle > 0:                       # keep watching briefly: a crash just after start-up is a failure too
+        time.sleep(panel.settle)
     if panel.active() != "active":
         return f"unit {panel.unit} stopped during verification"
+    if panel.settle > 0:
+        text = panel.log_since(log_offset)
+        if TRACEBACK in text:
+            return f"the log shows a traceback within {panel.settle}s of listening ({_traceback_line(text)})"
     return None
 
 
@@ -326,7 +355,7 @@ def _lock(panel: Panel) -> None:
 def _unlock(panel: Panel) -> None:
     try:
         panel.run(f"rmdir {q(panel.p(LOCK))}")
-    except Fail:
+    except Exception:  # noqa: BLE001 - never let the unlock mask the real outcome
         say(f"WARNING: could not remove {panel.p(LOCK)} on the panel - remove it by hand")
 
 
@@ -406,6 +435,18 @@ def cmd_deploy(a: argparse.Namespace) -> int:
         _unlock(panel)
 
 
+def _interrupted(exc: BaseException) -> str:
+    if isinstance(exc, _Abort):
+        return str(exc)
+    if isinstance(exc, KeyboardInterrupt):
+        return "interrupted"
+    return f"{type(exc).__name__}: {exc}"
+
+
+class _Abort(Exception):
+    """A failed check after the live files may have changed: goes to the single recovery path."""
+
+
 def _deploy_locked(panel, a, data, local, remote, old_build, changed, build_sha, code_sha, ts) -> int:
     staged = [n + ".new" for n in changed]
 
@@ -433,45 +474,59 @@ def _deploy_locked(panel, a, data, local, remote, old_build, changed, build_sha,
     if cmds and panel.run(" && ".join(cmds)).returncode != 0:
         unstage()
         raise Fail(4, "could not write the backups; nothing was swapped")
-    log_offset = panel.log_size()
+    # The OLD daemon's sha256, read from the copy just backed up (or the live file when the daemon is not changing),
+    # so the revert can prove the restored file is the one the process loaded. Only demanded when the running daemon
+    # reported code_sha256 before the deploy: an older daemon that predates the field would fail its own revert.
+    old_reports_sha = bool((panel.health() or {}).get("code_sha256"))
+    old_code_sha = (panel.sha256(panel.p(f"{DAEMON}.bak-{ts}") if DAEMON in changed else panel.p(DAEMON))
+                    if old_reports_sha else None)
+    gone = [n for n in changed if not remote[n]] + ([] if had_build else [BUILD_FILE])
     build_json = json.dumps({"sha": build_sha, "deployed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                              "by": "panel_care"}) + "\n"
-    swap = [f"mv -f {q(panel.p(n + '.new'))} {q(panel.p(n))}" for n in changed]        # 4. swap
+    swap = [f"mv -f {q(panel.p(n + '.new'))} {q(panel.p(n))}" for n in changed]
     swap.append(f"cat > {q(panel.p(BUILD_FILE + '.new'))} && mv -f {q(panel.p(BUILD_FILE + '.new'))} {q(panel.p(BUILD_FILE))}")
-    swapped = panel.run(" && ".join(swap), stdin=build_json.encode()).returncode == 0
-    reason = None if swapped else "the swap did not complete"
-    if swapped:
+    log_offset = panel.log_size()
+    # From the swap on, the live files may have changed: EVERY way out (a failed check, an ssh timeout or drop,
+    # a hung restart, Ctrl-C, any exception) goes through the one recovery below.
+    try:
+        if panel.run(" && ".join(swap), stdin=build_json.encode()).returncode != 0:      # 4. swap
+            raise _Abort("the swap did not complete")
         say(f"==> swapped; restarting {panel.unit}")
-        if not panel.restart():                                       # 5. restart
+        if not panel.restart():                                                          # 5. restart
             say("    restart command failed; verifying anyway")
-        try:
-            reason = verify(panel, log_offset, expect_md5={n: local[n] for n in SHIPPED_FILES},
-                            expect_build=build_sha, expect_code_sha=code_sha)      # 6. verify
-        except Fail as exc:                                           # e.g. ssh dropped mid-check: still revert
-            reason = f"verification could not complete ({exc})"
-    if reason is None:
-        pruned = prune_backups(panel, a.keep)
-        say(f"==> deployed and verified: {build_sha[:19]} is running, healthy, listening")
-        say(f"    backups: {panel.dir}/*.bak-{ts} (kept the last {a.keep} sets; pruned {len(pruned)} file(s))")
-        return 0
+        reason = verify(panel, log_offset, expect_md5={n: local[n] for n in SHIPPED_FILES},
+                        expect_build=build_sha, expect_code_sha=code_sha)                # 6. verify
+        if reason:
+            raise _Abort(reason)
+    except BaseException as exc:  # noqa: BLE001 - deliberately everything, KeyboardInterrupt included
+        _recover_deploy(panel, _interrupted(exc), local, remote, old_build, old_code_sha, ts, backed, gone, staged)
+    try:
+        pruned = len(prune_backups(panel, a.keep))
+    except Fail as exc:
+        pruned = f"none (pruning failed: {exc})"
+    say(f"==> deployed and verified: {build_sha[:19]} is running, healthy, listening")
+    say(f"    backups: {panel.dir}/*.bak-{ts} (kept the last {a.keep} sets; pruned {pruned} file(s))")
+    return 0
 
-    say(f"==> VERIFICATION FAILED: {reason}")                           # 7. revert
+
+def _recover_deploy(panel, reason, local, remote, old_build, old_code_sha, ts, backed, gone, staged) -> None:
+    """The single way back: restore the backups, restart, verify the OLD version. Always raises: Fail(4) when the
+    old version is verified healthy, Fail(5) with the stuck-state report when anything in here fails or hangs."""
+    say(f"==> DEPLOY FAILED: {reason}")
     say(f"==> reverting to the previous version (.bak-{ts})")
     restore = [f"cp -p {q(panel.p(f'{n}.bak-{ts}'))} {q(panel.p(n))}" for n in backed]
-    gone = [n for n in changed if not remote[n]] + ([] if had_build else [BUILD_FILE])
     restore += [f"rm -f {q(panel.p(n))}" for n in gone]
     restore.append("rm -f -- " + " ".join(q(panel.p(s)) for s in staged + [BUILD_FILE + ".new"]))
     try:
         log2 = panel.log_size()
-        reverted = panel.run(" && ".join(restore)).returncode == 0
-        if reverted:
+        if panel.run(" && ".join(restore)).returncode != 0:
+            again = "copying the backups back failed"
+        else:
             panel.restart()
             again = verify(panel, log2, expect_md5={n: remote[n] for n in SHIPPED_FILES},
-                           expect_build=old_build.get("sha", "unknown"))
-        else:
-            again = "copying the backups back failed"
-    except Fail as exc:
-        again = f"the panel could not be reached during the revert ({exc})"
+                           expect_build=old_build.get("sha", "unknown"), expect_code_sha=old_code_sha)
+    except BaseException as exc:  # noqa: BLE001 - a hung or dropped revert is a failed revert, never a silent exit
+        again = f"the revert could not complete ({_interrupted(exc)})"
     if again is None:
         raise Fail(4, f"deploy FAILED ({reason}); the panel is back on the previous version "
                       f"(BUILD.json {old_build.get('sha', 'none')}) and verified healthy")
@@ -491,7 +546,7 @@ def _report_stuck(panel: Panel, new: dict, old: dict, ts: str, backed: list, gon
         body = panel.health()
         say(f"    unit {panel.unit}: {panel.active()}; /health: "
             f"{'no answer' if body is None else body.get('status')}")
-    except Fail as exc:
+    except Exception as exc:  # noqa: BLE001 - the report must always reach the by-hand commands
         say(f"    could not read the panel: {exc}")
     say("    by hand, on the panel:")
     for n in backed:
@@ -647,7 +702,7 @@ def cmd_restore(a: argparse.Namespace) -> int:
     items = [f for f in manifest["files"] if not a.only or f["path"] in a.only]
     if a.only and len(items) != len(a.only):
         raise Fail(2, f"--only names a path that is not in this backup: {sorted(set(a.only) - {f['path'] for f in items})}")
-    todo, manual = [], []
+    todo, manual, existed = [], [], set()
     for f in items:
         data = (src / _local_rel(f["path"])).read_bytes()
         if md5(data) != f["md5"]:
@@ -655,8 +710,11 @@ def cmd_restore(a: argparse.Namespace) -> int:
         live = panel.run(f"md5sum < {q(f['path'])} 2>/dev/null | cut -c1-32").stdout.decode().strip()
         if live == f["md5"]:
             continue
-        w = panel.run(f"p={q(f['path'])}; if [ -e \"$p\" ]; then [ -w \"$p\" ]; else [ -w \"$(dirname \"$p\")\" ]; fi")
-        (todo if w.returncode == 0 else manual).append((f, data))
+        w = panel.out(f"p={q(f['path'])}; if [ -e \"$p\" ]; then e=E; [ -w \"$p\" ] && w=W || w=R; "
+                      f"else e=N; [ -w \"$(dirname \"$p\")\" ] && w=W || w=R; fi; echo $e$w").strip()
+        if w.startswith("E"):
+            existed.add(f["path"])
+        (todo if w.endswith("W") else manual).append((f, data))
     for f, _ in manual:
         say(f"    NOT writable as the panel user, restore by hand with sudo: {f['path']} "
             f"(copy {src / _local_rel(f['path'])} over, mode {f['mode']})")
@@ -670,44 +728,59 @@ def cmd_restore(a: argparse.Namespace) -> int:
         say("==> dry run: nothing was changed")
         return 0
     before = take_backup(panel, a.backup_root, False, label="pre-restore")
+    saved = {f["path"]: f for f in json.loads((before / "manifest.json").read_text())["files"]}
+    unsaved = sorted(t["path"] for t, _ in todo if t["path"] in existed and t["path"] not in saved)
+    if unsaved:
+        raise Fail(3, f"REFUSED: could not save the current {', '.join(unsaved)} first (unreadable), so a failed "
+                      "restore could not be undone. Nothing was changed.")
     say(f"    the current settings were saved first: {before}")
     _lock(panel)
     try:
         offset = panel.log_size()
-        _push(panel, todo)
-        if not voice:
-            say("==> restored")
-            return 0
-        panel.run("systemctl --user daemon-reload")
-        panel.restart()
+        # From the first write on, EVERY way out goes through _recover_restore.
         try:
+            _push(panel, todo)
+            if not voice:
+                say("==> restored")
+                return 0
+            panel.run("systemctl --user daemon-reload")
+            panel.restart()
             reason = verify(panel, offset)
-        except Fail as exc:
-            reason = f"verification could not complete ({exc})"
-        if reason is None:
-            say("==> restored and verified: daemon active, healthy, listening")
-            return 0
-        say(f"==> VERIFICATION FAILED: {reason}; putting the previous settings back")
-        old = json.loads((before / "manifest.json").read_text())
-        back = [(f, (before / _local_rel(f["path"])).read_bytes()) for f in old["files"]
-                if f["path"] in {t["path"] for t, _ in todo}]
-        added = [t["path"] for t, _ in todo if t["path"] not in {f["path"] for f in old["files"]}]
-        try:
-            offset = panel.log_size()
-            _push(panel, back)
-            if added:                                                 # a file the restore created goes again
-                panel.run("rm -f -- " + " ".join(q(x) for x in added))
+            if reason:
+                raise _Abort(reason)
+        except BaseException as exc:  # noqa: BLE001 - deliberately everything, KeyboardInterrupt included
+            _recover_restore(panel, _interrupted(exc), todo, saved, before, voice)
+        say("==> restored and verified: daemon active, healthy, listening")
+        return 0
+    finally:
+        _unlock(panel)
+
+
+def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path, voice: bool) -> None:
+    """Put the pre-restore snapshot back (and remove files the restore created), reload, restart, verify.
+    Always raises: Fail(4) when the old settings are verified, Fail(5) naming the snapshot otherwise."""
+    say(f"==> RESTORE FAILED: {reason}; putting the previous settings back from {before}")
+    back = [(saved[t["path"]], (before / _local_rel(t["path"])).read_bytes()) for t, _ in todo if t["path"] in saved]
+    added = [t["path"] for t, _ in todo if t["path"] not in saved]
+    try:
+        offset = panel.log_size()
+        _push(panel, back)
+        if added:
+            panel.run("rm -f -- " + " ".join(q(x) for x in added))
+        again = None
+        if voice:
             panel.run("systemctl --user daemon-reload")
             panel.restart()
             again = verify(panel, offset)
-        except Fail as exc:
-            again = str(exc)
-        if again is None:
-            raise Fail(4, f"restore FAILED ({reason}); the previous settings are back and verified healthy")
-        raise Fail(5, f"restore FAILED ({reason}) AND putting the previous settings back failed ({again}); "
-                      f"the pre-restore copy is {before}")
-    finally:
-        _unlock(panel)
+    except BaseException as exc:  # noqa: BLE001 - a hung or dropped recovery is a failed recovery
+        again = f"the recovery could not complete ({_interrupted(exc)})"
+    if again is None:
+        raise Fail(4, f"restore FAILED ({reason}); the previous settings are back"
+                      + (" and verified healthy" if voice else ""))
+    say("==> by hand: copy each file under the pre-restore copy back to its panel path, then "
+        f"systemctl --user daemon-reload && systemctl --user restart {panel.unit}")
+    raise Fail(5, f"restore FAILED ({reason}) AND putting the previous settings back failed ({again}); "
+                  f"the pre-restore copy is {before}")
 
 
 def _push(panel: Panel, files) -> None:
@@ -734,6 +807,10 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--verify-timeout", type=float, default=30, help="seconds for the unit to go active and /health to answer")
     ap.add_argument("--ready-timeout", type=float, default=120, help="seconds for /health status to reach ok")
     ap.add_argument("--log-timeout", type=float, default=90, help="seconds for the listening line to appear")
+    ap.add_argument("--settle", type=float, default=5.0,
+                    help="seconds to keep watching after the listening line (a late traceback fails it)")
+    ap.add_argument("--ssh-timeout", type=float, default=60, help="seconds before one remote command counts as hung")
+    ap.add_argument("--restart-timeout", type=float, default=90, help="seconds before a unit restart counts as hung")
     ap.add_argument("--poll", type=float, default=1.0, help=argparse.SUPPRESS)
     ap.add_argument("--repo", type=Path, default=REPO, help=argparse.SUPPRESS)
     ap.add_argument("--backup-root", type=Path, default=DEFAULT_BACKUP_ROOT)

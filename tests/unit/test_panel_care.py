@@ -42,16 +42,32 @@ export HOME="$FAKE_HOME" PATH="$FAKE_RBIN:$PATH"
 if [ "${FAKE_CORRUPT_STAGE:-0}" = 1 ] && [[ "$*" == "cat > "*".new"* ]]; then
   { cat; echo "# corrupted in transit"; } | bash -c "$*"; exit $?
 fi
-exec bash -c "$*"
+if [[ "$*" == *".panel-care.new"* ]] && [ -n "${FAKE_DROP_PUSH_AT:-}" ]; then   # the Nth settings write: connection drops
+  n=$(( $(cat "$FAKE_STATE/pushes" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE_STATE/pushes"
+  [ "$n" = "$FAKE_DROP_PUSH_AT" ] && { cat >/dev/null; exit 255; }
+fi
+pre=""
+if [[ "$*" == *"mv -f "* ]]; then                         # the deploy swap: fail right after the FIRST file moved
+  [ "${FAKE_DROP_AFTER_MV:-0}" = 1 ] && pre='mv(){ command mv "$@"; exit 255; }; '
+  [ "${FAKE_HANG_AFTER_MV:-0}" = 1 ] && pre='mv(){ command mv "$@"; sleep 30; }; '
+fi
+exec bash -c "$pre$*"
 """
 
 FAKE_SYSTEMCTL = r"""#!/usr/bin/env bash
 S="$FAKE_STATE"; d="$HOME/.zoe-voice/zoe_voice_daemon.py"; log="$HOME/.zoe-voice/voice.log"
 case "$2" in
-  is-active) a="$(cat "$S/active" 2>/dev/null || echo inactive)"; echo "$a"; [ "$a" = active ] ;;
+  is-active)
+    n=$(( $(cat "$S/isactive_n" 2>/dev/null || echo 0) + 1 )); echo $n > "$S/isactive_n"
+    if [ "$n" = 2 ] && grep -q FAKE_LATE_TRACEBACK "$d"; then      # a crash just after the listening line
+      printf 'Traceback (most recent call last):\n  File "x", line 9\nValueError: late\n' >> "$log"
+    fi
+    a="$(cat "$S/active" 2>/dev/null || echo inactive)"; echo "$a"; [ "$a" = active ] ;;
   daemon-reload) echo daemon-reload >> "$S/events" ;;
   restart)
-    echo restart >> "$S/events"; rm -f "$S/health.json"
+    echo restart >> "$S/events"; rm -f "$S/health.json"; echo 0 > "$S/isactive_n"
+    if [ "${FAKE_HANG_RESTART_ALWAYS:-0}" = 1 ] || grep -q FAKE_HANG_RESTART "$d" \
+       || grep -q FAKE_HANG "$HOME/.zoe-voice/.env.voice" 2>/dev/null; then echo activating > "$S/active"; sleep 30; fi
     if [ "${FAKE_RESTART_BROKEN:-0}" = 1 ] || grep -q FAKE_NO_START "$d" \
        || grep -q FAKE_BREAK "$HOME/.zoe-voice/.env.voice" 2>/dev/null; then echo failed > "$S/active"; exit 1; fi
     echo active > "$S/active"
@@ -61,7 +77,8 @@ case "$2" in
     if ! grep -q FAKE_NO_HEALTH "$d"; then
       sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("sha","unknown"))' "$HOME/.zoe-voice/BUILD.json" 2>/dev/null || echo unknown)"
       st=ok; grep -q FAKE_DEGRADED "$d" && st=degraded
-      printf '{"status": "%s", "build": "%s", "code_sha256": "%s", "uptime_s": 1}' "$st" "$sha" "$(sha256sum < "$d" | cut -c1-64)" > "$S/health.json"
+      code="$(sha256sum < "$d" | cut -c1-64)"; grep -q FAKE_NO_CODE_SHA "$d" && code=""
+      printf '{"status": "%s", "build": "%s", "code_sha256": "%s", "uptime_s": 1}' "$st" "$sha" "$code" > "$S/health.json"
     fi
     grep -q FAKE_NO_LISTEN "$d" || echo "INFO Listening on panel=test | wake phrase: x" >> "$log" ;;
 esac
@@ -106,9 +123,19 @@ class World:
         for k, v in {"FAKE_STATE": self.state, "FAKE_HOME": self.home, "FAKE_RBIN": tmp / "rbin",
                      "PATH": f"{tmp / 'bin'}:{os.environ['PATH']}"}.items():
             monkeypatch.setenv(k, str(v))
-        for k in ("FAKE_SSH_DOWN", "FAKE_CORRUPT_STAGE", "FAKE_RESTART_BROKEN", "PANEL_SSH_HOST"):
+        for k in ("FAKE_SSH_DOWN", "FAKE_CORRUPT_STAGE", "FAKE_RESTART_BROKEN", "PANEL_SSH_HOST", "FAKE_DROP_PUSH_AT",
+                  "FAKE_DROP_AFTER_MV", "FAKE_HANG_AFTER_MV", "FAKE_HANG_RESTART_ALWAYS"):
             monkeypatch.delenv(k, raising=False)
+        self.extra: list[str] = []
         self.restart_fake()
+
+    def put_on_panel(self, daemon: str) -> str:
+        """Commit a daemon version and make it the one the panel runs (deployed by this tool)."""
+        sha = self.commit(_sources(daemon), "panel version")
+        (self.home / ".zoe-voice" / "zoe_voice_daemon.py").write_text(daemon)
+        (self.home / ".zoe-voice" / "BUILD.json").write_text(json.dumps({"sha": sha}))
+        self.restart_fake()
+        return sha
 
     def commit(self, files: dict[str, str], msg: str) -> str:
         for n, body in files.items():
@@ -119,13 +146,15 @@ class World:
 
     def restart_fake(self):
         subprocess.run(["bash", str(self.tmp / "rbin" / "systemctl"), "--user", "restart", "zoe-voice"],
-                       env={**os.environ, "HOME": str(self.home), "FAKE_RESTART_BROKEN": "0"}, check=True)
+                       env={**os.environ, "HOME": str(self.home), "FAKE_RESTART_BROKEN": "0",
+                            "FAKE_HANG_RESTART_ALWAYS": "0"}, check=True)
         (self.state / "events").write_text("")
         (self.state / "ssh.log").write_text("")
 
     def run(self, *args: str) -> int:
         return pc.main(["--host", ALIAS, "--repo", str(self.repo), "--health-port", "9", "--verify-timeout", "1",
-                        "--ready-timeout", "1", "--log-timeout", "1", "--poll", "0.05",
+                        "--ready-timeout", "1", "--log-timeout", "1", "--poll", "0.05", "--settle", "0.1",
+                        "--ssh-timeout", "6", "--restart-timeout", "2", *self.extra,
                         "--backup-root", str(self.tmp / "backups"), *args])
 
     def panel(self, name: str = "zoe_voice_daemon.py") -> str:
@@ -313,6 +342,100 @@ def test_unreachable_panel_and_missing_alias_are_exit_2(w, monkeypatch, capsys):
     assert w.run("check") == 2 and "cannot reach the panel" in capsys.readouterr().out
 
 
+# ── one recovery for every way out after the swap (cross-review #2792) ───────────────────────────────
+
+def _back_on_v1(w):
+    assert w.panel() == 'print("v1")\n' and w.build() == w.v1 and w.healthy() and w.leftovers() == []
+    assert not (w.home / ".zoe-voice" / pc.LOCK).exists()
+
+
+def test_a_connection_drop_after_the_first_file_moved_is_reverted(w, monkeypatch, capsys):
+    _v2(w)
+    monkeypatch.setenv("FAKE_DROP_AFTER_MV", "1")
+    assert w.run("deploy") == 4
+    out = capsys.readouterr().out
+    assert "ssh exit 255" in out and "back on the previous version" in out
+    _back_on_v1(w)
+
+
+def test_control_without_the_drop_the_same_deploy_lands(w):
+    _v2(w)
+    assert w.run("deploy") == 0 and w.panel() == 'print("v2")\n'
+
+
+def test_a_swap_that_hangs_mid_way_times_out_and_is_reverted(w, monkeypatch, capsys):
+    _v2(w)
+    monkeypatch.setenv("FAKE_HANG_AFTER_MV", "1")
+    assert w.run("deploy") == 4
+    assert "timed out after 6" in capsys.readouterr().out
+    _back_on_v1(w)
+
+
+def test_a_hung_restart_is_reverted(w, capsys):
+    _v2(w, daemon='print("v2")  # FAKE_HANG_RESTART\n')
+    assert w.run("deploy") == 4
+    assert "timed out after 2" in capsys.readouterr().out
+    _back_on_v1(w)
+
+
+def test_control_a_restart_inside_its_timeout_is_not_a_failure(w):
+    _v2(w, daemon='print("v2")  # no hang\n')
+    assert w.run("deploy") == 0
+
+
+def test_ctrl_c_during_the_restart_is_reverted(w, monkeypatch, capsys):
+    _v2(w)
+    real, calls = pc.Panel.restart, []
+
+    def restart(self):
+        calls.append(1)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+        return real(self)
+
+    monkeypatch.setattr(pc.Panel, "restart", restart)
+    assert w.run("deploy") == 4
+    assert "interrupted" in capsys.readouterr().out
+    _back_on_v1(w)
+
+
+def test_a_revert_whose_restart_hangs_is_reported_stuck(w, monkeypatch, capsys):
+    _v2(w)
+    monkeypatch.setenv("FAKE_HANG_RESTART_ALWAYS", "1")
+    assert w.run("deploy") == 5
+    out = capsys.readouterr().out
+    assert "the revert could not complete" in out and "PANEL STATE AFTER THE FAILED REVERT" in out
+    assert re.search(r"zoe_voice_daemon\.py\s+the OLD version", out) and "by hand, on the panel:" in out
+    assert not (w.home / ".zoe-voice" / pc.LOCK).exists()                # the lock is released even then
+
+
+def test_health_without_code_sha256_fails_the_deploy(w, capsys):
+    _v2(w, daemon='print("v2")  # FAKE_NO_CODE_SHA\n')
+    assert w.run("deploy") == 4
+    assert "does not report code_sha256" in capsys.readouterr().out
+    _back_on_v1(w)                                  # and the revert proved the OLD file by its sha256 (it reports one)
+
+
+def test_an_old_daemon_without_code_sha256_can_still_be_reverted_to(w):
+    old = w.put_on_panel('print("old")  # FAKE_NO_CODE_SHA\n')
+    _v2(w, daemon='print("v2")  # FAKE_NO_START\n')
+    assert w.run("deploy") == 4                     # not 5: the old daemon never reported the field, so it is not asked
+    assert w.build() == old and w.healthy()
+
+
+def test_a_traceback_just_after_the_listening_line_fails_the_deploy(w, capsys):
+    _v2(w, daemon='print("v2")  # FAKE_LATE_TRACEBACK\n')
+    assert w.run("deploy") == 4
+    assert "traceback within 0.1s of listening (ValueError)" in capsys.readouterr().out
+    _back_on_v1(w)
+
+
+def test_control_without_the_settle_window_the_late_traceback_is_missed(w):
+    _v2(w, daemon='print("v2")  # FAKE_LATE_TRACEBACK\n')
+    w.extra = ["--settle", "0"]
+    assert w.run("deploy") == 0                     # proves the window is what catches it
+
+
 # ── settings ────────────────────────────────────────────────────────────────────────────────────────────
 
 SECRET = "zdt_" + "k9" * 16   # made up; must never appear in any output
@@ -405,6 +528,52 @@ def test_restore_that_breaks_the_daemon_is_reverted(w, settings, capsys):
     assert w.run("restore", str(dest)) == 4
     assert "previous settings are back" in capsys.readouterr().out
     assert (w.home / settings).read_text() == "ZOE_URL=https://good\n" and w.healthy()
+
+
+def _two_changed(w, settings):
+    w.run("backup")
+    (dest,) = list((w.tmp / "backups").iterdir())
+    (w.home / settings).write_text("ZOE_URL=https://changed\n")
+    (w.home / ".config/systemd/user/zoe-voice.service").write_text("[Service]\nExecStart=changed\n")
+    return dest
+
+
+def test_a_restore_that_drops_on_the_second_file_puts_the_first_back(w, settings, monkeypatch, capsys):
+    dest = _two_changed(w, settings)
+    monkeypatch.setenv("FAKE_DROP_PUSH_AT", "2")
+    capsys.readouterr()
+    assert w.run("restore", str(dest)) == 4
+    assert "previous settings are back and verified healthy" in capsys.readouterr().out
+    assert (w.home / settings).read_text() == "ZOE_URL=https://changed\n" and w.healthy()
+    assert "ExecStart=changed" in (w.home / ".config/systemd/user/zoe-voice.service").read_text()
+    assert not (w.home / ".zoe-voice" / pc.LOCK).exists()
+
+
+def test_control_the_same_two_file_restore_without_a_drop_lands(w, settings):
+    dest = _two_changed(w, settings)
+    assert w.run("restore", str(dest)) == 0 and SECRET in (w.home / settings).read_text()
+
+
+def test_a_restore_whose_restart_hangs_is_reverted(w, settings, capsys):
+    (w.home / settings).write_text("FAKE_HANG=1\n")
+    w.run("backup")
+    (dest,) = list((w.tmp / "backups").iterdir())
+    (w.home / settings).write_text("ZOE_URL=https://good\n")
+    capsys.readouterr()
+    assert w.run("restore", str(dest)) == 4
+    assert "timed out after 2" in capsys.readouterr().out
+    assert (w.home / settings).read_text() == "ZOE_URL=https://good\n" and w.healthy()
+
+
+def test_a_restore_whose_recovery_also_hangs_names_the_snapshot(w, settings, monkeypatch, capsys):
+    dest = _two_changed(w, settings)
+    monkeypatch.setenv("FAKE_HANG_RESTART_ALWAYS", "1")
+    capsys.readouterr()
+    assert w.run("restore", str(dest)) == 5
+    out = capsys.readouterr().out
+    assert "the pre-restore copy is" in out and "pre-restore" in out and "by hand" in out
+    assert (w.home / settings).read_text() == "ZOE_URL=https://changed\n"   # the files did go back
+    assert not (w.home / ".zoe-voice" / pc.LOCK).exists()
 
 
 def test_restore_dry_run_changes_nothing_and_unwritable_files_are_left_to_a_human(w, settings, capsys):
