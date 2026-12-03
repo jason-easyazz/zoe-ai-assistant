@@ -52,7 +52,17 @@ BUILD_FILE = "BUILD.json"
 LOCK = ".panel-care.lock"
 LISTENING = "Listening on panel="
 TRACEBACK = "Traceback (most recent call last)"
-BAK_RE = re.compile(r"^(?P<name>.+)\.bak-(?P<ts>\d{8}-\d{6})$")
+BACKUPS = ".panel-care-backups"          # <daemon-dir>/.panel-care-backups/<ts>/ : the old files + ABSENT list
+TS_RE = re.compile(r"^\d{8}-\d{6}$")
+EXC_CLASS = re.compile(r"^((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)(?::.*)?$")
+# A mutating remote step runs as a JOB: its own session (setsid) under a remote `timeout`, its session id recorded
+# in the lock dir, so a recovery can kill it and CONFIRM it is gone even when the local ssh was cut. A job started
+# with fenced=1 refuses to begin once the recovery has written the fence (closes the late-start race).
+JOB_WRAPPER = ('L=$1; id=$2; fenced=$3; T=$4; script=$5; '
+               '[ "$fenced" = 1 ] && [ -e "$L/fence" ] && exit 98; '
+               'echo $$ > "$L/job-$id.pid"; '
+               '[ "$fenced" = 1 ] && [ -e "$L/fence" ] && exit 98; '
+               'exec timeout -s KILL "$T" bash -c "$script"')
 # The panel's settings: relative paths are under the panel user's home (ssh starts there).
 SETTINGS = (".zoe-voice/.env.voice", "/etc/zoe-voice.env",
             ".config/systemd/user/zoe-voice.service", ".config/systemd/user/zoe-voice.service.d/*.conf",
@@ -86,6 +96,7 @@ class Panel:
         self.timeouts = (a.verify_timeout, a.ready_timeout, a.log_timeout)
         self.settle = a.settle
         self.ssh_timeout, self.restart_timeout = a.ssh_timeout, a.restart_timeout
+        self.keep_lock = False   # set when a remote job could not be confirmed stopped
 
     def run(self, cmd: str, stdin: bytes | None = None, timeout: float | None = None) -> subprocess.CompletedProcess:
         """One remote command. A timeout or a dropped connection raises Fail(2); the whole local process group
@@ -128,6 +139,41 @@ class Panel:
         if missing:
             raise Fail(2, f"could not read the panel's files ({', '.join(sorted(missing))})")
         return got
+
+    def modes(self, names) -> dict[str, str | None]:
+        """name -> octal mode of the file in the daemon dir ("755"/"644"), None when it is not there."""
+        script = "; ".join(f"if [ -f {q(self.p(n))} ]; then echo \"$(stat -c %a {q(self.p(n))}) {n}\"; "
+                           f"else echo \"MISSING {n}\"; fi" for n in names)
+        got = {}
+        for line in self.out(script).splitlines():
+            m, _, n = line.partition(" ")
+            if n in names:
+                got[n] = None if m == "MISSING" else m
+        return got
+
+    def job(self, script: str, fenced: bool = True) -> subprocess.CompletedProcess:
+        """Run a MUTATING step as a remote job (see JOB_WRAPPER). Waits for it; the remote `timeout` ends it first,
+        the local ssh timeout is a few seconds longer."""
+        lock = self.p(LOCK)
+        jid = f"{int(time.time() * 1000)}-{os.getpid()}"
+        cmd = (f"setsid -w bash -c {q(JOB_WRAPPER)} _ {q(lock)} {jid} {1 if fenced else 0} {int(self.ssh_timeout)} "
+               f"{q(script)} </dev/null >{q(lock)}/job-{jid}.log 2>&1 & p=$!; wait $p; rc=$?; rm -f {q(lock)}/job-{jid}.pid {q(lock)}/job-{jid}.log; exit $rc")
+        return self.run(cmd, timeout=self.ssh_timeout + 3)
+
+    def stop_jobs(self) -> bool:
+        """Fence new jobs, kill every recorded job session, and CONFIRM none is left. False = not confirmed."""
+        lock = q(self.p(LOCK))
+        script = (f"L={lock}; [ -d \"$L\" ] || {{ echo STOPPED; exit 0; }}; touch \"$L/fence\"; "
+                  "for f in \"$L\"/job-*.pid; do [ -f \"$f\" ] && kill -KILL -- \"-$(cat \"$f\")\" 2>/dev/null; done; "
+                  "for i in $(seq 1 20); do alive=0; "
+                  "for f in \"$L\"/job-*.pid; do [ -f \"$f\" ] || continue; s=$(cat \"$f\"); "
+                  "if pgrep -s \"$s\" >/dev/null; then alive=1; kill -KILL -- \"-$s\" 2>/dev/null; fi; done; "
+                  "if [ $alive = 0 ]; then rm -f \"$L\"/job-*.pid \"$L/fence\"; echo STOPPED; exit 0; fi; "
+                  "sleep 0.25; done; echo STILL_RUNNING")
+        try:
+            return self.out(script, timeout=30).strip().endswith("STOPPED")
+        except Fail:
+            return False
 
     def read_text(self, path: str) -> str | None:
         r = self.run(f"cat {q(path)}")
@@ -226,6 +272,18 @@ def local_source(repo: Path) -> tuple[dict[str, bytes], str, bool]:
     return data, head, dirty
 
 
+def local_modes(repo: Path) -> dict[str, str]:
+    """name -> "755" or "644" as git records it (100755 / 100644); the working file's x bit when git has no entry."""
+    out = {}
+    listing = git(repo, "ls-files", "-s", "--", *[f"{SETUP_REL}/{n}" for n in SHIPPED_FILES])
+    by_path = {ln.split("\t", 1)[1]: ln.split()[0] for ln in listing.splitlines() if "\t" in ln}
+    for n in SHIPPED_FILES:
+        gm = by_path.get(f"{SETUP_REL}/{n}")
+        x = gm == "100755" if gm else bool((repo / SETUP_REL / n).stat().st_mode & 0o111)
+        out[n] = "755" if x else "644"
+    return out
+
+
 def describe(remote: str | None, local: str, versions: dict[str, str]) -> str:
     if remote is None:
         return "not on the panel"
@@ -246,16 +304,19 @@ def _wait(panel: Panel, seconds: float, probe):
 
 
 def _traceback_line(text: str) -> str:
-    """The exception CLASS that ends the first traceback - never its message or the context (no household text)."""
+    """The exception CLASS that ends the first traceback - never its message, the context, or an interleaved log line
+    (which may carry household text). Only a strict dotted class name is printed; anything else is 'unreadable'."""
     lines = text[text.index(TRACEBACK):].splitlines()
     for line in lines[1:]:
         if line and not line.startswith((" ", "\t")):
-            return line.strip().split(":")[0][:80]
-    return "traceback"
+            m = EXC_CLASS.match(line.strip())
+            return m.group(1)[:80] if m else "traceback (class unreadable)"
+    return "traceback (class unreadable)"
 
 
 def verify(panel: Panel, log_offset: int, expect_md5: dict[str, str | None] | None = None,
-           expect_build: str | None = None, expect_code_sha: str | None = None) -> str | None:
+           expect_build: str | None = None, expect_code_sha: str | None = None,
+           expect_mode: dict[str, str | None] | None = None) -> str | None:
     """None when the panel runs the expected version cleanly, else the first failed check."""
     verify_t, ready_t, log_t = panel.timeouts
     if expect_md5:
@@ -263,6 +324,11 @@ def verify(panel: Panel, log_offset: int, expect_md5: dict[str, str | None] | No
         bad = [n for n in expect_md5 if now[n] != expect_md5[n]]
         if bad:
             return f"md5 on the panel differs from the expected version for {', '.join(bad)}"
+    if expect_mode:
+        now = panel.modes(list(expect_mode))
+        bad = [n for n in expect_mode if now[n] != expect_mode[n]]
+        if bad:
+            return f"file mode on the panel differs from the expected version for {', '.join(bad)}"
     if _wait(panel, verify_t, lambda: panel.active() == "active") is not True:
         return f"unit {panel.unit} is not active within {verify_t}s (state: {panel.active()})"
     body = _wait(panel, verify_t, panel.health)
@@ -314,6 +380,7 @@ def cmd_check(a: argparse.Namespace) -> int:
     local = {n: md5(b) for n, b in data.items()}
     versions = known_versions(a.repo, SHIPPED_FILES)
     remote = panel.md5s(list(SHIPPED_FILES))
+    modes, want = panel.modes(list(SHIPPED_FILES)), local_modes(a.repo)
     build = panel.build()
     say(f"source: {head[:12]}{' (uncommitted changes in the shipped files)' if dirty else ''}")
     say(f"panel BUILD.json: {build.get('sha', 'none')} deployed {build.get('deployed_at', '?')}")
@@ -321,6 +388,9 @@ def cmd_check(a: argparse.Namespace) -> int:
     for n in SHIPPED_FILES:
         state = describe(remote[n], local[n], versions[n])
         drift |= remote[n] != local[n]
+        if remote[n] and modes[n] != want[n]:
+            drift = True
+            state += f"; mode {modes[n]}, repo {want[n]}"
         say(f"  {n:40s} {state}")
     if remote[REQUIREMENTS] != local[REQUIREMENTS]:
         say(f"  requirements differ: {REQUIREMENTS} changed - see 'deploy' for the by-hand install")
@@ -349,18 +419,20 @@ def _lock(panel: Panel) -> None:
     r = panel.run(f"mkdir {q(panel.p(LOCK))}")
     if r.returncode != 0:
         raise Fail(3, f"{panel.p(LOCK)} exists on the panel: another panel_care run is in progress, or one crashed. "
-                      "Check, then remove it by hand (rmdir).")
+                      "Check no job in it is alive (job-*.pid hold session ids), then remove it by hand (rm -r).")
 
 
 def _unlock(panel: Panel) -> None:
+    if panel.keep_lock:
+        say(f"    the lock {panel.p(LOCK)} is KEPT: a remote job could not be confirmed stopped")
+        return
     try:
-        panel.run(f"rmdir {q(panel.p(LOCK))}")
+        panel.run(f"rm -rf -- {q(panel.p(LOCK))}")
     except Exception:  # noqa: BLE001 - never let the unlock mask the real outcome
         say(f"WARNING: could not remove {panel.p(LOCK)} on the panel - remove it by hand")
 
 
-def _parse_check(panel: Panel, name: str) -> str | None:
-    staged = panel.p(name + ".new")
+def _parse_check(panel: Panel, name: str, staged: str) -> str | None:
     if name.endswith(".py"):
         code = "import sys; p = sys.argv[1]; compile(open(p, 'rb').read(), p, 'exec', dont_inherit=True)"
         r = panel.run(f"{q(panel.python)} -c {q(code)} {q(staged)}")
@@ -376,13 +448,12 @@ def _parse_check(panel: Panel, name: str) -> str | None:
     return f"{name} does not parse with the panel's interpreter: {last[:160]}"
 
 
-def prune_backups(panel: Panel, keep: int, names=SHIPPED_FILES + (BUILD_FILE,)) -> list[str]:
-    listing = panel.out(f"ls -1A {q(panel.dir)}").splitlines()
-    stamps = sorted({m["ts"] for f in listing if (m := BAK_RE.match(f)) and m["name"] in names}, reverse=True)
-    old = set(stamps[keep:])
-    doomed = [f for f in listing if (m := BAK_RE.match(f)) and m["name"] in names and m["ts"] in old]
-    if doomed:
-        panel.run("rm -f -- " + " ".join(q(panel.p(f)) for f in doomed))
+def prune_backups(panel: Panel, keep: int) -> list[str]:
+    root = panel.p(BACKUPS)
+    stamps = sorted((d for d in panel.out(f"ls -1A {q(root)} 2>/dev/null").split() if TS_RE.match(d)), reverse=True)
+    doomed = stamps[keep:]
+    if doomed and panel.job("rm -rf -- " + " ".join(q(f"{root}/{d}") for d in doomed)).returncode != 0:
+        raise Fail(2, "pruning old backups failed")
     return doomed
 
 
@@ -396,23 +467,26 @@ def cmd_deploy(a: argparse.Namespace) -> int:
     subject = git(a.repo, "log", "-1", "--format=%s", "HEAD").strip()
     say(f"==> source commit {build_sha[:19]} ({subject[:70]})")
     local = {n: md5(b) for n, b in data.items()}
+    want_mode = local_modes(a.repo)
     code_sha = hashlib.sha256(data[DAEMON]).hexdigest()
     versions = known_versions(a.repo, SHIPPED_FILES)
 
     remote = panel.md5s(list(SHIPPED_FILES))
+    remote_mode = panel.modes(list(SHIPPED_FILES))
     old_build = panel.build()
     say(f"==> panel {a.host}: BUILD.json {old_build.get('sha', 'none')}, unit {panel.active()}")
     for n in SHIPPED_FILES:
-        say(f"    {n:40s} {describe(remote[n], local[n], versions[n])}")
+        mode_note = f"; mode {remote_mode[n]}, repo {want_mode[n]}" if remote[n] and remote_mode[n] != want_mode[n] else ""
+        say(f"    {n:40s} {describe(remote[n], local[n], versions[n])}{mode_note}")
     unknown = [n for n in SHIPPED_FILES if remote[n] and remote[n] != local[n] and remote[n] not in versions[n]]
     if unknown and not a.force_drift:
         raise Fail(3, f"REFUSED: the panel's {', '.join(unknown)} match no commit in this repo - deploying would "
                       "overwrite a local edit. Inspect it on the panel, then re-run with --force-drift.")
-    changed = [n for n in SHIPPED_FILES if remote[n] != local[n]]
+    changed = [n for n in SHIPPED_FILES if remote[n] != local[n] or remote_mode[n] != want_mode[n]]
     if not changed:
         say(f"==> nothing to do: the panel already runs these exact files (BUILD.json {old_build.get('sha', 'none')})")
         return 0
-    if REQUIREMENTS in changed and not a.requirements_installed:
+    if REQUIREMENTS in changed and remote[REQUIREMENTS] != local[REQUIREMENTS] and not a.requirements_installed:
         diff = _requirements_diff(panel.read_text(panel.p(REQUIREMENTS)), data[REQUIREMENTS].decode())
         say(f"==> {REQUIREMENTS} changed:")
         for line in diff or ["  (comments or order only)"]:
@@ -421,8 +495,9 @@ def cmd_deploy(a: argparse.Namespace) -> int:
                       "'Requirements changed' in docs/knowledge/panel-care.md (back up the venv, install by hand), "
                       "then re-run with --requirements-installed.")
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    say(f"==> plan: stage {len(changed)} file(s) as .new, parse-check with {panel.python}, back up as .bak-{ts}, "
-        f"swap, write {BUILD_FILE} ({build_sha[:19]}), restart {panel.unit} (user), verify; revert on any failure")
+    say(f"==> plan: stage {len(changed)} file(s) + {BUILD_FILE} in {LOCK}/new, parse-check with {panel.python}, "
+        f"back up to {BACKUPS}/{ts}, swap ({len(changed) + 1} renames), restart {panel.unit} (user), verify; "
+        "revert on any failure")
     say(f"    files: {' '.join(changed)}")
     if a.dry_run:
         say("==> dry run: nothing was changed")
@@ -430,7 +505,8 @@ def cmd_deploy(a: argparse.Namespace) -> int:
 
     _lock(panel)
     try:
-        return _deploy_locked(panel, a, data, local, remote, old_build, changed, build_sha, code_sha, ts)
+        return _deploy_locked(panel, a, data, local, remote, remote_mode, want_mode, old_build, changed,
+                              build_sha, code_sha, ts)
     finally:
         _unlock(panel)
 
@@ -447,96 +523,118 @@ class _Abort(Exception):
     """A failed check after the live files may have changed: goes to the single recovery path."""
 
 
-def _deploy_locked(panel, a, data, local, remote, old_build, changed, build_sha, code_sha, ts) -> int:
-    staged = [n + ".new" for n in changed]
+def _deploy_locked(panel, a, data, local, remote, remote_mode, want_mode, old_build, changed, build_sha, code_sha,
+                   ts) -> int:
+    new_dir, bak = panel.p(f"{LOCK}/new"), panel.p(f"{BACKUPS}/{ts}")
 
     def unstage():
-        panel.run("rm -f -- " + " ".join(q(panel.p(s)) for s in staged))
+        panel.run(f"rm -rf -- {q(new_dir)}")      # the staging dir is not live: a plain command is enough
 
-    for n in changed:                                                  # 1. stage
-        if panel.run(f"cat > {q(panel.p(n + '.new'))}", stdin=data[n]).returncode != 0:
+    # 1. stage the COMPLETE new set (changed files + BUILD.json) in the lock dir: nothing live is touched yet
+    if panel.run(f"mkdir -p {q(new_dir)}").returncode != 0:
+        raise Fail(4, "could not create the staging directory; nothing was swapped")
+    for n in changed:
+        staged = f"{new_dir}/{n}"
+        if panel.run(f"cat > {q(staged)} && chmod {want_mode[n]} {q(staged)}", stdin=data[n]).returncode != 0:
             unstage()
             raise Fail(4, f"could not stage {n} on the panel; nothing was swapped")
-    got = panel.md5s(staged)
-    bad = [n for n in changed if got[n + ".new"] != local[n]]
+    got = panel.md5s([f"{LOCK}/new/{n}" for n in changed])
+    bad = [n for n in changed if got[f"{LOCK}/new/{n}"] != local[n]]
     if bad:
         unstage()
         raise Fail(4, f"md5 mismatch after copy for {', '.join(bad)}; nothing was swapped")
     for n in changed:                                                  # 2. parse-check, panel's interpreter
-        err = _parse_check(panel, n)
+        err = _parse_check(panel, n, f"{new_dir}/{n}")
         if err:
             unstage()
             raise Fail(4, f"{err}; nothing was swapped")
-    say("==> staged and parse-checked")
-    had_build = panel.run(f"[ -f {q(panel.p(BUILD_FILE))} ]").returncode == 0
-    backed = [n for n in changed if remote[n]] + ([BUILD_FILE] if had_build else [])
-    cmds = [f"cp -p {q(panel.p(n))} {q(panel.p(f'{n}.bak-{ts}'))}" for n in backed]   # 3. backup
-    if cmds and panel.run(" && ".join(cmds)).returncode != 0:
-        unstage()
-        raise Fail(4, "could not write the backups; nothing was swapped")
-    # The OLD daemon's sha256, read from the copy just backed up (or the live file when the daemon is not changing),
-    # so the revert can prove the restored file is the one the process loaded. Only demanded when the running daemon
-    # reported code_sha256 before the deploy: an older daemon that predates the field would fail its own revert.
-    old_reports_sha = bool((panel.health() or {}).get("code_sha256"))
-    old_code_sha = (panel.sha256(panel.p(f"{DAEMON}.bak-{ts}") if DAEMON in changed else panel.p(DAEMON))
-                    if old_reports_sha else None)
-    gone = [n for n in changed if not remote[n]] + ([] if had_build else [BUILD_FILE])
     build_json = json.dumps({"sha": build_sha, "deployed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                              "by": "panel_care"}) + "\n"
-    swap = [f"mv -f {q(panel.p(n + '.new'))} {q(panel.p(n))}" for n in changed]
-    swap.append(f"cat > {q(panel.p(BUILD_FILE + '.new'))} && mv -f {q(panel.p(BUILD_FILE + '.new'))} {q(panel.p(BUILD_FILE))}")
+    if panel.run(f"cat > {q(new_dir + '/' + BUILD_FILE)}", stdin=build_json.encode()).returncode != 0:
+        unstage()
+        raise Fail(4, "could not stage BUILD.json; nothing was swapped")
+    say("==> staged and parse-checked")
+    # 3. the COMPLETE backup in its own directory: copies of every file the swap replaces, and the names it adds
+    had_build = panel.run(f"[ -f {q(panel.p(BUILD_FILE))} ]").returncode == 0
+    backed = [n for n in changed if remote[n]] + ([BUILD_FILE] if had_build else [])
+    gone = [n for n in changed if not remote[n]] + ([] if had_build else [BUILD_FILE])
+    cmd = [f"mkdir -p {q(bak)}"] + [f"cp -p {q(panel.p(n))} {q(bak + '/' + n)}" for n in backed]
+    cmd.append(f"printf '%s\\n' {' '.join(q(n) for n in gone) or q('')} > {q(bak + '/ABSENT')}")
+    if panel.run(" && ".join(cmd)).returncode != 0:
+        unstage()
+        raise Fail(4, "could not write the backup; nothing was swapped")
+    # The OLD daemon's sha256, read from its backup copy (or the live file when the daemon is not changing), so the
+    # revert proves the restored file is the one the process loaded. Only demanded when the running daemon reported
+    # code_sha256 before the deploy: an older daemon that predates the field would fail its own revert.
+    old_reports_sha = bool((panel.health() or {}).get("code_sha256"))
+    old_code_sha = (panel.sha256(bak + "/" + DAEMON if DAEMON in changed else panel.p(DAEMON))
+                    if old_reports_sha else None)
     log_offset = panel.log_size()
-    # From the swap on, the live files may have changed: EVERY way out (a failed check, an ssh timeout or drop,
-    # a hung restart, Ctrl-C, any exception) goes through the one recovery below.
+    # 4. the live change: one rename per file, all in ONE remote job (each rename is atomic; the set is not - the
+    # daemon dir also holds the venv, env and log, so no single directory rename can swap it). From here on EVERY
+    # way out goes through the one recovery, which first stops that job and confirms it is gone.
+    swap = " && ".join(f"mv -f {q(new_dir + '/' + n)} {q(panel.p(n))}" for n in [*changed, BUILD_FILE])
     try:
-        if panel.run(" && ".join(swap), stdin=build_json.encode()).returncode != 0:      # 4. swap
+        if panel.job(swap).returncode != 0:
             raise _Abort("the swap did not complete")
         say(f"==> swapped; restarting {panel.unit}")
         if not panel.restart():                                                          # 5. restart
             say("    restart command failed; verifying anyway")
         reason = verify(panel, log_offset, expect_md5={n: local[n] for n in SHIPPED_FILES},
-                        expect_build=build_sha, expect_code_sha=code_sha)                # 6. verify
+                        expect_build=build_sha, expect_code_sha=code_sha,
+                        expect_mode={n: want_mode[n] for n in SHIPPED_FILES})            # 6. verify
         if reason:
             raise _Abort(reason)
     except BaseException as exc:  # noqa: BLE001 - deliberately everything, KeyboardInterrupt included
-        _recover_deploy(panel, _interrupted(exc), local, remote, old_build, old_code_sha, ts, backed, gone, staged)
+        _recover_deploy(panel, _interrupted(exc), local, remote, remote_mode, old_build, old_code_sha, bak, backed,
+                        gone, new_dir)
     try:
         pruned = len(prune_backups(panel, a.keep))
     except Fail as exc:
         pruned = f"none (pruning failed: {exc})"
     say(f"==> deployed and verified: {build_sha[:19]} is running, healthy, listening")
-    say(f"    backups: {panel.dir}/*.bak-{ts} (kept the last {a.keep} sets; pruned {pruned} file(s))")
+    say(f"    backup: {bak} (kept the last {a.keep} sets; pruned {pruned})")
     return 0
 
 
-def _recover_deploy(panel, reason, local, remote, old_build, old_code_sha, ts, backed, gone, staged) -> None:
-    """The single way back: restore the backups, restart, verify the OLD version. Always raises: Fail(4) when the
-    old version is verified healthy, Fail(5) with the stuck-state report when anything in here fails or hangs."""
+def _recover_deploy(panel, reason, local, remote, remote_mode, old_build, old_code_sha, bak, backed, gone,
+                    new_dir) -> None:
+    """The single way back. FIRST stop the swap job and confirm it is gone (a cut ssh does not stop the remote side);
+    then copy the backup back (each file via a temp name + rename), restart, verify the OLD version. Always raises:
+    Fail(4) when the old version is verified healthy, Fail(5) with the stuck-state report otherwise."""
     say(f"==> DEPLOY FAILED: {reason}")
-    say(f"==> reverting to the previous version (.bak-{ts})")
-    restore = [f"cp -p {q(panel.p(f'{n}.bak-{ts}'))} {q(panel.p(n))}" for n in backed]
-    restore += [f"rm -f {q(panel.p(n))}" for n in gone]
-    restore.append("rm -f -- " + " ".join(q(panel.p(s)) for s in staged + [BUILD_FILE + ".new"]))
+    if not panel.stop_jobs():
+        panel.keep_lock = True
+        _report_stuck(panel, local, remote, bak, backed, gone)
+        raise Fail(5, f"deploy FAILED ({reason}) and the remote swap job could NOT be confirmed stopped, so nothing "
+                      "was restored (it could still be changing files). The panel needs a human now - see above.")
+    say(f"==> remote job stopped; reverting to the previous version ({bak})")
+    back = [f"cp -p {q(bak + '/' + n)} {q(panel.p(n) + '.panel-care-tmp')} && "
+            f"mv -f {q(panel.p(n) + '.panel-care-tmp')} {q(panel.p(n))}" for n in backed]
+    back += [f"rm -f {q(panel.p(n))}" for n in gone] + [f"rm -rf -- {q(new_dir)}"]
     try:
         log2 = panel.log_size()
-        if panel.run(" && ".join(restore)).returncode != 0:
-            again = "copying the backups back failed"
+        if panel.job(" && ".join(back), fenced=False).returncode != 0:
+            again = "copying the backup back failed"
         else:
             panel.restart()
             again = verify(panel, log2, expect_md5={n: remote[n] for n in SHIPPED_FILES},
-                           expect_build=old_build.get("sha", "unknown"), expect_code_sha=old_code_sha)
+                           expect_build=old_build.get("sha", "unknown"), expect_code_sha=old_code_sha,
+                           expect_mode={n: remote_mode[n] for n in SHIPPED_FILES})
     except BaseException as exc:  # noqa: BLE001 - a hung or dropped revert is a failed revert, never a silent exit
         again = f"the revert could not complete ({_interrupted(exc)})"
     if again is None:
         raise Fail(4, f"deploy FAILED ({reason}); the panel is back on the previous version "
                       f"(BUILD.json {old_build.get('sha', 'none')}) and verified healthy")
-    _report_stuck(panel, local, remote, ts, backed, gone)
+    if not panel.stop_jobs():
+        panel.keep_lock = True
+    _report_stuck(panel, local, remote, bak, backed, gone)
     raise Fail(5, f"deploy FAILED ({reason}) AND the revert failed ({again}). The panel needs a human now - "
                   "see the state above and 'Roll back by hand' in docs/knowledge/panel-care.md")
 
 
-def _report_stuck(panel: Panel, new: dict, old: dict, ts: str, backed: list, gone: list) -> None:
-    say("==> PANEL STATE AFTER THE FAILED REVERT")
+def _report_stuck(panel: Panel, new: dict, old: dict, bak: str, backed: list, gone: list) -> None:
+    say("==> PANEL STATE (not recovered)")
     try:
         now = panel.md5s(list(SHIPPED_FILES))
         for n in SHIPPED_FILES:
@@ -548,12 +646,12 @@ def _report_stuck(panel: Panel, new: dict, old: dict, ts: str, backed: list, gon
             f"{'no answer' if body is None else body.get('status')}")
     except Exception as exc:  # noqa: BLE001 - the report must always reach the by-hand commands
         say(f"    could not read the panel: {exc}")
-    say("    by hand, on the panel:")
+    say("    by hand, on the panel (first make sure no job in the lock dir is alive: pgrep -s <id from job-*.pid>):")
     for n in backed:
-        say(f"      cp -p {panel.p(f'{n}.bak-{ts}')} {panel.p(n)}")
+        say(f"      cp -p {bak}/{n} {panel.p(n)}")
     for n in gone:
         say(f"      rm -f {panel.p(n)}")
-    say(f"      systemctl --user restart {panel.unit}; tail -n 40 {panel.log}")
+    say(f"      systemctl --user restart {panel.unit}; tail -n 40 {panel.log}; rm -r {panel.p(LOCK)}")
 
 
 # ── settings: backup, env-diff, restore ─────────────────────────────────────────────────────────────────
@@ -563,11 +661,20 @@ def _local_rel(remote_path: str) -> str:
 
 
 def _inside_repo(path: Path) -> bool:
-    try:
-        path.resolve().relative_to(REPO.resolve())
-        return True
-    except ValueError:
-        return False
+    """True inside ANY git work tree (main checkout, any linked worktree, any other repo): the path or one of its
+    parents holds a `.git` FILE starting "gitdir:" (a linked worktree) or a `.git` DIRECTORY with a HEAD (a
+    repository). An empty stray `.git` folder is not a work tree; git itself ignores it too."""
+    p = path.expanduser().resolve()
+    for d in (p, *p.parents):
+        g = d / ".git"
+        try:
+            if g.is_dir() and (g / "HEAD").exists():
+                return True
+            if g.is_file() and g.read_text(errors="replace").startswith("gitdir:"):
+                return True
+        except OSError:
+            return True            # cannot tell: refuse
+    return False
 
 
 def _list_settings(panel: Panel, use_sudo: bool) -> list[tuple[str, str, str]]:
@@ -589,7 +696,7 @@ def _list_settings(panel: Panel, use_sudo: bool) -> list[tuple[str, str, str]]:
 
 def take_backup(panel: Panel, root: Path, use_sudo: bool, label: str = "") -> Path:
     if _inside_repo(root):
-        raise Fail(2, f"refusing to write panel settings inside the repository ({root}); use a private directory")
+        raise Fail(2, f"refusing to write panel settings inside a git work tree ({root}); use a private directory")
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S") + (f"-{label}" if label else "")
     dest = root / stamp
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -737,13 +844,17 @@ def cmd_restore(a: argparse.Namespace) -> int:
     _lock(panel)
     try:
         offset = panel.log_size()
-        # From the first write on, EVERY way out goes through _recover_restore.
+        # Stage every file next to its target (same filesystem, not live), then ONE remote job renames them all in.
+        # From the first staged write on, EVERY way out goes through _recover_restore.
         try:
-            _push(panel, todo)
+            _stage_settings(panel, todo)
+            if panel.job(" && ".join(f"mv -f {q(f['path'] + TMP)} {q(f['path'])}" for f, _ in todo)).returncode != 0:
+                raise _Abort("renaming the restored files into place did not complete")
             if not voice:
                 say("==> restored")
                 return 0
-            panel.run("systemctl --user daemon-reload")
+            if panel.run("systemctl --user daemon-reload").returncode != 0:
+                raise _Abort("systemctl --user daemon-reload failed")
             panel.restart()
             reason = verify(panel, offset)
             if reason:
@@ -756,41 +867,59 @@ def cmd_restore(a: argparse.Namespace) -> int:
         _unlock(panel)
 
 
+TMP = ".panel-care.new"
+
+
 def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path, voice: bool) -> None:
-    """Put the pre-restore snapshot back (and remove files the restore created), reload, restart, verify.
-    Always raises: Fail(4) when the old settings are verified, Fail(5) naming the snapshot otherwise."""
-    say(f"==> RESTORE FAILED: {reason}; putting the previous settings back from {before}")
+    """FIRST stop the rename job and confirm it is gone; then put the pre-restore snapshot back the same way (stage,
+    one rename job), remove files the restore created, reload, restart, verify. Always raises: Fail(4) when the old
+    settings are back (and verified, for the daemon), Fail(5) naming the snapshot otherwise."""
+    say(f"==> RESTORE FAILED: {reason}")
+    if not panel.stop_jobs():
+        panel.keep_lock = True
+        raise Fail(5, f"restore FAILED ({reason}) and the remote rename job could NOT be confirmed stopped, so nothing "
+                      f"was put back. By hand: check the lock dir's job-*.pid sessions are gone, then copy the files "
+                      f"of the pre-restore copy back. The pre-restore copy is {before}")
+    say(f"==> remote job stopped; putting the previous settings back from {before}")
     back = [(saved[t["path"]], (before / _local_rel(t["path"])).read_bytes()) for t, _ in todo if t["path"] in saved]
     added = [t["path"] for t, _ in todo if t["path"] not in saved]
     try:
         offset = panel.log_size()
-        _push(panel, back)
-        if added:
-            panel.run("rm -f -- " + " ".join(q(x) for x in added))
-        again = None
-        if voice:
-            panel.run("systemctl --user daemon-reload")
-            panel.restart()
-            again = verify(panel, offset)
+        _stage_settings(panel, back)
+        script = [f"mv -f {q(f['path'] + TMP)} {q(f['path'])}" for f, _ in back]
+        script += [f"rm -f -- {q(x)} {q(x + TMP)}" for x in added]
+        script += [f"rm -f -- {q(t['path'] + TMP)}" for t, _ in todo]
+        if panel.job(" && ".join(script), fenced=False).returncode != 0:
+            again = "renaming the previous settings back did not complete"
+        else:
+            again = None
+            if voice:
+                if panel.run("systemctl --user daemon-reload").returncode != 0:
+                    again = "systemctl --user daemon-reload failed"
+                else:
+                    panel.restart()
+                    again = verify(panel, offset)
     except BaseException as exc:  # noqa: BLE001 - a hung or dropped recovery is a failed recovery
         again = f"the recovery could not complete ({_interrupted(exc)})"
     if again is None:
         raise Fail(4, f"restore FAILED ({reason}); the previous settings are back"
                       + (" and verified healthy" if voice else ""))
+    if not panel.stop_jobs():
+        panel.keep_lock = True
     say("==> by hand: copy each file under the pre-restore copy back to its panel path, then "
         f"systemctl --user daemon-reload && systemctl --user restart {panel.unit}")
     raise Fail(5, f"restore FAILED ({reason}) AND putting the previous settings back failed ({again}); "
                   f"the pre-restore copy is {before}")
 
 
-def _push(panel: Panel, files) -> None:
+def _stage_settings(panel: Panel, files) -> None:
+    """Write each file to <path>.panel-care.new beside its target, md5-checked and with its mode. Not live."""
     for f, data in files:
-        path, tmp = f["path"], f["path"] + ".panel-care.new"
+        tmp = f["path"] + TMP
         r = panel.run(f"cat > {q(tmp)} && [ \"$(md5sum < {q(tmp)} | cut -c1-32)\" = {q(f['md5'])} ] "
-                      f"&& chmod {q(f['mode'])} {q(tmp)} && mv -f {q(tmp)} {q(path)}", stdin=data)
+                      f"&& chmod {q(f['mode'])} {q(tmp)}", stdin=data)
         if r.returncode != 0:
-            panel.run(f"rm -f {q(tmp)}")
-            raise Fail(4, f"could not write {path} on the panel (copy or md5 check failed)")
+            raise Fail(4, f"could not stage {f['path']} on the panel (copy or md5 check failed)")
 
 
 # ── cli ─────────────────────────────────────────────────────────────────────────────────────────────────

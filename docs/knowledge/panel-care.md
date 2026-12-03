@@ -39,29 +39,45 @@ or "matches NO known commit" (a hand edit on the panel). Then `BUILD.json`, the 
     python3 scripts/setup/panel_care.py deploy
 
 Order: refuse uncommitted shipped files (`--allow-dirty` ships them, `BUILD.json` then says
-`<sha>-dirty`) -> read the panel (md5 per file, the commit each matches) -> refuse a panel file that
-matches no commit (`--force-drift` overwrites it) -> nothing changed = "nothing to do", exit 0 ->
-`pi-requirements.txt` changed = stop, exit 6 (below) -> take `~/.zoe-voice/.panel-care.lock` -> stage
-the changed files as `<file>.new` and check their md5 -> parse-check each with the PANEL's interpreter
-(`.py` compiled without writing bytecode, `.json` loaded, `.sh` `bash -n`) -> copy the current files and
-`BUILD.json` to `<file>.bak-YYYYmmdd-HHMMSS` -> swap -> write `BUILD.json` -> `systemctl --user restart
-zoe-voice` -> verify. Verify = md5 of every shipped file equals the source; the unit is `active` (30 s);
-`/health` answers (30 s) and reaches `status: ok` (120 s; the daemon says `degraded` while an acting
-ResNet34 model is not ready) and names this build and the daemon's sha256; the log written since the
-restart has a `Listening on panel=` line (90 s), and it is still active with no traceback after a short
-settle window (`--settle`, 5 s). `/health` MUST report `code_sha256`, and it must equal the shipped daemon's.
-Any failure before the swap leaves the panel untouched (exit 4, "nothing was swapped"). From the swap on,
-EVERY way out - a failed check, an ssh timeout or dropped connection (`--ssh-timeout`, 60 s), a hung restart
-(`--restart-timeout`, 90 s), Ctrl-C, any error - goes through one recovery: put the backups back (a file
-that was new is removed), restart, and verify the old version the same way, including its sha256 (read from
-the backup on the panel; only demanded when the running daemon reported `code_sha256` before the deploy, since
-an older daemon predates the field): exit 4 "back on the previous version ... verified healthy". If the
-recovery fails or hangs too: exit 5, a table of which version each file is now, the unit and `/health` state,
-and the exact commands. The lock is released on every path. Success prunes backup sets beyond the last 5 (`--keep`);
-only the shipped files' `.bak-*` are pruned. Only the exception CLASS of a traceback is printed, never its
-text. Shipped set (`SHIPPED_FILES`): the daemon, every sibling module it imports, the ResNet34 embedder +
-its public artifacts + fetch helper, the hand-run enrolment flow, `pi-requirements.txt`. The unit file is
-never shipped (the Jetson template once killed the panel daemon); it is restored from a settings backup.
+`<sha>-dirty`) -> read the panel (md5 and mode per file, the commit each matches) -> refuse a panel file
+that matches no commit (`--force-drift` overwrites it) -> nothing changed (content AND mode) = "nothing to
+do", exit 0 -> `pi-requirements.txt` changed = stop, exit 6 (below) -> take the lock directory
+`~/.zoe-voice/.panel-care.lock/` -> stage the COMPLETE new set (changed files + `BUILD.json`) in
+`.panel-care.lock/new/`, each with the mode git records (100755 -> 755, else 644), and check their md5 ->
+parse-check each with the PANEL's interpreter (`.py` compiled without writing bytecode, `.json` loaded, `.sh`
+`bash -n`) -> copy the COMPLETE backup (every file the swap replaces, `cp -p`, plus an `ABSENT` list of the
+names it adds) to `~/.zoe-voice/.panel-care-backups/<YYYYmmdd-HHMMSS>/` -> swap -> `systemctl --user restart
+zoe-voice` -> verify. Verify = md5 AND mode of every shipped file equal the source; the unit is `active`
+(30 s); `/health` answers (30 s), reaches `status: ok` (120 s; the daemon says `degraded` while an acting
+ResNet34 model is not ready), names this build, and MUST report `code_sha256` equal to the shipped daemon's;
+the log written since the restart has a `Listening on panel=` line (90 s), and the unit is still active with
+no traceback after a settle window (`--settle`, 5 s).
+
+**What is atomic and what is not.** Each live change is a `rename()` inside the daemon directory, which is
+atomic per file. The swap is one rename per changed file plus one for `BUILD.json`, all in ONE remote job,
+so a reader can briefly see some new files beside old ones. A whole-set swap (one directory rename) is not
+possible because the daemon directory also holds the venv, the env file and the log. Staging and the backup are
+complete directories prepared before anything live changes. A revert copies each backup to a temp name and
+renames it in (atomic per file, not as a set).
+
+**Remote jobs and recovery.** Every mutating remote step (the swap, the revert copy-back, a restore's renames,
+pruning) runs as a job: its own session (`setsid`) under a remote `timeout` (`--ssh-timeout`, 60 s), its
+session id in `.panel-care.lock/job-*.pid`, its output in a log beside it. Cutting the local ssh does not stop
+a remote shell, so from the swap on, EVERY way out (a failed check, an ssh timeout or dropped connection, a
+hung restart `--restart-timeout` 90 s, Ctrl-C, any error) goes through one recovery that FIRST writes a fence
+(a job that had not started yet refuses to start), kills every recorded job session and CONFIRMS with
+`pgrep -s` that none is left. Only then does it copy the backup back, remove the names the deploy added,
+restart, and verify the old version the same way, including its mode and sha256 (read from the backup; only
+demanded when the running daemon reported `code_sha256` before the deploy, since an older daemon predates the
+field): exit 4 "back on the previous version ... verified healthy". If a job cannot be confirmed stopped:
+exit 5, nothing is restored (the job could still be changing files), and the lock is KEPT. If the recovery
+itself fails or hangs: exit 5 with a table of which version each file is now, the unit and `/health` state,
+and the exact commands. Success prunes backup sets beyond the last 5 (`--keep`). Only a strict exception
+class name from a traceback is printed (a dotted identifier); anything else prints as "traceback (class
+unreadable)", never log text. Shipped set (`SHIPPED_FILES`): the daemon, every sibling module it imports, the
+ResNet34 embedder + its public artifacts + fetch helper, the hand-run enrolment flow, `pi-requirements.txt`.
+The unit file is never shipped (the Jetson template once killed the panel daemon); it is restored from a
+settings backup.
 
 **Requirements changed (exit 6).** A pip install cannot be reverted by the tool, so it stops before touching
 anything and prints the pin lines added and removed. By hand, on the panel: copy the venv
@@ -71,14 +87,18 @@ stop the unit, move the venv copy back, restart.
 
 ## Roll back by hand
 
-On the panel, for the backup suffix the deploy printed (`ls ~/.zoe-voice/*.bak-*`):
+First make sure no panel_care job is alive: for each `~/.zoe-voice/.panel-care.lock/job-*.pid`,
+`pgrep -s <that number>` must print nothing (`kill -KILL -- -<number>` if it does). Then, for the backup the
+deploy printed (`ls ~/.zoe-voice/.panel-care-backups/`):
 
-    cp -p ~/.zoe-voice/<file>.bak-<ts> ~/.zoe-voice/<file>     # each file the deploy changed, and BUILD.json
+    cp -p ~/.zoe-voice/.panel-care-backups/<ts>/<file> ~/.zoe-voice/<file>   # each file in that folder
+    rm -f ~/.zoe-voice/<name>                                                # each name listed in its ABSENT
     systemctl --user restart zoe-voice
-    tail -n 40 ~/.zoe-voice/voice.log                          # a "Listening on panel=" line, no traceback
+    tail -n 40 ~/.zoe-voice/voice.log                    # a "Listening on panel=" line, no traceback
+    rm -r ~/.zoe-voice/.panel-care.lock
 
-then `panel_care.py check` from the box. A file the deploy added has no backup: remove it. If
-`~/.zoe-voice/.panel-care.lock` was left by a crashed run, `rmdir` it after checking no run is live.
+then `panel_care.py check` from the box. Backups from the old script (`<file>.bak-<ts>` beside the files) are
+left alone and no longer pruned.
 
 ## Settings: back up, compare, restore
 
@@ -90,7 +110,7 @@ then `panel_care.py check` from the box. A file the deploy added has no backup: 
 drop-ins, the kiosk's `/opt/TouchKio/config.json` and `start-kiosk.sh`, `/etc/systemd/system/zoe-kiosk.service`,
 `~/.config/openbox/autostart` and `~/.config/autostart/*.desktop` (whichever exist) to
 `~/.zoe/panel-backups/<YYYYmmdd-HHMMSS>/` (directories 0700, files 0600, `manifest.json` with path, mode,
-md5 and size; no values). It refuses a destination inside the repository and prints no value. A file the
+md5 and size; no values). It refuses a destination inside ANY git work tree (a `.git` file starting `gitdir:` or a `.git` folder with `HEAD`, in it or above it) and prints no value. A file the
 panel user cannot read is listed; `--sudo` reads it with `sudo -n` (fails cleanly if a password is asked).
 
 `env-diff` reads the env files in a backup (default the newest) and prints NAMES only: set on the panel and
@@ -103,11 +123,13 @@ daemon reads a name the example does not list. For values (non-secret only) use
 `restore` checks each backup copy against its manifest md5, skips files already identical, and lists files
 the panel user cannot write (`/etc`, `/opt`) with what to copy by hand with sudo. Before writing it takes a
 fresh `-pre-restore` backup, and refuses (exit 3) if a file it would overwrite could not be saved. A changed
-env or unit file restarts `zoe-voice` and is verified as in deploy. From the first write on, every way out (a
-failed check, a dropped connection part-way through the files, a hung restart, Ctrl-C) puts the pre-restore
-copies back, removes files the restore created, reloads, restarts and verifies (exit 4), or exits 5 naming the
-pre-restore copy. Kiosk files apply at the next
-kiosk start; nothing restarts the kiosk.
+env or unit file restarts `zoe-voice` and is verified as in deploy. Each file is staged beside its target
+(`<path>.panel-care.new`, md5-checked, with its mode), then ONE remote job renames them all in (atomic per
+file, not as a set). From the first staged write on, every way out (a failed check, a dropped connection
+part-way through the files, a failed `daemon-reload`, a hung restart, Ctrl-C) first stops and confirms the
+rename job gone, then puts the pre-restore copies back the same way, removes files the restore created,
+reloads, restarts and verifies (exit 4), or exits 5 naming the pre-restore copy (lock kept if a job could not
+be confirmed stopped). Kiosk files apply at the next kiosk start; nothing restarts the kiosk.
 
 ## Read panel health
 
