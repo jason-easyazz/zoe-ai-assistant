@@ -49,7 +49,7 @@ def run_night(tmp_path, *, pending=False, job_s=300.0, **kw):
     seen: dict = {}
     orig = host.run_watched
 
-    def spy(argv, timeout, env, tick, log_path, interval=5.0):
+    def spy(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if argv[0] != "curl" and STAGE in " ".join(argv):
             seen.setdefault(" ".join(a for a in argv[2:] if a.startswith("--") and a != "--budget-s"), {"llm_up": host.llm_up, "cmds_before": len(host.cmds), "t": host.t})
         return orig(argv, timeout, env, tick, log_path, interval)
@@ -146,7 +146,7 @@ def test_a_stage_that_is_killed_or_raises_still_restores_in_order(tmp_path):
     w, host, _, _ = run_night(tmp_path)
     orig = host.run_watched
 
-    def boom(argv, timeout, env, tick, log_path, interval=5.0):
+    def boom(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if STAGE in " ".join(argv):
             raise nw.Aborted("signal 15")
         return orig(argv, timeout, env, tick, log_path, interval)

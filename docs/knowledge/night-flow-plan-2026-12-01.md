@@ -23,7 +23,7 @@ Owner: "create a unified night window with a flow from one thing to the next wit
 | 6 | router_train | learn | GPU (12B unloaded, compacted) | 49 min needed (55) | yes: skipped under 49 min left | `router_selftrain.py --night-train` |
 | 7 | restore | wake | - | 12 min reserve | no | the window's one restore, brain first (end-by 03:55) |
 | 8 | router_finish | post (awake) | the brain | 10 min (25) | yes, priority 4 | `router_selftrain.py --finish-pending` (only with a candidate pending) |
-| 9 | voice_regression | post | brain + zoe-data + quiet box | 15 min (30) | yes, priority 2 | `zoe-voice-regression.service` (its quiet-box drop-in stays) |
+| 9 | voice_regression | post | brain + zoe-data + quiet box | 15 min (90: `VOICE_REGRESSION_CAP_S` = the unit's `TimeoutStartSec` with the quiet-box drop-in: 45 min wait + 5 min Postgres + 30 min replay + slack) | yes, priority 2 | `zoe-voice-regression.service` (its quiet-box drop-in stays) |
 | 10 | serena_restart | post | nothing | 1 min (10) | yes, priority 3 | `zoe-serena-pregate-restart.service` - **always after the probe** (the ~85 min .gitignore walk skews STT timing) |
 | 11 | offbox_backup | post | nothing + network | 15 min (60) | yes, **priority 1 - kept longest** | `zoe-offbox-backup.service` |
 | 12 | backup_verify | post | nothing + network, RAM floor | 15 min (45) | yes, priority 5 - dropped first | `zoe-backup-verify.service` (self-gates to ~weekly) |
@@ -120,7 +120,7 @@ Worktree caveats found in the code:
 | Nobody mid-conversation | `curl -sf -m 3 http://127.0.0.1:8000/health` | `last_voice_turn_age_s` of 600 or more (`QUIET_MINUTES = 10`) or absent |
 | Memory | `awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo` | informational only: the code measures after the stops. `NightCfg.min_avail_mb` is 1200 (`NIGHT_MIN_AVAIL_MB`, the night window's floor, with a hard abort under `FLOOR_HARD_FRACTION` of it); the trainer refuses below `MIN_TRAIN_MEM_MB = 2048` MemAvailable with brain and speech stopped (and `MIN_FREE_DISK_MB = 4096` free disk) and restores |
 | Everything healthy | `for u in 11434 10201 11436 8000; do curl -sf -m 3 http://127.0.0.1:$u/health >/dev/null; echo $u rc=$?; done` | four `rc=0` (`HEALTH` in `night_window.py`: brain 11434, speech 10201, router 11436, zoe-data 8000; the trainer's guard refuses when the brain is not healthy) |
-| Passwordless sudo for compaction | `sudo -n true; echo $?` | `0`; without it the restore only logs the compaction command to run |
+| Compaction privilege (GPU run) | `sudo -n -l /usr/local/libexec/zoe-priv/zoe-mem-compact 3; echo $?` once the owner has installed the helper, else `sudo -n true; echo $?` | `0` (`gpu_train_window.can_compact` asks `zoe_priv.can_run`, so it stays true after the broad grant is removed); without it the GPU run is refused before anything stops |
 
 ### Worst-case voice downtime
 
@@ -153,3 +153,12 @@ Step 3: exit 0 (or the documented degraded 3) from `night_window.sh --rehearse-r
 ## What this change did not do
 
 The self-improver, the struggle retrain's split, the weekly consolidation and music discovery are not stages (table above). The household's dream window (`dream_window`) still does not choose the start; the timer is fixed at 02:00. Nothing in the runbook or the rehearsal was run.
+
+## Review-triage changes that moved numbers (2026-12-03)
+
+- `router_finish` gets `ROUTER_FINISH_GRACE_S` = 150 s between SIGTERM and SIGKILL (the rollback waits up to 120 s for the sidecar, plus 30 s); every other job keeps 15 s. After a timed-out, killed or failed finish the flow always runs `router_selftrain.py --recover`; the unit also runs it as a third `ExecStopPost`.
+- `voice_regression` cap: 5400 s (was 1800 s): see the table row 9.
+- A sleep refused before anything was stopped still runs `offbox_backup` and `backup_verify` (`INDEPENDENT_AFTER_STAGES`); `serena_restart`, `router_finish` and `voice_regression` do not.
+- The deploy workflow's "Wait for a quiet household" step passes `ZOE_DEPLOY_NIGHT_WAIT_MAX_MIN=250` (the script's own default stays 90) and its step timeout is 360 minutes.
+- A manual GPU run that falls back to CPU is refused unless the ten-hour CPU round fits before the clock's voice-back time; the night flow never falls back.
+- `run_eval` removes its output file first and fails on a non-zero exit, so a re-measured incumbent can never be a stale file.

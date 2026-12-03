@@ -262,3 +262,16 @@ def test_the_household_wait_step_timeout_outlasts_the_sum_of_its_scripts_waits()
     defaults = [int(m) for m in re.findall(r'num \d+ "\$\{ZOE_DEPLOY_(?:QUIET_MAX_WAIT_MIN|NIGHT_WAIT_MAX_MIN|PROBE_WAIT_MAX_MIN):-(\d+)\}"', text)]
     assert len(defaults) == 3
     assert step["timeout-minutes"] >= sum(defaults) + 10
+
+
+# --- the household wait outlasts the WHOLE night flow (2026-12-03 review, #2778) -----------------------------------
+# Control run while writing: the env line removed (the script's 90-minute default applies) -> this test fails; restored.
+
+def test_the_household_wait_step_passes_the_whole_flow_as_its_night_bound_and_leaves_the_script_default_alone():
+    step = next(s for s in _steps() if s.get("name", "").startswith("Wait for a quiet household"))
+    night = int(step["env"]["ZOE_DEPLOY_NIGHT_WAIT_MAX_MIN"])
+    assert night >= 250, "the flow runs 02:00 to 05:50"
+    text = (REPO / "scripts" / "maintenance" / "wait_household_quiet.sh").read_text()
+    assert 'num 90 "${ZOE_DEPLOY_NIGHT_WAIT_MAX_MIN:-90}"' in text, "the script's own default stays 90: a doc helper once changed it and was reverted"
+    others = [int(m) for m in re.findall(r'num \d+ "\$\{ZOE_DEPLOY_(?:QUIET_MAX_WAIT_MIN|PROBE_WAIT_MAX_MIN):-(\d+)\}"', text)]
+    assert step["timeout-minutes"] >= night + sum(others), "the runner must not kill the step before the script's own fail-loud path"

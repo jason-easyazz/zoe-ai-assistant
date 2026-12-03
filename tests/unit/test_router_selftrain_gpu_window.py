@@ -879,3 +879,133 @@ def test_the_struggle_retrain_timer_sits_after_the_night_flow():
 def test_train_lora_has_the_two_new_switches():
     src = (REPO / "labs" / "functiongemma-finetune" / "train_lora.py").read_text()
     assert '"--require-gpu"' in src and '"--max-steps"' in src and "max_steps=args.max_steps" in src
+
+
+# ── 2026-12-03 review triage (PR #2778 threads) ──────────────────────────────────────────────────────────────────────
+# Controls (run when the lane opens, each restored after): run_eval without the unlink / returncode check; the CPU fallback without the refusal; can_compact back to `sudo -n true`
+# and compact_argv back to `sudo -n sh -c`.
+
+def _summary(out: Path, overall=90.0):
+    out.write_text(json.dumps({"summary": {"accuracy_overall_pct": overall, "chat_false_positive_pct": 0.0, "latency_ms_p50": 400.0, "n": 81}}))
+
+
+def test_run_eval_never_accepts_a_stale_result_file_from_an_earlier_attempt(tmp_path, monkeypatch):
+    out = tmp_path / "S1-incumbent.json"
+    _summary(out, 99.0)                                           # the previous attempt's scores
+    monkeypatch.setattr(rs, "CAMPAIGN", tmp_path)
+    monkeypatch.setattr(rs.subprocess, "run", lambda cmd, **k: SimpleNamespace(returncode=2, stdout="", stderr="memory floor"))     # this attempt aborted
+    with pytest.raises(SystemExit, match="produced no results"):
+        rs.run_eval(tmp_path / "m.gguf", 11999, out, launch=False, label="incumbent")
+    assert not out.exists(), "the stale file is gone, not left to be read by anything else"
+
+
+def test_run_eval_fails_on_a_nonzero_exit_even_when_a_file_was_written(tmp_path, monkeypatch):
+    out = tmp_path / "x.json"
+    monkeypatch.setattr(rs, "CAMPAIGN", tmp_path)
+    monkeypatch.setattr(rs.subprocess, "run", lambda cmd, **k: (_summary(out), SimpleNamespace(returncode=1, stdout="", stderr=""))[1])
+    with pytest.raises(SystemExit, match="exit 1"):
+        rs.run_eval(tmp_path / "m.gguf", 11999, out, launch=False, label="candidate")
+
+
+def test_run_eval_reads_the_fresh_file_of_a_clean_run(tmp_path, monkeypatch):
+    out = tmp_path / "x.json"
+    _summary(out, 50.0)                                           # stale
+    monkeypatch.setattr(rs, "CAMPAIGN", tmp_path)
+    monkeypatch.setattr(rs.subprocess, "run", lambda cmd, **k: (_summary(out, 91.5), SimpleNamespace(returncode=0, stdout="", stderr=""))[1])
+    assert rs.run_eval(tmp_path / "m.gguf", 11999, out, launch=False, label="incumbent").overall_pct == 91.5
+
+
+class _NoWindow:
+    def __init__(self, *a, **k):
+        pass
+
+    def __enter__(self):
+        raise gw.WindowUnavailable("compaction failed")
+
+    def __exit__(self, *a):
+        return False
+
+
+def _fallback_env(monkeypatch, cpu_calls):
+    monkeypatch.setattr(rs.gw, "check_guards", lambda clock, **k: None)
+    monkeypatch.setattr(rs.gw, "HeldLocks", lambda: __import__("contextlib").nullcontext())
+    monkeypatch.setattr(rs.gw, "GpuWindow", _NoWindow)
+    monkeypatch.setattr(rs, "unit_active", lambda u: False)
+    monkeypatch.setattr(rs, "mem_available_mb", lambda: 10_000)
+    monkeypatch.setattr(rs, "trainer_command", lambda *a, **k: ["train"])
+    monkeypatch.setattr(rs, "run_trainer", lambda cmd, timeout_s=None: cpu_calls.append(timeout_s) or 1.0)
+
+
+def test_the_cpu_fallback_is_refused_when_it_cannot_finish_before_the_clock(tmp_path, monkeypatch):
+    """A GPU job planned for two hours falls back after the compaction failed: the ten-hour CPU round is refused (nothing stopped), not run without a deadline."""
+    calls: list = []
+    _fallback_env(monkeypatch, calls)
+    clock = gw.plan_clock(datetime.now(), end_by=None, planned_min=120, voice_margin_min=20)
+    with pytest.raises(SystemExit, match="CPU fallback is refused"):
+        rs.train(tmp_path / "m", "S", {}, device="gpu", clock=clock, allow_cpu_fallback=True)
+    assert calls == [], "no CPU round was started"
+
+
+def test_the_cpu_fallback_that_fits_carries_the_same_clock_as_a_hard_deadline(tmp_path, monkeypatch):
+    calls: list = []
+    _fallback_env(monkeypatch, calls)
+    now = datetime.now()
+    clock = gw.RunClock(start=now, end_by=now + timedelta(hours=14), voice_back_by=now + timedelta(hours=13))
+    journal: dict = {}
+    rs.train(tmp_path / "m", "S", journal, device="gpu", clock=clock, allow_cpu_fallback=True)
+    assert len(calls) == 1 and calls[0] is not None and calls[0] > 11 * 3600 and journal["train"]["device"] == "cpu"
+
+
+def test_the_night_flows_train_call_never_allows_a_cpu_fallback():
+    src = Path(rs.__file__).read_text()
+    night = src[src.index("def night_train"):src.index("def finish_pending")]
+    assert "allow_cpu_fallback" not in night and 'device="gpu"' in night, "the night flow trains on the GPU or skips the night"
+
+
+class _PrivHost:
+    """Records argv; `sudo -n true` FAILS (the restricted allowlist), the policy question about the helper succeeds."""
+    def __init__(self, helper_ok=True):
+        self.argvs, self.helper_ok = [], helper_ok
+
+    def run(self, cmd, timeout=120):
+        self.argvs.append(list(cmd))
+        if cmd[:3] == ["sudo", "-n", "true"]:
+            return 1, "a password is required"
+        if cmd[:3] == ["sudo", "-n", "-l"]:
+            return (0 if self.helper_ok else 1), ""
+        return 0, ""
+
+
+def test_compaction_goes_through_the_fixed_helper_and_the_probe_asks_about_the_helper(monkeypatch):
+    priv = gw._priv()
+    monkeypatch.setattr(priv, "installed", lambda name: True)
+    host = _PrivHost()
+    assert gw.can_compact(host.run) is True, "true on a host where only the helper is allowed"
+    helper = priv.helper_path("zoe-mem-compact")
+    assert host.argvs == [["sudo", "-n", "-l", helper, "3"]]
+    assert gw.compact_argv() == ["sudo", "-n", helper, "3"] and "sh" not in gw.compact_argv()
+    assert gw._priv().route_line("zoe-mem-compact", priv.HELPER) == "priv-route zoe-mem-compact=helper"
+
+
+def test_a_host_that_denies_the_helper_is_refused_and_the_legacy_route_keeps_the_old_probe(monkeypatch):
+    priv = gw._priv()
+    monkeypatch.setattr(priv, "installed", lambda name: True)
+    assert gw.can_compact(_PrivHost(helper_ok=False).run) is False
+    monkeypatch.setattr(priv, "installed", lambda name: False)
+    legacy = _PrivHost()
+    assert gw.can_compact(legacy.run) is False and legacy.argvs == [["sudo", "-n", "true"]]
+    assert gw.compact_argv()[:4] == ["sudo", "-n", "sh", "-c"], "legacy only until the owner installs the helper"
+
+
+def test_the_window_compacts_with_the_helper_argv(tmp_path, monkeypatch):
+    priv = gw._priv()
+    monkeypatch.setattr(priv, "installed", lambda name: True)
+    host = FakeHost()
+    seen = []
+    orig = host.run
+    host.run = lambda cmd, timeout=120: (seen.append(list(cmd)), orig(["sudo", "-n", "true"] if cmd[:3] == ["sudo", "-n", "-l"] else cmd, timeout))[1]
+    w = gw.GpuWindow(marker=tmp_path / "m.json", systemctl=host.systemctl, run=host.run, healthy=host.healthy, sleep=host.sleep, clock=host.clock, log=lambda m: None)
+    with w:
+        pass
+    assert ["sudo", "-n", priv.helper_path("zoe-mem-compact"), "3"] in seen
+    assert not any(c[:4] == ["sudo", "-n", "sh", "-c"] for c in seen)

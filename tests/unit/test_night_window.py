@@ -262,7 +262,7 @@ class FakeHost(nw.NightHost):
                 return a[a.index("--ctx-size") + 1]
         return 32768
 
-    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0):
+    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if argv[0] == "curl":                                       # the speed probe: a watched curl whose reply lands in the log file
             self.cmds.append((list(argv), False))
             self.watched_timeouts.append(timeout)
@@ -785,7 +785,7 @@ def _lane_probe(host, lane_path, seen):
     """Record, at every job start, whether a second process could take the test lane (False = the window holds it)."""
     real = host.run_watched
 
-    def run_watched(argv, timeout, env, tick, log_path, interval=5.0):
+    def run_watched(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         fd = os.open(lane_path, os.O_CREAT | os.O_RDWR, 0o666)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1382,7 +1382,7 @@ def _trial_cells(tmp_path, *, pretty):
     real = host.run_watched
     cells_argv: list = []
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--cells" in argv:
             cells_argv.append(list(argv))
             host.cmds.append((list(argv), True))
@@ -1459,7 +1459,7 @@ def _cells_host(tmp_path, *, kill=False, verdicts=None, argv=("--cells-only",), 
     calls: list = []
     verdicts = verdicts or {"K1": "PASS", "K2": "PASS", "K6": "FAIL", "K7": "ERROR"}
 
-    def rw(argv_, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv_, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--cells" in argv_:
             calls.append({"argv": list(argv_), "timeout": timeout})
             host.cmds.append((list(argv_), True))
@@ -1754,7 +1754,7 @@ def test_a_trial_phase_without_a_result_is_not_an_ok_outcome_and_the_12b_timeout
     w, host, cfg = make(tmp_path, argv=["--trial"], start=at(3, 5))
     real = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--out" in argv and argv[argv.index("--model-name") + 1] == "12B":
             host.cmds.append((list(argv), True))
             host.t += 720
@@ -2492,7 +2492,7 @@ def _zero_token_night(tmp_path, logs):
     w, host, cfg = make(tmp_path, cfg_kw={"night_mind_script": script, "omi_day_review_script": omi}, argv=["--jobs", "digest,dreaming,night_mind,omi_day_review"])
     real = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         res = real(argv, timeout, env, tick, log_path, interval)
         name = os.path.basename(argv[1]) if len(argv) > 1 else ""
         if name in logs:
@@ -2615,7 +2615,7 @@ def test_a_covered_silent_no_op_is_still_reported_as_degraded(tmp_path):
     w, host, cfg = make(tmp_path, argv=["--jobs", "dreaming"])
     real = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         res = real(argv, timeout, env, tick, log_path, interval)
         if "11500" in (env or {}).get("GEMMA_SERVER_URL", "") and os.path.basename(argv[1]) == "zoe-nightly-dreaming.py":
             log_path.write_text("all done\n")

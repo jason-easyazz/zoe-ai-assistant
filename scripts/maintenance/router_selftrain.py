@@ -480,13 +480,13 @@ def gpu_usable(python: str | None = None) -> tuple:
     ok, why = cuda_visible(python)
     if not ok:
         return ok, why
-    if not gw.have_passwordless_sudo():
-        return False, "passwordless sudo is not available, so memory cannot be compacted (the GPU run needs it)"
+    if not gw.can_compact():
+        return False, "the compaction privilege (zoe-mem-compact, or passwordless sudo before the helper is installed) is not available, so memory cannot be compacted (the GPU run needs it)"
     try:
         gw.compact_script()
     except Exception as exc:  # noqa: BLE001 - an unimportable compaction helper must read as "GPU unavailable", never crash a night
         return False, f"the shared compaction command could not be loaded ({type(exc).__name__})"
-    return True, "CUDA visible, passwordless sudo available"
+    return True, "CUDA visible, compaction privilege available"
 
 
 def choose_device(requested: str, *, probe=None) -> tuple:
@@ -794,11 +794,14 @@ def run_eval(gguf: Path, port: int, out: Path, launch: bool,
     if launch:
         cmd.append("--launch-sidecar")
     log(f"EVAL[{label}]: {gguf.name} on :{port}")
+    # A result file from an EARLIER attempt (a candidate that stays pending is re-measured under the same `<stamp>-incumbent.json`) must never stand in for this
+    # run: remove it first, then require a clean exit AND a file this run wrote. An evaluation that aborted (e.g. exit 2 at its memory floor) is an ABORT, not a score.
+    out.unlink(missing_ok=True)
     proc = subprocess.run(cmd, cwd=str(REPO), env=env,
                           capture_output=True, text=True)
-    if not out.exists():
+    if proc.returncode != 0 or not out.exists():
         raise SystemExit(
-            f"ABORT: eval [{label}] produced no results.\n"
+            f"ABORT: eval [{label}] produced no results (exit {proc.returncode}).\n"
             f"stdout:\n{proc.stdout[-3000:]}\nstderr:\n{proc.stderr[-3000:]}")
     summary = json.loads(out.read_text())["summary"]
     score = EvalScore.from_summary(summary, source=label)
@@ -949,6 +952,23 @@ def run_trainer(cmd: list, timeout_s: float | None = None) -> float:
     return mins
 
 
+def cpu_fallback_refusal(clock: "gw.RunClock | None", now: datetime | None = None) -> str:
+    """Why a CPU round must NOT start now, or ''. With a clock (a GPU run's deadline): it must finish, brain restored, before the clock's voice-back time. Without one, unattended
+    (no terminal): it must not run into the night band (the same check main() makes for a plain CPU run). A run by hand with a terminal and no clock is the operator's call."""
+    now = now or datetime.now()
+    need = timedelta(hours=CPU_UNATTENDED_HOURS)
+    if clock is not None:
+        if now + need > clock.voice_back_by:
+            return (f"a CPU round needs ~{CPU_UNATTENDED_HOURS} h and voice must be back by {clock.voice_back_by:%H:%M} "
+                    f"({(clock.voice_back_by - now).total_seconds() / 3600:.1f} h left)")
+        return ""
+    if not sys.stdout.isatty():
+        clash = gw.band_conflict(now, now + need)
+        if clash:
+            return f"unattended, {clash}"
+    return ""
+
+
 def train(merged: Path, stamp: str, journal: dict, *, device: str = "cpu",
           clock: "gw.RunClock | None" = None, max_steps: int | None = None,
           run_name: str | None = None, allow_cpu_fallback: bool = False) -> Path:
@@ -977,8 +997,13 @@ def train(merged: Path, stamp: str, journal: dict, *, device: str = "cpu",
             # raised by __enter__ AFTER it restored everything it had stopped
             if not allow_cpu_fallback:
                 raise SystemExit(f"ABORT: could not open the GPU window ({exc}); everything was restored")
+            # The CPU round (CPU_UNATTENDED_HOURS) is checked AGAIN here against the SAME clock: the check in main() was made for a GPU job's two hours, not for ten of CPU.
+            # A fallback that cannot finish before end-by (or, unattended, that runs into the night band) is refused: skipping a night's training beats a long CPU run.
+            why = cpu_fallback_refusal(clock)
+            if why:
+                raise SystemExit(f"ABORT: could not open the GPU window ({exc}); everything was restored; the CPU fallback is refused: {why}")
             log(f"GPU window could not open ({exc}); everything restored — falling back to CPU")
-            return train(merged, stamp, journal, device="cpu", max_steps=max_steps, run_name=run_name)
+            return train(merged, stamp, journal, device="cpu", clock=clock, max_steps=max_steps, run_name=run_name)
     else:
         brain_was_up = unit_active(BRAIN_UNIT)
         stopped_brain = False
@@ -994,7 +1019,8 @@ def train(merged: Path, stamp: str, journal: dict, *, device: str = "cpu",
                 raise SystemExit(
                     f"ABORT: MemAvailable {avail} MB < {MIN_TRAIN_MEM_MB} MB even "
                     "after freeing the brain — not starting a doomed training run")
-            mins = run_trainer(trainer_command("cpu", merged, run_dir, max_steps))
+            mins = run_trainer(trainer_command("cpu", merged, run_dir, max_steps),
+                               clock.train_budget_s(datetime.now()) if clock is not None else None)       # a clock = a hard deadline (killed, brain restored by the finally below)
             journal["train"] = {"device": "cpu", "run_dir": str(run_dir), "minutes": round(mins, 1),
                                 "stopped_brain": stopped_brain}
         finally:

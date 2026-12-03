@@ -547,7 +547,11 @@ jobs:
       # Docs-only deploys skip it; the night-window rules (night_busy.sh deploy) are the one
       # thing it never fails open on. Separate step so the restart step below stays untouched.
       - name: Wait for a quiet household (do not restart mid-conversation)
-        timeout-minutes: 210
+        # the night flow now runs 02:00 to 05:50, and night_busy.sh deploy stays busy through all of it: the night wait must cover the whole flow (250 min, the same bound as the
+        # first gate), not the script's 90 min default (which is left alone). Step timeout = 250 + 60 (quiet) + 45 (probe locks) + 5 slack.
+        timeout-minutes: 360
+        env:
+          ZOE_DEPLOY_NIGHT_WAIT_MAX_MIN: "250"
         run: |
           cd "${ZOE_CHECKOUT:-/home/zoe/assistant}"
           bash scripts/maintenance/wait_household_quiet.sh

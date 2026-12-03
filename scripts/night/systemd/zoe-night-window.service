@@ -43,6 +43,8 @@ ExecStart=%h/assistant/scripts/night/night_window.sh --pre-jobs omi_repass --pos
 # Restore on EVERY way out first (success, failure, timeout, kill), then ONE journal line about the night (`journalctl --user -t zoe-night-window`; priority err when the unit failed).
 ExecStopPost=%h/assistant/scripts/night/night_window.sh --restore-only
 ExecStopPost=-/bin/sh -c 'p=info; [ "$$SERVICE_RESULT" = success ] || p=err; %h/assistant/scripts/night/night_window.sh --summary | /usr/bin/systemd-cat -t zoe-night-window -p $$p'
+# Behind the restore: heal a router stage that was hard-killed mid-swap or mid-GPU-window (the deploy marker / GPU marker on disk; a no-op when nothing was in flight). The flow runs the same recovery itself after a timed-out stage; this is the net for a unit kill.
+ExecStopPost=-/usr/bin/python3 %h/assistant/scripts/maintenance/router_selftrain.py --recover
 # The voice stack's memory rule (scripts/setup/systemd/llama-server.service: MemorySwapMax=0, "a swapped brain is a broken brain"): nothing here may ever be swapped. The 12B itself is a transient unit the script starts
 # with MemorySwapMax=0 and LimitMEMLOCK=infinity; this covers the job processes (the digest, dreaming and night-mind runners). No MemoryMax: a hard ceiling plus no swap would
 # turn a RAM spike into a kill of a job that the script's own 1,200 MiB MemAvailable floor handles more gracefully.

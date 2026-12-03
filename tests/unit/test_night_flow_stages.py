@@ -167,7 +167,7 @@ def test_a_post_stage_that_raises_is_isolated(tmp_path):
     w, host, _ = run_flow(tmp_path)
     orig = host.run_watched
 
-    def boom(argv, timeout, env, tick, log_path, interval=5.0):
+    def boom(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "zoe-voice-regression.service" in argv:
             raise nw.Aborted("signal 15")
         return orig(argv, timeout, env, tick, log_path, interval)
@@ -290,7 +290,7 @@ def test_router_finish_that_is_killed_runs_recover_and_the_next_stage_still_runs
     w, host, _ = run_flow(tmp_path)
     orig = host.run_watched
 
-    def boom(argv, timeout, env, tick, log_path, interval=5.0):
+    def boom(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--finish-pending" in argv:
             raise nw.Aborted("signal 15")
         return orig(argv, timeout, env, tick, log_path, interval)
@@ -335,3 +335,80 @@ def test_the_router_recovery_timeout_is_bounded_by_the_flow_end_with_a_floor(tmp
     host.run = lambda argv, timeout=60.0, mutating=True, env=None: (seen.append((list(argv), timeout)), orig(argv, timeout, mutating, env))[1]
     w.recover_router(next(j for j in nw.build_after_jobs(cfg) if j.name == "router_finish"), {"status": "timeout"})
     assert [t for a, t in seen if a[-1] == "--recover"] == [expected], seen
+
+
+# ── 2026-12-03 review triage (PR #2778 threads) ──────────────────────────────────────────────────────────────────────
+# Controls (run when the lane opens, each restored after): grace_s left at the default for router_finish; voice_regression cap back to 1800; the independent-stage branch removed
+# from after_restore; the unit's third ExecStopPost deleted.
+
+def test_router_finish_gets_a_sigterm_grace_that_covers_the_rollback_and_the_runner_passes_it(tmp_path):
+    w, host, cfg = run_flow(tmp_path)
+    jobs = {j.name: j for j in nw.build_after_jobs(w.cfg)}
+    assert nw.ROUTER_FINISH_GRACE_S >= 120.0 + 30.0, "the rollback waits up to 120 s for the sidecar (router_selftrain.deploy) plus the unit stop/start"
+    assert jobs["router_finish"].grace_s == nw.ROUTER_FINISH_GRACE_S
+    assert all(j.grace_s == nw.KILL_GRACE_S for n, j in jobs.items() if n != "router_finish")
+    seen = {}
+    orig = host.run_watched
+
+    def spy(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
+        if "--finish-pending" in argv:
+            seen["grace"] = grace_s
+        return orig(argv, timeout, env, tick, log_path, interval)
+    host.run_watched = spy
+    w.run()
+    assert seen.get("grace") == nw.ROUTER_FINISH_GRACE_S
+
+
+@pytest.mark.parametrize("grace,graceful", [(8.0, True), (0.3, False)])
+def test_a_killed_job_gets_the_grace_to_unwind_before_sigkill(grace, graceful):
+    import subprocess
+    proc = subprocess.Popen(["bash", "-c", 'trap "sleep 2; exit 0" TERM; sleep 30 & wait'], start_new_session=True)
+    import time as _t
+    _t.sleep(0.5)                                                       # the trap is installed
+    nw.NightHost._kill(proc, grace)
+    assert (proc.returncode == 0) is graceful, proc.returncode          # 0 = its own handler finished; -9 = SIGKILLed mid-unwind
+
+
+def test_the_unit_runs_the_router_recovery_on_every_way_out_after_the_restore():
+    body = (REPO / "scripts" / "night" / "systemd" / "zoe-night-window.service").read_text()
+    stops = [ln for ln in body.splitlines() if ln.startswith("ExecStopPost=")]
+    assert stops[0].endswith("night_window.sh --restore-only")
+    assert any(ln.startswith("ExecStopPost=-") and ln.endswith("router_selftrain.py --recover") for ln in stops[1:]), "the safety net behind a hard-killed router stage"
+
+
+def test_the_voice_regression_cap_covers_the_documented_quiet_wait_plus_the_replay():
+    conf = (REPO / "scripts" / "setup" / "systemd" / "zoe-voice-regression.service.d" / "20-wait-quiet-box.conf").read_text()
+    unit_timeout = float(re.search(r"^TimeoutStartSec=(\d+)", conf, re.M).group(1))
+    max_wait = float(re.search(r"--max-wait-s (\d+)", conf).group(1))
+    cap = nw.flow_stage("voice_regression").cap_s
+    assert cap >= unit_timeout, "the flow must not stop the unit before the unit's own timeout"
+    assert cap >= max_wait + 300.0 + 1800.0, "wait + the 300 s postgres wait + a 30 min replay"
+    assert nw.VOICE_REGRESSION_CAP_S == cap
+
+
+def test_a_sleep_refused_before_any_stop_still_runs_the_independent_backup_stages(tmp_path):
+    w, host, cfg = run_flow(tmp_path)
+
+    def refuse():
+        raise nw.Refused("household activity through the retry slots")
+    w.preflight = refuse
+    w.fallback_clearance = lambda: "the panel is busy"
+    assert w.run() == nw.EXIT_REFUSED
+    ran = [c.split()[-1] for c in after_runs(host)]
+    assert ran == ["zoe-offbox-backup.service", "zoe-backup-verify.service"], ran
+    assert not any(c.startswith("systemctl --user stop ") for c in host.joined()), "nothing was stopped, nothing is restarted"
+    names = {j["name"] for j in w.jobs if j["backend"] == "after"}
+    assert names == set(nw.INDEPENDENT_AFTER_STAGES) == {"offbox_backup", "backup_verify"}
+
+
+def test_the_independent_set_is_exactly_the_stages_that_need_no_sleep_brain_or_quiet():
+    assert set(nw.INDEPENDENT_AFTER_STAGES) == {"offbox_backup", "backup_verify"}
+    for s in nw.FLOW_STAGES:
+        if s.name in nw.INDEPENDENT_AFTER_STAGES:
+            assert set(s.needs) <= {"nothing", "network"}
+
+
+def test_a_failed_restore_keeps_the_rule_that_no_awake_stage_runs_even_the_independent_ones(tmp_path):
+    w, host, cfg = run_flow(tmp_path, unhealthy=(nw.BRAIN,))
+    w.run()
+    assert not after_runs(host), "a failed restore keeps the existing rule: no awake stage"

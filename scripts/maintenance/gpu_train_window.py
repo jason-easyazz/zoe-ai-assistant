@@ -169,9 +169,26 @@ def compact_script() -> str:
     return COMPACT_DROP
 
 
-def have_passwordless_sudo(run: Callable = _run) -> bool:
-    rc, _ = run(["sudo", "-n", "true"], 10)
-    return rc == 0
+def _priv():
+    """scripts/lib/zoe_priv.py through the sibling-import convention (scripts/AGENTS.md ``lib/``): the ONE routing of privileged calls (P0-1)."""
+    lib = str(REPO / "scripts" / "lib")
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    import zoe_priv  # noqa: PLC0415 - stdlib-only, imported lazily like compact_script's helper
+    return zoe_priv
+
+
+def can_compact(run: Callable = _run) -> bool:
+    """May this user run the compaction? Asks sudo's policy about the FIXED helper ``zoe-mem-compact 3`` when the owner has installed it (so it stays true after the broad grant is
+    removed), else the legacy ``sudo -n true``. Read-only: runs nothing."""
+    return _priv().can_run(lambda argv: run(argv, 10)[0], "zoe-mem-compact", ("3",))
+
+
+def compact_argv(override: Optional[str] = None) -> list:
+    """The compaction command: ``sudo -n <zoe-mem-compact> 3`` (drop caches + compact) when the helper is installed, else the legacy shell line. ``override`` is a test stand-in."""
+    if override:
+        return ["sudo", "-n", "sh", "-c", override]
+    return _priv().route("zoe-mem-compact", ("3",), ["sudo", "-n", "sh", "-c", compact_script()])[1]
 
 
 @dataclass
@@ -303,15 +320,14 @@ class GpuWindow:
             self.sleep(interval)
 
     def compact(self, where: str) -> bool:
-        cmd = self._compact_cmd or compact_script()
-        rc, out = self.run(["sudo", "-n", "sh", "-c", cmd], 120)
+        rc, out = self.run(compact_argv(self._compact_cmd), 120)
         self.log(f"compact ({where}): {'ok' if rc == 0 else f'FAILED rc={rc}: ' + out.strip()[:200]}")
         return rc == 0
 
     # -- open ----------------------------------------------------------------------------------------------
     def __enter__(self) -> "GpuWindow":
-        if not have_passwordless_sudo(self.run):
-            raise WindowUnavailable("passwordless sudo is not available, so memory cannot be compacted")
+        if not can_compact(self.run):
+            raise WindowUnavailable("the memory-compaction privilege (zoe-mem-compact, or passwordless sudo before the helper is installed) is not available, so memory cannot be compacted")
         self.kokoro_was_active = self._active(KOKORO_UNIT)
         self.held = [t for t in self.hold_timers if self._active(t)]
         self.marker.parent.mkdir(parents=True, exist_ok=True)
