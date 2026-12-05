@@ -607,6 +607,15 @@ def _feature_owner(units: list[dict[str, Any]], targets: list[dict[str, Any]], q
     return hits[0] if len(hits) == 1 else None
 
 
+def _is_only_a_room(said: str, rooms: dict[str, str]) -> bool:
+    """Are the words a room and NOTHING else ("the kitchen", a saved room's name)? "The kitchen freezer" is not: a room word plus
+    another noun names an appliance, never the room's climate unit."""
+    said = (said or "").strip().lower()
+    if not said:
+        return False
+    return (_room_of(said) or "").lower() == said or said in {r.lower() for r in rooms.values() if r}
+
+
 async def _owner_in_named_room(unit: dict[str, Any], query: str) -> bool:
     """May the feature-switch redirect pick ``unit``? Yes when no room is named; when one is, the unit's SAVED room (the room
     table, one read) must not be a different room ("the bedroom air conditioner" saved in the study: ask, never act). A room table
@@ -961,7 +970,7 @@ def _climate_targets(units: list[dict[str, Any]], query: str, action: str, room_
     if found[0] and said_room:
         kept = [d for d in found[0] if not _unit_room(d, rooms) or _unit_room(d, rooms).lower() == said_room.lower()]
         found = (kept, found[1] and len(kept) > 1)
-    names_a_room = bool(words) and bool(_room_of(said) or said in {r.lower() for r in rooms.values()})
+    names_a_room = _is_only_a_room(said, rooms)        # "the kitchen" yes; "the kitchen freezer" no (another appliance)
     if words and not found[0] and names_a_room:
         # only a ROOM that matched no unit falls back (the one unplaced unit, or a question over all): words that name no
         # room and no unit ("the soup", "the freezer") are not a climate target at all
@@ -1066,8 +1075,7 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
         if words and not any(all(w in set(_climate_tokens(_unit_room(d, rooms))) for w in words) for d in targets):
             lead = f"I can't find one in the {' '.join(words)}. "
         return _result(lead + _which_room(targets, rooms), card("Which one?"), action)
-    if not targets and words and getattr(intent, "device_unverified", False) and not (
-            _room_of(" ".join(words)) or " ".join(words) in {r.lower() for r in rooms.values()}):
+    if not targets and words and getattr(intent, "device_unverified", False) and not _is_only_a_room(" ".join(words), rooms):
         return _not_a_device_command()           # "set the freezer to 18", "make the soup warmer": not Zoe's climate, the brain's
     if not targets or ambiguous:
         return _result(_not_in_that_room(units, words, rooms), card("Pick a device."), action)

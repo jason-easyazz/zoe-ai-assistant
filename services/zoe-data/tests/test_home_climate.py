@@ -476,8 +476,8 @@ def test_a_partial_name_with_another_rooms_word_never_reaches_that_unit(monkeypa
     """Review 5 December (5): "set the living room left air con to 22" selected "Dining Room Air Con" (the shared word "room").
     A matched unit known to be in a DIFFERENT room than the one named is dropped; nothing in the living room, so it asks."""
     b = _Bridge(monkeypatch, [_unit("climate.demo_dining", "Dining Room Air Con")])
-    out = _ask(_set("set_temperature", "living room left air con", degrees=22.0, device_unverified=True))
-    assert b.sent == [] and out["handled"] is True
+    _ask(_set("set_temperature", "living room left air con", degrees=22.0, device_unverified=True))
+    assert b.sent == []          # never the dining-room unit (asked or handed on, nothing is sent)
 
 
 def test_the_longest_saved_room_name_wins(monkeypatch):
@@ -573,3 +573,13 @@ def test_the_redirect_costs_exactly_one_climate_read(monkeypatch):
     monkeypatch.setattr(smart_home_service, "list_devices", listing)
     _ask(classify_skybridge_intent("turn on the air con", None))
     assert b.sent and b.sent[-1][1]["entity_id"] == "climate.ac_uty_demo" and reads == [1], reads
+
+
+def test_a_room_word_plus_another_noun_is_not_the_rooms_unit(monkeypatch):
+    """Review 5 December (9): with one unplaced unit, "set the kitchen freezer to 18" changed it ("kitchen" is a room word). The
+    fallback to the only unit takes words that are ONLY a room; anything more is handed on, nothing sent."""
+    b = _Bridge(monkeypatch, [_unit("climate.demo_unit", "Unit A")])
+    out = _ask(_set("set_temperature", "kitchen freezer", degrees=18.0, device_unverified=True))
+    assert b.sent == [] and out["handled"] is False
+    _ask(_set("set_temperature", "kitchen", degrees=22.0, device_unverified=True))
+    assert b.sent and b.sent[-1][1]["entity_id"] == "climate.demo_unit"
