@@ -56,10 +56,13 @@ How a spoken turn flows through Zoe, and how we measure it without regressing. T
 3. **TTS — Kokoro on CUDA** (PyTorch, RTF ~0.08, live-verified `device":"cuda"` on
    `:10201/health`), out-of-process sidecar on `127.0.0.1:10201`. **Kokoro is the ONLY voice**
    (owner decision 2026-10-21; `ZOE_TTS_MODE` default `kokoro`): no fallback voice and **no
-   off-box TTS** — Edge TTS would send reply text to Microsoft. If Kokoro fails, `/synthesize`
+   off-box TTS**: the Microsoft Edge TTS cloud voice was retired 2026-11-16 (owner: "retire
+   it"), and `test_canonical_invariants.py` pins its absence. If Kokoro fails, `/synthesize`
    returns 503 and `/stream` an error line per chunk (the turn is silent, never a different
-   voice). The legacy waterfall (Kokoro → local sidecar → Edge TTS → espeak-ng) still exists
-   only for an explicitly set non-default mode (`hybrid`/`local`/`cloud`/`edge`/`offline`).
+   voice). A LOCAL legacy waterfall (Kokoro → local sidecar → espeak-ng) still exists only for
+   an explicitly set non-default mode (`hybrid`/`local`/`offline`); the retired `cloud`/`edge`
+   values, and any unknown value, read as `kokoro`. The PANEL's own espeak-ng is separate:
+   the Pi daemon speaks a short fixed line with it when zoe-data cannot be reached.
    PyTorch/CUDA is the sidecar's sole backend; it falls back to CPU on its own only if CUDA
    cannot load, reporting `degraded=true` on `/health`. zoe-data holds no in-process TTS model.
    An ONNX Runtime CUDA backend was built and measured NOT a win (2026-09-27; code kept on
@@ -577,7 +580,7 @@ generalized lesson is a **result artifact + a checker**, mirroring the router se
 
 The replay is warm, so it cannot see a first reply that re-prefills its whole prompt (6 s vs ~1.2 s; shipped three
 times when the wake warm stopped matching the real first turn). After the replay the probe runs
-`scripts/perf/measure_cold_first_turn.py` in the service interpreter: evict the single slot with an unrelated request,
+`scripts/perf/measure_cold_first_turn.py` in the service interpreter: first load, untimed, the modules the turn can reach that the long-running live service provably holds already (`preimport`: reach is read from the turn modules' imports at any depth, held is the top-level import closure of `main`; a module a turn imports for the first time itself is a real first-turn cost and stays inside the timer. Without this the fresh child paid, inside its one timed turn, imports no household turn pays, and a new top-level import of the web framework in such a module moved the cold figure by about 250 ms), then evict the single slot with an unrelated request,
 wait a fixed 47 s (`--cold-wait-s`; deliberately NOT `quiet_s()+2` - the child never takes the guard, so the wait only simulates a conversational pause, and tracking the 180 s quiet window would make every gate run 3 minutes longer), call `zoe_flue_client.warm_kv_prefix(likely)` (the panel's wake
 prewarm; `likely` is read from the persisted speaker memo as a restarted process would - in-process memos emptied, only
 `warm_speaker`'s file left - never passed in from `--user`, so a memo that does not survive a restart errors the stage), then send ONE replay-isolated, `probe`-class first turn. The run **fails** when `cache_n/(cache_n+prompt_n)`
@@ -1713,6 +1716,22 @@ per chunk (a vDSO call, tens of ns) is the whole per-chunk cost, against chunks 
   - `muted_ms` is the digital-silence ms of the recording behind the turn (the figure `Recorded command` prints as
     `muted=`), for every turn kind, so the follow-up path has it without touching its own line. It is summed at the
     turn's end, off the path to the first sound. `-1` when no recording is known.
+  - `media=<1|0|-1> media_age_ms=<n|-1>` (appended last, 2026-11-14): the media watch's snapshot at the close (see
+    below). `-1 -1` while `MEDIA_WATCH_ENABLED` is off (the default).
+- **Media watch** (`_MediaWatch`, flag `MEDIA_WATCH_ENABLED` in `.env.voice`, default off, LOG-ONLY): is anything that
+  is not the daemon playing into the panel's PulseAudio server (AirPlay, the kiosk browser)? The reflex's `media`
+  input. A `media-watch` thread re-reads `pactl list sink-inputs` (C locale) on a `pactl subscribe` sink-input event
+  (coalesced to one read per 200 ms) and on a 1 s heartbeat; the close only reads the cached snapshot under a lock.
+  Foreign = an uncorked sink-input whose `application.process.id` is neither the daemon nor a direct child (parent
+  pid from `/proc/<pid>/stat`); an unattributable stream is foreign. `media=0` only when the snapshot is under
+  2000 ms old, the thread is alive, the last read succeeded and 1000 ms of clean reads exist; `1` when a foreign
+  stream was seen at the last read or went away under 1000 ms ago; else `-1`. pactl absent or dying: the
+  `media-watch-events` reader respawns `pactl subscribe` with a 1 s -> 60 s backoff while the heartbeat keeps reading.
+  Bounded: two threads, one `pactl subscribe` child, five scalars of state, subscribe lines read 512 bytes and
+  discarded, a listing parsed from at most 256 KB. RSS of the child and the per-read cost on the Pi are UNMEASURED:
+  measure on the panel before flipping it on. Pinned by `tests/unit/test_voice_daemon_media_watch.py` (every unknown
+  is `-1`, attribution, the hold, the threads surviving a dead pactl, the close never running pactl or waiting on
+  a hung read, one source mutation per rule).
 - `_PLAYOUT` (the barge ledger) is untouched. The instrument keeps its own playout model, because noting
   `_PLAYOUT` with duck off would grow it without a reset.
 - **Deploy (owner-run, Pi step is manual):** after the replay gate and landing, from a clean worktree at the merged commit
@@ -2143,6 +2162,78 @@ name; the identity doctrine lost its copyable "I'm Zoe." line. (4) Neutral parap
 **Replay gate.** The replay harness mirrors `fast_tiers.resolve`, not `voice_command`, so it cannot see the guard; the lane-parity
 rig test covers it. The spacer, claim-guard and doctrine changes do reach replayed brain turns: the lander runs the voice
 regression probe before deploy.
+
+## Unclear first turn — a hearing note for the brain (`ZOE_UNCLEAR_TURN_NOTE`, default ON, 2026-11-28)
+
+**The failure (reported by the owner, 2026-11-28).** The first thing said to the panel is misheard, and Zoe answers it as if the
+person were in trouble when they only wanted the light. The device confirm guard above catches the garbles its lexicon knows; the rest still reached the brain, which answered a
+few unrelated words as a confidence (a feelings reply, "what's on your mind").
+
+**Measured first** (a month of wake turns at the panel: 101 recordings joined to the Pi's `voice.log`, the service's own Moonshine
+path, under the harness lock; the per-clip results hold household words and stay outside the repo):
+
+| | |
+|---|---|
+| wake turns heard as a recognised command | 28 |
+| NOT recognised, said again within 30 s and then recognised | 21 (about 14 of them the light) |
+| chat / other | 34 |
+| empty | 18 |
+
+- Every wake clip has the same anatomy: the wake phrase at ~0.9-1.5 s (the wake fires at 1.60 s, the end of the 20-chunk pre-roll),
+  a gap of ~0.4-1.5 s, then the command. "A short lead burst, a gap, then speech" is true of 69 of the 101 clips, the correctly
+  heard ones included. It is not a mark of the failing turns.
+- **Cutting the wake phrase out of the audio does not repair the hearing — measured again, three ways.** Cut 0.2 s before the
+  command: 5 commands gained, 4 lost (69 clips). Cut just after the wake burst: 4 gained, 3 lost. Cut at the wake-fire instant
+  (the detector's own end time): 2 gained, 10 lost (101 clips). Of the 21 misheard-then-repeated turns a cut recovers 2, 1 and 1.
+  The garble is in the COMMAND burst and survives every cut as a different garble. This is the same wash the 54-clip measurement
+  under *1b* above recorded, and the rule there stands: **do not trim the pre-roll audio.**
+- Not dropped audio (wall clock vs captured audio over 121 wake recordings: median -0.01 s, max +0.10 s), not level or length
+  (command burst 0.71 s misheard vs 0.77 s recognised; command/wake level ratio 0.74 vs 0.78). Moonshine is simply unstable on a
+  ~0.7 s four-word command: the live STREAM transcript differs from an offline BATCH transcript of the same clip in 21 of 101, and
+  neither path is better.
+- The under-speech stream is fed from the same pre-roll (the daemon's `_PREROLL` ring, uploaded first by `_start_stt_stream`), so
+  it hears exactly the bytes of the WAV. The pre-roll is the daemon's; zoe-data adds none.
+- **Empty captures are false wakes, not late captures.** 11 of the 18 empty wake turns have no energy burst anywhere in the clip
+  (peak 0.003-0.033), the 1.6 s pre-roll included — and the pre-roll is the very audio the detector scored. The clip length
+  (4.64 s = 20 pre-roll chunks + the 3.04 s no-speech close) and the wall clock agree. The wake model fires on near-silent audio;
+  a floor on the pre-roll's energy at wake time would stop them. Not fixed here (different root cause, a daemon change).
+
+**What changed.**
+
+1. **Wake strip** (`stt_wake_strip.py`, text selection, no flag): three more renderings of the wake phrase that survived into 7 of
+   ~83 non-empty wake transcripts: a whole line "A Zoe." ("hey" heard as the article; whole line only), "Howdy, Zoe" (only with a
+   zoe-family name after it), and the fused spellings "Azoy" / "Azai".
+2. **Device confirm guard** lexicon: "tune" / "chill" / "chilling" as fused verbs and "white" as the noun (four of the month's
+   light garbles that the guard did not ask about).
+3. **Hearing note** (`services/zoe-data/unclear_turn.py`). `routers/voice_tts.voice_command` asks `_hearing_note_kwargs` just
+   before the brain is dispatched — after every fast tier, the STT snap and the device confirm guard passed on the words — and
+   passes `hearing_note=True` with that one brain call (an explicit argument; `brain_dispatch` drops it for any other lane) when it is the first after a WAKE (no follow-up / conversation window) at the PANEL and its words have the shape of a possible
+   mishear: at most 6 words, not a question, none of the speaker's own words ("I", "my", "you" ... : a person talking about
+   themselves makes sense), not a plain short line ("thank you", "good morning"), and no feeling in it (the distress lexicon at
+   any tier and the affect lexicon decide; data in `lexicons_data/en.json` "unclear_turn"). The Flue lane (`zoe_flue_client`) then
+   appends ONE delimited line after the user's words: these words may be misheard; if they plainly make sense answer as usual; if
+   not, say you didn't catch that and ask again, or ask whether a household request was meant; do not guess at a feeling, ask
+   what is on their mind, or bring up memory. It rides in the `[MEMORY CONTEXT … [END MEMORY CONTEXT]` pair the sidecar already
+   elides from older messages, so there is no sidecar or daemon change.
+
+**The floors are untouched.** The distress hand-off and the medical floor run in `run_flue_brain_streaming` before the brain turn
+is composed; the note is composed inside that turn, so a hand-off phrase never meets it, and `unclear_turn.shape` refuses every
+hand-off and gentle-tier phrase of `tests/fixtures/distress_labelled.json` (pinned).
+
+**Lab A/B on the live brain** (ten invented phrases, replay-isolated, note off vs on): the six nonsense lines went from a guess, a
+confabulated task or a feelings probe ("What's making you feel that way right now?", "What's on your mind ...?") to "I didn't catch
+that, could you say that again?" (three of them offering a light / timer / music reading); "tell a joke" was byte-identical,
+"sing a song" and a two-word tired line were still answered as what they are. The A/B ran without the member's card (no database
+pool in the lab process), so the live proof with the card present is an owner step after deploy.
+
+**Warm-up.** Lexicons and modules are preloaded at start-up in a thread (`main._schedule_unclear_turn_warm` -> `unclear_turn.warm`). Until `warm()` has finished successfully the check declines every turn (`unclear_turn.ready()`), so a turn that arrives first is simply not noted and nothing loads on the event loop.
+
+**Metric line** `UNCLEAR_TURN noted len=N utt=<hash>` (never the words). Kill switch: `ZOE_UNCLEAR_TURN_NOTE=0` (the wire is then
+byte-identical, pinned). Only the Flue lane reads the argument; a failover hop to another lane answers as before. Pinned by
+`services/zoe-data/tests/test_unclear_turn.py` (`ci_safe`).
+
+**Still open.** `ZOE_STT_SNAP` is `shadow` and `ZOE_MISHEAR_CLARIFY` is off on the box; the snap would have run one of the month's
+21 misheard turns. The hearing itself (Moonshine on a fast, quiet four-word command) is not improved by anything here.
 
 ## Smart Turn v3 end-of-turn scorer (LiveKit lane)
 

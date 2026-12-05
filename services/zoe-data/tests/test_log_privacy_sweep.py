@@ -79,15 +79,19 @@ def _fakes(monkeypatch, action, match_id, *, pii_reject=False):
     ma.is_candidate = lambda ref: False
     ms = types.ModuleType("memory_service")
     ms.scrub_pii = lambda text: (text, pii_reject)
+
+    async def _scrub_async(text, **_k):                                 # the async form expert_dispatch awaits
+        return text, pii_reject
+    ms.scrub_pii_async = _scrub_async
     for mod in (mq, mm, ma, ms):
         monkeypatch.setitem(sys.modules, mod.__name__, mod)
 
 
-def _ingest(svc):
+def _ingest(svc, **_kw):
     import expert_dispatch
     return asyncio.run(expert_dispatch._ingest_or_supersede(
         svc, FACT, user_id="user-test-1", source="test", session_id="sess-1", user_turn_id=None,
-        memory_type="fact", confidence=0.9, tags=[]))
+        memory_type="fact", confidence=0.9, tags=[], acting=__import__("memory_actor").AUTOMATIC))
 
 
 @pytest.mark.parametrize("action,match_id,ref,pii,marker,outcome", [
@@ -427,3 +431,53 @@ def test_kind_refusal_tag_is_a_safe_reducer():
     assert tag.startswith("KIND_FLIP_REFUSED code=kind_flip") and "fact=" in tag
     src = (Path(__file__).resolve().parents[1] / "person_extractor.py").read_text(encoding="utf-8")
     assert src.count('logger.info("person_extractor: %s", kind_refusal_tag(text))') == 2
+
+
+#: os_shadow.py: an ALLOWLIST, not a denylist. Every argument of every logger call there is one of these names, each mapped onto a
+#: closed set (or a number) by ``os_shadow._finish`` before the line is written, or ``type(exc).__name__`` (a program identifier).
+OS_SHADOW_LOG_FIELDS = {"verb", "source", "cls", "live", "kernel_state", "result", "reason", "hop_ms", "q_ms",
+                        "decision", "ask_ms", "area",   # the door (``_door_log`` clamps each to its closed set first)
+                        "code"}     # the forget path: ``type(exc).__name__`` or ``"queue_full"`` (pinned below)
+
+
+def _os_shadow_log_args(src: str) -> list:
+    out = []
+    for node in ast.walk(ast.parse(src)):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in LOG_METHODS
+                and getattr(node.func.value, "id", "") == "logger"):
+            out += [(node.lineno, a) for a in node.args[1:]] + [(node.lineno, k.value) for k in node.keywords]
+    return out
+
+
+def _closed(arg) -> bool:
+    if isinstance(arg, ast.Name):
+        return arg.id in OS_SHADOW_LOG_FIELDS
+    return (isinstance(arg, ast.Attribute) and arg.attr == "__name__" and isinstance(arg.value, ast.Call)
+            and getattr(arg.value.func, "id", "") == "type")
+
+
+def test_os_shadow_logs_only_closed_code_fields():
+    bad = [ln for ln, a in _os_shadow_log_args((ROOT / "os_shadow.py").read_text("utf-8")) if not _closed(a)]
+    assert bad == [], f"os_shadow.py lines {bad}: a logger argument that is not a closed-code field"
+    planted = 'logger.info("x %s %s", item, list_name)\nlogger.info("y %s", str(exc))\nlogger.info("z %s", result)\n'
+    assert [ln for ln, a in _os_shadow_log_args(planted) if not _closed(a)] == [1, 1, 2]
+
+
+def test_os_shadow_maps_every_logged_field_onto_its_closed_set():
+    import os_shadow
+
+    src = (ROOT / "os_shadow.py").read_text("utf-8")
+    for name, closed in (("verb", "VERBS"), ("source", "SOURCES"), ("cls", "CLASSES"), ("live", "LIVE"), ("kernel_state", "KERNEL_STATES"),
+                         ("reason", "REASONS")):
+        assert f"{name} if {name} in {closed}" in src or f"in {closed} else" in src, name
+        assert isinstance(getattr(os_shadow, closed), (tuple, dict))
+
+
+def test_os_shadow_forget_code_is_a_class_name_or_queue_full():
+    tree = ast.parse((ROOT / "os_shadow.py").read_text("utf-8"))
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "code" for t in n.targets):
+            v = n.value
+            ok = (_closed(v) or (isinstance(v, ast.Constant) and v.value in ("", "queue_full"))
+                  or (isinstance(v, ast.IfExp) and isinstance(v.body, ast.Constant) and _closed(v.orelse)))
+            assert ok, n.lineno

@@ -40,6 +40,7 @@ Pure of HTTP: ``routers/memories_curation.py`` turns :class:`CurationRefused` in
 """
 from __future__ import annotations
 
+import memory_actor
 import asyncio
 import datetime
 import hashlib
@@ -359,12 +360,16 @@ def _member_lock(member_id: str) -> asyncio.Lock:
     return _member_locks.setdefault(str(member_id or ""), asyncio.Lock())
 
 
-async def add(db, curator: Account, member_id: str, text: str, category: str, *, via: str = "desktop", svc: Any = None) -> dict:
+async def add(db, curator: Account, member_id: str, text: str, category: str, *, via: str = "desktop", svc: Any = None,
+              acting: "Optional[memory_actor.Member]" = None) -> dict:
+    if acting is None:      # ``by_voice`` hands in the snapshot it took before its own reads; only a direct call builds one HERE
+        acting = memory_actor.member(curator.user_id)      # the erase stamps of when the curator asked, not of when the lock came free
     async with _member_lock(member_id):
-        return await _add_locked(db, curator, member_id, text, category, via=via, svc=svc)
+        return await _add_locked(db, curator, member_id, text, category, via=via, svc=svc, acting=acting)
 
 
-async def _add_locked(db, curator: Account, member_id: str, text: str, category: str, *, via: str, svc: Any) -> dict:
+async def _add_locked(db, curator: Account, member_id: str, text: str, category: str, *, via: str, svc: Any,
+                      acting: memory_actor.Member) -> dict:
     pol = await policy(db, curator, member_id)
     clean, cat, sensitive = check_text(text, category, pol)
     await refuse_forgotten(curator, pol.member, clean, _store_text(clean, pol.member))
@@ -372,7 +377,7 @@ async def _add_locked(db, curator: Account, member_id: str, text: str, category:
     ref = await _svc(svc).ingest(
         _store_text(clean, pol.member), user_id=pol.member.user_id, source=WRITER, origin=WRITER, memory_type="fact",
         confidence=0.95, status="approved", scope="personal", tags=["curated", "curated:" + cat],
-        metadata=_stamps(curator, cat, sensitive, via))
+        metadata=_stamps(curator, cat, sensitive, via), acting=acting)
     await _finished(db, curator.user_id, pol.member.user_id, "add", ref is not None, cat, getattr(ref, "id", ""))
     if ref is None or str((ref.metadata or dict()).get("status") or "") != "approved":
         raise CurationRefused(409, "I could not save that one.")
@@ -380,12 +385,16 @@ async def _add_locked(db, curator: Account, member_id: str, text: str, category:
     return _view(ref, pol.member)
 
 
-async def edit(db, curator: Account, member_id: str, row_id: str, text: str, *, via: str = "desktop", svc: Any = None) -> dict:
+async def edit(db, curator: Account, member_id: str, row_id: str, text: str, *, via: str = "desktop", svc: Any = None,
+               acting: "Optional[memory_actor.Member]" = None) -> dict:
+    if acting is None:      # a caller of the SAME request (``decide_held``: accept) hands in its own snapshot; only a direct call builds one
+        acting = memory_actor.member(curator.user_id)
     async with _member_lock(member_id):
-        return await _edit_locked(db, curator, member_id, row_id, text, via=via, svc=svc)
+        return await _edit_locked(db, curator, member_id, row_id, text, via=via, svc=svc, acting=acting)
 
 
-async def _edit_locked(db, curator: Account, member_id: str, row_id: str, text: str, *, via: str, svc: Any) -> dict:
+async def _edit_locked(db, curator: Account, member_id: str, row_id: str, text: str, *, via: str, svc: Any,
+                       acting: memory_actor.Member) -> dict:
     pol = await policy(db, curator, member_id)
     old = await _one(pol, row_id, svc)
     clean, cat, sensitive = check_text(text, str((old.metadata or dict()).get("curated_category") or "other"), pol)
@@ -393,7 +402,7 @@ async def _edit_locked(db, curator: Account, member_id: str, row_id: str, text: 
     await _audited(db, curator.user_id, pol.member.user_id, "edit", cat, old.id)
     ref = await _svc(svc).review(old.id, decision="edit", actor=curator.user_id, origin=WRITER,
                                  edits=_store_text(clean, pol.member), note="edited by a curator",
-                                 metadata=_stamps(curator, cat, sensitive, via))
+                                 metadata=_stamps(curator, cat, sensitive, via), acting=acting)
     await _finished(db, curator.user_id, pol.member.user_id, "edit", ref is not None, cat, old.id)
     if ref is None:
         raise CurationRefused(409, "I could not change that one.")
@@ -436,11 +445,12 @@ async def forget(db, curator: Account, member_id: str, row_id: str, *, svc: Any 
     A retry after a failed erase finds the already-rejected row and finishes the erase. Holds the member's lock (the one ``edit`` and
     the opt-out take) across lookup, rejection and erase: a concurrent edit cannot supersede the row between them, which would leave
     the approved successor standing behind a ``forgotten`` answer."""
+    acting = memory_actor.member(curator.user_id)
     async with _member_lock(member_id):
-        await _forget_locked(db, curator, member_id, row_id, svc=svc)
+        await _forget_locked(db, curator, member_id, row_id, svc=svc, acting=acting)
 
 
-async def _forget_locked(db, curator: Account, member_id: str, row_id: str, *, svc: Any) -> None:
+async def _forget_locked(db, curator: Account, member_id: str, row_id: str, *, svc: Any, acting: memory_actor.Member) -> None:
     from memory_service import physical_erase_enabled
 
     svc = _svc(svc)
@@ -453,14 +463,23 @@ async def _forget_locked(db, curator: Account, member_id: str, row_id: str, *, s
         if old is None:
             raise
         rejected = True
+    import os_shadow
+    await os_shadow.forget_for_erase(pol.member.user_id)
+    async def _plan_rows() -> list:      # the row AND its earlier (superseded) revisions: every id the erase below will take
+        return [old.id, *await _earlier_revisions(pol, old, svc)]
+
+    plan = await os_shadow.plan_erase(pol.member.user_id, rows=_plan_rows)    # PARK FIRST: durable before the row is hidden
     cat = str((old.metadata or dict()).get("curated_category") or "")
     await _audited(db, curator.user_id, pol.member.user_id, "forget", cat, old.id)
     ok = rejected or await svc.review(old.id, decision="reject", actor=curator.user_id, origin=WRITER,
-                                      note="removed by a curator") is not None
+                                      note="removed by a curator", acting=acting) is not None
     if ok and hasattr(svc, "erase_rows") and physical_erase_enabled():
         chain = await _earlier_revisions(pol, old, svc)
-        await svc.erase_rows(pol.member.user_id, [old.id, *chain], actor=curator.user_id,
-                             reason="curated note removed by a curator")
+        erased = await svc.erase_rows(pol.member.user_id, [old.id, *chain], actor=curator.user_id,
+                             reason="curated note removed by a curator", acting=acting)
+        plan.note_erase(result=erased)
+    if ok:
+        await plan.ok()
     await _finished(db, curator.user_id, pol.member.user_id, "forget", ok, cat, old.id)
     if not ok:
         raise CurationRefused(409, "I could not remove that one.")
@@ -491,6 +510,7 @@ async def held(db, curator: Account, member_id: str, *, svc: Any = None) -> list
 
 async def decide_held(db, curator: Account, member_id: str, held_id: str, action: str, *, svc: Any = None) -> dict:
     """``keep``: the curated note stands, the held note is dismissed. ``accept``: the curated note becomes what the member said."""
+    acting = memory_actor.member(curator.user_id)
     if action not in ("keep", "accept"):
         raise CurationRefused(422, "Choose keep or accept.")
     svc = _svc(svc)
@@ -502,9 +522,9 @@ async def decide_held(db, curator: Account, member_id: str, held_id: str, action
     await _audited(db, curator.user_id, member_id, "held_" + action, cat, held_id)      # before anything changes
     out = dict(kept=True)
     if action == "accept":
-        out = await edit(db, curator, member_id, note["against"]["id"], note["text"], svc=svc)
+        out = await edit(db, curator, member_id, note["against"]["id"], note["text"], svc=svc, acting=acting)
     ok = await svc.review(held_id, decision="reject", actor=curator.user_id, origin=WRITER,
-                          note="held note: the curator chose " + action) is not None
+                          note="held note: the curator chose " + action, acting=acting) is not None
     await _finished(db, curator.user_id, member_id, "held_" + action, ok, cat, held_id)
     if not ok:
         raise CurationRefused(409, "I could not close that note. Try again.")
@@ -566,6 +586,7 @@ async def my_settings(db, user_id: str) -> dict:
 async def set_my_optin(db, user_id: str, category: str, on: bool, *, svc: Any = None) -> dict:
     """An ADULT opts one of their own categories in to (or out of) curation. Out releases the curated rows of that category
     (restamped ``user_stated``: their own word wins again); back in protects them again."""
+    acting = memory_actor.member(user_id)
     _require_enabled()
     cat = str(category or "").lower()
     if cat not in ALL_CATEGORIES:
@@ -583,7 +604,7 @@ async def set_my_optin(db, user_id: str, category: str, on: bool, *, svc: Any = 
         rows = await svc.list_all_by_status_strict(user_id=user_id, status="approved")
         ids = [r.id for r in rows
                if _is_curated(r.metadata or dict(), user_id) and str((r.metadata or dict()).get("curated_category") or "") == cat]
-        return await svc.set_curated_standing(user_id, ids, protect=on, actor=user_id) if ids else 0
+        return await svc.set_curated_standing(user_id, ids, protect=on, actor=user_id, acting=acting) if ids else 0
 
     restamped = 0
     async with _member_lock(user_id):         # the whole restamp -> flip -> restamp is one step against a curator's add / edit
@@ -687,6 +708,7 @@ async def by_voice(text: str, member_id: str, *, svc: Any = None) -> Optional[st
     if got is None:
         return None
     name, sentence = got
+    acting = memory_actor.member(member_id)      # the curator's snapshot from when they spoke: before the connection, the account and the people are read
     async with get_compat_db() as db:
         me = await account(db, member_id)
         if me.role not in ADMIN_ROLES or me.kind != "adult":
@@ -703,7 +725,7 @@ async def by_voice(text: str, member_id: str, *, svc: Any = None) -> Optional[st
             cat = guess_category(sentence, pol)
             if pol.member.kind == "adult" and cat not in pol.allowed:
                 return None                              # not a category the adult opted in: their own word, untouched (D9)
-            await add(db, me, pol.member.user_id, sentence, cat, via="voice", svc=svc)
+            await add(db, me, pol.member.user_id, sentence, cat, via="voice", svc=svc, acting=acting)
         except CurationRefused as exc:
             return exc.detail
     return SAVED_REPLY.format(name=name)

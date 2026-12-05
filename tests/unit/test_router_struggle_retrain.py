@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import io
 import json
 import math
 import sys
@@ -364,7 +365,63 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(rs, "restart_and_verify_sidecar", lambda expect: True)
     monkeypatch.setattr(rs, "prune_archive", lambda: None)
     monkeypatch.setattr(rs, "run_eval", lambda *a, **k: INC)          # the post-deploy LIVE eval: no sidecar in a test
+    # deploy()'s swap guard (router_selftrain.swap_refusal): zoe-data on the legacy policy, the sidecar serving the r2-lineage file
+    monkeypatch.setattr(rs, "zoe_data_policy", lambda: {"running": "legacy", "unit": "legacy"})
+    monkeypatch.setattr(rs.urllib.request, "urlopen",
+                        lambda url, timeout=None: io.BytesIO(json.dumps({"model_path": str(rs.SERVED_GGUF)}).encode()))
     return tmp_path
+
+
+def _agree_and_sidecar_down(monkeypatch):
+    monkeypatch.setattr(rs, "zoe_data_policy", lambda: {"running": "not-legacy", "unit": "not-legacy"})
+
+    def down(url, timeout=None):
+        raise OSError("connection refused")
+
+    monkeypatch.setattr(rs.urllib.request, "urlopen", down)
+
+
+def test_adoption_is_refused_under_the_agree_policy(sandbox, monkeypatch):
+    """The struggle loop swaps the served model through router_selftrain.deploy, so its swap guard covers it: under agree nothing
+    is swapped, nothing is archived, nothing is served."""
+    _fake_gguf(rs.SERVED_GGUF, b"INCUMBENT")
+    run_dir = sandbox / "run"
+    (run_dir / "merged").mkdir(parents=True)
+    monkeypatch.setattr(rs, "zoe_data_policy", lambda: {"running": "not-legacy", "unit": "not-legacy"})
+    with pytest.raises(SystemExit, match="refusing to deploy"):
+        rr.act("on", decide(), {"stamp": "s1"}, stamp="s1", cand_gguf=_fake_gguf(sandbox / "cand.gguf", b"CANDIDATE"),
+               run_dir=run_dir, inc_live=INC, train=[], journal={})
+    assert rs.SERVED_GGUF.read_bytes()[:13] == b"GGUFINCUMBENT" and ledger.load()["served"] is None
+    assert not list(rs.ARCHIVE_DIR.iterdir())
+
+
+def test_rollback_and_recover_still_work_under_agree_with_the_sidecar_down(sandbox, monkeypatch):
+    """Putting the previous model back is never blocked by the swap guard (restore_lkg is not a promotion)."""
+    _fake_gguf(rs.SERVED_GGUF, b"INCUMBENT")
+    run_dir = sandbox / "run"
+    (run_dir / "merged").mkdir(parents=True)
+    monkeypatch.setattr(rr, "_apply_proposals", lambda gen, train: {})
+    rr.act("on", decide(), {"stamp": "s1"}, stamp="s1", cand_gguf=_fake_gguf(sandbox / "cand.gguf", b"CANDIDATE"), run_dir=run_dir,
+           inc_live=INC, train=[], journal={})
+    assert rs.SERVED_GGUF.read_bytes()[:13] == b"GGUFCANDIDATE"
+    _agree_and_sidecar_down(monkeypatch)
+    assert rr.rollback() == 0 and rs.SERVED_GGUF.read_bytes()[:13] == b"GGUFINCUMBENT"
+    # a publication killed before its commit, then --recover under agree with the sidecar down
+    run2 = sandbox / "run2"
+    (run2 / "merged").mkdir(parents=True)
+    monkeypatch.setattr(rs, "zoe_data_policy", lambda: {"running": "legacy", "unit": "legacy"})
+    monkeypatch.setattr(rs.urllib.request, "urlopen",
+                        lambda url, timeout=None: io.BytesIO(json.dumps({"model_path": str(rs.SERVED_GGUF)}).encode()))
+    real_unpublish, real_update = rr._unpublish, rr.ledger.update
+    monkeypatch.setattr(rr, "_unpublish", lambda *a, **k: False)
+    monkeypatch.setattr(rr.ledger, "update", _fail_on_commit(real_update))
+    with pytest.raises(KeyboardInterrupt):
+        rr.act("on", decide(), {"stamp": "s2"}, stamp="s2", cand_gguf=_fake_gguf(sandbox / "cand2.gguf", b"CANDIDAT2"),
+               run_dir=run2, inc_live=INC, train=[], journal={})
+    monkeypatch.setattr(rr, "_unpublish", real_unpublish)
+    monkeypatch.setattr(rr.ledger, "update", real_update)
+    _agree_and_sidecar_down(monkeypatch)
+    assert rr.recover() == 0 and rs.SERVED_GGUF.read_bytes()[:13] == b"GGUFINCUMBENT"
 
 
 def test_shadow_never_swaps(sandbox, monkeypatch):

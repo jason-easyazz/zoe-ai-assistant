@@ -10,6 +10,7 @@ See `docs/architecture/memory.md` for the full design.
 
 from __future__ import annotations
 
+import memory_actor
 import datetime
 import json
 import logging
@@ -151,6 +152,10 @@ async def list_memories(
     return {"memories": memories, "count": len(memories)}
 
 
+#: the longest proposal body accepted: a memory is a sentence or a paragraph, and every character of it is scrubbed and embedded
+PROPOSAL_MAX_CHARS = 20000
+
+
 @router.post("/proposals")
 async def create_memory_proposal(
     body: MemoryProposalCreate,
@@ -163,7 +168,10 @@ async def create_memory_proposal(
     other proposals land as `status='pending'` and surface in the review
     queue. The write goes straight into MemPalace — no SQLite mirror.
     """
+    acting = memory_actor.member(user["user_id"])
     await require_feature_access(db, user, feature="memories", action="write")
+    if len(body.content or "") > PROPOSAL_MAX_CHARS or len(body.source_excerpt or "") > PROPOSAL_MAX_CHARS:
+        raise HTTPException(status_code=413, detail=f"content too long (max {PROPOSAL_MAX_CHARS} characters)")
     svc = _svc()
     auto_approve = body.confidence >= 0.9 and body.memory_type == "preference"
     status = "approved" if auto_approve else "pending"
@@ -184,6 +192,7 @@ async def create_memory_proposal(
             tags=tags,
             entity_type=body.entity_type,
             entity_id=body.entity_id,
+            acting=acting,
         )
     except MemoryServiceError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -228,6 +237,7 @@ async def review_memory(
     user: dict = Depends(get_current_user),
     db=Depends(get_db),
 ):
+    acting = memory_actor.member(user["user_id"])
     await require_feature_access(db, user, feature="memories", action="review")
     action = (body.action or "").lower().strip()
     if action not in {"approve", "reject", "edit"}:
@@ -249,7 +259,7 @@ async def review_memory(
         # the twins one utterance left go with it, so a feeling cannot survive in a sibling row (memory_space.guardian_forget).
         # A row an earlier guardian forget rejected but did not finish resumes here too (guardian_forget_open).
         try:
-            outcome = await memory_space.guardian_forget(owner, memory_id, actor=user["user_id"], svc=svc)
+            outcome = await memory_space.guardian_forget(owner, memory_id, actor=user["user_id"], svc=svc, acting=acting)
         except Exception as exc:  # noqa: BLE001 - half done: say so, the retry finishes it
             logger.warning("memories review: guardian forget failed (%s)", type(exc).__name__)
             raise HTTPException(status_code=503, detail="That forget did not finish. Try again in a moment.")
@@ -267,6 +277,7 @@ async def review_memory(
             # an admin reviewing ANOTHER user's row acts as an operator, not as the account
             # (memory_authority: only the account itself is user_confirmed on its own rows)
             origin="admin" if (is_admin and owner and owner != user["user_id"]) else None,
+            acting=acting,
         )
     except MemoryServiceError as exc:
         # ValueErrors from bad input become 400, missing-row becomes 404.
@@ -399,6 +410,7 @@ async def correct_my_memory(
     wall and the same no-oracle 404 as the forget."""
     _memories_voice_on()
     uid = _member_or_refuse(request, user)
+    acting = memory_actor.member(uid)      # the member's one snapshot: before the feature check is awaited, carried to every ask below
     await require_feature_access(db, user, feature="memories", action="review")
     text = " ".join(str((body or {}).get("text") or "").split())
     if not text or len(text) > 280:
@@ -406,7 +418,7 @@ async def correct_my_memory(
     import memory_space
 
     try:
-        outcome = await memory_space.correct_row(uid, memory_id, text, utterance=text, svc=_svc())
+        outcome = await memory_space.correct_row(uid, memory_id, text, utterance=text, svc=_svc(), acting=acting)
     except Exception as exc:  # noqa: BLE001
         logger.warning("memories/mine correct failed (%s)", type(exc).__name__)
         raise HTTPException(status_code=503, detail="I couldn't change that just now. Try again in a moment.")
@@ -1162,6 +1174,14 @@ async def memory_for_prompt(
     # enter the packet and in what order, from entity triggers + similarity + sticky / cooldown / delay + a token budget. Shadow returns
     # ``result`` untouched (the decision runs in the background and writes one RECALL_GATE line); enforce swaps in the gate's selection.
     # Relevance mode only (the continuity block is budgeted around its closing ask). Never raises: the floor stands.
+    gate_rows: list = []      # the rows an ENFORCE gate rebuilt the packet from (it can pull them from the durable store)
+
+    def _gate_rebuild(rows):
+        gate_rows.extend(rows)
+        return _build_memory_prompt_packet(
+            (memory_slot_check.apply_to_packet(user_id, rows, [], None)[0] if memory_slot_check.mode() != "off" else rows),
+            [], max_facts=limit, evidence=evidence, quotes=quotes, speak=speak, user_id=user_id)
+
     if not continuity and message.strip():
         import recall_gate
 
@@ -1170,9 +1190,7 @@ async def memory_for_prompt(
             mood=bool(emo_turn or _is_continuity_turn(message, user_id)),
             # the gate expands the pool from the durable store: the slot policy applies to the rows it selects too, or a row this
             # check just removed could come back as the selected answer
-            rebuild=lambda rows: _build_memory_prompt_packet(
-                (memory_slot_check.apply_to_packet(user_id, rows, [], None)[0] if memory_slot_check.mode() != "off" else rows),
-                [], max_facts=limit, evidence=evidence, quotes=quotes, speak=speak, user_id=user_id),
+            rebuild=_gate_rebuild,
             # (called in-process the default is the Query() descriptor, not a str: the gate then uses this task's own session)
             session_id=session_id if isinstance(session_id, str) else None,
         )
@@ -1290,7 +1308,9 @@ async def memory_for_prompt(
     # OBJECT, which is truthy and would silently skip the fold for every core / Flue packet.
     if not continuity and tool_call is not True and not _is_continuity_turn(message, user_id):
         result = await _fold_pending_contact_offers(result, user_id, message)
-    return await _fold_pending_corrections(result, user_id)
+    # the authority check sees every row the packet may carry: the ranked read, the hits, the recent rows and the gate's selection
+    return await _fold_pending_corrections(result, user_id, message,
+                                           list(all_rows) + list(hits) + list(recent or []) + gate_rows)
 
 
 _PENDING_CORRECTION_HEAD = (
@@ -1299,14 +1319,15 @@ _PENDING_CORRECTION_HEAD = (
 )
 
 
-async def _fold_pending_corrections(packet: dict[str, Any], user_id: str) -> dict[str, Any]:
+async def _fold_pending_corrections(packet: dict[str, Any], user_id: str, message: str = "",
+                                    rows: Optional[list] = None) -> dict[str, Any]:
     """The member's pending corrections (``correction_marker``, ZOE_CORRECTION_PENDING_MARKER, default OFF) as the FIRST section
     of the packet: first so the per-section truncation of the brain seams can never cut it, with a lead-in that dates it after the
     rows. The packet rides inside the latest user message, after the cached prefix, so this costs the cache nothing the recalled
     rows do not already cost. Flag off, or no marker: the packet is returned untouched (byte-identical)."""
     import correction_marker
 
-    texts = await correction_marker.texts_for_packet(user_id)
+    texts = await correction_marker.texts_for_packet(user_id, message=message if isinstance(message, str) else "", rows=rows or [])
     lines = [f'- "{t}"' for t in (_safe_prompt_inline(x, cap=correction_marker.TEXT_CAP) for x in texts) if t]
     if not lines:
         return packet
@@ -1536,8 +1557,9 @@ async def forget_user(
     Audited to `mempalace_audit`. Idempotent — a second call returns
     `{removed: 0}`.
     """
+    acting = memory_actor.member(admin["user_id"])
     try:
-        removed = await _svc().delete_user(target_user, actor=admin["user_id"])
+        removed = await _svc().delete_user(target_user, actor=admin["user_id"], acting=acting)
     except MemoryServiceError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"user_id": target_user, "removed": removed, **_physical_note()}
@@ -1639,7 +1661,7 @@ async def forget_synthetic_user(target_user: str, request: Request):
                    "real users need the admin forget",
         )
     try:
-        removed = await _svc().delete_user(target_user, actor="internal:forget-synthetic")
+        removed = await _svc().delete_user(target_user, actor="internal:forget-synthetic", acting=memory_actor.AUTOMATIC)
     except MemoryServiceError as exc:
         # delete_user removes memory rows before audit rows, so a raise here can
         # be a PARTIAL delete — it must be visible in the audit log, not just a 400.

@@ -49,6 +49,9 @@ class _FakeListDB:
             return _Cursor(row)
         return _Cursor()
 
+    async def commit(self):
+        pass
+
     def sql_matching(self, needle):
         return [sql for sql, _ in self.calls if needle in sql]
 
@@ -232,7 +235,7 @@ async def test_list_remove_genuine_failure_returns_none(monkeypatch):
 async def test_list_add_uses_direct_path(monkeypatch):
     calls = []
 
-    async def fake_direct(intent, user_id):
+    async def fake_direct(intent, user_id, **_kw):
         calls.append((intent.name, dict(intent.slots), user_id))
         return "Added milk to your shopping list."
 

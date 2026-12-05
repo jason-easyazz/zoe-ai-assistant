@@ -12,6 +12,7 @@ Usage:
 Scheduled by routers/system.py at 3am daily.
 Manual trigger: POST /api/memories/digest?user_id=jason
 """
+import memory_actor
 import asyncio
 import functools
 import json
@@ -22,7 +23,7 @@ import os
 import re
 import time
 import uuid
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 import brain_slot_guard
 import digest_pack
@@ -31,6 +32,7 @@ from llm_json import strip_code_fence
 import memory_authority
 import own_words
 import trait_challenge
+import erase_watermark as _erase_watermark
 import user_erase_gate as erase_gate
 from memory_overlap import dedup_verdict, richness
 from routers.journal import CREATED_AT_VALID_TIMESTAMP_SQL
@@ -149,6 +151,94 @@ def _name_from_pending_slug(entity_id: str) -> str:
     return s.replace("_", " ").strip()
 
 
+async def _store(call: Callable, /, **kw: Any) -> Any:
+    """One ``leased_drawers`` read OFF the event loop (A6 step 2): ``MemoryService._run_sync``, the executor + lease
+    search and ingest use, so the store call (and any compaction-gate wait) no longer holds the single worker."""
+    from memory_service import MemoryService
+    return await MemoryService._run_sync(functools.partial(call, **kw))
+
+
+_WRITE_ADMIT_S = 0.5   # under the owner lock a write waits at most this long for the store's lease, never for a compaction
+_WRITE_TRIES = 3
+
+
+def _live_ids(col: Any, user_id: str, ids: list, prior_status: list) -> set:
+    """The ids that are still live for ``user_id`` NOW, by the read path's own predicate (``MemoryService._filter_visible``:
+    expiry, owner visibility, status). A row whose status is the one the pass read (deep sleep reads ``pending`` rows) counts
+    as unchanged; any other non-readable status - rejected (a soft forget), archived, superseded, disputed - is skipped."""
+    import datetime as _dt
+    from memory_service import MemoryService
+
+    cur = col.get(ids=list(ids), include=["documents", "metadatas"])
+    want = dict(zip(ids, prior_status))
+    metas = []
+    for rid, meta in zip(cur.get("ids") or [], cur.get("metadatas") or []):
+        m = dict(meta or {})
+        if str(m.get("status", "approved") or "approved").strip().lower() == want.get(rid):
+            m["status"] = "approved"   # unchanged since the pass read it: judge it as the row the pass is updating
+        metas.append(m)
+    probe = {"ids": cur.get("ids") or [], "documents": cur.get("documents") or [], "metadatas": metas}
+    now = _dt.datetime.now(_dt.timezone.utc)
+    return {r.id for r in MemoryService._filter_visible(probe, user_id, now)}
+
+
+def _upsert_rows(col: Any, ids: list, docs: list, metas: list) -> None:
+    col.upsert(ids=ids, documents=docs, metadatas=metas)
+
+
+def _status_of(meta: Any) -> str:
+    return str((meta or {}).get("status", "approved") or "approved").strip().lower()
+
+
+async def _under_owner_lock(svc: Any, user_id: str, fn: Callable[[], Any]) -> Any:
+    """Run ``fn`` in the executor under the owner's memory lock (``svc._user_locks[user_id]``, the key ``erase_rows`` and
+    ``review`` take), BOUNDED: the compaction gate is waited for OUTSIDE the lock, and inside it the lease admission gives up
+    after ``_WRITE_ADMIT_S`` (then the lock is released and the gate waited for again). So a forget never queues behind a
+    store maintenance wait, only behind one admitted re-check + write."""
+    from memory_service import MemoryServiceError, _wait_for_maintenance_gate, collection_op
+
+    def _bounded() -> Any:
+        with collection_op(timeout=_WRITE_ADMIT_S):
+            return fn()
+
+    loop = asyncio.get_running_loop()
+    locks = getattr(svc, "_user_locks", None)
+    for attempt in range(_WRITE_TRIES):
+        await loop.run_in_executor(None, _wait_for_maintenance_gate)
+        try:
+            if locks is None:
+                return await loop.run_in_executor(None, _bounded)
+            async with locks.setdefault(user_id, asyncio.Lock()):
+                return await loop.run_in_executor(None, _bounded)
+        except MemoryServiceError:
+            if attempt == _WRITE_TRIES - 1:
+                raise
+
+
+async def _store_upsert(svc: Any, user_id: str, col: Any, *, ids: list, documents: list, metadatas: list,
+                        prior_status: Optional[list] = None, update_only: bool = False) -> None:
+    """A pass's ``col.upsert`` off the loop: re-checked and written under the owner's lock (``_under_owner_lock``), only
+    for rows still live (``_live_ids``). Off the loop a pass's write can interleave with a forget, so a row erased or
+    soft-forgotten since the pass read it is never written back (forgotten means forever); a live row gets exactly the
+    old write. ``prior_status`` = each row's status as the pass READ it (default: the status being written). ``update_only``:
+    rewrite rows that EXIST (``_update_existing``), never create one - for a pass that only modifies (the night-write rule)."""
+    prior = list(prior_status) if prior_status is not None else [_status_of(m) for m in metadatas]
+    # The lock is keyed by the row's STORED owner - the key ``review`` (soft forget) takes from the row and ``erase_rows`` is
+    # called with - so an alias spelling of the pass's user id still serialises with a forget of the same rows.
+    owners: dict = {}
+    for k, m in enumerate(metadatas):
+        owners.setdefault(str((m or {}).get("user_id") or (m or {}).get("wing") or user_id), []).append(k)
+    for owner, idx in owners.items():
+        def _write(idx: list = idx) -> None:
+            live = _live_ids(col, user_id, [ids[k] for k in idx], [prior[k] for k in idx])
+            keep = [k for k in idx if ids[k] in live]
+            if keep:
+                put = _update_existing if update_only else _upsert_rows
+                put(col, [ids[k] for k in keep], [documents[k] for k in keep], [metadatas[k] for k in keep])
+
+        await _under_owner_lock(svc, owner, _write)
+
+
 async def _resolve_pending_person_links(user_id: str, db=None) -> dict:
     """Idle pass: re-link ``person_pending`` facts to a real ``people.id``.
 
@@ -181,7 +271,8 @@ async def _resolve_pending_person_links(user_id: str, db=None) -> dict:
         svc = get_memory_service()
         col = leased_drawers(svc)   # per-call lease: never a handle across an await
         # Owner + status scoped scan: only THIS user's still-pending person facts.
-        results = col.get(
+        results = await _store(
+            col.get,
             where={"$and": [
                 {"user_id": {"$eq": user_id}},
                 {"entity_type": {"$eq": "person_pending"}},
@@ -203,7 +294,7 @@ async def _resolve_pending_person_links(user_id: str, db=None) -> dict:
                 continue
             # Relink through the memory service so the metadata-only rewrite runs
             # under the SAME per-user lock as tick_access (no lost-update race).
-            if await svc.relink_entity(user_id, mem_id, "person", str(person_uuid)):
+            if await svc.relink_entity(user_id, mem_id, "person", str(person_uuid), acting=memory_actor.AUTOMATIC):
                 result["relinked"] += 1
                 logger.info(
                     "link_resolver: relinked %s -> person %s user=%s",
@@ -1271,6 +1362,7 @@ async def run_turn_digest(
                         prompt_text=prompt_text or None,
                         speaker_verified=speaker_verified,
                         **claim_kw,
+                        acting=memory_actor.AUTOMATIC,
                     )
                     if new_ref is not None:
                         result["new"] += 1
@@ -1301,6 +1393,7 @@ async def run_turn_digest(
                     prompt_text=prompt_text or None,
                     speaker_verified=speaker_verified,
                     **claim_kw,
+                    acting=memory_actor.AUTOMATIC,
                 )
                 if ref is not None:
                     stored_claims.append((ref, item_claims[idx], fact))
@@ -1360,6 +1453,7 @@ async def run_turn_digest(
 
 
 @erase_gate.scheduled_at_call("user_id")      # an on-demand run is scheduled when called; the nightly pass's earlier snapshot wins
+@_erase_watermark.night_cycle      # its start is the line a member erase must not cross (erase_watermark.erased_since_cycle)
 async def run_memory_digest(user_id: str, db=None) -> dict:
     """Extract facts from today's chat history and write to MemPalace + memory_items.
 
@@ -1480,7 +1574,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                                     verdict.text, user_id=user_id, source="digest",
                                     memory_type=item.get("type", "fact"), confidence=0.5, status="approved",
                                     tags=["digest", item.get("type", "unknown"), "unsupported_observation"],
-                                    anchor_text=anchor_for_write, hold="unsupported_observation")
+                                    anchor_text=anchor_for_write, hold="unsupported_observation", acting=memory_actor.AUTOMATIC)
                                 log_row("digest", user_id, held, "held")
                                 if held is not None and memory_authority.is_candidate(held):
                                     result["candidates"] = result.get("candidates", 0) + 1
@@ -1529,6 +1623,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                         anchor_text=anchor_for_write,
                         source_excerpt=excerpt,
                         turn_ref=turn_id,
+                        acting=memory_actor.AUTOMATIC,
                     )
                 except MemoryServiceError as exc:
                     logger.warning(
@@ -1581,6 +1676,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                         anchor_text=anchor_for_write,
                         source_excerpt=excerpt,
                         turn_ref=turn_id,
+                        acting=memory_actor.AUTOMATIC,
                     )
                     if new_ref is not None:
                         result["superseded"] += 1
@@ -1601,6 +1697,7 @@ async def run_memory_digest(user_id: str, db=None) -> dict:
                     anchor_text=anchor_for_write,
                     source_excerpt=excerpt,
                     user_turn_id=turn_id,
+                    acting=memory_actor.AUTOMATIC,
                 )
             except MemoryServiceError as exc:
                 logger.warning("memory_digest: ingest failed for %s: %s", user_id, _log_redaction.exc_tag(exc))
@@ -1756,6 +1853,7 @@ async def _emotional_memory_pass(user_id: str, chat_text: str, svc) -> int:
                 confidence=0.9,
                 status="approved",
                 tags=["emotional", emotion],
+                acting=memory_actor.AUTOMATIC,
             )
             if ref is not None:
                 stored += 1
@@ -2399,6 +2497,7 @@ async def _merge_near_duplicates(svc, user_id: str) -> int:
                     if await svc.archive_duplicate(
                         ref.id, keeper.id, actor="consolidation",
                         note="weekly: identical duplicate of " + keeper.id,
+                        acting=memory_actor.AUTOMATIC,
                     ):
                         merged += 1
                 except Exception as exc:
@@ -2459,6 +2558,7 @@ async def _resolve_contradictions(svc, user_id: str, max_pairs: int = 50) -> int
                     edits=newer.text,
                     actor="consolidation",
                     note="weekly: contradicted by newer fact",
+                    acting=memory_actor.AUTOMATIC,
                 ) is not None:       # None = refused by the opt-out wall
                     resolved += 1
             except Exception as exc:
@@ -2487,6 +2587,7 @@ async def _implicit_conflict_pass(user_id: str) -> dict | None:
     return await memory_supersede.nightly_conflict_pass(get_memory_service(), user_id)
 
 
+@_erase_watermark.night_cycle      # its start is the line a member erase must not cross (erase_watermark.erased_since_cycle)
 async def run_weekly_consolidation(user_id: str) -> dict:
     """Per-user Sunday pass: merge duplicates, resolve contradictions, soft-archive.
 
@@ -2517,7 +2618,7 @@ async def run_weekly_consolidation(user_id: str) -> dict:
     except Exception as exc:
         logger.warning("consolidation: dispute expiry failed user=%s: %s", user_id, _log_redaction.exc_tag(exc))
     try:
-        archived_ids = await svc.sweep_soft_archive(user_id=user_id, actor="decay_sweep")
+        archived_ids = await svc.sweep_soft_archive(user_id=user_id, actor="decay_sweep", acting=memory_actor.AUTOMATIC)
         summary["archived"] = len(archived_ids)
     except Exception as exc:
         logger.warning("consolidation: sweep failed user=%s: %s", user_id, _log_redaction.exc_tag(exc))
@@ -2731,6 +2832,18 @@ async def _extract_concept_tags(fact: str) -> list[str]:
     return []
 
 
+def _update_existing(col, ids: list, docs: list, metas: list) -> None:
+    """Rewrite rows that EXIST; an id that is gone stays gone (Chroma ``update`` skips unknown ids; ``upsert`` would re-create a row a
+    member erase in another process just removed). A store without ``update`` (a lab stand-in) gets an upsert of the ids still there."""
+    if callable(getattr(col, "update", None)):
+        col.update(ids=list(ids), documents=list(docs), metadatas=list(metas))
+        return
+    there = set(col.get(ids=list(ids), include=[]).get("ids") or [])
+    keep = [k for k, i in enumerate(ids) if i in there]
+    if keep:
+        col.upsert(ids=[ids[k] for k in keep], documents=[docs[k] for k in keep], metadatas=[metas[k] for k in keep])
+
+
 async def _rem_reinforce_pass(user_id: str) -> dict:
     """REM pass: for each new memory ingested tonight, strengthen related existing memories.
 
@@ -2754,7 +2867,8 @@ async def _rem_reinforce_pass(user_id: str) -> dict:
         # ChromaDB $gte only supports int/float — filter by user_id only, then
         # post-filter by added_at date in Python (ISO strings compare correctly
         # lexicographically for same-length prefix matching).
-        results = col.get(
+        results = await _store(
+            col.get,
             where={"user_id": {"$eq": user_id}},
             include=["documents", "metadatas"],
         )
@@ -2792,34 +2906,45 @@ async def _rem_reinforce_pass(user_id: str) -> dict:
             # Exclude self
             neighbour_ids = [n.id for n in neighbours if n.id != mem_id][:5]
 
-            if neighbour_ids:
-                # Bump access on neighbours (reinforcement)
-                await svc.tick_access(user_id, neighbour_ids)
+            # the upserts write back rows READ before the awaits above: after a member erase (another process) they would recreate
+            # them, so they run through the night-write rule (checked right before and right after; what was written is undone)
+            async def _write(mem_id=mem_id, doc=doc, meta=meta, neighbour_ids=neighbour_ids) -> list:
+                nonlocal linked
+                if neighbour_ids:
+                    # Bump access on neighbours (reinforcement)
+                    await svc.tick_access(user_id, neighbour_ids)
 
-                # Write related_ids on new memory
-                existing_related = set((meta.get("related_ids") or "").split(","))
-                existing_related.update(neighbour_ids)
-                meta["related_ids"] = ",".join(i for i in existing_related if i)
-                linked += 1
+                    # Write related_ids on new memory
+                    existing_related = set((meta.get("related_ids") or "").split(","))
+                    existing_related.update(neighbour_ids)
+                    meta["related_ids"] = ",".join(i for i in existing_related if i)
+                    linked += 1
 
-                # Write related_ids on neighbours (bidirectional)
-                nb_result = col.get(ids=neighbour_ids, include=["metadatas", "documents"])
-                nb_ids = nb_result.get("ids") or []
-                nb_docs = nb_result.get("documents") or []
-                nb_metas = nb_result.get("metadatas") or []
-                new_nb_metas = []
-                for nm in nb_metas:
-                    nm = dict(nm) if nm else {}
-                    nb_related = set((nm.get("related_ids") or "").split(","))
-                    nb_related.add(mem_id)
-                    nm["related_ids"] = ",".join(i for i in nb_related if i)
-                    new_nb_metas.append(nm)
-                if nb_ids:
-                    col.upsert(ids=nb_ids, documents=nb_docs, metadatas=new_nb_metas)
+                    # Write related_ids on neighbours (bidirectional)
+                    nb_result = await _store(col.get, ids=neighbour_ids, include=["metadatas", "documents"])
+                    nb_ids = nb_result.get("ids") or []
+                    nb_docs = nb_result.get("documents") or []
+                    nb_metas = nb_result.get("metadatas") or []
+                    new_nb_metas = []
+                    for nm in nb_metas:
+                        nm = dict(nm) if nm else {}
+                        nb_related = set((nm.get("related_ids") or "").split(","))
+                        nb_related.add(mem_id)
+                        nm["related_ids"] = ",".join(i for i in nb_related if i)
+                        new_nb_metas.append(nm)
+                    if nb_ids:
+                        await _store_upsert(svc, user_id, col, ids=nb_ids, documents=nb_docs, metadatas=new_nb_metas,
+                                            update_only=True)
 
-            # Mark as REM-processed
-            meta["consolidation_count"] = int(meta.get("consolidation_count", 0) or 0) + 1
-            col.upsert(ids=[mem_id], documents=[doc], metadatas=[meta])
+                # Mark as REM-processed
+                meta["consolidation_count"] = int(meta.get("consolidation_count", 0) or 0) + 1
+                await _store_upsert(svc, user_id, col, ids=[mem_id], documents=[doc], metadatas=[meta], update_only=True)
+                return []                    # MODIFIED existing rows only: nothing created, so nothing is ever undone
+
+            async def _undo(_created: list) -> None:
+                raise AssertionError("REM creates no row: it has nothing to undo")
+            if await _erase_watermark.guarded_write(user_id, "rem", _write, _undo) is None:
+                break
 
     except Exception as exc:
         logger.warning("REM reinforce pass failed user=%s: %s", user_id, _log_redaction.exc_tag(exc))
@@ -2894,7 +3019,8 @@ async def _deep_sleep_pass(user_id: str) -> dict:
     cutoff = (datetime.datetime.utcnow() - datetime.timedelta(days=14)).isoformat() + "Z"
 
     try:
-        results = col.get(
+        results = await _store(
+            col.get,
             where={"$and": [{"user_id": {"$eq": user_id}}, {"status": {"$eq": "pending"}}]},
             include=["documents", "metadatas"],
         )
@@ -2910,16 +3036,28 @@ async def _deep_sleep_pass(user_id: str) -> dict:
 
             if meta.get("challenged_by_turn"):
                 continue    # the owner doubted this: held for a person to decide, never auto-approved or auto-archived
-
             if score >= 0.8 and uqc >= 3:
-                meta["status"] = "approved"
-                meta["consolidation_count"] = int(meta.get("consolidation_count", 0) or 0) + 1
-                col.upsert(ids=[mem_id], documents=[doc], metadatas=[meta])
-                promoted += 1
+                new_status = "approved"
             elif added_at and added_at < cutoff:
-                meta["status"] = "archived"
+                new_status = "archived"
+            else:
+                continue
+
+            # an upsert of a row read before a member erase (another process) recreates it: the night-write rule
+            async def _write(mem_id=mem_id, doc=doc, meta=meta, new_status=new_status) -> list:
+                meta["status"] = new_status
                 meta["consolidation_count"] = int(meta.get("consolidation_count", 0) or 0) + 1
-                col.upsert(ids=[mem_id], documents=[doc], metadatas=[meta])
+                await _store_upsert(svc, user_id, col, ids=[mem_id], documents=[doc], metadatas=[meta], prior_status=["pending"],
+                                    update_only=True)
+                return []                    # MODIFIED an existing row: nothing created, so nothing is ever undone
+
+            async def _undo(_created: list) -> None:
+                raise AssertionError("deep sleep creates no row: it has nothing to undo")
+            if await _erase_watermark.guarded_write(user_id, "deep_sleep", _write, _undo) is None:
+                break
+            if new_status == "approved":
+                promoted += 1
+            else:
                 archived += 1
 
     except Exception as exc:
@@ -2983,7 +3121,8 @@ async def _synthesis_pass(user_id: str) -> dict:
     synthesized = 0
 
     try:
-        results = col.get(
+        results = await _store(
+            col.get,
             where={"$and": [
                 {"user_id": {"$eq": user_id}},
                 {"status": {"$eq": "approved"}},
@@ -3031,6 +3170,15 @@ async def _synthesis_pass(user_id: str) -> dict:
                     logger.debug("synthesis: dropped non-fact insight: %s", _log_redaction.utterance_tag(synthesis_text))
                     continue
 
+                # Every source must still be live right before a memory DERIVED from them is made (a forget since the scan
+                # wins). Ingest takes the owner lock itself: the post-check below closes the gap after this pre-check.
+                source_ids = [mid for mid, _ in sample]
+                live = await _under_owner_lock(
+                    svc, user_id, functools.partial(_live_ids, col, user_id, source_ids, ["approved"] * len(source_ids)))
+                if set(source_ids) - set(live or ()):
+                    logger.info("synthesis: skipped, a source is no longer live user=%s n=%d", user_id, len(source_ids))
+                    continue
+                created_ids: list[str] = []
                 ref = await svc.ingest(
                     synthesis_text,
                     user_id=user_id,
@@ -3039,16 +3187,44 @@ async def _synthesis_pass(user_id: str) -> dict:
                     confidence=0.85,
                     status="approved",
                     tags=[tag, "synthesis"],
+                    created_ids=created_ids,
+                    acting=memory_actor.AUTOMATIC,
                 )
                 if ref:
+                    # The SOURCE post-check, beside ingest's own member-mark post-check (erase_watermark.guarded_write): ingest
+                    # released the owner lock before writing, so a forget/reject of a source can land in the gap. Same rule:
+                    # undo only on POSITIVE evidence (a source gone or no longer live by the pre-check's own ``_live_ids``) and
+                    # only a row THIS ingest created; an unreadable re-check keeps the row.
+                    try:
+                        live = await _under_owner_lock(
+                            svc, user_id, functools.partial(_live_ids, col, user_id, source_ids, ["approved"] * len(source_ids)))
+                    except Exception as exc:
+                        logger.warning("SYNTHESIS_SOURCE_UNKNOWN code=%s", type(exc).__name__)
+                    else:
+                        if set(source_ids) - set(live or ()):
+                            if created_ids:
+                                # Outside the memory lock: erase_rows takes the erase gate before its memory lock.
+                                await svc.erase_rows(user_id, created_ids, actor="synthesis_undo",
+                                                     reason="synthesis source no longer live",
+                                                     reach_shadow=False, acting=memory_actor.AUTOMATIC)   # rows synthesis just wrote, never shadowed
+                                logger.info("SYNTHESIS_SOURCE_COMPENSATED n=%d", len(created_ids))
+                            continue
                     # Link synthesized memory back to source cluster
-                    source_ids = [mid for mid, _ in sample]
-                    col_result = col.get(ids=[ref.id], include=["metadatas", "documents"])
+                    col_result = await _store(col.get, ids=[ref.id], include=["metadatas", "documents"])
                     if col_result.get("ids"):
                         sm = dict((col_result["metadatas"] or [{}])[0])
                         sm["related_ids"] = ",".join(source_ids)
                         sm["concept_tags"] = tag
-                        col.upsert(ids=[ref.id], documents=[synthesis_text], metadatas=[sm])
+
+                        async def _link(rid=ref.id, sm=sm, text=synthesis_text) -> list:
+                            # the row ingest just kept: modified (off the loop, re-checked live), never re-created
+                            await _store_upsert(svc, user_id, col, ids=[rid], documents=[text], metadatas=[sm], update_only=True)
+                            return []
+
+                        async def _unlink(_created: list) -> None:
+                            raise AssertionError("the synthesis link creates no row: it has nothing to undo")
+                        if await _erase_watermark.guarded_write(user_id, "synthesis", _link, _unlink) is None:
+                            continue
                     synthesized += 1
             except Exception as exc:
                 logger.warning("synthesis failed for tag=%s user=%s: %s", _log_redaction.utterance_tag(tag), user_id, _log_redaction.exc_tag(exc))
@@ -3365,6 +3541,7 @@ async def _extract_open_loops(user_id: str, db=None) -> dict:
     result["extracted"] = len(candidates)
     if not candidates:
         return _done("ok")
+    import erase_watermark
 
     try:
         async with _get_compat_db() as _db:
@@ -3375,19 +3552,33 @@ async def _extract_open_loops(user_id: str, db=None) -> dict:
                 (user_id,),
             ) as cur:
                 seen = [_content_tokens(r[0]) for r in await cur.fetchall()]
-            for text, hint, weight, days in candidates:
-                tokens = _content_tokens(text)
-                if _loop_is_dup(tokens, seen):
-                    result["skipped_dup"] += 1
-                    continue
-                await _db.execute(
-                    """INSERT INTO open_loops
-                       (user_id, loop_text, follow_up_hint, emotional_weight, follow_up_after)
-                       VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP + make_interval(days => ?::int))""",
-                    (user_id, text, hint, weight, days),
-                )
-                result["inserted"] += 1
-                seen.append(tokens)
+
+            async def write() -> list:
+                wrote = []
+                for text, hint, weight, days in candidates:
+                    tokens = _content_tokens(text)
+                    if _loop_is_dup(tokens, seen):
+                        result["skipped_dup"] += 1
+                        continue
+                    await _db.execute(
+                        """INSERT INTO open_loops
+                           (user_id, loop_text, follow_up_hint, emotional_weight, follow_up_after)
+                           VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP + make_interval(days => ?::int))""",
+                        (user_id, text, hint, weight, days),
+                    )
+                    result["inserted"] += 1
+                    seen.append(tokens)
+                    wrote.append(text)
+                return wrote
+
+            async def undo(texts: list) -> None:      # exactly the loops this pass inserted (an unresolved loop text is unique per member)
+                for text in texts:
+                    await _db.execute("DELETE FROM open_loops WHERE user_id = ? AND loop_text = ? AND resolved IS NOT TRUE", (user_id, text))
+                await _db.commit()
+                result["inserted"] = 0
+            # erased since the night pass began (its reads are stale): checked right before and right after the inserts
+            if await erase_watermark.guarded_write(user_id, "open_loops", write, undo) is None:
+                return _done("erased_since_cycle")
     except Exception as exc:
         # Class + constraint only: a driver message can echo a bound value.
         constraint = getattr(exc, "constraint_name", "") or "-"     # a schema identifier, never a bound value
@@ -3397,6 +3588,7 @@ async def _extract_open_loops(user_id: str, db=None) -> dict:
     return _done("ok")
 
 
+@_erase_watermark.night_cycle      # its start is the line a member erase must not cross (erase_watermark.erased_since_cycle)
 async def run_dreaming_cycle(user_id: str, db=None, run_agent_sync_phase: bool = True) -> dict:
     """Run the full dreaming cycle for a user.
 
@@ -3572,6 +3764,7 @@ async def run_dreaming_for_all(db=None) -> list[dict]:
 # and genres by play/skip behaviour, and writes preference facts to MemPalace.
 # ═══════════════════════════════════════════════════════════════════════════
 
+@_erase_watermark.night_cycle      # its start is the line a member erase must not cross (erase_watermark.erased_since_cycle)
 async def run_music_taste_digest(user_id: str) -> dict:
     """Consolidate 30 days of music events into MemPalace preference memories.
 
@@ -3714,6 +3907,7 @@ async def run_music_taste_digest(user_id: str) -> dict:
                 confidence=0.85,
                 status="approved",
                 tags=["music", "taste", "auto"],
+                acting=memory_actor.AUTOMATIC,
             )
             if ref is not None:
                 result["facts_ingested"] += 1
