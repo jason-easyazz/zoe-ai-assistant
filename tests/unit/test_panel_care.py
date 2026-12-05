@@ -951,9 +951,13 @@ def test_a_late_daemon_reload_of_a_failed_restore_never_runs(w, settings, monkey
     monkeypatch.setattr(pc.Panel, "run", drop_reload)
     capsys.readouterr()
     assert w.run("restore", str(dest)) == 4 and stale
+    lock = w.home / ".zoe-voice" / pc.LOCK
+    lock.mkdir()                                                         # a LATER run holds the lock with its own generation,
+    (lock / "gen").write_text("g-a-later-run\n")                       # so the replay reaches the job wrapper itself
     before = _reloads(w)
-    subprocess.run([str(w.tmp / "bin" / "ssh"), ALIAS, stale[0]], capture_output=True, timeout=30)
-    assert _reloads(w) == before                                         # the late reload never ran
+    r = subprocess.run([str(w.tmp / "bin" / "ssh"), ALIAS, stale[0]], capture_output=True, timeout=30)
+    assert r.returncode == 98                                            # the generation check refused it...
+    assert _reloads(w) == before                                         # ...so the late reload never ran
 
 
 def test_nothing_to_do_needs_the_source_daemon_running_and_healthy(w, capsys):
@@ -991,3 +995,47 @@ def test_a_late_unlock_never_removes_a_later_runs_lock(w, monkeypatch):
     (lock / "gen").write_text("g-a-later-run\n")                       # another run holds the lock now
     subprocess.run([str(w.tmp / "bin" / "ssh"), ALIAS, unlocks[-1]], capture_output=True, timeout=30)
     assert lock.is_dir()
+
+
+def _interrupt_stop_jobs(monkeypatch):
+    """Ctrl-C arrives while the recovery is stopping/confirming the remote jobs (inside stop_jobs' remote call)."""
+    real_out = pc.Panel.out
+
+    def out(self, cmd, **kw):
+        if "STILL_RUNNING" in cmd:
+            raise KeyboardInterrupt
+        return real_out(self, cmd, **kw)
+
+    monkeypatch.setattr(pc.Panel, "out", out)
+
+
+def _run_catching_interrupt(w, *args):
+    try:
+        return w.run(*args)
+    except KeyboardInterrupt:                    # what the bug looked like: the interrupt escaped, the lock was removed
+        return "interrupt escaped"
+
+
+def test_ctrl_c_while_a_deploy_recovery_stops_its_jobs_is_exit_5_and_keeps_the_lock(w, monkeypatch, capsys):
+    """Review 6 December (4): stop_jobs caught only Fail, so Ctrl-C while confirming the jobs escaped the recovery and the
+    unlock removed the lock with changed files on the panel. An interrupt there is "not confirmed": exit 5 (like every other
+    Ctrl-C after the swap: reported, never re-raised), the stuck-state report, the lock KEPT."""
+    _v2(w, daemon='print("v2")  # FAKE_NO_START\n')
+    _interrupt_stop_jobs(monkeypatch)
+    assert _run_catching_interrupt(w, "deploy") == 5
+    out = capsys.readouterr().out
+    assert "PANEL STATE (not recovered)" in out and "is KEPT" in out
+    assert (w.home / ".zoe-voice" / pc.LOCK).is_dir()
+
+
+def test_ctrl_c_while_a_restore_recovery_stops_its_jobs_is_exit_5_and_keeps_the_lock(w, settings, monkeypatch, capsys):
+    """Review 6 December (4), restore: the same interrupt in _recover_restore's stop_jobs -> exit 5, the pre-restore copy
+    named, the lock KEPT."""
+    dest = _two_changed(w, settings)
+    monkeypatch.setenv("FAKE_RELOAD_FAILS_ONCE", "1")
+    _interrupt_stop_jobs(monkeypatch)
+    capsys.readouterr()
+    assert _run_catching_interrupt(w, "restore", str(dest)) == 5
+    out = capsys.readouterr().out
+    assert "could NOT be confirmed stopped" in out and "pre-restore" in out and "is KEPT" in out
+    assert (w.home / ".zoe-voice" / pc.LOCK).is_dir()

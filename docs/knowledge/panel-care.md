@@ -97,6 +97,15 @@ it still holds this run's generation, so a late one never removes another run's 
 (their data comes over stdin, too large for a job's argument; each goes to a per-run path that nothing later
 reuses).
 
+From the swap (deploy) or the first staged write (restore) the lock is KEPT unless an outcome is verified: deployed,
+restored, or reverted and verified. Ctrl-C or any error while the recovery stops and confirms the jobs counts as
+"not confirmed": exit 5 with the state report, never re-raised (as for any other Ctrl-C after the swap).
+
+Known limit: a restore staging write whose ssh was cut can reach the panel after the recovery's one sweep of
+`<path>.panel-care.new.*` and leave such a file beside its target. It is created owner-only (umask 077) and
+nothing ever renames it live (each run stages and renames under its own generation's name); delete it by hand.
+Deploy staging has no such leftover: its per-run directory is gone, so a late write fails.
+
 ## Roll back by hand
 
 First make sure no panel_care job is alive: for each `~/.zoe-voice/.panel-care.lock/job-*.pid`,

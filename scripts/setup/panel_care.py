@@ -192,7 +192,7 @@ class Panel:
                   "sleep 0.25; done; echo STILL_RUNNING")
         try:
             ok = self.out(script, timeout=30).strip().endswith("STOPPED")
-        except Fail:
+        except BaseException:  # noqa: BLE001 - Ctrl-C or any error while confirming = NOT confirmed (exit 5, lock kept)
             return False
         if ok:
             self.gen = new_gen
@@ -458,7 +458,8 @@ def _lock(panel: Panel) -> None:
 
 def _unlock(panel: Panel) -> None:
     if panel.keep_lock:
-        say(f"    the lock {panel.p(LOCK)} is KEPT: a remote job could not be confirmed stopped")
+        say(f"    the lock {panel.p(LOCK)} is KEPT: a remote job could not be confirmed stopped, or the panel was not "
+            "verified recovered")
         return
     lk = q(panel.p(LOCK))
     try:
@@ -633,6 +634,9 @@ def _deploy_locked(panel, a, data, local, remote, remote_mode, want_mode, old_bu
     # daemon dir also holds the venv, env and log, so no single directory rename can swap it). From here on EVERY
     # way out goes through the one recovery, which first stops that job and confirms it is gone.
     swap = " && ".join(f"mv -f {q(new_dir + '/' + n)} {q(panel.p(n))}" for n in [*changed, BUILD_FILE])
+    # From the swap on the lock is KEPT unless an outcome is verified (deployed, or reverted and verified): whatever
+    # exception escapes from here, the unlock in cmd_deploy's finally leaves the lock for a human.
+    panel.keep_lock = True
     try:
         if panel.job(swap).returncode != 0:
             raise _Abort("the swap did not complete")
@@ -645,12 +649,23 @@ def _deploy_locked(panel, a, data, local, remote, remote_mode, want_mode, old_bu
         if reason:
             raise _Abort(reason)
     except BaseException as exc:  # noqa: BLE001 - deliberately everything, KeyboardInterrupt included
-        _recover_deploy(panel, _interrupted(exc), local, remote, remote_mode, old_build, old_code_sha, bak, backed,
-                        gone, new_dir)
+        try:
+            _recover_deploy(panel, _interrupted(exc), local, remote, remote_mode, old_build, old_code_sha, bak, backed,
+                            gone, new_dir)
+        except Fail:
+            raise
+        except BaseException as exc2:  # noqa: BLE001 - the recovery itself was interrupted: exit 5, never a silent exit
+            panel.keep_lock = True
+            _report_stuck(panel, local, remote, bak, backed, gone)
+            raise Fail(5, f"deploy FAILED ({_interrupted(exc)}) and the recovery was interrupted ({_interrupted(exc2)}); "
+                          "the lock is KEPT. The panel needs a human now - see above.") from None
+    panel.keep_lock = False                    # deployed and verified
     try:
         pruned = len(prune_backups(panel, a.keep))
-    except Fail as exc:
-        pruned = f"none (pruning failed: {exc})"
+    except BaseException as exc:  # noqa: BLE001 - a pruning job left running keeps the lock
+        if not isinstance(exc, Fail) and not panel.stop_jobs():
+            panel.keep_lock = True
+        pruned = f"none (pruning failed: {_interrupted(exc)})"
     say(f"==> deployed and verified: {build_sha[:19]} is running, healthy, listening")
     say(f"    backup: {bak} (kept the last {a.keep} sets; pruned {pruned})")
     return 0
@@ -683,12 +698,12 @@ def _recover_deploy(panel, reason, local, remote, remote_mode, old_build, old_co
     except BaseException as exc:  # noqa: BLE001 - a hung or dropped revert is a failed revert, never a silent exit
         again = f"the revert could not complete ({_interrupted(exc)})"
     if again is None:
+        panel.keep_lock = False                # reverted and verified
         raise Fail(4, f"deploy FAILED ({reason}); the panel is back on the previous version "
                       f"(BUILD.json {old_build.get('sha', 'none')}) and verified healthy")
-    if not panel.stop_jobs():
-        panel.keep_lock = True
-    _report_stuck(panel, local, remote, bak, backed, gone)
     panel.keep_lock = True                 # an unrecovered panel keeps the lock: a human looks before anything runs again
+    panel.stop_jobs()
+    _report_stuck(panel, local, remote, bak, backed, gone)
     raise Fail(5, f"deploy FAILED ({reason}) AND the revert failed ({again}). The panel needs a human now - "
                   "see the state above and 'Roll back by hand' in docs/knowledge/panel-care.md")
 
@@ -704,8 +719,8 @@ def _report_stuck(panel: Panel, new: dict, old: dict, bak: str, backed: list, go
         body = panel.health()
         say(f"    unit {panel.unit}: {panel.active()}; /health: "
             f"{'no answer' if body is None else body.get('status')}")
-    except Exception as exc:  # noqa: BLE001 - the report must always reach the by-hand commands
-        say(f"    could not read the panel: {exc}")
+    except BaseException as exc:  # noqa: BLE001 - the report must always reach the by-hand commands (Ctrl-C included)
+        say(f"    could not read the panel: {_interrupted(exc)}")
     say("    by hand, on the panel (first make sure no job in the lock dir is alive: pgrep -s <id from job-*.pid>):")
     for n in backed:
         say(f"      cp -p {bak}/{n} {panel.p(n)}")
@@ -911,12 +926,14 @@ def cmd_restore(a: argparse.Namespace) -> int:
         offset = panel.log_size()
         # Stage every file next to its target (same filesystem, not live), then ONE remote job renames them all in.
         # From the first staged write on, EVERY way out goes through _recover_restore.
+        panel.keep_lock = True                 # from the first staged write on: kept unless an outcome is verified
         try:
             sfx = f"{TMP}.{panel.gen}"
             _stage_settings(panel, todo, sfx)
             if panel.job(" && ".join(f"mv -f {q(f['path'] + sfx)} {q(f['path'])}" for f, _ in todo)).returncode != 0:
                 raise _Abort("renaming the restored files into place did not complete")
             if not voice:
+                panel.keep_lock = False
                 say("==> restored")
                 return 0
             if panel.job("systemctl --user daemon-reload").returncode != 0:
@@ -926,7 +943,16 @@ def cmd_restore(a: argparse.Namespace) -> int:
             if reason:
                 raise _Abort(reason)
         except BaseException as exc:  # noqa: BLE001 - deliberately everything, KeyboardInterrupt included
-            _recover_restore(panel, _interrupted(exc), todo, saved, before, voice)
+            try:
+                _recover_restore(panel, _interrupted(exc), todo, saved, before, voice)
+            except Fail:
+                raise
+            except BaseException as exc2:  # noqa: BLE001 - the recovery itself was interrupted: exit 5, lock kept
+                panel.keep_lock = True
+                raise Fail(5, f"restore FAILED ({_interrupted(exc)}) and the recovery was interrupted "
+                              f"({_interrupted(exc2)}); the lock is KEPT. By hand: check the lock dir's job-*.pid sessions "
+                              f"are gone, then copy the files of the pre-restore copy back: {before}") from None
+        panel.keep_lock = False
         say("==> restored and verified: daemon active, healthy, listening")
         return 0
     finally:
@@ -979,13 +1005,13 @@ def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path,
     except BaseException as exc:  # noqa: BLE001 - a hung or dropped recovery is a failed recovery
         again = f"the recovery could not complete ({_interrupted(exc)})"
     if again is None:
+        panel.keep_lock = False
         raise Fail(4, f"restore FAILED ({reason}); the previous settings are back"
                       + (" and verified healthy" if voice else ""))
-    if not panel.stop_jobs():
-        panel.keep_lock = True
+    panel.keep_lock = True                 # an unrecovered panel keeps the lock: a human looks before anything runs again
+    panel.stop_jobs()
     say("==> by hand: copy each file under the pre-restore copy back to its panel path, then "
         f"systemctl --user daemon-reload && systemctl --user restart {panel.unit}")
-    panel.keep_lock = True                 # an unrecovered panel keeps the lock: a human looks before anything runs again
     raise Fail(5, f"restore FAILED ({reason}) AND putting the previous settings back failed ({again}); "
                   f"the pre-restore copy is {before}")
 
