@@ -289,7 +289,7 @@ SENDERS = {
     ("research_evidence.py", "_fetch_ddg"): (1, "WEB_SEARCH"),
     ("research_evidence.py", "_fetch_page_price"): (1, "WEB_FETCH"),
     ("research_evidence.py", "_fetch_tavily"): (1, "via web_search_provider.tavily_search_outcome"),
-    ("router_two_stage.py", "_post_sidecar"): (1, _MODEL),
+    ("router_two_stage.py", "_post_payload"): (1, _MODEL),
     ("router_two_stage.py", "sidecar_healthy"): (1, _MODEL),
     ("routers/auth.py", "logout"): (2, _LOCAL),
     ("routers/geo.py", "_fetch_nominatim"): (1, _GAP),

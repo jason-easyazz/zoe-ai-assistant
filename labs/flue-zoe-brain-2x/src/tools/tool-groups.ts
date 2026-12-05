@@ -221,10 +221,11 @@ const GROUP_TRIGGERS: Record<AbilityGroup, RegExp> = {
   // vs system_volume is the model's action choice, not disclosure's.
   media:
     /\b(play|put on)\b|\b(pause|resume|unpause|stop|skip|next|previous|shuffle|mute|unmute)\b|\bwhat(?:'s| is)(?: currently)? playing\b|\bvolume\b|\b(louder|quieter|turn it (?:up|down))\b|\b(?:spotify|music)\b/i,
-  // Light control only — the day-word-free "lights" noun with an on/off/dim/
-  // brighten verb, or the "<verb> the lights" shape.
+  // Light control — the day-word-free "lights" noun with an on/off/dim/
+  // brighten verb, or the "<verb> the lights" shape — and the heating / air
+  // conditioner (its nouns, or warmer / cooler).
   home:
-    /\blights?\b|\b(?:turn|switch|flip)\s+(?:on|off)\b|\b(?:dim|brighten)\b/i,
+    /\blights?\b|\b(?:turn|switch|flip)\s+(?:on|off)\b|\b(?:dim|brighten)\b|\b(?:air[\s-]?con(?:ditioner|ditioning)?|heating|heat\s+pump|thermostat|warmer|cooler|hotter|colder)\b/i,
   // Explicit "remember (that) ...", "don't forget ...", "keep in mind ...",
   // "make a note that ..." style WRITE requests. Emotional-weight turns are NOT
   // matched here: they come from zoe-data's own cue data (src/tools/emotional-cues.ts

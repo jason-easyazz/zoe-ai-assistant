@@ -1,0 +1,97 @@
+{
+  "activation": "relu",
+  "calibration": {
+    "classes": [
+      "alarms",
+      "calendar",
+      "chat",
+      "journal",
+      "lists",
+      "lookups",
+      "memory",
+      "messages",
+      "music",
+      "notes",
+      "people",
+      "reminders",
+      "routines",
+      "smart_home",
+      "time",
+      "timers",
+      "weather"
+    ],
+    "floors": {
+      "alarms": 0.74,
+      "calendar": 0.99,
+      "journal": 0.99,
+      "lists": 0.93,
+      "lookups": 0.89,
+      "memory": 0.98,
+      "messages": 0.93,
+      "music": 0.81,
+      "notes": 0.98,
+      "people": 0.99,
+      "reminders": 0.99,
+      "routines": 0.88,
+      "smart_home": 0.89,
+      "time": 0.74,
+      "timers": 0.92,
+      "weather": 0.94
+    },
+    "margin": 0.0,
+    "source": "calibration.json",
+    "source_sha256": "19a57e7a107bc8703f6b88c53f0dddf273831bdf21ddaa6de8354a761790f6a4",
+    "temperature": 1.9
+  },
+  "classes": [
+    "alarms",
+    "calendar",
+    "chat",
+    "journal",
+    "lists",
+    "lookups",
+    "memory",
+    "messages",
+    "music",
+    "notes",
+    "people",
+    "reminders",
+    "routines",
+    "smart_home",
+    "time",
+    "timers",
+    "weather"
+  ],
+  "dtypes": {
+    "coef_0": "float32",
+    "coef_1": "float32",
+    "intercept_0": "float32",
+    "intercept_1": "float32"
+  },
+  "estimator": "sklearn.neural_network.MLPClassifier",
+  "exported_with": {
+    "joblib": "1.5.3",
+    "numpy": "1.26.4",
+    "sklearn": "1.7.2"
+  },
+  "format": "zoe-router-head/1",
+  "input": "BAAI/bge-small-en-v1.5 embedding, float32, L2-normalised (semantic_router)",
+  "kind": "mlp",
+  "layer_shapes": [
+    [
+      384,
+      256
+    ],
+    [
+      256,
+      17
+    ]
+  ],
+  "n_features_in": 384,
+  "n_layers": 2,
+  "npz_sha256": "ae4b205c6d4e3fe1e285b804330f7ec194f2c4e9320ca9301d2e2546b57799a9",
+  "out_activation": "softmax",
+  "preprocessing": [],
+  "source": "router_head_agree.joblib",
+  "source_sha256": "41e034782352c15e1ad0f1cdb2a7c00b7a2368001be9bfa7420fc5de73d1fdca"
+}
