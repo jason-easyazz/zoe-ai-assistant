@@ -1050,20 +1050,51 @@ const media = defineTool({
 const ACTION_MAP: Record<string, string> = {
   on: 'turn_on', off: 'turn_off', dim: 'dim', brighten: 'brighten',
 };
+/**
+ * action=set — a CLIMATE setting (an air conditioner, the heating): `temperature`
+ * (absolute), or `change` (degrees, + warmer / - cooler), and/or `mode`, `fan`.
+ * Sent as smart_home slots `temperature` / `delta` / `mode` / `fan` (+ `room`),
+ * which zoe-data runs through the SAME climate resolver a spoken request uses
+ * (intent_router._execute_climate_slots → smart_home_service): it finds the real
+ * unit (by room, else the house's one unit, else it asks), checks the value
+ * against what that unit takes, and the household's per-device "who may use it"
+ * setting decides. The model never supplies an entity id or a unit's range.
+ */
+const CLIMATE_MODES = ['cool', 'heat', 'dry', 'fan', 'auto', 'off'] as const;
 const home = defineTool({
   name: 'home',
   description:
-    'Control smart-home lights via Home Assistant. action=on|off|dim|brighten, ' +
-    "optionally scoped to a room (kitchen/bedroom/living room). Lights only. NOT " +
-    'for music/media volume — use the media tool for that.',
+    'Control smart-home lights and the heating / air conditioner via Home Assistant. ' +
+    'action=on|off|dim|brighten for lights, optionally scoped to a room (kitchen/bedroom/living room). ' +
+    'action=set for the heating or air conditioner: temperature (degrees, absolute) OR change (degrees, ' +
+    'positive = warmer, negative = cooler), and/or mode (cool|heat|dry|fan|auto|off) and fan (low|medium|high|auto), ' +
+    'optionally with room. NOT for music/media volume — use the media tool for that.',
   input: v.object({
-    action: v.picklist(['on', 'off', 'dim', 'brighten']),
+    action: v.picklist(['on', 'off', 'dim', 'brighten', 'set']),
     room: v.optional(v.string()),
+    temperature: v.optional(v.number()),
+    change: v.optional(v.number()),
+    mode: v.optional(v.picklist(CLIMATE_MODES)),
+    fan: v.optional(v.string()),
   }),
   run: async ({ data, signal }) => {
-    const action = ACTION_MAP[data.action];
     const roomRaw = String(data?.room ?? '').trim();
     const room = roomRaw ? roomRaw.toLowerCase().replace(/\s+/g, '_') : '';
+    if (data.action === 'set') {
+      const slots: Record<string, unknown> = {};
+      if (typeof data.temperature === 'number') slots.temperature = data.temperature;
+      else if (typeof data.change === 'number') slots.delta = data.change;
+      if (data.mode) slots.mode = data.mode;
+      const fan = String(data.fan ?? '').trim().toLowerCase();
+      if (fan) slots.fan = fan;
+      if (Object.keys(slots).length === 0) {
+        return 'Say what to set: a temperature, a change, a mode or a fan speed.';
+      }
+      if (room) slots.room = room;
+      const where = roomRaw ? `the ${roomRaw} heating or air conditioner` : 'the heating or air conditioner';
+      return runWrite('smart_home', slots, 'smart home', `setting ${where}`, 'Done.', signal);
+    }
+    const action = ACTION_MAP[data.action];
     const where = room ? `the ${roomRaw} lights` : 'the lights';
     const label = { on: 'on', off: 'off', dim: 'dimmed', brighten: 'brightened' }[data.action];
     // entity is fixed 'light' in trusted code; the backend validates room→entity_id.

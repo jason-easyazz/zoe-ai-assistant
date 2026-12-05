@@ -1628,18 +1628,18 @@ async def _ha_control(entity_id: str, action: str, data: dict | None = None) -> 
         return {"error": panel_principal.HOME_CONTROL_REFUSAL}
     import home_opening
 
-    # Unlocking or opening needs an adult member or a verified voice session; nothing is sent otherwise. On whatever
-    # ZOE_OS_HOME says: the Zoe OS kernel's home door (in ``home_control.send``) is asked only after this has passed, and
-    # both must agree. The door adds to this check; it never replaces it.
-    if await home_opening.refused(entity_id, action, data, via="brain_tool"):
-        return {"error": home_opening.REFUSAL, "status": "refused"}
+    # Unlocking or opening needs an adult member or a verified voice session: the one sender (``home_control.send``) asks,
+    # for the caller of this turn, and sends nothing otherwise. On whatever ZOE_OS_HOME says: the Zoe OS kernel's home door
+    # is asked only after that has passed, and both must agree.
     body = {"entity_id": entity_id, "action": action, "data": data or {}}
     try:
         import home_control
 
-        r = await home_control.send(_HA_BRIDGE, home_control.DEVICE, body, timeout=_TOOL_TIMEOUT)
+        r = await home_control.send(_HA_BRIDGE, home_control.DEVICE, body, timeout=_TOOL_TIMEOUT, via="brain_tool")
         r.raise_for_status()
         return r.json()
+    except home_opening.Refused:      # adults only: nothing was sent
+        return {"error": home_opening.REFUSAL, "status": "refused"}
     except httpx.ConnectError:
         return {"error": "HA bridge offline — is homeassistant-mcp-bridge running?"}
     except Exception as exc:

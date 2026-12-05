@@ -1,168 +1,153 @@
-"""The home-control area of the door: the kernel decides and records a member's command to the house (a light, a switch, the
+"""The home-control area of the door: the kernel decides and records a member's command to the house (a light, a plug, the
 heating, a cover, a lock, a scene, a media player). Nothing is stored for it: the command goes to Home Assistant, sent by
 production. No device name, room name or scene name reaches this process: the verb, who asked, and the entity id.
 
-THE VERB CARRIES THE CLASS OF THING AND WHAT IS DONE TO IT, both closed codes: ``<class>.<act>`` with class one of ``light``,
-``switch``, ``climate``, ``cover``, ``lock``, ``scene``, ``media``, ``other`` and act one of ``on``, ``off``, ``set``, ``open``,
-``close``. The kernel decides by class, never by device.
+THE VERB IS CLOSED CODES ONLY. For a device: ``<kind>.<act>.<who>``.
+  * ``kind``  what the household says the device IS: ``light``, ``fan``, ``plug``, ``heating``, ``media``, ``cover``, ``lock``,
+              ``other`` (production holds that table; a wall light on a smart switch is a ``light``);
+  * ``act``   ``on``, ``off``, ``set``, ``open``, ``close`` (and ``quieter``, a media player turned down or muted);
+  * ``who``   who the household's admin says the device is for: ``everyone``, ``household`` or ``adults`` (a SETTING per
+              device, owner's standing rule 2026-12-01: "permissions for individual items will be determined by settings").
+A ``cover`` or a ``lock`` is ALWAYS for adults: ``cover.*.everyone`` / ``.household`` and ``lock.*.everyone`` / ``.household``
+are not verbs, so an ask that claims one is a protocol fault, rejected before anything is read or written (the integrity rule
+no setting loosens: what opens the house needs a verified adult). Beside the devices: ``scene.<act>`` (a scene or
+script), ``scene.lights.<who>`` (one production has READ and proved to touch lights only, with the strictest setting of
+its lights), ``scene.open`` (one that opens something
+or was not read), ``unseen.open`` (a command whose reach production could not tell: no target named, or not a known kind) and
+``mixed.set`` (devices of more than one kind in one command).
 
-    who                                  what
-    an adult                             everything
-    a child                              only the classes their LEVEL allows (below); else refuse adults_only
-    a guest on the roster                as the shared panel
-    the shared panel (nobody identified) everything EXCEPT opening: a lock or a cover that is not being closed -> adults_only
-    not on the roster                    refuse unknown_person (a member TAKEN OFF it too: never a guest; the door hands this
-                                         table only THAT kernel's current roster, ``Door._acting``)
+WHO IS ASKING, and what the device's setting opens to them:
 
-A CHILD'S LEVEL is a set of classes. It is stated per child, beside the roster (``home-levels.json``, read by ``file_levels``), as
-a level's name or as a plain list of classes; a child with nothing stated has ``DEFAULT_LEVEL``. The reader belongs to ONE
-kernel (``Home.levels``, ``Kernel.home``; the shadow daemon installs the file beside ITS roster): two kernels in one process
-never read each other's, and nothing in this module is state.
+    who is asking                                     what
+    an adult on the roster (FULL)                     everything
+    a child on the roster (level ``household``)       ``restricted_may``: the device is for ``household`` or ``everyone``
+    a guest member, the shared panel (``guest``)      ``restricted_may``: the device is for ``everyone``
+    not on the roster                                 refuse unknown_person (a member TAKEN OFF it too: never a guest;
+                                                      the door hands this table only THAT kernel's current roster)
 
-    level      a child may control
-    none       nothing
-    lights     lights, and media players (music is open to everyone)            <- the default
-    comfort    lights, media players, switches and plugs, scenes
-    most       all of ``comfort``, and the heating / cooling
-    (a list)   exactly the classes listed: the only way a child is given covers or locks
+``RESTRICTED_MAY`` IS THE ONE TABLE of ``<kind>.<act>`` someone who is not a full adult may ever do (every everyday act that
+cannot open the house), and ``restricted_may`` the one rule: the verb's ``<kind>.<act>`` is in the table, the target can BE
+that kind (``fits``), AND the device is open to the actor (``open_to``: its setting, or a speaker's quiet stops, ``QUIET_FREE``,
+which are open whoever it is for). A per-person grant or denial plugs in at ``open_to`` and nowhere else. Production keeps the
+same lines (``services/zoe-data/action_doors.py``; a contract test fails if the two disagree on any verb) for one purpose: what
+someone who is not a full adult may still do while this kernel cannot be reached (production then holds everyone to the
+strictest level, ``guest``).
 
-Locks and covers (a garage door is a cover) are in no named level: an adult has to list them for a child on purpose.
+SAYING WHAT A DEVICE IS AND WHO IT IS FOR is a change like any other: ``device.set.<kind>.<who>`` (the new values, closed
+codes; the device's id is the target), an ADULT only. ``device.set.<cover|lock>.<everyone|household>`` are not verbs either.
 
-THE CLASS IS THE TARGET'S, NOT THE CALLER'S WORD FOR IT. For everyone but an adult the kernel reads the class off the entity
-id's DOMAIN (``DOMAINS``, ``class_of``) and the verb must name that same class: ``light.on`` aimed at ``lock.<id>`` is refused
-``adults_only``, whoever built the verb. An id whose domain is not in the table, or no id at all, cannot be classed and is
-the STRICTEST case: an adult only (so the ``other`` class is in practice an adult's; a child is never given it by a list).
+An adult's verified voice session on the panel is asked AS THAT ADULT (production says who; the kernel checks the roster).
 
-SETTING A LEVEL is a change like any other (``level.set``; the child is the ``owner`` of the ask): an adult only.
+THE KIND IS NEVER TAKEN ON THE CALLER'S WORD ALONE. For everyone but an adult the target must be able to BE the verb's kind
+(``fits``): an entity id whose own domain says what it is (``DOMAIN_KIND``: a lock, a cover, a light, a media player ...)
+must match the verb (``light.on.everyone`` aimed at ``lock.<id>`` is refused ``adults_only``, whoever built the verb); a
+``switch.*`` / ``input_boolean.*`` may be any kind (the household says what it is; production holds that table). An id whose
+domain neither table holds, or no id at all, is the STRICTEST case: an adult only. A scene's, script's or automation's
+target is the closed code ``<domain>.any`` (its id is the name someone typed): its domain still says it is a scene.
 
 TWO SAFETY RULES LIVE IN PRODUCTION, and the verbs are shaped so it can keep them without knowing a device's name:
-  * turning a light or a media player OFF (``light.off``, ``media.off``) is never held up: it is made first and told afterwards;
-  * anything that could OPEN the house (class ``lock`` or ``cover`` with any act but ``close``) is ALWAYS asked first, and a
-    kernel that cannot be reached means NO. It is the one place where "kernel down" refuses instead of proceeding.
+  * turning OFF a light that is for everyone, or stopping a media player, is never held up: made first, told afterwards;
+  * anything that could OPEN the house or reach something unseen (``opens``) is ALWAYS asked first, and a kernel that cannot
+    be reached means NO. It is the one place where "kernel down" refuses a full adult instead of proceeding.
 """
 from __future__ import annotations
-
-from typing import Callable
 
 from .capability import ADULT, CHILD
 from .door import ADULTS_ONLY, PANEL, PRIVATE, UNKNOWN_PERSON, Area
 from .spine import Decision
 
-CLASSES = ("light", "switch", "climate", "cover", "lock", "scene", "media", "other")
+KINDS = ("light", "fan", "plug", "heating", "media", "cover", "lock", "other")
 ACTS = ("on", "off", "set", "open", "close")
-SET_LEVEL = "level.set"
-VERBS = (*(f"{c}.{a}" for c in CLASSES for a in ACTS), SET_LEVEL)
-SECURE_CLASSES = ("lock", "cover")
-#: an entity id's domain -> its class. The same table production builds its verb from (``action_doors._CLASS_OF``, pinned
-#: equal by ``services/zoe-data/tests/test_actions_kernel_door.py``). A domain not here has NO class: adults only.
-DOMAINS = {"light": "light", "switch": "switch", "input_boolean": "switch", "fan": "switch", "climate": "climate",
-           "water_heater": "climate", "humidifier": "climate", "cover": "cover", "valve": "cover", "lock": "lock",
-           "alarm_control_panel": "lock", "scene": "scene", "script": "scene", "automation": "scene", "media_player": "media"}
-LEVELS = {
-    "none": frozenset(),
-    "lights": frozenset({"light", "media"}),
-    "comfort": frozenset({"light", "media", "switch", "scene"}),
-    "most": frozenset({"light", "media", "switch", "scene", "climate"}),
-}
-DEFAULT_LEVEL = "lights"
+#: who the household says a device is for, widest first: ``everyone`` (a child, a guest and the bare panel too), ``household``
+#: (the members: adults and children, not a guest or the bare panel), ``adults`` (a full adult only)
+WHOS = ("everyone", "household", "adults")
+SECURE_KINDS = ("lock", "cover")                 # ALWAYS adults: ``<secure kind>.*.<anything but adults>`` is not a verb
+SET_DEVICE = "device.set"
 
 
-LEVELS_FILE = "home-levels.json"      # beside people.json, 0600: {"levels": {"<child id>": "<level name>" | [classes]}}
+def _settable(kind: str, who: str) -> bool:
+    """Is ``who`` a setting a device of this kind can have? A secure kind is for adults and nothing else (the integrity rule an
+    admin cannot loosen: what opens the house needs a verified adult)."""
+    return who == "adults" or kind not in SECURE_KINDS
 
 
-def file_levels(path) -> Callable[[], dict]:
-    """A reader of the levels file that follows the file with no restart, and reads on every use from the ONE file it has
-    just opened: the file is opened first, then everything asked of it (its owner-only mode, that it is a plain file, its
-    identity for the cache, its bytes) is asked of that open file, never of the path again. So a file swapped in between a
-    check and a read cannot be accepted on the old file's permissions, and a file that can no longer be opened states nothing
-    at once, cache or no cache.
+#: a device's verbs, the others' (scenes; reach unknown; more than one kind), and the setting of a device's kind and who
+DEVICE_VERBS = tuple(f"{k}.{a}.{w}" for k in KINDS for a in (*ACTS, *(("quieter",) if k == "media" else ()))
+                     for w in WHOS if _settable(k, w))
+#: ``scene.lights.<who>``: a scene or script production READ and proved to touch lights only, carrying the STRICTEST setting
+#: of the lights it touches (so a lights-only scene is never a way round an adults-only lamp)
+OTHER_VERBS = (*(f"scene.{a}" for a in ACTS), *(f"scene.lights.{w}" for w in WHOS), "unseen.open", "mixed.set")
+SET_VERBS = tuple(f"{SET_DEVICE}.{k}.{w}" for k in KINDS for w in WHOS if _settable(k, w))
+VERBS = (*DEVICE_VERBS, *OTHER_VERBS, *SET_VERBS)
+#: THE ONE TABLE: the ``<kind>.<act>`` someone who is not a full adult may EVER do, when the device's setting lets them
+#: (``open_to``). Every everyday act of every kind that cannot open the house: on, off and set (a light's brightness, the
+#: heating's temperature or mode, a speaker's volume), a speaker turned down, and a scene PROVED to touch lights only. Never a
+#: lock or a cover, never ``open``, never a scene that was not proved, never a command whose reach is unknown. The same line as
+#: ``services/zoe-data/action_doors.py`` ``RESTRICTED_MAY``.
+RESTRICTED_MAY = frozenset({*(f"{k}.{a}" for k in ("light", "fan", "plug", "heating", "media", "other")
+                              for a in ("on", "off", "set")), "media.quieter", "scene.lights"})
+#: acts open to anyone who may control the house at all, whoever the device is for: stopping or turning down a speaker
+#: (stop and silence always work). The same line as production's ``QUIET_FREE``.
+QUIET_FREE = frozenset({"media.off", "media.quieter"})
+#: an entity id's own domain -> the kind it IS whatever anyone says (the same table as production's
+#: ``action_doors.DOMAIN_KIND``, pinned equal by ``services/zoe-data/tests/test_os_shadow_contract.py``)
+DOMAIN_KIND = {"light": "light", "fan": "fan", "climate": "heating", "water_heater": "heating", "humidifier": "heating",
+               "media_player": "media", "cover": "cover", "valve": "cover", "lock": "lock", "alarm_control_panel": "lock",
+               "scene": "scene", "script": "scene", "automation": "scene"}
+#: domains the household may call any kind (a wall light on a smart switch is a ``switch.*``)
+ASSIGNABLE_DOMAINS = ("switch", "input_boolean")
+#: the level of someone who is not a full adult: a member of the household (a child), or a guest / the bare panel
+HOUSEHOLD, GUEST_LEVEL = "household", "guest"
 
-    A file that is missing, cannot be opened or read, is not that shape, is not a plain file, or that anyone but its owner
-    can read or write, states NOTHING: every child then has the default level, never more."""
-    import json
-    import os
-    import stat
 
-    seen: list = [None, {}]
+def open_to(actor: str | None, level: str, kind: str, act: str, who: str) -> bool:
+    """Is a device of this ``kind``, which the household says is for ``who``, open for ``act`` to this actor (someone who is
+    not a full adult, at ``level``: ``household`` for a child on the roster, ``guest`` for a guest or the bare panel)? THE ONE
+    PLACE that answers it. ``everyone`` opens it to both levels, ``household`` to a child only; a speaker's quiet stops are
+    open whoever it is for (``QUIET_FREE``). A per-person grant or denial belongs HERE, and nowhere else."""
+    if f"{kind}.{act}" in QUIET_FREE or who == "everyone":
+        return True
+    return who == HOUSEHOLD and level == HOUSEHOLD
 
-    def nothing() -> dict:
-        seen[:] = [None, {}]
-        return seen[1]
 
-    def read() -> dict:
-        try:
-            # O_NONBLOCK: a FIFO (or a device) put at the path must not hold the open until a writer appears; ``fstat`` below
-            # then rejects it as not a plain file
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
-        except OSError:
-            return nothing()
-        try:
-            st = os.fstat(fd)                                  # THIS file: the one the bytes below come from
-            if not stat.S_ISREG(st.st_mode) or st.st_mode & 0o077:
-                return nothing()
-            ident = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_uid)
-            if ident != seen[0]:
-                raw = json.loads(os.read(fd, 65536)).get("levels")
-                seen[:] = [ident, {k: v for k, v in raw.items() if isinstance(k, str)} if isinstance(raw, dict) else {}]
-            return seen[1]
-        except (OSError, ValueError, AttributeError):
-            return nothing()
-        finally:
-            os.close(fd)
-
-    return read
+def restricted_may(verb: str, actor: str | None = None, target: str | None = None, level: str = GUEST_LEVEL) -> bool:
+    """May someone who is not a full adult (at ``level``) do this, to this target? THE ONE RULE (module docstring): the table,
+    ``fits``, and ``open_to``. ``level`` defaults to the strictest."""
+    kind, _, rest = verb.partition(".")
+    act, _, who = rest.partition(".")
+    if f"{kind}.{act}" not in RESTRICTED_MAY or not fits(kind, target):
+        return False
+    return not who or open_to(actor, level, kind, act, who)
 
 
 def opens(verb: str) -> bool:
-    """Could this open the house? A lock or a cover, and anything but closing it."""
-    cls, _, act = verb.partition(".")
-    return cls in SECURE_CLASSES and act != "close"
+    """Could this open the house, or reach something unseen? A lock or a cover and anything but closing it; any ``open``."""
+    kind, _, rest = verb.partition(".")
+    act = rest.partition(".")[0]
+    return act == "open" or (kind in SECURE_KINDS and act != "close")
 
 
-def class_of(target) -> str | None:
-    """The class of the thing an entity id names, read off its domain; None when it cannot be classed (no id, or a domain
-    the table does not hold): the strictest case, an adult only."""
-    return DOMAINS.get(target.partition(".")[0]) if isinstance(target, str) else None
-
-
-def allowed_classes(stated) -> frozenset:
-    """A child's classes from what was stated for them: a level's name, a list of classes, or nothing (the default level).
-    Anything else (an unknown name, a list holding an unknown class, another type) is the DEFAULT, never more."""
-    if isinstance(stated, str) and stated in LEVELS:
-        return LEVELS[stated]
-    if isinstance(stated, (list, tuple)) and all(isinstance(c, str) and c in CLASSES for c in stated):
-        return frozenset(stated)
-    return LEVELS[DEFAULT_LEVEL]
+def fits(kind: str, target) -> bool:
+    """Can the thing this id names BE of this kind? Its own domain says, or the household may call it any kind. No id, or a
+    domain neither table holds: no (an adult only)."""
+    if not isinstance(target, str) or "." not in target:
+        return False
+    domain = target.partition(".")[0].strip().lower()
+    return domain in ASSIGNABLE_DOMAINS or DOMAIN_KIND.get(domain) == kind
 
 
 def decide(people: dict, verb: str, actor: str, *, via: str | None = None, owner: str | None = None,
-           visibility: str = PRIVATE, levels: Callable[[], dict] = dict, target: str | None = None) -> Decision:
+           visibility: str = PRIVATE, target: str | None = None) -> Decision:
     """The whole permission table (module docstring), one rule per line. ``people``: those on the CURRENT roster (the door
-    hands only them, ``Door._acting``). ``levels``: ``() -> {child id: level name | list of classes}``, the deciding kernel's."""
+    hands only them, ``Door._acting``)."""
     panel = via == PANEL
     who = None if panel else people.get(actor)
     if not panel and who is None:
         return Decision(False, UNKNOWN_PERSON)
-    if who is not None and who.role == ADULT:                      # an adult: everything, a child's level included
+    if who is not None and who.role == ADULT:                      # FULL: an adult on the roster
         return Decision(True)
-    if verb == SET_LEVEL:                                          # only an adult states what a child may control
-        return Decision(False, ADULTS_ONLY)
-    cls = verb.partition(".")[0]
-    if class_of(target) != cls:                                    # the verb's class is not the target's (or it has none):
-        return Decision(False, ADULTS_ONLY)                        # never decided on the caller's word for it
-    if who is not None and who.role == CHILD:                      # a child: the classes their level allows
-        return Decision(True) if cls in allowed_classes(levels().get(actor)) else Decision(False, ADULTS_ONLY)
-    return Decision(False, ADULTS_ONLY) if opens(verb) else Decision(True)      # the panel, a guest: anything but opening
+    level = HOUSEHOLD if who is not None and who.role == CHILD else GUEST_LEVEL      # a guest member and the panel: guest
+    return Decision(True) if restricted_may(verb, None if panel else actor, target, level) else Decision(False, ADULTS_ONLY)
 
 
-class Home:
-    """ONE kernel's home-control area: the table above with that kernel's own levels reader (``levels``; nothing stated until
-    the owner installs one, so every child has the default). Built by ``Kernel.__init__`` (``Kernel.home``), its ``area`` is
-    the door's "home"."""
-
-    def __init__(self, levels: Callable[[], dict] = dict) -> None:
-        self.levels = levels
-        self.area = Area("home", VERBS, self.decide, target="entity", sees_target=True)
-
-    def decide(self, people: dict, verb: str, actor: str, **kw) -> Decision:
-        return decide(people, verb, actor, levels=self.levels, **kw)
+AREA = Area("home", VERBS, decide, target="entity", sees_target=True)
