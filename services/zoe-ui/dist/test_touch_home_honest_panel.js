@@ -174,7 +174,7 @@ const run = (box, code) => vm.runInContext(code, box);
       if (/<input(?![^>]*type="range")|<textarea|contenteditable|createElement\('input'\)/.test(blk)) bad.push('a text field in Settings');
       if (/(?<![\w.])fetch\(/.test(blk)) bad.push('a fetch in Settings that skips zfetch');
       if (/location\.(href|assign|replace)|window\.open|data-go|\.html['"?#]/.test(blk)) bad.push('Settings routes off the estate');
-      ["apiGet('/api/enrollment/state')", "apiGet('/api/omi/my-pendant')", "apiGet('/api/omi/health')", "apiGet(on?'/api/notifications/pending?panel=1':'/api/notifications/pending')",
+      ["apiGet('/api/enrollment/state')", "apiGet('/api/omi/my-pendant')", "apiGet('/api/omi/health')", "apiGet('/api/notifications/pending')", "apiGet('/api/notifications/pending?panel=1')",
         "zfetch('/sw.js'", "if(a==='pendlink')panelVoice(", "if(a==='notecard')orbPress(", "Pendant sync isn’t switched on.",
         "Say: “Zoe, learn my voice”"].forEach((x) => { if (!blk.includes(x)) bad.push('missing: ' + x); });
       if (!/if\(guest\)\{wireSetSys\(\);return host\.onclick=setClick;\}\s*wireSetVoiceId\(\);/.test(blk)) bad.push('a guest is not stopped before the member rows');
@@ -379,9 +379,9 @@ const run = (box, code) => vm.runInContext(code, box);
     ['the downgrade repaint', 'downgradeClears', 'if(PRIVATE_BOXES[_cur])show(_cur);}', '}'],
     ['the display-row drop', 'lateAnswer', "if(_cur!=='settings'||!sessLive(s0))return;var pr=", "if(_cur!=='settings')return;var pr="],
     ['the voice-row drop', 'lateAnswer', "        if(_cur!=='settings'||!sessLive(s0))return;\n        var voices=", "        if(_cur!=='settings')return;\n        var voices="],
-    ['the inbox-answer follow-up (the poll-only _listOn choice)', 'beforeFirstPoll', "if(!on&&r[1]&&r[1].notify_touch===true&&sessKey()===s0)return", "if(false)return"],
-    ['the flag-off main URL (an always-?panel=1 read)', 'flagOffIsMain', "apiGet(on?'/api/notifications/pending?panel=1':'/api/notifications/pending')", "apiGet('/api/notifications/pending?panel=1')"],
-    ['the flag-off raw render (an always-filter pass over the notifications)', 'flagOffIsMain', "ns=touch?raw.filter(", "ns=true?raw.filter("],
+    ['the inbox-answer follow-up (the poll-only _listOn choice)', 'beforeFirstPoll', "if(r[1]&&r[1].notify_touch===true){if(sessKey()===s0)wireSetNotesTouch(s0,r[1]);return;}", ""],
+    ['the flag-off main URL (an always-?panel=1 read)', 'flagOffIsMain', "Promise.all([apiGet('/api/notifications/pending'),", "Promise.all([apiGet('/api/notifications/pending?panel=1'),"],
+    ['the flag-off raw render (an always-filter pass over the notifications)', 'flagOffIsMain', "      var ns=(r[0]&&r[0].notifications)||[],card=", "      var ns=((r[0]&&r[0].notifications)||[]).filter(function(n){return true;}),card="],
     ['the idle-logout-row drop', 'lateAnswer', "if(_cur!=='settings'||!sessLive(s0))return;var cur=", "if(_cur!=='settings')return;var cur="],
   ]) {
     let bad;
