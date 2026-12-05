@@ -346,7 +346,14 @@ const run = (box, code) => vm.runInContext(code, box);
       for (const polled of [false, true]) {
         const b = settingsBox(text, 'M1', MEMBER); if (polled) b._listOn = false;
         vm.runInContext('wireSettings()', b);
-        await answerAll(b); await answerAll(b);
+        // main renders the notifications array AS RETURNED: flag off, no extra pass (a filter) may run over it
+        const realFilter = Array.prototype.filter; let passes = 0;
+        Array.prototype.filter = function (...a) {
+          if (this.length && this[0] && typeof this[0] === 'object' && 'title' in this[0]) passes++;
+          return realFilter.apply(this, a);
+        };
+        try { await answerAll(b); await answerAll(b); } finally { Array.prototype.filter = realFilter; }
+        if (passes) bad.push('flag off' + (polled ? ' (polled)' : ' (before the first poll)') + ': the notifications were filtered ' + passes + ' time(s); main renders them as returned');
         const asked = b.urls.filter((u) => /\/api\/(notifications|proactive)\//.test(u));
         if (JSON.stringify(asked) !== JSON.stringify(['/api/notifications/pending', '/api/proactive/inbox']))
           bad.push('flag off' + (polled ? ' (polled)' : ' (before the first poll)') + ' differs from main, asked: ' + JSON.stringify(asked));
@@ -374,6 +381,7 @@ const run = (box, code) => vm.runInContext(code, box);
     ['the voice-row drop', 'lateAnswer', "        if(_cur!=='settings'||!sessLive(s0))return;\n        var voices=", "        if(_cur!=='settings')return;\n        var voices="],
     ['the inbox-answer follow-up (the poll-only _listOn choice)', 'beforeFirstPoll', "if(!on&&r[1]&&r[1].notify_touch===true&&sessKey()===s0)return", "if(false)return"],
     ['the flag-off main URL (an always-?panel=1 read)', 'flagOffIsMain', "apiGet(on?'/api/notifications/pending?panel=1':'/api/notifications/pending')", "apiGet('/api/notifications/pending?panel=1')"],
+    ['the flag-off raw render (an always-filter pass over the notifications)', 'flagOffIsMain', "ns=touch?raw.filter(", "ns=true?raw.filter("],
     ['the idle-logout-row drop', 'lateAnswer', "if(_cur!=='settings'||!sessLive(s0))return;var cur=", "if(_cur!=='settings')return;var cur="],
   ]) {
     let bad;
