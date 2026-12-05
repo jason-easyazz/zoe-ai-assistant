@@ -56,5 +56,9 @@ in step 2. Brain down 19:31 to about 19:37.
 
 ## Rollback
 
-`cp -a ~/.zoe/unit-backups/<the 2026-12-05 llama-b13004 dir>/llama-server.service ~/.config/systemd/user/`, then
-`systemctl --user daemon-reload`, stop `kokoro-tts`, restart `llama-server`, start `kokoro-tts`.
+Restore every unit file the switch touched from `~/.zoe/unit-backups/<the 2026-12-05 llama-b13004 dir>/`: the base
+`llama-server.service`, and any drop-in in `~/.config/systemd/user/llama-server.service.d/` that names the build (on
+2026-12-05 none did: `grep -l llama.cpp-b1 ~/.config/systemd/user/llama-server.service.d/*` was empty; check again, and
+back up and restore any that appears). Then `systemctl --user daemon-reload`, stop `kokoro-tts`, restart `llama-server`,
+start `kokoro-tts`, and confirm `readlink /proc/$(systemctl --user show -p MainPID --value llama-server)/exe` names
+`llama.cpp-b11982` (binary and `LD_LIBRARY_PATH` must name the same build).
