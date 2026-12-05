@@ -62,6 +62,7 @@ _household = 0              # household (non-keeper) brain turns in flight: a ba
 _preempted_at = 0.0         # monotonic stamp of the last preemption: the backlog's max_defer restarts from here
 _holders: set = set()       # one future per preemptible background call holding the slot; a household turn start fires them
 MAX_PREEMPTS = 10           # a call preempted this many times gives up (BrainSlotPreempted) rather than retry forever
+TURN_HOOKS: list = []       # zero-argument callables run when a household turn starts (brain_gate's log aid); empty = nothing
 STATS = {"deferred": 0, "released_quiet": 0, "released_max": 0, "immediate": 0, "preempted": 0}
 
 
@@ -125,6 +126,11 @@ def turn_started(keeper: bool = False) -> None:
         _household += 1
         _last_activity = _clock()
         _preempt_holders()
+        for hook in TURN_HOOKS:
+            try:
+                hook()
+            except Exception:  # noqa: BLE001 - a hook must never break a turn
+                pass
 
 
 def turn_finished(keeper: bool = False) -> None:
@@ -178,6 +184,11 @@ def last_turn_age_s() -> Optional[float]:
     return max(0.0, _clock() - stamp)
 
 
+def household_turns() -> int:
+    """Household (non-keeper) brain turns in flight right now, a wake's own warm included."""
+    return _household
+
+
 def waiters() -> int:
     """Background calls waiting on (or holding) the gate right now. A batch is still draining while this is > 0."""
     return _waiters
@@ -204,6 +215,11 @@ def _helpers_wait(now: Optional[float] = None) -> bool:
     if _keeper_activity <= 0.0:
         return False
     return ((now if now is not None else _clock()) - _keeper_activity) < quiet_s()
+
+
+def helpers_wait(now: Optional[float] = None) -> bool:
+    """Public read of the quiet rule ``background_slot`` applies (``brain_gate`` applies it to callers outside this guard)."""
+    return _helpers_wait(now)
 
 
 @asynccontextmanager

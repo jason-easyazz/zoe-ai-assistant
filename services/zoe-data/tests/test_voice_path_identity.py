@@ -99,8 +99,13 @@ def bridge(monkeypatch):
     import zoe_agent
 
     calls: list = []
+    import home_control
+
     monkeypatch.setattr(smart_home_service, "httpx", _fake_httpx(calls))
     monkeypatch.setattr(zoe_agent, "httpx", _fake_httpx(calls))
+    # every command leaves through the one sender (``home_control.send``) and it has its own ``httpx``: without this the
+    # commands of this rig went to whatever bridge the environment names, and two tests failed
+    monkeypatch.setattr(home_control, "httpx", _fake_httpx(calls))
     return calls
 
 
@@ -512,3 +517,73 @@ async def test_enrolment_and_adaptation_are_refused_over_the_relay(monkeypatch):
         with pytest.raises(HTTPException) as exc:
             await call
         assert exc.value.status_code == 403 and "relay" in exc.value.detail
+
+
+# ── 5. who the home door asks as, while an adult's PIN sign-in on the panel is fresh; every other door sees main's actor ──────
+#: (speaker, the SHARED actor main's code sets after its rebind - every door but home reads it, lookups included -, the HOME
+#: door's asker, the speaker the home note carries). The shared actor is derived from main's own lines, kept byte for byte:
+#: ``_scope_identity_user`` (VS ``observe_turn``: a verified voice of another member than the fresh PIN's gets no scope; an
+#: unidentified voice gets the PIN member; a named guest is reset to none) and ``if _scope_identity_user: rebind_actor(...)``.
+_PIN_CASES = [
+    ("child", "guest", "kip", "kip"),          # (b) a recognised child: main leaves the panel; the HOME door asks as the child
+    ("member", "guest", "remy", "remy"),       # (c) another member below adult
+    ("guest", "guest", None, None),            # (a) a named guest: the panel everywhere
+    ("nobody", "alice", "alice", None),        # a voice identified as nobody: follows the PIN sign-in (owner decision 2026-11-30)
+]
+
+
+@pytest.mark.parametrize("speaker, main_actor, home_asker, noted", _PIN_CASES)
+async def test_the_shared_actor_is_mains_and_only_the_home_door_asks_as_this_turns_speaker(monkeypatch, speaker, main_actor,
+                                                                                           home_asker, noted):
+    """``ZOE_VOICE_SESSION`` on, Alice's fresh PIN on the panel. The SHARED actor (``kernel_door.acting``), which the lookups,
+    messages, music and every other door read, is EXACTLY what main sets; a lookup in this turn is therefore checked and
+    recorded as main records it. Only the HOME door reads this turn's speaker, from its own note (``home_opening.decide``).
+    Control run: ``shared_rebind_to_speaker`` (``rebind_actor(<verified speaker> or _scope_identity_user)``, the previous
+    line) changes the shared actor for the child: ``assert 'kip' == 'guest'``."""
+    import home_opening
+    import kernel_door
+    import named_guests
+
+    monkeypatch.setenv("ZOE_VOICE_SESSION", "1")
+    store = _KeyedStore()
+    seen = _wire(monkeypatch, store)
+    store.sessions[PANEL_A] = {"user_id": "alice", "last_seen_at": _ts(30)}           # Alice's fresh PIN sign-in
+    acted: list = []
+
+    async def is_adult(user_id):
+        return user_id == "alice"
+
+    monkeypatch.setattr(home_opening, "_adult", is_adult)
+
+    async def record(text, user_id, *, context=None, db=None, **_kw):
+        level = await home_opening.decide(secure=False)
+        note = home_opening._VOICE.get()
+        acted.append(((kernel_door.acting() or ("-",))[0], level.asker, note.speaker if note else "-"))
+        return {"handled": True, "spoken_summary": "Done.", "intent": {"domain": "smart_home", "action": "turn_on"},
+                "skybridge_context": {"domain": "smart_home"}, "cards": []}
+
+    monkeypatch.setitem(sys.modules, "skybridge_service", types.SimpleNamespace(resolve_skybridge_request=record))
+    member = {"child": "kip", "member": "remy"}.get(speaker)
+
+    async def accepted(payload, caller):
+        return member
+
+    monkeypatch.setattr(voice_tts, "_accepted_voice_claim", accepted)
+    guest = named_guests.Guest(person_id="p-quinn", name="Quinn", owner_user_id="alice") if speaker == "guest" else None
+
+    async def accept(payload, caller, *, member_identified):
+        return guest
+
+    monkeypatch.setattr(named_guests, "accept", accept)
+    kernel_door.note_actor("guest")                                   # the device turn enters as the shared panel
+    payload = {"panel_id": PANEL_A, "text": "turn on the heating"}
+    if member:
+        payload.update(_claim(member))
+    await voice_tts.voice_command({"text": "turn on the heating", **payload}, caller=_device(PANEL_A), stream=False, db=object())
+    if seen["spawned"]:
+        await asyncio.gather(*seen["spawned"], return_exceptions=True)
+    assert acted, "the turn never reached the resolver"
+    shared, asker, spoke = acted[-1]
+    assert shared == main_actor, (speaker, acted)                     # what every other door (lookups included) reads
+    assert asker == home_asker, (speaker, acted)                      # the home door, alone
+    assert spoke == noted, (speaker, acted)

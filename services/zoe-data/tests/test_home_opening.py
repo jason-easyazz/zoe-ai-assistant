@@ -36,6 +36,8 @@ pytestmark = pytest.mark.ci_safe
 ADULT, CHILD, PANEL = "member-ova", "member-kip", "kitchen-panel"      # the panel the shared registry fixture registers
 REAL_LOOKUP = manner_block._account_is_adult
 MEMBER = {"user_id": ADULT, "role": "user"}
+#: what the faked bridge answers a command it took (the wire under the one sender, ``home_control.send``)
+SENT = {"ok": True, "message": "Successfully executed", "result": {}}
 KID = {"user_id": CHILD, "role": "user"}
 GUEST = {"user_id": "guest", "role": "guest"}
 BARE_PANEL = {"user_id": "guest", "role": "guest", "panel_id": PANEL}
@@ -58,14 +60,6 @@ def house(monkeypatch):
     async def account_is_adult(user_id, db=None):      # the account record; the real ``manner_block.is_adult`` runs over it
         return user_id == ADULT
 
-    async def bridge(path, body):
-        state["sent"].append((path, body["entity_id"], body["action"]))
-        return {"ok": True}
-
-    async def spoken_bridge(path, payload):
-        state["sent"].append((path, payload["entity_id"], payload["action"]))
-        return {"message": "Successfully executed", "result": {}}
-
     class Client:
         def __init__(self, *a, **k):
             pass
@@ -77,21 +71,24 @@ def house(monkeypatch):
             return False
 
         async def post(self, url, json=None):
-            state["sent"].append(("/devices/control", json["entity_id"], json["action"]))
+            # every sender's command, at the wire under the one sender (``home_control.send``, which asks the adults-only
+            # check): a stub any higher would stand in for the check itself
+            path = "/scenes/activate" if url.endswith("/scenes/activate") else "/devices/control"
+            state["sent"].append((path, json.get("scene_id") or json["entity_id"], json.get("action", "turn_on")))
 
             class R:
+                status_code = 200
+
                 def raise_for_status(self):
                     return None
 
                 def json(self):
-                    return {"ok": True}
+                    return dict(SENT)
 
             return R()
 
     monkeypatch.setattr(manner_block, "_account_is_adult", account_is_adult)
     monkeypatch.setattr(voice_session, "active_member", lambda panel: state["session"] if panel == PANEL else None)
-    monkeypatch.setattr(ha_control, "_bridge_post", bridge)
-    monkeypatch.setattr(smart_home_service, "_ha_post", spoken_bridge)
     monkeypatch.setattr(zoe_agent.httpx, "AsyncClient", Client)
     token, turn = home_opening._TURN.set(None), panel_principal._home_control_turn.set(None)
     yield state
@@ -196,12 +193,33 @@ async def test_today_the_real_bridge_carries_no_unlock_or_open_for_anyone(house,
             called.append((domain, service, entity_id))
             return {"ok": True}
 
-    async def real_bridge(path, body):
-        reached.append(body["action"])
-        return await bridge.control_device(bridge.DeviceControlRequest(**body))
+    class RealBridge:      # at the wire, under the one sender (which asks the adults-only check): the bridge's own code answers
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def post(self, url, json=None):
+            reached.append(json["action"])
+            result = await bridge.control_device(bridge.DeviceControlRequest(**json))
+
+            class R:
+                status_code = 200
+
+                def raise_for_status(self):
+                    return None
+
+                def json(self):
+                    return result
+
+            return R()
 
     monkeypatch.setattr(bridge, "ha_bridge", FakeHomeAssistant())
-    monkeypatch.setattr(ha_control, "_bridge_post", real_bridge)
+    monkeypatch.setattr(zoe_agent.httpx, "AsyncClient", RealBridge)
     with pytest.raises(HTTPException) as exc:
         await _route(KID, "lock.front_door", "unlock")
     assert exc.value.status_code == 403 and reached == []                               # refused by Zoe: never asked of the bridge
@@ -243,17 +261,17 @@ async def test_the_tool_opens_for_an_adults_turn_and_for_nobody_else(house, enti
     home_opening._TURN.set(None)                                                        # not a turn at all
     assert (await zoe_agent._ha_control(entity, action)).get("status") == "refused" and house["sent"] == []
     home_opening.note_turn(MEMBER)
-    assert await zoe_agent._ha_control(entity, action) == {"ok": True} and len(house["sent"]) == 1
+    assert await zoe_agent._ha_control(entity, action) == SENT and len(house["sent"]) == 1
     house["session"] = ADULT
     home_opening.note_turn(BARE_PANEL)
-    assert await zoe_agent._ha_control(entity, action) == {"ok": True}                  # the panel, inside an adult's voice session
+    assert await zoe_agent._ha_control(entity, action) == SENT                  # the panel, inside an adult's voice session
 
 
 async def test_the_tool_locks_closes_and_does_everything_else_for_every_turn_as_before(house):
     for turn in (MEMBER, KID, GUEST, BARE_PANEL):
         home_opening.note_turn(turn)
         for entity, action in CLOSING + ORDINARY:
-            assert await zoe_agent._ha_control(entity, action) == {"ok": True}
+            assert await zoe_agent._ha_control(entity, action) == SENT
     assert len(house["sent"]) == 4 * len(CLOSING + ORDINARY)
 
 
@@ -264,7 +282,7 @@ async def test_a_turn_notes_who_it_is_for(house, monkeypatch):
 
     monkeypatch.setattr(panel_principal, "may_control_home", allowed)
     await panel_principal.record_turn_home_control(None, MEMBER)
-    assert await zoe_agent._ha_control("lock.front_door", "unlock") == {"ok": True}
+    assert await zoe_agent._ha_control("lock.front_door", "unlock") == SENT
     await panel_principal.record_turn_home_control(None, KID)
     assert (await zoe_agent._ha_control("lock.front_door", "unlock"))["status"] == "refused"
 
@@ -276,7 +294,7 @@ async def test_a_turn_from_the_kiosk_at_its_registered_address_notes_which_panel
     phone = Request({"type": "http", "method": "POST", "path": "/", "headers": [], "client": (PHONE_IP, 1)})
     house["session"] = ADULT
     assert await panel_principal.record_turn_home_control(kiosk, dict(GUEST)) is True
-    assert await zoe_agent._ha_control("lock.front_door", "unlock") == {"ok": True}
+    assert await zoe_agent._ha_control("lock.front_door", "unlock") == SENT
     house["session"] = CHILD
     assert (await zoe_agent._ha_control("lock.front_door", "unlock"))["status"] == "refused"
     house["session"] = ADULT
@@ -299,10 +317,10 @@ async def test_an_ordinary_turn_adds_no_lookup_and_an_opening_turn_resolves_its_
     kiosk = Request({"type": "http", "method": "POST", "path": "/", "headers": [(b"x-real-ip", PANEL_IP.encode())], "client": (PROXY, 1)})
     house["session"] = ADULT
     assert await panel_principal.record_turn_home_control(kiosk, dict(GUEST)) is True and len(statements) == 1
-    assert await zoe_agent._ha_control("light.kitchen_lamp", "turn_on") == {"ok": True}
-    assert await zoe_agent._ha_control("lock.front_door", "lock") == {"ok": True} and len(statements) == 1
-    assert await zoe_agent._ha_control("lock.front_door", "unlock") == {"ok": True} and len(statements) == 3
-    assert await zoe_agent._ha_control("cover.garage_door", "open_cover") == {"ok": True}
+    assert await zoe_agent._ha_control("light.kitchen_lamp", "turn_on") == SENT
+    assert await zoe_agent._ha_control("lock.front_door", "lock") == SENT and len(statements) == 1
+    assert await zoe_agent._ha_control("lock.front_door", "unlock") == SENT and len(statements) == 3
+    assert await zoe_agent._ha_control("cover.garage_door", "open_cover") == SENT
     assert await smart_home_service.set_device("cover.garage_door", True) is True and len(statements) == 3
 
 

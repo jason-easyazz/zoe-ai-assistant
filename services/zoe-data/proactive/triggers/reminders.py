@@ -42,6 +42,37 @@ def on_connection(db):
         _CALLERS_DB.reset(token)
 
 
+# Registrations a locked, transactional caller defers until its transaction has committed (``defer_registration``).
+_DEFERRED: contextvars.ContextVar = contextvars.ContextVar("reminder_jobs_deferred", default=None)
+# Set by a locked reminder schedule (``defer_registration(guard_reminder=True)``): the row insert is then CONDITIONAL on the
+# reminder still existing, owned by the caller and live, in the same statement (see ``schedule_reminder``).
+_GUARD_REMINDER: contextvars.ContextVar = contextvars.ContextVar("reminder_insert_guarded", default=False)
+
+# ``schedule_reminder`` returns this when a guarded insert found the reminder gone / re-owned / no longer live: nothing was
+# written and no job will be registered.
+NOT_SCHEDULED = ""
+
+
+class _Pending(list):
+    """The deferred registrations of one locked schedule; ``failed`` is set when a post-commit registration did not take."""
+    failed = False
+
+
+@contextlib.contextmanager
+def defer_registration(guard_reminder: bool = False):
+    """Inside this block ``schedule_reminder`` inserts its row but does NOT register the scheduler job; it yields the list of
+    pending registrations (zero-argument coroutine functions). The caller awaits them AFTER its transaction commits, and drops
+    them if it rolls back: a job never runs ahead of its row, and a rolled-back row leaves no job."""
+    pending = _Pending()
+    token = _DEFERRED.set(pending)
+    guard_token = _GUARD_REMINDER.set(guard_reminder)
+    try:
+        yield pending
+    finally:
+        _GUARD_REMINDER.reset(guard_token)
+        _DEFERRED.reset(token)
+
+
 @contextlib.asynccontextmanager
 async def _get_compat_db():
     held = _CALLERS_DB.get()
@@ -184,7 +215,7 @@ async def _claim_scheduled_for_fire(scheduled_id: str):
         async with db.execute(
             "UPDATE proactive_scheduled SET claimed_at = ? "
             "WHERE id = ? AND fired = 0 AND (claimed_at IS NULL OR claimed_at < ?) "
-            "RETURNING id, item_id, schedule_generation, send_at, attempts",
+            "RETURNING id, user_id, message, item_id, schedule_generation, send_at, attempts",
             (_utc_iso(now), scheduled_id, stuck_cutoff),
         ) as cur:
             row = await cur.fetchone()
@@ -264,7 +295,14 @@ async def _record_fire_failure_and_release(scheduled_id: str, exc: Exception) ->
         log.error("could not record fire failure for %s", scheduled_id)
 
 
-async def _fire_reminder(pending_id: str, user_id: str, message: str) -> None:
+def _col(row, key: str) -> str:
+    try:
+        return row[key] or ""
+    except (KeyError, IndexError, TypeError):
+        return ""
+
+
+async def _fire_reminder(pending_id: str, user_id: str = "", message: str = "") -> None:
     """
     Called by APScheduler at the scheduled time (and by listener/reconcile-
     registered catch-up jobs). Imports engine here to avoid circular imports.
@@ -292,6 +330,10 @@ async def _fire_reminder(pending_id: str, user_id: str, message: str) -> None:
         log.info("reminder %s already claimed/fired elsewhere — skipping duplicate", pending_id)
         return
 
+    # The job store holds only the row id (a forgotten reminder's text must never sit in APScheduler's persistent store): who it is
+    # for and what it says are read from the claimed row. A job registered by an older build still carries both as arguments.
+    user_id = user_id or _col(claim, "user_id")
+    message = message or _col(claim, "message")
     item_id = claim["item_id"] or ""
     job_generation = claim["schedule_generation"] or 0
     if item_id and await _reminder_job_superseded(item_id, job_generation):
@@ -359,27 +401,141 @@ async def schedule_reminder(
     generation = await _reminder_generation(item_id)
 
     async with _get_compat_db() as db:
-        await db.execute(
-            """INSERT INTO proactive_scheduled
-               (id, user_id, message, trigger_type, send_at, apscheduler_job_id,
-                fired, item_id, schedule_generation)
-               VALUES (?, ?, ?, 'reminder', ?, ?, 0, ?, ?)""",
-            (row_id, user_id, message, send_str, job_id, item_id, generation),
-        )
+        if _GUARD_REMINDER.get() and item_id:
+            # The write is conditional on the reminder STILL being there, owned by this caller and live, decided in the SAME
+            # statement as the insert: a forget / delete that landed after the caller's re-read cannot be followed by this row
+            # (its text would come back). Zero rows inserted -> nothing written, no job. (On PostgreSQL the caller also holds
+            # the reminder row ``FOR UPDATE``, so a concurrent delete waits for this commit instead of racing the statement.)
+            async with db.execute(
+                """INSERT INTO proactive_scheduled
+                   (id, user_id, message, trigger_type, send_at, apscheduler_job_id,
+                    fired, item_id, schedule_generation)
+                   SELECT CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT), 'reminder', CAST(? AS TEXT), CAST(? AS TEXT),
+                          0, CAST(? AS TEXT), CAST(? AS INTEGER)
+                   WHERE EXISTS (SELECT 1 FROM reminders WHERE id = ? AND user_id = ? AND is_active = 1
+                                 AND acknowledged = 0 AND deleted = 0)
+                   RETURNING id""",
+                (row_id, user_id, message, send_str, job_id, item_id, generation, item_id, user_id),
+            ) as cur:
+                inserted = await cur.fetchone()
+            if inserted is None:
+                log.info("schedule_reminder: reminder %s is gone or no longer live; nothing scheduled", item_id)
+                return NOT_SCHEDULED
+        else:
+            await db.execute(
+                """INSERT INTO proactive_scheduled
+                   (id, user_id, message, trigger_type, send_at, apscheduler_job_id,
+                    fired, item_id, schedule_generation)
+                   VALUES (?, ?, ?, 'reminder', ?, ?, 0, ?, ?)""",
+                (row_id, user_id, message, send_str, job_id, item_id, generation),
+            )
         await db.commit()
 
-    # Register the scheduler job AFTER the row exists. If registration fails the
-    # row would otherwise linger as a "scheduled" reminder that can never fire,
-    # so compensate by deleting the orphan row before re-raising.
+    # Register the scheduler job AFTER the row exists. Inside ``defer_registration`` (the locked, transactional schedule of
+    # ``reminder_scan.schedule_due_reminder``) the registration waits until the transaction has COMMITTED: a job must never
+    # run ahead of its row (the claim would find nothing and the reminder would be lost), and a rolled-back row must leave no job.
+    pending = _DEFERRED.get()
+    if pending is not None:
+        async def _after_commit() -> None:
+            # The row is committed, but a delete / forget / edit may have landed in the gap and cancelled it (finding no job to
+            # remove): register only if the row is still there and unfired. A cancel that lands after THIS check leaves an
+            # id-only job whose claim finds no row, so it fires nothing and holds no text.
+            if not await _row_still_scheduled(row_id):
+                log.info("schedule_reminder: row %s was cancelled before its job was registered; no job", row_id)
+                return
+            # The row is COMMITTED (it may be all that is left of the reminder: an earlier row and job were replaced in that same
+            # transaction): a registration failure here never deletes it. It stays unfired, and the scan / startup reconcile re-arm it.
+            return await _register_job_for(row_id, job_id, send_at, user_id, message, send_str, item_id, post_commit=True)
+
+        pending.append(_after_commit)
+        return row_id
+    await _register_job_for(row_id, job_id, send_at, user_id, message, send_str, item_id)
+    return row_id
+
+
+async def replace_unfired_rows(item_id: str, owner: str) -> None:
+    """Inside a locked schedule: delete this member's unfired rows of the reminder IN THE TRANSACTION and cancel their scheduler jobs only AFTER
+    it has committed (the deferred list). A failed insert then rolls the deletes back and the ORIGINAL job is still there; a job is
+    never removed ahead of the row that replaces it. A job left behind by a failed cancel is id-only and its claim finds no row."""
+    async with _get_compat_db() as db:
+        async with db.execute("SELECT id, apscheduler_job_id FROM proactive_scheduled WHERE item_id = ? AND fired = 0 AND user_id = ?",
+                              (item_id, owner)) as cur:
+            old = await cur.fetchall()
+        for r in old:
+            await db.execute("DELETE FROM proactive_scheduled WHERE id = ?", (r["id"],))
+    job_ids = [r["apscheduler_job_id"] or f"reminder-{r['id']}" for r in old]
+
+    async def _drop_old_jobs() -> None:
+        for job_id in job_ids:
+            try:
+                await run_blocking(cancel_job, job_id)
+            except Exception:  # noqa: BLE001 - the row is gone: a surviving job fires nothing
+                log.exception("replace_unfired_rows: cancelling job %s failed", job_id)
+
+    pending = _DEFERRED.get()
+    if pending is not None:
+        pending.append(_drop_old_jobs)
+    else:
+        await _drop_old_jobs()
+
+
+async def _row_still_scheduled(row_id: str) -> bool:
+    """The row exists and is unfired (read on a fresh connection, after the commit)."""
+    async with _get_compat_db() as db:
+        async with db.execute("SELECT 1 FROM proactive_scheduled WHERE id = ? AND fired = 0", (row_id,)) as cur:
+            return await cur.fetchone() is not None
+
+
+async def _drop_job_if_unwanted(row_id: str, job_id: str, item_id: str, user_id: str) -> None:
+    """AFTER a job has been registered (the locked paths' deferred registration runs once their transaction has committed and BOTH locks
+    are gone): is it still wanted? Re-read, on the held connection and as a plain read, the scheduled row (still there, unfired) and
+    the reminder it is for (exists, same owner, live). If either is gone or not live, REMOVE THE JOB JUST ADDED (that job id only).
+
+    This closes the gap no lock covers: a delete landing between the registration's own checks and the registration itself. The
+    ordering argument needs no lock: a delete committed BEFORE this re-read is seen here (we remove our job); one that commits AFTER it
+    runs its own cancel next, which finds our job. When the reminder is gone its delete already removed the scheduled row; when it is
+    merely not live (e.g. acknowledged) the row is left to the path that owns it (only the job is removed). Never raises."""
+    try:
+        async with _get_compat_db() as db:
+            async with db.execute("SELECT 1 FROM proactive_scheduled WHERE id = ? AND fired = 0", (row_id,)) as cur:
+                wanted = await cur.fetchone() is not None
+            if wanted and item_id:
+                async with db.execute(
+                    "SELECT 1 FROM reminders WHERE id = ? AND user_id = ? AND is_active = 1 AND acknowledged = 0 AND deleted = 0",
+                    (item_id, user_id),
+                ) as cur:
+                    wanted = await cur.fetchone() is not None
+        if not wanted:
+            await run_blocking(cancel_job, job_id)
+            log.info("schedule_reminder: row %s is gone or its reminder is no longer live; removed the job just registered", row_id)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("schedule_reminder: post-registration check skipped for %s (%s)", row_id, type(exc).__name__)
+
+
+async def _register_job_for(row_id: str, job_id: str, send_at: datetime, user_id: str, message: str, send_str: str,
+                            item_id: str = "", *, post_commit: bool = False) -> bool:
+    """Register the scheduler job of a row that exists. True when it took.
+
+    ``post_commit`` (the deferred registration of a locked reminder schedule): the row is committed and is the reminder's only
+    scheduled row, so a failure must NEVER delete it (that would lose the reminder, the earlier row and job having been replaced in
+    the same transaction): it stays unfired, the failure is logged (ids only), and the scan re-arms it (``_rearm_missing_jobs``;
+    startup reconcile as well). Returns False then; does not raise.
+
+    Every other caller (an insert then a register outside any lock: the brain's and the proactive route's one-shots, the quiet-hours
+    deferral of a non-reminder) is TOLD of the failure by the raise, so it deletes the orphan row it just made: nothing would ever
+    re-arm it before a restart, and a send its caller was told failed must not fire later."""
     try:
         await run_blocking(
             register_job,
             func=_fire_reminder,
             run_at=send_at,
             job_id=job_id,
-            kwargs={"pending_id": row_id, "user_id": user_id, "message": message},
+            kwargs={"pending_id": row_id},      # ids only: no reminder text in the job store
         )
     except Exception:
+        if post_commit:
+            log.exception("schedule_reminder: job registration failed for committed row %s; it stays unfired for the re-arm", row_id)
+            return False
         log.exception(
             "schedule_reminder: job registration failed for %s; removing orphan row", row_id
         )
@@ -392,8 +548,12 @@ async def schedule_reminder(
         except Exception:
             log.error("schedule_reminder: failed to remove orphan row %s", row_id)
         raise
-    log.info("Scheduled reminder %s for user %s at %s", row_id, user_id, send_str)
-    return row_id
+    # The job row id AND the reminder id it is for: the scan/create caller logs the reminder id on its own line, so the two
+    # lines of one scheduling can be matched (two ids in one second once read as a double schedule).
+    log.info("Scheduled reminder %s for user %s at %s (reminder %s)", row_id, user_id, send_str, item_id or "-")
+    if post_commit:
+        await _drop_job_if_unwanted(row_id, job_id, item_id, user_id)
+    return True
 
 
 async def cancel_reminder(scheduled_id: str) -> bool:
@@ -435,30 +595,6 @@ async def cancel_reminder(scheduled_id: str) -> bool:
             job_id, scheduled_id,
         )
     return result is CancelResult.REMOVED
-
-
-async def reschedule_reminder(scheduled_id: str, new_send_at: datetime) -> bool:
-    """Snooze / reschedule a reminder. Returns True on success."""
-    # Read BEFORE cancelling (cancel deletes the DB row).
-    async with _get_compat_db() as db:
-        async with db.execute(
-            "SELECT user_id, message, item_id FROM proactive_scheduled WHERE id = ?",
-            (scheduled_id,),
-        ) as cur:
-            row = await cur.fetchone()
-
-    if row is None:
-        log.warning("reschedule_reminder: %s not found", scheduled_id)
-        return False
-
-    await cancel_reminder(scheduled_id)
-    await schedule_reminder(
-        user_id=row["user_id"],
-        message=row["message"],
-        send_at=new_send_at,
-        item_id=row["item_id"] or "",
-    )
-    return True
 
 
 async def cancel_reminder_jobs(reminder_id: str) -> int:

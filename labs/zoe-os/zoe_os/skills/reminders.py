@@ -153,7 +153,7 @@ class Reminders:
         # A restarted skill cannot relearn forgotten requests from the erased log. IDs are
         # derived from globally unique request seqs, so replay can purge the external store
         # even with an empty _items cache. Deleting a non-reminder seq's ID is a no-op.
-        if notice.payload.get('scope') in {'person', 'seqs', 'entity', 'topic'}:
+        if notice.payload.get('scope') in {'person', 'seqs', 'entity', 'topic', 'area'}:
             for rid in sorted({f'r{s}' for s in notice.payload.get('seqs', ())} - deleted):
                 purge('reminder.delete', {'id': rid}, notice)
         self._offered = {o: g for o, g in self._offered.items()

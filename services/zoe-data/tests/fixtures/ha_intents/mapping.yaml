@@ -42,6 +42,9 @@ writes:
   - "sky:smart_home/turn_off"
   - "sky:smart_home/set_brightness"
   - "sky:smart_home/activate_scene"
+  - "sky:smart_home/set_temperature"
+  - "sky:smart_home/set_hvac_mode"
+  - "sky:smart_home/set_fan_mode"
   - "sky:music/play"
   - "sky:music/pause"
   - "sky:music/resume"
@@ -173,11 +176,11 @@ labels:
     accept: []
     forbid: ["sky:weather/*", "ir:weather*"]
   HassClimateSetTemperature:
-    accept: []
+    # Supported since 2026-12-01 (the climate resolver: a unit's range clamps what is asked, the reply says so).
+    accept: ["sky:smart_home/set_temperature"]
     forbid: ["sky:weather/*", "ir:weather*"]
   HassClimateSetFanMode:
-    accept: []
-    unsupported: true
+    accept: ["sky:smart_home/set_fan_mode"]
   HassFanSetSpeed:
     accept: []
     unsupported: true

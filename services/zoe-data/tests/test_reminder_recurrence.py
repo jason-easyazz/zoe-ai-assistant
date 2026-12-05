@@ -478,7 +478,7 @@ def test_nonexistent_spring_forward_time_follows_rfc5545():
 async def test_recurring_reminder_never_falls_back_to_a_one_off_writer(monkeypatch):
     import intent_router
 
-    async def direct_unavailable(_intent, _uid):
+    async def direct_unavailable(_intent, _uid, **_kw):
         return None
 
     monkeypatch.setattr(intent_router, "_execute_reminder_create_direct", direct_unavailable)

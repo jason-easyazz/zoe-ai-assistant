@@ -28,11 +28,13 @@ reaches this module.
 """
 from __future__ import annotations
 
+import memory_actor
 import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import NamedTuple, Optional
+import people_service
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +53,7 @@ def enabled() -> bool:
 
 @dataclass
 class CorrectionResult:
-    kind: str                 # "date" | "pet" | "row" | "swap"
+    kind: str                 # "date" | "pet" | "row" | "swap" | "refused" (the Zoe OS contacts door said no: nothing changed)
     reply: str
     changed: list[str] = field(default_factory=list)  # the corrected texts
 
@@ -194,8 +196,10 @@ async def _fix_structured_date(db, user_id: str, old_mem_id: str, new_mem_id: st
 
 async def apply_date_correction(
     text: str, user_id: str, recent_messages: list[str], *, svc=None, db=None,
-    session_id: Optional[str] = None,
+    session_id: Optional[str] = None, acting: "Optional[memory_actor.Acting]" = None,
 ) -> Optional[CorrectionResult]:
+    if acting is None:      # ``maybe_apply`` hands in the member it took before it awaited anything; only a direct call builds one HERE
+        acting = memory_actor.member(user_id)
     from date_locale import find_numeric_dates, misread_pattern, render_date
 
     if not is_date_correction(text):
@@ -247,6 +251,7 @@ async def apply_date_correction(
                     note=f"date correction ({order} order)",
                     source_excerpt=" ".join((text or "").split()),
                     session_id=session_id,
+                    acting=acting,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("correction_apply: date edit failed (%s)", type(exc).__name__)
@@ -417,7 +422,21 @@ async def _retype_edge_as_pet(db, user_id: str, edge_id: str, a: str, b: str, pe
         return False
 
 
-async def _make_pet(db, user_id: str, person_id: str, current_rel: str, kind: str, evidence=None) -> int:
+async def _make_pet(db, user_id: str, person_id: str, current_rel: str, kind: str, evidence=None, *,
+                    stamps_at: Optional[dict]) -> int:
+    """The Zoe OS contacts door (``ZOE_OS_PEOPLE=kernel``): a spoken correction is a change to the member's OWN contact (its
+    relationship and its edges): asked once, up front, then made exactly as it always was (``_make_pet_asked``).
+    ``stamps_at``: the caller's ``people_service.stamps_now()``, taken before it read the contact (review of #2700: this took
+    its own, after ``apply_pet_correction`` had read the contacts). A refusal raises ``people_service.ContactRefused``."""
+    import kernel_door
+
+    asked = await people_service.ask_contact("contact.edit", actor=user_id, person_id=person_id, owner=user_id, visibility=None,
+                                             stamps_at=stamps_at)
+    async with kernel_door.reported(asked):
+        return await _make_pet_asked(db, user_id, person_id, current_rel, kind, evidence)
+
+
+async def _make_pet_asked(db, user_id: str, person_id: str, current_rel: str, kind: str, evidence=None) -> int:
     """Relationship -> ``pet <kind>``; parent/sibling/... edges -> the ``pet`` edge type
     (pet = person_a, owner = person_b; labels as ``RELATIONSHIP_TYPES['pet']``). The old edges are closed, not
     rewritten (see ``_retype_edge_as_pet``).
@@ -425,10 +444,8 @@ async def _make_pet(db, user_id: str, person_id: str, current_rel: str, kind: st
     changed = 0
     rel = "pet" if kind == "pet" else f"pet {kind}"
     now = datetime.utcnow().isoformat() + "Z"
-    if current_rel.strip().lower() != rel and await _exec(
-        db,
-        "UPDATE people SET relationship=$1, updated_at=$2 WHERE id=$3 AND user_id=$4",
-        "UPDATE people SET relationship=?, updated_at=? WHERE id=? AND user_id=?",
+    if current_rel.strip().lower() != rel and await people_service.write_contact_either(
+        db, "corrected_pet_pg", "corrected_pet",
         (rel, now, person_id, user_id),
     ):
         changed += 1
@@ -455,10 +472,15 @@ def _pet_evidence(user_id: str, text: str):
 
 async def apply_pet_correction(
     text: str, user_id: str, *, svc=None, db=None, session_id: Optional[str] = None,
+    acting: "Optional[memory_actor.Acting]" = None, stamps_at: Optional[dict] = None,
 ) -> Optional[CorrectionResult]:
+    if acting is None:      # ``maybe_apply`` hands in the member and the contacts snapshot it took before it awaited anything
+        acting = memory_actor.member(user_id)
     stmt = pet_statement(text)
     if not stmt:
         return None
+    if stamps_at is None:
+        stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before the contacts are read
     name, kind = stmt
     if svc is None:
         from memory_service import get_memory_service
@@ -485,8 +507,11 @@ async def apply_pet_correction(
     changed = 0
     excerpt = " ".join((text or "").split())
     evidence = _pet_evidence(user_id, text)
-    for p in people:
-        changed += await _make_pet(db, user_id, p["id"], p["rel"], kind, evidence)
+    try:
+        for p in people:
+            changed += await _make_pet(db, user_id, p["id"], p["rel"], kind, evidence, stamps_at=stamps_at)
+    except people_service.ContactRefused as exc:      # the Zoe OS kernel said no (ZOE_OS_PEOPLE=kernel): final, nothing of this
+        return CorrectionResult("refused", exc.line(), [])      # correction is written, and the turn says so (not the brain)
     for r in child_rows:
         new = _rewrite_child_row(r.text, name, pet_text)
         if not new or new == r.text:
@@ -494,7 +519,7 @@ async def apply_pet_correction(
         try:
             ref = await svc.review(r.id, decision="edit", edits=new, actor=SOURCE,
                                    note="pet is not a child (correction)", source_excerpt=excerpt,
-                                   session_id=session_id)
+                                   session_id=session_id, acting=acting)
         except Exception as exc:  # noqa: BLE001
             logger.warning("correction_apply: pet edit failed (%s)", type(exc).__name__)
             continue
@@ -513,6 +538,7 @@ async def apply_pet_correction(
                 status="approved", tags=["person", "pet", name.lower()],
                 entity_type="person" if people else "person_pending", entity_id=entity_id,
                 metadata={"pattern_type": "pet"}, source_excerpt=excerpt,
+                acting=acting,
             )
             changed += 1 if ref is not None else 0
         except Exception as exc:  # noqa: BLE001
@@ -529,13 +555,18 @@ async def apply_pet_correction(
 # ── one named row (BM5: "why did you say that?" -> "that's wrong, it's X") ────
 
 async def apply_row_correction(
-    user_id: str, row_id: str, new_text: str, *, utterance: str = "", session_id: Optional[str] = None, svc=None,
+    user_id: str, row_id: str, new_text: str, *, acting: "memory_actor.Acting", utterance: str = "",
+    session_id: Optional[str] = None, svc=None,
 ) -> Optional[CorrectionResult]:
     """Edit ONE stored row - the one ``provenance_answers`` just named to the owner - to ``new_text`` (the owner's own correction,
     already decided by ``provenance_answers.fix_text``). The same path as the date and pet corrections: ``MemoryService.review(edit)``
     supersedes (nothing is deleted), under the user-class writer ``conversation_correction`` with the correcting utterance as
     evidence. None (the caller says so) when the correction path is off, the row is gone / not approved / not this user's, the text
-    does not change, or the edit is refused. Never raises."""
+    does not change, or the edit is refused. Never raises.
+
+    ``acting`` (REQUIRED): who asked, built ONCE by the member's entry point before its first await and handed down
+    (``memory_actor`` docstring). This function never builds its own: its callers have already awaited (the lookups of the row
+    and its twins), and a forget confirmed meanwhile would otherwise give the edit a stamp newer than the request."""
     if not enabled() or _is_unidentified(user_id) or not (new_text or "").strip():
         return None
     try:
@@ -563,6 +594,7 @@ async def apply_row_correction(
         ref = await svc.review(
             row_id, decision="edit", edits=new, actor=SOURCE, note="row correction (owner named the row)",
             source_excerpt=" ".join((utterance or "").split()), session_id=session_id,
+            acting=acting,
         )
         if ref is None:
             return None
@@ -671,13 +703,15 @@ def _read_back(rel: str, new: str, old: str, text: str) -> str:
     return f"Got it, {flipped[:1].lower() + flipped[1:]}." if flipped else f"Got it, {new}, not {old}."
 
 
-async def _rename_contact(user_id: str, rel: str, old: str, new: str) -> str:
+async def _rename_contact(user_id: str, rel: str, old: str, new: str, *, stamps_at: Optional[dict] = None) -> str:
     """Rename the ONE contact called ``old`` (and, when the owner named a relation, related that way) to ``new``.
 
     Returns ``"renamed"``, ``"none"`` (no such contact, or more than one - a person is never renamed on a guess) or ``"failed"``
     (the contact update or its memory mirror did not hold: the note and the contact now disagree). A failure is logged at WARNING
     with the account and the contact's id, never a name."""
     pid = ""
+    if stamps_at is None:         # the swap's own snapshot when ``maybe_swap`` took one at its start; only a direct call takes one HERE
+        stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before the contact is read
     try:
         from datetime import datetime
 
@@ -692,8 +726,8 @@ async def _rename_contact(user_id: str, rel: str, old: str, new: str) -> str:
             if len(rows) != 1:
                 return "none"
             pid = str(rows[0]["id"])
-            await db.execute("UPDATE people SET name = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-                             (new, datetime.utcnow().isoformat() + "Z", pid, user_id))
+            await people_service.write_contact(db, "corrected_name", (new, datetime.utcnow().isoformat() + "Z", pid, user_id),
+                                               actor=user_id, person_id=pid, owner=user_id, stamps_at=stamps_at)
             await db.commit()
     except Exception as exc:  # noqa: BLE001
         logger.warning("correction_apply: contact rename FAILED user=%s person=%s (%s): the note changed, the contact did not",
@@ -723,6 +757,8 @@ async def maybe_swap(text: str, user_id: str, session_id: str, *, svc=None) -> O
     if sw is None:
         return None
     rel, new, old = sw
+    acting = memory_actor.member(user_id)      # the member's one snapshot, before anything is awaited; every row edit below carries it
+    stamps_at = people_service.stamps_now()    # ... and the contacts door's, for the rename at the end of the same request
     try:
         try:
             import user_prefs
@@ -766,12 +802,12 @@ async def maybe_swap(text: str, user_id: str, session_id: str, *, svc=None) -> O
         changed: list[str] = []
         for r in hits:
             res = await apply_row_correction(user_id, r.id, old_re.sub(new_val, r.text, count=1), utterance=text,
-                                             session_id=session_id, svc=svc)
+                                             session_id=session_id, svc=svc, acting=acting)
             if res is not None:
                 changed.extend(res.changed)
         if not changed:
             return None
-        renamed = await _rename_contact(user_id, rel, old, new_val)
+        renamed = await _rename_contact(user_id, rel, old, new_val, stamps_at=stamps_at)
         logger.info("CORRECTION_APPLIED kind=swap user=%s rows=%d contact=%s", user_id, len(changed), renamed)
         reply = _read_back(rel, new_val, old, text)
         if renamed == "failed":      # never claim a fix that did not fully hold
@@ -1038,6 +1074,7 @@ async def maybe_fix_recent(text: str, user_id: str, session_id: str, *, svc=None
     if pair is None:
         return None
     new, old = pair
+    acting = memory_actor.member(user_id)      # the member's one snapshot, before anything is awaited; every row edit below carries it
     try:
         try:
             import user_prefs
@@ -1046,7 +1083,7 @@ async def maybe_fix_recent(text: str, user_id: str, session_id: str, *, svc=None
                 return None
         except Exception:  # noqa: BLE001
             pass
-        earlier = await _recent_user_messages(user_id, session_id, text)
+        earlier =await _recent_user_messages(user_id, session_id, text)
         note_correction(user_id, session_id, new, old, text, earlier)
         just_said = tuple(_norm(e) for e in earlier if (e or "").strip())[:FIX_TURNS]
         if svc is None:
@@ -1083,7 +1120,7 @@ async def maybe_fix_recent(text: str, user_id: str, session_id: str, *, svc=None
         changed: list[str] = []
         for r in hits:
             res = await apply_row_correction(user_id, r.id, _swap_phrase(r.text, old, new), utterance=text,
-                                             session_id=session_id, svc=svc)
+                                             session_id=session_id, svc=svc, acting=acting)
             if res is not None:
                 changed.extend(res.changed)
         if not changed:
@@ -1103,7 +1140,12 @@ async def maybe_apply(
 ) -> Optional[CorrectionResult]:
     """Apply a spoken/typed correction to the stored record, or None (the brain answers).
 
-    Never raises: any failure is logged and the turn goes on to the brain."""
+    Never raises: any failure is logged and the turn goes on to the brain.
+
+    The member and the contacts snapshot are taken HERE, before anything is awaited (the opt-out read, the connection, the recent
+    messages), and handed to whichever correction runs: a forget confirmed during those waits is then ordered before this change."""
+    acting = memory_actor.member(user_id)
+    stamps_at = people_service.stamps_now()
     if not enabled() or _is_unidentified(user_id):
         return None
     if not is_correction_turn(text):
@@ -1125,10 +1167,10 @@ async def maybe_apply(
             if recent_messages is None:
                 recent_messages = await _recent_user_messages(user_id, session_id, text)
             res = await apply_date_correction(text, user_id, recent_messages, svc=svc, db=db,
-                                              session_id=session_id)
+                                              session_id=session_id, acting=acting)
             if res:
                 return res
-        return await apply_pet_correction(text, user_id, svc=svc, db=db, session_id=session_id)
+        return await apply_pet_correction(text, user_id, svc=svc, db=db, session_id=session_id, acting=acting, stamps_at=stamps_at)
     except Exception as exc:  # noqa: BLE001 — a correction never breaks the turn
         logger.warning("correction_apply failed user=%s: %s", user_id, type(exc).__name__)
         return None
