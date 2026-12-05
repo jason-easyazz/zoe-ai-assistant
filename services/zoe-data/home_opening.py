@@ -34,7 +34,8 @@ said plainly and no device of the group is switched; that early ask is a courtes
 
 The Zoe OS kernel's home door (``ZOE_OS_HOME=kernel``) decides by the household's TWO LEVELS when it is on (``action_doors``).
 It does NOT replace this check: this one runs first, the door is asked only for a command this has let through, and both must
-agree before anything is sent.
+agree before anything is sent. The door keeps ``CLOSING`` open to the same callers (``action_doors.CLOSE_FREE``: a secure
+command is ``close`` exactly when its service is in ``CLOSING``), so switching it on never takes locking up away from a child, a guest or the shared panel.
 """
 from __future__ import annotations
 
