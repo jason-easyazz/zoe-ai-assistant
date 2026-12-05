@@ -65,8 +65,13 @@ the restart itself needs no Kokoro stop.
 
 ```bash
 exec 9>/tmp/zoe-brain-window.lock && flock -x 9      # held until this shell exits or you run: exec 9>&-
+systemctl --user stop kokoro-tts                     # 2026-12-05: Kokoro's ~2 GB of GPU memory made BOTH builds fail to load (NvMap error 12)
 systemctl --user restart llama-server                # ExecStartPost waits up to 120 s for /health
+systemctl --user start kokoro-tts                    # only after the brain is healthy
 ```
+
+The same order applies to the ROLLBACK: stop Kokoro, restart the brain, start Kokoro (the b13004 switch,
+[llama-cpp-bump-b13004-ab.md](llama-cpp-bump-b13004-ab.md), lost six minutes to this).
 
 ## 3. Verify
 
