@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import type pg from 'pg';
 import type { ExecutorConfig } from './config.ts';
 import { reportTransition, type TaskRow } from './queue.ts';
+import { profileFor } from './profiles.ts';
 
 const LAB_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -189,7 +190,9 @@ async function reportWorkerExit(
     `worker died: exit code=${code} signal=${signal ?? 'none'} (see worker.err.log in work_dir)`);
 }
 
-/** Fail the task; requeue on the same row when attempts remain. */
+/** Fail the task; requeue on the same row when attempts remain AND the task's
+ * kind allows a second run (profiles.ts `requeueOnFailure`; an errand never
+ * runs twice). */
 export async function failOrRequeue(
   pool: pg.Pool,
   cfg: ExecutorConfig,
@@ -202,6 +205,7 @@ export async function failOrRequeue(
     // terminal state — do NOT requeue over their result.
     return;
   }
+  if (!profileFor(task.context).requeueOnFailure) return;
   if (task.attempt < task.max_attempts) {
     await reportTransition(pool, cfg.runtimeId, { ...task, status: 'failed' }, 'queued',
       `requeued for attempt ${task.attempt + 1}/${task.max_attempts} after: ${reason}`,
