@@ -1,7 +1,7 @@
 ---
 type: scorecard
 audience: owner + all agents
-updated: 2026-12-05
+updated: 2026-12-06
 ---
 # What works in the house
 
@@ -29,6 +29,23 @@ changes; keep the date of the evidence, not of the edit. Ideas live in [IDEAS.md
 
 Both first-sound and first-useful-words are tracked: a quick acknowledgement is a response, not an answer. These figures are the BASELINE before the 2026-12-05 changes (#2806 and the b13004 brain): the after-measurement (the same short set, warm and after a restart, acknowledgements excluded from useful audio) is not yet taken.
 
+### After-measurement, 2026-12-06 (level: replayed, not observed)
+
+Voice replay of the 20 pinned clips (the 2026-11-29 baseline set) on main of 2026-12-06 with #2806 and the b13004
+brain live, in the landing probe's own environment; 18/18 held their expected outcome (2 clips are empty), VAD pass.
+Medians in ms (the probe stores no per-clip timings, so no p90 yet):
+
+| Run | Speech to text | Brain first text | Harness end to end |
+|---|---|---|---|
+| Baseline, 2026-11-29 | 536 | 1,699 | 1,657 |
+| Cold (zoe-data restarted just before) | 672 | 1,424 (-275) | 1,756 (+100) |
+| Warm | 535 | 1,637 (-63) | 1,872 (+215) |
+
+Cold first turn: 99 % of the prompt cached, brain first token 492 ms (baseline 514). Reading: brain first text is a
+little faster; the harness end-to-end is within run-to-run noise at n=18. The replay stops at text, so it cannot show
+the #2806 saving in the panel's first sound; that needs panel turns, and there were none between 12-05 21:45 and
+12-06 07:40 (one false wake, no speech). The table at the top stays the baseline until panel turns exist.
+
 ## The household journeys (the proof that matters)
 
 | Journey | Harness | Real-model replay | Panel |
@@ -46,7 +63,7 @@ Both first-sound and first-useful-words are tracked: a quick acknowledgement is 
 |---|---|---|---|---|
 | The first sentence no longer waits for the second (~0.5 s on most brain turns) | #2806, 12-05 | yes, 12-05 21:45 (no flag) | voice replay on the PR head, 12-05 | not yet (no panel turns since) |
 | The first turn after a restart no longer stalls on safety patterns (~0.5 s) | #2806, 12-05 | yes, 12-05 21:45 | voice replay, 12-05 | not yet |
-| Faster brain build (llama.cpp b13004: first token ~12 % sooner, long input ~29 % faster) | #2805 open | yes, live since 12-05 ~19:40 | engine + tool benches, 12-05 | not yet |
+| Faster brain build (llama.cpp b13004: first token ~12 % sooner, long input ~29 % faster) | #2805, 12-05 | yes, live since 12-05 ~19:40 | engine + tool benches, 12-05 | not yet |
 | The brain answers only on the box itself (not the LAN) | #2800, 12-05 | yes (bound to 127.0.0.1, checked 12-05) | n/a | n/a |
 | One transcript line per spoken turn | #2802, 12-05 | not verified | voice replay, 12-05 | not yet |
 | "Turn on the air con" reaches the unit, not its feature switches; temperature by voice | #2789, 12-05 | yes (owner: live on merge) | voice replay, 12-05 | not yet |
