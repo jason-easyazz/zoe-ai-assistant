@@ -23,7 +23,7 @@ changes; keep the date of the evidence, not of the edit. Ideas live in [IDEAS.md
 |---|---|---|
 | End of speech to Zoe's first sound | p50 2.73 s, p90 5.78 s (n=123) | panel `FIRST_SOUND`, 2026-11-15 to 12-05 |
 | End of speech to first useful words, brain turns | p50 3.84 s, p90 7.70 s (n=60) | same |
-| Turns where Zoe cut the person off | 9.2 % (27 % when they hesitated) | panel turns, still talking 1.5 s after close, same window |
+| Speech detected within 1.5 s after the turn closed (a cut-off proxy) | 9.2 % (27 % when they hesitated) | panel turns, still talking 1.5 s after close, same window |
 | Spoken reply length, brain turns | p50 6.6 s; 31 of 123 over 8 s | same |
 | Brain turns that re-read 1,000+ prompt tokens | 24 % (54 % re-read 200+) | brain journal joined to voice turns, 11-17 to 12-04 |
 
