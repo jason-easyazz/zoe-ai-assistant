@@ -23,6 +23,10 @@ async def test_set_temperature_calls_climate_set_temperature(monkeypatch):
             calls.append((domain, service, entity_id, data))
             return {"ok": True}
 
+        async def _make_request(self, method, path):      # the unit's own state: read before a setting is sent
+            assert (method, path) == ("GET", "states/climate.living_room")
+            return {"state": "heat", "attributes": {"min_temp": 7, "max_temp": 35}}
+
     monkeypatch.setattr(bridge, "ha_bridge", FakeBridge())
 
     result = await bridge.control_device(
