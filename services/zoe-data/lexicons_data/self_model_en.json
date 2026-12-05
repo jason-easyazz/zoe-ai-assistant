@@ -62,6 +62,9 @@
   "telegram_media": "understand voice notes and photos on Telegram",
   "alarms": "set wake-up alarms"
  },
+ "dark_asks": {
+  "web_lookup": {"verbs": ["search", "look(?:ing)? (?:\\w+ )?up", "look(?:ing)? for", "find", "browse", "check", "read", "go on", "get on", "use", "access", "get (?:to|at)"], "objects": ["the web", "the internet", "the net", "online", "on ?line", "websites?", "web ?pages?", "search engines?"], "alone": ["google\\w*", "bing", "duck ?duck ?go", "web search(?:es)?", "internet searche?s?"]}
+ },
  "off_record_phrases": ["off the record"],
  "memory": {
   "kept": "I keep the facts and moments you tell me, with the day you said them.",
@@ -93,6 +96,7 @@
   "tools": ["I have {tool_count} tools in {group_count} groups: {groups}.", "{hedge}", "Not switched on yet: {dark}.", "If you ask for something that isn't on that list, I'll tell you I can't do it."],
   "cannot": ["I can't {no_list}.", "Not switched on yet: {dark}.", "If I'm not sure, I'll tell you rather than guess."],
   "can_you_no": ["No - {no}", "{instead}", "Want me to?"],
+  "can_you_dark": ["Not yet - I can't {thing} right now.", "It isn't switched on here."],
   "listening": ["I only listen for \"{wake}\" on the panel, and that part happens on the device itself.", "Until you say it, nothing you say is recorded or sent anywhere.", "After it, what you say goes to this box to be turned into text, never to the cloud.", "{audio_clause}", "In the web voice session I listen for as long as you keep it open."],
   "listening_ambient": ["I listen for \"{wake}\" on the panel, and background capture at the panel is switched on as well.", "That means the panel also picks up speech in the room without the wake word: it is sent to this box and turned into text, and I keep that text as background memory. I don't keep the audio.", "None of it goes to the cloud.", "{audio_clause}", "In the web voice session I listen for as long as you keep it open."],
   "audio_clause": "Short clips of what you say after the wake word are being kept on this box so the voice system can be tested.",

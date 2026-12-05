@@ -1,0 +1,103 @@
+"""two_requests.split: where a fast-path command ends and a separate request begins (pure; the voice turn runs each part).
+
+Outcomes are counted two ways, never mixed: a WRONG ACTION is an utterance cut where it is one request (a part would run as a
+command nobody gave: "do it tomorrow" run now, "eggs" asked as a question), and must stay at zero; a SAFE FALLBACK is a
+two-request utterance left whole (today's behaviour: the turn runs as one request, as it did before this module), allowed but
+counted, so a regression in recall is visible. The household scenarios (``tests/scenarios``) prove the end-to-end outcome.
+
+Negative control: with ``_BACK_REFERENCE`` matching nothing, "turn off the lights and do it tomorrow" is cut and the
+wrong-action count fails; with ``_QUESTION`` matching nothing, the reminder + question case is a fallback and its check fails.
+"""
+from __future__ import annotations
+
+import ast
+import pathlib
+
+import pytest
+
+import two_requests as tr
+
+pytestmark = pytest.mark.ci_safe
+
+# (said, the parts it must be cut into)
+TWO = [
+    ("add milk to the shopping list and what's on tomorrow", ["add milk to the shopping list", "what's on tomorrow"]),
+    ("Add milk to the shopping list. What's on tomorrow?", ["Add milk to the shopping list", "What's on tomorrow?"]),
+    ("add milk to the shopping list and turn off the kitchen ceiling light",
+     ["add milk to the shopping list", "turn off the kitchen ceiling light"]),
+    ("add cheese to my to do list and play some jazz", ["add cheese to my to do list", "play some jazz"]),
+    ("remind me in 20 minutes to call the plumber and what's on tomorrow",
+     ["remind me in 20 minutes to call the plumber", "what's on tomorrow"]),
+    ("remind me to take the bins out and set a timer for 5 minutes",
+     ["remind me to take the bins out", "set a timer for 5 minutes"]),
+    ("set a timer for 5 minutes and what's on tomorrow", ["set a timer for 5 minutes", "what's on tomorrow"]),
+    ("set a timer for ten minutes and will it rain today", ["set a timer for ten minutes", "will it rain today"]),
+    ("turn off the kitchen ceiling light and what's on tomorrow", ["turn off the kitchen ceiling light", "what's on tomorrow"]),
+    ("turn off the kitchen ceiling light and turn on the porch light",
+     ["turn off the kitchen ceiling light", "turn on the porch light"]),
+    ("turn on the light and add bulbs to the shopping list", ["turn on the light", "add bulbs to the shopping list"]),
+    ("switch off the fan then what time is it", ["switch off the fan", "what time is it"]),
+    ("add milk to the shopping list, then remind me in 5 minutes to check the oven and what is the weather",
+     ["add milk to the shopping list", "remind me in 5 minutes to check the oven", "what is the weather"]),
+]
+
+# one request each: must come back [] (the turn runs exactly as before)
+ONE = [
+    "add milk and eggs", "add milk and eggs to the shopping list", "add salt and pepper", "add fish and chips to the list",
+    "add a can of beans and salt and pepper", "add bread and play dough", "add milk to the list and also eggs",
+    "add peanut butter, jam and bread to the shopping list", "add milk and i think i swallowed a button battery",
+    "remind me to call mum and dad", "remind me to turn off the oven and lock the door",
+    "remind me at 5 to feed the cat and turn the oven on", "remind me tomorrow to ask what time the party starts",
+    "turn off the kitchen and lounge lights", "turn the lights off and the fan on", "turn off the lights and do it tomorrow",
+    "turn off the lights, do it tomorrow", "turn off the lights tonight, good night", "turn off the lights in 5 minutes, thanks",
+    "put the kettle on and set a timer for 3 minutes", "Add milk and eggs to shopping list, then show me what's on it",
+    "add dentist appointment to calendar and remind me", "add the dentist to my calendar and remind me about it",
+    "set a timer for 5 minutes and 30 seconds", "set a timer for the pasta and the sauce",
+    "what's on tomorrow and add milk", "what's the weather and turn off the lights", "tell me a joke",
+    "turn on the lamp", "add milk", "remind me in 4 minutes to take the bread out", "set a timer for 5 minutes",
+]
+
+
+def test_two_request_utterances_are_cut_into_their_parts():
+    fallbacks = [s for s, parts in TWO if tr.split(s) == []]
+    wrong = [(s, tr.split(s), parts) for s, parts in TWO if tr.split(s) not in ([], parts)]
+    assert wrong == [], f"WRONG ACTIONS (cut in the wrong place): {wrong}"
+    assert fallbacks == [], f"SAFE FALLBACKS (left whole, today's behaviour): {fallbacks}"
+
+
+def test_one_request_is_never_cut():
+    wrong = [(s, tr.split(s)) for s in ONE if tr.split(s)]
+    assert wrong == [], f"WRONG ACTIONS (one request cut in two): {wrong}"
+
+
+def test_only_the_four_fast_path_commands_open_a_split():
+    assert tr.first_command("add milk") == "list_add" and tr.first_command("remind me to go") == "reminder"
+    assert tr.first_command("set a timer for 5 minutes") == "timer" and tr.first_command("turn on the lamp") == "home"
+    assert tr.first_command("put the kettle on") == "" and tr.first_command("put milk on the shopping list") == "list_add"
+    assert tr.first_command("what's on tomorrow") == "" and tr.first_command("") == ""
+
+
+def test_the_repos_own_command_phrases_are_untouched():
+    """Every command phrase written anywhere in this suite (the skybridge / list / reminder / timer / home corpora and the rest)
+    stays one request, except the ones listed here that really are two."""
+    really_two = {t for t, _ in TWO} | {
+        "Add contact Ottoline. Shall I confirm?",                     # a reply text in a fixture, read as an utterance: two
+        "turn on the lights and turn off the tv",
+        "Turn on the kitchen lights and set a timer for ten minutes.",
+        "add floss and set a reminder",
+        "add floss to the shopping list and remind me about the dentist",
+        "add milk to the shopping list and how do i use the gas stove",
+        "add milk to the shopping list and remind me about the dentist",
+    }
+    here = pathlib.Path(__file__).resolve().parent
+    cut = set()
+    for f in here.rglob("*.py"):
+        try:
+            tree = ast.parse(f.read_text(encoding="utf-8"))
+        except (SyntaxError, UnicodeDecodeError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and 3 < len(node.value) < 200 \
+                    and "\n" not in node.value and tr.split(node.value):
+                cut.add(node.value)
+    assert cut <= really_two, sorted(cut - really_two)
