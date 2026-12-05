@@ -67,7 +67,12 @@ async def _voice() -> str:
 
         return str(await voice_settings.resolve_tts_voice(None))
     except Exception:  # noqa: BLE001 - the env default is what the sidecar would use anyway
-        return os.environ.get("ZOE_KOKORO_VOICE", "af_sky")
+        try:
+            from typed_env import flag
+
+            return str(flag("ZOE_KOKORO_VOICE") or "af_sky")
+        except Exception:  # noqa: BLE001
+            return "af_sky"
 
 
 def _default_synth() -> Callable[..., Awaitable[Optional[bytes]]]:

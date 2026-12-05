@@ -540,7 +540,9 @@ def test_the_note_has_one_construction_site_inside_the_brain_turn():
     """Structure pin for the NOTE only; the floors' order is pinned by behaviour in section 7, not by source. Control by hand: a
     second ``unclear_turn.block(True)`` pasted into the wrapper -> red."""
     src = Path(zc.__file__).read_text(encoding="utf-8")
-    assert src.count("unclear_turn.block(True)") == 1 and src.count('if kwargs.get("hearing_note") is True:') == 1
+    # one construction site; since 2026-12-05 it also serves the follow-up variant (ZOE_UNCLEAR_TURN_NOTE_FOLLOWUP)
+    assert src.count("unclear_turn.block(") == 1
+    assert src.count('if kwargs.get("hearing_note") is True or kwargs.get("hearing_note") == "followup":') == 1
     wrapper = src[src.index("async def run_flue_brain_streaming("):src.index("async def _run_flue_brain_streaming_turn(")]
     assert "unclear_turn" not in wrapper
     voice = (Path(zc.__file__).parent / "routers" / "voice_tts.py").read_text(encoding="utf-8")

@@ -4578,7 +4578,11 @@ async def voice_command(
     try:
         from push import broadcaster as _bc
         _warn_if_panel_deaf(panel_id)
-        await _bc.broadcast(_panel_channel(panel_id), "voice:transcript", {"panel_id": panel_id, "text": text})
+        _tx = _bc.broadcast(_panel_channel(panel_id), "voice:transcript", {"panel_id": panel_id, "text": text})
+        if _speculation.bound_gate() is None:
+            await _tx
+        else:
+            _spawn_bg(_tx)   # B1.1: a speculative prefix's words reach the screen only on commit (deferred like history)
     except Exception:
         pass
 

@@ -61,13 +61,15 @@ class _Recorder:
 
 
 def _app(monkeypatch, seen, *, text="tell me about the cardiologist", brain_lines=("Here is what I know.",),
-         recorder=None, brain_hook=None):
+         recorder=None, brain_hook=None, stt_hook=None):
     import brain_dispatch
     import routers.voice_tts as vt
 
     app = base._app(monkeypatch, seen, claim_ok=True, filler=False)
 
     async def stt(_path, **_kw):
+        if stt_hook is not None:
+            stt_hook()
         return text
 
     async def brain(message, session_id, user_id="", **_kw):
@@ -204,9 +206,9 @@ def test_bank_renders_once_keeps_on_disk_and_rerenders_on_a_voice_change(monkeyp
         voice_ack_bank.reset()                          # a restart: memory gone, the disk copy serves
         assert await voice_ack_bank.get("Sorry?") == b"RIFFaf_one:Sorry?" and len(calls) == first
         voice["v"] = "af_two"                           # Settings changed the voice
-        assert await voice_ack_bank.get("Sorry?") is None    # never synthesized inline on the hot path
-        for _ in range(100):
-            await asyncio.sleep(0)
+        assert await voice_ack_bank.get("Sorry?", synth=_fake_synth(calls)) is None   # never synthesized inline
+        for _ in range(200):                            # the background re-render is paced (0.05 s per line)
+            await asyncio.sleep(0.05)
             if voice_ack_bank._warmed_voice == "af_two":
                 break
         assert await voice_ack_bank.get("Sorry?") == b"RIFFaf_two:Sorry?"
@@ -447,10 +449,12 @@ def test_speculative_screen_output_waits_for_the_verdict(monkeypatch, action):
 
     def hook():
         loop = asyncio.get_running_loop()
-        loop.call_later(0.3, lambda: vs.get_gate(turn_id) and vs.get_gate(turn_id).resolve(action))
+        loop.call_later(0.5, lambda: vs.get_gate(turn_id) and vs.get_gate(turn_id).resolve(action))
     seen: list = []
-    app = _app(monkeypatch, seen, recorder=rec, brain_lines=("A speculative answer.",), brain_hook=hook)
+    app = _app(monkeypatch, seen, recorder=rec, text="what do you think about tea",
+               brain_lines=("A speculative answer.",), stt_hook=hook)
     _post(app, speculative=True, turn_id=turn_id)
+    assert [x for x in seen if isinstance(x, dict)], "a chat prefix runs its brain before the verdict"
     events = [e for e, _d in rec.events]
     shown = [d for e, d in rec.events if e == "voice:responding" and d.get("text") == "A speculative answer."]
     cards = [d for e, d in rec.events if e == "ui_action"]
