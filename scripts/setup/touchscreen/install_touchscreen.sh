@@ -3,15 +3,12 @@ set -euo pipefail
 
 # Install Zoe touchscreen kiosk configuration onto a Raspberry Pi touchscreen.
 #
-# Defaults target the known touchscreen device:
-#   host: 192.168.1.61
-#   user: zoe
+# --host is required (the panel address is not kept in this public repo); user defaults to zoe.
 #
 # Example:
-#   scripts/setup/touchscreen/install_touchscreen.sh
-#   scripts/setup/touchscreen/install_touchscreen.sh --host 192.168.1.61 --user zoe
+#   scripts/setup/touchscreen/install_touchscreen.sh --host <panel-address> --user zoe
 
-HOST="192.168.1.61"
+HOST=""
 USER_NAME="zoe"
 SSH_KEY=""
 SERVER_URL="https://192.168.1.218"
@@ -45,6 +42,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -z "${HOST}" ]]; then
+  echo "--host <panel-address> is required" >&2
+  exit 1
+fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP_DIR="$(mktemp -d)"

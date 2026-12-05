@@ -67,7 +67,7 @@ and the `MULTICA_DEV_CODE` requirement: `docs/knowledge/multica-loopback.md`.
 
 ## The touch panel
 
-A **separate Raspberry Pi**, hostname `zoe-touch` at **192.168.1.61**, user `pi`. `zoe-kiosk.service`
+A **separate Raspberry Pi**, hostname `zoe-touch` at **<panel-address>**, user `pi`. `zoe-kiosk.service`
 → `/opt/TouchKio/start-kiosk.sh` (chromium kiosk) → loads
 `https://192.168.1.218/touch/home.html?panel_id=zoe-touch-pi&kiosk=1` — the **estate** UI, the panel
 chrome. (The old `skybridge.html` front-end was **retired** in #1345; only a compat redirect stub →

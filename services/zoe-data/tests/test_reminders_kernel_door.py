@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import re
 import shutil
 import tempfile
 import time
@@ -36,6 +37,18 @@ from test_os_roster_sync import _scan, _takes_first
 from test_os_shadow import SVC
 
 pytestmark = pytest.mark.ci_safe
+
+
+def _has_year_date(sent: str) -> bool:
+    """True when the fixture's year appears as a DATE ("2099-06-15"). A bare "2099" substring is not a leak: the sent JSON carries
+    nanosecond stamp numbers (e.g. 1796132209989943815) that contain it by chance."""
+    return re.search(r"(?<!\d)2099[-/.]\d", sent) is not None
+
+
+def test_year_date_check_catches_a_real_leak_and_ignores_stamp_digits():
+    assert _has_year_date(json.dumps({"ask": {"target": "due 2099-06-16"}}))                 # a real leak is still caught
+    assert _has_year_date(json.dumps({"ask": {"target": "2099/06/16"}}))
+    assert not _has_year_date(json.dumps({"stamps": {"kid": 1796132209989943815}}))          # digits inside a stamp are not a date
 
 OWNER, KID, OTHER = "member-ova", "member-kip", "member-adu"
 RID, WORD = "rem_bar_0001", "womble"
@@ -274,7 +287,7 @@ async def test_every_door_asks_once_with_ids_only_and_reports_done(door, caplog,
     assert (ask["target"] == RID) is (name != "create_reminder_record") and len(ask["target"]) <= 80
     assert _reports(door, 1) == [(1, "done")] and door.ops("door_report")[0]["stamps"] == ask["stamps"]
     sent = json.dumps(door.calls)
-    assert WORD not in sent and "2099" not in sent and "15:00" not in sent            # never the title, the day or the time
+    assert WORD not in sent and not _has_year_date(sent) and "15:00" not in sent      # never the title, the day or the time
     lines = [r.getMessage() for r in caplog.records if "ZOE_OS_ACT" in r.getMessage()]
     assert len(lines) == 1 and f"area=reminders verb={verb} decision=allow reason=- ask_ms=" in lines[0]
     assert all(word not in "".join(lines) for word in (WORD, KID, RID))
