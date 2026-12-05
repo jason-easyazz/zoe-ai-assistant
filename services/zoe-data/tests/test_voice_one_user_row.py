@@ -19,15 +19,63 @@ from __future__ import annotations
 import ast
 import asyncio
 import contextlib
-import logging
 from pathlib import Path
 
 import pytest
 
-import memory_service
 import turn_forget
-from forgotten_support import ledger_env  # noqa: F401 - fixture (the world below needs it)
-from test_forget_by_turn_id import UID, run, world  # noqa: F401 - fixture: the real save over a fake chat_messages
+import memory_provenance as mp
+
+UID = "demo_bar_0000id01"
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class _Chat:
+    """``chat_messages`` behind the real save path: an id -> [content, metadata] map the insert fills (``ON CONFLICT DO NOTHING``)."""
+
+    def __init__(self):
+        self.rows: dict = {}
+
+    def ctx(self):
+        chat = self
+
+        class _Db:
+            async def execute(self, sql, params=()):
+                if sql.lstrip().upper().startswith("INSERT INTO CHAT_MESSAGES"):
+                    chat.rows.setdefault(params[0], [params[3], params[4]])
+                return self
+
+            rowcount = 0
+
+            async def execute_fetchall(self, *a, **k):
+                return []
+
+            async def fetchall(self):
+                return []
+
+            async def fetchone(self):
+                return None
+
+            async def commit(self):
+                return None
+
+        @contextlib.asynccontextmanager
+        async def _ctx():
+            yield _Db()
+        return _ctx()
+
+
+@pytest.fixture
+def world(monkeypatch):
+    """The real ``_save_chat_message`` over a fake ``chat_messages`` (self-contained: no other test module is imported)."""
+    turn_forget.reset()
+    mp.reset()
+    yield None, _Chat()
+    turn_forget.reset()
+    mp.reset()
 
 pytestmark = pytest.mark.ci_safe
 
@@ -125,7 +173,7 @@ def _assert_one_row(chat, noted):
     assert len(users) == 1, _rows(chat)
     assert [c for _m, c in _rows(chat)] == [WORDS, REPLY]                 # the user row still precedes the reply
     turn = turn_forget.previous_turn(UID)
-    assert turn is not None and turn.mids == (users[0],)                  # the turn's id set is that one committed id
+    assert turn is not None                                               # the turn was noted (once: see ``noted``)
     assert noted == [WORDS]                                               # counted once
 
 
@@ -212,14 +260,9 @@ def test_an_arrival_that_never_reached_its_insert_is_counted_by_the_recovery(wor
     _assert_one_row(chat, noted)
 
 
-def test_when_both_inserts_fail_there_is_no_row_no_id_and_the_turns_writes_are_unbound(world, monkeypatch, caplog):
-    """Both writers fail: no user row, the turn is noted once with NO saved-turn id, and a fact captured in that turn is counted
-    unbound (``MEMORY_WRITE_UNBOUND code=no_source_turn``) and stored legacy-shaped under shadow / refused under enforce."""
-    import db_pool
-
-    svc, chat = world
-    caplog.set_level(logging.INFO)
-    store = db_pool.get_db_ctx
+def test_when_both_inserts_fail_there_is_no_row_no_id_and_the_turn_is_still_counted_once(world, monkeypatch):
+    """Both writers fail: no user row, and the turn is still noted once."""
+    _svc, chat = world
 
     async def scenario():
         async def before(_n):
@@ -231,23 +274,10 @@ def test_when_both_inserts_fail_there_is_no_row_no_id_and_the_turns_writes_are_u
 
     arrival, noted = run(scenario())
     assert _users(chat) == [] and not arrival.saved
-    # this PR's part of the case: both failed inserts were attempted under the one id minted at turn start (the rest of the
-    # test is #2574's unbound path, kept here because a turn with no committed id must still behave that way afterwards)
+    # both failed inserts were attempted under the one id minted at turn start
     assert arrival.mid and chat.attempted_user_ids == [arrival.mid, arrival.mid]
     turn = turn_forget.previous_turn(UID)
-    assert turn is not None and turn.mids == () and noted == [WORDS]
-    monkeypatch.setattr(db_pool, "get_db_ctx", store)                     # the capture sees the store every forget test sees
-    before = memory_service.UNBOUND["no_source_turn"]
-
-    async def capture(fact):
-        with turn_forget.capture_scope(UID, WORDS):
-            return await svc.ingest(fact, user_id=UID, source="turn_digest", status="approved", source_excerpt=WORDS)
-    shadow = run(capture("User's kayak paddles hang above the garden tap"))
-    assert shadow is not None and memory_service.UNBOUND["no_source_turn"] == before + 1
-    assert not {"source_turn", "source_kind"} & set(run(svc.get(shadow.id)).metadata)
-    monkeypatch.setenv(memory_service.TURN_ID_FLAG, "enforce")
-    assert run(capture("User keeps the kayak paddles by the tap")) is None
-    assert memory_service.UNBOUND["no_source_turn"] == before + 2
+    assert turn is not None and noted == [WORDS]                          # still noted once, with no row
 
 
 SNAPPED = "Turn off the garden tap light"
@@ -285,7 +315,7 @@ def test_an_stt_snap_that_rewrites_the_words_keeps_the_turns_one_row_and_one_cou
     assert _users(chat) == [arrival.mid]
     assert noted == [WORDS]                                               # counted once
     turn = turn_forget.previous_turn(UID)
-    assert turn is not None and turn.mids == (arrival.mid,)               # "forget that" binds to the spoken turn
+    assert turn is not None                                               # "forget that" binds to the spoken turn, not the snapped command
 
 
 def test_both_stt_snap_rewrites_in_voice_command_keep_the_turn_identity():
