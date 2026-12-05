@@ -54,7 +54,7 @@ ASSIGNABLE_DOMAINS = ("switch", "input_boolean")
 
 class DeviceError(ValueError):
     """What was asked cannot be set. ``code`` is closed: bad_entity | bad_kind | bad_who | fixed_kind | always_adults |
-    kind_not_for_device | adults_only_device."""
+    kind_not_for_device | adults_only_device | unreadable."""
 
     def __init__(self, code: str) -> None:
         super().__init__(code)
@@ -212,7 +212,13 @@ async def _set_facts(db: Any, entity_id: str, *, actor: str, kind: Any = None, w
     entity_id = str(entity_id or "").strip().lower()
     if not action_doors._ID.match(entity_id) or "." not in entity_id:
         raise DeviceError("bad_entity")
-    now = (await facts([entity_id], db))[entity_id]
+    # a SAVE reads strictly: the fault-tolerant ``facts`` (a failed read = defaults) would let a partial edit write a default
+    # into the field it did not mean to touch (a switch saved as a light becoming ``other``); an unreadable row stops the save
+    try:
+        rows = await _read([entity_id], db)
+    except Exception as exc:  # noqa: BLE001 - a save never guesses the field it was not asked to change
+        raise DeviceError("unreadable") from exc
+    now = settle(entity_id, *rows.get(entity_id, (None, None)))
     new = wanted(entity_id, now, kind, who)
     asked = None
     if stamps_at is not None:

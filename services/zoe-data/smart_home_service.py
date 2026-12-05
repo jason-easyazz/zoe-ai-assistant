@@ -900,7 +900,10 @@ def _climate_targets(units: list[dict[str, Any]], query: str, action: str, room_
         # in its name ("Bedroom Air Conditioner" moved to the study is not the bedroom's); the saved room wins
         kept = [d for d in found[0] if not rooms.get(str(d.get("entity_id")))]
         found = (kept, found[1] and len(kept) > 1)
-    if words and not found[0]:
+    names_a_room = bool(words) and bool(_room_of(said) or said in {r.lower() for r in rooms.values()})
+    if words and not found[0] and names_a_room:
+        # only a ROOM that matched no unit falls back (the one unplaced unit, or a question over all): words that name no
+        # room and no unit ("the soup", "the freezer") are not a climate target at all
         if len(units) == 1 and not _unit_room(units[0], rooms):
             return units, False
         if len(units) > 1:
@@ -939,6 +942,11 @@ def _target_degrees(device: dict[str, Any], intent: Any) -> tuple[Optional[float
         if base is None:
             return None, f"I can't tell what {name} is set to right now, so I haven't changed it.", ""
         wanted = base + delta
+        step = _num(device.get("step")) or 0.0
+        if step > 0 and delta and snap_degrees(wanted, device.get("min"), device.get("max"), step) == base:
+            # a change smaller than the unit's step would snap straight back to where it is ("a bit cooler" on a 2-degree grid):
+            # one step in the asked direction instead, so a relative change always moves (the range check below still applies)
+            wanted = base + (step if delta > 0 else -step)
     else:
         wanted = _num(getattr(intent, "degrees", None))
         if wanted is None:
@@ -997,6 +1005,9 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
         if words and not any(all(w in set(_climate_tokens(_unit_room(d, rooms))) for w in words) for d in targets):
             lead = f"I can't find one in the {' '.join(words)}. "
         return _result(lead + _which_room(targets, rooms), card("Which one?"), action)
+    if not targets and words and getattr(intent, "device_unverified", False) and not (
+            _room_of(" ".join(words)) or " ".join(words) in {r.lower() for r in rooms.values()}):
+        return _not_a_device_command()           # "set the freezer to 18", "make the soup warmer": not Zoe's climate, the brain's
     if not targets or ambiguous:
         return _result(_not_in_that_room(units, words, rooms), card("Pick a device."), action)
     device = targets[0]

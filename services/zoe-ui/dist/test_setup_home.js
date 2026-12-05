@@ -259,6 +259,11 @@ const whoButtons = (n) => n.all(x => x.tagName === 'BUTTON' && x.getAttribute('d
         const before = sent;
         await whoButtons(card(doc, 'light.bed_lamp'))[2].click();
         assert.strictEqual(sent, before + 1, 'the next save is sent: nothing was left busy');
+        // a save that SUCCEEDS but whose reply cannot be read: the controls stay (the last good screen) and it says to reload
+        win.fetch = () => Promise.resolve({ ok: true, status: 200, json: async () => { throw new Error('cut'); } });
+        await whoButtons(card(doc, 'light.bed_lamp'))[1].click();
+        assert(doc.ids.homeDevices.textContent.includes('Bed lamp'), 'the devices are still drawn');
+        assert(doc.ids.homeToast.textContent.includes('Reload'), doc.ids.homeToast.textContent);
     });
 
     if (failures.length) {

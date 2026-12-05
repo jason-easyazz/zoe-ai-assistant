@@ -427,3 +427,30 @@ def test_a_named_room_that_cannot_be_checked_sends_nothing(monkeypatch):
     monkeypatch.setattr(smart_home_service, "_rooms_of", unreadable)
     out = _ask(_set("set_temperature", "bedroom", degrees=22.0, device_unverified=True))
     assert b.sent == [] and out["spoken_summary"] == smart_home_service.ROOMS_UNREADABLE
+
+
+@pytest.mark.parametrize("query, fields", [("freezer", {"degrees": 18.0}), ("soup", {"delta": 1.0})])
+def test_words_that_name_no_room_and_no_unit_never_reach_the_one_unit(monkeypatch, query, fields):
+    """Review 5 December: with ONE unplaced unit, "set the freezer to 18" and "make the soup warmer" adjusted it - the
+    fallback to the only unit took any words. It now takes only a ROOM that matched no unit; anything else is not Zoe's
+    climate and goes on to the brain (handled False), nothing sent. Control run: the ``names_a_room`` test dropped from
+    ``_climate_targets`` -> the unit is set."""
+    b = _Bridge(monkeypatch, [_unit("climate.demo_unit", "Unit A")])
+    out = _ask(_set("set_temperature", query, device_unverified=True, **fields))
+    assert b.sent == [] and out["handled"] is False
+
+
+def test_a_named_room_still_reaches_the_one_unplaced_unit(monkeypatch):
+    b = _Bridge(monkeypatch, [_unit("climate.demo_unit", "Unit A")])
+    out = _ask(_set("set_temperature", "bedroom", degrees=22.0, device_unverified=True))
+    assert b.sent and b.sent[0][1]["data"] == {"temperature": 22.0} and out["handled"] is True
+
+
+def test_a_small_change_on_a_coarse_grid_still_moves_one_step(monkeypatch):
+    """Review 5 December: min 17, step 2, set to 21: "a bit cooler" computed 20, which snapped back to 21 - the reply said it
+    was set and nothing changed. A change smaller than the step now moves one step in the asked direction."""
+    b = _Bridge(monkeypatch, [_unit("climate.demo_unit", "Unit A", min=17.0, max=31.0, step=2.0, target=21.0)])
+    _ask(_set("set_temperature", "air con", delta=-1.0))
+    assert b.sent[-1][1]["data"] == {"temperature": 19.0}
+    _ask(_set("set_temperature", "air con", delta=1.0))
+    assert b.sent[-1][1]["data"] == {"temperature": 23.0}

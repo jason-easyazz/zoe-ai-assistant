@@ -879,3 +879,20 @@ def test_two_partial_saves_of_one_device_never_undo_each_other(db, monkeypatch):
 
     _run(both())
     assert _row(db, "switch.bedroom_light") == ("plug", "household")
+
+
+def test_a_save_whose_current_row_cannot_be_read_changes_nothing(db, monkeypatch):
+    """Review 5 December: the save read the row with the fault-tolerant reader, so a failed read handed it defaults and a
+    who-only edit wrote the DEFAULT kind (a switch saved as a light became ``other``). A save now reads strictly: an
+    unreadable row stops it (``unreadable``) and the stored row is untouched."""
+    db._conn.execute("INSERT INTO home_devices VALUES ('switch.bedroom_light', 'light', 'adults', '2026-01-01')")
+    db._conn.commit()
+
+    async def broken(ids, conn=None):
+        raise RuntimeError("read failed")
+
+    monkeypatch.setattr(home_devices, "_read", broken)
+    with pytest.raises(home_devices.DeviceError) as ei:
+        _run(home_devices.set_facts(db, "switch.bedroom_light", actor=ANN, who="household"))
+    assert ei.value.code == "unreadable"
+    assert _row(db, "switch.bedroom_light") == ("light", "adults")

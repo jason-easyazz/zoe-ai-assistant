@@ -35,7 +35,8 @@
         var late = new Promise(function (_ok, fail) {
             timer = root.setTimeout(function () {
                 if (ctl) { try { ctl.abort(); } catch (_e) { /* already settled */ } }
-                var slow = new Error('Zoe took too long to answer. Nothing was changed.');
+                // the server may have saved it before the answer was lost: say so, never "nothing was changed"
+                var slow = new Error('Zoe took too long to answer. Reload to check whether it changed.');
                 slow.status = 0;
                 fail(slow);
             }, DEADLINE_MS);
@@ -53,8 +54,15 @@
             if (e && e.status === 0 && /too long/.test(e.message)) throw e;
             var off = new Error('Could not reach Zoe.'); off.status = 0; throw off;
         }
-        var data = null;
-        try { data = await deadline(res.json(), ctl); } catch (_e) { data = null; }
+        var data = null, unread = false;
+        try { data = await deadline(res.json(), ctl); } catch (_e) { data = null; unread = true; }
+        if (res.ok && (unread || data === null || typeof data !== 'object')) {
+            // a success whose answer could not be read: never hand null back as the new screen (it would wipe the page);
+            // the caller keeps the last good screen and says to reload
+            var lost = new Error('Zoe answered but the reply was lost. Reload to see the current settings.');
+            lost.status = 0;
+            throw lost;
+        }
         if (!res.ok) {
             var err = new Error((data && (data.line || data.detail || data.error)) || ('Something went wrong (' + res.status + ').'));
             err.status = res.status;

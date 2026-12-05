@@ -257,6 +257,7 @@ _DEVICE_ERRORS = {
     "always_adults": "A lock or a cover is always for adults only.",
     "kind_not_for_device": "That device can't be called that: only a switch can be set to be something else.",
     "adults_only_device": "Zoe can't let anyone but an adult use that kind of device yet, so it stays adults only.",
+    "unreadable": "Couldn't read that device's current setting, so nothing was changed. Try again in a moment.",
 }
 
 
@@ -358,7 +359,8 @@ async def set_device(entity_id: str, request: Request, user: dict = Depends(requ
         try:
             await home_devices.set_facts(db, entity_id, actor=str(user["acting_adult"]), kind=body.get("kind"), who=body.get("who"))
         except home_devices.DeviceError as exc:
-            raise HTTPException(status_code=400, detail=_DEVICE_ERRORS.get(exc.code, "That cannot be set."))
+            raise HTTPException(status_code=503 if exc.code == "unreadable" else 400,
+                                detail=_DEVICE_ERRORS.get(exc.code, "That cannot be set."))
     if room_id is not False:
         # ONE statement moves the device (an upsert on its unique entity id), so it is never briefly in no room; taking it out
         # of every room is one DELETE
