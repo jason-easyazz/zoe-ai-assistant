@@ -1399,7 +1399,9 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
     unchanged.
 
     ``inline_budget`` (:func:`new_inline_budget`): the scan runs on the loop only while the rows it compares fit what is left of
-    it, and spends it; otherwise it runs in a worker thread. Default: a fresh :data:`TWIN_INLINE_WORK` for this one call."""
+    it, and spends it; otherwise it runs in a worker thread. Default: with ``candidates``, a fresh :data:`TWIN_INLINE_WORK` for
+    this one call; with NEITHER (every caller main had - the spoken "forget it", a correction, the screen's fix, the voice card)
+    the scan runs on the loop over the bounded :data:`SCAN_LIMIT` listing exactly as on main (no worker hop)."""
     try:
         svc = svc or _svc_default()
         meta = ref.metadata or {}
@@ -1446,9 +1448,14 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
                 out.append(r)
             return out
 
-        # the scan is pure CPU: on the loop only within the inline budget (a worker hop for a handful of rows costs more than the
-        # scan, and a forget of a small store with no shadow state makes NO executor hop - test_os_shadow_forget's spy on the loop);
-        # everything else OFF the loop, so no listing length and no history length can hold the event loop
+        if candidates is None and inline_budget is None:
+            # every caller that main had (the spoken "forget it", a correction, the screen's fix, the voice card): main's scan, ON
+            # the loop, exactly as main ran it - over at most the SCAN_LIMIT rows the bounded listing above returned
+            return scan(rows)
+        # a caller-given listing (a forget's whole history: the owner's COMPLETE approved listing, not bounded by SCAN_LIMIT) or a
+        # shared allowance: the scan is pure CPU, on the loop only within the inline budget (a worker hop for a handful of rows
+        # costs more than the scan, and a forget of a small store with no shadow state makes NO executor hop -
+        # test_os_shadow_forget's spy on the loop); everything else OFF the loop, so no listing or history length holds the loop
         todo = list(candidates if candidates is not None else rows)
         budget = inline_budget if inline_budget is not None else new_inline_budget()
         if len(todo) <= budget[0]:
@@ -1476,9 +1483,7 @@ async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     plan = await os_shadow.plan_erase(user_id, words=lambda: exact_words.words_plan(user_id, texts, [exp.turn_id] if exp.turn_id else (), night=True))
     n = 0
     if exp.turn_id:
-        # BY ID FIRST: the saved transcript turn is found from the index entry's OWN words (they can differ from the row's text and
-        # quote), then the index entry goes (``exact_words.finish_parked``); the text search below is the fallback
-        n += await exact_words.finish_parked(user_id, [exp.turn_id], ())
+        n += await exact_words.erase_turn(user_id, exp.turn_id)
     for words in {w for w in (exp.quote, exp.text, *extra) if w}:
         n += await exact_words.erase_text(user_id, words)
         try:
@@ -1490,9 +1495,23 @@ async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     import night_mind
 
     n += await night_mind.erase_words(user_id, exp.turn_id, exp.quote, exp.text, *extra)
-    n += await _apply_parked_words(user_id, plan)
     await plan.ok()
     return n
+
+
+async def _erase_history_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
+    """The words step of the Memories-screen forget and the guardian's forget (``memory_space.forget_row`` / ``guardian_forget``),
+    for EACH row of the history they take. :func:`_erase_words` (shared, unchanged, with the spoken "forget it") preceded by the
+    index turn BY ID through ``exact_words.finish_parked``: the saved transcript turn is found from the index entry's OWN words
+    (they can differ from the row's text and quote) and flagged, THEN the entry goes - so its only lead is never erased first.
+    Called only INSIDE a forget that already parked every id it will touch (``_plan_forget`` with every row's words and turn id)
+    and that applies the whole parked plan (:func:`_apply_parked_words`) before ``plan.ok()``. RAISES on a store failure."""
+    import exact_words
+
+    n = 0
+    if exp.turn_id:
+        n += await exact_words.finish_parked(user_id, [exp.turn_id], ())
+    return n + await _erase_words(user_id, exp, *extra)
 
 
 async def _apply_parked_words(user_id: str, plan: Any) -> int:
@@ -1520,7 +1539,8 @@ async def _plan_forget(user_id: str, row_ids: list, exp: "mp.Explained", *extra:
     import os_shadow
 
     texts = [w for w in dict.fromkeys((exp.quote, exp.text, *extra)) if w]
-    turns = [t for t in dict.fromkeys((exp.turn_id, *turn_ids)) if t]
+    # no ``turn_ids`` (the spoken "forget it"): main's turn list, exactly
+    turns = [t for t in dict.fromkeys((exp.turn_id, *turn_ids)) if t] if turn_ids else ([exp.turn_id] if exp.turn_id else ())
     return await os_shadow.plan_erase(user_id, rows=row_ids, words=lambda: exact_words.words_plan(
         user_id, texts, turns, night=True))
 

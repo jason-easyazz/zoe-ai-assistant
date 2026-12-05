@@ -2075,9 +2075,7 @@ async def test_the_kernel_confirming_the_index_erase_and_failing_at_the_next_ste
         await pa._erase_words(MEMBER, exp)
     assert order == [{MEMBER: {"turns": ["t1"], "messages": ["m1"]}}]                    # PARK FIRST: the whole plan, ids only
     assert (MEMBER, "t1") not in transcript.index.mem.rows                              # step 1 really happened ...
-    assert transcript.meta == {"m1": '{"off_record": true}'}                             # ... and the transcript was flagged BEFORE its index lead went
-    # (the by-id step is ``exact_words.finish_parked``: it finds the saved turn from the index entry's own words, flags it, THEN erases
-    # the entry - so the window this test used to pin, a lead-less unflagged transcript, no longer opens)
+    assert transcript.meta == {"m1": "{}"}                                              # ... and the transcript is NOT suppressed yet
     assert _parked_rows(kernel)[MEMBER]["messages"] == ["m1"] and SAID not in (kernel.state / "pending-erases.json").read_text()
     monkeypatch.setattr(exact_words_mod, "erase_turn", real_erase_turn)
     _restart(kernel)
@@ -2284,7 +2282,8 @@ async def test_night_observation_survives_index_loss_only_until_its_parked_erase
 
 # Eraser contract: each durable source eraser maps to the actual replay entry point.
 PLANNED_ERASERS = {
-    "exact_words.finish_parked": "exact_words.finish_parked",
+    "exact_words.erase_turn": "exact_words.finish_parked",
+    "exact_words.finish_parked": "exact_words.finish_parked",      # the screen / guardian forget's by-id step (_erase_history_words)
     "exact_words.erase_text": "exact_words.finish_parked",
     "exact_words.forget_transcript": "exact_words.finish_parked",
     "exact_words.delete": "exact_words.finish_parked",
@@ -2305,7 +2304,7 @@ PLAN_PROCESS_STEPS = {"os_shadow.forget_for_erase", "os_shadow.erase_topic", "tu
                       "turn_forget.mark_forgotten", "turn_forget.clear_unerased", "value_correction.forget_turns",
                       "value_correction.forget_matching", "value_correction.forget_in_texts"}
 PLAN_SEQUENCES = {
-    "provenance_answers": ("_erase_words", "forget_it", "_forget_turn"),
+    "provenance_answers": ("_erase_words", "_erase_history_words", "forget_it", "_forget_turn"),
     "intent_router": ("_execute_forget_last",),
     "forget_topic": ("_forget", "_erase_words", "_withdraw_offers"),
     "memory_space": ("forget_row", "guardian_forget"),
@@ -2339,7 +2338,8 @@ def _sequence_erasers(source, names, owner):
                 continue
             module = aliases.get(receiver.id, receiver.id)
             # Wrappers are scanned in PLAN_SEQUENCES, not treated as terminal erasers.
-            if (module, verb) in {("provenance_answers", "_erase_words"), ("forget_topic", "_erase_words")}:
+            if (module, verb) in {("provenance_answers", "_erase_words"), ("provenance_answers", "_erase_history_words"),
+                                  ("forget_topic", "_erase_words")}:
                 continue
             if verb.lstrip("_").startswith(("erase_", "forget_", "withdraw_", "delete_", "physical_erase")) or verb in {"delete", "retract", "mark_forgotten", "clear_unerased", "finish_parked"}:
                 found.add(f"{module}.{verb}")

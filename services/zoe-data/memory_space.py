@@ -525,18 +525,21 @@ HISTORY_LINKS = ("supersedes_id", "superseded_by_id", "duplicate_of")
 HISTORY_STATUSES = ("approved", "rejected", "superseded", "archived", "pending", "disputed")
 
 
-async def _retired_index(user_id: str, svc: Any) -> tuple:
+async def _retired_index(user_id: str, svc: Any, *, inline_budget: Optional[list] = None) -> tuple:
     """``(by_successor, approved, own_ids)``: the owner's rows by every row they link to (any :data:`HISTORY_LINKS` key, any
     :data:`HISTORY_STATUSES` status) - the REVERSE edges of the history graph - every approved row (the complete twin
     candidates), and the id of EVERY row that is the owner's (the only ids a history walk may read: a link naming any other id
     is another member's row or no row, and is never loaded), from the store's UNBOUNDED strict listing, expired rows included.
-    RAISES :class:`ChainIncomplete` when it cannot be read in full."""
+    RAISES :class:`ChainIncomplete` when it cannot be read in full.
+
+    The listing is the member's WHOLE store, so building the index is work in proportion to it: it runs ON the event loop only
+    when every row listed fits what is left of ``inline_budget`` (``pa.new_inline_budget()``, shared with the twin scans of the
+    same forget: a tiny store makes NO executor hop), else in ONE worker thread (:func:`_index_rows`, pure CPU over the rows
+    already read - no store, no loop, no context variable)."""
     lister = getattr(svc, "list_all_by_status_strict", None)
     if lister is None:
         raise ChainIncomplete("this memory store cannot list every earlier version, so the forget did not start")
-    by_successor: dict = {}
-    approved: list = []
-    own_ids: set = set()
+    listings = []
     for status in HISTORY_STATUSES:
         try:
             # expired rows too: hidden from every read, but still the member's words (a forget must reach them)
@@ -544,6 +547,22 @@ async def _retired_index(user_id: str, svc: Any) -> tuple:
         except Exception as exc:  # noqa: BLE001 - "could not look" is never "no history"
             raise ChainIncomplete(
                 f"the earlier versions could not be read ({type(exc).__name__}), so the forget did not start") from exc
+        listings.append((status, list(listing)))
+    rows = sum(len(listing) for _status, listing in listings)
+    budget = inline_budget if inline_budget is not None else pa.new_inline_budget()
+    if rows <= budget[0]:
+        budget[0] -= rows
+        return _index_rows(user_id, listings)
+    return await asyncio.to_thread(_index_rows, user_id, listings)
+
+
+def _index_rows(user_id: str, listings: list) -> tuple:
+    """:func:`_retired_index`'s CPU half over ``[(status, rows)]`` already read: pure (reads row metadata only), so it may run in
+    a worker thread."""
+    by_successor: dict = {}
+    approved: list = []
+    own_ids: set = set()
+    for status, listing in listings:
         for r in listing:
             if not pa._owns(r.metadata or {}, user_id):
                 continue
@@ -618,17 +637,18 @@ async def history_of(user_id: str, ref: Any, *, svc: Any) -> tuple:
     STATUS (a superseded or archived earlier version can have a live twin from the utterance that made it: those words must go
     too), and each twin's own history in turn, until a pass finds nothing new. Complete or it RAISES :class:`ChainIncomplete`,
     with ONE :data:`CHAIN_WALK_LIMIT` over the whole set and ONE :data:`TWIN_WORK_LIMIT` over the twin comparisons, all before
-    anything changes. The scans hold the event loop for at most ONE ``pa.TWIN_INLINE_WORK`` allowance over the whole walk; every
-    other scan runs in a worker thread (``pa.twins_of``)."""
+    anything changes. The index of the whole listing (:func:`_retired_index`) and the twin scans hold the event loop for at most
+    ONE ``pa.TWIN_INLINE_WORK`` allowance over the whole forget; the rest runs in worker threads."""
+    # ONE on-loop allowance for this forget's CPU over the store - the index of the whole listing and every twin scan: past
+    # pa.TWIN_INLINE_WORK rows in total, each runs in a worker thread - each a yield - so the loop is held for at most that much
+    # however large the listing or long the history. (The walk itself is bounded by the reachable set: CHAIN_WALK_LIMIT.)
+    inline = pa.new_inline_budget()
     # approved = the COMPLETE twin candidates (expired included); own_ids = the only ids the walk may read
-    by_successor, approved, own_ids = await _retired_index(user_id, svc)
+    by_successor, approved, own_ids = await _retired_index(user_id, svc, inline_budget=inline)
     seen = {ref.id: ref}
     await _walk(user_id, [ref], by_successor, seen, svc, own_ids)
     twins: dict = {}
     looked = set()
-    # ONE on-loop allowance for every twin scan of this forget: past pa.TWIN_INLINE_WORK comparisons in total, each scan runs in a
-    # worker thread - each a yield - so the loop is held for at most that much scanning however long the history is
-    inline = pa.new_inline_budget()
     while True:
         todo = [r for rid, r in seen.items() if rid not in looked]
         if not todo:
@@ -727,9 +747,9 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
             erased = await svc.erase_rows(user_id, gone, actor=user_id, reason="forgotten by request (memories screen)", acting=acting)
             plan.note_erase(result=erased)
             physical = True
-    erased = await pa._erase_words(user_id, exp, ref.text or "")
+    erased = await pa._erase_history_words(user_id, exp, ref.text or "")
     for c in (*twins, *chain):      # EVERY row taken: its own turn id, quote and text leave the index and the transcript too
-        erased += await pa._erase_words(user_id, _explained_for(c.id, c), c.text or "")
+        erased += await pa._erase_history_words(user_id, _explained_for(c.id, c), c.text or "")
     erased += await pa._apply_parked_words(user_id, plan)    # every parked words id applied before the plan is cleared
     await plan.ok()
     logger.info("MEMORY_SPACE_FORGET user=%s rows=%d chain=%d", user_id, len(gone), len(chain))
@@ -806,9 +826,9 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
         if physical_erase_enabled():
             erased = await svc.erase_rows(owner, gone, actor=actor, reason="forgotten by a guardian", acting=acting)
             plan.note_erase(result=erased)
-    await pa._erase_words(owner, _explained_for(rid, ref), ref.text or "")
+    await pa._erase_history_words(owner, _explained_for(rid, ref), ref.text or "")
     for c in (*twins, *chain):      # EVERY row taken: its own turn id, quote and text leave the index and the transcript too
-        await pa._erase_words(owner, _explained_for(c.id, c), c.text or "")
+        await pa._erase_history_words(owner, _explained_for(c.id, c), c.text or "")
     await pa._apply_parked_words(owner, plan)               # every parked words id applied before the plan is cleared
     await plan.ok()
     logger.info("MEMORY_SPACE_GUARDIAN_FORGET rows=%d", len(gone))

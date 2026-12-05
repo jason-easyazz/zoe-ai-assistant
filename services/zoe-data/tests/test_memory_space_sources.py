@@ -663,7 +663,7 @@ def test_an_incomplete_history_walk_changes_nothing_and_says_so(svc, monkeypatch
         calls.append("change")
         return 0
     monkeypatch.setattr(os_shadow, "forget_for_erase", spy)
-    monkeypatch.setattr(pa, "_erase_words", spy)
+    monkeypatch.setattr(pa, "_erase_history_words", spy)        # the screen / guardian forget's words step
     real_review = svc.review
 
     async def review_spy(*a, **k):
@@ -707,7 +707,7 @@ def _spy_changes(svc, monkeypatch):
         calls.append("change")
         return 0
     monkeypatch.setattr(os_shadow, "forget_for_erase", spy)
-    monkeypatch.setattr(pa, "_erase_words", spy)
+    monkeypatch.setattr(pa, "_erase_history_words", spy)        # the screen / guardian forget's words step
     real_review = svc.review
 
     async def review_spy(*a, **k):
@@ -958,19 +958,19 @@ def test_a_crash_before_a_versions_words_is_finished_by_the_replay(svc, words, m
             parked.append({"rows": list(rows), **((await words()) if words else {})})
         return os_shadow.Plan(user_id, None)
     monkeypatch.setattr(os_shadow, "plan_erase", plan)
-    real_words = pa._erase_words
+    real_words = pa._erase_history_words                    # the screen / guardian forget's words step, per row
 
     async def crash(user_id, exp, *extra):
         if exp.row_id == "demo-crash-ver":
             raise RuntimeError("process stopped")
         return await real_words(user_id, exp, *extra)
-    monkeypatch.setattr(pa, "_erase_words", crash)
+    monkeypatch.setattr(pa, "_erase_history_words", crash)
     with pytest.raises(RuntimeError):
         run(forget(svc, head))
     assert _status(svc, "demo-crash-ver") is None, "the row erase ran before the crash"
     assert run(xw.get_backend().get(ME, ["demo-turn-crash"])), "the crash left the version's turn behind"
     monkeypatch.setattr(os_shadow, "plan_erase", real_plan)
-    monkeypatch.setattr(pa, "_erase_words", real_words)
+    monkeypatch.setattr(pa, "_erase_history_words", real_words)
     assert len(parked) == 1
     run(turn_forget.finish_parked(ME, parked[0]))
     assert run(xw.get_backend().get(ME, ["demo-turn-crash"])) == [], "the replay did not find the version's turn"
@@ -1075,8 +1075,9 @@ def test_an_incomplete_twin_lookup_fails_the_forget_and_changes_nothing(svc, mon
 def test_a_saved_turn_worded_unlike_the_row_has_its_transcript_line_erased_by_id(svc, words, forget):
     """The row's saved turn holds words that differ from both the row's text and its quote: the transcript line is found BY THE
     TURN ID (from the index entry's own words) and taken off the record, and the index entry goes, in both paths.
-    Control run: ``exact_words.finish_parked(user_id, [exp.turn_id], ())`` in ``pa._erase_words`` put back to
-    ``exact_words.erase_turn(user_id, exp.turn_id)`` -> red for both forgetters (the transcript line stayed on the record)."""
+    Control run: the ``exact_words.finish_parked(user_id, [exp.turn_id], ())`` step removed from ``pa._erase_history_words``
+    (leaving only the shared ``pa._erase_words``, main's ``exact_words.erase_turn``) -> red for both forgetters (the transcript
+    line stayed on the record)."""
     import exact_words as xw
     from memory_provenance import OFF_RECORD_JSON_MARK
 
@@ -1330,3 +1331,66 @@ def test_the_inline_allowance_is_low_milliseconds_of_worst_case_work():
         best = dt if best is None else min(best, dt)
     assert len(got) == pa.TWIN_INLINE_WORK, "every worst-case row is a twin: the whole comparison ran"
     assert best < 0.025, f"{pa.TWIN_INLINE_WORK} worst-case comparisons took {best * 1000:.1f} ms on the loop"
+
+
+# ── the index of the member's WHOLE listing is built on the loop only within the same allowance (review blocker, #2766) ──────────
+
+def _index_spy(monkeypatch):
+    """Count the rows ``memory_space._index_rows`` indexes ON the calling (event-loop) thread vs in a worker thread - one per row
+    listed, seen as the ``pa._owns`` call it makes for each."""
+    import sys
+    import threading
+    import provenance_answers as pa
+
+    me, seen = threading.get_ident(), {"loop": 0, "thread": 0}
+    real_owns = pa._owns
+
+    def owns(meta, user_id):
+        if sys._getframe(1).f_code.co_name == "_index_rows":
+            seen["loop" if threading.get_ident() == me else "thread"] += 1
+        return real_owns(meta, user_id)
+    monkeypatch.setattr(pa, "_owns", owns)
+    return seen
+
+
+def _listing_noise(svc, head, n):
+    """``n`` more rows of the same owner in every status, none linked to the head's history (a big store, a tiny history)."""
+    _text, meta = svc._col.rows[head]
+    statuses = ("approved", "rejected", "superseded", "archived", "pending", "disputed")
+    for i in range(n):
+        svc._col.rows[f"demo-ls-{i:04d}"] = (f"Seashell jar number {i} sits by the back door.",
+                                             {**meta, "status": statuses[i % len(statuses)], "user_turn_id": f"demo-turn-ls{i:04d}",
+                                              "source_excerpt": f"seashell jar number {i}", "added_at": "2024-01-01T00:00:00Z",
+                                              "supersedes_id": "", "superseded_by_id": "", "duplicate_of": ""})
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_big_listing_is_never_indexed_on_the_event_loop(svc, monkeypatch, forget):
+    """A tiny history (head + 2 versions) in a big store (600 more rows across every status): the reverse index over the WHOLE
+    strict listing is built in a worker thread - not one row of it on the loop - and the forget still takes the whole history and
+    nothing else. Control run: ``if rows <= budget[0]:`` in ``memory_space._retired_index`` made ``if True:`` (the index always
+    built inline, as the PR had it) -> red for both forgetters (``loop`` == every listed row, ``thread`` == 0)."""
+    head, ids = _versions(svc, 2)
+    _listing_noise(svc, head, 600)
+    seen = _index_spy(monkeypatch)
+    assert run(forget(svc, head)) == "forgotten"
+    assert [_status(svc, v) for v in [head, *ids]] == ["rejected"] * 3
+    assert _status(svc, "demo-ls-0000") == "approved"
+    assert seen["loop"] == 0 and seen["thread"] >= 603, seen
+
+
+def test_a_tiny_store_is_indexed_inline_with_no_worker_hop(svc, monkeypatch):
+    """The other side of the same allowance: a store that fits it is indexed ON the loop and the index makes no executor hop
+    (``asyncio.to_thread`` is never handed ``_index_rows``) - what keeps the no-shadow-state forget hop-free."""
+    import asyncio
+
+    head, ids = _versions(svc, 2)
+    seen = _index_spy(monkeypatch)
+    handed, real = [], asyncio.to_thread
+
+    async def spy(fn, *a, **k):
+        handed.append(getattr(fn, "__name__", ""))
+        return await real(fn, *a, **k)
+    monkeypatch.setattr(memory_space.asyncio, "to_thread", spy)
+    assert run(memory_space.forget_row(ME, head, svc=svc)) == "forgotten"
+    assert 0 < seen["loop"] and seen["thread"] == 0 and "_index_rows" not in handed, (seen, handed)
