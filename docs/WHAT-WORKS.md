@@ -1,0 +1,66 @@
+---
+type: scorecard
+audience: owner + all agents
+updated: 2026-12-05
+---
+# What works in the house
+
+One line per thing a person would notice. Every claim says how far it has really got, with a date:
+
+- **Merged**: the change is on main.
+- **On**: it is switched on in the live services (a flag set, or no flag).
+- **Replayed**: proven on the real voice path with recorded speech (the voice replay probe, or a named bench).
+- **Observed**: seen working on the kitchen panel in real use (panel `FIRST_SOUND` / turn logs, or a person's ear test).
+
+A level is only claimed with evidence; "not yet" is a normal answer. A pass at one level never stands in for another
+(the household harness, a real-model replay and the panel each catch different failures). Update a line when its state
+changes; keep the date of the evidence, not of the edit. Ideas live in [IDEAS.md](IDEAS.md), the order of work in
+[ROADMAP.md](ROADMAP.md), deferred findings in the follow-ups register.
+
+## How it feels now (the numbers a person feels)
+
+| Measure | Value | Evidence (date) |
+|---|---|---|
+| End of speech to Zoe's first sound | p50 2.73 s, p90 5.78 s (n=123) | panel `FIRST_SOUND`, 2026-11-15 to 12-05 |
+| End of speech to first useful words, brain turns | p50 3.84 s, p90 7.70 s (n=60) | same |
+| Turns where Zoe cut the person off | 9.2 % (27 % when they hesitated) | panel turns, still talking 1.5 s after close, same window |
+| Spoken reply length, brain turns | p50 6.6 s; 31 of 123 over 8 s | same |
+| Brain turns that re-read 1,000+ prompt tokens | 24 % (54 % re-read 200+) | brain journal joined to voice turns, 11-17 to 12-04 |
+
+Both first-sound and first-useful-words are tracked: a quick acknowledgement is a response, not an answer.
+
+## The household journeys (the proof that matters)
+
+| Journey | Harness | Real-model replay | Panel |
+|---|---|---|---|
+| Interrupt and correct ("No, Friday" mid-answer, answered without a repeat, nothing changed) | not yet | lab run in progress 2026-12-05 | not yet |
+| Recall a corrected fact the next day (and not for the next speaker; gone after a forget) | not yet | not yet | not yet |
+| Set and deliver one reminder (fires once, on time, says what it is) | yes, #2759 (2026-12-05) | not yet | not yet |
+| Switch speakers at the wall | not yet | not yet | not yet |
+| Lose the internet and still do the basics | not yet | not yet | not yet |
+| Two requests in one sentence ("add milk and what's on tomorrow") | a strict known-fault test on main (second half dropped); fix in progress | not yet | not yet |
+
+## Changes (2026-12-05)
+
+| What a person notices | Merged | On | Replayed | Observed |
+|---|---|---|---|---|
+| The first sentence no longer waits for the second (~0.5 s on most brain turns) | #2806, 12-05 | yes, 12-05 21:45 (no flag) | voice replay on the PR head, 12-05 | not yet (no panel turns since) |
+| The first turn after a restart no longer stalls on safety patterns (~0.5 s) | #2806, 12-05 | yes, 12-05 21:45 | voice replay, 12-05 | not yet |
+| Faster brain build (llama.cpp b13004: first token ~12 % sooner, long input ~29 % faster) | #2805 open | yes, live since 12-05 ~19:40 | engine + tool benches, 12-05 | not yet |
+| The brain answers only on the box itself (not the LAN) | #2800, 12-05 | yes (bound to 127.0.0.1, checked 12-05) | n/a | n/a |
+| One transcript line per spoken turn | #2802, 12-05 | not verified | voice replay, 12-05 | not yet |
+| "Turn on the air con" reaches the unit, not its feature switches; temperature by voice | #2789, 12-05 | yes (owner: live on merge) | voice replay, 12-05 | not yet |
+| Pre-recorded acknowledgements on slow turns, including chat | #2809 open | no | no | no |
+| Interrupting keeps your words; history keeps only what you heard | #2808 / #2809 open | no | lab run in progress | no |
+| Shorter spoken replies (about 2 sentences, the rest on the card) | #2807 open | no | no | no |
+| The first phrase is spoken as soon as it is safe | #2807 open | no | no | no |
+| Each adult's brain prompt warmed after restarts | in progress | no | no | no |
+
+## Already working (observed)
+
+| What | Evidence |
+|---|---|
+| A short "one moment" on tool turns | on; fired on 9 of 72 brain turns (11-17 to 12-04), late (~2.5 s) because it is synthesised on the spot |
+| Speech-to-text runs while the person is still talking | on; 20 ms median after speech ends (panel, 11-15 to 12-05) |
+| Follow-up without the wake word (5 s window) | used more than the wake word: 111 follow-ups vs 92 wakes (same window) |
+| Talking over Zoe stops her | stops in ~250-400 ms; but the interrupting words are dropped (2 of 4 recent interruptions went unanswered) |
