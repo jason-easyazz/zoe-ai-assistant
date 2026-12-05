@@ -911,3 +911,16 @@ def test_forgetting_a_name_past_the_promise_cut_still_erases_the_card(lab, monke
     st, _svc = _built(lab, monkeypatch)
     assert asyncio.run(nc.erase_entity(UID, "Nobody")) == 0 and UID in st.rows        # control: a name nothing carries
     assert asyncio.run(nc.erase_entity(UID, "Zanzibar")) == 1 and UID not in st.rows
+
+
+
+def test_a_promise_deadline_is_shown_as_the_household_local_day(monkeypatch):
+    """Review on #2796: commitments stores UTC; a deadline of 2026-12-06T23:00Z is Monday 7 Dec 07:00 in Perth, not Sunday."""
+    import time_utils
+
+    monkeypatch.setattr(time_utils, "zoe_timezone", lambda: dt.timezone(dt.timedelta(hours=8)))
+    assert nc._due_day("2026-12-06T23:00:00Z") == dt.date(2026, 12, 7)
+    assert nc._due_day("2026-12-06T10:00:00Z") == dt.date(2026, 12, 6)      # control: same day either way
+    assert nc._due_day("2026-12-06") == dt.date(2026, 12, 6)                # a bare date is kept
+    lines = nc.compose(nc.Inputs(promises=(("c1", "2026-12-06T23:00:00Z", "call the plumber"),)), TODAY)
+    assert "(by Mon 7 Dec)" in " ".join(t for _k, t, _r in lines)

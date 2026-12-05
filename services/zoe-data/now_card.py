@@ -76,6 +76,21 @@ def _day(raw: Any) -> Optional[_dt.date]:
         return None
 
 
+def _due_day(raw: Any) -> Optional[_dt.date]:
+    """A promise's deadline as the HOUSEHOLD-local date. commitments stores UTC instants (``_iso``); slicing the UTC string gave
+    the wrong day near midnight (a Perth 07:00 Monday deadline read as Sunday; review on #2796). A bare date stays as it is."""
+    text = str(raw or "").strip()
+    if len(text) <= 10:
+        return _day(text)
+    try:
+        when = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return _day(text)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=_dt.timezone.utc)
+    return _local_today(when).date()
+
+
 def _local_today(now: Optional[_dt.datetime] = None) -> _dt.datetime:
     try:
         from time_utils import zoe_timezone
@@ -122,7 +137,7 @@ def compose(inp: Inputs, today: _dt.date) -> list:
     nd = next_date(inp.dates, today)
     date = [["date", f"Coming up: {nd[1]}, {_fmt(nd[0])}", f"person:{nd[2]}"]] if nd else []
     fact = [["fact", f"They told you: {_cut(inp.facts[0][1], FACT_CHARS)}", f"memory:{inp.facts[0][0]}"]] if inp.facts else []
-    promises = [["promise", f"You said you would: {_cut(about, PROMISE_CHARS)}" + (f" (by {_fmt(d)})" if (d := _day(due)) else ""),
+    promises = [["promise", f"You said you would: {_cut(about, PROMISE_CHARS)}" + (f" (by {_fmt(d)})" if (d := _due_day(due)) else ""),
                  f"commitments:{cid}"] for cid, due, about in inp.promises[:PROMISES_MAX]]
     while True:
         lines = head + promises + threads + date + fact
