@@ -30,8 +30,11 @@ async def test_a_forgotten_fact_stays_forgotten_when_mentioned_again(house):
     checked by every memory writer) is pinned by its own suites (``test_memory_tombstones_ledger``, ``test_forget_completeness_probe``)."""
     await house.say_as("avery", "remember that my sister is called Marisa", CHAT)
     assert _facts(house, "m-avery", "marisa"), "the fact was never stored"          # the precondition
+    before = house.snapshot()
     turn = await house.say_as("avery", "forget what I told you about my sister", CHAT)
     assert not _facts(house, "m-avery", "marisa"), (turn.reply, house.memory_rows.rows)
+    changed = house.changed(before)                     # the forget touched nothing but memory (no list, reminder or device)
+    assert "memory" in changed and set(changed) <= {"memory"}, sorted(changed)
     await house.say_as("avery", "my sister Marisa is coming for dinner", CHAT)
     assert not _facts(house, "m-avery", "marisa"), house.memory_rows.rows
     assert not house.violations(), house.violations()

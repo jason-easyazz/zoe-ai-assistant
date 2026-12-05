@@ -358,10 +358,13 @@ def _matches(meta: dict, where) -> bool:
         elif isinstance(want, dict):
             have = meta.get(key)
             for op, val in want.items():
-                ok = {"$eq": have == val, "$ne": have != val, "$in": have in (val or ()), "$nin": have not in (val or ()),
-                      "$gt": have is not None and have > val, "$gte": have is not None and have >= val,
-                      "$lt": have is not None and have < val, "$lte": have is not None and have <= val}.get(op)
-                if not ok:
+                # only the requested operator is evaluated (a dict of every comparison would compare a string with a list)
+                checks = {"$eq": lambda: have == val, "$ne": lambda: have != val, "$in": lambda: have in (val or ()),
+                          "$nin": lambda: have not in (val or ()), "$gt": lambda: have is not None and have > val,
+                          "$gte": lambda: have is not None and have >= val, "$lt": lambda: have is not None and have < val,
+                          "$lte": lambda: have is not None and have <= val}
+                check = checks.get(op)
+                if check is None or not check():
                     return False
         elif meta.get(key) != want:
             return False

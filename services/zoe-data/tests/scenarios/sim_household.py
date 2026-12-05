@@ -272,8 +272,9 @@ class Household:
 
         svc._append_audit = no_audit
         mp.setattr(memory_service, "_user_opted_out", not_opted_out)
+        original = memory_service.get_memory_service          # captured BEFORE the patch: modules that imported it by name match it
         mp.setattr(memory_service, "get_memory_service", lambda: svc)
-        self._replace_everywhere({"get_memory_service": (memory_service.get_memory_service, lambda: svc)})
+        self._replace_everywhere({"get_memory_service": (original, lambda: svc)})
         self.memory, self.memory_rows = svc, col
         mp.setenv(memory_forgotten.SALT_ENV, "sim-household-ledger-secret-0123456789abcdef")
         memory_forgotten.set_backend(memory_forgotten.MemoryBackend())
