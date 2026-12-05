@@ -632,3 +632,19 @@ def test_the_redirect_never_picks_a_unit_whose_name_puts_it_in_another_room(monk
     b = _Bridge(monkeypatch, [unit] + feats)
     _ask(classify_skybridge_intent("turn on the living room air conditioner", None))
     assert b.sent == [], b.sent
+
+
+@pytest.mark.parametrize("said, sent", [("turn on the studio air conditioner", False), ("turn on the den air conditioner", True),
+                                        ("turn on the air conditioner", True)])
+def test_the_redirect_never_picks_a_unit_for_a_custom_room_it_is_not_in(monkeypatch, said, sent):
+    """Review 5 December (16): with saved rooms Studio and Den, "turn on the studio air conditioner" redirected to the Den unit
+    ("studio" is not a fixed room word, so nothing was compared). Every word beyond the climate nouns must be in the unit's name or
+    its saved room; anything unverified keeps main's question."""
+    unit = _unit("climate.unit_b", "Air Conditioner", state="off", on=False)
+    feats = [{"entity_id": f"switch.air_conditioner_{n}", "name": f"Air Conditioner {n.title()}", "domain": "switch",
+              "state": "off", "on": False, "available": True, "dimmable": False, "brightness": None} for n in ("economy", "powerful")]
+    b = _Bridge(monkeypatch, [unit] + feats, rooms={"climate.unit_b": "Den"})
+    out = _ask(classify_skybridge_intent(said, None))
+    assert bool(b.sent) is sent, (said, b.sent, out.get("spoken_summary"))
+    if sent:
+        assert b.sent[-1][1]["entity_id"] == "climate.unit_b"

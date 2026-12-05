@@ -621,22 +621,28 @@ def _is_only_a_room(said: str, rooms: dict[str, str]) -> bool:
 
 
 async def _owner_in_named_room(unit: dict[str, Any], query: str) -> bool:
-    """May the feature-switch redirect pick ``unit``? Yes when no room is named; when one is, the unit's SAVED room (the room
-    table, one read) must not be a different room ("the bedroom air conditioner" saved in the study: ask, never act). A room table
-    that cannot be read is a no (the question stands)."""
+    """May the feature-switch redirect pick ``unit``? Yes when the words name nothing beyond the climate nouns; otherwise EVERY
+    remaining word must be in the unit's own name or its SAVED room (the room table, one read). Anything else - another room
+    ("the bedroom air conditioner" saved in the study), a custom room the unit is not in ("the studio air conditioner" for the
+    den's unit), any word that cannot be verified - keeps main's question: ask, never act. A room table that cannot be read is a
+    no (the question stands)."""
     words = _climate_words(query)
     if not words:
         return True
-    said = " ".join(words)
-    rooms = await _rooms_of({str(unit.get("entity_id"))})
+    eid = str(unit.get("entity_id"))
+    rooms = await _rooms_of({eid})
     if rooms is None:
         return False
-    # the unit's room: the saved one, else the room its own NAME carries ("Dining Room Air Conditioner")
-    saved = (rooms.get(str(unit.get("entity_id"))) or _room_of(str(unit.get("name") or "")) or "").lower()
-    if not saved or re.search(rf"(?<![a-z0-9]){re.escape(saved)}(?![a-z0-9])", said):
-        return True
-    named = (_room_of(said) or "").lower()
-    return not named or named == saved
+    name, saved = str(unit.get("name") or ""), str(rooms.get(eid) or "").lower()
+    said = " ".join(words)
+    if saved:   # the saved room wins over a room word in the unit's name: a different room named is a different unit
+        named = {(_room_of(said) or "").lower()} | {r for r in _KNOWN_ROOMS
+                                                    if re.search(rf"(?<![a-z0-9]){re.escape(r)}(?![a-z0-9])", said)}
+        if named - {"", saved}:
+            return False
+    text = f"{name} {eid} {saved}".lower()
+    known = set(_climate_tokens(text)) | set(re.findall(r"[a-z0-9]+", text))
+    return all(w in known for w in words)
 
 
 def _has_climate_noun(query: str) -> bool:
