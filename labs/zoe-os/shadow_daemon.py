@@ -403,8 +403,6 @@ def build(state: Path):
     # stays in the kernel's people (forgettable) and changes nothing of anyone's. Per kernel: this server's roster, which
     # ``apply_roster`` replaces on each re-read.
     k.door.roster = lambda: srv.roster
-    # each child's home-control level, beside THIS roster: this kernel's reader (``Kernel.home``), never another daemon's
-    k.home.levels = home_door.file_levels(state / home_door.LEVELS_FILE)
     creds = {"voice": srv.issue("voice"), "brain": srv.issue("brain"), "panel": srv.issue("panel", surface=True)}
     return k, srv, creds
 
