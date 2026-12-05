@@ -1,0 +1,139 @@
+/**
+ * src/capability-block.ts offline (stub zoe-data + real sidecar on the mock model): flag off (empty text) => wire system
+ * prompt byte-identical to today; flag on => the same prompt + the block on EVERY round, every member, ahead of the
+ * per-member blocks (the shared prefix grows and stays shared); never holds a turn; binds per turn; fails open.
+ */
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { after, before, beforeEach, it } from 'node:test';
+import { startBrainHarness, waitFor, type BrainHarness } from './helpers/harness.ts';
+
+const BLOCK = 'ABOUT ME (generated from my settings)\nI can: the weather; your lists.\nI cannot: order or buy things.';
+const CARD = 'Name: Sam\nDiet: vegetarian';
+const stub = { selfHits: [] as string[], status: 200, body: { version: 'c1', text: BLOCK } as object, card: { version: 'v1', text: '' } as object };
+const server = createServer((req, res) => {
+  const path = new URL(req.url ?? '/', 'http://s').pathname;
+  if (path === '/api/system/self-block') {
+    stub.selfHits.push(String(req.headers['x-internal-token']));
+    res.writeHead(stub.status, { 'content-type': 'application/json' }).end(JSON.stringify(stub.body));
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(stub.card)); // the user-model card
+});
+let h: BrainHarness;
+let cb: typeof import('../src/capability-block.ts');
+let um: typeof import('../src/user-model.ts');
+let ident: typeof import('../src/request-identity.ts');
+let bootHits = 0;
+
+before(async () => {
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  // Every turn = one get_time tool round + the answer: two model calls.
+  h = await startBrainHarness((n) => (n % 2 === 0 ? { toolCalls: [{ name: 'get_time' }] } : { text: 'Ok.' }),
+    { env: { ZOE_DATA_URL: url, ZOE_INTERNAL_TOKEN: 'tok', ZOE_BRAIN_USER_ID: undefined } });
+  cb = await import('../src/capability-block.ts');
+  um = await import('../src/user-model.ts');
+  ident = await import('../src/request-identity.ts');
+  assert.ok(await waitFor(() => stub.selfHits.length >= 1), 'createApp did not prefetch the block'); // reached the stub
+  bootHits = stub.selfHits.length;
+});
+after(async () => {
+  await h.stop();
+  server.closeAllConnections?.();
+  server.close();
+});
+beforeEach(() => {
+  cb.resetCapabilityCache();
+  um.resetUserModelCache();
+  Object.assign(stub, { selfHits: [], status: 200, body: { version: 'c1', text: BLOCK }, card: { version: 'v1', text: '' } });
+});
+const turnSignal = (userId: string) => {
+  const signal = new AbortController().signal;
+  ident.bindTurnUserId(signal, userId);
+  return signal;
+};
+const settle = () => cb.refreshCapability();
+
+it('no block => no suffix, same Context, same policies output', async () => {
+  const { applyPolicies } = await import('../src/providers/capped-completions.ts');
+  const ctx = { systemPrompt: 'SOUL', messages: [{ role: 'user' as const, content: 'hi', timestamp: 0 }] };
+  assert.equal(cb.withCapabilityBlock(ctx, cb.capabilitySuffix(' \n')), ctx);
+  assert.deepEqual(applyPolicies(ctx, '', undefined, ''), applyPolicies(ctx));
+  assert.equal(cb.withCapabilityBlock(ctx, cb.capabilitySuffix(BLOCK)).systemPrompt, `SOUL\n\n${BLOCK}`);
+});
+
+it('order: the block goes ahead of the per-member user-model card', async () => {
+  const { applyPolicies } = await import('../src/providers/capped-completions.ts');
+  const ctx = { systemPrompt: 'SOUL', messages: [{ role: 'user' as const, content: 'hi', timestamp: 0 }] };
+  const out = applyPolicies(ctx, um.userModelSuffix(CARD), undefined, cb.capabilitySuffix(BLOCK)).systemPrompt ?? '';
+  assert.ok(out.indexOf(BLOCK) > 0 && out.indexOf(BLOCK) < out.indexOf(CARD), out);
+});
+
+it('cache: never holds a turn, binds per turn, keeps bytes, fails open, one entry for everyone', async () => {
+  const t1 = turnSignal('sam');
+  assert.equal(cb.turnCapabilitySuffix(t1), '', 'cold: no block now, fetch in background');
+  await settle();
+  assert.deepEqual(stub.selfHits, ['tok']);
+  assert.equal(cb.turnCapabilitySuffix(t1), '', 'turn 1 keeps what it started with');
+  const good = cb.turnCapabilitySuffix(turnSignal('sam'));
+  assert.equal(good, cb.capabilitySuffix(BLOCK));
+  assert.equal(cb.turnCapabilitySuffix(turnSignal('ann')), good, 'household-wide: the same block for every member');
+  assert.equal(stub.selfHits.length, 1, 'fresh entry: no second fetch');
+  await settle(); // same version => the very same string
+  stub.status = 500;
+  await settle(); // failure => last good block kept
+  assert.equal(stub.selfHits.length, 3);
+  assert.equal(cb.turnCapabilitySuffix(turnSignal('sam')), good);
+});
+
+it('wire: flag off => byte-identical prompts; flag on => baseline + block on every round', async () => {
+  const turn = async (sid: string, envelope: string) => {
+    const start = h.model.callCount;
+    assert.equal((await h.send(sid, `${envelope}what time is it?`)).status, 202);
+    assert.ok(await waitFor(() => h.model.callCount >= start + 2), 'turn did not finish');
+    return h.model.requests.slice(start).map((r) => r.systemPrompt);
+  };
+  stub.body = { version: '', text: '' };
+  await settle();
+  const [baseline] = await turn('cb-base', ' zoe-uid:sam\n');
+  assert.ok(!baseline.includes('ABOUT ME'));
+  const off = [...(await turn('cb-off', ' zoe-uid:sam\n')), ...(await turn('cb-off', ' zoe-uid:sam\n'))];
+  assert.deepEqual(off, [baseline, baseline, baseline, baseline]);
+  stub.body = { version: 'c1', text: BLOCK };
+  cb.resetCapabilityCache();
+  await settle();
+  const on = [...(await turn('cb-on', ' zoe-uid:sam\n')), ...(await turn('cb-on', ' zoe-uid:sam\n'))];
+  const expected = baseline + cb.capabilitySuffix(BLOCK);
+  assert.deepEqual(on, [expected, expected, expected, expected]);
+});
+
+it('start-up: createApp prefetched the block, so the first warm and the first real turn bind the same suffix', async () => {
+  // Review 5 December (#2795): a cold cache bound '' on the wake warm and the block on the first real turn, throwing the
+  // warmed prefix away. The sidecar now fetches at start (before() saw that fetch reach the stub).
+  assert.equal(bootHits, 1, 'createApp made exactly one start-up fetch');
+  await settle(); // as at start-up: one fetch, before any turn
+  const warm = cb.turnCapabilitySuffix(turnSignal('sam'));
+  const first = cb.turnCapabilitySuffix(turnSignal('sam'));
+  assert.equal(warm, cb.capabilitySuffix(BLOCK));
+  assert.equal(first, warm);
+});
+
+it('a first fetch that fails retries soon (zoe-data still starting), not after the full TTL', async () => {
+  stub.status = 500;
+  await settle();
+  assert.equal(cb.turnCapabilitySuffix(turnSignal('sam')), '', 'no answer yet: no block');
+  const before = stub.selfHits.length;
+  stub.status = 200;
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + cb.COLD_RETRY_MS + 1; // past the cold retry, far short of the 5-minute TTL
+    cb.turnCapabilitySuffix(turnSignal('sam'));         // kicks the retry
+    await settle();
+    assert.equal(stub.selfHits.length, before + 1);
+    assert.equal(cb.turnCapabilitySuffix(turnSignal('sam')), cb.capabilitySuffix(BLOCK));
+  } finally {
+    Date.now = realNow;
+  }
+});
