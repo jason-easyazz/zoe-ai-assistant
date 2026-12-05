@@ -40,7 +40,7 @@ printf '%s\n' "$*" >> "$FAKE_STATE/ssh.log"
 case "$*" in *" /etc/"*|*" /opt/"*|*"/etc/"*|*"/opt/"*) echo "fake ssh: refused a real-host path" >&2; exit 99;; esac
 cd "$FAKE_HOME" || exit 255
 export HOME="$FAKE_HOME" PATH="$FAKE_RBIN:$PATH"
-if [ "${FAKE_CORRUPT_STAGE:-0}" = 1 ] && [[ "$*" == "cat > "*"/new/"* ]]; then
+if [ "${FAKE_CORRUPT_STAGE:-0}" = 1 ] && [[ "$*" == "cat > "*"/new."* ]]; then
   { cat; echo "# corrupted in transit"; } | bash -c "$*"; exit $?
 fi
 if [[ "$*" == *".panel-care.new"* ]] && [ -n "${FAKE_DROP_PUSH_AT:-}" ]; then   # the Nth settings write: connection drops
@@ -804,3 +804,103 @@ def test_the_wrapper_registers_under_the_generation_lock(tmp_path):
     (lock / "gen").write_text("g1\n")
     r = subprocess.run(["bash", "-c", pc.JOB_WRAPPER, "_", str(lock), "j1", "g1", "5", "true"])
     assert r.returncode == 0
+
+
+def test_check_counts_a_running_daemon_that_is_not_the_source_as_drift(w, capsys):
+    """Review 6 December: new files copied in without a restart (or an interrupted deploy) were certified "no drift" while the
+    process still ran the old daemon. `check` now compares /health's code_sha256 with the source daemon. Control: the same
+    panel after a restart (the process loads the file) is clean."""
+    _v2(w)
+    for n, body in _sources('print("v2")\n').items():                   # the new files are on disk; no restart
+        (w.home / ".zoe-voice" / n).write_text(body)
+    assert w.run("check") == 1
+    out = capsys.readouterr().out
+    assert "RUNNING daemon is not the source daemon" in out and "DRIFT" in out
+    w.restart_fake()
+    assert w.run("check") == 0 and "no drift, healthy" in capsys.readouterr().out
+
+
+def test_a_panel_change_between_the_plan_and_the_lock_refuses_the_deploy(w, monkeypatch, capsys):
+    """Review 6 December: the panel was read BEFORE the lock, so a run that finished in between left a stale snapshot - a
+    module installed meanwhile was on the rollback's deletion list and a failed deploy deleted it, still reporting exit 4.
+    The panel is now re-read under the lock and a change refuses (exit 3) before anything is touched."""
+    flow = w.home / ".zoe-voice" / "zoe_enroll_flow.py"
+    body = flow.read_text()
+    flow.unlink()
+    _v2(w, daemon='print("v2")  # FAKE_NO_START\n')
+    real = pc._lock
+
+    def racing(panel):
+        flow.write_text(body)                    # another run installed the module after this one read the panel
+        real(panel)
+
+    monkeypatch.setattr(pc, "_lock", racing)
+    assert w.run("deploy") == 3
+    assert "changed between reading them and taking the lock" in capsys.readouterr().out
+    assert flow.read_text() == body and w.panel() == 'print("v1")\n' and w.restarts() == 0
+    assert not (w.home / ".zoe-voice" / pc.LOCK).exists()
+
+
+def test_a_settings_change_between_the_plan_and_the_lock_refuses_the_restore(w, settings, monkeypatch, capsys):
+    """Review 6 December (same class, restore): the plan and the pre-restore snapshot were read before the lock. Both now
+    come from under the lock; a file that changed in between refuses (exit 3) and nothing is written."""
+    dest = _two_changed(w, settings)
+    real = pc._lock
+
+    def racing(panel):
+        (w.home / settings).write_text("ZOE_URL=https://another-run\n")
+        real(panel)
+
+    monkeypatch.setattr(pc, "_lock", racing)
+    capsys.readouterr()
+    assert w.run("restore", str(dest)) == 3
+    assert "changed on the panel between reading it and taking the lock" in capsys.readouterr().out
+    assert (w.home / settings).read_text() == "ZOE_URL=https://another-run\n" and w.restarts() == 0
+    assert not (w.home / ".zoe-voice" / pc.LOCK).exists()
+
+
+def test_a_late_staging_writer_of_an_earlier_deploy_cannot_reach_a_later_deploy(w, monkeypatch):
+    """Review 6 December: a staging write whose ssh dropped can still reach the panel later. With one fixed staging path a
+    later deploy's staged file was that writer's target, and the stale content was renamed live. Staging is per run now."""
+    _v2(w)
+    real_run, stale = pc.Panel.run, []
+
+    def drop_stage(self, cmd, stdin=None, timeout=None):
+        if stdin is not None and cmd.startswith("cat > ") and not stale:
+            stale.append((cmd, stdin))
+            raise pc.Fail(2, "ssh: connection dropped")
+        return real_run(self, cmd, stdin=stdin, timeout=timeout)
+
+    monkeypatch.setattr(pc.Panel, "run", drop_stage)
+    assert w.run("deploy") == 2 and not (w.home / ".zoe-voice" / pc.LOCK).exists()
+    monkeypatch.setattr(pc.Panel, "run", real_run)
+    w.commit(_sources('print("v3")\n'), "v3")
+    real_job, fired = pc.Panel.job, []
+
+    def late_writer_then_job(self, *args, **kw):
+        if not fired:                            # just before the swap, the earlier run's writer finally runs
+            fired.append(1)
+            cmd, data = stale[0]
+            subprocess.run(["bash", "-c", cmd], cwd=w.home, input=data, capture_output=True)
+        return real_job(self, *args, **kw)
+
+    monkeypatch.setattr(pc.Panel, "job", late_writer_then_job)
+    assert w.run("deploy") == 0 and fired
+    assert w.panel() == 'print("v3")\n'
+
+
+def test_a_symlinked_setting_is_saved_and_restored_with_its_target_mode(w, settings):
+    """Review 6 December: `stat -c %a` recorded the SYMLINK's 777, and restore applied it to the regular file it renamed in
+    (world-writable). The mode is now read through the link (`stat -L`)."""
+    k = w.home / "kiosk"
+    (k / "real.json").write_text('{"url": "x"}')
+    (k / "real.json").chmod(0o640)
+    (k / "config.json").unlink()
+    (k / "config.json").symlink_to("real.json")
+    assert w.run("backup") == 0
+    (dest,) = list((w.tmp / "backups").iterdir())
+    modes = {f["path"]: f["mode"] for f in json.loads((dest / "manifest.json").read_text())["files"]}
+    assert modes["kiosk/config.json"] == "640"
+    (k / "real.json").write_text('{"url": "changed"}')
+    assert w.run("restore", str(dest), "--only", "kiosk/config.json") == 0
+    assert (k / "config.json").read_text() == '{"url": "x"}' and (k / "config.json").stat().st_mode & 0o777 == 0o640

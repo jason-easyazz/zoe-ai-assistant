@@ -420,6 +420,13 @@ def cmd_check(a: argparse.Namespace) -> int:
     else:
         say(f"/health: status={body.get('status')} uptime_s={body.get('uptime_s')} build={body.get('build')} "
             f"code_sha256={str(body.get('code_sha256', ''))[:12]} speaker_model={body.get('speaker_model', 'default')}")
+        running, want_code = body.get("code_sha256"), hashlib.sha256(data[DAEMON]).hexdigest()
+        if running and running != want_code:     # files on disk can be new while the PROCESS still runs an old daemon
+            drift = True
+            say("  the RUNNING daemon is not the source daemon (code_sha256 differs): a restart is pending, or a deploy "
+                "was interrupted")
+        elif not running:
+            say("  /health reports no code_sha256: which daemon file the process loaded cannot be checked")
     healthy = state == "active" and bool(body) and body.get("status") == "ok"
     say("no drift, healthy" if not drift and healthy else
         f"{'DRIFT' if drift else 'no drift'}, {'healthy' if healthy else 'NOT healthy'}")
@@ -516,7 +523,7 @@ def cmd_deploy(a: argparse.Namespace) -> int:
                       "'Requirements changed' in docs/knowledge/panel-care.md (back up the venv, install by hand), "
                       "then re-run with --requirements-installed.")
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    say(f"==> plan: stage {len(changed)} file(s) + {BUILD_FILE} in {LOCK}/new, parse-check with {panel.python}, "
+    say(f"==> plan: stage {len(changed)} file(s) + {BUILD_FILE} in {LOCK}/new.<run>, parse-check with {panel.python}, "
         f"back up to {BACKUPS}/{ts}, swap ({len(changed) + 1} renames), restart {panel.unit} (user), verify; "
         "revert on any failure")
     say(f"    files: {' '.join(changed)}")
@@ -526,6 +533,12 @@ def cmd_deploy(a: argparse.Namespace) -> int:
 
     _lock(panel)
     try:
+        # the plan above was read BEFORE the lock: another run may have changed the panel since. Re-read it under the lock;
+        # the backup, the rollback's deletion list and the revert's expected state must come from what the lock protects.
+        if (panel.md5s(list(SHIPPED_FILES)), panel.modes(list(SHIPPED_FILES)), panel.build()) != (remote, remote_mode,
+                                                                                                    old_build):
+            raise Fail(3, "REFUSED: the panel's files changed between reading them and taking the lock (another "
+                          "panel_care run?). Nothing was changed; re-run to plan against what is there now.")
         return _deploy_locked(panel, a, data, local, remote, remote_mode, want_mode, old_build, changed,
                               build_sha, code_sha, ts)
     finally:
@@ -546,21 +559,26 @@ class _Abort(Exception):
 
 def _deploy_locked(panel, a, data, local, remote, remote_mode, want_mode, old_build, changed, build_sha, code_sha,
                    ts) -> int:
-    new_dir, bak = panel.p(f"{LOCK}/new"), panel.p(f"{BACKUPS}/{ts}")
+    # The staging dir is per RUN (its generation): a staging writer whose ssh was cut can outlive this run, and a later run
+    # that reused one fixed path would rename that writer's inode live. A late writer here can only ever reach this run's own
+    # directory, which is gone (`cat >` creates no directory), and the dir is created without -p so a late mkdir cannot
+    # recreate a released lock.
+    stage_rel = f"{LOCK}/new.{panel.gen}"
+    new_dir, bak = panel.p(stage_rel), panel.p(f"{BACKUPS}/{ts}")
 
     def unstage():
         panel.run(f"rm -rf -- {q(new_dir)}")      # the staging dir is not live: a plain command is enough
 
     # 1. stage the COMPLETE new set (changed files + BUILD.json) in the lock dir: nothing live is touched yet
-    if panel.run(f"mkdir -p {q(new_dir)}").returncode != 0:
+    if panel.run(f"mkdir {q(new_dir)}").returncode != 0:
         raise Fail(4, "could not create the staging directory; nothing was swapped")
     for n in changed:
         staged = f"{new_dir}/{n}"
         if panel.run(f"cat > {q(staged)} && chmod {want_mode[n]} {q(staged)}", stdin=data[n]).returncode != 0:
             unstage()
             raise Fail(4, f"could not stage {n} on the panel; nothing was swapped")
-    got = panel.md5s([f"{LOCK}/new/{n}" for n in changed])
-    bad = [n for n in changed if got[f"{LOCK}/new/{n}"] != local[n]]
+    got = panel.md5s([f"{stage_rel}/{n}" for n in changed])
+    bad = [n for n in changed if got[f"{stage_rel}/{n}"] != local[n]]
     if bad:
         unstage()
         raise Fail(4, f"md5 mismatch after copy for {', '.join(bad)}; nothing was swapped")
@@ -704,7 +722,7 @@ def _list_settings(panel: Panel, use_sudo: bool) -> list[tuple[str, str, str]]:
     lines = []
     for pattern in SETTINGS:
         # SETTINGS are constants (no user input), left unquoted so their globs expand on the panel
-        lines.append(f"for p in {pattern}; do [ -f \"$p\" ] || continue; m=$(stat -c %a \"$p\"); "
+        lines.append(f"for p in {pattern}; do [ -f \"$p\" ] || continue; m=$(stat -L -c %a \"$p\"); "
                      f"if [ -r \"$p\" ]; then echo \"OK $m $p\"; "
                      + ("elif sudo -n true 2>/dev/null; then echo \"SUDO $m $p\"; " if use_sudo else "")
                      + "else echo \"NOREAD $m $p\"; fi; done")
@@ -831,16 +849,15 @@ def cmd_restore(a: argparse.Namespace) -> int:
     items = [f for f in manifest["files"] if not a.only or f["path"] in a.only]
     if a.only and len(items) != len(a.only):
         raise Fail(2, f"--only names a path that is not in this backup: {sorted(set(a.only) - {f['path'] for f in items})}")
-    todo, manual, existed = [], [], set()
+    todo, manual, existed, planned = [], [], set(), {}
     for f in items:
         data = (src / _local_rel(f["path"])).read_bytes()
         if md5(data) != f["md5"]:
             raise Fail(2, f"the backup copy of {f['path']} does not match its manifest md5; refusing")
-        live = panel.run(f"md5sum < {q(f['path'])} 2>/dev/null | cut -c1-32").stdout.decode().strip()
+        live, w = _probe_setting(panel, f["path"])
         if live == f["md5"]:
             continue
-        w = panel.out(f"p={q(f['path'])}; if [ -e \"$p\" ]; then e=E; [ -w \"$p\" ] && w=W || w=R; "
-                      f"else e=N; [ -w \"$(dirname \"$p\")\" ] && w=W || w=R; fi; echo $e$w").strip()
+        planned[f["path"]] = (live, w)
         if w.startswith("E"):
             existed.add(f["path"])
         (todo if w.endswith("W") else manual).append((f, data))
@@ -856,15 +873,21 @@ def cmd_restore(a: argparse.Namespace) -> int:
     if a.dry_run:
         say("==> dry run: nothing was changed")
         return 0
-    before = take_backup(panel, a.backup_root, False, label="pre-restore")
-    saved = {f["path"]: f for f in json.loads((before / "manifest.json").read_text())["files"]}
-    unsaved = sorted(t["path"] for t, _ in todo if t["path"] in existed and t["path"] not in saved)
-    if unsaved:
-        raise Fail(3, f"REFUSED: could not save the current {', '.join(unsaved)} first (unreadable), so a failed "
-                      "restore could not be undone. Nothing was changed.")
-    say(f"    the current settings were saved first: {before}")
     _lock(panel)
     try:
+        # the plan was read BEFORE the lock; the pre-restore snapshot (what a recovery puts back, and what it deletes) must be
+        # what the lock protects, so the plan is re-read and the snapshot taken under it
+        moved = sorted(t["path"] for t, _ in todo if _probe_setting(panel, t["path"]) != planned[t["path"]])
+        if moved:
+            raise Fail(3, f"REFUSED: {', '.join(moved)} changed on the panel between reading it and taking the lock "
+                          "(another panel_care run?). Nothing was changed; re-run.")
+        before = take_backup(panel, a.backup_root, False, label="pre-restore")
+        saved = {f["path"]: f for f in json.loads((before / "manifest.json").read_text())["files"]}
+        unsaved = sorted(t["path"] for t, _ in todo if t["path"] in existed and t["path"] not in saved)
+        if unsaved:
+            raise Fail(3, f"REFUSED: could not save the current {', '.join(unsaved)} first (unreadable), so a failed "
+                          "restore could not be undone. Nothing was changed.")
+        say(f"    the current settings were saved first: {before}")
         offset = panel.log_size()
         # Stage every file next to its target (same filesystem, not live), then ONE remote job renames them all in.
         # From the first staged write on, EVERY way out goes through _recover_restore.
@@ -891,6 +914,14 @@ def cmd_restore(a: argparse.Namespace) -> int:
 
 
 TMP = ".panel-care.new"
+
+
+def _probe_setting(panel: Panel, path: str) -> tuple[str, str]:
+    """(md5 of the live file or "", E|N exists + W|R writable) - read-only."""
+    live = panel.run(f"md5sum < {q(path)} 2>/dev/null | cut -c1-32").stdout.decode().strip()
+    w = panel.out(f"p={q(path)}; if [ -e \"$p\" ]; then e=E; [ -w \"$p\" ] && w=W || w=R; "
+                  f"else e=N; [ -w \"$(dirname \"$p\")\" ] && w=W || w=R; fi; echo $e$w").strip()
+    return live, w
 
 
 def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path, voice: bool) -> None:

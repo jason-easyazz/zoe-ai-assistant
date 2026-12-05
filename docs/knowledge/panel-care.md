@@ -30,8 +30,9 @@ user, installed pip packages unattended and only printed a rollback. Tests: `tes
 
 Per shipped file: same as the source, an older committed version (names the commit), not on the panel,
 or "matches NO known commit" (a hand edit on the panel). Then `BUILD.json`, the unit state and `/health`
-(status, uptime, build, code sha, speaker model). Exit 0 = same files and healthy, 1 = drift or unhealthy,
-2 = unreachable.
+(status, uptime, build, code sha, speaker model). A running daemon whose `code_sha256` is not the source
+daemon's is drift too (files changed without a restart, or an interrupted deploy). Exit 0 = same files, the
+source daemon running, and healthy; 1 = drift or unhealthy; 2 = unreachable.
 
 ## Deploy
 
@@ -42,8 +43,10 @@ Order: refuse uncommitted shipped files (`--allow-dirty` ships them, `BUILD.json
 `<sha>-dirty`) -> read the panel (md5 and mode per file, the commit each matches) -> refuse a panel file
 that matches no commit (`--force-drift` overwrites it) -> nothing changed (content AND mode) = "nothing to
 do", exit 0 -> `pi-requirements.txt` changed = stop, exit 6 (below) -> take the lock directory
-`~/.zoe-voice/.panel-care.lock/` -> stage the COMPLETE new set (changed files + `BUILD.json`) in
-`.panel-care.lock/new/`, each with the mode git records (100755 -> 755, else 644), and check their md5 ->
+`~/.zoe-voice/.panel-care.lock/` -> re-read the panel under the lock (a change since the plan = exit 3,
+nothing touched) -> stage the COMPLETE new set (changed files + `BUILD.json`) in
+`.panel-care.lock/new.<run generation>/` (per run, so a staging writer left over from a cut ssh can never
+reach a later run's files), each with the mode git records (100755 -> 755, else 644), and check their md5 ->
 parse-check each with the PANEL's interpreter (`.py` compiled without writing bytecode, `.json` loaded, `.sh`
 `bash -n`) -> copy the COMPLETE backup (every file the swap replaces, `cp -p`, plus an `ABSENT` list of the
 names it adds) to `~/.zoe-voice/.panel-care-backups/<YYYYmmdd-HHMMSS>/` -> swap -> `systemctl --user restart
@@ -110,7 +113,7 @@ left alone and no longer pruned.
 drop-ins, the kiosk's `/opt/TouchKio/config.json` and `start-kiosk.sh`, `/etc/systemd/system/zoe-kiosk.service`,
 `~/.config/openbox/autostart` and `~/.config/autostart/*.desktop` (whichever exist) to
 `~/.zoe/panel-backups/<YYYYmmdd-HHMMSS>/` (directories 0700, files 0600, `manifest.json` with path, mode,
-md5 and size; no values). It refuses a destination inside ANY git work tree (a `.git` file starting `gitdir:` or a `.git` folder with `HEAD`, in it or above it) and prints no value. A file the
+md5 and size; no values; a symlinked file's mode is its target's, and restore writes a regular file). It refuses a destination inside ANY git work tree (a `.git` file starting `gitdir:` or a `.git` folder with `HEAD`, in it or above it) and prints no value. A file the
 panel user cannot read is listed; `--sudo` reads it with `sudo -n` (fails cleanly if a password is asked).
 
 `env-diff` reads the env files in a backup (default the newest) and prints NAMES only: set on the panel and
@@ -121,8 +124,9 @@ daemon reads a name the example does not list. For values (non-secret only) use
 `scripts/maintenance/panel_env_drift.py --show-values`.
 
 `restore` checks each backup copy against its manifest md5, skips files already identical, and lists files
-the panel user cannot write (`/etc`, `/opt`) with what to copy by hand with sudo. Before writing it takes a
-fresh `-pre-restore` backup, and refuses (exit 3) if a file it would overwrite could not be saved. A changed
+the panel user cannot write (`/etc`, `/opt`) with what to copy by hand with sudo. It takes the lock, re-reads
+each file it will write (a change since the plan = exit 3, nothing written), then takes a fresh `-pre-restore`
+backup under the lock, and refuses (exit 3) if a file it would overwrite could not be saved. A changed
 env or unit file restarts `zoe-voice` and is verified as in deploy. Each file is staged beside its target
 (`<path>.panel-care.new`, md5-checked, with its mode), then ONE remote job renames them all in (atomic per
 file, not as a set). From the first staged write on, every way out (a failed check, a dropped connection
