@@ -19,6 +19,74 @@
       "sentinel": true, "brain_fallback": true,
       "variants": ["Sorry, something went wrong there. Can you try that again?"]
     },
+    "honest_list_named": {
+      "_why": "honest_fallback (ZOE_TURN_HONEST_FALLBACK): the brain turn failed AFTER a list add landed; names the items read back for that user. None of the honest_* lines ever asks to try again: that would repeat the write",
+      "variants": ["I added {items} to your {target}."]
+    },
+    "honest_list": {
+      "_why": "honest_fallback: a list add landed, the item could not be read back in time",
+      "variants": ["I added that to your list."]
+    },
+    "honest_calendar_named": {
+      "_why": "honest_fallback: an event landed before the turn failed; names its title",
+      "variants": ["I put {items} in your calendar."]
+    },
+    "honest_calendar": {
+      "_why": "honest_fallback: an event landed, its title was not read back",
+      "variants": ["I put that in your calendar."]
+    },
+    "honest_reminder_named": {
+      "_why": "honest_fallback: a reminder landed before the turn failed; names its title",
+      "variants": ["I set your reminder: {items}."]
+    },
+    "honest_reminder": {
+      "_why": "honest_fallback: a reminder landed, its title was not read back",
+      "variants": ["I set that reminder."]
+    },
+    "honest_note_named": {
+      "_why": "honest_fallback: a note landed before the turn failed; names its title",
+      "variants": ["I saved your note: {items}."]
+    },
+    "honest_note": {
+      "_why": "honest_fallback: a note landed, its title was not read back",
+      "variants": ["I saved that note."]
+    },
+    "honest_device_named": {
+      "_why": "honest_fallback: the hub confirmed a switch before the turn failed; names what was switched (from the entity id)",
+      "variants": ["I switched the {items}."]
+    },
+    "honest_device": {
+      "_why": "honest_fallback: the hub confirmed a switch, its name could not be made",
+      "variants": ["I switched that."]
+    },
+    "honest_timer": {
+      "_why": "honest_fallback: a timer or alarm landed before the turn failed",
+      "variants": ["Your timer's set."]
+    },
+    "honest_memory": {
+      "_why": "honest_fallback: a memory write (remember_fact) landed before the turn failed",
+      "variants": ["I've saved that to memory."]
+    },
+    "honest_forget": {
+      "_why": "honest_fallback: a forget landed before the turn failed",
+      "variants": ["I've forgotten that."]
+    },
+    "honest_list_removed": {
+      "_why": "honest_fallback: a list item was removed before the turn failed",
+      "variants": ["I took that off your list."]
+    },
+    "honest_removed": {
+      "_why": "honest_fallback: a calendar / reminder / timer removal landed before the turn failed",
+      "variants": ["I removed that."]
+    },
+    "honest_lost_rest": {
+      "_why": "honest_fallback: closes the done-lines; says the rest of the reply was lost",
+      "variants": ["I lost the rest of my reply there."]
+    },
+    "turn_maybe_partial": {
+      "_why": "honest_fallback: a write-shaped brain tool ran but no receipt landed, so it may have half-happened",
+      "variants": ["I may have done part of that. Please check before asking again."]
+    },
     "action_failed": {
       "_why": "a confirmed or escalated action raised; nothing is claimed done",
       "variants": ["Sorry, that didn't work. Can you try it again?", "Hmm, that didn't go through. Want to try it again?"]
