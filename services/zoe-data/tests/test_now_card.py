@@ -9,6 +9,7 @@ nothing and nothing is read, a minor gets no night-mind thread, the forget paths
 from __future__ import annotations
 
 import asyncio
+import datetime as _dt
 import datetime as dt
 import json
 import logging
@@ -1023,7 +1024,13 @@ def test_a_synthetic_id_never_gets_a_mood_line(lab, monkeypatch):
     import user_filters
 
     _mood_card(lab, monkeypatch, quotes=("a rainy day", "a hard day", "a sad day", "Juniper day"))
-    assert "3 of the last 4 days" in serve()
-    monkeypatch.setattr(user_filters, "is_synthetic_user", lambda _u: True)
-    nc.invalidate(UID)
-    assert "of the last" not in serve()
+    import memory_service
+
+    svc = memory_service.get_memory_service()
+    today = TODAY                                   # the fixtures seed feelings on fixed November days
+    real = user_filters.is_synthetic_user
+    monkeypatch.setattr(user_filters, "is_synthetic_user", lambda u: False)
+    assert asyncio.run(nc._mood(UID, today, svc)), "control: a member with the gates open gets a mood line"
+    monkeypatch.setattr(user_filters, "is_synthetic_user", lambda u: True)
+    assert asyncio.run(nc._mood(UID, today, svc)) == ""
+    monkeypatch.setattr(user_filters, "is_synthetic_user", real)
