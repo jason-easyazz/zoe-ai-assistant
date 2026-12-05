@@ -282,3 +282,11 @@ def test_first_sentence_leaves_the_polish_and_claim_guard_before_the_second_fini
     first = next(n for piece, n in seen if "Tuesday." in piece)
     assert first < len(deltas), f"first sentence held until the brain finished: {seen}"
     assert "".join(p for p, _ in seen) == "".join(deltas)
+
+
+
+def test_a_dropped_stock_line_before_a_kept_sentence_keeps_that_sentences_trailing_space():
+    """Review on #2806: a stock line dropped EARLY, then a kept sentence: the batch form must not trim the kept sentence's
+    trailing whitespace (only a dropped LAST sentence leaves a space to trim)."""
+    assert rp.is_stock_line("I'm here to listen.")
+    assert rp.polish("I'm here to listen. That sounds like a heavy week. ", "hi", stock=True) == "That sounds like a heavy week. "

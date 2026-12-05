@@ -215,8 +215,10 @@ def _applypolicies_inputs_ok(ts: str) -> bool:
         return False
     params = [p.split(":")[0].split("=")[0].strip().rstrip("?") for p in m.group(1).split(",") if p.strip()]
     body = ts[m.end():ts.index("\n}\n", m.end())]
-    return (params == ["context", "userModelSuffix", "turnHarness"]
-            and sorted(set(re.findall(r"\bwith(\w+Block)\(", body))) == ["LocaleBlock", "MannerBlock", "NowCardBlock", "PersonaBlock", "RegisterBlock", "UserModelBlock"])
+    # capabilitySuffix (2026-12-05): the "about me" block is HOUSEHOLD-WIDE and fetched by the sidecar itself (never a client
+    # envelope), so the wake warm - a request through the same applyPolicies - renders the very same bytes as a turn
+    return (params == ["context", "userModelSuffix", "turnHarness", "capabilitySuffix"]
+            and sorted(set(re.findall(r"\bwith(\w+Block)\(", body))) == ["CapabilityBlock", "LocaleBlock", "MannerBlock", "NowCardBlock", "PersonaBlock", "RegisterBlock", "UserModelBlock"])
 
 
 def test_sidecar_prompt_construction_seam_is_pinned():
