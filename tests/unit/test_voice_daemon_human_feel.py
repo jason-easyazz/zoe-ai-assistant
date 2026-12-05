@@ -235,6 +235,21 @@ def test_a_claim_already_scored_rides_inline_and_nothing_is_posted_late(daemon, 
     assert job.attach_or_defer("u1") == ("casey", 0.8) and late == []
 
 
+def test_a_scorer_thread_that_cannot_start_falls_back_to_inline_scoring(daemon, monkeypatch):
+    monkeypatch.setattr(daemon, "SPEAKER_ID_ASYNC", True)
+    _gate(daemon, monkeypatch, ("casey", 0.8))
+    real_start = threading.Thread.start
+
+    def _start(self):
+        if self.name == "speaker-async":
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _start)
+    p = _stream(daemon, monkeypatch, prompt_on_empty=False)     # must not raise out of the turn
+    assert "speaker_pending" not in p and p["speaker"]["member"] == "casey"      # scored inline, claim rides the POST
+
+
 def test_flag_off_scores_inline_before_the_post(daemon, monkeypatch):
     monkeypatch.setattr(daemon, "SPEAKER_ID_ASYNC", False)
     _gate(daemon, monkeypatch, ("casey", 0.8))
@@ -283,13 +298,27 @@ def test_only_fully_played_chunks_are_reported(daemon, monkeypatch):
     assert body["utt_id"] == "u1" and body["played_chunks"] == [0, 1] and body["written_chunks"] == 3
 
 
-def test_played_report_off_sends_nothing(daemon, monkeypatch):
-    monkeypatch.setattr(daemon, "VOICE_PLAYED_REPORT", False)
+@pytest.mark.parametrize("flag, expected_calls", [(False, 0), (True, 1)])   # True is the control: the harness does see a send
+def test_played_report_off_sends_nothing(daemon, monkeypatch, flag, expected_calls):
+    monkeypatch.setattr(daemon, "VOICE_PLAYED_REPORT", flag)
     ev = threading.Event()
     ev.set()
     monkeypatch.setattr(daemon, "_barge_in_requested", ev)
-    monkeypatch.setattr(daemon, "_api_post", lambda *a, **k: pytest.fail("must not post"))
+    calls: list = []
+    monkeypatch.setattr(daemon, "_api_post", lambda *a, **k: calls.append(a) or {"ok": True})
+    started: list = []
+    real_start = threading.Thread.start
+
+    def _recording_start(self):
+        started.append(self)
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _recording_start)
     daemon._report_played("u1", True)
+    for t in started:          # the report goes out on a worker: wait for it, then count (a failure raised inside it would be lost)
+        t.join(5)
+    assert len(calls) == expected_calls
+    assert len([t for t in started if t.name == "played-report"]) == expected_calls
 
 
 def test_the_stream_turn_tags_each_write_with_its_chunk_index(daemon, monkeypatch):

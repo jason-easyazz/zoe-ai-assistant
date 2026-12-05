@@ -4883,12 +4883,17 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
     # row, so that None is final too — the fallback must not score again.
     if voice_claim is _CLAIM_UNSET and _speaker_async_ok(speculation):
         # SPEAKER_ID_ASYNC: the embedding (~115-230 ms on the Pi) no longer holds the POST.
-        speaker_job = _SpeakerJob(wav)
-        voice_claim = speaker_job.attach_or_defer(utt_id)
-        speaker_pending = voice_claim is _CLAIM_UNSET
-        if not speaker_pending and voice_claim:   # the sentinel is a truthy object(): test it first
-            log.info("Speaker claim: %s (%.3f)", voice_claim[0], voice_claim[1])
-    elif voice_claim is _CLAIM_UNSET:
+        try:
+            speaker_job = _SpeakerJob(wav)
+        except Exception as exc:  # noqa: BLE001 - a thread that cannot start (RuntimeError) must not end the turn: score inline
+            log.warning("speaker-async: could not start the scorer thread (%s) - scoring inline", type(exc).__name__)
+            speaker_job = None
+        if speaker_job is not None:
+            voice_claim = speaker_job.attach_or_defer(utt_id)
+            speaker_pending = voice_claim is _CLAIM_UNSET
+            if not speaker_pending and voice_claim:   # the sentinel is a truthy object(): test it first
+                log.info("Speaker claim: %s (%.3f)", voice_claim[0], voice_claim[1])
+    if voice_claim is _CLAIM_UNSET and speaker_job is None:
         try:
             voice_claim = _speaker_claim_to_attach(wav)
             if voice_claim:
