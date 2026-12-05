@@ -594,3 +594,20 @@ def test_a_relative_change_is_a_climate_command_only_for_a_room_or_a_climate_wor
     a room, or nothing at all."""
     i = classify_skybridge_intent(said, None)
     assert (i is not None and i.action == "set_temperature") is climate, (said, i)
+
+
+def test_heating_pad_switches_never_cost_a_climate_read(monkeypatch):
+    """Review 5 December (12): two "Heating Pad Low/High" switches share a stem with "heating" in it; the redirect's read is
+    only for a stem that names an air conditioner / heat pump, so they keep main's requests."""
+    reads = []
+    pads = [{"entity_id": f"switch.heating_pad_{s}", "name": f"Heating Pad {s.title()}", "domain": "switch", "state": "off",
+             "on": False, "available": True, "dimmable": False, "brightness": None} for s in ("low", "high")]
+    _Bridge(monkeypatch, pads)
+
+    async def counted():
+        reads.append(1)
+        return []
+
+    monkeypatch.setattr(smart_home_service, "_climate_devices", counted)
+    _ask(classify_skybridge_intent("turn on the heating pad", None))
+    assert reads == []

@@ -570,6 +570,10 @@ def _climate_tokens(text: str) -> list[str]:
     return _tokens(_AIRCON_RE.sub(lambda m: f" aircon{m.group('s')} ", (text or "").lower()))
 
 
+#: what an air conditioner / heat pump is called in a device name (NOT "heating" / "cooling": a "Heating Pad" is not one)
+_AC_NAME = re.compile(r"\b(?:air[ -]?con(?:ditioner|ditioning)?s?|aircons?|a/?c|heat[ -]?pumps?|split[ -]?systems?|minisplits?)\b", re.I)
+
+
 def _shared_stem(targets: list[dict[str, Any]], query: str) -> bool:
     """Do the matched devices' names share a leading run of 2+ words that itself names a climate unit ("Bedroom Air Conditioner"),
     with nothing the person said falling outside it (the words do not tell them apart)? Pure: decides whether one climate read is
@@ -580,7 +584,7 @@ def _shared_stem(targets: list[dict[str, Any]], query: str) -> bool:
         if len(set(words)) != 1:
             break
         stem.append(words[0])
-    if len(stem) < 2 or not _has_climate_noun(" ".join(stem)):
+    if len(stem) < 2 or not _AC_NAME.search(" ".join(stem)):
         return False                       # the shared name must itself name an air conditioner / heat pump (owner 2026-12-05)
     rest = {t for n in names for t in _tokens(" ".join(n[len(stem):]))}
     return not (rest & set(_tokens(query)))
