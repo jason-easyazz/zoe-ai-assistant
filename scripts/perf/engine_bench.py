@@ -107,7 +107,7 @@ def extract_instructions(repo: Path) -> dict:
     """ZOE_INSTRUCTIONS + group names, IMPORTED from the live TS sources (node strip-types, run inside the lab so its
     imports resolve). Was a copy of three files into a temp dir, which broke once the prompt modules gained imports."""
     import tempfile
-    lab = repo / "labs/flue-zoe-brain-2x"
+    lab = Path(repo).resolve() / "labs/flue-zoe-brain-2x"   # absolute: a relative path becomes a bare package specifier in the import
     with tempfile.TemporaryDirectory() as d:
         (Path(d) / "gen.ts").write_text(
             f"import {{ ZOE_INSTRUCTIONS }} from '{lab / 'src/agents/zoe.ts'}';\n"
@@ -237,17 +237,16 @@ def unit_argv() -> list[str]:
 
 
 class Llama:
-    def __init__(self, out: Path, greedy: bool, cand: bool = False, draft_n: int | None = None):
+    def __init__(self, out: Path, greedy: bool, cand: str = "", draft_n: int | None = None):
         """The live unit's exact flags on BENCH_PORT. ``cand``: the same flags on the candidate build
-        (``ZOE_BENCH_CAND_BIN``, a llama-server path) - the llama.cpp update comparison. ``draft_n``: override
+        (``cand``: a llama-server path, from ``window --cand-bin``) - the llama.cpp update comparison. ``draft_n``: override
         ``--spec-draft-n-max`` (the MTP draft-length check)."""
         self.greedy, self.out = greedy, out
         argv = unit_argv()
         if cand:
-            cb = os.environ.get("ZOE_BENCH_CAND_BIN", "")
-            if not cb or not Path(cb).is_file():
-                raise RuntimeError("llama-cand arm: set ZOE_BENCH_CAND_BIN to the candidate llama-server")
-            argv[0] = cb
+            if not Path(cand).is_file():
+                raise RuntimeError("llama-cand arm: pass window --cand-bin <candidate llama-server>")
+            argv[0] = cand
         if draft_n is not None:
             if "--spec-draft-n-max" in argv: argv[argv.index("--spec-draft-n-max") + 1] = str(draft_n)
             else: argv += ["--spec-draft-n-max", str(draft_n)]
@@ -378,7 +377,7 @@ class LG:
 def arm_spec(name: str):
     """llama-prod | llama-greedy | llama[-greedy]-cand[-nK] | lg-plain-greedy | lg-n{2,3,4}-{greedy,t07} | lg-n4-sel-greedy
 
-    ``-cand`` = the candidate build (ZOE_BENCH_CAND_BIN) with the live flags; ``-nK`` = MTP draft length K."""
+    ``-cand`` = the candidate build (window --cand-bin) with the live flags; ``-nK`` = MTP draft length K."""
     if name.startswith("llama"):
         m = re.fullmatch(r"llama-(prod|greedy|cand|greedy-cand)(?:-n(\d))?", name)
         if not m: raise SystemExit("bad arm " + name)
@@ -395,7 +394,7 @@ def run_arm(name: str, out: Path, wl: dict, a) -> dict:
     t0 = time.time()
     dl = DropLoop(); dl.start()
     try:
-        eng = Llama(adir, greedy, sel, n) if kind == "llama" else LG(adir, a.lg_bin, n, temp, (out / "ids16k.bin") if sel else None, out / "sys.txt")
+        eng = Llama(adir, greedy, a.cand_bin if sel else "", n) if kind == "llama" else LG(adir, a.lg_bin, n, temp, (out / "ids16k.bin") if sel else None, out / "sys.txt")
     finally:
         dl.ev.set()
     guard = Guard(eng.proc); guard.start()
@@ -551,7 +550,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("prep"); p.add_argument("--out", required=True); p.add_argument("--repo", default="."); p.add_argument("--ids16k", action="store_true")
-    w = sub.add_parser("window"); w.add_argument("--out", required=True); w.add_argument("--lg-bin", default="", help="little-gemma binary; needed only for lg-* arms"); w.add_argument("--arms", required=True)
+    w = sub.add_parser("window"); w.add_argument("--out", required=True); w.add_argument("--lg-bin", default="", help="little-gemma binary; needed only for lg-* arms")
+    w.add_argument("--cand-bin", default="", help="candidate llama-server; needed only for llama-*-cand arms"); w.add_argument("--arms", required=True)
     w.add_argument("--passes", type=int, default=2); w.add_argument("--budget-min", type=float, default=19.0)
     w.add_argument("--arm-min", type=float, default=2.5, help="do not start an arm with less than this left"); w.add_argument("--min-free-kb", type=int, default=5_000_000)
     s = sub.add_parser("summarize"); s.add_argument("--out", required=True)
