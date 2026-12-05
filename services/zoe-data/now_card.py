@@ -76,6 +76,11 @@ def _day(raw: Any) -> Optional[_dt.date]:
         return None
 
 
+#: what Zoe promised to DO (commitments.KINDS); ``about`` holds only the subject ("about the plumber"), so without the action a
+#: promised reminder and a promised check-back read the same (review on #2796)
+_PROMISE_ACTION = {"remind": "remind them ", "check_back": "check back "}
+
+
 def _due_day(raw: Any) -> Optional[_dt.date]:
     """A promise's deadline as the HOUSEHOLD-local date. commitments stores UTC instants (``_iso``); slicing the UTC string gave
     the wrong day near midnight (a Perth 07:00 Monday deadline read as Sunday; review on #2796). A bare date stays as it is."""
@@ -107,7 +112,7 @@ class Inputs:
     threads: tuple = ()       # (observation id, day iso, quote)
     dates: tuple = ()         # (person id, label, month, day)
     facts: tuple = ()         # (memory id, text)
-    promises: tuple = ()      # (commitment id, due iso, about) - what Zoe said she would do, still open
+    promises: tuple = ()      # (commitment id, due iso, about[, kind]) - what Zoe said she would do, still open
 
 
 def next_date(dates: tuple, today: _dt.date) -> Optional[tuple]:
@@ -137,8 +142,8 @@ def compose(inp: Inputs, today: _dt.date) -> list:
     nd = next_date(inp.dates, today)
     date = [["date", f"Coming up: {nd[1]}, {_fmt(nd[0])}", f"person:{nd[2]}"]] if nd else []
     fact = [["fact", f"They told you: {_cut(inp.facts[0][1], FACT_CHARS)}", f"memory:{inp.facts[0][0]}"]] if inp.facts else []
-    promises = [["promise", f"You said you would: {_cut(about, PROMISE_CHARS)}" + (f" (by {_fmt(d)})" if (d := _due_day(due)) else ""),
-                 f"commitments:{cid}"] for cid, due, about in inp.promises[:PROMISES_MAX]]
+    promises = [["promise", f"You said you would: {_cut(_PROMISE_ACTION.get(p[3] if len(p) > 3 else '', '') + p[2], PROMISE_CHARS)}"
+                 + (f" (by {_fmt(d)})" if (d := _due_day(p[1])) else ""), f"commitments:{p[0]}"] for p in inp.promises[:PROMISES_MAX]]
     while True:
         lines = head + promises + threads + date + fact
         if not any(k != "speaker" for k, _t, _r in lines):
@@ -277,7 +282,7 @@ async def _promises(uid: str, mutes: list) -> tuple:
     import commitments
 
     rows = await commitments.open_promises(uid, PROMISES_MAX * 2)
-    return tuple((cid, due, about) for cid, _kind, due, about in rows
+    return tuple((cid, due, about, kind) for cid, kind, due, about in rows
                  if _speakable(about, None, f"commitments:{cid}", mutes))[:PROMISES_MAX]
 
 

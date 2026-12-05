@@ -851,7 +851,7 @@ def test_a_promise_about_a_private_subject_never_enters(lab, monkeypatch):
 
     monkeypatch.setattr(commitments, "open_promises", rows)
     got = asyncio.run(_REAL_PROMISES(UID, []))
-    assert [c for c, _d, _a in got] == ["c2"]
+    assert [p[0] for p in got] == ["c2"]
 
 
 # ── Review 5 December (#2796): the promise line is re-checked at SERVE ────────────────────────────
@@ -993,3 +993,14 @@ def test_a_rebuild_that_gathered_a_promise_before_its_forget_does_not_keep_it_st
     monkeypatch.setenv("ZOE_MEMORY_NOW_CARD", "on")
     out = asyncio.run(nc.rebuild(UID))
     assert out["status"] == "promise_gone_since_gather" and UID not in st.rows
+
+
+
+def test_the_card_says_what_zoe_promised_to_do_not_just_the_subject():
+    """Review on #2796: 'I'll remind you about the plumber' and 'I'll check back about the plumber' both stored about='about the
+    plumber'; dropping the kind made both lines 'You said you would: about the plumber'."""
+    lines = nc.compose(nc.Inputs(promises=(("c1", "", "about the plumber", "remind"), ("c2", "", "about the plumber", "check_back"))),
+                       TODAY)
+    texts = [t for k, t, _r in lines if k == "promise"]
+    assert "You said you would: remind them about the plumber" in texts
+    assert "You said you would: check back about the plumber" in texts
