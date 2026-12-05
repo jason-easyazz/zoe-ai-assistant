@@ -898,7 +898,7 @@ def _climate_targets(units: list[dict[str, Any]], query: str, action: str, room_
     if found[0] and words and (_room_of(said) or said in {r.lower() for r in rooms.values()}):
         # the words name a ROOM and no unit is in it: a unit the room table places ELSEWHERE is never picked by an old room word
         # in its name ("Bedroom Air Conditioner" moved to the study is not the bedroom's); the saved room wins
-        kept = [d for d in found[0] if not rooms.get(str(d.get("entity_id")))]
+        kept = [d for d in found[0] if not _unit_room(d, rooms)]      # ANY known room (saved, or a room word in its name) is not this one
         found = (kept, found[1] and len(kept) > 1)
     names_a_room = bool(words) and bool(_room_of(said) or said in {r.lower() for r in rooms.values()})
     if words and not found[0] and names_a_room:

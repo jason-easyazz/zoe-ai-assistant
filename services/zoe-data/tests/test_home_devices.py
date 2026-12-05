@@ -864,20 +864,22 @@ def test_two_partial_saves_of_one_device_never_undo_each_other(db, monkeypatch):
 
     db._conn.execute("INSERT INTO home_devices VALUES ('switch.bedroom_light', 'light', 'adults', '2026-01-01')")
     db._conn.commit()
-    real = home_devices.facts
+    real, paused = home_devices._read, []
 
-    async def slow_facts(ids, conn=None):
+    async def slow_read(ids, conn=None):
         got = await real(ids, conn)
+        paused.append(1)
         await _aio.sleep(0.02)                 # the kernel's ask, in effect: both saves have read before either writes
         return got
 
-    monkeypatch.setattr(home_devices, "facts", slow_facts)
+    monkeypatch.setattr(home_devices, "_read", slow_read)
 
     async def both():
         return await _aio.gather(home_devices.set_facts(db, "switch.bedroom_light", actor=ANN, kind="plug"),
                                  home_devices.set_facts(db, "switch.bedroom_light", actor=ANN, who="household"))
 
     _run(both())
+    assert len(paused) == 2, "both saves read through the pause"
     assert _row(db, "switch.bedroom_light") == ("plug", "household")
 
 

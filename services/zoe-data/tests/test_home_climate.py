@@ -454,3 +454,11 @@ def test_a_small_change_on_a_coarse_grid_still_moves_one_step(monkeypatch):
     assert b.sent[-1][1]["data"] == {"temperature": 19.0}
     _ask(_set("set_temperature", "air con", delta=1.0))
     assert b.sent[-1][1]["data"] == {"temperature": 23.0}
+
+
+def test_a_room_word_in_another_units_name_is_never_this_room(monkeypatch):
+    """Review 5 December (3): with no saved rooms, "set the living room to 21" picked "Dining Room Air Con" (the shared
+    token "room"). A unit whose name puts it in ANOTHER room is never the named room's: nothing in the living room, so it asks."""
+    b = _Bridge(monkeypatch, [_unit("climate.demo_dining", "Dining Room Air Con")])
+    out = _ask(_set("set_temperature", "living room", degrees=21.0, device_unverified=True))
+    assert b.sent == [] and out["handled"] is True
