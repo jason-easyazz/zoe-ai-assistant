@@ -872,3 +872,41 @@ async def erase_entity(user_id: str, rx: "re.Pattern[str]", *, strict: bool = Fa
             raise
         logger.warning("commitments: promises naming a forgotten entity NOT erased (%s)", type(exc).__name__)
         return 0
+
+
+# ── readers for the now card (open promises: what Zoe said she would do and has not yet done) ───────────────────────────────
+
+async def open_promises(user_id: str, limit: int = 2) -> list:
+    """``[(id, kind, due_at, about)]`` of the member's OPEN or owned-up promises, soonest due first, at most ``limit``; a promise
+    whose subject names something the member has forgotten is left out. Raises on a failed read (the caller fails closed)."""
+    from db_compat import get_compat_db
+
+    uid = (user_id or "").strip()
+    if not uid:
+        return []
+    async with get_compat_db() as db:
+        cur = await db.execute(
+            "SELECT id, kind, due_at, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') "
+            "ORDER BY due_at, id LIMIT ?", (uid, max(1, int(limit)) * 3))
+        rows = [(str(r["id"]), str(r["kind"] or ""), str(r["due_at"] or ""), str(r["about"] or "")) for r in await cur.fetchall()]
+    out = []
+    for row in rows:                      # asked AFTER the connection is returned (the forget check may borrow its own)
+        if row[3].strip() and not await _names_forgotten(uid, row[3]):
+            out.append(row)
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def still_open(user_id: str, ids: Sequence[str]) -> set:
+    """The ids among ``ids`` that are still open or owned-up for this member. Raises on a failed read (the caller fails closed)."""
+    from db_compat import get_compat_db
+
+    want = [str(i) for i in ids if str(i)]
+    if not want:
+        return set()
+    marks = ",".join("?" for _ in want)
+    async with get_compat_db() as db:
+        cur = await db.execute(f"SELECT id FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') AND id IN ({marks})",
+                               (user_id, *want))
+        return {str(r["id"]) for r in await cur.fetchall()}

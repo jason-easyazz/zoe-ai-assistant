@@ -975,3 +975,24 @@ def test_a_role_that_may_not_create_reminders_gets_none_and_the_promise_is_owned
     promise(env)
     assert sweep(DUE_5 + timedelta(minutes=3)) == {"owned": 1}
     assert rows(env, "SELECT * FROM reminders") == [] and env["scheduled"] == []
+
+
+def test_open_promises_and_still_open_read_only_this_members_open_rows(env, monkeypatch):
+    """The now card's readers (roadmap Next 1): open or owned-up promises only, this member only, soonest first; a subject naming
+    something forgotten is left out; ``still_open`` answers the ids that are still open."""
+    db = env["db"]
+    rows = [("p1", MEMBER, "open", "2026-11-05T17:00:00Z", "the plumber"), ("p2", MEMBER, "kept", "2026-11-04T09:00:00Z", "the bins"),
+            ("p3", "other-member", "open", "2026-11-04T08:00:00Z", "not theirs"), ("p4", MEMBER, "owned", "2026-11-06T08:00:00Z", "the car"),
+            ("p5", MEMBER, "open", "2026-11-04T07:00:00Z", "Forgotten Person")]
+    for pid, uid, status, due, about in rows:
+        db.conn.execute("INSERT INTO commitments (id, user_id, session_id, reply_id, kind, due_at, about, lang, status, created_at) "
+                        "VALUES (?, ?, 's', 'r', 'remind', ?, ?, 'en', ?, ?)", (pid, uid, due, about, status, due))
+    db.conn.commit()
+
+    async def forgotten(_uid, about):
+        return about == "Forgotten Person"
+
+    monkeypatch.setattr(cm, "_names_forgotten", forgotten)
+    got = run(cm.open_promises(MEMBER, 2))
+    assert [r[0] for r in got] == ["p1", "p4"] and got[0][3] == "the plumber"
+    assert run(cm.still_open(MEMBER, ["p1", "p2", "p3", "p4"])) == {"p1", "p4"}

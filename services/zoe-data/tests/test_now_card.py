@@ -126,6 +126,11 @@ def lab(monkeypatch):
     monkeypatch.setattr(manner_block, "is_adult", adult)
     monkeypatch.setattr(nc, "_name", name)
     monkeypatch.setattr(nc, "_dates", dates)
+
+    async def no_promises(_uid, _mutes=()):       # the commitments store is not in the lab: no open promise unless a test seeds one
+        return ()
+
+    monkeypatch.setattr(nc, "_promises", no_promises)
     # The suite's threads are dated 2026-11-03 and its TODAY is 2026-11-04: freeze the card's "now" there. Left on the wall clock, every
     # build/serve test went red once the real date passed THREAD_RECENT_DAYS from the seeds (2026-11-09, all PRs' validate at once).
     # A ``now`` the test passes (card_for(now=...)) is still honoured.
@@ -772,3 +777,98 @@ def test_the_strict_mute_read_raises_where_the_lenient_one_says_none(monkeypatch
         asyncio.run(restraint.list_mutes_strict("zed_strict"))
     assert "zed_strict" not in restraint._mute_cache, "a failed read is never cached"
 
+
+
+# ── open promises and the adults-only mood line (roadmap Next 1, owner yes 2026-12-05) ──────────────────────────────
+def test_promises_and_the_mood_line_compose_and_drop_in_order():
+    """An open promise is kept longest when the budget binds (dropped after the fact, the mood, the threads and the date)."""
+    inp = nc.Inputs(name="Zed", promises=(("c1", "2026-11-05T17:00:00Z", "remind you about the plumber"),),
+                    mood="2 of the last 4 days they spoke about a feeling included something that weighed on them.",
+                    facts=(("m1", WALK),))
+    lines = nc.compose(inp, TODAY)
+    kinds = [k for k, _t, _r in lines]
+    assert kinds == ["speaker", "promise", "mood", "fact"]
+    assert lines[1][1].startswith("You said you would: remind you about the plumber (by ") and lines[1][2] == "commitment:c1"
+    assert lines[2][1].startswith("Lately: ")
+    big = nc.Inputs(name="Zed", promises=(("c1", "", "x " * 40),), mood="y " * 60, facts=(("m1", "z " * 60),),
+                    threads=tuple((f"o{i}", "2026-11-03", "w " * 50) for i in range(2)))
+    small = [k for k, _t, _r in nc.compose(big, TODAY)]
+    assert "promise" in small and "fact" not in small
+
+
+def _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", "check back about the car service"),)):
+    async def promises(_uid, _mutes=()):
+        return tuple(rows)
+    monkeypatch.setattr(nc, "_promises", promises)
+
+
+def _seed_mood(monkeypatch, text="3 of the last 5 days they spoke about a feeling included something that weighed on them."):
+    async def mood(_uid, _today, _svc=None):
+        return text
+    monkeypatch.setattr(nc, "_mood", mood)
+
+
+def test_the_mood_line_is_adults_only_and_off_by_default(lab, monkeypatch):
+    _seed_mood(monkeypatch)
+    svc = FakeSvc([row("m_walk", WALK)])
+    monkeypatch.delenv("ZOE_NOW_CARD_MOOD", raising=False)
+    assert build(svc).mood == "", "flag off: no mood"
+    monkeypatch.setenv("ZOE_NOW_CARD_MOOD", "1")
+    assert build(svc).mood.startswith("3 of the last 5 days")
+
+    async def child(_uid, db=None):
+        return False
+
+    monkeypatch.setattr(manner_block, "is_adult", child)
+    assert build(svc).mood == "", "a child (or an unknown age) never gets a mood line"
+
+
+def test_a_kept_promise_and_a_mood_flag_turned_off_drop_their_lines_at_serve(lab, monkeypatch):
+    import commitments
+
+    _seed_promises(monkeypatch)
+    _seed_mood(monkeypatch)
+    monkeypatch.setenv("ZOE_NOW_CARD_MOOD", "1")
+    open_ids = {"c1"}
+
+    async def still_open(_uid, ids):
+        return {i for i in ids if i in open_ids}
+
+    monkeypatch.setattr(commitments, "still_open", still_open)
+    _built(lab, monkeypatch)
+    card = serve()
+    assert "You said you would: check back about the car service" in card and "Lately: 3 of the last 5 days" in card
+    open_ids.clear()                                       # the promise was kept: its line goes on the next turn
+    monkeypatch.delenv("ZOE_NOW_CARD_MOOD")                # and the mood flag turned off: so does the mood line
+    nc.invalidate(UID)
+    card = serve()
+    assert "You said you would" not in card and "Lately:" not in card and "They told you:" in card
+
+
+def test_an_unreadable_promise_status_drops_the_promise_line(lab, monkeypatch):
+    import commitments
+
+    _seed_promises(monkeypatch)
+
+    async def broken(_uid, _ids):
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(commitments, "still_open", broken)
+    _built(lab, monkeypatch)
+    assert "You said you would" not in serve()
+
+
+_REAL_PROMISES = nc._promises        # captured at import, before the autouse lab fixture stubs it
+
+
+def test_a_promise_about_a_private_subject_never_enters(lab, monkeypatch):
+    """Every line obeys the card's class rule: a promise whose subject is health (or money, grief ...) is left out."""
+    import commitments
+
+    async def rows(_uid, _limit=2):
+        return [("c1", "remind", "2026-11-05T17:00:00Z", "check back about your blood pressure medication"),
+                ("c2", "remind", "2026-11-05T18:00:00Z", "remind you to call the plumber")]
+
+    monkeypatch.setattr(commitments, "open_promises", rows)
+    got = asyncio.run(_REAL_PROMISES(UID, []))
+    assert [c for c, _d, _a in got] == ["c2"]
