@@ -184,6 +184,7 @@ _ENTRIES = (
     _f('ZOE_CALENDAR_FOLLOWUP_TTL_S', 'int', 90, doc='docs/knowledge/voice-verified-session.md'),
     _f('ZOE_CALENDAR_HEALTH_PRIVATE', 'bool', True, doc='docs/research/samantha-flags-ab-2026-10-06.md'),
     _f('ZOE_CAPABILITY_BLOCK', 'bool', False, doc='docs/knowledge/self-model.md'),
+    _f('ZOE_CAPABILITY_BLOCK_TTL_MS', 'int', 300000, doc='docs/knowledge/self-model.md'),
     _f('ZOE_CAP_AMBIENT_ROWS', 'int', 10),
     _f('ZOE_CAP_AMBIENT_SEARCH', 'int', 0),
     _f('ZOE_CAP_AMBIENT_TRANSCRIPT', 'int', 150),

@@ -34,6 +34,7 @@ import { requireBrainToken } from './auth.ts';
 import { activeHarness, harnessHealth, initHarness } from './harness.ts';
 import { installEarlyTextTap } from './early-text.ts';
 import { createZoeProvider } from './providers/capped-completions.ts';
+import { prefetchCapability } from './capability-block.ts';
 import { seamAStreamingMiddleware } from './streaming.ts';
 import { TurnGuard, turnGuardMiddleware } from './turn-guard.ts';
 import { optionalZoeTools } from './tools/zoe-tools.ts';
@@ -66,6 +67,10 @@ export function createApp(): Hono {
   // flush (src/early-text.ts). Idempotent; a pure pass-through until a
   // streaming turn subscribes. Kill switch: ZOE_FLUE_EARLY_TEXT=0.
   installEarlyTextTap();
+
+  // The "about me" block (src/capability-block.ts): fetch it NOW, so the first wake warm and the first real turn render
+  // the same system prompt. Background, never throws; flag off on zoe-data = an empty block (prompt unchanged).
+  void prefetchCapability();
 
   const app = new Hono();
 

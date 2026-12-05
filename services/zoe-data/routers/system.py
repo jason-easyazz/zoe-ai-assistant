@@ -107,7 +107,8 @@ async def self_block(request: Request):
         raise HTTPException(status_code=403, detail="self-block: invalid X-Internal-Token")
     import self_model
 
-    return self_model.brain_block()
+    # Off the event loop: a cold self-model reads lexicons, registry sources and the flag inventory from disk.
+    return await asyncio.to_thread(self_model.brain_block)
 
 
 @router.get("/platform")

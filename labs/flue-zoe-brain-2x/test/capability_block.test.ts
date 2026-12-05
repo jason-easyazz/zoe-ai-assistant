@@ -25,6 +25,7 @@ let h: BrainHarness;
 let cb: typeof import('../src/capability-block.ts');
 let um: typeof import('../src/user-model.ts');
 let ident: typeof import('../src/request-identity.ts');
+let bootHits = 0;
 
 before(async () => {
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
@@ -35,6 +36,8 @@ before(async () => {
   cb = await import('../src/capability-block.ts');
   um = await import('../src/user-model.ts');
   ident = await import('../src/request-identity.ts');
+  assert.ok(await waitFor(() => stub.selfHits.length >= 1), 'createApp did not prefetch the block'); // reached the stub
+  bootHits = stub.selfHits.length;
 });
 after(async () => {
   await h.stop();
@@ -104,4 +107,33 @@ it('wire: flag off => byte-identical prompts; flag on => baseline + block on eve
   const on = [...(await turn('cb-on', ' zoe-uid:sam\n')), ...(await turn('cb-on', ' zoe-uid:sam\n'))];
   const expected = baseline + cb.capabilitySuffix(BLOCK);
   assert.deepEqual(on, [expected, expected, expected, expected]);
+});
+
+it('start-up: createApp prefetched the block, so the first warm and the first real turn bind the same suffix', async () => {
+  // Review 5 December (#2795): a cold cache bound '' on the wake warm and the block on the first real turn, throwing the
+  // warmed prefix away. The sidecar now fetches at start (before() saw that fetch reach the stub).
+  assert.equal(bootHits, 1, 'createApp made exactly one start-up fetch');
+  await settle(); // as at start-up: one fetch, before any turn
+  const warm = cb.turnCapabilitySuffix(turnSignal('sam'));
+  const first = cb.turnCapabilitySuffix(turnSignal('sam'));
+  assert.equal(warm, cb.capabilitySuffix(BLOCK));
+  assert.equal(first, warm);
+});
+
+it('a first fetch that fails retries soon (zoe-data still starting), not after the full TTL', async () => {
+  stub.status = 500;
+  await settle();
+  assert.equal(cb.turnCapabilitySuffix(turnSignal('sam')), '', 'no answer yet: no block');
+  const before = stub.selfHits.length;
+  stub.status = 200;
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + cb.COLD_RETRY_MS + 1; // past the cold retry, far short of the 5-minute TTL
+    cb.turnCapabilitySuffix(turnSignal('sam'));         // kicks the retry
+    await settle();
+    assert.equal(stub.selfHits.length, before + 1);
+    assert.equal(cb.turnCapabilitySuffix(turnSignal('sam')), cb.capabilitySuffix(BLOCK));
+  } finally {
+    Date.now = realNow;
+  }
 });

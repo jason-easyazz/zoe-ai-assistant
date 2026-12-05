@@ -8,8 +8,10 @@
  * => the prompt is byte-identical to today.
  *
  * Byte-stable: the content-hash `version` keeps the SAME string, a failed fetch keeps the last entry, and the suffix is
- * bound per turn to its AbortSignal so every tool round of a turn sees one prompt. Fetches are background-only: the first
- * turn after a sidecar start has no block (the next one does).
+ * bound per turn to its AbortSignal so every tool round of a turn sees one prompt. Fetches are background-only and never hold
+ * a turn: `createApp` PREFETCHES at sidecar start (`prefetchCapability`), so the first wake warm and the first real turn
+ * render the same prompt (a warm that bound '' and a turn that bound the block would throw the warmed prefix away). A
+ * first fetch that fails (zoe-data still starting) leaves an empty entry that retries in `COLD_RETRY_MS`, not the full TTL.
  */
 import type { Context } from '@earendil-works/pi-ai';
 
@@ -24,7 +26,7 @@ export function withCapabilityBlock(context: Context, suffix: string): Context {
   return suffix ? { ...context, systemPrompt: `${context.systemPrompt ?? ''}${suffix}` } : context;
 }
 
-interface Entry { version: string; suffix: string; freshUntil: number }
+interface Entry { version: string; suffix: string; freshUntil: number; fetched: boolean }
 
 let entry: Entry | undefined;
 let inflight: Promise<void> | undefined;
@@ -47,6 +49,7 @@ export function refreshCapability(): Promise<void> {
 
 async function fetchInto(started: number): Promise<void> {
   let next = { version: entry?.version ?? '', suffix: entry?.suffix ?? '' };
+  let fetched = false;
   try {
     const url = new URL('/api/system/self-block', process.env.ZOE_DATA_URL ?? 'http://127.0.0.1:8000');
     const token = process.env.ZOE_INTERNAL_TOKEN ?? '';
@@ -54,6 +57,7 @@ async function fetchInto(started: number): Promise<void> {
     if (!res.ok) throw new Error(`status ${res.status}`);
     const body = (await res.json()) as { version?: unknown; text?: unknown };
     const version = typeof body.version === 'string' ? body.version : '';
+    fetched = true;
     if (!entry || version !== entry.version) {
       next = { version, suffix: capabilitySuffix(typeof body.text === 'string' ? body.text : '') };
     }
@@ -63,7 +67,16 @@ async function fetchInto(started: number): Promise<void> {
   if (started !== generation) return;
   inflight = undefined;
   const ttl = Number(process.env.ZOE_CAPABILITY_BLOCK_TTL_MS); // how fast a flag flip lands
-  entry = { ...next, freshUntil: Date.now() + (ttl > 0 ? ttl : 300_000) };
+  const cold = !fetched && !entry?.fetched;                       // never had an answer: retry soon, not after the TTL
+  entry = { ...next, fetched: fetched || !!entry?.fetched, freshUntil: Date.now() + (cold ? COLD_RETRY_MS : ttl > 0 ? ttl : 300_000) };
+}
+
+/** How soon a sidecar that has never had an answer asks again (zoe-data still starting). */
+export const COLD_RETRY_MS = 10_000;
+
+/** Sidecar start (`createApp`): fetch now, so the first warm and the first turn agree. Never throws. */
+export function prefetchCapability(): Promise<void> {
+  return refreshCapability();
 }
 
 /** The cached suffix ('' when none) — no refresh, no binding (accounting only). */
