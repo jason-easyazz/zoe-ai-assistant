@@ -101,6 +101,9 @@
   .lderr{color:var(--ink-soft);font-size:20px}
   .ldsign{font:inherit;font-size:20px;min-height:56px;padding:12px 22px;border-radius:999px;border:1px solid rgba(123,150,255,.5);background:rgba(123,150,255,.16);color:var(--ink);cursor:pointer}
   /* phone hand-off code inside an estate dialog (no keyboard on the panel) */
+  .dvchips button:disabled{opacity:.42}
+  .dvneed{color:var(--ink)}
+  .padults{display:inline-block;margin-left:8px;padding:1px 9px;border-radius:10px;font-size:14px;color:var(--ink-soft);border:1px solid var(--ink-faint);vertical-align:middle}
   .phqr{display:flex;align-items:center;gap:18px;margin:10px 0 4px}
   .phqr canvas{width:150px;height:150px;flex:none;background:#fff;border-radius:12px;padding:8px}
   .phqr .phcap{font-size:19px;line-height:1.3;color:var(--ink-soft)}
@@ -1884,6 +1887,8 @@
       // The tile appears only once the screen's module has loaded: a tap can never open a screen with nothing to mount it
       // (review thread: a tap while loading opened a blank screen).
       if(u.indexOf('touch-routines-space.js')>=0)sc.onload=routinesTile;
+      // Settings drawn before the Permissions module arrived is drawn again once it has (it shows only with the module loaded).
+      if(u.indexOf('household-permissions.js')>=0)sc.onload=function(){if(_cur==='settings')wireSettings();};
       document.body.appendChild(sc);});
   }
   function routinesTile(){
@@ -4139,12 +4144,133 @@
   // need a session — the same posture as panel config, so the same `apiJson`
   // 'auth' error path applies and surfaces the same "sign in" toast.
   var _rooms=null;
+  // HOMEDEV-BEGIN (run for real by dist/test_touch_home_devices.js)
+  // What each device IS and WHO may use it (/api/rooms/devices), for the small "adults" mark on a room's rows (the Devices
+  // screen below is where it is set). null = not known: no mark is drawn.
+  var _devWho=null,_devWhoAsked=false;
 
+  // The rooms load EXACTLY as before: nothing else is fetched or waited on before the screen draws.
   function _rmLoad(then){
     apiGet('/api/rooms').then(function(d){
-      _rooms=(d&&d.rooms)||[];then&&then();
+      _rooms=(d&&d.rooms)||[];_devWhoAsked=false;then&&then();
     }).catch(function(){_rooms=null;then&&then();});
   }
+  // Who each device is for, fetched only once a room's rows are ON SCREEN (never awaited by the rooms view), once per load of
+  // the rooms. If it changes a mark, ``redraw`` draws the room again; if it fails or never answers, nothing happens.
+  function _rmWhoLater(redraw){
+    if(_devWhoAsked)return;
+    _devWhoAsked=true;
+    apiGet('/api/rooms/devices').then(function(f){
+      var was=JSON.stringify(_devWho);
+      _devWho={enforced:!!(f&&f.enforced),full:!!(f&&f.viewer_full),who:{}};
+      ((f&&f.devices)||[]).forEach(function(x){_devWho.who[x.entity_id]=x.who;});
+      if(redraw&&JSON.stringify(_devWho)!==was&&_devWho.enforced&&!_devWho.full)redraw();
+    }).catch(function(){});
+  }
+  // The small "adults" mark: only where it is TRUE for whoever is looking (the two levels are on, the viewer is not a full
+  // adult, and the device is adults-only).
+  function _rmAdultsMark(eid){
+    return (_devWho&&_devWho.enforced&&!_devWho.full&&_devWho.who[eid]==='adults')?' <span class="padults">adults</span>':'';
+  }
+  // ── Devices: which room, what it is, who may use it (/api/rooms/devices) ────
+  // ALL PICKS, no typing, so it is done here on the panel (and, the second way in, on the phone page setup-home.html).
+  // WHO MAY CHANGE IT is the server's answer, asked again on EVERY write: an adult identified as strongly as for opening the
+  // house (signed in, or inside their verified voice session at this panel). Everyone else sees the same screen read-only
+  // with the server's one line (`needs_adult`). Nothing here decides who the viewer is.
+  var DV_KINDS={light:'Light',fan:'Fan',plug:'Plug or appliance',heating:'Heating or cooling',media:'Speaker or TV',
+    cover:'Door, garage or blind',lock:'Lock or alarm',other:'Something else'};
+  var DV_WHO={everyone:'Everyone, guests too',household:'The family (children too)',adults:'Adults only'};
+  var _devs=null,_dvBusy=false;
+  function _dvLoad(then){
+    apiGet('/api/rooms/devices').then(function(d){_devs=d||null;then&&then();}).catch(function(){_devs=null;then&&then();});
+  }
+  function _dvNeed(){return (_devs&&!_devs.can_edit)?'<div class="phint dvneed">'+esc(_devs.needs_adult||'Sign in to change these.')+'</div>':'';}
+  function _dvWhy(d){
+    if(d.kind==='cover'||d.kind==='lock')return 'A lock, a door or a cover is always for adults only.';
+    if(d.kind==='media')return 'Anyone can always pause it or turn it down.';
+    return '';
+  }
+  function _dvList(){
+    estOpen('<h3>Devices</h3><div class="elist"><div style="color:var(--ink-faint);font-size:18px">Loading…</div></div>'
+      +'<div class="dvnote"></div>'
+      +'<div class="btns"><button data-x="back">Back</button><button data-x="phone" style="margin-left:auto">Use my phone</button></div>');
+    var m=document.getElementById('estModal');
+    m.querySelector('[data-x="back"]').onclick=_rmList;
+    m.querySelector('[data-x="phone"]').onclick=_rmSetup;
+    _dvLoad(function(){
+      var list=m.querySelector('.elist'),note=m.querySelector('.dvnote');if(!list)return;
+      if(_devs===null){list.innerHTML='<div class="lderr">Couldn’t load devices.</div>';return;}
+      var ds=_devs.devices||[];
+      if(note)note.innerHTML=_dvNeed()+(_devs.enforced?'':'<div class="phint">Not switched on yet: today everyone the house allows can still use every device.</div>');
+      if(!ds.length){list.innerHTML='<div class="phint" style="margin:0">No devices yet.</div>';return;}
+      list.innerHTML=ds.map(function(d){
+        return '<button class="eopt" data-eid="'+esc(d.entity_id)+'">'+mdi(d.icon||'mdi:lightbulb-outline')
+          +'<span class="et">'+esc(d.name||d.entity_id)+'<small>'+esc(d.room_name||'No room yet')+' · '+esc(DV_KINDS[d.kind]||d.kind)
+          +' · '+esc(DV_WHO[d.who]||d.who)+'</small></span></button>';}).join('');
+      list.querySelectorAll('.eopt').forEach(function(b){b.onclick=function(){_dvOne(b.getAttribute('data-eid'));};});
+    });
+  }
+  function _dvChips(field,opts,cur,ok){
+    return '<div class="pchips dvchips" data-f="'+field+'">'+opts.map(function(o){
+      return '<button type="button" data-v="'+esc(o[0])+'"'+(o[0]===cur?' class="on"':'')+((ok&&o[2]!==false)?'':' disabled')+'>'+esc(o[1])+'</button>';}).join('')+'</div>';
+  }
+  function _dvOne(eid){
+    var d=((_devs&&_devs.devices)||[]).filter(function(x){return x.entity_id===eid;})[0];
+    if(!d){_dvList();return;}
+    var ok=!!_devs.can_edit;
+    var rooms=[['','No room yet']].concat((_devs.rooms||[]).map(function(r){return [r.id,r.name];}));
+    // only the kinds the home door can read THIS device as (the server's kind_choices): a lamp is a light, a switch anything
+    var kinds=(d.kind_choices||[d.kind]).map(function(k){return [k,DV_KINDS[k]||k,!d.kind_fixed];});
+    var who=['everyone','household','adults'].map(function(w){
+      return [w,DV_WHO[w]+(d.who_default===w?' (default)':''),(d.who_choices||[]).indexOf(w)>=0];});
+    var why=_dvWhy(d);
+    estOpen('<h3>'+esc(d.name||d.entity_id)+'</h3>'+_dvNeed()
+      +'<div class="phint">Room</div>'+_dvChips('room_id',rooms,d.room_id||'',ok)
+      +'<div class="phint">What it is</div>'+_dvChips('kind',kinds,d.kind,ok)
+      +'<div class="phint">Who may use it</div>'+_dvChips('who',who,d.who,ok)
+      +(why?'<div class="phint">'+esc(why)+'</div>':'')
+      +'<div class="perr"></div>'
+      +'<div class="btns"><button data-x="back">Back</button></div>');
+    var m=document.getElementById('estModal');
+    m.querySelector('[data-x="back"]').onclick=_dvList;
+    m.querySelectorAll('.dvchips').forEach(function(h){h.onclick=function(e){
+      var b=e.target.closest('button[data-v]');if(!b||b.disabled||b.classList.contains('on')||_dvBusy)return;
+      var f=h.getAttribute('data-f'),v=b.getAttribute('data-v'),change={};
+      change[f]=(f==='room_id'&&v==='')?null:v;
+      _dvSave(eid,change);};});
+  }
+  // ONE field per write; the screen is redrawn from what the SERVER answered, never from the tap. A refusal reloads what the
+  // server says NOW: if the viewer can no longer change anything (the voice session closed since the screen was drawn, say)
+  // the screen is read-only with the server's line; if they still can, it was not about who they are (Zoe could not check
+  // it just now) and the toast says nothing was changed.
+  function _dvSave(eid,change){
+    _dvBusy=true;
+    // redraw this device's screen ONLY if it is still the dialog showing (estOpen/estClose reuse #estModal: its current
+    // dialog child is the marker), so a late answer never replaces the dialog the viewer moved to
+    var m=document.getElementById('estModal'),box=m&&m.firstElementChild;
+    function still(){return !!m&&m.firstElementChild===box;}
+    apiJson('PUT','/api/rooms/devices/'+encodeURIComponent(eid),change).then(function(out){
+      _dvBusy=false;_devs=out;_rooms=null;if(still())_dvOne(eid);
+    }).catch(function(e){
+      _dvBusy=false;
+      var auth=String(e&&e.message)==='auth';
+      _dvLoad(function(){
+        var locked=!_devs||!_devs.can_edit;
+        toast(auth&&locked?((_devs&&_devs.needs_adult)||'Sign in to change these.'):'Couldn’t save that — nothing was changed.');
+        if(still())_dvOne(eid);
+      });
+    });
+  }
+  // The second way in: the same set-up on a phone (a members-only page; the code is not a secret).
+  function _rmSetup(){
+    estOpen('<h3>Set up devices on your phone</h3>'
+      +phoneQrHtml('/setup-home.html','Scan with your phone and sign in as an adult: the same rooms, kinds and who-may-use as on this screen.')
+      +'<div class="btns"><button data-x="back">Back</button></div>');
+    var m=document.getElementById('estModal');
+    m.querySelector('[data-x="back"]').onclick=_dvList;
+    phoneQrDraw(m);
+  }
+  // HOMEDEV-END
 
   function _rmSave(method,path,body,then){
     return apiJson(method,path,body)
@@ -4202,12 +4328,14 @@
   function _rmList(){
     estOpen('<h3>Rooms</h3><div class="elist"><div style="color:var(--ink-faint);font-size:18px">Loading…</div></div>'
       +'<button class="padd" data-x="add">+ Create a room</button>'
+      +'<button class="padd" data-x="setup">Set up devices</button>'
       +'<div class="phint">A room is Zoe’s own — you don’t need Home Assistant for it. Put devices in a room and Zoe can act on “the light in here”.</div>'
       +'<div class="perr"></div>'
       +'<div class="btns"><button data-x="cancel">Done</button></div>');
     var m=document.getElementById('estModal');
     m.querySelector('[data-x="cancel"]').onclick=estClose;
     m.querySelector('[data-x="add"]').onclick=_rmCreate;
+    m.querySelector('[data-x="setup"]').onclick=_dvList;
     function paint(){
       var list=m.querySelector('.elist');if(!list)return;
       if(_rooms===null){list.innerHTML='<div class="lderr">Couldn’t load rooms.</div>';return;}
@@ -4243,7 +4371,7 @@
     var r=(_rooms||[]).filter(function(x){return x.id===rid;})[0];
     if(!r){_rmList();return;}
     var devs=(r.devices||[]).map(function(d){
-      return '<div class="pinrow"><span class="pnm">'+esc(d.name||d.entity_id)+'</span>'
+      return '<div class="pinrow"><span class="pnm">'+esc(d.name||d.entity_id)+_rmAdultsMark(d.entity_id)+'</span>'
         +'<span class="pfn">'+esc(d.entity_id)+(d.available===false?' · unavailable':'')+'</span>'
         +'<button class="del" data-rm="'+esc(d.entity_id)+'">✕</button></div>';}).join('')
       ||'<div class="phint" style="margin:14px 0">No devices in this room yet.</div>';
@@ -4256,6 +4384,10 @@
     var m=document.getElementById('estModal');
     m.querySelector('[data-x="back"]').onclick=_rmList;
     m.querySelector('[data-x="add"]').onclick=function(){_rmPickDevice(rid);};
+    // after the rows are drawn; redrawn ONLY if THIS room's dialog is still the one showing (estOpen/estClose reuse #estModal,
+    // so the element itself is no marker: its current dialog child is)
+    var box=m.firstElementChild;
+    _rmWhoLater(function(){if(m.firstElementChild===box)_rmRoom(rid);});
     _rmOnce(m.querySelector('[data-x="del"]'), function(){
       // Deleting a room does NOT delete its devices — they just become
       // unassigned — so this needs no scarier confirmation than saying so.
@@ -4400,7 +4532,7 @@
   // Domains worth pinning. Sensors are read-only (they pair INTO a temp tile,
   // they are not a control); automations/scripts look like a light but mean
   // something else entirely, which is dangerous on a glance surface.
-  var _PINNABLE={light:1,input_boolean:1,switch:1,scene:1,input_number:1,number:1};
+  var _PINNABLE={light:1,input_boolean:1,switch:1,scene:1,input_number:1,number:1,climate:1};
   function _pcPickEntity(){
     estOpen('<h3>Pin a control</h3><div class="elist"><div style="color:var(--ink-faint);font-size:18px">Loading…</div></div>'
       +'<div class="perr"></div><div class="btns"><button data-x="back">Back</button></div>');

@@ -55,7 +55,7 @@ erased on purpose and cannot be recovered. Its entry points and the conversation
   voice answers "... is paused today." from the lines it already reads, with no new read on main's start path. Resume deletes
   the empty paused days from today and reopens one that held lines, its `paused` lines to do again; a step removed during the
   pause does not come back. Which days a routine runs can be changed afterwards (`set_days`; `PATCH /api/routines/{id}`
-  `{"days"}`; the Routines screen's Days button): lines already copied stay as history. Who: anyone RECOGNISED as a household member
+  `{"days"}`; the Routines screen's Days button): a day already copied stays as it is and in view, as history. Who: anyone RECOGNISED as a household member
   (an adult or a child; by voice, a verified voice), for ANY routine (`_pausable`, the kernel's `routine.pause` row); a guest, a named guest, an unknown role: no. Owner decision 2026-11-30:
   "I think we allowed it for anyone recognised with the future step of permissions in settings"; the follow-up is a per-person pause setting in the permissions record
   ([open-problems.md](open-problems.md), "Routines: who may pause or tick whose routine").

@@ -336,6 +336,29 @@ FLAKY_FAIL_MIN = 2        # failures (of 3 runs) that make a clip regressed
 FLAKY_EMPTY_RERUNS = 1
 
 
+def router_watch_block(report: dict[str, Any], baseline: dict[str, Any] | None,
+                       owner_labels: dict[str, dict[str, Any]], sample_dir: str) -> dict[str, Any] | None:
+    """The artifact's ``router_watch`` block for this replay (None if it cannot be derived).
+    Informational only (router promotion, docs/knowledge/router-promotion-2026-12.md)."""
+    try:
+        ids = baseline_clip_ids(baseline) or None
+        return vcc.router_watch(report.get("rows") or [], baseline, owner_labels or {}, ids,
+                                lambda r: _row_clip_id(r, sample_dir))
+    except Exception:  # noqa: BLE001 - an informational block must never break the probe
+        return None
+
+
+def router_watch_line(w: dict[str, Any] | None) -> str:
+    """One console line: counts only, never a transcript."""
+    if not w:
+        return "router watch: n/a (no per-clip route labels to compare)"
+    return (f"router watch (informational): recall_memory handed back "
+            f"{w['recall_memory_handed_back']}/{w['recall_memory_expected']} "
+            f"(+{w['recall_memory_other_tool']} other tool); chat clips now acting "
+            f"{w['chat_now_tool']}/{w['chat_expected']}; unjudged {w['unjudged']} "
+            f"- expected = owner label, else baseline route labels")
+
+
 def _profile_of(baseline: dict[str, Any] | None) -> dict[str, dict[str, Any]] | None:
     summ = baseline.get("summary") if isinstance(baseline, dict) else None
     prof = summ.get("clip_profile") if isinstance(summ, dict) else None
@@ -1359,7 +1382,8 @@ def emit_result(args, *, status: str, summary: dict[str, Any],
                 speed_comparison: str = "not-applicable",
                 flaky: dict[str, Any] | None = None,
                 clip_eval: dict[str, Any] | None = None,
-                cold: dict[str, Any] | None = None) -> dict[str, Any]:
+                cold: dict[str, Any] | None = None,
+                router_watch: dict[str, Any] | None = None) -> dict[str, Any]:
     """Write the durable, machine-readable RESULT ARTIFACT — on EVERY exit path.
 
     This is the whole point of the gate's hardening: a skip / timeout / error
@@ -1428,6 +1452,11 @@ def emit_result(args, *, status: str, summary: dict[str, Any],
         "clip_summary": (clip_eval or {}).get("summary"),
         "clip_results": list((clip_eval or {}).get("results") or []),
         "self_test": bool(getattr(args, "self_test", False)),
+        # ROUTER-PROMOTION WATCH (voice_clip_checks.router_watch): recall_memory hand-backs and
+        # chat clips that now act, with what each number means. Counts + clip ids only.
+        # INFORMATIONAL: never read by the status above or by voice_gate_check. None when
+        # the run never replayed.
+        "router_watch": router_watch,
     }
     write_json(args.results, payload)
     if is_main_lane_run(payload):
@@ -2167,6 +2196,10 @@ def main(reexec: bool = False) -> int:
         for r in clip_eval["results"]:
             if r["result"] == "fail":
                 print(f"    FAIL clip {r['clip_id']}: {r['why']}")
+    # Router-promotion watch (docs/knowledge/router-promotion-2026-12.md): two counts the
+    # landing session reads on a router replay. Informational - never feeds `status`.
+    router_watch = router_watch_block(report, baseline, owner_labels, args.sample_dir)
+    print(f"  {router_watch_line(router_watch)}")
     for w in warnings:
         print(f"WARN {w}")
     interp = summary.get("interpreter") or {}
@@ -2255,7 +2288,8 @@ def main(reexec: bool = False) -> int:
         reason_parts.append(f"VAD {vad['status'].upper()}: {vad.get('reason')}")
     emit_result(args, status=status, summary=summary, said_vs_did=said_vs_did,
                 speed_deltas=speed_deltas, baseline=baseline, reason="; ".join(reason_parts),
-                vad=vad, speed_comparison=speed_comparison, flaky=flaky, clip_eval=clip_eval, cold=cold)
+                vad=vad, speed_comparison=speed_comparison, flaky=flaky, clip_eval=clip_eval, cold=cold,
+                router_watch=router_watch)
 
     print(f"Results: {args.results}  Trend: {args.trend}  (status={status})")
     if status == "error":

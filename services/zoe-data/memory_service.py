@@ -3039,9 +3039,9 @@ class MemoryService:
             await reminder_delivery.forget_user(user_id)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: reminder delivery ledger erasure failed ({type(exc).__name__})") from exc
-        try:   # a child's stated home-control level (home_level.py: home-levels.json, the member's id + a level). Fail closed.
-            import home_level
-            await home_level.forget_user(user_id)
+        try:   # the RETIRED per-child home levels file (home-levels.json: member ids + a level), removed whole. Fail closed.
+            import home_devices
+            await home_devices.forget_retired_levels(user_id)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: home level erasure failed ({type(exc).__name__})") from exc
         try:   # routines (alembic 0081, routines_store.py): the member's checklists, their steps, day copies and lines. Fail closed;
@@ -3151,6 +3151,12 @@ class MemoryService:
                     await asyncio.to_thread(warm_speaker.forget_user, user_id)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("memory_service: warm-speaker memo not erased for a deleted user (%s)", type(exc).__name__)
+                # The carried verified speaker (in memory, seconds-long ttl): dropped too, so no window turn starts on its row.
+                try:
+                    import carried_speaker
+                    carried_speaker.forget_user(user_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("memory_service: carried speaker not dropped for a deleted user (%s)", type(exc).__name__)
                 needles: list[str] = []
                 try:
                     ids = await self._run_sync(self._list_ids_for_user, user_id)

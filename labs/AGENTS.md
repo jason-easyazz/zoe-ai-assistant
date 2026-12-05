@@ -265,7 +265,12 @@ that wants a regression net owns it locally and says so in its Child DOX Index e
   `web_search` then refuses for that turn. The markers and neutraliser are mirrored in the
   Telegram bot (`src/untrusted.ts`) and zoe-data (`untrusted_content.py`) and pinned equal
   by `tests/unit/test_untrusted_fence_markers.py`: change all three or none
-  (`test/quoted_untrusted.test.ts`).
+  (`test/quoted_untrusted.test.ts`). Every copy normalises FIRST (`foldCompatLookalikes`:
+  a character whose NFKC form is exactly one of the checked ASCII characters is folded to
+  it; everything else stays byte-identical, so other scripts are never rewritten), and all
+  copies are held to one vector file, `test/fixtures/untrusted-fence-vectors.json`
+  (`test/untrusted_fence_vectors.test.ts` in both packages). Look-alikes are derived by
+  class at test time, never listed in the repo.
   Carries the **harness overlay seam** (flag-dark `ZOE_BRAIN_HARNESS_DIR`, self-evolution
   Phase 0 S-M, `src/harness.ts`, README "Harness overlay"): soul, the eight overlay doctrine
   slots (`src/doctrines.ts`), the English manner block, tool DESCRIPTIONS and the recall

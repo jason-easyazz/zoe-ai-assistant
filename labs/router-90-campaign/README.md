@@ -115,3 +115,13 @@ flag (see HANDOFF.md).
 
 See `HANDOFF.md` for the exact next commands (e3 poll → export → eval →
 definitive run → final eval), written so any session can finish the campaign.
+
+## Served measurement (2026-12 router promotion)
+
+`measure_served.py` runs the REAL `services/zoe-data/router_two_stage.decide()` (either `ZOE_ROUTER_POLICY`)
+against a real llama-server over `eval_v3` and the exam half of `eval_v2`, using the cached bge-small
+embeddings (`scratch/emb_cache.npz`, never re-embedded), scores with the lab right/wrong rule, and (agree,
+with `--sim-dump`) re-simulates the rule from a stage-2 score dump to show where the served decision differs.
+The eval files, dumps and cache stay in the lab worktree (`--data-root`); nothing here holds data, and no
+eval text is printed or written. Run it under `flock -n /tmp/zoe-voice-harness.lock`, sequentially; results
+and the switch-on runbook: `docs/knowledge/router-promotion-2026-12.md`.

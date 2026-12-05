@@ -480,6 +480,7 @@ npm test                   # offline unit tests (node --test, type-stripping)
 | `ZOE_BRAIN_HARNESS_DIR` | *(unset)* | the harness overlay directory (normally `<root>/current`); unset = the compiled-in harness, byte for byte. See "Harness overlay" |
 | `ZOE_BRAIN_DB` | `<package>/data/zoe-brain.db` | Flue durability sqlite path — **leave unset**, see the storage note under "Run as a service" |
 | `PORT` | `3000` | HTTP port (`flue-zoe-brain-2x.service` sets **`3579`**, the live brain) |
+| `ZOE_BRAIN_HOST` | `127.0.0.1` | address the built server listens on: loopback only (`bind-host.ts` adds it to Flue's generated entry at build time, which otherwise listens on every interface; the build fails if that entry changes shape). Every caller uses 127.0.0.1 |
 
 The agent route **fails closed**: with neither `ZOE_BRAIN_TOKEN` nor
 `ZOE_BRAIN_OPEN=1` set, every `POST /agents/zoe/:id` request is rejected with

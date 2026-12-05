@@ -659,3 +659,19 @@ def test_status_for_reads_what_the_speaker_may_see_and_ticks_nothing(store, role
     assert store.q("SELECT COUNT(*) FROM routine_day_steps WHERE state != 'pending'")[0][0] == 0
     assert run(rs.status_for(RILEY, RILEY)) == [] and run(rs.status_for(None, RILEY)) == []
     assert r["id"]
+
+
+def test_a_days_change_keeps_a_day_already_copied_in_view(store, roles):
+    """Landing review of #2785 (follow-up): what was copied, and ticked, is history; the day stays in view after the schedule
+    leaves it out. A day never copied is not made. Control run: with ``day_copy`` back to the schedule check alone, today's
+    copy disappears after the change."""
+    r = _kids()
+    before = [(s["text"], s["state"]) for s in run(rs.day_copy(RILEY, r["id"]))["steps"]]
+    off = "school_days" if rs.household_today().weekday() >= 5 else "weekends"   # a choice that leaves today out
+    run(rs.set_days(ALEX, r["id"], off))
+    assert not rs.runs_on(run(rs.manageable_routines(ALEX))[0], rs.household_today())
+    after = run(rs.day_copy(RILEY, r["id"]))
+    assert after is not None and [(s["text"], s["state"]) for s in after["steps"]] == before
+    tomorrow = rs.household_today() + __import__("datetime").timedelta(days=1)
+    if not rs.runs_on(run(rs.manageable_routines(ALEX))[0], tomorrow):
+        assert run(rs.day_copy(RILEY, r["id"], tomorrow)) is None            # never copied: not made now
