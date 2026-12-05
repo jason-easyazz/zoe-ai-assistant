@@ -103,6 +103,7 @@ import time
 from typing import Any, AsyncIterator, Optional
 from urllib.parse import quote
 import traffic_class
+import unclear_turn   # import-light (lexicon + command-shape helpers only); the turn path calls it only for a flagged turn
 import voice_phrases
 
 logger = logging.getLogger(__name__)
@@ -2957,6 +2958,13 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False) ->
         # preparation above awaited storage: that helper runs first and the keeper tries again on its next poll.
         if yield_to_helpers and brain_slot_guard.waiters() > 0:
             return "skipped:busy", -1, -1
+        if yield_to_helpers:
+            # ... nor ahead of a PERSON: a wake heard or a turn begun while the preparation above was awaited is seen only by
+            # the gate (ZOE_BRAIN_GATE; off -> never True), not by the slot guard. The keeper tries again on its next poll.
+            import brain_gate
+
+            if brain_gate.must_wait():
+                return "skipped:busy", -1, -1
         # Preparation that swallowed its cancellation and returned late must not go on to take the guard and submit.
         if asyncio.get_running_loop().time() - t0 >= _KV_WARM_MAX_S:
             return "failed:timeout", -1, -1
@@ -3526,6 +3534,13 @@ async def _run_flue_brain_streaming_turn(
         hedge_block = _trivia_hedge_block(message, bool(recall_block or continuity_block or every_turn_block))
         if hedge_block:
             brain_message = f"{brain_message}\n{hedge_block}"
+    # Hearing note (ZOE_UNCLEAR_TURN_NOTE, default ON; unclear_turn.py): the panel's voice lane passed ``hearing_note=True`` for the
+    # first words after a wake that nothing claimed and that may be misheard. One delimited line after the user's words; ""
+    # (every other turn) = unchanged bytes, and the module is not called at all: the lane never passes the argument with the flag off.
+    if kwargs.get("hearing_note") is True:
+        hearing_block = unclear_turn.block(True)
+        if hearing_block:
+            brain_message = f"{brain_message}\n{hearing_block}"
     # The household conventions line rides as an envelope the sidecar moves into the system prompt - never inside the user's
     # message, where the brain read it as something the user said (QA round 3b; _LOCALE_ENVELOPE_PREFIX).
     outbound_message = _wrap_message_with_identity(_wrap_message_with_locale(brain_message, _household_locale_line()), uid)

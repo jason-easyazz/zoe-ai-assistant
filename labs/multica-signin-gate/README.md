@@ -16,7 +16,7 @@ labs/multica-signin-gate/run.sh
 
 | container | what | cap |
 |---|---|---|
-| `pg` | `pgvector/pgvector:0.8.6-pg17`, tmpfs; DB `multica` + DB `zoe` with `auth_users` / `member_modes` (synthetic people) | 256 MB |
+| `pg` | `pgvector/pgvector:0.8.7-pg17`, tmpfs; DB `multica` + DB `zoe` with `auth_users` / `member_modes` (synthetic people) | 256 MB |
 | `mbackend` (alias `zoe-multica-backend`) | `multica-backend@sha256:3eab9527...` = the compose pin (v0.3.1); runs its own migrations | 256 MB |
 | `mweb` (alias `zoe-multica-web`) | `multica-web@sha256:f05d7572...` = what the live container runs | 256 MB |
 | `gate` | `python:3.12-slim-bookworm` + the zoe-data py312 venv (read-only): the REAL `routers/multica_ui.py`, `multica_ui_gate.py`, `path_gate.py`, `auth.get_current_user`, `manner_block.eligible` over the real `db_pool`; a zoe-auth stand-in answers `GET /api/auth/user` in zoe-auth's `UserResponse` shape | 384 MB |
