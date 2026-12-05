@@ -40,8 +40,16 @@ export function resetCapabilityCache(): void {
   inflight = undefined;
 }
 
+/** On in THIS process too (as web search: the flag must be on in zoe-data AND the sidecar). Off (default): no fetch, no
+ *  start-up wait, no suffix - the sidecar starts and prompts exactly as before (review on #2795: a flag-off service must not
+ *  change). */
+export function capabilityEnabled(): boolean {
+  return /^(1|true|on|yes)$/i.test((process.env.ZOE_CAPABILITY_BLOCK ?? '').trim());
+}
+
 /** Revalidate the block (deduped). Fail-open: any failure keeps the last entry. */
 export function refreshCapability(): Promise<void> {
+  if (!capabilityEnabled()) return Promise.resolve();
   if (inflight) return inflight;
   inflight = fetchInto(generation);
   return inflight;
@@ -87,6 +95,7 @@ export function cachedCapabilitySuffix(): string {
 /** This turn's suffix: decided from the cache on its first model call (kicking a background refresh if missing/stale),
  *  then bound to the turn's signal. */
 export function turnCapabilitySuffix(signal: AbortSignal | undefined): string {
+  if (!capabilityEnabled()) return '';
   const bound = signal ? bySignal.get(signal) : undefined;
   if (bound !== undefined) return bound;
   if (!entry || Date.now() >= entry.freshUntil) void refreshCapability();

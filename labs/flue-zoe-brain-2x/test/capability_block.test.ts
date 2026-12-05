@@ -32,7 +32,7 @@ before(async () => {
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   // Every turn = one get_time tool round + the answer: two model calls.
   h = await startBrainHarness((n) => (n % 2 === 0 ? { toolCalls: [{ name: 'get_time' }] } : { text: 'Ok.' }),
-    { env: { ZOE_DATA_URL: url, ZOE_INTERNAL_TOKEN: 'tok', ZOE_BRAIN_USER_ID: undefined } });
+    { env: { ZOE_DATA_URL: url, ZOE_INTERNAL_TOKEN: 'tok', ZOE_BRAIN_USER_ID: undefined, ZOE_CAPABILITY_BLOCK: '1' } });
   cb = await import('../src/capability-block.ts');
   um = await import('../src/user-model.ts');
   ident = await import('../src/request-identity.ts');
@@ -153,9 +153,11 @@ it('start-up race: the app module does not finish loading until the about-me fet
   const script = join(dir, 'boot.ts');
   writeFileSync(script, `
 import { createServer } from 'node:http';
+let hits = 0;
 const srv = createServer((req, res) => {
   if ((req.url ?? '').startsWith('/api/system/self-block')) {
-    setTimeout(() => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: 'v9', text: 'ABOUT ME\\\\nI can: things.' })), 600);
+    hits += 1;
+    setTimeout(() => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: 'v9', text: 'ABOUT ME\\\\nI can: things.' })), 1500);
     return;
   }
   res.writeHead(200, { 'content-type': 'application/json' }).end('{"version":"","text":""}');
@@ -163,17 +165,28 @@ const srv = createServer((req, res) => {
 await new Promise((r) => srv.listen(0, '127.0.0.1', r));
 process.env.ZOE_DATA_URL = 'http://127.0.0.1:' + srv.address().port;
 process.env.ZOE_BRAIN_OPEN = '1';
+if (process.env.FLAG_ON === '1') process.env.ZOE_CAPABILITY_BLOCK = '1'; else delete process.env.ZOE_CAPABILITY_BLOCK;
 const t0 = Date.now();
 await import(${JSON.stringify(join(src, 'app.ts'))});
 const waited = Date.now() - t0;
 const cb = await import(${JSON.stringify(join(src, 'capability-block.ts'))});
 const first = cb.turnCapabilitySuffix(new AbortController().signal);
-console.log(JSON.stringify({ waited, hasBlock: first.includes('ABOUT ME') }));
+console.log(JSON.stringify({ waited, hasBlock: first.includes('ABOUT ME'), hits }));
 process.exit(0);
 `);
-  const out = execFileSync(process.execPath, ['--experimental-strip-types', '--no-warnings', script],
-    { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', timeout: 30000 });
-  const res = JSON.parse(out.trim().split('\n').pop() ?? '{}');
-  assert.ok(res.waited >= 500, `the app module loaded before the fetch settled (${res.waited} ms)`);
-  assert.equal(res.hasBlock, true, 'the very first turn bound no block');
+  const boot = (flagOn: boolean) => {
+    const out = execFileSync(process.execPath, ['--experimental-strip-types', '--no-warnings', script],
+      { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', timeout: 30000,
+        env: { ...process.env, FLAG_ON: flagOn ? '1' : '0' } });
+    return JSON.parse(out.trim().split('\n').pop() ?? '{}');
+  };
+  const on = boot(true);
+  assert.ok(on.waited >= 1400, `the app module loaded before the fetch settled (${on.waited} ms)`);
+  assert.equal(on.hasBlock, true, 'the very first turn bound no block');
+  // flag OFF in the sidecar (review on #2795): no fetch, no start-up wait, no block
+  const off = boot(false);
+  // loading the app costs the same either way; flag off must not add the stub's 1.5 s wait on top
+  assert.ok(off.waited + 1000 < on.waited, `flag off waited ${off.waited} ms vs ${on.waited} ms with the flag on`);
+  assert.equal(off.hits, 0, 'flag off still fetched the block');
+  assert.equal(off.hasBlock, false);
 });

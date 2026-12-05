@@ -208,9 +208,9 @@ def test_the_requested_action_decides_not_a_word_inside_its_object():
         assert q is not None and q.kind == "can_you", text
         assert sm.classify_can_you(q.x, q.lang)[0] == "supported", (text, sm.classify_can_you(q.x, q.lang))
         assert run(sm.answer(q, UID, live=UP)) is None, text
-    for text, uid in (("can you turn off the fan", "devices"), ("could you please switch the heater on", "devices"), ("can you lock the front door", "devices"),
+    for text, uid in (("can you turn off the oven", "devices"), ("could you please switch the tv on", "devices"), ("can you lock the front door", "devices"),
                       ("can you open the garage", "devices"), ("can you find me a flight to Perth", "travel"), ("can you get me a taxi", "travel"),
-                      ("puedes apagar el ventilador", "devices"), ("puedes buscarme un vuelo a Lima", "travel")):
+                      ("puedes apagar el horno", "devices"), ("puedes buscarme un vuelo a Lima", "travel")):
         q = sm.classify(text)
         assert sm.classify_can_you(q.x, q.lang) == ("unsupported", uid), text
         assert run(sm.answer(q, UID, live=UP)), text
@@ -218,7 +218,7 @@ def test_the_requested_action_decides_not_a_word_inside_its_object():
 
 def test_a_refusal_never_beats_a_supported_action_through_the_tier(monkeypatch):
     monkeypatch.setenv("ZOE_SELF_MODEL", "enforce")
-    assert run(sm.tier("can you turn off the fan", UID)) is not None          # control: the tier does refuse a real one
+    assert run(sm.tier("can you turn off the oven", UID)) is not None          # control: the tier does refuse a real one
     for text in ("Can you add a fan to my shopping list?", "Can you remind me to book a flight tomorrow?"):
         assert run(sm.tier(text, UID)) is None
 
@@ -258,7 +258,8 @@ def test_unsupported_ask_is_an_honest_no_with_what_she_can_do_instead():
 def test_instead_offer_is_dropped_when_the_alternative_is_not_available(monkeypatch):
     live = sm.Live(now=UP.now, music="ok", home="down")
     out = ask("can you turn off the oven", live=live)
-    assert out.startswith("No - I can only control the lights") and "I can do the lights, though" not in out   # the lights bridge is down
+    assert out.startswith("No - I can do the lights, fans, heating and air conditioning, but not that yet") \
+        and "I can do the lights, fans, heating and air con, though" not in out   # the home bridge is down
 
 
 def test_dark_capabilities_are_listed_as_not_today_and_follow_the_environment(monkeypatch):
@@ -657,3 +658,13 @@ def test_the_self_block_route_is_internal_token_only(monkeypatch):
     assert c.get(url, headers={"X-Internal-Token": "nope"}).status_code == 403
     r = c.get(url, headers={"X-Internal-Token": "tok-sb"})
     assert r.status_code == 200 and r.json() == sm.brain_block()
+
+
+
+@pytest.mark.parametrize("q", ["can you turn on the air conditioning", "can you turn the heating up", "can you turn on the fan"])
+def test_heating_air_con_and_fans_are_not_refused_as_unsupported(q):
+    """Bot review on #2795: the self-model still said "I can only control the lights", which the brain block then repeated on
+    every turn, though the home tool handles heating and air conditioning (#2789) and fans. These are home abilities now."""
+    out = ask(q)                                    # None = not refused: the turn goes on to the real home tool
+    assert out is None or (not out.startswith("No") and "only control the lights" not in out), out
+    assert sm.classify_can_you(q.split("can you ", 1)[1], "en")[0] == "supported", sm.classify_can_you(q, "en")

@@ -34,7 +34,7 @@ import { requireBrainToken } from './auth.ts';
 import { activeHarness, harnessHealth, initHarness } from './harness.ts';
 import { installEarlyTextTap } from './early-text.ts';
 import { createZoeProvider } from './providers/capped-completions.ts';
-import { prefetchCapability } from './capability-block.ts';
+import { capabilityEnabled, prefetchCapability } from './capability-block.ts';
 import { seamAStreamingMiddleware } from './streaming.ts';
 import { TurnGuard, turnGuardMiddleware } from './turn-guard.ts';
 import { optionalZoeTools } from './tools/zoe-tools.ts';
@@ -128,5 +128,7 @@ export function createApp(): Hono {
 const app = createApp();
 // Top-level await: the Node server imports this module before it listens, so no request is served until the prefetch has
 // settled or the bound passed (a failed fetch leaves an empty block and retries soon; never throws).
-await Promise.race([lastPrefetch, new Promise((r) => setTimeout(r, CAPABILITY_STARTUP_WAIT_MS))]);
+if (capabilityEnabled()) {   // flag off (default): no wait at all - start-up is exactly as before
+  await Promise.race([lastPrefetch, new Promise((r) => setTimeout(r, CAPABILITY_STARTUP_WAIT_MS))]);
+}
 export default app;
