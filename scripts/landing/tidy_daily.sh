@@ -1,6 +1,6 @@
 #!/bin/bash
 # tidy_daily.sh: once a day (called from every autoland pass; a no-op after the first run of the day). Owner 2026-12-05.
-#   1. Back up, then delete, remote branches with no open PR (and not the base of one, not main, not the branch of a PR
+#   1. Back up, then delete (only if the backup holds the remote's CURRENT tip, and only while the remote is still there), remote branches with no open PR (and not the base of one, not main, not the branch of a PR
 #      closed in the last 30 days) that nobody has pushed for 14 days. Backups accumulate in $ZOE_TIDY_BACKUP
 #      (default ~/.zoe/backups/branch-tidy: repo.git + a dated bundle + deleted-<date>.txt + RESTORE.md). Nothing is
 #      deleted unless the day's bundle verifies.
@@ -36,14 +36,26 @@ done < "$W/cand"
 if [ -s "$W/del" ]; then
   mkdir -p "$B"; [ -d "$B/repo.git" ] || git init -q --bare "$B/repo.git"
   U=$(git -C "$LANDING_REPO" remote get-url origin)
+  # The remote tips NOW: a branch is deleted only if the backup holds exactly this commit, and only while the remote still
+  # points at it (a failed fetch must never let an OLDER backed-up copy stand in for newer commits; review on #2801).
+  git ls-remote --heads "$U" > "$W/tips" 2>>"$LOG" || { log "could not read remote tips; deleted nothing"; exit 0; }
   awk '{print "+refs/heads/"$0":refs/heads/"$0}' "$W/del" | xargs -n 40 git -C "$B/repo.git" fetch -q "$U" 2>>"$LOG"
   : > "$W/safe"
-  while read -r br; do git -C "$B/repo.git" rev-parse -q --verify "refs/heads/$br" >/dev/null && echo "$br" >> "$W/safe"; done < "$W/del"
+  while read -r br; do
+    tip=$(awk -v r="refs/heads/$br" '$2==r{print $1}' "$W/tips")
+    have=$(git -C "$B/repo.git" rev-parse -q --verify "refs/heads/$br" 2>/dev/null)
+    [ -n "$tip" ] && [ "$tip" = "$have" ] && printf '%s %s\n' "$br" "$tip" >> "$W/safe"
+  done < "$W/del"
   BUNDLE="$B/branches-$(date +%F).bundle"
   if git -C "$B/repo.git" bundle create "$BUNDLE" --branches >/dev/null 2>&1 && git -C "$B/repo.git" bundle verify "$BUNDLE" >/dev/null 2>&1; then
-    cat "$W/safe" >> "$B/deleted-$(date +%F).txt"
-    xargs -n 40 git -C "$B/repo.git" push -q "$U" --delete < "$W/safe" >/dev/null 2>&1
-    log "backed up and deleted $(wc -l < "$W/safe") branch(es): no open PR, idle 14+ days"
+    n=0
+    while read -r br tip; do
+      # delete only if the remote branch is STILL at the backed-up commit
+      if git -C "$B/repo.git" push -q "$U" --force-with-lease="refs/heads/$br:$tip" ":refs/heads/$br" >/dev/null 2>&1; then
+        echo "$br $tip" >> "$B/deleted-$(date +%F).txt"; n=$((n+1))
+      fi
+    done < "$W/safe"
+    log "backed up and deleted $n branch(es): no open PR, idle 14+ days, remote still at the backed-up commit"
     [ -e "$B/RESTORE.md" ] || printf '%s\n' "# Branch tidy backups" \
       "Every branch tidy_daily.sh deleted is in repo.git and the dated bundles; deleted-<date>.txt lists them." \
       "Restore one:  git -C repo.git push <origin-url> refs/heads/NAME:refs/heads/NAME" > "$B/RESTORE.md"
