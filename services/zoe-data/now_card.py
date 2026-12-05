@@ -124,7 +124,7 @@ def compose(inp: Inputs, today: _dt.date) -> list:
     date = [["date", f"Coming up: {nd[1]}, {_fmt(nd[0])}", f"person:{nd[2]}"]] if nd else []
     fact = [["fact", f"They told you: {_cut(inp.facts[0][1], FACT_CHARS)}", f"memory:{inp.facts[0][0]}"]] if inp.facts else []
     promises = [["promise", f"You said you would: {_cut(about, PROMISE_CHARS)}" + (f" (by {_fmt(d)})" if (d := _day(due)) else ""),
-                 f"commitment:{cid}"] for cid, due, about in inp.promises[:PROMISES_MAX]]
+                 f"commitments:{cid}"] for cid, due, about in inp.promises[:PROMISES_MAX]]
     mood = [["mood", f"Lately: {_cut(inp.mood, 160)}", "night_mind:mood"]] if inp.mood.strip() else []
     while True:
         lines = head + promises + threads + date + mood + fact
@@ -275,7 +275,7 @@ async def _promises(uid: str, mutes: list) -> tuple:
 
     rows = await commitments.open_promises(uid, PROMISES_MAX * 2)
     return tuple((cid, due, about) for cid, _kind, due, about in rows
-                 if _speakable(about, None, f"commitment:{cid}", mutes))[:PROMISES_MAX]
+                 if _speakable(about, None, f"commitments:{cid}", mutes))[:PROMISES_MAX]
 
 
 async def _mood(uid: str, today: _dt.date, svc: Any = None, use_cache: bool = False) -> str:
@@ -287,9 +287,17 @@ async def _mood(uid: str, today: _dt.date, svc: Any = None, use_cache: bool = Fa
     instead of leaving the old one readable (Review 5 December (#2796))."""
     import night_mind
 
+    import restraint
+
     if not night_mind.enabled() or not await night_mind._affect_allowed(svc, uid):
         return ""
+    try:
+        mutes = await restraint.list_mutes(uid)
+    except Exception:  # noqa: BLE001 - mutes that cannot be read: no mood line (fail closed)
+        return ""
     _thr, obs = await night_mind.snapshot(uid, use_cache=use_cache, all_threads=True)
+    # a muted topic or thread no longer feeds the count, from the very next reply (review on #2796)
+    obs = [o for o in obs if not restraint.muted(str(o.get("quote") or ""), f"night_threads:{o.get('thread_id')}", mutes)]
     return night_mind.mood_line(obs, today)
 
 
@@ -543,7 +551,7 @@ async def _live(uid: str, lines: list, svc: Any = None, today: Optional[_dt.date
         try:
             import commitments
 
-            promised = {f"commitment:{i}": a for i, a in (await commitments.still_open(uid, pids)).items()}
+            promised = {f"commitments:{i}": a for i, a in (await commitments.still_open(uid, pids)).items()}
             whole.update(promised)         # the WHOLE subject: a mute or forget named past the 90-char display cut still matches
         except Exception:  # noqa: BLE001 - an unknown status is not "still open": the line is dropped
             promised = None

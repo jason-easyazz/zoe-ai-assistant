@@ -788,7 +788,7 @@ def test_promises_and_the_mood_line_compose_and_drop_in_order():
     lines = nc.compose(inp, TODAY)
     kinds = [k for k, _t, _r in lines]
     assert kinds == ["speaker", "promise", "mood", "fact"]
-    assert lines[1][1].startswith("You said you would: remind you about the plumber (by ") and lines[1][2] == "commitment:c1"
+    assert lines[1][1].startswith("You said you would: remind you about the plumber (by ") and lines[1][2] == "commitments:c1"
     assert lines[2][1].startswith("Lately: ")
     big = nc.Inputs(name="Zed", promises=(("c1", "", "x " * 40),), mood="y " * 60, facts=(("m1", "z " * 60),),
                     threads=tuple((f"o{i}", "2026-11-03", "w " * 50) for i in range(2)))
@@ -958,6 +958,43 @@ def test_serve_checks_a_promise_mute_and_forget_against_the_whole_subject_not_th
 
     async def mutes(_uid):
         return [restraint.Mute(id="mu2", stems=frozenset(restraint.stems("Zanzibar")))]
+
+    monkeypatch.setattr(restraint, "list_mutes", mutes)
+    nc.invalidate(UID)
+    assert "You said you would" not in serve()
+
+
+def test_a_muted_topic_stops_feeding_the_mood_line_from_the_next_reply(lab, monkeypatch):
+    """Review on #2796 (and Dot's note: a mute must take effect on the very next reply): observations about a muted topic no
+    longer count toward the mood sentence."""
+    _mood_card(lab, monkeypatch, quotes=("a rainy day", "a hard day", "a sad day", "Juniper day"))
+    assert "3 of the last 4 days" in serve()
+
+    async def mutes(_uid):
+        return [restraint.Mute(id="mu-j", stems=frozenset(restraint.stems("Juniper")))]
+
+    monkeypatch.setattr(restraint, "list_mutes", mutes)
+    nc.invalidate(UID)
+    out = serve()
+    assert "3 of the last 4 days" not in out and "2 of the last 3 days" in out, out
+
+
+def test_a_promise_muted_by_its_commitments_source_is_not_served_again(lab, monkeypatch):
+    """Review on #2796: commitments keys a promise ``commitments:<id>`` (restraint keeps that reference in the mute); the card used
+    ``commitment:<id>``, so a mute of the surfaced promise never matched and the promise came back."""
+    import commitments
+
+    _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", "remind you about the plumber"),))
+
+    async def still_open(_uid, ids):
+        return {i: "remind you about the plumber" for i in ids}
+
+    monkeypatch.setattr(commitments, "still_open", still_open)
+    _built(lab, monkeypatch)
+    assert "You said you would" in serve()
+
+    async def mutes(_uid):
+        return [restraint.Mute(id="mu-c", thread_ref="commitments:c1", stems=frozenset())]
 
     monkeypatch.setattr(restraint, "list_mutes", mutes)
     nc.invalidate(UID)
