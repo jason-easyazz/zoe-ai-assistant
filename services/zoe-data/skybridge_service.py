@@ -76,6 +76,16 @@ class SkybridgeIntent:
     # device by that name or the turn is NOT hers (handled False -> the brain), never "I couldn't find ..."
 
 
+@dataclass(frozen=True)
+class ClimateIntent(SkybridgeIntent):
+    """A climate setting (``_classify_climate_setting``): the SkybridgeIntent plus what is being set. Its own class, so every
+    other intent keeps exactly main's fields (the same-as-main pins record an intent whole)."""
+    degrees: float | None = None  # set_temperature: the temperature asked for
+    setting: str = ""  # set_hvac_mode | set_fan_mode | set_preset_mode | set_swing_mode: the value asked for (Home Assistant's)
+    delta: float | None = None  # set_temperature: a CHANGE ("two degrees cooler": -2.0) instead of ``degrees``
+    temp_named: bool = False  # set_temperature: the words said "temperature" / "degrees" / "thermostat" outright
+
+
 # ── Timers ───────────────────────────────────────────────────────────────────
 # A REAL countdown timer (not the old speak-only stub). The store is the
 # authoritative source for spoken "how long left" / "cancel" queries; the panel
@@ -3460,6 +3470,166 @@ _NEGATED_OR_REPORTED_SWITCH_RE = re.compile(
     r"|\b(?:i|we)'ve\s+(?:(?:just|already)\s+)*(?:turned|switched|flipped)\b")
 
 
+# ── Climate settings: "set the air con to 24", "put the air con on heat", "set the air con fan to low" ───────────────────────
+# Each is the WHOLE utterance (after polite filler), opening with the verb: "I set the air con to 24 earlier" (a report), "don't
+# set the air con to 24" (a negation) and "what is the air con set to" (a question) match none of them. The device words go to
+# the resolver, which finds the unit as it finds a light (a named room wins; a bare command takes the one in the speaker's room).
+_CLIMATE_LEAD = r"^\s*(?:(?:please|kindly|just|hey|ok|okay|zoe|zoey|can you|could you|would you|will you)[,\s]+)*"
+_CLIMATE_VERB = r"(?:set|turn|put|switch|change|make)\s+(?:the\s+|my\s+|our\s+)?"
+#: a climate device by its NOUN: an air conditioner (every way of saying it), the heating, a heat pump
+_CLIMATE_NOUN = r"(?:air[\s-]?con(?:ditioner|ditioning)?|heat(?:ing)?\s+pump|heating|cooling)"
+_AIRCON_PHRASE = rf"(?:[a-z']+\s+){{0,3}}?{_CLIMATE_NOUN}"
+_CLIMATE_TAIL = r"(?:\s+please)?\s*[.!?]*\s*$"
+_CLIMATE_TEMP_RE = re.compile(
+    _CLIMATE_LEAD + _CLIMATE_VERB
+    + rf"(?P<dev>{_AIRCON_PHRASE}|(?:[a-z']+\s+){{0,3}}?(?P<loose>temperature|thermostat))"
+    + r"(?:\s+(?:up|down))?\s+to\s+(?P<deg>\d{1,2}(?:\.5)?)\s*(?:°\s*c?|degrees?(?:\s+celsius)?|celsius)?" + _CLIMATE_TAIL)
+_CLIMATE_FAN_RE = re.compile(
+    _CLIMATE_LEAD + _CLIMATE_VERB + rf"(?P<dev>{_AIRCON_PHRASE})\s+fan(?:\s+speed)?\s+(?:to|on)\s+"
+    r"(?P<fan>quiet|low|medium|mid|high|auto(?:matic)?)" + _CLIMATE_TAIL)
+_CLIMATE_MODE_RE = re.compile(
+    _CLIMATE_LEAD + _CLIMATE_VERB + rf"(?P<dev>{_AIRCON_PHRASE})\s+(?:to|on|onto|into)\s+"
+    r"(?P<mode>cool(?:ing)?|heat(?:ing)?|dry|fan(?:\s+only)?|auto(?:matic)?)(?:\s+mode)?" + _CLIMATE_TAIL)
+# A PRESET ("put the air con on eco", "set the heat pump to boost mode") and a SWING setting ("set the air con swing to
+# vertical"): Home Assistant's own words for them vary by unit, so the word said is sent as it is and the resolver checks it
+# against the unit's own ``preset_modes`` / ``swing_modes`` (nothing is sent for one it does not list).
+_CLIMATE_PRESET_RE = re.compile(
+    _CLIMATE_LEAD + _CLIMATE_VERB + rf"(?P<dev>{_AIRCON_PHRASE})\s+(?:to|on|onto|into)\s+"
+    r"(?P<preset>eco|boost|sleep|comfort|away|home|quiet|turbo|powerful)(?:\s+mode)?" + _CLIMATE_TAIL)
+_CLIMATE_SWING_RE = re.compile(
+    _CLIMATE_LEAD + _CLIMATE_VERB + rf"(?P<dev>{_AIRCON_PHRASE})\s+swing\s+(?:to|on)\s+"
+    r"(?P<swing>off|on|vertical|horizontal|both|auto)" + _CLIMATE_TAIL)
+_HVAC_MODE_OF = {"cool": "cool", "cooling": "cool", "heat": "heat", "heating": "heat", "dry": "dry", "fan": "fan_only",
+                 "fan only": "fan_only", "auto": "auto", "automatic": "auto"}
+_FAN_MODE_OF = {"quiet": "quiet", "low": "low", "medium": "medium", "mid": "medium", "high": "high", "auto": "auto",
+                "automatic": "auto"}
+
+
+# A CHANGE of temperature: "a bit warmer", "two degrees cooler", "make it warmer in the bedroom", "turn the heating up",
+# "turn up the air con by 2". Warmer / hotter / up = a higher target; cooler / colder / down = a lower one. ``a bit`` (or no
+# amount) is ONE step of ``CLIMATE_DEFAULT_STEP`` degrees. Each is the WHOLE utterance, like the settings above.
+_CLIMATE_AMOUNT = (r"(?P<amt>a\s+(?:little\s+)?(?:bit|little|touch|tad)|a\s+degree|half\s+a\s+degree"
+                   r"|(?P<n>\d{1,2}(?:\.5)?|one|two|three|four|five)\s+degrees?)")
+_CLIMATE_WARM = r"(?P<dir>warmer|hotter|cooler|colder)"
+_CLIMATE_ROOM_TAIL = r"(?:\s+in\s+(?:here|(?:the\s+)?(?P<room>[a-z']+(?:\s+[a-z']+)?)))?"
+_CLIMATE_TEMP_WORDS = r"(?:[a-z']+\s+){0,3}?(?:temperature|thermostat)"
+_CLIMATE_REL_RES = (
+    # "a bit warmer", "two degrees cooler please", "a little cooler in the bedroom"
+    re.compile(_CLIMATE_LEAD + rf"(?:{_CLIMATE_AMOUNT}\s+)?{_CLIMATE_WARM}" + _CLIMATE_ROOM_TAIL + _CLIMATE_TAIL),
+    # "make it a bit warmer", "make the bedroom two degrees cooler", "make the air con colder", "make it warmer in here"
+    re.compile(_CLIMATE_LEAD + r"(?:make|get)\s+(?:it|things|(?:the\s+|my\s+|our\s+)?(?P<dev>[a-z']+(?:\s+[a-z']+){0,3}?))\s+"
+               + rf"(?:{_CLIMATE_AMOUNT}\s+)?{_CLIMATE_WARM}" + _CLIMATE_ROOM_TAIL + _CLIMATE_TAIL),
+    # "turn the heating up", "turn the air con down by two degrees", "turn the temperature up a bit"
+    re.compile(_CLIMATE_LEAD + r"(?:turn|put)\s+(?:the\s+|my\s+|our\s+)?" + rf"(?P<dev>{_AIRCON_PHRASE}|{_CLIMATE_TEMP_WORDS})"
+               + r"\s+(?P<dir>up|down)" + rf"(?:\s+(?:by\s+)?{_CLIMATE_AMOUNT})?" + _CLIMATE_TAIL),
+    # "turn up the heating", "turn down the air con a bit", "turn up the temperature by two degrees"
+    re.compile(_CLIMATE_LEAD + r"turn\s+(?P<dir>up|down)\s+(?:the\s+|my\s+|our\s+)?" + rf"(?P<dev>{_AIRCON_PHRASE}|{_CLIMATE_TEMP_WORDS})"
+               + rf"(?:\s+(?:by\s+)?{_CLIMATE_AMOUNT})?" + _CLIMATE_TAIL),
+)
+#: what ``a bit`` / no amount means: one degree (a unit with a coarser step rounds it to its own step)
+CLIMATE_DEFAULT_STEP = 1.0
+_NUMBER_WORDS = {"one": 1.0, "two": 2.0, "three": 3.0, "four": 4.0, "five": 5.0}
+_CLIMATE_UNIT = r"(?P<unit>°\s*c?|degrees?(?:\s+celsius)?|celsius)"
+# A SETTING with no device noun: "set the bedroom to 22", "make the lounge 21 degrees", "make it 21 degrees in the bedroom".
+# Only a temperature in 1-2 digits, and never when the words name something else that is set to a number (a light, a timer,
+# an alarm, the volume, the music, a speaker ...): those keep their own rules.
+_CLIMATE_ROOM_SET_RES = (
+    re.compile(_CLIMATE_LEAD + r"(?:set|put|change)\s+(?:the\s+|my\s+|our\s+)?(?P<room>[a-z']+(?:\s+[a-z']+)?)\s+to\s+"
+               + r"(?P<deg>\d{1,2}(?:\.5)?)\s*" + _CLIMATE_UNIT + "?" + _CLIMATE_TAIL),
+    re.compile(_CLIMATE_LEAD + r"make\s+(?:the\s+|my\s+|our\s+)?(?P<room>[a-z']+(?:\s+[a-z']+)?)\s+"
+               + r"(?P<deg>\d{1,2}(?:\.5)?)\s*" + _CLIMATE_UNIT + _CLIMATE_TAIL),
+    re.compile(_CLIMATE_LEAD + r"make\s+it\s+(?P<deg>\d{1,2}(?:\.5)?)\s*" + _CLIMATE_UNIT
+               + r"(?:\s+in\s+(?:here|(?:the\s+)?(?P<room>[a-z']+(?:\s+[a-z']+)?)))?" + _CLIMATE_TAIL),
+)
+_NOT_A_ROOM = re.compile(
+    r"\b(?:lights?|lamps?|switch(?:es)?|plugs?|fans?|timers?|alarms?|volume|music|songs?|speakers?|tv|television|radio"
+    r"|brightness|reminders?|clock|time|oven|kettle|blinds?|curtains?|it|that|this|them|me|you|everything|all|page|level"
+    r"|channel|count|counter|score|mode|colou?rs?|tone|voice|sound|text|message|story|tea|coffee|water|bath)\b")
+
+
+def _climate_amount(m: "re.Match[str]") -> float:
+    """The size of a change, in the unit's own degrees: a stated number, half a degree, or one step."""
+    n = m.group("n")
+    if n:
+        return _NUMBER_WORDS.get(n) or float(n)
+    if (m.group("amt") or "").startswith("half"):
+        return 0.5
+    return CLIMATE_DEFAULT_STEP
+
+
+def _is_room_only(words: str) -> bool:
+    """Are these words ONLY a room ("the bedroom", "my study", "the living room")? The resolver's own room words, read lazily."""
+    try:
+        import smart_home_service as _shs
+    except Exception:  # noqa: BLE001 - no room list: not a room
+        return False
+    w = _clean_device(words).strip().lower()
+    return bool(w) and ((_shs._room_of(w) or "").lower() == w or w in getattr(_shs, "_KNOWN_ROOMS", set()))
+
+
+def _classify_climate_change(text: str) -> "SkybridgeIntent | None":
+    """A change of temperature (``_CLIMATE_REL_RES``: ``set_temperature`` with ``delta``) or a setting that names a room and
+    no device (``_CLIMATE_ROOM_SET_RES``). Words that name no climate device are ``device_unverified``: the resolver acts only
+    in a house that HAS a climate device (and, for a room, one in that room); otherwise the turn goes on untouched."""
+    for rx in _CLIMATE_REL_RES:
+        m = rx.match(text)
+        if not m:
+            continue
+        dev = m.groupdict().get("dev") or ""
+        named = bool(re.search(_CLIMATE_NOUN, dev))
+        if dev and not named and _NOT_A_ROOM.search(dev) and not re.search(r"\b(?:temperature|thermostat)\b", dev):
+            return None                     # "make the colours warmer": not the temperature
+        if dev and not named and not re.search(r"\b(?:temperature|thermostat)\b", dev) and not _is_room_only(dev):
+            # words that are neither a climate device, the temperature, nor ONLY a room ("make the soup warmer", "the kitchen
+            # freezer cooler"): not a climate command, so the turn never waits on the home hub's device listing
+            return None
+        words = re.sub(r"\b(?:temperature|thermostat)\b", " ", f"{dev} {m.groupdict().get('room') or ''}")
+        sign = 1.0 if m.group("dir") in ("warmer", "hotter", "up") else -1.0
+        return ClimateIntent(domain="smart_home", action="set_temperature", query=_clean_device(words),
+                               delta=sign * _climate_amount(m), device_unverified=not named,
+                               temp_named=bool(re.search(r"\b(?:temperature|thermostat|degrees?)\b", m.group(0))))
+    for rx in _CLIMATE_ROOM_SET_RES:
+        m = rx.match(text)
+        if not m:
+            continue
+        room = m.group("room") or ""
+        if room and (_NOT_A_ROOM.search(room) or re.search(_CLIMATE_NOUN + r"|\b(?:temperature|thermostat)\b", room)):
+            return None
+        if not room and not m.group("unit"):
+            return None
+        return ClimateIntent(domain="smart_home", action="set_temperature", query=_clean_device(room),
+                               degrees=float(m.group("deg")), device_unverified=True, temp_named=bool(m.group("unit")))
+    return None
+
+
+def _classify_climate_setting(text: str) -> "SkybridgeIntent | None":
+    m = _CLIMATE_SWING_RE.match(text)
+    if m:
+        return ClimateIntent(domain="smart_home", action="set_swing_mode", query=_clean_device(m.group("dev")),
+                               setting=m.group("swing"))
+    m = _CLIMATE_PRESET_RE.match(text)
+    if m:
+        return ClimateIntent(domain="smart_home", action="set_preset_mode", query=_clean_device(m.group("dev")),
+                               setting=m.group("preset"))
+    m = _CLIMATE_FAN_RE.match(text)
+    if m:
+        return ClimateIntent(domain="smart_home", action="set_fan_mode", query=_clean_device(m.group("dev")),
+                               setting=_FAN_MODE_OF[m.group("fan")])
+    m = _CLIMATE_MODE_RE.match(text)
+    if m:
+        return ClimateIntent(domain="smart_home", action="set_hvac_mode", query=_clean_device(m.group("dev")),
+                               setting=_HVAC_MODE_OF[re.sub(r"\s+", " ", m.group("mode"))])
+    m = _CLIMATE_TEMP_RE.match(text)
+    if m:
+        loose = bool(m.group("loose"))
+        # "the temperature" / "the thermostat" names no device: Zoe's only if the house HAS a climate device (the resolver
+        # hands the turn on untouched otherwise), and the device words are whatever came before the noun ("bedroom").
+        dev = re.sub(r"\b(?:temperature|thermostat)\b", " ", m.group("dev")) if loose else m.group("dev")
+        return ClimateIntent(domain="smart_home", action="set_temperature", query=_clean_device(dev),
+                               degrees=float(m.group("deg")), device_unverified=loose, temp_named=loose)
+    return _classify_climate_change(text)
+
+
 def _classify_smart_home(text: str) -> "SkybridgeIntent | None":
     """Classify a smart-home command for the Home Assistant bridge. `text` is the
     lowercased message padded with surrounding spaces. Device control is
@@ -3505,6 +3675,9 @@ def _classify_smart_home(text: str) -> "SkybridgeIntent | None":
     # below are unanchored and would otherwise act on it. It goes on to the brain.
     if _NEGATED_OR_REPORTED_SWITCH_RE.search(text):
         return None
+    climate = _classify_climate_setting(text)
+    if climate is not None:
+        return climate
     has_device = bool(_HOME_DEVICE_NOUN.search(text))
     # Brightness: "dim the kitchen lamp to 40%", "set the lights to 80 percent".
     # (No trailing \b after % — a "%" before a space is not a word boundary.)
