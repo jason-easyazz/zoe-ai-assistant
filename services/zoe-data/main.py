@@ -1263,6 +1263,16 @@ async def lifespan(app: FastAPI):
             )
         except Exception as _exc:
             logger.warning("voice_stitch prewarm not started: %s", _exc)
+    # Pre-rendered acknowledgement bank (ZOE_ACK_CACHED / ZOE_STT_EMPTY_REPAIR, default OFF): render the spacer + repair lines
+    # once in the live voice, paced, in the background (voice_ack_bank). A no-op with both flags off.
+    try:
+        from typed_env import flag as _flag_ack
+
+        if _flag_ack("ZOE_ACK_CACHED") or _flag_ack("ZOE_STT_EMPTY_REPAIR"):
+            import voice_ack_bank as _ack_bank_warm
+            asyncio.create_task(_ack_bank_warm.warm(), name="voice_ack_bank_warm")
+    except Exception as _exc:
+        logger.warning("voice ack bank warm not started: %s", _exc)
     _zoe_update_bg_task = start_zoe_update_background_tasks()
     # Event-loop lag gauge (A1): zoe_event_loop_lag_seconds on /metrics + an EVENT_LOOP_LAG warning when a blocking call
     # holds the single worker. Never breaks startup.

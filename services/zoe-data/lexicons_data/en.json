@@ -1275,8 +1275,14 @@
    "lookup": ["Let me check.", "Let me look.", "Let me have a look.", "Checking that now.", "Let me see.", "Looking that up."],
    "recall": ["Let me think.", "Let me think back.", "Hmm, let me remember.", "Let me see what I remember."],
    "action": ["One sec.", "On it.", "Just a moment.", "Right away.", "Sure, one moment."],
-   "generic": ["One sec.", "One moment.", "Just a moment.", "Hang on a sec.", "Bear with me."]
+   "generic": ["One sec.", "One moment.", "Just a moment.", "Hang on a sec.", "Bear with me."],
+   "chat": ["Mm.", "Mm-hm.", "Hmm.", "Oh, okay.", "Mm, okay.", "Right.", "Ah.", "Okay, hmm."],
+   "chat_question": ["Hmm, let me think.", "Ooh, let me think.", "Good question.", "Hmm, good one.", "Let me think about that.", "Okay, let me think.", "Oh, let me think."]
   },
+  "_chat_note": "voice_spacer.SpacerTurn.early_ack_line (ZOE_ACK_CHAT): a conversational turn whose answer will take a while gets ONE soft starter - 'chat_question' when the words ask something (question_starts / a trailing '?'), 'chat' otherwise (never 'good question' after a statement). Non-committal on purpose: the reply can never contradict it. Never on a disclosure.",
+  "question_starts": ["what", "why", "how", "who", "whom", "whose", "where", "when", "which", "can", "could", "would", "will", "should", "do", "does", "did", "is", "are", "was", "were", "have", "has", "shall", "may", "might", "tell", "explain"],
+  "repair": ["Sorry?", "Sorry, I missed that.", "Sorry, say that again?", "Pardon?", "Sorry, what was that?", "Sorry, I didn't catch that."],
+  "_repair_note": "ZOE_STT_EMPTY_REPAIR: the recording held real speech but STT came back empty - Zoe asks, instead of the machine chime. Pre-rendered (voice_ack_bank).",
   "tool_ack": {
    "calendar": ["Let me check your calendar.", "Checking your calendar.", "Let me look at your calendar."],
    "lists": ["Let me check your lists.", "Checking your lists.", "Let me look at your lists."],

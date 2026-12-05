@@ -2279,3 +2279,44 @@ longer loaded; feature extraction ~7–14 ms.
   `ZOE_HA_TURN_BUDGET_S` (default 9 s, `resolve_smart_home_bounded`). A timed-out command is spoken as "taking longer than usual, so I
   can't tell yet whether it changed" - never "done", never a proven failure. The success check is unchanged (the bridge acknowledges).
 - **Window bar + media skip:** see `voice-verified-session.md` section 3b.
+
+## Talking to a human — early acknowledgements, late speaker claim, heard-only history, "Sorry?" (2026-12-05, flag-dark)
+
+Owner-approved 2026-12-05 from the turn-taking deep dive (123 live panel turns 11-15..12-05: speech end to first offered
+sound p50 2.73 s / p90 5.78 s; 53 of 60 brain turns silent for ~4 s). The panel half (`SPEAKER_ID_ASYNC`, `VAD_TAIL_AB`,
+`FOLLOW_UP_HANDOFF`, `VOICE_PLAYED_REPORT`, `BARGE_SEED_HARD_STOP`) is in voice-feel-switch-on.md. Every zoe-data flag
+below defaults OFF and is read per call (a `zoe-data` restart is NOT needed to flip them, but the env lives in the unit's
+environment file, so in practice set + restart).
+
+| Flag | What it does |
+|---|---|
+| `ZOE_ACK_CACHED` (+ `ZOE_ACK_CACHE_DIR`, `ZOE_ACK_MIN_WAIT_S` 1.2) | Renders every spacer / tool-ack / chat-starter / repair line ONCE with the live Kokoro voice (`voice_ack_bank`: memory + `~/.zoe/voice-ack-cache`, keyed by voice + text; a voice change re-renders the bank in the background). On a brain turn, right after routing and BEFORE the context is built, `SpacerTurn.early_ack` decides: tool-class domains (with the existing `ZOE_FIRST_SOUND_TOOL_ACK`, same pools + corroboration) speak a cached line when the predicted wait passes 1.2 s. The line goes out as its own chunk (`provider=ack-cache`, `kind=tool_ack`); the reply's audio follows on the same stream. A bank miss never synthesizes inline: silent turn, render in the background. |
+| `ZOE_ACK_CHAT` (+ `ZOE_ACK_CHAT_MIN_WAIT_S` 2.0) | Owner-approved: chat turns too, when the predicted wait passes 2.0 s and the turn is not a disclosure (`voice_spacer.is_disclosure`: the restraint classes + the first-person-feeling shape). Pools: `spacer.families.chat_question` when the words ask something, else `chat` ("Mm.", "Oh, okay." - never "Good question." after a statement). Non-committal, so the reply cannot contradict it. |
+| `ZOE_SPEAKER_LATE_CLAIM` (+ `_WAIT_S` 2.0) | Accepts a claim that follows its turn (`POST /api/voice/turn_stream/speaker`, `voice_turn_mailbox`). The turn waits for it right after STT - before the window speaker gate and before voice_command's claim / scope / PIN / permission gates - while a wake turn's router runs in parallel (handed over, never twice). No claim within the wait = `speaker: {verified: false}`: an unverified voice (a window turn is dropped, a wake turn is a guest). Turn on BEFORE the panel's `SPEAKER_ID_ASYNC`. |
+| `ZOE_VOICE_SAVE_HEARD` (+ `_WAIT_S` 4.0) | The reply's history row (and the memory passes) keep only the chunks the panel reports as fully played (`POST /api/voice/turn_stream/played`). The save waits for the report at most the audio the panel has not played yet (+0.3 s) - a reply that plays to its end sends no report and is saved whole as it ends; a barged one waits up to 4 s. No report = today's behaviour. |
+| `ZOE_STT_EMPTY_REPAIR` (+ `_COOLDOWN_S` 30) | A wake turn whose recording closed on real speech (`empty_repair_ok` from the panel) but came back empty from STT hears a short pre-rendered "Sorry?" line (`spacer.repair`) instead of the chime; the panel then opens its follow-up window. One per 30 s per panel; no-speech wakes keep the chime. |
+| `ZOE_UNCLEAR_TURN_NOTE_FOLLOWUP` | The hearing note (`unclear_turn`) also on follow-up / conversation window turns (a follow-up variant of the block), except after a reply that asked a question. |
+
+**The wait predictor** (`voice_spacer.predict_wait_s`): base 1.8 s when the brain prefix is warm (a brain dispatch on the
+panel < 30 s ago, or a wake prewarm < 15 s ago), else 2.6 s; +1.0 s for a tool-class domain; +0.2 s for >= 40 characters;
++0.6 s first-sentence synthesis; a fast lane (identity / recall-floor) is 1.1 s. Measured against the 72 live brain turns
+with VOICE TIMING + ROUTER_SHADOW rows (`scripts/perf/ack_wait_predictor_eval.py`): at 1.2 s, 72 of 72 agree (every brain
+turn's content came later than 1.2 s); at 2.0 s, 63 of 72 agree (88 %): 63 slow and acknowledged, 0 slow and silent, 9
+acknowledged turns whose content arrived 1.5-2.0 s after the slot (an ack followed closely by the answer, not a wrong one). Brain TTFT p10 is
+1.3 s, so the predictor's real job is keeping acks off the fast lanes. Live accuracy: `ACK skip ... predicted_wait_ms=`
+and `FIRST_SOUND early_ack ... predicted_wait_ms= turn=` join the `VOICE TIMING turn=` row.
+
+**Expected effect** (deep dive simulation over the 123 turns): cached ack on brain turns, first sound p50 2.73 -> 1.54 s,
+p90 5.78 -> 2.99 s, share under 1.5 s 13 % -> 49 % (first SOUND; first content is still brain TTFT-bound). Speaker id off
+the critical path: p50 2.73 -> 2.55 s. Both: ~1.4 s p50.
+
+**B1.1 speculative turn (`ZOE_SPECULATIVE_TURN`)**, verified for the one-week trial: a cancelled speculative start now also
+leaves nothing on the panel SCREEN - the prefix transcript push is deferred like the history rows (`_spawn_bg` under the
+gate) and the per-sentence `voice:responding` text and the answer card wait for the verdict (`await_commit("ui:answer_card")`;
+dropped on cancel, `voice:done` still sent). Writes, history rows, memory passes, intent dispatches and audio were already
+held. Residual, unchanged and documented in docs/architecture/b1-speculative-turn-start.md: the brain's own session may keep
+the prefix user message when a speculative call is cancelled mid-generation (a sidecar-side fix).
+
+**STT snap trial counters**: `zoe_voice_stt_snap_count{reason,safety,mode}` and one `STT_SNAP_DECIDE reason= safety= mode=
+candidates=` line per decision (counts only), so the shadow week has its denominator (eligible turns by reason), not only
+the snapped rows.

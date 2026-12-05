@@ -3537,8 +3537,8 @@ async def _run_flue_brain_streaming_turn(
     # Hearing note (ZOE_UNCLEAR_TURN_NOTE, default ON; unclear_turn.py): the panel's voice lane passed ``hearing_note=True`` for the
     # first words after a wake that nothing claimed and that may be misheard. One delimited line after the user's words; ""
     # (every other turn) = unchanged bytes, and the module is not called at all: the lane never passes the argument with the flag off.
-    if kwargs.get("hearing_note") is True:
-        hearing_block = unclear_turn.block(True)
+    if kwargs.get("hearing_note") is True or kwargs.get("hearing_note") == "followup":
+        hearing_block = unclear_turn.block(kwargs.get("hearing_note"))
         if hearing_block:
             brain_message = f"{brain_message}\n{hearing_block}"
     # The household conventions line rides as an envelope the sidecar moves into the system prompt - never inside the user's
