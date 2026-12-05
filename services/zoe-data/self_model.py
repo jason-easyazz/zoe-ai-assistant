@@ -603,7 +603,10 @@ def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[
     gs = lx.get("groups") or {}
     sec: dict = {"header": b["header"], "surfaces": f"{b['surfaces']}: {_surfaces(lx)}."}
     ung = lx.get("ungrouped") or {}
-    abilities = [f"{gs[g]['label']} ({b['ask']}: \"{gs[g]['ask']}\")" for g in groups() if g in gs]
+    # the brain's block never lists an ability that is switched off here (it is in the "not switched on" list instead):
+    # "alarms" both offered and withheld would let the brain claim it (review on #2795)
+    off = {k for k, _st in facts().dark} if brain else set()
+    abilities = [f"{gs[g]['label']} ({b['ask']}: \"{gs[g]['ask']}\")" for g in groups() if g in gs and g not in off]
     # ungrouped tools that are ON in this process (web search is deliberately outside the groups): the block tells the brain
     # never to claim what is not listed, so an enabled one that is missing here would be denied (review on #2795)
     if brain:   # only the brain's block lists them: the self-model's own uses (and its block_chars log) stay as main's
@@ -629,7 +632,9 @@ def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[
             break
         sec.pop(key, None)
         text = "\n".join(sec.values())
-    return text[:limit]
+    # the brain's block drops whole sections only, never cuts one mid-sentence (a cut "not switched on" list would leave an
+    # ability offered without its qualification; review on #2795); the self-model's own uses keep main's hard cap
+    return text if brain else text[:limit]
 
 
 # ── answers ───────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -788,7 +793,7 @@ if __name__ == "__main__":  # python3 services/zoe-data/self_model.py --snapshot
 
 #: the brain block's size: the static sections only (no ``Live``: no clock, counts or probes), so it is byte-identical turn
 #: after turn and the brain's prompt cache keeps it; sections drop in ``drop_order`` (the hardware line, then memory) to fit
-BRAIN_BLOCK_CHARS = 1400
+BRAIN_BLOCK_CHARS = 2000
 
 
 def brain_block() -> dict:

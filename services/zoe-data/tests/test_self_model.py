@@ -635,3 +635,23 @@ def test_the_self_models_own_block_is_mains_the_brain_block_adds_the_extra_tools
         sm.reset()
     time_label = sm.lex("en")["ungrouped"]["get_time"]["label"]
     assert time_label not in plain and time_label in brain
+
+
+
+def test_the_brain_block_never_offers_a_switched_off_ability_and_is_never_cut_mid_sentence(monkeypatch):
+    """Review on #2795: with alarms off, the 1,400-character cap cut the block inside the "not switched on" list, so alarms were
+    offered without their qualification. The brain block leaves switched-off groups out of the abilities, keeps the whole
+    "not switched on" list, and drops whole sections only."""
+    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
+    monkeypatch.setenv("ZOE_ALARMS", "off")
+    sm.reset()
+    try:
+        text = sm.brain_block()["text"]
+    finally:
+        sm.reset()
+    lx = sm.lex("en")
+    abilities = next(l for l in text.split("\n") if l.startswith(lx["block"]["abilities"] + ":"))
+    dark = next(l for l in text.split("\n") if l.startswith(lx["block"]["dark"] + ":"))
+    assert lx["groups"]["alarms"]["label"] not in abilities
+    assert lx["dark"]["alarms"] in dark
+    assert all(l.rstrip().endswith((".", "?", ":")) or l == lx["block"]["header"] for l in text.split("\n")), text
