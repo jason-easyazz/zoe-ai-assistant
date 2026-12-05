@@ -142,6 +142,10 @@ const ok = (c, m) => { assert.ok(c, m); passed += 1; };
   // own yet; its entry comes with #2739's settings page, a prerequisite before ZOE_ROUTINES is switched on). The panel loads it
   // only with routines on, and only for an admin. Control run: the desktop's script tag or carers probe back fails this.
   ok(!/household-permissions|ZoePermissions|\/api\/routines/.test(desk), 'the desktop page loads and asks nothing of it');
+  // Settings drawn before the module arrived is drawn again once it has (landing review of #2785). Control run: with the
+  // module's onload dropped from home.html this fails.
+  ok(/if\(u\.indexOf\('household-permissions\.js'\)>=0\)sc\.onload=function\(\)\{if\(_cur==='settings'\)wireSettings\(\);\};/.test(homeHtml),
+    'the panel re-draws an open Settings once the module has loaded');
   ok(/'\/js\/household-permissions\.js\?v=\d+'\]\.forEach/.test(homeHtml) && !/<script src="\/js\/household-permissions/.test(homeHtml),
     'the panel loads it only with routines on');
   ok(/if\(sessionAdmin\(\)&&typeof ZoePermissions!=='undefined'\)secs\.push\(\{t:'Permissions'/.test(homeHtml)

@@ -1887,6 +1887,8 @@
       // The tile appears only once the screen's module has loaded: a tap can never open a screen with nothing to mount it
       // (review thread: a tap while loading opened a blank screen).
       if(u.indexOf('touch-routines-space.js')>=0)sc.onload=routinesTile;
+      // Settings drawn before the Permissions module arrived is drawn again once it has (it shows only with the module loaded).
+      if(u.indexOf('household-permissions.js')>=0)sc.onload=function(){if(_cur==='settings')wireSettings();};
       document.body.appendChild(sc);});
   }
   function routinesTile(){
