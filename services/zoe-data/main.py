@@ -1193,6 +1193,7 @@ async def lifespan(app: FastAPI):
     try:  # A6: FastAPI builds included routers' route tables (pydantic) on the first request; build them now, off the loop
         import startup_warmups
         asyncio.create_task(asyncio.to_thread(startup_warmups.prebuild_route_tables, app), name="route_table_prebuild")
+        asyncio.create_task(asyncio.to_thread(startup_warmups.warm_safety_patterns), name="safety_pattern_warm")   # first-sound 12-05
     except Exception:  # noqa: BLE001 - never raises into lifespan
         pass
     _schedule_unclear_turn_warm()

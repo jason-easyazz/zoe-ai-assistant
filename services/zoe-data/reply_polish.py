@@ -236,6 +236,30 @@ class PolishStream:
         self._out: list = []           # everything released (the caller reads the tail for the next turn's cap)
         self.scrubbed = 0
         self.dropped = 0
+        self.dropped_at_end = False
+        # ZOE_FIRST_CLAUSE_RELEASE: the reply's first clause, already released ahead of the rest of its sentence. The sentence is
+        # still judged whole when it ends (``_sentence``); only what follows the clause is released then.
+        self._head = ""
+        self.first_clause = _first_clause_enabled()
+
+    def _clause_head(self) -> str:
+        """The first clause of the reply, when it may go out before its sentence ends: the flag is on, nothing has been released or
+        held yet, and the clause cannot be touched by any whole-sentence rule (no plumbing word, so ``scrub`` changes nothing in it
+        or across its end; not a stock line's start). '' otherwise."""
+        if not self.first_clause or self._out or self._held or self._head or self._stock_held:
+            return ""
+        try:
+            import first_clause
+
+            end = first_clause.clause_end(self._buf)
+            if end <= 0:
+                return ""
+            clause = self._buf[:end]
+            if _PLUMBING_HINT_RX.search(clause) or scrub(clause.strip()) != clause.strip() or _STOCK_RX.match(clause):
+                return ""
+            return clause
+        except Exception:  # noqa: BLE001 - no early clause: the sentence goes out whole, as before
+            return ""
 
     def _release(self, text: str) -> str:
         if not self._out:
@@ -245,6 +269,9 @@ class PolishStream:
         return text
 
     def _sentence(self, sent: str) -> str:
+        head, self._head = self._head, ""
+        if head:
+            return self._after_head(head, sent)
         if self._held and not sent.strip():
             return ""               # trailing whitespace is not "text follows": a held closing question stays held (and is dropped)
         text = sent
@@ -277,13 +304,47 @@ class PolishStream:
             self._substance = True
         return out + self._release(text)
 
+    def _after_head(self, head: str, sent: str) -> str:
+        """The rest of the first sentence, whose first clause ``head`` already went out: judged as the WHOLE sentence (scrub, the
+        closer cap, the stock line) and released minus the head. The head holds no plumbing word and is not a stock line's start,
+        so the whole-sentence result always starts with it; if it somehow does not, the rest goes out as it came."""
+        whole = head + sent
+        before = len(self._out)
+        self._out.append(head)          # the head is already out: ``_sentence`` must not lstrip / treat this as the first release
+        try:
+            got = self._sentence(whole)
+        finally:
+            del self._out[before]
+        if got.startswith(head):
+            rest = got[len(head):]
+        else:
+            logger.warning("REPLY_POLISH first clause: whole-sentence result did not keep the clause; rest passed as it came")
+            rest = sent
+        if got and len(self._out) > before and self._out[-1] == got:
+            if rest:
+                self._out[-1] = rest        # ``released()`` = the head (already recorded) + the rest
+            else:
+                self._out.pop()
+        return rest
+
     def feed(self, delta: str) -> str:
         self._buf += delta or ""
         out = ""
         while True:
             end = _next_end(self._buf)
             if end < 0:
+                head = self._clause_head()
+                if head:
+                    self._buf = self._buf[len(head):]
+                    self._head = head
+                    out += self._release(head)
                 return out
+            # The splitter only finds an end once the whitespace after it has arrived (its lookahead), so that whitespace is
+            # already here: release it WITH the sentence. Left in the buffer it rode out with the NEXT sentence, and the claim
+            # guard downstream holds any text that ends in punctuation until its whitespace arrives - so sentence 1 waited for
+            # sentence 2 to finish (~0.5 s on most voice turns, deepdive 2026-12-05). Same bytes overall; only the cut moves.
+            ws = len(self._buf) - end - len(self._buf[end:].lstrip())
+            end += ws
             sent, self._buf = self._buf[:end], self._buf[end:]
             try:
                 out += self._sentence(sent)
@@ -294,15 +355,19 @@ class PolishStream:
 
     def finish(self) -> str:
         out = ""
+        if self._head and not self._buf:
+            out += self._sentence("")      # the reply ended right after its released first clause
         if self._buf:
             sent, self._buf = self._buf, ""
             out += self._sentence(sent)
         if self._held:
             self.dropped += 1
             self._held = ""
+            self.dropped_at_end = True
         if self._stock_held:
             self.dropped += 1
             self._stock_held = False
+            self.dropped_at_end = True
             if not self._out and not out:
                 out += self._release(STOCK_REPLACEMENT)     # the stock line was ALL there was: say one true thing instead
         return out
@@ -311,10 +376,27 @@ class PolishStream:
         return "".join(self._out)
 
 
+def _first_clause_enabled() -> bool:
+    try:
+        import first_clause
+
+        return first_clause.enabled()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+#: a word that could start or end a plumbing phrase ("the home ability", "use the timer tool", ``show_calendar``): a clause
+#: holding one never leaves ahead of its sentence (the scrub may reach across the clause's end)
+_PLUMBING_HINT_RX = re.compile(r"\b(?:abilit(?:y|ies)|tools?|functions?|groups?)\b|_", re.IGNORECASE)
+
+
 def polish(text: str, message: str = "", previous_ended_on_question: bool = False, *, strict_cap: bool = False, stock: bool = False) -> str:
     """The whole reply, polished. Pure; the batch form of :class:`PolishStream`."""
     p = PolishStream(closer_lexicon_for(message), previous_ended_on_question, strict_cap=strict_cap, stock=stock)
-    return p.feed(text) + p.finish()
+    out = p.feed(text) + p.finish()
+    # A sentence's trailing whitespace is released WITH it (streaming); when the reply's last sentence is then dropped, the
+    # whole-text form drops that whitespace too, as it always did. (A live stream keeps it: harmless at the end of speech.)
+    return out.rstrip() if getattr(p, "dropped_at_end", False) else out
 
 
 async def filter_stream(deltas: AsyncIterator[str], message: str, user_id: str = "", session_id: str = "") -> AsyncIterator[str]:
