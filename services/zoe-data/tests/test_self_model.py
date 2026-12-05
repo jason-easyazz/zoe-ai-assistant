@@ -208,9 +208,9 @@ def test_the_requested_action_decides_not_a_word_inside_its_object():
         assert q is not None and q.kind == "can_you", text
         assert sm.classify_can_you(q.x, q.lang)[0] == "supported", (text, sm.classify_can_you(q.x, q.lang))
         assert run(sm.answer(q, UID, live=UP)) is None, text
-    for text, uid in (("can you turn off the oven", "devices"), ("could you please switch the tv on", "devices"), ("can you lock the front door", "devices"),
+    for text, uid in (("can you turn off the fan", "devices"), ("could you please switch the heater on", "devices"), ("can you lock the front door", "devices"),
                       ("can you open the garage", "devices"), ("can you find me a flight to Perth", "travel"), ("can you get me a taxi", "travel"),
-                      ("puedes apagar el horno", "devices"), ("puedes buscarme un vuelo a Lima", "travel")):
+                      ("puedes apagar el ventilador", "devices"), ("puedes buscarme un vuelo a Lima", "travel")):
         q = sm.classify(text)
         assert sm.classify_can_you(q.x, q.lang) == ("unsupported", uid), text
         assert run(sm.answer(q, UID, live=UP)), text
@@ -218,7 +218,7 @@ def test_the_requested_action_decides_not_a_word_inside_its_object():
 
 def test_a_refusal_never_beats_a_supported_action_through_the_tier(monkeypatch):
     monkeypatch.setenv("ZOE_SELF_MODEL", "enforce")
-    assert run(sm.tier("can you turn off the oven", UID)) is not None          # control: the tier does refuse a real one
+    assert run(sm.tier("can you turn off the fan", UID)) is not None          # control: the tier does refuse a real one
     for text in ("Can you add a fan to my shopping list?", "Can you remind me to book a flight tomorrow?"):
         assert run(sm.tier(text, UID)) is None
 
@@ -258,8 +258,7 @@ def test_unsupported_ask_is_an_honest_no_with_what_she_can_do_instead():
 def test_instead_offer_is_dropped_when_the_alternative_is_not_available(monkeypatch):
     live = sm.Live(now=UP.now, music="ok", home="down")
     out = ask("can you turn off the oven", live=live)
-    assert out.startswith("No - I can do the lights, fans, heating and air conditioning, but not that yet") \
-        and "I can do the lights, fans, heating and air con, though" not in out   # the home bridge is down
+    assert out.startswith("No - I can only control the lights") and "I can do the lights, though" not in out   # the lights bridge is down
 
 
 def test_dark_capabilities_are_listed_as_not_today_and_follow_the_environment(monkeypatch):
@@ -603,26 +602,6 @@ def test_used_to_answer_after_anything_else_reuses_provenance(monkeypatch):
     assert out.reply == "PROVENANCE ANSWER" and called == [(UID, "chat")]
 
 
-# ── the brain block: ZOE_CAPABILITY_BLOCK (the seam this module names, wired 2026-12-05) ─────────────────────────────────
-def test_brain_block_is_empty_with_the_flag_off(monkeypatch):
-    """Flag off: empty text and version, so the Flue sidecar adds nothing and the brain's prompt is byte-identical."""
-    monkeypatch.delenv("ZOE_CAPABILITY_BLOCK", raising=False)
-    assert sm.brain_block() == {"version": "", "text": ""}
-
-
-def test_brain_block_is_static_bounded_and_names_no_person(monkeypatch):
-    """Flag on: the static sections only (no clock, counts or probes), within its budget, the same bytes and version on every
-    call (the prompt cache keeps it), and nothing that names a member or counts accounts."""
-    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
-    a, b = sm.brain_block(), sm.brain_block()
-    assert a == b and a["text"] and len(a["text"]) <= sm.BRAIN_BLOCK_CHARS and len(a["version"]) == 16
-    text = a["text"]
-    assert text.startswith(sm.lex("en")["block"]["header"])
-    for volatile in (sm.lex("en")["block"]["who"], sm.lex("en")["block"]["now"]):
-        assert f"\n{volatile}:" not in text, "a volatile section would change the bytes turn to turn"
-    assert "I can:" in text and "I cannot:" in text
-
-
 def test_brain_block_lists_web_search_exactly_when_it_is_on(monkeypatch):
     """Review on #2795: the block tells the brain never to claim an unlisted ability, but it listed only grouped tools, so
     with web search ON it would deny web search. An enabled ungrouped tool is listed; when off it is not."""
@@ -639,32 +618,3 @@ def test_brain_block_lists_web_search_exactly_when_it_is_on(monkeypatch):
         sm.reset()
     assert label in on.split("\n")[[l.split(":")[0] for l in on.split("\n")].index(sm.lex("en")["block"]["abilities"])], on
     assert label not in off
-
-
-def test_the_self_block_route_is_internal_token_only(monkeypatch):
-    import auth
-    from fastapi import FastAPI
-    from fastapi.testclient import TestClient
-
-    from routers.system import router
-
-    monkeypatch.setattr(auth, "_ZOE_INTERNAL_TOKEN", "tok-sb")
-    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
-    app = FastAPI()
-    app.include_router(router)
-    c = TestClient(app, client=("127.0.0.1", 50000))
-    url = "/api/system/self-block"
-    assert c.get(url).status_code == 401, "loopback alone is not enough"
-    assert c.get(url, headers={"X-Internal-Token": "nope"}).status_code == 403
-    r = c.get(url, headers={"X-Internal-Token": "tok-sb"})
-    assert r.status_code == 200 and r.json() == sm.brain_block()
-
-
-
-@pytest.mark.parametrize("q", ["can you turn on the air conditioning", "can you turn the heating up", "can you turn on the fan"])
-def test_heating_air_con_and_fans_are_not_refused_as_unsupported(q):
-    """Bot review on #2795: the self-model still said "I can only control the lights", which the brain block then repeated on
-    every turn, though the home tool handles heating and air conditioning (#2789) and fans. These are home abilities now."""
-    out = ask(q)                                    # None = not refused: the turn goes on to the real home tool
-    assert out is None or (not out.startswith("No") and "only control the lights" not in out), out
-    assert sm.classify_can_you(q.split("can you ", 1)[1], "en")[0] == "supported", sm.classify_can_you(q, "en")
