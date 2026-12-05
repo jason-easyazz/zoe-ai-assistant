@@ -618,3 +618,5 @@ def test_brain_block_lists_web_search_exactly_when_it_is_on(monkeypatch):
         sm.reset()
     assert label in on.split("\n")[[l.split(":")[0] for l in on.split("\n")].index(sm.lex("en")["block"]["abilities"])], on
     assert label not in off
+    time_label = sm.lex("en")["ungrouped"]["get_time"]["label"]
+    assert time_label in on and time_label in off       # bot review on #2795: a core tool (get_time) is listed too

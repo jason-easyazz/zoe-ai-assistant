@@ -381,8 +381,12 @@ def tool_count() -> int:
 
 
 def _enabled_ungrouped() -> list:
-    """Registered tools outside every group that are ON in this process (web search only when its flag is on)."""
-    return [t for t in (facts().registry.get("ungrouped") or []) if t != "web_search" or facts().web_on]
+    """Registered tools outside every group (ungrouped + core) that are ON in this process (web search only when its flag is on)."""
+    reg = facts().registry
+    # ungrouped tools plus the user-facing CORE tools (get_time is core, so neither a group nor ungrouped: bot review on #2795);
+    # build_block keeps only those the language file labels
+    names = list(dict.fromkeys([*(reg.get("ungrouped") or []), *(reg.get("core") or [])]))
+    return [t for t in names if t != reg.get("activator", "") and (t != "web_search" or facts().web_on)]
 
 
 def canonical_asks(lang: str = "en") -> dict:
