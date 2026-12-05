@@ -1076,12 +1076,20 @@ ROUTER_TRAIN_MIN_S = 49 * 60.0
 
 #: The window deliberately does NOT read ZOE_ROUTER_SELFTRAIN (a new flag read here would breach docs/knowledge/flag-ratchet.json, and the script is the one authority on its own flag):
 #: with the flag off ``router_selftrain.py --night-train`` prints one ``NIGHT_JOB router_train SKIPPED`` line, exits 0, and the stage costs the window one 12B unload it was about to do anyway.
-def build_post_jobs(cfg: NightCfg) -> "list[JobSpec]":
+#: the report line for a router stage while ZOE_ROUTER_SELFTRAIN is off (the window asked the script ``--armed`` once, before anything router-related was touched)
+ROUTER_OFF_WHY = "ZOE_ROUTER_SELFTRAIN is off (asked of the script before anything was touched)"
+
+
+def build_post_jobs(cfg: NightCfg, router_armed: "Optional[bool]" = None) -> "list[JobSpec]":
     """The jobs that run INSIDE the sleep after the 12B jobs (``cfg.post_jobs``). ``router_train``: ``router_selftrain.py --night-train`` - GPU training of the router on the
     mined candidate, export, and offline scoring of candidate and incumbent on one scratch rig; it leaves ``pending.json`` and promotes NOTHING (the ratchet needs the brain and the live
     sidecar, so it runs after the restore: ``build_after_jobs``). Best effort, budgeted (``--budget-s``: it plans inside its own kill time), skipped under ``ROUTER_TRAIN_MIN_S``.
-    A no-op while ZOE_ROUTER_SELFTRAIN is off - the script checks, the window does not read the flag."""
+    A no-op while ZOE_ROUTER_SELFTRAIN is off - the script checks, the window does not read the flag. ``router_armed=False`` (the run already asked ``--armed``: off) builds the stage as
+    skipped WITHOUT touching the script's path; ``None`` (the dry-run plan) looks the script up as before."""
     t = cfg.job_timeout_s
+    if router_armed is False:
+        return [JobSpec("router_train", [], t.get("router_train", 3300.0), best_effort=True, keep_s=cfg.post_margin_min * 60.0, skip_reason=ROUTER_OFF_WHY)
+                for j in cfg.post_jobs if j == "router_train"]
     specs = {"router_train": JobSpec("router_train", [cfg.py, str(cfg.selftrain_script), "--night-train"] if cfg.selftrain_script.exists() else [], t.get("router_train", 3300.0),
                                      best_effort=True, keep_s=cfg.post_margin_min * 60.0, budget_flag="--budget-s", min_s=ROUTER_TRAIN_MIN_S,
                                      skip_reason="" if cfg.selftrain_script.exists() else f"{cfg.selftrain_script.name} not found")}
@@ -1143,14 +1151,16 @@ def flow_stage(name: str) -> FlowStage:
     return next(s for s in FLOW_STAGES if s.name == name)
 
 
-def build_after_jobs(cfg: NightCfg) -> "list[JobSpec]":
+def build_after_jobs(cfg: NightCfg, router_armed: "Optional[bool]" = None) -> "list[JobSpec]":
     """The POST stages the unit asked for (``cfg.after_stages``), in flow order, as jobs. Each runs AFTER the restore with the brain and zoe-data back: ``router_finish`` is the ratchet half of
     the router stage (live incumbent re-measure, replay gate, the UNCHANGED ratchet, deploy; only with a candidate pending); the others start their existing systemd service and wait for it."""
     t = cfg.job_timeout_s
     jobs: "list[JobSpec]" = []
     for st in (s for s in FLOW_STAGES if s.phase == "post" and s.name in cfg.after_stages):
         common = dict(best_effort=True, priority=st.priority, plan_s=st.budget_s)
-        if st.name == "router_finish":
+        if st.name == "router_finish" and router_armed is False:     # self-training off: the stage is a skipped line; the script's path is not even looked up
+            jobs.append(JobSpec("router_finish", [], t.get(st.name, st.cap_s), skip_reason=ROUTER_OFF_WHY, **common))
+        elif st.name == "router_finish":
             ok = cfg.selftrain_script.exists()
             jobs.append(JobSpec("router_finish", [cfg.py, str(cfg.selftrain_script), "--finish-pending"] if ok else [], t.get(st.name, st.cap_s), min_s=10 * 60.0,
                                 grace_s=ROUTER_FINISH_GRACE_S, skip_reason="" if ok else f"{cfg.selftrain_script.name} not found", **common))
@@ -1369,6 +1379,7 @@ class NightWindow(bk.Window):
         self.cap_min = cfg.cap_min
         self.end_by_epoch: "Optional[float]" = None     # the absolute --end-by deadline, set once per preflight (``end_by_deadline``)
         self.floor_armed = False
+        self.router_armed_answer: "Optional[bool]" = None   # ``router_armed()``'s ONE answer for this run (asked lazily, at most once, before anything router-related)
         self.stack_stopped = False                     # the sleep/stop phase STARTED at least once (kept after the restore clears ``stopped``): a refusal after it is not a no-op night
         self.stopped: "list[str]" = []                 # units this window stopped and has not brought back yet (stop order)
         self.stop_set: "tuple[str, ...]" = ()
@@ -2346,18 +2357,20 @@ class NightWindow(bk.Window):
         whatever happens here. Nothing in here may raise past this method: a stage failure is recorded and the restore proceeds. Skipped (a line in the report, the 12B is not even
         unloaded) when less than the job's minimum is left before the restore reserve; a flag that is off is the script's own no-op (see ``build_post_jobs``)."""
         cfg = self.cfg
-        specs = build_post_jobs(cfg)
+        # The ONE armed question comes FIRST, before the router stage's script path is even looked up; its answer is reused for the rest of the run.
+        armed = self.router_armed() if "router_train" in cfg.post_jobs else None
+        specs = build_post_jobs(cfg, armed)
         if not specs:
             return
         try:
             for job in specs:
+                if job.name == "router_train" and armed is False:
+                    # self-training off: NOTHING is done for it (no 12B unload, no sudo, no compaction, no metrics, no stage run, no file looked at)
+                    self._post_record(job, "skipped", ROUTER_OFF_WHY)
+                    continue
                 left = self.time_left_s() - job.keep_s
                 if job.min_s and left < job.min_s:
                     self.exec_job(job, "post", 0, "", 1)            # records the clear 'skipped - only N min left' line without touching the 12B
-                    continue
-                if job.name == "router_train" and job.argv and not self.router_armed():
-                    # self-training off: NOTHING is done for it (no 12B unload, no sudo, no compaction, no metrics, no stage run)
-                    self._post_record(job, "skipped", "ZOE_ROUTER_SELFTRAIN is off (asked of the script before anything was touched)")
                     continue
                 self.event(f"post-jobs: the 12B jobs are done; unloading the 12B and compacting for {job.name} ({left / 60:.0f} min left before the restore reserve)")
                 self.unload_llm()
@@ -2371,13 +2384,17 @@ class NightWindow(bk.Window):
 
     def router_armed(self) -> bool:
         """Is the router stage armed tonight? Asked of the self-train script itself (``--armed``: 0 on, 10 off) so the window reads no
-        flag of its own. Anything else (it cannot be asked, it times out) counts as NOT armed: the stage is skipped, nothing touched."""
+        flag of its own. Anything else (it cannot be asked, it times out) counts as NOT armed: the stage is skipped, nothing touched. Asked AT MOST ONCE per run: the post-job (inside
+        the sleep) and the after-restore stage reuse the same answer, so a flag that is off costs the whole night exactly one read."""
+        if self.router_armed_answer is not None:
+            return self.router_armed_answer
         try:
             r = self.host.run([self.cfg.py, str(self.cfg.selftrain_script), "--armed"], timeout=60.0, mutating=False)
-            return r.rc == 0
+            self.router_armed_answer = r.rc == 0
         except Exception as exc:  # noqa: BLE001 - an unanswerable question is a skipped stage
-            self.event(f"post-jobs: could not ask whether the router stage is armed ({type(exc).__name__}); skipped")
-            return False
+            self.event(f"could not ask whether the router stage is armed ({type(exc).__name__}); skipped")
+            self.router_armed_answer = False
+        return self.router_armed_answer
 
     def _post_record(self, job: "JobSpec", status: str, why: str) -> None:
         self.jobs.append({"name": job.name, "backend": "post", "status": status, "rc": None, "wall_s": None, "tokens_prompt": None,
@@ -2396,17 +2413,20 @@ class NightWindow(bk.Window):
         (not run blind) if the brain is not healthy. Every stage is isolated: whatever one does (fail, time out, raise) the next still runs - and none of this can touch the restore, which
         has already happened. A stage that runs a systemd unit stops it again when it hits its timeout (``start --wait`` only ends the client)."""
         cfg = self.cfg
-        jobs = [j for j in build_after_jobs(cfg) if only is None or j.name in only]
+        # armed FIRST (the run's one answer, reused), before the stage's script path or pending.json is looked at; a call that does not include router_finish never asks
+        wanted = [n for n in cfg.after_stages if only is None or n in only]
+        armed = self.router_armed() if "router_finish" in wanted else False
+        jobs = [j for j in build_after_jobs(cfg, armed) if j.name in wanted]
         if not jobs:
             return
         brain_ok = self.poll_health(HEALTH[BRAIN].url, HEALTH[BRAIN].ok, 5.0, guard=False)
         runnable: "list[JobSpec]" = []
         for job in jobs:
-            if job.name == "router_finish" and not cfg.selftrain_pending.exists():
+            if job.name == "router_finish" and not armed:
+                # self-training OFF: nothing is planned, read or launched for it - not even pending.json is looked at (a candidate from an earlier armed night stays as it is)
+                self._after_record(job, "skipped", ROUTER_OFF_WHY + "; any pending candidate is kept")
+            elif job.name == "router_finish" and not cfg.selftrain_pending.exists():
                 self._after_record(job, "idle", "no candidate is pending (a candidate exists only if the router stage ran tonight or on an earlier night)")
-            elif job.name == "router_finish" and not self.router_armed():
-                # a candidate left from an earlier armed night, self-training now OFF: nothing is planned, read or launched for it
-                self._after_record(job, "skipped", "ZOE_ROUTER_SELFTRAIN is off (asked of the script before planning); the pending candidate is kept")
             elif not brain_ok and "brain" in flow_stage(job.name).needs:
                 self._after_record(job, "skipped", "the brain is not answering after the restore")
             else:

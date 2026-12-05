@@ -1036,10 +1036,33 @@ def test_recover_if_marked_touches_nothing_without_a_marker(tmp_path, monkeypatc
     monkeypatch.setattr(rs, "GPU_MARKER", tmp_path / "gpu_window_open.json")
     reached: list = []
     monkeypatch.setattr(rs, "recover", lambda: reached.append(1) or 0)
+    monkeypatch.setattr(rs, "scheduled_flag_on", lambda env=None: True)
     monkeypatch.setattr(sys, "argv", ["router_selftrain.py", "--recover-if-marked"])
     assert rs.main() == 0 and reached == []
     (tmp_path / "gpu_window_open.json").write_text("{}")
     assert rs.main() == 0 and reached == [1]
+
+
+def test_recover_if_marked_with_self_training_off_looks_at_no_marker(tmp_path, monkeypatch):
+    """Owner rule (a feature that is off costs one flag read): with ZOE_ROUTER_SELFTRAIN off the unit's ExecStopPost net reads the flag
+    and exits 0 BEFORE any marker is stat'ed, even with a marker on disk. Control run: the flag check moved after the marker test ->
+    the marker paths are looked at (and the recovery runs)."""
+    gpu = tmp_path / "gpu_window_open.json"
+    gpu.write_text("{}")
+    looked: list = []
+
+    class Spy(type(gpu)):
+        def exists(self, *a, **k):
+            looked.append(str(self))
+            return super().exists(*a, **k)
+    monkeypatch.setattr(rs, "DEPLOY_MARKER", Spy(tmp_path / "deploy_in_progress.json"))
+    monkeypatch.setattr(rs, "GPU_MARKER", Spy(gpu))
+    reads: list = []
+    monkeypatch.setattr(rs, "scheduled_flag_on", lambda env=None: reads.append(1) or False)
+    monkeypatch.setattr(rs, "recover", lambda: pytest.fail("no recovery with self-training off"))
+    monkeypatch.setattr(sys, "argv", ["router_selftrain.py", "--recover-if-marked"])
+    assert rs.main() == 0
+    assert reads == [1] and looked == []
 
 
 def test_armed_answers_from_the_scripts_own_flag(monkeypatch):

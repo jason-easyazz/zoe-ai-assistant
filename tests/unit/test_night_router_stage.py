@@ -273,14 +273,42 @@ def test_a_brain_that_never_gets_healthy_takes_the_loud_failure_path_with_speech
 def test_with_self_training_off_nothing_is_done_for_the_stage(tmp_path):
     """Review 5 December: with ZOE_ROUTER_SELFTRAIN off the window still unloaded the 12B, checked sudo, compacted and started the
     script, which only then read its flag. The window now asks the script (``--armed``) before ANY of that: off (or unanswerable)
-    = a skipped line and nothing touched. Control run: the ``router_armed`` check removed -> the 12B is unloaded for the stage."""
-    w, host, _, _ = run_night(tmp_path, fail_run=("--armed",))
+    = a skipped line and nothing touched. Control run: the ``router_armed`` check removed -> the 12B is unloaded for the stage.
+
+    Review 6 December (owner rule: a feature that is off costs ONE flag read): across the WHOLE flow - the post-job inside the sleep AND the
+    after-restore router_finish, with a candidate pending - the script is asked ``--armed`` exactly once, and neither the script's path nor
+    pending.json is ever looked at (exists / stat / open / read). Control run: the old order put back in run_after_jobs (pending.json checked,
+    then a second ``--armed``) -> pending.json is stat'ed and --armed is asked twice."""
+    looked: list = []
+
+    def spying(p: Path) -> Path:
+        class Spy(type(p)):
+            def exists(self, *a, **k):
+                looked.append(("exists", self.name)); return super().exists(*a, **k)
+
+            def stat(self, *a, **k):
+                looked.append(("stat", self.name)); return super().stat(*a, **k)
+
+            def open(self, *a, **k):
+                looked.append(("open", self.name)); return super().open(*a, **k)
+
+            def read_text(self, *a, **k):
+                looked.append(("read_text", self.name)); return super().read_text(*a, **k)
+        return Spy(p)
+
+    w, host, _, _ = run_night(tmp_path, pending=True, fail_run=("--armed",))
+    w.cfg.selftrain_script, w.cfg.selftrain_pending = spying(w.cfg.selftrain_script), spying(w.cfg.selftrain_pending)
     assert w.run() == nw.EXIT_OK, w.outcome
     assert stage_runs(host) == []
     rec = next(j for j in w.jobs if j["name"] == "router_train")
     assert rec["status"] == "skipped" and "ZOE_ROUTER_SELFTRAIN is off" in rec["notes"][0]
+    fin = next(j for j in w.jobs if j["name"] == "router_finish")
+    assert fin["status"] == "skipped" and "ZOE_ROUTER_SELFTRAIN is off" in fin["notes"][0]
     assert not any("unloading the 12B and compacting for router_train" in e["msg"] for e in w.rec["events"])
-    assert any("--armed" in " ".join(c[0]) and c[1] is False for c in host.cmds)      # asked, as a read
+    router_cmds = [c for c in host.cmds if STAGE in " ".join(c[0])]
+    assert len(router_cmds) == 1 and "--armed" in router_cmds[0][0] and router_cmds[0][1] is False, router_cmds   # ONE read, and nothing else of the router's is run
+    assert looked == [], looked                                                        # the script's path and pending.json were never looked at
+    assert (tmp_path / "pending.json").exists()                                        # the candidate is kept as it was
 
 
 def test_a_pending_candidate_with_self_training_off_is_never_finished(tmp_path):
