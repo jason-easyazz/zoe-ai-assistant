@@ -105,6 +105,7 @@ os.environ["ZOE_OS_SHADOW_VERBS"] = "list_add"
 # ``~/.zoe/data``, the memory-loop log and palace-compaction backups. A path found leaking goes in ``_STATE_PINS`` + the test's ``_STATE_VARS``.
 _STATE_PINS = (
     ("ZOE_WARM_SPEAKER_STATE", "warm-speaker.json"),
+    ("ZOE_WARM_MEMO_STATE", "warm-memo.json"),
     ("ZOE_OMI_AUDIT_PATH", "omi-audit.jsonl"),
     ("ZOE_OMI_AUDIO_DIR", "omi-recordings"),
     ("ZOE_CHANGE_NOTICES_STATE_DIR", "change-notices"),
@@ -129,6 +130,12 @@ os.environ["ZOE_TEST_SESSION_WARM_SPEAKER_STATE"] = os.environ["ZOE_WARM_SPEAKER
 
 
 import pytest  # noqa: E402
+
+# No test may reach the LIVE brain's llama-server (:11434): the nightly runner and agent worktrees share this box with it, and a
+# test's prompt swaps the household's voice prefix out of the one slot (2026-12-05 deep dive). Real transports only; fakes untouched.
+import live_brain_guard  # noqa: E402
+
+live_brain_guard.install(os.path.join(ZOE_TEST_STORE_DIR, "live-brain-offenders.txt"))
 
 # Collection-time pin precedes every service import; the fixture then isolates
 # each test, including tests that inherit extra reach enabled from the shell.
@@ -506,3 +513,17 @@ def reminder_scan_unlocked_shim(monkeypatch):
     unlocked, LOUDLY (a CRITICAL log). The service never sets this; the suites that prove the lock turn it back off."""
     import proactive.triggers.reminder_scan as _scan
     monkeypatch.setattr(_scan, "UNLOCKED_SHIM_FOR_TESTS", True)
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):  # noqa: ARG001
+    """Name every test the live-brain guard refused (tests/live_brain_guard.py), so the offender is visible in a CI log."""
+    path = os.path.join(ZOE_TEST_STORE_DIR, "live-brain-offenders.txt")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            rows = sorted(set(fh.read().splitlines()))
+    except OSError:
+        return
+    if rows:
+        terminalreporter.section("live brain guard: requests refused")
+        for row in rows:
+            terminalreporter.write_line(row)

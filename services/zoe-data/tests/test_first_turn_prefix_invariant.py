@@ -280,3 +280,123 @@ def test_negative_control_hyphenated_turn_only_line_goes_red(prod, monkeypatch):
     assert any(n == "user-model" for n, _ in _leading(turn))
     with pytest.raises(AssertionError):
         assert_prefix_identical(_warm("zed_uid"), turn)
+
+
+# ── The member roster on the EXPIRED-memo path (ZOE_PREFIX_PREWARM_MEMBERS, 2026-12-05) ─────────────────────────────────────────
+# The likely-speaker memo (warm_speaker) caps at 12 h; past it the wake warm renders a guest. The prefix keeper's roster then warms
+# each enrolled adult on its own. This drives the keeper's REAL roster pass through the REAL warm (only the sidecar HTTP turn is faked)
+# and requires every warm it sends to equal that member's real first turn, byte for byte, with no likely speaker known at all.
+
+ROSTER_CASES = [
+    ("fresh_process_english", None, ENGLISH),
+    ("after_a_spanish_turn", SPANISH, SPANISH),
+]
+
+
+def _roster_pass(monkeypatch, members):
+    import brain_prefix_keeper as k
+
+    sent: "list[str]" = []
+
+    async def fake_turn(session_id, state, message=""):
+        sent.append(message)
+        state["settled"] = True
+        return "warmed", 40, 4500
+
+    async def _members():
+        return list(members)
+
+    async def _spill():
+        sent.append("<spill>")
+        return True
+
+    monkeypatch.setattr(zfc, "_kv_warm_turn", fake_turn)
+    monkeypatch.setattr(k, "roster_members", _members)
+    monkeypatch.setattr(k, "_spill", _spill)
+    monkeypatch.setenv(k.ROSTER_ENV, "1")
+    import brain_slot_guard
+
+    brain_slot_guard.reset()   # the seeding turn left the conversation 'hot'; on the panel the keeper runs once it is quiet
+    k.reset()
+    label = asyncio.run(k._roster_tick({"tokens": 0, "processing": False, "id_task": None}, "", zfc))
+    k.reset()
+    assert label.startswith("roster:")
+    return sent
+
+
+@pytest.mark.parametrize("name,previous,words", ROSTER_CASES, ids=[c[0] for c in ROSTER_CASES])
+def test_roster_warm_on_the_expired_memo_path_equals_the_members_first_turn(prod, monkeypatch, name, previous, words):
+    import time
+
+    import warm_speaker
+
+    warm_speaker.note("panel-t", "zed_uid", now=time.time() - 13 * 3600, sync=True)
+    assert warm_speaker.get("panel-t") == "" and warm_speaker.latest() == "", "fixture: the likely-speaker memo has expired"
+    if previous is not None:
+        prod(previous, "zed_uid")                          # the member's last real turn, as on the panel
+    sent = _roster_pass(monkeypatch, ["zed_uid"])
+    member_warms = [m for m in sent if m != "<spill>" and "zed_uid" in m]
+    assert member_warms, "the roster must warm the member although no speaker was noted in 12 h"
+    last = max(i for i, m in enumerate(sent) if m == member_warms[-1])
+    assert sent[last + 1] == "<spill>", "a member warm must be followed by the spill (llama-server saves it)"
+    turn = prod(words, "zed_uid")
+    for warm in member_warms:
+        assert_prefix_identical(warm, turn)
+    guest_final = sent[-1]
+    assert_prefix_identical(guest_final, prod(ENGLISH, "guest"))   # the final occupant (no likely speaker): the guest's prefix
+
+
+def test_negative_control_the_expired_memo_wake_warm_is_a_guest_and_does_not_match_the_member(prod):
+    """What the roster fixes: on the expired-memo path the wake warm renders the guest envelope, which the member's turn cannot reuse."""
+    turn = prod(ENGLISH, "zed_uid")
+    with pytest.raises(AssertionError):
+        assert_prefix_identical(_warm(""), turn)
+
+
+# ── Tool-block equality ───────────────────────────────────────────────────────────────────────────────────────────────────────
+# The envelope lines above decide the system prompt; the TOOL block (rendered inside the system turn, ahead of history) is decided by
+# the sidecar from the session's user messages (tools/tool-groups.ts). The warm's words must disclose no group, so the warm renders
+# exactly what a group-free first turn renders; with ZOE_BRAIN_VOICE_TOOLSET on, a first turn for any common voice domain renders the
+# same block as the warm too. Evaluated with the sidecar's own code (node type-stripping), not a Python copy of its regexes.
+
+_NODE_SCRIPT = r"""
+const { groupActivationOrder } = await import(process.argv[1]);
+const texts = JSON.parse(process.argv[2]);
+console.log(JSON.stringify(texts.map((t) => groupActivationOrder([{ role: 'user', content: t, timestamp: 0 }]))));
+"""
+
+
+def _groups(texts, *, voice_toolset=False):
+    import os
+    import shutil
+    import subprocess
+
+    node = shutil.which("node") or os.path.expanduser("~/.nvm/current/bin/node")
+    if not node or not os.path.exists(node):
+        pytest.skip("node is not installed: the sidecar's disclosure code cannot be evaluated here")
+    env = dict(os.environ, ZOE_BRAIN_VOICE_TOOLSET="true" if voice_toolset else "false")
+    out = subprocess.run([node, "--experimental-strip-types", "--input-type=module", "-e", _NODE_SCRIPT,
+                          str(SIDECAR / "tools" / "tool-groups.ts"), json.dumps(texts)],
+                         capture_output=True, text=True, timeout=60, env=env)
+    assert out.returncode == 0, out.stderr[-2000:]
+    return json.loads(out.stdout.strip().splitlines()[-1])
+
+
+COMMON_FIRST_TURNS = ["set a timer for ten minutes", "add milk to the shopping list", "remind me to call the plumber at five",
+                      "turn off the kitchen lights", "play some jazz"]
+
+
+def test_the_warm_words_disclose_no_tool_group_so_the_warm_tool_block_equals_a_plain_first_turns():
+    warm, plain = _groups([zfc._KV_WARM_MESSAGE, ENGLISH])
+    assert warm == [] and plain == [], (warm, plain)
+
+
+def test_with_the_voice_toolset_a_common_first_turn_renders_the_warms_tool_block():
+    got = _groups([zfc._KV_WARM_MESSAGE] + COMMON_FIRST_TURNS, voice_toolset=True)
+    assert got[0], "the fixed voice set must be disclosed for the warm"
+    assert all(g == got[0] for g in got[1:]), got
+
+
+def test_negative_control_without_the_voice_toolset_a_timer_first_turn_changes_the_tool_block():
+    warm, timer = _groups([zfc._KV_WARM_MESSAGE, COMMON_FIRST_TURNS[0]])
+    assert warm != timer

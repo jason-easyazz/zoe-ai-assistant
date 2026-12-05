@@ -1,0 +1,121 @@
+"""``warm_memo`` (``ZOE_PREFIX_PREWARM_MEMBERS``): the wake warm's memo of a member's last real turn survives a zoe-data restart.
+
+2026-12-05 deep dive: 162 of 183 ``FLUE_KV_WARM_REPEAT`` lines had ``memo=0`` - the in-process memo was empty after a restart, so the
+first warm per member always ran twice (~0.3-0.4 s of extra slot time a wake turn can queue behind). Only a size, a card version and a
+digest of two envelope lines are stored: no words. Nothing here talks to a real sidecar.
+"""
+from __future__ import annotations
+
+import asyncio
+import functools
+import json
+
+import pytest
+
+import warm_memo
+import zoe_flue_client as zfc
+
+pytestmark = pytest.mark.ci_safe
+
+
+@pytest.fixture
+def world(monkeypatch, tmp_path):
+    state = tmp_path / "warm-memo.json"
+    monkeypatch.setenv("ZOE_WARM_MEMO_STATE", str(state))
+    monkeypatch.setenv(warm_memo.ENV, "1")
+    monkeypatch.setattr(warm_memo, "note", functools.partial(warm_memo.note, sync=True))
+    warm_memo.reset()
+    monkeypatch.setattr(zfc, "_LAST_TURN", {})
+    monkeypatch.setattr(zfc, "_SESSION_UID", {})
+    monkeypatch.setattr(zfc, "_CARD_SEEN", {"adult_a": "c1"})
+    blocks = {"manner": "MANNER-EN", "persona": "PERSONA-A"}
+
+    async def _manner(uid, message):
+        return blocks["manner"]
+
+    async def _persona(uid):
+        return blocks["persona"]
+
+    async def _empty(*_a, **_k):
+        return ""
+
+    async def _card(uid):
+        zfc._CARD_SEEN[uid] = "c1"
+        return "c1"
+
+    monkeypatch.setattr(zfc, "_manner_context_block", _manner)
+    monkeypatch.setattr(zfc, "_persona_context_block", _persona)
+    monkeypatch.setattr(zfc, "_register_context_block", _empty)
+    monkeypatch.setattr(zfc, "_now_card_warm_block", _empty)
+    monkeypatch.setattr(zfc, "_card_version", _card)
+    calls: "list[str]" = []
+
+    async def fake_turn(session_id, state, message=""):
+        calls.append(message)
+        state["settled"] = True
+        state["system"] = 4333
+        return "warmed", 40, 4500
+
+    monkeypatch.setattr(zfc, "_kv_warm_turn", fake_turn)
+    import brain_slot_guard
+
+    brain_slot_guard.reset()
+    yield state, calls, blocks
+    warm_memo.reset()
+
+
+def _real_turn(blocks, system=4333):
+    """What a real voice turn leaves behind: the envelope memo, then the sidecar's context budget for that turn."""
+    out = zfc._wrap_message_with_persona(zfc._wrap_message_with_manner(" zoe-uid:adult_a\nhello", blocks["manner"]), blocks["persona"])
+    zfc._note_turn_envelope("adult_a", "voice-panel-t-1", out)
+    zfc._log_context_budget("voice-panel-t-1", {"context_budget": {"system": system}})
+
+
+def _restart():
+    zfc._LAST_TURN.clear()
+    zfc._SESSION_UID.clear()
+    warm_memo.reset()
+
+
+def _warm():
+    return asyncio.run(zfc.warm_kv_prefix("adult_a"))
+
+
+def test_after_a_restart_the_first_member_warm_does_not_repeat(world):
+    state, calls, blocks = world
+    _real_turn(blocks)
+    _restart()
+    assert _warm() == "warmed"
+    assert len(calls) == 1, "the persisted memo confirms the card was rendered: no repeat"
+    saved = json.loads(state.read_text())
+    assert set(saved["adult_a"]) == {"system", "card", "lines", "t"}
+    assert "MANNER" not in state.read_text() and "PERSONA" not in state.read_text(), "no envelope words on disk"
+
+
+def test_control_flag_off_the_restarted_warm_repeats_and_nothing_is_written(world, monkeypatch):
+    state, calls, blocks = world
+    monkeypatch.delenv(warm_memo.ENV)
+    _real_turn(blocks)
+    _restart()
+    _warm()
+    assert len(calls) == 2
+    assert not state.exists()
+
+
+def test_different_envelope_lines_are_not_trusted_and_the_warm_repeats(world):
+    state, calls, blocks = world
+    _real_turn(blocks)
+    _restart()
+    blocks["manner"] = "MANNER-ES"            # the warm would now send different lines than the remembered turn
+    _warm()
+    assert len(calls) == 2
+
+
+def test_forget_user_erases_the_member_from_the_file(world):
+    state, calls, blocks = world
+    _real_turn(blocks)
+    assert "adult_a" in json.loads(state.read_text())
+    assert warm_memo.forget_user("adult_a") == 1
+    assert "adult_a" not in json.loads(state.read_text())
+    warm_memo.reset()
+    assert warm_memo.get("adult_a") is None

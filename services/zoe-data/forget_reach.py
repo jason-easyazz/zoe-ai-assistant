@@ -295,6 +295,10 @@ OTHER: tuple[Store, ...] = (
     Store("warm_speaker_memo", "file", METADATA, REACHED, "~/.zoe/warm-speaker.json: panel id -> member id + time, the wake KV warm's likely speaker "
           "(a cache-shaping guess, never an identity, no words). Capped at 12 h; delete_user and voice-profile delete / consent revoke remove the member.",
           member="warm_speaker.forget_user", markers=("warm-speaker.json",)),
+    Store("warm_memo", "file", METADATA, REACHED, "~/.zoe/warm-memo.json (ZOE_PREFIX_PREWARM_MEMBERS only): member id -> the system-prompt "
+          "size of their last real turn, zoe-data's card version and a digest of two envelope lines, so a restarted zoe-data need not repeat "
+          "the wake warm (no words). Entries older than 7 days are dropped; delete_user removes the member.",
+          member="warm_memo.forget_user", markers=("warm-memo.json",)),
     Store("account_secrets", "vault", CONFIG, REACHED, "Connected-account credentials (account_secrets.py seam). No backend is configured yet, so "
           "nothing is stored; whatever backend the owner picks erases the member's secrets through connected_accounts.forget_user.",
           member="connected_accounts.forget_user", markers=("account_secrets",)),

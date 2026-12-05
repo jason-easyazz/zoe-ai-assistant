@@ -276,6 +276,25 @@ export function stickyDisclosureEnabled(): boolean {
   return raw !== 'false' && raw !== '0';
 }
 
+/**
+ * The fixed voice tool set (`ZOE_BRAIN_VOICE_TOOLSET`, default OFF; brain prompt-cache work 2026-12-05).
+ *
+ * WHY. The tool block sits in the system turn, ahead of every history message, and the wake warm / prefix keeper render it for
+ * a message that matches no group (core only, ~504 est. tokens). Measured 2026-11-17..12-04 on household voice turns: 6 first
+ * turns unlocked a group the warm had not rendered (timers / lists / home ..., 592-1058 tokens, avg 0.57 s re-prefill) and 9
+ * later turns grew the block mid-session (avg 1.07 s each). With this on, the groups most voice sessions reach are ALWAYS
+ * disclosed, right after the core and in this fixed order, so the warm, the keeper and a first turn for any of them render the
+ * SAME block; a rarer group still appends after them (the activation-order rule is unchanged).
+ * Cost: a longer stable prefix (cached, so ~0 per turn; ~+1 s only on a truly cold prefill) and more schemas in front of the
+ * 4B, which is why it is gated on the parity / tool-reliability harness before it is turned on.
+ */
+export const VOICE_FIXED_GROUPS: readonly AbilityGroup[] = ['timers', 'lists', 'reminders', 'home', 'media'];
+
+export function voiceToolsetEnabled(): boolean {
+  const raw = (process.env.ZOE_BRAIN_VOICE_TOOLSET ?? 'false').trim().toLowerCase();
+  return raw === 'true' || raw === '1' || raw === 'on';
+}
+
 /** Plain text of one user message (string content or its text parts). */
 function userText(msg: Message): string {
   if (typeof msg.content === 'string') return msg.content;
@@ -305,6 +324,7 @@ export function groupActivationOrder(messages: Message[]): AbilityGroup[] {
     seen.add(group);
     order.push(group);
   };
+  if (voiceToolsetEnabled()) for (const group of VOICE_FIXED_GROUPS) add(group);
   const sticky = stickyDisclosureEnabled();
   let lastUserIndex = -1;
   for (let i = messages.length - 1; i >= 0; i--) {
