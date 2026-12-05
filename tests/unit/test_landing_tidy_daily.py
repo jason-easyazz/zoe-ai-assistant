@@ -1,0 +1,112 @@
+"""scripts/landing/tidy_daily.sh: stray branches are backed up, then deleted - only when the backup holds the remote's
+CURRENT tip, and only while the remote still points at it (review on #2801: a failed fetch must never let an older
+backed-up copy stand in for newer commits). A real local bare repo plays GitHub; a small fake `gh` serves the listings."""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.ci_safe
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "scripts" / "landing" / "tidy_daily.sh"
+
+FAKE_GH = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+st = json.load(open(os.environ["FAKE_GH_STATE"]))
+a = sys.argv[1:]
+def opt(n): return a[a.index(n) + 1] if n in a else None
+def emit(obj):
+    jq = opt("--jq")
+    r = subprocess.run(["jq", "-r", jq], input=json.dumps(obj), capture_output=True, text=True) if jq else None
+    sys.stdout.write(r.stdout if r else json.dumps(obj))
+if a[:2] == ["repo", "view"]:
+    emit({"nameWithOwner": "o/r"})
+elif a[:2] == ["pr", "list"]:
+    s = opt("--state")
+    if "--draft" in a:
+        emit([])
+    elif s == "closed":
+        emit([{"headRefName": b} for b in st.get("closed_heads", [])])
+    else:
+        emit([{"headRefName": h, "baseRefName": "main"} for h in st.get("open_heads", [])])
+elif a[:1] == ["api"]:
+    path = [x for x in a if x.startswith("repos/")][0]
+    if "/branches" in path:
+        emit([{"name": b} for b in st["branches"]])
+    else:
+        emit({"commit": {"committer": {"date": "2026-01-01T00:00:00Z"}}})   # every branch is long idle
+'''
+
+
+def sh(*cmd, cwd=None, env=None):
+    return subprocess.run(list(cmd), cwd=cwd, env=env, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def commit(work: Path, branch: str, msg: str) -> str:
+    sh("git", "checkout", "-q", "-B", branch, cwd=work)
+    (work / f"{branch}.txt").write_text(msg)
+    sh("git", "add", ".", cwd=work)
+    sh("git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", msg, cwd=work)
+    sh("git", "push", "-q", "-f", "origin", branch, cwd=work)
+    return sh("git", "rev-parse", "HEAD", cwd=work)
+
+
+@pytest.fixture()
+def rig(tmp_path):
+    remote = tmp_path / "github.git"
+    sh("git", "init", "-q", "--bare", str(remote))
+    work = tmp_path / "work"
+    sh("git", "init", "-q", str(work))
+    sh("git", "remote", "add", "origin", str(remote), cwd=work)
+    commit(work, "main", "m")
+    home = tmp_path / "home"
+    home.mkdir()
+    binp = tmp_path / "bin"
+    binp.mkdir()
+    (binp / "gh").write_text(FAKE_GH)
+    (binp / "gh").chmod(0o755)
+    env = dict(os.environ, PATH=f"{binp}:{os.environ['PATH']}", ZOE_LANDING_HOME=str(home), ZOE_LANDING_REPO=str(work),
+               ZOE_TIDY_BACKUP=str(tmp_path / "backup"), FAKE_GH_STATE=str(tmp_path / "gh.json"), HOME=str(tmp_path))
+    return {"remote": remote, "work": work, "home": home, "bin": binp, "env": env, "tmp": tmp_path}
+
+
+def run(rig, state):
+    Path(rig["env"]["FAKE_GH_STATE"]).write_text(json.dumps(state))
+    subprocess.run(["bash", str(SCRIPT)], env=rig["env"], check=True, capture_output=True, text=True, timeout=120)
+
+
+def remote_heads(rig):
+    return sh("git", "for-each-ref", "--format=%(refname:short)", "refs/heads", cwd=rig["remote"]).split()
+
+
+def test_an_idle_branch_with_no_pr_is_backed_up_then_deleted_and_an_open_pr_branch_is_kept(rig):
+    stray = commit(rig["work"], "stray", "s1")
+    commit(rig["work"], "has-pr", "p1")
+    run(rig, {"branches": ["main", "stray", "has-pr"], "open_heads": ["has-pr"]})
+    assert remote_heads(rig) == ["has-pr", "main"]
+    backup = rig["tmp"] / "backup"
+    assert sh("git", "-C", str(backup / "repo.git"), "rev-parse", "refs/heads/stray") == stray
+    bundles = list(backup.glob("branches-*.bundle"))
+    assert bundles and stray in sh("git", "bundle", "list-heads", str(bundles[0]))
+
+
+def test_a_failed_fetch_never_lets_an_older_backup_stand_in_for_newer_commits(rig):
+    old = commit(rig["work"], "stray", "old")
+    backup = rig["tmp"] / "backup"
+    sh("git", "init", "-q", "--bare", str(backup / "repo.git"))
+    sh("git", "-C", str(backup / "repo.git"), "fetch", "-q", str(rig["remote"]), "+refs/heads/stray:refs/heads/stray")
+    new = commit(rig["work"], "stray", "new")          # the remote moves on; the backup still holds the OLD commit
+    assert new != old
+    real_git = sh("bash", "-c", "command -v git")
+    (rig["bin"] / "git").write_text(f'#!/bin/bash\nfor a in "$@"; do [ "$a" = fetch ] && exit 1; done\nexec {real_git} "$@"\n')
+    (rig["bin"] / "git").chmod(0o755)                   # every fetch fails
+    commit(rig["work"], "has-pr", "p1")                 # an open PR, so the run gets past its "listing failed" guard
+    run(rig, {"branches": ["main", "stray", "has-pr"], "open_heads": ["has-pr"]})
+    assert (rig["home"] / "tidy.log").read_text().count("could not list") == 0
+    assert "stray" in remote_heads(rig), "the branch was deleted although its backup is older than the remote"
+    assert sh("git", "rev-parse", "refs/heads/stray", cwd=rig["remote"]) == new
