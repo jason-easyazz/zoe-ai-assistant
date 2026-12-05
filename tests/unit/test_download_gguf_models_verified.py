@@ -1,0 +1,256 @@
+"""download_gguf_models.sh: verified model download (pinned sha256 + size, space check, resume, .ready marker).
+
+Runs the real script with a FAKE curl and FAKE df on PATH and a tiny fake models.lock in a temp dir; no network, no
+real model. Pinned behaviours: a good file passes and gets .ready; a corrupt file is refused with one plain sentence,
+no .ready and the old good file survives; a .part is resumed (curl -C -) and only renamed after the hash matches; too
+little space is refused before curl is ever called; an already-verified file is not fetched again; an UNSET pin warns
+and still downloads.
+
+Negative controls run (break the code, see it fail, restore): (a) skipping the hash comparison in verified_download
+made test_corrupt_download_is_refused fail; (b) removing the free-space check made test_too_little_space_refused_before_download
+fail; (c) dropping the .ready short-circuit/hash match made test_already_verified_is_not_fetched_again fail;
+(d) reverting df to unformatted awk output made the large-free-space tests fail; (e) making lock_pin return an empty pin on a
+missing/malformed lock made the fail-closed tests fail; (f) pointing the drafter URL at MTP/ made the good-download test fail.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.ci_safe
+
+REPO = Path(__file__).resolve().parents[2]
+SCRIPT = REPO / "scripts/setup/download_gguf_models.sh"
+BRAIN = "gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf"
+MTP = "mtp-gemma-4-E4B-it.gguf"
+BRAIN_BYTES = b"brain-bytes-" * 100
+MTP_BYTES = b"drafter-" * 50
+
+FAKE_CURL = r"""#!/usr/bin/env bash
+out=""; resume=0; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in -o) out="$2"; shift 2;; -C) resume=1; shift 2;; -*) shift;; *) url="$1"; shift;; esac
+done
+echo "curl resume=$resume url=$url" >> "$FAKE_LOG"
+src="$FAKE_SERVER/${url#https://example.invalid/r/}"
+[ -f "$src" ] || exit 22
+if [ "$resume" = 1 ] && [ -f "$out" ]; then tail -c +$(( $(stat -c %s "$out") + 1 )) "$src" >> "$out"; else cp "$src" "$out"; fi
+"""
+# Honours `df --output=avail -B1 <dir>` (the real call): FAKE_FREE_BYTES bytes, header line first.
+FAKE_DF = '#!/usr/bin/env bash\nprintf "Avail\\n%s\\n" "${FAKE_FREE_BYTES}"\n'
+FAKE_MV = '#!/usr/bin/env bash\nr=0; for a in "$@"; do [ -e "${a%.part}.ready" ] && r=1; done\necho "mv ready_exists=$r" >> "$FAKE_LOG"\nexec /bin/mv "$@"\n'
+FAKE_SHA = '#!/usr/bin/env bash\necho "hash" >> "$FAKE_LOG"\nexec /usr/bin/sha256sum "$@"\n'
+
+
+def _sha(b: bytes) -> str:
+    return hashlib.sha256(b).hexdigest()
+
+
+@pytest.fixture()
+def env(tmp_path):
+    bindir, server, models = tmp_path / "bin", tmp_path / "server", tmp_path / "models"
+    for d in (bindir, server):
+        d.mkdir()
+    (server / BRAIN).write_bytes(BRAIN_BYTES)
+    (server / MTP).write_bytes(MTP_BYTES)
+    for n, body in (("curl", FAKE_CURL), ("df", FAKE_DF), ("mv", FAKE_MV), ("sha256sum", FAKE_SHA)):
+        (bindir / n).write_text(body)
+        (bindir / n).chmod(0o755)
+    lock = tmp_path / "models.lock"
+
+    def write_lock(brain_sha=None, brain_bytes=len(BRAIN_BYTES)):
+        lock.write_text(json.dumps({"models": [
+            {"role": "brain", "path": f"models/gemma4-e4b-qat/{BRAIN}", "sha256": brain_sha or _sha(BRAIN_BYTES), "bytes": brain_bytes},
+            {"role": "mtp", "path": f"models/gemma4-e4b-qat/{MTP}", "sha256": _sha(MTP_BYTES), "bytes": len(MTP_BYTES)},
+        ]}, indent=2))
+    write_lock()
+    e = dict(os.environ, PATH=f"{bindir}:{os.environ['PATH']}", FAKE_SERVER=str(server), FAKE_LOG=str(tmp_path / "log"),
+             FAKE_FREE_BYTES="1287168000000", ZOE_MODELS_LOCK=str(lock), ZOE_MODEL_BASE_URL="https://example.invalid/r", HOME=str(tmp_path))
+    (tmp_path / "log").write_text("")
+
+    def run():
+        return subprocess.run(["bash", str(SCRIPT), "--models-dir", str(models)], env=e, capture_output=True, text=True, timeout=60)
+    return type("E", (), dict(run=staticmethod(run), models=models, log=tmp_path / "log", env=e, write_lock=staticmethod(write_lock), server=server))
+
+
+def calls(env):
+    return [line for line in env.log.read_text().splitlines() if line]
+
+
+def test_good_download_passes_and_writes_ready_last(env):
+    r = env.run()
+    assert r.returncode == 0, r.stderr
+    assert (env.models / BRAIN).read_bytes() == BRAIN_BYTES
+    assert not (env.models / f"{BRAIN}.part").exists()
+    assert (env.models / f"{BRAIN}.ready").read_text().split()[0] == _sha(BRAIN_BYTES)
+    assert (env.models / f"{MTP}.ready").exists()
+
+
+def test_ready_is_written_last_after_hash_and_rename(env):
+    """Order proof via fake mv/sha256sum logging. Control: write .ready before the mv (or before the hash) in
+    verified_download and this fails (mv sees ready_exists=1 / no hash line first)."""
+    assert env.run().returncode == 0
+    log = [c for c in calls(env) if c.startswith(("hash", "mv "))]
+    assert log and log[0] == "hash" and "mv ready_exists=0" in log
+    assert log.index("hash") < log.index("mv ready_exists=0")
+    assert all(c != "mv ready_exists=1" for c in log)
+    assert (env.models / f"{BRAIN}.ready").exists()
+
+
+def test_corrupt_download_is_refused(env):
+    env.write_lock(brain_sha="0" * 64)
+    r = env.run()
+    assert r.returncode != 0
+    assert "damaged or is not the expected file" in r.stderr
+    assert not (env.models / f"{BRAIN}.ready").exists()
+    assert not (env.models / BRAIN).exists()
+    assert "Traceback" not in r.stderr
+
+
+def test_corrupt_download_keeps_existing_good_file(env):
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(b"old-good-file")
+    env.write_lock(brain_sha="0" * 64)  # nothing the server has can match
+    r = env.run()
+    assert r.returncode != 0
+    assert (env.models / BRAIN).read_bytes() == b"old-good-file"
+    assert not (env.models / f"{BRAIN}.ready").exists()
+
+
+def test_partial_is_resumed(env):
+    env.models.mkdir()
+    (env.models / f"{BRAIN}.part").write_bytes(BRAIN_BYTES[:300])
+    r = env.run()
+    assert r.returncode == 0, r.stderr
+    assert (env.models / BRAIN).read_bytes() == BRAIN_BYTES
+    assert any("resume=1" in c and BRAIN in c for c in calls(env))
+
+
+def test_too_little_space_refused_before_download(env):
+    env.env["FAKE_FREE_BYTES"] = "1024"
+    r = env.run()
+    assert r.returncode != 0
+    assert "Not enough disk space" in r.stderr and "needs" in r.stderr and "free" in r.stderr
+    assert calls(env) == []
+    assert not (env.models / f"{BRAIN}.part").exists()
+
+
+def test_already_verified_is_not_fetched_again(env):
+    assert env.run().returncode == 0
+    n = len(calls(env))
+    r = env.run()
+    assert r.returncode == 0
+    assert len(calls(env)) == n
+    assert "already verified" in r.stdout
+
+
+def test_existing_good_file_without_ready_is_adopted_not_refetched(env):
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(BRAIN_BYTES)
+    (env.models / MTP).write_bytes(MTP_BYTES)
+    assert env.run().returncode == 0
+    assert calls(env) == []
+    assert (env.models / f"{BRAIN}.ready").exists()
+
+
+def _edit_lock(env, fn):
+    p = Path(env.env["ZOE_MODELS_LOCK"])
+    d = json.loads(p.read_text())
+    fn(d)
+    p.write_text(json.dumps(d))  # single line on purpose: the parser must not depend on layout
+
+
+def test_unset_pin_warns_and_still_downloads_only_that_file(env):
+    _edit_lock(env, lambda d: d["models"][0].update(sha256="UNSET"))
+    r = env.run()
+    assert r.returncode == 0, r.stderr
+    assert "no pinned checksum yet" in r.stderr
+    assert (env.models / BRAIN).exists() and not (env.models / f"{BRAIN}.ready").exists()
+    assert (env.models / f"{MTP}.ready").exists()  # the other entry was still verified
+
+
+def test_minified_valid_lock_still_verifies(env):
+    _edit_lock(env, lambda d: None)
+    assert env.run().returncode == 0
+    assert (env.models / f"{BRAIN}.ready").exists()
+
+
+def test_missing_lock_fails_closed(env):
+    Path(env.env["ZOE_MODELS_LOCK"]).unlink()
+    r = env.run()
+    assert r.returncode != 0 and "cannot read the model checksum list" in r.stderr
+    assert calls(env) == [] and not (env.models / BRAIN).exists()
+
+
+def test_malformed_lock_fails_closed(env):
+    Path(env.env["ZOE_MODELS_LOCK"]).write_text('{"models": [ {"path": ')
+    r = env.run()
+    assert r.returncode != 0 and "cannot read the model checksum list" in r.stderr
+    assert calls(env) == [] and not (env.models / BRAIN).exists()
+
+
+def test_absent_entry_fails_closed(env):
+    _edit_lock(env, lambda d: d["models"].pop(0))
+    r = env.run()
+    assert r.returncode != 0 and "has no entry" in r.stderr
+    assert calls(env) == [] and not (env.models / BRAIN).exists()
+
+
+def test_bad_sha_entry_fails_closed(env):
+    _edit_lock(env, lambda d: d["models"][0].update(sha256="nothex"))
+    r = env.run()
+    assert r.returncode != 0 and "damaged entry" in r.stderr
+    assert calls(env) == []
+
+
+def test_drafter_url_path_is_the_published_root_file(env):
+    """The fake server keys on the FULL url path: a wrong directory (e.g. MTP/) would 404 and fail every test above."""
+    assert env.run().returncode == 0
+    assert any(c.endswith(f"/r/{MTP}") for c in calls(env))
+
+
+def test_free_space_over_2gib_is_not_saturated(env, tmp_path):
+    """The real brain needs ~4.2 GB; mawk's printf %d saturates at 2^31 and refused it. Fake df reports 5e9 free,
+    the pin asks for 4215695776 bytes: the space check must pass (curl is reached; the later size mismatch is expected).
+    Control: restore `awk '{printf "%d"}'` in _vd_free_bytes; under mawk the first assertion fails. The awk shim
+    forces mawk when installed."""
+    import shutil
+    if shutil.which("mawk"):
+        shim = tmp_path / "awkshim"; shim.mkdir(); (shim / "awk").symlink_to(shutil.which("mawk"))
+        env.env["PATH"] = f"{shim}:{env.env['PATH']}"
+    env.env["FAKE_FREE_BYTES"] = "5000000000"
+    env.write_lock(brain_bytes=4215695776)
+    r = env.run()
+    assert "Not enough disk space" not in r.stderr
+    assert any(BRAIN in c for c in calls(env))
+    out = subprocess.run(["bash", "-c", f'err(){{ :; }}; source {REPO}/scripts/setup/lib/verified_download.sh; _vd_free_bytes /'],
+                         env=env.env, capture_output=True, text=True).stdout.strip()
+    assert out == "5000000000"
+
+
+def test_ready_marker_does_not_bypass_hashing(env):
+    """Same-length corrupted file plus a marker claiming it is good must be re-verified and replaced.
+    Control: restore the .ready short-circuit before the hash in verified_download; the file stays corrupt."""
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(b"x" * len(BRAIN_BYTES))
+    (env.models / f"{BRAIN}.ready").write_text(f"{_sha(BRAIN_BYTES)}  {len(BRAIN_BYTES)}\n")
+    r = env.run()
+    assert r.returncode == 0, r.stderr
+    assert (env.models / BRAIN).read_bytes() == BRAIN_BYTES
+    assert any(BRAIN in c for c in calls(env))
+
+
+def test_marker_write_failure_is_loud(env):
+    """A directory squatting on the .ready path makes the marker write fail: non-zero and a plain sentence.
+    Control: drop the `|| return 1` / write check in _vd_mark_ready; the run then exits 0."""
+    env.models.mkdir()
+    (env.models / BRAIN).write_bytes(BRAIN_BYTES)
+    (env.models / f"{BRAIN}.ready").mkdir()
+    r = env.run()
+    assert r.returncode != 0
+    assert "could not write its marker" in r.stderr

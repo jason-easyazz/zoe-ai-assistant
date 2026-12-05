@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Verified model download: pinned sha256 + size, free-space check, resume, .part -> rename, .ready marker.
+# Source it (needs common.sh for ok/warn/err). Pins come from the ONE manifest, models.lock (repo root), by file name.
+# Every failure is a single plain sentence on stderr and a non-zero return; an existing good file is never deleted.
+
+# lock_pin <lock> <file-name>  -> prints "<sha256|UNSET> <bytes|->" ; return 2 = lock missing/unreadable, 3 = no entry, 4 = bad pin
+lock_pin() {
+  python3 -I - "$1" "$2" <<'PY'
+import json, re, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        models = json.load(fh)["models"]
+    assert isinstance(models, list)
+except Exception:
+    sys.exit(2)
+hits = [m for m in models if isinstance(m, dict) and str(m.get("path", "")).rsplit("/", 1)[-1] == sys.argv[2]]
+if not hits:
+    sys.exit(3)
+m = hits[0]; sha = m.get("sha256"); n = m.get("bytes")
+if not (sha == "UNSET" or (isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{64}", sha))):
+    sys.exit(4)
+if n is not None and not (isinstance(n, int) and not isinstance(n, bool) and n > 0):
+    sys.exit(4)
+print(sha, "-" if n is None else n)
+PY
+}
+
+# Free bytes as a plain integer. No awk integer formatting: mawk's printf %d saturates at 2^31 (a ~4.2 GB need would be refused).
+_vd_free_bytes() { df --output=avail -B1 "$1" | tail -n 1 | tr -d '[:space:]'; }
+_vd_size() { stat -c %s "$1"; }
+_vd_hash() { sha256sum "$1" | awk '{print $1}'; }
+_vd_human() { awk -v b="$1" 'BEGIN { printf "%.1f GB", b / 1073741824 }'; }
+
+# _vd_mark_ready <ready> <sha> <final> <name>: write the marker; a failed write is a loud failure, never a silent success.
+_vd_mark_ready() {
+  printf '%s  %s\n' "$2" "$(_vd_size "$3")" > "$1" 2>/dev/null || {
+    err "$4 is in place and verified, but I could not write its marker file ($1), so I am reporting a failure. Remove whatever is at that path and run this again."
+    return 1
+  }
+}
+
+# verified_download <dir> <file-name> <url> <lock>   (returns 0 = file present and good, 1 = refused/failed)
+verified_download() {
+  local dir="$1" name="$2" url="$3" lock="$4"
+  local final="$dir/$name" part="$dir/$name.part" ready="$dir/$name.ready"
+  local sha bytes got need free have
+  local pin rc=0
+  pin="$(lock_pin "$lock" "$name")" || rc=$?
+  case "$rc" in
+    0) ;;
+    2) err "I cannot read the model checksum list ($lock), so I will not install $name without proof it is the right file."; return 1 ;;
+    3) err "The model checksum list has no entry for $name, so I will not install it without proof it is the right file."; return 1 ;;
+    *) err "The model checksum list has a damaged entry for $name, so I will not install it without proof it is the right file."; return 1 ;;
+  esac
+  sha="${pin%% *}"; bytes="${pin##* }"
+  [[ "$sha" == "UNSET" ]] && sha=""
+  [[ "$bytes" == "-" ]] && bytes=""
+  mkdir -p "$dir" || { err "I could not create the folder $dir, so $name was not downloaded."; return 1; }
+
+  if [[ -z "$sha" ]]; then
+    warn "$name has no pinned checksum yet, so I cannot prove it is the right file; it is used as it is."
+    [[ -s "$final" ]] && { ok "$name already present, skipping"; return 0; }
+  elif [[ -s "$final" ]]; then
+    # A .ready marker is only a note of a past check: it does not prove the bytes still match, so always re-hash.
+    if [[ -z "$bytes" || "$(_vd_size "$final")" == "$bytes" ]] && [[ "$(_vd_hash "$final")" == "$sha" ]]; then
+      _vd_mark_ready "$ready" "$sha" "$final" "$name" || return 1
+      ok "$name already verified, skipping"; return 0
+    fi
+    warn "The existing $name does not match its checksum, so I will download a fresh copy and keep the old one until it is proven good."
+  fi
+
+  rm -f "$ready"
+  if [[ -n "$bytes" ]]; then
+    got=0; [[ -f "$part" ]] && got="$(_vd_size "$part")"
+    (( got > bytes )) && { rm -f "$part"; got=0; }
+    need=$(( bytes - got )); have="$(_vd_free_bytes "$dir")"
+    if (( have < need )); then
+      err "Not enough disk space for $name: it needs $(_vd_human "$need") more and only $(_vd_human "$have") is free in $dir. Free up space and run this again."
+      return 1
+    fi
+  fi
+
+  if [[ -z "$bytes" || ! -f "$part" || "$(_vd_size "$part")" != "$bytes" ]]; then
+    local quiet=(-s); [[ -t 2 ]] && quiet=(--progress-bar)
+    if ! curl -fL "${quiet[@]}" --retry 3 -C - -o "$part" "$url"; then
+      err "The download of $name stopped before it finished (network or server problem). Run this again and it will carry on from where it stopped."
+      return 1
+    fi
+  fi
+
+  if [[ -n "$sha" ]]; then
+    if [[ -n "$bytes" && "$(_vd_size "$part")" != "$bytes" ]] || [[ "$(_vd_hash "$part")" != "$sha" ]]; then
+      rm -f "$part"
+      err "The downloaded $name is damaged or is not the expected file, so I discarded it and kept any earlier copy. Run this again, and if it repeats check the network."
+      return 1
+    fi
+  fi
+  mv -f "$part" "$final" || { err "I could not move the finished $name into place in $dir."; return 1; }
+  if [[ -n "$sha" ]]; then _vd_mark_ready "$ready" "$sha" "$final" "$name" || return 1; fi
+  ok "$name downloaded${sha:+ and verified}"
+  return 0
+}
