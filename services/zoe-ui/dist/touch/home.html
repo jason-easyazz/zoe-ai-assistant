@@ -4245,15 +4245,19 @@
   // it just now) and the toast says nothing was changed.
   function _dvSave(eid,change){
     _dvBusy=true;
+    // redraw this device's screen ONLY if it is still the dialog showing (estOpen/estClose reuse #estModal: its current
+    // dialog child is the marker), so a late answer never replaces the dialog the viewer moved to
+    var m=document.getElementById('estModal'),box=m&&m.firstElementChild;
+    function still(){return !!m&&m.firstElementChild===box;}
     apiJson('PUT','/api/rooms/devices/'+encodeURIComponent(eid),change).then(function(out){
-      _dvBusy=false;_devs=out;_rooms=null;_dvOne(eid);
+      _dvBusy=false;_devs=out;_rooms=null;if(still())_dvOne(eid);
     }).catch(function(e){
       _dvBusy=false;
       var auth=String(e&&e.message)==='auth';
       _dvLoad(function(){
         var locked=!_devs||!_devs.can_edit;
         toast(auth&&locked?((_devs&&_devs.needs_adult)||'Sign in to change these.'):'Couldn’t save that — nothing was changed.');
-        _dvOne(eid);
+        if(still())_dvOne(eid);
       });
     });
   }

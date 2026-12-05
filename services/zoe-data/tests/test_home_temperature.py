@@ -277,6 +277,7 @@ class _Wire:
 
     def __init__(self, monkeypatch, events):
         self.posts: list = []
+        self.checked: list = []          # entity ids whose command asked the bridge to check the unit's limits (door on)
         wire = self
 
         class Response:
@@ -298,7 +299,10 @@ class _Wire:
 
             async def post(self, url, json=None, **k):
                 events.append("send")
-                wire.posts.append(json)
+                body = dict(json or {})
+                if body.pop("check_limits", False):
+                    wire.checked.append(body.get("entity_id"))
+                wire.posts.append(body)
                 return Response()
 
         monkeypatch.setattr(home_control.httpx, "AsyncClient", Client)
@@ -1132,3 +1136,13 @@ def test_an_area_command_is_an_adults_and_several_lights_are_all_or_nothing(lamp
     assert _as(ADULT, "turn on the lamps") == "Turned 2 devices on."
     assert sorted(p["entity_id"] for p in lamps["wire"].posts) == [HALL_LAMP, STUDY]
 
+
+
+def test_the_bridge_is_asked_to_check_limits_only_with_the_home_door_on(panel, monkeypatch):
+    """Review 5 December: the bridge's climate pre-read now runs only when the caller asks (``check_limits``). Zoe asks only
+    while her home door is on; with it off the payload is main's exactly (no ask, no extra read on the bridge)."""
+    assert _say("set the den air con to 21") and panel["wire"].checked == [DEN]
+    panel["wire"].checked.clear()
+    monkeypatch.delenv("ZOE_OS_HOME")
+    _say("set the den air con to 22")
+    assert panel["wire"].checked == []

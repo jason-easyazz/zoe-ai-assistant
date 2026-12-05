@@ -796,7 +796,7 @@ def test_the_panel_harness_passes():
 @pytest.mark.parametrize("old,new", [
     ("((ok&&o[2]!==false)?'':' disabled')", "((o[2]!==false)?'':' disabled')"),                     # a viewer gets live picks
     ("if(!b||b.disabled||b.classList.contains('on')||_dvBusy)return;", "if(!b||_dvBusy)return;"),    # a disabled pick is sent
-    ("_dvBusy=false;_devs=out;_rooms=null;_dvOne(eid);", "_dvBusy=false;_rooms=null;_dvOne(eid);"),  # drawn from the tap
+    ("_dvBusy=false;_devs=out;_rooms=null;if(still())_dvOne(eid);", "_dvBusy=false;_rooms=null;if(still())_dvOne(eid);"),  # drawn from the tap
     ("change[f]=(f==='room_id'&&v==='')?null:v;", "change[f]=v;change.kind=d.kind;"),                 # more than one field
     ("var locked=!_devs||!_devs.can_edit;", "var locked=true;"),                                     # every refusal blamed on the viewer
     ("function _dvNeed(){return (_devs&&!_devs.can_edit)?", "function _dvNeed(){return false?"),      # read-only says nothing

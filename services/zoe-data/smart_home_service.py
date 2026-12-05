@@ -1028,6 +1028,10 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
         return _result(why_not, card(why_not), action)
     eid = str(device.get("entity_id"))
     payload = {"entity_id": eid, "action": action, "data": {CLIMATE_SETTINGS[action]: value}}
+    import os_shadow
+
+    if os_shadow.area_on("home"):
+        payload["check_limits"] = True       # the bridge re-checks against the unit's state only with the home door on
     import home_opening
 
     if await home_opening.refused(eid, action, payload["data"], via="spoken"):      # said plainly; ``send`` would refuse it too

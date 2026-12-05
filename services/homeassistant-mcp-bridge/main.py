@@ -252,6 +252,9 @@ class DeviceControlRequest(BaseModel):
     entity_id: str
     action: str  # 'turn_on', 'turn_off', 'toggle', 'set_brightness', 'set_color', etc.
     data: Optional[Dict[str, Any]] = None
+    # asked by Zoe ONLY while her home door is on: check the value against the unit's own state first (fail-open). Absent =
+    # main's behaviour exactly: the command is sent with no extra read.
+    check_limits: bool = False
 
 class AutomationTriggerRequest(BaseModel):
     automation_id: str
@@ -398,7 +401,8 @@ async def control_device(request: DeviceControlRequest):
         needed = _CLIMATE_SETTING_FIELD.get(action)
         if needed and not isinstance(data.get(needed), str):
             raise HTTPException(status_code=400, detail=f"{action} needs a '{needed}' string")
-        if action in _CLIMATE_ONLY_ACTIONS:
+        if action in _CLIMATE_ONLY_ACTIONS and request.check_limits:
+            # Only when the caller asks (Zoe, with her home door on): with it off every climate call is main's, no extra read.
             # Checked against the unit's own state BEFORE the call, FAIL-OPEN: a temperature outside its reported range or a
             # mode / fan / preset / swing not in its own list is refused with the reason; a state read that fails, is slower
             # than CLIMATE_STATE_READ_S or reports nothing to judge by sends the command exactly as before (Home Assistant

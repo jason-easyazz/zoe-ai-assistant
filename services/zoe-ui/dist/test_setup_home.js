@@ -206,7 +206,7 @@ const whoButtons = (n) => n.all(x => x.tagName === 'BUTTON' && x.getAttribute('d
         assert(block.includes("apiJson('PUT','/api/rooms/devices/'+encodeURIComponent(eid),change)"), 'the same API as the phone page');
         assert(block.includes("change[f]=(f==='room_id'&&v==='')?null:v;") && block.includes('var f=h.getAttribute(\'data-f\'),v=b.getAttribute(\'data-v\'),change={};'),
             'one field per write');
-        assert(block.includes('_dvBusy=false;_devs=out;_rooms=null;_dvOne(eid);'), 'redrawn from the server\'s answer');
+        assert(block.includes('_dvBusy=false;_devs=out;_rooms=null;if(still())_dvOne(eid);'), 'redrawn from the server\'s answer (only while that screen still shows)');
         // who may change it is the SERVER's word, drawn, never decided here: read-only controls and the server's one line
         assert(block.includes('var ok=!!_devs.can_edit;') && block.includes("((ok&&o[2]!==false)?'':' disabled')"));
         assert(block.includes("esc(_devs.needs_adult||'Sign in to change these.')"));

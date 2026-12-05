@@ -325,10 +325,13 @@ _REFUSING = {"state": "cool", "attributes": {"min_temp": 40, "max_temp": 41, "hv
 _SLOW: dict = {}
 
 
-def _control(bridge_module, monkeypatch, body, unit=_UNIT):
+def _control(bridge_module, monkeypatch, body, unit=_UNIT, check_limits=True):
     """POST /devices/control with Home Assistant faked: ``unit`` is the state the bridge reads first (an exception class
-    there = the unit cannot be read). ``calls`` is every service call that went out."""
+    there = the unit cannot be read). ``calls`` is every service call that went out. ``check_limits``: the caller asks for the
+    pre-check (Zoe does only while her home door is on); the climate tests here exercise the check, so it defaults to asked."""
     calls = []
+    if check_limits and body.get("action", "").startswith("set_") and body.get("action") != "set_brightness":
+        body = dict(body, check_limits=True)
 
     async def fake_call_service(domain, service, entity_id=None, data=None):
         calls.append((domain, service, entity_id, data))
@@ -461,3 +464,20 @@ def test_a_mode_the_unit_does_not_list_is_refused_and_nothing_is_sent(bridge_mod
     assert resp.status_code == 400
     assert calls == []
 
+
+
+def test_without_the_ask_a_temperature_goes_out_as_on_main_with_no_extra_read(bridge_module, monkeypatch):
+    """Review 5 December: the pre-read ran for every set_temperature, so with Zoe's home door OFF the existing panel control
+    made an extra Home Assistant request and could wait up to the cap. Now the bridge reads the unit's state ONLY when the
+    caller asks (``check_limits``, sent by Zoe only with her home door on): absent, the call is main's exactly - no read, the
+    command sent even when the unit would refuse it."""
+    reads = []
+
+    async def no_read(method, endpoint, data=None):
+        reads.append(endpoint)
+        return _REFUSING
+
+    resp, calls = _control(bridge_module, monkeypatch, {"entity_id": "climate.den", "action": "set_temperature",
+                                                       "data": {"temperature": 99}}, check_limits=False)
+    monkeypatch.setattr(bridge_module.ha_bridge, "_make_request", no_read)
+    assert resp.status_code == 200 and calls and calls[0][1] == "set_temperature"
