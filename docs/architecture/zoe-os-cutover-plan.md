@@ -2,14 +2,16 @@
 
 **Changed 2026-11-18 (owner decisions):** After train #2631, areas move directly to the kernel behind one fall-back flag each. There are no further shadow stages or week-clean gates. The kernel decides and records; existing stores keep the data. Lists come first, followed by reminders, alarms and timers, routines, calendar and the remaining tools. Clean each area as it moves.
 
-**Status 2026-11-18: a plan.** The first watch-only run ended for the train deploy. Move one area at a time as described below.
+**Status 2026-11-30:** lists, notes and journal are live on the kernel. Reminders, alarms and timers, calendar, people, music and
+home control are merged with their flags off. Memory, lookups, messages and routines are not merged. Move one area at a time as
+described below; the switch-on steps are in section 3.
 
 This page is the whole programme in one place: what gets updated, upgraded, optimised and cut over, in what order, what each step
 must prove first, and how it is undone. It does not replace the records it leans on:
 
 - `docs/architecture/zoe-os.md`: what the kernel is and why (arrives with PR #2630).
 - `docs/architecture/zoe-os-brain-bridge.md`: how the brain proposes and the kernel disposes (PR #2630).
-- `docs/knowledge/zoe-os-integration.md`: the shadow stage in detail and the twelve things a production kernel lacks (PR #2631).
+- `docs/knowledge/zoe-os-integration.md`: how zoe-data talks to the kernel, and what a production kernel still lacks.
 - `docs/architecture/zoe-os-implementation-map.md`: the engineering companion: every production seam, the kernel's gaps, what
   around it must change, and the work packages.
 - `docs/ROADMAP.md` owns the order of all work; this page is the order *inside* Zoe OS.
@@ -19,7 +21,22 @@ Claims are labelled [lab] (run in the lab on the box), [live] (seen on the runni
 
 ## 1. Where it stands today
 
-On 2026-11-18 the kernel first ran from main in watch-only mode. Three demo list adds matched in 3 to 12 ms. It was turned off for the train deploy. The rehearsal matched 300 of 300 adds; see [the run record](../knowledge/zoe-os-list-shadow.md).
+The kernel runs as the user unit `zoe-os-shadow-kernel.service` with state under `~/.zoe/os-shadow/` (the "shadow" name is
+historical; a rename is owed). It was restarted on 2026-11-30 on the code that has every merged area. The watch-only stage ended
+for lists on 2026-11-19 (see [the run record](../knowledge/zoe-os-list-shadow.md)); areas now go straight to the kernel.
+
+| Area | Merged | Live since |
+|---|---|---|
+| Lists | yes | 2026-11-19 (`ZOE_OS_LISTS=kernel`) |
+| Notes | yes | 2026-11-30 (`ZOE_OS_NOTES=kernel`) |
+| Journal | yes | 2026-11-30 (`ZOE_OS_JOURNAL=kernel`) |
+| Reminders | yes | flag off |
+| Alarms and timers | yes | flag off |
+| Calendar | yes | flag off |
+| People | yes | flag off |
+| Music | yes | flag off |
+| Home control | yes | flag off |
+| Memory, lookups, messages, routines | no | not merged |
 
 ## 2. The rules every step follows
 
@@ -34,7 +51,7 @@ This design needs no import, leaves readers unchanged and loses no data when the
 ## 3. The phases
 
 1. Finish train #2631 and its live checks. Fix the database growth and restart recovery faults in [open problems](../knowledge/open-problems.md).
-2. Move lists: one door in `list_service`, kernel verbs and rules, `ZOE_OS_LISTS=kernel`, live checks, forget by record and cleanup. Name the service `zoe-os-kernel` and its state folder `~/.zoe/os`; remove the shadow-named unit, flag and folder.
+2. Move lists (done 2026-11-19): one door in `list_service`, kernel verbs and rules, `ZOE_OS_LISTS=kernel`, live checks, forget by record and cleanup. Still owed: rename the unit to `zoe-os-kernel` and its state folder to `~/.zoe/os`.
 3. Move reminders, including the fixes from parked #2653; then alarms and timers.
 4. Build routines on the kernel from the start. The old-style routines store PRs are parked.
 5. Move calendar, then remaining tools one at a time: notes, journal, people and contacts, memory, music, home control, weather and web lookup, and messages.
@@ -42,6 +59,110 @@ This design needs no import, leaves readers unchanged and loses no data when the
 An area is done when every change uses one door; every ability passes on the live box through the kernel with a demo user; forget of a turn and a person works from the kernel record; added delay is measured; and side doors are deleted. Remove dead code, duplicate paths, stale flags, unused tables and stale docs in the same work, and tick the area's rows in the [clean-house register](zoe-os-clean-house.md).
 
 Rollback is the area's flag. Its data remains in the existing store.
+
+### Order
+
+Lowest risk first, one area per sitting, and real use is watched before the next area goes on. Music goes before home. Home goes
+last, and only after the two-level home rule is deployed (kids, guests and unknown voices share one restricted level;
+signed-in or voice-verified adults get full control). Each area's voice replay runs at its landing (the lander's probe), with
+the flag off: it proves the old path did not regress. The path through the kernel is proved by the live check below at
+switch-on, and from then on every later replay runs against that door, so a regression there shows in the next probe. Run the
+area's rehearsal on the landed code before its flag goes on.
+
+### Switching an area on, checking it, and rolling it back
+
+The same steps serve every area; `<AREA>` is the upper-case area name and `<area>` the lower-case one in the log. zoe-data is
+the user unit `zoe-data.service` and reads its flags from `~/.config/zoe/switch-on.env`. The kernel is the user unit
+`zoe-os-shadow-kernel.service`. Data never moves; the flag only decides who answers.
+
+**Pre-checks** (all read-only):
+
+```bash
+flock -n /tmp/zoe-voice-harness.lock true && echo "harness lock free" || echo "STOP: a voice replay is running"
+pgrep -f '^bash [^ ]*/land_voice_pr\.sh' >/dev/null && echo "STOP: a voice landing is running" || echo "no voice landing"
+bash ~/assistant/scripts/landing/night_busy.sh deploy && echo "STOP: night window" || echo "night window clear"
+awk '/MemAvailable/{print int($2/1024) " MB available"}' /proc/meminfo     # want over 1000 MB
+systemctl --user is-active zoe-data.service zoe-os-shadow-kernel.service   # active, active
+bash ~/assistant/scripts/maintenance/zoe_ground_truth.sh | head -40        # live reality
+```
+
+Check that the area is landed and deployed by files in the live checkout (never by git there):
+`ls ~/assistant/labs/zoe-os/zoe_os/<kernel table file> ~/assistant/services/zoe-data/<door file>`.
+
+**Restart the kernel on the landed code** once per deploy that changed `labs/zoe-os`, before the first flag of that deploy. An
+older kernel answers every ask `not_checked reason=protocol`: safe, but nothing is decided.
+
+```bash
+systemctl --user restart zoe-os-shadow-kernel.service
+systemctl --user show zoe-os-shadow-kernel.service -p ActiveEnterTimestamp   # later than the deploy
+systemctl --user status zoe-os-shadow-kernel.service --no-pager | tail -3
+```
+
+Credentials are re-issued at each kernel start and zoe-data re-reads them on reconnect; asks open during the restart come back
+as `uncertain` receipts.
+
+**Roster.** The kernel refuses anyone not in `~/.zoe/os-shadow/people.json`, as actor and as owner, and roles decide most
+tables. A child account without a stated role counts as a guest to the kernel. Count by role (never print an id):
+
+```bash
+python3 - <<'PYEOF'
+import json, os, collections
+p = json.load(open(os.path.expanduser("~/.zoe/os-shadow/people.json")))["people"]
+print(collections.Counter(e.get("role", "least access") if isinstance(e, dict) else "least access" for e in p))
+PYEOF
+```
+
+To rewrite it from the accounts, run `services/zoe-data/os_shadow.py --write-roster-from-accounts <id>=<role> ...` with the
+zoe-data service environment (copy it from `/proc/<MainPID>/environ`; never print it). The kernel re-reads the file with no
+restart, and zoe-data also rewrites it when a door meets a member the roster does not name.
+
+**Flag line and restart:**
+
+```bash
+grep -c '^ZOE_OS_<AREA>=' ~/.config/zoe/switch-on.env                     # 0 before
+printf 'ZOE_OS_<AREA>=kernel\n' >> ~/.config/zoe/switch-on.env
+flock -n /tmp/zoe-voice-harness.lock true && systemctl --user restart zoe-data.service
+pid=$(systemctl --user show zoe-data.service -p MainPID --value)
+tr '\0' '\n' < /proc/$pid/environ | grep -c '^ZOE_OS_<AREA>=kernel$'      # 1 (a count: never print the environment)
+```
+
+**Read-only live check**, after one harmless real action in the area (each area's door doc names it):
+
+```bash
+grep 'ZOE_OS_ACT area=<area>' ~/.zoe-logs/zoe-data.app.log | tail -5
+python3 - <<'PYEOF'
+import sqlite3, json, os
+con = sqlite3.connect("file:" + os.path.expanduser("~/.zoe/os-shadow/kernel/zoe-os.db") + "?mode=ro", uri=True)
+for (p,) in con.execute("SELECT payload FROM events WHERE kind = 'action_receipt' ORDER BY seq DESC LIMIT 8"):
+    d = json.loads(p); print(d.get("action"), d.get("outcome"))
+PYEOF
+```
+
+A verb the kernel is asked first about logs `decision=allow reason=-` and leaves two kernel records, `allowed` then `done`. A
+verb it is only told about afterwards logs `decision=recorded`. Each of these is a reason to roll back:
+
+- `decision=refuse reason=unknown_person` or `not_owner` on a real member: the roster is stale, not the member's fault.
+- `decision=not_checked reason=protocol`: the kernel is older than the code; restart it.
+- A run of `not_checked reason=timeout` or `unavailable`: the kernel is slow or down. Changes still go through, unchecked.
+
+Demo accounts cannot sign in to the screen routes: spoken actions go through `intent-dispatch`; for the rest, run the real door
+function in a script under the service environment. That is a live action and the coordinator's call.
+
+**Roll back** (any area, any time; nothing else to undo, and the kernel unit stays up for the other areas):
+
+```bash
+sed -i '/^ZOE_OS_<AREA>=/d' ~/.config/zoe/switch-on.env
+flock -n /tmp/zoe-voice-harness.lock true && systemctl --user restart zoe-data.service
+```
+
+**Confirming a roll-back took.** The running service no longer has the flag, and a change made in the area afterwards writes no
+new `ZOE_OS_ACT area=<area>` line:
+
+```bash
+pid=$(systemctl --user show zoe-data.service -p MainPID --value)
+tr '\0' '\n' < /proc/$pid/environ | grep -c '^ZOE_OS_<AREA>=kernel$'      # 0 (a count: never print the environment)
+grep -c 'ZOE_OS_ACT area=<area>' ~/.zoe-logs/zoe-data.app.log               # note it, make one change, run again: unchanged
+```
 
 ## 4. Optimisation track (runs alongside, never blocks a phase)
 

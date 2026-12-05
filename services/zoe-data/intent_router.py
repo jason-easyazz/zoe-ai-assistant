@@ -9,6 +9,7 @@ Pattern priority: domain-specific (calendar, reminder, contact, note) checked
 BEFORE generic list patterns to avoid collisions like "what's on my calendar"
 matching as list_show.
 """
+import memory_actor
 import asyncio
 import hashlib
 import hmac
@@ -35,6 +36,8 @@ from list_service import HouseholdListUnavailable, ListRefused, note_item_left, 
 from time_utils import today_for_zoe_tz
 from typed_env import env_str
 from zoe_pi_promotion import LOW_RISK_PI_INTENT_GROUPS
+import kernel_door
+import people_service
 
 if TYPE_CHECKING:
     from conversation_context import ConversationContext
@@ -247,6 +250,9 @@ class Intent:
     name: str
     slots: dict = field(default_factory=dict)
     confidence: float = 0.9
+    #: the conversation this intent was detected in (a chat session id, ``panel:<id>`` for a panel's voice): an id, never
+    #: words. "" when the caller did not say. What "cancel that" binds the reminder just made to (``_JUST_SET_REMINDER``).
+    conversation: str = field(default="", compare=False, repr=False)
 
 
 _TIME_QUERY_RE = re.compile(
@@ -615,6 +621,22 @@ _CONTACTS_LIST_ALL_RES = tuple(re.compile(p) for p in (
     r"^(?:list|show(?:\s+me)?|tell\s+me)\s+(?:everyone|everybody|all\s+(?:the\s+)?people)\s+(?:i\s+have\s+)?(?:saved|in\s+my\s+contacts)$",
     r"^how\s+many\s+(?:contacts|people)\s+do\s+i\s+have(?:\s+saved)?(?:\s+in\s+my\s+contacts)?$",
 ))
+
+# Asking to OPEN the contacts screen ("open my contacts", "show me my contacts", "go to the contacts page"): a SUBSET of the
+# empty-query people_search shapes above. "list my contacts", "who is in my contacts", "how many contacts" and every "who is X"
+# lookup are not navigation and stay spoken only. Used by the voice lane (``routers/voice_tts.py``) to switch the panel screen.
+_CONTACTS_NAV_RE = re.compile(
+    rf"^(?:(?:can|could|would) you\s+|please\s+)?(?:open(?:\s+up)?|show(?:\s+me)?|go\s+to|bring\s+up|pull\s+up|take\s+me\s+to)\s+"
+    rf"(?:all\s+(?:of\s+)?)?(?:the\s+|my\s+)?{_CONTACTS_BOOK}(?:\s+(?:page|screen))?(?:\s+please)?\??$"
+)
+
+
+def is_contacts_navigation(text: str) -> bool:
+    """True when the utterance asks to OPEN the contacts screen (``detect_intent``'s normalisation, then ``_CONTACTS_NAV_RE``)."""
+    try:
+        return bool(_CONTACTS_NAV_RE.match(_normalize_chat_intent_text(text)))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _who_is_obj_words(obj: str) -> list[str]:
@@ -2412,6 +2434,58 @@ async def detect_and_extract_intent(
     context: "Optional[ConversationContext]" = None,
     session_id: Optional[str] = None,
 ) -> Optional["Intent"]:
+    """``_detect_and_extract_intent`` (below), with the conversation carried on the intent it returns (``Intent.conversation``
+    = ``session_id``) and "cancel that" bound to the reminder THIS conversation just made.
+
+    The binding does not depend on the caller keeping a ``ConversationContext``: the non-streaming chat route keeps none, so
+    there "cancel that" went to the brain, which has no way to cancel. When the caller names its conversation, the whole
+    utterance is an affirmative cancel of "that" (``conversation_context._CANCEL_THAT_RE``) and this conversation holds a
+    just-set reminder, the turn IS ``reminder_cancel``. Any other intent detected in the conversation ends the binding (what
+    "that" means has moved on); a turn that matches no intent leaves it, as the context's own two minutes always did."""
+    conversation = str(session_id or "")
+    intent: Optional[Intent] = None
+    if _conversation_spoke_of_a_reminder(user_id, conversation):
+        from conversation_context import _CANCEL_THAT_RE
+
+        if _CANCEL_THAT_RE.match(str(text or "").strip().lower()):
+            intent = Intent("reminder_cancel", {"title": "", "after": "reminder_create"})
+    if intent is None:
+        intent = await _detect_and_extract_intent(text, user_id, context=context, session_id=session_id)
+        return in_conversation(intent, user_id, conversation)
+    if conversation:
+        intent.conversation = conversation
+    return intent
+
+
+def in_conversation(intent: Optional[Intent], user_id: str, session_id: Optional[str]) -> Optional[Intent]:
+    """Put a newly found intent into its conversation: it carries the conversation's id (``Intent.conversation``), and any
+    intent other than a reminder create / cancel ENDS the "cancel that" binding ("that" is no longer the reminder); a new
+    reminder create unbinds the EARLIER reminder at once (the binding to the new one is made when it exists). The ONE
+    rule for every way an intent is found in a conversation: the detector above, and the chat route's short-utterance
+    classifier (which finds intents the detector missed). Without the second, "remind me ..., set a timer, cancel that"
+    deleted the reminder and left the timer running."""
+    conversation = str(session_id or "")
+    if intent is None or not conversation:
+        return intent
+    if intent.name == "reminder_create":
+        # A NEW create is being asked for here: "that" is no longer the reminder made earlier in this conversation, whatever
+        # happens to this request next (it may come back as a form to fill in, be refused, or fail, and never reach the
+        # executor). The conversation is still about a reminder, so the note stays with NO id: a "cancel that" before the new
+        # one exists is told there is nothing to cancel. The executor files the new reminder's id when it has made it.
+        if _conversation_spoke_of_a_reminder(user_id, conversation):
+            _note_reminder_just_set(user_id, "", "", conversation)
+    elif intent.name != "reminder_cancel":
+        _forget_reminder_just_set(user_id, "", conversation)
+    intent.conversation = conversation
+    return intent
+
+
+async def _detect_and_extract_intent(
+    text: str,
+    user_id: str = "guest",  # fail-open to least-privilege, not admin (#1021/#1032 posture)
+    context: "Optional[ConversationContext]" = None,
+    session_id: Optional[str] = None,
+) -> Optional["Intent"]:
     """
     Async wrapper around detect_intent that populates structured slots for create
     intents via the local LLM (nlu_extractor).
@@ -2861,10 +2935,12 @@ async def _load_direct_execution_user(db, user_id: str) -> Optional[dict]:
 # is nothing to cancel, whatever older reminders share its title). Memory only, the conversation context's own two minutes.
 #
 # One member can be in several conversations at once (chat keeps a context per session, each panel its own), so the note is not
-# "the member's last reminder": it is, per member, a small map from a KEYED DIGEST of the title as that create was asked to the
-# reminder it made. A "cancel that" carries the title ITS conversation resolved, so it finds the reminder its own conversation
-# made, and one made meanwhile in another conversation is out of its reach. The digest is an HMAC under a random key made when
-# the process starts: never the title, never a plain hash of it, and useless outside this process.
+# "the member's last reminder": it is, per member, a small map from THE CONVERSATION the create happened in to the reminder it
+# made. The conversation is what the route knows it by (``Intent.conversation``: a chat session id, ``panel:<id>`` for a
+# panel's voice); a "cancel that" in that conversation finds that reminder and no other, so two chats that each set a reminder
+# with the SAME title cannot cancel each other's. Only a caller that names no conversation (an in-process dispatch) is filed
+# under the title as its create was asked, as before. Either key is stored as an HMAC under a random key made when the
+# process starts: never the title, never the session id, never a plain hash of either, and useless outside this process.
 #
 # It holds IDS, DIGESTS AND A NUMBER, never a word: what the reminder says is read from its row at the moment it is cancelled.
 # Expired notes are removed on every access, and a member's whole map goes with their forget
@@ -2876,9 +2952,11 @@ _JUST_SET_PER_MEMBER = 8               # conversations one member can have a jus
 _JUST_SET_KEY = os.urandom(32)
 
 
-def _asked_digest(title: str) -> str:
-    """A keyed digest of the title as a create was asked (trimmed, case-folded): what a note is filed under."""
-    return hmac.new(_JUST_SET_KEY, " ".join(str(title or "").split()).casefold().encode("utf-8"), hashlib.sha256).hexdigest()
+def _asked_digest(title: str, conversation: str = "") -> str:
+    """What a note is filed under: a keyed digest of the conversation the create happened in, or (no conversation named) of
+    the title as that create was asked (trimmed, case-folded). The two kinds can never collide (a different prefix is hashed)."""
+    what = "c\x00" + str(conversation) if conversation else "t\x00" + " ".join(str(title or "").split()).casefold()
+    return hmac.new(_JUST_SET_KEY, what.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def _prune_just_set() -> None:
@@ -2891,39 +2969,57 @@ def _prune_just_set() -> None:
             del _JUST_SET_REMINDER[uid]
 
 
-def _forget_reminder_just_set(user_id: str, title: str) -> None:
+def _forget_reminder_just_set(user_id: str, title: str, conversation: str = "") -> None:
     """Drop the note for this request (a new create of it is being attempted, or its reminder was cancelled or has gone)."""
     _prune_just_set()
     notes = _JUST_SET_REMINDER.get(user_id)
     if notes is not None:
-        notes.pop(_asked_digest(title), None)
+        notes.pop(_asked_digest(title, conversation), None)
         if not notes:
             del _JUST_SET_REMINDER[user_id]
 
 
-def _note_reminder_just_set(user_id: str, reminder_id: str, title: str) -> None:
+def _note_reminder_just_set(user_id: str, reminder_id: str, title: str, conversation: str = "") -> None:
     _prune_just_set()
     if user_id not in _JUST_SET_REMINDER and len(_JUST_SET_REMINDER) >= _JUST_SET_MAX:
         _JUST_SET_REMINDER.clear()
     notes = _JUST_SET_REMINDER.setdefault(user_id, {})
-    notes.pop(_asked_digest(title), None)                       # the same request again: the latest reminder is "that"
+    notes.pop(_asked_digest(title, conversation), None)         # the same conversation again: the latest reminder is "that"
     while len(notes) >= _JUST_SET_PER_MEMBER:
         del notes[min(notes, key=lambda k: notes[k][1])]        # the oldest goes
-    notes[_asked_digest(title)] = (reminder_id, time.monotonic())
+    notes[_asked_digest(title, conversation)] = (reminder_id, time.monotonic())
 
 
-def _reminder_just_set(user_id: str, title: str) -> Optional[str]:
-    """The id of the reminder made by the spoken create this conversation's "cancel that" follows (the create asked with this
-    title), while it is still inside the window; else None. No reminder is looked up by its title: only this note is."""
+def _reminder_just_set(user_id: str, title: str, conversation: str = "") -> Optional[str]:
+    """The id of the reminder made by the create this conversation's "cancel that" follows, while it is still inside the
+    window; else None. No reminder is looked up by its title: only this note is."""
     _prune_just_set()
-    entry = _JUST_SET_REMINDER.get(user_id, {}).get(_asked_digest(title))
-    return entry[0] if entry else None
+    entry = _JUST_SET_REMINDER.get(user_id, {}).get(_asked_digest(title, conversation))
+    return (entry[0] or None) if entry else None
 
 
-async def _execute_reminder_create_direct(intent: Intent, user_id: str) -> Optional[str]:
+def _conversation_spoke_of_a_reminder(user_id: str, conversation: str) -> bool:
+    """Did this conversation just set a reminder, or just cancel the one it set (inside the window)? Then "cancel that" is
+    about that reminder, and is answered by the cancel executor even when nothing is left to cancel."""
+    _prune_just_set()
+    return bool(conversation) and _asked_digest("", conversation) in _JUST_SET_REMINDER.get(user_id, {})
+
+
+def _reminder_just_cancelled(user_id: str, asked: str, conversation: str) -> None:
+    """The reminder was cancelled (or has gone). With no conversation named the note is dropped, as before. In a named
+    conversation it is kept for the rest of its window with NO id: a second "cancel that" there is still about the reminder,
+    and is told there is nothing to cancel instead of being sent off to the brain."""
+    if conversation:
+        _note_reminder_just_set(user_id, "", asked, conversation)
+    else:
+        _forget_reminder_just_set(user_id, asked)
+
+
+async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamps_at: Optional[dict] = None) -> Optional[str]:
     slots = intent.slots or {}
     # a new create of this request is being attempted: "that" is no longer what the last attempt at it made
-    _forget_reminder_just_set(user_id, str(slots.get("title") or ""))
+    conversation = str(getattr(intent, "conversation", "") or "")
+    _forget_reminder_just_set(user_id, str(slots.get("title") or ""), conversation)
     if slots.get("unsupported_recurrence"):
         return (
             f"I can't repeat a reminder {slots['unsupported_recurrence']} yet, so I haven't set it. "
@@ -2933,10 +3029,16 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str) -> Optio
     if not title:
         return None
     try:
+        from reminder_service import ReminderRefused, create_reminder_record, stamps_now
+    except Exception as exc:      # the door cannot load: main's answer (the generic handler below, None) - never an unbound name
+        logger.warning("reminder_create direct execution unavailable: %s", exc)
+        return None
+    try:
         from database import get_db_ctx
         from models import ReminderCreate
-        from reminder_service import create_reminder_record
 
+        if stamps_at is None:         # the request's own snapshot when ``execute_intent`` took one; only a direct call takes one HERE
+            stamps_at = stamps_now()      # the Zoe OS reminders door: stamped before anything is awaited
         async with get_db_ctx() as db:
             user = await _load_direct_execution_user(db, user_id)
             if not user:
@@ -2948,11 +3050,13 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str) -> Optio
                 category=slots.get("category") or "general",
                 recurring_pattern=slots.get("recurrence") or None,
             )
-            reminder = await create_reminder_record(payload, user=user, db=db)
+            reminder = await create_reminder_record(payload, user=user, db=db, stamps_at=stamps_at)
         reply = _format_response(intent, json.dumps(reminder, default=str))
         if reminder.get("id"):
-            _note_reminder_just_set(user_id, str(reminder["id"]), title)       # only now: the reminder exists
+            _note_reminder_just_set(user_id, str(reminder["id"]), title, conversation)       # only now: the reminder exists
         return reply
+    except ReminderRefused as exc:   # the Zoe OS kernel said no (ZOE_OS_REMINDERS=kernel): final, nothing was written, said plainly
+        return exc.line()
     except HTTPException as exc:
         # reminder_service.ReminderPastError: a day or time already gone, nothing stored. A spoken turn is told so; the
         # brain's dispatch endpoint (PAST_IS_AN_ERROR) gets the 422 so its log and the tool result stay honest.
@@ -2965,16 +3069,17 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str) -> Optio
         return None
 
 
-async def _execute_reminder_cancel_direct(intent: Intent, user_id: str) -> str:
+async def _execute_reminder_cancel_direct(intent: Intent, user_id: str, *, stamps_at: Optional[dict] = None) -> str:
     """"cancel that" right after a spoken reminder (``reminder_cancel`` with ``after=reminder_create``): the reminder THAT create
     made is cancelled, by its id, via ``reminder_service.delete_reminder_record``. No reminder is ever found by its title: if
     the create was refused or failed, this is a second "cancel that", or the row has gone since (deleted, forgotten), nothing is
     cancelled and the reply says so. What the reminder says is read from its row, here, for the reply. Always answers; never
     falls through to the brain."""
-    from reminder_service import SPOKEN, delete_reminder_record
+    from reminder_service import SPOKEN, ReminderRefused, delete_reminder_record
 
-    asked = str((intent.slots or {}).get("title") or "")       # the title THIS conversation's create was asked with
-    reminder_id = _reminder_just_set(user_id, asked)
+    asked = str((intent.slots or {}).get("title") or "")       # the title the create was asked with (used only with no conversation)
+    conversation = str(getattr(intent, "conversation", "") or "")
+    reminder_id = _reminder_just_set(user_id, asked, conversation)
     if reminder_id is None:
         return SPOKEN["cancel_nothing"]
     try:
@@ -2987,15 +3092,17 @@ async def _execute_reminder_cancel_direct(intent: Intent, user_id: str) -> str:
             cursor = await db.execute("SELECT title FROM reminders WHERE user_id = ? AND id = ? AND deleted = 0", (user_id, reminder_id))
             row = await cursor.fetchone()
             if row is None:                                # gone since it was set: nothing to cancel
-                _forget_reminder_just_set(user_id, asked)
+                _reminder_just_cancelled(user_id, asked, conversation)
                 return SPOKEN["cancel_nothing"]
             title = str(dict(row).get("title") or "").strip()
-            await delete_reminder_record(db, user, reminder_id, own_only=True)
-        _forget_reminder_just_set(user_id, asked)          # cancelled: a second "cancel that" has nothing to cancel
+            await delete_reminder_record(db, user, reminder_id, own_only=True, stamps_at=stamps_at)
+        _reminder_just_cancelled(user_id, asked, conversation)           # cancelled: a second "cancel that" has nothing to cancel
         return SPOKEN["cancelled"].format(title=title)
+    except ReminderRefused as exc:   # the Zoe OS kernel said no: final, nothing was cancelled
+        return exc.line()
     except HTTPException as exc:
         if exc.status_code == 404:
-            _forget_reminder_just_set(user_id, asked)
+            _reminder_just_cancelled(user_id, asked, conversation)
             return SPOKEN["cancel_not_found"]
         return SPOKEN["cancel_failed"]
     except Exception as exc:  # noqa: BLE001 - the store failing: say nothing changed
@@ -3159,7 +3266,7 @@ def _no_such_list_reply(name: str, item: str = "") -> str:
             "Which list should it go on - your to-do list or the shopping list?")
 
 
-async def _execute_list_add_direct(intent: Intent, user_id: str) -> Optional[str]:
+async def _execute_list_add_direct(intent: Intent, user_id: str, *, stamps_at: Optional[dict] = None) -> Optional[str]:
     """Add an item to the user's list straight through the DB, mirroring
     mcp_server's list_add_item tool (same list resolution, family/personal
     visibility default, and list creation) for the acting user. Returns a confirming string on
@@ -3209,6 +3316,7 @@ async def _execute_list_add_direct(intent: Intent, user_id: str) -> Optional[str
                 # re-POST replays the identical add seconds later — treat it as
                 # already done instead of inserting a duplicate.
                 dedup_window_s=10,
+                stamps_at=stamps_at,      # the request's snapshot (None from a direct call: taken once inside the add)
             )
         list_id = outcome["list_id"]
         item_id = outcome["item_id"]
@@ -3500,7 +3608,7 @@ def _past_event_note(start_date: str, start_time: Optional[str], now) -> str:
     return ""
 
 
-async def _execute_calendar_create_direct(intent: Intent, user_id: str) -> Optional[str]:
+async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamps_at: Optional[dict] = None) -> Optional[str]:
     """Create a calendar event straight through the DB, mirroring mcp_server's
     calendar_create_event tool (same events columns, category default 'general',
     visibility 'family' except a health event, which is 'personal' - calendar_service), for the acting user. Slots are normalised with _parse_date/_parse_time. Unlike the note/journal/
@@ -3532,9 +3640,15 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str) -> Optio
     start_time = _parse_time(str(slots.get("time") or "")) if slots.get("time") else None
     category = str(slots.get("category") or "general").strip() or "general"
     try:
-        from calendar_service import conversational_visibility, create_event_record
+        from calendar_service import EventRefused, conversational_visibility, create_event_record, stamps_now
+    except Exception as exc:      # the door cannot load: main's answer (the generic handler below, None) - never an unbound name
+        logger.warning("calendar_create direct execution unavailable: %s", exc)
+        return None
+    try:
         from database import get_db_ctx
 
+        if stamps_at is None:         # the request's own snapshot when ``execute_intent`` took one; only a direct call takes one HERE
+            stamps_at = stamps_now()      # the Zoe OS calendar door: stamped before anything is awaited
         async with get_db_ctx() as db:
             record = await create_event_record(
                 db,
@@ -3546,6 +3660,8 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str) -> Optio
                 all_day=not start_time,
                 # a health event written from a conversation is personal (calendar_service)
                 visibility=conversational_visibility(title, category),
+                actor=user_id,
+                stamps_at=stamps_at,
             )
         event_id = record["id"]
         await _notify_ui_channel(
@@ -3558,12 +3674,14 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str) -> Optio
         clock = _say_clock(start_time) if start_time else ""
         when_phrase = f"{when} at {clock}" if clock else when
         return f"Added {title} to your calendar {when_phrase}.{_past_event_note(start_date, start_time, now)}"
+    except EventRefused as exc:      # the Zoe OS kernel said no (ZOE_OS_CALENDAR=kernel): final, nothing was written, said plainly
+        return exc.line()
     except Exception as exc:
         logger.warning("calendar_create direct execution unavailable: %s", exc)
         return None
 
 
-async def _execute_note_create_direct(intent: Intent, user_id: str) -> Optional[str]:
+async def _execute_note_create_direct(intent: Intent, user_id: str, *, stamps_at: Optional[dict] = None) -> Optional[str]:
     """Save a note straight through the DB, mirroring mcp_server's note_create
     tool (same notes columns, category default 'general', visibility 'personal',
     and best-effort MemPalace mirror via routers.notes._store_note_memory) for
@@ -3576,16 +3694,22 @@ async def _execute_note_create_direct(intent: Intent, user_id: str) -> Optional[
     title = slots.get("title")
     title = str(title).strip() if title else None
     category = str(slots.get("category") or "general").strip() or "general"
+    cannot_load = None
+    try:
+        import note_service
+    except Exception as exc:      # the door cannot load. Not answered HERE: with the door's module loaded inside the store's
+        note_service, cannot_load = None, exc      # context (as before this door asked the kernel) the store was opened first
     try:
         from database import get_db_ctx
 
+        if cannot_load is None and stamps_at is None:      # the request's own snapshot when it was handed in; else taken HERE
+            stamps_at = note_service.stamps_now()      # the Zoe OS notes door: stamped before anything is awaited
         note_id = str(uuid.uuid4())
         async with get_db_ctx() as db:
-            await db.execute(
-                "INSERT INTO notes (id, user_id, title, content, category, visibility)"
-                " VALUES (?,?,?,?,?,?)",
-                (note_id, user_id, title, content, category, "personal"),
-            )
+            if cannot_load is not None:      # the same order as before: the store is opened, THEN the failed load ends it (None)
+                raise cannot_load
+            await note_service.said_note_record(db, note_id=note_id, user_id=user_id, title=title, content=content, category=category,
+                                                stamps_at=stamps_at)
             # Mirror mcp_server: best-effort MemPalace write inside the same
             # session, never fatal to the note write itself.
             try:
@@ -3605,12 +3729,14 @@ async def _execute_note_create_direct(intent: Intent, user_id: str) -> Optional[
             "notes", "note_created", {"id": note_id, "title": title, "category": category},
         )
         return "Saved your note."
+    except (note_service.NoteRefused if note_service is not None else ()) as exc:      # the Zoe OS kernel said no (ZOE_OS_NOTES=kernel): final, nothing was written
+        return exc.line()
     except Exception as exc:
         logger.warning("note_create direct execution unavailable: %s", exc)
         return None
 
 
-async def _execute_journal_create_direct(intent: Intent, user_id: str) -> Optional[str]:
+async def _execute_journal_create_direct(intent: Intent, user_id: str, *, stamps_at: Optional[dict] = None) -> Optional[str]:
     """Write a journal entry straight through the DB, mirroring mcp_server's
     journal_create_entry tool (same journal_entries columns, comma-split tags
     JSON, visibility 'personal', deleted 0, best-effort MemPalace mirror) for
@@ -3628,16 +3754,22 @@ async def _execute_journal_create_direct(intent: Intent, user_id: str) -> Option
     tags_json = (
         json.dumps([t.strip() for t in str(tags_str).split(",")]) if tags_str else None
     )
+    cannot_load = None
+    try:
+        import journal_service
+    except Exception as exc:      # the door cannot load. Not answered HERE: with the door's module loaded inside the store's
+        journal_service, cannot_load = None, exc      # context (as before this door asked the kernel) the store was opened first
     try:
         from database import get_db_ctx
 
+        if cannot_load is None and stamps_at is None:      # the request's own snapshot when it was handed in; else taken HERE
+            stamps_at = journal_service.stamps_now()      # the Zoe OS journal door: stamped before anything is awaited
         entry_id = str(uuid.uuid4())
         async with get_db_ctx() as db:
-            await db.execute(
-                "INSERT INTO journal_entries (id, user_id, content, title, mood, mood_score,"
-                " tags, visibility, deleted) VALUES (?,?,?,?,?,?,?,'personal',0)",
-                (entry_id, user_id, content, title, mood, mood_score, tags_json),
-            )
+            if cannot_load is not None:      # the same order as before: the store is opened, THEN the failed load ends it (None)
+                raise cannot_load
+            await journal_service.said_entry_record(db, entry_id=entry_id, user_id=user_id, content=content, title=title, mood=mood,
+                                                    mood_score=mood_score, tags_json=tags_json, stamps_at=stamps_at)
             try:
                 from routers.journal import _store_journal_memory  # type: ignore
 
@@ -3653,12 +3785,14 @@ async def _execute_journal_create_direct(intent: Intent, user_id: str) -> Option
             "journal", "entry_created", {"id": entry_id, "title": title, "mood": mood},
         )
         return "Saved your journal entry."
+    except (journal_service.JournalRefused if journal_service is not None else ()) as exc:      # the Zoe OS kernel said no (ZOE_OS_JOURNAL=kernel): final, nothing was written
+        return exc.line()
     except Exception as exc:
         logger.warning("journal_create direct execution unavailable: %s", exc)
         return None
 
 
-async def _execute_people_create_direct(intent: Intent, user_id: str) -> Optional[str]:
+async def _execute_people_create_direct(intent: Intent, user_id: str, *, stamps_at: Optional[dict] = None) -> Optional[str]:
     """Create a person straight through the DB, mirroring mcp_server's
     people_create tool (same people columns, circle default 'circle', context
     default 'personal', visibility 'family', best-effort MemPalace mirror) for
@@ -3692,6 +3826,8 @@ async def _execute_people_create_direct(intent: Intent, user_id: str) -> Optiona
     try:
         from database import get_db_ctx
 
+        if stamps_at is None:         # the request's own snapshot when it was handed in; only a direct call takes one HERE
+            stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before anything is awaited
         person_id = str(uuid.uuid4())
         async with get_db_ctx() as db:
             # Ensure the acting user exists first. The intent-dispatch path the
@@ -3721,14 +3857,14 @@ async def _execute_people_create_direct(intent: Intent, user_id: str) -> Optiona
                 # first name + relation are one person: never mint a second row.
                 merged = await _merge_into_same_person(
                     db, user_id, name, relationship,
-                    can_ask=not slots.get("no_followup"))
+                    can_ask=not slots.get("no_followup"), stamps_at=stamps_at)
                 if merged:
                     return merged
-            await db.execute(
-                "INSERT INTO people (id, user_id, name, relationship, birthday, phone, email,"
-                " notes, visibility, circle, context) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            await people_service.write_contact(
+                db, "said_create",
                 (person_id, user_id, name, relationship, None, None, None, None,
                  visibility, circle, context),
+                actor=user_id, person_id=person_id, owner=user_id, visibility=visibility, stamps_at=stamps_at,
             )
             try:
                 from routers.people import _store_person_memory  # type: ignore
@@ -3749,6 +3885,8 @@ async def _execute_people_create_direct(intent: Intent, user_id: str) -> Optiona
             return _cc.format_created(name, relationship)
         rel_phrase = f" as your {relationship}" if relationship else ""
         return f"Added {name}{rel_phrase} to your contacts."
+    except people_service.ContactRefused as exc:      # the Zoe OS kernel said no (ZOE_OS_PEOPLE=kernel): final, nothing was written
+        return exc.line()
     except Exception as exc:
         logger.warning("people_create direct execution unavailable: %s", exc)
         return None
@@ -3758,7 +3896,8 @@ def _and_list(items: list[str]) -> str:
     return _cc.join_and([i for i in items if i])
 
 
-async def _execute_pending_offer_batch(intent: Intent, user_id: str) -> str:
+async def _execute_pending_offer_batch(intent: Intent, user_id: str, *, acting: "Optional[memory_actor.Acting]" = None,
+                                       stamps_at: Optional[dict] = None) -> str:
     """ZOE_CONTACT_OFFER_BATCH: act on the WHOLE surfaced offer set from one
     reply. Each offer still goes through the sanctioned per-row path
     (execute_suggestion / mark_resolved); only the fan-out and the wording are
@@ -3773,7 +3912,7 @@ async def _execute_pending_offer_batch(intent: Intent, user_id: str) -> str:
     drop_names = list(slots.get("dismiss_names") or [])
     drop_names += [""] * (len(drop_ids) - len(drop_names))
     if intent.name == "pending_offer_dismiss":
-        done = [n or "them" for i, n in zip(ids, names) if await mark_resolved(i, user_id)]
+        done = [n or "them" for i, n in zip(ids, names) if await mark_resolved(i, user_id, acting=acting)]
         if not done:
             return ("I tried to drop those offers but couldn't update them just now — "
                     "if I ask again, another no will clear them.")
@@ -3782,14 +3921,14 @@ async def _execute_pending_offer_batch(intent: Intent, user_id: str) -> str:
     failed: list[str] = []
     notes: list[str] = []  # already-have / updated / same-person question: not "added"
     for sid, nm in zip(ids, names):
-        res = await execute_suggestion(sid, user_id)
+        res = await execute_suggestion(sid, user_id, acting=acting, stamps_at=stamps_at)
         if not res.get("ok"):
             failed.append(nm or "them")
             logger.info("pending_offer_accept(batch) failed user=%s err=%s", user_id, res.get("error"))
             continue
         note = _accept_note(res.get("result") or {}, user_id)
         (notes if note else saved).append(note or nm or "them")
-    dropped = [n for i, n in zip(drop_ids, drop_names) if await mark_resolved(i, user_id)]
+    dropped = [n for i, n in zip(drop_ids, drop_names) if await mark_resolved(i, user_id, acting=acting)]
     if saved:
         out = f"Done — I've added {_and_list(saved)} to your contacts."
     elif notes:
@@ -3859,7 +3998,7 @@ def _remember_same_person_question(user_id: str, stub: dict, name: str,
 
 async def _merge_into_same_person(db, user_id: str, name: str,
                                   relationship: Optional[str],
-                                  can_ask: bool = True) -> Optional[str]:
+                                  can_ask: bool = True, *, stamps_at: Optional[dict]) -> Optional[str]:
     """Flag ZOE_CONTACTS_CONVERSATIONAL: the reply for a save that matches an
     existing contact of the same first name + compatible relation, or None when
     it is a genuinely new person (see contacts_conversation.decide_same_person).
@@ -3871,6 +4010,9 @@ async def _merge_into_same_person(db, user_id: str, name: str,
         memories); a NULL/'friend' stub or one with data may be a different
         person, so it is ASKED about ("is Dan Murphy the same person?") and
         renamed only on a yes (people_same_person_reply).
+
+    ``stamps_at``: the CALLER's ``people_service.stamps_now()``, taken before this reads the contacts (the Zoe OS contacts door
+    orders the rename against a forget by it; review of #2700: the rename took its own, after this read).
     """
     first = (name.split() or [""])[0]
     cur = await db.execute(
@@ -3884,7 +4026,7 @@ async def _merge_into_same_person(db, user_id: str, name: str,
     linked = await _cc.linked_memory_ids(user_id, stub_ids) if stub_ids else set()
     verdict, hits = _cc.decide_same_person(name, relationship, rows, frozenset(linked))
     if verdict == "upgrade":
-        await _rename_person_row(db, user_id, hits[0]["id"], name, relationship)
+        await _rename_person_row(db, user_id, hits[0]["id"], name, relationship, stamps_at=stamps_at)
     elif verdict == "ask":
         if not can_ask:
             # A channel that cannot bind the user's next turn to a queued question
@@ -3896,23 +4038,30 @@ async def _merge_into_same_person(db, user_id: str, name: str,
 
 
 async def _rename_person_row(db, user_id: str, person_id: str, name: str,
-                             relationship: Optional[str]) -> None:
+                             relationship: Optional[str], *, stamps_at: Optional[dict]) -> None:
     """Rename a contact in place: name, relationship (kept when none given),
-    is_partial cleared (it is a full contact now), memory mirror refreshed."""
+    is_partial cleared (it is a full contact now), memory mirror refreshed.
+    ``stamps_at``: the caller's ``people_service.stamps_now()``, taken before it read the contact (the Zoe OS contacts door;
+    the statement names the member: their own contact). A kernel refusal raises ``people_service.ContactRefused``."""
     from datetime import datetime, timezone
 
-    await db.execute(
-        "UPDATE people SET name = ?, relationship = COALESCE(?, relationship), is_partial = 0,"
-        " updated_at = ? WHERE id = ? AND user_id = ?",
+    await people_service.write_contact(
+        db, "said_rename",
         (name, relationship or None, datetime.now(timezone.utc).isoformat(), person_id, user_id),
+        actor=user_id, person_id=person_id, owner=user_id, stamps_at=stamps_at,
     )
     await _notify_ui_channel(
         "all", "people:updated", {"id": person_id, "name": name, "relationship": relationship or None})
     await _cc.refresh_person_mirror(user_id, person_id, name, relationship)
 
 
-async def _execute_same_person_reply(intent: Intent, user_id: str) -> str:
+async def _execute_same_person_reply(intent: Intent, user_id: str, *, stamps_at: Optional[dict] = None) -> str:
     """The user answered 'is <new name> the same person as <stub>?'."""
+    # the Zoe OS contacts door: stamped before anything is awaited (the stub was read on the turn that asked; this reply is the
+    # member acting now, so a forget confirmed in between orders before it, like any later act of theirs). A snapshot the
+    # request's entry point already took (``execute_intent``) is the one used; only a direct call takes one HERE.
+    if stamps_at is None:
+        stamps_at = people_service.stamps_now()
     slots = intent.slots or {}
     _cc.pop_same_person(user_id)
     name, rel = str(slots.get("name") or ""), slots.get("relationship") or None
@@ -3920,12 +4069,16 @@ async def _execute_same_person_reply(intent: Intent, user_id: str) -> str:
     if slots.get("confirm"):
         from database import get_db_ctx
 
-        async with get_db_ctx() as db:
-            await _rename_person_row(db, user_id, str(slots.get("stub_id")), name, rel)
-        out = f"Done — I've updated {stub_name} to {name}{_rel_suffix(rel)}."
+        try:
+            async with get_db_ctx() as db:
+                await _rename_person_row(db, user_id, str(slots.get("stub_id")), name, rel, stamps_at=stamps_at)
+        except people_service.ContactRefused as exc:      # the Zoe OS kernel said no (ZOE_OS_PEOPLE=kernel): final, nothing written
+            out = exc.line()                              # (review of #2700: this crashed the voice turn instead of saying so)
+        else:
+            out = f"Done — I've updated {stub_name} to {name}{_rel_suffix(rel)}."
     else:
         out = await _execute_people_create_direct(
-            Intent("people_create", {"name": name, "relationship": rel, "force_new": True}), user_id) \
+            Intent("people_create", {"name": name, "relationship": rel, "force_new": True}), user_id, stamps_at=stamps_at) \
             or f"I couldn't add {name} just now."
     nxt = _cc.peek_same_person(user_id)
     return f"{out} {nxt['question']}" if nxt else out
@@ -4201,10 +4354,13 @@ def _forget_preview(text: str) -> str:
     return preview if len(preview) <= 80 else preview[:77].rstrip() + "…"
 
 
-async def _execute_forget_last(user_id: str) -> str:
+async def _execute_forget_last(user_id: str, *, acting: "Optional[memory_actor.Acting]" = None) -> str:
     """ "forget that": retract the owner's PREVIOUS TURN (turn_forget) - the rows written from it, its in-flight capture
     (refused from now on), its exact-words index entry and its transcript row (flagged off the record for the nightly
-    readers). Rows from any OTHER turn are never touched; with no turn to bind to, ask which thing. Never raises."""
+    readers). Rows from any OTHER turn are never touched; with no turn to bind to, ask which thing. Never raises.
+    ``acting``: the snapshot of the request when its entry point took one (``execute_intent``); a direct call builds one HERE."""
+    if acting is None:
+        acting = memory_actor.member(user_id)
     import turn_forget
 
     turn = turn_forget.previous_turn(user_id)
@@ -4252,7 +4408,7 @@ async def _execute_forget_last(user_id: str) -> str:
 
     async def _reject(row) -> bool:
         try:
-            return await svc.review(row.id, decision="reject", actor=user_id, note="forget_last") is not None
+            return await svc.review(row.id, decision="reject", actor=user_id, note="forget_last", acting=acting) is not None
         except Exception as exc:  # noqa: BLE001
             plan.failed()
             logger.warning("memory_forget_last: reject failed (%s)", type(exc).__name__)
@@ -4294,7 +4450,7 @@ async def _execute_forget_last(user_id: str) -> str:
         try:
             from memory_service import physical_erase_enabled
             if physical_erase_enabled():
-                erased = await svc.erase_rows(user_id, erase_ids, actor=user_id, reason="forgotten by request (last)")
+                erased = await svc.erase_rows(user_id, erase_ids, actor=user_id, reason="forgotten by request (last)", acting=acting)
                 plan.note_erase(result=erased)
                 await turn_forget.clear_unerased(user_id)
                 finished_earlier = bool(carried)
@@ -4365,10 +4521,19 @@ def _note_forget_session(user_id: str) -> None:
         pass
 
 
-async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str]:
+async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Optional[memory_actor.Acting]" = None,
+                         stamps_at: Optional[dict] = None) -> Optional[str]:
     # ^ shared write funnel: fail-open to least-privilege guest, not admin, when a
     #   caller omits identity (#1021/#1032 posture). All live callers pass an explicit
     #   user_id; this default is defense-in-depth for future forgetful callers.
+    #   ``acting`` / ``stamps_at``: the snapshot of the request this intent belongs to, when an entry point of it took one (a
+    #   spoken yes to an offer; the teach lane's "forget that"); carried unchanged to every executor below. A caller with none
+    #   (the fast tier, a route) gets one taken HERE, before the barrier below is awaited: ONE snapshot per request, never a
+    #   later one inside an executor. (``stamps_at`` serves every door an executor can reach; each door checks its own flag.)
+    if acting is None:
+        acting = memory_actor.member(user_id)
+    if stamps_at is None:
+        stamps_at = kernel_door.stamps_now("memory", "reminders", "calendar", "notes", "journal", "people", "lists", "alarms", "timers")
     await _speculative_side_effect_barrier(intent.name)
     try:  # failure capture (ZOE_STRUGGLE_OUTCOMES, default off): the intent NAME that executed this user's turn - a deque append
         import struggle_detector as _sd
@@ -4381,12 +4546,13 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
         # Anyone AT THE PANEL may add, tick off and read the HOUSEHOLD list (a fridge list). The executors resolve a
         # guest to family-visible lists only and never create a list a guest would own.
         direct = {
-            "list_add": _execute_list_add_direct,
             "list_remove": _execute_list_remove_direct,
             "list_rename": _execute_list_rename_direct,
             "list_show": _execute_list_show_direct,
-        }[intent.name]
-        return (await direct(intent, user_id)) or "I couldn't reach the household list just now, so nothing has changed."
+        }.get(intent.name)          # (an add is called below with the request's own snapshot)
+        done = await (_execute_list_add_direct(intent, user_id, stamps_at=stamps_at) if intent.name == "list_add"
+                      else direct(intent, user_id))
+        return done or "I couldn't reach the household list just now, so nothing has changed."
     if _is_guest_identity(user_id) and intent.name.startswith(_GUEST_GATED_INTENTS):
         # Same posture as voice (which challenges for who+PIN): personal data
         # needs a signed-in identity. Chat has no PIN pad, so answer with the
@@ -4468,26 +4634,28 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
     # sanctioned pending_suggestions.execute_suggestion path (same as the panel
     # card's accept route); refusal dismisses so the offer stops re-surfacing.
     if intent.name == "people_same_person_reply":
-        return await _execute_same_person_reply(intent, user_id)
+        return await _execute_same_person_reply(intent, user_id, stamps_at=stamps_at)
 
     if intent.name in ("pending_offer_accept", "pending_offer_dismiss") and intent.slots.get("anticipation"):
         import anticipation
         return await anticipation.answer(
-            user_id, str(intent.slots.get("suggestion_id") or ""), intent.name == "pending_offer_accept")
+            user_id, str(intent.slots.get("suggestion_id") or ""), intent.name == "pending_offer_accept",
+            stamps_at=stamps_at)
 
     if intent.name in ("pending_offer_accept", "pending_offer_dismiss") and intent.slots.get("forget_alias"):
         import memory_forget_alias
         return await memory_forget_alias.answer(
-            user_id, str(intent.slots.get("suggestion_id") or ""), intent.name == "pending_offer_accept")
+            user_id, str(intent.slots.get("suggestion_id") or ""), intent.name == "pending_offer_accept",
+            acting=acting, stamps_at=stamps_at)
 
     if intent.name in ("pending_offer_accept", "pending_offer_dismiss") and \
             len(intent.slots.get("suggestion_ids") or []) + len(intent.slots.get("dismiss_ids") or []) > 1:
-        return await _execute_pending_offer_batch(intent, user_id)
+        return await _execute_pending_offer_batch(intent, user_id, acting=acting, stamps_at=stamps_at)
 
     if intent.name == "pending_offer_accept":
         from pending_suggestions import execute_suggestion
         _name = intent.slots.get("name") or "them"
-        res = await execute_suggestion(intent.slots.get("suggestion_id", ""), user_id)
+        res = await execute_suggestion(intent.slots.get("suggestion_id", ""), user_id, acting=acting, stamps_at=stamps_at)
         if res.get("ok"):
             logger.info("pending_offer_accept: contact saved user=%s", user_id)
             note = _accept_note(res.get("result") or {}, user_id)
@@ -4501,7 +4669,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
     if intent.name == "pending_offer_dismiss":
         from pending_suggestions import mark_resolved
         _name = intent.slots.get("name") or "them"
-        if await mark_resolved(intent.slots.get("suggestion_id", ""), user_id):
+        if await mark_resolved(intent.slots.get("suggestion_id", ""), user_id, acting=acting):
             return f"No problem — I won't save {_name} as a contact."
         # The update didn't land (DB failure / offer already gone) — be honest
         # so the user isn't told it's dismissed while it can keep resurfacing.
@@ -4517,13 +4685,13 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
     # "forget that" after a remark about the kitchen erased an unrelated, important row). No turn to bind to -> ask.
     if intent.name == "memory_forget_last":
         _note_forget_session(user_id)
-        return await _execute_forget_last(user_id)
+        return await _execute_forget_last(user_id, acting=acting)
 
     if intent.name == "memory_forget_entity" and intent.slots.get("topic"):
         # "forget what I told you about my mum's heart": rows holding the whole topic, never a fuzzy sweep (forget_topic)
         import forget_topic
         _note_forget_session(user_id)
-        return await forget_topic.execute(user_id, str(intent.slots.get("topic") or ""))
+        return await forget_topic.execute(user_id, str(intent.slots.get("topic") or ""), acting=acting)
 
     if intent.name == "memory_forget_entity" and intent.slots.get("undo"):
         # "keep the contact": put back the contact(s) + edges the last forget cascade removed.
@@ -4748,7 +4916,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
                 if not erase_ids:
                     return
                 erased = await svc.erase_rows(user_id, erase_ids, actor=user_id,
-                                              reason="forgotten by request (entity)")
+                                              reason="forgotten by request (entity)", acting=acting)
                 plan.note_erase(result=erased)
                 logger.info("memory_forget_entity: erased=%s ok=%s", erased.get("rows_removed"),
                             (erased.get("physical") or {}).get("ok"))
@@ -4784,7 +4952,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
         for r in matches:
             try:
                 ref = await svc.review(r.id, decision="archive", actor=user_id,
-                                       note=f"forget_entity:{name}")
+                                       note=f"forget_entity:{name}", acting=acting)
                 forgotten += 1
                 if ref is not None:      # None = the archive was refused / did nothing: never erase on top of that
                     archived_ids.append(r.id)
@@ -4852,8 +5020,9 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
         if slots.get("fact"):   # the pi classifier's already-extracted fact
             if not _atr.enabled():
                 return None
-            return await _atr.remember(str(slots["fact"]), user_id, utterance=str(slots.get("raw") or ""))
-        return await _atr.handle(str(slots.get("raw") or ""), user_id)
+            return await _atr.remember(str(slots["fact"]), user_id, utterance=str(slots.get("raw") or ""), acting=acting,
+                                       stamps_at=stamps_at)
+        return await _atr.handle(str(slots.get("raw") or ""), user_id, acting=acting, stamps_at=stamps_at)
 
     # "remember that <fact>" — an EXPLICIT, model-callable memory write. This is
     # the fulfillment for the Flue sidecar's remember_fact + remember_emotional_moment
@@ -4948,7 +5117,10 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
                 metadata=(emo_metadata or None),
                 anchor_text=anchor or None,
                 origin=teach_origin,
+                acting=acting,
             )
+        except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_MEMORY=kernel): nothing was stored; say why
+            return exc.line()
         except Exception as exc:
             logger.warning("memory_store ingest failed: %s", exc)
             return "I couldn't reach the memory store right now, so I haven't saved that."
@@ -5461,7 +5633,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
             return direct_result
 
     if intent.name == "list_add":
-        direct_result = await _execute_list_add_direct(intent, user_id)
+        direct_result = await _execute_list_add_direct(intent, user_id, stamps_at=stamps_at)
         if direct_result:
             return direct_result
 
@@ -5481,7 +5653,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
             return direct_result
 
     if intent.name == "reminder_create":
-        direct_result = await _execute_reminder_create_direct(intent, user_id)
+        direct_result = await _execute_reminder_create_direct(intent, user_id, stamps_at=stamps_at)
         if direct_result:
             return direct_result
         if (intent.slots or {}).get("recurrence"):
@@ -5496,25 +5668,25 @@ async def execute_intent(intent: Intent, user_id: str = "guest") -> Optional[str
             return direct_result
 
     if intent.name == "reminder_cancel" and (intent.slots or {}).get("after") == "reminder_create":
-        return await _execute_reminder_cancel_direct(intent, user_id)       # (after a timer: as it always was, below)
+        return await _execute_reminder_cancel_direct(intent, user_id, stamps_at=stamps_at)       # (after a timer: as it always was, below)
 
     if intent.name == "calendar_create":
-        direct_result = await _execute_calendar_create_direct(intent, user_id)
+        direct_result = await _execute_calendar_create_direct(intent, user_id, stamps_at=stamps_at)
         if direct_result:
             return direct_result
 
     if intent.name == "note_create":
-        direct_result = await _execute_note_create_direct(intent, user_id)
+        direct_result = await _execute_note_create_direct(intent, user_id, stamps_at=stamps_at)
         if direct_result:
             return direct_result
 
     if intent.name == "journal_create":
-        direct_result = await _execute_journal_create_direct(intent, user_id)
+        direct_result = await _execute_journal_create_direct(intent, user_id, stamps_at=stamps_at)
         if direct_result:
             return direct_result
 
     if intent.name == "people_create":
-        direct_result = await _execute_people_create_direct(intent, user_id)
+        direct_result = await _execute_people_create_direct(intent, user_id, stamps_at=stamps_at)
         if direct_result:
             return direct_result
 
@@ -5663,6 +5835,8 @@ async def _daily_briefing_weather(user_id: str) -> Optional[dict]:
                 "city": current.get("city") or city or "your area",
                 "description": current.get("description", ""),
             }
+    except kernel_door.Refused:      # the Zoe OS lookups door said no: the briefing has no weather line; nothing else is tried
+        return None
     except Exception as exc:
         logger.warning("daily briefing weather direct execution unavailable: %s", exc)
     return None
@@ -5792,6 +5966,8 @@ async def _execute_weather_direct(user_id: str, forecast: bool = False,
                     d0 = f.get("today") or {}
                     today_hi = d0.get("high")
                     today_desc = (str(d0.get("description", "")) or cur_desc).lower()
+                except kernel_door.Refused:      # refused part-way: the refusal is the answer (the handler at the end says it)
+                    raise
                 except Exception:
                     pass
                 wet_words = ("rain", "shower", "drizzle", "thunder", "storm", "sleet", "snow")
@@ -5861,9 +6037,13 @@ async def _execute_weather_direct(user_id: str, forecast: bool = False,
             try:
                 t = (await _get_forecast(lat, lon)).get("today")
                 today_high = round(float(t["high"])) if isinstance(t, dict) and t.get("high") is not None else None
+            except kernel_door.Refused:      # refused part-way: the refusal is the answer (the handler at the end says it)
+                raise
             except Exception:
                 pass
             return speak_current(city_name, current, today_high=today_high, feels=feels_whole)
+    except kernel_door.Refused as exc:      # the Zoe OS lookups door said no (ZOE_OS_LOOKUPS=kernel): said plainly, nothing sent
+        return exc.line()
     except Exception as exc:
         logger.warning("direct weather intent failed: %s", exc)
         return None
@@ -6116,6 +6296,8 @@ async def _music_assistant_play(query: str, user_id: str, room: object = None) -
         if hit:
             return "playing", hit
         return ("nothing_found" if await _ms.get_players() else "unavailable"), None
+    except kernel_door.Refused:      # the Zoe OS kernel said no: said by the executor; never a fall back to a house speaker
+        raise
     except Exception as exc:  # noqa: BLE001 - the HA fallback must still run
         logger.warning("music_play: music engine attempt failed (%s)", type(exc).__name__)
         return "unavailable", None
@@ -6194,6 +6376,8 @@ async def _music_assistant_control(cmd: str, room: object = None, value: object 
 
         command, args = spec
         return bool(await _ms._ma_ok(command, **args))
+    except kernel_door.Refused:      # the Zoe OS kernel said no (ZOE_OS_MUSIC=kernel): said by the executor, not as an engine fault
+        raise
     except Exception as exc:  # noqa: BLE001 - reported as a failure, never as success
         logger.warning("music_control: music engine command failed (%s)", type(exc).__name__)
         return False
@@ -6224,7 +6408,11 @@ async def _post_music_ha_control(client, ha_url: str, payload: dict) -> Optional
     if await _ho.refused(payload.get("entity_id"), payload.get("action"), payload.get("data"), via="music"):
         return _ho.REFUSAL
     try:
-        response = await client.post(f"{ha_url}/devices/control", json=payload)
+        import home_control
+
+        response = await home_control.send(ha_url, home_control.DEVICE, payload, client=client)
+    except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): nothing was sent
+        return exc.line()
     except Exception as exc:
         logger.warning("music HA control failed: %s", exc)
         return "I couldn't reach the Home Assistant bridge to control the music."
@@ -6235,6 +6423,15 @@ async def _post_music_ha_control(client, ha_url: str, payload: dict) -> Optional
 
 
 async def _execute_music_intent(intent: Intent, user_id: str) -> Optional[str]:
+    """``_execute_music_intent_asked`` (below). A refusal by the Zoe OS kernel (``ZOE_OS_MUSIC`` / ``ZOE_OS_HOME`` = kernel) is
+    final and said plainly; flag off, this is a plain call."""
+    try:
+        return await _execute_music_intent_asked(intent, user_id)
+    except kernel_door.Refused as exc:
+        return exc.line()
+
+
+async def _execute_music_intent_asked(intent: Intent, user_id: str) -> Optional[str]:
     """Route music intents: `music_play` tries Music Assistant first, then (like the
     rest) an HA media_player via the zoe-data HA bridge."""
     if (intent.slots or {}).get("delayed"):
@@ -6539,6 +6736,8 @@ async def _execute_music_intent(intent: Intent, user_id: str) -> Optional[str]:
                 pass
             return f"Volume set to {level}%."
 
+    except kernel_door.Refused:      # the Zoe OS kernel said no: the wrapper says the sentence
+        raise
     except Exception as exc:
         logger.warning("music intent failed: %s", exc)
     return None
@@ -6828,6 +7027,8 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
         # stops this path from inventing a success it did not verify.
         spoken = (result or {}).get("spoken_summary") or ""
         return spoken or None
+    except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): its own line, never "the bridge is down"
+        return exc.line()
     except Exception as exc:
         logger.warning("smart_home intent failed: %s", exc)
         # An HTTPStatusError means the bridge WAS reachable but rejected the

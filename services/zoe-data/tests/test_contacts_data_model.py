@@ -659,3 +659,48 @@ def test_api_import_card_export_and_member_isolation(api, db):
     assert api.client.get("/api/contacts/reviews").json()["reviews"] == []
     api.who["user"] = {"user_id": A, "role": "member", "username": "panel:kitchen", "device_token_role": "member"}
     assert api.client.get(f"/api/contacts/people/{pid}").status_code == 403              # a panel token is not a person
+
+
+# -- the Zoe OS contacts door on a member's card upload (round 5, #2700) ---------------------------------------------------------
+def test_a_contact_made_by_an_upload_is_asked_as_the_member_and_done_only_once_its_card_committed(db, monkeypatch):
+    """A member's card upload was listed as automatic and never asked the door; and a contact made inside a transaction was
+    told ``done`` as its INSERT returned, so a later statement that rolled the card back left a ``done`` for a contact that
+    never existed. The upload asks as the member, and the card's transaction holds its reports
+    (``kernel_door.reports_after``): rolled back = ``failed``. The same wrap is on the settled review and on "who said
+    this?" (pinned by name below). Only ids cross. Control run: with ``kernel_door.reports_after(), `` dropped from
+    ``import_card``'s ``async with`` the rolled-back contact is reported ``done``."""
+    import ast
+
+    import os_shadow
+
+    asks, told = [], []
+
+    async def ask_door(area, verb, person, **ids):
+        asks.append((area, verb, person, ids.get("owner"), ids.get("target")))
+        return "allow", "-", len(asks), {}
+
+    monkeypatch.setenv("ZOE_OS_PEOPLE", "kernel")
+    monkeypatch.setattr(os_shadow, "ask_door", ask_door)
+    monkeypatch.setattr(os_shadow, "report_door", lambda area, ask, outcome, stamps=None: told.append((ask, outcome)))
+    import kernel_door
+
+    async def upload(text):             # the test plays the upload request (strict scope): the import runs inside its scope
+        with kernel_door.request_scope():
+            return await cs.import_vcf(db, A, text)
+
+    assert run(upload(vcard(full_name="Womble Finch")))["created"] == 1
+    made = db.q("SELECT id FROM people WHERE name = 'Womble Finch'")[0][0]
+    assert asks == [("people", "contact.create", A, A, made)] and told == [(1, "done")]
+
+    async def breaks(*a, **k):
+        raise RuntimeError("the link failed")
+
+    monkeypatch.setattr(cs, "_link", breaks)
+    with pytest.raises(RuntimeError):
+        run(upload(vcard(full_name="Quib Wren")))
+    assert told == [(1, "done"), (2, "failed")]
+    for rel, fn in (("contacts_store.py", "resolve_review"), ("contacts_store.py", "import_card"), ("transcript_check.py", "_answer_who")):
+        body = next(n for n in ast.walk(ast.parse((SVC / rel).read_text("utf-8")))
+                    if isinstance(n, ast.AsyncFunctionDef) and n.name == fn)
+        held = [ast.unparse(i.context_expr) for n in ast.walk(body) if isinstance(n, ast.AsyncWith) for i in n.items[:1]]
+        assert "kernel_door.reports_after()" in held, (rel, fn)
