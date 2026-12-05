@@ -313,7 +313,11 @@ def _roster_pass(monkeypatch, members):
         return True
 
     monkeypatch.setattr(zfc, "_kv_warm_turn", fake_turn)
+    async def _eligible(_uid):
+        return True
+
     monkeypatch.setattr(k, "roster_members", _members)
+    monkeypatch.setattr(k, "_eligible", _eligible)
     monkeypatch.setattr(k, "_spill", _spill)
     monkeypatch.setenv(k.ROSTER_ENV, "1")
     import brain_slot_guard

@@ -35,6 +35,7 @@ _MAX_MEMBERS = 64
 _lock = threading.Lock()
 _mem: "dict[str, dict]" = {}
 _loaded = False
+_gen: "dict[str, int]" = {}   # per-member erase generation: a pending write older than the last erase must not recreate the memo
 
 
 def enabled() -> bool:
@@ -63,6 +64,7 @@ def reset() -> None:
     global _loaded
     with _lock:
         _mem.clear()
+        _gen.clear()
         _loaded = False
 
 
@@ -118,10 +120,14 @@ def note(uid: str, *, system: int, card: str, manner_line: str, persona_line: st
         if not enabled() or not u or int(system) <= 0:
             return
         ent = {"system": int(system), "card": card or "", "lines": lines_digest(manner_line, persona_line), "t": time.time()}
+        with _lock:
+            gen = _gen.get(u, 0)   # taken NOW, on the caller's thread: an erase that lands before the write runs bumps it
 
         def _do() -> None:
             try:
                 with _lock:
+                    if _gen.get(u, 0) != gen:
+                        return   # the member was erased after this turn: forgotten means forever, so no memo is (re)created
                     _load_locked()
                     prev = _mem.get(u)
                     if prev and {k: prev[k] for k in ("system", "card", "lines")} == {k: ent[k] for k in ("system", "card", "lines")} \
@@ -166,6 +172,7 @@ def forget_user(member_id: str) -> int:
         if not m:
             return 0
         with _lock:
+            _gen[m] = _gen.get(m, 0) + 1   # invalidates every write already queued for this member
             _load_locked()
             gone = 1 if _mem.pop(m, None) is not None else 0
             if gone:

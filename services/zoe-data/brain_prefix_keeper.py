@@ -262,7 +262,7 @@ SPILL_TIMEOUT_S = 5.0
 
 def _roster_fresh() -> dict:
     return {"members": [], "listed_at": None, "id_task": None, "due_all": "", "due": set(), "keys": {}, "sessions": {},
-            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None}
+            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False}
 
 
 _roster: dict = _roster_fresh()
@@ -272,19 +272,42 @@ def roster_enabled() -> bool:
     return env_bool(ROSTER_ENV, default=False)
 
 
-async def roster_members() -> "list[str]":
-    """Enrolled ADULT members: a consented voice profile in the acting speaker model, and ``manner_block.is_adult`` (child roles,
-    minor modes, guests and lookup failures say no). Sorted, at most ``ROSTER_MAX``. [] on any failure."""
+async def _eligible(uid: str) -> bool:
+    """One member, checked NOW: a consented voice profile in the acting speaker model and ``manner_block.is_adult``. False on any failure."""
     try:
         import manner_block
         import persona_layer
         import speaker_models
         import user_filters
 
+        u = (uid or "").strip()
+        if not u or user_filters.is_unidentified(u):
+            return False
+        sql = ("SELECT 1 FROM speaker_profiles WHERE user_id = ? AND consent_at IS NOT NULL AND "
+               + speaker_models.MODEL_SQL + " = ? LIMIT 1")
+        async with persona_layer._db(None) as conn:
+            row = await (await conn.execute(sql, (u, speaker_models.acting_model()))).fetchone()
+        return bool(row) and await manner_block.is_adult(u, quiet=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("PREFIX_KEEPER eligibility check failed (non-fatal): %s", type(exc).__name__)
+        return False
+
+
+async def roster_members() -> "list[str]":
+    """Enrolled ADULT members: a consented voice profile in the acting speaker model, and ``manner_block.is_adult`` (child roles,
+    minor modes, guests and lookup failures say no). Sorted, at most ``ROSTER_MAX``. [] on any failure. The list is cached for
+    ``ROSTER_LIST_S``; ``_roster_tick`` therefore re-checks each member with ``_eligible`` right before warming them."""
+    try:
+        import speaker_models
+        import persona_layer
+
         sql = ("SELECT DISTINCT user_id FROM speaker_profiles WHERE consent_at IS NOT NULL AND "
                + speaker_models.MODEL_SQL + " = ?")
         async with persona_layer._db(None) as conn:
             rows = await (await conn.execute(sql, (speaker_models.acting_model(),))).fetchall()
+        import manner_block
+        import user_filters
+
         out = []
         for (uid,) in rows:
             u = str(uid or "").strip()
@@ -294,6 +317,45 @@ async def roster_members() -> "list[str]":
     except Exception as exc:  # noqa: BLE001
         logger.warning("PREFIX_KEEPER roster lookup failed (non-fatal): %s", type(exc).__name__)
         return []
+
+
+def request_purge(uid: str) -> None:
+    """Called by every forget path and the member delete (``forget_redact.clear_turn_caches``). Flag off: one flag read, nothing else.
+
+    Drops the member from the roster at once (no further warm renders their card) and queues a slot erase for the keeper's next
+    pass, so the brain's live slot stops holding the forgotten prompt. What this CANNOT do: llama-server (b13004) has no API to evict
+    one entry of its ``--cache-ram`` host cache (entries leave only when a longer prompt supersedes them, or oldest-first under the
+    size cap), and the host cache is RAM only (no ``--slot-save-path``), so a saved prefix stays in the brain's memory until
+    superseded or until the brain restarts. It is KV tensors, not text, and only a prompt that repeats the same bytes up to the
+    forgotten text can restore it (the rebuilt card no longer does). Never raises."""
+    try:
+        if not roster_enabled():
+            return
+        u = (uid or "").strip()
+        r = _roster
+        r["members"] = [m for m in r["members"] if m != u]
+        r["listed_at"] = None   # the list is re-read (and every member re-checked) on the next pass
+        for k in ("keys", "sessions", "warmed_at"):
+            r[k].pop(u, None)
+        r["due"].discard(u)
+        r["purge"] = True
+    except Exception:  # noqa: BLE001
+        pass
+
+
+async def _erase_slot() -> bool:
+    """``POST /slots/0?action=erase``: the live slot drops whatever prompt it holds. Not a generation request."""
+    try:
+        import httpx
+
+        from gemma_endpoint import gemma_base
+
+        with _declare("brain_prefix_keeper._erase_slot"):
+            async with httpx.AsyncClient(timeout=SPILL_TIMEOUT_S) as client:
+                r = await client.post(f"{gemma_base()}/slots/0", params={"action": "erase"})
+        return r.status_code < 300
+    except Exception:  # noqa: BLE001
+        return False
 
 
 async def _spill() -> bool:
@@ -389,14 +451,27 @@ def _person_waiting() -> bool:
 
 async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
     """Run one roster pass when one is due. '' = nothing due (the caller goes on with the single-speaker keeper)."""
+    r = _roster
+    if r["purge"]:   # a forget / member delete since the last pass: the slot must not keep that member's prompt
+        if await _erase_slot():
+            r["purge"] = False
+            r["due_all"] = r["due_all"] or "after_forget"   # the erased slot is empty: the pass below warms the remaining members afresh
+        else:
+            logger.warning("PREFIX_KEEPER slot erase after a forget failed; retried next poll")
+            return ""
     reason, todo = await _roster_due(slot, zoe_flue_client)
     if not reason:
         return ""
-    r = _roster
     warmed, outcomes = 0, []
-    for m in todo:
+    todo = list(todo)
+    for m in list(todo):
         if _person_waiting():
             break
+        if not await _eligible(m):   # consent / adult status re-read at the point of use, not from the cached list
+            todo.remove(m)
+            r["members"] = [x for x in r["members"] if x != m]
+            r["due"].discard(m)
+            continue
         outcome = await zoe_flue_client.warm_kv_prefix(m, yield_to_helpers=True, max_s=ROSTER_WARM_MAX_S)
         outcomes.append(outcome)
         if outcome.startswith("skipped:"):

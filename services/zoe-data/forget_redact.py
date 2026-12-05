@@ -169,6 +169,11 @@ def clear_turn_caches(user_id: str) -> int:
                     n += 1
         except Exception:  # noqa: BLE001
             continue
+    try:   # the brain prefix roster: drop the member and queue a slot erase (one flag read when ZOE_PREFIX_PREWARM_MEMBERS is off)
+        import brain_prefix_keeper
+        brain_prefix_keeper.request_purge(user_id)
+    except Exception:  # noqa: BLE001
+        pass
     return n
 
 

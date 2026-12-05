@@ -41,7 +41,7 @@ def env(monkeypatch, tmp_path):
     g.reset()
     brain_scheduler.reset()
     st = {"slot": {"tokens": 4700, "processing": False, "id_task": 900}, "speaker": "", "calls": [], "keys": {},
-          "members": ["adult_a", "adult_b"], "outcome": "warmed"}
+          "members": ["adult_a", "adult_b"], "outcome": "warmed", "ineligible": set(), "checked": [], "erase_ok": True}
 
     async def _slot():
         return dict(st["slot"])
@@ -60,6 +60,16 @@ def env(monkeypatch, tmp_path):
     async def _members():
         return list(st["members"])
 
+    async def _eligible(member):
+        st["checked"].append(member)
+        return member not in st["ineligible"]
+
+    async def _erase():
+        st["calls"].append(("erase",))
+        return st["erase_ok"]
+
+    monkeypatch.setattr(k, "_eligible", _eligible)
+    monkeypatch.setattr(k, "_erase_slot", _erase)
     monkeypatch.setattr(k, "read_slot", _slot)
     monkeypatch.setattr(k, "_spill", _spill)
     monkeypatch.setattr(k, "roster_members", _members)
@@ -219,3 +229,70 @@ def test_roster_members_are_consented_adults_only_never_guests_or_children(monke
     assert asyncio.run(k.roster_members()) == ["adult_a", "adult_b"]
     rows[:] = [(f"adult_{i}",) for i in range(9)]
     assert len(asyncio.run(k.roster_members())) == k.ROSTER_MAX     # the cache budget: ~49 MiB per member inside --cache-ram 512
+
+
+def test_consent_is_rechecked_right_before_each_warm_not_taken_from_the_cached_list(env):
+    """The list (10 min cache) still holds adult_b, but their consent was revoked since: they are neither warmed nor spilled."""
+    st, _clk = env
+    st["ineligible"].add("adult_b")
+    assert _tick().startswith("roster:")
+    assert _warms(st) == ["adult_a", ""]
+    assert "adult_b" in st["checked"]
+    assert ("warm", "adult_b", True, k.ROSTER_WARM_MAX_S) not in st["calls"]
+    assert k._roster["due_all"] == ""   # the pass still counts as complete for the remaining members
+
+
+def test_control_an_eligible_member_is_warmed(env):
+    st, _clk = env
+    _tick()
+    assert _warms(st) == ["adult_a", "adult_b", ""]
+
+
+def test_a_forget_drops_the_member_and_the_next_pass_erases_the_slot_first(env):
+    st, clk = env
+    _tick()
+    st["calls"].clear()
+    k.request_purge("adult_a")
+    assert k._roster["purge"] is True and "adult_a" not in k._roster["keys"]
+    clk.t += 30
+    st["members"] = ["adult_b"]   # the re-read list no longer holds the member
+    assert _tick() == "roster:after_forget"
+    assert st["calls"][0] == ("erase",)
+    assert "adult_a" not in _warms(st)
+    assert k._roster["purge"] is False
+
+
+def test_a_failed_slot_erase_is_retried_and_nothing_is_warmed_meanwhile(env):
+    st, clk = env
+    _tick()
+    st["calls"].clear()
+    k.request_purge("adult_a")
+    st["erase_ok"] = False
+    clk.t += 30
+    _tick()
+    assert _warms(st) == [] and k._roster["purge"] is True
+    st["erase_ok"] = True
+    clk.t += 30
+    _tick()
+    assert k._roster["purge"] is False
+
+
+def test_control_without_a_forget_the_slot_is_never_erased(env):
+    st, clk = env
+    _tick()
+    clk.t += 30
+    _tick()
+    assert ("erase",) not in st["calls"]
+
+
+def test_request_purge_is_a_noop_with_the_flag_off(env, monkeypatch):
+    monkeypatch.delenv(k.ROSTER_ENV)
+    k.request_purge("adult_a")
+    assert k._roster["purge"] is False
+
+
+def test_clear_turn_caches_reaches_the_roster(env):
+    import forget_redact
+
+    forget_redact.clear_turn_caches("adult_a")
+    assert k._roster["purge"] is True

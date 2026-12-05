@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import json
+import types
 
 import pytest
 
@@ -119,3 +120,48 @@ def test_forget_user_erases_the_member_from_the_file(world):
     assert "adult_a" not in json.loads(state.read_text())
     warm_memo.reset()
     assert warm_memo.get("adult_a") is None
+
+
+def test_a_pending_write_cannot_recreate_a_memo_after_forget(world, monkeypatch):
+    """A write queued before the erase runs after it (the daemon thread was slow): it must find the member erased and write nothing."""
+    monkeypatch.setattr(warm_memo, "note", functools.partial(warm_memo.note, sync=False))
+
+    started: list = []
+
+    class Deferred:
+        def __init__(self, target=None, **kw):
+            self.target = target
+
+        def start(self):
+            started.append(self.target)   # held: runs only when the test says so
+
+    monkeypatch.setattr(warm_memo, "threading", types.SimpleNamespace(Thread=Deferred))
+    warm_memo.note("adult_a", system=4000, card="c1", manner_line="m", persona_line="p")
+    assert len(started) == 1
+    warm_memo.forget_user("adult_a")
+    started[0]()                       # the slow write finally runs
+    assert warm_memo.get("adult_a") is None
+    state = warm_memo._path()
+    assert not state.exists() or "adult_a" not in json.loads(state.read_text())
+    # a NEW turn after the erase is a new fact and is kept
+    started.clear()
+    warm_memo.note("adult_a", system=4100, card="c2", manner_line="m", persona_line="p")
+    started[0]()
+    assert warm_memo.get("adult_a")["system"] == 4100
+
+
+def test_control_a_pending_write_without_a_forget_is_kept(world, monkeypatch):
+    started: list = []
+
+    class Deferred:
+        def __init__(self, target=None, **kw):
+            self.target = target
+
+        def start(self):
+            started.append(self.target)
+
+    monkeypatch.setattr(warm_memo, "threading", types.SimpleNamespace(Thread=Deferred))
+    monkeypatch.setattr(warm_memo, "note", functools.partial(warm_memo.note, sync=False))
+    warm_memo.note("adult_a", system=4000, card="c1", manner_line="m", persona_line="p")
+    started[0]()
+    assert warm_memo.get("adult_a")["system"] == 4000
