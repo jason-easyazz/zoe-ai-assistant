@@ -542,8 +542,9 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
             continue
         if kind == "fact" and (facts is None or ref not in facts):
             continue
-        if kind == "promise" and (promised is None or ref not in promised):
-            continue
+        if kind == "promise" and (promised is None or ref not in promised
+                                  or not _speakable(whole.get(ref) or text, None, ref, mutes)):
+            continue                              # the card's own rules on the FULL subject, re-checked at serve (review on #2796)
         if kind != "speaker":
             texts = [t for t in dict.fromkeys((text, whole.get(ref, ""))) if t]
             refs = [r for r in (ref, thread_of.get(ref, "")) if r]
@@ -682,7 +683,8 @@ async def erase_entity(uid: str, name: str) -> int:
         if row is None:
             return 0
         if name and not name_pattern(name).search(str(row[1] or "") + "\n" + str(row[0] or "")) \
-                and not await _promises_may_name(uid, str(row[0] or ""), name_pattern(name)):
+                and not (mode() not in ("off", "", "False", "false", "0")   # card off: the forget path is main's, exactly
+                         and await _promises_may_name(uid, str(row[0] or ""), name_pattern(name))):
             return 0
         n = int(await _store.remove(uid) or 0)
     except Exception as exc:  # noqa: BLE001

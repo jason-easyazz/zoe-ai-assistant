@@ -855,7 +855,7 @@ def test_serve_checks_a_promise_mute_and_forget_against_the_whole_subject_not_th
     the promise line at serve."""
     import commitments
 
-    long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar invoice"
+    long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar parcel"
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
 
     async def still_open(_uid, ids):
@@ -901,7 +901,7 @@ def test_forgetting_a_name_past_the_promise_cut_still_erases_the_card(lab, monke
     in the stored card and erase_entity left it readable. The full subject is checked; a name it carries drops the card."""
     import commitments
 
-    long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar invoice"
+    long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar parcel"
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
 
     async def still_open(_uid, ids):
@@ -924,3 +924,43 @@ def test_a_promise_deadline_is_shown_as_the_household_local_day(monkeypatch):
     assert nc._due_day("2026-12-06") == dt.date(2026, 12, 6)                # a bare date is kept
     lines = nc.compose(nc.Inputs(promises=(("c1", "2026-12-06T23:00:00Z", "call the plumber"),)), TODAY)
     assert "(by Mon 7 Dec)" in " ".join(t for _k, t, _r in lines)
+
+
+def test_a_promise_whose_full_subject_is_now_unspeakable_is_not_served(lab, monkeypatch):
+    """Review on #2796: promise lines were re-checked for open status, mutes and forgotten names, but not against the card's own
+    speakability rules on the FULL subject; a subject classified private after the build must not be served."""
+    import commitments
+
+    long_about = "check back about the car service and also " + "x " * 30 + "the PRIVATEWORD parcel"
+    _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
+
+    async def still_open(_uid, ids):
+        return {i: long_about for i in ids}
+
+    monkeypatch.setattr(commitments, "still_open", still_open)
+    _built(lab, monkeypatch)
+    assert "You said you would" in serve()
+    real = nc._speakable
+    monkeypatch.setattr(nc, "_speakable", lambda text, meta, ref, mutes: "PRIVATEWORD" not in text and real(text, meta, ref, mutes))
+    nc.invalidate(UID)
+    assert "You said you would" not in serve()
+
+
+def test_with_the_card_off_a_forget_takes_mains_path_exactly(lab, monkeypatch):
+    """Review on #2796: the full-subject promise inspection must not run on the forget path while ZOE_MEMORY_NOW_CARD is off."""
+    import commitments
+
+    long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar parcel"
+    _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
+    calls = []
+
+    async def still_open(_uid, ids):
+        calls.append(ids)
+        return {i: long_about for i in ids}
+
+    monkeypatch.setattr(commitments, "still_open", still_open)
+    st, _svc = _built(lab, monkeypatch)
+    monkeypatch.setenv("ZOE_MEMORY_NOW_CARD", "off")
+    calls.clear()
+    assert asyncio.run(nc.erase_entity(UID, "Zanzibar")) == 0 and UID in st.rows      # main: the name is not in the stored text
+    assert calls == [], "the promise inspection ran with the card off"
