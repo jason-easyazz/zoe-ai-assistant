@@ -4645,8 +4645,13 @@
   }
   // Notifications: the member's unread rows (GET /api/notifications/pending), words only. Their Done / That's me buttons live on the
   // ONE notifications card (js/touch-review-cards.js), which the orb press / "what's up?" pushes to this panel - opened from here the same way.
-  function wireSetNotes(){var s0=sessKey();
-    Promise.all([apiGet('/api/notifications/pending?panel=1'),apiGet('/api/proactive/inbox').catch(function(){return null;})]).then(function(r){
+  // `?panel=1` only when the page KNOWS touch notifications are on: the orb poll's `_listOn`, or this read's own inbox answer.
+  // Flag off = the read is main's, byte for byte (same URL, same two parallel requests, nothing more). Settings opened before the
+  // first poll landed (`_listOn` still false) with the flag on: the inbox answer says so, and the panel read is asked once more.
+  function wireSetNotes(){var s0=sessKey(),on=typeof _listOn!=='undefined'&&_listOn===true;
+    Promise.all([apiGet(on?'/api/notifications/pending?panel=1':'/api/notifications/pending'),apiGet('/api/proactive/inbox').catch(function(){return null;})]).then(function(r){
+      if(!on&&r[1]&&r[1].notify_touch===true&&sessKey()===s0)return apiGet('/api/notifications/pending?panel=1').then(function(p){return [p,r[1]];});
+      return r;}).then(function(r){
       var touch=!!(r[1]&&r[1].notify_touch===true),ns=((r[0]&&r[0].notifications)||[]).filter(function(n){return !touch||!/^reminder_(created|snoozed|acknowledged)$/.test(String(n.type||''));}),card=!!(r[1]&&('notify' in r[1]));
       if(!ns.length){_setLine('setNote','<div class="srow2"><span>No new notifications</span></div>',s0);return;}
       _setLine('setNote',ns.map(function(n){return '<div class="srow2"><span>'+esc(n.title||'Notification')
