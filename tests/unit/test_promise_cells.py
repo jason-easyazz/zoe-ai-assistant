@@ -64,15 +64,15 @@ def test_the_rig_stubs_the_reminder_scheduler_and_restores_every_global_it_touch
     import proactive.triggers.reminders as sched
     import reply_ledger
 
-    touched = [(sched, "schedule_reminder"), (scan, "_ZOE_TZ"), (db_compat, "get_compat_db"), (commitments, "_pending"),
+    touched = [(sched, "schedule_reminder"), (scan, "schedule_reminder_at"), (scan, "_ZOE_TZ"), (db_compat, "get_compat_db"), (commitments, "_pending"),
                (commitments, "_last_purge"), (reply_ledger, "_pending"), (reply_ledger, "_last_purge")]
     before = [getattr(m, n) for m, n in touched]
-    real_scheduler = sched.schedule_reminder
+    real_scheduler, real_locked = sched.schedule_reminder, scan.schedule_reminder_at
     with pc.rig({"ZOE_COMMITMENTS": "enforce"}) as db:
-        assert sched.schedule_reminder is not real_scheduler
+        assert sched.schedule_reminder is not real_scheduler and scan.schedule_reminder_at is not real_locked
         ev = asyncio.run(pc._flow_s33())
         assert ev["reminders_made"] == 1
-        assert [(u, m) for u, m, _ in db.scheduled] == [(pc.USER, "The school pickup")]      # went to the stub, not the real scheduler
+        assert [(u, m) for u, m, _ in db.scheduled] == [(pc.USER, "The school pickup")]      # went to the stub (the title read from the row), not the real scheduler
     assert all(getattr(m, n) is old for (m, n), old in zip(touched, before))
 
 

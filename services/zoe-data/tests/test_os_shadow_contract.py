@@ -28,6 +28,7 @@ from pathlib import Path
 
 import pytest
 
+kernel_door = pytest.importorskip("kernel_door")
 os_shadow = pytest.importorskip("os_shadow", reason="the zoe-data shadow client (os_shadow.py) is not in this tree: nothing to hold to the wire")
 
 pytestmark = pytest.mark.ci_safe
@@ -77,8 +78,30 @@ def start(state: Path, people: list, monkeypatch) -> subprocess.Popen:
     monkeypatch.setenv("ZOE_OS_SHADOW_DIR", str(state))
     monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "shadow")
     os_shadow._reset_for_tests()
+    _wait_accepting(proc)
     getattr(os_shadow, "revive", lambda: True)()                      # what zoe-data's start-up does (a turn never starts the worker)
     return proc
+
+
+def _wait_accepting(proc: subprocess.Popen, timeout: float = 10.0) -> None:
+    """The daemon's "up" line says it has BUILT, not that it answers: wait for one authenticated round trip (``describe``, a read) on
+    a throwaway connection, so the first real call (a forget, which has no budget but the client's 0.5 s per socket operation) never
+    meets a daemon still loading. Bounded; a daemon that never answers fails here, loudly, rather than as a parked forget."""
+    end = time.monotonic() + timeout
+    last: BaseException | None = None
+    while time.monotonic() < end:
+        k = os_shadow._Kernel()
+        try:
+            k.call("panel", "describe")
+            return
+        except (OSError, os_shadow.KernelUnavailable, os_shadow.KernelProtocol) as exc:
+            last = exc
+            time.sleep(0.05)
+        finally:
+            for skill in list(k.conns):
+                k.drop(skill)
+    stop(proc)
+    raise AssertionError(f"the kernel daemon never answered a round trip in {timeout}s: {type(last).__name__}")
 
 
 def stop(proc: subprocess.Popen) -> None:
@@ -110,6 +133,12 @@ needs_forget = pytest.mark.skipif(
     not hasattr(os_shadow, "forget_user"),
     reason="this os_shadow has no forget_user (it arrives with the shadow train, #2631): the forget half of the contract runs again "
            "on its own once that is on main")
+
+
+async def _request(coro):
+    """The test plays the request (strict scope): the awaited work runs inside the ONE snapshot the middleware takes as it begins."""
+    with kernel_door.request_scope():
+        return await coro
 
 
 def forget(member: str) -> int:
@@ -167,11 +196,12 @@ def test_the_client_constants_and_ops_agree_with_the_kernels_wire_module():
     assert os_shadow.WIRE_VERSION == wire.VERSION
     assert os_shadow.MAX_REPLY <= wire.MAX_REPLY
     sent = {"publish": {"kind", "subject", "payload"}, "act": {"action", "on_behalf_of", "args", "caused_by"},
-            "forget": {"subject", "actor", "entity", "topic", "stamp"}}
+            "forget": {"subject", "actor", "entity", "topic", "stamp", "area"}}
     for op, names in sent.items():
         assert op in wire.OPS and names <= set(wire.OPS[op]), op
         assert wire.check_args(op, {k: v for k, v in {"kind": "utterance", "subject": "s", "payload": {}, "action": "a", "on_behalf_of": "p",
-                                                      "args": {}, "caused_by": [1], "actor": "p", "stamp": os_shadow.erase_stamp("p")}.items()
+                                                      "args": {}, "caused_by": [1], "actor": "p", "stamp": os_shadow.erase_stamp("p"),
+                                                      "area": "memory"}.items()
                                          if k in wire.OPS[op]}) == ""
 
 
@@ -383,7 +413,7 @@ def test_the_lists_door_client_and_the_real_kernel_agree_on_verbs_codes_and_the_
                 out.append(exc.value.reason)
             return ok.writes, panel.writes, refused.writes, out
 
-        assert asyncio.run(run()) == (["UPDATE"], ["INSERT"], [], ["adults_only", "unknown_person"])
+        assert asyncio.run(_request(run())) == (["UPDATE"], ["INSERT"], [], ["adults_only", "unknown_person"])
         end = time.monotonic() + 10
         rows: list = []
         while time.monotonic() < end and len(rows) < 2:
@@ -395,6 +425,437 @@ def test_the_lists_door_client_and_the_real_kernel_agree_on_verbs_codes_and_the_
             assert con.execute("SELECT COUNT(*) FROM intents WHERE receipt_seq IS NULL").fetchone()[0] == 0
             assert con.execute("SELECT COUNT(*) FROM snapshot_dependencies").fetchone()[0] == 0
         assert holds(state, ITEM) == [] and holds(state, "guest-kiosk") == [] and holds(state, "member-nobody") == []
+    finally:
+        stop(proc)
+
+
+# ---- the reminders door (ZOE_OS_REMINDERS=kernel) against the real kernel -----------------------------------------------------------------
+def test_the_reminders_door_client_and_the_real_kernel_agree_on_verbs_codes_and_the_decision(state, monkeypatch):
+    """``reminder_service`` asks the REAL daemon on the area-neutral ops: an adult's edit of a child's reminder is allowed and
+    closed ``done``; a child's delete of an adult's household reminder is refused with the kernel's own code and nothing is
+    written; someone the roster does not name is refused, as actor and as the person a reminder is for. The kernel's file holds
+    ids only: never the title. Control run: with ``reminders`` left out of the kernel's areas (``Kernel.__init__``) every ask is
+    ``not_checked reason=protocol``, nothing is refused and this fails at the first ``ReminderRefused``."""
+    import reminder_service as rs
+
+    sys.path.insert(0, str(LAB))
+    try:
+        from zoe_os import door as kernel_door_mod, remind_door, wire
+    finally:
+        sys.path.remove(str(LAB))
+    area = os_shadow.AREAS["reminders"]
+    assert tuple(area.verbs) == tuple(remind_door.VERBS) and remind_door.AREA.name == "reminders"
+    assert (area.ask_op, area.report_op, area.target, area.parts, area.named) == ("door_ask", "door_report", "target", None, True)
+    assert {"area", "verb", "person", "via", "target", "parts", "owner", "visibility", "turn", "stamps"} == set(wire.OPS["door_ask"])
+    assert {"ask", "outcome", "stamps"} == set(wire.OPS["door_report"])
+    assert {kernel_door_mod.UNKNOWN_PERSON, kernel_door_mod.NOT_OWNER, kernel_door_mod.ADULTS_ONLY, kernel_door_mod.NOT_IN_MANIFEST} \
+        <= set(os_shadow.DOOR_REFUSALS) and set(rs.ReminderRefused.lines) <= set(os_shadow.DOOR_REFUSALS)
+    assert os_shadow.KERNEL_ERASED == kernel_door_mod.ERASED
+
+    kid, rid, word = "member-kid", "rem_bar_0001", "womble"
+
+    class _Cur:
+        def __init__(self, row):
+            self.row = row
+
+        async def fetchone(self):
+            return self.row
+
+    class DB:
+        def __init__(self, owner, visibility):
+            self.writes = []
+            self.row = {"id": rid, "user_id": owner, "title": word, "visibility": visibility, "due_date": "2099-06-15", "due_time": "08:00",
+                        "recurring_pattern": None, "is_active": 1, "acknowledged": 0, "deleted": 0, "snoozed_until": None}
+
+        async def execute(self, sql, params=()):
+            if sql.lstrip().upper().startswith("SELECT"):
+                return _Cur(dict(self.row))
+            self.writes.append(sql.split()[0])
+            return _Cur(None)
+
+        async def commit(self):
+            pass
+
+    async def _noop(*a, **k):
+        return None
+
+    for name in ("require_feature_access", "_cancel_reminder_jobs_safe", "_reschedule_reminder_due_safe"):
+        monkeypatch.setattr(rs, name, _noop)
+    monkeypatch.setattr(rs.broadcaster, "broadcast", _noop)
+    proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": OTHER, "role": "adult"},
+                         {"id": kid, "role": "child", "guardians": [MEMBER]}], monkeypatch)
+    try:
+        monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+        monkeypatch.setenv("ZOE_OS_REMINDERS", "kernel")
+        monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 2.0)      # a cold subprocess on a busy box; the deadline has its own test
+
+        def actor(who):
+            return {"user_id": who, "role": "user"}
+
+        async def run():
+            ok, own, refused = DB(kid, "family"), DB(kid, "personal"), DB(MEMBER, "family")
+            await rs.update_reminder_record(ok, actor(OTHER), rid, {"title": word + " two"})       # an adult, for a child
+            await rs.acknowledge_reminder_record(own, actor(kid), rid)                              # their own
+            out = []
+            for who, db in ((kid, refused), ("member-nobody", refused), (OTHER, DB("member-nobody", "family"))):
+                with pytest.raises(rs.ReminderRefused) as exc:
+                    await rs.delete_reminder_record(db, actor(who), rid)
+                out.append((exc.value.reason, db.writes))
+            return ok.writes, own.writes, out
+
+        assert asyncio.run(_request(run())) == (["UPDATE"], ["UPDATE", "INSERT"], [("adults_only", []), ("unknown_person", []), ("unknown_person", [])])
+        end = time.monotonic() + 10
+        rows: list = []
+        while time.monotonic() < end and len(rows) < 2:
+            with closing(kernel_db(state)) as con:
+                rows = con.execute("SELECT payload FROM events WHERE kind = 'action_receipt' AND payload LIKE '%\"done\"%'").fetchall()
+            time.sleep(0.05)
+        assert len(rows) == 2                                    # both allowed changes were reported and closed
+        with closing(kernel_db(state)) as con:
+            assert con.execute("SELECT COUNT(*) FROM intents WHERE receipt_seq IS NULL").fetchone()[0] == 0
+            assert con.execute("SELECT COUNT(*) FROM snapshot_dependencies").fetchone()[0] == 0
+            kept = [json.loads(p) for (p,) in con.execute("SELECT payload FROM events WHERE kind = 'action_receipt' AND payload LIKE '%allowed%'")]
+        assert sorted(p["action"] for p in kept) == ["reminder.done", "reminder.edit"] and all(p["reminder"] == rid for p in kept)
+        assert holds(state, word) == [] and holds(state, "member-nobody") == []
+    finally:
+        stop(proc)
+
+
+# ---- the calendar door (ZOE_OS_CALENDAR=kernel) against the real kernel -------------------------------------------------------------------
+def test_the_calendar_door_client_and_the_real_kernel_agree_on_verbs_codes_and_the_decision(state, monkeypatch):
+    """``calendar_service`` asks the REAL daemon: an adult's change to a child's household event and the panel's delete of the
+    house's own are allowed and closed ``done``; a child's delete of an adult's household event, the panel's of a member's, and
+    anything by or for someone the roster does not name are refused with the kernel's own code and nothing is written. The
+    kernel's file holds ids only: never the title. Control run: with ``calendar_door.AREA`` left out of the kernel's areas
+    (``Kernel.__init__``) every ask is ``not_checked reason=protocol``, nothing is refused and this fails at the first
+    ``EventRefused``."""
+    import calendar_service as cal
+    import panel_principal
+
+    sys.path.insert(0, str(LAB))
+    try:
+        from zoe_os import calendar_door, door as kernel_door_mod
+    finally:
+        sys.path.remove(str(LAB))
+    area = os_shadow.AREAS["calendar"]
+    assert tuple(area.verbs) == tuple(calendar_door.VERBS) and calendar_door.AREA.name == "calendar"
+    assert (area.ask_op, area.report_op, area.target, area.parts, area.named) == ("door_ask", "door_report", "target", None, True)
+    assert set(cal.EventRefused.lines) <= {kernel_door_mod.UNKNOWN_PERSON, kernel_door_mod.NOT_OWNER, kernel_door_mod.ADULTS_ONLY}
+
+    kid, eid, word = "member-kid", "ev_bar_0001", "womble"
+
+    class DB:
+        def __init__(self):
+            self.writes = []
+
+        async def execute(self, sql, params=()):
+            self.writes.append(sql.split()[0])
+
+    proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": OTHER, "role": "adult"},
+                         {"id": kid, "role": "child", "guardians": [MEMBER]}], monkeypatch)
+    try:
+        monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+        monkeypatch.setenv("ZOE_OS_CALENDAR", "kernel")
+        monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 2.0)      # a cold subprocess on a busy box; the deadline has its own test
+        house, panel = panel_principal.HOUSEHOLD_OWNER_ID, panel_principal.HOUSEHOLD_VIEWER
+
+        async def change(db, verb, who, owner, visibility):
+            kw = {"event_id": eid, "actor": who, "owner": owner, "visibility": visibility, "stamps_at": cal.stamps_now()}
+            if verb == "edit":
+                await cal.update_event_record(db, updates=["title = ?"], params=[word, eid], **kw)
+            else:
+                await cal.delete_event_record(db, deleted_at="2099-06-01T00:00:00Z", **kw)
+
+        async def run():
+            ok, own = DB(), DB()
+            await change(ok, "edit", OTHER, kid, "family")                 # an adult, a child's household event
+            await change(own, "delete", panel, house, "family")            # the panel, the house's own
+            out = []
+            for verb, who, owner, visibility in (("delete", kid, MEMBER, "family"), ("delete", panel, MEMBER, "family"),
+                                                 ("edit", OTHER, MEMBER, "personal"), ("edit", "member-nobody", MEMBER, "family"),
+                                                 ("edit", OTHER, "member-nobody", "family")):
+                db = DB()
+                with pytest.raises(cal.EventRefused) as exc:
+                    await change(db, verb, who, owner, visibility)
+                out.append((exc.value.reason, db.writes))
+            return ok.writes, own.writes, out
+
+        assert asyncio.run(_request(run())) == (["UPDATE"], ["UPDATE"], [("adults_only", []), ("adults_only", []), ("not_owner", []),
+                                                               ("unknown_person", []), ("unknown_person", [])])
+        end = time.monotonic() + 10
+        rows: list = []
+        while time.monotonic() < end and len(rows) < 2:
+            with closing(kernel_db(state)) as con:
+                rows = con.execute("SELECT payload FROM events WHERE kind = 'action_receipt' AND payload LIKE '%\"done\"%'").fetchall()
+            time.sleep(0.05)
+        assert len(rows) == 2                                    # both allowed changes were reported and closed
+        with closing(kernel_db(state)) as con:
+            assert con.execute("SELECT COUNT(*) FROM intents WHERE receipt_seq IS NULL").fetchone()[0] == 0
+            kept = [json.loads(p) for (p,) in con.execute("SELECT payload FROM events WHERE kind = 'action_receipt' AND payload LIKE '%allowed%'")]
+        assert sorted(p["action"] for p in kept) == ["event.delete", "event.edit"] and all(p["event"] == eid for p in kept)
+        assert [p.get("owner") for p in sorted(kept, key=lambda p: p["action"])] == [None, kid]      # the house's own names nobody
+        assert holds(state, word) == [] and holds(state, "member-nobody") == [] and holds(state, house) == [] and holds(state, panel) == []
+    finally:
+        stop(proc)
+
+
+# ---- the notes and journal doors (ZOE_OS_NOTES / ZOE_OS_JOURNAL = kernel) against the real kernel -----------------------------------------
+def test_the_notes_and_journal_doors_and_the_real_kernel_agree_on_verbs_codes_and_the_decision(state, monkeypatch):
+    """``note_service`` and ``journal_service`` ask the REAL daemon: an author's own note and an adult's change to a child's
+    household note are allowed and closed ``done``; an adult's change to a child's PRIVATE note and to a child's JOURNAL, a
+    child's change to an adult's household note, a guest session and a stranger are refused with the kernel's own code and
+    nothing is written. The kernel's file holds ids only. Control run: with the two areas left out of the kernel's areas
+    (``Kernel.__init__``) every ask is ``not_checked reason=protocol`` and this fails at the first refusal."""
+    import journal_service as js
+    import note_service as ns
+
+    sys.path.insert(0, str(LAB))
+    try:
+        from zoe_os import notes_door
+    finally:
+        sys.path.remove(str(LAB))
+    assert tuple(os_shadow.AREAS["notes"].verbs) == tuple(notes_door.NOTE_VERBS) and notes_door.NOTES.name == "notes"
+    assert tuple(os_shadow.AREAS["journal"].verbs) == tuple(notes_door.JOURNAL_VERBS) and notes_door.JOURNAL.name == "journal"
+    kid, nid, word = "member-kid", "note_bar_0001", "womble"
+
+    class DB:
+        def __init__(self):
+            self.writes = []
+
+        async def execute(self, sql, params=()):
+            self.writes.append(sql.split()[0])
+
+    proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": OTHER, "role": "adult"},
+                         {"id": kid, "role": "child", "guardians": [MEMBER]}], monkeypatch)
+    try:
+        monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+        monkeypatch.setenv("ZOE_OS_NOTES", "kernel")
+        monkeypatch.setenv("ZOE_OS_JOURNAL", "kernel")
+        monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 2.0)      # a cold subprocess on a busy box; the deadline has its own test
+
+        async def note(db, who, owner, visibility):
+            await ns.update_note_record(db, note_id=nid, updates=["title = ?"], params=[word, nid], actor=who, owner=owner,
+                                        visibility=visibility, stamps_at=ns.stamps_now())
+
+        async def entry(db, who, owner):
+            await js.delete_entry_record(db, entry_id=nid, actor=who, owner=owner, stamps_at=js.stamps_now())
+
+        async def run():
+            ok = DB()
+            await note(ok, kid, kid, "personal")                           # the author
+            await note(ok, OTHER, kid, "family")                           # an adult, a child's household note
+            await entry(ok, kid, kid)                                      # the writer
+            out = []
+            for call, kind in ((lambda db: note(db, OTHER, kid, "personal"), ns.NoteRefused),
+                               (lambda db: note(db, kid, MEMBER, "family"), ns.NoteRefused),
+                               (lambda db: note(db, "guest", "guest", "personal"), ns.NoteRefused),
+                               (lambda db: note(db, "member-nobody", "member-nobody", "personal"), ns.NoteRefused),
+                               (lambda db: entry(db, MEMBER, kid), js.JournalRefused),
+                               (lambda db: entry(db, "member-nobody", "member-nobody"), js.JournalRefused)):
+                db = DB()
+                with pytest.raises(kind) as exc:
+                    await call(db)
+                out.append((exc.value.reason, db.writes))
+            return ok.writes, out
+
+        assert asyncio.run(_request(run())) == (["UPDATE"] * 3, [("not_owner", []), ("adults_only", []), ("not_owner", []), ("unknown_person", []),
+                                                       ("not_owner", []), ("unknown_person", [])])
+        end = time.monotonic() + 10
+        rows: list = []
+        while time.monotonic() < end and len(rows) < 3:
+            with closing(kernel_db(state)) as con:
+                rows = con.execute("SELECT payload FROM events WHERE kind = 'action_receipt' AND payload LIKE '%\"done\"%'").fetchall()
+            time.sleep(0.05)
+        assert len(rows) == 3                                    # the three allowed changes were reported and closed
+        with closing(kernel_db(state)) as con:
+            kept = [json.loads(p) for (p,) in con.execute("SELECT payload FROM events WHERE kind = 'action_receipt' AND payload LIKE '%allowed%'")]
+        assert sorted(p["action"] for p in kept) == ["journal.delete", "note.edit", "note.edit"]
+        assert all((p.get("note") or p.get("entry")) == nid for p in kept)
+        assert holds(state, word) == [] and holds(state, "member-nobody") == [] and holds(state, "guest") == []
+    finally:
+        stop(proc)
+
+
+# ---- the contacts door (ZOE_OS_PEOPLE=kernel) against the real kernel ---------------------------------------------------------------------
+def test_the_contacts_door_and_the_real_kernel_agree_on_verbs_codes_and_the_decision(state, monkeypatch):
+    """``people_service`` asks the REAL daemon. Today's rule: a child changes a household contact in an adult's book (allowed,
+    closed ``done``) and the panel adds one; an adult's change to a child's PRIVATE contact, the panel's delete of a household
+    one and a stranger are refused with the kernel's own code and nothing is written. The kernel's file holds ids only.
+    Control run: with ``people_door.AREA`` left out of the kernel's areas every ask is ``not_checked`` and this fails at the
+    first refusal."""
+    import people_service as ps
+
+    sys.path.insert(0, str(LAB))
+    try:
+        from zoe_os import people_door
+    finally:
+        sys.path.remove(str(LAB))
+    assert tuple(os_shadow.AREAS["people"].verbs) == tuple(people_door.VERBS) and people_door.AREA.name == "people"
+    assert people_door.HOUSEHOLD_CHANGE_ADULTS_ONLY is False
+    kid, pid, word = "member-kid", "pp_bar_0001", "womble"
+
+    class DB:
+        def __init__(self):
+            self.writes = []
+
+        async def execute(self, sql, params=()):
+            self.writes.append(sql.split()[0])
+
+    proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": OTHER, "role": "adult"},
+                         {"id": kid, "role": "child", "guardians": [MEMBER]}], monkeypatch)
+    try:
+        monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+        monkeypatch.setenv("ZOE_OS_PEOPLE", "kernel")
+        monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 2.0)      # a cold subprocess on a busy box; the deadline has its own test
+
+        async def change(db, entry, who, owner, visibility):
+            await ps.write_contact(db, entry, (word, pid, owner), actor=who, person_id=pid, owner=owner, visibility=visibility,
+                                   stamps_at=ps.stamps_now())
+
+        async def run():
+            ok = DB()
+            await change(ok, "corrected_name", kid, MEMBER, "family")              # a child, a household contact
+            await change(ok, "introduced", "guest", "guest", "family")             # the panel adds a household contact
+            out = []
+            for entry, who, owner, visibility in (("corrected_name", OTHER, kid, "personal"), ("tool_delete", "guest", MEMBER, "family"),
+                                                  ("corrected_name", "member-nobody", MEMBER, "family")):
+                db = DB()
+                with pytest.raises(ps.ContactRefused) as exc:
+                    await change(db, entry, who, owner, visibility)
+                out.append((exc.value.reason, db.writes))
+            return ok.writes, out
+
+        assert asyncio.run(_request(run())) == (["UPDATE", "INSERT"], [("not_owner", []), ("not_owner", []), ("unknown_person", [])])
+        end = time.monotonic() + 10
+        rows: list = []
+        while time.monotonic() < end and len(rows) < 2:
+            with closing(kernel_db(state)) as con:
+                rows = con.execute("SELECT payload FROM events WHERE kind = 'action_receipt' AND payload LIKE '%\"done\"%'").fetchall()
+            time.sleep(0.05)
+        assert len(rows) == 2                                    # both allowed changes were reported and closed
+        with closing(kernel_db(state)) as con:
+            kept = [json.loads(p) for (p,) in con.execute("SELECT payload FROM events WHERE kind = 'action_receipt' AND payload LIKE '%allowed%'")]
+        assert sorted(p["action"] for p in kept) == ["contact.create", "contact.edit"] and all(p["contact"] == pid for p in kept)
+        assert holds(state, word) == [] and holds(state, "member-nobody") == [] and holds(state, "guest") == []
+    finally:
+        stop(proc)
+
+
+# ---- the music and home-control doors (ZOE_OS_MUSIC / ZOE_OS_HOME = kernel) against the real kernel ---------------------------------------
+def test_the_action_doors_and_the_real_kernel_agree_on_verbs_levels_and_the_decision(state, monkeypatch):
+    """``action_doors`` asks the REAL daemon, with a child's level stated beside its roster through ``home_level``: the child
+    turns a light and (at level ``comfort``) a plug on; the heating, a lock and setting their own level are refused; an adult
+    unlocks; a stranger plays nothing. Control run: with the levels reader not installed by the daemon's ``build`` the child's
+    plug is refused and this fails."""
+    import action_doors
+    import home_level
+    import kernel_door
+
+    sys.path.insert(0, str(LAB))
+    try:
+        from zoe_os import home_door, music_door
+    finally:
+        sys.path.remove(str(LAB))
+    assert tuple(os_shadow.AREAS["music"].verbs) == tuple(music_door.VERBS) and tuple(os_shadow.AREAS["home"].verbs) == tuple(home_door.VERBS)
+    assert home_level.CLASSES == home_door.CLASSES and set(home_level.NAMED) == set(home_door.LEVELS) and home_level.FILE == home_door.LEVELS_FILE
+    assert set(action_doors.HOME_QUIET) <= set(home_door.VERBS) and action_doors.SECURE_CLASSES == home_door.SECURE_CLASSES
+    kid = "member-kid"
+    proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": kid, "role": "child", "guardians": [MEMBER]}], monkeypatch)
+    try:
+        monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+        monkeypatch.setenv("ZOE_OS_MUSIC", "kernel")
+        monkeypatch.setenv("ZOE_OS_HOME", "kernel")
+        monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 2.0)
+
+        async def may(who, area, verb, target, secure=False):
+            kernel_door.note_actor(who)
+            try:
+                asked = await action_doors.before(area, verb, target, quiet=False, secure=secure,
+                                                  refused=action_doors.HomeRefused if area == "home" else action_doors.MusicRefused)
+            except kernel_door.Refused as exc:
+                return exc.reason
+            action_doors.after(asked, True)
+            return asked.decision
+
+        async def run():
+            out = [await may(kid, "home", "switch.on", "switch.kettle_plug")]                 # nothing stated yet: lights only
+            await home_level.set_level(MEMBER, kid, "comfort", where=state / home_level.FILE)
+            try:
+                await home_level.set_level(kid, kid, "most", where=state / home_level.FILE)
+            except action_doors.HomeRefused as exc:
+                out.append("level:" + exc.reason)
+            out += [await may(kid, "home", "light.on", "light.kitchen_lamp"), await may(kid, "home", "switch.on", "switch.kettle_plug"),
+                    await may(kid, "home", "climate.set", "climate.hall"), await may(kid, "home", "lock.open", "lock.front_door", True),
+                    await may(MEMBER, "home", "lock.open", "lock.front_door", True), await may(kid, "music", "music.play", "ply0001"),
+                    await may("member-nobody", "music", "music.play", "ply0001")]
+            return out
+
+        assert asyncio.run(_request(run())) == ["adults_only", "level:adults_only", "allow", "allow", "adults_only", "adults_only", "allow",
+                                      "allow", "unknown_person"]
+        assert holds(state, "kettle", kernel=False) == [] and holds(state, "member-nobody") == []
+    finally:
+        kernel_door._ACTOR.set(None)
+        stop(proc)
+
+
+# ---- the memory door (ZOE_OS_MEMORY = kernel) against the real kernel -------------------------------------------------------------------
+def test_the_memory_door_and_the_real_kernel_agree_on_verbs_codes_and_the_decision(state, monkeypatch):
+    """``MemoryService`` on a recording collection asks the REAL daemon: a child remembers and corrects their own fact; the
+    child's correction of the adult's private fact is refused and the fact is unchanged; the adult corrects the child's (today's
+    rule: an adult may); a stranger's own remember is refused; a forget by the child is made and recorded. Nothing the kernel
+    holds carries a word of any fact. Control run: with the memory verbs left out of the daemon's manifest every ask is
+    refused (``not_in_manifest``) and the first remember raises."""
+    import memory_actor
+    import memory_door
+    import memory_scenarios as scenarios
+
+    sys.path.insert(0, str(LAB))
+    try:
+        from zoe_os import memory_door as lab_door
+    finally:
+        sys.path.remove(str(LAB))
+    assert tuple(os_shadow.AREAS["memory"].verbs) == tuple(lab_door.VERBS)
+    assert (memory_door.REMEMBER, memory_door.CORRECT, memory_door.APPROVE, memory_door.FORGET) == tuple(lab_door.VERBS)
+    assert set(memory_door.MemoryRefused.lines) <= {"not_owner", "adults_only", "unknown_person"} and lab_door.STRICT is False
+    kid, old, new = "member-kid", "User's dog is named Teddy.", "User's dog is named Rex."
+    proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": kid, "role": "child", "guardians": [MEMBER]}], monkeypatch)
+    try:
+        monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+        monkeypatch.setenv("ZOE_OS_MEMORY", "kernel")
+        monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 2.0)
+
+        async def run():
+            scenarios._fresh()
+            w = scenarios.World()
+            out = []
+
+            async def tried(awaitable):
+                try:
+                    return "made" if await awaitable is not None else "dropped"
+                except memory_door.MemoryRefused as exc:
+                    return exc.reason
+
+            mine = await w.svc.ingest(old, user_id=kid, source="voice_fact", acting=memory_actor.member(kid))
+            theirs = await w.svc.ingest("User likes quiet mornings.", user_id=MEMBER, source="voice_fact", acting=memory_actor.member(MEMBER))
+            out.append(await tried(w.svc.review(theirs.id, decision="edit", edits="User likes loud mornings.", actor=kid,
+                                                acting=memory_actor.member(kid))))
+            out.append(w.col.rows[theirs.id][1]["status"])
+            out.append(await tried(w.svc.review(mine.id, decision="edit", edits=new, actor=MEMBER, origin="admin",
+                                                acting=memory_actor.member(MEMBER))))
+            out.append(await tried(w.svc.ingest(old, user_id="member-nobody", source="voice_fact",
+                                                acting=memory_actor.member("member-nobody"))))
+            out.append(await tried(w.svc.review(mine.id, decision="reject", actor=kid, acting=memory_actor.member(kid))))
+            await asyncio.sleep(0.5)                       # the told-afterwards forget reaches the kernel
+            return out
+
+        try:
+            assert asyncio.run(_request(run())) == ["not_owner", "approved", "made", "unknown_person", "made"]
+        finally:
+            scenarios._restore()
+            scenarios._fresh(done=True)
+        for word in ("Teddy", "Rex", "quiet", "mornings", "dog"):
+            assert holds(state, word) == [], word
+        assert holds(state, "member-nobody") == []
     finally:
         stop(proc)
 
@@ -419,14 +880,14 @@ def test_the_real_kernel_orders_the_clients_asks_and_reports_against_its_forget(
             return os_shadow._door_call(os_shadow._Kernel(), "item.add", OTHER, {"list": "list-zqx", "owner": MEMBER,
                                         "visibility": "household", "stamps": stamps}, time.monotonic() + 2)
 
-        decision, _, first, stamps = asyncio.run(ask(OTHER))        # another adult, on MEMBER's household list
+        decision, _, first, stamps = asyncio.run(_request(ask(OTHER)))        # another adult, on MEMBER's household list
         assert decision == "allow" and set(stamps) == {MEMBER, OTHER}
         assert "action_receipt" in what_still_names(state, MEMBER)["event_payload_kinds"]       # the control: the owner is named
         assert forget(MEMBER) >= 1                                  # the owner is forgotten, on the forget worker's connection
         assert what_still_names(state, MEMBER) == NOTHING_NAMES
         assert late(stamps) == ("not_checked", "erased", None)      # race 1
         os_shadow.report_list(first, "done", stamps)                # race 2: the queued report of the earlier ask
-        again = asyncio.run(ask(OTHER))                             # same door thread, after the report: it has been answered
+        again = asyncio.run(_request(ask(OTHER)))                             # same door thread, after the report: it has been answered
         assert what_still_names(state, MEMBER)["intents"] == 0
         with closing(kernel_db(state)) as con:
             assert con.execute("SELECT COUNT(*) FROM events WHERE kind = 'action_receipt' AND payload LIKE '%\"done\"%'").fetchone()[0] == 0
@@ -434,6 +895,79 @@ def test_the_real_kernel_orders_the_clients_asks_and_reports_against_its_forget(
         assert again[0] == "allow" and again[3][MEMBER] > stamps[MEMBER]            # acting again: recorded afresh
         assert what_still_names(state, MEMBER)["event_payload_kinds"] == ["action_receipt"]     # the new ask's, and only that
         assert not (state / "pending-forgets.json").exists()        # race 3: nothing was parked, nothing had to be
+    finally:
+        stop(proc)
+
+
+@needs_forget
+@pytest.mark.parametrize("path", ["correct_row", "fix"])
+def test_a_forget_confirmed_during_a_corrections_lookups_leaves_the_real_kernel_nothing_of_the_member(state, monkeypatch, path):
+    """Round 8 (#2708), against the REAL daemon. A member corrects a stored row (``memory_space.correct_row`` / the spoken
+    ``provenance_answers.fix``): the entry point takes the member's erase stamps first, then looks up the row's twins (awaited).
+    The member's forget is CONFIRMED by the real kernel during that lookup, before ``correction_apply.apply_row_correction`` asks.
+    The correction's ``memory.correct`` ask must carry the ENTRY POINT's stamp, so the real kernel answers ``erased`` (the change
+    proceeds ``not_checked``, nothing recorded): afterwards the kernel's record names nothing of the member. With a stamp taken
+    inside ``apply_row_correction`` (after the forget) the kernel allows and records ``memory.correct`` and the member's id.
+    Control run: put ``acting = memory_actor.member(user_id)`` back inside ``apply_row_correction`` (and drop its ``acting``
+    parameter and the callers' ``acting=acting``): the ask carries the moved-on stamp, the ask is ``allow`` not ``erased``,
+    and the kernel still names the member (both parametrisations fail)."""
+    import memory_scenarios as scenarios
+    import memory_space
+    import provenance_answers as pa
+
+    proc = start(state, [{"id": MEMBER, "role": "adult"}, {"id": OTHER, "role": "adult"}], monkeypatch)
+    try:
+        monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+        monkeypatch.setenv("ZOE_OS_MEMORY", "kernel")
+        monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 2.0)
+        asked: list = []
+        real_ask = os_shadow.ask_door
+
+        async def spy(area, verb, *args, **kw):
+            out = await real_ask(area, verb, *args, **kw)
+            asked.append((verb, kw.get("stamps_at"), out[:2]))
+            return out
+
+        async def run():
+            scenarios._fresh()
+            scenarios._setenv("ZOE_CORRECTION_APPLY", "1")
+            scenarios._set(os_shadow, "ask_door", spy)
+            w = scenarios.World()
+            row = await w.said("User's dog is named Teddy.", user=MEMBER, excerpt="my dog is named Teddy", user_turn_id="turn0001")
+            await asyncio.sleep(0.5)                    # the seed's own ask and report are over before the forget below
+            real_twins = pa.twins_of
+
+            async def forget_meanwhile(*a, **k):
+                out = await real_twins(*a, **k)
+                assert await os_shadow.forget_user(MEMBER) >= 1             # the member's forget, confirmed by the real kernel
+                return out
+
+            scenarios._set(pa, "twins_of", forget_meanwhile)
+            asked.clear()
+            at_entry = os_shadow.erase_stamp(MEMBER)
+            if path == "correct_row":
+                done = await memory_space.correct_row(MEMBER, row.id, "User's dog is named Rex.", utterance="no, my dog is named Rex",
+                                                      svc=w.svc)
+                changed = done == "corrected"
+            else:
+                exp = pa.mp.Explained(seq=1, row_id=row.id, ts=0.0, text=row.text, session_id="sess0001")
+                reply = await pa.fix(MEMBER, "sess0001", "that's wrong, it's Rex", "Rex", exp, svc=w.svc)
+                changed = reply.startswith("Fixed")
+            await asyncio.sleep(0.5)
+            return at_entry, changed
+
+        try:
+            at_entry, changed = asyncio.run(_request(run()))
+        finally:
+            scenarios._restore()
+            scenarios._fresh(done=True)
+        corrected = [a for a in asked if a[0] == "memory.correct"]
+        assert changed and len(corrected) == 1
+        _verb, stamps, (decision, reason) = corrected[0]
+        assert os_shadow.erase_stamp(MEMBER) != at_entry                     # their forget did land in between
+        assert os_shadow.erase_stamp(MEMBER, stamps) == at_entry             # ... and the ask carried the stamp from the entry point
+        assert (decision, reason) == ("not_checked", "erased")               # the real kernel's own answer
+        assert what_still_names(state, MEMBER) == NOTHING_NAMES              # and it recorded nothing for the correction
     finally:
         stop(proc)
 
@@ -467,7 +1001,7 @@ def test_a_member_added_after_the_kernel_started_is_decided_by_the_real_kernel_i
             theirs = await os_shadow.ask_list("item.add", MEMBER, list_id="list-zqy", owner=OTHER, household=True)
             return add[:2], delete[:2], own[:2], theirs[:2]
 
-        assert asyncio.run(run()) == (("allow", ""), ("refuse", "adults_only"), ("allow", ""), ("allow", ""))
+        assert asyncio.run(_request(run())) == (("allow", ""), ("refuse", "adults_only"), ("allow", ""), ("allow", ""))
         assert json.loads((state / "people.json").read_text()) == {"people": [{"id": OTHER, "role": "child"},
                                                                               {"id": MEMBER, "role": "adult"}]}
         assert os_shadow.roster_counters() == {"written": 1} and proc.poll() is None

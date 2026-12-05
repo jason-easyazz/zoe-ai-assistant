@@ -32,6 +32,7 @@ import os
 import time
 from typing import Optional
 
+import brain_gate
 import brain_slot_guard
 from typed_env import env_bool, env_int
 
@@ -146,6 +147,9 @@ async def tick() -> str:
         if brain_slot_guard.is_hot() or brain_slot_guard.waiters() > 0 or brain_slot_guard.active_turns() > 0:
             _reset_debounce()
             return "busy"
+        if brain_gate.must_wait():   # ZOE_BRAIN_GATE (off -> always False): a turn is in flight, a wake was just heard, or a background call is queued
+            _reset_debounce()
+            return "busy"
         lock_fd = await asyncio.to_thread(take_window_lock)
         if lock_fd is None:
             _reset_debounce()
@@ -188,6 +192,9 @@ async def _decide_and_warm(member: str, zoe_flue_client) -> str:
         warms.popleft()
     if len(warms) >= MAX_PER_HOUR:
         return "rate_cap"
+    if brain_gate.must_wait():   # again, after the lock and the slot read were awaited: a wake or a turn may have arrived
+        _reset_debounce()
+        return "busy"
     settled_s = now - _state["displaced_since"]
     # yield_to_helpers: re-checks, inside the warm and just before it takes the slot, that no helper queued meanwhile.
     outcome = await zoe_flue_client.warm_kv_prefix(member, yield_to_helpers=True)
