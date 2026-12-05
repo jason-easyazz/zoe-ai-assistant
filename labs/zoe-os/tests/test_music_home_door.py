@@ -86,9 +86,11 @@ def test_someone_not_on_the_roster_may_not_control_the_music(verb):
 
 # ---- home control: one table, and each device's setting (who may use it) ---------------------------------------------------------
 #: the table written out here a second time ON PURPOSE: a change to ``RESTRICTED_MAY`` must be made in the door and then agreed
-#: to here. Every everyday act of a kind that cannot open the house, a speaker turned down, and a scene proved lights-only.
+#: to here. Every everyday act of a kind that cannot open the house, a speaker turned down, a scene proved lights-only, and
+#: closing a lock or a cover (securing the house: open to everyone who may control it, as main with the door off).
 _EVERYDAY = ("light", "fan", "plug", "heating", "media", "other")
-_RESTRICTED_MAY = {*(f"{k}.{a}" for k in _EVERYDAY for a in ("on", "off", "set")), "media.quieter", "scene.lights"}
+_CLOSE = {"lock.close", "cover.close"}                        # locking / closing / arming / stopping: whoever it is for
+_RESTRICTED_MAY = {*(f"{k}.{a}" for k in _EVERYDAY for a in ("on", "off", "set")), "media.quieter", "scene.lights", *_CLOSE}
 _QUIET = {"media.off", "media.quieter"}                       # a speaker stopped or turned down: whoever it is for
 
 
@@ -96,7 +98,8 @@ def _expected(level):
     """The verbs the one rule allows someone at ``level`` (``household``: a child; ``guest``: a guest or the bare panel),
     written out from the owner's rule rather than read from the door: the device's setting opens it (``everyone`` to both,
     ``household`` to a child), a speaker's quiet stops whoever it is for, and a lights-only scene by the strictest of its lights."""
-    out = {"scene.lights.everyone", *(("scene.lights.household",) if level == "household" else ())}
+    out = {"scene.lights.everyone", *(("scene.lights.household",) if level == "household" else ()),
+           "lock.close.adults", "cover.close.adults"}      # a lock or a cover is always ``adults``: closing it is anyone's
     for k in _EVERYDAY:
         for a in ("on", "off", "set", *(("quieter",) if k == "media" else ())):
             if f"{k}.{a}" not in _RESTRICTED_MAY:
@@ -112,9 +115,9 @@ RESTRICTED = [(KID, None, _CHILD_MAY), (KID2, None, _CHILD_MAY), (VISITOR, None,
 
 
 def test_the_restricted_table_is_exactly_the_built_default_and_the_verbs_are_closed():
-    """Controls run: ``restricted_table_widened`` (``lock.close`` added to ``RESTRICTED_MAY``) fails this;
+    """Controls run: ``restricted_table_widened`` (``lock.open`` added to ``RESTRICTED_MAY``) fails this;
     ``secure_household_is_a_verb`` (the secure kinds given ``household`` verbs) fails the last two lines."""
-    assert home_door.RESTRICTED_MAY == _RESTRICTED_MAY and home_door.QUIET_FREE == _QUIET
+    assert home_door.RESTRICTED_MAY == _RESTRICTED_MAY and home_door.QUIET_FREE == _QUIET and home_door.CLOSE_FREE == _CLOSE
     assert {v for v in home_door.VERBS if home_door.restricted_may(v, target=aimed(v), level="household")} == _CHILD_MAY
     assert {v for v in home_door.VERBS if home_door.restricted_may(v, target=aimed(v))} == _GUEST_MAY      # default: strictest
     assert len(home_door.VERBS) == len(set(home_door.VERBS)) == 103 + 10 + 20      # the others: scene.lights is one verb per setting (3, was 1)
@@ -170,13 +173,14 @@ def test_the_temperature_follows_the_devices_setting():
 def test_nothing_secure_and_nothing_that_opens_is_open_to_anyone_but_an_adult():
     """What no setting can open, walked over the REAL table (``home_door.RESTRICTED_MAY``) and every verb any level is
     allowed, and the test's own expectations must cover every entry of the real table. Control run:
-    ``restricted_table_widened`` (``lock.close`` added to the table) fails the first loop."""
+    ``restricted_table_widened`` (``lock.open`` added to the table) fails the first loop."""
     for kind_act in home_door.RESTRICTED_MAY:
         kind, _, act = kind_act.partition(".")
-        assert kind not in home_door.SECURE_KINDS and act != "open" and not home_door.opens(f"{kind_act}.adults"), kind_act
+        assert (kind not in home_door.SECURE_KINDS or act == "close") and act != "open", kind_act
+        assert not home_door.opens(f"{kind_act}.adults"), kind_act
     allowed = {v for v in home_door.VERBS for lv in ("household", "guest") if home_door.restricted_may(v, target=aimed(v), level=lv)}
     for verb in allowed:
-        assert verb.split(".")[0] not in home_door.SECURE_KINDS and not home_door.opens(verb), verb
+        assert (verb.split(".")[0] not in home_door.SECURE_KINDS or verb.split(".")[1] == "close") and not home_door.opens(verb), verb
     assert allowed == _CHILD_MAY | _GUEST_MAY
     assert {".".join(v.split(".")[:2]) for v in allowed} == set(home_door.RESTRICTED_MAY)      # every entry is exercised
     assert home_door.opens("cover.set.adults") and home_door.opens("lock.on.adults") and home_door.opens("unseen.open") and home_door.opens("scene.open")
@@ -204,10 +208,31 @@ def test_who_a_device_is_open_to_is_answered_in_one_place_that_is_told_the_actor
                     (None, "guest", "light", "on", "everyone"), (VISITOR, "guest", "light", "on", "everyone")]
 
 
-@pytest.mark.parametrize("verb", ["light.on.everyone", "light.off.everyone", "lock.open.adults", "scene.lights.everyone", "device.set.light.everyone"])
+@pytest.mark.parametrize("verb", ["light.on.everyone", "light.off.everyone", "lock.open.adults", "scene.lights.everyone", "device.set.light.everyone",
+                                  "lock.close.adults", "cover.close.adults"])
 def test_someone_not_on_the_roster_controls_nothing(verb):
     """Control run: with the roster check dropped a stranger falls to the restricted rule and may turn a light on."""
     assert home(verb, STRANGER) == refused(door.UNKNOWN_PERSON)
+
+
+@pytest.mark.parametrize("who, via", [(KID, None), (VISITOR, None), ("kiosk", "panel")])
+def test_closing_a_lock_or_a_cover_is_anyones_and_opening_one_is_an_adults_whatever_is_set(who, via):
+    """SECURITY (switch-on rehearsal, 6 December): with the door off, main lets anyone who may control the house lock, close,
+    arm and stop (``home_opening``: "Lock, close and arm stay open to everyone"); the door must not take that SAFE direction
+    away. A child, a guest member and the bare panel may close a lock, an alarm panel, a cover and a valve (``CLOSE_FREE``);
+    none of them may open, unlock, disarm or otherwise act on one, and a secure kind for anyone but adults is still not a verb.
+    Controls run: ``close_free_dropped`` (``CLOSE_FREE`` emptied) -> the first loop is refused ``adults_only``;
+    ``close_free_widened`` (``lock.open`` / ``cover.open`` / ``lock.set`` added to it and to the table) -> the second loop."""
+    for target in ("lock.demo_0001", "alarm_control_panel.demo_0001", "switch.demo_relay_0001"):
+        assert home("lock.close.adults", who, via=via, target=target) == ALLOW, target
+    for target in ("cover.demo_0001", "valve.demo_0001", "switch.demo_relay_0001"):
+        assert home("cover.close.adults", who, via=via, target=target) == ALLOW, target
+    for verb in ("lock.open.adults", "lock.on.adults", "lock.off.adults", "lock.set.adults",
+                 "cover.open.adults", "cover.on.adults", "cover.off.adults", "cover.set.adults"):
+        assert home(verb, who, via=via) == refused(door.ADULTS_ONLY), verb
+    assert home("lock.close.adults", who, via=via, target="light.demo_lamp_0001") == refused(door.ADULTS_ONLY)   # the kind must fit
+    assert home("lock.close.adults", who, via=via, target=None) == refused(door.ADULTS_ONLY)
+    assert not [v for v in home_door.VERBS if v.split(".")[0] in home_door.SECURE_KINDS and not v.endswith(".adults")]
 
 
 def test_a_lights_only_scene_is_asked_by_the_strictest_of_its_lights():
