@@ -1,7 +1,8 @@
 """The now card (``ZOE_MEMORY_NOW_CARD`` = off | shadow | on, default off). Record + rules: docs/knowledge/now-card.md.
 
-A household member's turn carries one small card of what is live for them today (speaker, <= 2 open threads in their own words,
-the next date within 7 days, one fact they stated), BUILT AT NIGHT from existing stores with no model (``rebuild``) and read BY KEY
+A household member's turn carries one small card of what is live for them today (speaker, <= 2 open promises Zoe made them,
+<= 2 open threads in their own words, the next date within 7 days, an adults-only mood line behind ``ZOE_NOW_CARD_MOOD``, one fact
+they stated), BUILT AT NIGHT from existing stores with no model (``rebuild``) and read BY KEY
 per turn (``block_for``). Never inferred / derived / pending rows, ``open_loops`` (a model's paraphrase), private or off-the-wall
 classes, muted topics or forgotten names (strict lookups: an outage drops the line); a minor gets no night-mind thread (D7). A
 spoken turn needs a CONFIRMED voice. The seam (``zoe_flue_client``) sends it on one envelope line the sidecar appends to the
@@ -24,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 MAX_TOKENS = 180                 # the whole card, header included (lane C: 120-180 tokens per member)
 THREADS_MAX = 2
+PROMISES_MAX = 2
+PROMISE_CHARS = 90
 QUOTE_CHARS = 110
 FACT_CHARS = 120
 DATE_WINDOW_DAYS = 7
@@ -89,6 +92,8 @@ class Inputs:
     threads: tuple = ()       # (observation id, day iso, quote)
     dates: tuple = ()         # (person id, label, month, day)
     facts: tuple = ()         # (memory id, text)
+    promises: tuple = ()      # (commitment id, due iso, about) - what Zoe said she would do, still open
+    mood: str = ""            # night mind's count-based mood sentence; adults only, ZOE_NOW_CARD_MOOD
 
 
 def next_date(dates: tuple, today: _dt.date) -> Optional[tuple]:
@@ -110,20 +115,24 @@ def next_date(dates: tuple, today: _dt.date) -> Optional[tuple]:
 
 
 def compose(inp: Inputs, today: _dt.date) -> list:
-    """``[kind, text, ref]`` lines; ``[]`` when only the speaker is left. Over budget: drop fact, then threads, then the date. Pure."""
+    """``[kind, text, ref]`` lines; ``[]`` when only the speaker is left. Over budget: drop the fact, then the mood, the threads,
+    the date and last the promises (what Zoe owes them). Pure."""
     head = [["speaker", f"Speaking with: {_cut(inp.name, 40)}", "user"]] if inp.name.strip() else []
     threads = [["thread", f"{_fmt(_dt.date.fromisoformat(day[:10]))} they said “{_cut(q, QUOTE_CHARS)}”", f"night_observations:{oid}"]
                for oid, day, q in inp.threads[:THREADS_MAX]]
     nd = next_date(inp.dates, today)
     date = [["date", f"Coming up: {nd[1]}, {_fmt(nd[0])}", f"person:{nd[2]}"]] if nd else []
     fact = [["fact", f"They told you: {_cut(inp.facts[0][1], FACT_CHARS)}", f"memory:{inp.facts[0][0]}"]] if inp.facts else []
+    promises = [["promise", f"You said you would: {_cut(about, PROMISE_CHARS)}" + (f" (by {_fmt(d)})" if (d := _day(due)) else ""),
+                 f"commitment:{cid}"] for cid, due, about in inp.promises[:PROMISES_MAX]]
+    mood = [["mood", f"Lately: {_cut(inp.mood, 160)}", "night_mind:mood"]] if inp.mood.strip() else []
     while True:
-        lines = head + threads + date + fact
+        lines = head + promises + threads + date + mood + fact
         if not any(k != "speaker" for k, _t, _r in lines):
             return []
         if est_tokens(render(today.isoformat(), lines)) <= MAX_TOKENS:
             return lines
-        for group in (fact, threads, date):
+        for group in (fact, mood, threads, date, promises):
             if group:
                 group.pop()
                 break
@@ -249,6 +258,41 @@ async def _facts(uid: str, mutes: list, svc: Any) -> tuple:
     return tuple(out)
 
 
+def mood_on() -> bool:
+    """``ZOE_NOW_CARD_MOOD`` (default off; owner yes 2026-12-05, adults only): the card may carry night mind's count-based mood line."""
+    try:
+        from typed_env import flag
+
+        return bool(flag("ZOE_NOW_CARD_MOOD"))
+    except Exception:  # noqa: BLE001 - an unreadable flag is off
+        return False
+
+
+async def _promises(uid: str, mutes: list) -> tuple:
+    """Open promises Zoe made this member (``commitments``): a private or off-the-wall subject (health, money, grief ...), a muted
+    one or a forgotten one is left out, as for every other line."""
+    import commitments
+
+    rows = await commitments.open_promises(uid, PROMISES_MAX * 2)
+    return tuple((cid, due, about) for cid, _kind, due, about in rows
+                 if _speakable(about, None, f"commitment:{cid}", mutes))[:PROMISES_MAX]
+
+
+async def _mood(uid: str, today: _dt.date, svc: Any = None, use_cache: bool = False) -> str:
+    """Night mind's mood sentence over COUNTS of the last 7 days (never a model's reading), only where the household affect policy
+    allows it for this member; '' otherwise. One function for BUILD and SERVE: the mood line is a count with no per-source refs, so
+    a stored line cannot be re-checked line by line the way a thread or a fact can. At serve it is therefore RECOMPUTED from the
+    current observations (``snapshot`` re-checks every forgotten name on each read, cache hit or not), under the same gates
+    (night mind on, household affect policy) - a source switched off or forgotten since the build changes or empties the sentence
+    instead of leaving the old one readable (Review 5 December (#2796))."""
+    import night_mind
+
+    if not night_mind.enabled() or not await night_mind._affect_allowed(svc, uid):
+        return ""
+    _thr, obs = await night_mind.snapshot(uid, use_cache=use_cache, all_threads=True)
+    return night_mind.mood_line(obs, today)
+
+
 async def gather(uid: str, today: _dt.date, svc: Any = None) -> "tuple[Inputs, list]":
     """Each source fails closed on its own: one that cannot be read contributes nothing (and is named in ``errors``)."""
     import manner_block
@@ -274,6 +318,8 @@ async def gather(uid: str, today: _dt.date, svc: Any = None) -> "tuple[Inputs, l
         threads=await guard("threads", _threads(uid, today, mutes), ()) if adult else (),
         dates=await guard("dates", _dates(uid, mutes), ()),
         facts=await guard("facts", _facts(uid, mutes, svc), ()),
+        promises=await guard("promises", _promises(uid, mutes), ()),
+        mood=await guard("mood", _mood(uid, today, svc), "") if adult and mood_on() else "",
     ), errors
 
 
@@ -443,8 +489,9 @@ async def _row(uid: str) -> Optional[tuple]:
     return row
 
 
-async def _live(uid: str, lines: list, svc: Any = None) -> list:
-    """The stored lines whose sources still stand now; each check fails closed (the line is dropped)."""
+async def _live(uid: str, lines: list, svc: Any = None, today: Optional[_dt.date] = None) -> list:
+    """The stored lines whose sources still stand now; each check fails closed (the line is dropped). A mood line is re-derived
+    (see ``_mood``) and served with the fresh sentence, never the stored one."""
     import restraint
 
     try:
@@ -459,7 +506,7 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
     thread_of: dict = {}
     obs_ids: Optional[set] = None
     threads_ok = True
-    if any(k == "thread" for k, _t, _r in lines):
+    if any(k in ("thread", "mood") for k, _t, _r in lines):
         # Adult eligibility is rechecked at SERVE time: a member an admin marked a minor after the nightly build keeps their stored
         # card until it expires, so the stored thread lines must not outlive the mode change. A failed lookup drops them (D7).
         try:
@@ -480,6 +527,26 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
                                  for o in obs if o.get("thread_id"))
         except Exception:  # noqa: BLE001
             obs_ids = None
+    promised: Optional[dict] = None
+    fresh_mood = ""
+    if threads_ok and mood_on() and any(k == "mood" for k, _t, _r in lines):
+        try:
+            if svc is None:
+                from memory_service import get_memory_service
+
+                svc = get_memory_service()
+            fresh_mood = await _mood(uid, today or _local_today(None).date(), svc, use_cache=True)
+        except Exception:  # noqa: BLE001 - an unreadable gate or source withholds the mood line
+            fresh_mood = ""
+    pids = [r.split(":", 1)[1] for k, _t, r in lines if k == "promise"]
+    if pids:
+        try:
+            import commitments
+
+            promised = {f"commitment:{i}": a for i, a in (await commitments.still_open(uid, pids)).items()}
+            whole.update(promised)         # the WHOLE subject: a mute or forget named past the 90-char display cut still matches
+        except Exception:  # noqa: BLE001 - an unknown status is not "still open": the line is dropped
+            promised = None
     facts: Optional[set] = None
     mem = [r.split(":", 1)[1] for k, _t, r in lines if k == "fact"]
     if mem:
@@ -499,6 +566,12 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
             continue
         if kind == "fact" and (facts is None or ref not in facts):
             continue
+        if kind == "promise" and (promised is None or ref not in promised):
+            continue
+        if kind == "mood":
+            if not threads_ok or not mood_on() or not fresh_mood.strip():
+                continue
+            text = f"Lately: {_cut(fresh_mood, 160)}"
         if kind != "speaker":
             texts = [t for t in dict.fromkeys((text, whole.get(ref, ""))) if t]
             refs = [r for r in (ref, thread_of.get(ref, "")) if r]
@@ -522,7 +595,7 @@ async def card_for(uid: str, *, now: Optional[_dt.datetime] = None, svc: Any = N
     card_json, _text, _ver, built_on = row
     if not _fresh(built_on, _local_today(now)):
         return "", [], "stale"
-    lines = await _live(uid, list(json.loads(card_json or "{}").get("lines") or []), svc)
+    lines = await _live(uid, list(json.loads(card_json or "{}").get("lines") or []), svc, _local_today(now).date())
     if not lines:
         return "", [], "empty"
     text = render(built_on, lines)

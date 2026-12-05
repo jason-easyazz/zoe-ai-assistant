@@ -16,16 +16,20 @@ Push beats pull on this brain: the 4B searched memory first in 36 of 100 bake-of
 
 ## What is on it
 
-At most 180 estimated tokens, header included (Latin text measures ~90-155 with the per-line cuts; the budget binds on CJK text). Nothing is padded; a card with nothing but the speaker is no card.
+At most 180 estimated tokens, header included (over budget the lines drop in this order: the fact, the mood, the threads, the date, and last the promises) (Latin text measures ~90-155 with the per-line cuts; the budget binds on CJK text). Nothing is padded; a card with nothing but the speaker is no card.
 
 | Line | Source | Rule |
 |---|---|---|
 | `Speaking with: <name>` | `users.name` | always, when any other line exists |
 | up to 2 × `<day> they said “<quote>”` | the night mind's CURRENT observations (`night_mind.snapshot`: significant threads, forget re-checked) | thread `open`/`changed`, last spoken of within 14 days, not `leave`, not a negative feeling, observation kind not `health`/`feeling`; the night's `raise` thread first, then salience; exact quotes only (held / replaced quotes never); only while the night mind's readers are on (`ZOE_NIGHT_MIND` serve/enforce) |
 | `Coming up: <name>'s birthday, <Sat 8 Nov>` | `person_important_dates` (any type) + legacy `people.birthday` (#2262's two sources) | the soonest date 0-7 days ahead of the build day; the member's own contacts; absolute date (the card serves on its build day); a private / off-the-wall / muted label never |
+| up to 2 × `You said you would: <subject> (by <Thu 6 Nov>)` | `commitments` (`commitments.open_promises`: a promise Zoe's OWN reply made, `open` or owned-up; added 2026-12-05) | soonest due first; the same private / off-the-wall / muted / forgotten rules as every line; re-checked at serve (`commitments.still_open`: a kept or dropped promise leaves the card on the next turn; an unreadable status drops the line); kept longest when the budget binds |
+| `Lately: <n> of the last <m> days they spoke about a feeling included something that weighed on them.` | `night_mind.mood_line` over the member's current observations (counts, never a model's reading) | **adults only** (`manner_block.is_adult`, rechecked at serve), the household affect policy (`night_mind._affect_allowed`), `ZOE_NOW_CARD_MOOD` on (default off; owner yes 2026-12-05); the flag is rechecked at serve |
 | `They told you: <fact>` | `MemoryService.load_durable_for_hop` | the newest approved row the member STATED or CONFIRMED (`user_stated` / `user_confirmed`); a model's paraphrase (`user_stated_derived`), `inferred`, pending, superseded never; an unconfirmed special-category trait never |
 
-Every line is dropped when it is a private class (`provenance_answers.sensitive_classes`), an off-the-wall restraint class (`panel_review_cards.OFF_THE_WALL`: health, money, grief, family_conflict, affect), a muted topic, or names something forgotten (tombstones + the durable ledger, strict: an outage drops the line). Affect stays on for everyone in memory (owner decision); it is simply never on this unprompted surface, for adults and children alike.
+Every line is dropped when it is a private class (`provenance_answers.sensitive_classes`), an off-the-wall restraint class (`panel_review_cards.OFF_THE_WALL`: health, money, grief, family_conflict, affect), a muted topic, or names something forgotten (tombstones + the durable ledger, strict: an outage drops the line). Affect stays on for everyone in memory (owner decision). On this card it appears only as the adults-only, count-based `Lately:` line
+behind `ZOE_NOW_CARD_MOOD` (owner decision 2026-12-05: "Yes, adults only"); a child, a guest or an unknown voice never gets it, and the
+card's own rule ("don't recite it") still applies.
 
 **Not a source: `open_loops`.** Their text is the 4B's paraphrase of a turn with no approval step, i.e. inferred-unapproved content; the night mind's threads cover the same ground with the member's exact words.
 
