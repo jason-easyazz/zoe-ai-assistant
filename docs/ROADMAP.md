@@ -1,7 +1,7 @@
 ---
 type: roadmap
 audience: Jason + every agent
-updated: 2026-12-01
+updated: 2026-12-05
 ---
 # Zoe roadmap
 
@@ -95,35 +95,40 @@ checked on the real box and measured, not when its pull request merges.
 
 In order. Each gets one owner yes or a replay before it goes live.
 
-1. **Guard rails for the agents that build Zoe.** Outcome: helper agents cannot quietly do harm or claim "done" without evidence.
+1. **Zoe knows herself and you, on every turn.** Outcome: Zoe's main model gets two fixed blocks every turn: what she can and cannot do
+   (the self-model's existing block, `self_model.build_block`, which nothing sends to the brain today), and a short summary of the person she
+   is talking to, rebuilt nightly: the user-model card and the now card already do most of this and reach the brain behind their flags; open
+   promises are added from `commitments.py`; the emotional thread is an owner decision (the now card leaves affect out on purpose). Both stay byte-identical between turns so
+   the brain's prompt cache is not wasted (measure cache reuse before and after). Number: "what can you do?" / "can you order groceries?"
+   answered from the real tool list with an honest no; no claimed tool she lacks. Owner yes 2026-12-05. Record: the Samantha / Muse work
+   pack (#2793), item 3.
+2. **She learns from "that's wrong".** Outcome: a spoken "that's wrong" records which reply it was about, and a weekly reflection reads the
+   feedback, corrections and misses and proposes changes for the owner to approve (never silent self-editing). State: feedback rows are
+   written today and nothing reads them. Owner yes 2026-12-05. Record: work pack (#2793), item 11.
+3. **The repeat-call breaker, wired in.** Outcome: the same tool call with the same arguments is noted the second time and stopped the third.
+   State: built and tested in `plan_loop.py`, imported by nothing live. Gate: a replay. Owner yes 2026-12-05. Record: work pack (#2793), item 4.
+4. **Guard rails for the agents that build Zoe.** Outcome: helper agents cannot quietly do harm or claim "done" without evidence.
    Built with Claude Code's own features as one project plugin: fixed tool lists per helper role (a documentation helper has no
    shell), a check that sends a helper back when it claims "done" with no command output, a turn cap per role, a block on broad process
    kills and on commands near live settings, and the plan re-read after a context trim. Trial on three helper tasks first. First in
    Next because it lowers the cost and risk of everything after it. Gate: the owner's yes, because it changes how every session runs.
    Record: [oh-my-openagent notes](research/oh-my-openagent-notes-2026-12-01.md) (ideas taken, the tool itself not adopted).
-2. **Answers that stay.** Outcome: "show that again" works, an answer stays until dismissed, and a plain line says what Zoe is doing
+5. **Answers that stay.** Outcome: "show that again" works, an answer stays until dismissed, and a plain line says what Zoe is doing
    while she works. No model work. Records: [synthesis](research/generative-interface-review-synthesis-2026-12-01.md) steps 1 and 7,
    [Zoe today](research/generative-interface-review-2-zoe-today-2026-12-01.md).
-3. **Composed cards, first step.** Land #2758 (draft) in its current mode after a replay and a look on the real panel. Records:
+6. **Composed cards, first step.** Land #2758 (draft) in its current mode after a replay and a look on the real panel. Records:
    [Zoe today](research/generative-interface-review-2-zoe-today-2026-12-01.md), [A2UI deep dive](research/a2ui-deep-dive-2026-12-01.md).
-4. **Found options, shown and chosen.** Outcome: "where could we eat tonight" gives a card of options, and "the second one" or a tap
+7. **Found options, shown and chosen.** Outcome: "where could we eat tonight" gives a card of options, and "the second one" or a tap
    picks one, resolved in code. A short-lived store holds what Zoe found; no model in the layout. Not built. Record:
    [synthesis](research/generative-interface-review-synthesis-2026-12-01.md).
-5. **Cook with Zoe.** Outcome: recipe options, then a guided step-by-step flow with timers offered, hands-free. Recipes are read with
+8. **Cook with Zoe.** Outcome: recipe options, then a guided step-by-step flow with timers offered, hands-free. Recipes are read with
    a maintained library, the model only as a fallback. Not built. Gate: decide the store first (the Mealie lab trial below). Record:
    [recipes deep dive](research/recipes-deep-dive-2026-12-01.md); pin in [IDEAS.md](IDEAS.md).
-6. **Cards that change in place, and one look.** Outcome: a card keeps a stable identity and takes small data updates (the idea taken
+9. **Cards that change in place, and one look.** Outcome: a card keeps a stable identity and takes small data updates (the idea taken
    from A2UI), and built, templated and composed cards share one set of colours and motion (the three renderers do not share one yet; that is the goal).
    Records: [A2UI deep dive](research/a2ui-deep-dive-2026-12-01.md), [Zoe today](research/generative-interface-review-2-zoe-today-2026-12-01.md).
-7. **Saved recipes; then Table, Timeline and Total blocks and a trip plan** kept as a typed list on the lists store. Not built.
+10. **Saved recipes; then Table, Timeline and Total blocks and a trip plan** kept as a typed list on the lists store. Not built.
    Records: [recipes deep dive](research/recipes-deep-dive-2026-12-01.md), [synthesis](research/generative-interface-review-synthesis-2026-12-01.md).
-8. **The one everyday journey task** (the queued brief), then **memory curation and person cards** (owner decisions of 2026-11-30 are
-   already recorded in [IDEAS.md](IDEAS.md)).
-9. **Panel comforts, in this order:** wake on presence and dim by schedule; lower the music while she listens; a visible microphone and
-   mute state; a cleaning or toddler lock. Gate: Now 4 (the panel can report and update itself) first. Record:
-   [Kiosk Satellite deep dive](research/kiosk-satellite-deep-dive-2026-12-01.md).
-10. **Documentation clean-up,** including the stale and contradictory items the interface review found, and the GitHub description.
-
 ### Lab trials
 
 Small, time-boxed, run when the test lane is free. None changes anything live.
@@ -162,6 +167,12 @@ the long tail; charts and maps the panel can draw without web tiles; a phone han
 ([MCP Apps comparison](research/mcp-apps-generative-ui-comparison-2026-12-01.md)); development-time connector generation for services with no
 official connection; a planner and critic split for the night review only. Review set behind the interface items:
 [synthesis](research/generative-interface-review-synthesis-2026-12-01.md), [landscape](research/generative-interface-review-1-landscape-2026-12-01.md).
+
+**Displaced from Next on 2026-12-05** (three work-pack items took Next 1 to 3). One line each; the full text is in git history before this change.
+
+- **The one everyday journey task** (the queued brief), then **memory curation and person cards** (owner decisions of 2026-11-30 are already recorded in [IDEAS.md](IDEAS.md)).
+- **Panel comforts, in this order:** wake on presence and dim by schedule; lower the music while she listens; a visible microphone and mute state; a cleaning or toddler lock. Gate: Now 4 (the panel can report and update itself) first. Record: [Kiosk Satellite deep dive](research/kiosk-satellite-deep-dive-2026-12-01.md).
+- **Documentation clean-up,** including the stale and contradictory items the interface review found, and the GitHub description.
 
 **Displaced from Next on 2026-12-01.** One line each; the full text is in git history before this change. State is as of 2026-11-29 and has not been re-verified.
 
