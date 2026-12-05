@@ -61,6 +61,9 @@ exec bash -c "$pre$*"
 FAKE_SYSTEMCTL = r"""#!/usr/bin/env bash
 S="$FAKE_STATE"; d="$HOME/.zoe-voice/zoe_voice_daemon.py"; log="$HOME/.zoe-voice/voice.log"
 case "$2" in
+  list-jobs)
+    # the user manager's queue: FAKE_MANAGER_JOB keeps a restart of the unit queued there (a killed client does not cancel it)
+    [ "${FAKE_MANAGER_JOB:-0}" = 1 ] && echo "42 zoe-voice.service restart running" ;;
   is-active)
     n=$(( $(cat "$S/isactive_n" 2>/dev/null || echo 0) + 1 )); echo $n > "$S/isactive_n"
     if [ "$n" = 2 ] && grep -q FAKE_LATE_TRACEBACK "$d"; then      # a crash just after the listening line
@@ -780,3 +783,24 @@ def test_a_restored_env_file_is_never_readable_by_others(path, saved, staged):
     """Review 5 December (SECURITY): restore applied the backup's recorded mode, so an env file saved as 0644 came back
     world-readable. An ENV file is staged owner-only whatever was recorded; other settings keep their mode."""
     assert pc._private_mode(path, saved) == staged
+
+
+def test_a_restart_still_queued_in_systemd_blocks_the_recovery(w, monkeypatch, capsys):
+    """Review 5 December (3): killing the `systemctl restart` client does not cancel the restart it submitted to the user
+    manager. Recovery now also waits for the manager to have no job for the unit; one still queued = not confirmed stopped:
+    exit 5, nothing restored, the lock kept. Control run: the list-jobs wait removed from stop_jobs -> exit 4."""
+    _v2(w, daemon='print("v2")  # FAKE_NO_START\n')
+    monkeypatch.setenv("FAKE_MANAGER_JOB", "1")
+    assert w.run("deploy") == 5
+    assert (w.home / ".zoe-voice" / pc.LOCK).exists()
+
+
+def test_the_wrapper_registers_under_the_generation_lock(tmp_path):
+    """Review 5 December (1): the check and the PID registration were two steps, so a wrapper paused between them was invisible
+    to a recovery. Both now happen under one flock that the recovery also takes to write the new generation."""
+    assert 'flock 9' in pc.JOB_WRAPPER and pc.JOB_WRAPPER.index("flock 9") < pc.JOB_WRAPPER.index('echo $$') < pc.JOB_WRAPPER.index("flock -u 9")
+    lock = tmp_path / "lock"
+    lock.mkdir()
+    (lock / "gen").write_text("g1\n")
+    r = subprocess.run(["bash", "-c", pc.JOB_WRAPPER, "_", str(lock), "j1", "g1", "5", "true"])
+    assert r.returncode == 0

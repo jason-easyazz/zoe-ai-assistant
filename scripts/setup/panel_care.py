@@ -60,10 +60,12 @@ EXC_CLASS = re.compile(r"^((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)(?::.
 # carries the run's GENERATION and refuses to begin unless it is still the current one (``<lock>/gen``). A recovery
 # writes a NEW generation before it kills anything, so a job whose ssh was cut before it even reached the panel, and
 # that starts late, can never run after the recovery: no fence to remove, nothing to race.
+# The check and the PID registration happen under ONE flock on <lock>/gen.lock, which a recovery also holds while it writes
+# the new generation: a wrapper is either registered (visible, killable) before the change or sees the new one - no window.
 JOB_WRAPPER = ('L=$1; id=$2; gen=$3; T=$4; script=$5; '
+               'exec 9>"$L/gen.lock"; flock 9; '
                '[ "$(cat "$L/gen" 2>/dev/null)" = "$gen" ] || exit 98; '
-               'echo $$ > "$L/job-$id.pid"; '
-               '[ "$(cat "$L/gen" 2>/dev/null)" = "$gen" ] || { rm -f "$L/job-$id.pid"; exit 98; }; '
+               'echo $$ > "$L/job-$id.pid"; flock -u 9; exec 9>&-; '
                'exec timeout -s KILL "$T" bash -c "$script"')
 # The panel's settings: relative paths are under the panel user's home (ssh starts there).
 SETTINGS = (".zoe-voice/.env.voice", "/etc/zoe-voice.env",
@@ -171,12 +173,16 @@ class Panel:
         confirmed (the lock is then kept)."""
         lock = q(self.p(LOCK))
         new_gen = f"r{int(time.time() * 1000)}-{os.getpid()}"
-        script = (f"L={lock}; [ -d \"$L\" ] || {{ echo STOPPED; exit 0; }}; echo {q(new_gen)} > \"$L/gen\" || {{ echo STILL_RUNNING; exit 0; }}; "
+        script = (f"L={lock}; [ -d \"$L\" ] || {{ echo STOPPED; exit 0; }}; exec 9>\"$L/gen.lock\"; flock -w 10 9 || {{ echo STILL_RUNNING; exit 0; }}; echo {q(new_gen)} > \"$L/gen\" || {{ echo STILL_RUNNING; exit 0; }}; flock -u 9; "
                   "for f in \"$L\"/job-*.pid; do [ -f \"$f\" ] && kill -KILL -- \"-$(cat \"$f\")\" 2>/dev/null; done; "
                   "for i in $(seq 1 20); do alive=0; "
                   "for f in \"$L\"/job-*.pid; do [ -f \"$f\" ] || continue; s=$(cat \"$f\"); "
                   "if pgrep -s \"$s\" >/dev/null; then alive=1; kill -KILL -- \"-$s\" 2>/dev/null; fi; done; "
-                  "if [ $alive = 0 ]; then rm -f \"$L\"/job-*.pid; echo STOPPED; exit 0; fi; "
+                  # every job session gone; then the systemd manager itself must have no queued or running job for the unit
+                  # (a killed `systemctl restart` client does not cancel the manager-side restart it submitted)
+                  "if [ $alive = 0 ]; then rm -f \"$L\"/job-*.pid; "
+                  f"for j in $(seq 1 60); do systemctl --user list-jobs --no-legend 2>/dev/null | grep -qw -- {q(self.unit)} "
+                  "|| { echo STOPPED; exit 0; }; sleep 0.25; done; echo STILL_RUNNING; exit 0; fi; "
                   "sleep 0.25; done; echo STILL_RUNNING")
         try:
             ok = self.out(script, timeout=30).strip().endswith("STOPPED")
@@ -898,9 +904,11 @@ def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path,
                       f"was put back. By hand: check the lock dir's job-*.pid sessions are gone, then copy the files "
                       f"of the pre-restore copy back. The pre-restore copy is {before}")
     say(f"==> remote job stopped; putting the previous settings back from {before}")
-    back = [(saved[t["path"]], (before / _local_rel(t["path"])).read_bytes()) for t, _ in todo if t["path"] in saved]
     added = [t["path"] for t, _ in todo if t["path"] not in saved]
     try:
+        # reading the pre-restore copies is INSIDE the recovery: a copy that cannot be read is a failed recovery (exit 5, lock
+        # kept), never an exception that releases the lock after live files changed
+        back = [(saved[t["path"]], (before / _local_rel(t["path"])).read_bytes()) for t, _ in todo if t["path"] in saved]
         offset = panel.log_size()
         sfx = f"{TMP}.{panel.gen}"
         _stage_settings(panel, back, sfx)
