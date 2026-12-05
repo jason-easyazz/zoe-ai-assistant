@@ -23,7 +23,7 @@ async def test_remind_me_in_four_minutes_fires_exactly_once(house):
     assert len(rows) == 1 and rows[0]["user_id"] == "m-avery" and "bread" in rows[0]["title"], rows
     assert turn.reply and "?" not in turn.reply, turn.reply
     assert await house.advance(minutes=3) == [] and house.delivered == []          # not early
-    assert len(await house.advance(minutes=2)) == 1                                  # one firing, at its time
+    assert len(await house.advance(minutes=1)) == 1                                  # one firing, AT its time (minute four, not later)
     assert sorted((d["to"], d["via"], "bread" in d["message"]) for d in house.delivered) == [
         ("m-avery", "panel", True), ("m-avery", "push", True)], house.delivered     # once on each channel, to Avery only
     await house.advance(minutes=30)                                                  # and never again
