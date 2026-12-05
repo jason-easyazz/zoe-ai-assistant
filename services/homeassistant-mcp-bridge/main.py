@@ -390,7 +390,8 @@ async def control_device(request: DeviceControlRequest, http_request: Request = 
             result = await ha_bridge.call_service("input_number", "set_value", entity_id, service_data)
             return {"message": f"Set {entity_id} to {data.get('value')}", "result": result}
 
-        if action in _CLIMATE_ONLY_ACTIONS and domain != "climate":
+        # a fan's preset is Home Assistant's own fan.set_preset_mode (sent through, as on main): only climate settings are guarded
+        if action in _CLIMATE_ONLY_ACTIONS and domain != "climate" and not (action == "set_preset_mode" and domain == "fan"):
             raise HTTPException(
                 status_code=400,
                 detail=f"{action} is only supported for climate entities",
@@ -401,7 +402,7 @@ async def control_device(request: DeviceControlRequest, http_request: Request = 
         needed = _CLIMATE_SETTING_FIELD.get(action)
         if needed and not isinstance(data.get(needed), str):
             raise HTTPException(status_code=400, detail=f"{action} needs a '{needed}' string")
-        if action in _CLIMATE_ONLY_ACTIONS and (request.check_limits or (http_request is not None and http_request.headers.get("x-zoe-check-limits") == "1")):
+        if action in _CLIMATE_ONLY_ACTIONS and domain == "climate" and (request.check_limits or (http_request is not None and http_request.headers.get("x-zoe-check-limits") == "1")):
             # Only when the caller asks (Zoe, with her home door on): with it off every climate call is main's, no extra read.
             # Checked against the unit's own state BEFORE the call, FAIL-OPEN: a temperature outside its reported range or a
             # mode / fan / preset / swing not in its own list is refused with the reason; a state read that fails, is slower

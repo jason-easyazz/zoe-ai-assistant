@@ -481,3 +481,11 @@ def test_without_the_ask_a_temperature_goes_out_as_on_main_with_no_extra_read(br
                                                        "data": {"temperature": 99}}, check_limits=False)
     monkeypatch.setattr(bridge_module.ha_bridge, "_make_request", no_read)
     assert resp.status_code == 200 and calls and calls[0][1] == "set_temperature"
+
+
+def test_a_fans_preset_is_sent_through_as_on_main(bridge_module, monkeypatch):
+    """Review 5 December (14): the climate-only guard refused set_preset_mode for fan.* entities, a service Home Assistant fans
+    have (fan.set_preset_mode) and the bridge passed through on main."""
+    resp, calls = _control(bridge_module, monkeypatch, {"entity_id": "fan.bedroom", "action": "set_preset_mode",
+                                                       "data": {"preset_mode": "sleep"}}, check_limits=False)
+    assert resp.status_code == 200 and calls and calls[0][:2] == ("fan", "set_preset_mode"), (resp.text, calls)
