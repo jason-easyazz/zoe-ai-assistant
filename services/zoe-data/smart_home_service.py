@@ -848,9 +848,14 @@ _MODE_OF_WORD = {"heating": "heat", "cooling": "cool"}
 _NO_TARGET_MODES = {"dry": "dry", "fan_only": "fan"}
 
 
-async def _rooms_of(entity_ids: set[str]) -> dict[str, str]:
+#: said when a room was NAMED and the room table could not be read: nothing is sent (never a guess across rooms)
+ROOMS_UNREADABLE = "I can't check which room each heater is in right now, so I haven't changed anything."
+
+
+async def _rooms_of(entity_ids: set[str]) -> Optional[dict[str, str]]:
     """``{entity id: room name}`` from the household's own room table (``rooms`` / ``room_devices``, set on the panel or the
-    phone), for these ids. Empty on any failure: a room that cannot be read is no room, never a guess."""
+    phone), for these ids. None when the table could not be READ (kept apart from "no room assigned": a caller that was told a
+    room asks or refuses rather than treating every unit as unplaced)."""
     if not entity_ids:
         return {}
     try:
@@ -861,9 +866,9 @@ async def _rooms_of(entity_ids: set[str]) -> dict[str, str]:
                 "SELECT rd.entity_id, r.name FROM room_devices rd JOIN rooms r ON r.id = rd.room_id")
             rows = await cursor.fetchall()
         return {str(r[0]): str(r[1]) for r in rows if str(r[0]) in entity_ids and r[1]}
-    except Exception:  # noqa: BLE001 - no room table is no rooms
-        logger.warning("smart_home: room table read failed; climate rooms by name only")
-        return {}
+    except Exception:  # noqa: BLE001 - unreadable is NOT "no rooms": the caller decides
+        logger.warning("smart_home: room table read failed")
+        return None
 
 
 def _unit_room(device: dict[str, Any], rooms: dict[str, str]) -> str:
@@ -977,14 +982,17 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
     rooms: dict[str, str] = {}
     words = _climate_words(query)
     if not entity_id and words:        # a room was named: the room table says where each unit is (one read, only now)
-        rooms = await _rooms_of({str(d.get("entity_id")) for d in units})
+        read = await _rooms_of({str(d.get("entity_id")) for d in units})
+        if read is None:               # a named room that cannot be checked: nothing is sent
+            return _result(ROOMS_UNREADABLE, card("Rooms unavailable."), action)
+        rooms = read
     if entity_id:
         targets, ambiguous = [d for d in units if d.get("entity_id") == entity_id], False
     else:
         targets, ambiguous = _climate_targets(units, query, action, room_eids, rooms)
     if len(targets) > 1:
         if not words:
-            rooms = await _rooms_of({str(d.get("entity_id")) for d in targets})      # to ask by room
+            rooms = await _rooms_of({str(d.get("entity_id")) for d in targets}) or {}      # to ask by room (by name if unreadable)
         lead = ""
         if words and not any(all(w in set(_climate_tokens(_unit_room(d, rooms))) for w in words) for d in targets):
             lead = f"I can't find one in the {' '.join(words)}. "
@@ -1250,13 +1258,15 @@ async def resolve_smart_home(
             if units:
                 devices, wants_climate = devices + units, True
                 rooms = await _rooms_of({str(d.get("entity_id")) for d in units}) if _climate_words(query) else {}
+                if rooms is None:      # a named room that cannot be checked: nothing is sent
+                    return _result(ROOMS_UNREADABLE, _home_card(devices, scenes, status="Home", summary="Rooms unavailable."), action)
                 targets, ambiguous = _climate_targets(units, query, action, room_eids, rooms)
                 if not targets and not ambiguous and _climate_words(query):
                     return _result(_not_in_that_room(units, _climate_words(query), rooms),
                                    _home_card(devices, scenes, status="Home", summary="Pick a device."), action)
                 if ambiguous or len(targets) > 1:
                     if not rooms and len(targets) > 1:
-                        rooms = await _rooms_of({str(d.get("entity_id")) for d in targets})
+                        rooms = await _rooms_of({str(d.get("entity_id")) for d in targets}) or {}
                     return _result(_which_room(targets, rooms),
                                    _home_card(devices, scenes, status="Home", summary="Which one?"), action)
         # "Turn on the heating" / "the cooling": a climate unit is asked for THAT mode (``set_hvac_mode`` turns it on in that

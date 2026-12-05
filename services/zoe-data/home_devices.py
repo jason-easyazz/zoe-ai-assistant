@@ -30,6 +30,7 @@ never changed while the kernel cannot be asked). No member id is stored here: wh
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional
@@ -180,10 +181,29 @@ UPSERT = ("INSERT INTO home_devices (entity_id, kind, who, updated_at) VALUES (?
           "ON CONFLICT (entity_id) DO UPDATE SET kind = excluded.kind, who = excluded.who, updated_at = excluded.updated_at")
 
 
+#: one lock per device: a save reads the row, asks the kernel, then writes BOTH columns, so two partial saves of one device
+#: (a kind change and a who change) must take turns or the later write silently restores the field the other one changed
+_SAVE_LOCKS: "dict[str, asyncio.Lock]" = {}
+
+
+def _save_lock(entity_id: str) -> "asyncio.Lock":
+    lock = _SAVE_LOCKS.get(entity_id)
+    if lock is None:
+        lock = _SAVE_LOCKS[entity_id] = asyncio.Lock()
+    return lock
+
+
 async def set_facts(db: Any, entity_id: str, *, actor: str, kind: Any = None, who: Any = None) -> tuple:
     """Set a device's kind and / or who, as ``actor`` (the caller has already established that ``actor`` is an adult).
     Asked first when the home door is on: a refusal raises ``action_doors.HomeRefused``, and so does a kernel that could not be
-    asked (``unavailable``): who may use a device is never changed unchecked. Returns ``(kind, who)`` as stored."""
+    asked (``unavailable``): who may use a device is never changed unchecked. Returns ``(kind, who)`` as stored. Saves of ONE
+    device are serialised (read, ask, write under that device's lock): a partial save never undoes another's field."""
+    entity_id = str(entity_id or "").strip().lower()
+    async with _save_lock(entity_id):
+        return await _set_facts(db, entity_id, actor=actor, kind=kind, who=who)
+
+
+async def _set_facts(db: Any, entity_id: str, *, actor: str, kind: Any = None, who: Any = None) -> tuple:
     import action_doors
     import kernel_door
     import os_shadow

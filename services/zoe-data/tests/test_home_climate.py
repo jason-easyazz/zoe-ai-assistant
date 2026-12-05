@@ -412,3 +412,18 @@ def test_a_climate_command_is_a_heating_verb_never_quiet_never_secure(monkeypatc
     assert (verb, target) == (f"heating.{act}.adults", "climate.demo_a")
     assert not action_doors.home_quiet(verb, target) and not action_doors.home_secure(verb)
     assert not action_doors.restricted_may(verb, None, target), "the restricted level has nothing to do with heating"
+
+
+def test_a_named_room_that_cannot_be_checked_sends_nothing(monkeypatch):
+    """Review 5 December: a failed room-table read was taken as "no room assigned", so ONE generically named unit (saved in
+    another room) was set by "set the bedroom to 22" without a question. Unreadable is now its own answer: nothing is sent,
+    said plainly. Control run: ``_rooms_of`` answering {} on the failure (the old behaviour) sends the temperature."""
+    unit = dict(HOUSE[0], name="Unit A")
+    b = _Bridge(monkeypatch, [unit])
+
+    async def unreadable(ids):
+        return None
+
+    monkeypatch.setattr(smart_home_service, "_rooms_of", unreadable)
+    out = _ask(_set("set_temperature", "bedroom", degrees=22.0, device_unverified=True))
+    assert b.sent == [] and out["spoken_summary"] == smart_home_service.ROOMS_UNREADABLE

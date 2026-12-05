@@ -853,3 +853,29 @@ def test_a_forget_removes_the_retired_levels_file_and_delete_user_fails_closed_o
     step = src[src.index("import home_devices"):][:300]
     assert "await home_devices.forget_retired_levels(user_id)" in step and "raise MemoryServiceError" in step      # fail closed
     assert not (SVC / "home_level.py").exists()
+
+
+def test_two_partial_saves_of_one_device_never_undo_each_other(db, monkeypatch):
+    """Review 5 December: a save reads the row, (with the door on) waits for the kernel, then writes BOTH columns. A kind save and
+    a who save of one device at the same moment both read the old row, and the one written last silently restored the other's
+    field. Saves of one device now take turns (``home_devices._save_lock``): both changes land. Control run: the lock removed from
+    ``set_facts`` -> the final row keeps only one of the two changes."""
+    import asyncio as _aio
+
+    db._conn.execute("INSERT INTO home_devices VALUES ('switch.bedroom_light', 'light', 'adults', '2026-01-01')")
+    db._conn.commit()
+    real = home_devices.facts
+
+    async def slow_facts(ids, conn=None):
+        got = await real(ids, conn)
+        await _aio.sleep(0.02)                 # the kernel's ask, in effect: both saves have read before either writes
+        return got
+
+    monkeypatch.setattr(home_devices, "facts", slow_facts)
+
+    async def both():
+        return await _aio.gather(home_devices.set_facts(db, "switch.bedroom_light", actor=ANN, kind="plug"),
+                                 home_devices.set_facts(db, "switch.bedroom_light", actor=ANN, who="household"))
+
+    _run(both())
+    assert _row(db, "switch.bedroom_light") == ("plug", "household")

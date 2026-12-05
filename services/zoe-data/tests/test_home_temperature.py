@@ -1008,6 +1008,32 @@ def test_the_brains_dispatch_acts_as_the_turns_member(panel):
     assert asyncio.run(_request(dispatch(ADULT))) == "sent" and panel["persons"][-1] == ("heating.set.household", ADULT)
 
 
+def test_the_brains_dispatch_keeps_an_adults_level_when_the_kernel_is_down(panel):
+    """Review 5 December: the dispatch noted the actor but no turn, so with the kernel DOWN the shared rule found nobody and the
+    fallback refused an adult's adults-only heater. ``routers/system.intent_dispatch`` now notes the trusted caller
+    (``home_opening.note_turn``) when the home door is on: the adult's change is sent, a child's is still refused."""
+    import inspect
+
+    from routers import system
+
+    assert "_ho.note_turn({\"user_id\": user_id}, None)" in inspect.getsource(system.intent_dispatch)
+
+    async def dispatch(member):
+        kernel_door.note_actor(member)
+        home_opening.note_turn({"user_id": member}, None)        # what the endpoint does
+        try:
+            await home_control.send("http://127.0.0.1:9", home_control.DEVICE,
+                                    {"entity_id": DEN, "action": "set_temperature", "data": {"temperature": 21}})
+            return "sent"
+        except kernel_door.Refused as exc:
+            return "refused:" + exc.reason
+
+    panel["setting"]["who"] = "adults"
+    stop(panel["proc"])
+    assert asyncio.run(_request(dispatch(ADULT))) == "sent"
+    assert asyncio.run(_request(dispatch(KID))) == "refused:adults_only"
+
+
 # ── review 1 December (S2, SECURITY): a scene, an area or several lights is never a way round one device's setting ─────────
 STUDY, HALL_LAMP = "light.demo_study_lamp", "light.demo_hall_lamp"
 MOOD, GLOW = "scene.demo_study_mood", "script.demo_hall_glow"

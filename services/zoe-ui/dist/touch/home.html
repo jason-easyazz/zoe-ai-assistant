@@ -4380,7 +4380,10 @@
     var m=document.getElementById('estModal');
     m.querySelector('[data-x="back"]').onclick=_rmList;
     m.querySelector('[data-x="add"]').onclick=function(){_rmPickDevice(rid);};
-    _rmWhoLater(function(){if(document.getElementById('estModal')===m)_rmRoom(rid);});      // after the rows are drawn
+    // after the rows are drawn; redrawn ONLY if THIS room's dialog is still the one showing (estOpen/estClose reuse #estModal,
+    // so the element itself is no marker: its current dialog child is)
+    var box=m.firstElementChild;
+    _rmWhoLater(function(){if(m.firstElementChild===box)_rmRoom(rid);});
     _rmOnce(m.querySelector('[data-x="del"]'), function(){
       // Deleting a room does NOT delete its devices — they just become
       // unassigned — so this needs no scarier confirmation than saying so.
