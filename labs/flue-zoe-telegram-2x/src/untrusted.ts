@@ -29,6 +29,32 @@ export const UNTRUSTED_QUOTE_PREAMBLE =
 
 export const QUOTE_TEXT_MAX = 2000;
 
+// Compatibility look-alikes (width, font and other compatibility variants) of the
+// ASCII characters the checks below look for are folded to that ASCII FIRST, since
+// every check here is written for ASCII. Per character, and only when the
+// character's Unicode compatibility form (NFKC) is exactly ONE of the ASCII
+// characters in FOLD_TARGET_RE; every other character (any script's letters and
+// punctuation, accents, combining marks) is left byte-identical, so ordinary text
+// in any language reaches the reader as it was written.
+// MIRRORED byte-for-byte by the brain (labs/flue-zoe-brain-2x/src/untrusted-content.ts)
+// and the Telegram bot (labs/flue-zoe-telegram-2x/src/untrusted.ts), and in
+// services/zoe-data/untrusted_content.py; all three are held to the shared vectors
+// in labs/flue-zoe-brain-2x/test/fixtures/untrusted-fence-vectors.json.
+const FOLD_TARGET_RE = /^[A-Za-z0-9 <>&#;\[\]\/|:_"]$/;
+const NON_ASCII_RE = /[^\u0000-\u007f]/;
+
+/** Fold compatibility look-alikes of the fence's ASCII (see FOLD_TARGET_RE) to that ASCII. */
+export function foldCompatLookalikes(raw: string): string {
+  if (!NON_ASCII_RE.test(raw)) return raw;
+  let out = '';
+  for (const ch of raw) {
+    if (ch < '\u0080') { out += ch; continue; }
+    const folded = ch.normalize('NFKC');
+    out += FOLD_TARGET_RE.test(folded) ? folded : ch;
+  }
+  return out;
+}
+
 const TAG_RE = /<[^<>]{0,200}>/g;
 const ANGLE_ENTITY_RE = /&(?:lt|gt|#0*6[02]|#x0*3[ce]);?/gi;
 const ANGLE_RE = /[<>]/g;
@@ -38,7 +64,7 @@ const ROLE_RE = /\b(system|assistant|user|developer|tool|model|human)\s*:/gi;
 
 /** Mirror of the brain's `neutraliseUntrustedText`. */
 export function neutraliseUntrustedText(raw: unknown, max: number): string {
-  let s = String(raw ?? '');
+  let s = foldCompatLookalikes(String(raw ?? ''));
   s = s.replace(CONTROL_RE, ' ');
   s = s.replace(ANGLE_ENTITY_RE, ' ');
   s = s.replace(TAG_RE, ' ');

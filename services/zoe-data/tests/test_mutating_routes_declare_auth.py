@@ -35,6 +35,9 @@ AUTH_DEPENDENCIES = frozenset({
     "require_phone_device", "require_pairing_code",
     "_require_card",  # routers/panel_review_cards: the X-Panel-Card token, honoured only for its member's open voice session or own session
     "_require_press",  # routers/notifications /open (the orb press): a member's own session, or the panel itself (is_panel_guest); else 403
+    # routers/rooms: an adult identified on the request (require_member_or_panel, then home_opening.full_adult); room writes:
+    # that with the two home levels on, require_member with them off
+    "require_adult", "require_room_editor",
 })
 
 # (file, handler) -> why it authenticates without a declared dependency.
