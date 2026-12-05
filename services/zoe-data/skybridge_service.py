@@ -2453,7 +2453,9 @@ def classify_skybridge_intent(
         list_type, explicit = _effective_list_type(list_type, list_name)
         return SkybridgeIntent(domain="lists", action="rename_item", item_text=old_item, target_text=new_item,
                                list_type=list_type, list_type_explicit=explicit, list_name=list_name)
-    list_correct = _list_correct_last_from_text(raw_message)
+    # "No, Friday" / "I meant tomorrow" also fit the list-correction shape: when the calendar answer just spoken is NEWER than the
+    # list add, the words answer the calendar (the re-ask below); otherwise (older, or no fresh calendar answer) the list wins.
+    list_correct = None if _calendar_reask_is_newer_than_list_add(raw_message, context) else _list_correct_last_from_text(raw_message)
     if list_correct:
         new_item, guarded = list_correct
         return SkybridgeIntent(domain="lists", action="correct_last_item", item_text=new_item, query="guard" if guarded else "")
@@ -3352,6 +3354,17 @@ def _calendar_reask_intent(raw_message: str, context: dict[str, Any] | None) -> 
         return None
     label, start, end = parsed
     return SkybridgeIntent("calendar", "show", label, start, end)
+
+
+def _calendar_reask_is_newer_than_list_add(raw_message: str, context: dict[str, Any] | None) -> bool:
+    """True when a calendar re-ask applies AND the calendar read it follows is more recent than the newest list add. With no
+    list add inside its window, or no fresh calendar read, it is False and the older precedence is untouched."""
+    from list_service import recent_add_age_s
+
+    list_age = recent_add_age_s()
+    if list_age is None or _calendar_reask_intent(raw_message, context) is None:
+        return False
+    return time.time() - float(context[_CALENDAR_READ_KEY].get("ts") or 0.0) < list_age
 
 
 # Smart-home device anchors: a word clearly about a controllable household

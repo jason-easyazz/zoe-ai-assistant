@@ -973,6 +973,16 @@ def any_recent_add() -> bool:
     return any(now - v[2] <= RECENT_ADD_WINDOW_S for v in _RECENT_ADDS.values())
 
 
+def recent_add_age_s() -> Optional[float]:
+    """Seconds since the NEWEST add by anyone inside the correction window, else None (lets the classifier decide which of two
+    short follow-up windows - this one or the calendar read's - is the more recent)."""
+    import time
+
+    now = time.monotonic()
+    ages = [now - v[2] for v in _RECENT_ADDS.values() if now - v[2] <= RECENT_ADD_WINDOW_S]
+    return min(ages) if ages else None
+
+
 def clear_recent_adds() -> None:
     _RECENT_ADDS.clear()
     _FOCUS_LISTS.clear()

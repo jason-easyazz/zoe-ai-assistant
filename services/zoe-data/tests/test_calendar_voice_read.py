@@ -231,6 +231,46 @@ def test_the_lexicons_reask_examples_resolve_and_non_examples_do_not():
     assert conversation_cues.calendar_reask_day("") is None
 
 
+# -- 2c. which follow-up window is the newer: the calendar answer just spoken, or a list add ---------------------------------
+# "No, Friday" / "I meant tomorrow" also fit the list-correction shape. The MOST RECENT window wins; with no fresh calendar
+# answer the older list precedence is untouched.
+
+def _list_add_aged(age_s):
+    import list_service
+
+    list_service.clear_recent_adds()
+    list_service.note_recent_add("casey", "list-1", "item-1")
+    key = next(iter(list_service._RECENT_ADDS))
+    lid, iid, _ = list_service._RECENT_ADDS[key]
+    list_service._RECENT_ADDS[key] = (lid, iid, time.monotonic() - age_s)
+
+
+@pytest.mark.parametrize("utterance", ["No, Friday.", "I meant Friday"])
+async def test_a_calendar_answer_newer_than_the_list_add_wins(utterance):
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = first["skybridge_context"]
+    ctx[sky._CALENDAR_READ_KEY]["ts"] = time.time() - 5
+    _list_add_aged(60)
+    got = sky.classify_skybridge_intent(utterance, ctx)
+    assert (got.domain, got.action) == ("calendar", "show") and got.start_date.isoformat() == "2026-06-12"
+
+
+@pytest.mark.parametrize("utterance", ["No, Friday.", "I meant Friday"])
+async def test_a_list_add_newer_than_the_calendar_answer_keeps_the_list_correction(utterance):
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = first["skybridge_context"]
+    ctx[sky._CALENDAR_READ_KEY]["ts"] = time.time() - 60
+    _list_add_aged(5)
+    got = sky.classify_skybridge_intent(utterance, ctx)
+    assert (got.domain, got.action) == ("lists", "correct_last_item")
+
+
+async def test_with_no_calendar_answer_a_list_add_still_owns_the_words():
+    _list_add_aged(5)
+    got = sky.classify_skybridge_intent("No, Friday.", None)
+    assert (got.domain, got.action) == ("lists", "correct_last_item")
+
+
 # -- 3. the router veto does not eat a create it fully understood -----------------------------------------------------
 
 CREATE = "schedule a meeting for 10 o'clock tonight"
