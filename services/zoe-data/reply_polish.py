@@ -237,12 +237,14 @@ class PolishStream:
         self.scrubbed = 0
         self.dropped = 0
         self.dropped_at_end = False
+        self._stock_last = False
 
     def _release(self, text: str) -> str:
         if not self._out:
             text = text.lstrip()      # a dropped first sentence must not leave the next one's leading space
         if text:
             self._out.append(text)
+            self._stock_last = False     # something was said after any held stock line: that line is not the reply's end
         return text
 
     def _sentence(self, sent: str) -> str:
@@ -264,6 +266,7 @@ class PolishStream:
             return ""
         if self.stock and is_stock_line(text):
             self._stock_held = True          # never released: dropped when anything else is said, else replaced at finish
+            self._stock_last = True
             return ""                        # ... and it is not "text that follows": a held question stays held, so the reply still ends on a statement
         out = ""
         if self._held:                  # a question that is not the last sentence after all: a sentence that SURVIVES follows it
@@ -311,7 +314,7 @@ class PolishStream:
         if self._stock_held:
             self.dropped += 1
             self._stock_held = False
-            self.dropped_at_end = True
+            self.dropped_at_end = self.dropped_at_end or self._stock_last   # only a stock line that ENDED the reply
             if not self._out and not out:
                 out += self._release(STOCK_REPLACEMENT)     # the stock line was ALL there was: say one true thing instead
         return out
