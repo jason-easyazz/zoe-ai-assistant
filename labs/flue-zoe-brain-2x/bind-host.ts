@@ -26,11 +26,25 @@ export function bindHostSource(code: string): string {
 }
 
 export function bindHost(): Plugin {
+  let bound = false;
   return {
     name: 'zoe-bind-host',
     enforce: 'pre',
+    buildStart() {
+      bound = false;
+    },
     transform(code, id) {
-      return ENTRY.test(id.split('?')[0]) ? { code: bindHostSource(code), map: null } : null;
+      if (!ENTRY.test(id.split('?')[0])) return null;
+      bound = true;
+      return { code: bindHostSource(code), map: null };
+    },
+    // A built server whose entry this plugin never saw (a Flue upgrade moved or renamed it) would listen on every
+    // interface again: fail the build instead (review on #2800).
+    generateBundle(_options, bundle) {
+      const server = Object.keys(bundle).some((f) => /(^|\/)server\.mjs$/.test(f));
+      if (server && !bound) {
+        this.error('bind-host: the Flue node entry was never transformed; the server would listen on every interface. Update bind-host.ts.');
+      }
     },
   };
 }

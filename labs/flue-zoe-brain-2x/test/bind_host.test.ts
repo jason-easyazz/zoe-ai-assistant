@@ -32,3 +32,15 @@ it("Flue's node server honours the hostname option", () => {
   const server = readFileSync(entryPath.replace('node-entry.mjs', 'node-server.mjs'), 'utf8');
   assert.match(server, /options\.hostname \? \{ hostname: options\.hostname \}/);
 });
+
+it('fails the build when a server bundle is produced without the entry having been transformed', () => {
+  const p = bindHost() as unknown as { buildStart: () => void; generateBundle: (o: unknown, b: Record<string, unknown>) => void };
+  p.buildStart();
+  const ctx = { error: (m: string) => { throw new Error(m); } };
+  assert.throws(() => p.generateBundle.call(ctx, {}, { 'server.mjs': {} }), /never transformed/);
+  assert.doesNotThrow(() => p.generateBundle.call(ctx, {}, { 'other.mjs': {} }));
+  const t = bindHost() as unknown as { buildStart: () => void; transform: (c: string, id: string) => unknown; generateBundle: (o: unknown, b: Record<string, unknown>) => void };
+  t.buildStart();
+  t.transform(entry, entryPath);
+  assert.doesNotThrow(() => t.generateBundle.call(ctx, {}, { 'server.mjs': {} }));
+});
