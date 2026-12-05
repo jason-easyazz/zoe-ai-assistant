@@ -201,6 +201,7 @@ _ENTRIES = (
     _f('ZOE_CHAT_INJECT_DB_MEMORY', 'bool', False),
     _f('ZOE_CHAT_TURN_LOCK', 'str', '/tmp/zoe-chat-turn.lock', doc='docs/knowledge/landing-tooling.md'),
     _f('ZOE_CHAT_URL', 'str', 'http://localhost:8000', doc='docs/guides/OPERATOR_RUNBOOK.md'),
+    _f('ZOE_CHECK_PAGE', 'bool', False, doc='services/zoe-data/routers/AGENTS.md', note='the panel Check Zoe page (Settings > System); off = GET /api/check-zoe absent and no menu entry'),
     _f('ZOE_CHEAP_PR_AGENT_API_URL', 'str', 'https://openrouter.ai/api/v1/chat/completions'),
     _f('ZOE_CHEAP_PR_AGENT_CMD', 'str', '', doc='docs/architecture/zoe-flue-integration.md'),
     _f('ZOE_CHEAP_PR_AGENT_ESTIMATED_COST_USD', 'float', 0.0),
