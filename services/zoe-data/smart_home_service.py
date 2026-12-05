@@ -917,6 +917,10 @@ _MODE_OF_WORD = {"heating": "heat", "cooling": "cool"}
 _NO_TARGET_MODES = {"dry": "dry", "fan_only": "fan"}
 
 
+#: the household's saved room names seen at the last room-table read (lower case): lets the classifier recognise "the studio"
+#: as a room without a database read of its own; empty until the first read after a start (then such a turn goes to the brain)
+_KNOWN_ROOMS: set = set()
+
 #: said when a room was NAMED and the room table could not be read: nothing is sent (never a guess across rooms)
 ROOMS_UNREADABLE = "I can't check which room each heater is in right now, so I haven't changed anything."
 
@@ -934,6 +938,8 @@ async def _rooms_of(entity_ids: set[str]) -> Optional[dict[str, str]]:
             cursor = await db.execute(
                 "SELECT rd.entity_id, r.name FROM room_devices rd JOIN rooms r ON r.id = rd.room_id")
             rows = await cursor.fetchall()
+        _KNOWN_ROOMS.clear()
+        _KNOWN_ROOMS.update(str(r[1]).strip().lower() for r in rows if r[1])     # the household's own room names, for the classifier
         return {str(r[0]): str(r[1]) for r in rows if str(r[0]) in entity_ids and r[1]}
     except Exception:  # noqa: BLE001 - unreadable is NOT "no rooms": the caller decides
         logger.warning("smart_home: room table read failed")
@@ -1506,7 +1512,8 @@ async def resolve_smart_home(
         label = "dimmed" if action == "set_brightness" else ("on" if on else "off")
         if ok_any and refused_off:       # a mixed OFF: what went off, and what was left on, by name
             spoken = (f"Turned {len(controlled)} of {asked_n} devices {label}. I can't switch off "
-                      f"{_join_names(refused_off)} for you.")
+                      f"{_join_names(refused_off)} for you."
+                      + (" Some of the others are taking longer than usual, so I can't confirm them yet." if timed_out else ""))
         elif len(targets) == 1:
             nm = targets[0].get("name") or "that"
             if ok_any:

@@ -611,3 +611,13 @@ def test_heating_pad_switches_never_cost_a_climate_read(monkeypatch):
     monkeypatch.setattr(smart_home_service, "_climate_devices", counted)
     _ask(classify_skybridge_intent("turn on the heating pad", None))
     assert reads == []
+
+
+def test_a_saved_room_name_is_a_room_for_a_relative_change(monkeypatch):
+    """Review 5 December (13): "make the studio warmer" with a saved room "Studio" went to the brain (the classifier knew only the
+    fixed room words). The household's saved room names seen at the last room read count as rooms."""
+    monkeypatch.setattr(smart_home_service, "_KNOWN_ROOMS", {"studio"})
+    i = classify_skybridge_intent("make the studio warmer", None)
+    assert i is not None and i.action == "set_temperature" and i.query == "studio"
+    monkeypatch.setattr(smart_home_service, "_KNOWN_ROOMS", set())
+    assert classify_skybridge_intent("make the studio warmer", None) is None

@@ -3564,7 +3564,7 @@ def _is_room_only(words: str) -> bool:
     except Exception:  # noqa: BLE001 - no room list: not a room
         return False
     w = _clean_device(words).strip().lower()
-    return bool(w) and (_shs._room_of(w) or "").lower() == w
+    return bool(w) and ((_shs._room_of(w) or "").lower() == w or w in getattr(_shs, "_KNOWN_ROOMS", set()))
 
 
 def _classify_climate_change(text: str) -> "SkybridgeIntent | None":
