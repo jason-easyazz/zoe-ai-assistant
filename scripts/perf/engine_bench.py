@@ -429,7 +429,8 @@ HARD_DEADLINE_MARGIN_S = 120   # we stop the bench child this long before the ti
 
 def _kill_bench_children() -> None:
     subprocess.run(["pkill", "-f", "^[^ ]*run-cuda-i8 -m"], check=False)
-    subprocess.run(["pkill", "-f", f"^[^ ]*llama-server .*--port {BENCH_PORT}"], check=False)
+    # any server on the bench port, whatever its binary is called (a candidate need not be named llama-server)
+    subprocess.run(["pkill", "-f", f"^[^ ]+ .*--port {BENCH_PORT}( |$)"], check=False)
 
 
 def _hard_deadline_watch(seconds: float) -> threading.Timer:
@@ -457,6 +458,10 @@ def cmd_window(a) -> None:
         sys.exit("refusing: the window stops the live llama-server; set ZOE_PERF=1 to opt in (and hold the harness lock)")
     if any(x.startswith("lg-") for x in a.arms.split(",")) and not a.lg_bin:
         sys.exit("refusing: lg-* arms need --lg-bin")
+    # a candidate arm without --cand-bin would silently measure the LIVE build under a candidate label: refuse before
+    # anything is stopped
+    if any(arm_spec(x)[0] == "llama" and arm_spec(x)[4] for x in a.arms.split(",")) and not Path(a.cand_bin or "/nonexistent").is_file():
+        sys.exit("refusing: llama-*-cand arms need --cand-bin <an existing llama-server>")
     out = Path(a.out); wl = json.loads((out / "workload.json").read_text())
     log = lambda m: print(time.strftime("%H:%M:%S"), m, flush=True)
     t_start = time.time(); log("WINDOW START: stopping llama-server (brain)")
