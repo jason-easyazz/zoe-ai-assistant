@@ -136,7 +136,12 @@ class FakeHome:
         return [c for c in self.calls if c["method"] == "POST"]
 
     def snapshot(self) -> dict:
-        return {"states": self.states(), "jammed": self.jammed}
+        # each entity's state AND its attributes (a set_temperature changes only an attribute): a collateral-change check must
+        # see a thermostat moved even when its state did not
+        import json as _json
+
+        return {"states": {e: (row.get("state"), _json.dumps(row.get("attributes") or {}, sort_keys=True, default=str))
+                           for e, row in self.entities.items()}, "jammed": self.jammed}
 
     # ── the bridge's routes ──────────────────────────────────────────────────
     def _set(self, entity_id: str, new: str) -> None:
