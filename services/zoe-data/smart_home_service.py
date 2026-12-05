@@ -570,6 +570,37 @@ def _climate_tokens(text: str) -> list[str]:
     return _tokens(_AIRCON_RE.sub(lambda m: f" aircon{m.group('s')} ", (text or "").lower()))
 
 
+def _shared_stem(targets: list[dict[str, Any]], query: str) -> bool:
+    """Do the matched devices' names share a leading run of 2+ words, with nothing the person said falling outside it (the words
+    do not tell them apart)? Pure: decides whether one climate read is worth making."""
+    names = [str(d.get("name") or "").strip().lower().split() for d in targets]
+    stem = []
+    for words in zip(*names):
+        if len(set(words)) != 1:
+            break
+        stem.append(words[0])
+    if len(stem) < 2:
+        return False
+    rest = {t for n in names for t in _tokens(" ".join(n[len(stem):]))}
+    return not (rest & set(_tokens(query)))
+
+
+def _feature_owner(units: list[dict[str, Any]], targets: list[dict[str, Any]], query: str) -> Optional[dict[str, Any]]:
+    """The ONE climate unit whose name every target's name starts with ("Bedroom Air Conditioner" for "Bedroom Air Conditioner
+    Economy mode"), when the words name none of those features; else None."""
+    names = [str(d.get("name") or "").strip().lower() for d in targets]
+    said = set(_tokens(query))
+    hits = []
+    for u in units:
+        base = str(u.get("name") or "").strip().lower()
+        if not base or not all(n.startswith(base + " ") for n in names):
+            continue
+        features = {t for n in names for t in _tokens(n[len(base):])}
+        if not (features & said):
+            hits.append(u)
+    return hits[0] if len(hits) == 1 else None
+
+
 def _has_climate_noun(query: str) -> bool:
     return bool(_CLIMATE_WORDS & set(_climate_tokens(query)))
 
@@ -1268,6 +1299,27 @@ async def resolve_smart_home(
                 targets = [d for d in targets
                            if need <= {_noun_stem(w) for w in _tokens(f"{d.get('name', '')} {d.get('entity_id', '')}")}]
                 ambiguous = ambiguous and len(targets) > 1
+        # The words name a climate unit and main's resolution found only that unit's own FEATURE switches (the integration names
+        # them "<unit name> Economy mode", "<unit name> Powerful mode" ...): the unit is meant, not a feature ("turn on the air con"
+        # asked "which one - ... Economy mode, ... Powerful mode ...?" on the panel, 2026-12-04). One climate read, only then;
+        # a command that names a feature ("turn on the air con's economy mode") keeps main's switch.
+        # ("the air" alone counts here: the guard is that EVERY match is a climate unit's own feature switch, never an air fryer)
+        # The unit is already among the matches (a listing that carries climate units): it wins over its own feature switches.
+        unit_hits = [d for d in targets if d.get("domain") == "climate"]
+        if len(unit_hits) == 1 and len(targets) > 1 and action in ("turn_on", "turn_off") and not entity_id and not entity_ids:
+            owner = _feature_owner(unit_hits, [d for d in targets if d.get("domain") != "climate"], query)
+            if owner is not None:
+                targets, ambiguous = [owner], False
+        # The read happens ONLY for that shape: two or more matched switches whose names share a multi-word stem and nothing said
+        # tells them apart (a single "Heating Pad" plug or "Cooling Rack" switch is main's, requests and reply).
+        if (len(targets) > 1 and action in ("turn_on", "turn_off") and not entity_id and not entity_ids
+                and (_has_climate_noun(query) or "air" in _tokens(query)) and all(d.get("domain") == "switch" for d in targets)
+                and _shared_stem(targets, query)):
+            units = await _climate_devices()
+            owner = _feature_owner(units or [], targets, query)
+            if owner is not None:
+                devices, wants_climate = devices + list(units), True
+                targets, ambiguous = [owner], False
         # Main's own resolution found NOTHING and the words carry a climate noun: only now are the climate units read (one
         # bridge read). Anything main resolves (a switch called "Heating", a "Heating Pad" plug) is main's, requests and reply.
         if (not targets and not ambiguous and action in ("turn_on", "turn_off") and not entity_id and not entity_ids

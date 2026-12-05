@@ -487,3 +487,34 @@ def test_the_longest_saved_room_name_wins(monkeypatch):
     b = _Bridge(monkeypatch, units, rooms={"climate.demo_bed": "Bedroom", "climate.demo_gbl": "Guest Bedroom"})
     _ask(_set("set_temperature", "guest bedroom left air con", degrees=22.0))
     assert b.sent and b.sent[-1][1]["entity_id"] == "climate.demo_gbl"
+
+
+_FEATURES = ("Economy mode", "Powerful mode", "Minimum heat", "Outdoor low noise", "Vertical swing")
+
+
+def _fglair_house():
+    """The live house of 2026-12-04: one Fujitsu unit plus the integration's five FEATURE switches named after it."""
+    unit = _unit("climate.ac_uty_demo", "Bedroom Air Conditioner", state="off", on=False)
+    feats = [{"entity_id": f"switch.ac_uty_demo_{n.lower().replace(' ', '_')}", "name": f"Bedroom Air Conditioner {n}",
+              "domain": "switch", "state": "off", "on": False, "available": True, "dimmable": False, "brightness": None}
+             for n in _FEATURES]
+    return [unit] + feats
+
+
+@pytest.mark.parametrize("said", ["turn on the air con", "turn on the air conditioner", "turn the air on",
+                                  "turn on the bedroom air conditioner"])
+def test_turning_on_the_air_con_reaches_the_unit_not_its_feature_switches(monkeypatch, said):
+    """The panel, 2026-12-04: "turn on the air con" answered "Which one - Bedroom Air Conditioner Economy mode, ... Powerful mode,
+    ...?" and sent nothing, twice: the on/off lookup matched the integration's FEATURE switches (named after the unit) and the
+    unit itself was never a target. Now the unit is meant when every match is its own feature switch and no feature is named.
+    Control run: the feature-owner step removed -> the which-one question again."""
+    b = _Bridge(monkeypatch, _fglair_house())
+    out = _ask(classify_skybridge_intent(said, None))
+    assert b.sent and b.sent[-1][1]["entity_id"] == "climate.ac_uty_demo", out["spoken_summary"]
+    assert "Which one" not in out["spoken_summary"]
+
+
+def test_naming_a_feature_keeps_that_feature_switch(monkeypatch):
+    b = _Bridge(monkeypatch, _fglair_house())
+    _ask(classify_skybridge_intent("turn on the air con economy mode", None))
+    assert b.sent and b.sent[-1][1]["entity_id"] == "switch.ac_uty_demo_economy_mode"
