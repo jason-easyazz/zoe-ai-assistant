@@ -756,6 +756,16 @@ def _claim_correction_line(session_id: str) -> str:
         return ""
 
 
+def _heard_only_line(session_id: str) -> str:
+    """The pending interrupted-reply note for this session (``voice_heard.take_note``), or ''. Never raises."""
+    try:
+        import voice_heard
+
+        return voice_heard.take_note(session_id)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _wrap_message_with_replay(message: str, replay: bool) -> str:
     """Prefix ``message`` with the replay-isolation envelope when ``replay`` is set.
 
@@ -3486,6 +3496,11 @@ async def _run_flue_brain_streaming_turn(
     # sidecar's history still holds the claim the model made with no tool call, so this turn opens with one plain line saying it
     # did not happen. Not a delimited block, so the sidecar's stale-block elision keeps it next to the claim it corrects.
     correction = "" if kwargs.get("replay_isolation") else _claim_correction_line(session_id)
+    if not kwargs.get("replay_isolation"):
+        # The panel reported that this session's last spoken reply was cut off (voice_heard, ZOE_VOICE_HEARD_ONLY, default OFF ->
+        # ""): the sidecar's history holds the WHOLE generated reply, so this turn says how much of it was heard. Same slot and
+        # reasoning as the claim correction: one plain line in the latest user message, the cached prefix untouched.
+        correction = "\n".join(c for c in (correction, _heard_only_line(session_id)) if c)
     volatile_after = _volatile_after_user_enabled()
     if volatile_after:
         # B3: the words lead, so an elided block diverges only after them. Straight after the words come the risk cue and
