@@ -524,3 +524,33 @@ def test_the_grace_instrument_reports_onset_probabilities_without_deciding(daemo
     assert not det.feed(0.9, 10.1)    # first half of the grace: echo of Zoe's onset
     assert not det.feed(0.3, 10.5)    # second half
     assert det.grace_line() == "BARGE_GRACE max_prob_0_400=0.90 max_prob_400_800=0.30 th=0.75"
+
+
+def test_the_hand_off_ring_exists_only_with_the_flag(daemon, rig, monkeypatch):
+    lead = _lead(daemon)
+    for flag in (False, True):
+        monkeypatch.setattr(daemon, "FOLLOW_UP_HANDOFF", flag)
+        daemon._take_mic_handoff()
+        holder: dict = {}
+        mic = _Mic(daemon, rig, lead + [0.01, 0.01, 0.97, 0.97], start_at=4, end_at=len(lead),
+                   on_exhaust=lambda: holder["mon"]._stop.set())
+        mon, _pa = _monitor(daemon, mic)
+        holder["mon"] = mon
+        assert (mon._post_ring is not None) is flag, "allocated only when the flag is on"
+        mon._run()
+        if flag:     # control: the ring is really filled with the flag on
+            assert len(mon._post_ring) > 0
+        else:
+            assert mon._post_ring is None and daemon._take_mic_handoff() is None
+
+
+def test_the_cancelled_speculation_retry_is_not_relabelled_a_wake_turn(daemon):
+    """Main passes no ``wake_turn`` on this retry; relabelling it would open a wake-only follow-up listen with the pack off."""
+    import ast
+
+    tree = ast.parse(DAEMON.read_text())
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "voice_command")
+    retries = [c for n in ast.walk(fn) if isinstance(n, ast.If) and ast.unparse(n.test) == "_spec.cancelled"
+               for c in ast.walk(n) if isinstance(c, ast.Call) and ast.unparse(c.func) == "_turn_fn"]
+    assert len(retries) == 1, "the cancelled-speculation retry call was not found"
+    assert "wake_turn" not in {k.arg for k in retries[0].keywords}

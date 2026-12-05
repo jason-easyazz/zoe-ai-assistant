@@ -2385,7 +2385,8 @@ class _BargeMonitor:
         self.seed: bytes | None = None  # a COMMIT's interrupting utterance (WAV)
         # FOLLOW_UP_HANDOFF: chunks heard AFTER the reply stopped playing (bounded ring, with their capture times),
         # handed to the follow-up window with the open stream so an immediate answer keeps its first word.
-        self._post_ring: deque = deque(maxlen=max(1, int(os.environ.get("FOLLOWUP_LOOKBACK_CHUNKS", "4"))))
+        self._post_ring: "deque | None" = (   # allocated and filled ONLY with the flag on (off = the old monitor, untouched)
+            deque(maxlen=max(1, int(os.environ.get("FOLLOWUP_LOOKBACK_CHUNKS", "4")))) if FOLLOW_UP_HANDOFF else None)
         self._saw_playback = False
         self._last_play_seen: "float | None" = None
         self._read_failed = False
@@ -2398,7 +2399,7 @@ class _BargeMonitor:
                 or _shutdown.is_set():
             return False
         quiet_after = (self._last_play_seen or 0.0) + _HANDOFF_ECHO_GUARD_S
-        ring = [c for (cap, c) in self._post_ring if cap >= quiet_after]
+        ring = [c for (cap, c) in (self._post_ring or ()) if cap >= quiet_after]
         _stash_mic_handoff(_MicHandoff(stream, ring))
         return True
 
@@ -2523,13 +2524,14 @@ class _BargeMonitor:
                         _TALK.feed(prob, read_at - _CHUNK_S)  # count only (first-sound instrument)
                     except Exception:
                         pass
-                    if self._saw_playback:
+                    if self._saw_playback and self._post_ring is not None:
                         self._post_ring.append((read_at - _CHUNK_S, chunk))
                     det.idle()
                     continue
                 self._saw_playback = True
                 self._last_play_seen = read_at
-                self._post_ring.clear()
+                if self._post_ring is not None:
+                    self._post_ring.clear()
                 proc, started_at = playing
                 _heal_duck_leak(proc)
                 if det.new_playback(started_at):
@@ -5671,8 +5673,7 @@ def voice_command(pa: pyaudio.PyAudio, oww, wake_stream=None) -> None:
                 if _spec.cancelled:
                     # Speculation dropped: run the FULL recording as a normal
                     # turn, handing over the claim the speculative pass scored.
-                    played_audio = _turn_fn(pa, wav, voice_claim=_spec.voice_claim, prompt_on_empty=not quiet_wake,
-                                            wake_turn=True)
+                    played_audio = _turn_fn(pa, wav, voice_claim=_spec.voice_claim, prompt_on_empty=not quiet_wake)
             finally:
                 _monitor.stop()
             seed_wav = _monitor.take_seed()
