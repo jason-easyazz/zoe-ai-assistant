@@ -892,7 +892,8 @@ def checked_climate_setting(device: dict[str, Any], action: str, raw: Any) -> tu
     """``(value to send, "")`` or ``(None, why not)``, judged against what THIS unit says it takes (``_device_from_climate``).
     THE ONE CHECK for every sender of a climate setting (the spoken resolver, and the brain's slots through it): nothing is
     sent for a temperature outside the unit's range or a mode it does not list, and a temperature goes on the unit's own grid
-    (``snap_degrees``). Zoe never leaves that to Home Assistant."""
+    (``snap_degrees``). Zoe never leaves that to Home Assistant. (The spoken resolver clamps FIRST, ``_target_degrees``: "set it
+    to 35" on a unit that tops out at 30 sets 30 and says "That's as warm as it goes"; this check then sees an in-range value.)"""
     name = device.get("name") or "that"
     if action == "set_temperature":
         degrees = _num(raw)
