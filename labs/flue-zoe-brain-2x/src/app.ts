@@ -34,7 +34,7 @@ import { requireBrainToken } from './auth.ts';
 import { activeHarness, harnessHealth, initHarness } from './harness.ts';
 import { installEarlyTextTap } from './early-text.ts';
 import { createZoeProvider } from './providers/capped-completions.ts';
-import { seamAStreamingMiddleware } from './streaming.ts';
+import { acceptStampMiddleware, seamAStreamingMiddleware } from './streaming.ts';
 import { TurnGuard, turnGuardMiddleware } from './turn-guard.ts';
 import { optionalZoeTools } from './tools/zoe-tools.ts';
 
@@ -89,7 +89,9 @@ export function createApp(): Hono {
     });
   });
 
-  // FAIL-CLOSED AUTH — first thing on the agent path space. Registered before the
+  // Arrival stamp for the per-turn FLUE_EARLY_TEXT line (recv_ms / accept_epoch_ms): two clock reads, nothing else.
+  app.use('/agents/*', acceptStampMiddleware());
+  // FAIL-CLOSED AUTH — the first gate on the agent path space. Registered before the
   // agent router so nothing (not admission, not payload validation) runs for an
   // unauthorized caller. See src/auth.ts for the trust model.
   app.use('/agents/*', requireBrainToken());

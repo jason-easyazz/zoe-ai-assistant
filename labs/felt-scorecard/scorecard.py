@@ -129,8 +129,9 @@ def fields(line: str) -> dict[str, str]:
 
 
 #: logging_setup.TrafficClassFormatter suffixes every line written in a NON-household context with its class
-#: (harness, probe, ci, ...). Any class but an explicit household one is not the household's traffic.
-_TRAFFIC_RE = re.compile(r"(?:^|\s)traffic=([A-Za-z_-]+)")
+#: (harness, probe, ci, ...); VOICE TIMING / VOICE_EXIT_TIMING also carry their own ``traffic_class=`` field (2026-11-29).
+#: Any class but an explicit household one is not the household's traffic.
+_TRAFFIC_RE = re.compile(r"(?:^|\s)traffic(?:_class)?=([A-Za-z_-]+)")
 _HOUSEHOLD_TRAFFIC = frozenset({"household"})
 
 
