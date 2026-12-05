@@ -444,7 +444,9 @@ def test_a_job_that_cannot_be_confirmed_stopped_is_exit_5_and_nothing_is_restore
 def test_a_hung_restart_is_reverted(w, capsys):
     _v2(w, daemon='print("v2")  # FAKE_HANG_RESTART\n')
     assert w.run("deploy") == 4
-    assert "timed out after 2" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    # the restart is a tracked remote job now: the PANEL's own timeout ends it (not just the local ssh), then the revert runs
+    assert "restart command failed" in out and "DEPLOY FAILED" in out
     _back_on_v1(w)
 
 
@@ -474,7 +476,8 @@ def test_a_revert_whose_restart_hangs_is_reported_stuck(w, monkeypatch, capsys):
     monkeypatch.setenv("FAKE_HANG_RESTART_ALWAYS", "1")
     assert w.run("deploy") == 5
     out = capsys.readouterr().out
-    assert "the revert could not complete" in out and "PANEL STATE (not recovered)" in out
+    # the revert's restart is ended by the panel's own timeout (a tracked job), so the revert then fails its verify
+    assert "PANEL STATE (not recovered)" in out and "The panel needs a human now" in out
     assert re.search(r"zoe_voice_daemon\.py\s+the OLD version", out) and "by hand, on the panel" in out
     assert not (w.home / ".zoe-voice" / pc.LOCK).exists()                # the lock is released even then
 
@@ -691,7 +694,7 @@ def test_a_restore_whose_restart_hangs_is_reverted(w, settings, capsys):
     (w.home / settings).write_text("ZOE_URL=https://good\n")
     capsys.readouterr()
     assert w.run("restore", str(dest)) == 4
-    assert "timed out after 2" in capsys.readouterr().out
+    assert "RESTORE FAILED" in capsys.readouterr().out
     assert (w.home / settings).read_text() == "ZOE_URL=https://good\n" and w.healthy()
 
 
@@ -745,3 +748,27 @@ def test_the_tool_names_no_address_user_or_alias():
     assert not re.search(r"\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b", text.replace("127.0.0.1", ""))
     assert "zoe-pi" not in text and "/home/pi" not in text
     assert re.search(r'"--host", default=os\.environ\.get\("PANEL_SSH_HOST", ""\)', text)   # no baked-in target
+
+
+def test_a_job_of_a_retired_generation_never_starts(tmp_path):
+    """Review 5 December: a recovery removed its fence once it saw no recorded job, so a job whose ssh was cut BEFORE it
+    recorded its session could still start late and rename files over the recovered version. Jobs now carry the run's
+    generation and refuse to begin unless it is still the current one; a recovery writes a new generation before it kills
+    anything. Control run: the generation checks removed from JOB_WRAPPER -> the late job runs and writes its marker."""
+    lock = tmp_path / "lock"
+    lock.mkdir()
+    (lock / "gen").write_text("g-new\n")                          # the recovery has retired g-old
+    marker = tmp_path / "ran"
+    r = subprocess.run(["bash", "-c", pc.JOB_WRAPPER, "_", str(lock), "late1", "g-old", "5", f"touch {marker}"])
+    assert r.returncode == 98 and not marker.exists() and not list(lock.glob("job-*.pid"))
+    r = subprocess.run(["bash", "-c", pc.JOB_WRAPPER, "_", str(lock), "now1", "g-new", "5", f"touch {marker}"])
+    assert r.returncode == 0 and marker.exists()
+
+
+def test_restore_staging_creates_the_file_private_before_writing(tmp_path):
+    """Review 5 December (SECURITY): ``cat >`` then ``chmod`` left a secrets file world-readable while it was written.
+    The staging command creates it under ``umask 077`` first, and applies the saved mode only after the md5 check."""
+    import inspect
+
+    src = inspect.getsource(pc._stage_settings)
+    assert "umask 077" in src and src.index("umask 077") < src.index("cat >") < src.index("chmod")

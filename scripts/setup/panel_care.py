@@ -57,11 +57,13 @@ TS_RE = re.compile(r"^\d{8}-\d{6}$")
 EXC_CLASS = re.compile(r"^((?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*)(?::.*)?$")
 # A mutating remote step runs as a JOB: its own session (setsid) under a remote `timeout`, its session id recorded
 # in the lock dir, so a recovery can kill it and CONFIRM it is gone even when the local ssh was cut. A job started
-# with fenced=1 refuses to begin once the recovery has written the fence (closes the late-start race).
-JOB_WRAPPER = ('L=$1; id=$2; fenced=$3; T=$4; script=$5; '
-               '[ "$fenced" = 1 ] && [ -e "$L/fence" ] && exit 98; '
+# carries the run's GENERATION and refuses to begin unless it is still the current one (``<lock>/gen``). A recovery
+# writes a NEW generation before it kills anything, so a job whose ssh was cut before it even reached the panel, and
+# that starts late, can never run after the recovery: no fence to remove, nothing to race.
+JOB_WRAPPER = ('L=$1; id=$2; gen=$3; T=$4; script=$5; '
+               '[ "$(cat "$L/gen" 2>/dev/null)" = "$gen" ] || exit 98; '
                'echo $$ > "$L/job-$id.pid"; '
-               '[ "$fenced" = 1 ] && [ -e "$L/fence" ] && exit 98; '
+               '[ "$(cat "$L/gen" 2>/dev/null)" = "$gen" ] || { rm -f "$L/job-$id.pid"; exit 98; }; '
                'exec timeout -s KILL "$T" bash -c "$script"')
 # The panel's settings: relative paths are under the panel user's home (ssh starts there).
 SETTINGS = (".zoe-voice/.env.voice", "/etc/zoe-voice.env",
@@ -97,6 +99,7 @@ class Panel:
         self.settle = a.settle
         self.ssh_timeout, self.restart_timeout = a.ssh_timeout, a.restart_timeout
         self.keep_lock = False   # set when a remote job could not be confirmed stopped
+        self.gen = ""            # this run's job generation (written into the lock dir by ``_lock``)
 
     def run(self, cmd: str, stdin: bytes | None = None, timeout: float | None = None) -> subprocess.CompletedProcess:
         """One remote command. A timeout or a dropped connection raises Fail(2); the whole local process group
@@ -151,29 +154,37 @@ class Panel:
                 got[n] = None if m == "MISSING" else m
         return got
 
-    def job(self, script: str, fenced: bool = True) -> subprocess.CompletedProcess:
-        """Run a MUTATING step as a remote job (see JOB_WRAPPER). Waits for it; the remote `timeout` ends it first,
-        the local ssh timeout is a few seconds longer."""
+    def job(self, script: str, fenced: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess:
+        """Run a MUTATING step as a remote job (see JOB_WRAPPER) under the CURRENT generation. Waits for it; the remote
+        `timeout` ends it first, the local ssh timeout is a few seconds longer. (``fenced`` is kept for the callers; every
+        job is generation-checked.)"""
         lock = self.p(LOCK)
         jid = f"{int(time.time() * 1000)}-{os.getpid()}"
-        cmd = (f"setsid -w bash -c {q(JOB_WRAPPER)} _ {q(lock)} {jid} {1 if fenced else 0} {int(self.ssh_timeout)} "
+        t = int(self.ssh_timeout if timeout is None else timeout)
+        cmd = (f"setsid -w bash -c {q(JOB_WRAPPER)} _ {q(lock)} {jid} {q(self.gen)} {t} "
                f"{q(script)} </dev/null >{q(lock)}/job-{jid}.log 2>&1 & p=$!; wait $p; rc=$?; rm -f {q(lock)}/job-{jid}.pid {q(lock)}/job-{jid}.log; exit $rc")
-        return self.run(cmd, timeout=self.ssh_timeout + 3)
+        return self.run(cmd, timeout=t + 3)
 
     def stop_jobs(self) -> bool:
-        """Fence new jobs, kill every recorded job session, and CONFIRM none is left. False = not confirmed."""
+        """Retire the current job generation FIRST (a late-starting job of it refuses to begin), kill every recorded job
+        session, and CONFIRM none is left. On success the recovery's own jobs run under the new generation. False = not
+        confirmed (the lock is then kept)."""
         lock = q(self.p(LOCK))
-        script = (f"L={lock}; [ -d \"$L\" ] || {{ echo STOPPED; exit 0; }}; touch \"$L/fence\"; "
+        new_gen = f"r{int(time.time() * 1000)}-{os.getpid()}"
+        script = (f"L={lock}; [ -d \"$L\" ] || {{ echo STOPPED; exit 0; }}; echo {q(new_gen)} > \"$L/gen\" || {{ echo STILL_RUNNING; exit 0; }}; "
                   "for f in \"$L\"/job-*.pid; do [ -f \"$f\" ] && kill -KILL -- \"-$(cat \"$f\")\" 2>/dev/null; done; "
                   "for i in $(seq 1 20); do alive=0; "
                   "for f in \"$L\"/job-*.pid; do [ -f \"$f\" ] || continue; s=$(cat \"$f\"); "
                   "if pgrep -s \"$s\" >/dev/null; then alive=1; kill -KILL -- \"-$s\" 2>/dev/null; fi; done; "
-                  "if [ $alive = 0 ]; then rm -f \"$L\"/job-*.pid \"$L/fence\"; echo STOPPED; exit 0; fi; "
+                  "if [ $alive = 0 ]; then rm -f \"$L\"/job-*.pid; echo STOPPED; exit 0; fi; "
                   "sleep 0.25; done; echo STILL_RUNNING")
         try:
-            return self.out(script, timeout=30).strip().endswith("STOPPED")
+            ok = self.out(script, timeout=30).strip().endswith("STOPPED")
         except Fail:
             return False
+        if ok:
+            self.gen = new_gen
+        return ok
 
     def read_text(self, path: str) -> str | None:
         r = self.run(f"cat {q(path)}")
@@ -211,7 +222,9 @@ class Panel:
                         f"if [ \"$s\" -lt {offset} ]; then cat {lg}; else tail -c +{offset + 1} {lg}; fi")
 
     def restart(self) -> bool:
-        return self.run(f"systemctl --user restart {q(self.unit)}", timeout=self.restart_timeout).returncode == 0
+        """A tracked, generation-checked job (its own session under a remote `timeout`), like the swap: a restart that hangs
+        past a cut ssh is killed and confirmed gone by ``stop_jobs`` before any recovery touches a file."""
+        return self.job(f"systemctl --user restart {q(self.unit)}", timeout=self.restart_timeout).returncode == 0
 
     def sha256(self, path: str) -> str | None:
         out = self.out(f"[ -f {q(path)} ] && sha256sum < {q(path)} | cut -c1-64").strip()
@@ -416,10 +429,12 @@ def _requirements_diff(old: str | None, new: str) -> list[str]:
 
 
 def _lock(panel: Panel) -> None:
-    r = panel.run(f"mkdir {q(panel.p(LOCK))}")
+    gen = f"g{int(time.time() * 1000)}-{os.getpid()}"
+    r = panel.run(f"mkdir {q(panel.p(LOCK))} && echo {q(gen)} > {q(panel.p(LOCK) + '/gen')}")
     if r.returncode != 0:
         raise Fail(3, f"{panel.p(LOCK)} exists on the panel: another panel_care run is in progress, or one crashed. "
                       "Check no job in it is alive (job-*.pid hold session ids), then remove it by hand (rm -r).")
+    panel.gen = gen
 
 
 def _unlock(panel: Panel) -> None:
@@ -885,8 +900,9 @@ def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path,
     added = [t["path"] for t, _ in todo if t["path"] not in saved]
     try:
         offset = panel.log_size()
-        _stage_settings(panel, back)
-        script = [f"mv -f {q(f['path'] + TMP)} {q(f['path'])}" for f, _ in back]
+        sfx = f"{TMP}.{panel.gen}"
+        _stage_settings(panel, back, sfx)
+        script = [f"mv -f {q(f['path'] + sfx)} {q(f['path'])}" for f, _ in back]
         script += [f"rm -f -- {q(x)} {q(x + TMP)}" for x in added]
         script += [f"rm -f -- {q(t['path'] + TMP)}" for t, _ in todo]
         if panel.job(" && ".join(script), fenced=False).returncode != 0:
@@ -912,11 +928,14 @@ def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path,
                   f"the pre-restore copy is {before}")
 
 
-def _stage_settings(panel: Panel, files) -> None:
-    """Write each file to <path>.panel-care.new beside its target, md5-checked and with its mode. Not live."""
+def _stage_settings(panel: Panel, files, suffix: str = TMP) -> None:
+    """Write each file to <path><suffix> beside its target, md5-checked and with its mode. Not live. The recovery stages
+    under its OWN suffix (``TMP`` + the new generation), so a writer of the failed restore that is still running on the
+    panel after a cut ssh can only ever write the old temp name, never what the recovery is about to rename live."""
     for f, data in files:
-        tmp = f["path"] + TMP
-        r = panel.run(f"cat > {q(tmp)} && [ \"$(md5sum < {q(tmp)} | cut -c1-32)\" = {q(f['md5'])} ] "
+        tmp = f["path"] + suffix
+        # created PRIVATE (umask 077) before a byte of a secret is written; the saved mode is applied only after the md5 check
+        r = panel.run(f"(umask 077 && rm -f {q(tmp)} && cat > {q(tmp)}) && [ \"$(md5sum < {q(tmp)} | cut -c1-32)\" = {q(f['md5'])} ] "
                       f"&& chmod {q(f['mode'])} {q(tmp)}", stdin=data)
         if r.returncode != 0:
             raise Fail(4, f"could not stage {f['path']} on the panel (copy or md5 check failed)")
