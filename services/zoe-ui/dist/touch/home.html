@@ -5726,10 +5726,16 @@
       })
       .then(function(){_orbBusy=false;});
   }
+  // A tap is pointerdown THEN click, and js/touch-voice-session.js closes a card on a pointerdown outside it (capture, on document) -
+  // the orb included - so by the orb's click the list is already gone. Whether the list was open is read when a press on the ORB
+  // begins: window capture runs before any document listener. Flag off: one flag read, nothing kept.
+  var _downOpen=false;
+  window.addEventListener('pointerdown',function(e){if(!_listOn)return;var t=e&&e.target;_downOpen=!!(t&&(t===orb||(orb.contains&&orb.contains(t)))&&listOpen());},true);
+  function downOpen(){var w=_downOpen;_downOpen=false;return w;}
   // ONE press path: the orb, and Settings › Notifications "Show the card" (with its own prompt when there is no dot to collect).
   function orbPress(idlePrompt){
     var free=!orb.classList.contains('busy')&&!orb.classList.contains('listening'),ready=free&&orb.classList.contains('has');
-    if(_listOn&&listOpen())panelVoice();
+    if(_listOn&&(downOpen()||listOpen()))panelVoice();
     else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);
     else if(ready&&_dotVoiceOnly)panelVoice('Say "what\'s up?" - I\'ll check it\'s you');
     else if(ready)orbPull();

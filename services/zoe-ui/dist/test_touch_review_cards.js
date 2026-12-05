@@ -34,6 +34,7 @@ function makeDom() {
       removeChild(c) { el.children = el.children.filter((x) => x !== c); c.parentNode = null; all.delete(c); return c; },
       addEventListener(t, fn) { (el.listeners[t] = el.listeners[t] || []).push(fn); },
       click() { (el.listeners.click || []).forEach((fn) => fn({})); },
+      contains(n) { while (n) { if (n === el) return true; n = n.parentNode; } return false; },
       get textContent() { return el._text + el.children.map((c) => c.textContent).join(''); },
       set textContent(v) { el._text = String(v); },
       set innerHTML(_v) { throw new Error('innerHTML used: server strings must be set with textContent'); },
@@ -632,13 +633,125 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   await red(pressShowsTheList, plant(homeHtml, "_listOn=!!(d&&d.notify_touch===true);", "_listOn=false;"), 'control: flag on but the page never learns it');
   await red(pressShowsTheList, plant(homeHtml, "else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);", ''),
     'the old press (a dot lit by notifications opens the mic)');
-  await red(pressShowsTheList, plant(homeHtml, "if(_listOn&&listOpen())panelVoice();\n    else if(_listOn&&free", "if(_listOn&&free"),
+  await red(pressShowsTheList, plant(homeHtml, "if(_listOn&&(downOpen()||listOpen()))panelVoice();\n    else if(_listOn&&free", "if(_listOn&&free"),
     'a list that swallows the mic for good');
   await red(listEventsReachTheEstate, plant(homeHtml, "window.addEventListener('zoe:card-acted',function(){if(_listOn)_orbPoll();});", ''), 'a dot that stays lit after a clear');
   await red(flagOffIsTheOldPress, plant(homeHtml, "function(){if(_listOn)_orbPoll();}", "function(){_orbPoll();}"), 'a flag-off card action that polls the inbox');
   // Settings > Notifications reads the same flag: off = every pending row listed and the card's button named "Done", as before
   assert(homeHtml.includes("ns=touch?raw.filter(function(n){return !/^reminder_(created|snoozed|acknowledged)$/") && homeHtml.includes("(touch?'Clear':'Done')"));
   await red(listEventsReachTheEstate, plant(homeHtml, "if(!FULL[t]&&!CARD[t])return;", ''), 'a row that can open anything');
+
+  // ── a REAL tap: pointerdown, then click, through the orb block of touch/home.html AND js/touch-voice-session.js together ──
+  // A browser delivers a tap as pointerdown (capture: window, then document; then the target; then bubbling back up) and only
+  // after that the click. js/touch-voice-session.js closes a card on a capture-phase pointerdown that lands outside it - the orb
+  // too - so by the time the orb's click runs the list is already gone. orbBoot above calls the click handler alone and cannot
+  // see that; this boot replays both events, in that order, against the real modules in one page.
+  function orbTapBoot(html, inbox, vs) {
+    const a = html.indexOf('  var _pullT=null,_dotVoiceOnly=false,_dotNotes=false'), b = html.indexOf('  if(cmdin){', a);
+    assert(a > 0 && b > a, 'orb block not found in home.html');
+    const { document } = makeDom();
+    const log = { voice: [], zf: [], fetched: [], shown: [] };
+    const L = [];                                       // {node, t, fn, cap} for window + document
+    const on = (node) => (t, fn, cap) => L.push({ node, t, fn, cap: !!cap });
+    document.addEventListener = on('document');
+    const cls = new Set();
+    const orb = document.createElement('div'); orb.id = 'orb'; document.body.appendChild(orb);
+    orb.classList = { contains: (c) => cls.has(c), add: (c) => cls.add(c), remove: (c) => cls.delete(c), toggle: (c, v) => { if (v) cls.add(c); else cls.delete(c); } };
+    const wall = document.createElement('div'); document.body.appendChild(wall);            // anywhere else on the page
+    const setBtn = document.createElement('button'); document.body.appendChild(setBtn);    // Settings > Notifications "Show the card"
+    const CE = function (type, init) { this.type = type; this.detail = init && init.detail; };
+    const window = { __kiosk: true, CustomEvent: CE, addEventListener: on('window'),
+      localStorage: { getItem: () => JSON.stringify({ session_id: 'sess-guest' }) },
+      dispatchEvent: (ev) => { L.filter((x) => x.node === 'window' && x.t === ev.type).forEach((x) => x.fn(ev)); } };
+    const ctx = {
+      window, document, orb, CustomEvent: CE, sessionMember: () => ({ user_id: 'member-a' }),
+      cmdbar: { classList: { add() {}, remove() {} } }, cmdin: null, _convLive: false, _orbBusy: false,
+      FULL: { reminder: {}, settings: {} }, CARD: {}, show: (id) => log.shown.push(id), toast() {}, sid: () => 'sess-guest',
+      sessKey: () => 'sess-guest|g', sessLive: (k) => k === 'sess-guest|g', _panelDevId: () => 'p1', reqSig: () => undefined,
+      AbortSignal: { timeout: () => undefined }, AbortController, panelVoice: (m) => log.voice.push(m || ''),
+      setInterval: () => 1, setTimeout: () => 1, clearTimeout() {}, JSON, String, Array, Date, Promise, encodeURIComponent,
+      URL: { createObjectURL: () => 'blob:', revokeObjectURL() {} }, Audio: function () {},
+      fetch: (url) => { log.fetched.push(url); return Promise.resolve({ type: 'opaque', ok: true, status: 200, json: () => Promise.resolve({}) }); },
+      zfetch: (url, opts) => {
+        log.zf.push({ url, opts: opts || {} });
+        const r = url === '/api/proactive/inbox' ? { status: 200, json: inbox } : FRAME;
+        return Promise.resolve({ ok: r.status === 200, status: r.status, json: () => Promise.resolve(r.json) });
+      },
+    };
+    vm.createContext(ctx);
+    vm.runInContext(html.slice(a, b), ctx);             // the page's inline script runs first, as in home.html
+    vm.runInContext(vs || vsSrc, ctx);
+    vm.runInContext(rcSrc, ctx);
+    setBtn.addEventListener('click', () => ctx.orbPress('Nothing new'));   // the Settings button's own press (wireSettings)
+    function dispatch(t, target) {
+      const ev = { type: t, target };
+      const at = (node, cap) => L.filter((x) => x.node === node && x.t === t && x.cap === cap).forEach((x) => x.fn(ev));
+      at('window', true); at('document', true);
+      (target.listeners[t] || []).forEach((fn) => fn(ev));
+      at('document', false); at('window', false);
+    }
+    const tap = (target) => { dispatch('pointerdown', target); dispatch('click', target); };
+    const card = () => document.getElementById('zvs-card');
+    return { log, tap, card, orb, wall, setBtn, cls, window, opens: () => log.zf.filter((c) => c.url === NOTE + '/open').length };
+  }
+  const settle = async () => { await flush(); await flush(); await flush(); };
+  const ON = { notify_any: true, notify_touch: true };
+  async function secondTapIsTheMic(html, vs) {          // dot lit, list open: the next tap on the orb is the microphone
+    const o = orbTapBoot(html, ON, vs);
+    await settle();
+    assert(o.cls.has('has'), 'the dot is lit');
+    o.tap(o.orb); await settle();
+    assert.strictEqual(o.opens(), 1, 'the first tap asks for the list');
+    assert(o.card() && o.card().getAttribute('data-kind') === 'notifications', 'and the list is on screen');
+    assert.deepStrictEqual(o.log.voice, [], 'the first tap does not open the mic');
+    o.tap(o.orb); await settle();
+    assert.deepStrictEqual(o.log.voice, [''], 'the second tap opened the mic');
+    assert.strictEqual(o.opens(), 1, 'exactly one /open overall: the second tap did not ask for the list again');
+    assert.strictEqual(o.card(), null, 'and the card closed');
+  }
+  async function outsideTapStillCloses(html, vs) {      // the outside-tap close is unchanged; a closed list re-opens on the next orb tap
+    const o = orbTapBoot(html, ON, vs);
+    await settle();
+    o.tap(o.orb); await settle();
+    o.tap(o.card()); await settle();                    // a tap INSIDE the card leaves it
+    assert(o.card(), 'a tap inside the card leaves it up');
+    o.tap(o.wall); await settle();
+    assert.strictEqual(o.card(), null, 'a tap outside the card closes it');
+    assert(o.log.voice.length === 0 && o.opens() === 1, 'and does nothing else');
+    o.tap(o.orb); await settle();
+    assert.strictEqual(o.opens(), 2, 'the list was closed: the first orb tap opens it again');
+    assert.deepStrictEqual(o.log.voice, [], 'not the mic');
+    // another kind of card (not the list) still goes on an orb tap, and the press is the list's, as before
+    o.tap(o.wall); await settle();
+    o.window.dispatchEvent({ type: 'zoe:voice-card', detail: { panel_id: P, kind: 'reminders', private: false, title: 'Reminder', body: 'x' } });
+    assert(o.card() && o.card().getAttribute('data-kind') === 'reminders');
+    o.tap(o.orb); await settle();
+    assert(o.card() && o.card().getAttribute('data-kind') === 'notifications', 'that card closed and the press drew the list');
+    assert(o.opens() === 3 && o.log.voice.length === 0, 'an orb tap over another card is not the mic');
+    // Settings "Show the card" pressed while the list is open: that tap was not on the orb, so it is not the orb's second tap
+    o.tap(o.setBtn); await settle();
+    assert(o.opens() === 4 && o.log.voice.length === 0, 'a press that began off the orb is not taken for the orb\'s second tap');
+  }
+  async function flagOffTapIsMains(html) {             // flag off: the tap is the old press, whatever card is up
+    const o = orbTapBoot(html, { notify_any: true });
+    await settle();
+    o.window.dispatchEvent({ type: 'zoe:voice-card', detail: LIST });
+    assert(o.card(), 'a card is up');
+    o.tap(o.orb);
+    assert.deepStrictEqual(o.log.voice, ['Say "what\'s up?" - I\'ll check it\'s you'], 'flag off: the old press, at once');
+    assert.strictEqual(o.card(), null, 'the outside-tap close, as on main');
+    await settle();
+    assert(o.opens() === 0 && o.log.fetched.length === 0, 'flag off: nothing asked');
+  }
+  for (const fn of [secondTapIsTheMic, outsideTapStillCloses, flagOffTapIsMains]) await fn(homeHtml);
+  // planted controls: each mutation must turn its test red
+  const TAP_MUTANTS = [
+    [secondTapIsTheMic, "if(_listOn&&(downOpen()||listOpen()))panelVoice();", "if(_listOn&&listOpen())panelVoice();", 'the click reads the list after the outside tap closed it'],
+    [secondTapIsTheMic, "&&listOpen());},true);", "&&listOpen());},false);", 'the press state read after the document capture ran'],
+    [outsideTapStillCloses, "(t===orb||(orb.contains&&orb.contains(t)))&&", "", 'a press that began anywhere taken for the orb\'s'],
+  ];
+  for (const [fn, from, to, what] of TAP_MUTANTS) await red(fn, plant(homeHtml, from, to), what);
+  await red((h) => outsideTapStillCloses(h, plant(vsSrc, "cardEl.contains(e.target))) clearCard();", "cardEl.contains(e.target))) {}")), homeHtml, 'control: a tap outside that no longer closes the card');
 
   const vsAt = homeHtml.indexOf('/js/touch-voice-session.js');
   const rcAt = homeHtml.indexOf('/js/touch-review-cards.js');
