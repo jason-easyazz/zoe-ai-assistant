@@ -380,6 +380,11 @@ def tool_count() -> int:
     return len(names)
 
 
+def _enabled_ungrouped() -> list:
+    """Registered tools outside every group that are ON in this process (web search only when its flag is on)."""
+    return [t for t in (facts().registry.get("ungrouped") or []) if t != "web_search" or facts().web_on]
+
+
 def canonical_asks(lang: str = "en") -> dict:
     """group -> its one canonical ask, from the language file (the tool bench and the block read this)."""
     return {g: (lex(lang).get("groups") or {}).get(g, {}).get("ask", "") for g in groups()}
@@ -593,8 +598,12 @@ def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[
     b = lx["block"]
     gs = lx.get("groups") or {}
     sec: dict = {"header": b["header"], "surfaces": f"{b['surfaces']}: {_surfaces(lx)}."}
-    sec["abilities"] = f"{b['abilities']}: " + "; ".join(
-        f"{gs[g]['label']} ({b['ask']}: \"{gs[g]['ask']}\")" for g in groups() if g in gs) + "."
+    ung = lx.get("ungrouped") or {}
+    abilities = [f"{gs[g]['label']} ({b['ask']}: \"{gs[g]['ask']}\")" for g in groups() if g in gs]
+    # ungrouped tools that are ON in this process (web search is deliberately outside the groups): the block tells the brain
+    # never to claim what is not listed, so an enabled one that is missing here would be denied (review on #2795)
+    abilities += [f"{ung[t]['label']} ({b['ask']}: \"{ung[t]['ask']}\")" for t in _enabled_ungrouped() if t in ung]
+    sec["abilities"] = f"{b['abilities']}: " + "; ".join(abilities) + "."
     sec["cannot"] = f"{b['cannot']}: {join_list(_unsupported_names(lx), lx)}."
     dark = _dark_phrases(lx)
     if dark:

@@ -622,6 +622,24 @@ def test_brain_block_is_static_bounded_and_names_no_person(monkeypatch):
     assert "I can:" in text and "I cannot:" in text
 
 
+def test_brain_block_lists_web_search_exactly_when_it_is_on(monkeypatch):
+    """Review on #2795: the block tells the brain never to claim an unlisted ability, but it listed only grouped tools, so
+    with web search ON it would deny web search. An enabled ungrouped tool is listed; when off it is not."""
+    label = sm.lex("en")["ungrouped"]["web_search"]["label"]
+    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
+    monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "1")
+    sm.reset()
+    try:
+        on = sm.brain_block()["text"]
+        monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "0")
+        sm.reset()
+        off = sm.brain_block()["text"]
+    finally:
+        sm.reset()
+    assert label in on.split("\n")[[l.split(":")[0] for l in on.split("\n")].index(sm.lex("en")["block"]["abilities"])], on
+    assert label not in off
+
+
 def test_the_self_block_route_is_internal_token_only(monkeypatch):
     import auth
     from fastapi import FastAPI
