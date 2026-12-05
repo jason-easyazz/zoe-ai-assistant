@@ -22,11 +22,15 @@ from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Request, Depends
 from fastapi.responses import StreamingResponse
+import kernel_door
+import local_text_logs
+import lookup_door
 import panel_principal
 import untrusted_content
 import user_erase_gate as _erase_gate
 import voice_phrases
 from intent_router import detect_intent, detect_and_extract_intent, execute_intent, Intent
+from intent_router import in_conversation as _in_conversation
 from browser_broker import create_default_browser_broker
 from conversation_context import ConversationContext as _CC
 
@@ -361,6 +365,7 @@ from research_evidence import (
     fetch_web_fallback,
     missing_brief_fields,
     package_needs_web_fallback,
+    refused_outcome,
 )
 from risk_policy import is_whatsapp_connect_request
 from chat_session_title import derive_session_title, title_is_weak
@@ -1364,11 +1369,17 @@ async def _build_research_package(
     """Build research package and attach screenshot evidence when possible."""
     fallback_rows: list[dict] = []
     web_lookup: dict = {}
+    refused = False
     pkg = build_package(query=query, response_text=response_text, backend=backend)
     if package_needs_web_fallback(pkg):
         # B10.0: the outcome says WHY rows may be empty (blocked / error / off /
         # nothing found) so the package is honest instead of placeholder-shaped.
-        outcome = await asyncio.to_thread(fetch_web_fallback, query)
+        lookup_door.begin()      # ZOE_OS_LOOKUPS=kernel: this request's one record per class is made before the thread hop
+        try:
+            outcome = await asyncio.to_thread(fetch_web_fallback, query)
+        except kernel_door.Refused as exc:      # the Zoe OS lookups door said no (a caller the roster does not name): nothing
+            outcome = refused_outcome(exc)      # was sent; the package says so and the turn goes on, as for any failed lookup
+            refused = True
         fallback_rows = outcome.results
         web_lookup = outcome.as_dict()
         pkg = build_package(
@@ -1379,6 +1390,8 @@ async def _build_research_package(
             web_lookup=web_lookup,
         )
     source = (pkg.get("sources") or [""])[0]
+    if refused:      # FINAL for this turn's research: no screenshot either (the browser is another way out of the box)
+        return pkg
     if not source:
         # Nothing to photograph: the lookup was off / blocked / errored / empty
         # AND the reply cited no source of its own. `_capture_research_screenshot`
@@ -1759,7 +1772,9 @@ async def chat_stream_generator(
                 )
                 _classified = await _classify(message_for_processing, context=_chat_ctx, timeout=2.0)
                 if _classified and _classified.confidence >= CONFIDENCE_EXECUTE_THRESHOLD:
-                    intent = _classified
+                    # the detector's own rule for an intent found in a conversation (intent_router.in_conversation): it carries
+                    # this chat's id, so a reminder it makes is filed under THIS chat, and any other intent ends "cancel that"
+                    intent = _in_conversation(_classified, user_id, session_id)
                     _chat_ctx.activate(intent.name, getattr(intent, "slots", {}), message_for_processing)
                     _bounded_lru_set(_CHAT_CONTEXTS, session_id, _chat_ctx, max_size=_MAX_CHAT_CONTEXT_SESSIONS)
                     logger.info("Tier 0.5 hit: %s confidence=%.2f", intent.name, intent.confidence)
@@ -2377,6 +2392,10 @@ def _resolve_channel(body: dict) -> str:
 @router.post("/")
 async def chat(request: Request, user: dict = Depends(resolve_acting_user), stream: bool = True):
     body = await request.json()
+    # The turn's erase epoch, read where typed words enter this process - or the one a messaging bridge carries back from the
+    # transcription of a voice note (``erase_token``; any other value only makes the turn's writes refuse). Every erasable write
+    # of the turn checks its append against it. In memory only.
+    local_text_logs.begin_turn(body.get("erase_token") if isinstance(body, dict) else None)
     message = body.get("message", "")
     user_id = user["user_id"]
     req_panel_id: str | None = body.get("panel_id") or None

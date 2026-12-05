@@ -200,11 +200,11 @@ class FakeSvc:
     async def ingest(self, text, *, user_id, source, **kw):
         return self._add(text, source=source, user_id=user_id, **kw)
 
-    async def relink_entity(self, user_id, mem_id, entity_type, entity_id):
+    async def relink_entity(self, user_id, mem_id, entity_type, entity_id, **_kw):
         self.rows[mem_id].metadata.update(entity_type=entity_type, entity_id=entity_id)
         return True
 
-    async def list_by_status(self, *, user_id, status="pending", limit=100, offset=0):
+    async def list_by_status(self, *, user_id, status="pending", limit=100, offset=0, strict=False):
         rows = [r for r in self.rows.values()
                 if r.metadata.get("status") == status and r.metadata.get("user_id") == user_id]
         return rows[offset:offset + limit]

@@ -34,6 +34,9 @@ AUTH_DEPENDENCIES = frozenset({
     "_validate_device_token", "_require_multica_webhook_secret", "require_member_panel_or_jukebox",
     "require_phone_device", "require_pairing_code",
     "_require_card",  # routers/panel_review_cards: the X-Panel-Card token, honoured only for its member's open voice session or own session
+    # routers/rooms: an adult identified on the request (require_member_or_panel, then home_opening.full_adult); room writes:
+    # that with the two home levels on, require_member with them off
+    "require_adult", "require_room_editor",
 })
 
 # (file, handler) -> why it authenticates without a declared dependency.
@@ -50,6 +53,7 @@ ALLOWLIST = {
     ("routers/proactive.py", "claim_pending_endpoint"): "the unguessable pending id IS the capability (push-notification tap)",
     ("routers/proactive.py", "run_selector_synthetic"): "X-Internal-Token checked in the body; synthetic harness ids only",
     ("routers/memories.py", "forget_synthetic_user"): "X-Internal-Token checked in the body; synthetic harness ids only",
+    ("routers/routines.py", "act"): "the routine card on the household panel: its ``_who`` dependency reads the session; with none the caller is the UNVERIFIED household actor (no member), and routines_store applies the visibility and tap rules to that actor",
 }
 
 

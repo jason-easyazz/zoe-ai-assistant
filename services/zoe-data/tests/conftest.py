@@ -40,6 +40,14 @@ if _too_late:  # a pin after the import is a silent no-op — fail loudly instea
 
 ZOE_TEST_STORE_DIR = tempfile.mkdtemp(prefix="zoe-test-stores-")
 atexit.register(shutil.rmtree, ZOE_TEST_STORE_DIR, ignore_errors=True)  # no /tmp litter per session
+# No test may inherit the CALLER's git config. A `git commit` in a test's temp repo otherwise runs whatever the caller configured:
+# a signing program (`commit.gpgsign`), a credential helper, `core.hooksPath` hooks, an `init.defaultBranch`. Measured 2026-11-14 with the
+# network blocked: 3 `ci_safe` files of this lane failed only because the box's commit-signing program could not reach its server. A neutral identity is
+# supplied, so a box with no identity (a GitHub runner) and an owner's box see the same git. Pinned by tests/unit/test_git_config_isolation.py.
+_GIT_CONFIG = os.path.join(ZOE_TEST_STORE_DIR, "gitconfig")
+with open(_GIT_CONFIG, "w", encoding="utf-8") as _fh:
+    _fh.write("[user]\n\tname = Zoe Test\n\temail = zoe-test@example.invalid\n")
+os.environ.update(GIT_CONFIG_GLOBAL=_GIT_CONFIG, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
 os.environ["MEMPALACE_DATA_DIR"] = os.path.join(ZOE_TEST_STORE_DIR, "mempalace")
 os.environ["ZOE_VOICE_STT_LOG"] = os.path.join(ZOE_TEST_STORE_DIR, "voice_stt.jsonl")
 # The write-time reject ledger (memory_reject_ledger) persists day counters under ~/.zoe by default.
@@ -74,6 +82,20 @@ os.environ["ZOE_ADHOC_BACKUP_DIR"] = os.path.join(ZOE_TEST_STORE_DIR, "adhoc-bac
 # forget / user delete reaches it (struggle_proposals.forget_events / forget_user): a test's forget must never edit the live ledger.
 os.environ["ZOE_ROUTER_RETRAIN_DIR"] = os.path.join(ZOE_TEST_STORE_DIR, "router_retrain")
 os.environ["ZOE_OMI_REPASS_DIR"] = os.path.join(ZOE_TEST_STORE_DIR, "omi-repass")      # the night re-pass hypotheses + work files: forget_user() / sweep_work() DELETE here
+# The Zoe OS shadow client (os_shadow.py): EVERY path it reads (credentials, roster, the kernel's socket named in creds.json, the parked
+# forgets and their lock) lives under ZOE_OS_SHADOW_DIR, default ~/.zoe/os-shadow - the LIVE install. MemoryService.delete_user and
+# the forget paths call it unconditionally, so without this pin a test's member delete could reach the live kernel or write its park
+# file. Pinned before any import (the module starts its worker at import when the flag is on: pinned off here too); each test then gets
+# its own empty directory (``_os_shadow_private_state``) and a guard fails any test that leaves the client on a real state dir.
+# UNCONDITIONAL (never setdefault): an inherited value - the live dir, or an empty one that falls back to it - must not survive.
+# The Home Assistant bridge: a test whose fake misses the sender must hit a dead address, never the live bridge on this box
+# (a stray run once posted a real device command). UNCONDITIONAL, before any import: several modules read it at import.
+os.environ["ZOE_HA_BRIDGE_URL"] = "http://127.0.0.1:9"
+# shadow-pin-start
+os.environ["ZOE_OS_SHADOW_DIR"] = os.path.join(ZOE_TEST_STORE_DIR, "os-shadow")
+os.environ["ZOE_OS_LIST_SHADOW"] = "off"
+os.environ["ZOE_OS_SHADOW_VERBS"] = "list_add"
+# shadow-pin-end
 # The known state paths that default under ``~/.zoe`` (2026-10-29: the suite wrote 6 test panel ids into the LIVE ``~/.zoe/warm-speaker.json``.
 # ``warm_speaker._path()`` refuses the live file only while ``PYTEST_CURRENT_TEST`` is set, and its ``warm-speaker-save`` thread outlives the
 # test that spawned it - the save ran with the guard off and landed on the real path). A session-wide pin makes the real path unreachable
@@ -97,11 +119,137 @@ _STATE_PINS = (
 )
 for _var, _leaf in _STATE_PINS:
     os.environ[_var] = os.path.join(ZOE_TEST_STORE_DIR, _leaf)
+# ``main`` discovers this host's LAN address AT IMPORT by "connecting" a UDP socket to a public address when ``ZOE_HOST_LAN_IP`` is unset,
+# so every test that imports ``main`` asked the host's routing table and got an allow-list that differs online vs offline (measured
+# 2026-11-14: 17 ``ci_safe`` files). Pinned to the value ``zoe_agent`` already defaults to, so the prompt bytes do not change.
+# ``setdefault``: a lane that sets its own keeps it. Pinned by test_host_lan_ip_pinned.py.
+os.environ.setdefault("ZOE_HOST_LAN_IP", "192.168.1.218")
 # The session-wide value, kept so test_live_store_isolation can prove this layer on its own (the per-test fixture overrides the variable).
 os.environ["ZOE_TEST_SESSION_WARM_SPEAKER_STATE"] = os.environ["ZOE_WARM_SPEAKER_STATE"]
 
 
 import pytest  # noqa: E402
+
+# Collection-time pin precedes every service import; the fixture then isolates
+# each test, including tests that inherit extra reach enabled from the shell.
+_ERASE_PATHS = {
+    "ZOE_ROUTER_HEAD_LOG": "router_head_shadow.jsonl",
+    "ZOE_INTENT_MISS_LOG": "intent-misses.jsonl",
+    "ZOE_VOICE_STT_LOG": "voice_stt.jsonl",
+    "ZOE_TELEGRAM_STT_CAPTURE_DIR": "telegram-capture",
+    "ZOE_RECALL_GATE_TRACE_DIR": "recall-gate-trace",
+    "ZOE_ADHOC_BACKUP_DIR": "adhoc-backups",
+}
+for _var, _leaf in _ERASE_PATHS.items():
+    os.environ[_var] = os.path.join(ZOE_TEST_STORE_DIR, _leaf)
+
+
+def _shadow_dir_violation() -> str:
+    """'' when the Zoe OS shadow client points at a test directory; else what is wrong. The real install is ~/.zoe/os-shadow (and
+    anything under ~/.zoe); a test's own directory is under the session store or pytest's tmp."""
+    raw = os.environ.get("ZOE_OS_SHADOW_DIR", "")
+    if not raw:
+        return "ZOE_OS_SHADOW_DIR unset: the client falls back to ~/.zoe/os-shadow (the live install)"
+    where = os.path.realpath(raw)
+    live = os.path.realpath(os.path.join(os.path.expanduser("~"), ".zoe"))
+    if where == live or where.startswith(live + os.sep):
+        return "ZOE_OS_SHADOW_DIR points under ~/.zoe (the live install)"
+    return ""
+
+
+@pytest.fixture
+def shadow_dir_violation():
+    """The guard itself, for test_os_shadow_test_isolation.py (inline here so a copied conftest loads on its own)."""
+    return _shadow_dir_violation
+
+
+_shadow_bad_uses: list = []        # the guard's record of THIS test: every shadow-dir read made while the env pointed at a real dir
+
+
+@pytest.fixture
+def shadow_guard_uses():
+    """The guard's record for this test (test_os_shadow_test_isolation.py's negative control reads and then clears it)."""
+    return _shadow_bad_uses
+
+
+@pytest.fixture(autouse=True)
+def _os_shadow_private_state(monkeypatch, tmp_path):
+    """Each test: its own EMPTY shadow directory (no kernel ever provisioned: a forget is the flag-off no-op, nothing is parked), the
+    switch off unless the test turns it on. The guard: ``os_shadow.state_dir`` (the ONE place the client, the authority and the speaker
+    find every path) is wrapped, and a test FAILS if the client read its state dir while the env pointed at the live install (unset,
+    empty, or under ~/.zoe). A test that clears the env on purpose without touching the client (the flag-default smoke test) is not
+    a violation: only a USE is."""
+    import os_shadow
+
+    monkeypatch.setenv("ZOE_OS_SHADOW_DIR", str(tmp_path / "os-shadow"))
+    monkeypatch.setenv("ZOE_OS_LIST_SHADOW", "off")
+    del _shadow_bad_uses[:]
+    real = os_shadow.state_dir
+
+    def guarded_state_dir():
+        bad = _shadow_dir_violation()
+        if bad:
+            _shadow_bad_uses.append(bad)
+        return real()
+
+    monkeypatch.setattr(os_shadow, "state_dir", guarded_state_dir)
+    yield
+    uses = list(_shadow_bad_uses)
+    del _shadow_bad_uses[:]
+    assert not uses, f"this test used the Zoe OS shadow client against a real state dir: {uses[0]}"
+
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+_TEST_DIRS = tuple(os.path.join(os.path.realpath(p), "") for p in (_HERE, os.path.join(_HERE, "..", "..", "..", "tests")))
+
+
+_SVC_DIR = os.path.dirname(_HERE)
+#: The thin snapshot-taking wrappers a caller is looked THROUGH, as (file, function name): a name alone would let any service
+#: function that happens to be called ``member`` or ``stamps_now`` hide the service code that called it from the strict guard.
+_TRANSPARENT = frozenset(
+    {(os.path.join(_SVC_DIR, f"{mod}.py"), "stamps_now") for mod in (
+        "calendar_service", "journal_service", "list_service", "message_door", "note_service", "people_service",
+        "reminder_service", "routine_door", "memory_door")}
+    | {(os.path.join(_SVC_DIR, "memory_actor.py"), "member")}
+)
+
+
+def _no_test_is_the_entry() -> bool:
+    """``kernel_door.STRICT_SCOPE`` for the suite: an erase-stamp snapshot taken with a door on and NO request scope open raises,
+    unless the snapshot is taken by the TEST'S OWN code: starting from the first frame above the snapshot takers (kernel_door's
+    own frames and the thin ``stamps_now`` / ``member`` wrappers listed in ``_TRANSPARENT``, matched by file AND name, are looked
+    through), every frame up to a ``test*`` function is in a test file (the test, or a lambda / closure / helper it defined and
+    called, plays the entry point). The moment a frame OUTSIDE the test files is met first (a service call, an app driven over
+    ASGI, a thread, a job) strict applies: that code must open a scope or sit behind the middleware, and a missing scope fails."""
+    import sys
+
+    kd = getattr(sys.modules.get("kernel_door"), "__file__", None)
+    f = sys._getframe(1)
+    while f is not None and (f.f_code.co_filename == kd or (f.f_code.co_filename, f.f_code.co_name) in _TRANSPARENT):
+        f = f.f_back
+    while f is not None and f.f_code.co_filename.startswith(_TEST_DIRS):
+        if f.f_code.co_name.startswith("test"):
+            return False
+        f = f.f_back
+    return True
+
+
+@pytest.fixture(autouse=True)
+def _unscoped_snapshots_fail_loudly(monkeypatch):
+    import kernel_door
+
+    monkeypatch.setattr(kernel_door, "STRICT_SCOPE", _no_test_is_the_entry)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _local_erase_paths_are_per_test(monkeypatch, tmp_path):
+    for name, leaf in _ERASE_PATHS.items():
+        monkeypatch.setenv(name, str(tmp_path / "zoe-test-stores-local" / leaf))
+    # A sync test that runs a route helper directly holds a per-turn erase epoch in the main thread's context: the next test starts
+    # as a fresh request does, with none.
+    import local_text_logs
+    local_text_logs._TURN_EPOCH.set(None)
 
 
 @pytest.fixture(autouse=True)
@@ -268,3 +416,93 @@ def _forget_session_epochs_are_per_test(tmp_path, monkeypatch):
     monkeypatch.setattr(forget_session, "_EPOCH", {})
     monkeypatch.setattr(forget_session, "_LOADED", False)
     yield
+
+
+# ---- memory: who is acting ---------------------------------------------------------------------------------------------------------
+# Every mutating ``MemoryService`` method REQUIRES ``acting=`` (``memory_actor``): production has no default, and
+# ``tests/test_memory_one_writer.py`` checks every production call site says who is acting. A TEST that calls the service directly
+# is nobody asking: for test callers only, a call that does not say is AUTOMATIC. ``unwrapped`` on each method is the real one
+# (the test that a missing ``acting`` is a TypeError uses it).
+def _memory_tests_act_as_nobody(cls, monkeypatch) -> None:
+    import functools
+
+    try:
+        # ``memory_writers`` lives in THIS tests folder. A test that copies this conftest ALONE into a scratch folder
+        # (tests/unit/test_capture_erase_isolation.py) has no memory tests to protect and no such module: nothing to wrap.
+        # Only that module being absent is tolerated; an error inside it still fails the run.
+        from memory_writers import MUTATING
+    except ModuleNotFoundError as exc:
+        if exc.name != "memory_writers":
+            raise
+        return
+    import memory_actor
+
+    for name in MUTATING:
+        real = cls.__dict__.get(name)
+        if real is None or hasattr(real, "unwrapped"):
+            continue
+
+        def make(real):
+            @functools.wraps(real)
+            async def as_nobody(self, *args, **kw):
+                kw.setdefault("acting", memory_actor.AUTOMATIC)
+                return await real(self, *args, **kw)
+
+            as_nobody.unwrapped = real
+            return as_nobody
+
+        monkeypatch.setattr(cls, name, make(real))      # restored at teardown: the shared class never keeps the default
+
+
+@pytest.fixture(autouse=True)
+def _memory_service_calls_from_tests_are_automatic(monkeypatch):
+    """Applied to whichever ``memory_service`` module is loaded now (a test may have reloaded or replaced it)."""
+    mod = sys.modules.get("memory_service")
+    if mod is None:
+        try:
+            import memory_service as mod
+        except Exception:  # noqa: BLE001 - a test that stubs the module out has no service to wrap
+            mod = None
+    cls = getattr(mod, "MemoryService", None)
+    if isinstance(cls, type) and "ingest" in cls.__dict__:
+        _memory_tests_act_as_nobody(cls, monkeypatch)
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _no_test_reads_a_scene_from_the_real_bridge(monkeypatch):
+    """``home_runnables`` reads what a scene or script does from the bridge on loopback, where the LIVE bridge listens on a
+    Zoe host. No test may reach it: every test starts with a bridge that has no such endpoint (so a scene is unreadable and
+    adult-only, the day-one state) and an empty verdict cache. A test that wants a readable scene replaces ``_read``."""
+    try:
+        import home_runnables
+    except Exception:  # noqa: BLE001 - not importable in this lane: nothing to isolate
+        yield
+        return
+
+    async def _no_endpoint(entity_id):
+        return None
+
+    monkeypatch.setattr(home_runnables, "_read", _no_endpoint)
+    monkeypatch.setattr(home_runnables, "_CACHE", {})
+    yield
+
+
+@pytest.fixture
+def scenes_anyone_may_run(monkeypatch, _no_test_reads_a_scene_from_the_real_bridge):
+    """OPT-IN: the bridge reads every scene and script as lights only, so a test about something else (a timeout, a name
+    match) runs its scene for the caller it has. Who may run what is ``tests/test_home_runnables.py``."""
+    import home_runnables
+
+    async def _lights_only(entity_id):
+        return {"readable": True, "actions": [{"entity_id": "light.test_lamp", "service": "", "state": "on"}]}
+
+    monkeypatch.setattr(home_runnables, "_read", _lights_only)
+
+
+@pytest.fixture(autouse=True)
+def reminder_scan_unlocked_shim(monkeypatch):
+    """Most reminder suites hand ``schedule_due_reminder`` a fake db with no ``transaction`` and there is no pool: let them run it
+    unlocked, LOUDLY (a CRITICAL log). The service never sets this; the suites that prove the lock turn it back off."""
+    import proactive.triggers.reminder_scan as _scan
+    monkeypatch.setattr(_scan, "UNLOCKED_SHIM_FOR_TESTS", True)

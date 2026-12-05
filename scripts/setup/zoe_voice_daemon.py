@@ -577,6 +577,34 @@ HEALTH_PORT = int(os.environ.get("HEALTH_PORT", "7777"))
 MIN_WAKE_INTERVAL_S = float(os.environ.get("MIN_WAKE_INTERVAL_S", "3.0"))
 WAKE_CONFIRM_COUNT = int(os.environ.get("WAKE_CONFIRM_COUNT", "2"))
 WAKE_CONFIRM_WINDOW_S = float(os.environ.get("WAKE_CONFIRM_WINDOW_S", "0.8"))
+# ── Wake fire log + wake-time energy gate + silent drop (2026-11-28) ──────
+# The wake model sometimes confirms on a room where nothing was said (measured on the panel's saved
+# wake recordings: the 1.6 s it had just scored held nothing above the room's noise floor). Each such
+# wake lit the screen, recorded 4.6 s of silence and played the retry chime. Three parts:
+#   1. WAKE_FIRE (only with the gate on; gate off runs none of this code): the score at the fire, the highest score of the confirming
+#      chunks, and the level of the audio the detector just scored (peak, RMS, loudest 80 ms chunk).
+#   2. WAKE_ENERGY_GATE: the wake goes ahead only when the LOUDEST 80 ms chunk of that audio is at
+#      or above WAKE_ENERGY_FLOOR (int16 RMS, mean removed). A blocked wake logs its WAKE_FIRE
+#      line with gate=block and does nothing else: no screen, no recording, no sound. Orb taps are
+#      never gated. Numbers behind the floor: docs/knowledge/wake-and-speaker-fa-instruments.md.
+#   3. WAKE_SILENT_DROP: a wake whose scored audio was that quiet and that still runs its turn (only possible
+#      with the gate off) plays NO retry chime on an empty transcript (logged as false_wake). It DEFAULTS TO
+#      THE GATE'S VALUE, so WAKE_ENERGY_GATE=0 alone gives main's behaviour back: every wake runs and the
+#      retry chime plays as before. With the gate off NONE of it runs: no ring, no level maths, no log line, no thread.
+#      The gate DEFAULTS OFF until the six unlabelled quiet wakes (docs/knowledge/wake-and-speaker-fa-instruments.md)
+#      are labelled; the owner turns it on with WAKE_ENERGY_GATE=1. WAKE_SILENT_DROP needs the gate on to do anything.
+#   The gate reads its own 20-chunk ring (_WAKE_GATE_RING), never the pre-roll, so PREROLL_CHUNKS cannot shrink
+#   the window it decides on; a blocked wake's evidence is written off the audio loop (_BLOCKED_WAKE_QUEUE).
+# Unprefixed names, like WAKE_CHIME_ON_WAKE: they are panel-only settings read from .env.voice.
+WAKE_ENERGY_GATE = os.environ.get("WAKE_ENERGY_GATE", "false").strip().lower() in ("1", "true", "yes", "on")
+WAKE_ENERGY_FLOOR = max(0.0, _float_env("WAKE_ENERGY_FLOOR", 550.0))
+WAKE_SILENT_DROP = os.environ.get("WAKE_SILENT_DROP", "true" if WAKE_ENERGY_GATE else "false").strip().lower() in (
+    "1", "true", "yes", "on")
+_WAKE_GATE_CHUNKS = 20   # 1.6 s at 1280/16 k: the wake model's whole input window, whatever PREROLL_CHUNKS says
+# A blocked wake keeps the 1.6 s it fired on, on the panel only (never uploaded), so the floor can be re-checked
+# later: the newest WAKE_GATE_KEEP files in WAKE_GATE_KEEP_DIR, mode 600. 0 keeps nothing.
+WAKE_GATE_KEEP = max(0, _int_env("WAKE_GATE_KEEP", 50))
+WAKE_GATE_KEEP_DIR = os.path.expanduser(os.environ.get("WAKE_GATE_KEEP_DIR", "~/.zoe-voice/false-wakes"))
 # Local wake beep (plays immediately on wake, independent of backend).
 WAKE_BEEP_ENABLED = os.environ.get("WAKE_BEEP_ENABLED", "true").lower() in ("1", "true", "yes")
 WAKE_BEEP_FREQ_HZ = int(os.environ.get("WAKE_BEEP_FREQ_HZ", "1046"))  # C6
@@ -1079,7 +1107,136 @@ _AMBIENT_QUEUE: "queue.Queue[bytes]" = None  # type: ignore  # set in main()
 # the capture opens mid-phrase: at 12 chunks (960ms) it landed inside the wake word
 # and real captures began on "Zoe", losing the command onset behind it.
 _PREROLL: deque = deque(maxlen=int(os.environ.get("PREROLL_CHUNKS", "20")))
+# The energy gate's own history: the last 1.6 s the wake model scored, whatever PREROLL_CHUNKS says.
+_WAKE_GATE_RING: deque = deque(maxlen=_WAKE_GATE_CHUNKS)
 import queue as _queue_module
+
+
+def _wake_window_levels(chunks) -> "tuple[int, float, float]":
+    """(peak, rms, loudest-chunk rms) of raw int16 mic chunks, each chunk's own mean removed (the
+    speakerphone carries a small DC offset). No audio at all is (0, 0.0, 0.0)."""
+    peak, total, count, loud = 0, 0.0, 0, 0.0
+    for chunk in list(chunks)[-_WAKE_GATE_CHUNKS:]:
+        pcm = np.frombuffer(chunk, dtype=np.int16).astype(np.float64)
+        if not pcm.size:
+            continue
+        pcm -= pcm.mean()
+        energy = float(np.dot(pcm, pcm))
+        peak = max(peak, int(np.abs(pcm).max()))
+        loud = max(loud, math.sqrt(energy / pcm.size))
+        total += energy
+        count += pcm.size
+    return peak, (math.sqrt(total / count) if count else 0.0), loud
+
+
+# Was the audio behind the LAST wake-word fire under the energy floor? Written by _wake_fire_allowed
+# (main loop), read by voice_command for the silent drop. An orb tap never sets it.
+_wake_window_quiet = False
+
+
+def _log_wake_fire(level: int, msg: str) -> None:
+    """Hand a WAKE_FIRE line to the blocked-wake writer thread; the mic loop does no log I/O. A full queue
+    DROPS the line and counts it (_wake_fire_log_dropped); this never blocks."""
+    global _wake_fire_log_dropped
+    try:
+        _BLOCKED_WAKE_QUEUE.put_nowait(("log", level, msg))
+    except _queue_module.Full:
+        _wake_fire_log_dropped += 1
+
+
+_wake_fire_log_dropped = 0
+
+
+def _wake_fire_allowed(chunks, score: float, score_max: float) -> bool:
+    """Log WAKE_FIRE for a confirmed wake and say whether it may go ahead (False = the energy gate
+    blocked it). A failure to measure never blocks a wake."""
+    global _wake_window_quiet
+    try:
+        peak, rms, loud = _wake_window_levels(chunks)
+    except Exception as exc:
+        _wake_window_quiet = False
+        _log_wake_fire(logging.WARNING, "WAKE_FIRE score=%.4f score_max=%.4f levels unreadable (%s) gate=pass"
+                       % (score, score_max, exc))
+        return True
+    quiet = loud < WAKE_ENERGY_FLOOR
+    blocked = quiet and WAKE_ENERGY_GATE
+    _wake_window_quiet = quiet
+    _log_wake_fire(logging.INFO, "WAKE_FIRE score=%.4f score_max=%.4f peak=%d rms=%.1f loud_rms=%.1f floor=%.0f quiet=%d gate=%s"
+                   % (score, score_max, peak, rms, loud, WAKE_ENERGY_FLOOR, int(quiet),
+                      "block" if blocked else ("pass" if WAKE_ENERGY_GATE else "off")))
+    return not blocked
+
+
+def _write_blocked_wake(pcm: bytes) -> "str | None":
+    """Write one blocked wake's window (int16 mono) to WAKE_GATE_KEEP_DIR and prune to the newest WAKE_GATE_KEEP,
+    mode 600. Runs on the evidence thread only, never on the audio loop. Never raises."""
+    try:
+        os.makedirs(WAKE_GATE_KEEP_DIR, mode=0o700, exist_ok=True)
+        name = "blocked_%s_%09d.wav" % (time.strftime("%Y%m%d-%H%M%S"), time.time_ns() % 1_000_000_000)
+        path = os.path.join(WAKE_GATE_KEEP_DIR, name)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as fh, wave.open(fh, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(SAMPLE_RATE)
+            wf.writeframes(pcm)
+        kept = sorted(n for n in os.listdir(WAKE_GATE_KEEP_DIR) if n.startswith("blocked_") and n.endswith(".wav"))
+        for old in kept[:-WAKE_GATE_KEEP]:
+            os.unlink(os.path.join(WAKE_GATE_KEEP_DIR, old))
+        return path
+    except Exception as exc:
+        log.warning("blocked wake not kept (%s)", exc)
+        return None
+
+
+# Blocked-wake evidence goes through a small bounded queue to one daemon thread: the audio loop only copies the
+# window into memory and put_nowait()s it. A full queue DROPS the evidence; the loop never waits on the disk.
+# The same queue carries WAKE_FIRE log lines (tuples ("log", level, msg)) so the mic loop never does log I/O.
+_BLOCKED_WAKE_QUEUE: "_queue_module.Queue" = _queue_module.Queue(maxsize=8)
+_blocked_wake_writer: "threading.Thread | None" = None
+_blocked_wake_dropped = 0
+_blocked_wake_writer_lock = threading.Lock()
+
+
+def _blocked_wake_writer_loop() -> None:
+    while True:
+        item = _BLOCKED_WAKE_QUEUE.get()
+        if item is None:   # stop sentinel: only tests put it (production queues bytes and ("log", ...) tuples)
+            _BLOCKED_WAKE_QUEUE.task_done()
+            return
+        try:
+            if _blocked_wake_dropped:
+                log.debug("blocked wake evidence dropped so far: %d (writer queue was full)", _blocked_wake_dropped)
+            if isinstance(item, tuple):
+                log.log(item[1], "%s", item[2])
+            else:
+                _write_blocked_wake(item)
+        finally:
+            _BLOCKED_WAKE_QUEUE.task_done()
+
+
+def _ensure_blocked_wake_writer() -> None:
+    global _blocked_wake_writer
+    with _blocked_wake_writer_lock:
+        if _blocked_wake_writer is None or not _blocked_wake_writer.is_alive():
+            _blocked_wake_writer = threading.Thread(target=_blocked_wake_writer_loop, name="blocked-wake-writer",
+                                                    daemon=True)
+            _blocked_wake_writer.start()
+
+
+def _keep_blocked_wake(chunks) -> bool:
+    """Audio-loop side: queue the blocked wake's 1.6 s for the evidence thread -> True if queued. No file I/O here;
+    a full queue (or WAKE_GATE_KEEP=0) drops it at once."""
+    if WAKE_GATE_KEEP <= 0:
+        return False
+    pcm = b"".join(list(chunks)[-_WAKE_GATE_CHUNKS:])
+    try:
+        _BLOCKED_WAKE_QUEUE.put_nowait(pcm)
+    except _queue_module.Full:
+        global _blocked_wake_dropped
+        _blocked_wake_dropped += 1   # counted here, logged by the writer thread; no log I/O on the audio loop
+        return False
+    return True   # the writer thread is started once at daemon start (main), never here on the mic loop
 
 
 # ── Silero VAD loader (lazy) ─────────────────────────────────────────────────
@@ -3708,6 +3865,268 @@ def _trim_chunk_silence(pcm: bytes, rate: int, ch: int, width: int) -> bytes:
         return pcm
 
 
+# ── Media watch (LOG-ONLY, flag MEDIA_WATCH_ENABLED, default off) ──────────
+# Is anything that is NOT this daemon playing into the panel's PulseAudio server (AirPlay via shairport-sync, the
+# kiosk browser, ...)? The voice reflex's ``media`` input (design: voice-reflex-prereqs note, section 1.2). A watcher
+# thread keeps a cached snapshot; the close only READS it (a lock and four floats) and never runs pactl. Today the
+# answer is only logged on FIRST_SOUND (``media=`` / ``media_age_ms=``); nothing acts on it.
+#   * re-reads ``pactl list sink-inputs`` on a ``pactl subscribe`` sink-input event (coalesced to at most one read per
+#     _MEDIA_MIN_GAP_S, so a ducker's volume ramp cannot storm it) and on a _MEDIA_HEARTBEAT_S heartbeat, so a missed
+#     event or a dead subscribe child can never leave the snapshot stale;
+#   * FOREIGN = an uncorked sink-input whose application.process.id is neither this process nor a direct child of it
+#     (its aplay / mpg123 players; checked by the parent pid in /proc/<pid>/stat, never by a binary name); a stream that
+#     cannot be attributed counts as foreign;
+#   * media_active: None (unknown) when the flag is off, the watcher thread is dead, the last read failed, no read has
+#     completed, the snapshot is older than _MEDIA_FRESH_MS, or fewer than _MEDIA_HOLD_MS of clean reads exist (just
+#     started / just recovered); True when a foreign stream was seen at the last read or went away under
+#     _MEDIA_HOLD_MS ago; False only otherwise. Unknown is always silence for the reflex.
+#   * bounded: one thread + one reader thread + one long-lived ``pactl subscribe`` child (respawned with a 1 s -> 60 s
+#     backoff when it dies or pactl is absent); the subscribe lines are read 512 bytes at most and discarded; a listing
+#     is parsed from at most _MEDIA_MAX_LIST_BYTES; the state is five scalars. CPU: at most one ``pactl list`` per
+#     _MEDIA_MIN_GAP_S on events, else one per second.
+MEDIA_WATCH_ENABLED = os.environ.get("MEDIA_WATCH_ENABLED", "false").lower() in ("1", "true", "yes")
+_MEDIA_FRESH_MS = 2000
+_MEDIA_HOLD_MS = 1000
+_MEDIA_HEARTBEAT_S = 1.0
+_MEDIA_MIN_GAP_S = 0.2
+_MEDIA_MAX_LIST_BYTES = 256 * 1024
+_MEDIA_BACKOFF_S = (1.0, 60.0)
+
+
+def _media_list_sink_inputs(timeout_s: float = 1.5) -> "str | None":
+    """``pactl list sink-inputs`` in the C locale (so "Corked:" is never translated); None on any failure. BOUNDED while it
+    is read: stdout is pulled in pieces and a listing longer than ``_MEDIA_MAX_LIST_BYTES`` is abandoned (the child is
+    killed) and reported UNKNOWN, never buffered whole and never cut short (a cut listing could hide a foreign stream)."""
+    import select
+
+    proc = None
+    try:
+        proc = subprocess.Popen(["pactl", "list", "sink-inputs"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C"})
+        deadline = time.monotonic() + float(timeout_s)
+        fd = proc.stdout.fileno()
+        buf = bytearray()
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([fd], [], [], left)[0]:
+                return None                        # too slow: unknown
+            piece = os.read(fd, 65536)
+            if not piece:
+                break
+            buf += piece
+            if len(buf) > _MEDIA_MAX_LIST_BYTES:
+                return None                        # over the bound: unknown (never a truncated parse)
+        rc = proc.wait(timeout=max(0.05, deadline - time.monotonic()))
+        return buf.decode("utf-8", "replace") if rc == 0 else None
+    except Exception:
+        return None
+    finally:
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+            except Exception:
+                pass
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+
+def _media_spawn_subscribe():
+    """The long-lived ``pactl subscribe`` child (stdout piped, bytes). Raises when pactl cannot start."""
+    return subprocess.Popen(["pactl", "subscribe"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, env={**os.environ, "LC_ALL": "C"})
+
+
+def _proc_ppid(pid: int) -> "int | None":
+    """The parent pid of ``pid`` from /proc/<pid>/stat (the comm may contain spaces and parens: split at the LAST ')')."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as fh:
+            raw = fh.read(1024).decode("ascii", "replace")
+        return int(raw[raw.rindex(")") + 2:].split()[1])
+    except Exception:
+        return None
+
+
+def _parse_sink_inputs(text: str) -> "list[tuple[bool, int | None]]":
+    """[(corked, pid or None)] per sink-input. A block with no Corked line counts as playing (uncorked). A listing over
+    ``_MEDIA_MAX_LIST_BYTES`` raises ValueError (the caller's unknown): parsing only its head could miss a foreign stream."""
+    if len(text) > _MEDIA_MAX_LIST_BYTES:
+        raise ValueError("sink-input listing over the bound")
+    out: list = []
+    for line in text.splitlines():
+        if re.match(r"\s*Sink Input #\d+", line):
+            out.append([False, None])
+            continue
+        if not out:
+            continue
+        m = re.match(r"\s*Corked:\s*(\S+)", line)
+        if m:
+            out[-1][0] = m.group(1).lower() == "yes"
+            continue
+        m = re.search(r'application\.process\.id\s*=\s*"(\d+)"', line)
+        if m:
+            out[-1][1] = int(m.group(1))
+    return [(bool(c), p) for c, p in out]
+
+
+class _MediaWatch:
+    """The cached "is foreign media playing on this panel" snapshot. Every seam is injectable for tests (which NEVER
+    run real pactl): ``list_inputs`` -> listing text or None, ``spawn_subscribe`` -> a Popen-like with ``stdout``,
+    ``clock`` (monotonic), ``own_pid``, ``parent_of``."""
+
+    def __init__(self, *, list_inputs=None, spawn_subscribe=None, clock=None, own_pid=None, parent_of=None,
+                 heartbeat_s: float = _MEDIA_HEARTBEAT_S, min_gap_s: float = _MEDIA_MIN_GAP_S,
+                 backoff_s: "tuple[float, float]" = _MEDIA_BACKOFF_S):
+        self._list = list_inputs or _media_list_sink_inputs
+        self._spawn = spawn_subscribe or _media_spawn_subscribe
+        self._clock = clock or time.monotonic
+        self._own = int(own_pid if own_pid is not None else os.getpid())
+        self._parent_of = parent_of or _proc_ppid
+        self._heartbeat_s, self._min_gap_s, self._backoff = float(heartbeat_s), float(min_gap_s), backoff_s
+        self._lock = threading.Lock()
+        self._ok = False
+        self._refreshed_at: "float | None" = None
+        self._foreign = False
+        self._gone_at: "float | None" = None      # when a foreign stream was first seen gone
+        self._clean_since: "float | None" = None  # start of the current run of ok, foreign-free reads
+        self._dirty = threading.Event()
+        self._stop = threading.Event()
+        self._thread: "threading.Thread | None" = None
+        self._reader: "threading.Thread | None" = None
+        self._child = None
+
+    # -- the watcher side ------------------------------------------------------
+    def _is_ours(self, pid: "int | None") -> bool:
+        if pid is None:
+            return False
+        if pid == self._own:
+            return True
+        return self._parent_of(pid) == self._own
+
+    def refresh(self) -> None:
+        """One read of the sink-inputs; the parse runs OUTSIDE the lock, which is held only to store the result. The result is
+        stamped when the read COMPLETES: stamped before a slow listing, a first read already looked a second old, so the clean
+        hold and the gone hold were counted from before anything was known."""
+        try:
+            text = self._list()
+            foreign = None if text is None else any(not corked and not self._is_ours(pid)
+                                                    for corked, pid in _parse_sink_inputs(text))
+        except Exception:
+            foreign = None
+        now = self._clock()
+        with self._lock:
+            if foreign is None:
+                self._ok, self._clean_since = False, None
+            else:
+                if foreign:
+                    self._clean_since, self._gone_at = None, None
+                else:
+                    if self._foreign:
+                        self._gone_at = now
+                    if self._clean_since is None:
+                        self._clean_since = now
+                self._ok, self._foreign = True, bool(foreign)
+            self._refreshed_at = now
+
+    def _run(self) -> None:
+        last = None
+        while not self._stop.is_set():
+            self._dirty.wait(self._heartbeat_s)
+            self._dirty.clear()
+            if self._stop.is_set():
+                break
+            if last is not None:
+                gap = self._min_gap_s - (time.monotonic() - last)
+                if gap > 0:
+                    self._stop.wait(gap)  # coalesce an event storm into one read
+                    self._dirty.clear()
+            last = time.monotonic()
+            try:
+                self.refresh()
+            except Exception:
+                with self._lock:
+                    self._ok = False
+
+    def _read_events(self) -> None:
+        delay = self._backoff[0]
+        while not self._stop.is_set():
+            try:
+                child = self._spawn()
+                self._child = child
+                started = time.monotonic()
+                while not self._stop.is_set():
+                    line = child.stdout.readline(512)
+                    if not line:
+                        break  # the child died (or pulse restarted): respawn after the backoff
+                    if b"sink-input" in line:
+                        self._dirty.set()
+                if time.monotonic() - started > 30.0:
+                    delay = self._backoff[0]  # it ran a good while: a fresh failure starts the backoff again
+            except Exception:
+                pass
+            finally:
+                self._kill_child()
+            self._dirty.set()
+            self._stop.wait(delay)
+            delay = min(self._backoff[1], delay * 2)
+
+    def _kill_child(self) -> None:
+        child, self._child = self._child, None
+        if child is None:
+            return
+        try:
+            child.kill()
+            child.wait(timeout=1)
+        except Exception:
+            pass
+
+    def start(self) -> None:
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(target=self._run, daemon=True, name="media-watch")
+        self._reader = threading.Thread(target=self._read_events, daemon=True, name="media-watch-events")
+        self._thread.start()
+        self._reader.start()
+        self._dirty.set()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._dirty.set()
+        self._kill_child()
+
+    # -- the close side: READ ONLY ----------------------------------------------
+    def snapshot(self, now: "float | None" = None) -> "tuple[bool | None, int]":
+        """(media_active, snapshot age ms); (None, -1) when no read ever completed. Never blocks beyond the lock."""
+        now = self._clock() if now is None else now
+        with self._lock:
+            ok, at, foreign, gone, clean = self._ok, self._refreshed_at, self._foreign, self._gone_at, self._clean_since
+        if at is None:
+            return None, -1
+        age = max(0, int(round((now - at) * 1000.0)))
+        if self._thread is None or not self._thread.is_alive() or not ok or age > _MEDIA_FRESH_MS:
+            return None, age
+        if foreign or (gone is not None and (now - gone) * 1000.0 < _MEDIA_HOLD_MS):
+            return True, age
+        if clean is None or (now - clean) * 1000.0 < _MEDIA_HOLD_MS:
+            return None, age
+        return False, age
+
+
+_MEDIA: "_MediaWatch | None" = None   # started in main() only when MEDIA_WATCH_ENABLED
+
+
+def _media_at_close(now: float) -> "tuple[bool | None, int]":
+    """The media snapshot at the close; (None, -1) with no watcher. Never raises."""
+    try:
+        w = _MEDIA
+        return (None, -1) if w is None else w.snapshot(now)
+    except Exception:
+        return None, -1
+
+
 # ── First-sound instrument (S0, LOG-ONLY, 2026-11-14) ───────────────────────
 # Measures, changes nothing: two log lines per turn, both written AFTER the stream ends (never inside the per-chunk
 # playback loop: a slow log handler must not stall audio; the per-chunk data lives in plain ints on _FirstSound).
@@ -3722,7 +4141,7 @@ def _trim_chunk_silence(pcm: bytes, rate: int, ch: int, width: int) -> bytes:
 #   FIRST_SOUND close=<rule>=<ms>ms post_ms=.. reflex=none skip=- reflex_at_ms=-1 reflex_dur_ms=-1 reflex_cut=0
 #     reflex_wait_ms=0 server_first_ms=.. server_kind=<enum> gap_ms=-1 still_talking=<0|1> talk_chunks=..
 #     chunks=.. underrun_max_ms=.. underrun_sum_ms=.. obs_ms=.. win=<wake|followup|conversation|barge> quiet_ms=..
-#     fall=<clean|hesitating|none> muted_ms=.. first_end_ms=..
+#     fall=<clean|hesitating|none> muted_ms=.. first_end_ms=.. media=<1|0|-1> media_age_ms=<n|-1>
 # The reflex fields are constants until a reflex exists, so a parser written now never changes. -1 = unknown.
 _turn_close: dict = {}
 _CLOSE_RULES = ("deep", "quiet", "clean", "hesitation", "no_speech")
@@ -3746,7 +4165,9 @@ def _stamp_close(t_close: "float | None", endpointer: "_Endpointer", stop_reason
     if rule not in _CLOSE_RULES:
         rule = "cap" if stop_reason == "max_duration" else "other"
     closed = rule in _CLOSE_RULES
-    _turn_close.update(t=_fs_now() if t_close is None else t_close, rule=rule,
+    t = _fs_now() if t_close is None else t_close
+    media, media_age = _media_at_close(t)  # a READ of the watcher's cached snapshot: no pactl at the close
+    _turn_close.update(t=t, rule=rule, media=media, media_age_ms=int(media_age),
                        ms=int(endpointer.close_ms) if closed else 0,
                        quiet_ms=int(round(int(endpointer._quiet) * CHUNK_SIZE * 1000.0 / SAMPLE_RATE)) if closed else -1,
                        fall=("hesitating" if endpointer._hesitating else "clean") if closed else "none",
@@ -3938,12 +4359,19 @@ class _FirstSound:
         return ("FIRST_SOUND close=%s=%dms post_ms=%d reflex=none skip=- reflex_at_ms=-1 reflex_dur_ms=-1 "
                 "reflex_cut=0 reflex_wait_ms=0 server_first_ms=%d server_kind=%s gap_ms=-1 still_talking=%d "
                 "talk_chunks=%d chunks=%d underrun_max_ms=%d underrun_sum_ms=%d obs_ms=%d win=%s quiet_ms=%d fall=%s "
-                "muted_ms=%d first_end_ms=%d") % (
+                "muted_ms=%d first_end_ms=%d media=%d media_age_ms=%d") % (
             rule, int(c["ms"]) if rule != "none" else 0, self.rel_ms(self.post_at), self.rel_ms(self.first_at),
             kind, int(talk[1]), int(talk[0]), self.writes, self.underrun_max, self.underrun_sum, int(talk[2]),
             self.win, int(c.get("quiet_ms", -1)) if c is not None else -1,
             c["fall"] if c is not None and c.get("fall") in ("clean", "hesitating") else "none",
-            self._muted(c), self.rel_ms(self.first_end))
+            self._muted(c), self.rel_ms(self.first_end), self._media(c),
+            int(c.get("media_age_ms", -1)) if c is not None else -1)
+
+    @staticmethod
+    def _media(c: "dict | None") -> int:
+        """1 / 0 for a stated media snapshot at the close, -1 for unknown (no watcher, stale, dead, or no close)."""
+        v = None if c is None else c.get("media")
+        return 1 if v is True else 0 if v is False else -1
 
 
 def _fs_note_write(t_start: float, t_end: float, dur_s: float) -> None:
@@ -4869,6 +5297,9 @@ def voice_command(pa: pyaudio.PyAudio, oww, wake_stream=None) -> None:
     global _ignore_wake_until
     _recording_active.set()
     follow_ups_done = 0
+    # Silent drop: a wake-WORD turn (never an orb tap) whose scored audio was under the energy floor
+    # plays no retry chime if nothing was heard. Only reachable with the energy gate off.
+    quiet_wake = bool(WAKE_SILENT_DROP and wake_stream is not None and _wake_window_quiet)
     # B1.1: only the streaming turn has the server-side gate; the endpointer
     # itself never fires unless ZOE_SPECULATIVE_TURN is on and VAD mode is up.
     _spec = _SpeculativeTurn(pa) if _speculation_available() else None
@@ -4901,16 +5332,19 @@ def voice_command(pa: pyaudio.PyAudio, oww, wake_stream=None) -> None:
                 if _spec.cancelled:
                     # Speculation dropped: run the FULL recording as a normal
                     # turn, handing over the claim the speculative pass scored.
-                    played_audio = _turn_fn(pa, wav, voice_claim=_spec.voice_claim)
+                    played_audio = _turn_fn(pa, wav, voice_claim=_spec.voice_claim, prompt_on_empty=not quiet_wake)
             finally:
                 _monitor.stop()
             seed_wav = _monitor.take_seed()
         else:
             # Under a barge monitor, with the long-speech / trailing-conjunction
             # guards (_turn_with_monitor): one spoken thought is one turn.
-            played_audio, seed_wav = _turn_with_monitor(pa, wav, _turn_fn, wake_turn=True)
+            played_audio, seed_wav = _turn_with_monitor(pa, wav, _turn_fn, wake_turn=True,
+                                                        prompt_on_empty=not quiet_wake)
             if _last_turn_flags.get("wake_only"):
                 played_audio, seed_wav = _listen_after_wake_only(pa, _turn_fn)
+        if quiet_wake and not played_audio:
+            log.info("false_wake: quiet wake window and nothing played - no retry chime.")
 
         # ── Conversation mode ("hey zoe, let's talk") ──
         # The server's opener fast-path marks the done frame with
@@ -5714,7 +6148,7 @@ def _start_health_server():
 
 
 def main():
-    global _INPUT_DEVICE_INDEX, _last_wake_at, _HTTP_SESSION, _WAKE_MODEL_SHA256
+    global _INPUT_DEVICE_INDEX, _last_wake_at, _HTTP_SESSION, _WAKE_MODEL_SHA256, _MEDIA
 
     if _CF_ACCESS_REFUSED:
         log.error("Refusing to start: fix ZOE_URL (public https tunnel host) or unset CF_ACCESS_CLIENT_ID/SECRET.")
@@ -5723,6 +6157,8 @@ def main():
              _CODE_SHA256[:12] or "?")
     _HTTP_SESSION = _make_http_session()
     _start_health_server()
+    if WAKE_ENERGY_GATE:   # also with WAKE_GATE_KEEP=0: the thread carries the WAKE_FIRE lines, keep=0 only keeps no audio
+        _ensure_blocked_wake_writer()   # once, here: the mic loop never starts a thread
     try:
         from openwakeword.model import Model as OWWModel
     except ImportError:
@@ -5843,6 +6279,11 @@ def main():
     )
     _ambient_thread.start()
 
+    if MEDIA_WATCH_ENABLED and PANEL_PLATFORM != "mac":
+        _MEDIA = _MediaWatch()
+        _MEDIA.start()
+        log.info("Media watch started (log-only).")
+
     # P-W2.3: server-pushed spoken announcements (morning brief etc.).
     threading.Thread(
         target=_announce_poll_thread, daemon=True, name="announce-poll"
@@ -5892,6 +6333,7 @@ def main():
     last_near = 0.0
     wake_hits = 0
     wake_first_hit_at = 0.0
+    wake_score_max = 0.0   # highest score among the chunks of the confirmation in progress
     try:
         while not _shutdown.is_set():
             # ── Enrollment mode: a queued server command ("learn my voice") runs HERE, with the wake stream closed ──
@@ -5940,6 +6382,8 @@ def main():
 
             audio_chunk = stream.read(CHUNK_SIZE, exception_on_overflow=False)
             _PREROLL.append(audio_chunk)
+            if WAKE_ENERGY_GATE:
+                _WAKE_GATE_RING.append(audio_chunk)
             # OpenWakeWord expects int16 PCM at 16 kHz (not float32 [-1,1] — that yields ~0 scores forever).
             audio_pcm = np.frombuffer(audio_chunk, dtype=np.int16)
 
@@ -5986,11 +6430,17 @@ def main():
                 if wake_hits == 0:
                     wake_hits = 1
                     wake_first_hit_at = now
+                    if WAKE_ENERGY_GATE:
+                        wake_score_max = mx
                 elif (now - wake_first_hit_at) <= WAKE_CONFIRM_WINDOW_S:
                     wake_hits += 1
+                    if WAKE_ENERGY_GATE:
+                        wake_score_max = max(wake_score_max, mx)
                 else:
                     wake_hits = 1
                     wake_first_hit_at = now
+                    if WAKE_ENERGY_GATE:
+                        wake_score_max = mx
             else:
                 # Expire stale partial confirmations.
                 if wake_hits and (now - wake_first_hit_at) > WAKE_CONFIRM_WINDOW_S:
@@ -6001,7 +6451,15 @@ def main():
                 # Guard against back-to-back re-triggers from echo bursts/noise.
                 if (now - _last_wake_at) < MIN_WAKE_INTERVAL_S:
                     continue
+                # Energy gate: a wake the model confirmed on a silent room stops here (one WAKE_FIRE
+                # line, nothing else). It does not start the minimum interval, so a real wake a
+                # moment later is not refused for following a blocked one.
+                if WAKE_ENERGY_GATE and not _wake_fire_allowed(_WAKE_GATE_RING, mx, wake_score_max):
+                    _keep_blocked_wake(_WAKE_GATE_RING)
+                    continue
                 _last_wake_at = now
+                if WAKE_ENERGY_GATE:
+                    _WAKE_GATE_RING.clear()   # the next gate decision never reads this wake's audio
                 # Keep the wake stream OPEN and record the command straight from it.
                 # Closing it here (then chiming, then opening a fresh stream) left a
                 # several-hundred-ms hole in which the user was already speaking, so

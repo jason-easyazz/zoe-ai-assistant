@@ -40,8 +40,11 @@ Safety rails enforced here, not in callers:
 
 from __future__ import annotations
 
+import memory_actor
+import memory_door as _memory_door
 import asyncio
 import contextlib
+import functools
 import datetime
 import hashlib
 import json
@@ -49,6 +52,7 @@ from user_prefs import MEMORY_OPT_OUT_SOURCES
 import logging
 import math
 import os
+import bisect
 import re
 import threading
 import time
@@ -1207,6 +1211,12 @@ def _memory_status_visible(metadata: Mapping[str, Any]) -> bool:
     return status not in _BLOCKED_READ_STATUSES
 
 
+def _event_scope(scope: Any | None, metadata: Optional[Mapping[str, Any]]) -> Any | None:
+    """The scope a row is STORED with: the ``scope`` argument, or, when it is None, ``metadata["scope"]``. The ONE reading:
+    the store's visibility and what the Zoe OS door tells the kernel (household / private) both come from here."""
+    return scope if scope is not None else (metadata or {}).get("scope")
+
+
 def _scope_visibility(scope: Any | None) -> str:
     if scope is None:
         return "personal"
@@ -1286,7 +1296,9 @@ def _stamp_claim(md: dict[str, Any], claim: Any) -> None:
         # the quote and the value are slices of the owner's turn: they pass the SAME PII scrub the evidence excerpt does, and a claim
         # that would carry anything the scrub touches is not stored at all (the fact beside it was scrubbed separately)
         for field_ in (parsed.quote, parsed.obj):
-            scrubbed, reject = scrub_pii(field_)
+            if len(field_ or "") > SCRUB_INLINE_MAX:          # a claim field is a few words: longer is not stamped (fail closed)
+                return
+            scrubbed, reject = scrub_pii(bounded(field_, SCRUB_INLINE_MAX, 0))
             if reject or scrubbed != field_:
                 return
         md["claim"] = parsed.to_json()
@@ -1347,7 +1359,7 @@ def is_emotional_memory(ref: MemoryRef) -> bool:
 # PII scrubber
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 _TOTP_RE = re.compile(r"(?:\b|:\s*)(\d{6})\b")
-_CC_RE = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
+_CC_RE = re.compile(r"\b(?:\d[\s-]*?){13,19}\b")   # a card takes ANY whitespace between groups, a line break included
 _SECRET_LABEL_RE = re.compile(
     r"(?i)(?:^|\W)(password|passcode|passphrase|pin|api[\s_-]?key|token|secret|auth[\s_-]?token)\b",
 )
@@ -1356,6 +1368,632 @@ _PEM_RE = re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |)?PRIVATE KEY-----")
 _JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
 _IBAN_RE = re.compile(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b")
 _BANKING_CONTEXT_RE = re.compile(r"(?i)\b(iban|bank|account|swift|bic|transfer)\b")
+#: where another secret STARTS: a suffix (below) never takes a label word, nor a conjunction (and / but / or / plus - not "also" /
+#: "then", which are value MODIFIERS: "is actually also <value>") followed within four tokens by a
+#: label or a cue a later pattern needs (a code / key / number word, a contact cue, any digit): "... and secret is ...",
+#: "... and the key safe code is ...", "... and call me on ...", so one match never swallows what a later secret needs
+_LABEL_WORD = (r"(?:password|passcode|passphrase|pin|api[\s_-]?key|token|secret|auth[\s_-]?token|code|combination|combo|key"
+               r"|number|no|phone|mobile|email|e-mail|address|call|ring|text|live|lives|at|on"
+               # the first word of every labelled account / identity number (``_ACCOUNT_LABELS``)
+               r"|account|acct|bank|bsb|sort|routing|member|membership|customer|client|policy|licence|license|passport|tax"
+               r"|medicare|card|iban|abn|tfn|ssn|social|national|driver|drivers|driver's|vehicle|rego|registration|student|employee"
+               r"|staff|patient|health|insurance|loyalty|frequent)\b")
+_NEXT_LABEL = (r"(?!(?:and|but|or|plus)\s{1,8}(?:[^\s,;.!?]+\s{1,8}){0,3}(?:" + _LABEL_WORD + r"|[^\s,;.!?]*\d)"
+               r"|(?:password|passcode|passphrase|pin|api[\s_-]?key|token|secret|auth[\s_-]?token|code|combination|combo)\b)")
+#: the rest of the SENTENCE after the value's first word, in a bounded window (``_SLOT_CHARS``): ``_judge_match`` decides
+#: where the value ends in it
+_SUFFIX = r"([^.;!?\n]{0,400})"
+#: the WORD connectors after a secret label: "is" / "was", and the other forms a value is said with ("will be", "should be",
+#: "has been", "are", "isn't" ...). Each is one fixed phrase with bounded inner spaces (no adjacent unbounded whitespace runs)
+_CONNECT_ALTS = (r"isn't|isn’t|wasn't|wasn’t|is|was|are|were|(?:will|would|should|must|can|could|may|might|shall)\s{1,8}be"
+                 r"|(?:has|had|have)\s{1,8}been")
+# not inside a longer word or a contraction; a quote straight after the connector with no space ("is'zebrafiddle'") is the
+# value's OPENER, as main reads it (review, PR #2660)
+_CONNECT_WORDS = (
+    # the newer connectors end at a word boundary ("are" is not the start of "area"); "is" / "was" take whatever follows, glued
+    # word characters included ("is4821", "iszebrafiddle"), exactly as main does. The ONE exclusion is a contraction: an
+    # apostrophe + t / s / re / ve / d / ll with no closing quote straight after ("isn't", "the password's on the fridge")
+    r"(?:(?:isn't|isn’t|wasn't|wasn’t|are|were|(?:will|would|should|must|can|could|may|might|shall)\s{1,8}be"
+    r"|(?:has|had|have)\s{1,8}been)(?!\w)|is|was)(?!['’](?:t|s|re|ve|d|ll|nt)(?![\w'’]))")
+_LABELLED_SECRET_RE = re.compile(
+    r"(?i)\b(password|passcode|passphrase|pin|api[\s_-]?key|token|secret|auth[\s_-]?token)\b(\s*(?:(?:" + _CONNECT_WORDS
+    + r")(?:\s*[:=])?|[:=])\s*)"
+    # the value stops before trailing punctuation (the clause stays readable). The connector is UNAMBIGUOUS: "is" / "was" takes an
+    # optional ":" / "=" only together with the spaces in front of it (``(?:\s*[:=])?``), so no two whitespace runs can split the
+    # same spaces - two adjacent runs around an optional ":" were quadratic on a long run of trailing whitespace (bot review)
+    r"(\S+?)(?=[.,;!?]{0,8}(?:\s|$))" + _SUFFIX,
+)
+#: FAIL CLOSED: right after a secret label + is / was / : / = the next value word is ALWAYS redacted - a password can be any word,
+#: "wrong" or "on" included, and over-redacting "my password is wrong" costs nothing. MODIFIERS say nothing about what follows:
+#: they are SKIPPED (at most ``_MAX_MODIFIERS``), so the word after them is the one redacted ("is still <value>", "is not <value>
+#: any more"); a label followed by modifiers only ("my password is still") said no value and is kept.
+_VALUE_MODIFIERS = frozenset({
+    "still", "now", "also", "too", "actually", "really", "just", "currently", "definitely", "probably", "always", "usually",
+    "simply", "basically", "literally", "only", "again", "already", "not", "never", "no", "longer", "changed", "reset", "set",
+    "updated", "to",
+})
+_MAX_MODIFIERS = 4
+#: a first word that INTRODUCES the value: the value is the next words, so up to six more tokens of the clause go with it
+_LABELLED_INTRODUCERS = frozenset({"the", "a", "an", "my", "our", "your", "his", "her", "their", "its", "this", "that", "these",
+                                   "those", "called", "named", "like", "same", "as", "spelled", "spelt", "reads", "says"})
+#: after the redacted first word, any of these later in the clause introduces a value after all ("is saved as <value>", "is saved
+#: under the name <value>", "is not working but was <value>"): everything after it, to the end of the clause, is redacted too
+_STATE_THEN_VALUE = frozenset({"as", "like", "called", "named", "name", "word", "words", "value", "reads", "says", "spelt", "spelled",
+                               "is", "was", "be", "been", "are", "were", "=", ":"})
+#: a value ends where a NEW clause starts: a conjunction followed by a pronoun ("... and I am allergic to peanuts")
+_CLAUSE_CONJ = frozenset({"and", "but", "so", "because", "then", "or", "while", "although"})
+_CLAUSE_SUBJECT = frozenset({"i", "we", "you", "he", "she", "they", "it", "my", "our", "your", "his", "her", "their", "i'm",
+                             "we're", "it's", "there"})
+
+
+_VERB_INTRO = frozenset({"is", "was", "be", "been", "are", "were"})
+
+
+#: a LATER value in the same clause: "<label> is <word> <words>: <value>" / "... = <value>" - the first word went (fail closed) and the
+#: value after the colon goes too. Bounded (60 characters, one clause); a value already redacted is left as it is
+_LABELLED_LATER_VALUE_RE = re.compile(
+    r"(?i)\b((?:password|passcode|passphrase|pin|api[\s_-]?key|token|secret|auth[\s_-]?token)\s*(?:is|was)\b"
+    r"[^.;!?\n:=]{0,60}?[:=]\s*)(?!\[REDACTED\])\S+"
+)
+
+
+def _norm_word(token: str) -> str:
+    return token.strip(".,;:!?\"'’").lower()
+
+
+_QUOTES = "\"'‘’“”"
+#: the closing mark of each opening quote
+_CLOSE_QUOTE = {'"': '"', "'": "'", "‘": "’", "’": "’", "“": "”", "”": "”"}
+_QUOTE_CHARS = frozenset(_CLOSE_QUOTE.values())
+
+
+#: the value slot read after a label: the rest of the SENTENCE, at most this many characters (a bounded window keeps every
+#: search linear); a value still running at the window's end is redacted on to its clause end (``_boundary``)
+_SLOT_CHARS = 400
+#: after a comma the value goes on only when the next word introduces it again (", as <value>", ", or <value>")
+_COMMA_CONTINUE = frozenset({"as", "like", "called", "named", "aka", "or", "i.e.", "ie"})
+_DETERMINERS = frozenset({"the", "a", "an", "this", "that", "these", "those"})
+#: a word that closes the sentence's value without being part of it ("the password is hunter2 btw", "... is x ok?")
+_VALUE_ENDERS = frozenset({"btw", "ok", "okay", "thanks", "thx", "please", "though", "anyway", "lol", "haha", "yeah", "right",
+                           "cheers", "fyi"})
+#: where a clause ends in raw text (the window-overflow case): a sentence end, a comma not followed by an introducer, or a
+#: conjunction followed by a new subject - the same rules as ``_clause_end``. One alternation, no nested repeat: linear
+_BOUNDARY_RE = re.compile(
+    r"[.;!?\n]|,(?!\s{0,8}(?:as|like|called|named|aka|or)\b)"
+    r"|\s(?:" + "|".join(sorted(_CLAUSE_CONJ)) + r")\s{1,8}(?:"
+    + "|".join(sorted((_CLAUSE_SUBJECT | _DETERMINERS) - {"i'm", "we're", "it's"})) + r")\b", re.I)
+
+
+def _later_introducer(toks: "list[tuple[str, str]]", k: int, i: int) -> bool:
+    """Does token ``k`` (after the slot's first word ``i``) introduce a value? A word like "as" / "name" anywhere in the clause;
+    a verb ("was") only right after that word or right after a conjunction ("... but was <value>") - "and the dog is fed" has
+    its own subject, so its "is" introduces nothing about the secret."""
+    w = _norm_word(toks[k][1])
+    if w not in _STATE_THEN_VALUE:
+        return False
+    return w not in _VERB_INTRO or k == i + 1 or _norm_word(toks[k - 1][1]) in _CLAUSE_CONJ
+
+
+def _clause_end(toks: "list[tuple[str, str]]", start: int) -> int:
+    """The index where the value starting at ``start`` ends: a comma not followed by an introducer (the next item of a list,
+    "..., alarm code 4821"), or a conjunction opening a new clause (a pronoun / determiner next: "... and I am allergic", "... and
+    the dog is fed"), else the end of the slot."""
+    for j in range(start, len(toks)):
+        w = _norm_word(toks[j][1])
+        if "," in toks[j][0] and w not in _COMMA_CONTINUE:
+            return j
+        if w in _VALUE_ENDERS:
+            return j
+        if w in _CLAUSE_CONJ and j + 1 < len(toks) and _norm_word(toks[j + 1][1]) in (_CLAUSE_SUBJECT | _DETERMINERS):
+            return j
+    return len(toks)
+
+
+def _slot_tokens(first: str, suffix: str) -> "list[tuple[str, str]]":
+    """``(separator, word)`` pairs, LOSSLESS: joined back they are exactly ``first + suffix`` (a trailing separator is a pair
+    with an empty word)."""
+    parts = re.split(r"([\s,]+)", suffix or "")
+    toks = [("", first + parts[0])]
+    toks += [(parts[k], parts[k + 1]) for k in range(1, len(parts) - 1, 2)]
+    return toks
+
+
+def _join(toks: "list[tuple[str, str]]") -> str:
+    return "".join(sp + t for sp, t in toks)
+
+
+def _boundary(text: str, start: int) -> int:
+    m = _BOUNDARY_RE.search(text, start)
+    return m.start() if m else len(text)
+
+
+def _judge_match(m: "re.Match[str]", text: str, *, excuse: bool) -> "tuple[str, int]":
+    """One label + connector + value slot (groups 1-4): ``(what replaces text[m.start():stop], stop)``. The driver resumes
+    scanning at ``stop``, so whatever was not judged here (a kept clause's words, the text after a value) is still scanned.
+
+    Up to ``_MAX_MODIFIERS`` modifiers are skipped (kept as said); then the next word decides:
+
+    * nothing left: those words ARE the value ("my password is still"): redacted, after a word connector as after ":" / "=";
+    * with ``excuse`` and a STATE / TIME / PLACE word (``_LABELLED_NOT_VALUES``, where the module has one): kept only while nothing
+      after it can be the secret - a state / time word must be followed by a place / time phrase, a conjunction or a modifier
+      (``_STATE_TAIL_OK``), else the next word is the value; a later introducer in the clause ("as", "the name", "but was")
+      redacts everything after it;
+    * anything else - an introducer included: FAIL CLOSED, the value is the rest of the clause (``_clause_end``; past the
+      window, ``_boundary``)."""
+    head = m.group(1) + m.group(2)
+    toks = _slot_tokens(m.group(3), m.group(4))
+    base = m.start(3)
+    at = lambda k: base + len(_join(toks[:k]))     # noqa: E731 - absolute offset of token k (the tokens are lossless)
+    i = 0
+    # NO word is skipped as a "modifier" (review, PR #2660): "still" / "now" / "reset" can itself be the secret, so the first
+    # word after the connector is always judged as the value (default-redact)
+    if i == len(toks) or not any(t for _sp, t in toks[i:]):   # modifiers only
+        return head + _REDACT, at(i)               # "is still" / "is now": the modifier can itself be the secret - fail closed
+    kept = _join(toks[:i])
+    word = _norm_word(toks[i][1])
+    end = _clause_end(toks, i + 1)
+    overflow = end == len(toks) and len(m.group(4)) >= _SLOT_CHARS
+    stop = _boundary(text, m.end()) if overflow else at(end)
+    not_values = globals().get("_LABELLED_NOT_VALUES") or frozenset()
+    if excuse and word in not_values:
+        j = next((k for k in range(i + 1, end) if _later_introducer(toks, k, i)), None)
+        if (j is None and word not in _PLACE_WORDS and i + 1 < end and toks[i + 1][1]
+                and _norm_word(toks[i + 1][1]) not in _STATE_TAIL_OK):
+            j = i                                  # "is written zebrafiddle": the word straight after is the value
+        if j is not None and j + 1 < end:
+            return head + kept + _join(toks[i:j + 1]) + toks[j + 1][0] + _REDACT, stop
+        return head + kept + toks[i][0] + toks[i][1], at(i + 1)
+    return head + kept + toks[i][0] + _REDACT, stop
+
+
+def _drive(rx: "re.Pattern[str]", text: str, excuse: "Callable[[re.Match[str]], bool]") -> str:
+    """Every match of a label pattern, judged in turn (``_judge_match``); the next search starts where the judged part ended, so
+    a kept clause's words and the text after a value are still scanned. Iterative (no recursion), each search bounded by the
+    slot window: linear."""
+    out, pos = [], 0
+    while True:
+        m = rx.search(text, pos)
+        if m is None:
+            out.append(text[pos:])
+            return "".join(out)
+        rendered, stop = _judge_match(m, text, excuse=excuse(m))
+        out.append(text[pos:m.start()] + rendered)
+        pos = max(stop, m.start(3) + 1)
+
+
+def _never(_m: "re.Match[str]") -> bool:
+    return False
+
+
+def _always(_m: "re.Match[str]") -> bool:
+    return True
+
+
+def _labelled_excuse(m: "re.Match[str]") -> bool:
+    """After a WORD connector ("is", "will be") a state / place word may be kept; after ":" / "=" nothing is excused."""
+    return not any(c in m.group(2) for c in ":=")
+
+
+def _scrub_labelled(text: str) -> str:
+    return _LABELLED_LATER_VALUE_RE.sub(r"\1" + _REDACT, _drive(_LABELLED_SECRET_RE, text, _labelled_excuse))
+
+# ── widened classes (2026-11-15). Every label list is CLOSED and lives HERE only; a label never redacts without a value
+# (a code / number needs a digit), so "the alarm code changed", "the dress code is casual" and "pineapple" are untouched.
+#: what a code opens (``the door code is 5791``, ``code for the gate: 0042``)
+_CODE_LABELS = ("front door", "back door", "side door", "door", "alarm", "gate", "garage", "safe", "lockbox", "lock box",
+                "key safe", "keysafe", "key box", "keypad", "padlock", "bike lock", "lock", "locker", "security", "entry",
+                "access", "wifi", "wi-fi", "network", "router")
+#: the words that make a label a secret
+_CODE_WORDS = ("code", "pin", "passcode", "password", "combination", "combo", "key")
+#: labelled account / identity numbers that are neither Luhn-valid nor IBAN-shaped
+_ACCOUNT_LABELS = ("account number", "account no", "account #", "acct number", "acct no", "bank account", "bsb",
+                   "sort code", "routing number", "routing no", "member number", "member no", "membership number",
+                   "membership no", "customer number", "customer no", "client number", "policy number",
+                   "licence number", "license number", "driver's licence", "drivers licence", "driver's license",
+                   "drivers license", "passport number", "passport no", "tax file number", "tfn", "medicare number",
+                   "medicare card number", "national insurance number", "ni number", "social security number",
+                   "card number")
+#: street-type words an address ends in (``12 Example Street``)
+_STREET_TYPES = ("street", "st", "road", "rd", "avenue", "ave", "lane", "ln", "drive", "dr", "court", "ct", "crescent",
+                 "cres", "place", "pl", "boulevard", "blvd", "way", "terrace", "tce", "parade", "pde", "close", "cl",
+                 "highway", "hwy", "circuit", "cct", "grove", "square", "sq", "esplanade", "esp", "mews", "promenade",
+                 "quay", "alley")
+#: the labels a phone number follows ("my number is 9123 4567", "call me on ...", "ring the shop at ...")
+_PHONE_NOUNS = ("phone", "mobile", "cell", "landline", "fax", "whatsapp", "telephone", "tel", "number", "contact")
+_PHONE_VERBS = ("call", "ring", "text", "phone", "reach", "contact", "sms", "message")
+
+
+def _alt(words: tuple[str, ...]) -> str:
+    return "|".join(re.escape(w).replace(r"\ ", r"\s+") for w in sorted(words, key=len, reverse=True))
+
+
+_CONNECT = r"(\s{0,8}(?:(?:is|was|=|:|'s|’s)\s{0,8})?)"   # bounded: an optional word between two \s* is quadratic on a long space run
+#: the connector plus any number of filler words before the value ("the door code is actually really just 5791"): the list is CLOSED and
+#: each repeat consumes one whole word, so the run stays linear (pinned by the long-filler timing test)
+_CONNECT_FILL = _CONNECT[:-1] + r"(?:(?:actually|now|just|still|currently|definitely|really|only)\s{1,8})*)"
+#: one secret token holding a digit, stopping before trailing punctuation (``plum-ladder-9``, ``5791``), then up to three
+#: more digit groups (``12 34``). The two token runs are BOUNDED (64 characters each side of the digit): an unbounded lazy run was
+#: retried from every label inside a long digit-free token ("door-code-door-code-...": quadratic; review, PR #2660). A longer
+#: token is not lost: the label net takes whatever follows a label that this pattern did not
+_TOKEN = r"\S{0,64}?\d\S{0,64}?(?=[.,;!?]{0,8}(?:\s|$))(?:(?:\s?[-–]\s?|\s)\d{2,12}){0,3}"
+_CODE_RE = re.compile(
+    rf"(?i)\b((?:{_alt(_CODE_LABELS)})(?:'s|’s)?[\s-]?(?:{_alt(_CODE_WORDS)})(?:\s+number)?"
+    rf"|(?:code|pin|passcode|password|combination|combo)\s+(?:to|for)\s+(?:the\s+|my\s+|our\s+)?(?:{_alt(_CODE_LABELS)}))\b"
+    rf"{_CONNECT_FILL}({_TOKEN})"
+)
+#: THE CLASS RULE (review, PR #2660): once a secret LABEL is seen, the value needs NO shape - letters only ("the wifi key is
+#: zebrafiddle"), digit pairs, spelled-out numbers, symbols: with a connector the first word and the rest of the clause go
+#: (``_judge_match``, nothing excused); without one, the word after the label goes unless it is on the closed about-the-secret
+#: list (``_PASSWORD_NOT_VALUES``: "the alarm code changed"). The digit shapes (``_CODE_RE``, ``_BARE_PIN_RE``) stay as the extra net
+_CODE_LABEL_FORMS = (
+    rf"(?:{_alt(_CODE_LABELS)})(?:'s|’s)?[\s-]?(?:{_alt(_CODE_WORDS)})(?:\s+number)?"
+    rf"|(?:code|pin|passcode|password|combination|combo)\s+(?:to|for)\s+(?:the\s+|my\s+|our\s+)?(?:{_alt(_CODE_LABELS)})")
+_CODE_LABELLED_RE = re.compile(
+    rf"(?i)\b({_CODE_LABEL_FORMS}|pin(?:\s+(?:number|code))?|passcode)\b"
+    r"(\s{0,8}(?:(?:" + _CONNECT_WORDS + r")(?:\s{0,8}[:=])?|[:=]|'s|’s)\s{0,8})"
+    r"(?!\[REDACTED\])(\S+?)(?=[.,;!?]{0,8}(?:\s|$))" + _SUFFIX
+)
+#: a QUOTED value after any secret label (labelled, bare, "for / to <thing>", a code label), whatever the words: it runs to its
+#: closing quote, or - never closed - to the end of the clause, with NO token cap (a quoted nine-word passphrase loses all nine).
+#: The prefix is bounded everywhere; the close is an index scan from the opening quote (``_scrub_quoted``): linear
+_QUOTED_PREFIX_RE = re.compile(
+    r"(?i)\b(?:(?:password|passphrase)\s{1,8}(?:for|to)\s{1,8}(?:(?:the|my|our)\s{1,8})?[\w'’-]{1,30}"
+    rf"|(?:{_alt(_CODE_LABELS)})(?:'s|’s)?[\s-]?(?:{_alt(_CODE_WORDS)})(?:\s+number)?"
+    r"|password|passcode|passphrase|pin|api[\s_-]?key|token|secret|auth[\s_-]?token)\b"
+    r"\s{0,8}(?:(?:" + _CONNECT_WORDS + r"|'s|’s)(?:\s{0,8}[:=])?\s{0,8}|[:=-]\s{0,8})?"
+    rf"(?:(?:{_alt(tuple(_VALUE_MODIFIERS))})\s{{1,8}}){{0,4}}"
+    r"(?=[\"“”]|['‘’](?![sS]\b))"     # an opening quote - never the apostrophe of "password's" (a double quote is never one)
+)
+_CLAUSE_END_RE = re.compile(r"[.;!?\n](?=\s|$)")
+
+
+def _closers(text: str) -> dict:
+    """Every position where a quote character CLOSES a value (not followed by a letter, digit or "_"), per character, ascending:
+    built in ONE pass, so each "where does this quote close?" is a bisect, never a scan of the rest of the text."""
+    out: dict = {}
+    n = len(text)
+    for k, ch in enumerate(text):
+        if ch in _QUOTE_CHARS and (k + 1 == n or not (text[k + 1].isalnum() or text[k + 1] == "_")):
+            out.setdefault(ch, []).append(k)
+    return out
+
+
+def _close_at(closers: dict, close: str, after: int) -> int:
+    """The first closing position of ``close`` at or after ``after``, or -1."""
+    ks = closers.get(close) or ()
+    i = bisect.bisect_left(ks, after)
+    return ks[i] if i < len(ks) else -1
+
+
+def _scrub_quoted(text: str) -> str:
+    """Every quoted value after a secret label, to its closing quote (one followed by a space, punctuation or the end - so an
+    apostrophe inside, "my dog's", does not close it) or, never closed, to the end of the clause. One left-to-right pass."""
+    out, pos, closers = [], 0, None
+    while True:
+        m = _QUOTED_PREFIX_RE.search(text, pos)
+        if m is None:
+            break
+        start = m.end()
+        close = _CLOSE_QUOTE.get(text[start], text[start])
+        if closers is None:
+            closers = _closers(text)
+        end = _close_at(closers, close, start + 1) + 1 or -1
+        if end < 0:                                         # never closed: to the end of the clause
+            c = _CLAUSE_END_RE.search(text, start + 1)
+            end = c.start() if c else len(text)
+        out.append(text[pos:start] + _REDACT)
+        pos = end
+    out.append(text[pos:])
+    return "".join(out)
+
+
+#: a PIN said without "is" (``my pin 4821``, ``my pin 12 34``, ``pin 1 2 3 4``): three digits, or digit groups; "pin 3 photos" stays
+_BARE_PIN_RE = re.compile(r"(?i)\b(pin(?:\s+(?:number|code))?|passcode)\b(\s{0,8}(?:(?:is|was|=|:|-)\s{0,8})?)(\d{3,}(?:(?:\s?[-–]\s?|\s)\d{2,12}){0,2}|\d{1,2}(?:(?:\s?[-–]\s?|\s)\d{1,4}){1,7})\b")
+#: a password / passphrase said without "is" is redacted BY DEFAULT, letters-only included (``my password zebrafiddle``): the word
+#: after the label is kept only when it is on this CLOSED list - a word that says the sentence is ABOUT the password, not its
+#: value. Nouns and states first, then function words (a connector, pronoun or adverb is never the value itself).
+_PASSWORD_NOT_VALUES = (
+    # what the password is part of / what happened to it
+    "manager", "managers", "reset", "resets", "field", "policy", "policies", "protected", "protection", "prompt", "hint",
+    "box", "change", "changes", "changed", "rules", "rule", "requirements", "strength", "expiry", "expired", "recovery",
+    "generator", "vault", "app", "screen", "page", "form", "login", "entry", "length", "update", "updated", "settings",
+    "wrong", "incorrect", "forgotten", "lost", "leaked", "work", "works", "worked", "working",
+    # SLOT-ENDING function words: what follows them is not the value (a verb / auxiliary - "is" / "was" are the labelled form -,
+    # a preposition starting a phrase about the password - "for the wifi is ..." is the labelled for / to form -, a conjunction,
+    # a pronoun / determiner). The MODIFIERS (now, too, already, please ...) are NOT here: they are skipped and the next word judged
+    "is", "was", "are", "were", "be", "been", "has", "had", "have", "will", "would", "can", "could", "should", "must", "may",
+    "doesn't", "didn't", "isn't", "wasn't", "won't", "can't", "and", "or", "but", "so", "if", "when", "because",
+    "for", "of", "on", "in", "at", "with", "from", "by", "about", "into", "it", "i",
+    "you", "we", "they", "he", "she", "here", "there",
+    # (no article / possessive / demonstrative: they INTRODUCE a value - "my password the word <value>" - and are redacted)
+)
+#: label, separator, value: one whitespace-free token (digit groups may follow) that must not be on the closed list. "<label> is /
+#: was" belongs to ``_LABELLED_SECRET_RE`` (its tighter list), never to this pattern. Every repeat is bounded or confined to one
+#: token, and the match is anchored on the label (linear: the adversarial timing test)
+_PASSWORD_VALUE = r"[^\s,;!?.]\S*?(?=[.,;!?]{0,8}(?:\s|$))(?:(?:\s?[-–]\s?|\s)\d{2,12}){0,3}"
+#: words SKIPPED after a bare label (at most four), the word after them judged: "my password now <value>" / "password please
+#: <value>" redact the value; "change your password now" (a modifier, then nothing) is kept
+#: (not changed / reset / set / updated / to: after a bare label they are a compound - "password reset link", "password change")
+_BARE_MODIFIERS = tuple(sorted((_VALUE_MODIFIERS - {"changed", "reset", "set", "updated", "to"}) | {"then", "yet", "today", "please"}))
+#: an introducer after a bare label takes the rest of the clause with it ("my password the word <value>"), stopping before a label,
+#: at a sentence end, or where a new clause starts (a conjunction then a pronoun: "... and I am allergic"); at most 40 words
+_NEW_CLAUSE = (r"(?!(?:" + "|".join(sorted(_CLAUSE_CONJ)) + r")\s{1,8}(?:" + "|".join(sorted(_CLAUSE_SUBJECT - {"i'm", "we're", "it's"}))
+               + r")\b)")
+_BARE_INTRO = (r"(?:" + "|".join(sorted(_LABELLED_INTRODUCERS, key=len, reverse=True)) + r")\b(?:\s{1,8}" + _NEW_CLAUSE + _NEXT_LABEL
+               + r"[^\s,;.!?]+){0,40}")
+#: WITHOUT a connector ("my password zebrafiddle"): the word after the label (and any modifiers) is redacted unless it is on the
+#: closed list - it says the sentence is ABOUT the password ("password reset link", "my password works")
+_BARE_PASSWORD_RE = re.compile(
+    r"(?i)\b(password|passphrase)\b(\s{1,8}"
+    rf"(?:(?:{_alt(_BARE_MODIFIERS)})\s{{1,8}}){{0,4}})"
+    rf"({_BARE_INTRO}|(?!(?:{_alt(tuple(_PASSWORD_NOT_VALUES) + _BARE_MODIFIERS)})(?![\w'’-]))(?![-'’=:]){_PASSWORD_VALUE})" + _SUFFIX
+)
+#: a code LABEL said without a connector ("the wifi key zebrafiddle"): the same closed-list rule as a bare password
+_CODE_BARE_RE = re.compile(
+    rf"(?i)\b({_CODE_LABEL_FORMS})\b(\s{{1,8}})"
+    rf"((?!(?:{_alt(tuple(_PASSWORD_NOT_VALUES) + _BARE_MODIFIERS)})(?![\w'’-]))(?![-'’=:\[]){_PASSWORD_VALUE})" + _SUFFIX
+)
+#: WITH a connector ("password: x", "password - x", "my password's x" - the same as "is"): FAIL CLOSED, no word excused; modifiers
+#: are skipped and the word after them redacted
+_BARE_PASSWORD_CONN_RE = re.compile(
+    r"(?i)\b(password|passphrase)((?:\s{0,8}[=:]|'s|’s|\s{1,8}-)\s{0,8}"     # a dash only spaced: "password-protected" is a word
+    rf"(?:(?:{_alt(_BARE_MODIFIERS)})\s{{1,8}}){{0,4}})"
+    rf"({_BARE_INTRO}|{_PASSWORD_VALUE})" + _SUFFIX
+)
+
+
+#: "the password for the wifi is <value>" / "... to my laptop was <value>": the labelled form, an explicit connector, no word excused
+#: (an introducer takes the rest of the clause, as in ``_judge_match``)
+#: "the password I use is <value>" / "... that you gave me was <value>": a relative clause (a pronoun and up to three words)
+#: between the label and "is" / "was" - the pronoun ends the BARE slot, so the value is judged here
+_REL_PASSWORD_RE = re.compile(
+    r"(?i)\b((?:password|passphrase|passcode|pin)\s{1,8}(?:(?:that|which)\s{1,8})?(?:i|you|we|they|he|she|it)"
+    r"(?:\s{1,8}[\w'’]{1,30}){1,8}?)(\s{1,8}(?:" + _CONNECT_WORDS + r")\s{1,8})(" + _PASSWORD_VALUE + ")" + _SUFFIX
+)
+
+
+_FOR_PASSWORD_RE = re.compile(
+    r"(?i)\b((?:password|passphrase)\s{1,8}(?:for|to)\s{1,8}(?:(?:the|my|our)\s{1,8})?[\w'’-]{1,30})"
+    rf"(\s{{0,8}}(?:is|was|=|:)\s{{0,8}})({_PASSWORD_VALUE})" + _SUFFIX
+)
+_ACCOUNT_RE = re.compile(
+    rf"(?i)\b((?:{_alt(_ACCOUNT_LABELS)})(?:'s|’s|\.)?)(\s{{0,8}}(?:(?:is|was|=|:|#|of|-|–)\s{{0,8}})?(?:(?:actually|now|just|still|currently|definitely|really|only)\s{{1,8}})*)"
+    # the WHOLE token after the label: letters and digits in any order, dash-joined, then any further space-separated group that
+    # holds a digit ("AB12CD3456", "AB-12-CD-34", "1234 5678 9"); never a part of a token
+    r"((?=[A-Za-z0-9-]{0,40}\d)[A-Za-z0-9]{1,40}(?:-[A-Za-z0-9]{1,40}){0,8}(?:(?:\s?[-–]\s?|\s)[A-Za-z0-9-]{0,20}\d[A-Za-z0-9-]{0,20}){0,8})(?![A-Za-z0-9])"
+)
+_EMAIL_RE = re.compile(r"(?<![\w.%+-])[\w.%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}\b")
+_SPOKEN_EMAIL_RE = re.compile(
+    r"(?i)\b(e-?mail(?:\s+address)?(?:\s{1,8}(?:is|was))?\s{0,8}:?\s{1,8})"
+    r"([\w.+-]{1,64}\s+at\s+[\w-]{1,63}(?:\s{1,8}dot\s{1,8}[\w-]{1,63}){0,3}\s+dot\s+[a-z]{2,6})\b"
+)
+#: the separator BETWEEN two digit groups of one phone number: spaces, a dash with optional spaces, or a dot with NO space
+#: after it, and always a digit (or "(") next. A sentence end (". ", "; ", "! ", "? ") or a line break is never inside a
+#: number, so a phone cannot run on into the next number and push it over the digit cap (review, PR #2574)
+_PHONE_SEP = r"(?:[ \t]{0,2}-[ \t]{0,2}|\.|[ \t]{1,3})"   # a tab joins groups as a space does; a line break never
+_PHONE_LABEL_RE = re.compile(
+    rf"(?i)\b((?:{_alt(_PHONE_NOUNS)})(?:\s+(?:number|no))?|(?:{_alt(_PHONE_VERBS)})(?:\s{{1,8}}[\w'’]{{1,40}}){{0,2}}?\s+(?:on|at))\b"
+    rf"{_CONNECT}(\+?\(?\d(?:[\d()]|{_PHONE_SEP}(?=[\d(])){{5,40}}\d)"   # 40: room for two numbers (caps below)
+)
+#: unlabelled phone shapes: a leading +, a leading trunk 0 (AU / UK), or the 3-3-4 North American form with - or .
+_PHONE_INTL_RE = re.compile(rf"(?<![\w+])\+\d{{1,3}}[ \t.-]?(?:\(\d{{1,4}}\)[ \t.-]?)?\d(?:\d|{_PHONE_SEP}(?=\d)){{5,40}}\d(?!\w)")
+#: up to 7 groups: two trunk numbers said back to back with a space are taken whole (cap 22 digits below), never split
+_PHONE_TRUNK_RE = re.compile(r"(?<![\w.,+/-])(?:\(0\d{1,3}\)|0\d{1,4})(?:[ \t.-]?\d{2,5}){1,7}(?!\w|[.,/-]\d)")
+_PHONE_NANP_RE = re.compile(r"(?<![\w.-])(?:\(\d{3}\)[ \t.-]?|\d{3}[.-])\d{3}[.-]\d{4}(?!\w|[.-]\d)")
+#: the earlier WIDE shapes, whose value may cross ". ": run on the same text as the split shapes and UNIONED with them
+#: (``_scrub_phones``), so the split never frees what the wide shape caught ("call me on 0400555101. 12")
+_PHONE_LABEL_WIDE_RE = re.compile(
+    rf"(?i)\b((?:{_alt(_PHONE_NOUNS)})(?:\s+(?:number|no))?|(?:{_alt(_PHONE_VERBS)})(?:\s{{1,8}}[\w'’]{{1,40}}){{0,2}}?\s+(?:on|at))\b"
+    rf"{_CONNECT}(\+?\(?\d[\d \t().-]{{5,40}}\d)"
+)
+_PHONE_INTL_WIDE_RE = re.compile(r"(?<![\w+])\+\d{1,3}[ \t.-]?(?:\(\d{1,4}\)[ \t.-]?)?\d[\d \t.-]{5,40}\d(?!\w)")
+#: the NEXT contact number said straight after a redacted one ("call me on 0400 555 101. 9555 0123", "..., or 9555 0123",
+#: a newline, a third number): the split passes above end the first number at the sentence end, and the label the wide fallback
+#: needs is gone by then, so a following number would survive. A separator (punctuation, "or" / "and", a line break), then a
+#: phone-shaped run; ``_chain_sub`` takes each one of 8-30 digits and stops at the first that is not. Linear: the repeat can
+#: always end, and each link is a fixed-width separator plus one token-bounded number (pinned by the chain timing test)
+_CHAIN_SEP = r"(?:\s{0,8}[.,;:/&]{0,2}\s{0,8}(?:(?:or|and|also|alt|else|then)\s{1,8})?)"
+_CHAIN_NUMBER = rf"\+?\(?\d(?:[\d()]|{_PHONE_SEP}(?=[\d(])){{5,40}}\d(?![\w@])"
+_CONTACT_CHAIN_RE = re.compile(rf"\[REDACTED\]((?:(?i:{_CHAIN_SEP}){_CHAIN_NUMBER})+)")
+_CHAIN_LINK_RE = re.compile(rf"((?i:{_CHAIN_SEP}))({_CHAIN_NUMBER})")
+
+
+def _chain_sub(m: "re.Match[str]") -> str:
+    out, pos, chain = [_REDACT], 0, m.group(1)
+    for link in _CHAIN_LINK_RE.finditer(chain):
+        if link.start() != pos or not 8 <= _digits(link.group(2)) <= 30:
+            break
+        out.append(link.group(1) + _REDACT)
+        pos = link.end()
+    return "".join(out) + chain[pos:]
+_UNIT = r"(?:(?i:unit|apt|apartment|flat|suite|lot)\s{0,8}\d{1,5}[A-Za-z]?\s{0,8}[,/]?\s{0,8})?\d{1,5}[A-Za-z]?(?:\s{0,8}[/-]\s{0,8}\d{1,5}[A-Za-z]?)?"
+#: a postcode, and any digit groups straight after it. A postcode ends an address, so digits that continue it are the head
+#: of the NEXT number ("... Street, 07700 900123"): they are taken too, never split, so no part of that number survives
+#: (both are redacted: we cannot tell "WA 6000 0400 555 101" from one long number). Bounded: four more groups, single
+#: separators, so it never crosses ". " (review, PR #2574)
+_POSTCODE = r"\d{4,5}\b(?:[ \t.-]?\d{1,10}\b){0,4}"
+#: ``[unit] number Capitalised Name street-type [, Suburb] [STATE] [postcode]``; a lower-case street needs a label below
+_ADDRESS_RE = re.compile(
+    rf"(?<![\w/.-]){_UNIT},?\s{{1,8}}(?:[A-Z][A-Za-z'’-]{{0,40}}\s{{1,8}}){{1,3}}(?i:{_alt(_STREET_TYPES)})\b\.?"
+    rf"(?:(?:,\s{{0,8}}|\s{{1,8}})(?:[A-Z][\w'’-]{{0,40}}\s{{1,8}}){{0,3}}(?:[A-Z]{{2,3}}\s{{1,8}})?{_POSTCODE}"
+    r"|,\s{0,8}[A-Z][\w'’-]{0,40}(?:\s{1,8}[A-Z][\w'’-]{0,40}){0,2})?"
+)
+#: every repeat below is bounded (a fixed-width prefix of at most four words): an unbounded "my my my ... address" prefix
+#: was re-scanned from every word, quadratic on a long input (review thread, PR #2574)
+_ADDRESS_LABEL_RE = re.compile(
+    r"(?i)\b((?:(?:my|our|his|her|their|the|home|postal|street|new|old|billing|delivery|shipping)\s{1,8}){0,4}(?<!ip\s)(?<!mac\s)"
+    r"address(?:\s{1,8}(?:is|was)|\s{0,8}:)\s{0,8})"
+    r"(\d[^.;!?\n]{0,80}?(?=\s{0,8}(?:[.;!?\n]|$)|\s{1,8}(?:and|but|so|because|since|then)\b)|\d[^.;!?\n]*)"
+)   # ^ no end within 80 characters: take the rest of the sentence. A fixed 80-character cut split the NEXT item ("... ring the
+    #   shop on (" | "08) 5550 1202") and freed its tail (pairwise review, 2026-11-16); one greedy class, so still linear
+_LIVE_AT_RE = re.compile(
+    rf"(?i)\b((?:i|we|they|he|she|who)?\s{{0,8}}(?:live|lives|living|stay|stays|staying)\s{{1,8}}at\s{{1,8}})"
+    rf"({_UNIT},?\s{{1,8}}(?:[\w'’-]{{1,40}}\s{{1,8}}){{1,3}}?(?:{_alt(_STREET_TYPES)})\b\.?"
+    rf"(?:(?:,?\s{{1,8}}[A-Za-z][\w'’-]{{0,40}}){{0,3}}?,?\s{{1,8}}{_POSTCODE}|"
+    r",\s{0,8}[A-Za-z][\w'’-]{0,40}(?:\s{1,8}[A-Za-z][\w'’-]{0,40}){0,2}?)?)"
+)
+_PO_BOX_RE = re.compile(r"(?i)\bP\.?\s?O\.?\s+Box\s+\d{1,6}\b")
+_REDACT = "[REDACTED]"
+
+
+def _digits(s: str) -> int:
+    return sum(c.isdigit() for c in s)
+
+
+def _keep_label_if(lo: int, hi: int):
+    def sub(m: "re.Match[str]") -> str:
+        return m.group(1) + m.group(2) + _REDACT if lo <= _digits(m.group(3)) <= hi else m.group(0)
+    return sub
+
+
+def _whole_if(lo: int, hi: int):
+    def sub(m: "re.Match[str]") -> str:
+        return _REDACT if lo <= _digits(m.group(0)) <= hi else m.group(0)
+    return sub
+
+
+# ── THE NET (review of #2660, after an adversarial pass): ONE rule over every secret label, run LAST, for what
+# the grammar above did not take (a value it already redacted keeps the clause end the grammar chose). The grammar above decides
+# what a value looks like; the net does not. After a label (singular or plural, "pass-word", split by a line break) and ANY
+# connector (a word connector, ":" / "=" / "'s" / a spaced dash, any amount of space) everything up to the END OF THE SENTENCE
+# is the value - letters, digit groups, words, symbols, a new clause, a comma tail; a quoted value runs to its closing quote
+# even across sentence ends. With NO connector the same holds unless the next word is on the closed about-the-secret list
+# (``_PASSWORD_NOT_VALUES``: "password reset", "the alarm code changed"). Bounded gaps, one alternation per step: linear.
+_NET_LABELS = (r"pass[-\s]{0,2}words?|pass[-\s]{0,2}codes?|pass[-\s]{0,2}phrases?|pins?|pin\s{1,8}(?:numbers?|codes?)|api[\s_-]?keys?"
+               r"|auth[\s_-]?tokens?|tokens?|secrets?|combinations?|combos?")
+_NET_CODE_FORMS = (
+    rf"(?:{_alt(_CODE_LABELS)})(?:'s|’s)?[\s-]?(?:{_alt(_CODE_WORDS)})s?(?:\s+numbers?)?"
+    rf"|(?:codes?|pins?|passcodes?|passwords?|combinations?|combos?)\s+(?:to|for)\s+(?:the\s+|my\s+|our\s+)?(?:{_alt(_CODE_LABELS)})")
+_NET_CONN_RE = re.compile(
+    rf"(?i)\b(?:{_NET_CODE_FORMS}|{_NET_LABELS})(?![\w-])"
+    # "<label> changed / updated / reset / set to <value>": "to" introduces the value (unlike a bare "password reset")
+    r"\s{0,40}(?:(?:" + _CONNECT_WORDS + r")(?:\s{0,40}[:=])?|[:=]|'s(?!\w)|’s(?!\w)|(?<=\s)-(?=\s)"
+    r"|(?:(?:now|just|been|got|get|gets)\s{1,8}){0,2}(?:changed|updated|reset|set|switched|moved)\s{1,8}(?:back\s{1,8})?to(?![\w'’]))\s{0,40}(?=\S)")
+_NET_BARE_RE = re.compile(
+    rf"(?i)\b(?:{_NET_CODE_FORMS}|pass[-\s]{{0,2}}words?|pass[-\s]{{0,2}}codes?|pass[-\s]{{0,2}}phrases?|api[\s_-]?keys?)(?![\w'’-])"
+    rf"\s{{1,40}}(?!(?:{_alt(tuple(_PASSWORD_NOT_VALUES) + _BARE_MODIFIERS)}|{_CONNECT_ALTS})(?![\w'’-]))(?=[^\s\[=:])")
+_SENTENCE_END_RE = re.compile(r"[.;!?](?=\s|$)|\n")
+_NET_OPEN = "\"'‘’“”"
+
+
+def _net_end(text: str, start: int, closers: dict) -> int:
+    """Where the value starting at ``start`` ends: its closing quote (one not followed by a letter or digit), else the sentence end."""
+    if text[start] in _NET_OPEN:
+        k = _close_at(closers, _CLOSE_QUOTE.get(text[start], text[start]), start + 1)
+        if k >= 0:
+            return k + 1
+    m = _SENTENCE_END_RE.search(text, start)
+    return m.start() if m else len(text)
+
+
+#: a secret's NEXT digit groups on the following line(s) ("my pin is 12\n34", "the door code is 57\n91"): the grammar's slot stops at
+#: a line break, so after a redacted secret a line that is only digit groups goes too (each line consumed once: linear)
+_SECRET_NEXT_LINE_RE = re.compile(r"(\[REDACTED\])(?:(?:[ ]?\n)+[ ]?\d[\d \-–]*(?=\n|$))+")
+
+
+def _scrub_label_net(text: str) -> str:
+    return _SECRET_NEXT_LINE_RE.sub(r"\1", _label_net(text)) if "\n" in text else _label_net(text)
+
+
+def _label_net(text: str) -> str:
+    """ONE left-to-right pass: both patterns are scanned once over the whole text (``finditer``), their matches merged by position,
+    and the output built from slices - never a rescan after a replacement (linear: the 1,600-repetition timing test)."""
+    hits = sorted([(m.start(), 0, m.end()) for m in _NET_CONN_RE.finditer(text)]
+                  + [(m.start(), 1, m.end()) for m in _NET_BARE_RE.finditer(text)])   # the earliest label; a connector form first
+    out, pos, closers = [], 0, None
+    for start, _bare, stop in hits:
+        if start < pos:
+            continue                                        # inside a value already taken
+        after = stop + len(_REDACT)                         # ... unless more is glued to the marker ("[REDACTED]x": not the grammar's)
+        if text.startswith(_REDACT, stop) and (after == len(text) or not (text[after].isalnum() or text[after] == "_")):
+            # already taken by the grammar: its own end (clause, closing quote) stands
+            out.append(text[pos:stop + len(_REDACT)])
+            pos = stop + len(_REDACT)
+            continue
+        out.append(text[pos:stop] + _REDACT)
+        if closers is None:
+            closers = _closers(text)
+        pos = max(_net_end(text, stop, closers), stop + 1)
+    out.append(text[pos:])
+    return "".join(out)
+
+
+def _scrub_secrets(text: str) -> str:
+    """Labelled codes, PINs / passwords said without "is", labelled account numbers. Never rejects."""
+    if not any(c.isdigit() for c in text):
+        return text
+    text = _CODE_RE.sub(r"\1\2" + _REDACT, text)
+    text = _BARE_PIN_RE.sub(r"\1\2" + _REDACT, text)
+    text = _drive(_BARE_PASSWORD_RE, text, _never)
+    return _ACCOUNT_RE.sub(_keep_label_if(4, 30), text)
+
+
+def _scrub_contact(text: str) -> str:
+    """Email addresses, street addresses, phone numbers. Never rejects."""
+    if "@" in text:
+        text = _EMAIL_RE.sub(_REDACT, text)
+    if " dot " in text.lower():
+        text = _SPOKEN_EMAIL_RE.sub(r"\1" + _REDACT, text)
+    if not any(c.isdigit() for c in text):
+        return text
+    text = _ADDRESS_LABEL_RE.sub(r"\1" + _REDACT, text)
+    text = _LIVE_AT_RE.sub(r"\1" + _REDACT, text)
+    text = _ADDRESS_RE.sub(_REDACT, text)
+    text = _PO_BOX_RE.sub(_REDACT, text)
+    text = _scrub_phones(text)
+    return _CONTACT_CHAIN_RE.sub(_chain_sub, text) if _REDACT in text else text
+
+
+#: (pattern, group whose span is the number, min digits, max digits). The upper caps allow TWO numbers said back to back with
+#: only a space ("0400 555 101 0400 555 202"): a run that long is two phones run together, never a reason to keep both (a card
+#: number is rejected earlier, by the Luhn check)
+_PHONE_SPLIT = ((_PHONE_LABEL_RE, 3, 8, 30), (_PHONE_INTL_RE, 0, 8, 30), (_PHONE_TRUNK_RE, 0, 9, 22), (_PHONE_NANP_RE, 0, 0, 99))
+_PHONE_WIDE = ((_PHONE_LABEL_WIDE_RE, 3, 8, 30), (_PHONE_INTL_WIDE_RE, 0, 8, 30))
+_EDGE_RE = re.compile(r"^([^\w(+]*)(.*?)([^\w)]*)$", re.S)
+
+
+def _spans(text: str, passes) -> list:
+    return [m.span(g) for rx, g, lo, hi in passes for m in rx.finditer(text) if lo <= _digits(m.group(g)) <= hi]
+
+
+def _merge(spans: list) -> list:
+    out: list = []
+    for a, b in sorted(spans):
+        if out and a <= out[-1][1]:
+            out[-1][1] = max(out[-1][1], b)
+        else:
+            out.append([a, b])
+    return out
+
+
+def _scrub_phones(text: str) -> str:
+    """Phone numbers: every pattern runs on the SAME text and the redacted spans are their UNION. The split shapes end a number
+    at a sentence end, so two numbers stay two ``[REDACTED]``; the wide shapes may cross ". " - whatever they cover that the split
+    shapes did not (``0400555101. 12``) is redacted too, its leading / trailing punctuation kept. No pass runs on text an earlier
+    pass already replaced, so a label one pass consumed can never hide the next number from another."""
+    split, wide = _merge(_spans(text, _PHONE_SPLIT)), _spans(text, _PHONE_WIDE)
+    if not split and not wide:
+        return text
+    out, pos, k = [], 0, 0           # ``k``: a forward cursor through the sorted split spans (linear, never rescanned)
+    for a, b in _merge([tuple(s) for s in split] + wide):
+        out.append(text[pos:a])
+        cur = a
+        while k < len(split) and split[k][0] < b:
+            sa, sb = split[k]
+            out.append(_redact_core(text[cur:sa]) + _REDACT)
+            cur = sb
+            k += 1
+        out.append(_redact_core(text[cur:b]))
+        pos = b
+    return "".join(out) + text[pos:]
+
+
+def _redact_core(piece: str) -> str:
+    """A stretch only a wide shape covered: redacted when it holds a digit, its leading / trailing punctuation and spaces kept."""
+    if not any(c.isdigit() for c in piece):
+        return piece
+    lead, _core, trail = _EDGE_RE.match(piece).groups()
+    return lead + _REDACT + trail
 
 
 def _luhn_valid(digits: str) -> bool:
@@ -1374,8 +2012,67 @@ def _luhn_valid(digits: str) -> bool:
     return total % 10 == 0
 
 
-def scrub_pii(text: str) -> tuple[str, Optional[str]]:
-    """Return (possibly-redacted-text, reject_reason_or_None)."""
+#: any run of horizontal whitespace (a tab, several spaces, a no-break space) is ONE separator: the text is judged with every such
+#: run folded to a single space, so no pattern needs a count of how many spaces may sit between a label, its connector, its value
+#: or two digit groups (review, PR #2660: every counted limit was a way through). Line breaks are kept. One linear substitution.
+_WS_RUN_RE = re.compile(r"[ \t\f\v\u00a0\u2000-\u200a\u202f\u3000]{2,}|[\t\f\v\u00a0\u2000-\u200a\u202f\u3000]")
+
+
+def scrub_pii(text: str, *, contact: bool = True) -> tuple[str, Optional[str]]:
+    """``_scrub_pii`` over the text with whitespace runs folded (``_WS_RUN_RE``). Nothing to redact: the text comes back exactly as
+    given; a redacted text keeps the folded spacing."""
+    if not text:
+        return text, None
+    folded = _WS_RUN_RE.sub(" ", text.replace("\r\n", "\n").replace("\r", "\n") if "\r" in text else text)
+    out, reject = _scrub_pii(folded, contact=contact)
+    if reject or out == folded:
+        return text, reject
+    return out, None
+
+
+#: above this many characters an async caller scrubs in a worker thread (``scrub_pii_async``): the scrub is linear but a very
+#: large text (an uncapped API body) would otherwise hold the event loop; short chat / voice text stays inline, with no hop
+SCRUB_INLINE_MAX = 2000
+
+
+def bounded(text: Optional[str], kept: int, margin: int = 64) -> str:
+    """At most ``kept + margin`` characters of ``text``: the hard bound on what a SYNC caller hands the scrubber (review, PR #2660:
+    a sync scrub of a huge text held the event loop). A caller whose output is STORED never keeps a scrubbed prefix - the whole
+    text decides a reject (a card, a key) - so it refuses an over-length text first and calls this with ``margin=0``."""
+    return (text or "")[:max(0, kept) + max(0, margin)]
+
+
+async def scrub_pii_async(text: str, *, contact: bool = True) -> tuple[str, Optional[str]]:
+    """``scrub_pii`` for an async caller on a live path: inline up to ``SCRUB_INLINE_MAX`` characters, else off the loop."""
+    kw = {} if contact else {"contact": False}        # the default is passed as before: a one-argument stand-in still works
+    if len(text or "") <= SCRUB_INLINE_MAX:
+        return scrub_pii(text, **kw)
+    return await asyncio.to_thread(scrub_pii, text, **kw)
+
+
+async def scrub_pii_matchable_async(text: str) -> tuple[str, Optional[str]]:
+    """``scrub_pii_matchable`` for an async caller: inline up to ``SCRUB_INLINE_MAX`` characters, else off the loop."""
+    if len(text or "") <= SCRUB_INLINE_MAX:
+        return scrub_pii_matchable(text)
+    return await asyncio.to_thread(scrub_pii_matchable, text)
+
+
+def _scrub_pii(text: str, *, contact: bool = True) -> tuple[str, Optional[str]]:
+    """Return (possibly-redacted-text, reject_reason_or_None). Pure, compiled regexes only, never logs.
+
+    REJECT (the whole text is refused): a Luhn-valid card, an SSN, a labelled TOTP, an AWS key, a PEM key, a JWT, an
+    IBAN in a banking context. REDACT in place (value -> ``[REDACTED]``, the label kept): a labelled password / PIN /
+    key / token / secret; a labelled door / alarm / gate / garage / safe / lock / wifi code (``_CODE_LABELS``); a PIN or
+    password said without "is" (``my pin 4821``); a labelled account / identity number (``_ACCOUNT_LABELS``).
+
+    ``contact`` (default True) also redacts CONTACT details: email addresses (typed, or a labelled spoken "x at y dot
+    com"), street addresses (number + Capitalised name + ``_STREET_TYPES`` word, or after "my address is" / "I live
+    at"), PO boxes, and phone numbers (a leading +, a leading trunk 0, the 3-3-4 form with - or ., or 8-15 digits after
+    a phone label). Every derived verbatim path takes the default, EXCEPT the two copies a forget still finds by their
+    words (the stored source excerpt and the exact-words index: ``scrub_pii_matchable``). ``contact=False`` is for the memory
+    FACT text only (ingest, review edit, candidates, ask-to-remember): "the plumber's number is ..." and "my pickup is at 12
+    Main Street" are household facts the owner asked Zoe to keep, so the fact keeps them.
+    """
     if not text:
         return text, None
 
@@ -1402,12 +2099,37 @@ def scrub_pii(text: str) -> tuple[str, Optional[str]]:
     if _IBAN_RE.search(text) and _BANKING_CONTEXT_RE.search(text):
         return text, "iban"
 
-    redacted = re.sub(
-        r"(?i)\b(password|passcode|passphrase|pin|api[\s_-]?key|token|secret|auth[\s_-]?token)\b(\s*(?:is|=|:)\s*)\S+",
-        r"\1\2[REDACTED]",
-        text,
-    )
-    return redacted, None
+    # a bare password (letters-only too) is redacted here as well: ``_scrub_secrets`` skips a text with no digit at all
+    redacted = _drive(_FOR_PASSWORD_RE, _scrub_labelled(_scrub_quoted(text)), _never)
+    redacted = _drive(_REL_PASSWORD_RE, redacted, _always)              # "the password I use is <value>"
+    redacted = _drive(_BARE_PASSWORD_CONN_RE, redacted, _never)       # "password: x", "password's x": fail closed
+    redacted = _drive(_BARE_PASSWORD_RE, redacted, _never)            # a password said without "is", letters-only too
+    redacted = _drive(_CODE_LABELLED_RE, redacted, _never)            # "the wifi key is <anything>": no shape required
+    redacted = _drive(_CODE_BARE_RE, redacted, _never)                # "the wifi key <word>": the closed list only
+    redacted = _scrub_label_net(_scrub_secrets(redacted))            # LAST: whatever the grammar above left after a label
+    return (_scrub_contact(redacted) if contact else redacted), None
+
+
+#: the redaction stored WORDS took before the 2026-11-15 widening: a labelled password / PIN / key / token / secret after
+#: is / = / : (``scrub_pii_matchable`` only)
+_MATCHABLE_SECRET_RE = re.compile(
+    r"(?i)\b(password|passcode|passphrase|pin|api[\s_-]?key|token|secret|auth[\s_-]?token)\b(\s*(?:is|=|:)\s*)\S+"
+)
+
+
+def scrub_pii_matchable(text: str) -> tuple[str, Optional[str]]:
+    """``scrub_pii`` as it was before the widening, byte for byte: the same REJECTS, and only a labelled password / PIN / key /
+    token / secret redacted. For the two copies of the owner's words that a forget still finds BY THOSE WORDS - the stored
+    source excerpt (``turn_forget.row_is_from_turn`` compares it with the turn as said; ``ask_to_remember.siblings_of`` and
+    ``provenance_answers`` twins compare two excerpts) and the exact-words index (``exact_words.erase_text``). Redacting a phone
+    or an address there would make a forget miss the row, or take a look-alike from another turn whose excerpt redacts alike.
+    Retired (every caller back on ``scrub_pii``) once forgets match by saved-turn id (PR #2574). Pure, never logs."""
+    if not text:
+        return text, None
+    reject = scrub_pii(text, contact=False)[1]
+    if reject:
+        return text, reject
+    return _MATCHABLE_SECRET_RE.sub(r"\1\2[REDACTED]", text), None
 
 
 #: Cap for the verbatim evidence stored beside a fact (metadata
@@ -1423,12 +2145,15 @@ def scrub_source_excerpt(text: Optional[str], *, limit: int = _SOURCE_EXCERPT_MA
     Scrub runs on the whole input before the cut, so truncation can never slice a
     card number below the Luhn check and store its digits. A hard reject (card,
     SSN, key, PEM, JWT…) drops the EXCERPT only — the fact it sits beside was
-    scrubbed separately and is not affected.
+    scrubbed separately and is not affected. The scrub is ``scrub_pii_matchable``: a forget still finds a row by its
+    excerpt's words, so the excerpt is not widened before forgets match by saved-turn id (PR #2574).
     """
     raw = (text or "").strip() if isinstance(text, str) else ""
     if not raw:
         return None
-    scrubbed, reject = scrub_pii(raw)
+    if len(raw) > max(SCRUB_INLINE_MAX, limit):       # too long to judge inline: NO excerpt (fail closed) - never a scrubbed prefix,
+        return None                                   # which could keep the head of a card / key that the whole text would reject
+    scrubbed, reject = scrub_pii_matchable(bounded(raw, max(SCRUB_INLINE_MAX, limit), 0))
     if reject:
         return None
     return scrubbed[:limit].rstrip() or None
@@ -1562,10 +2287,11 @@ class MemoryService:
         # the last physical-erase report (counts only) of a hard delete / forget, for the operator endpoints
         self.last_erase_report: dict[str, Any] | None = None
 
+    @_memory_door.reporting
     async def ingest(
         self,
         text: str,
-        *,
+        *, acting: "memory_actor.Acting",
         user_id: str,
         source: str,
         session_id: Optional[str] = None,
@@ -1592,8 +2318,12 @@ class MemoryService:
         claim: Any = None,
         claim_siblings: Any = (),
         source_ref: Optional[Mapping[str, str]] = None,
+        created_ids: Optional[list[str]] = None,
     ) -> Optional[MemoryRef]:
         """Store a fact. Returns None when silently dropped.
+
+        ``created_ids`` is an optional receipt for compensation: append only a row this call CREATED, never a pre-existing
+        candidate or pending row it returned or updated. Callers must not infer creation from the returned MemoryRef.
 
         ``source_ref`` (``memory_authority.external_source_ref``) is REQUIRED for an ``external_source`` writer (a fact a
         connected account's provider gave) and refused for any other: a provider's fact with no pointer is never stored
@@ -1632,6 +2362,7 @@ class MemoryService:
         voice lane's "the speaker-id did not confirm the member" (a self-fact becomes
         ``user_unverified``; ``None`` = the lane reports no verdict).
         """
+        memory_actor.check(acting)
         self._require(user_id, "user_id is required")
         assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "ingest")
         if not text or not text.strip():
@@ -1641,6 +2372,12 @@ class MemoryService:
         # writer. Identity comes from the account; the shared guest bucket is readable by every guest session and is nobody's
         # memory. The words cannot be re-attributed to a member later without proof, so they are discarded, not held.
         # In-session context (the conversation history) is not this store and is untouched.
+        try:      # ZOE_OS_MEMORY=kernel and a member acting: may they remember this? (off / automatic: nothing)
+            await _memory_door.ask(acting, _memory_door.REMEMBER, owner=user_id,
+                                   household=_MEMORY_SCOPE_TO_VISIBILITY.get(str(_event_scope(scope, metadata))) == "family")
+        except _memory_door.MemoryRefused:
+            if not _is_unidentified(user_id):
+                raise          # (nobody identified: refused there too, and dropped below exactly as it always was)
         if _is_unidentified(user_id):
             self._bump(GUEST_DROP, source)
             logger.info("GUEST_MEMORY_DISCARD writer=%s op=ingest", source)
@@ -1734,7 +2471,7 @@ class MemoryService:
             metadata = {k: v for k, v in (metadata or {}).items() if k not in _auth.AFFECT_KEYS}
             logger.info("AFFECT_STRIPPED writer=%s", source)
 
-        scrubbed, reject = scrub_pii(text)
+        scrubbed, reject = await scrub_pii_async(text, contact=False)   # the FACT keeps a phone / address the owner asked to keep
         if reject:
             self._bump("pii_reject", source)
             if _METRICS_OK:
@@ -1830,7 +2567,7 @@ class MemoryService:
             # pending candidate (the user's words stay approved; nothing is lost).
             writer = origin or source
             # an emergency event is resolved on the fact as MINED (its words are what the member's turn supports)
-            auth_text = (scrub_pii(_mined)[0] or scrubbed) if _mined else scrubbed
+            auth_text = ((await scrub_pii_async(_mined, contact=False))[0] or scrubbed) if _mined else scrubbed
             resolved = _auth.resolve_write(
                 writer, auth_text,
                 anchor_text=anchor_text if anchor_text is not None else source_excerpt,
@@ -1945,6 +2682,8 @@ class MemoryService:
                                user_id, source, exc)
                 raise MemoryServiceError(f"write failed: {exc}") from exc
 
+            if created_ids is not None and existing is None:
+                created_ids.append(mem_id)
             self._remember_seen_key(user_id, idem_key)
             if source in MEMORY_OPT_OUT_SOURCES and write_status == "approved":
                 self._note_recent_auto(user_id, mem_id, scrubbed)
@@ -2222,8 +2961,12 @@ class MemoryService:
 
     # The WHOLE erase, first step to after the memory lock is released, runs inside ``user_erase_gate.erase_span``: every background
     # write scheduled for the member before it ends is dropped, even one scheduled between two inner erasers (decorator: no reindent).
+    # The door's report is OUTSIDE that span (ZOE_OS_MEMORY=kernel only): the told forget names the member, and a record naming a
+    # member whose erase is still running is dropped unsent (``os_shadow.record_door``: ``erasing``); sent after it, the kernel's
+    # erase-stamp order writes nothing that names them (the ask's stamps predate the forget it has just been sent).
+    @_memory_door.reporting
     @_erase_gate.whole_member_erase
-    async def delete_user(self, user_id: str, *, actor: str, reason: str = "") -> int:
+    async def delete_user(self, user_id: str, *, acting: "memory_actor.Acting", actor: str, reason: str = "") -> int:
         """Right-to-be-forgotten. Returns number of rows removed. (The user's queued access ticks are dropped first.)
 
         A hard delete is the one removal that bypasses the ``status`` lifecycle, so it must not be
@@ -2235,6 +2978,10 @@ class MemoryService:
         survive the purge of the user's own per-row trail (that trail carries text and is removed). A
         sweep that matches no rows writes nothing — it removes nothing. Documented in
         docs/knowledge/memory-loss-audit-2026-10-05.md."""
+        memory_actor.check(acting)
+        # a whole-member forget: made first, told afterwards (once the erase span has ended), naming WHOSE memory was erased - an
+        # admin's erase of another member too. The kernel has just forgotten them, so it records nothing that names them
+        _memory_door.tell_after(acting, owner=user_id)
         self._drop_pending_ticks(user_id=user_id)
         self._require(user_id, "user_id is required")
         assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "delete_user")
@@ -2244,6 +2991,13 @@ class MemoryService:
             await _erase_watermark.record(user_id, actor=actor)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: erase watermark not recorded ({type(exc).__name__})") from exc
+        # The Zoe OS list shadow's kernel record (os_shadow.py): every list item proposed to it, in its events, receipts and driver. Fail
+        # closed whenever shadow state exists; a no-op when no kernel was ever installed. Outside the lock (it queues behind adds in flight).
+        try:
+            import os_shadow
+            await os_shadow.forget_user(user_id)
+        except Exception as exc:
+            raise MemoryServiceError(f"delete_user failed: Zoe OS shadow erasure failed ({type(exc).__name__})") from exc
         # The pendant day review FIRST and OUTSIDE the memory lock (migration 0054): its erase takes the member's erase gate, which
         # waits for an approval already writing (that write needs this lock for its ingest - inside the lock it would deadlock) and
         # moves the generation so every later approval is dropped. The approved fact it may have written is then enumerated below.
@@ -2285,6 +3039,17 @@ class MemoryService:
             await reminder_delivery.forget_user(user_id)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: reminder delivery ledger erasure failed ({type(exc).__name__})") from exc
+        try:   # the RETIRED per-child home levels file (home-levels.json: member ids + a level), removed whole. Fail closed.
+            import home_devices
+            await home_devices.forget_retired_levels(user_id)
+        except Exception as exc:
+            raise MemoryServiceError(f"delete_user failed: home level erasure failed ({type(exc).__name__})") from exc
+        try:   # routines (alembic 0081, routines_store.py): the member's checklists, their steps, day copies and lines. Fail closed;
+            import routines_store   # outside the memory lock: it takes the member's erase gate.
+
+            await routines_store.forget_user(user_id)
+        except Exception as exc:
+            raise MemoryServiceError(f"delete_user failed: routines erasure failed ({type(exc).__name__})") from exc
         # The feed spine (migration 0078) and the calendar store (0052): connected accounts + their secrets and sync runs, the member's
         # own email addresses / phone numbers, their calendars and synced events. Fail closed; outside the lock (each takes the erase gate).
         try:
@@ -2459,6 +3224,15 @@ class MemoryService:
             await _erase_watermark.record(user_id, actor=actor)     # failure is not "forgotten" (the start mark still holds; retry)
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: final erase watermark not recorded ({type(exc).__name__})") from exc
+        # LAST, once every eraser above has confirmed: what an earlier forget of theirs left parked for erase (the Zoe OS shadow's
+        # pending-erases.json, ids only) is dropped - this delete erased every row and word those ids name. Never earlier: a delete
+        # that fails part-way (or a process that dies) must leave the parked plan for the replay or the retried delete to finish.
+        # Fail closed (the delete is retried; everything above is idempotent). No disk and no thread with no shadow state directory.
+        try:
+            import os_shadow
+            await os_shadow.drop_parked_erases(user_id)
+        except Exception as exc:
+            raise MemoryServiceError(f"delete_user failed: parked erases not dropped ({type(exc).__name__})") from exc
         return len(ids)
 
     async def list_by_status(
@@ -2468,13 +3242,23 @@ class MemoryService:
         status: str = "pending",
         limit: int = 100,
         offset: int = 0,
+        strict: bool = False,
+        include_expired: bool = False,
     ) -> list[MemoryRef]:
-        """List rows for a user by status, newest first."""
+        """List rows for a user by status, newest first. A store failure is logged and reads as an empty list - unless
+        ``strict``: then it RAISES (``MemoryServiceError``). A forget that decides WHAT to erase from this listing must pass
+        ``strict=True``: "could not look" must never read as "nothing there".
+
+        ``include_expired``: rows whose ``expires_at`` has passed are left out of every read by default. A caller that lists
+        RETIRED rows to say why each was retired (the memories page's "Let go" list) asks for them; nothing that serves live
+        memory does."""
         self._require(user_id, "user_id is required")
         try:
-            rows = await self._run_sync(self._list_by_status_sync, user_id, status)
+            rows = await self._run_sync(self._list_by_status_sync, user_id, status, include_expired)
         except Exception as exc:
             logger.warning("memory_service: list_by_status failed: %s", exc)
+            if strict:
+                raise MemoryServiceError(f"list_by_status failed: {type(exc).__name__}") from exc
             return []
         return rows[offset: offset + limit]
 
@@ -2489,13 +3273,14 @@ class MemoryService:
 
     async def sweep_soft_archive(
         self,
-        *,
+        *, acting: "memory_actor.Acting",
         user_id: str,
         actor: str = "decay_sweep",
         min_age_days: int = 30,
         score_threshold: float = 0.02,
     ) -> list[str]:
         """Soft-archive low-score approved memories."""
+        memory_actor.check(acting)
         self._require(user_id, "user_id is required")
         approved = await self.list_by_status(
             user_id=user_id, status="approved", limit=10_000
@@ -2539,6 +3324,7 @@ class MemoryService:
                     decision="archive",
                     actor=actor,
                     note=f"soft-archive: score<{score_threshold}, age>={min_age_days}d",
+                    acting=acting,
                 ) is not None:       # None = refused (the authority wall: a row the user said)
                     archived.append(mid)
             except Exception as exc:
@@ -2552,19 +3338,24 @@ class MemoryService:
             )
         return archived
 
-    async def get(self, mem_id: str) -> Optional[MemoryRef]:
-        """Fetch a single row by id."""
+    async def get(self, mem_id: str, *, strict: bool = False) -> Optional[MemoryRef]:
+        """Fetch a single row by id. A read failure is logged and answered None - unless ``strict``: then it RAISES
+        (``MemoryServiceError``), and None means ONLY that the store holds no such row. For a caller that must tell "gone" from
+        "could not look": the replay of a parked erase clears an id only on a definite not-found (``turn_forget.finish_parked``)."""
         try:
             row = await self._run_sync(self._get_sync, mem_id)
         except Exception as exc:
             logger.warning("memory_service: get failed id=%s: %s", mem_id, exc)
+            if strict:
+                raise MemoryServiceError(f"get failed: {type(exc).__name__}") from exc
             return None
         return row
 
+    @_memory_door.reporting
     async def review(
         self,
         mem_id: str,
-        *,
+        *, acting: "memory_actor.Acting",
         decision: str,
         actor: str,
         edits: Optional[str] = None,
@@ -2618,16 +3409,29 @@ class MemoryService:
         the same opt-out wall. Every such caller already treats None as
         "supersede failed" and falls through to ``ingest``, which drops.
         """
+        memory_actor.check(acting)
         decision = decision.lower().strip()
         if decision not in {"approve", "reject", "archive", "edit"}:
             raise MemoryServiceError(
                 f"decision must be approve|reject|archive|edit, got {decision!r}"
             )
+        # The contacts door's stamps (only an approved ``edge:`` dispute changes a contact's relationship, so only ``approve``
+        # has them; a reject / archive is a forget and touches nothing of the contacts area): ONE assignment, before anything
+        # is awaited, and it is the member's OWN snapshot from the entry point (``acting.stamps``), never a fresh one: the
+        # route awaits before it gets here, and a forget of the approver confirmed in between must not be outrun. With either
+        # door off the stamper is a stand-in that answers None and nothing of the contacts area is imported or called.
+        stamps_at = _memory_door.contacts_stamper(acting, decision).stamps_now()
         current = await self.get(mem_id)
         if current is None:
             raise MemoryServiceError(f"memory {mem_id} not found")
         user_id = current.metadata.get("user_id") or current.metadata.get("wing")
         self._require(user_id, "reviewed row is missing user_id metadata")
+        _household = current.metadata.get("visibility") == "family"
+        if decision in ("edit", "approve"):      # ZOE_OS_MEMORY=kernel and a member acting: asked first
+            await _memory_door.ask(acting, _memory_door.CORRECT if decision == "edit" else _memory_door.APPROVE,
+                                   owner=user_id, household=_household, row=mem_id)
+        else:                                    # reject / archive: a forget, made first and told afterwards
+            _memory_door.tell_after(acting, owner=user_id, household=_household, row=mem_id)
         if decision == "edit" and _is_unidentified(user_id):
             # an edit WRITES a new row: none for a guest-owned row (same wall as ingest); reject/archive still clear one
             self._bump(GUEST_DROP, actor)
@@ -2781,7 +3585,8 @@ class MemoryService:
                     # .apply_edge_dispute), or the candidate becomes an approved memory that
                     # contradicts the graph. If the edge cannot be changed the candidate stays
                     # disputed - nothing is approved.
-                    new_edge = await self._apply_edge_dispute(user_id, current.metadata, disputed)
+                    new_edge = await self._apply_edge_dispute(user_id, current.metadata, disputed, acting=acting,
+                                                                  stamps_at=stamps_at)
                     if new_edge is None:
                         self._bump("edge_dispute_unapplied", actor)
                         logger.warning("EDGE_DISPUTE_NOT_APPLIED user=%s", user_id)
@@ -2819,7 +3624,7 @@ class MemoryService:
             new_text = (edits or current.text).strip()
             if not new_text:
                 raise MemoryServiceError("edit decision requires non-empty edits")
-            scrubbed, reject = scrub_pii(new_text)
+            scrubbed, reject = await scrub_pii_async(new_text, contact=False)
             if reject:
                 raise MemoryServiceError(f"edit rejected by PII scrubber: {reject}")
             current_scope = current.metadata.get("scope")
@@ -2959,8 +3764,9 @@ class MemoryService:
                                         source=f"edit:{actor}")
         return MemoryRef(id=new_id, text=scrubbed, metadata=new_meta)
 
+    @_memory_door.reporting
     async def supersede_by(
-        self, user_id: str, old_id: str, new_id: str, *, actor: str, note: str = "",
+        self, user_id: str, old_id: str, new_id: str, *, acting: "memory_actor.Acting", actor: str, note: str = "",
     ) -> bool:
         """Retire ``old_id`` in favour of an EXISTING row ``new_id`` (metadata-only).
 
@@ -2972,6 +3778,11 @@ class MemoryService:
         (epoch seconds). New row: ``supersedes_id`` (first link wins) and ``valid_from``.
         ``col.update`` without documents keeps both embeddings. Never raises.
         """
+        memory_actor.check(acting)
+        if _memory_door.on(acting):      # (door on only) the row being replaced says whether the house shares it
+            _old = await self.get(old_id)
+            await _memory_door.ask(acting, _memory_door.CORRECT, owner=user_id, row=old_id,
+                                   household=bool(_old and _old.metadata.get("visibility") == "family"))
         if not user_id or not old_id or not new_id or old_id == new_id:
             return False
         lock = self._user_locks.setdefault(user_id, asyncio.Lock())
@@ -3033,7 +3844,7 @@ class MemoryService:
         return True
 
     async def retire_with_quote(
-        self, user_id: str, old_id: str, *, quote: str, turn_ref: str, lane: str, cue: str = "",
+        self, user_id: str, old_id: str, *, acting: "memory_actor.Acting", quote: str, turn_ref: str, lane: str, cue: str = "",
         actor: str = "quote_retire",
     ) -> bool:
         """Retire ``old_id`` because the OWNER said, in their own words, that it is no longer true (``memory_retire``).
@@ -3045,6 +3856,7 @@ class MemoryService:
         returns it; the text is never touched, nothing is deleted) and carries the verbatim sentence (``retire_quote``), the
         turn (``retire_turn_ref``), the lane and the cue that opened the door. ``col.update`` without documents keeps the
         embedding. The audit row names the retirement and never the sentence. Never raises; True only when a row changed."""
+        memory_actor.check(acting)
         quote = (scrub_source_excerpt(quote, limit=300) or "").strip()
         if not user_id or not old_id or not quote or lane not in ("chat", "voice"):
             return False
@@ -3182,12 +3994,17 @@ class MemoryService:
 
     # ── authority (memory_authority.py) ───────────────────────────────────────
 
-    async def _apply_edge_dispute(self, user_id: str, meta: Mapping[str, Any], ref: str) -> Optional[str]:
+    async def _apply_edge_dispute(self, user_id: str, meta: Mapping[str, Any], ref: str, *, acting: Any,
+                                  stamps_at: Optional[dict]) -> Optional[str]:
         """Apply an approved ``edge:<id>`` dispute candidate to ``person_relationships``: the
         candidate's stored edge change (``edge_new_rel`` / person ids / group, written by
         ``person_extractor._edge_may_change``) closes the current edge and opens the new one,
         stamped ``user_confirmed``. Returns the new current edge id, or None (candidate lacks the
-        edge data, the pair is gone, or the write failed). Never raises."""
+        edge data, the pair is gone, or the write failed). Never raises.
+
+        ``acting``: a MEMBER approving it changes a relationship between two of ``user_id``'s contacts, so the Zoe OS contacts
+        door (``ZOE_OS_PEOPLE=kernel``) is asked first, as that member, only while the memory door (``ZOE_OS_MEMORY=kernel``) is on too; a refusal applies nothing (None: the candidate stays
+        disputed). An automatic approval names nobody and is not asked. ``stamps_at``: ``review``'s, taken as it began."""
         try:
             new_rel = str(meta.get("edge_new_rel") or "")
             if not new_rel:
@@ -3195,13 +4012,47 @@ class MemoryService:
             from db_pool import get_db_ctx
             from person_extractor import apply_edge_dispute
 
-            async with get_db_ctx() as db:
-                return await apply_edge_dispute(
-                    db, user_id, ref[len(_EDGE_REF):], new_rel_type=new_rel,
-                    rel_group=str(meta.get("edge_rel_group") or "personal"),
-                    person_a_id=str(meta.get("edge_person_a_id") or ""),
-                    person_b_id=str(meta.get("edge_person_b_id") or ""),
-                )
+            asked = None
+            if _memory_door.contacts_too(acting) and acting.user_id:      # BOTH doors on, or this is main's code path
+                import people_service
+
+                # WHICH contact: the one the change will be made to. ``apply_edge_dispute`` takes the pair from the stored EDGE,
+                # whose endpoints a contact merge rewrites while the candidate keeps the old ids, so the edge's current first
+                # contact is read first (the candidate's id only when that edge is gone). Its STORED owner and visibility go with
+                # the ask (a household contact is asked as household; a private one is the kernel's to refuse), not scoped to
+                # what the approver can see: the kernel decides that. A fault in either read raises to the outer handler, and a
+                # contact that cannot be found is NOT changed unasked: nothing is applied and the candidate stays disputed.
+                person_a = str(meta.get("edge_person_a_id") or "")
+                async with get_db_ctx() as ask_db:
+                    cur = await ask_db.execute("SELECT person_a_id FROM person_relationships WHERE id = ? AND user_id = ?",
+                                               (ref[len(_EDGE_REF):], user_id))
+                    edge = await cur.fetchone()
+                    if edge is not None and dict(edge).get("person_a_id"):
+                        person_a = str(dict(edge)["person_a_id"])
+                    cur = await ask_db.execute("SELECT user_id, visibility FROM people WHERE id = ? AND deleted = 0", (person_a,))
+                    stored = await cur.fetchone()
+                if stored is None:
+                    import os_shadow
+
+                    os_shadow.door_unchecked("contact.edit", "no_row", "people")
+                    return None
+                stored = dict(stored)
+                asked = await people_service.ask_contact(
+                    "contact.edit", actor=acting.user_id, person_id=person_a, owner=stored.get("user_id"),
+                    visibility=stored.get("visibility"), stamps_at=stamps_at)
+            try:
+                async with get_db_ctx() as db:
+                    new_edge = await apply_edge_dispute(
+                        db, user_id, ref[len(_EDGE_REF):], new_rel_type=new_rel,
+                        rel_group=str(meta.get("edge_rel_group") or "personal"),
+                        person_a_id=str(meta.get("edge_person_a_id") or ""),
+                        person_b_id=str(meta.get("edge_person_b_id") or ""),
+                    )
+            except BaseException:
+                _memory_door.kernel_door.wrote(asked, "failed")
+                raise
+            _memory_door.kernel_door.wrote(asked, "done" if new_edge else "failed")
+            return new_edge
         except Exception as exc:  # noqa: BLE001
             logger.warning("memory_service: edge dispute not applied (%s)", type(exc).__name__)
             return None
@@ -3438,11 +4289,14 @@ class MemoryService:
             return ""
         return _auth.row_class(target.metadata or {}, target.text) if target is not None else ""
 
-    async def set_curated_standing(self, user_id: str, mem_ids: Iterable[str], *, protect: bool, actor: str) -> int:
+    @_memory_door.reporting
+    async def set_curated_standing(self, user_id: str, mem_ids: Iterable[str], *, acting: "memory_actor.Acting", protect: bool, actor: str) -> int:
         """Restamp curated rows (``origin="curator"``) of ``user_id``: ``protect`` -> the ``curated`` class (only a curator changes
         them), else ``user_stated`` (the member own word wins again; ``authority_basis="curated_released"``, origin kept). The
         adult opt-out / opt-in of a category (``memory_curation``). Only approved curated rows the member owns are touched; each is
         audited. Returns how many changed."""
+        memory_actor.check(acting)
+        await _memory_door.ask(acting, _memory_door.CORRECT, owner=user_id, household=False)
         want = [str(i) for i in mem_ids if i]
         if not user_id or not want:
             return 0
@@ -3468,12 +4322,13 @@ class MemoryService:
             _invalidate_agent_user_facts_cache(user_id)
         return len(changed)
 
-    async def archive_duplicate(self, mem_id: str, keeper_id: str, *, actor: str,
+    async def archive_duplicate(self, mem_id: str, keeper_id: str, *, acting: "memory_actor.Acting", actor: str,
                                 note: str = "identical duplicate") -> bool:
         """Archive ``mem_id`` because ``keeper_id`` says EXACTLY the same thing (normalised
         text) and is approved, the same user's, and of at least the same class: nothing is
         lost, so no authority is needed beyond that (the weekly merge used to REWRITE the
         weaker row - 6,585 no-op edits). Never raises; returns whether it archived."""
+        memory_actor.check(acting)
         try:
             cur, keep = await self.get(mem_id), await self.get(keeper_id)
             if cur is None or keep is None or mem_id == keeper_id:
@@ -3518,7 +4373,8 @@ class MemoryService:
             logger.warning("memory_service: archive_duplicate failed (%s)", type(exc).__name__)
             return False
 
-    async def flag_challenged(self, mem_id: str, *, user_id: str, utterance: str,
+    @_memory_door.reporting
+    async def flag_challenged(self, mem_id: str, *, acting: "memory_actor.Acting", user_id: str, utterance: str,
                               actor: str = "trait_challenge") -> bool:
         """The owner HEDGED or DENIED what this approved row says about them ("I'm not sure I'm a
         man of faith"): park it as ``pending`` so it is no longer served as fact, and leave it in
@@ -3526,6 +4382,8 @@ class MemoryService:
         opposite, only that the claim is not settled - so the row keeps its text and provenance and
         an approve restores it. Only the row's own user may do this; any other row is refused.
         Never raises; returns whether it flagged."""
+        memory_actor.check(acting)
+        await _memory_door.ask(acting, _memory_door.CORRECT, owner=user_id, household=False, row=mem_id)
         try:
             if not user_id:
                 return False
@@ -3573,7 +4431,7 @@ class MemoryService:
     async def record_candidate(
         self,
         text: str,
-        *,
+        *, acting: "memory_actor.Acting",
         user_id: str,
         writer: str,
         contradicts: str = "",
@@ -3583,6 +4441,7 @@ class MemoryService:
         """Public form of the candidate write for the people-graph writers: a PENDING,
         inferred row that disagrees with something the user said (``conflicts_with`` may be
         a graph edge id, written as ``edge:<id>``)."""
+        memory_actor.check(acting)
         return await self._write_candidate(
             text, user_id=user_id, writer=writer, contradicts=contradicts, kind=kind, **kw)
 
@@ -3615,7 +4474,7 @@ class MemoryService:
             self._bump("opt_out", writer)
             return None
         try:
-            scrubbed, reject = scrub_pii(text)
+            scrubbed, reject = await scrub_pii_async(text, contact=False)
             if reject or not scrubbed.strip():
                 return None
             md = self._build_metadata(
@@ -3803,14 +4662,19 @@ class MemoryService:
                     texts.append(str(doc or ""))
         return owned, texts
 
-    def _delete_audit_for_rows_sync(self, row_ids: list[str]) -> int:
+    def _delete_audit_for_rows_sync(self, row_ids: list[str], *, user_id: Optional[str] = None) -> int:
         """Delete the per-row audit trail (it carries the row's text in ``before`` / ``after`` and the
         forget note in ``reason``) of rows being erased. Tombstones are never matched: they name no row."""
         col = self._audit_collection()
         n = 0
         for i in range(0, len(row_ids), 100):
-            got = col.get(where={"mempalace_id": {"$in": row_ids[i:i + 100]}})
+            query = {"where": {"mempalace_id": {"$in": row_ids[i:i + 100]}}}
+            if user_id is not None:
+                query["include"] = ["metadatas"]
+            got = col.get(**query)
             ids = list(got.get("ids") or [])
+            if user_id is not None:
+                ids = [rid for rid, meta in zip(ids, got.get("metadatas") or []) if (meta or {}).get("user_id") == user_id]
             if ids:
                 col.delete(ids=ids)
                 n += len(ids)
@@ -3820,16 +4684,25 @@ class MemoryService:
         """A night write that raced a member erase (``erase_watermark.guarded_write``) is removed through the audited erase, under the
         member's lock this caller already holds. RAISES when it cannot (the row must not quietly stay)."""
         await self.erase_rows(user_id, ids, actor=f"night_undo:{phase}"[:64], reason="night write raced a member erase",
-                              lock_held=True)
+                              lock_held=True, reach_shadow=False, acting=memory_actor.AUTOMATIC)   # the night's own fresh rows, never shadowed; under the memory lock
 
-    async def erase_rows(self, user_id: str, ids: Iterable[str], *, actor: str,
-                         reason: str = "forgotten by request", gate_held: bool = False, lock_held: bool = False) -> dict[str, Any]:
+    @_memory_door.reporting
+    async def erase_rows(self, user_id: str, ids: Iterable[str], *, acting: "memory_actor.Acting", actor: str,
+                         reason: str = "forgotten by request", gate_held: bool = False, lock_held: bool = False,
+                         reach_shadow: bool = True, finish_missing: bool = False) -> dict[str, Any]:
         """HARD-erase specific rows of ONE user, the part of "forgotten means forever" that is the drawers:
         a content-free ``forget_erase`` intent row (counts and short id hashes, never text or name), the
         rows themselves, their per-row audit trail, a ``forget_erase_done`` row, then the physical erase
         (:func:`erase_residue_sync`: free pages, FTS5, write-ahead log, orphan HNSW dirs, verified). Only
         rows ``user_id`` owns are touched. ``reason`` must never carry the forgotten name. Fail-closed: if the
-        intent row cannot be written nothing is deleted. Returns counts only."""
+        intent row cannot be written nothing is deleted. ``finish_missing`` is the parked replay: clean the owned audit trail and
+        physical residue even when the rows already went, and raise if physical cleanup fails. Returns counts only."""
+        memory_actor.check(acting)
+        if _memory_door.on(acting):
+            # a member's forget with the door on: made first, told afterwards (naming no row: ``memory_door.tell_after``). Only here
+            # is ``ids`` copied: off, or for an automatic writer, it is read once below exactly as before the door existed.
+            ids = list(ids)
+            _memory_door.tell_after(acting, owner=user_id, row=ids[0] if len(ids) == 1 else None)
         self._require(user_id, "user_id is required")
         assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "erase_rows")
         want = [i for i in dict.fromkeys(str(x) for x in ids) if i]
@@ -3844,6 +4717,20 @@ class MemoryService:
         # erase_watermark.guarded_write). The lock is not re-entrant, and the registry step is SKIPPED: it takes the erase gate,
         # which must never be taken under the memory lock, and the member erase that triggered the undo clears the member's
         # whole registry itself (delete_user -> memory_value_registry.forget_user, fail closed).
+        if reach_shadow:
+            # The Zoe OS kernel's record of this member (os_shadow.forget_for_erase): the kernel cannot target one row or turn, so all
+            # of the member's MEMORY-area door records go (with a door on and the watch-only shadow off), else, as before, the
+            # member's whole record (the shadow's list adds / reminders / alarms may hold the turn's words). FAIL
+            # CLOSED, flag on or off (a no-op only with no shadow state at all), OUTSIDE the memory lock like the registry step.
+            # ``reach_shadow=False`` only for a system undo of rows the night itself just wrote (never shadowed): see the pin.
+            try:
+                import os_shadow
+                await os_shadow.forget_for_erase(user_id)
+            except Exception as exc:
+                # not confirmed: the ids are PARKED (pending-erases.json, ids only) so the shadow's replay finishes the erase even
+                # if nobody asks again - here, at the one eraser every row forget goes through (a caller may already have hidden them)
+                await os_shadow.park_unconfirmed(user_id, rows=want)
+                raise MemoryServiceError(f"erase_rows failed: Zoe OS shadow erasure failed ({type(exc).__name__})") from exc
         if not lock_held:
             try:
                 # FIRST, fail closed, OUTSIDE the memory lock (it takes the erase gate): the superseded-value registry's entries tied
@@ -3859,7 +4746,14 @@ class MemoryService:
             try:
                 owned, texts = await self._run_sync(self._owned_rows_sync, user_id, want)
                 if not owned:
-                    return {"rows_removed": 0}
+                    if not finish_missing:
+                        return {"rows_removed": 0}
+                    # A parked erase can resume after the row delete but before its audit/residue cleanup.
+                    audit_removed = await self._run_sync(functools.partial(self._delete_audit_for_rows_sync, user_id=user_id), want)
+                    report = await self._physical_erase([])
+                    if report.get("ok") is False:
+                        raise MemoryServiceError("physical erase did not confirm")
+                    return {"rows_removed": 0, "audit_removed": audit_removed, "physical": report}
                 try:   # the in-process correction memory naming what these rows said (value_correction; never raises)
                     import value_correction
                     value_correction.forget_in_texts(user_id, texts)
@@ -3871,7 +4765,10 @@ class MemoryService:
                     self._append_audit_sync, tomb_id, user_id, actor, "forget_erase",
                     _delete_tombstone_body(owned), None, reason)
                 await self._run_sync(self._delete_ids, owned)
-                audit_removed = await self._run_sync(self._delete_audit_for_rows_sync, owned)
+                if finish_missing:
+                    audit_removed = await self._run_sync(functools.partial(self._delete_audit_for_rows_sync, user_id=user_id), want)
+                else:
+                    audit_removed = await self._run_sync(self._delete_audit_for_rows_sync, owned)
                 await self._run_sync(
                     self._append_audit_sync, tomb_id, user_id, actor, "forget_erase_done",
                     {"rows_removed": len(owned)}, None, "")
@@ -3884,6 +4781,8 @@ class MemoryService:
                 self._seen_keys.discard(key)
             report = await self._physical_erase(needles)
             self.last_erase_report = report
+            if finish_missing and report.get("ok") is False:
+                raise MemoryServiceError("physical erase did not confirm")
             _invalidate_agent_user_facts_cache(user_id)
             return {"rows_removed": len(owned), "audit_removed": audit_removed, "physical": report}
 
@@ -3981,7 +4880,7 @@ class MemoryService:
                 )
         now = _now_dt.isoformat() + "Z"
         extra = dict(extra_metadata or {})
-        event_scope = scope if scope is not None else extra.get("scope")
+        event_scope = _event_scope(scope, extra)
         visibility = _scope_visibility(event_scope)
         md: dict[str, Any] = {
             "user_id": user_id,
@@ -4555,7 +5454,7 @@ class MemoryService:
             col.delete(ids=ids)
         return len(ids)
 
-    def _list_by_status_sync(self, user_id: str, status: str) -> list[MemoryRef]:
+    def _list_by_status_sync(self, user_id: str, status: str, include_expired: bool = False) -> list[MemoryRef]:
         col = self._collection()
         result = col.get(
             where={
@@ -4574,7 +5473,7 @@ class MemoryService:
         for rid, doc, meta in zip(ids, docs, metas):
             md = dict(meta) if isinstance(meta, dict) else {}
             expires = md.get("expires_at")
-            if expires and _memory_expired(expires, now):
+            if expires and not include_expired and _memory_expired(expires, now):
                 continue
             keep.append((rid, doc, md))
         ids = [r[0] for r in keep]
@@ -4845,7 +5744,8 @@ class MemoryService:
             col.update(ids=got_ids, metadatas=new_metas)
 
     async def relink_entity(
-        self, user_id: str, mem_id: str, entity_type: str, entity_id: str
+        self, user_id: str, mem_id: str, entity_type: str, entity_id: str,
+        *, acting: "memory_actor.Acting"
     ) -> bool:
         """Re-key a still-pending person fact's entity link (metadata-only).
 
@@ -4861,6 +5761,7 @@ class MemoryService:
         id is unknown, owned by another user, or no longer ``person_pending``
         (idempotent + race-safe).
         """
+        memory_actor.check(acting)
         if not user_id or not mem_id:
             return False
         lock = self._user_locks.setdefault(user_id, asyncio.Lock())
@@ -5023,12 +5924,13 @@ class MemoryService:
         ]
         return rows
 
-    async def archive_by_entity(self, entity_id: str, user_id: str) -> int:
+    async def archive_by_entity(self, entity_id: str, user_id: str, *, acting: "memory_actor.Acting") -> int:
         """Archive all MemPalace facts for a given entity (e.g. when a person is deleted).
 
         Queries Chroma for documents whose metadata has entity_id=<entity_id> and
         user_id=<user_id>, then archives each one. Returns count archived.
         """
+        memory_actor.check(acting)
         try:
             # Offload the blocking full-collection metadata scan to the executor,
             # matching every other Chroma access in this module — running col.get()
@@ -5042,6 +5944,7 @@ class MemoryService:
                         decision="archive",
                         actor="system",
                         note="entity_deleted",
+                        acting=acting,
                     )
                     archived += 1
                 except Exception as exc:

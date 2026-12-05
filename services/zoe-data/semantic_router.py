@@ -591,16 +591,21 @@ def _two_stage_rec(text: str, decision: Optional[dict], mode_: str,
         "two_stage_ms": d.get("ms"),
         "actual_routed": actual_routed,
         "traffic": traffic_class.current(),   # P-2: reports filter on it
+        # ZOE_ROUTER_POLICY=agree only (absent otherwise, so legacy records are unchanged): what
+        # stage 2 chose on a hand-back and the retire guard's logit gap - a tool name and a number,
+        # never text - so the guard's margin can be re-measured from real use.
+        **{k: d[k] for k in ("candidate_tool", "retire_gap") if d.get(k) is not None},
     }, text)
 
 
 def _erase_epoch_now() -> Optional[int]:
-    """``local_text_logs.erase_epoch()`` or None when it cannot be read (then the append is not epoch-guarded - the erase's own
+    """The epoch this turn's appends are checked against: the TURN's (``local_text_logs.writer_epoch``: read before STT on a voice
+    turn, at entry for typed text), else now. None when it cannot be read (then the append is not epoch-guarded - the erase's own
     file pass under the append lock is still the primary guarantee)."""
     try:
         import local_text_logs
 
-        return local_text_logs.erase_epoch()
+        return local_text_logs.writer_epoch()
     except Exception:  # noqa: BLE001
         return None
 

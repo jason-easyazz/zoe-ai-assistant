@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 import wave
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 from types import SimpleNamespace
@@ -39,6 +39,7 @@ from moonshine_vad_state import reset_silero_state, transcriber_lib
 import speaker_adaptation
 import speaker_models
 import traffic_class
+import unclear_turn
 import user_erase_gate as _erase_gate
 from voice_speaker_id import _cosine_similarity
 # Waterfall engine mechanics live in tts_waterfall; they are re-exported here so
@@ -48,12 +49,10 @@ from tts_waterfall import (
     _clean_for_speech,
     _has_espeak_ng,
     _kokoro_http_client,
-    _synthesize_edge_tts,
     _synthesize_espeak,
     _synthesize_kokoro_sidecar,
     _synthesize_local_service,
     TTS_MODE_KOKORO,
-    edge_tts_available,
     tts_mode,
 )
 
@@ -1102,7 +1101,6 @@ async def _require_livekit_auth(
 
 VOICE_PROFILES = {
     "zoe_au_natural_v1": {
-        "edge_voice": "en-AU-NatashaNeural",
         "espeak_speed": 158,
         "espeak_pitch": 44,
         "espeak_volume": 150,
@@ -1568,6 +1566,92 @@ async def _broadcast_calendar_ui(
         logger.debug("voice calendar ui enqueue failed (non-fatal): %s", exc)
 
 
+# A pushed voice navigate is written `success` + this note the moment it is BROADCAST (delivery, not execution). The
+# page's ack (routers/ui_actions.ack_ui_action) then rewrites the row and clears the note - so a row still carrying it
+# is "delivered, never acknowledged". Do not reword it without the reader below.
+_NAV_DELIVERED_NOTE = "Delivered over panel push"
+_NAV_UNACKED_GRACE_S = 10.0
+_NAV_TS_RE = re.compile(r"^(\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d(?::?(\d\d))?)?$")
+
+
+def _nav_row_age_s(updated_at: Any) -> Optional[float]:
+    """Seconds since a ui_actions.updated_at value (TEXT in the schema); None when it cannot be read."""
+    try:
+        if isinstance(updated_at, datetime):
+            ts = updated_at
+        else:
+            # NOW()::TEXT reads "2026-11-01 08:00:00.5+08": a short fraction and an hour-only offset, which
+            # datetime.fromisoformat refuses before Python 3.11. Parse the parts instead of trusting it.
+            m = _NAV_TS_RE.match(str(updated_at).strip())
+            if not m:
+                return None
+            ts = datetime.strptime(m.group(1).replace("T", " "), "%Y-%m-%d %H:%M:%S")
+            ts = ts.replace(microsecond=int((m.group(2) or "0")[:6].ljust(6, "0")))
+            if m.group(3) and m.group(3) != "Z":
+                sign = -1 if m.group(3)[0] == "-" else 1
+                off = timedelta(hours=int(m.group(3)[1:3]), minutes=int(m.group(4) or 0))
+                ts = ts.replace(tzinfo=timezone(sign * off))
+        if ts.tzinfo is None:
+            ts = ts.replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - ts).total_seconds())
+    except Exception:
+        return None
+
+
+async def _note_unacked_voice_nav(db: Any, panel_id: str, current_action_id: str) -> bool:
+    """Say ONCE when this panel's previous voice navigate was delivered and the page never acknowledged it.
+
+    Runs after the current navigate has been sent, so it costs the panel nothing. A page that has stopped
+    executing what it is pushed looks healthy from here (socket up, broadcast delivered): on 2026-11-26 a page
+    open for 16 days had run fewer than half of its voice navigations and every row read `success`. The line is
+    closed-code (panel id and age only: no words, no url) and the row is stamped `delivered_unacked` so it is
+    reported once; a late ack still overwrites it. Never raises.
+    """
+    try:
+        cur = await db.execute(
+            """SELECT id, status, error_message, updated_at
+               FROM ui_actions
+               WHERE panel_id = ?
+                 AND requested_by = 'voice'
+                 AND action_type = 'panel_navigate'
+                 AND id != ?
+               ORDER BY created_at DESC
+               LIMIT 5""",
+            (panel_id, current_action_id),
+        )
+        # The newest earlier navigate that is still only "delivered" AND past the grace: one still inside the grace is
+        # skipped, not forgotten (a later turn looks again), and an older stuck one behind it is still found.
+        row = None
+        age = None
+        for cand in await cur.fetchall():
+            if cand["status"] != "success" or cand["error_message"] != _NAV_DELIVERED_NOTE:
+                continue
+            cand_age = _nav_row_age_s(cand["updated_at"])
+            if cand_age is not None and cand_age < _NAV_UNACKED_GRACE_S:
+                continue
+            row, age = cand, cand_age
+            break
+        if row is None:
+            return False
+        # Conditional: an ack that lands between the read above and this write must win, so the stamp applies only while
+        # the row still carries the delivered note.
+        upd = await db.execute(
+            """UPDATE ui_actions
+               SET error_code = 'delivered_unacked',
+                   error_message = 'Delivered over panel push; the page never acknowledged it'
+               WHERE id = ? AND status = 'success' AND error_message = ?""",
+            (row["id"], _NAV_DELIVERED_NOTE),
+        )
+        if int(getattr(upd, "rowcount", 1) or 0) == 0:
+            return False
+        logger.warning("PANEL_NAV_UNACKED panel=%s age_s=%d", panel_id, -1 if age is None else int(age))
+        await db.commit()
+        return True
+    except Exception as exc:
+        logger.warning("voice navigate ack check failed for panel=%s (non-fatal): %s", panel_id, type(exc).__name__)
+        return False
+
+
 async def _broadcast_skybridge_ui(
     panel_id: str,
     skybridge_result: dict,
@@ -1585,7 +1669,8 @@ async def _broadcast_skybridge_ui(
     query = quote_plus(str(utterance or "")[:200])
     say = quote_plus(str(skybridge_result.get("spoken_summary") or "")[:300])
     domain = quote_plus(str((skybridge_result.get("intent") or {}).get("domain") or ""))
-    params = "&".join(p for p in (f"heard={query}" if query else "", f"say={say}" if say else "", f"domain={domain}" if domain else "") if p)
+    params = "&".join(p for p in (f"heard={query}" if query else "", f"say={say}" if say else "", f"domain={domain}" if domain else "",
+                                  _screens_nav_param(domain)) if p)
     url = "/touch/home.html" + (f"?{params}" if params else "")
     cards = skybridge_result.get("cards") if isinstance(skybridge_result.get("cards"), list) else []
     summary = str(skybridge_result.get("spoken_summary") or "Showing this in Skybridge.")
@@ -1682,17 +1767,20 @@ async def _broadcast_skybridge_ui(
             # can unload the socket before a following show_card frame is handled;
             # the freshly loaded page will poll /api/ui/actions/pending and render it.
             if nav_delivered:
+                # Only while the page has not answered: a fast ack that lands while the broadcast is still going out
+                # has already written the row, and this delivery note must not overwrite it.
                 await _db.execute(
                     """UPDATE ui_actions
                        SET status = 'success',
                            error_code = NULL,
-                           error_message = 'Delivered over panel push',
+                           error_message = ?,
                            updated_at = NOW(),
                            acked_at = NOW()
-                       WHERE id = ?""",
-                    (nav_message["action_id"],),
+                       WHERE id = ? AND acked_at IS NULL""",
+                    (_NAV_DELIVERED_NOTE, nav_message["action_id"]),
                 )
                 await _db.commit()
+                await _note_unacked_voice_nav(_db, panel_id, str(nav_message["action_id"]))
             break
     except Exception as exc:
         logger.warning(
@@ -1924,6 +2012,56 @@ async def _broadcast_reminder_ui(
             break
     except Exception as exc:
         logger.debug("voice reminder ui enqueue failed (non-fatal): %s", exc)
+
+
+def _screens_nav_param(domain: str) -> str:
+    """The page's flag channel for ``ZOE_VOICE_SESSION_SCREENS``: ``screens=1`` rides on a ``people`` navigation ONLY when the flag
+    is on, and the page maps ``people`` to Contacts only when it sees it (flag off = no param = main: the page lands on Home)."""
+    try:
+        import voice_grant as _vg_p
+
+        return "screens=1" if str(domain or "") == "people" and _vg_p.enabled() else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+async def _open_contacts_screen(panel_id: str, text: str, *, turn_key: Optional[str] = None) -> bool:
+    """"Show me my contacts" OPENS the Contacts screen (owner decision 2026-11-29; ``docs/knowledge/voice-unlocks-screens.md``).
+
+    Flag-dark with the screens grant (``ZOE_VOICE_SESSION_SCREENS``): off = nothing is sent, the turn is today's. Only for the
+    navigation phrases (``intent_router.is_contacts_navigation``); a "who is X" lookup or a list-all stays spoken. The screen is
+    switched IN PAGE by a ``voice_screen`` frame on the panel's own channel (a reload would drop the in-memory voice grant); when
+    no socket took it, a ``panel_navigate`` to ``?domain=people`` is queued instead. The frame names a screen, never a member or a
+    row: the screen reads with the page's own credentials. Returns True when something was sent. Never raises."""
+    try:
+        import intent_router as _ir_nav
+        import voice_grant as _vg_nav
+
+        if not _vg_nav.enabled() or not panel_id or _suppress_ui_broadcast(panel_id) or not _ir_nav.is_contacts_navigation(text):
+            return False
+        import voice_session as _vs_nav
+
+        if await _vs_nav.send_to_panel(panel_id, "voice_screen", {"panel_id": panel_id, "screen": "person"}):
+            return True
+        from database import get_db as _get_db
+        from ui_orchestrator import enqueue_ui_action as _enqueue_ui_action
+
+        delivery_key = turn_key or str(time.monotonic_ns())
+        async for _db in _get_db():
+            await _enqueue_ui_action(
+                _db,
+                user_id="family-admin",
+                panel_id=panel_id,
+                action_type="panel_navigate",
+                payload={"url": "/touch/home.html?domain=people&screens=1", "label": "Opening contacts", "panel_id": panel_id},
+                requested_by="voice",
+                idempotency_key=f"voice_contacts_nav_{panel_id}_{delivery_key}",
+            )
+            break
+        return True
+    except Exception as exc:  # noqa: BLE001 - the spoken answer stands on its own
+        logger.debug("voice contacts screen failed (non-fatal): %s", exc)
+        return False
 
 
 async def _request_auth_ui(panel_id: str, challenge_id: str, reason: str) -> bool:
@@ -2467,7 +2605,6 @@ async def synthesize(payload: dict, caller: dict = Depends(_require_voice_auth))
     mode = tts_mode()
     profile = str((payload or {}).get("profile") or os.getenv("ZOE_VOICE_PROFILE", "zoe_au_natural_v1"))
     prof = VOICE_PROFILES.get(profile, VOICE_PROFILES["zoe_au_natural_v1"])
-    edge_voice = str((payload or {}).get("edge_voice") or os.getenv("ZOE_EDGE_TTS_VOICE", prof["edge_voice"]))
     speed = int(os.getenv("ZOE_ESPEAK_SPEED", str(prof["espeak_speed"])))
     pitch = int(os.getenv("ZOE_ESPEAK_PITCH", str(prof["espeak_pitch"])))
     volume = int(os.getenv("ZOE_ESPEAK_VOLUME", str(prof["espeak_volume"])))
@@ -2479,16 +2616,15 @@ async def synthesize(payload: dict, caller: dict = Depends(_require_voice_auth))
 
     # ── TTS: Kokoro sidecar ONLY by default (ZOE_TTS_MODE=kokoro) ──
     # Owner decision 2026-10-21: Kokoro is Zoe's only voice. No fallback voice,
-    # and reply text never leaves the box (Edge TTS sends it to Microsoft). If
-    # Kokoro fails, the request 503s below. The legacy waterfall (Kokoro → local
-    # sidecar → Edge TTS → espeak-ng) runs only when another mode is set
-    # explicitly (hybrid/local/cloud/edge/offline).
+    # and reply text never leaves the box (there is no off-box engine: Edge TTS
+    # was retired 2026-11-16). If Kokoro fails, the request 503s below. The
+    # legacy LOCAL waterfall (Kokoro → local sidecar → espeak-ng) runs only when
+    # another mode is set explicitly (hybrid/local/offline; see tts_mode).
     # Kokoro sidecar — GPU-accelerated natural af_sky voice (~150ms warm on Jetson).
-    if mode != "cloud":
-        audio_bytes = await _synthesize_kokoro_sidecar(text)
-        if audio_bytes:
-            provider = "kokoro-sidecar"
-            content_type = "audio/wav"
+    audio_bytes = await _synthesize_kokoro_sidecar(text)
+    if audio_bytes:
+        provider = "kokoro-sidecar"
+        content_type = "audio/wav"
 
     if audio_bytes is None and mode in {"hybrid", "local"}:
         audio_bytes = await _synthesize_local_service(text, profile=profile, base_url=local_tts_url)
@@ -2497,17 +2633,7 @@ async def synthesize(payload: dict, caller: dict = Depends(_require_voice_auth))
             if not audio_bytes.startswith(b"RIFF"):
                 content_type = "audio/mpeg"
 
-    if audio_bytes is None and mode in {"hybrid", "cloud", "edge"}:
-        try:
-            audio_bytes = await _synthesize_edge_tts(text, edge_voice)
-            if audio_bytes:
-                provider = "edge-tts"
-                if not audio_bytes.startswith(b"RIFF"):
-                    content_type = "audio/mpeg"
-        except Exception:
-            audio_bytes = None
-
-    if audio_bytes is None and mode not in {"cloud", TTS_MODE_KOKORO}:
+    if audio_bytes is None and mode != TTS_MODE_KOKORO:
         try:
             audio_bytes = await _synthesize_espeak(text, speed=speed, pitch=pitch, volume=volume)
             provider = "espeak-ng"
@@ -2608,7 +2734,6 @@ async def voice_stream(payload: dict, caller: dict = Depends(_require_voice_auth
     mode = tts_mode()
     profile = str((payload or {}).get("profile") or os.getenv("ZOE_VOICE_PROFILE", "zoe_au_natural_v1"))
     prof = VOICE_PROFILES.get(profile, VOICE_PROFILES["zoe_au_natural_v1"])
-    edge_voice = str((payload or {}).get("edge_voice") or os.getenv("ZOE_EDGE_TTS_VOICE", prof["edge_voice"]))
     local_tts_url = os.getenv("ZOE_LOCAL_TTS_URL", "")
 
     sentences = _split_sentences(text)
@@ -2622,28 +2747,18 @@ async def voice_stream(payload: dict, caller: dict = Depends(_require_voice_auth
             provider = "none"
             error_msg: Optional[str] = None
 
-            # Kokoro ONLY by default (see /synthesize). The waterfall
-            # (Kokoro → local sidecar → Edge TTS → espeak) needs an explicit mode.
-            if mode != "cloud":
-                audio_bytes = await _synthesize_kokoro_sidecar(sentence)
-                if audio_bytes:
-                    provider = "kokoro-sidecar"
+            # Kokoro ONLY by default (see /synthesize). The local waterfall
+            # (Kokoro → local sidecar → espeak) needs an explicit mode.
+            audio_bytes = await _synthesize_kokoro_sidecar(sentence)
+            if audio_bytes:
+                provider = "kokoro-sidecar"
 
             if audio_bytes is None and mode in {"hybrid", "local"} and local_tts_url:
                 audio_bytes = await _synthesize_local_service(sentence, profile=profile, base_url=local_tts_url)
                 if audio_bytes:
                     provider = "local-tts"
 
-            if audio_bytes is None and mode in {"hybrid", "cloud", "edge"}:
-                try:
-                    audio_bytes = await _synthesize_edge_tts(sentence, edge_voice)
-                    if audio_bytes:
-                        provider = "edge-tts"
-                except Exception as exc:
-                    error_msg = str(exc)
-                    audio_bytes = None
-
-            if audio_bytes is None and mode not in {"cloud", TTS_MODE_KOKORO}:
+            if audio_bytes is None and mode != TTS_MODE_KOKORO:
                 try:
                     audio_bytes = await _synthesize_espeak(sentence, prof["espeak_speed"], prof["espeak_pitch"], prof["espeak_volume"])
                     if audio_bytes:
@@ -2707,10 +2822,9 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _voice_stt_log_path() -> Path:
-    configured = env_str("ZOE_VOICE_STT_LOG")
-    if configured:
-        return Path(configured)
-    return Path.home() / ".zoe-voice" / "voice_stt.jsonl"
+    import local_text_logs
+
+    return local_text_logs.log_path(local_text_logs.VOICE_STT)
 
 
 def _wav_duration_seconds(wav_path: str) -> float | None:
@@ -2725,18 +2839,26 @@ def _wav_duration_seconds(wav_path: str) -> float | None:
 
 
 def _rotate_voice_stt_log(path: Path) -> None:
-    max_bytes = _env_int("ZOE_VOICE_STT_LOG_MAX_BYTES", 5_000_000)
-    if max_bytes <= 0 or not path.exists():
-        return
+    import local_text_logs
+
+    if path != local_text_logs.log_path(local_text_logs.VOICE_STT):
+        raise ValueError("STT rotation path differs from the erase path")
+    local_text_logs.append_line(local_text_logs.VOICE_STT, None,
+                               max_bytes=_env_int("ZOE_VOICE_STT_LOG_MAX_BYTES", 5_000_000))
+
+
+def _stt_erase_epoch() -> int | None:
+    """The forget erase generation, read BEFORE a clip is handed to STT and held as the TURN's epoch (``local_text_logs.begin_turn``,
+    a ContextVar): the STT audit line and every later writer of this turn (the intent-miss log, the router shadow log, the recall
+    trace) check their append against it, so an erase that lands while the clip is transcribed drops them all (the words may name
+    what was just forgotten). One module-global int read and a ContextVar set (no disk, no env, no lock); STT itself is untouched.
+    None only if the module cannot load (append fails too)."""
     try:
-        if path.stat().st_size < max_bytes:
-            return
-        rotated = path.with_name(path.name + ".1")
-        if rotated.exists():
-            rotated.unlink()
-        path.replace(rotated)
-    except OSError as exc:
-        logger.debug("voice STT audit rotation failed: %s", exc)
+        import local_text_logs
+
+        return local_text_logs.begin_turn()
+    except Exception:  # noqa: BLE001 - an audit-log helper must never break a turn
+        return None
 
 
 def _log_voice_stt_sample(
@@ -2749,10 +2871,13 @@ def _log_voice_stt_sample(
     duration_seconds: float | None = None,
     stt_seconds: float | None = None,
     error: str | None = None,
+    epoch: int | None = None,
 ) -> None:
     try:
-        path = _voice_stt_log_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
+        import local_text_logs
+
+        # the turn's epoch (held before STT) wins; a pre-STT reading that differs from it means an erase ran between them
+        epoch = local_text_logs.writer_epoch(epoch)
         record = {
             "ts": datetime.now(timezone.utc).isoformat(),
             "route": route,
@@ -2771,9 +2896,8 @@ def _log_voice_stt_sample(
         }
         if error:
             record["error"] = error[:500]
-        _rotate_voice_stt_log(path)
-        with path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        local_text_logs.append_line(local_text_logs.VOICE_STT, json.dumps(record, ensure_ascii=False), epoch,
+                                    max_bytes=_env_int("ZOE_VOICE_STT_LOG_MAX_BYTES", 5_000_000))
     except Exception as exc:
         logger.debug("voice STT audit log failed: %s", exc)
 
@@ -3009,6 +3133,23 @@ def _open_moonshine_stream():
 _STT_SRCS = ("panel", "pendant", "probe", "harness", "other")
 
 
+def _hearing_note_kwargs(text: str, payload: Optional[dict], caller: Optional[dict]) -> dict:
+    """ZOE_UNCLEAR_TURN_NOTE (unclear_turn.py): asked just before the brain is dispatched, i.e. after every fast tier, the STT snap
+    and the device confirm guard passed on the words. ``{"hearing_note": True}`` for the first turn after a WAKE at the PANEL (no
+    follow-up / conversation window, not a member's own session) whose few words may be misheard; ``{}`` (every other turn) leaves
+    the brain call's arguments exactly as they were. The flag is read FIRST: with it off nothing else runs. Never raises."""
+    try:
+        if not unclear_turn.enabled() or not unclear_turn.ready() or (payload or {}).get("window"):
+            return {}           # (not warmed yet: the turn goes unnoted, and nothing below runs or is imported)
+        import device_confirm   # already loaded: the device confirm guard above imported it on this same turn
+
+        if unclear_turn.noted(text, wake=True, panel=device_confirm.at_the_panel(caller)):
+            return {"hearing_note": True}
+    except Exception as exc:  # noqa: BLE001 - the note is optional; the turn is not
+        logger.debug("hearing note check failed (non-fatal): %s", exc)
+    return {}
+
+
 def _stt_src_tag(src: str = "other", trigger: str = "") -> str:
     """``src=<caller> [trigger=wake|followup]`` for the STT_EMPTY marker, built in the CALLER's task and handed down as an
     argument (the executor thread that logs the marker has none of the request's context variables). A turn the traffic class
@@ -3231,6 +3372,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
     duration_s: float | None = None
     stt_s: float | None = None
     t_stt_start: float | None = None
+    stt_epoch = _stt_erase_epoch()   # BEFORE the clip reaches STT
     try:
         text = ""
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
@@ -3256,6 +3398,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
         stripped = text.strip()
         stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
+            epoch=stt_epoch,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3290,6 +3433,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
         if t_stt_start is not None:
             stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
+            epoch=stt_epoch,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3304,6 +3448,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
         if t_stt_start is not None:
             stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
+            epoch=stt_epoch,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3318,6 +3463,7 @@ async def voice_transcribe(payload: dict, caller: dict = Depends(_require_voice_
         if t_stt_start is not None:
             stt_s = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
+            epoch=stt_epoch,
             route="transcribe",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -3341,6 +3487,9 @@ async def _handle_introduce_intent(
     if _is_unidentified(user_id):
         logger.info("GUEST_MEMORY_DISCARD lane=voice writer=people_introduce")
         return person_id
+    import people_service
+
+    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before anything is awaited
     try:
         # Try to find existing person
         cursor = await db.execute(
@@ -3354,11 +3503,13 @@ async def _handle_introduce_intent(
             # Create a new contact
             import uuid as _uuid
             person_id = str(_uuid.uuid4())
-            await db.execute(
-                "INSERT INTO people (id, user_id, name, relationship, circle, context, visibility) VALUES (?,?,?,?,?,?,?)",
-                (person_id, user_id, name, "contact", "circle", "personal", "family"),
-            )
+            await people_service.write_contact(db, "introduced", (person_id, user_id, name, "contact", "circle", "personal", "family"),
+                                               actor=user_id, person_id=person_id, owner=user_id, visibility="family",
+                                               stamps_at=stamps_at)
             await db.commit()
+    except people_service.ContactRefused as exc:      # the Zoe OS kernel said no: no contact is filed and there is no card to open
+        logger.info("_handle_introduce_intent: contact not filed (kernel: %s)", exc.reason)
+        return ""
     except Exception as exc:
         logger.warning("_handle_introduce_intent: DB error: %s", exc)
         import uuid as _uuid2
@@ -3649,6 +3800,9 @@ async def voice_command(
         _note_voice_activity()
     except Exception:  # noqa: BLE001 - the deploy quiet signal must never break a turn
         pass
+    # The turn's erase epoch: kept when /turn or /turn_stream already read it before STT (same task / a copied context), else read
+    # here, where a text turn's words enter this process. Every erasable write of the turn checks against it. In memory only.
+    _stt_erase_epoch()
     try:  # read FIRST, before any await: a revoke that completes during this turn must win over its speaker note
         import warm_speaker as _ws_mod
         _ws_forget_epoch = _ws_mod.forget_epoch()
@@ -3955,9 +4109,24 @@ async def voice_command(
         # A voice the server matched to a NAMED GUEST is that guest, whatever member session the panel holds (a fresh PIN, a
         # binding): never member scope, member data or a member's attribution for their turn (review #2339).
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+    # The HOME door's own per-turn note (home_opening.decide, read by no other door): the fresh PIN member, the speaker
+    # verified THIS turn and a named guest's match. Who may open the house or use an adults-only device is decided from it.
+    import home_opening as _home_opening
+
+    _home_opening.note_voice_turn(
+        _recent_real_user,
+        identified_user_id if (_by_claim and _speaker_verified is True and _named_guests.current() is None) else None,
+        _named_guests.current() is not None)
     # Home control: a turn whose member the server verified is a member's turn whatever the caller verdict said (a relayed panel).
     if _scope_identity_user and panel_principal.home_control_verdict() is False:
         panel_principal.record_home_control(True)
+    if _scope_identity_user:
+        # The Zoe OS action doors (music, home control): this turn entered as the shared PANEL, and the server has now said
+        # who is speaking. From here the doors ask as that member, so a child's home-control level applies to a child at the
+        # panel (asked as the panel, a recognised child would have the panel's reach). The turn's erase stamps are kept.
+        import kernel_door as _kernel_door
+
+        _kernel_door.rebind_actor(_scope_identity_user)
 
     logger.info(
         "voice/command panel=%s session=%s user=%s len=%d "
@@ -4801,6 +4970,8 @@ async def voice_command(
         _quick_intent = await _detect_async(text, effective_user, context=_ctx)
         if _quick_intent:
             _ctx.activate(_quick_intent.name, getattr(_quick_intent, "slots", {}), text)
+            if panel_id:      # this panel's voice is one conversation: "cancel that" reaches the reminder IT just made, no other's
+                _quick_intent.conversation = f"panel:{panel_id}"
         # (Removed Tier-0.5 LLM classifier.) It produced 0 hits across 7 days of
         # live logs and 0 non-None returns over 41 real missed utterances, while
         # costing a ~1.5s LLM call on every short missed utterance. The Tier-1
@@ -5073,7 +5244,9 @@ async def voice_command(
                     }
                 except Exception as _cal_exc:
                     logger.warning("voice/command calendar_create panel failed: %s", _cal_exc)
-        if _quick_intent and _quick_intent.name == "reminder_create":
+        # reminder_cancel is "cancel that" right after a reminder was set (conversation_context); its executor always answers.
+        if _quick_intent and (_quick_intent.name == "reminder_create" or (
+                _quick_intent.name == "reminder_cancel" and (getattr(_quick_intent, "slots", None) or {}).get("after") == "reminder_create")):
             _allow_quick_reminder = True
             try:
                 from voice_scope import classify as _vscope_rem
@@ -5097,10 +5270,10 @@ async def voice_command(
                         "reply": reply_text,
                         "audio_base64": base64.b64encode(_rem_audio.body).decode("ascii"),
                         "content_type": _rem_audio.media_type,
-                        "intent": "reminder_create",
+                        "intent": _quick_intent.name,
                     }
                 except Exception as _rem_exc:
-                    logger.warning("voice/command quick reminder_create failed: %s", _rem_exc)
+                    logger.warning("voice/command quick %s failed: %s", _quick_intent.name, _rem_exc)
         if _quick_intent and _quick_intent.name == "people_search" and _scope_identity_user:
             # Contacts READS ("list my contacts", "who is Percival", "how many contacts do I have") are answered from the contacts by
             # the SAME executor chat uses, not guessed by the 4B: the lookup is a deterministic read of the speaker's own rows. Only
@@ -5117,8 +5290,13 @@ async def voice_command(
                         # the shared reply path: speaks, pushes voice:responding + voice:done, saves, runs the memory passes
                         from types import SimpleNamespace as _NS
 
-                        return await _answer_from_tier(
+                        _people_out = await _answer_from_tier(
                             _NS(reply=_people_reply, ui=None, domain="people", intent="search"), intent="people_search")
+                        await _open_contacts_screen(panel_id, text, turn_key=_turn_key)   # flag-dark; navigation phrases only
+                        return _people_out
+                    # An empty book (or a declined lookup) still OPENS the screen for "show me my contacts"; the turn then takes
+                    # its ordinary path for the words. Flag-dark and navigation phrases only, like above.
+                    await _open_contacts_screen(panel_id, text, turn_key=_turn_key)
             except Exception as _people_exc:
                 logger.warning("voice/command people_search failed: %s", _people_exc)
         if _quick_intent and _quick_intent.name in _CONFIRM_INTENTS:
@@ -5559,7 +5737,7 @@ async def voice_command(
                         })
 
                         # Prefer kokoro-sidecar (natural GPU voice); fall back to the
-                        # full /synthesize waterfall (local → Edge → espeak) if it's down.
+                        # /synthesize path (Kokoro-only by default) if it's down.
                         wav_bytes = await _synthesize_kokoro_sidecar(s)
                         _tts_provider = "kokoro-sidecar"
                         if wav_bytes:
@@ -5641,7 +5819,7 @@ async def voice_command(
                     _t_brain_dispatch = time.monotonic()
                     _brain_stream = brain_streaming(
                         text, session_id, user_id=effective_user,
-                        voice_mode=True, **_v_brain_kwargs,
+                        voice_mode=True, **_v_brain_kwargs, **_hearing_note_kwargs(text, payload, caller),
                     )
                     # ZOE_FIRST_SOUND_TOOL_ACK (default OFF): a tool-class brain turn says ONE short cached line NOW,
                     # with the brain request already in flight (prefetched), not when the tool-start sentinel arrives.
@@ -5789,6 +5967,8 @@ async def voice_command(
         _observe_pre_brain_stages(t_chat_start - _t_cmd_start)
         _t_brain_dispatch_nc = time.monotonic()
 
+        _hearing_kwargs_nc = _hearing_note_kwargs(text, payload, caller)
+
         async def _stream_collect() -> None:
             nonlocal _t_first_token
             async for delta in brain_streaming(
@@ -5797,6 +5977,7 @@ async def voice_command(
                 user_id=effective_user,
                 voice_mode=True,
                 **_v_brain_kwargs_nc,
+                **_hearing_kwargs_nc,
             ):
                 if not delta:
                     continue
@@ -6167,6 +6348,7 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
     # ── Phase 1: STT ──
     t_stt_start = time.monotonic()
     duration_s: float | None = None
+    stt_epoch = _stt_erase_epoch()   # BEFORE the clip reaches STT
     try:
         with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
             tmp.write(raw)
@@ -6182,6 +6364,7 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
     except Exception as exc:
         t_stt = time.monotonic() - t_stt_start
         _log_voice_stt_sample(
+            epoch=stt_epoch,
             route="turn",
             panel_id=panel_id,
             audio_bytes=len(raw),
@@ -6212,6 +6395,7 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
 
     transcript = transcript.strip()
     _log_voice_stt_sample(
+        epoch=stt_epoch,
         route="turn",
         panel_id=panel_id,
         audio_bytes=len(raw),
@@ -6356,6 +6540,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     # ── STT (Moonshine, same waterfall as /turn) ──
     t_stt_start = time.monotonic()
     duration_s: float | None = None
+    stt_epoch = _stt_erase_epoch()   # BEFORE the stream result is taken and before batch STT
     # ZOE_STT_STREAM_UNDER_SPEECH (default OFF): the daemon fed this turn's audio to a Moonshine stream while the user
     # spoke; take its finished transcript if (and only if) it provably covers this exact clip. Else batch STT below.
     _pre_text = await _take_stt_stream_text(payload, raw, suffix)
@@ -6388,6 +6573,7 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
         pass
     transcript = (transcript or "").strip()
     _log_voice_stt_sample(
+        epoch=stt_epoch,
         route="turn_stream",
         panel_id=panel_id,
         audio_bytes=len(raw),
@@ -6895,7 +7081,7 @@ async def _take_stt_stream_text(payload: dict, raw: bytes, suffix: str) -> str |
         logger.info("STT_STREAM outcome=fallback reason=speculative finish_ms=0")
         return None
     t0 = time.monotonic()
-    reason, text = "ok", None
+    reason, text, sess = "ok", None, None
     try:
         sess = _stt_stream.take(sid) if _stt_stream.valid_stream_id(sid) else None
         n_wav = _stt_stream.wav_sample_count(raw) if suffix == ".wav" else None
@@ -6917,11 +7103,22 @@ async def _take_stt_stream_text(payload: dict, raw: bytes, suffix: str) -> str |
                     reason = "empty"
                 else:
                     _stt_stream_raw_var.set(" ".join(ln.strip() for ln in lines if ln and ln.strip()))
+                    # these words were transcribed while the member spoke, before this route read the turn's epoch: an
+                    # erase since the first chunk makes every erasable write of the turn refuse
+                    import local_text_logs
+
+                    local_text_logs.turn_predates(getattr(sess, "erase_epoch", None))
     except Exception as exc:
         reason = f"error:{exc.__class__.__name__}"
         text = None
-    logger.info("STT_STREAM outcome=%s reason=%s finish_ms=%d", "hit" if text else "fallback", reason,
-                int((time.monotonic() - t0) * 1000))
+    # passes / max_pass_ms / leftover_ms / force / force_ms: SttStreamSession.log_fields (numbers and slugs, never text)
+    fields = ""
+    try:
+        fields = " " + sess.log_fields() if sess is not None and hasattr(sess, "log_fields") else ""
+    except Exception:  # noqa: BLE001 - instrumentation never touches the turn
+        fields = ""
+    logger.info("STT_STREAM outcome=%s reason=%s finish_ms=%d%s", "hit" if text else "fallback", reason,
+                int((time.monotonic() - t0) * 1000), fields)
     return text
 
 
@@ -6945,10 +7142,13 @@ async def voice_stt_stream_chunk(payload: dict, caller: dict = Depends(_require_
     if not pcm:
         raise HTTPException(status_code=400, detail="empty chunk")
 
+    epoch = _stt_erase_epoch()   # BEFORE these samples reach the stream: the taking turn compares it (_take_stt_stream_text)
     sess = await asyncio.get_running_loop().run_in_executor(
         None, _stt_stream.get_or_open, sid, seq, _open_moonshine_stream, _moonshine_infer_lock)
     if sess is None:
         raise HTTPException(status_code=429, detail="stt stream refused (unknown stream or too many sessions)")
+    if epoch is not None and (getattr(sess, "erase_epoch", None) is None or epoch < sess.erase_epoch):
+        sess.erase_epoch = epoch     # the EARLIEST chunk's reading (epochs only grow): words streamed after it may predate an erase
     return {"ok": sess.feed(seq, pcm), "samples": sess.samples_fed}
 
 
@@ -6982,6 +7182,7 @@ async def voice_turn_stream_speculation(payload: dict, caller: dict = Depends(_r
         except Exception as exc:
             raise HTTPException(status_code=400, detail="invalid base64 audio") from exc
         suffix = ".wav" if (len(raw) >= 4 and raw[:4] == b"RIFF") else ".raw"
+        _stt_erase_epoch()   # the class rule for every STT route (nothing here writes an erasable store today)
         try:
             with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
                 tmp.write(raw)
@@ -7160,7 +7361,16 @@ async def _prewarm_stt_on_wake() -> None:
             # Serialized against real transcriptions so the warmup can't race a command.
             buf = _np.random.default_rng(0).standard_normal(16000).astype(_np.float32) * 0.003
             with _moonshine_infer_lock:
+                # Moonshine's end-of-speech detector (Silero) is ONE process-global state shared with the under-speech
+                # stream. A wake stream already open is warming the model itself, and decoding noise through that
+                # detector mid-stream would shift where its lines split - so skip. Otherwise reset the detector after
+                # the noise, so a stream opened next starts clean even if it could not take the lock for its own reset.
+                if _stt_stream.any_open():
+                    logger.debug("voice/wake STT prewarm skipped: an under-speech stream is open")
+                    return
                 tr.transcribe_without_streaming(buf, 16000)
+                if env_bool("ZOE_MOONSHINE_VAD_RESET", default=True):
+                    reset_silero_state(transcriber_lib(tr), path="prewarm")
 
         await loop.run_in_executor(None, _warm)
     except Exception as exc:
@@ -7186,6 +7396,16 @@ async def voice_wake(payload: dict, caller: dict = Depends(_require_voice_auth))
         ack_variant = {"audio_path": ""}
 
     logger.info("voice/wake panel=%s", panel_id)
+
+    # A person is about to speak: no background brain call starts for a short grace (brain_gate, ZOE_BRAIN_GATE; off = a
+    # timestamp nothing reads).
+    try:
+        import brain_gate
+
+        if brain_gate.enabled():   # flag off: nothing is noted, so the wake path is main's
+            brain_gate.note_wake()
+    except Exception as exc:  # noqa: BLE001 - never affects the wake path
+        logger.debug("voice/wake brain gate note failed (non-fatal): %s", exc)
 
     # Broadcast voice state so the touch UI orb shows the listening state.
     try:
@@ -7276,6 +7496,7 @@ async def voice_ambient(payload: dict, caller: dict = Depends(_require_voice_aut
         return {"ok": True, "panel_id": panel_id, "transcript": "", "stored": False}
 
     import uuid as _uuid
+    _stt_erase_epoch()   # the class rule for every STT route (its store is ambient_memory, not a local text log)
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         tmp.write(raw)
         wav_path = tmp.name

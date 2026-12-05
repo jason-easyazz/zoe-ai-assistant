@@ -20,9 +20,53 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import threading
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
+
+# A6 step 2: the tiers import their modules lazily, and after start-up 27 of them (~430 ms on the Orin) were still cold, so the
+# first turns paid those imports ON the event loop. warm() imports them all once, off the loop (main.lifespan schedules it in a
+# thread; the first resolve() before it finishes runs it in a thread too). The module list is read from this file, so it never drifts.
+_WARM = False
+_WARM_LOCK = threading.Lock()
+
+
+def _lazy_modules() -> list[str]:
+    import ast
+
+    with open(__file__, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    names: list[str] = []
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for n in ast.walk(fn):
+                if isinstance(n, ast.Import):
+                    names += [a.name for a in n.names]
+                elif isinstance(n, ast.ImportFrom) and n.module and not n.level:
+                    names.append(n.module)
+    return list(dict.fromkeys(names))
+
+
+def warm() -> int:
+    """Import every module the tiers import lazily (blocking: call it in a thread). Idempotent; never raises; returns the count."""
+    global _WARM
+    import importlib
+
+    with _WARM_LOCK:
+        if _WARM:
+            return 0
+        n = 0
+        try:
+            for name in _lazy_modules():
+                try:
+                    importlib.import_module(name)
+                    n += 1
+                except Exception:  # noqa: BLE001 - a tier that cannot import fails on its own path, as before
+                    pass
+        finally:
+            _WARM = True
+        return n
 
 # Read intents whose `execute_intent` returns a finished spoken/printed string and
 # are idempotent (safe to short-circuit at Tier-0). Writes / forms / panel /
@@ -151,6 +195,7 @@ _INTENT_UNGATED: dict[str, str] = {
     "pending_offer_accept": "reply to a pending offer (context follow-up)",
     "pending_offer_dismiss": "reply to a pending offer (context follow-up)",
     "people_same_person_reply": "reply to a same-person question (context follow-up)",
+    "reminder_cancel": "\"cancel that\" about the reminder this conversation just made (context follow-up)",
     # operator / system / engineering commands: explicit command syntax, no router class
     "status_check": "system command",
     "extend_capability": "system command",
@@ -941,10 +986,28 @@ def _calc_tier(text: str, user_id: str, session_id: str):
         return None
 
 
+def _that_has_moved_on(user_id: str, session_id: str, res) -> None:
+    """A tier answered this turn, so the caller never reaches ``intent_router.detect_and_extract_intent``, which is where a
+    turn about something else ends the reminder "cancel that" binding. End it here by the same rule: a later "cancel that" in
+    this conversation must not delete a reminder set before this turn. (A tier that itself set or cancelled a reminder keeps
+    it.) Never raises; ``intent_router`` is only looked up, never imported (not loaded = no binding exists)."""
+    try:
+        import sys
+
+        router = sys.modules.get("intent_router")
+        if router is not None and session_id and getattr(res, "intent", "") not in ("reminder_create", "reminder_cancel"):
+            router._forget_reminder_just_set(user_id, "", str(session_id))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 @_functools.wraps(_resolve_core)
 async def resolve(text: str, user_id: str, session_id: str, **kwargs):  # noqa: F811 - the documented wrapper
+    if not _WARM:
+        await asyncio.to_thread(warm)  # cold: the tiers' first imports run off the loop (A6 step 2)
     res = await _resolve_tiers(text, user_id, session_id, **kwargs)
     if res is not None:
+        _that_has_moved_on(user_id, session_id, res)
         try:  # failure capture (ZOE_STRUGGLE_OUTCOMES, default off): WHICH tier answered - one deque append, never raises
             import struggle_detector as _sd
 
@@ -952,6 +1015,51 @@ async def resolve(text: str, user_id: str, session_id: str, **kwargs):  # noqa: 
         except Exception:  # noqa: BLE001
             pass
     return res
+
+
+def _routines_wanted() -> bool:
+    """Both routines flags on (``ZOE_ROUTINES=on`` and ``ZOE_ROUTINE_VOICE`` shadow | on), read once per turn. Checked BEFORE the
+    tier is imported: a flag-off turn never loads ``routines_tier`` / ``routines_store`` or compiles their patterns."""
+    try:
+        from typed_env import flag
+
+        return (str(flag("ZOE_ROUTINES") or "off").strip().lower() == "on"
+                and str(flag("ZOE_ROUTINE_VOICE") or "off").strip().lower() in ("shadow", "on"))
+    except Exception:  # noqa: BLE001 - an unreadable flag is off
+        return False
+
+
+def _routines_turn_begins(session_id: str) -> None:
+    """Every turn's start (flags on only, nothing imported otherwise): the routines walk survives only when the routines tier itself
+    sees the next turn (``routines_tier.turn_begins``), so a turn answered by a tier above it ends the walk."""
+    if not _routines_wanted():
+        import sys                                    # flags off: never import; but a tier loaded earlier still sees the turn pass
+        loaded = sys.modules.get("routines_tier")
+        if loaded is not None:
+            try:
+                loaded.turn_begins(session_id)
+            except Exception:  # noqa: BLE001
+                pass
+        return
+    try:
+        import routines_tier as _rt
+
+        _rt.turn_begins(session_id)
+    except Exception:  # noqa: BLE001 - never breaks a turn
+        pass
+
+
+async def _routines_tier(text: str, user_id: str, session_id: str, kwargs: dict):
+    """The routines tier, imported only when its flags are on (see ``_routines_wanted``). Never raises."""
+    if not _routines_wanted():
+        return None
+    try:
+        import routines_tier as _rt
+
+        return await _rt.tier(text, user_id, session_id, channel=kwargs.get("channel"),
+                              extra_ctx=kwargs.get("extra_ctx"), allow_writes=kwargs.get("allow_writes") is not False)
+    except Exception:  # noqa: BLE001 - the tier never breaks a turn
+        return None
 
 
 async def _resolve_tiers(text: str, user_id: str, session_id: str, **kwargs):
@@ -973,6 +1081,7 @@ async def _resolve_tiers(text: str, user_id: str, session_id: str, **kwargs):
     # `phase="domain"` is the second half of a split run (the caller ran `phase="conversation"` already): the wrapper tiers
     # (distress, provenance, feedback, self-model) are part of the conversation half, so they must not run - or count the turn - twice.
     if kwargs.get("phase") != "domain":
+        _routines_turn_begins(session_id)
         answered = await _distress_tier(text, user_id, kwargs)
         if answered is not None:
             return answered
@@ -1106,6 +1215,12 @@ async def _resolve_tiers(text: str, user_id: str, session_id: str, **kwargs):
                                        extra_ctx=kwargs.get("extra_ctx"), allow_writes=kwargs.get("allow_writes") is not False)
         except Exception:  # noqa: BLE001 - the tier never breaks a turn
             answered = None
+        if answered is not None:
+            return answered
+        # routines (ZOE_ROUTINES + ZOE_ROUTINE_VOICE, both default OFF = returns before any work): "done" / "skip" / "later" to the
+        # step Zoe just named, "what's next?", a one-off line ("remind me to take the drill to work tomorrow", only when a routine
+        # fits; a clock time steps aside to the reminder path), "I'm off" with an undone take-with line. medical_safety.detect first.
+        answered = await _routines_tier(text, user_id, session_id, kwargs)
         if answered is not None:
             return answered
         # intercom (ZOE_INTERCOM, default OFF = returns before any work): "tell the kitchen dinner's ready", "announce: ...", "call the
