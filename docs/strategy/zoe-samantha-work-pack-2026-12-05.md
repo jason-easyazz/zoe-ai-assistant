@@ -72,7 +72,7 @@ Samantha in *Her* is: **always there, full-duplex, initiates, knows the thread o
 8. **Grows / evolves.** Once a week she can say, truthfully, “I got better at hearing you this week — here is what changed, here is the test that proved it.” Weekly reflection over feedback/corrections/misses, proposed persona/self diff through existing proposal contract, human-gated PR, deployed, measured. One closed loop on something trivial first.
 9. **Has a sense of self and opinions.** She can answer “what can you do?”, “can you order groceries?”, “are you always listening?” honestly from her real tool registry; she has a past tense about herself — opinions she voiced, commitments she made, jokes that landed or flopped; she has boundaries she will state.
 
-**What Samantha is NOT for Zoe:** not a cloud assistant, not a phone call, not a therapist, not a child's friend without a crisis path and trusted adult, not a surveillance device (unknown voices discarded, never stored unattributed; ambient capture needs W5 + consent + WA Surveillance Devices Act check), and not a model that trains on Jason's life.
+**What Samantha is NOT for Zoe:** not a cloud assistant, not a phone call, not a therapist, not a child's friend without a crisis path and trusted adult, not a surveillance device (unknown voices discarded, never stored unattributed; ambient capture needs W5 + consent + a check of the local surveillance-devices law), and not a model that trains on Jason's life.
 
 ## §4. THE ONE BIG LIST — 18 Claude-ready items, in priority order
 
