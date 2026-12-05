@@ -99,8 +99,103 @@ async def _get_compat_db():
 _STUCK_CLAIM_SECONDS = int(os.environ.get("ZOE_REMINDER_STUCK_CLAIM_S", "600"))
 
 
+# ── A reminder fired late ────────────────────────────────────────────────────────────────────────────────────────────────
+# Lateness is measured from the row's own send_at (every writer refuses a past send_at, and a quiet-hours deferral writes a
+# NEW row due at quiet end, so a row is only late when zoe-data was down, stalled, or delivery kept failing).
+#
+# _LATE_AFTER_S (120 s): past this the reminder says when it was due. An on-time fire is a few seconds late at most (the
+# scheduler wakes on the due second; the claim and the obligation read are two small queries), and every in-house
+# deferral resets send_at (quiet hours, snooze, the same-day 2-minute fallback), so anything past 2 minutes is a real gap.
+# It is the stale-one-shot grace Hermes uses (cron/missed_runs.py), and it sits below APScheduler's own 300 s misfire grace,
+# so a short restart that APScheduler fires through itself is still worded as late.
+#
+# _STALE_ONE_SHOT_S (3 h): past this a ONE-SHOT is not pushed at all. It goes to the notification centre as missed and the
+# row is consumed. A deploy restart is minutes; hours means zoe-data was down (overnight, a crash loop), and a one-shot about
+# a time of day ("at 3 call the school") pushed 3+ hours later arrives out of the blue after its moment has passed. Alarms
+# drop a missed ring after 600 s (alarms.MISSED_GRACE_S); a reminder is kept far longer because it can still be acted on,
+# and even past the cut-off it is shown, never dropped. A RECURRING reminder (an RRULE, or a time with no date = daily) is
+# never stale: it gets ONE late catch-up, worded as late. There is only ever one unfired row per reminder (the scan's
+# idempotency read), so a long outage cannot queue one fire per missed occurrence; after it fires the scan schedules the
+# next occurrence from NOW. APScheduler's coalesce only matters for interval/cron triggers; a date job has one run time.
+_LATE_AFTER_S = 120
+_STALE_ONE_SHOT_S = 3 * 60 * 60
+
+
+def _parse_utc(value) -> datetime | None:
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _due_words(due_utc: datetime, now_utc: datetime) -> str:
+    """When it was due, as said: "9 PM", "9 PM yesterday", "9 PM on Monday" (household clock)."""
+    from proactive.triggers.reminder_scan import zoe_now
+    due_local, today = zoe_now(due_utc), zoe_now(now_utc).date()
+    # Said the way skybridge_service._spoken_clock says a time ("9 PM", "9:30 AM"); not imported from there, because that
+    # module drags the whole Skybridge stack into the reminder fire path.
+    hour12 = due_local.hour % 12 or 12
+    clock = f"{hour12}{f':{due_local.minute:02d}' if due_local.minute else ''} {'PM' if due_local.hour >= 12 else 'AM'}"
+    if due_local.date() == today:
+        return clock
+    if due_local.date() == today - timedelta(days=1):
+        return f"{clock} yesterday"
+    return f"{clock} on {due_local.strftime('%A')}"
+
+
+async def _is_recurring_reminder(item_id: str) -> bool:
+    """True when the reminder repeats (a supported RRULE, or a time with no date: daily). An unreadable row counts as
+    recurring, so a read error delivers the reminder late instead of withholding it."""
+    if not item_id:
+        return False                    # a bare one-shot nudge (POST /api/proactive/schedule, a tool)
+    try:
+        async with _get_compat_db() as db:
+            async with db.execute(
+                "SELECT due_date, due_time, recurring_pattern FROM reminders WHERE id = ?", (item_id,)
+            ) as cur:
+                r = await cur.fetchone()
+    except Exception:
+        return True
+    if r is None:
+        return False
+    from reminder_recurrence import parse_rrule
+    return parse_rrule(r["recurring_pattern"] or "") is not None or bool(r["due_time"] and not r["due_date"])
+
+
+async def _note_gap(scheduled_id: str, note: str, *, consume: bool = False) -> None:
+    """Record a delivery gap on the row's existing ``last_error`` field (``consume`` also marks it fired)."""
+    sql = ("UPDATE proactive_scheduled SET last_error = ?, fired = 1 WHERE id = ?" if consume
+           else "UPDATE proactive_scheduled SET last_error = ? WHERE id = ?")
+    async with _get_compat_db() as db:
+        await db.execute(sql, (note[:500], scheduled_id))
+        await db.commit()
+
+
+async def _show_missed(scheduled_id: str, user_id: str, message: str, item_id: str, due_utc: datetime,
+                       late_s: int, now_utc: datetime) -> None:
+    """A stale one-shot: into the notification centre as missed, row consumed with the gap recorded. Not pushed, not spoken.
+    Raises when the notification cannot be written, so the caller's failure path keeps the row for a bounded retry."""
+    import voice_phrases
+    from proactive.engine import insert_in_app_notification  # deferred import
+    text = voice_phrases.say("reminder_missed", scheduled_id, due=_due_words(due_utc, now_utc), reminder=message)
+    if not await insert_in_app_notification(user_id, "Missed reminder", text):
+        raise RuntimeError("missed reminder could not be shown")
+    await _note_gap(scheduled_id, f"missed: due {_utc_iso(due_utc)}, found {late_s}s late; shown as missed, not pushed",
+                    consume=True)
+    log.warning("reminder_gap scheduled=%s item=%s due=%s late_s=%d outcome=shown_missed",
+                scheduled_id, item_id or "-", _utc_iso(due_utc), late_s)
+
+
 def _utc_iso(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _row_get(row, key: str):
+    try:
+        return row[key]
+    except (KeyError, IndexError, TypeError):
+        return None
 
 
 async def _claim_scheduled_for_fire(scheduled_id: str):
@@ -120,7 +215,7 @@ async def _claim_scheduled_for_fire(scheduled_id: str):
         async with db.execute(
             "UPDATE proactive_scheduled SET claimed_at = ? "
             "WHERE id = ? AND fired = 0 AND (claimed_at IS NULL OR claimed_at < ?) "
-            "RETURNING id, user_id, message, item_id, schedule_generation",
+            "RETURNING id, user_id, message, item_id, schedule_generation, send_at, attempts",
             (_utc_iso(now), scheduled_id, stuck_cutoff),
         ) as cur:
             row = await cur.fetchone()
@@ -247,6 +342,26 @@ async def _fire_reminder(pending_id: str, user_id: str = "", message: str = "") 
         return
 
     try:
+        # Late or stale (see _LATE_AFTER_S / _STALE_ONE_SHOT_S). A claim without send_at (an older row shape) is on time.
+        now = datetime.now(timezone.utc)
+        due = _parse_utc(_row_get(claim, "send_at"))
+        late_s = int((now - due).total_seconds()) if due else 0
+        if late_s > _LATE_AFTER_S:
+            if late_s > _STALE_ONE_SHOT_S and not await _is_recurring_reminder(item_id):
+                await _show_missed(pending_id, user_id, message, item_id, due, late_s, now)
+                return
+            import voice_phrases
+            words = _due_words(due, now)
+            if (_row_get(claim, "attempts") or 0) == 0:
+                message = voice_phrases.say("reminder_late", pending_id, due=words, reminder=message)
+            else:
+                message = voice_phrases.say("reminder_late_retry", pending_id, due=words, reminder=message)
+            try:   # the record is best-effort here: a failed note must never hold back the reminder itself
+                await _note_gap(pending_id, f"late: due {_utc_iso(due)}, fired {late_s}s late")
+            except Exception:
+                log.warning("reminder_gap: could not record the late fire on %s", pending_id)
+            log.warning("reminder_gap scheduled=%s item=%s due=%s late_s=%d outcome=fired_late",
+                        pending_id, item_id or "-", _utc_iso(due), late_s)
         await fire_notification(
             user_id=user_id,
             message=message,
