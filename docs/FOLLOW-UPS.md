@@ -15,23 +15,23 @@ cap's test-only gaps), small bugs, checks owed.
 [ROADMAP.md](ROADMAP.md).
 
 **Rules**
+- A PR that replaces another says "Replaces #N" in its description; `.github/workflows/close-replaced.yml` closes #N when it merges.
 - When a PR merges with deferred findings, add them here in the same or the next PR.
 - Follow-ups are fixed in batches, one PR per area (the area headings below).
 - A fixed item is deleted with the fixing PR's number in the commit message. The
   register lists only what is still open; git history is the record of what closed.
 - Bugs and security come first within an area, then test gaps.
+- This repository is public: findings about the live box's own network or security setup, and anything naming the
+  household's devices, are kept in the private landing notes on the box, not here.
 
 ## Home & climate
 
-- **security** HA's port 8123 may be reachable from the LAN without the nginx `/ha/` gate, and host networking adds per-integration listeners (climate call-back, WebRTC, discovery). The compose change must bind HA to loopback and list every LAN port; check `docker-compose.yml`, `tests/unit/test_compose_loopback_binds.py`, `test_host_firewall_ruleset`, `modules/test_validate_module_security`. (home work 2026-11-30)
-- **bug** HA runs on host networking from a compose override outside the repo; a plain recreate (deploy touching HA, HA upgrade) reverts it. Move it into `docker-compose.yml` and re-check before any HA recreate. (home work 2026-11-30)
 - **bug** `touch/home.html:4202` `_dvList`: a late device-list response can overwrite another dialog; needs the dialog-child guard. (#2789)
 - **bug** `setup-home.js:38` save-timeout message says "Nothing was changed" though `rooms.py:359` may have committed; say "not confirmed, reload to check". (#2789)
 - **bug** `setup-home.js:120` enables Rename for a panel adult-voice-session viewer while the rename route stays member-only (flag off). (#2789)
 - **bug** `routers/ha_control.py:177` panel climate writes never send `check_limits`, so the bridge range check covers spoken settings only (flag on). (#2789)
 - **bug** A child's spoken title like "Word: rest" reads as a URI scheme and is adult-only on the HA play path; require a non-space after the scheme or use a known-scheme list. (#2716)
 - **check** Unlock/open asks from a non-adult over chat gave a half-sentence from the brain and no tool call; the refusal path is proven by tests only. Re-check live. (#2715)
-- **check** A trial custom component and local config in the live HA config are untracked: add `.gitignore` entries for `homeassistant/custom_components/fglair_local/` and `homeassistant/harmony_*.conf`, and keep per-household HA config outside the tracked `configuration.yaml` (a deploy fast-forward refuses when an incoming commit touches a locally modified tracked HA file). (live checkout 2026-11-30)
 - **check** The `music_jsruntime_probe` was not run after bgutil 2.0.2 went live; run it next time Music Assistant is up. (#2768)
 - **test gap** `test_home_climate.py:80,82` lamp / named-room tests pass an empty or pre-filtered list; exercise the resolver with lamp plus climate devices. (#2789)
 - **test gap** `test_ha_bridge.py:416` slow-read tests patch the cap to 0.05; assert the shipped 1.5 s default. `:387` wrong-domain cases send `hvac_mode` instead of each action's own field. (#2789)
@@ -142,7 +142,6 @@ cap's test-only gaps), small bugs, checks owed.
 
 ## Brain sidecar
 
-- **security** `flue-zoe-brain-2x` listens on `*:3579` (all interfaces); the token gate fails closed and no off-box clients were seen 2026-12-05. Bind to 127.0.0.1 (owner to OK). (Muse optimisation doc 10.9)
 - **bug** `flue-zoe-brain-2x` `recall_precedence_doctrine.test.ts` "doctrine stays short and imperative for the 4B model" fails on main (532/533) and the whole TS suite is not in CI; fix it, then add the suite to CI (marker-equivalent).
 
 ## Panel UI
@@ -159,7 +158,6 @@ cap's test-only gaps), small bugs, checks owed.
 - **bug** `after_voice_more.sh` re-appends a held PR to `voice-pending` every ~5 s through the default branch (`landing_requeue_decision` should drop it when `landing_is_held`), keeping the test lane shut (tm.sh exit 97); also do not re-queue rc 6/143. (2026-12-03)
 - **bug** `release_on_green.py`: a watcher started on head A released after head B was pushed, on A's green validate; re-read the head each poll and require validate green on that head. (2026-11-29)
 - **bug** A lander does not re-check the gate during its probe, so a manually started night window can overlap (the window then refuses). (#2731)
-- **bug** `scripts/setup/p0-deroot/libexec/zoe-db-exec:53-56` 4 KiB exclusion-list limit bypassed: command substitution strips trailing newlines before `${#list}` and `head` ignores the rest; check the raw byte count before stripping. (#2494)
 - **bug** `cross_review_polly.sh:48` / `cross_review.sh:91` bound the `sudo -n -l` probe with a timeout and count it in the budget. (#2627)
 - **test gap** `test_cross_review_fallback.py:784` default-order test covers only codex success; add codex-fails -> pi runs. (#2661)
 - **test gap** `tests/test_panel_auth.py` fails to import when run alone (`routers/auth.py` shadows top-level `auth`); mixed with house_state/relay/auth/member_delete files it gives 20 failures and 42 errors (`proactive` is not a package). Fix the import path or conftest. (pre-existing)
@@ -169,7 +167,6 @@ cap's test-only gaps), small bugs, checks owed.
 - **test gap** Guard checker permits rebinding `_sys.exit` inside the refusal branch; check `_sys`/attr rebinding and require the guard body to be exactly print + exit. (#2717)
 - **test gap** #2759 r4: narrow the three strict xfails to the known outcome (`pytest.raises` or a targeted assert); the stays-forgotten later-mention assertion needs a control showing the mention would store without the forget. (#2759)
 - **check** The full zoe-data lane grew swap by 373 MB in one run; look at the full lane's memory use and the test-lane memory guard. (safe-test, 2026-11-30)
-- **check** cloudflared 2026.10.0 -> 2026.10.2 or later (intermediate-certificate compromise noted in Cloudflare's 2026-10-20 post): update, redeploy, verify version and tunnel connected.
 - **docs** Runbook examples next to live config should not be paste-runnable (placeholder guard or comment-prefixed): a docs helper ran an example as shell and appended a placeholder to the switch-on env file. (near-miss 2026-11-30)
 
 ## Security
