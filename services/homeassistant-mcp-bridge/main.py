@@ -4,7 +4,7 @@ Zoe Home Assistant MCP Bridge Service
 Provides MCP tools for controlling Home Assistant devices and automations
 """
 
-from fastapi import FastAPI, HTTPException, Query, Depends
+from fastapi import FastAPI, HTTPException, Query, Depends, Request
 from pydantic import BaseModel
 from typing import List, Optional, Dict, Any
 from datetime import datetime
@@ -375,7 +375,7 @@ async def get_entity(entity_id: str):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/devices/control")
-async def control_device(request: DeviceControlRequest):
+async def control_device(request: DeviceControlRequest, http_request: Request = None):
     """Control a device (light, switch, etc.) in Home Assistant"""
     try:
         entity_id = request.entity_id
@@ -401,7 +401,7 @@ async def control_device(request: DeviceControlRequest):
         needed = _CLIMATE_SETTING_FIELD.get(action)
         if needed and not isinstance(data.get(needed), str):
             raise HTTPException(status_code=400, detail=f"{action} needs a '{needed}' string")
-        if action in _CLIMATE_ONLY_ACTIONS and request.check_limits:
+        if action in _CLIMATE_ONLY_ACTIONS and (request.check_limits or (http_request is not None and http_request.headers.get("x-zoe-check-limits") == "1")):
             # Only when the caller asks (Zoe, with her home door on): with it off every climate call is main's, no extra read.
             # Checked against the unit's own state BEFORE the call, FAIL-OPEN: a temperature outside its reported range or a
             # mode / fan / preset / swing not in its own list is refused with the reason; a state read that fails, is slower

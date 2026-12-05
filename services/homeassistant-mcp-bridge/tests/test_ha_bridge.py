@@ -330,8 +330,8 @@ def _control(bridge_module, monkeypatch, body, unit=_UNIT, check_limits=True):
     there = the unit cannot be read). ``calls`` is every service call that went out. ``check_limits``: the caller asks for the
     pre-check (Zoe does only while her home door is on); the climate tests here exercise the check, so it defaults to asked."""
     calls = []
-    if check_limits and body.get("action", "").startswith("set_") and body.get("action") != "set_brightness":
-        body = dict(body, check_limits=True)
+    headers = ({"X-Zoe-Check-Limits": "1"} if check_limits and body.get("action", "").startswith("set_")
+               and body.get("action") != "set_brightness" else {})
 
     async def fake_call_service(domain, service, entity_id=None, data=None):
         calls.append((domain, service, entity_id, data))
@@ -355,7 +355,7 @@ def _control(bridge_module, monkeypatch, body, unit=_UNIT, check_limits=True):
     monkeypatch.setattr(bridge_module.ha_bridge, "_make_request", fake_make_request)
     _SLOW.clear()
     started = time.monotonic()
-    resp = TestClient(bridge_module.app).post("/devices/control", json=body)
+    resp = TestClient(bridge_module.app).post("/devices/control", json=body, headers=headers)
     _SLOW["elapsed"] = time.monotonic() - started
     return resp, calls
 

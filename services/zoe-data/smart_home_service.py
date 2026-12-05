@@ -1381,13 +1381,29 @@ async def resolve_smart_home(
         targets = live
         import home_opening
 
+        import os_shadow
+
+        asked_n = len(targets)
+        # OFF over several devices with the home door on (owner 2026-12-05, "every device"): a device the adults-only check refuses
+        # is left out and named, the rest go ahead; with the door off this is main's rule (any refusal refuses the command)
+        skip_refused = (not on) and len(targets) > 1 and os_shadow.area_on("home")
+        refused_off: list = []       # names left on because the speaker may not switch them off (a mixed "turn off", door on)
+        kept: list = []
         for d in targets:      # a spoken on / off aimed at a lock or a cover: said plainly, and nothing is sent to any device
             if await home_opening.refused(str(d.get("entity_id")), "turn_on" if on else "turn_off", via="spoken"):
+                if skip_refused:
+                    refused_off.append(d.get("name") or str(d.get("entity_id")))
+                    continue
                 return {"handled": True, "auth_required": True, "intent": {"domain": "smart_home", "action": action},
                         "spoken_summary": home_opening.REFUSAL, "cards": [], "actions": []}
+            kept.append(d)
+        if refused_off:
+            if not kept:
+                return {"handled": True, "auth_required": True, "intent": {"domain": "smart_home", "action": action},
+                        "spoken_summary": home_opening.REFUSAL, "cards": [], "actions": []}
+            targets = kept
         ok_any = False
         controlled: list[str] = []
-        refused_off: list = []       # names left on because the speaker may not switch them off (a mixed "turn off", door on)
         timed_out: list = []
         _TIMED_OUT.set(timed_out)
         # Several devices with the Zoe OS home door on: every QUIET command (a light or a media player off) is sent FIRST, never
@@ -1454,7 +1470,10 @@ async def resolve_smart_home(
         except asyncio.TimeoutError:
             refreshed = devices
         label = "dimmed" if action == "set_brightness" else ("on" if on else "off")
-        if len(targets) == 1:
+        if ok_any and refused_off:       # a mixed OFF: what went off, and what was left on, by name
+            spoken = (f"Turned {len(controlled)} of {asked_n} devices {label}. I can't switch off "
+                      f"{_join_names(refused_off)} for you.")
+        elif len(targets) == 1:
             nm = targets[0].get("name") or "that"
             if ok_any:
                 spoken = f"Turned {nm} {label}."
@@ -1466,9 +1485,6 @@ async def resolve_smart_home(
             if ok_any and timed_out:
                 spoken = (f"Turned {len(controlled)} of {len(targets)} devices {label}; the rest are taking longer than usual, "
                           "so I can't confirm them.")
-            elif ok_any and refused_off:
-                spoken = (f"Turned {len(controlled)} of {len(targets)} devices {label}. I can't switch off "
-                          f"{_join_names(refused_off)} for you.")
             elif ok_any:
                 spoken = f"Turned {len(targets)} devices {label}."
             elif timed_out:
