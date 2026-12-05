@@ -10,9 +10,11 @@ disables; no ``ZOE_INTERNAL_TOKEN`` = unavailable). Body ``{telegram_id, text, u
 
 ``send`` never raises and never logs the token or the text. Its outcome says whether a retry is SAFE:
   * ``sent``      - HTTP 200: delivered.
-  * ``retry``     - definitely not delivered (could not connect, 401/429/5xx/502 "telegram refused"): safe to retry.
+  * ``retry``     - definitely not delivered (could not connect, 401/429/5xx, 502 = Telegram refused it or the bot's
+                    request never left): safe to retry.
   * ``refused``   - will never succeed as asked (400 bad request, 403 not a linked member): do not retry.
-  * ``uncertain`` - the request may have reached Telegram (a timeout after it was sent): never re-send it
+  * ``uncertain`` - the request may have reached Telegram (our read timed out, or the bot answered 504: its own send
+                    timed out or lost the response after the request left): never re-send it
                     (no provider offers an idempotency key, so the rule is at most once, never silently lost).
 """
 from __future__ import annotations
@@ -71,6 +73,9 @@ async def send(telegram_id: str, text: str, url: Optional[str] = None, label: Op
         return "uncertain"
     if r.status_code == 200:
         return "sent"
+    if r.status_code == 504:
+        logger.info("telegram_notify: the bot could not confirm the send (HTTP 504)")
+        return "uncertain"
     if r.status_code in (400, 403):
         logger.info("telegram_notify: the bot refused the message (HTTP %s)", r.status_code)
         return "refused"

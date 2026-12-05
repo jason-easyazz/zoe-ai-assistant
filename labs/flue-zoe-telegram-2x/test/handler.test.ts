@@ -14,6 +14,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import {
+  NO_ANSWER_REPLY,
+  UNCONFIRMED_REPLY,
+  createUnlinkedReplyGate,
   handleIncoming,
   handleNew,
   handleStart,
@@ -206,4 +209,77 @@ test('handleNew: a resolver failure does not rotate the epoch either (fail close
 
   assert.equal(bumped, false, 'a resolver error must fail closed, not open');
   assert.match(replies[0]!, /went wrong/i);
+});
+
+// ─── strangers: one linking reply per sender per day ─────────────────────────
+
+/**
+ * NEGATIVE CONTROL run: with the `unlinkedOnce` check removed from handleIncoming the
+ * second and third messages each got the linking reply (3 replies, not 1) and this failed.
+ */
+test('an unlinked sender gets the linking reply once per 24 h, stamped BEFORE the send', async () => {
+  let clock = 1_000_000;
+  const gate = createUnlinkedReplyGate(24 * 60 * 60 * 1000, () => clock);
+  const replies: Array<[number, string]> = [];
+  let failNext = true;
+  const deps = (from: number) => ({
+    resolve: async () => null,
+    ask: async () => assert.fail('the brain must not be asked for a stranger'),
+    session: (chatId: number) => `telegram-${chatId}`,
+    reply: async (t: string) => {
+      if (failNext) {
+        failNext = false;
+        throw new Error('send failed'); // the first send fails: the stamp must already be down
+      }
+      replies.push([from, t]);
+    },
+    unlinkedOnce: gate,
+  });
+
+  await assert.rejects(handleIncoming(55501, 55501, 'hi', deps(55501)));
+  await handleIncoming(55501, 55501, 'hello?', deps(55501));
+  await handleIncoming(55501, 55501, 'anyone?', deps(55501));
+  assert.deepEqual(replies, [], 'a failed send must not become a reply on every later message');
+
+  await handleIncoming(55502, 55502, 'hi', deps(55502)); // another stranger is counted on their own
+  clock += 24 * 60 * 60 * 1000; // a day later the first one may be told again
+  await handleIncoming(55501, 55501, 'hi again', deps(55501));
+  assert.deepEqual(replies, [[55502, unlinkedMessage(55502)], [55501, unlinkedMessage(55501)]]);
+});
+
+test('the stranger gate stays bounded: past the cap the oldest stamp is dropped', () => {
+  const gate = createUnlinkedReplyGate(1000, () => 0, 2);
+  assert.equal(gate(1), true);
+  assert.equal(gate(2), true);
+  assert.equal(gate(3), true); // evicts 1
+  assert.equal(gate(2), false);
+  assert.equal(gate(1), true);
+});
+
+// ─── a brain failure gets one fixed sentence, never silence ──────────────────
+
+/**
+ * NEGATIVE CONTROL run: with handleIncoming calling deps.ask directly (no askOrExplain)
+ * the error escaped to app.ts and the person got nothing (replies = []), and this failed.
+ */
+test('a brain error or timeout gets ONE fixed sentence; "could not confirm" unless the request never left', async () => {
+  const cases: Array<[unknown, string]> = [
+    [Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED' } }), NO_ANSWER_REPLY],
+    [new DOMException('The operation was aborted due to timeout', 'TimeoutError'), UNCONFIRMED_REPLY],
+    [Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET' } }), UNCONFIRMED_REPLY],
+    [new Error('brain 500 boom'), UNCONFIRMED_REPLY],
+  ];
+  for (const [err, expected] of cases) {
+    const replies: string[] = [];
+    await handleIncoming(99999, 42, 'add milk to the list', {
+      resolve: async () => 'member-a',
+      ask: async () => {
+        throw err;
+      },
+      session: (chatId) => `telegram-${chatId}`,
+      reply: async (t) => void replies.push(t),
+    });
+    assert.deepEqual(replies, [expected], String(err));
+  }
+  assert.match(UNCONFIRMED_REPLY, /couldn't confirm/);
 });
