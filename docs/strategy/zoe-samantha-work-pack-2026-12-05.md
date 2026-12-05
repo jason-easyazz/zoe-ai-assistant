@@ -104,7 +104,7 @@ Samantha in *Her* is: **always there, full-duplex, initiates, knows the thread o
 **Priority:** P0 — cheapest “she knows who she is” fix, ~0 RAM, no new model. **Effort:** S–M (days). **Theme:** Self & user model.
 **Goal:** Jason's code-review finding, directly: Zoe does not understand what she is, who she is, or what tools she has. Give her both blocks, in every turn, in the live brain.
 **Verified files:** `labs/flue-zoe-brain-2x/src/agents/zoe.ts` — live brain, `ZOE_INSTRUCTIONS` (soul + 9 doctrines, 2,332 tokens), all tools registered every render, progressive disclosure at the wire (`src/tools/tool-groups.ts`); `labs/flue-zoe-brain-2x/src/doctrines.ts`, `src/soul.ts`; `services/zoe-data/brain_dispatch.py` — selects `flue > core > legacy`; `services/zoe-data/persona_layer.py` + `docs/knowledge/persona-layer.md` — persona record, 175-token budget, envelope to Flue; `services/zoe-data/memory_service.py`, `user_portrait.py` — *verify paths with `search_code` before editing*; evolution plan §8.x gap #1 (user-model block ≤300–400 tokens, rebuilt by dreaming, stable-prefix ordering) and gap #5 (proactivity selector precomputed in dreaming); `docs/strategy/zoe-evolution-harness-plan.md` — `zoe_capability_profile` (plan, not built).
-**Flags:** No new flag for the blocks themselves if they are prompt composition (follow persona envelope pattern); if a flag is needed, default OFF, e.g. `ZOE_USER_MODEL_BLOCK` / `ZOE_CAPABILITY_BLOCK`, registered.
+**Flags:** No new flag for the blocks themselves if they are prompt composition (follow persona envelope pattern); if a flag is needed, default OFF, e.g. `ZOE_USER_MODEL_BLOCK` / `ZOE_CAPABILITY_BLOCK`, registered. *(Checked 2026-12-05: the general rule wins, every behaviour change ships behind a registered default-off flag; the blocks are `ZOE_USER_MODEL_BLOCK`, live, and `ZOE_CAPABILITY_BLOCK`, #2795.)*
 **Steps:** (1) Build user-model block (≤300–400 tokens, rebuilt by dreaming/consolidation job, stable-prefix ordering): who Jason is, what matters right now, open promises, recent emotional thread — present in *every* turn, not retrieved on demand. (2) Build matching capability/self block: generated inventory from MCP tool registry + 11 `panel_*` tools + skills + known failures, injected as stable prompt section, so brain can reason “I can do X, I can't do Y, here's how I'd do X”. This is the runtime form of `zoe_capability_profile`. (3) Add W10.1 `zoe_self` scope + `[self]` recall block — her own voiced opinions, commitments, what she did. (4) Verify against live Flue brain lane, not legacy lane.
 **DoD:** On held-out “what can you do?” / “can you order groceries?” / “are you always listening?” turns, Zoe answers from real registry with honest no where she cannot, and does not claim a tool she does not have. Prompt-cache reuse does not regress (brain cache misses: 48 in 27 days today — measure before/after). User-model block byte-stable across turns for same Jason state.
 **Test:** Unit tests for block rendering + token budget (≤400 / ≤175, reject-at-write if over, never truncate); replay gate; live panel turns.
@@ -276,7 +276,12 @@ Samantha in *Her* is: **always there, full-duplex, initiates, knows the thread o
 **Risks:** Do NOT use model judge on live path. Do NOT invent stand-in scenarios from real turns without owner approval (invented stand-ins only).
 **Dependencies:** None — start instruments with Item 1.
 
-## §5. Suggested order for Claude — review whole first, then start here
+## §5. The pack's original suggested order (superseded: the order of work is `docs/ROADMAP.md`)
+
+> **Checked 2026-12-05:** this section is design evidence only. What to do next, and in what order, lives in
+> [`docs/ROADMAP.md`](../ROADMAP.md) (Now / Next), which took items 3, 11 and 4 as Next 1 to 3 with the owner's yes. Do not
+> start work from the list below; see the [checked review](zoe-samantha-work-pack-review-2026-12-05.md).
+
 
 **Claude: review the entire pack (§0–§4) before writing any code. Check the two conflicts in §0.5–§0.6 against the live repo, and confirm flag names / file paths with `search_code` + `get_file_contents` at HEAD before editing. If a path in this pack does not exist at the HEAD you are working from, stop and say so — do not invent it.**
 
