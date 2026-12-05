@@ -27,7 +27,7 @@ changes; keep the date of the evidence, not of the edit. Ideas live in [IDEAS.md
 | Spoken reply length, brain turns | p50 6.6 s; 31 of 123 over 8 s | same |
 | Brain turns that re-read 1,000+ prompt tokens | 24 % (54 % re-read 200+) | brain journal joined to voice turns, 11-17 to 12-04 |
 
-Both first-sound and first-useful-words are tracked: a quick acknowledgement is a response, not an answer.
+Both first-sound and first-useful-words are tracked: a quick acknowledgement is a response, not an answer. These figures are the BASELINE before the 2026-12-05 changes (#2806 and the b13004 brain): the after-measurement (the same short set, warm and after a restart, acknowledgements excluded from useful audio) is not yet taken.
 
 ## The household journeys (the proof that matters)
 
@@ -35,7 +35,7 @@ Both first-sound and first-useful-words are tracked: a quick acknowledgement is 
 |---|---|---|---|
 | Interrupt and correct ("No, Friday" mid-answer, answered without a repeat, nothing changed) | not yet | lab run in progress 2026-12-05 | not yet |
 | Recall a corrected fact the next day (and not for the next speaker; gone after a forget) | not yet | not yet | not yet |
-| Set and deliver one reminder (fires once, on time, says what it is) | yes, #2759 (2026-12-05) | not yet | not yet |
+| Set and deliver one reminder: reaches the intended person once, on time, says what it is, and still does after a restart | harness yes, #2759 (2026-12-05); restart case not yet | not yet | not yet |
 | Switch speakers at the wall | not yet | not yet | not yet |
 | Lose the internet and still do the basics | not yet | not yet | not yet |
 | Two requests in one sentence ("add milk and what's on tomorrow") | a strict known-fault test on main (second half dropped); fix in progress | not yet | not yet |
@@ -60,6 +60,7 @@ Both first-sound and first-useful-words are tracked: a quick acknowledgement is 
 
 | What | Evidence |
 |---|---|
+| Lists, reminders and notes run on the kernel and are used every day | in daily use since 11-19 / 11-30 (an area being used is NOT the same as the reminder delivery journey above passing: that has its own row and is not yet proven on the panel) |
 | A short "one moment" on tool turns | on; fired on 9 of 72 brain turns (11-17 to 12-04), late (~2.5 s) because it is synthesised on the spot |
 | Speech-to-text runs while the person is still talking | on; 20 ms median after speech ends (panel, 11-15 to 12-05) |
 | Follow-up without the wake word (5 s window) | used more than the wake word: 111 follow-ups vs 92 wakes (same window) |
