@@ -1,7 +1,7 @@
 ---
 type: roadmap
 audience: Jason + every agent
-updated: 2026-11-14
+updated: 2026-12-01
 ---
 # Zoe roadmap
 
@@ -27,60 +27,34 @@ Now; (4) triage the week's new [`knowledge/open-problems.md`](knowledge/open-pro
 
 ## Now (this week, at most 5)
 
-**Zoe OS migration (owner, 2026-11-18):** Move each area directly behind one fall-back flag; the kernel decides and records while data stays in its existing store. Complete the live checks, forget by record, delay measurement and cleanup for each area.
+Decided 2026-12-01 from the night's research ([records](research/index.md)). Owner rules: the kernel first, then quality; lab-prove before live;
+adopt maintained projects over home-grown ones on a real tie; local and private; the three fixed models; voice first on the panel;
+nothing runs model-written code; one test lane. **Built but off is not done**: an item here is finished when it has been switched on,
+checked on the real box and measured, not when its pull request merges.
 
-- **Lists:** one door, kernel rules and `ZOE_OS_LISTS=kernel`.
-- **Reminders:** move after lists, carrying the parked fixes.
-- **Alarms and timers:** move after reminders.
-- **Routines:** built on the kernel (old-style store parked).
-- **Calendar:** move after routines.
-- **Remaining tools:** move one at a time.
-
-**The order (owner, 2026-11-14: "your plan sounds fine, get it all done asap"):** make failure loud, then sound human, then know you,
-then feeds in, then evolve herself. Inputs: [gap audit](research/gap-audit-2026-11-13.md) section 9 and the
-[Samantha frontier](research/samantha-frontier-2026-11-11.md). "Today" values are the felt scorecard's before-reading of 2026-11-14
-(7-day window unless named); a predicted gain is labelled as one.
-
-**Cross-cutting: you cannot manage what you cannot measure.** The felt scorecard (`labs/felt-scorecard`, #2424, extended by #2456 with
-first sound under 1 s, corrections applied and alerts by source) is the instrument: every item names its number and reports before and
-after, including when it did not move. Speed: one embedding fix (#2460, open: the palace embedder pads each batch to its longest text,
-not 256 tokens) measured on this box, synthetic bench, p50: memory writes 55.6 to 16.9 ms (about 3x), lookups 48.6 to 8.1 ms (about
-6x); the recall-side half merged as #2452. A whole-system speed audit for more of the same was done on 2026-11-14 (kept privately, numbers only): its estimate is a first spoken word at about 1.6-1.9 s after the top fixes, a floor near 1.5 s without changing the models, and under 1 s only with the panel's own sound, a fast path for common commands, or end-of-turn prediction; its items are on branches, no PR yet. Brain cache
-misses on household panel turns: 48 in 27 days (26 first-of-day, 22 warm); no item below may raise it.
-
-1. **Make failure loud.** Undeliverable owner alerts are kept and retried, and broken alerting surfaces on a second channel (#2458,
-   open, ready; zoe-data, so replay-gated). The restore drill retries daily until it passes, and a stale drill alarms (#2459, draft,
-   after #2458; then the timer install and the first real drill are live steps). The health check that was not running: #2457 merged,
-   and read on the box 2026-11-14 its timer runs every 5 minutes and checks the night-window timer. An unconfigured forget ledger is a
-   red health check and an honest reply (#2462, draft; this box is configured, it protects a fresh install). Numbers: owner alerts lost
-   9 (2026-10-28 to 11-03), to 0; restore drill passes 0 ever (last run 2026-11-08 failed), to one pass and then weekly; night windows
-   ok 22 of 30. Agent build, owner for the live installs.
-2. **Sound human, step 1: first-clause streaming with a pinned voice style.** Speak the first clause as soon as it is safe, with one
-   Kokoro style and speed for the whole reply. Number: speech end to first sound p50 2.73 s / p90 4.47 s (47 panel turns); expected
-   p50 about 2.3-2.5 s (predicted, not measured); the share of turns with first sound inside 1 s (8.5%) does NOT move with this step.
-   State: built on a branch, no PR yet. The clause splitter already exists `[default ZOE_FIRST_SOUND_CLAUSE=off]` but gains nothing
-   alone (reply polishing releases text only at sentence ends), so the build adds a clause release with byte-identical text. Gate: an
-   exhaustive text-equivalence test, the voice replay with the flag off and on, then an owner listen.
-3. **Know you: the structural memory redesign.** The model proposes a structured claim; code validates it against the people graph
-   and stored attributes; anything ambiguous is left as said. One permanent golden set (synthetic names), no per-phrase patches.
-   First a same-turn pending-correction marker (new flag, off) and the golden set scored against today's path as a report; then QA
-   round 10 against it. Number: corrections applied to stored memory 0 in 7 days (n=0, a count: household volume cannot carry a
-   bar); golden-set pass rate of today's path: not measured yet (that report is the first step). State: hyphenated-name guard #2461
-   open, ready; golden set and marker on branches, no PR. Gate: the flip bar (owner decisions below), the replay, and the cache-miss
-   count above.
-4. **Feeds in: an external calendar, read-only,** connected by QR on the panel and finished on the phone. State: stage 0 plumbing
-   #2440 merged 2026-11-13; one shared calendar read path #2447 merged; the remaining readers moved onto it #2463 (draft). Built but
-   off: the connected-accounts secret store refuses every write by design, so nothing can connect yet. The engine is being built to
-   take calendar bytes from a separate fetcher and store no link: a calendar link is a credential, and the owner's standing rule is
-   that no real credential is held until the services are de-privileged and the credential broker exists. **So de-privileging and
-   the broker (Next 4) are on the critical path for feeds.** Number: connected calendars 0; sync-run counts are the instrument.
-   Gate: Next 4, the owner decisions below, the replay (a new parser dependency).
-5. **Evolve herself: self-heal on this unit, with a supervisor outside the process.** A fault becomes a fix in a worktree, passes
-   sandboxed gates and lands by PR here. State: lab only, nothing installed: #2443 and #2451 merged (gates in a sandbox; "fixed" means
-   the reproduction test passes); the owner inbox and a measure step that cannot pass unmeasured #2453 merged (a yes records the
-   decision and dispatches nothing yet; board mirror `[default ZOE_EVOLUTION_BOARD_MIRROR=off]`); the supervisor is on a branch, no
-   PR. Number: evolution proposals decided 0 of 777 open; fault-to-verified-fix time unmeasured. Gate: no unattended run until the
-   supervisor exists; then the owner's dry, local and full steps, each a live change.
+1. **Finish the kernel: three follow-ups, then the switch-ons.** Outcome: every area decided and recorded by the kernel, one area per
+   sitting, each rehearsed by day. State: the kernel stack is on `main` (memory #2708, lookups and messages #2710, routines #2713, the
+   routines card #2714); lists, notes and journal are live; every other area is built and waiting for its switch-on. Follow-ups first:
+   the stricter request-scope guard; the roster refresh gap in the ask path (it touches the three live areas); the stronger screenshot
+   test. Then reminders next and home control last (it also needs the two-level home rule, #2740, brought up to date and landed).
+   Gate: a live check and a voice replay per area. Records: [Zoe OS](architecture/zoe-os.md), [cutover plan](architecture/zoe-os-cutover-plan.md).
+2. **Router to the bar, safely.** Outcome: the small router beats the measured bar on every tool. State: the bar is measured; the
+   improvement loop runs each night from the best version until it passes (round 1 was training when this was written). By day:
+   targeted examples from practice-set misses; label cleaning for the three tools held back too hard; a near-duplicate check between
+   training and test data; a check that a win is not driven by one tool. Going live is a separate step: the voice-path change for the five
+   new tool numbers, a replay and a review. Gate: voice is down while it trains, so each further night is the owner's call. Records: the
+   router deep dive of 2026-11-30 (kept with the working notes, not in this repository yet) and [two-stage router rollout](knowledge/two-stage-router-rollout.md).
+3. **Land what is built.** Outcome: the finished work reaches the household. State: calendar card (#2762) and routines usability (#2771)
+   wait for the brain to be back; notifications (#2723) and forget (#2766) once fixed; the three wake-gate follow-ups; the panel deploy
+   of the wake-word fix (#2728, merged, deploy owed). Keep collapsing the open pull requests one area at a time. Gate: review and a replay
+   for anything on the voice path.
+4. **Look after the panel properly.** Outcome: the panel reports its own health, updates itself with a revert on failure, and its settings
+   are code with a backup. State: not built. Today every panel change is deployed by hand with no way to see whether it worked, so this
+   comes before any new panel feature. Scope: Kiosk Satellite gaps 1, 2 and 10. Record: [Kiosk Satellite deep dive](research/kiosk-satellite-deep-dive-2026-12-01.md).
+5. **Updates.** Outcome: a clearly better llama.cpp, Node and panel browser, or no change. State: candidate llama.cpp build compared
+   against the current one with five Gemma checks (the drafter with fast attention on the Orin, draft length 2, 3 and 4, the chat
+   template against the July one, the tool-call error rate, the compressed cache kept off). Keep the current version unless the candidate is clearly better. Records:
+   the llama.cpp update prep and update sweep of 2026-11-30 (working notes, not in this repository yet).
 
 ## Owner decisions waiting (recommendation first)
 
@@ -100,54 +74,251 @@ misses on household panel turns: 48 in 27 days (26 first-of-day, 22 warm); no it
 - **The distress contact is not set** `[default ZOE_DISTRESS_CONTACT_USER=unset]`, so a distress hand-off tells nobody: set one.
 - **Zoe OS, before the relevant work:** how long the household event log is kept (recommendation: short, with
   counts kept after that; the log is itself sensitive); whether other skills may learn that a person forgot something (the lab tells
-  them who and how many, never what); whether the core's own account waits for Next 4 (recommendation: yes).
+  them who and how many, never what); whether the core's own account waits for the de-privilege item (displaced from Next to Later; recommendation: yes).
 - **The forget ledger secret is created automatically on first start:** yes, kept where the secrets decision puts it; #2462 makes the
   gap loud until then.
-- Carried: the end-of-turn wait trade (Next 2); the household-communications decisions (deep dive section 8.5) that gate all of D;
+- Carried: the end-of-turn wait trade (displaced from Next to Later); the household-communications decisions (deep dive section 8.5) that gate all of D;
   which shadow features flip to enforce after their offline A/B: restraint `[default ZOE_RESTRAINT=unset]`, the recall gate
   `[default ZOE_RECALL_GATE=shadow]`, the struggle detector `[default ZOE_STRUGGLE_DETECT=unset]`, the delivery ledger
   `[default ZOE_DELIVERY_LEDGER=unset]` (unset means the reader runs `shadow`); C2, enforce the pace rule or rewrite it honestly.
 
+**Open calls from the 2026-12-01 plan (recommendation first):**
+
+- **The GitHub Actions setting that allows `pull_request_target`:** due before 2 December.
+- **Guard rails for the agents (Next 1):** yes or no to changing how every session runs.
+- **Each further night of router training (Now 2):** voice is down from about 23:00 to about 05:30.
+- **The eight early kernel-lab pull requests (#2637, #2638, #2639, #2642, #2646, #2647, #2648, #2650):** recommendation: close them (the design was replaced, the branches stay), knowing it drops that code from the open list.
+- **Medicine lines in routines:** who may tick them. Unchanged and strict until answered.
+- **Mealie or our own recipe table (Next 5):** after the lab check, not before.
+
 ## Next (at most 10)
 
-1. **Sound human, step 2: the panel's own truthful "I heard you" sound.** A non-lexical receipt in Zoe's voice, played by the panel
-   when the recording closes, wake turns first, behind a panel flag (off). First a week of a new log-only instrument (close timing,
-   talk after the close, false closes). Number: share of turns with first sound inside 1 s, 8.5% today; predicted 40-70% of eligible
-   turns. Inside 0.6 s stays 0%: detection on today's endpoint cannot reach it, and prediction is blocked because the speaker-mic mutes
-   itself during playback. State: instrument built on a branch (no PR yet); decision logic #2470 (draft, standalone, nothing wired). **It cannot play until two
-   things exist:** (a) the daemon reads the panel's media state (buildable: the same local source the screensaver gate uses), and
-   (b) a speaker identity before the close (the last confident speaker of the session, or a score on audio before the close);
-   until then every guard that is unsure stays silent. Gate: the instrument week, zero overlap with speech, a panel rehearsal.
-2. **Sound human, step 3: she tunes her own end-of-turn wait** (owner idea, 2026-11-14) from counts of talk after the close,
-   household-wide first, per person once voice ID is verified on the turn, inside a floor and ceiling, with a spoken override.
-   Includes the owner's call on the faster clean tail `[default ZOE_VAD_CLEAN_TAIL_MS=0]` (560 closes a clean stop about 160 ms
-   earlier at a measured 2 percent mid-sentence cut; a lost command is a bug). Gate: the instrument week.
-3. **Know you, the rest:** the claim pass at idle in shadow (counts-only disagreement lines, a scorecard row), then correction, kind
-   and emergency classes flipped one at a time, emergency last; then the old regex paths retired by removing.
-4. **De-privilege the assistant's service account, then the credential broker** (Vaultwarden plus a narrow broker; V0 and V1
-   lab-proven 2026-10-19, nothing on the box; [design](architecture/credential-vault.md)). On the critical path for feeds (Now 4).
-   Owner for the live changes, agent for the build.
+In order. Each gets one owner yes or a replay before it goes live.
 
+1. **Guard rails for the agents that build Zoe.** Outcome: helper agents cannot quietly do harm or claim "done" without evidence.
+   Built with Claude Code's own features as one project plugin: fixed tool lists per helper role (a documentation helper has no
+   shell), a check that sends a helper back when it claims "done" with no command output, a turn cap per role, a block on broad process
+   kills and on commands near live settings, and the plan re-read after a context trim. Trial on three helper tasks first. First in
+   Next because it lowers the cost and risk of everything after it. Gate: the owner's yes, because it changes how every session runs.
+   Record: [oh-my-openagent notes](research/oh-my-openagent-notes-2026-12-01.md) (ideas taken, the tool itself not adopted).
+2. **Answers that stay.** Outcome: "show that again" works, an answer stays until dismissed, and a plain line says what Zoe is doing
+   while she works. No model work. Records: [synthesis](research/generative-interface-review-synthesis-2026-12-01.md) steps 1 and 7,
+   [Zoe today](research/generative-interface-review-2-zoe-today-2026-12-01.md).
+3. **Composed cards, first step.** Land #2758 (draft) in its current mode after a replay and a look on the real panel. Records:
+   [Zoe today](research/generative-interface-review-2-zoe-today-2026-12-01.md), [A2UI deep dive](research/a2ui-deep-dive-2026-12-01.md).
+4. **Found options, shown and chosen.** Outcome: "where could we eat tonight" gives a card of options, and "the second one" or a tap
+   picks one, resolved in code. A short-lived store holds what Zoe found; no model in the layout. Not built. Record:
+   [synthesis](research/generative-interface-review-synthesis-2026-12-01.md).
+5. **Cook with Zoe.** Outcome: recipe options, then a guided step-by-step flow with timers offered, hands-free. Recipes are read with
+   a maintained library, the model only as a fallback. Not built. Gate: decide the store first (the Mealie lab trial below). Record:
+   [recipes deep dive](research/recipes-deep-dive-2026-12-01.md); pin in [IDEAS.md](IDEAS.md).
+6. **Cards that change in place, and one look.** Outcome: a card keeps a stable identity and takes small data updates (the idea taken
+   from A2UI), and built, templated and composed cards share one set of colours and motion (the three renderers do not share one yet; that is the goal).
+   Records: [A2UI deep dive](research/a2ui-deep-dive-2026-12-01.md), [Zoe today](research/generative-interface-review-2-zoe-today-2026-12-01.md).
+7. **Saved recipes; then Table, Timeline and Total blocks and a trip plan** kept as a typed list on the lists store. Not built.
+   Records: [recipes deep dive](research/recipes-deep-dive-2026-12-01.md), [synthesis](research/generative-interface-review-synthesis-2026-12-01.md).
+8. **The one everyday journey task** (the queued brief), then **memory curation and person cards** (owner decisions of 2026-11-30 are
+   already recorded in [IDEAS.md](IDEAS.md)).
+9. **Panel comforts, in this order:** wake on presence and dim by schedule; lower the music while she listens; a visible microphone and
+   mute state; a cleaning or toddler lock. Gate: Now 4 (the panel can report and update itself) first. Record:
+   [Kiosk Satellite deep dive](research/kiosk-satellite-deep-dive-2026-12-01.md).
+10. **Documentation clean-up,** including the stale and contradictory items the interface review found, and the GitHub description.
 
-6. **Calendar stage 1 proper, then contacts, then mail metadata:** the fetcher in the broker, the connect flow, a night-aware sync
-   job, delete detection, the forget shield for remote events. Records: [`zoe-abilities.md`](architecture/zoe-abilities.md),
-   [`connected-accounts.md`](knowledge/connected-accounts.md).
-7. **Routines, stage 1: a daily checklist she walks you through** (owner idea and placement, 2026-11-14). A routine is a
-   per-person checklist tied to a moment (waking, a meal, leaving, bed), fresh each day; "remind me to take it to work tomorrow"
-   becomes one line on tomorrow's morning routine; a calendar event can add a line; she asks and ticks by voice and panel, and tells a
-   named carer about a missed step. No new sensors; opt-in per person and per routine. She never invents or changes a dose. Not
-   built: design note first. Numbers: steps prompted, confirmed and missed per day; wrong ticks (must be 0). Later stages (the
-   leaving catch, sensors, care mode): [IDEAS.md](IDEAS.md).
-8. **Evolve with no subscription: the router learns from its own outcomes.** Failure capture on behind the replay; router
-   self-train `[default ZOE_ROUTER_SELFTRAIN=off]` in shadow, then on; a flag-dark route hint from the router to the brain, A/B on the
-   voice corpus. Owner decision for each switch-on.
-9. **A sold unit runs the same stack on the buyer's own subscription,** linked by QR on the panel, with local landing (gates, merge,
-   verify, automatic rollback) instead of GitHub. Gate: Now 5; vendor terms for driving a consumer subscription unattended are
-   unverified and must be checked before this is a product promise.
-10. **A5-A7 data safety, the rest:** off-box encrypted backups (owner picks the target and key); "forgotten" reaches every store that
-   holds household words (router shadow log, training copy, retired agent session stores); delete the retired training timer and its
-   duplicate corpus. Acceptance: an inventory test of where household text lives.
+### Lab trials
+
+Small, time-boxed, run when the test lane is free. None changes anything live.
+
+| Trial | Pass line | Decides |
+|---|---|---|
+| Mealie on a test instance, invented recipes | memory under an agreed ceiling, import works, "forget" can reach it | adopt as a hidden engine, or a small recipe table of our own |
+| Three page readers on real cookbook pages (brain vision, text recognition, the night model) | quantities right on a marked set | the photo-to-card pipeline |
+| api-anything on five public, read-only sites | faster than the browser path, right answers, holds for a week with no repair | whether it becomes the first thing Zoe tries for known sites |
+| MCP Apps host on the desktop, five break-out attempts | works with no build step, all five blocked | whether connectors may bring their own screens |
+| Modern Web Guidance audit of the panel pages, report only, after a scan | findings real and safe for the panel's browser | whether agents use it for the desktop overhaul |
+| 20 stored answers in Zoe's card format and an A2UI-style subset | 18 of 20 valid at no more than 1.3 times the tokens | whether A2UI compatibility stays cheap |
+
+Records: [recipes](research/recipes-deep-dive-2026-12-01.md), [MCP Apps comparison](research/mcp-apps-generative-ui-comparison-2026-12-01.md),
+[A2UI](research/a2ui-deep-dive-2026-12-01.md).
+
+### Not doing
+
+- **A2UI as a framework, or its renderer on the panel:** it needs a build step, costs the small model more, and has nothing for privacy,
+  permissions or expiry. Ideas taken. ([A2UI deep dive](research/a2ui-deep-dive-2026-12-01.md))
+- **Pages written by the model at run time, and space-agent:** model-written code on a household screen is slow and unsafe, and people
+  still prefer built pages. ([MCP Apps comparison](research/mcp-apps-generative-ui-comparison-2026-12-01.md))
+- **oh-my-openagent as a tool:** its licence, its weight, and the risk to the subscription that builds Zoe. Ideas taken.
+- **Any Kiosk Satellite code, and its AGPL voice add-on:** we chose not to take on its terms.
+- **Tandoor:** a licence restriction. ([recipes deep dive](research/recipes-deep-dive-2026-12-01.md))
+- **The harness-adapters training method:** it needs cloud graphics cards and targets many-step coding agents.
+- **api-anything live with signed-in accounts, or self-repair on the box:** account bans, credentials outside the vault, rules changing at run time.
+
 ## Later (link list)
+
+
+**New Later items from the 2026-12-01 plan.** Recipe cards from cookbook photos ([recipes deep dive](research/recipes-deep-dive-2026-12-01.md), gated on
+the page-reader lab trial); a photo-frame idle screen and two-way calls between panels ([Kiosk Satellite deep dive](research/kiosk-satellite-deep-dive-2026-12-01.md));
+the brain knowing what is on screen ("that list you showed me", the highest voice-path risk of the interface work); a model-chosen layout for
+the long tail; charts and maps the panel can draw without web tiles; a phone hand-off card; connector screens on the panel
+([MCP Apps comparison](research/mcp-apps-generative-ui-comparison-2026-12-01.md)); development-time connector generation for services with no
+official connection; a planner and critic split for the night review only. Review set behind the interface items:
+[synthesis](research/generative-interface-review-synthesis-2026-12-01.md), [landscape](research/generative-interface-review-1-landscape-2026-12-01.md).
+
+**Displaced from Next on 2026-12-01.** One line each; the full text is in git history before this change. State is as of 2026-11-29 and has not been re-verified.
+
+- **Sound human, step 2:** the panel's own truthful "I heard you" sound; instrument first, decision logic #2470 (draft, nothing wired); cannot play until the daemon reads media state and a speaker identity exists before the close.
+- **Sound human, step 3:** she tunes her own end-of-turn wait from counts of talk after the close, inside a floor and ceiling, with a spoken override; includes the owner's call on the faster clean tail.
+- **Know you, the rest:** the claim pass at idle in shadow, then correction, kind and emergency classes flipped one at a time (emergency last); old regex paths retired by removing.
+- **De-privilege the assistant's service account, then the credential broker** (Vaultwarden plus a narrow broker; lab-proven 2026-10-19, nothing on the box; [design](architecture/credential-vault.md)). On the critical path for feeds.
+- **Calendar stage 1 proper, then contacts, then mail metadata:** the fetcher in the broker, the connect flow, a night-aware sync job, delete detection, the forget shield for remote events. Records: [`zoe-abilities.md`](architecture/zoe-abilities.md), [`connected-accounts.md`](knowledge/connected-accounts.md).
+- **Routines, stage 1:** a daily checklist she walks you through; per-person, opt-in, never invents or changes a dose; later stages in [IDEAS.md](IDEAS.md). The routines kernel area and card have since landed (see Now 1).
+- **Evolve with no subscription:** the router learns from its own outcomes (failure capture, self-train in shadow, a route hint to the brain); owner decision for each switch-on.
+- **A sold unit runs the same stack on the buyer's own subscription,** linked by QR on the panel, with local landing instead of GitHub; vendor terms for unattended use of a consumer subscription are unverified.
+- **A5-A7 data safety, the rest:** off-box encrypted backups (owner picks target and key); "forgotten" reaches every store that holds household words; delete the retired training timer and its duplicate corpus.
+
+**Displaced from Now on 2026-12-01.** The felt-scorecard programme of 2026-11-14 gave way to the Now list above; its state below is as of 2026-11-29 and has not been re-verified. One-line summaries of the five items follow the two paragraphs kept verbatim.
+
+**The order (owner, 2026-11-14: "your plan sounds fine, get it all done asap"):** make failure loud, then sound human, then know you,
+then feeds in, then evolve herself. Inputs: [gap audit](research/gap-audit-2026-11-13.md) section 9 and the
+[Samantha frontier](research/samantha-frontier-2026-11-11.md). "Today" values are the felt scorecard's before-reading of 2026-11-14
+(7-day window unless named); a predicted gain is labelled as one.
+
+**Cross-cutting: you cannot manage what you cannot measure.** The felt scorecard (`labs/felt-scorecard`, #2424, extended by #2456 with
+first sound under 1 s, corrections applied and alerts by source) is the instrument: every item names its number and reports before and
+after, including when it did not move. Speed: one embedding fix (#2460, open: the palace embedder pads each batch to its longest text,
+not 256 tokens) measured on this box, synthetic bench, p50: memory writes 55.6 to 16.9 ms (about 3x), lookups 48.6 to 8.1 ms (about
+6x); the recall-side half merged as #2452. A whole-system speed audit for more of the same was done on 2026-11-14 (kept privately, numbers only): its estimate is a first spoken word at about 1.6-1.9 s after the top fixes, a floor near 1.5 s without changing the models, and under 1 s only with the panel's own sound, a fast path for common commands, or end-of-turn prediction; its items are on branches, no PR yet. Brain cache
+misses on household panel turns: 48 in 27 days (26 first-of-day, 22 warm); no item below may raise it.
+
+- **Make failure loud** (#2458 open and ready, #2459 draft, #2457 merged, #2462 draft): undeliverable owner alerts kept and retried, restore drill retried daily, an unconfigured forget ledger is a red check.
+- **Sound human, step 1:** first-clause streaming with a pinned voice style; built on a branch, no PR; gate: text-equivalence test, replay flag off and on, an owner listen.
+- **Know you: the structural memory redesign:** the model proposes a structured claim, code validates it; golden set first; hyphenated-name guard #2461 open; gate: the flip bar below, the replay.
+- **Feeds in: an external calendar, read-only,** by QR on the panel; stage 0 #2440 and shared read path #2447 merged, #2463 draft; built but off; waits on de-privileging and the broker.
+- **Evolve herself: self-heal with a supervisor outside the process:** lab only, #2443, #2451 and #2453 merged, supervisor on a branch; no unattended run until it exists.
+
+
+**After the kernel migration (from the nod study, 2026-11-28).** Next is full, so this
+order waits here and moves into Next as slots free. Most of it waits for the Zoe OS migration in Now, with two exceptions the owner
+asked for directly (2026-11-28): the approval-and-outcome record (item 1) and a first slice of the permissions model (item 5) are being
+built alongside the migration. Nothing in this block has landed. Record for every item: [nod deep dive](research/nod-deep-dive-2026-11-28.md)
+(final build order).
+
+1. **One approval-and-outcome record in the kernel,** with the approval card in voice and panel form and a closed-choice reading
+   of the reply (yes / no / other, fresh / stale). An action is asked, approved, running, done or uncertain, and never runs twice;
+   a stale or changed yes is refused. Number: pending spoken confirmations are held in memory for 30 s, one per panel, lost on a
+   restart, with no record that they ran. Gate: the kernel migration; the voice replay; before home control and messages are
+   switched on, ideally. Everything below stands on it. From the exhaustive read (part 4): the record also carries who STARTED the
+   work (work nobody asked for never asks and never acts), a withdrawn flag (a stopped request's pending yes dies with it), a yes
+   bound to one saved question, "did not run" versus "may have run", and for home devices an "uncertain until its state is read"
+   fence, which must exist before home control is switched on.
+2. **A scenario harness with a simulated household,** the first ten scenarios and a planted-content memory test, so a behaviour
+   finding becomes a scenario instead of another review round. Number: the kernel stack took 5 review rounds; real struggling
+   turns to draw from: wake turns misheard then repeated (8 of 17 wake commands since 2026-11-10; cause under investigation). Gate: owner approval before a
+   real turn becomes a scenario (invented stand-ins only); offline, no model judge on the live path.
+3. **Tool-result coaching for the voice brain:** "outcome unknown" on write timeouts, results that name the next step, the
+   evidence rule (no "done" without a successful result), a repeat-failure breaker. Number: a timed-out write is reported as
+   "couldn't reach", so a retry can add an item twice; duplicate writes after a timeout are not measured yet. Gate: the voice replay.
+4. **Background helper jobs off the voice brain's slot,** under one helper contract (deadline, token cap, no retry, safe-side
+   fallback). Number: brain cache misses on household panel turns 48 in 27 days (felt-scorecard paragraph, displaced from Now, below); most cold wakes of about 5 s on
+   2026-11-02 were helper jobs evicting the warm prefix. Gate: the voice replay; the brain-slot record
+   ([brain slot isolation](research/brain-slot-isolation-2026-10-29.md)).
+5. **"What Zoe did" and an admin permissions model.** Every action with the words that allowed it, Undo where safe; an admin sets
+   everything per profile, guest and device from panel settings, the phone or a verified admin voice (owner, 2026-11-28); a risky
+   spoken grant is repeated back and needs a plain yes from the same verified voice. Number: none yet. Gate: item 1. Design drafted
+   2026-11-28, not yet in the repo.
+6. **Vault broker additions:** a use-once claim per secret use, "save this login?" on the phone after a phone sign-in, a payment
+   approval tied to payee, amount and page. Gate: the de-privilege and broker item (displaced from Next, below). Record also: [credential vault](architecture/credential-vault.md).
+7. **An errand lane on the heavy model:** a text-reading persistent browser, a stop before every committing step, errand cards,
+   nod's guides, bounded sub-runs; adults only; done means a reference number on the page. Gate: items 1 and 6; owner decisions
+   for each errand class.
+8. **Skill manifests where undeclared means change,** plain connection states, then n8n on the box behind one kernel door that
+   runs only admin-published workflows. Number: n8n memory cost unmeasured (a few hundred MB expected). Gate: item 1; a RAM measurement.
+9. **First run per member, a live activity line, spoken-style counts** (word cap per reply kind, at most one question, no "done"
+   without a kernel record). Gate: item 2 (the counts run in the harness).
+10. **Signed updates, a codes-only fault report, named failure codes.** Needed before a box is sold, not before. Gate: the sold-unit item (displaced from Next, below).
+    One cheap part moves earlier: integrity checks (hash, resume, free space) on the model downloads. A hold on automatic kernel
+    and platform updates is already in place on the development box and stays a first-boot requirement.
+
+**Also after the kernel migration (from the similar-projects survey, 2026-11-28).** Six items the nod list does not cover; none is
+started. Record: [similar projects](research/similar-projects-2026-11-28.md) (ranked fifteen; the other nine sit under the nod items above).
+
+1. **A false wake makes no sound.** An empty wake turn with no speech in it is logged and dropped without the retry chime. Number:
+   near-miss wake scores on the panel rose about threefold from 2026-11-20 with no deploy. Gate: the voice replay; a panel daemon deploy.
+2. **Conflicting memories are ordered by when they were said, not when they arrived.** Number: none yet (a bench cell first). Gate:
+   the memory bench; "memory must be flawless".
+3. **The wake turn's end-of-speech detector is warmed on the wake audio,** with gain applied to the detector's input only. Gate: the
+   offline turn-ending evaluation, then the voice replay.
+4. **Per-turn keyterm biasing in the speech model** (room devices, the speaker's lists, household names), curated at night; the
+   speech model itself does not change. Gate: the speech-accuracy A/B with zero regressions on chat turns.
+5. **A wake gate and an on-box verifier trained on the panel's own false wakes.** Number: false accepts per hour on a fixed household
+   negative set (not measured yet). Gate: the wake replay tool.
+6. **What never to remember:** no negative claims about tools, no one-off turned into a standing preference, promotion only after
+   recall by two or more distinct queries, no lossy rewrite. Gate: the memory bench.
+
+**From the deep reads (2026-11-29).** Fifteen read-only deep reads of Hermes, OpenClaw, Leon, the voice stacks, turn-taking
+frameworks and memory systems. These are additions to the two blocks above, not a new order: each line says which nod item it joins
+("under item N") or that it is new; the nod order stands. None is started. Faults marked "confirmed" were read in the code, not
+reproduced live. Record: [deep reads](research/deep-reads-2026-11-29.md) (faults table and sources).
+
+- **Under item 1 (the record):** a call is saved before it runs, and an unanswered side-effecting call is "may have run", never re-sent
+  (a closed read-only list decides); accepted input is recorded before the brain is called, and after a restart a turn resumes without
+  replay under its original requester, rechecked, or gets a short note that it restarted before the request ran; card rules: expired is not denied, only the
+  requester or an admin answers, never reopened, show the whole action or offer only No, arguments frozen at the yes; two speakers merged
+  into one turn act at the lower authority; a reminder is done only when a device acknowledged it, and a member's result never goes to a
+  guessed panel. Telegram delivery truth: a send that timed out after it left is classed "retry" today (confirmed), so a retry can
+  deliver twice; lost sends become uncertain, with a visible marker that a message may be a repeat; a brain error on Telegram sends one notice
+  instead of nothing (confirmed silent today).
+- **Under item 2 (the harness):** a live-model lane that runs the same scenarios on the real voice brain (errored runs stay in the
+  denominator, infrastructure failures unscored, contested cells from 3 to 6 runs, harm scores 0); scenarios as request-plus-evidence
+  files with an exact marker and a planted decoy; a request cursor so a test asserts which tool the model planned; a recall exam with an
+  anchor list for conversation notes; crash tests that assert the process was alive when killed.
+- **Under item 3 (tool-result coaching):** an empty reply after a write is reported from the write receipt, never "trouble reaching my
+  brain, try again" (confirmed today); an identical-call breaker (note at the 2nd, stop at the 3rd; the existing refusal in
+  `plan_loop.py` is not wired, confirmed); a repetition guard before speech; a refusal says what, why and one next step (the kernel's
+  refusal table has no next step today, confirmed); a golden render of the brain prompt in CI.
+- **Under item 4 (helpers off the voice slot):** the voice turn holds the slot for its whole length, timeouts start at the grant, a
+  background retry re-queues (Leon); scheduled jobs pass code gates before any model call (empty, unchanged since last run, nothing to
+  say), and failures always report; at boot, model work waits behind the voice brain's warm-up and catch-ups run at most 5 at a time;
+  one unattended-run contract for every night-lane prompt.
+- **Under item 5 (What Zoe did, permissions):** when a person's access narrows, their pending confirmations and queued or routine work
+  stop, and widening never widens work already accepted; routines run with their creator's current cells; a routine's standing grant is
+  tied to its exact definition, with a Revoke row; guest grants expire unless a permanent grant is asked for (no expiry today, confirmed); a failed
+  routine tells the person who made it, once per cause per day, and clears silently on success; a narrower cell intersects with the
+  defaults, never replaces them.
+- **Under item 8 (skill manifests):** re-installing a manifest is hashed, and a wider ceiling waits for an adult (it is replaced
+  silently today, confirmed); what a skill registers must equal what it declares, checked at load; anything Zoe writes about her own
+  skills is a draft with the previous version kept; install checks fail closed.
+- **Under item 9:** the decline ladder (1, 7, 30 days) keyed on member, kind and subject, a never-re-offer latch and at most 5 pending
+  offers (a flat 24 hours today, confirmed); a busy session queues the next request under its own speaker instead of "Please wait"
+  (confirmed on chat); one event list per voice turn with error codes; a reassurance only says the work is still going, never a result.
+- **Under item 10:** incidents for scheduled jobs (alert once per cause, re-arm on success, an acknowledgement); a label for how the
+  last run ended at boot; deploys restart when idle with a loop breaker; a "Check Zoe" page on the panel (fixable versus needs an adult).
+- **New: late reminders say they are late.** A one-shot reminder found past its grace is spoken with when it was due and recorded as
+  missed; a manual test fire is an extra fire. Today a missed reminder fires at once however late, with no record of the gap
+  (confirmed). Zoe keeps her retry for reminders. Gate: the reminder area's kernel move.
+- **New: the saved reply holds only what was heard.** After a barge-in the panel sends how many sentences played; the server trims the
+  saved reply and notes where it was cut. Today every produced sentence is saved as heard (confirmed in code). Gate: the voice replay; a
+  panel daemon deploy.
+- **New: "stop" during playback ends the reply.** Stop-class words said over a reply end it silently and open no window; the barge kind
+  is logged. Today enders count only in conversation mode (confirmed), so a "stop" over a one-shot reply is treated as a
+  new turn. Gate: the voice replay.
+- **New: one voice session per panel and verified speaker,** guest and unknown kept apart, kept alive only by committed human speech.
+  Today the session is per panel (confirmed). Gate: the voice replay; speaker identity on the turn.
+- **New: wake listener health.** A near-silent microphone for 10 s shows a named fix on the panel and reopens a bounded number of
+  times; the listener arms only when speech recognition and TTS are ready. Gate: a panel daemon deploy.
+- **New: home-command matching before any model,** in the order Home Assistant uses, with the panel's own room winning a name tie, acting
+  only when the reply can say what was done, and precise "no X in this room" errors, folded into the existing snap and fast tiers. Gate:
+  the voice replay.
+- **New: Telegram strangers get one reply a day.** The linking reply goes out at most once per sender per 24 hours, stamped before
+  sending, with one panel notice (today it goes out on every message, confirmed).
+- **Extends the survey's item 2 (memory by when said):** carry the time a fact was said into ingest and resolve "yesterday" against it
+  (today against capture time, confirmed); one date-ordered retire helper for all three retire paths, since write-time supersede also
+  compares no dates (confirmed), with the undated-pair case.
+- **Extends the survey's item 6 (what never to remember):** background memory jobs only add, and any edit or removal is a card pinned to
+  the row it was reviewed against; the grounding and do-not-capture clauses in the person extractor (missing today, confirmed) and digest
+  prompts; finished actions written as finished and uncertain claims marked unverified; a network result taints the rest of the turn for
+  every memory writer; a night candidate holding a secret is rejected, not redacted.
+- **Extends the survey's items 1 and 5 (wake):** a refused wake is silent, logged, keeps its clip and does not start the wake cooldown;
+  energy gate first, the VAD arm second, a verifier third.
 
 **Platform and structure** (deep dive B): A1 (moved from Next 2026-11-14 to keep Next at 10; its open work continues as #2492, #2493 and #2497): Partly landed #2117 (router off the loop; `zoe_event_loop_lag_seconds` on `/metrics`). Not done: 1 s or longer stalls 4 to 16 times a day (2026-11-07 to 11-12) from blockers not yet attributed. Acceptance: the lag marker names what was running, and the 1 s stalls stop. B4 resume the `voice_tts.py` split (leaves first), then a size ratchet test, and plan the `intent_router.py` split (replay on every step; moved from Next 2026-11-14 to keep Next at 10), [B2 harness out of zoe-data](research/architecture-deep-dive-2026-10-18/lane-C-brain-ops-roadmap.md), B5 tool schemas from one registry, B6 flag registry,
 B7 observability and `turn_id`, B9 ops hygiene (track every live unit, container caps, `.env` reaping), [tech-debt plan](architecture/tech-debt-remediation-plan.md) Wave 4

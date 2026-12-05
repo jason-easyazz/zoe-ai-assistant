@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from typing import Callable, Iterable, Hashable
 
-from .spine import forget_affects
+from .spine import SCOPES, SELECTED, Refused, forget_affects
 
 
 def subject_of(notice, people: Iterable[str] = (), owner: Callable[[str], bytes] | None = None):
@@ -40,7 +40,7 @@ def _resolve(notice, ctx):
 def _listed(notice, seq: int) -> bool:
     """Is ``seq`` in the notice's explicit erased list (or, for a legacy notice, its old scope)?"""
     p = notice.payload
-    if p.get('scope') == 'person' or (p.get('scope') in {'seqs', 'entity', 'topic'} and 'seqs' in p):
+    if p.get('scope') == 'person' or (p.get('scope') in SELECTED and 'seqs' in p):
         return seq in p.get('seqs', ())      # a person's watermark is for their own state only
     return forget_affects(notice, seq)
 
@@ -55,6 +55,16 @@ def erased(notice, ctx, items: Iterable[tuple[Hashable, str | None, Iterable[int
     """The keys of the state a forget notice reaches. ``items`` are (key, owner, source seqs)
     for everything the consumer holds; ``kinds`` are what it reads (for the unresolved rule)."""
     items = [(key, owner, tuple(s for s in seqs if isinstance(s, int))) for key, owner, seqs in items]
+    if 'scope' in notice.payload and notice.payload['scope'] not in SCOPES:
+        # a scope this consumer does not know: never "everything" (that would wipe OTHER members' state) and never "nothing"
+        # (the forgotten member's would stay). Everything of the member it NAMES goes, with whatever it lists; a notice that
+        # names nobody this consumer can resolve is refused (not acknowledged, retried; the kernel's registered store purge
+        # already ran before the notice existed)
+        named = _resolve(notice, ctx)
+        if named is None:
+            raise Refused('purge unknown scope')
+        listed = set(s for s in notice.payload.get('seqs', ()) if isinstance(s, int))
+        return {key for key, owner, seqs in items if owner == named or listed & set(seqs)}
     whole = notice.payload.get('scope') == 'person'
     subject = _resolve(notice, ctx) if whole else None
     upto = notice.payload.get('upto', float('inf'))

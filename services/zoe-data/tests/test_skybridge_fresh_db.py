@@ -27,7 +27,7 @@ def test_resolve_skybridge_acquires_fresh_pool_conn_when_db_omitted(monkeypatch)
     async def _fake_ctx():
         yield fresh
 
-    async def _fake_resolve_with_db(intent, user_id, db, *, context=None):
+    async def _fake_resolve_with_db(intent, user_id, db, *, context=None, **_snapshot):      # acting= / stamps_at= (the request's snapshot)
         seen["db"] = db
         return {"handled": True, "intent": intent, "spoken_summary": "ok", "cards": []}
 

@@ -459,7 +459,7 @@ jobs:
           # old inode, so `docker exec zoe-ui nginx -t` would test the OLD config).
           # Same digest as docker-compose.yml's image (pinned by tests/unit/test_nginx_delivery_layer.py):
           # the parser that pre-flights must be the parser that serves.
-          NGINX_IMAGE="nginx@sha256:1ef7ca94d7879df82421428ce13bd1eaa412404953859cf7a5b6512c25e67a60"
+          NGINX_IMAGE="nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae"
           docker run --rm --add-host zoe-auth:127.0.0.1 --add-host host.docker.internal:127.0.0.1 \
             -v "$PWD/services/zoe-ui/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
             -v "$PWD/services/zoe-ui/nginx.d:/etc/nginx/zoe:ro" \

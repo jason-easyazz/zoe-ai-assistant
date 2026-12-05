@@ -286,6 +286,50 @@ def test_card_from_a_skybridge_read_carries_the_real_rows():
     assert voice_cards.spoken_calendar(CAL_RESULT) == "You have 2 events today: Dentist at 9 AM and Dinner at 6:30 PM."
 
 
+def test_calendar_card_carries_the_range_that_was_asked_for():
+    """The panel opens its day screen only for a read about today, so the card says which day(s) it is about: ISO dates, no
+    words. Negative control: drop the `frame.update({"start_date": ...})` in voice_cards.from_skybridge -> no dates on the card."""
+    one = voice_cards.from_skybridge("p1", "casey", CAL_RESULT)
+    assert (one["start_date"], one["end_date"]) == ("2026-10-13", "2026-10-13")
+
+    def cal(**dates):
+        return {"handled": True, "cards": [{"card_type": "generic", "content": dict(
+            {"source": "calendar_show", "qualifier": "this week", "events": []}, **dates)}]}
+    week = voice_cards.from_skybridge("p1", "casey", cal(start_date="2026-10-13T00:00:00", end_date="2026-10-19"))
+    assert (week["start_date"], week["end_date"]) == ("2026-10-13", "2026-10-19")            # dates only, never a time
+    open_end = voice_cards.from_skybridge("p1", "casey", cal(start_date="2026-10-14"))
+    assert (open_end["start_date"], open_end["end_date"]) == ("2026-10-14", "2026-10-14")    # one day when no end is given
+    none = voice_cards.from_skybridge("p1", "casey", cal())
+    assert (none["start_date"], none["end_date"]) == ("", "")                                # unknown: the panel keeps the card
+    lists = voice_cards.from_skybridge("p1", "casey", _list_result("l-house", "family"))
+    assert "start_date" not in lists                                                          # a lists card is unchanged
+
+
+def _list_result(list_id, visibility):
+    return {"handled": True, "cards": [{"card_type": "generic", "content": {
+        "source": "list_show", "list_id": list_id, "list_name": "Groceries", "list_type": "shopping",
+        "lists": [{"id": "l-house", "visibility": "family", "name": "Groceries"},
+                  {"id": "l-mine", "visibility": "personal", "name": "Mine"}],
+        "items": [{"text": "Eggs", "completed": False}]}}]}
+
+
+def test_lists_card_names_the_list_and_whether_it_is_household():
+    """Negative control: drop `frame.update(_list_identity(content))` in voice_cards.from_skybridge -> no list_id/household."""
+    house = voice_cards.from_skybridge(PANEL_ID, "casey", _list_result("l-house", "family"))
+    mine = voice_cards.from_skybridge(PANEL_ID, "casey", _list_result("l-mine", "personal"))
+    assert (house["list_id"], house["household"]) == ("l-house", True)
+    assert (mine["list_id"], mine["household"]) == ("l-mine", False)      # control: a personal list is never household
+    over = voice_cards.from_skybridge(PANEL_ID, "casey", _list_result("lists-overview", "family"))
+    assert (over["list_id"], over["household"]) == ("", False)            # an overview names no list
+    unknown = voice_cards.from_skybridge(PANEL_ID, "casey", _list_result("l-gone", "family"))
+    assert unknown["household"] is False                                  # not in the catalog -> not claimed household
+    # nothing but ids and a boolean was added: same words and rows as before
+    assert [i["text"] for i in house["items"]] == ["Eggs"] and house["subtitle"] == "Groceries"
+    # the two kinds share one frame; each adds only its own fields (a list its id and reach, a calendar the range asked for)
+    assert set(house) - {"list_id", "household"} == set(voice_cards.from_skybridge(PANEL_ID, "casey", CAL_RESULT)) - {"start_date", "end_date"}
+    assert "list_id" not in voice_cards.from_skybridge(PANEL_ID, "casey", CAL_RESULT)    # calendar frames are unchanged
+
+
 def test_the_locked_card_has_no_member_and_no_rows(monkeypatch):
     monkeypatch.setenv("ZOE_SPEAKER_MODEL", "resnet34")
     card = voice_cards.locked(PANEL_ID)
