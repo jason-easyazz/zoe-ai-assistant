@@ -621,3 +621,14 @@ def test_a_saved_room_name_is_a_room_for_a_relative_change(monkeypatch):
     assert i is not None and i.action == "set_temperature" and i.query == "studio"
     monkeypatch.setattr(smart_home_service, "_KNOWN_ROOMS", set())
     assert classify_skybridge_intent("make the studio warmer", None) is None
+
+
+def test_the_redirect_never_picks_a_unit_whose_name_puts_it_in_another_room(monkeypatch):
+    """Review 5 December (15): with no saved room, "turn on the living room air conditioner" redirected to "Dining Room Air
+    Conditioner" through its feature switches. The unit's name-derived room counts when nothing is saved."""
+    unit = _unit("climate.dining_ac", "Dining Room Air Conditioner", state="off", on=False)
+    feats = [{"entity_id": f"switch.dining_ac_{n}", "name": f"Dining Room Air Conditioner {n.title()}", "domain": "switch",
+              "state": "off", "on": False, "available": True, "dimmable": False, "brightness": None} for n in ("economy", "powerful")]
+    b = _Bridge(monkeypatch, [unit] + feats)
+    _ask(classify_skybridge_intent("turn on the living room air conditioner", None))
+    assert b.sent == [], b.sent

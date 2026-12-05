@@ -631,7 +631,8 @@ async def _owner_in_named_room(unit: dict[str, Any], query: str) -> bool:
     rooms = await _rooms_of({str(unit.get("entity_id"))})
     if rooms is None:
         return False
-    saved = (rooms.get(str(unit.get("entity_id"))) or "").lower()
+    # the unit's room: the saved one, else the room its own NAME carries ("Dining Room Air Conditioner")
+    saved = (rooms.get(str(unit.get("entity_id"))) or _room_of(str(unit.get("name") or "")) or "").lower()
     if not saved or re.search(rf"(?<![a-z0-9]){re.escape(saved)}(?![a-z0-9])", said):
         return True
     named = (_room_of(said) or "").lower()
