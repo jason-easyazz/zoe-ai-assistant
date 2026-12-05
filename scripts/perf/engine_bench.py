@@ -487,7 +487,7 @@ def cmd_window(a) -> None:
             except Exception as e:                    # one bad arm must not eat the window
                 log(f"ARM {arm} FAILED: {str(e)[-300:]!r}")
                 subprocess.run(["pkill", "-f", "^[^ ]*run-cuda-i8 -m"], check=False)
-                subprocess.run(["pkill", "-f", f"^[^ ]*llama-server .*--port {BENCH_PORT}"], check=False); time.sleep(3)
+                _kill_bench_children(); time.sleep(3)   # any server on the bench port, a candidate need not be named llama-server
     finally:
         watch.cancel()
         log("restoring brain")
