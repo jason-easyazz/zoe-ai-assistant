@@ -2355,6 +2355,10 @@ class NightWindow(bk.Window):
                 if job.min_s and left < job.min_s:
                     self.exec_job(job, "post", 0, "", 1)            # records the clear 'skipped - only N min left' line without touching the 12B
                     continue
+                if job.name == "router_train" and job.argv and not self.router_armed():
+                    # self-training off: NOTHING is done for it (no 12B unload, no sudo, no compaction, no metrics, no stage run)
+                    self._post_record(job, "skipped", "ZOE_ROUTER_SELFTRAIN is off (asked of the script before anything was touched)")
+                    continue
                 self.event(f"post-jobs: the 12B jobs are done; unloading the 12B and compacting for {job.name} ({left / 60:.0f} min left before the restore reserve)")
                 self.unload_llm()
                 if self.sudo_ok():
@@ -2364,6 +2368,21 @@ class NightWindow(bk.Window):
         except Exception as exc:  # noqa: BLE001 - a stage failure never prevents the restore (Aborted included: the cap's own guard)
             self.event(f"post-jobs: FAILED with {type(exc).__name__}: {exc}; the restore goes ahead")
             self.rec["notes"].append(f"post-jobs failed: {type(exc).__name__}: {exc}")
+
+    def router_armed(self) -> bool:
+        """Is the router stage armed tonight? Asked of the self-train script itself (``--armed``: 0 on, 10 off) so the window reads no
+        flag of its own. Anything else (it cannot be asked, it times out) counts as NOT armed: the stage is skipped, nothing touched."""
+        try:
+            r = self.host.run([self.cfg.py, str(self.cfg.selftrain_script), "--armed"], timeout=60.0, mutating=False)
+            return r.rc == 0
+        except Exception as exc:  # noqa: BLE001 - an unanswerable question is a skipped stage
+            self.event(f"post-jobs: could not ask whether the router stage is armed ({type(exc).__name__}); skipped")
+            return False
+
+    def _post_record(self, job: "JobSpec", status: str, why: str) -> None:
+        self.jobs.append({"name": job.name, "backend": "post", "status": status, "rc": None, "wall_s": None, "tokens_prompt": None,
+                          "tokens_predicted": None, "mem_low_mib": None, "notes": [why], "best_effort": True})
+        self.event(f"job {job.name}: {status} - {why}")
 
     def _after_record(self, job: "JobSpec", status: str, why: str) -> None:
         self.jobs.append({"name": job.name, "backend": "after", "status": status, "rc": None, "wall_s": None, "tokens_prompt": None, "tokens_predicted": None,

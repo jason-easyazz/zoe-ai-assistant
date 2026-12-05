@@ -67,7 +67,7 @@ def test_the_stage_runs_after_the_last_12b_job_inside_the_sleep_and_before_the_r
     assert w.run() == nw.EXIT_OK, w.outcome
     names = [j["name"] for j in host.jobs_run]
     assert names.index(STAGE) > names.index("zoe-nightly-dreaming.py")                       # AFTER the last 12B job
-    job_at = host.idx(STAGE)
+    job_at = host.idx("--night-train")                                                       # the stage itself (the --armed read comes first)
     assert host.idx("--user stop", 0) < job_at < host.idx(f"--user start {nw.BRAIN}")        # asleep first, the restore only after
     assert seen["--night-train"]["llm_up"] is False                                          # the 12B was unloaded BEFORE the trainer started
     assert host.idx("compact_memory", host.idx("zoe-nightly-dreaming.py")) < job_at          # ... and memory compacted
@@ -268,3 +268,16 @@ def test_a_brain_that_never_gets_healthy_takes_the_loud_failure_path_with_speech
     assert w.outcome.startswith("failed: the restore did not complete")
     assert cfg.marker.exists(), "the marker stays so --restore-only can finish the job"
     assert not w.rec["restore"][nw.KOKORO]["ok"] and "brain" in w.rec["restore"][nw.KOKORO]["skipped"]
+
+
+def test_with_self_training_off_nothing_is_done_for_the_stage(tmp_path):
+    """Review 5 December: with ZOE_ROUTER_SELFTRAIN off the window still unloaded the 12B, checked sudo, compacted and started the
+    script, which only then read its flag. The window now asks the script (``--armed``) before ANY of that: off (or unanswerable)
+    = a skipped line and nothing touched. Control run: the ``router_armed`` check removed -> the 12B is unloaded for the stage."""
+    w, host, _, _ = run_night(tmp_path, fail_run=("--armed",))
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert stage_runs(host) == []
+    rec = next(j for j in w.jobs if j["name"] == "router_train")
+    assert rec["status"] == "skipped" and "ZOE_ROUTER_SELFTRAIN is off" in rec["notes"][0]
+    assert not any("unloading the 12B and compacting for router_train" in e["msg"] for e in w.rec["events"])
+    assert any("--armed" in " ".join(c[0]) and c[1] is False for c in host.cmds)      # asked, as a read

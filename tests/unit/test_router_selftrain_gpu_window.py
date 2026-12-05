@@ -469,7 +469,10 @@ def test_train_gpu_window_that_cannot_open_falls_back_to_cpu_only_when_allowed(g
     with pytest.raises(SystemExit):
         rs.train(tmp_path / "m.jsonl", "S", {}, device="gpu", clock=_train_clock(), allow_cpu_fallback=False)
     assert calls == []
-    out = rs.train(tmp_path / "m.jsonl", "S", {}, device="gpu", clock=_train_clock(), allow_cpu_fallback=True)
+    # a fallback is only taken when the ten-hour CPU round fits the clock (test_the_cpu_fallback_is_refused_...): a long clock here
+    now = datetime.now()
+    long_clock = gw.RunClock(start=now, end_by=now + timedelta(hours=14), voice_back_by=now + timedelta(hours=13))
+    out = rs.train(tmp_path / "m.jsonl", "S", {}, device="gpu", clock=long_clock, allow_cpu_fallback=True)
     assert "--cpu" in calls[0] and "--require-gpu" not in calls[0] and out.name == "merged"
 
 
@@ -933,7 +936,12 @@ def _fallback_env(monkeypatch, cpu_calls):
     monkeypatch.setattr(rs, "unit_active", lambda u: False)
     monkeypatch.setattr(rs, "mem_available_mb", lambda: 10_000)
     monkeypatch.setattr(rs, "trainer_command", lambda *a, **k: ["train"])
-    monkeypatch.setattr(rs, "run_trainer", lambda cmd, timeout_s=None: cpu_calls.append(timeout_s) or 1.0)
+    def trainer(cmd, timeout_s=None):
+        cpu_calls.append(timeout_s)
+        (rs.SELFTRAIN_DIR / "work" / "run_S" / "merged").mkdir(parents=True, exist_ok=True)     # what a finished round leaves
+        return 1.0
+
+    monkeypatch.setattr(rs, "run_trainer", trainer)
 
 
 def test_the_cpu_fallback_is_refused_when_it_cannot_finish_before_the_clock(tmp_path, monkeypatch):
@@ -948,6 +956,7 @@ def test_the_cpu_fallback_is_refused_when_it_cannot_finish_before_the_clock(tmp_
 
 def test_the_cpu_fallback_that_fits_carries_the_same_clock_as_a_hard_deadline(tmp_path, monkeypatch):
     calls: list = []
+    monkeypatch.setattr(rs, "SELFTRAIN_DIR", tmp_path / "st")          # the round's work dir: never the repo's own data/
     _fallback_env(monkeypatch, calls)
     now = datetime.now()
     clock = gw.RunClock(start=now, end_by=now + timedelta(hours=14), voice_back_by=now + timedelta(hours=13))
@@ -959,7 +968,8 @@ def test_the_cpu_fallback_that_fits_carries_the_same_clock_as_a_hard_deadline(tm
 def test_the_night_flows_train_call_never_allows_a_cpu_fallback():
     src = Path(rs.__file__).read_text()
     night = src[src.index("def night_train"):src.index("def finish_pending")]
-    assert "allow_cpu_fallback" not in night and 'device="gpu"' in night, "the night flow trains on the GPU or skips the night"
+    assert "allow_cpu_fallback" not in night and 'trainer_command("gpu"' in night and "--cpu" not in night, \
+        "the night flow trains on the GPU or skips the night"
 
 
 class _PrivHost:
@@ -1009,3 +1019,26 @@ def test_the_window_compacts_with_the_helper_argv(tmp_path, monkeypatch):
         pass
     assert ["sudo", "-n", priv.helper_path("zoe-mem-compact"), "3"] in seen
     assert not any(c[:4] == ["sudo", "-n", "sh", "-c"] for c in seen)
+
+
+def test_recover_if_marked_touches_nothing_without_a_marker(tmp_path, monkeypatch):
+    """Review 5 December: the night unit's ExecStopPost ran ``--recover`` every night, which checks the brain's health and may start
+    it, even with self-training off. ``--recover-if-marked`` returns 0 at once when no deploy / GPU-window marker is on disk, and
+    runs the full recovery only when one is. Control run: ``--recover-if-marked`` mapped to ``recover()`` unconditionally -> the
+    poisoned recovery below is reached."""
+    monkeypatch.setattr(rs, "DEPLOY_MARKER", tmp_path / "deploy_in_progress.json")
+    monkeypatch.setattr(rs, "GPU_MARKER", tmp_path / "gpu_window_open.json")
+    reached: list = []
+    monkeypatch.setattr(rs, "recover", lambda: reached.append(1) or 0)
+    monkeypatch.setattr(sys, "argv", ["router_selftrain.py", "--recover-if-marked"])
+    assert rs.main() == 0 and reached == []
+    (tmp_path / "gpu_window_open.json").write_text("{}")
+    assert rs.main() == 0 and reached == [1]
+
+
+def test_armed_answers_from_the_scripts_own_flag(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["router_selftrain.py", "--armed"])
+    monkeypatch.setattr(rs, "scheduled_flag_on", lambda env=None: False)
+    assert rs.main() == 10
+    monkeypatch.setattr(rs, "scheduled_flag_on", lambda env=None: True)
+    assert rs.main() == 0

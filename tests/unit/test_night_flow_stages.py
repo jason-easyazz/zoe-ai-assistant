@@ -373,7 +373,8 @@ def test_the_unit_runs_the_router_recovery_on_every_way_out_after_the_restore():
     body = (REPO / "scripts" / "night" / "systemd" / "zoe-night-window.service").read_text()
     stops = [ln for ln in body.splitlines() if ln.startswith("ExecStopPost=")]
     assert stops[0].endswith("night_window.sh --restore-only")
-    assert any(ln.startswith("ExecStopPost=-") and ln.endswith("router_selftrain.py --recover") for ln in stops[1:]), "the safety net behind a hard-killed router stage"
+    assert any(ln.startswith("ExecStopPost=-") and ln.endswith("router_selftrain.py --recover-if-marked") for ln in stops[1:]), \
+        "the safety net behind a hard-killed router stage (a no-op that touches nothing without a marker)"
 
 
 def test_the_voice_regression_cap_covers_the_documented_quiet_wait_plus_the_replay():
