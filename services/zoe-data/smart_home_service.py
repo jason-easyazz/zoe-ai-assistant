@@ -899,7 +899,9 @@ def _climate_targets(units: list[dict[str, Any]], query: str, action: str, room_
     # room is never this room's ("living room left air con" is not "Dining Room Air Con"; "Bedroom Air Conditioner" moved to the
     # study is not the bedroom's), while a unit in that same room, or with no known room, keeps its device-name match
     # ("bedroom left air con" still reaches "Bedroom Left Air Con")
-    said_room = next((r for r in rooms.values() if r and r.lower() in said), None) or _room_of(said)
+    # the LONGEST saved room name the words contain as whole words ("guest bedroom" over "bedroom"), else a room word
+    said_room = max((r for r in set(rooms.values()) if r and re.search(rf"(?<![a-z0-9]){re.escape(r.lower())}(?![a-z0-9])", said)),
+                    key=len, default=None) or _room_of(said)
     if found[0] and said_room:
         kept = [d for d in found[0] if not _unit_room(d, rooms) or _unit_room(d, rooms).lower() == said_room.lower()]
         found = (kept, found[1] and len(kept) > 1)

@@ -478,3 +478,12 @@ def test_a_partial_name_with_another_rooms_word_never_reaches_that_unit(monkeypa
     b = _Bridge(monkeypatch, [_unit("climate.demo_dining", "Dining Room Air Con")])
     out = _ask(_set("set_temperature", "living room left air con", degrees=22.0, device_unverified=True))
     assert b.sent == [] and out["handled"] is True
+
+
+def test_the_longest_saved_room_name_wins(monkeypatch):
+    """Review 5 December (6): with saved rooms "Bedroom" and "Guest Bedroom", "set the guest bedroom left air con to 22" took the
+    first substring ("Bedroom") and dropped the guest-bedroom unit. The longest whole-word room name wins."""
+    units = [_unit("climate.demo_bed", "Bedroom Air Con"), _unit("climate.demo_gbl", "Guest Bedroom Left Air Con")]
+    b = _Bridge(monkeypatch, units, rooms={"climate.demo_bed": "Bedroom", "climate.demo_gbl": "Guest Bedroom"})
+    _ask(_set("set_temperature", "guest bedroom left air con", degrees=22.0))
+    assert b.sent and b.sent[-1][1]["entity_id"] == "climate.demo_gbl"
