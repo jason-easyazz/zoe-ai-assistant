@@ -136,6 +136,7 @@ _ENTRIES = (
     _f('ZOE_BRAIN_API_KEY', 'str', 'local-no-key'),
     _f('ZOE_BRAIN_BACKEND', 'str', 'flue', doc='docs/knowledge/memory-pressure-profile.md'),
     _f('ZOE_BRAIN_BASE_URL', 'str', 'http://127.0.0.1:11434/v1'),
+    _f('ZOE_BRAIN_HOST', 'str', '127.0.0.1', doc='labs/flue-zoe-brain-2x/README.md'),
     _f('ZOE_BRAIN_CONTEXT_WINDOW', 'str', '', doc='docs/architecture/zoe-flue-integration.md'),
     _f('ZOE_BRAIN_DB', 'str', '', doc='docs/architecture/beat-the-bar-2026-program.md'),
     _f('ZOE_BRAIN_ELIDE_STALE_BLOCKS', 'str', '', doc='docs/knowledge/user-model-ab.md'),
