@@ -2,7 +2,7 @@
 # night_window.sh - the 12B night window, and its last safety net.
 #
 #   scripts/night/night_window.sh --dry-run        the arithmetic for every lever combination, which fits TODAY, the plan; changes nothing
-#   scripts/night/night_window.sh                  the window (the timer runs this at 02:50; hard cap 65 min; over by 03:55)
+#   scripts/night/night_window.sh                  the window (the timer runs it at 02:00, the pre-sleep phase first, Zoe sleeps ~02:20; hard cap 95 min; over by 03:55)
 #   scripts/night/night_window.sh --trial          12B-only measurement: K1-K5 on the 12B and on the 4B at 32k, then restore
 #   scripts/night/night_window.sh --restore-only   put everything back (idempotent)
 #

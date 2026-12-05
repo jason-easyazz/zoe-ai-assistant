@@ -13,16 +13,17 @@ makes this safe instead of drift-prone — an autonomous loop that can promote a
 worse model is a loop that will eventually do so.
 
 - **Driver:** `scripts/maintenance/router_selftrain.py`
-- **Flag:** `ZOE_ROUTER_SELFTRAIN` (**default off**) — weekly job in zoe-data
+- **GPU window helper:** `scripts/maintenance/gpu_train_window.py` (guards + stop → compact → restore; the one copy)
+- **Flag:** `ZOE_ROUTER_SELFTRAIN` (**default off**) — arms the night window's router stage (`--post-jobs router_train`, [below](#inside-the-night-window-the-nightly-path)) (the old weekly in-process job in zoe-data is gone)
 - **Subject:** the FunctionGemma-270M sidecar (`functiongemma-router.service`, :11436),
   stage 2 of the two-stage router. The Gemma 4 brain and Moonshine STT — the
   rocks — are never touched.
 - **NOT the subject — stage 1.** The loop never reads, retrains, or promotes the SetFit
   head `services/zoe-data/models/router_head_mlp.joblib`. The driver has **no reference
-  to a router/SetFit head, an MLP, or a `.joblib`** in its 1154 lines (a case-insensitive
-  `head` grep matches exactly one incidental word — "heading" at `:138` — and nothing
-  else); the only model **artifact** it promotes in production is the stage-2
-  `SERVED_GGUF` (`router_selftrain.py:98`, written at `:939-941`) under
+  to a router/SetFit head, an MLP, or a `.joblib`** (a case-insensitive `head` grep of
+  the driver and `gpu_train_window.py` matches exactly one incidental word, "heading",
+  and nothing else); the only model **artifact** it promotes in production is the stage-2
+  `SERVED_GGUF` (written in `deploy()`) under
   `~/models/functiongemma-router/`. Its other production writes — rollback restores,
   deployment markers, provenance, last-known-good archives — land in that same
   directory, **outside the repo** — so no ratchet verdict ever reaches git. Stage-1 heads are **hand-committed** (`git log -- services/zoe-data/
@@ -85,7 +86,7 @@ Two consequences, both baked into the loop:
    anything, and the run **aborts INCONCLUSIVE** — it neither promotes nor rejects
    on noise. The incumbent keeps serving.
 
-This is why the job is scheduled for a quiet window (default Sat 01:00), and why
+This is why the job runs in the night window's sleep (the quietest the box gets), and why
 pre-flight refuses to start below ~1.6 GB MemAvailable.
 
 ### The replay gate replays the CANDIDATE, into its own artifact
@@ -150,10 +151,11 @@ Every stage is recorded in the run journal.
 2. **TRAIN** — warm-start from the production checkpoint lineage on the existing
    training sets (`labs/functiongemma-finetune/data/train.jsonl`, `train_sibling.jsonl`,
    `train_round2.jsonl`, and the hand-committed real misroutes in `train_misses.jsonl`)
-   **plus** the new candidate. CPU-only (GPU training is impossible
-   on this Jetson), `nice`'d, `oom_score_adj=1000` so the live services win any
-   memory fight. Stops the brain for the window if memory is too tight and
-   **always** restarts it.
+   **plus** the new candidate. `nice`'d, `oom_score_adj=1000` so the live services win any
+   memory fight. Device: the graphics processor when usable (see
+   [GPU training window](#gpu-training-window)), else CPU (manual runs only; the night stage is
+   GPU-only and skips otherwise). The CPU path stops the brain only if memory
+   is too tight and **always** restarts it, failing loud if it does not come back.
 3. **EXPORT** — merged checkpoint → GGUF. Uses the pristine-tokenizer recipe:
    `transformers`' `save_pretrained` re-serializes the tokenizer in a way that
    breaks `convert_hf_to_gguf` (`assert max id < vocab_size`), so the original
@@ -202,34 +204,88 @@ next generation a small step rather than a fresh roll of the dice.
 # dry run — mine + train + eval, report the ratchet verdict, promote NOTHING
 python3 scripts/maintenance/router_selftrain.py --dry-run
 
+# rehearse the GPU stop/compact/short-train/restore path by day: 8 steps, no export, no eval, promotes nothing
+python3 scripts/maintenance/router_selftrain.py --rehearse
+
 # evaluate an already-exported GGUF without retraining (debug / pipeline smoke)
 python3 scripts/maintenance/router_selftrain.py --dry-run --skip-train <candidate.gguf>
 
-# the real loop (exactly what the weekly job runs)
+# a real manual round (device auto: GPU when usable, else CPU)
 python3 scripts/maintenance/router_selftrain.py
 ```
 
-Training is a multi-hour CPU job. This is a dev box: full-priority runs are fine,
-and the loop may stop the brain for the window — but it always restores it and
-verifies `/health` after.
+`--device auto|gpu|cpu` (env `ROUTER_TRAIN_DEVICE`, default `auto`). `--rehearse` always uses the GPU. Only one run exists
+at a time (`/tmp/zoe-router-selftrain.lock`). An UNATTENDED CPU round (no terminal; ~10 h) is refused when it would run into the
+01:50-05:00 night band. The night window runs the two halves below itself; they are not for hand use.
 
-## Enabling the weekly job (operator)
+## Inside the night window (the nightly path)
 
-Default **off**. Flip it only after a manual `--dry-run` looks right.
+The router trains **as a stage of the night window** (`docs/knowledge/night-window.md` section 21), not on its own timer:
+`night_window.sh --post-jobs router_train` (already in the shipped unit; a no-op while `ZOE_ROUTER_SELFTRAIN` is off).
+
+| Part | Runs | Needs |
+|---|---|---|
+| mining the candidate dataset, any labelling with the brain as oracle | **before the sleep / on earlier nights** | the brain (Zoe awake) |
+| `--night-train`: held-out guard, GPU training, GGUF export, offline scoring of candidate and incumbent on one scratch rig, writes `data/router_selftrain/pending.json` | **inside the sleep**, after the last 12B job (the window has unloaded the 12B and compacted), before the restore | GPU + RAM only; stops/starts nothing; promotes nothing |
+| `--finish-pending`: live incumbent re-measure, rig-validity check, replay gate on the candidate, the unchanged ratchet, deploy with auto-rollback | **after the restore**, before the 04:10 blackout | the brain and the live router sidecar |
+
+The window hands the stage what is left before the restore reserve and skips it under 49 minutes (a full round is a fixed
+~680 steps, ~33 min with the load, plus ~15 min of export and scoring); a failure never stops the restore. A candidate that
+could not be decided stays pending (dropped after 48 h, 3 attempts, a changed incumbent, or an invalid GGUF); a pending
+candidate blocks a new round. **Open issue (not solved here):** the model trained off-main has 25 tools
+(`labs/functiongemma-finetune/data/tool_map_gen2.json` on another branch), while main's router and this job know 20 -
+widening the service grammar and the warm-start lineage is a separate, replay-gated voice change.
+
+## GPU training window (manual runs and `--rehearse`)
+
+Measured 2026-12-01: GPU training is ~20x the CPU (~2.7 s per optimizer step against ~53 s, batch 8, accumulate 2),
+**but only with the brain (`llama-server`) and speech (`kokoro-tts`) stopped and memory compacted first**. The old
+"NvMap ENOMEM, GPU impossible" finding was memory fragmentation. The night window already stops everything and compacts, so
+the stage above needs none of this; a hand run or a rehearsal opens its own window through
+`scripts/maintenance/gpu_train_window.py` (the one copy of the sequence; `train()` calls it):
+
+1. **Guards, before anything is stopped** (any one refuses: non-zero exit, a `GUARD REFUSED` log line, nothing touched;
+   an unknown answer counts as a refusal): the night window unit active or its `WINDOW_OPEN` marker present;
+   `night_busy.sh voice` and `deploy` (the one policy for "may voice work run now": night window due/active from 01:55,
+   the 04:00-04:55 replay slot, household-awake hours without `voice-day-ok`); a `land_voice_pr.sh`, voice-regression
+   probe or `measure_*` process; `zoe-router-retrain`, `zoe-voice-regression` or `zoe-backup` running; the run
+   overlapping the 01:50-05:00 band; under 20 min of training budget; the brain not healthy to begin with; a household
+   voice turn in the last 10 min (or zoe-data not answering). Then non-blocking flocks on
+   `/tmp/zoe-voice-harness.lock` and `/tmp/zoe-test-lane.lock`, held for the window only (the replay gate runs
+   `flock` on the harness lock as a subprocess, so holding it across the replay would deadlock it).
+2. **Stop** speech, then the brain; **compact** (`sudo -n sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory'`,
+   the bake-off's `COMPACT_DROP`, imported not copied). No passwordless sudo or a failed compaction = nothing is left
+   stopped, and `auto` falls back to CPU.
+3. **Train** with `--require-gpu --batch 8 --accum 2` (a silent CPU fallback with the brain stopped would be an outage).
+   The trainer is killed 12 min before voice must be back (a run's planned length less 20 min); export, eval, replay and
+   deploy refuse to start past the planned end.
+4. **Restore, always** (`finally`, also on SIGTERM): stop speech, compact, start the brain and wait for `:11434/health`
+   (up to 4 tries, re-compact between), **then** start speech and wait for its health, then any held timers. Compaction
+   alone with Kokoro still up failed three brain starts in a row; stopping Kokoro frees ~4 GB. The brain unit's own
+   `brain_cold_start.sh` ExecStartPre keeps dropping caches while the model loads. If the brain is not healthy at the end the
+   run exits non-zero with an `ALARM:` line and the exact manual command.
+5. A marker (`data/router_selftrain/gpu_window_open.json`) is written before the stops and removed only on a verified
+   restore; `--recover` and the start of every run heal a SIGKILLed window from it.
+
+None of this touches a promotion gate: the ratchet, the held-out guard and the replay gate are exactly as above.
+
+## Enabling it (operator)
+
+Default **off**. Order: manual `--dry-run`, then `--rehearse` by day (needs `voice-day-ok`), then:
 
 ```bash
 # services/zoe-data/.env
-ZOE_ROUTER_SELFTRAIN=on
-ZOE_ROUTER_SELFTRAIN_DOW=sat     # default sat
-ZOE_ROUTER_SELFTRAIN_HOUR=1      # default 1 — quiet, and clear of the sun@3 music batch
-systemctl --user restart zoe-data.service
+ZOE_ROUTER_SELFTRAIN=on        # the night window's router stage reads it each night; no timer to install
 ```
+
+zoe-data's weekly in-process self-train job was **removed on 2026-12-01** (with `ZOE_ROUTER_SELFTRAIN_DOW/_HOUR/_TIMEOUT_S`): the night window's stage is the only scheduled trigger. An unattended CPU round started any other way (a cron line, a hand-run in the background) is refused inside the 01:50-05:00 night band. `zoe-router-retrain` (the struggle-fed retrain) now sits Saturday 06:10, after the flow's 05:50 end.
 
 | Env | Default | Meaning |
 |---|---|---|
-| `ZOE_ROUTER_SELFTRAIN` | `off` | master flag for the weekly job |
-| `ZOE_ROUTER_SELFTRAIN_DOW` / `_HOUR` | `sat` / `1` | cadence |
-| `ZOE_ROUTER_SELFTRAIN_TIMEOUT_S` | `28800` (8 h) | CPU training is slow |
+| `ZOE_ROUTER_SELFTRAIN` | `off` | master flag (the night window's router stage, read by the script) |
+| `ROUTER_TRAIN_DEVICE` | `auto` | `auto` / `gpu` / `cpu` (manual runs; not a `ZOE_*` flag) |
+| `ROUTER_SELFTRAIN_LOCK` | `/tmp/zoe-router-selftrain.lock` | one run at a time |
+| `NIGHT_TEST_LANE_LOCK` | `/tmp/zoe-test-lane.lock` | the test lane a manual GPU run holds (the window's own variable) |
 | `ZOE_ROUTER_WARM_START` | `labs/functiongemma-finetune/runs/functok-r2/merged` | production lineage checkpoint |
 | `ZOE_ROUTER_SCRATCH_PORT` | `11437` | candidate-eval sidecar (never :11436) |
 | `ZOE_ROUTER_ARCHIVE_KEEP` | `3` | last-known-good GGUFs retained (never 0) |
@@ -297,6 +353,8 @@ mined real traffic (verbatim user utterances) and must never be committed.
 | `runs/<stamp>.json` | run journal — every stage, both scores, the ratchet checks and reasons |
 | `runs/<stamp>-{incumbent,candidate,post-deploy}.json` | the three full eval results |
 | `scoreboard.jsonl` | one line per run: promoted/rejected, both scores, deltas, example counts |
+| `pending.json` | the candidate the night window's sleep trained and scored, waiting for the post-restore replay gate + ratchet (candidate + scratch-incumbent scores, the incumbent's sha256, attempts) |
+| `gpu_window_open.json` | present only while the brain/speech are stopped for a GPU window (what `--recover` restores from) |
 | `work/` | merged training sets, checkpoints, exported GGUFs |
 | `/home/zoe/models/functiongemma-router/archive/` | last-known-good GGUFs |
 | `/home/zoe/models/functiongemma-router/provenance.json` | what is live, its sha256, and the LKG it replaced |

@@ -106,7 +106,8 @@ FAKE_SYSTEMCTL = r'''#!/bin/bash
 shift   # --user
 [ -n "$FAKE_SYSTEMCTL_LOG" ] && case "$1" in stop|start) echo "$1 $2 lane_held=$(flock -n "$ZOE_TEST_LANE_LOCK" true && echo no || echo yes)" >> "$FAKE_SYSTEMCTL_LOG";; esac
 case "$1" in
-  is-active) for u in $FAKE_ACTIVE; do [ "$u" = "$2" ] && { echo active; exit 0; }; done; echo inactive; exit 3;;
+  is-active) if [ "$2" = "$FAKE_STATE_UNIT" ]; then printf '%s' "$FAKE_STATE_TEXT"; exit 1; fi   # an UNREADABLE / odd state for one unit: empty text = no answer
+             for u in $FAKE_ACTIVE; do [ "$u" = "$2" ] && { echo active; exit 0; }; done; echo inactive; exit 3;;
   show) case "$*" in
           *ExecMainExitTimestamp*) echo "${FAKE_NW_EXIT_TS:-}";;
           *ExecMainStatus*) echo "${FAKE_NW_STATUS:-}";;

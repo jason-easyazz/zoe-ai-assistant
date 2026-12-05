@@ -262,7 +262,7 @@ class FakeHost(nw.NightHost):
                 return a[a.index("--ctx-size") + 1]
         return 32768
 
-    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0):
+    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if argv[0] == "curl":                                       # the speed probe: a watched curl whose reply lands in the log file
             self.cmds.append((list(argv), False))
             self.watched_timeouts.append(timeout)
@@ -498,7 +498,7 @@ def test_the_cap_with_no_wait_is_unchanged_and_the_deadline_is_the_next_end_by_a
     w, _, _ = make(tmp_path, start=at(2, 50))
     assert w.compute_cap() == 65.0 and w.end_by_deadline() == at(3, 55)
     late, _, _ = make(tmp_path, argv=["--anytime", "--end-by", "03:00"], start=at(23, 30))
-    assert late.end_by_deadline() == at(3, 0, day=10) and late.compute_cap() == 65.0      # tomorrow's 03:00 is right when it has not passed yet
+    assert late.end_by_deadline() == at(3, 0, day=10) and late.compute_cap() == 95.0     # tomorrow's 03:00 is right when it has not passed yet
 
 
 def test_the_end_cannot_be_configured_into_the_voice_gate():
@@ -785,7 +785,7 @@ def _lane_probe(host, lane_path, seen):
     """Record, at every job start, whether a second process could take the test lane (False = the window holds it)."""
     real = host.run_watched
 
-    def run_watched(argv, timeout, env, tick, log_path, interval=5.0):
+    def run_watched(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         fd = os.open(lane_path, os.O_CREAT | os.O_RDWR, 0o666)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1382,7 +1382,7 @@ def _trial_cells(tmp_path, *, pretty):
     real = host.run_watched
     cells_argv: list = []
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--cells" in argv:
             cells_argv.append(list(argv))
             host.cmds.append((list(argv), True))
@@ -1459,7 +1459,7 @@ def _cells_host(tmp_path, *, kill=False, verdicts=None, argv=("--cells-only",), 
     calls: list = []
     verdicts = verdicts or {"K1": "PASS", "K2": "PASS", "K6": "FAIL", "K7": "ERROR"}
 
-    def rw(argv_, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv_, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--cells" in argv_:
             calls.append({"argv": list(argv_), "timeout": timeout})
             host.cmds.append((list(argv_), True))
@@ -1754,7 +1754,7 @@ def test_a_trial_phase_without_a_result_is_not_an_ok_outcome_and_the_12b_timeout
     w, host, cfg = make(tmp_path, argv=["--trial"], start=at(3, 5))
     real = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--out" in argv and argv[argv.index("--model-name") + 1] == "12B":
             host.cmds.append((list(argv), True))
             host.t += 720
@@ -1803,7 +1803,7 @@ SYSTEMD = REPO / "scripts" / "night" / "systemd"
 def test_the_service_template_survives_a_long_night_and_always_restores():
     text = (SYSTEMD / "zoe-night-window.service").read_text()
     body = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-    assert "Type=oneshot" in body and re.search(r"TimeoutStartSec=(\d+)", body) and int(re.search(r"TimeoutStartSec=(\d+)", body).group(1)) >= 65 * 60 + 600
+    assert "Type=oneshot" in body and re.search(r"TimeoutStartSec=(\d+)", body) and int(re.search(r"TimeoutStartSec=(\d+)", body).group(1)) >= 95 * 60 + 600
     assert "ExecStopPost=%h/assistant/scripts/night/night_window.sh --restore-only" in body and re.search(r"^ExecStart=%h/assistant/scripts/night/night_window\.sh( .*)?$", body, re.M)
     assert "EnvironmentFile=%h/assistant/services/zoe-data/.env" in body and "[Install]" not in body              # never enabled by itself: the timer is the entry
     assert not re.search(r"^(After|Requires|Wants|BindsTo)=.*(zoe-data|llama-server)", body, re.M)               # it STOPS those units: it must not depend on them
@@ -1812,9 +1812,9 @@ def test_the_service_template_survives_a_long_night_and_always_restores():
 def test_the_timer_template_never_fires_in_the_daytime_and_starts_after_the_other_nightly_jobs():
     text = (SYSTEMD / "zoe-night-window.timer").read_text()
     body = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-    assert "OnCalendar=*-*-* 02:30:00" in body and "Persistent=false" in body and "Persistent=true" not in body
+    assert "OnCalendar=*-*-* 02:00:00" in body and "Persistent=false" in body and "Persistent=true" not in body
     h, m = re.search(r"OnCalendar=\*-\*-\* (\d+):(\d+)", body).groups()
-    assert (int(h) * 60 + int(m)) >= 2 * 60 + 30                          # the window starts at 02:30: it runs the backup and the memory export itself (--presleep), no longer after their timers
+    assert (int(h) * 60 + int(m)) >= 2 * 60                               # the window starts at 02:00 (02:30 before the router-train stage): it runs the backup and the memory export itself (--presleep), no longer after their timers
     latest = int(h) * 60 + int(m) + 2                                      # RandomizedDelaySec=120
     assert nw.NightCfg().end_by - latest >= 35 + nw.NightCfg().reserve_min   # even the latest start leaves a usable window before 03:55 (the cap shrinks to fit)
 
@@ -1860,12 +1860,12 @@ def test_the_timer_slot_is_the_documented_slot_and_the_window_fits_inside_it():
     assert end_by == _exec_start_args()[_exec_start_args().index("--end-by") + 1]
     h, m = (int(x) for x in on_calendar.split()[1].split(":")[:2])
     start, latest = h * 60 + m, h * 60 + m + delay // 60
-    assert start >= 2 * 60 + 30                                                    # the window's own clock now: --presleep runs the backup, then the export (a copy before the digest), BEFORE it sleeps Zoe
+    assert start >= 2 * 60                                                         # the window's own clock now: --presleep runs the backup, then the export (a copy before the digest), BEFORE it sleeps Zoe
     cfg = nw.NightCfg()
     assert cfg.night_hours[0] <= start <= cfg.night_hours[1]                       # inside the hours the script itself accepts without --anytime
     assert cfg.end_by - latest >= 35 + cfg.reserve_min                              # even the latest start leaves a usable window
     presleep_allowance = 20                                                        # backup (measured up to ~10 min) + export (~5) + margin, before the window proper starts
-    assert cfg.end_by - (start + presleep_allowance) >= cfg.cap_min                # the window proper (ExecStart) still gets the whole default 65-minute cap: nothing shrinks it
+    assert cfg.end_by - (start + presleep_allowance) >= cfg.cap_min                # the window proper (ExecStart) still gets the whole default 95-minute cap (12B jobs + the router-train stage): nothing shrinks it
 
 
 def test_the_service_guards_memory_restores_on_every_exit_and_writes_one_journal_line():
@@ -1875,7 +1875,7 @@ def test_the_service_guards_memory_restores_on_every_exit_and_writes_one_journal
     assert stops[0] == "ExecStopPost=%h/assistant/scripts/night/night_window.sh --restore-only"          # the restore first, always
     assert "night_window.sh --summary" in stops[1] and "systemd-cat -t zoe-night-window" in stops[1] and stops[1].startswith("ExecStopPost=-")      # then ONE journal line, whose failure never fails the unit
     assert "SERVICE_RESULT" in stops[1]                                              # priority err when the unit failed
-    assert "Type=oneshot" in body and int(re.search(r"TimeoutStartSec=(\d+)", body).group(1)) >= 65 * 60 + 600
+    assert "Type=oneshot" in body and int(re.search(r"TimeoutStartSec=(\d+)", body).group(1)) >= 95 * 60 + 600
 
 
 def test_the_shell_wrapper_needs_no_restore_net_for_a_summary():
@@ -2492,7 +2492,7 @@ def _zero_token_night(tmp_path, logs):
     w, host, cfg = make(tmp_path, cfg_kw={"night_mind_script": script, "omi_day_review_script": omi}, argv=["--jobs", "digest,dreaming,night_mind,omi_day_review"])
     real = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         res = real(argv, timeout, env, tick, log_path, interval)
         name = os.path.basename(argv[1]) if len(argv) > 1 else ""
         if name in logs:
@@ -2575,8 +2575,8 @@ def delay_of(body):
 def test_the_timer_retries_after_the_first_attempt_inside_the_window_that_can_still_fit():
     body = _unit_body("zoe-night-window.timer")
     slots = sorted(int(h) * 60 + int(m) for h, m in re.findall(r"OnCalendar=\*-\*-\* (\d+):(\d+)", body))
-    assert slots == [2 * 60 + 30, 3 * 60 + 5, 3 * 60 + 15], "02:30 plus the 03:05 and 03:15 retries"
-    assert slots[0] == 2 * 60 + 30 and len(slots) >= 3, "the 02:30 start plus at least two retries"
+    assert slots == [2 * 60, 3 * 60 + 5, 3 * 60 + 15], "02:00 plus the 03:05 and 03:15 retries"
+    assert slots[0] == 2 * 60 and len(slots) >= 3, "the 02:00 start plus at least two retries"
     cfg, delay = nw.NightCfg(), delay_of(body)
     assert cfg.end_by - (slots[0] + delay) >= 35 + cfg.reserve_min, "the first start keeps the full usable window (35 min + the restore reserve)"
     for slot in slots:
@@ -2615,7 +2615,7 @@ def test_a_covered_silent_no_op_is_still_reported_as_degraded(tmp_path):
     w, host, cfg = make(tmp_path, argv=["--jobs", "dreaming"])
     real = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         res = real(argv, timeout, env, tick, log_path, interval)
         if "11500" in (env or {}).get("GEMMA_SERVER_URL", "") and os.path.basename(argv[1]) == "zoe-nightly-dreaming.py":
             log_path.write_text("all done\n")

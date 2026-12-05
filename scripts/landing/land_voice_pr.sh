@@ -41,10 +41,11 @@ git fetch -q --no-write-fetch-head origin "+refs/heads/$BR:$LREF" || exit 1
 [ -d "$WT" ] || git worktree add -q --detach "$WT" "$LREF" || { log "could not create lander worktree - exit 5"; exit 5; }
 panel_quiet(){ [ -z "$LANDING_PANEL_HOST" ] && return 0; last=$(timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=6 "$LANDING_PANEL_HOST" "grep -a 'Wake word detected\|Follow-up speech detected' $LANDING_PANEL_LOG | tail -1 | cut -c1-19" 2>/dev/null); [ -z "$last" ] && return 0; age=$(( $(date +%s) - $(date -d "$last" +%s 2>/dev/null || echo 0) )); [ $age -ge 600 ]; }
 for i in $(seq 1 180); do panel_quiet && break; need_probe_time "waiting for the panel"; log "panel in use - waiting"; sleep 60; done
-# night quiet time (2026-10-13): the 12B night window (timer 02:50) REFUSES if the brain-window lock is held (no retry = a lost night),
-# and a deploy restart collides with its stops; a landing holds the lock up to ~45 min. So: nothing starts 01:50-04:55; sleep without the lock.
-# 2026-10-19: replaced the fixed 01:50-04:55 blackout with the measured window (night_busy.sh: no voice landing STARTS 01:55 until
-# tonight's window has finished, nor 04:00-04:55 while the nightly regression owns the artifact slot).
+# night quiet time (2026-10-13): the 12B night window (timer 02:00) REFUSES if the brain-window lock is held (no retry = a lost night),
+# and a deploy restart collides with its stops; a landing holds the lock up to ~45 min. So: sleep without the lock.
+# 2026-10-19: replaced the fixed 01:50-04:55 blackout with the measured window; 2026-12-01: the night is one flow run by one unit
+# (night_busy.sh: no voice landing STARTS from 01:55 until tonight's zoe-night-window.service has finished - released the moment it goes
+# inactive - and the fixed 04:00-04:55 slot holds only on a night the unit did not finish).
 if bash "$LANDING_DIR/night_busy.sh" voice; then log "night pause (night_busy voice) - not landing now (exit 9); the night window treats a RUNNING lander as busy and refuses after 20 min, so never sleep here"; exit 9; fi
 while IFS= read -r line; do case "$line" in ''|'#'*) continue;; esac; export "$line"; done < "${ZOE_LANDING_ENV_FILE:-$HOME/.hermes/.env}"
 export ZOE_VOICE_REPLAY_STT=remote ZOE_REPLAY_BASE_URL=http://127.0.0.1:8000; unset ZOE_BASE_URL

@@ -2,7 +2,7 @@
 """The 12B NIGHT WINDOW: Zoe sleeps for about an hour, a bigger model does the night's thinking, everything is put back.
 
     night_window.sh --dry-run     the arithmetic for every lever combination, which fits TODAY, the generated 12B command, the plan. Changes nothing.
-    night_window.sh               the window (timer 02:50, hard cap 65 min, ends before 03:55)
+    night_window.sh               the window (timer 02:00: pre-sleep ~20 min, then Zoe sleeps ~02:20; hard cap 95 min, ends before 03:55)
     night_window.sh --trial       load the 12B only, score the reflection cells (K1-K5) on it and on the 4B at 32k, restore. Manual, about 25 min.
     night_window.sh --cells-only  load the 12B, one speed probe, score the night mind's OWN cells (K1-K12 via zoe-night-mind.py --cells) on it, restore. No ZMA-arm pass, no 4B phase. Manual, about 25 min.
     night_window.sh --restore-only   put everything back (idempotent; reads the marker file the window leaves while it is open)
@@ -49,6 +49,11 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 REPO = Path(__file__).resolve().parents[2]
+#: seconds a killed job gets after SIGKILL (and, by default, after SIGTERM) before the runner stops waiting for it
+KILL_GRACE_S = 15.0
+#: SIGTERM grace for ``router_finish``: its handler turns the signal into a SystemExit that unwinds ``deploy()``'s rollback, which waits up to 120 s for the sidecar to answer (router_selftrain.py
+#: ``deploy``) plus the unit stop/start around it - so 150 s (120 + 30). A job still alive then is SIGKILLed and ``recover_router`` finishes the rollback from the on-disk deploy marker.
+ROUTER_FINISH_GRACE_S = 150.0
 sys.path.insert(0, str(REPO / "scripts" / "perf"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -427,7 +432,9 @@ def _hhmm(text: str) -> int:
 @dataclasses.dataclass
 class NightCfg(bk.Cfg):
     """The bake-off's Cfg (lock path, floor, compaction, panel host, meminfo / buddyinfo paths, ports) with the night window's settings on top."""
-    cap_min: float = float(os.environ.get("NIGHT_CAP_MIN", "65"))
+    #: 95 since the router-train stage (2026-12-01): the window proper starts ~02:20 (timer 02:00 + the ~20 min pre-sleep phase) and must be over by end-by 03:55, so 95 is exactly
+    #: what the day leaves; the 12B jobs still end first and the stage takes only what is left (it was 65 when the window started ~02:50)
+    cap_min: float = float(os.environ.get("NIGHT_CAP_MIN", "95"))
     reserve_min: float = 12.0                      # kept back for the unload, the four restarts and the report
     min_avail_mb: float = float(os.environ.get("NIGHT_MIN_AVAIL_MB", "1200"))
     quiet_wait_max_min: float = float(os.environ.get("NIGHT_QUIET_WAIT_MIN", "30"))
@@ -506,6 +513,22 @@ class NightCfg(bk.Cfg):
     #: PRE-JOBS run after the stops and BEFORE the 12B loads, while the box is at its emptiest (the 4B, Kokoro, the router and zoe-data all stopped): CPU work in its own capped
     #: scope that must not sit beside the 12B (MemAvailable floor). Default none; the unit passes ``--pre-jobs omi_repass`` (docs/knowledge/omi-night-repass.md).
     pre_jobs: tuple = ()
+    #: POST-JOBS run INSIDE the sleep, after the last 12B job, once the 12B is unloaded and memory compacted, BEFORE the restore (``router_train``: the router self-train on the graphics
+    #: processor; docs/knowledge/router-selftrain-loop.md). They get what is left of the cap (net of the restore reserve and ``post_margin_min``) and are SKIPPED, with a line in the
+    #: report, when that is under the job's own minimum. Default none; the unit passes ``--post-jobs router_train``. The stage never stops or starts a unit: the window's own restore wakes everything.
+    post_jobs: tuple = ()
+    post_margin_min: float = 2.0
+    #: AFTER-RESTORE stages (docs/knowledge/night-flow-plan-2026-12-01.md), run in FLOW_STAGES order with the brain and zoe-data back: ``router_finish``, ``voice_regression``,
+    #: ``serena_restart``, ``offbox_backup``, ``backup_verify``. Default none; the unit passes ``--after-stages``. Each is isolated (a failure never stops the next) and the plan drops the
+    #: lowest-priority ones when ``flow_end`` leaves too little time.
+    after_stages: tuple = ()
+    #: the whole flow must be over by this local time (minutes after midnight): the household's awake-by. Voice itself is back at ``end_by`` (the restore); this only bounds the post stages.
+    flow_end: int = _hhmm(os.environ.get("NIGHT_FLOW_END", "05:50"))
+    #: extra units the PRE-SLEEP phase runs BEFORE the backup (``--presleep-extra``; the unit passes zoe-training.service). They never take part in the boot catch-up's "is the backup fresh" test.
+    presleep_extra: tuple = ()
+    #: where the stage leaves the candidate it trained and scored inside the sleep; the post-restore step (ratchet + replay gate + deploy) reads it
+    selftrain_pending: Path = REPO / "data" / "router_selftrain" / "pending.json"
+    selftrain_script: Path = REPO / "scripts" / "maintenance" / "router_selftrain.py"
     #: PRE-SLEEP units (``--presleep``): the nightly backup and the memory export, SEQUENCED by this program (backup first, then the export - "a copy BEFORE the digest mutates
     #: the store") while Zoe is still awake. Started with ``systemctl --user start --wait`` so the units' own Nice/IO class and logs are unchanged. docs/knowledge/night-window.md section 19.
     presleep_units: tuple = ("zoe-backup.service", "zoe-memory-export.service")
@@ -611,7 +634,7 @@ class NightHost(bk.Host):
     def mem_field_mb(self, path: str, name: str) -> float:
         return meminfo_mb(path, name)
 
-    def run_watched(self, argv: "list[str]", timeout: float, env: "Optional[dict]", tick: "Callable[[], None]", log_path: Path, interval: float = 5.0) -> Result:
+    def run_watched(self, argv: "list[str]", timeout: float, env: "Optional[dict]", tick: "Callable[[], None]", log_path: Path, interval: float = 5.0, grace_s: float = KILL_GRACE_S) -> Result:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)       # a job's output may carry household text: private, never in the report
         try:
@@ -625,24 +648,25 @@ class NightHost(bk.Host):
         try:
             while proc.poll() is None:
                 if self.mono() >= t_end:
-                    self._kill(proc)
+                    self._kill(proc, grace_s)
                     return Result(124, f"timeout after {timeout:.0f}s")
                 tick()
                 self.sleep(interval)
             return Result(proc.returncode, "")
         except BaseException:
-            self._kill(proc)
+            self._kill(proc, grace_s)
             raise
 
     @staticmethod
-    def _kill(proc: "subprocess.Popen") -> None:
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+    def _kill(proc: "subprocess.Popen", grace_s: float = KILL_GRACE_S) -> None:
+        """SIGTERM, wait ``grace_s`` for the job's own handler to unwind (router_finish's rolls the swap back), then SIGKILL and wait 15 s."""
+        for sig, wait_s in ((signal.SIGTERM, grace_s), (signal.SIGKILL, KILL_GRACE_S)):
             try:
                 os.killpg(proc.pid, sig)
             except (ProcessLookupError, PermissionError):
                 return
             try:
-                proc.wait(timeout=15)
+                proc.wait(timeout=wait_s)
                 return
             except subprocess.TimeoutExpired:
                 continue
@@ -652,7 +676,7 @@ class NightDryHost(bk.DryHost):
     def mem_field_mb(self, path: str, name: str) -> float:
         return meminfo_mb(path, name)
 
-    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0) -> Result:
+    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0) -> Result:
         self.log("DRY-RUN would run (watched, timeout %.0fs): %s" % (timeout, shlex.join(argv)))
         return Result(0, "")
 
@@ -786,6 +810,11 @@ class JobSpec:
     best_effort: bool = False         # the night is not failed when this job runs out of time ("no time" / "timeout"): the next night retries it
     keep_s: float = 0.0               # a PRE-job: seconds of the window it must leave for the phases after it (exec_job clips its timeout by this)
     budget_flag: str = ""             # when set, exec_job appends ``<flag> <seconds>`` = the job's clipped timeout less BUDGET_MARGIN_S, so the job can plan inside it
+    min_s: float = 0.0                # a job that is useless below this many seconds is SKIPPED (status ``skipped``, a clear line) instead of started; 0 = the 120 s floor only
+    priority: int = 0                 # POST stages only: 1 = kept first when the time left cannot hold every stage's plan_s (``plan_after`` drops the highest numbers first)
+    plan_s: float = 0.0               # POST stages only: the typical wall time the plan counts (timeout_s is the cap)
+    unit: str = ""                    # POST stages that run an existing systemd service: ``systemctl --user start --wait <unit>``; on a timeout the unit is stopped too
+    grace_s: float = KILL_GRACE_S     # SIGTERM -> SIGKILL grace when the job is killed (a timeout or the window's abort); router_finish gets ROUTER_FINISH_GRACE_S
 
 
 def build_jobs(cfg: NightCfg, ctx_tokens: int = 16384, decode_tps: "Optional[float]" = None, prefill_tps: "Optional[float]" = None) -> "list[JobSpec]":
@@ -880,7 +909,7 @@ def _run_presleep(cfg: NightCfg, host: "bk.Host", log: "Callable[[str], None]", 
     t_now = dt.datetime.fromtimestamp(host.now())
     midnight = t_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     latest_epoch = midnight + (cfg.end_by - cfg.presleep_leave_min) * 60.0         # the window proper must be able to begin by here
-    for unit in cfg.presleep_units:
+    for unit in (*(() if catchup else cfg.presleep_extra), *cfg.presleep_units):      # extras (zoe-training) first, never on the boot catch-up; the backup always BEFORE the export
         if state.get(unit, {}).get("rc") == 0:
             log(f"presleep: {unit} already succeeded today; not started again")
             continue
@@ -1038,6 +1067,109 @@ def build_pre_jobs(cfg: NightCfg) -> "list[JobSpec]":
                                    best_effort=not (rh or ro), keep_s=0.0 if (rh or ro) else cfg.pre_keep_min * 60.0, budget_flag="--budget-s",
                                    skip_reason="" if cfg.omi_repass_script.exists() else f"{cfg.omi_repass_script.name} not found")}
     return [specs[j] for j in cfg.pre_jobs if j in specs]
+
+
+#: the router-train stage needs a full round (~680 GPU steps at ~2.7 s + the model load = ~33 min; the count is fixed, a killed round yields nothing) plus ~15 min for the GGUF export and the
+#: two scratch scorings: under this it is skipped, with a line in the report, not started. Must equal router_selftrain.NIGHT_MIN_TRAIN_S + NIGHT_AFTER_TRAIN_RESERVE_S + the 60 s budget margin (a test pins it)
+ROUTER_TRAIN_MIN_S = 49 * 60.0
+
+
+#: The window deliberately does NOT read ZOE_ROUTER_SELFTRAIN (a new flag read here would breach docs/knowledge/flag-ratchet.json, and the script is the one authority on its own flag):
+#: with the flag off ``router_selftrain.py --night-train`` prints one ``NIGHT_JOB router_train SKIPPED`` line, exits 0, and the stage costs the window one 12B unload it was about to do anyway.
+def build_post_jobs(cfg: NightCfg) -> "list[JobSpec]":
+    """The jobs that run INSIDE the sleep after the 12B jobs (``cfg.post_jobs``). ``router_train``: ``router_selftrain.py --night-train`` - GPU training of the router on the
+    mined candidate, export, and offline scoring of candidate and incumbent on one scratch rig; it leaves ``pending.json`` and promotes NOTHING (the ratchet needs the brain and the live
+    sidecar, so it runs after the restore: ``build_after_jobs``). Best effort, budgeted (``--budget-s``: it plans inside its own kill time), skipped under ``ROUTER_TRAIN_MIN_S``.
+    A no-op while ZOE_ROUTER_SELFTRAIN is off - the script checks, the window does not read the flag."""
+    t = cfg.job_timeout_s
+    specs = {"router_train": JobSpec("router_train", [cfg.py, str(cfg.selftrain_script), "--night-train"] if cfg.selftrain_script.exists() else [], t.get("router_train", 3300.0),
+                                     best_effort=True, keep_s=cfg.post_margin_min * 60.0, budget_flag="--budget-s", min_s=ROUTER_TRAIN_MIN_S,
+                                     skip_reason="" if cfg.selftrain_script.exists() else f"{cfg.selftrain_script.name} not found")}
+    return [specs[j] for j in cfg.post_jobs if j in specs]
+
+
+@dataclasses.dataclass(frozen=True)
+class FlowStage:
+    """One stage of the single night flow (docs/knowledge/night-flow-plan-2026-12-01.md). ``needs`` is what the stage cannot run without; ``budget_s`` is the typical wall time the
+    plan counts, ``cap_s`` the hard cap; a ``skippable`` stage is dropped, highest ``priority`` number first, when the time left cannot hold every stage's budget; a stage that fails
+    NEVER blocks the restore or the stages after it."""
+    name: str
+    phase: str                  # pre | listen | think | learn | post
+    order: int                  # strictly increasing along the night
+    needs: "tuple[str, ...]"    # brain | zoe-data | 12b | gpu | quiet | network | nothing
+    budget_s: float
+    cap_s: float
+    skippable: bool
+    priority: int               # post stages: 1 = kept first; 0 = not a post stage / never dropped
+    body: str                   # what runs (a unit, a script mode or a built-in phase)
+
+
+#: The replay stage's cap = the service's own ``TimeoutStartSec`` with the documented quiet-box drop-in (scripts/setup/systemd/zoe-voice-regression.service.d/20-wait-quiet-box.conf:
+#: 5400 s = 45 min wait (``--max-wait-s 2700``) + 5 min Postgres wait + 30 min replay + 10 min slack). The wait is part of the service, so the cap must cover it: 1800 s stopped the unit
+#: after 30 min of waiting, before the replay began. Planned time (``budget_s``) stays 900 s: the wait only lasts when the box is busy, and the flow's end-by clips the cap anyway.
+VOICE_REGRESSION_CAP_S = 5400.0
+
+#: THE STAGE TABLE: the whole night, in order. Order 1-3 run awake (the pre-sleep phase, BEFORE the sleep: the off-box copy of the store happens before the digest mutates it), 4-6 inside the
+#: one sleep (the 12B's jobs keep priority: the learn stage only gets what they leave), 7 is the single restore, 8-12 run awake again after it. One stop and one restore per night.
+FLOW_STAGES: "tuple[FlowStage, ...]" = (
+    FlowStage("training_prep", "pre", 1, ("nothing",), 120.0, 1500.0, False, 0, "zoe-training.service (--presleep-extra)"),
+    FlowStage("backup", "pre", 2, ("nothing",), 600.0, 1500.0, False, 0, "zoe-backup.service (presleep)"),
+    FlowStage("memory_export", "pre", 3, ("nothing",), 300.0, 1500.0, False, 0, "zoe-memory-export.service (presleep): the copy BEFORE the digest mutates the store"),
+    FlowStage("omi_repass", "listen", 4, ("gpu",), 1200.0, 2400.0, True, 0, "pre-job zoe-omi-repass.py (inside the sleep, before the 12B loads)"),
+    FlowStage("twelve_b_jobs", "think", 5, ("12b",), 1500.0, 0.0, False, 0, "digest, extract_prepass, dreaming, night_mind, struggle_proposals, self_review, omi_cleanread, omi_day_review"),
+    FlowStage("router_train", "learn", 6, ("gpu",), 2940.0, 3300.0, True, 0, "router_selftrain.py --night-train (skipped under 49 min left)"),
+    FlowStage("restore", "wake", 7, ("nothing",), 720.0, 720.0, False, 0, "the window's own restore: brain, Kokoro, router sidecar, zoe-data"),
+    FlowStage("router_finish", "post", 8, ("brain",), 600.0, 1500.0, True, 4, "router_selftrain.py --finish-pending (only with a candidate pending)"),
+    FlowStage("voice_regression", "post", 9, ("brain", "zoe-data", "quiet"), 900.0, VOICE_REGRESSION_CAP_S, True, 2, "zoe-voice-regression.service"),
+    FlowStage("serena_restart", "post", 10, ("nothing",), 60.0, 600.0, True, 3, "zoe-serena-pregate-restart.service (after the probe, never before)"),
+    FlowStage("offbox_backup", "post", 11, ("nothing", "network"), 900.0, 3600.0, True, 1, "zoe-offbox-backup.service"),
+    FlowStage("backup_verify", "post", 12, ("nothing", "network"), 900.0, 2700.0, True, 5, "zoe-backup-verify.service"),
+)
+POST_STAGE_NAMES = tuple(s.name for s in FLOW_STAGES if s.phase == "post")
+#: The POST stages that do not need the sleep, the brain or a quiet household (``needs`` is only nothing / network): the off-box copy of the backup and the restore drill. They run even when
+#: the sleep was refused before anything was stopped. Left out on purpose: ``serena_restart`` (needs nothing, but it exists to clear the box for the replay and runs only behind it),
+#: ``router_finish`` (needs the brain; swaps the sidecar), ``voice_regression`` (needs a quiet household, the very thing that was missing).
+INDEPENDENT_AFTER_STAGES = tuple(s.name for s in FLOW_STAGES if s.phase == "post" and set(s.needs) <= {"nothing", "network"} and s.name != "serena_restart")
+#: How a post stage starts its unit. NIGHT_FLOW_STAGE=1 (set in the user manager for the length of the stage, always unset after) tells the off-box backup and the restore drill that the
+#: caller is the flow AFTER the sleep, so their "the night window owns the box" guards (clock band, night unit active) stand down; an OPEN sleep (the marker) still refuses them.
+FLOW_STAGE_SCRIPT = ('systemctl --user set-environment NIGHT_FLOW_STAGE=1; systemctl --user start --wait "$1"; rc=$?; '
+                     'systemctl --user unset-environment NIGHT_FLOW_STAGE; exit $rc')
+#: the unit a post stage starts (``systemctl --user start --wait``): the unit files stay, their TIMERS are gone (one flow, 2026-12-01)
+POST_STAGE_UNITS = {"voice_regression": "zoe-voice-regression.service", "serena_restart": "zoe-serena-pregate-restart.service",
+                    "offbox_backup": "zoe-offbox-backup.service", "backup_verify": "zoe-backup-verify.service"}
+
+
+def flow_stage(name: str) -> FlowStage:
+    return next(s for s in FLOW_STAGES if s.name == name)
+
+
+def build_after_jobs(cfg: NightCfg) -> "list[JobSpec]":
+    """The POST stages the unit asked for (``cfg.after_stages``), in flow order, as jobs. Each runs AFTER the restore with the brain and zoe-data back: ``router_finish`` is the ratchet half of
+    the router stage (live incumbent re-measure, replay gate, the UNCHANGED ratchet, deploy; only with a candidate pending); the others start their existing systemd service and wait for it."""
+    t = cfg.job_timeout_s
+    jobs: "list[JobSpec]" = []
+    for st in (s for s in FLOW_STAGES if s.phase == "post" and s.name in cfg.after_stages):
+        common = dict(best_effort=True, priority=st.priority, plan_s=st.budget_s)
+        if st.name == "router_finish":
+            ok = cfg.selftrain_script.exists()
+            jobs.append(JobSpec("router_finish", [cfg.py, str(cfg.selftrain_script), "--finish-pending"] if ok else [], t.get(st.name, st.cap_s), min_s=10 * 60.0,
+                                grace_s=ROUTER_FINISH_GRACE_S, skip_reason="" if ok else f"{cfg.selftrain_script.name} not found", **common))
+        else:
+            unit = POST_STAGE_UNITS[st.name]
+            jobs.append(JobSpec(st.name, ["bash", "-c", FLOW_STAGE_SCRIPT, "night-flow-stage", unit], t.get(st.name, st.cap_s), min_s=min(st.budget_s, 300.0), unit=unit, **common))
+    return jobs
+
+
+def plan_after(jobs: "list[JobSpec]", left_s: float) -> "tuple[list[JobSpec], list[JobSpec]]":
+    """Which POST stages fit the time left: ``(kept, dropped)``, both in flow order. While the sum of the kept stages' ``plan_s`` exceeds ``left_s`` the stage with the HIGHEST priority number is
+    dropped (priority 1 is kept longest). Pure."""
+    kept = list(jobs)
+    dropped: "list[JobSpec]" = []
+    while kept and sum(j.plan_s for j in kept) > left_s:
+        victim = max(kept, key=lambda j: j.priority)
+        kept.remove(victim)
+        dropped.append(victim)
+    return kept, [j for j in jobs if j in dropped]
 
 
 def reflect_summary(res: dict) -> dict:
@@ -2065,8 +2197,16 @@ class NightWindow(bk.Window):
             rec.update(status="skipped", notes=[job.skip_reason])
             self.event(f"job {job.name}: skipped - {job.skip_reason}")
             return rec
-        left = self.time_left_s() if backend in ("12B", "pre") else (self.cfg.blackout_list[0][0] - self.minutes_now()) * 60.0     # a 4B fallback must end before the voice gate
-        left -= job.keep_s                                                          # a pre-job leaves the 12B stage its share of the window
+        if backend == "after":
+            left = (self.cfg.flow_end - self.minutes_now()) * 60.0 - 60.0       # a POST stage (the box is awake again) must end before the flow's end
+        else:
+            left = self.time_left_s() if backend in ("12B", "pre", "post") else (self.cfg.blackout_list[0][0] - self.minutes_now()) * 60.0     # a 4B fallback must end before the voice gate
+        left -= job.keep_s                                                          # a pre-job leaves the 12B stage its share of the window; a post-job its report margin
+        if job.min_s and left < job.min_s:
+            why = f"only {max(0.0, left) / 60:.0f} min left before the {'restore' if backend == 'post' else 'end of the flow' if backend == 'after' else 'voice gate'}; this job needs {job.min_s / 60:.0f}"
+            rec.update(status="skipped", notes=[why])                              # "skipped" = a clear, deliberate line in the report; the next night retries it
+            self.event(f"job {job.name}: skipped - {why}")
+            return rec
         if left < 120:
             rec.update(status="no time", notes=[f"no time left ({left:.0f}s before the restore reserve)"])      # NOT "skipped": a requested job that never ran is unfinished work (exit 5 unless the 4B covered it)
             self.event(f"job {job.name}: skipped - no time left")
@@ -2081,13 +2221,14 @@ class NightWindow(bk.Window):
 
         def tick() -> None:
             low[0] = min(low[0], self.mem())
-            if backend in ("12B", "pre"):
+            if backend in ("12B", "pre"):          # "post" runs with the 12B unloaded and the floor disarmed: the trainer has its own memory guard
                 self.guard()
 
         self.event(f"job {job.name} on the {backend}: {os.path.basename(job.argv[1]) if len(job.argv) > 1 else job.argv[0]} (timeout {timeout:.0f}s)")
         t0 = self.host.mono()
         try:
-            res = self.host.run_watched(job.argv, timeout, self.job_env(port, model_name, scale), tick, log_path, self.cfg.metrics_poll_s)
+            extra = {} if job.grace_s == KILL_GRACE_S else {"grace_s": job.grace_s}          # only a stage that asked for a longer grace passes it (host doubles keep the old signature)
+            res = self.host.run_watched(job.argv, timeout, self.job_env(port, model_name, scale), tick, log_path, self.cfg.metrics_poll_s, **extra)
         except Aborted as exc:
             rec.update(status="killed", notes=[str(exc)], wall_s=round(self.host.mono() - t0, 1), mem_low_mib=round(low[0], 0))
             raise
@@ -2197,6 +2338,137 @@ class NightWindow(bk.Window):
         for job in build_jobs(self.cfg, self.levers.ctx if self.levers else 16384, self.speed.get("decode_tps"), self.speed.get("prefill_tps")):
             self.guard()
             self.exec_job(job, "12B", self.cfg.port, model_name, scale)
+
+    def run_post_jobs(self) -> None:
+        """INSIDE the sleep, after the last 12B job and BEFORE the restore: unload the 12B, compact, then the post-jobs (the router self-train on the graphics processor).
+
+        The units the window stopped STAY stopped: the stage never stops, starts or restores anything, and the window's own restore (brain, Kokoro, router, zoe-data) follows
+        whatever happens here. Nothing in here may raise past this method: a stage failure is recorded and the restore proceeds. Skipped (a line in the report, the 12B is not even
+        unloaded) when less than the job's minimum is left before the restore reserve; a flag that is off is the script's own no-op (see ``build_post_jobs``)."""
+        cfg = self.cfg
+        specs = build_post_jobs(cfg)
+        if not specs:
+            return
+        try:
+            for job in specs:
+                left = self.time_left_s() - job.keep_s
+                if job.min_s and left < job.min_s:
+                    self.exec_job(job, "post", 0, "", 1)            # records the clear 'skipped - only N min left' line without touching the 12B
+                    continue
+                if job.name == "router_train" and job.argv and not self.router_armed():
+                    # self-training off: NOTHING is done for it (no 12B unload, no sudo, no compaction, no metrics, no stage run)
+                    self._post_record(job, "skipped", "ZOE_ROUTER_SELFTRAIN is off (asked of the script before anything was touched)")
+                    continue
+                self.event(f"post-jobs: the 12B jobs are done; unloading the 12B and compacting for {job.name} ({left / 60:.0f} min left before the restore reserve)")
+                self.unload_llm()
+                if self.sudo_ok():
+                    self.compact_memory("before the post-jobs")
+                self.log_frag("before the post-jobs")
+                self.exec_job(job, "post", 0, "", 1)
+        except Exception as exc:  # noqa: BLE001 - a stage failure never prevents the restore (Aborted included: the cap's own guard)
+            self.event(f"post-jobs: FAILED with {type(exc).__name__}: {exc}; the restore goes ahead")
+            self.rec["notes"].append(f"post-jobs failed: {type(exc).__name__}: {exc}")
+
+    def router_armed(self) -> bool:
+        """Is the router stage armed tonight? Asked of the self-train script itself (``--armed``: 0 on, 10 off) so the window reads no
+        flag of its own. Anything else (it cannot be asked, it times out) counts as NOT armed: the stage is skipped, nothing touched."""
+        try:
+            r = self.host.run([self.cfg.py, str(self.cfg.selftrain_script), "--armed"], timeout=60.0, mutating=False)
+            return r.rc == 0
+        except Exception as exc:  # noqa: BLE001 - an unanswerable question is a skipped stage
+            self.event(f"post-jobs: could not ask whether the router stage is armed ({type(exc).__name__}); skipped")
+            return False
+
+    def _post_record(self, job: "JobSpec", status: str, why: str) -> None:
+        self.jobs.append({"name": job.name, "backend": "post", "status": status, "rc": None, "wall_s": None, "tokens_prompt": None,
+                          "tokens_predicted": None, "mem_low_mib": None, "notes": [why], "best_effort": True})
+        self.event(f"job {job.name}: {status} - {why}")
+
+    def _after_record(self, job: "JobSpec", status: str, why: str) -> None:
+        self.jobs.append({"name": job.name, "backend": "after", "status": status, "rc": None, "wall_s": None, "tokens_prompt": None, "tokens_predicted": None,
+                          "mem_low_mib": None, "notes": [why], "best_effort": True})
+        self.event(f"job {job.name}: {status} - {why}")
+
+    def run_after_jobs(self, only: "Optional[tuple[str, ...]]" = None) -> None:
+        """AFTER the restore, the rest of the night: the POST stages of FLOW_STAGES, in flow order, with the brain and zoe-data back, until ``flow_end``.
+
+        The plan (``plan_after``) drops the lowest-priority stages first when the time left cannot hold every stage's budget, and says so per stage. A stage that needs the brain is skipped
+        (not run blind) if the brain is not healthy. Every stage is isolated: whatever one does (fail, time out, raise) the next still runs - and none of this can touch the restore, which
+        has already happened. A stage that runs a systemd unit stops it again when it hits its timeout (``start --wait`` only ends the client)."""
+        cfg = self.cfg
+        jobs = [j for j in build_after_jobs(cfg) if only is None or j.name in only]
+        if not jobs:
+            return
+        brain_ok = self.poll_health(HEALTH[BRAIN].url, HEALTH[BRAIN].ok, 5.0, guard=False)
+        runnable: "list[JobSpec]" = []
+        for job in jobs:
+            if job.name == "router_finish" and not cfg.selftrain_pending.exists():
+                self._after_record(job, "idle", "no candidate is pending (a candidate exists only if the router stage ran tonight or on an earlier night)")
+            elif job.name == "router_finish" and not self.router_armed():
+                # a candidate left from an earlier armed night, self-training now OFF: nothing is planned, read or launched for it
+                self._after_record(job, "skipped", "ZOE_ROUTER_SELFTRAIN is off (asked of the script before planning); the pending candidate is kept")
+            elif not brain_ok and "brain" in flow_stage(job.name).needs:
+                self._after_record(job, "skipped", "the brain is not answering after the restore")
+            else:
+                runnable.append(job)
+        left_s = (cfg.flow_end - self.minutes_now()) * 60.0 - 60.0
+        kept, dropped = plan_after(runnable, left_s)
+        for job in dropped:
+            self._after_record(job, "skipped", f"dropped for time (priority {job.priority}): {max(0.0, left_s) / 60:.0f} min left before {cfg.flow_end // 60:02d}:{cfg.flow_end % 60:02d}, "
+                                              f"the remaining stages need {sum(j.plan_s for j in runnable) / 60:.0f}")
+        for job in kept:
+            try:
+                rec = self.exec_job(job, "after", cfg.live_health_port, "", 1)
+            except Exception as exc:  # noqa: BLE001 - one stage never stops the next
+                self.event(f"job {job.name}: raised {type(exc).__name__}: {exc}; the next stage goes on")
+                rec = {"status": "killed"}
+            if job.name == "router_finish" and str(rec.get("status")) not in ("ok", "idle", "degraded", "skipped", "no time", "not run"):
+                self.recover_router(job, rec)                  # every timeout / kill / failure path: the deploy may have been cut off mid-swap
+            if job.unit and rec.get("status") in ("timeout", "killed"):
+                try:
+                    self.host.run(["systemctl", "--user", "stop", job.unit], timeout=120.0)
+                    self.host.run(["systemctl", "--user", "unset-environment", "NIGHT_FLOW_STAGE"], timeout=30.0)
+                except Exception as exc:  # noqa: BLE001
+                    self.event(f"job {job.name}: could not stop {job.unit} after its timeout ({type(exc).__name__})")
+
+    RECOVER_CAP_S = 900.0     #: the recovery's own cap (what the removed zoe-data scheduler gave it)
+    RECOVER_FLOOR_S = 120.0   #: ...and the least it is ever given, even at or past the flow end: it is idempotent and normally takes seconds
+
+    def recover_timeout_s(self) -> float:
+        """The recovery runs even when the stage's timeout ate the flow, but its kill time is bounded by the flow end (never past it by more than the floor), so the unit - and with it
+        every lander / deploy pause that follows the unit - ends at ``flow_end`` and not 15 minutes after. A recovery cut off by this bound is safe: it keeps the deploy marker on disk
+        (see router_selftrain.py), so the next ``--recover`` or the next night's finish stage completes it, and the failure is loud (see ``recover_router``)."""
+        left = (self.cfg.flow_end - self.minutes_now()) * 60.0
+        return max(self.RECOVER_FLOOR_S, min(self.RECOVER_CAP_S, left))
+
+    def recover_router(self, job: "JobSpec", rec: "dict[str, Any]") -> None:
+        """``router_selftrain.py --recover`` after a router_finish that did not end cleanly (timeout, kill, raise, failure). The stage can be cut off AFTER the served model was swapped
+        but BEFORE the new one passed its live checks, which leaves the sidecar on an UNVERIFIED model; --recover is the idempotent cleanup (brain up, restore the last-known-good GGUF if
+        the on-disk deploy marker says a swap was in flight; safe when nothing is broken). A recovery that itself fails is LOUD: an event, a report note and an operator alarm file."""
+        cfg = self.cfg
+        why = f"router_finish ended {rec.get('status')}: running --recover (the served router model may be unverified)"
+        self.event(why)
+        try:
+            res = self.host.run([cfg.py, str(cfg.selftrain_script), "--recover"], timeout=self.recover_timeout_s(), mutating=True)
+            ok = res.rc == 0
+            detail = f"rc {res.rc}"
+        except Exception as exc:  # noqa: BLE001 - nothing here may stop the next stage
+            ok, detail = False, f"{type(exc).__name__}: {exc}"
+        if ok:
+            self.event("router_finish: --recover ok")
+            rec.setdefault("notes", []).append("router --recover ran after the stage ended " + str(rec.get("status")))
+            return
+        msg = (f"ROUTER RECOVERY FAILED ({detail}) after router_finish ended {rec.get('status')}: OPERATOR ACTION REQUIRED - the router sidecar may be serving an UNVERIFIED model; "
+               f"run: python3 {cfg.selftrain_script} --recover")
+        self.event(msg)
+        self.rec["notes"].append(msg)
+        rec.setdefault("notes", []).append(msg)
+        if not self.dry:
+            try:
+                cfg.report_dir.mkdir(parents=True, exist_ok=True)
+                (cfg.report_dir / "ALARM-router-recovery").write_text(msg + "\n")
+            except OSError as exc:
+                self.log(f"could not write the router recovery alarm: {exc}")
 
     # ── the trial ──
     def start_shim(self) -> None:
@@ -2911,7 +3183,14 @@ class NightWindow(bk.Window):
     def after_restore(self) -> None:
         """With the box awake again: the weekly index-compaction trigger (it asks zoe-data) and the 4B fallback for every job that did not finish on the 12B."""
         cfg = self.cfg
-        if self.mode != "night" or self.dry or not self.restore_ok:
+        if self.mode != "night" or self.dry:
+            return
+        if not self.restore_ok:
+            if self.restore_ok is None and not self.opened and not self.stopped:
+                # The sleep was REFUSED before anything was stopped (household activity through the retry slots, the lock held, ...) and no 4B fallback was cleared: nothing is down, but the
+                # restore-gated stages must not run on a box that is not known quiet. The stages that do not depend on the sleep still run - their timers are gone, so this is their only run tonight.
+                self.event("the sleep was refused before any stop: running the sleep-independent stages " + ", ".join(INDEPENDENT_AFTER_STAGES))
+                self.run_after_jobs(only=INDEPENDENT_AFTER_STAGES)
             return
         brain_ok = self.poll_health(HEALTH[BRAIN].url, HEALTH[BRAIN].ok, 5.0, guard=False)
         planned = build_jobs(cfg)
@@ -2936,6 +3215,7 @@ class NightWindow(bk.Window):
         if dreamt and not ran_full_dreaming:
             comp = JobSpec("index_compaction", [cfg.py, str(REPO / "scripts" / "maintenance" / "zoe-nightly-dreaming.py"), "--only-compaction"], cfg.job_timeout_s["compaction"])
             self.exec_job(comp, "4B", cfg.live_health_port, "", 1)
+        self.run_after_jobs()                       # LAST: the router's replay gate + ratchet + deploy, with the brain and the live sidecar back, before the voice-gate blackout
 
     def fallback_clearance(self) -> str:
         """A refused window may still run the night's jobs on the live 4B, but ONLY with the same guarantees as a real window: the brain-window lock is ours (a landing, the
@@ -2980,6 +3260,8 @@ class NightWindow(bk.Window):
                     self.load_12b_with_retry(pick)
                     self.guard()
                     self.run_jobs()
+                    if not self.cfg.exploratory:
+                        self.run_post_jobs()
             self.outcome = "ok"
         except Refused as exc:
             self.event(f"REFUSED: {exc}")
@@ -3016,6 +3298,8 @@ class NightWindow(bk.Window):
                     self.rec["notes"].append(f"{j['name']}: SILENT NO-OP on the 12B, covered by the 4B fallback")
             failing = [j["name"] for j in self.jobs if j["status"] not in (*OK_JOB_STATUSES, "skipped") and not (j["backend"] == "12B" and self.fallback_covered(j))
                        and not (j.get("best_effort") and j["status"] in ("no time", "timeout"))
+                       and not j["backend"] == "after"        # an AWAKE stage (router finish, the replay, Serena, off-box, verify) that fails, times out or raises is `degraded` in the headline and the report, never a red unit: only a failed restore or a failed 12B stage reddens the night
+                       and not (j["backend"] == "post" and j["status"] == "degraded")        # the router stage's exit 3 = "nothing to train / no CUDA / a candidate still pending": visible in the report, never a red night
                        and not (j["backend"] == "pre" and j["status"] == "degraded" and not self.cfg.rehearse and any(n.startswith("NIGHT_JOB omi_repass DEGRADED") for n in j["notes"]))]          # a re-pass that ran with a voter MISSING keeps the night green but reads `degraded` in the headline (a missing RUNTIME, exit 3 without that line, still fails); a rehearsal must be whole
             if rc == EXIT_OK and failing:
                 rc = EXIT_JOBS_FAILED
@@ -3254,6 +3538,14 @@ class NightWindow(bk.Window):
                          + f" [timeout {job.timeout_s:.0f}s, leaves {job.keep_s / 60:.0f} min for the 12B stage]")
             for job in build_jobs(cfg, default_pick["levers"].ctx if default_pick else 16384):
                 self.log(f"  job {job.name}: " + (shlex.join(job.argv) if job.argv else f"SKIPPED ({job.skip_reason})") + f" [timeout {job.timeout_s:.0f}s; 4B fallback {'yes' if job.fallback_4b and cfg.fallback_4b else 'no'}]")
+            for job in build_post_jobs(cfg):
+                self.log(f"  post-job {job.name} (INSIDE the sleep after the last 12B job; 12B unloaded + memory compacted; BEFORE the restore; a no-op in the script while its flag is off): "
+                         + (shlex.join(job.argv) if job.argv else f"SKIPPED ({job.skip_reason})") + f" [timeout {job.timeout_s:.0f}s; skipped under {job.min_s / 60:.0f} min left]")
+            for job in build_after_jobs(cfg):
+                st = flow_stage(job.name)
+                self.log(f"  after-restore stage {st.order} {job.name} (needs {'+'.join(st.needs)}; plan {job.plan_s / 60:.0f} min, cap {job.timeout_s / 60:.0f}; drop priority {job.priority}): "
+                         + (shlex.join(job.argv) if job.argv else f"SKIPPED ({job.skip_reason})"))
+            self.log(f"  the post stages end by {cfg.flow_end // 60:02d}:{cfg.flow_end % 60:02d}; pre-sleep extras: {', '.join(cfg.presleep_extra) or 'none'}")
             self.log("  every job gets GEMMA_SERVER_URL=http://127.0.0.1:%d/v1, ZOE_DIGEST_LLM_TIMEOUT_SCALE=<from the measured decode speed>, MALLOC_ARENA_MAX=2 (nothing else is added; the environment is never printed)" % cfg.port)
         self.log("DRY-RUN: nothing was changed." + (f" A real run started now would be REFUSED ({len(self.dry_refusals)} reason(s) above)." if self.dry_refusals else ""))
 
@@ -3285,13 +3577,16 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--model", choices=("auto", "qat", "q4km"), default="auto", help="auto = the QAT q4_0 file (smaller and trained for q4_0)")
     ap.add_argument("--ctx", type=int, choices=CTX_OPTIONS, default=None, help="pin --ctx-size (default: 8192, the measured winner; NIGHT_CTX)")
     ap.add_argument("--kv", choices=KV_OPTIONS, default=None, help="pin the KV cache type (default: q8_0, the measured winner: q4_0 OOMs at -ngl 38; NIGHT_KV)")
-    ap.add_argument("--cap-min", type=float, default=None, help="hard cap in minutes (default 65; never past --end-by)")
+    ap.add_argument("--cap-min", type=float, default=None, help="hard cap in minutes (default 95; never past --end-by)")
     ap.add_argument("--end-by", default=None, help="HH:MM local; the window must be over (zoe-data back) by then (default 03:55)")
     ap.add_argument("--catchup", action="store_true", help="with --presleep, any hour: the boot timer's catch-up for the removed Persistent=true backup / export timers - runs only if no backup succeeded in the last 26 h")
     ap.add_argument("--presleep", action="store_true", help="run the pre-sleep phase only (backup, then memory export, sequenced; idempotent per day) and exit 0; the unit's ExecStartPre=-")
     ap.add_argument("--repass-only", action="store_true", help="DAYTIME REAL re-pass: the night's stops / compaction / restore order and the real omi_repass pre-job (ZOE_OMI_NIGHT_REPASS=shadow|on, writes what that mode writes), cap ~25 min, NO 12B load and no 12B jobs (refuses 01:50-04:55 and while night_busy.sh voice/deploy/test is busy)")
     ap.add_argument("--rehearse-repass", action="store_true", help="DAYTIME REHEARSAL of the pendant re-pass: the real stops / compaction / restore order and the real omi_repass job on ONE recording, writing nothing (refuses 01:50-04:55 and while night_busy.sh voice is busy)")
     ap.add_argument("--pre-jobs", default=None, help="comma list of jobs that run after the stops and BEFORE the 12B loads (omi_repass; default none)")
+    ap.add_argument("--after-stages", default=None, help="comma list of POST stages run AFTER the restore, in flow order, until the flow's end (router_finish, voice_regression, serena_restart, offbox_backup, backup_verify; default none)")
+    ap.add_argument("--presleep-extra", default=None, help="comma list of extra units the pre-sleep phase runs BEFORE the backup (zoe-training.service; default none; never on the boot catch-up)")
+    ap.add_argument("--post-jobs", default=None, help="comma list of jobs that run INSIDE the sleep after the last 12B job (12B unloaded, memory compacted) and BEFORE the restore (router_train; default none; a no-op while ZOE_ROUTER_SELFTRAIN is off)")
     ap.add_argument("--jobs", default=None, help="comma list, in order (default digest,extract_prepass,dreaming,night_mind,struggle_proposals,self_review,omi_cleanread,omi_day_review)")
     ap.add_argument("--night-mind-cmd", default=None, help="the night-mind pass command line; {model_url} / {model_url_v1} are the 12B's base URL")
     ap.add_argument("--night-mind-mode", choices=("shadow", "enforce"), default=None, help="--mode handed to zoe-night-mind.py (default enforce: what the night has always run; shadow = calls and checks, nothing written)")
@@ -3367,6 +3662,18 @@ def configure(args: argparse.Namespace, cfg: "Optional[NightCfg]" = None) -> Nig
         raise Refused(f"--end-by {cfg.end_by // 60:02d}:{cfg.end_by % 60:02d} is inside the voice gate ({cfg.blackouts[0][0] // 60:02d}:{cfg.blackouts[0][0] % 60:02d}-)")
     if args.jobs is not None:
         cfg.jobs = tuple(j.strip() for j in args.jobs.split(",") if j.strip())
+    if args.post_jobs is not None:
+        cfg.post_jobs = tuple(j.strip() for j in args.post_jobs.split(",") if j.strip())
+    bad_post = [j for j in cfg.post_jobs if j not in ("router_train",)]
+    if bad_post:
+        raise Refused(f"unknown post-job(s) {', '.join(bad_post)} (router_train)")
+    if args.after_stages is not None:
+        cfg.after_stages = tuple(j.strip() for j in args.after_stages.split(",") if j.strip())
+    bad_after = [j for j in cfg.after_stages if j not in POST_STAGE_NAMES]
+    if bad_after:
+        raise Refused(f"unknown after-stage(s) {', '.join(bad_after)} ({', '.join(POST_STAGE_NAMES)})")
+    if args.presleep_extra is not None:
+        cfg.presleep_extra = tuple(j.strip() for j in args.presleep_extra.split(",") if j.strip())
     if args.pre_jobs is not None:
         cfg.pre_jobs = tuple(j.strip() for j in args.pre_jobs.split(",") if j.strip())
     bad_pre = [j for j in cfg.pre_jobs if j not in ("omi_repass",)]
@@ -3431,7 +3738,7 @@ def main(argv: "Optional[list[str]]" = None, host_factory: "Optional[Callable[[C
             return EXIT_OK
         lg = bk.Logger(None)
         if args.dry_run:
-            lg("DRY-RUN presleep: would run, in order: " + ", ".join(cfg.presleep_units))
+            lg("DRY-RUN presleep: would run, in order: " + ", ".join((*cfg.presleep_extra, *cfg.presleep_units)))
             return EXIT_OK
         ph = (host_factory or (lambda l: NightHost(l)))(lg)
         if args.catchup and not presleep_is_stale(cfg, ph):

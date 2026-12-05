@@ -149,7 +149,6 @@ def test_numeric_default_stays_numeric_unless_the_flag_is_read_as_a_bool():
 # -- the flags the review caught: integers recorded as "on" -----------------------------------------------------------------------
 
 _INT_FLAGS = {
-    "ZOE_ROUTER_SELFTRAIN_HOUR": ["1"],
     "ZOE_SMART_TURN_THREADS": ["1"],
     "ZOE_PIPELINE_VERIFY_EVIDENCE_RETRY_LIMIT": ["1"],
     "ZOE_VAD_CLEAN_TAIL_MS": ["0"],
