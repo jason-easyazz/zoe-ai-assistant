@@ -839,6 +839,28 @@ def _could_become_claim(unit_so_far: str) -> bool:
                for lang in _langs() for t in head)
 
 
+def has_claim_token(text: str) -> bool:
+    """Does ``text`` hold a word that could make a claim in ANY language row (a claim verb, a promise verb, the first word of a
+    claim phrase)? Used to decide that a reply's first clause may leave early (``first_clause``): such a clause never does. Pure."""
+    toks = tokenize(text or "")
+    return any(t in lang.verbs or t in (lang.promise_verbs or {}) or t in lang.phrase_firsts
+               for lang in _langs() for t in toks)
+
+
+def _first_clause_head(unit: str) -> str:
+    """The reply's first clause, when ``ZOE_FIRST_CLAUSE_RELEASE`` lets it go out ahead of the rest of its unit; else ''. The
+    caller passes the reply's FIRST unit only. Shared by ``guard_text`` and ``guard_stream`` so both cut the same head."""
+    try:
+        import first_clause
+
+        if not first_clause.enabled():
+            return ""
+        end = first_clause.clause_end(unit)
+        return unit[:end] if end > 0 else ""
+    except Exception:  # noqa: BLE001 - no head = the unit is judged and released whole, as before
+        return ""
+
+
 # ── the guard ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def _replacement(sentence: str, claim: Claim) -> str:
@@ -933,7 +955,7 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
         out, replaced, quiet = [], False, None
         standing = standing_allowed(user_text)
         emotional = _emotional(user_text)
-        for sentence in split_sentences(reply):
+        for i, sentence in enumerate(split_sentences(reply)):
             claim = find_claim(sentence, implied_kind=implied_kind, standing=standing)
             if claim is None or supported(claim, user_id, started, user_text=user_text):
                 out.append(sentence)
@@ -942,13 +964,19 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
             _log_blocked(claim, user_id, lane, "shadow" if m == "shadow" else "replaced")
             if m == "shadow":
                 out.append(sentence)
-            elif not replaced and claim.honest:
+                continue
+            # ZOE_FIRST_CLAUSE_RELEASE: the stream already let the reply's first clause go (it holds no claim word); only the rest
+            # of the unit is replaced, exactly as guard_stream does.
+            head = _first_clause_head(sentence) if i == 0 else ""
+            if head:
+                out.append(head)
+            if not replaced and claim.honest:
                 replaced = True
                 _note_correction(session_id, claim, quiet=_drops_quietly(claim, emotional))
                 if _drops_quietly(claim, emotional):
                     quiet = claim
                 else:
-                    out.append(_replacement(sentence, claim))
+                    out.append(_replacement(sentence[len(head):], claim))
         if quiet is not None:
             text = "".join(out).strip()
             return text if any(c.isalnum() for c in text) else _quiet_line(quiet)
@@ -983,6 +1011,8 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     emotional = _emotional(user_text)
     quiet = None        # the claim dropped silently on an emotional turn (guard_text does the same)
     spoke = False       # any word of the reply has gone out
+    first_unit = True   # no unit of the reply has been judged yet (ZOE_FIRST_CLAUSE_RELEASE applies to this one only)
+    pending_head = ""   # the first clause kept in front of a pending in-progress claim's honest line (guard_text does the same)
 
     def block(sentence: str, claim: Claim) -> Optional[str]:
         """An unsupported claim: None = release the sentence untouched (shadow); else the text to release instead."""
@@ -1009,16 +1039,21 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     def judge(sentence: str):
         """None = release the sentence untouched; a string = release that instead (may be empty); a Claim = an in-progress
         claim to hold until a receipt or the end of the turn."""
-        nonlocal head, unit_clear
+        nonlocal head, unit_clear, first_unit, pending_head
         whole = head + sentence
+        # The reply's first clause stays in front of an honest line (ZOE_FIRST_CLAUSE_RELEASE), whether or not it already left.
+        h = _first_clause_head(sentence) if (first_unit and not head) else ""
         head = ""
         unit_clear = False
+        first_unit = False
         claim = find_claim(whole, implied_kind=implied_kind, standing=standing)
         if claim is None or supported(claim, user_id, started, user_text=user_text):
             return None
         if claim.in_progress and not finishing:
+            pending_head = h
             return claim
-        return block(sentence, claim)
+        verdict = block(sentence[len(h):], claim)
+        return None if verdict is None else h + verdict
 
     def advance() -> list:
         """Judge every unit that is complete, and return the pieces that may go out now."""
@@ -1031,7 +1066,10 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
             elif finishing:
                 pending = None
                 buf = "".join(held)
-                verdict = block(buf[cleared:end], claim)
+                ph = pending_head if buf[cleared:end].startswith(pending_head) else ""
+                verdict = block(buf[cleared:end][len(ph):], claim)
+                if verdict is not None:
+                    verdict = ph + verdict
                 if verdict is None:
                     cleared = end
                 else:
@@ -1071,6 +1109,16 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
             out.append(piece)
         if pending is not None or finishing:
             return out
+        if first_unit and not head and not unit_clear:
+            # ZOE_FIRST_CLAUSE_RELEASE: the reply's first clause (no claim word in it) goes out now; the unit is still judged whole
+            # when it ends, and only what follows the clause is replaced if it claims.
+            tail = "".join(held)[cleared:]
+            h = _first_clause_head(tail)
+            if h:
+                out.append(tail[:len(h)])
+                held[:] = [tail[len(h):]] if tail[len(h):] else []
+                cleared = 0
+                head = h
         tail = "".join(held)[cleared:]
         if tail and not (_TAIL_PUNCT_RE.search(tail) or (not unit_clear and _could_become_claim(head + tail))):
             # Known claim-free: the unit's first LEAD_TOKENS words hold no claim verb, so nothing later in it can be a

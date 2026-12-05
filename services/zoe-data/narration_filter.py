@@ -240,6 +240,10 @@ def early_release_enabled() -> bool:
     raw = os.environ.get("ZOE_FIRST_SOUND_NARRATION_EARLY")
     if raw is None or not raw.strip():
         raw = os.environ.get("ZOE_FIRST_SOUND_CLAUSE") or "0"
+        if raw.strip().lower() not in {"1", "true", "yes", "on"}:
+            # ZOE_FIRST_CLAUSE_RELEASE (first_clause.py): the polish and the claim guard release the reply's first clause, so the
+            # stripper must not hold it either - the same proven-identical early release
+            raw = os.environ.get("ZOE_FIRST_CLAUSE_RELEASE") or "0"
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
