@@ -62,8 +62,10 @@ FAKE_SYSTEMCTL = r"""#!/usr/bin/env bash
 S="$FAKE_STATE"; d="$HOME/.zoe-voice/zoe_voice_daemon.py"; log="$HOME/.zoe-voice/voice.log"
 case "$2" in
   list-jobs)
+    [ "${FAKE_LISTJOBS_FAILS:-0}" = 1 ] && exit 1                # the manager cannot be asked (bus down): no output, exit 1
     # the user manager's queue: FAKE_MANAGER_JOB keeps a restart of the unit queued there (a killed client does not cancel it)
-    [ "${FAKE_MANAGER_JOB:-0}" = 1 ] && echo "42 zoe-voice.service restart running" ;;
+    [ "${FAKE_MANAGER_JOB:-0}" = 1 ] && echo "42 zoe-voice.service restart running"
+    exit 0 ;;                                                    # like the real one: an empty queue is exit 0
   is-active)
     n=$(( $(cat "$S/isactive_n" 2>/dev/null || echo 0) + 1 )); echo $n > "$S/isactive_n"
     if [ "$n" = 2 ] && grep -q FAKE_LATE_TRACEBACK "$d"; then      # a crash just after the listening line
@@ -97,8 +99,8 @@ esac
 """
 
 FAKE_TIMEOUT = r"""#!/usr/bin/env bash
-# the remote `timeout`: real, unless FAKE_TIMEOUT_BROKEN makes the FIRST job ignore its limit and hang
-if [ "${FAKE_TIMEOUT_BROKEN:-0}" = 1 ] && [ ! -e "$FAKE_STATE/hung" ]; then
+# the remote `timeout`: real, unless FAKE_TIMEOUT_BROKEN makes the FIRST swap job (a rename job) ignore its limit and hang
+if [ "${FAKE_TIMEOUT_BROKEN:-0}" = 1 ] && [ ! -e "$FAKE_STATE/hung" ] && [[ "$*" == *"mv -f "* ]]; then
   touch "$FAKE_STATE/hung"; shift 3; "$@"; rc=$?; sleep 60; exit $rc
 fi
 exec /usr/bin/timeout "$@"
@@ -106,6 +108,7 @@ exec /usr/bin/timeout "$@"
 
 FAKE_PGREP = r"""#!/usr/bin/env bash
 [ "${FAKE_PGREP_STUCK:-0}" = 1 ] && { echo 1; exit 0; }      # a session that never seems to go away
+[ "${FAKE_PGREP_BROKEN:-0}" = 1 ] && exit 3                   # pgrep itself fails (not "no match", which is exit 1)
 exec /usr/bin/pgrep "$@"
 """
 
@@ -152,7 +155,8 @@ class World:
             monkeypatch.setenv(k, str(v))
         for k in ("FAKE_SSH_DOWN", "FAKE_CORRUPT_STAGE", "FAKE_RESTART_BROKEN", "PANEL_SSH_HOST", "FAKE_DROP_PUSH_AT",
                   "FAKE_DROP_AFTER_MV", "FAKE_HANG_AFTER_MV", "FAKE_HANG_RESTART_ALWAYS", "FAKE_LINGER_MV",
-                  "FAKE_TIMEOUT_BROKEN", "FAKE_PGREP_STUCK", "FAKE_RELOAD_FAILS_ONCE"):
+                  "FAKE_TIMEOUT_BROKEN", "FAKE_PGREP_STUCK", "FAKE_RELOAD_FAILS_ONCE", "FAKE_LISTJOBS_FAILS",
+                  "FAKE_PGREP_BROKEN", "FAKE_MANAGER_JOB"):
             monkeypatch.delenv(k, raising=False)
         self.extra: list[str] = []
         self.restart_fake()
@@ -904,3 +908,86 @@ def test_a_symlinked_setting_is_saved_and_restored_with_its_target_mode(w, setti
     (k / "real.json").write_text('{"url": "changed"}')
     assert w.run("restore", str(dest), "--only", "kiosk/config.json") == 0
     assert (k / "config.json").read_text() == '{"url": "x"}' and (k / "config.json").stat().st_mode & 0o777 == 0o640
+
+
+def test_a_failed_list_jobs_is_cannot_confirm_never_stopped(w, monkeypatch, capsys):
+    """Review 6 December (2): a FAILED `systemctl --user list-jobs` printed nothing, so grep found no job and the recovery
+    said STOPPED while a queued restart could still run. A failed probe is now "unknown": no positive answer inside the
+    window = cannot confirm (exit 5, nothing restored, the lock kept)."""
+    _v2(w, daemon='print("v2")  # FAKE_NO_START\n')
+    monkeypatch.setenv("FAKE_LISTJOBS_FAILS", "1")
+    assert w.run("deploy") == 5
+    assert "could NOT be confirmed stopped" in capsys.readouterr().out
+    assert (w.home / ".zoe-voice" / pc.LOCK).is_dir() and "v2" in w.panel()
+
+
+def test_a_pgrep_error_is_cannot_confirm_never_gone(w, monkeypatch, capsys):
+    """Review 6 December (2, same class): pgrep failing (exit >1) read as "no such session". It is now "unknown"."""
+    wait_out = _linger(w, monkeypatch)
+    monkeypatch.setenv("FAKE_PGREP_BROKEN", "1")
+    assert w.run("deploy") == 5
+    assert "could NOT be confirmed stopped" in capsys.readouterr().out
+    assert (w.home / ".zoe-voice" / pc.LOCK).is_dir()
+    wait_out()
+
+
+def _reloads(w) -> int:
+    return (w.state / "events").read_text().count("daemon-reload")
+
+
+def test_a_late_daemon_reload_of_a_failed_restore_never_runs(w, settings, monkeypatch, capsys):
+    """Review 6 December (2): restore's `daemon-reload` was a plain ssh command, so one whose ssh dropped could still reach
+    the panel AFTER the recovery reloaded and restarted the old settings. It is a tracked, generation-checked job now: the
+    late copy refuses to start. Replay = the dropped command arriving after the recovery finished."""
+    dest = _two_changed(w, settings)
+    real_run, stale = pc.Panel.run, []
+
+    def drop_reload(self, cmd, stdin=None, timeout=None):
+        if "daemon-reload" in cmd and not stale:
+            stale.append(cmd)
+            raise pc.Fail(2, "ssh: connection dropped")
+        return real_run(self, cmd, stdin=stdin, timeout=timeout)
+
+    monkeypatch.setattr(pc.Panel, "run", drop_reload)
+    capsys.readouterr()
+    assert w.run("restore", str(dest)) == 4 and stale
+    before = _reloads(w)
+    subprocess.run([str(w.tmp / "bin" / "ssh"), ALIAS, stale[0]], capture_output=True, timeout=30)
+    assert _reloads(w) == before                                         # the late reload never ran
+
+
+def test_nothing_to_do_needs_the_source_daemon_running_and_healthy(w, capsys):
+    """Review 6 December (3): "nothing to do" was decided from files and modes only. It now also needs the running daemon
+    to be the source daemon (when /health reports it) and the panel healthy; otherwise it REFUSES (exit 1) rather than
+    restarting, because with the files already matching there is no older version to revert to. Control: after a
+    restart the same deploy is a no-op."""
+    _v2(w)
+    for n, body in _sources('print("v2")\n').items():                  # new files on disk, the process still runs v1
+        (w.home / ".zoe-voice" / n).write_text(body)
+    assert w.run("deploy") == 1
+    assert "RUNNING daemon is not the source daemon" in capsys.readouterr().out and w.restarts() == 0
+    w.restart_fake()
+    (w.state / "active").write_text("failed\n")
+    assert w.run("deploy") == 1 and "not healthy (unit failed" in capsys.readouterr().out
+    w.restart_fake()
+    assert w.run("deploy") == 0 and "nothing to do" in capsys.readouterr().out
+
+
+def test_a_late_unlock_never_removes_a_later_runs_lock(w, monkeypatch):
+    """Review 6 December (plain-ssh sweep): the unlock was a plain `rm -rf` of the lock dir, so one arriving late (after a cut
+    ssh) could remove a LATER run's lock. It now removes the lock only while it still holds this run's generation."""
+    _v2(w)
+    real_run, unlocks = pc.Panel.run, []
+
+    def record(self, cmd, stdin=None, timeout=None):
+        if cmd.endswith(f"rm -rf -- .zoe-voice/{pc.LOCK}"):
+            unlocks.append(cmd)
+        return real_run(self, cmd, stdin=stdin, timeout=timeout)
+
+    monkeypatch.setattr(pc.Panel, "run", record)
+    assert w.run("deploy") == 0 and unlocks
+    lock = w.home / ".zoe-voice" / pc.LOCK
+    lock.mkdir()
+    (lock / "gen").write_text("g-a-later-run\n")                       # another run holds the lock now
+    subprocess.run([str(w.tmp / "bin" / "ssh"), ALIAS, unlocks[-1]], capture_output=True, timeout=30)
+    assert lock.is_dir()

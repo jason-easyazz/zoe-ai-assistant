@@ -173,16 +173,22 @@ class Panel:
         confirmed (the lock is then kept)."""
         lock = q(self.p(LOCK))
         new_gen = f"r{int(time.time() * 1000)}-{os.getpid()}"
-        script = (f"L={lock}; [ -d \"$L\" ] || {{ echo STOPPED; exit 0; }}; exec 9>\"$L/gen.lock\"; flock -w 10 9 || {{ echo STILL_RUNNING; exit 0; }}; echo {q(new_gen)} > \"$L/gen\" || {{ echo STILL_RUNNING; exit 0; }}; flock -u 9; "
+        # A probe that FAILS is "unknown", never "nothing running": a missing lock dir, an unreadable pid file, a pgrep error
+        # (exit >1) or a failed `systemctl list-jobs` keep the loop waiting, and if no positive answer comes inside the
+        # window the answer is STILL_RUNNING (cannot confirm -> exit 5, lock kept).
+        script = (f"L={lock}; [ -d \"$L\" ] || {{ echo STILL_RUNNING; exit 0; }}; exec 9>\"$L/gen.lock\"; flock -w 10 9 || {{ echo STILL_RUNNING; exit 0; }}; echo {q(new_gen)} > \"$L/gen\" || {{ echo STILL_RUNNING; exit 0; }}; flock -u 9; "
                   "for f in \"$L\"/job-*.pid; do [ -f \"$f\" ] && kill -KILL -- \"-$(cat \"$f\")\" 2>/dev/null; done; "
                   "for i in $(seq 1 20); do alive=0; "
-                  "for f in \"$L\"/job-*.pid; do [ -f \"$f\" ] || continue; s=$(cat \"$f\"); "
-                  "if pgrep -s \"$s\" >/dev/null; then alive=1; kill -KILL -- \"-$s\" 2>/dev/null; fi; done; "
+                  "for f in \"$L\"/job-*.pid; do [ -f \"$f\" ] || continue; s=$(cat \"$f\" 2>/dev/null); "
+                  "case \"$s\" in ''|*[!0-9]*) [ -e \"$f\" ] && alive=1; continue;; esac; "
+                  "pgrep -s \"$s\" >/dev/null; r=$?; "
+                  "if [ $r = 0 ]; then alive=1; kill -KILL -- \"-$s\" 2>/dev/null; elif [ $r != 1 ]; then alive=1; fi; done; "
                   # every job session gone; then the systemd manager itself must have no queued or running job for the unit
                   # (a killed `systemctl restart` client does not cancel the manager-side restart it submitted)
                   "if [ $alive = 0 ]; then rm -f \"$L\"/job-*.pid; "
-                  f"for j in $(seq 1 60); do systemctl --user list-jobs --no-legend 2>/dev/null | grep -qw -- {q(self.unit)} "
-                  "|| { echo STOPPED; exit 0; }; sleep 0.25; done; echo STILL_RUNNING; exit 0; fi; "
+                  f"for j in $(seq 1 60); do if lj=$(systemctl --user list-jobs --no-legend 2>/dev/null); then "
+                  f"printf '%s\\n' \"$lj\" | grep -qw -- {q(self.unit)} || {{ echo STOPPED; exit 0; }}; fi; "
+                  "sleep 0.25; done; echo STILL_RUNNING; exit 0; fi; "
                   "sleep 0.25; done; echo STILL_RUNNING")
         try:
             ok = self.out(script, timeout=30).strip().endswith("STOPPED")
@@ -454,9 +460,13 @@ def _unlock(panel: Panel) -> None:
     if panel.keep_lock:
         say(f"    the lock {panel.p(LOCK)} is KEPT: a remote job could not be confirmed stopped")
         return
+    lk = q(panel.p(LOCK))
     try:
-        panel.run(f"rm -rf -- {q(panel.p(LOCK))}")
+        # generation-checked: an unlock that arrives late (after a cut ssh) finds another run's generation and does nothing
+        ok = panel.run(f"[ \"$(cat {lk}/gen 2>/dev/null)\" = {q(panel.gen)} ] && rm -rf -- {lk}").returncode == 0
     except Exception:  # noqa: BLE001 - never let the unlock mask the real outcome
+        ok = False
+    if not ok:
         say(f"WARNING: could not remove {panel.p(LOCK)} on the panel - remove it by hand")
 
 
@@ -512,8 +522,18 @@ def cmd_deploy(a: argparse.Namespace) -> int:
                       "overwrite a local edit. Inspect it on the panel, then re-run with --force-drift.")
     changed = [n for n in SHIPPED_FILES if remote[n] != local[n] or remote_mode[n] != want_mode[n]]
     if not changed:
-        say(f"==> nothing to do: the panel already runs these exact files (BUILD.json {old_build.get('sha', 'none')})")
-        return 0
+        state, body = panel.active(), panel.health()
+        running = (body or {}).get("code_sha256")
+        if state == "active" and body and body.get("status") == "ok" and (not running or running == code_sha):
+            say(f"==> nothing to do: the panel already runs these exact files (BUILD.json {old_build.get('sha', 'none')})")
+            return 0
+        # Refused rather than restarted: the files already match, so there is no older version to revert to if a restart
+        # fails - an unattended restart here would have no verify-or-revert. A human restarts and looks.
+        why = ("the RUNNING daemon is not the source daemon (code_sha256 differs: a restart is pending)"
+               if running and running != code_sha else f"the panel is not healthy (unit {state}, /health "
+               f"{'no answer' if body is None else body.get('status')})")
+        raise Fail(1, f"the files already match the source, but {why}. Nothing was changed. Restart it by hand "
+                      f"(systemctl --user restart {panel.unit}) and run 'check'.")
     if REQUIREMENTS in changed and remote[REQUIREMENTS] != local[REQUIREMENTS] and not a.requirements_installed:
         diff = _requirements_diff(panel.read_text(panel.p(REQUIREMENTS)), data[REQUIREMENTS].decode())
         say(f"==> {REQUIREMENTS} changed:")
@@ -599,7 +619,7 @@ def _deploy_locked(panel, a, data, local, remote, remote_mode, want_mode, old_bu
     gone = [n for n in changed if not remote[n]] + ([] if had_build else [BUILD_FILE])
     cmd = [f"mkdir -p {q(bak)}"] + [f"cp -p {q(panel.p(n))} {q(bak + '/' + n)}" for n in backed]
     cmd.append(f"printf '%s\\n' {' '.join(q(n) for n in gone) or q('')} > {q(bak + '/ABSENT')}")
-    if panel.run(" && ".join(cmd)).returncode != 0:
+    if panel.job(" && ".join(cmd)).returncode != 0:
         unstage()
         raise Fail(4, "could not write the backup; nothing was swapped")
     # The OLD daemon's sha256, read from its backup copy (or the live file when the daemon is not changing), so the
@@ -899,7 +919,7 @@ def cmd_restore(a: argparse.Namespace) -> int:
             if not voice:
                 say("==> restored")
                 return 0
-            if panel.run("systemctl --user daemon-reload").returncode != 0:
+            if panel.job("systemctl --user daemon-reload").returncode != 0:
                 raise _Abort("systemctl --user daemon-reload failed")
             panel.restart()
             reason = verify(panel, offset)
@@ -951,7 +971,7 @@ def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path,
         else:
             again = None
             if voice:
-                if panel.run("systemctl --user daemon-reload").returncode != 0:
+                if panel.job("systemctl --user daemon-reload").returncode != 0:
                     again = "systemctl --user daemon-reload failed"
                 else:
                     panel.restart()

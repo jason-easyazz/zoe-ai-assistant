@@ -42,7 +42,9 @@ source daemon running, and healthy; 1 = drift or unhealthy; 2 = unreachable.
 Order: refuse uncommitted shipped files (`--allow-dirty` ships them, `BUILD.json` then says
 `<sha>-dirty`) -> read the panel (md5 and mode per file, the commit each matches) -> refuse a panel file
 that matches no commit (`--force-drift` overwrites it) -> nothing changed (content AND mode) = "nothing to
-do", exit 0 -> `pi-requirements.txt` changed = stop, exit 6 (below) -> take the lock directory
+do", exit 0 - but only when the running daemon's `code_sha256` is the source daemon's (when reported) and the panel is
+healthy; otherwise it REFUSES (exit 1, nothing changed: with the files already matching there is no older version
+to revert to, so a restart is left to a human) -> `pi-requirements.txt` changed = stop, exit 6 (below) -> take the lock directory
 `~/.zoe-voice/.panel-care.lock/` -> re-read the panel under the lock (a change since the plan = exit 3,
 nothing touched) -> stage the COMPLETE new set (changed files + `BUILD.json`) in
 `.panel-care.lock/new.<run generation>/` (per run, so a staging writer left over from a cut ssh can never
@@ -63,13 +65,15 @@ possible because the daemon directory also holds the venv, the env file and the 
 complete directories prepared before anything live changes. A revert copies each backup to a temp name and
 renames it in (atomic per file, not as a set).
 
-**Remote jobs and recovery.** Every mutating remote step (the swap, the revert copy-back, a restore's renames,
-pruning) runs as a job: its own session (`setsid`) under a remote `timeout` (`--ssh-timeout`, 60 s), its
+**Remote jobs and recovery.** Every mutating remote step (the backup copy, the swap, the restart, the revert copy-back, a restore's renames and
+`daemon-reload`, pruning) runs as a job: its own session (`setsid`) under a remote `timeout` (`--ssh-timeout`, 60 s), its
 session id in `.panel-care.lock/job-*.pid`, its output in a log beside it. Cutting the local ssh does not stop
 a remote shell, so from the swap on, EVERY way out (a failed check, an ssh timeout or dropped connection, a
 hung restart `--restart-timeout` 90 s, Ctrl-C, any error) goes through one recovery that FIRST writes a fence
 (a job that had not started yet refuses to start), kills every recorded job session and CONFIRMS with
-`pgrep -s` that none is left. Only then does it copy the backup back, remove the names the deploy added,
+`pgrep -s` that none is left, and that the user manager has no queued job for the unit. A probe that FAILS
+(a missing lock dir, an unreadable pid file, a pgrep error, a failed `systemctl --user list-jobs`) is "unknown",
+never "nothing running": with no positive answer inside the window the job counts as not confirmed stopped. Only then does it copy the backup back, remove the names the deploy added,
 restart, and verify the old version the same way, including its mode and sha256 (read from the backup; only
 demanded when the running daemon reported `code_sha256` before the deploy, since an older daemon predates the
 field): exit 4 "back on the previous version ... verified healthy". If a job cannot be confirmed stopped:
@@ -87,6 +91,11 @@ anything and prints the pin lines added and removed. By hand, on the panel: copy
 (`cp -a ~/.zoe-voice/venv ~/.zoe-voice/venv.bak-<date>`), stage the new file from the repo and run
 `~/.zoe-voice/venv/bin/pip install -r <that file>`, then re-run `deploy --requirements-installed`. To undo:
 stop the unit, move the venv copy back, restart.
+
+Not jobs, by design: taking the lock (`mkdir`; a job needs the lock dir), the unlock (removes the lock only while
+it still holds this run's generation, so a late one never removes another run's lock), and the staging writes
+(their data comes over stdin, too large for a job's argument; each goes to a per-run path that nothing later
+reuses).
 
 ## Roll back by hand
 
