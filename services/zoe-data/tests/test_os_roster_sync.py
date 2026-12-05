@@ -31,6 +31,7 @@ import pytest
 
 import db_compat
 import list_service
+import kernel_door
 import os_shadow
 import test_os_shadow_account_roster as accounts_fake
 import user_erase_gate
@@ -104,7 +105,10 @@ def house(monkeypatch):
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.state = state
+    scope = kernel_door.request_scope()          # the test plays the request: ONE snapshot, as the middleware takes it (strict scope)
+    scope.__enter__()
     yield k
+    scope.__exit__(None, None, None)
     os_shadow._reset_for_tests()
     user_erase_gate.reset()
     k.close()
@@ -169,19 +173,20 @@ async def test_an_id_that_is_not_a_member_cannot_cause_a_rewrite_per_request(hou
     for _ in range(30):
         with pytest.raises(list_service.ListRefused):
             await remove(TYPO)
-    assert len(house.reads) == 1 and os_shadow.roster_counters() == {"written": 1}   # (the accounts had a new member too)
-    for n in range(5):                                                      # other strangers, inside the floor
+    # the rewrite (the accounts had a new member too) + ONE forced read for this id (a rewrite before its miss may predate it)
+    assert len(house.reads) == 2 and os_shadow.roster_counters() == {"written": 1}
+    for n in range(5):                                                      # other strangers, inside the floor: one forced read each
         with pytest.raises(list_service.ListRefused):
             await remove(f"member-q{n}")
-    assert len(house.reads) == 1
+    assert len(house.reads) == 2 + 5 and len(house.reads) <= 1 + os_shadow.ROSTER_FORCE_MAX + 1
     house.clock.at += os_shadow.ROSTER_SYNC_MIN_S + 1                       # past the floor, not past the per-id wait
     with pytest.raises(list_service.ListRefused):
         await remove(TYPO)
-    assert len(house.reads) == 1
+    assert len(house.reads) == 7
     house.clock.at += os_shadow.ROSTER_MISS_S
     with pytest.raises(list_service.ListRefused):
         await remove(TYPO)
-    assert len(house.reads) == 2
+    assert len(house.reads) == 8
 
 
 @pytest.mark.asyncio
@@ -506,13 +511,33 @@ def _takes_first(fn) -> bool:
     if len(binds) != 1 or len(assigns) != 1 or assigns[0].lineno >= first_await:
         return False
     value = assigns[0].value                  # the WHOLE right-hand side is ``stamps_now()`` / ``x.stamps_now()``, no arguments
-    return (isinstance(value, ast.Call) and not value.args and not value.keywords
+    return (isinstance(value, ast.Call) and not value.keywords       # (its only arguments: the names of the areas it serves)
+            and all(isinstance(a, ast.Constant) and isinstance(a.value, str) for a in value.args)
             and getattr(value.func, "id", getattr(value.func, "attr", "")) == "stamps_now")
 
 
-def _scan(src: str) -> list:
-    """The functions that call ``create_list_record`` without ``stamps_at=stamps_at``, or whose ``stamps_at`` was not taken
-    first (a nested helper is judged by its outermost enclosing function)."""
+def _door_names(tree, door: str) -> set:
+    """Every name this module can call ``door`` by: its own name, ``from x import door as X``, and any CHAIN of plain rebindings
+    (``X = door`` / ``X = mod.door``, then ``Y = X``, then ``Z = Y`` ...). A fixed point: names bound from an already-known name
+    keep being added until nothing changes, so a caller cannot hide behind a second or third alias. (``mod.door`` after
+    ``import mod as m`` is matched by the attribute name.)"""
+    names = {door}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            names |= {a.asname for a in node.names if a.name == door and a.asname}
+    assigns = [n for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None]
+    while True:
+        found = {t.id for n in assigns if getattr(n.value, "id", getattr(n.value, "attr", "")) in names
+                 for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)} - names
+        if not found:
+            return names
+        names |= found
+
+
+def _scan(src: str, door: str = "create_list_record") -> list:
+    """The functions that call ``door`` (``create_list_record``; the reminders door reuses this for ``create_reminder_record``)
+    without ``stamps_at=stamps_at``, or whose ``stamps_at`` was not taken first (a nested helper is judged by its outermost
+    enclosing function)."""
     tree = ast.parse(src)
     _PARENTS.clear()
     for outer in ast.walk(tree):
@@ -520,18 +545,10 @@ def _scan(src: str) -> list:
             for inner in ast.walk(outer):
                 if inner is not outer and isinstance(inner, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     _PARENTS.setdefault(id(inner), outer)
-    # every name this module can call the door by: its own name, ``from list_service import create_list_record as X``, and a
-    # plain rebinding ``X = create_list_record`` / ``X = list_service.create_list_record`` (``ls.create_list_record`` after
-    # ``import list_service as ls`` is matched by the attribute name)
-    names = {"create_list_record"}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
-            names |= {a.asname for a in node.names if a.name == "create_list_record" and a.asname}
-        elif isinstance(node, ast.Assign) and getattr(node.value, "id", getattr(node.value, "attr", "")) == "create_list_record":
-            names |= {t.id for t in node.targets if isinstance(t, ast.Name)}
+    names = _door_names(tree, door)
     out = []
     for fn in ast.walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or fn.name == "create_list_record":
+        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)) or fn.name == door:
             continue
         calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call)
                  and getattr(n.func, "id", getattr(n.func, "attr", "")) in names]
@@ -560,7 +577,8 @@ def test_every_caller_that_starts_a_list_takes_its_stamps_before_anything_it_awa
 
     Negative control (planted below): a caller that awaits first, one that passes nothing, one that passes a fresh snapshot
     one that reassigns ``stamps_at`` after an await, and one whose value merely CONTAINS a ``stamps_now()`` call are all
-    reported."""
+    reported. Alias resolution is a fixed point: a chain ``make = create; build = make`` is followed to its end (control run:
+    with the loop in ``_door_names`` cut to one pass, the planted ``thrice`` and ``annotated`` callers are not reported)."""
     modules = _modules()
     assert len(modules) > 100 and ROOT / "routers" / "lists.py" in modules
     for path in modules:
@@ -586,9 +604,48 @@ def test_every_caller_that_starts_a_list_takes_its_stamps_before_anything_it_awa
                "async def renamed_good(db):\n    stamps_at = ls.stamps_now()\n    await db.fetch('x')\n"
                "    await create(db, user_id='u', stamps_at=stamps_at)\n")
     assert _scan(aliased) == ["renamed", "through_module", "rebound"]         # a caller cannot hide behind another name
+    # ... nor behind a CHAIN of names (review of the last lists PR: one rebinding was followed, a second escaped)
+    chained = ("from list_service import create_list_record as create\nmake = create\nbuild = make\nstart: object = build\n"
+               "async def twice(db):\n    await db.fetch('x')\n    await make(db, user_id='u')\n"
+               "async def thrice(db):\n    await db.fetch('x')\n    await build(db, user_id='u')\n"
+               "async def annotated(db):\n    await db.fetch('x')\n    await start(db, user_id='u')\n"
+               "async def chained_good(db):\n    stamps_at = stamps_now()\n    await db.fetch('x')\n"
+               "    await build(db, user_id='u', stamps_at=stamps_at)\n")
+    assert _scan(chained) == ["twice", "thrice", "annotated"]
     gates = [n for n in ast.walk(ast.parse((ROOT / "list_service.py").read_text("utf-8"))) if isinstance(n, ast.Call)
              and getattr(n.func, "id", "") == "_gate" and any(k.arg in ("owner", "visibility") for k in n.keywords)]
     assert len(gates) == 1 and gates[0].args[1].value == "list.create"
     others = [p.name for p in modules if p.name not in ("list_service.py", "os_shadow.py") and
               ("ask_kernel(" in p.read_text("utf-8") or "ask_list(" in p.read_text("utf-8"))]
     assert others == []                                  # nobody outside list_service puts an ask to the kernel itself
+
+
+@pytest.mark.asyncio
+async def test_a_member_made_just_after_another_ids_rewrite_is_decided_on_a_roster_that_names_them(house, monkeypatch):
+    """REAL (found while reviewing the lookups door, which already had the cure): ``_ask`` took ``_roster_wanted``'s answer as
+    final, and that returns nothing within ``ROSTER_SYNC_MIN_S`` of ANY rewrite, so a member whose account was made a moment
+    after someone else's rewrite (a stranger's miss, another new member) reached the kernel on the stale roster and was refused
+    ``unknown_person`` on the three live areas. The ask now settles through ``_roster_settle`` (the helper ``roster_after_miss``
+    is built on): ONE further, bounded rewrite for an id still missing after a rewrite that began before its miss, inside the
+    ask's own wait budget.
+
+    Here a stranger's miss rewrites the roster, NEW's account is made one second later, and NEW's first list change is decided
+    (allowed) after exactly one more read of the accounts; the stranger, asking again, is still refused and costs at most one forced read.
+
+    Negative control: ``_roster_settle`` skipping the ``_roster_force`` step (the old ``_ask``) -> NEW is refused ``unknown_person``
+    (seen red before the fix)."""
+    monkeypatch.setattr(accounts_fake, "ACCOUNTS", {OWNER: ("admin", None), KID: ("child", None)})
+    monkeypatch.setattr(accounts_fake, "MIRROR", [OWNER, KID, DEMO])
+    with pytest.raises(list_service.ListRefused):
+        await remove(TYPO)
+    assert len(house.reads) == 1 and NEW not in os_shadow._roster_seen()
+    monkeypatch.setattr(accounts_fake, "ACCOUNTS", {OWNER: ("admin", None), KID: ("child", None), NEW: ("user", None)})
+    monkeypatch.setattr(accounts_fake, "MIRROR", [OWNER, KID, NEW, DEMO])
+    house.clock.at += 1.0                                                   # well inside ROSTER_SYNC_MIN_S
+    await remove(NEW)                                                       # not refused
+    assert len(house.reads) == 2 and people(house)[NEW] == "adult" and house.ops("list_ask")[-1]["person"] == NEW
+    reads = len(house.reads)
+    for _ in range(5):                                                      # the stranger: still refused, at most ONE more read
+        with pytest.raises(list_service.ListRefused):
+            await remove(TYPO)
+    assert len(house.reads) <= reads + 1

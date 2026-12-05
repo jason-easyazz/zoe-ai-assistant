@@ -54,7 +54,7 @@ class _Ledger:
 
 
 def _patch_executors(monkeypatch, ledger: _Ledger, gate_ref: dict):
-    async def _list_add(intent, user_id):
+    async def _list_add(intent, user_id, **_kw):
         ledger.record("list_add", gate_ref.get("gate"))
         return "Added milk to your shopping list."
 
@@ -382,7 +382,7 @@ def test_router_speculative_write_waits_for_the_verdict(monkeypatch, brain_facto
     monkeypatch.setenv(vs.MAX_HOLD_FLAG, "3000")
     ledger, gate_ref = _Ledger(), {}
 
-    async def _list_add(intent, user_id):
+    async def _list_add(intent, user_id, **_kw):
         gate = vs.bound_gate()
         ledger.record("list_add", gate)
         return "Added milk."

@@ -2,6 +2,7 @@
 FastAPI router for journal entries.
 Mounted at prefix="/api/journal" with tag "journal".
 """
+import memory_actor
 import json
 import random
 import uuid
@@ -10,6 +11,7 @@ from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+import journal_service
 from auth import get_current_user
 from database import get_db
 from guest_policy import require_feature_access
@@ -110,6 +112,7 @@ async def _store_journal_memory(db, user_id: str, entry: dict, action: str):
                 tags=["journal", action],
                 entity_type="journal",
                 entity_id=entry.get("id"),
+                acting=memory_actor.AUTOMATIC,
             )
         except MemoryServiceError as exc:
             import logging as _lg
@@ -165,31 +168,17 @@ async def create_entry(
     db=Depends(get_db),
 ):
     """Create a new journal entry. visibility always 'personal'."""
+    stamps_at = journal_service.stamps_now()      # the Zoe OS journal door: stamped before anything is awaited
     await require_feature_access(db, user, feature="journal", action="create")
     user_id = user["user_id"]
     entry_id = str(uuid.uuid4())
     tags_json = json.dumps(payload.tags) if payload.tags else None
     photos_json = json.dumps(payload.photos) if payload.photos else None
 
-    await db.execute(
-        """INSERT INTO journal_entries (
-            id, user_id, title, content, mood, mood_score, tags, weather,
-            location, photos, privacy_level, visibility, deleted
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'personal', 0)""",
-        (
-            entry_id,
-            user_id,
-            payload.title,
-            payload.content,
-            payload.mood,
-            payload.mood_score,
-            tags_json,
-            payload.weather,
-            payload.location,
-            photos_json,
-            payload.privacy_level,
-        ),
-    )
+    await journal_service.create_entry_record(
+        db, entry_id=entry_id, user_id=user_id, title=payload.title, content=payload.content, mood=payload.mood,
+        mood_score=payload.mood_score, tags_json=tags_json, weather=payload.weather, location=payload.location,
+        photos_json=photos_json, privacy_level=payload.privacy_level, actor=user_id, stamps_at=stamps_at)
     await db.commit()
 
     cursor = await db.execute("SELECT * FROM journal_entries WHERE id = ?", [entry_id])
@@ -365,6 +354,7 @@ async def update_entry(
     db=Depends(get_db),
 ):
     """Update an existing journal entry."""
+    stamps_at = journal_service.stamps_now()      # the Zoe OS journal door: stamped before the entry (and so whose it is) is read
     await require_feature_access(db, user, feature="journal", action="update")
     user_id = user["user_id"]
     cursor = await db.execute(
@@ -391,10 +381,8 @@ async def update_entry(
 
     updates.append("updated_at = NOW()")
     params.append(entry_id)
-    await db.execute(
-        f"UPDATE journal_entries SET {', '.join(updates)} WHERE id = ?",
-        params,
-    )
+    await journal_service.update_entry_record(db, entry_id=entry_id, updates=updates, params=params, actor=user_id,
+                                              owner=dict(row)["user_id"], stamps_at=stamps_at)
     await db.commit()
 
     cursor = await db.execute("SELECT * FROM journal_entries WHERE id = ?", [entry_id])
@@ -414,6 +402,7 @@ async def delete_entry(
     db=Depends(get_db),
 ):
     """Soft delete a journal entry."""
+    stamps_at = journal_service.stamps_now()      # the Zoe OS journal door: stamped before the entry (and so whose it is) is read
     await require_feature_access(db, user, feature="journal", action="delete")
     user_id = user["user_id"]
     cursor = await db.execute(
@@ -424,10 +413,7 @@ async def delete_entry(
     if row is None:
         raise HTTPException(status_code=404, detail="Entry not found")
 
-    await db.execute(
-        "UPDATE journal_entries SET deleted = 1, updated_at = NOW() WHERE id = ?",
-        [entry_id],
-    )
+    await journal_service.delete_entry_record(db, entry_id=entry_id, actor=user_id, owner=dict(row)["user_id"], stamps_at=stamps_at)
     await db.commit()
 
     await broadcaster.broadcast("journal", "entry_deleted", {"id": entry_id}, user_id=user_id)

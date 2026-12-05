@@ -11,6 +11,8 @@ to a friendly "couldn't reach the home hub" card, never a broken turn.
 """
 from __future__ import annotations
 
+import home_control
+import kernel_door
 import asyncio
 import contextvars
 import logging
@@ -85,18 +87,21 @@ async def _ha_get(path: str) -> Any:
         return None
 
 
-async def _ha_post(path: str, payload: dict[str, Any]) -> Optional[dict[str, Any]]:
+async def _ha_post(path: str, payload: dict[str, Any], **asked: Any) -> Optional[dict[str, Any]]:
     """POST a bridge command. Returns parsed JSON on success, None on any failure.
-    A timeout is also noted in ``_TIMED_OUT``: the command may still have landed."""
+    A timeout is also noted in ``_TIMED_OUT``: the command may still have landed.
+    ``asked=``: the home door's answer when it was asked ahead (``home_control.ask_all``); absent, the send asks."""
     if _turn_refused(f"POST {path}"):
+        home_control.unsent(asked.values())
         return None
     try:
-        async with httpx.AsyncClient(timeout=_call_timeout_s()) as c:
-            r = await c.post(f"{_ha_url()}{path}", json=payload)
-            if r.status_code != 200:
-                logger.debug("HA POST %s -> HTTP %s", path, r.status_code)
-                return None
-            return r.json()
+        r = await home_control.send(_ha_url(), path, payload, timeout=_call_timeout_s(), **asked)
+        if r.status_code != 200:
+            logger.debug("HA POST %s -> HTTP %s", path, r.status_code)
+            return None
+        return r.json()
+    except kernel_door.Refused:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): not "the bridge is down": the caller says so
+        raise
     except httpx.TimeoutException as exc:
         marks = _TIMED_OUT.get()
         if marks is not None:
@@ -181,7 +186,7 @@ def _friendly_name(row: dict[str, Any]) -> str:
 # Ceiling Fan, TV, …). They never appear under /lights or /switches, which is why
 # the card used to look empty. We pull them from /entities and infer a display
 # class from the friendly name + mdi icon so each tile gets the right glyph. They
-# toggle through the same /devices/control turn_on/turn_off path (the bridge maps
+# toggle through the same device-command turn_on/turn_off path (the bridge maps
 # the service from the entity's own domain), so control stays exact + safe.
 def _entity_domain(name: str, entity_id: str, icon: str) -> str:
     hay = f"{name} {entity_id} {icon}".lower()
@@ -356,8 +361,8 @@ async def list_scenes() -> list[dict[str, Any]]:
 
 # ── Write: control primitives (never raise) ──────────────────────────────────
 
-async def set_device(entity_id: str, on: bool, *, brightness_pct: int | None = None) -> bool:
-    """Turn a light/switch on or off (optionally with brightness). True on success."""
+async def set_device(entity_id: str, on: bool, *, brightness_pct: int | None = None, **asked: Any) -> bool:
+    """Turn a light/switch on or off (optionally with brightness). True on success. ``asked=``: as ``_ha_post``."""
     data: dict[str, Any] = {}
     if on and brightness_pct is not None:
         data["brightness_pct"] = max(1, min(100, int(brightness_pct)))
@@ -369,11 +374,13 @@ async def set_device(entity_id: str, on: bool, *, brightness_pct: int | None = N
         payload["data"] = data
     import home_opening
 
-    # Backstop: unlocking or opening needs an adult member or a verified voice session; nothing is sent otherwise. (The Zoe
-    # OS kernel's home door decides the same classes when ZOE_OS_HOME=kernel and replaces this check there.)
+    # Backstop: unlocking or opening needs an adult member or a verified voice session; nothing is sent otherwise. It stays
+    # on whatever ZOE_OS_HOME says: with the kernel's home door on (it sits in ``home_control.send``, so it is asked only
+    # AFTER this check has passed) BOTH must agree before anything is sent. The door adds to this check; it never replaces it.
     if await home_opening.refused(entity_id, payload["action"], via="spoken"):
+        home_control.unsent(asked.values())
         return False
-    result = await _ha_post("/devices/control", payload)
+    result = await _ha_post(home_control.DEVICE, payload, **asked)
     return _control_ok(result, entity_id)
 
 
@@ -383,7 +390,7 @@ async def activate_scene(scene_id: str) -> bool:
     # Backstop: a scene that unlocks or opens anything, or that Zoe cannot read, is adult-only (home_opening.py).
     if await home_opening.refused(scene_id, "turn_on", via="spoken"):
         return False
-    result = await _ha_post("/scenes/activate", {"scene_id": scene_id})
+    result = await _ha_post(home_control.SCENE, {"scene_id": scene_id})
     return isinstance(result, dict)
 
 
@@ -862,10 +869,44 @@ async def resolve_smart_home(
         controlled: list[str] = []
         timed_out: list = []
         _TIMED_OUT.set(timed_out)
-        for d in targets:
-            if await set_device(str(d.get("entity_id")), on, brightness_pct=pct if on else None):
-                ok_any = True
-                controlled.append(str(d.get("entity_id")))
+        # Several devices with the Zoe OS home door on: every QUIET command (a light or a media player off) is sent FIRST, never
+        # waiting on the kernel; then the kernel is asked about ALL the rest before the first of them is sent, so a refusal of one
+        # (raised here) leaves none of the rest switched. One device, or the door off: the send asks for itself, as before.
+        import os_shadow
+
+        if not os_shadow.area_on("home"):
+            # The home door is off: main's loop, exactly (each send asks for itself, which is a flag read when off).
+            for d in targets:
+                if await set_device(str(d.get("entity_id")), on, brightness_pct=pct if on else None):
+                    ok_any = True
+                    controlled.append(str(d.get("entity_id")))
+        else:
+            bodies = [{"entity_id": str(d.get("entity_id")), "action": "turn_on" if on else "turn_off"} for d in targets]
+            asking = len(targets) > 1
+            first = [n for n, body in enumerate(bodies) if home_control.quiet(body)] if asking else []     # the QUIET ones
+            rest = [n for n in range(len(targets)) if n not in first]
+            done: set = set()
+
+            async def _switch(n: int, **asked: Any) -> None:
+                nonlocal ok_any
+                if await set_device(bodies[n]["entity_id"], on, brightness_pct=pct if on else None, **asked):
+                    ok_any = True
+                    done.add(n)
+
+            ahead: list = []
+            try:
+                for n in first:
+                    await _switch(n)               # QUIET: this send is told, never asked
+                if asking and rest:
+                    ahead = await home_control.ask_all([bodies[n] for n in rest])
+                for i, n in enumerate(rest):
+                    asked = {"asked": ahead[i]} if ahead else {}
+                    if ahead:
+                        ahead[i] = None            # handed to its send: that send closes it
+                    await _switch(n, **asked)
+            finally:
+                home_control.unsent(ahead)         # asked ahead and never sent (the turn was cancelled part-way)
+            controlled.extend(bodies[n]["entity_id"] for n in sorted(done))      # in the targets' order, whatever went first
         try:
             refreshed = await asyncio.wait_for(list_devices(), _REFRESH_BUDGET_S) or devices
         except asyncio.TimeoutError:
