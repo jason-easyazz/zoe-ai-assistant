@@ -271,6 +271,33 @@ async def test_with_no_calendar_answer_a_list_add_still_owns_the_words():
     assert (got.domain, got.action) == ("lists", "correct_last_item")
 
 
+async def test_another_members_newer_list_add_does_not_turn_my_re_ask_into_a_list_write():
+    """Member A adds, A hears a calendar answer, member B adds, then A says "No, Friday": A's own add is the older window."""
+    import list_service
+
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = first["skybridge_context"]
+    ctx[sky._CALENDAR_READ_KEY]["ts"] = time.time() - 20
+    _list_add_aged(60)                                     # A (casey) adds 60 s ago
+    list_service.note_recent_add("robin", "list-2", "item-2")   # B adds just now (newer than the calendar answer)
+    got = sky.classify_skybridge_intent("No, Friday.", ctx, speaker="casey")
+    assert (got.domain, got.action) == ("calendar", "show") and got.start_date.isoformat() == "2026-06-12"
+    # control: B's own correction right after B's add is still B's list correction (B's add is newer than the calendar answer)
+    got_b = sky.classify_skybridge_intent("No, Friday.", ctx, speaker="robin")
+    assert (got_b.domain, got_b.action) == ("lists", "correct_last_item")
+
+
+async def test_a_speaker_with_no_add_of_their_own_gets_the_calendar_not_a_declined_list_correction():
+    import list_service
+
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = first["skybridge_context"]
+    list_service.clear_recent_adds()
+    list_service.note_recent_add("robin", "list-2", "item-2")
+    got = sky.classify_skybridge_intent("No, Friday.", ctx, speaker="casey")
+    assert (got.domain, got.action) == ("calendar", "show")
+
+
 # -- 3. the router veto does not eat a create it fully understood -----------------------------------------------------
 
 CREATE = "schedule a meeting for 10 o'clock tonight"

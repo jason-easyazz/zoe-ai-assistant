@@ -973,13 +973,20 @@ def any_recent_add() -> bool:
     return any(now - v[2] <= RECENT_ADD_WINDOW_S for v in _RECENT_ADDS.values())
 
 
-def recent_add_age_s() -> Optional[float]:
-    """Seconds since the NEWEST add by anyone inside the correction window, else None (lets the classifier decide which of two
-    short follow-up windows - this one or the calendar read's - is the more recent)."""
+def recent_add_age_s(user_id: Optional[str] = None, *, scoped: bool = False) -> Optional[float]:
+    """Seconds since the newest add inside the correction window, else None (lets the classifier decide which of two short
+    follow-up windows - this one or the calendar read's - is the more recent). ``scoped=True`` looks only at THIS speaker's own
+    add (the same key ``recent_add`` uses): the resolver only ever corrects the speaker's own row, so another member's add is
+    not a competing window. Unscoped = anyone's add."""
     import time
 
     now = time.monotonic()
-    ages = [now - v[2] for v in _RECENT_ADDS.values() if now - v[2] <= RECENT_ADD_WINDOW_S]
+    if scoped:
+        hit = _RECENT_ADDS.get(_recent_key(user_id))
+        hits = [hit] if hit is not None else []
+    else:
+        hits = list(_RECENT_ADDS.values())
+    ages = [now - v[2] for v in hits if now - v[2] <= RECENT_ADD_WINDOW_S]
     return min(ages) if ages else None
 
 

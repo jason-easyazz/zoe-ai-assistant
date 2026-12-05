@@ -2346,7 +2346,7 @@ def _is_people_directory_ask(text: str) -> bool:
 
 
 def classify_skybridge_intent(
-    message: str, context: dict[str, Any] | None = None, *, _filler_retry: bool = True
+    message: str, context: dict[str, Any] | None = None, *, _filler_retry: bool = True, speaker: str | None = None
 ) -> SkybridgeIntent | None:
     """Classify only domains that Skybridge can resolve to real data cards."""
     raw_message = message or ""
@@ -2455,7 +2455,7 @@ def classify_skybridge_intent(
                                list_type=list_type, list_type_explicit=explicit, list_name=list_name)
     # "No, Friday" / "I meant tomorrow" also fit the list-correction shape: when the calendar answer just spoken is NEWER than the
     # list add, the words answer the calendar (the re-ask below); otherwise (older, or no fresh calendar answer) the list wins.
-    list_correct = None if _calendar_reask_is_newer_than_list_add(raw_message, context) else _list_correct_last_from_text(raw_message)
+    list_correct = None if _calendar_reask_is_newer_than_list_add(raw_message, context, speaker) else _list_correct_last_from_text(raw_message)
     if list_correct:
         new_item, guarded = list_correct
         return SkybridgeIntent(domain="lists", action="correct_last_item", item_text=new_item, query="guard" if guarded else "")
@@ -2599,7 +2599,7 @@ def classify_skybridge_intent(
         # for me"), like HA's skip words. Only ever ADDS a claim - a phrase that already matched is untouched.
         bare = conversation_cues.strip_command_filler(raw_message)
         if bare != raw_message.strip():
-            return classify_skybridge_intent(bare, context, _filler_retry=False)
+            return classify_skybridge_intent(bare, context, _filler_retry=False, speaker=speaker)
     return None
 
 
@@ -2943,7 +2943,7 @@ async def resolve_skybridge_request(
         stamps_at = kernel_door.stamps_now("memory", "lists", "calendar", "people")
     if acting is None:
         acting = memory_actor.Member(str(user_id or ""), stamps_at)
-    intent = classify_skybridge_intent(message, context)
+    intent = classify_skybridge_intent(message, context, speaker=str(user_id or ""))
     if intent is None:
         return {
             "handled": False,
@@ -3356,15 +3356,18 @@ def _calendar_reask_intent(raw_message: str, context: dict[str, Any] | None) -> 
     return SkybridgeIntent("calendar", "show", label, start, end)
 
 
-def _calendar_reask_is_newer_than_list_add(raw_message: str, context: dict[str, Any] | None) -> bool:
-    """True when a calendar re-ask applies AND the calendar read it follows is more recent than the newest list add. With no
-    list add inside its window, or no fresh calendar read, it is False and the older precedence is untouched."""
+def _calendar_reask_is_newer_than_list_add(raw_message: str, context: dict[str, Any] | None, speaker: str | None = None) -> bool:
+    """True when a calendar re-ask applies AND the calendar read it follows is more recent than the SPEAKER's own newest list add
+    (the resolver only ever corrects the speaker's own row, so another member's add is not a competing window). With a known
+    speaker who has no add of their own in the window, the list correction could only be declined, so the calendar answers. With no
+    speaker (a classify-only caller) or no list add at all, it is False and the older precedence is untouched."""
     from list_service import recent_add_age_s
 
-    list_age = recent_add_age_s()
-    if list_age is None or _calendar_reask_intent(raw_message, context) is None:
+    known = speaker is not None
+    list_age = recent_add_age_s(speaker, scoped=known)
+    if (list_age is None and not (known and recent_add_age_s() is not None)) or _calendar_reask_intent(raw_message, context) is None:
         return False
-    return time.time() - float(context[_CALENDAR_READ_KEY].get("ts") or 0.0) < list_age
+    return list_age is None or time.time() - float(context[_CALENDAR_READ_KEY].get("ts") or 0.0) < list_age
 
 
 # Smart-home device anchors: a word clearly about a controllable household
