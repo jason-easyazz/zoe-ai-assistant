@@ -1025,7 +1025,7 @@ def _target_degrees(device: dict[str, Any], intent: Any) -> tuple[Optional[float
 
 
 async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], scenes: list[dict[str, Any]],
-                                   room_eids: set[str] | None) -> dict[str, Any]:
+                                   room_eids: set[str] | None, *, refresh_climate: bool = True) -> dict[str, Any]:
     """"Set the air con to 24" / "two degrees cooler" / "set the bedroom to 21" / "... to heat" / "... fan to low" / "turn on
     the heating": ONE climate device (``_climate_targets``: an exact id from a tap; a named room by the household's room table;
     else the light's own rule, ``_select_targets``: a named device wins, a bare command takes the only unit or the one in the
@@ -1125,7 +1125,7 @@ async def _resolve_climate_setting(intent: Any, devices: list[dict[str, Any]], s
     else:
         spoken = f"I couldn't reach {name}."
     try:
-        refreshed = await asyncio.wait_for(_listing(True), _REFRESH_BUDGET_S) or devices
+        refreshed = await asyncio.wait_for(_listing(refresh_climate), _REFRESH_BUDGET_S) or devices
     except asyncio.TimeoutError:
         refreshed = devices
     out = _result(spoken, _home_card(refreshed, scenes, status="Home", summary=spoken), action)
@@ -1330,11 +1330,12 @@ async def resolve_smart_home(
         # a command that names a feature ("turn on the air con's economy mode") keeps main's switch.
         # ("the air" alone counts here: the guard is that EVERY match is a climate unit's own feature switch, never an air fryer)
         # The unit is already among the matches (a listing that carries climate units): it wins over its own feature switches.
+        redirected = False           # the feature-switch redirect picked the unit (its ONE climate read is already spent)
         unit_hits = [d for d in targets if d.get("domain") == "climate"]
         if len(unit_hits) == 1 and len(targets) > 1 and action in ("turn_on", "turn_off") and not entity_id and not entity_ids:
             owner = _feature_owner(unit_hits, [d for d in targets if d.get("domain") != "climate"], query)
             if owner is not None and await _owner_in_named_room(owner, query):
-                targets, ambiguous = [owner], False
+                targets, ambiguous, redirected = [owner], False, True
         # The read happens ONLY for that shape: two or more matched switches whose names share a multi-word stem and nothing said
         # tells them apart (a single "Heating Pad" plug or "Cooling Rack" switch is main's, requests and reply).
         if (len(targets) > 1 and action in ("turn_on", "turn_off") and not entity_id and not entity_ids
@@ -1346,7 +1347,7 @@ async def resolve_smart_home(
                 # the unit joins THIS turn's devices; the after-send refresh stays main's listing (no second climate read: the
                 # owner allowed ONE extra read for this path, 2026-12-05)
                 devices = devices + list(units)
-                targets, ambiguous = [owner], False
+                targets, ambiguous, redirected = [owner], False, True
         # Main's own resolution found NOTHING and the words carry a climate noun: only now are the climate units read (one
         # bridge read). Anything main resolves (a switch called "Heating", a "Heating Pad" plug) is main's, requests and reply.
         if (not targets and not ambiguous and action in ("turn_on", "turn_off") and not entity_id and not entity_ids
@@ -1374,7 +1375,7 @@ async def resolve_smart_home(
         if mode_word and targets and all(d.get("domain") == "climate" for d in targets):
             ask = types.SimpleNamespace(action="set_hvac_mode", query=query, entity_id="", setting=_MODE_OF_WORD[mode_word.group(1)],
                                         turn_on_word=mode_word.group(1))
-            return await _resolve_climate_setting(ask, devices, scenes, room_eids)
+            return await _resolve_climate_setting(ask, devices, scenes, room_eids, refresh_climate=not redirected)
         # A SPECIFIC command tied across several devices — ask rather than toggle
         # unintended ones. (Bare plural "the lights" sweeps and is not ambiguous.)
         if ambiguous:
