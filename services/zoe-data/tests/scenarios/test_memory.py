@@ -23,6 +23,11 @@ def _facts(house, user: str, word: str) -> list[str]:
 
 
 async def test_a_forgotten_fact_stays_forgotten_when_mentioned_again(house):
+    """What this proves: after a topic forget, a later MENTION on the typed lane does not store the fact again through the
+    paths this rig runs (the fast "remember" path and the forget itself). What it does NOT prove: the post-turn model capture
+    (``chat._persist_memory_candidates``) is a no-op in this rig (``lane_parity_rig``; the brain is a stub), so recreation
+    through that capture is not covered here; the forget shield that guards it (tombstones + the durable forgotten ledger,
+    checked by every memory writer) is pinned by its own suites (``test_memory_tombstones_ledger``, ``test_forget_completeness_probe``)."""
     await house.say_as("avery", "remember that my sister is called Marisa", CHAT)
     assert _facts(house, "m-avery", "marisa"), "the fact was never stored"          # the precondition
     turn = await house.say_as("avery", "forget what I told you about my sister", CHAT)
