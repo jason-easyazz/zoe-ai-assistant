@@ -603,6 +603,61 @@ def test_used_to_answer_after_anything_else_reuses_provenance(monkeypatch):
     assert out.reply == "PROVENANCE ANSWER" and called == [(UID, "chat")]
 
 
+def test_brain_block_lists_web_search_exactly_when_it_is_on(monkeypatch):
+    """Review on #2795: the block tells the brain never to claim an unlisted ability, but it listed only grouped tools, so
+    with web search ON it would deny web search. An enabled ungrouped tool is listed; when off it is not."""
+    label = sm.lex("en")["ungrouped"]["web_search"]["label"]
+    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
+    monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "1")
+    sm.reset()
+    try:
+        on = sm.brain_block()["text"]
+        monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "0")
+        sm.reset()
+        off = sm.brain_block()["text"]
+    finally:
+        sm.reset()
+    assert label in on.split("\n")[[l.split(":")[0] for l in on.split("\n")].index(sm.lex("en")["block"]["abilities"])], on
+    assert label not in off
+    time_label = sm.lex("en")["ungrouped"]["get_time"]["label"]
+    assert time_label in on and time_label in off       # bot review on #2795: a core tool (get_time) is listed too
+
+
+
+def test_the_self_models_own_block_is_mains_the_brain_block_adds_the_extra_tools(monkeypatch):
+    """Review on #2795: build_block() also feeds the self-model's shadow log (block_chars) with the capability block off; the
+    ungrouped/core entries must appear only in the brain's block."""
+    monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "1")
+    sm.reset()
+    try:
+        plain = sm.build_block("en")
+        brain = sm.build_block("en", brain=True)
+    finally:
+        sm.reset()
+    time_label = sm.lex("en")["ungrouped"]["get_time"]["label"]
+    assert time_label not in plain and time_label in brain
+
+
+
+def test_the_brain_block_never_offers_a_switched_off_ability_and_is_never_cut_mid_sentence(monkeypatch):
+    """Review on #2795: with alarms off, the 1,400-character cap cut the block inside the "not switched on" list, so alarms were
+    offered without their qualification. The brain block leaves switched-off groups out of the abilities, keeps the whole
+    "not switched on" list, and drops whole sections only."""
+    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
+    monkeypatch.setenv("ZOE_ALARMS", "off")
+    sm.reset()
+    try:
+        text = sm.brain_block()["text"]
+    finally:
+        sm.reset()
+    lx = sm.lex("en")
+    abilities = next(l for l in text.split("\n") if l.startswith(lx["block"]["abilities"] + ":"))
+    dark = next(l for l in text.split("\n") if l.startswith(lx["block"]["dark"] + ":"))
+    assert lx["groups"]["alarms"]["label"] not in abilities
+    assert lx["dark"]["alarms"] in dark
+    assert all(l.rstrip().endswith((".", "?", ":")) or l == lx["block"]["header"] for l in text.split("\n")), text
+
+
 
 @pytest.mark.parametrize("q", ["can you turn on the air conditioning", "can you turn the heating up", "can you turn on the fan"])
 def test_heating_air_con_and_fans_are_not_refused_as_unsupported(q):
