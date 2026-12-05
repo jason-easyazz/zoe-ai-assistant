@@ -54,6 +54,7 @@ ONE = [
     "add dentist appointment to calendar and remind me", "add the dentist to my calendar and remind me about it",
     "set a timer for 5 minutes and 30 seconds", "set a timer for the pasta and the sauce",
     "what's on tomorrow and add milk", "what's the weather and turn off the lights", "tell me a joke",
+    "add a reminder to turn off the oven and turn off the kitchen light",
     "turn on the lamp", "add milk", "remind me in 4 minutes to take the bread out", "set a timer for 5 minutes",
 ]
 
@@ -101,3 +102,48 @@ def test_the_repos_own_command_phrases_are_untouched():
                     and "\n" not in node.value and tr.split(node.value):
                 cut.add(node.value)
     assert cut <= really_two, sorted(cut - really_two)
+
+
+# -- the guest-voice learner's "one observation per utterance" guard reads the PART the split is running, not the payload ----
+
+def _learner_calls(monkeypatch, payload_extra, *, flag, part=None):
+    """Drive one unrecognised-voice /api/voice/command turn; return how many times the guest-voice learner observed it."""
+    import named_guest_learning as ngl
+    import routers.voice_tts as vt
+    import test_voice_stream_speaker_verdict as base
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("ZOE_TWO_REQUESTS", flag)
+    monkeypatch.setattr(ngl, "mode", lambda: "shadow")
+    calls: list = []
+
+    async def observe(_payload, _caller, **_kw):
+        calls.append(1)
+        return {"action": "skip"}
+    monkeypatch.setattr(ngl, "observe", observe)
+    app = base._app(monkeypatch, [], claim_ok=False, filler=False)
+    token = vt._SPLIT_PART_N.set(part) if part is not None else None
+    try:
+        with TestClient(app) as client:
+            r = client.post("/api/voice/command", json={"text": "tell me about the weather", "panel_id": "hall-panel",
+                                                        "speaker": {"verified": False}, **payload_extra})
+            assert r.status_code == 200, r.text
+    finally:
+        if token is not None:
+            vt._SPLIT_PART_N.reset(token)
+    return len(calls)
+
+
+def test_with_the_flag_off_a_request_field_named_split_part_changes_nothing(monkeypatch):
+    """ZOE_TWO_REQUESTS off = main's behaviour: a caller-supplied ``_split_part`` is ignored (the learner still observes)."""
+    assert _learner_calls(monkeypatch, {"_split_part": 2}, flag="0") == _learner_calls(monkeypatch, {}, flag="0") == 1
+
+
+def test_a_request_field_cannot_silence_the_learner_with_the_flag_on_either(monkeypatch):
+    assert _learner_calls(monkeypatch, {"_split_part": 2}, flag="1") == 1
+
+
+def test_a_later_part_of_a_real_split_is_not_observed_twice(monkeypatch):
+    """The guard still does its job: the 2nd part of one utterance (set by the split itself) does not observe the voice again."""
+    assert _learner_calls(monkeypatch, {}, flag="1", part=2) == 0
+    assert _learner_calls(monkeypatch, {}, flag="1", part=1) == 1

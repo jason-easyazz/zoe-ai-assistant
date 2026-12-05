@@ -64,6 +64,9 @@ router = APIRouter(prefix="/api/voice", tags=["voice"])
 _TEXT_ONLY_TURN: contextvars.ContextVar[bool] = contextvars.ContextVar("zoe_voice_text_only_turn", default=False)
 # ...and the speaker-forget epoch the whole utterance read before its first await (warm_speaker), so no part reads a later one.
 _SPLIT_FORGET_EPOCH: contextvars.ContextVar = contextvars.ContextVar("zoe_voice_split_forget_epoch", default=None)
+# ...and WHICH part (1-based) of a two-request utterance runs now; None = an ordinary turn. Set only by _two_requests_turn, never read
+# from the request payload (a caller's own ``_split_part`` field must not change what a turn does, least of all with the flag off).
+_SPLIT_PART_N: contextvars.ContextVar = contextvars.ContextVar("zoe_voice_split_part_n", default=None)
 
 # Strong references to fire-and-forget background tasks. asyncio only keeps a
 # WEAK reference to tasks created by ensure_future, so a GC mid-flight could
@@ -3846,7 +3849,7 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
     try:
         from typed_env import flag as _flag
 
-        if (payload or {}).get("_split_part") or not _flag("ZOE_TWO_REQUESTS"):
+        if not _flag("ZOE_TWO_REQUESTS") or (payload or {}).get("_split_part"):
             return None
         import two_requests as _two
 
@@ -3867,6 +3870,7 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
                 skipped.append(f"After that, ask me \"{part.rstrip('.?! ')}\" again.")
                 continue
             sub = {**(payload or {}), "text": part, "_split_part": n + 1}
+            part_token = _SPLIT_PART_N.set(n + 1)
             try:
                 res = await voice_command(sub, caller=caller, stream=False, db=db)
                 if hasattr(res, "body_iterator"):
@@ -3876,6 +3880,8 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
             except Exception as exc:  # noqa: BLE001 - one part failing never hides the other; it is said plainly below
                 logger.warning("voice/command two-requests part %d failed: %s", n + 1, type(exc).__name__)
                 res = {}
+            finally:
+                _SPLIT_PART_N.reset(part_token)
             res = res if isinstance(res, dict) else {}
             if not str(res.get("reply") or "").strip():
                 # never a silent half: a part that produced nothing is named, so the person knows to ask again
@@ -4000,7 +4006,7 @@ async def voice_command(
 
     _ng_learn.bind_ask(False)
     if (_ng_learn.mode() != "off" and _named_guests.current() is None and not identified_user_id
-            and (payload or {}).get("_split_part") in (None, 1)      # one voice, one observation per utterance
+            and _SPLIT_PART_N.get() in (None, 1)      # one voice, one observation per utterance
             and _speaker_verified is False):
         _learned = await _ng_learn.observe(payload, caller, session_id=str((payload or {}).get("session_id") or panel_id),
                                            wake=not (payload or {}).get("window"), text=text)

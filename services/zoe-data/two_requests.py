@@ -30,7 +30,7 @@ _LEAD = r"(?:(?:hey\s+)?zoe[,\s]+)?(?:(?:please|ok(?:ay)?|so|also|and|now)[,\s]+
 
 # What the utterance's FIRST request is. Each is a fast path today (Skybridge / the intent router / the smart-home resolver).
 _FIRST = {
-    "list_add": re.compile(_LEAD + r"(?:add|put|pop|stick|chuck)\s+\S"),
+    "list_add": re.compile(_LEAD + r"(?:add|put|pop|stick|chuck)\s+(?!(?:a|an|me\s+a)\s+reminder\b)\S"),
     "reminder": re.compile(_LEAD + r"(?:remind\s+(?:me|us)\b|(?:set|create|make|add)\s+(?:a|an|me\s+a)\s+reminder\b)"),
     "timer": re.compile(_LEAD + r"(?:set|start)\s+(?:(?:a|an|the|me\s+a)\s+)?(?:[\w-]+\s+){0,3}?timer\b"),
     "home": re.compile(_LEAD + r"(?:turn|switch|dim|brighten|lock|unlock)\b"),
