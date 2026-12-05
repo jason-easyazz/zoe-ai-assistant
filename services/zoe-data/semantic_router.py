@@ -591,6 +591,10 @@ def _two_stage_rec(text: str, decision: Optional[dict], mode_: str,
         "two_stage_ms": d.get("ms"),
         "actual_routed": actual_routed,
         "traffic": traffic_class.current(),   # P-2: reports filter on it
+        # ZOE_ROUTER_POLICY=agree only (absent otherwise, so legacy records are unchanged): what
+        # stage 2 chose on a hand-back and the retire guard's logit gap - a tool name and a number,
+        # never text - so the guard's margin can be re-measured from real use.
+        **{k: d[k] for k in ("candidate_tool", "retire_gap") if d.get(k) is not None},
     }, text)
 
 
