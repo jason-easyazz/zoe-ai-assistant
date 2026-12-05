@@ -983,8 +983,10 @@ def _claim_guarded(inner: AsyncIterator[str], message: str, user_id: str, kwargs
     implied = _take_deferred_write()     # taken (cleared) on EVERY turn, replay included, so it never outlives its turn
     if kwargs.get("replay_isolation"):
         return inner
-    inner = _contraction_repaired(inner)    # a spliced "I don'm" is put back to "I'm" (contraction_repair), before any other guard reads it
-    inner = _tool_text_guarded(inner)    # call SYNTAX is never shown or spoken (tool_text_guard)
+    import first_text_trace as _ftt   # FIRST_TEXT: when the first speakable text left each wrapper (a voice turn's trace; else a no-op)
+
+    inner = _ftt.tap(_contraction_repaired(inner), "contraction")    # a spliced "I don'm" is put back to "I'm" (contraction_repair), before any other guard reads it
+    inner = _ftt.tap(_tool_text_guarded(inner), "tool_text")    # call SYNTAX is never shown or spoken (tool_text_guard)
     try:
         import write_claim_guard
         import write_receipts
@@ -993,8 +995,8 @@ def _claim_guarded(inner: AsyncIterator[str], message: str, user_id: str, kwargs
             return inner
         started = write_receipts.begin()
         write_claim_guard.note_pending_capture(user_id, message)     # post-turn capture is queued for this turn: a memory claim is honest
-        return write_claim_guard.guard_stream(inner, user_id, started, user_text=message, implied_kind=implied,
-                                             session_id=session_id)
+        return _ftt.tap(write_claim_guard.guard_stream(inner, user_id, started, user_text=message, implied_kind=implied,
+                                                       session_id=session_id), "claim_guard")
     except Exception:  # noqa: BLE001 - bookkeeping must never stop a turn
         logger.warning("write-claim guard unavailable - reply not checked", exc_info=True)
         return inner
