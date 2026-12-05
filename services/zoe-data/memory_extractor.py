@@ -9,6 +9,7 @@ persist them through MemoryService. It is intentionally lightweight:
 
 from __future__ import annotations
 
+import memory_actor
 import asyncio
 import hashlib
 import logging
@@ -1052,10 +1053,14 @@ async def extract_and_ingest(
     auto_approve: bool = True,
     prev_user_message: Optional[str] = None,
     speaker_verified: Optional[bool] = None,
+    acting: "Optional[memory_actor.Acting]" = None,
 ) -> int:
     """Extract candidates and ingest them via MemoryService.
 
     Returns the number of successfully written/accepted candidates.
+
+    ``acting``: the member's snapshot when an entry point of the SAME request took one (the teach lane awaits this inline);
+    carried to the spoken-correction rewrite. The post-turn background tasks pass none: a new request with its own lifetime.
 
     ``speaker_verified`` is the voice lane's speaker-gate verdict for the turn, passed to
     every write it causes (``MemoryService.ingest`` / ``review``): ``False`` = the gate did
@@ -1145,7 +1150,7 @@ async def extract_and_ingest(
     try:
         import value_correction
 
-        rewrote = await value_correction.apply(user_message, user_id, session_id, speaker_verified=speaker_verified)
+        rewrote = await value_correction.apply(user_message, user_id, session_id, speaker_verified=speaker_verified, acting=acting)
     except Exception as exc:  # noqa: BLE001 - a correction never costs the turn its other facts
         logger.debug("memory_extractor: value correction skipped (%s)", type(exc).__name__)
     # The pending-correction marker (ZOE_CORRECTION_PENDING_MARKER, default OFF): a correction-shaped turn the rewrite above did not
@@ -1255,6 +1260,7 @@ async def extract_and_ingest(
                     source_excerpt=turn_excerpt,
                     session_id=session_id,
                     **_verdict_kw,
+                    acting=memory_actor.AUTOMATIC,
                 )
                 if new_ref is not None:
                     saved += 1
@@ -1279,6 +1285,7 @@ async def extract_and_ingest(
             entity_id=entity_id,
             source_excerpt=turn_excerpt,
             **_verdict_kw,
+            acting=memory_actor.AUTOMATIC,
         )
         if ref is not None:
             saved += 1
@@ -1300,6 +1307,7 @@ async def extract_and_ingest(
                 status=status,
                 tags=["conversation", "pasted"],
                 metadata=dict(provenance="pasted", pasted_kind=own.kind),
+                acting=memory_actor.AUTOMATIC,
             )
             note_saved = note_ref is not None
         except Exception as exc:  # noqa: BLE001 - the note is a courtesy; it must never cost the turn

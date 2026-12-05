@@ -97,14 +97,14 @@ jobs:
             -v "$PWD/services/zoe-ui/nginx.conf:/etc/nginx/conf.d/default.conf:ro" \
             -v "$PWD/services/zoe-ui/nginx.d:/etc/nginx/zoe:ro" \
             -v /tmp/zoe-ssl:/etc/nginx/ssl:ro \
-            nginx@sha256:1ef7ca94d7879df82421428ce13bd1eaa412404953859cf7a5b6512c25e67a60 nginx -t
+            nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae nginx -t
           # Negative control: a broken conf must fail this exact command.
           sed 's/gzip on;/gzip definitely-not-a-value;/' services/zoe-ui/nginx.conf > /tmp/broken.conf
           if docker run --rm --add-host zoe-auth:127.0.0.1 --add-host host.docker.internal:127.0.0.1 \
             -v /tmp/broken.conf:/etc/nginx/conf.d/default.conf:ro \
             -v "$PWD/services/zoe-ui/nginx.d:/etc/nginx/zoe:ro" \
             -v /tmp/zoe-ssl:/etc/nginx/ssl:ro \
-            nginx@sha256:1ef7ca94d7879df82421428ce13bd1eaa412404953859cf7a5b6512c25e67a60 nginx -t 2>/dev/null; then
+            nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae nginx -t 2>/dev/null; then
             echo "::error::nginx -t accepted a deliberately broken conf — the check is not checking"; exit 1
           fi
 
@@ -217,8 +217,9 @@ jobs:
           POSTGRES_URL: postgresql://zoe:${{ env.CI_DB_PASSWORD }}@localhost:5432/zoe
 
       # The people graph's invariants (advisory locks, transactional supersede + rollback, the 0043 timestamp trigger
-      # and indexes) only exist on REAL PostgreSQL. The file is deliberately NOT ci_safe (the slim lane has no
-      # database), so the marker lanes never select it: this step runs it by path against the service container
+      # and indexes), the reminder scheduler's lock and the one-statement saves of a device's settings only exist on REAL
+      # PostgreSQL. The files are deliberately NOT ci_safe (the slim lane has no
+      # database), so the marker lanes never select them: this step runs them by path against the service container
       # the Alembic step just migrated to head. ZOE_REQUIRE_PG_TESTS turns a missing database / driver into a FAILURE
       # here instead of a silent skip. It still skips cleanly everywhere else (no URL -> skipped).
       - name: People graph invariants on CI PostgreSQL
@@ -229,6 +230,8 @@ jobs:
           PYTHONPATH="${{ github.workspace }}/services/zoe-data" pytest \
             -o faulthandler_timeout=240 \
             services/zoe-data/tests/test_people_graph_postgres.py \
+            services/zoe-data/tests/test_reminder_schedule_postgres.py \
+            services/zoe-data/tests/test_home_devices_postgres.py \
             -q -rs \
             --override-ini="asyncio_mode=auto"
         env:
@@ -375,7 +378,7 @@ jobs:
         run: |
           PYTHONPATH="${{ github.workspace }}:${{ github.workspace }}/services/zoe-data:${{ github.workspace }}/tools/ci" pytest \
             -o faulthandler_timeout=300 \
-            tests/unit -m ci_safe \
+            labs/zoe-os/tests tests/unit -m ci_safe \
             --maxfail=200 -q \
             --override-ini="asyncio_mode=auto" \
             -p pytest_shard_ledger \
@@ -386,6 +389,9 @@ jobs:
           ZOE_DATA_DB: ":memory:"
           ZOE_MEMORY_STARTUP_STRICT: "false"
           PYTEST_SHARD_LEDGER: ${{ runner.temp }}/ledger/unit-${{ matrix.group }}.json
+          # The personal-details canary (tests/unit/test_privacy_canary.py): with the key the real scan runs; a job of this repo
+          # that declares it but gets it empty FAILS (privacy_canary.missing_key_policy). Fork PRs get no secrets and skip.
+          ZOE_PRIVACY_CANARY_KEY: ${{ secrets.ZOE_PRIVACY_CANARY_KEY }}
 
       - name: Upload shard ledger
         if: ${{ always() }}
@@ -434,7 +440,7 @@ jobs:
         run: |
           set -o pipefail
           PYTHONPATH="${{ github.workspace }}:${{ github.workspace }}/services/zoe-data:${{ github.workspace }}/tools/ci" pytest \
-            tests/unit -m ci_safe \
+            labs/zoe-os/tests tests/unit -m ci_safe \
             -q --collect-only \
             --override-ini="asyncio_mode=auto" \
             -p pytest_shard_ledger | tail -n 3

@@ -17,14 +17,37 @@ module's module-scope ``from x import y`` cannot hit one. Pinned by ``test_sys_m
 """
 from __future__ import annotations
 
+import atexit
+import os
+import shutil
 import sys
+import tempfile
 import types
 import unittest.mock as mock
 from pathlib import Path
 
 import pytest
 
+# A unit test that imports zoe-data modules (memory_service, the forget paths) reaches the Zoe OS shadow client; its state directory
+# defaults to the LIVE ~/.zoe/os-shadow. Pin it to an empty per-session directory and the switch off before anything is imported.
+# UNCONDITIONAL (never setdefault): an inherited value - the live dir, or an empty one that falls back to it - must not survive.
+# shadow-pin-start
+os.environ["ZOE_OS_SHADOW_DIR"] = tempfile.mkdtemp(prefix="zoe-unit-os-shadow-")
+os.environ["ZOE_OS_LIST_SHADOW"] = "off"
+# shadow-pin-end
+
 _ZOE_DATA = Path(__file__).resolve().parents[2] / "services" / "zoe-data"
+
+# No test may inherit the CALLER's git config. A `git commit` in a test's temp repo otherwise runs whatever the caller configured:
+# a signing program (`commit.gpgsign`), a credential helper, `core.hooksPath` hooks, an `init.defaultBranch`. Measured 2026-11-14 with the
+# network blocked: 18 `ci_safe` files of this lane failed (279 tests across both lanes) only because the box's commit-signing program could not reach its server. A neutral identity is
+# supplied, so a box with no identity (a GitHub runner) and an owner's box see the same git. Pinned by tests/unit/test_git_config_isolation.py.
+_GIT_HOME = tempfile.mkdtemp(prefix="zoe-test-git-")
+atexit.register(shutil.rmtree, _GIT_HOME, ignore_errors=True)
+_GIT_CONFIG = os.path.join(_GIT_HOME, "gitconfig")
+with open(_GIT_CONFIG, "w", encoding="utf-8") as _fh:
+    _fh.write("[user]\n\tname = Zoe Test\n\temail = zoe-test@example.invalid\n")
+os.environ.update(GIT_CONFIG_GLOBAL=_GIT_CONFIG, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
 
 
 def _repo_module_names() -> frozenset[str]:
@@ -172,3 +195,36 @@ def _no_live_cold_first_turn(monkeypatch):
     that drives a probe ``main()`` must never reach the brain: switch the stage off by its own env default (the stage's
     own tests call ``judge_cold_start`` / ``run_cold_start_stage`` directly)."""
     monkeypatch.setenv("ZOE_VOICE_PROBE_COLD_CHECK", "0")
+
+
+# Every mutating ``MemoryService`` method REQUIRES ``acting=`` (``services/zoe-data/memory_actor.py``; production has no default).
+# A unit test that calls the service directly is nobody asking: for test callers only, a call that does not say is AUTOMATIC
+# (the same rule, and the same list of methods, as ``services/zoe-data/tests/conftest.py``).
+@pytest.fixture(autouse=True)
+def _memory_service_calls_from_tests_are_automatic(monkeypatch):
+    import functools
+    import importlib.util
+
+    mod = sys.modules.get("memory_service")
+    cls = getattr(mod, "MemoryService", None)
+    if isinstance(cls, type) and "ingest" in cls.__dict__ and "memory_actor" in sys.modules:
+        spec = importlib.util.spec_from_file_location("_zoe_memory_writers", _ZOE_DATA / "tests" / "memory_writers.py")
+        writers = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(writers)
+        automatic = sys.modules["memory_actor"].AUTOMATIC
+        for name in writers.MUTATING:
+            real = cls.__dict__.get(name)
+            if real is None or hasattr(real, "unwrapped"):
+                continue
+
+            def make(real):
+                @functools.wraps(real)
+                async def as_nobody(self, *args, **kw):
+                    kw.setdefault("acting", automatic)
+                    return await real(self, *args, **kw)
+
+                as_nobody.unwrapped = real
+                return as_nobody
+
+            monkeypatch.setattr(cls, name, make(real))      # restored at teardown: the shared class never keeps the default
+    yield

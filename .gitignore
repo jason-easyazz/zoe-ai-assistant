@@ -419,6 +419,12 @@ services/zoe-data/models/*
 !services/zoe-data/models/router_head_mlp.joblib
 !services/zoe-data/models/router_head_logreg.npz
 !services/zoe-data/models/router_head_logreg.json
+# ZOE_ROUTER_POLICY=agree head (17 areas, calibration in its JSON) + the pinned-hash
+# manifest the router promotion runbook verifies (docs/knowledge/router-promotion-2026-12.md).
+!services/zoe-data/models/router_head_agree.joblib
+!services/zoe-data/models/router_head_agree.npz
+!services/zoe-data/models/router_head_agree.json
+!services/zoe-data/models/router_manifest.json
 !services/zoe-data/models/router_head_mlp.npz
 !services/zoe-data/models/router_head_mlp.json
 # Restraint semantic head (restraint_head.py; scripts/maintenance/train_restraint_head.py): ~10 KB, tracked deliberately.

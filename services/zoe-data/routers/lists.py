@@ -5,11 +5,16 @@ Mounted at prefix="/api/lists" with tag "lists".
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+import os_shadow
 import panel_principal
 from auth import get_current_user
 from database import get_db
 from guest_policy import require_feature_access, role_from_user
-from list_service import create_item_record, create_list_record
+from fastapi.responses import JSONResponse
+
+import kernel_door
+from list_service import (ListRefused, create_item_record, create_list_record, delete_list_record, note_item_left, refusal_line,
+                          remove_item_record, stamps_now, update_item_record, update_list_record)
 from models import ListCreate, ListUpdate, ListItemCreate, ListItemUpdate
 from push import broadcaster
 
@@ -39,6 +44,13 @@ def _viewer_id(user: dict):
     return None if panel_principal.is_guest_id(user.get("user_id")) else user["user_id"]
 
 
+async def list_refused_response(request, exc: ListRefused) -> JSONResponse:
+    """A list change the Zoe OS kernel refused (``ZOE_OS_LISTS=kernel``) is a 403 with a plain sentence; nothing was written.
+    The app registers the ONE handler for every area's refusal (``kernel_door.refused_response`` in ``main.py``); this is that
+    handler under the lists' name."""
+    return await kernel_door.refused_response(request, exc)
+
+
 async def _item_actor(request, user: dict, db) -> tuple[bool, str]:
     """``(is_panel_guest, actor)`` for a list-item write. The actor is the signed-in member, or ``panel`` when nobody at the panel
     was identified. ``request`` is None only for a direct (non-HTTP) call, which is never the panel."""
@@ -66,12 +78,14 @@ async def _require_list_item_mutation_access(
     user: dict,
     action: str,
     panel: bool = False,
-) -> None:
+) -> dict:
+    """Authorise an item write on the list, or raise 403/404. Returns the list row it authorised against (id, owner, visibility,
+    name): the caller's list NAME without another query (the Zoe OS shadow mirrors a custom list by it)."""
     user_id = user["user_id"]
     viewer = _viewer_id(user)
     cursor = await db.execute(
         """
-        SELECT id, user_id, visibility FROM lists
+        SELECT id, user_id, visibility, name FROM lists
         WHERE id = ? AND list_type = ? AND deleted = 0
           AND (visibility = 'family' OR user_id = ?)
         """,
@@ -82,9 +96,9 @@ async def _require_list_item_mutation_access(
         raise HTTPException(status_code=404, detail="List not found")
     list_data = dict(row)
     if viewer is not None and list_data.get("user_id") == user_id:
-        return
+        return list_data
     if list_data.get("visibility") == "family" and (role_from_user(user) != "guest" or panel):
-        return
+        return list_data
     raise HTTPException(status_code=403, detail=f"Not authorised to {action} items in this list")
 
 
@@ -162,6 +176,7 @@ async def create_list(
     db=Depends(get_db),
 ):
     """Create a new list."""
+    stamps_at = stamps_now()
     await require_feature_access(db, user, feature="lists", action="create")
     if list_type not in VALID_LIST_TYPES:
         raise HTTPException(status_code=404, detail=f"Unknown list type: {list_type}")
@@ -176,6 +191,7 @@ async def create_list(
         list_type=list_type,
         description=body.description or "",
         visibility=body.visibility,
+        stamps_at=stamps_at,
     )
     list_id = record["id"]
     await db.commit()
@@ -287,10 +303,7 @@ async def update_list(
 
     updates.append("updated_at = NOW()")
     params.append(list_id)
-    await db.execute(
-        f"UPDATE lists SET {', '.join(updates)} WHERE id = ?",
-        params,
-    )
+    await update_list_record(db, user_id=user_id, list_id=list_id, updates=updates, params=params)
     await db.commit()
 
     cursor = await db.execute(
@@ -331,10 +344,7 @@ async def delete_list(
     if not _can_manage_list(dict(row), user):
         raise HTTPException(status_code=403, detail="Not authorised to delete this list")
 
-    await db.execute(
-        "UPDATE lists SET deleted = 1, updated_at = NOW() WHERE id = ?",
-        (list_id,),
-    )
+    await delete_list_record(db, user_id=user_id, list_id=list_id)
     await db.commit()
 
     await broadcaster.broadcast("lists", "list_updated", {"action": "deleted", "list_id": list_id}, user_id=user_id)
@@ -358,7 +368,7 @@ async def add_item(
     list_type = _normalize_list_type(list_type)
 
     user_id = user["user_id"]
-    await _require_list_item_mutation_access(db, list_id, list_type, user, "add", panel)
+    target = await _require_list_item_mutation_access(db, list_id, list_type, user, "add", panel)
 
     record = await create_item_record(
         db,
@@ -369,6 +379,7 @@ async def add_item(
         quantity=body.quantity or "",
         parent_id=body.parent_id,
         assigned_to=body.assigned_to,
+        user_id=user_id,
     )
     item_id = record["id"]
     await db.commit()
@@ -385,6 +396,7 @@ async def add_item(
     result = _row_to_dict(row)
 
     _audit_item("add", actor, list_id, item_id)
+    os_shadow.note_add(user_id, source="rest", list_type=list_type, list_name=(target or {}).get("name"), item=result.get("text"))
     await broadcaster.broadcast(
         "lists",
         "list_updated",
@@ -501,10 +513,7 @@ async def update_item(
 
     updates.append("updated_at = NOW()")
     params.extend([item_id, list_id])
-    await db.execute(
-        f"UPDATE list_items SET {', '.join(updates)} WHERE id = ? AND list_id = ?",
-        params,
-    )
+    await update_item_record(db, user_id=user_id, item_id=item_id, list_id=list_id, updates=updates, params=params)
     await db.commit()
 
     cursor = await db.execute(
@@ -554,11 +563,9 @@ async def delete_item(
     if not row:
         raise HTTPException(status_code=404, detail="Item not found")
 
-    await db.execute(
-        "UPDATE list_items SET deleted = 1, updated_at = NOW() WHERE id = ? AND list_id = ?",
-        (item_id, list_id),
-    )
+    await remove_item_record(db, user_id=user_id, item_id=item_id, list_id=list_id)
     await db.commit()
+    await note_item_left(db, user_id, source="rest", list_id=list_id, item_id=item_id)
 
     _audit_item("delete", actor, list_id, item_id)
     await broadcaster.broadcast(

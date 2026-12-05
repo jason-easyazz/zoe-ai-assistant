@@ -21,9 +21,12 @@ Pure of HTTP: the router (``routers/memories.py``) turns :class:`SpaceRefused` i
 """
 from __future__ import annotations
 
+import memory_actor
 import asyncio
+import datetime
 import logging
 import re
+import time
 from typing import Any, Optional
 
 import memory_provenance as mp
@@ -141,8 +144,99 @@ def provenance_label(it: Any) -> str:
     return f"{base} ({day})" if kind == "inferred" else f"{base} on {day}"
 
 
-def _item(it: Any) -> dict:
-    return {
+#: the STAGE of a row on the owner's own page, in four plain words, derived ONLY from the STORED authority class
+#: (``memory_authority.RANK``), never from the writer, the origin or a model's judgement:
+#:   added     - curated (6) or operator (6): someone else (a grown-up, an admin) put it there for the member
+#:   confirmed - user_confirmed (5): the member approved it (the review page; a day review stamps this class when approved)
+#:   told      - user_stated (4): the member's own words, or a deterministic extractor over them
+#:   noticed   - user_stated_derived (3) and every lower class: Zoe's reading of what they said, a guess until confirmed
+STAGE_LABELS = {"added": "Added for you", "confirmed": "Confirmed", "told": "You told me", "noticed": "I noticed"}
+
+#: the channel a writer stands for, in the member's words (``came_from.channel``); an unknown writer has no channel, never a guess
+CHANNEL_LABELS = {"voice": "By voice", "chat": "In chat", "pendant": "From your pendant"}
+_CHAT_WRITERS = frozenset({"chat", "chat_regex", "chat_regex_fallback", "conversation", "conversation_correction", "turn_digest"})
+
+
+def stored_class(meta: Optional[dict]) -> str:
+    """The authority class the row has STORED (``authority_class``, else - only when NO class is stored - the stored three-way
+    ``authority``), or "" when none is stored or it is not a known class. Never inferred from the writer, the origin, the text or
+    the ``authority_basis`` (``memory_authority.row_class``'s basis promotion and legacy fallback are deliberately NOT used here: a
+    page saying how sure Zoe is must not be more certain than the stored class). A stored class this code does not know is ""
+    (the weakest stage), never a fall-back to ``authority``. Pure."""
+    import memory_authority as auth
+
+    meta = meta or {}
+    c = str(meta.get("authority_class") or "").strip()
+    if c:
+        return c if c in auth.RANK else ""
+    a = str(meta.get("authority") or "").strip()
+    return {auth.USER_STATED: auth.USER_STATED, auth.USER_CONFIRMED: auth.USER_CONFIRMED}.get(a, "")
+
+
+def stage_of(it: Any) -> str:
+    """``added`` | ``confirmed`` | ``told`` | ``noticed`` for a gathered item (see :data:`STAGE_LABELS`), from the row's STORED
+    class only (:func:`stored_class`). No origin promotes it; an unknown or unreadable class is ``noticed``. Pure."""
+    import memory_authority as auth
+
+    cls = stored_class(getattr(it, "meta", None))
+    if cls in (auth.CURATED, auth.OPERATOR):
+        return "added"
+    if cls == auth.USER_CONFIRMED:
+        return "confirmed"
+    if cls == auth.USER_STATED:
+        return "told"
+    return "noticed"
+
+
+def channel_of(meta: Optional[dict]) -> str:
+    """``voice`` | ``chat`` | ``pendant`` | "" from the row's stored writer (``source`` / ``origin``). Pure."""
+    import memory_authority as auth
+
+    meta = meta or {}
+    writers = {str(meta.get("source") or "").strip(), str(meta.get("origin") or "").strip()} - {""}
+    if any(w.startswith("omi") for w in writers):
+        return "pendant"
+    if writers & auth.VOICE_LANE_WRITERS or any(w.startswith("voice") for w in writers):
+        return "voice"
+    if writers & _CHAT_WRITERS:
+        return "chat"
+    return ""
+
+
+def _excerpt_is_sensitive(meta: dict, quote: str) -> bool:
+    """True when the owner's source excerpt (what would be quoted) or the stored excerpt it was cut from falls in any sensitive
+    class, by the same check a row gets (``provenance_answers.sensitive_classes``). Unreadable = sensitive (nothing quoted)."""
+    try:
+        full = str((meta or {}).get("source_excerpt") or "")
+        return bool(pa.sensitive_classes(quote) or (full and pa.sensitive_classes(full)))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def came_from(it: Any) -> dict:
+    """Where a row came from, for its OWNER's page: ``{quote, channel, channel_label, day, kept}``. Pure.
+
+    ``quote`` is the owner's OWN words only (``provenance_answers.owner_quote``: the excerpt of a per-turn writer after the
+    own-words wall - never a pasted text, an unverified voice, a model's paraphrase or another speaker's words). A row that keeps
+    a source the wall will not quote (a pendant recording, a curator's note, a transcript pass) gives the day and channel only
+    (``kept`` True, ``quote`` ""); a row with no source record at all is ``kept`` False ("source not kept").
+    """
+    meta = getattr(it, "meta", None) or {}
+    try:
+        quote = pa.owner_quote(meta, getattr(it, "text", "") or "") if meta else ""
+    except Exception:  # noqa: BLE001 - a quote that cannot be checked is not shown
+        quote = ""
+    if quote and _excerpt_is_sensitive(meta, quote):
+        quote = ""   # a public row's quote may carry a sensitive clause of the same sentence: classes are counts, never words
+    channel = channel_of(meta)
+    kept = bool(quote or str(meta.get("source_excerpt") or "").strip() or str(meta.get("user_turn_id") or "").strip())
+    return {"quote": quote, "channel": channel, "channel_label": CHANNEL_LABELS.get(channel, ""),
+            "day": _when(getattr(it, "epoch", None)), "kept": kept}
+
+
+def _item(it: Any, mutes: Optional[list] = None) -> dict:
+    stage = stage_of(it)
+    out = {
         "id": it.id,
         "text": _clean(it.text),
         "when": _when(it.epoch),
@@ -151,7 +245,15 @@ def _item(it: Any) -> dict:
         "source": "inferred" if it.inferred else "told",
         "provenance": provenance_kind(it),
         "provenance_label": provenance_label(it),
+        "stage": stage,
+        "stage_label": STAGE_LABELS[stage],
+        "came_from": came_from(it),
     }
+    if mutes is not None:   # None = the mute list is unknown (restraint not enforcing, or the read failed): say nothing
+        import restraint
+
+        out["muted"] = bool(restraint.muted(it.text, str(it.id), mutes))
+    return out
 
 
 def group_key(it: Any) -> str:
@@ -161,12 +263,13 @@ def group_key(it: Any) -> str:
     return it.group
 
 
-def build_view(known: "pa.Known") -> dict:
+def build_view(known: "pa.Known", *, mutes: Optional[list] = None, let_go: Optional[list] = None) -> dict:
     """The wire shape of what Zoe knows, from an already-gathered, OWN-rows-only ``Known``. Pure.
 
     ``groups`` are non-empty only, in display order; each is ``{key, label, kind, entries|items, more}``. People are merged
     entries (one per person: name, relationship, facts) with no row id - a person is forgotten by voice, which asks for the PIN.
-    ``private`` maps a class to a COUNT. No private text ever appears.
+    ``private`` maps a class to a COUNT. No private text ever appears. ``mutes`` (the owner's ACTIVE, ENFORCED mutes) marks each item
+    ``muted``; ``let_go`` (already-walled rows, :func:`read_let_go`) is passed through; either None leaves its key out.
     """
     buckets: dict = {key: [] for key, _ in GROUP_LABELS}
     for it in known.items:
@@ -194,22 +297,178 @@ def build_view(known: "pa.Known") -> dict:
             continue
         if not rows:
             continue
-        groups.append({"key": key, "label": label, "kind": "items", "items": [_item(i) for i in rows[:GROUP_MAX_ITEMS]],
+        groups.append({"key": key, "label": label, "kind": "items", "items": [_item(i, mutes) for i in rows[:GROUP_MAX_ITEMS]],
                        "more": max(0, len(rows) - GROUP_MAX_ITEMS)})
     private = {PRIVATE_LABELS.get(c, c): len(v) for c, v in sorted((known.private or {}).items()) if v}
-    return {
+    view = {
         "groups": groups,
         "private": private,
         "unsure": int(known.unconfirmed or 0),
         # what the screen lists (people count once each) - NOT known.total, which also counts the private rows held back
         "total": sum(len(g.get("entries") or g.get("items") or []) + g["more"] for g in groups),
     }
+    if let_go is not None:
+        view["let_go"] = let_go
+    return view
+
+
+#: the "Let go" list: rows the store retired (``superseded`` / ``archived``), newest first, bounded. A forgotten (``rejected``)
+#: row is NEVER listed: forgotten means forever.
+LET_GO_STATUSES = ("superseded", "archived")
+LET_GO_MAX = 20
+#: why a row was let go, from a CLOSED list, only when the stored row says so (no reason = no reason shown)
+LET_GO_REASONS = {"replaced": "Replaced", "duplicate": "Duplicate", "expired": "Expired", "by_you": "Archived by you"}
+
+
+def _epoch_of(raw: Any) -> Optional[float]:
+    """An epoch from a stored number or ISO-8601 string, else None. Pure."""
+    if raw in (None, ""):
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        pass
+    try:
+        return datetime.datetime.fromisoformat(str(raw).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def let_go_reason(meta: dict, user_id: str, *, now: Optional[float] = None) -> str:
+    """The closed-list reason key for a retired row, or "" when the stored row does not say. Pure."""
+    meta = meta or {}
+    status = str(meta.get("status") or "").lower()
+    if status == "superseded":
+        return "replaced"
+    if status != "archived":
+        return ""
+    if str(meta.get("duplicate_of") or "").strip():
+        return "duplicate"
+    exp = _epoch_of(meta.get("expires_at"))
+    if exp is not None and exp <= (now if now is not None else time.time()):
+        return "expired"
+    if str(meta.get("reviewed_by") or "") == user_id:
+        return "by_you"
+    return ""
+
+
+async def read_let_go(user_id: str, *, svc: Any = None) -> list:
+    """The owner's retired rows for the "Let go" list, through the SAME walls as :func:`provenance_answers.gather`: own rows only,
+    forgotten entities dropped, no pasted / instruction-shaped / unverified / recorded-change rows, and a private class is left
+    out entirely (it is never text on this page). Read-only. Raises on a store failure (the caller leaves the list out).
+
+    Store cost: exactly THREE list reads whatever the row count - one per status in ``LET_GO_STATUSES`` (superseded, archived)
+    and one of the approved rows for the live successors. Never one read per row."""
+    import memory_authority as auth
+    import own_words
+
+    svc = svc or pa._svc_default()
+    rows: list = []
+    for status in LET_GO_STATUSES:
+        # RETIRED rows only: a row retired because it expired is one of the things this list is for, and every other read
+        # leaves expired rows out (``include_expired``). The live successors below are read the ordinary way.
+        rows.extend(await asyncio.wait_for(svc.list_by_status(user_id=user_id, status=status, limit=pa.SCAN_LIMIT, strict=True,
+                                                              include_expired=True), pa.READ_BUDGET_S))
+    rows = await pa._drop_forgotten(user_id, rows, pa._row_words)
+    known = {r.id: r for r in rows}
+    # the third and last list read: the live successors in one batch (never one store read per row): a successor that is in neither this set nor the
+    # retired rows above is not shown to be alive, so the old value is not shown either (fail closed).
+    # THE SAME FORGOTTEN-ROW WALL AS THE RETIRED ROWS: an approved successor the forget cascade missed (the ledger or a tombstone
+    # hides it from every read) is not "alive" - without this it would vouch for its older versions and bring them back.
+    live_rows = await asyncio.wait_for(svc.list_by_status(user_id=user_id, status="approved", limit=pa.SCAN_LIMIT, strict=True),
+                                       pa.READ_BUDGET_S)
+    for live in await pa._drop_forgotten(user_id, live_rows, pa._row_words):
+        known.setdefault(live.id, live)
+    out = []
+    for ref in rows:
+        if not await _head_is_live(user_id, ref, known, svc):
+            continue   # a later version was forgotten (or is gone): its earlier versions are forgotten with it, never "let go"
+        meta = ref.metadata or {}
+        text = (ref.text or "").strip()
+        if not text or not pa._owns(meta, user_id) or str(meta.get("status") or "").lower() not in LET_GO_STATUSES:
+            continue
+        if str(meta.get("memory_type") or "") == "state_change":
+            continue
+        if own_words.is_pasted_row(meta) or own_words.instruction_shaped(text) or auth.is_unverified(meta):
+            continue
+        if pa.sensitive_classes(text, meta):
+            continue
+        try:   # a guess no word of the owner's supports is never said back (gather's "unconfirmed" rule); unreadable = left out
+            if (str(meta.get("authority_basis") or "") in auth.NO_STANDING_BASES
+                    and auth.row_rank(meta, text) < auth.DERIVED_RANK):
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        reason = let_go_reason(meta, user_id)
+        epoch = pa._row_epoch(meta)
+        out.append({"id": ref.id, "text": _clean(text), "when": _when(epoch), "epoch": epoch,
+                    "reason": reason, "reason_label": LET_GO_REASONS.get(reason, "")})
+    out.sort(key=lambda r: r["epoch"] or 0.0, reverse=True)
+    return out[:LET_GO_MAX]
+
+
+def _forget_marked(meta: dict) -> bool:
+    """True when the row was retired BY A FORGET (``review_note`` of ``forget_topic``, ``forget_memory_space``,
+    ``guardian_forget`` or any later forget path). A topic forget archives its rows and, with physical erase off or failed,
+    leaves them archived with no entity-ledger entry: such a row is forgotten, never "let go". Pure."""
+    return "forget" in str((meta or {}).get("review_note") or "").lower()
+
+
+async def _head_is_live(user_id: str, ref: Any, known: dict, svc: Any) -> bool:
+    """True when EVERY row reachable from ``ref`` - along ``superseded_by_id`` AND ``duplicate_of``, both followed wherever a
+    row carries both - exists, is the owner's and is neither ``rejected`` nor retired by a forget. One missing, foreign, rejected
+    or forget-marked row anywhere, a loop, or more than :data:`CHAIN_MAX` rows is False (fail closed: an old value is never shown
+    when anything it leads to cannot be shown to be alive). Two pointers meeting at the same row is not a loop. Pure: it reads
+    only ``known`` (the retired rows plus the owner's approved rows, loaded once by :func:`read_let_go`)."""
+    cleared: set = set()           # rows whose whole onward graph is already known to be alive
+
+    def alive(cur: Any, path: frozenset) -> bool:
+        rid = str(getattr(cur, "id", "") or "")
+        if rid in cleared:
+            return True
+        if rid in path or len(cleared) + len(path) >= CHAIN_MAX:
+            return False           # a loop has no live head; a graph this large is not walked
+        meta = cur.metadata or {}
+        if not pa._owns(meta, user_id) or str(meta.get("status") or "").lower() == "rejected" or _forget_marked(meta):
+            return False
+        for key in ("superseded_by_id", "duplicate_of"):
+            nxt = str(meta.get(key) or "").strip()
+            if not nxt:
+                continue
+            step = known.get(nxt)  # no per-row store read: whatever was not loaded is not alive
+            if step is None or not alive(step, path | {rid}):
+                return False
+        cleared.add(rid)
+        return True
+
+    return alive(ref, frozenset())
+
+
+async def _enforced_mutes(user_id: str) -> Optional[list]:
+    """The owner's ACTIVE mutes when ``ZOE_RESTRAINT`` enforces them, else None. In ``shadow`` a mute is recorded but does not
+    bite, so the page must not say "muted"; a failed read is None too (unknown is never "not muted")."""
+    try:
+        import restraint
+
+        if restraint.mode() != "enforce":
+            return None
+        return list(await restraint.list_mutes_strict(user_id))
+    except Exception as exc:  # noqa: BLE001
+        logger.info("memory_space: mute read skipped (%s)", type(exc).__name__)
+        return None
 
 
 async def read_view(user_id: str, *, svc: Any = None) -> dict:
-    """What Zoe knows about ``user_id`` (own rows only). Raises on a store failure - the caller says so, it never shows 'nothing'."""
+    """What Zoe knows about ``user_id`` (own rows only). Raises on a store failure - the caller says so, it never shows 'nothing'.
+    The "Let go" list and the mute marks are extras: their failure leaves their key out, never the view."""
     known = await pa.gather(user_id, svc=svc)
-    return build_view(known)
+    mutes = await _enforced_mutes(user_id)
+    try:
+        let_go = await read_let_go(user_id, svc=svc)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("memory_space: let-go read skipped (%s)", type(exc).__name__)
+        let_go = None
+    return build_view(known, mutes=mutes, let_go=let_go)
 
 
 #: a curated row (``origin="curator"``, memories-space 2.3 / owner D7 + D9): only an ADULT member's own word changes it
@@ -241,6 +500,10 @@ async def curated_locked(user_id: str, meta: Optional[dict]) -> bool:
     return not adult
 
 
+#: how far ``_head_is_live`` follows a let-go row's successors before it hides the row (a display check: fail closed = not shown)
+CHAIN_MAX = 64
+
+
 async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     """Forget ONE of the caller's rows: ``'forgotten'`` | ``'gone'`` (absent, someone else's, or already forgotten - one answer)
     | ``'protected'`` (a curated row a child may not remove, :func:`curated_locked`).
@@ -250,6 +513,7 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     be hidden): calling again redoes EVERY remaining step - a row that is already rejected is finished the same way, twins and
     erase included - so the caller must not report a forget that did not hold.
     """
+    acting = memory_actor.member(user_id)
     svc = svc or pa._svc_default()
     rid = str(row_id or "").strip()
     if not rid:
@@ -262,14 +526,18 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
         return "gone"          # pending / disputed / archived rows are not on the screen: nothing here to forget
     if await curated_locked(user_id, ref.metadata):
         return "protected"
+    import os_shadow
+    await os_shadow.forget_for_erase(user_id)
     exp = _explained_for(rid, ref)
     twins = await pa.twins_of(user_id, ref, svc=svc, strict=True)    # a failed lookup stops us BEFORE the forget: retryable
+    plan = await pa._plan_forget(user_id, [ref.id, *(tw.id for tw in twins)], exp, ref.text or "")   # PARK FIRST (os_shadow.plan_erase)
     if status == "approved":
-        if await svc.review(ref.id, decision="reject", actor=user_id, note="forget_memory_space") is None:
+        if await svc.review(ref.id, decision="reject", actor=user_id, note="forget_memory_space", acting=acting) is None:
+            await plan.drop()
             raise RuntimeError("memory store refused the forget")
     gone = [ref.id]
     for tw in twins:
-        if await svc.review(tw.id, decision="reject", actor=user_id, note="forget_memory_space") is None:
+        if await svc.review(tw.id, decision="reject", actor=user_id, note="forget_memory_space", acting=acting) is None:
             raise RuntimeError("memory store refused a twin's forget")
         gone.append(tw.id)
     physical = False
@@ -278,9 +546,11 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
 
         if physical_erase_enabled():
             # a failed physical erase is NOT "forgotten": the text is still on disk. The rows stay rejected; a retry finishes it.
-            await svc.erase_rows(user_id, gone, actor=user_id, reason="forgotten by request (memories screen)")
+            erased = await svc.erase_rows(user_id, gone, actor=user_id, reason="forgotten by request (memories screen)", acting=acting)
+            plan.note_erase(result=erased)
             physical = True
     erased = await pa._erase_words(user_id, exp, ref.text or "")
+    await plan.ok()
     logger.info("MEMORY_SPACE_FORGET user=%s rows=%d", user_id, len(gone))
     if status == "rejected" and len(gone) == 1 and not erased and not physical:
         return "gone"          # already forgotten earlier and nothing was left to remove
@@ -303,13 +573,16 @@ def guardian_forget_open(meta: dict) -> bool:
     return status == "approved" or (status == "rejected" and (meta or {}).get("review_note") == "guardian_forget")
 
 
-async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = None) -> str:
+async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = None,
+                          acting: "Optional[memory_actor.Acting]" = None) -> str:
     """An ADMIN forgets ONE approved row of ANOTHER member on their behalf - the grown-up's one step for a child, whose own
     screen and voice forget are refused ("ask a grown-up"). The same steps as :func:`forget_row` (the row AND the twins one
     utterance left, physical erase when on, the member's verbatim words), but every reject is the admin's
     (``origin="admin"``, operator class), never the member's own. ``'forgotten'`` | ``'gone'`` (absent, not ``owner``'s, or
     not approved). RAISES when a step could not finish; calling again finishes it. Minor-affect safety cell (c),
     docs/governance/emotional-safety-note.md section 4.1: a feeling must not survive the guardian's forget in a twin."""
+    if acting is None:      # the admin route hands in the snapshot it took before its own lookups; only a direct call builds one here
+        acting = memory_actor.member(actor)
     svc = svc or pa._svc_default()
     rid = str(row_id or "").strip()
     ref = await asyncio.wait_for(svc.get(rid), pa.READ_BUDGET_S) if rid else None
@@ -317,27 +590,32 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
         return "gone"
     if not guardian_forget_open(ref.metadata or {}):
         return "gone"
+    import os_shadow
+    await os_shadow.forget_for_erase(owner)
     twins = await pa.twins_of(owner, ref, svc=svc, strict=True)     # a failed lookup stops us BEFORE the forget
+    plan = await pa._plan_forget(owner, [ref.id, *(tw.id for tw in twins)], _explained_for(rid, ref), ref.text or "")   # PARK FIRST
     gone = []
     for row in (ref, *twins):
         if str((row.metadata or {}).get("status") or "").lower() == "rejected":
             gone.append(row.id)                  # this row's reject already landed (an earlier, unfinished attempt): go on to the rest
             continue
-        if await svc.review(row.id, decision="reject", actor=actor, origin="admin", note="guardian_forget") is None:
+        if await svc.review(row.id, decision="reject", actor=actor, origin="admin", note="guardian_forget", acting=acting) is None:
             raise RuntimeError("memory store refused the guardian's forget")
         gone.append(row.id)
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
 
         if physical_erase_enabled():
-            await svc.erase_rows(owner, gone, actor=actor, reason="forgotten by a guardian")
+            erased = await svc.erase_rows(owner, gone, actor=actor, reason="forgotten by a guardian", acting=acting)
+            plan.note_erase(result=erased)
     await pa._erase_words(owner, _explained_for(rid, ref), ref.text or "")
+    await plan.ok()
     logger.info("MEMORY_SPACE_GUARDIAN_FORGET rows=%d", len(gone))
     return "forgotten"
 
 
 async def correct_row(user_id: str, row_id: str, new_text: str, *, utterance: str = "", session_id: Optional[str] = None,
-                      svc: Any = None) -> str:
+                      svc: Any = None, acting: "Optional[memory_actor.Acting]" = None) -> str:
     """Correct ONE of the caller's rows to ``new_text`` through the EXISTING correction path
     (``correction_apply.apply_row_correction``: ``MemoryService.review(edit)`` supersedes - the old row is kept as history with
     ``superseded_by_id``, the new one carries the correcting words as its evidence under the user-class writer). The twin rows the
@@ -347,7 +625,13 @@ async def correct_row(user_id: str, row_id: str, new_text: str, *, utterance: st
     row, :func:`curated_locked`) | ``'off'`` (``ZOE_CORRECTION_APPLY`` is off) | ``'refused'`` (no change, an opt-out, or the
     store refused the edit - e.g. it names a forgotten entity). Raises when the store cannot be read, or when a twin could not be
     retired (the same call again finishes it: a superseded row whose successor already holds ``new_text`` retires the rest).
+
+    ``acting``: the member's snapshot when an entry point of the SAME request already built one (the screen's route, a spoken fix
+    finishing its twins): it is carried unchanged to every ask. Only a caller with none (a direct call) gets one built here, as
+    the first statement.
     """
+    if acting is None:
+        acting = memory_actor.member(user_id)
     import correction_apply
 
     svc = svc or pa._svc_default()
@@ -366,7 +650,7 @@ async def correct_row(user_id: str, row_id: str, new_text: str, *, utterance: st
         if (succ is not None and pa._owns(succ.metadata or {}, user_id)
                 and " ".join((succ.text or "").split()) == new and correction_apply.enabled()):
             twins = [tw for tw in await pa.twins_of(user_id, ref, svc=svc, strict=True) if tw.id != succ_id]
-            await retire_twins(user_id, twins, svc)
+            await retire_twins(user_id, twins, svc, acting=acting)
             logger.info("MEMORY_SPACE_CORRECT user=%s twins=%d (retry finished)", user_id, len(twins))
             return "corrected"
         return "gone"
@@ -380,22 +664,22 @@ async def correct_row(user_id: str, row_id: str, new_text: str, *, utterance: st
         return "refused"
     twins = await pa.twins_of(user_id, ref, svc=svc, strict=True)     # a failed lookup stops us BEFORE the edit: retryable, no blind write
     res = await correction_apply.apply_row_correction(user_id, rid, new, utterance=utterance or new, session_id=session_id,
-                                                      svc=svc)
+                                                      svc=svc, acting=acting)
     if res is None:
         return "refused"
-    await retire_twins(user_id, twins, svc)
+    await retire_twins(user_id, twins, svc, acting=acting)
     logger.info("MEMORY_SPACE_CORRECT user=%s twins=%d", user_id, len(twins))
     return "corrected"
 
 
-async def retire_twins(user_id: str, twins: list, svc: Any) -> None:
+async def retire_twins(user_id: str, twins: list, svc: Any, *, acting: "memory_actor.Acting") -> None:
     """Reject every twin that still holds the old value. RAISES when one could not be retired (the store refused or failed): a
     correction is not acknowledged while a sibling still recalls the old value; calling :func:`correct_row` again with the same
     words finishes the remaining twins (its superseded-retry path)."""
     failed = 0
     for tw in twins:
         try:
-            if await svc.review(tw.id, decision="reject", actor=user_id, note="superseded by a correction") is None:
+            if await svc.review(tw.id, decision="reject", actor=user_id, note="superseded by a correction", acting=acting) is None:
                 failed += 1
         except Exception as exc:  # noqa: BLE001 - counted; the caller hears "not finished"
             logger.warning("memory_space: twin retire failed (%s)", type(exc).__name__)
