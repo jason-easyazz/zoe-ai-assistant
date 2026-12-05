@@ -552,3 +552,24 @@ def test_a_word_outside_the_units_name_is_another_device(monkeypatch, said):
     b = _Bridge(monkeypatch, [_unit("climate.air_conditioner", "Air Conditioner")])
     out = _ask(classify_skybridge_intent(said, None))
     assert b.sent == [], out.get("spoken_summary")
+
+
+def test_the_redirect_costs_exactly_one_climate_read(monkeypatch):
+    """Owner 2026-12-05: the feature-switch redirect may make ONE climate read (the after-send refresh stays main's listing)."""
+    reads = []
+    house = _fglair_house()
+    b = _Bridge(monkeypatch, [d for d in house if d["domain"] != "climate"])
+
+    async def counted():
+        reads.append(1)
+        return [house[0]]
+
+    async def listing(climate=False):
+        if climate:
+            reads.append("listing")
+        return [dict(d) for d in house if d["domain"] != "climate"]
+
+    monkeypatch.setattr(smart_home_service, "_climate_devices", counted)
+    monkeypatch.setattr(smart_home_service, "list_devices", listing)
+    _ask(classify_skybridge_intent("turn on the air con", None))
+    assert b.sent and b.sent[-1][1]["entity_id"] == "climate.ac_uty_demo" and reads == [1], reads

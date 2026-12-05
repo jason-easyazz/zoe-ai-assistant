@@ -1343,7 +1343,9 @@ async def resolve_smart_home(
             units = await _climate_devices()
             owner = _feature_owner(units or [], targets, query)
             if owner is not None and await _owner_in_named_room(owner, query):
-                devices, wants_climate = devices + list(units), True
+                # the unit joins THIS turn's devices; the after-send refresh stays main's listing (no second climate read: the
+                # owner allowed ONE extra read for this path, 2026-12-05)
+                devices = devices + list(units)
                 targets, ambiguous = [owner], False
         # Main's own resolution found NOTHING and the words carry a climate noun: only now are the climate units read (one
         # bridge read). Anything main resolves (a switch called "Heating", a "Heating Pad" plug) is main's, requests and reply.
