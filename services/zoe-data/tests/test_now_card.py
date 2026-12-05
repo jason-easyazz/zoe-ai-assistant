@@ -999,3 +999,31 @@ def test_a_promise_muted_by_its_commitments_source_is_not_served_again(lab, monk
     monkeypatch.setattr(restraint, "list_mutes", mutes)
     nc.invalidate(UID)
     assert "You said you would" not in serve()
+
+
+def test_forgetting_a_name_past_the_promise_cut_still_erases_the_card(lab, monkeypatch):
+    """Review on #2796: a promise line keeps only the first PROMISE_CHARS of its subject, so a forgotten name past the cut was not
+    in the stored card and erase_entity left it readable. The full subject is checked; a name it carries drops the card."""
+    import commitments
+
+    long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar invoice"
+    _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
+
+    async def still_open(_uid, ids):
+        return {i: long_about for i in ids}
+
+    monkeypatch.setattr(commitments, "still_open", still_open)
+    st, _svc = _built(lab, monkeypatch)
+    assert asyncio.run(nc.erase_entity(UID, "Nobody")) == 0 and UID in st.rows        # control: a name nothing carries
+    assert asyncio.run(nc.erase_entity(UID, "Zanzibar")) == 1 and UID not in st.rows
+
+
+def test_a_synthetic_id_never_gets_a_mood_line(lab, monkeypatch):
+    """Review on #2796: the harness can admit a synthetic id to the card; the mood line is for members only."""
+    import user_filters
+
+    _mood_card(lab, monkeypatch, quotes=("a rainy day", "a hard day", "a sad day", "Juniper day"))
+    assert "3 of the last 4 days" in serve()
+    monkeypatch.setattr(user_filters, "is_synthetic_user", lambda _u: True)
+    nc.invalidate(UID)
+    assert "of the last" not in serve()

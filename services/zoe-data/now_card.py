@@ -288,8 +288,10 @@ async def _mood(uid: str, today: _dt.date, svc: Any = None, use_cache: bool = Fa
     import night_mind
 
     import restraint
+    from user_filters import is_synthetic_user
 
-    if not night_mind.enabled() or not await night_mind._affect_allowed(svc, uid):
+    # never for a synthetic id, even where the harness admits one to the card (review on #2796: the mood contract is members only)
+    if is_synthetic_user(uid) or not night_mind.enabled() or not await night_mind._affect_allowed(svc, uid):
         return ""
     try:
         mutes = await restraint.list_mutes(uid)
@@ -684,6 +686,28 @@ async def forget_user(uid: str) -> int:
     return await erase_entity(uid, "") if (uid or "").strip() else 0
 
 
+async def _promises_may_name(uid: str, card_json: str, pattern: Any) -> bool:
+    """A promise line shows only the first PROMISE_CHARS of its subject, so a forgotten name past the cut is not in the stored
+    card (review on #2796). True when any promise on the card names it in its FULL subject, or cannot be checked any more
+    (closed, already erased, or the read failed): the card is then dropped - the next night rebuilds it."""
+    try:
+        lines = json.loads(card_json or "[]")
+        if isinstance(lines, dict):
+            lines = lines.get("lines") or []
+        ids = [str(r).split(":", 1)[1] for k, _t, r in lines if k == "promise" and str(r).startswith("commitments:")]
+    except Exception:  # noqa: BLE001 - an unreadable card: drop it
+        return True
+    if not ids:
+        return False
+    try:
+        import commitments
+
+        full = await commitments.still_open(uid, ids)
+    except Exception:  # noqa: BLE001 - cannot check: fail closed
+        return True
+    return any(i not in full or pattern.search(str(full[i] or "")) for i in ids)
+
+
 async def erase_entity(uid: str, name: str) -> int:
     """Delete the card when it names ``name`` (whole word; "" = always, the member erase); the next night rebuilds it. Raises on a
     store failure: a forget that could not erase must not be confirmed."""
@@ -693,7 +717,10 @@ async def erase_entity(uid: str, name: str) -> int:
 
     try:
         row = await _store.read(uid)
-        if row is None or (name and not name_pattern(name).search(str(row[1] or "") + "\n" + str(row[0] or ""))):
+        if row is None:
+            return 0
+        if name and not name_pattern(name).search(str(row[1] or "") + "\n" + str(row[0] or "")) \
+                and not await _promises_may_name(uid, str(row[0] or ""), name_pattern(name)):
             return 0
         n = int(await _store.remove(uid) or 0)
     except Exception as exc:  # noqa: BLE001
