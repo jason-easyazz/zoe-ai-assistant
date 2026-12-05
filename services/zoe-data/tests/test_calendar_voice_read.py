@@ -176,6 +176,61 @@ def test_the_lexicons_calendar_examples_resolve_and_non_examples_do_not():
     assert lexicons.load("fr").get("calendar_followup") is None and not conversation_cues.calendar_followup("")
 
 
+# -- 2b. a correction naming another day ("No, Friday" spoken over / after the answer) --------------------------------
+# The panel lab of 2026-12-05: "what's on Thursday?" answered from this read, "No, Friday" said over it, the seed turn reached
+# the brain with no history of the fast-tier answer and it said "nothing on Friday" with no tool call. Frozen today = Thursday
+# 2026-06-11, so "Friday" is 2026-06-12 and "Saturday" 2026-06-13.
+
+REASKS = ["No, Friday.", "No friday", "what about Friday?", "Friday then", "I meant Friday", "sorry, on Friday"]
+
+
+@pytest.mark.parametrize("utterance", REASKS)
+async def test_a_correction_naming_another_day_reads_that_day(utterance):
+    rows = [_event("Book club", "19:00", day="2026-06-12"), _event("Swim", "08:00", day="2026-06-13")]
+    first = await _read("what's on my calendar on Saturday", events=rows)
+    assert "Swim" in first["spoken_summary"] and "Book club" not in first["spoken_summary"]
+    second = await _read(utterance, events=rows, context=first["skybridge_context"])
+    assert second["handled"] is True and (second["intent"]["domain"], second["intent"]["action"]) == ("calendar", "show")
+    assert "Book club" in second["spoken_summary"] and "Swim" not in second["spoken_summary"], second["spoken_summary"]
+
+
+async def test_a_correction_with_no_calendar_answer_before_it_is_not_claimed():
+    for utterance in REASKS:
+        assert sky.classify_skybridge_intent(utterance, None) is None, utterance
+        assert sky.classify_skybridge_intent(utterance, {"intent": {"domain": "lists", "action": "show"}, "cards": []}) is None
+
+
+async def test_the_correction_window_is_the_followup_window(monkeypatch):
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = first["skybridge_context"]
+    assert sky.classify_skybridge_intent("No, Friday.", ctx) is not None                     # control: inside
+    monkeypatch.setenv("ZOE_CALENDAR_FOLLOWUP_TTL_S", "90")
+    ctx[sky._CALENDAR_READ_KEY]["ts"] = time.time() - 91
+    assert sky.classify_skybridge_intent("No, Friday.", ctx) is None                         # outside
+
+
+@pytest.mark.parametrize("utterance", ["I work on Friday", "add Friday to my calendar", "remind me on Friday",
+                                       "Friday is my favourite day", "no thanks", "no, Friday and Saturday"])
+async def test_other_sentences_with_a_day_are_not_a_correction(utterance):
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    got = sky.classify_skybridge_intent(utterance, first["skybridge_context"])
+    assert got is None or got.action != "show" or got.start_date.isoformat() != "2026-06-12", utterance
+
+
+async def test_a_guest_correction_is_the_challenge_never_the_events():
+    rows = [_event("Therapist", "09:00", day="2026-06-12")]
+    first = await _read("what's on my calendar on Saturday", events=rows)
+    second = await _read("No, Friday.", user="guest", events=rows, context=first["skybridge_context"])
+    assert second.get("auth_required") is True and "Therapist" not in str(second)
+
+
+def test_the_lexicons_reask_examples_resolve_and_non_examples_do_not():
+    sec = lexicons.load("en")["calendar_reask"]
+    assert all(conversation_cues.calendar_reask_day(x) for x in sec["examples"])
+    assert not any(conversation_cues.calendar_reask_day(x) for x in sec["not_reasks"])
+    assert conversation_cues.calendar_reask_day("") is None
+
+
 # -- 3. the router veto does not eat a create it fully understood -----------------------------------------------------
 
 CREATE = "schedule a meeting for 10 o'clock tonight"

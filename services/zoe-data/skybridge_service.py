@@ -2513,7 +2513,7 @@ def classify_skybridge_intent(
     # smart_home runs AFTER list/calendar parsing (so "add lights to the shopping
     # list" stays a list write) but BEFORE the generic clock/weather/people
     # fallbacks. Household-shared like clock/music — no identity gate.
-    calendar_followup = _calendar_followup_intent(raw_message, context)
+    calendar_followup = _calendar_followup_intent(raw_message, context) or _calendar_reask_intent(raw_message, context)
     if calendar_followup is not None:
         return calendar_followup
     smart_home_intent = _smart_home_followup_intent(raw_message, context) or _classify_home(raw_message, text)
@@ -3330,6 +3330,28 @@ def _calendar_followup_intent(raw_message: str, context: dict[str, Any] | None) 
     except ValueError:
         return None
     return SkybridgeIntent("calendar", "show", str(mem.get("label") or "today"), start, end)
+
+
+def _calendar_reask_intent(raw_message: str, context: dict[str, Any] | None) -> "SkybridgeIntent | None":
+    """"No, Friday." / "what about Friday?" right after a calendar READ -> the same member-scoped read for the day named.
+
+    The lab case (2026-12-05): Zoe answers "what's on Thursday?" from this read, the person says "No, Friday" over the answer and
+    the panel sends those words as the next turn. Alone they name nothing to look up, the brain's history does not hold a fast-tier
+    answer, and it answered "nothing on Friday" with no tool call while the day had two events. A READ only, inside the same
+    freshness window as the follow-up above; with no fresh calendar answer before it, the words are not claimed here."""
+    mem = context.get(_CALENDAR_READ_KEY) if isinstance(context, dict) else None
+    if not isinstance(mem, dict):
+        return None
+    from conversation_cues import calendar_followup_ttl_s, calendar_reask_day
+
+    if time.time() - float(mem.get("ts") or 0.0) > calendar_followup_ttl_s():
+        return None
+    day = calendar_reask_day(raw_message)
+    parsed = _calendar_date_from_text(f" {day} ", _today()) if day else None
+    if parsed is None:
+        return None
+    label, start, end = parsed
+    return SkybridgeIntent("calendar", "show", label, start, end)
 
 
 # Smart-home device anchors: a word clearly about a controllable household
