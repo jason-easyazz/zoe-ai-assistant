@@ -28,10 +28,16 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-real() { readlink -f "$1" 2>/dev/null || echo "$1"; }
-if [ "$(real "$DEST")" = "$(real "$LIVE")" ]; then
-  echo "refusing: dest is the live tree $LIVE" >&2; exit 2
-fi
+# realpath -m resolves symlinks and ".." even for a path that does not exist yet. Refuse a destination that IS the live tree,
+# lies INSIDE it (the script would create files, apply the patch and build there) or CONTAINS it (rsync would write over it).
+real() { realpath -m -- "$1" 2>/dev/null || echo "$1"; }
+LIVE_REAL="$(real "$LIVE")"; DEST_REAL="$(real "$DEST")"
+case "$DEST_REAL/" in
+  "$LIVE_REAL"/*) echo "refusing: dest $DEST is, or is inside, the live tree $LIVE" >&2; exit 2 ;;
+esac
+case "$LIVE_REAL/" in
+  "$DEST_REAL"/*) echo "refusing: dest $DEST contains the live tree $LIVE" >&2; exit 2 ;;
+esac
 
 clear_to_build() {
   [ -s "$HOME/.zoe/agent-tools/voice-pending.txt" ] && { echo "voice landing pending"; return 1; }

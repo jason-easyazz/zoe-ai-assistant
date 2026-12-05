@@ -26,12 +26,53 @@ def test_patch_is_small_and_gated_on_swa_full():
     assert len(changed) < 30
 
 
+def _run_recipe(home: Path, dest) -> "subprocess.CompletedProcess":
+    """The recipe under a fake HOME. A recipe that fails to refuse would only ever touch ``home`` (a temp dir), never the real tree;
+    a timeout (it passed the guard and sits in its wait/build steps) is reported as a failed refusal."""
+    try:
+        return subprocess.run(["bash", str(PK / "apply_and_build.sh"), "--dest", str(dest)],
+                              env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess([], 99, "", "did not refuse (still running past the guard)")
+
+
+def _live(home: Path) -> Path:
+    live = home / "llama.cpp-b13004"
+    live.mkdir()
+    return live
+
+
 def test_build_recipe_refuses_the_live_tree(tmp_path):
-    home = tmp_path
-    (home / "llama.cpp-b13004").mkdir()
-    r = subprocess.run(["bash", str(PK / "apply_and_build.sh"), "--dest", str(home / "llama.cpp-b13004")],
-                       env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=30)
+    live = _live(tmp_path)
+    r = _run_recipe(tmp_path, live)
     assert r.returncode == 2 and "refusing" in r.stderr
+
+
+def test_build_recipe_refuses_a_destination_inside_the_live_tree(tmp_path):
+    live = _live(tmp_path)
+    for dest in (live / "sub", live / "a" / "b", str(live) + "/./x/../y", str(live) + "/"):
+        r = _run_recipe(tmp_path, dest)
+        assert r.returncode == 2 and "refusing" in r.stderr, dest
+    assert list(live.iterdir()) == []   # nothing was created in the (fake) live tree
+
+
+def test_build_recipe_refuses_a_symlink_into_the_live_tree_and_a_parent_of_it(tmp_path):
+    live = _live(tmp_path)
+    link = tmp_path / "innocent"
+    link.symlink_to(live)
+    r = _run_recipe(tmp_path, link / "build")
+    assert r.returncode == 2 and "refusing" in r.stderr
+    r = _run_recipe(tmp_path, tmp_path)   # contains the live tree
+    assert r.returncode == 2 and "contains the live tree" in r.stderr
+    assert list(live.iterdir()) == []
+
+
+def test_control_a_sibling_destination_passes_the_guard(tmp_path):
+    """A name that merely shares the live tree's prefix is not inside it: the recipe gets past the guard (and, with no source to copy
+    here, fails or waits later, never with the guard's message)."""
+    _live(tmp_path)
+    r = _run_recipe(tmp_path, tmp_path / "llama.cpp-b13004-swafix")
+    assert "refusing" not in r.stderr
 
 
 def test_lab_script_refuses_the_live_port_and_filler_is_stable():
