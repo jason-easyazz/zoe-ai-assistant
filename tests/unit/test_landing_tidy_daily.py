@@ -152,3 +152,16 @@ def test_without_apply_it_is_a_dry_run_that_deletes_nothing(rig):
     run(rig, {"branches": ["main", "stray", "has-pr"], "open_heads": ["has-pr"]}, args=())
     assert "stray" in remote_heads(rig)
     assert "would back up and delete 1 branch(es): stray" in (rig["home"] / "tidy.log").read_text()
+
+
+
+def test_a_dry_run_preview_never_suppresses_the_same_days_apply_run(rig):
+    """Bot review on #2801: a preview stamped the day, so the --apply run (and autoland's) did nothing until tomorrow."""
+    stray = commit(rig["work"], "stray", "s1")
+    commit(rig["work"], "has-pr", "p1")
+    seed_seen(rig, "stray", stray)
+    state = {"branches": ["main", "stray", "has-pr"], "open_heads": ["has-pr"]}
+    run(rig, state, args=())
+    assert "stray" in remote_heads(rig) and not list(rig["home"].glob(".tidy-daily-*"))
+    run(rig, state)                                     # --apply, same day
+    assert "stray" not in remote_heads(rig)

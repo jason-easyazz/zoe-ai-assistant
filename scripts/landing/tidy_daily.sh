@@ -18,7 +18,7 @@ log() { echo "[$(date '+%F %T')] tidy $*" >> "$LOG"; }
 APPLY=0; [ "${1:-}" = "--apply" ] && APPLY=1
 exec 8>"$LANDING_HOME/.tidy.lock"; flock -n 8 || exit 0      # one run at a time
 STAMP=$LANDING_HOME/.tidy-daily-$(date +%F)
-[ -e "$STAMP" ] && exit 0                                       # written only after a run that completed
+[ "$APPLY" -eq 1 ] && [ -e "$STAMP" ] && exit 0                 # the day's stamp: written only after a completed --apply run
 R=$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null) || exit 0
 W=$(mktemp -d); trap 'rm -rf -- "${W:?}"' EXIT
 CUT=$(date -d '14 days ago' +%F); CUT_EPOCH=$(date -d '14 days ago' +%s); NOW=$(date +%s)
@@ -92,5 +92,6 @@ gh pr list --state open --draft --limit 400 --json number,title,updatedAt \
   --jq ".[]|select(.updatedAt < \"${CUT}\")|\"#\(.number) \(.updatedAt[0:10]) \(.title[0:80])\"" > "$W/stale" 2>/dev/null
 { echo "Drafts untouched since before $CUT ($(wc -l < "$W/stale")), $(date +%F): land, close or keep?"; cat "$W/stale"; } > "$LANDING_HOME/tidy-report.txt"
 log "$(wc -l < "$W/stale") stale draft(s) listed in tidy-report.txt"
-touch "$STAMP"; find "$LANDING_HOME" -maxdepth 1 -name '.tidy-daily-*' ! -name ".tidy-daily-$(date +%F)" -delete 2>/dev/null
+# a dry run never stamps the day, so a preview never suppresses the real (--apply) run (review on #2801)
+[ "$APPLY" -eq 1 ] && { touch "$STAMP"; find "$LANDING_HOME" -maxdepth 1 -name '.tidy-daily-*' ! -name ".tidy-daily-$(date +%F)" -delete 2>/dev/null; }
 exit 0
