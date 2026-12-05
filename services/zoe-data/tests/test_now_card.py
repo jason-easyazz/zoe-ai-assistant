@@ -828,8 +828,13 @@ def test_an_unreadable_promise_status_drops_the_promise_line(lab, monkeypatch):
     async def broken(_uid, _ids):
         raise RuntimeError("db down")
 
-    monkeypatch.setattr(commitments, "still_open", broken)
+    async def fine(_uid, ids):
+        return {i: "check back about the car service" for i in ids}
+
+    monkeypatch.setattr(commitments, "still_open", fine)        # readable while the card is BUILT
     _built(lab, monkeypatch)
+    monkeypatch.setattr(commitments, "still_open", broken)      # unreadable at SERVE time
+    nc.invalidate(UID)
     assert "You said you would" not in serve()
 
 
@@ -946,8 +951,9 @@ def test_a_promise_whose_full_subject_is_now_unspeakable_is_not_served(lab, monk
     assert "You said you would" not in serve()
 
 
-def test_with_the_card_off_a_forget_takes_mains_path_exactly(lab, monkeypatch):
-    """Review on #2796: the full-subject promise inspection must not run on the forget path while ZOE_MEMORY_NOW_CARD is off."""
+def test_with_the_card_off_a_forget_drops_a_card_with_promises_without_reading_the_store(lab, monkeypatch):
+    """Reviews on #2796: with ZOE_MEMORY_NOW_CARD off the forget path reads no promise store, yet a stored card that carries a
+    promise is dropped (its full subject may name the forgotten entity past the display cut)."""
     import commitments
 
     long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar parcel"
@@ -962,5 +968,28 @@ def test_with_the_card_off_a_forget_takes_mains_path_exactly(lab, monkeypatch):
     st, _svc = _built(lab, monkeypatch)
     monkeypatch.setenv("ZOE_MEMORY_NOW_CARD", "off")
     calls.clear()
-    assert asyncio.run(nc.erase_entity(UID, "Zanzibar")) == 0 and UID in st.rows      # main: the name is not in the stored text
-    assert calls == [], "the promise inspection ran with the card off"
+    # card off (reviews on #2796): no store reads, but a stored card carrying a promise is dropped - a forget is complete
+    assert asyncio.run(nc.erase_entity(UID, "Zanzibar")) == 1 and UID not in st.rows
+    assert calls == [], "the promise store was read with the card off"
+
+
+
+def test_a_rebuild_that_gathered_a_promise_before_its_forget_does_not_keep_it_stored(lab, monkeypatch):
+    """Review on #2796: a rebuild can gather a promise, pause, and write after a forget erased the commitment; the written
+    promises are re-checked and a card carrying one that is gone is removed."""
+    import commitments
+
+    _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", "call the plumber"),))
+
+    async def gone(_uid, ids):
+        return {}
+
+    monkeypatch.setattr(commitments, "still_open", gone)
+    st, _backend = lab
+    seed_thread(_backend, "th01", "the shed roof is finally going up on Saturday")
+    import memory_service
+
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: FakeSvc([row("m01", WALK)]))
+    monkeypatch.setenv("ZOE_MEMORY_NOW_CARD", "on")
+    out = asyncio.run(nc.rebuild(UID))
+    assert out["status"] == "promise_gone_since_gather" and UID not in st.rows

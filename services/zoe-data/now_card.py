@@ -419,6 +419,20 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
         # lines gathered before the member's erase (a night pass): checked right before and right after the write
         if await erase_watermark.guarded_write(uid, "now_card", write, undo) is None:
             return {"user_id": uid, "status": "erased_since_cycle"}
+        # a promise gathered before an entity forget erased it must not stay stored (review on #2796): re-check the written
+        # promises; any no longer open (or an unreadable check) removes the card. A forget after this check is caught by
+        # erase_entity itself.
+        pids = [str(r).split(":", 1)[1] for k, _t, r in lines if k == "promise" and str(r).startswith("commitments:")]
+        if pids:
+            try:
+                import commitments
+
+                still = await commitments.still_open(uid, pids)
+            except Exception:  # noqa: BLE001 - cannot check: fail closed
+                still = {}
+            if any(p not in still for p in pids):
+                await undo(uid)
+                return {"user_id": uid, "status": "promise_gone_since_gather"}
         invalidate(uid)
         kinds = [k for k, _t, _r in lines]
         out = {"status": "ok" if lines else "empty", "tokens": est_tokens(text), "lines": len(lines), "threads": kinds.count("thread"),
@@ -649,6 +663,15 @@ async def forget_user(uid: str) -> int:
     return await erase_entity(uid, "") if (uid or "").strip() else 0
 
 
+def _card_has_promises(card_json: str) -> bool:
+    try:
+        lines = json.loads(card_json or "[]")
+        lines = lines.get("lines") or [] if isinstance(lines, dict) else lines
+        return any(k == "promise" for k, _t, _r in lines)
+    except Exception:  # noqa: BLE001 - unreadable: treat as carrying one (drop it)
+        return True
+
+
 async def _promises_may_name(uid: str, card_json: str, pattern: Any) -> bool:
     """A promise line shows only the first PROMISE_CHARS of its subject, so a forgotten name past the cut is not in the stored
     card (review on #2796). True when any promise on the card names it in its FULL subject, or cannot be checked any more
@@ -682,10 +705,14 @@ async def erase_entity(uid: str, name: str) -> int:
         row = await _store.read(uid)
         if row is None:
             return 0
-        if name and not name_pattern(name).search(str(row[1] or "") + "\n" + str(row[0] or "")) \
-                and not (mode() not in ("off", "", "False", "false", "0")   # card off: the forget path is main's, exactly
-                         and await _promises_may_name(uid, str(row[0] or ""), name_pattern(name))):
-            return 0
+        if name and not name_pattern(name).search(str(row[1] or "") + "\n" + str(row[0] or "")):
+            if mode() in ("off", "", "False", "false", "0"):
+                # card off: no reads at all - a stored card that carries ANY promise is dropped (its full subjects cannot be
+                # checked without the store, and a card is never served while off); otherwise main's path exactly
+                if not _card_has_promises(str(row[0] or "")):
+                    return 0
+            elif not await _promises_may_name(uid, str(row[0] or ""), name_pattern(name)):
+                return 0
         n = int(await _store.remove(uid) or 0)
     except Exception as exc:  # noqa: BLE001
         if _no_table(exc):
