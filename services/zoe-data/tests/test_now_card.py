@@ -803,7 +803,7 @@ def _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", "check back
 
 
 def _seed_mood(monkeypatch, text="3 of the last 5 days they spoke about a feeling included something that weighed on them."):
-    async def mood(_uid, _today, _svc=None):
+    async def mood(_uid, _today, _svc=None, use_cache=False):
         return text
     monkeypatch.setattr(nc, "_mood", mood)
 
@@ -832,7 +832,7 @@ def test_a_kept_promise_and_a_mood_flag_turned_off_drop_their_lines_at_serve(lab
     open_ids = {"c1"}
 
     async def still_open(_uid, ids):
-        return {i for i in ids if i in open_ids}
+        return {i: "check back about the car service" for i in ids if i in open_ids}
 
     monkeypatch.setattr(commitments, "still_open", still_open)
     _built(lab, monkeypatch)
@@ -872,3 +872,93 @@ def test_a_promise_about_a_private_subject_never_enters(lab, monkeypatch):
     monkeypatch.setattr(commitments, "open_promises", rows)
     got = asyncio.run(_REAL_PROMISES(UID, []))
     assert [c for c, _d, _a in got] == ["c2"]
+
+
+# ── Review 5 December (#2796): the mood line and the promise line are re-checked at SERVE ────────────────────────────
+def _seed_feelings(backend, quotes=("a", "b", "c", "d")):
+    """Four recent days, each with one observation carrying a valence; three of them negative -> a real mood sentence."""
+    for i, q in enumerate(quotes):
+        day = f"2026-11-0{i + 1}"
+        backend.thread_rows[f"tm{i}"] = night_store.thread_row(id=f"tm{i}", user_id=UID, title=f"tm{i}", status="open", first_day=day,
+                                                               last_day=day, mentions_n=2, weight_max=2, last_feeling="none",
+                                                               raise_policy="wait", source_ref=f"night_threads:tm{i}")
+        backend.obs_rows[f"om{i}"] = night_store.obs_row(id=f"om{i}", user_id=UID, thread_id=f"tm{i}", turn_id=f"tt{i}", quote=q,
+                                                         kind="progress", feeling="none", day=day, said_at=1.0, state="current",
+                                                         valence=-1 if i else 1)
+
+
+def _mood_card(lab, monkeypatch, svc_allows=True, quotes=("a", "b", "c", "d")):
+    st, backend = lab
+    _seed_feelings(backend, quotes)
+    svc = FakeSvc([row("m01", WALK)])
+
+    async def allowed(_uid):
+        if isinstance(svc_allows, Exception):
+            raise svc_allows
+        return svc_allows
+
+    svc._affect_allowed = allowed
+    import memory_service
+
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: svc)
+    monkeypatch.setenv("ZOE_MEMORY_NOW_CARD", "on")
+    monkeypatch.setenv("ZOE_NOW_CARD_MOOD", "1")
+    asyncio.run(nc.rebuild(UID))
+    assert "Lately:" in serve(), "the mood line was built and is served while its sources stand"
+    return svc
+
+
+def test_serve_withholds_the_mood_line_when_night_mind_or_the_affect_policy_is_off_or_unreadable(lab, monkeypatch):
+    """Review 5 December (#2796): the stored mood line is re-gated at serve (night mind, household affect policy), fail closed."""
+    svc = _mood_card(lab, monkeypatch)
+    for what in ("policy_off", "policy_error", "night_mind_off"):
+        async def allowed(_uid, what=what):
+            if what == "policy_error":
+                raise RuntimeError("policy store down")
+            return what != "policy_off"
+
+        svc._affect_allowed = allowed
+        monkeypatch.setenv("ZOE_NIGHT_MIND", "off" if what == "night_mind_off" else "serve")
+        nc.invalidate(UID)
+        assert "Lately:" not in serve(), what
+        monkeypatch.setenv("ZOE_NIGHT_MIND", "serve")
+
+
+def test_serve_recomputes_the_mood_line_so_a_forget_after_the_build_changes_it(lab, monkeypatch):
+    """Review 5 December (#2796): the mood line has no source refs, so it is re-derived from the CURRENT observations at serve:
+    forgetting the observations that fed it leaves no readable contribution (and the sentence is never the stored one)."""
+    _mood_card(lab, monkeypatch, quotes=("a rainy day", "a hard day", "a sad day", "Juniper day"))
+    assert "3 of the last 4 days" in serve()
+
+    async def forgotten(_uid, text, **_k):
+        return "Juniper" in text
+
+    monkeypatch.setattr(memory_forgotten, "matches", forgotten)
+    nc.invalidate(UID)
+    out = serve()
+    assert "3 of the last 4 days" not in out, "the stored count (which included the forgotten day) is never served"
+    assert "2 of the last 3 days" in out, "the sentence is re-derived from what is left"
+
+
+def test_serve_checks_a_promise_mute_and_forget_against_the_whole_subject_not_the_display_cut(lab, monkeypatch):
+    """Review 5 December (#2796): ``still_open`` supplies the full subject, so a mute naming a word past the 90-char display cut drops
+    the promise line at serve."""
+    import commitments
+
+    long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar invoice"
+    _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
+
+    async def still_open(_uid, ids):
+        return {i: long_about for i in ids}
+
+    monkeypatch.setattr(commitments, "still_open", still_open)
+    _built(lab, monkeypatch)
+    assert "You said you would" in serve()
+    assert "Zanzibar" not in serve(), "the display line is cut before the tail"
+
+    async def mutes(_uid):
+        return [restraint.Mute(id="mu2", stems=frozenset(restraint.stems("Zanzibar")))]
+
+    monkeypatch.setattr(restraint, "list_mutes", mutes)
+    nc.invalidate(UID)
+    assert "You said you would" not in serve()

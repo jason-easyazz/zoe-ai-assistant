@@ -278,14 +278,18 @@ async def _promises(uid: str, mutes: list) -> tuple:
                  if _speakable(about, None, f"commitment:{cid}", mutes))[:PROMISES_MAX]
 
 
-async def _mood(uid: str, today: _dt.date, svc: Any = None) -> str:
+async def _mood(uid: str, today: _dt.date, svc: Any = None, use_cache: bool = False) -> str:
     """Night mind's mood sentence over COUNTS of the last 7 days (never a model's reading), only where the household affect policy
-    allows it for this member; '' otherwise."""
+    allows it for this member; '' otherwise. One function for BUILD and SERVE: the mood line is a count with no per-source refs, so
+    a stored line cannot be re-checked line by line the way a thread or a fact can. At serve it is therefore RECOMPUTED from the
+    current observations (``snapshot`` re-checks every forgotten name on each read, cache hit or not), under the same gates
+    (night mind on, household affect policy) - a source switched off or forgotten since the build changes or empties the sentence
+    instead of leaving the old one readable (Review 5 December (#2796))."""
     import night_mind
 
     if not night_mind.enabled() or not await night_mind._affect_allowed(svc, uid):
         return ""
-    _thr, obs = await night_mind.snapshot(uid, all_threads=True)
+    _thr, obs = await night_mind.snapshot(uid, use_cache=use_cache, all_threads=True)
     return night_mind.mood_line(obs, today)
 
 
@@ -485,8 +489,9 @@ async def _row(uid: str) -> Optional[tuple]:
     return row
 
 
-async def _live(uid: str, lines: list, svc: Any = None) -> list:
-    """The stored lines whose sources still stand now; each check fails closed (the line is dropped)."""
+async def _live(uid: str, lines: list, svc: Any = None, today: Optional[_dt.date] = None) -> list:
+    """The stored lines whose sources still stand now; each check fails closed (the line is dropped). A mood line is re-derived
+    (see ``_mood``) and served with the fresh sentence, never the stored one."""
     import restraint
 
     try:
@@ -522,13 +527,24 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
                                  for o in obs if o.get("thread_id"))
         except Exception:  # noqa: BLE001
             obs_ids = None
-    promised: Optional[set] = None
+    promised: Optional[dict] = None
+    fresh_mood = ""
+    if threads_ok and mood_on() and any(k == "mood" for k, _t, _r in lines):
+        try:
+            if svc is None:
+                from memory_service import get_memory_service
+
+                svc = get_memory_service()
+            fresh_mood = await _mood(uid, today or _local_today(None).date(), svc, use_cache=True)
+        except Exception:  # noqa: BLE001 - an unreadable gate or source withholds the mood line
+            fresh_mood = ""
     pids = [r.split(":", 1)[1] for k, _t, r in lines if k == "promise"]
     if pids:
         try:
             import commitments
 
-            promised = {f"commitment:{i}" for i in await commitments.still_open(uid, pids)}
+            promised = {f"commitment:{i}": a for i, a in (await commitments.still_open(uid, pids)).items()}
+            whole.update(promised)         # the WHOLE subject: a mute or forget named past the 90-char display cut still matches
         except Exception:  # noqa: BLE001 - an unknown status is not "still open": the line is dropped
             promised = None
     facts: Optional[set] = None
@@ -552,8 +568,10 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
             continue
         if kind == "promise" and (promised is None or ref not in promised):
             continue
-        if kind == "mood" and (not threads_ok or not mood_on()):
-            continue
+        if kind == "mood":
+            if not threads_ok or not mood_on() or not fresh_mood.strip():
+                continue
+            text = f"Lately: {_cut(fresh_mood, 160)}"
         if kind != "speaker":
             texts = [t for t in dict.fromkeys((text, whole.get(ref, ""))) if t]
             refs = [r for r in (ref, thread_of.get(ref, "")) if r]
@@ -577,7 +595,7 @@ async def card_for(uid: str, *, now: Optional[_dt.datetime] = None, svc: Any = N
     card_json, _text, _ver, built_on = row
     if not _fresh(built_on, _local_today(now)):
         return "", [], "stale"
-    lines = await _live(uid, list(json.loads(card_json or "{}").get("lines") or []), svc)
+    lines = await _live(uid, list(json.loads(card_json or "{}").get("lines") or []), svc, _local_today(now).date())
     if not lines:
         return "", [], "empty"
     text = render(built_on, lines)
