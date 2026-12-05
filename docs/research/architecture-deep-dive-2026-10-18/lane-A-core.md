@@ -239,7 +239,7 @@ Counts:
   - Unset/empty (`-`, `''`): 177. Most of these are opt-in booleans parsed against a truthy set, so they are effectively off. [inferred, not per-site verified]
   - Numeric/string config: 341.
   - Conflicting defaults across readers: 29. 18 of those are literal-vs-literal conflicts, for example `ZOE_BASE_URL` is `'http://localhost:8000'` / `'http://zoe.local'` / `'https://192.168.1.218'`, and `ZOE_KOKORO_VOICE` is `''` / `'af_sky'`.
-  - Hard-coded LAN IPs as defaults: `ZOE_PI_HOST="192.168.1.61"` (routers/system.py:2470) and `ZOE_BASE_URL`.
+  - Hard-coded LAN IPs as defaults: `ZOE_PI_HOST="<panel-address>"` (routers/system.py:2470) and `ZOE_BASE_URL`.
 - **Flag-dark estimate:** 81 explicit (off or shadow), up to about 258 counting unset opt-ins.
 - **Dead (read nowhere outside tests/docs):** 0 by construction, because the inventory excludes test readers. A better proxy is flags whose only readers are orphan modules imported by nothing but tests. I found 7 such modules (2,190 LOC): `multica_triage_judge` 533, `autoresearch_bridge` 438, `calendar_ical` 394, `multica_board_runner` 295, `pipeline_cross_review` 201, `zoe_multica_memory_admission` 194, `zoe_capability_outcome_profile_handoff` 135. They carry 4 runtime-dead flags: `ZOE_BOARD_POLL_S`, `ZOE_MULTICA_CROSS_REVIEW`, `ZOE_MULTICA_KILL_SWITCH`, `ZOE_MULTICA_TRIAGE_JUDGE`. [verified: grep found no non-test importer.]
 - **Invisible to the inventory:** 68 distinct non-ZOE env names read by runtime code, for example `HERMES_FAST_PATH`, `JETSON_AGENT_MODE`, `OPENCLAW_*`, `MEMORY_AUTO_INGEST`, `WHATSAPP_FLOW_ENABLED` and `PORTRAIT_*`. TypeScript reads (flue sidecar, zoe-core) are also not inventoried.

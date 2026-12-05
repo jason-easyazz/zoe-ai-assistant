@@ -95,6 +95,22 @@ def _pi_hybrid_production_status() -> dict[str, Any]:
     }
 
 
+@router.get("/self-block")
+async def self_block(request: Request):
+    """The Flue brain's always-present "about me" block (``self_model.brain_block``; ``ZOE_CAPABILITY_BLOCK`` off = empty
+    text). Internal token only, as the user-model block: missing header 401, wrong or unprovisioned 403."""
+    from auth import _has_valid_internal_token
+
+    if not request.headers.get("X-Internal-Token"):
+        raise HTTPException(status_code=401, detail="self-block requires X-Internal-Token")
+    if not _has_valid_internal_token(request):
+        raise HTTPException(status_code=403, detail="self-block: invalid X-Internal-Token")
+    import self_model
+
+    # Off the event loop: a cold self-model reads lexicons, registry sources and the flag inventory from disk.
+    return await asyncio.to_thread(self_model.brain_block)
+
+
 @router.get("/platform")
 async def get_platform():
     return {

@@ -1421,6 +1421,13 @@ COMMANDS = [
     # a heater an admin opened to EVERYONE: its temperature and its mode
     (_cmd("climate.den", "set_temperature", {"temperature": 21}), "heating.set.everyone"),
     (_cmd("climate.den", "set_hvac_mode", {"hvac_mode": "cool"}), "heating.set.everyone"),
+    # SECURING the house, whoever the lock or cover is for (it is always ``adults``): every service in home_opening.CLOSING
+    (_cmd("lock.front_door", "lock"), "lock.close.adults"), (_cmd("alarm_control_panel.house", "alarm_arm_away"), "lock.close.adults"),
+    (_cmd("alarm_control_panel.house", "alarm_arm_vacation"), "lock.close.adults"),
+    (_cmd("alarm_control_panel.house", "alarm_arm_custom_bypass"), "lock.close.adults"),
+    (_cmd("cover.garage_door", "close_cover"), "cover.close.adults"), (_cmd("cover.blind", "close_cover_tilt"), "cover.close.adults"),
+    (_cmd("cover.garage_door", "stop_cover"), "cover.close.adults"), (_cmd("cover.blind", "stop_cover_tilt"), "cover.close.adults"),
+    (_cmd("valve.water_main", "close_valve"), "cover.close.adults"),
     # ---- everything below is NOT open to a guest or the bare panel ----
     # opened to the HOUSEHOLD only (a child: yes, test_os_shadow_contract.py against the real kernel; a guest: no)
     (_cmd("climate.lounge", "set_temperature", {"temperature": 22}), "heating.set.household"), (_cmd("fan.hall", "turn_off"), "fan.off.household"),
@@ -1466,10 +1473,11 @@ COMMANDS = [
     # a lamp and something of another kind in one command
     (_cmd(LAMP, "turn_on", {"entity_id": ["switch.kettle_plug"]}), "mixed.set"), (_cmd(LAMP, "turn_off", {"entity_id": [SPEAKER]}), "mixed.set"),
 ]
-N_RESTRICTED = 21
-#: the table, restated: every everyday act of a kind that cannot open the house, a speaker turned down, a lights-only scene
+N_RESTRICTED = 30
+#: the table, restated: every everyday act of a kind that cannot open the house, a speaker turned down, a lights-only scene,
+#: closing a lock or a cover
 _RESTRICTED_MAY = {*(f"{k}.{a}" for k in ("light", "fan", "plug", "heating", "media", "other") for a in ("on", "off", "set")),
-                   "media.quieter", "scene.lights"}
+                   "media.quieter", "scene.lights", "lock.close", "cover.close"}
 
 
 @pytest.mark.parametrize("body, verb", COMMANDS, ids=[f"{i}:{v}" for i, (_, v) in enumerate(COMMANDS)])
@@ -1507,13 +1515,14 @@ async def test_each_command_gets_the_verb_its_kind_and_who_have_and_only_the_bui
 def test_the_one_rule_over_every_verb():
     """``restricted_may`` over EVERY home verb, at each level: a device verb is allowed exactly when its ``<kind>.<act>`` is in
     the table and the device's setting opens it (``everyone`` to both levels, ``household`` to a child), a speaker's quiet stops
-    whoever it is for; no secure kind at all; and ``<cover|lock>.*.<everyone|household>`` is not a verb. Controls run:
+    whoever it is for; of a secure kind only CLOSING (``lock.close.adults`` / ``cover.close.adults``, whoever it is for); and
+    ``<cover|lock>.*.<everyone|household>`` is not a verb. Controls run:
     ``setting_ignored`` (the who test dropped from ``open_to``) -> ``light.on.adults`` is allowed;
-    ``restricted_table_widened`` (``lock.close`` added) fails this."""
+    ``restricted_table_widened`` (``lock.open`` added) fails this."""
     verbs = os_shadow.AREAS["home"].verbs
     table = [f"{k}.{a}" for k in ("light", "fan", "plug", "heating", "media", "other") for a in ("on", "off", "set")] + ["media.quieter"]
     quiet = {f"media.{a}.{w}" for a in ("off", "quieter") for w in ("everyone", "household", "adults")}
-    guest = {f"{ka}.everyone" for ka in table} | quiet | {"scene.lights.everyone"}
+    guest = {f"{ka}.everyone" for ka in table} | quiet | {"scene.lights.everyone", "lock.close.adults", "cover.close.adults"}
     assert {v for v in verbs if _may(v)} == guest
     assert {v for v in verbs if _may(v, level="household")} == guest | {f"{ka}.household" for ka in [*table, "scene.lights"]}
     assert not any(v.startswith(("cover.", "lock.")) and not v.endswith(".adults") for v in verbs)
@@ -1539,7 +1548,7 @@ def test_who_a_device_is_open_to_is_answered_in_one_place_that_is_told_the_actor
     monkeypatch.setattr(action_doors, "open_to", planted)
     assert not _may("light.on.everyone", "member-kip") and _may("light.on.adults", "member-kip")
     assert _may("light.on.everyone", "member-kop") and not _may("light.on.adults", None)
-    assert not _may("lock.close.adults", "member-kip") and _may("scene.lights.adults", "member-kip")
+    assert not _may("lock.open.adults", "member-kip") and _may("scene.lights.adults", "member-kip")
     assert seen == [("member-kip", "guest", "light", "on", "everyone"), ("member-kip", "guest", "light", "on", "adults"),
                     ("member-kop", "guest", "light", "on", "everyone"), (None, "guest", "light", "on", "adults"),
                     ("member-kip", "guest", "scene", "lights", "adults")]
@@ -1623,7 +1632,7 @@ DOWN = [(_cmd(LAMP, "turn_on"), True, False), (_cmd(WALL, "turn_on"), True, Fals
         (_cmd(STUDY, "turn_on"), False, False), (_cmd(STUDY, "turn_off"), False, False), (_cmd("switch.bedroom_light", "turn_on"), False, False),
         (_cmd("switch.kettle_plug", "turn_on"), False, False), (_cmd("climate.hall", "set_temperature", {"temperature": 30}), False, False),
         (_cmd(SPEAKER, "media_play"), False, False), (_cmd(SPEAKER, "volume_up"), False, False), (_cmd("scene.warm", "turn_on"), False, False),
-        (_cmd("lock.front_door", "lock"), False, False),
+        (_cmd("lock.front_door", "lock"), True, False),      # securing the house: anyone's, kernel down too (CLOSE_FREE)
         (_cmd("lock.front_door", "unlock"), False, True), (_cmd(LAMP, "turn_on", {"area_id": "upstairs"}), False, True),
         (_cmd("switch.garage_relay", "turn_on"), False, True),
         (_cmd("scene.unread", "turn_on"), False, True), (_cmd("button.gate", "press"), False, True)]
@@ -1663,7 +1672,8 @@ async def _send_as(who, body, log):
 async def test_while_the_kernel_cannot_be_asked_the_two_levels_still_hold(door, how, who):
     """Kernel gone, old or slow: the SAME table decides locally. SECURE (opens, or reach unknown; a switch the household marked
     as a cover): NO for everyone. A RESTRICTED person (a child, a guest, the bare panel, the panel with a child's voice
-    session): only what the table allows is sent (a light that is for everyone, a speaker's quiet stops, a lights-only scene);
+    session): only what the table allows is sent (a light that is for everyone, a speaker's quiet stops, a lights-only scene,
+    locking a lock);
     an adults-only lamp, an unmarked switch, a plug and the heating are refused ``adults_only`` (or already by the adults-only
     check). A FULL adult (a member; the panel with an adult's verified voice session): anything not secure is sent,
     ``not_checked``; her scenes are NOT (an adult's scene is not read, so it counts as one that may open).

@@ -250,13 +250,20 @@ ROUTER_WATCH_MEANING = {
 
 
 def _expected_router(base: dict[str, Any] | None, owner: dict[str, Any] | None) -> tuple[str, Any, Any] | None:
-    """(source, router_tool, router_domain) a clip is expected to show, or None when unknown."""
+    """(source, router_tool, router_domain) a clip is expected to show, or None when unknown.
+
+    Merged per field, like check_clip: a field the owner label names wins; a field it omits
+    falls back to the OK baseline's recorded label (a partial label must not wipe the other field)."""
+    lab = base["labels"] if (isinstance(base, dict) and base.get("verdict") == OK
+                             and isinstance(base.get("labels"), dict)) else None
+    if lab is not None and "router_tool" not in lab and "router_domain" not in lab:
+        lab = None               # a label that names no router field says nothing about the router
     if owner is not None and ("router_tool" in owner or "router_domain" in owner):
-        return "owner", owner.get("router_tool"), owner.get("router_domain")
-    if isinstance(base, dict) and base.get("verdict") == OK and isinstance(base.get("labels"), dict):
-        lab = base["labels"]
-        if "router_tool" not in lab and "router_domain" not in lab:
-            return None          # a label that names no router field says nothing about the router
+        fall = lab or {}
+        return ("owner",
+                owner["router_tool"] if "router_tool" in owner else fall.get("router_tool"),
+                owner["router_domain"] if "router_domain" in owner else fall.get("router_domain"))
+    if lab is not None:
         return "baseline", lab.get("router_tool"), lab.get("router_domain")
     return None
 
