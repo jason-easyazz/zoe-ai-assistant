@@ -28,6 +28,8 @@ if a[:2] == ["repo", "view"]:
     emit({"nameWithOwner": "o/r"})
 elif a[:2] == ["pr", "list"]:
     s = opt("--state")
+    if s in st.get("fail_lists", []):
+        sys.exit(1)
     if "--draft" in a:
         emit([])
     elif s == "closed":
@@ -75,6 +77,12 @@ def rig(tmp_path):
     return {"remote": remote, "work": work, "home": home, "bin": binp, "env": env, "tmp": tmp_path}
 
 
+def seed_seen(rig, branch, tip, days_ago=30):
+    import time
+    with open(rig["home"] / "tidy-seen.tsv", "a") as fh:
+        fh.write(f"{branch}\t{tip}\t{int(time.time()) - days_ago * 86400}\n")
+
+
 def run(rig, state):
     Path(rig["env"]["FAKE_GH_STATE"]).write_text(json.dumps(state))
     subprocess.run(["bash", str(SCRIPT)], env=rig["env"], check=True, capture_output=True, text=True, timeout=120)
@@ -87,6 +95,7 @@ def remote_heads(rig):
 def test_an_idle_branch_with_no_pr_is_backed_up_then_deleted_and_an_open_pr_branch_is_kept(rig):
     stray = commit(rig["work"], "stray", "s1")
     commit(rig["work"], "has-pr", "p1")
+    seed_seen(rig, "stray", stray)                      # seen at this tip 30 days ago
     run(rig, {"branches": ["main", "stray", "has-pr"], "open_heads": ["has-pr"]})
     assert remote_heads(rig) == ["has-pr", "main"]
     backup = rig["tmp"] / "backup"
@@ -105,8 +114,30 @@ def test_a_failed_fetch_never_lets_an_older_backup_stand_in_for_newer_commits(ri
     real_git = sh("bash", "-c", "command -v git")
     (rig["bin"] / "git").write_text(f'#!/bin/bash\nfor a in "$@"; do [ "$a" = fetch ] && exit 1; done\nexec {real_git} "$@"\n')
     (rig["bin"] / "git").chmod(0o755)                   # every fetch fails
-    commit(rig["work"], "has-pr", "p1")                 # an open PR, so the run gets past its "listing failed" guard
+    commit(rig["work"], "has-pr", "p1")                 # an open PR, so the run gets past its listing guards
+    seed_seen(rig, "stray", new)                        # idle at the NEW tip long enough: only the stale backup can save it
     run(rig, {"branches": ["main", "stray", "has-pr"], "open_heads": ["has-pr"]})
     assert (rig["home"] / "tidy.log").read_text().count("could not list") == 0
     assert "stray" in remote_heads(rig), "the branch was deleted although its backup is older than the remote"
     assert sh("git", "rev-parse", "refs/heads/stray", cwd=rig["remote"]) == new
+
+
+def test_a_branch_first_seen_today_is_never_deleted_however_old_its_commit(rig):
+    """Review on #2801: a branch pushed today can point at an old commit. Idle means 14+ days unchanged in this tidy's own
+    record, so a first sighting only starts the clock."""
+    stray = commit(rig["work"], "stray", "s1")
+    commit(rig["work"], "has-pr", "p1")
+    run(rig, {"branches": ["main", "stray", "has-pr"], "open_heads": ["has-pr"]})
+    assert "stray" in remote_heads(rig)
+    assert f"stray\t{stray}\t" in (rig["home"] / "tidy-seen.tsv").read_text()
+
+
+def test_a_failed_pr_listing_deletes_nothing_and_does_not_mark_the_day_done(rig):
+    """Review on #2801: a failed closed-PR listing could leave a protected branch off the keep list; and the day's stamp is
+    written only after a run that completed, so a transient failure is retried."""
+    stray = commit(rig["work"], "stray", "s1")
+    commit(rig["work"], "has-pr", "p1")
+    seed_seen(rig, "stray", stray)
+    run(rig, {"branches": ["main", "stray", "has-pr"], "open_heads": ["has-pr"], "fail_lists": ["closed"]})
+    assert "stray" in remote_heads(rig)
+    assert not list(rig["home"].glob(".tidy-daily-*"))

@@ -25,10 +25,14 @@ jobs:
             const nums = [...new Set([...body.matchAll(/\b(?:replaces|supersedes)\s+#(\d+)/gi)].map(m => Number(m[1])))]
               .filter(n => n !== merged.number);
             for (const n of nums) {
-              const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: n });
-              if (pr.state !== 'open') { core.info(`#${n} already ${pr.state}`); continue; }
-              await github.rest.issues.createComment({ ...context.repo, issue_number: n,
-                body: `Closed automatically: replaced by #${merged.number}, which merged. The branch is kept; reopen if anything here is still wanted.` });
-              await github.rest.pulls.update({ ...context.repo, pull_number: n, state: 'closed' });
-              core.info(`closed #${n} (replaced by #${merged.number})`);
+              try {   // one bad reference (missing, or an issue) must not stop the others being closed
+                const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: n });
+                if (pr.state !== 'open') { core.info(`#${n} already ${pr.state}`); continue; }
+                await github.rest.issues.createComment({ ...context.repo, issue_number: n,
+                  body: `Closed automatically: replaced by #${merged.number}, which merged. The branch is kept; reopen if anything here is still wanted.` });
+                await github.rest.pulls.update({ ...context.repo, pull_number: n, state: 'closed' });
+                core.info(`closed #${n} (replaced by #${merged.number})`);
+              } catch (e) {
+                core.warning(`#${n}: not closed (${e.message})`);
+              }
             }
