@@ -644,6 +644,7 @@ def _recover_deploy(panel, reason, local, remote, remote_mode, old_build, old_co
     if not panel.stop_jobs():
         panel.keep_lock = True
     _report_stuck(panel, local, remote, bak, backed, gone)
+    panel.keep_lock = True                 # an unrecovered panel keeps the lock: a human looks before anything runs again
     raise Fail(5, f"deploy FAILED ({reason}) AND the revert failed ({again}). The panel needs a human now - "
                   "see the state above and 'Roll back by hand' in docs/knowledge/panel-care.md")
 
@@ -862,8 +863,9 @@ def cmd_restore(a: argparse.Namespace) -> int:
         # Stage every file next to its target (same filesystem, not live), then ONE remote job renames them all in.
         # From the first staged write on, EVERY way out goes through _recover_restore.
         try:
-            _stage_settings(panel, todo)
-            if panel.job(" && ".join(f"mv -f {q(f['path'] + TMP)} {q(f['path'])}" for f, _ in todo)).returncode != 0:
+            sfx = f"{TMP}.{panel.gen}"
+            _stage_settings(panel, todo, sfx)
+            if panel.job(" && ".join(f"mv -f {q(f['path'] + sfx)} {q(f['path'])}" for f, _ in todo)).returncode != 0:
                 raise _Abort("renaming the restored files into place did not complete")
             if not voice:
                 say("==> restored")
@@ -903,8 +905,8 @@ def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path,
         sfx = f"{TMP}.{panel.gen}"
         _stage_settings(panel, back, sfx)
         script = [f"mv -f {q(f['path'] + sfx)} {q(f['path'])}" for f, _ in back]
-        script += [f"rm -f -- {q(x)} {q(x + TMP)}" for x in added]
-        script += [f"rm -f -- {q(t['path'] + TMP)}" for t, _ in todo]
+        script += [f"rm -f -- {q(x)}" for x in added]
+        script += [f"rm -f -- {q(t['path'] + TMP)}.*" for t, _ in todo]      # every older generation's staged copy (private)
         if panel.job(" && ".join(script), fenced=False).returncode != 0:
             again = "renaming the previous settings back did not complete"
         else:
@@ -924,8 +926,21 @@ def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path,
         panel.keep_lock = True
     say("==> by hand: copy each file under the pre-restore copy back to its panel path, then "
         f"systemctl --user daemon-reload && systemctl --user restart {panel.unit}")
+    panel.keep_lock = True                 # an unrecovered panel keeps the lock: a human looks before anything runs again
     raise Fail(5, f"restore FAILED ({reason}) AND putting the previous settings back failed ({again}); "
                   f"the pre-restore copy is {before}")
+
+
+def _private_mode(path: str, mode: str) -> str:
+    """The mode a staged settings file gets: its saved mode, except that an ENV file (secrets) is never readable or writable by
+    group or others, whatever mode the backup recorded."""
+    try:
+        m = int(str(mode), 8)
+    except ValueError:
+        return "600"
+    if any(path.endswith(e) for e in ENV_FILES):
+        m &= 0o700
+    return format(m, "o")
 
 
 def _stage_settings(panel: Panel, files, suffix: str = TMP) -> None:
@@ -936,7 +951,7 @@ def _stage_settings(panel: Panel, files, suffix: str = TMP) -> None:
         tmp = f["path"] + suffix
         # created PRIVATE (umask 077) before a byte of a secret is written; the saved mode is applied only after the md5 check
         r = panel.run(f"(umask 077 && rm -f {q(tmp)} && cat > {q(tmp)}) && [ \"$(md5sum < {q(tmp)} | cut -c1-32)\" = {q(f['md5'])} ] "
-                      f"&& chmod {q(f['mode'])} {q(tmp)}", stdin=data)
+                      f"&& chmod {q(_private_mode(f['path'], f['mode']))} {q(tmp)}", stdin=data)
         if r.returncode != 0:
             raise Fail(4, f"could not stage {f['path']} on the panel (copy or md5 check failed)")
 

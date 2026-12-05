@@ -479,7 +479,7 @@ def test_a_revert_whose_restart_hangs_is_reported_stuck(w, monkeypatch, capsys):
     # the revert's restart is ended by the panel's own timeout (a tracked job), so the revert then fails its verify
     assert "PANEL STATE (not recovered)" in out and "The panel needs a human now" in out
     assert re.search(r"zoe_voice_daemon\.py\s+the OLD version", out) and "by hand, on the panel" in out
-    assert not (w.home / ".zoe-voice" / pc.LOCK).exists()                # the lock is released even then
+    assert (w.home / ".zoe-voice" / pc.LOCK).exists()                    # an unrecovered panel KEEPS the lock (a human looks first)
 
 
 def test_health_without_code_sha256_fails_the_deploy(w, capsys):
@@ -706,7 +706,7 @@ def test_a_restore_whose_recovery_also_hangs_names_the_snapshot(w, settings, mon
     out = capsys.readouterr().out
     assert "the pre-restore copy is" in out and "pre-restore" in out and "by hand" in out
     assert (w.home / settings).read_text() == "ZOE_URL=https://changed\n"   # the files did go back
-    assert not (w.home / ".zoe-voice" / pc.LOCK).exists()
+    assert (w.home / ".zoe-voice" / pc.LOCK).exists()                    # unrecovered (the daemon never verified): lock kept
 
 
 def test_restore_dry_run_changes_nothing_and_unwritable_files_are_left_to_a_human(w, settings, capsys):
@@ -772,3 +772,11 @@ def test_restore_staging_creates_the_file_private_before_writing(tmp_path):
 
     src = inspect.getsource(pc._stage_settings)
     assert "umask 077" in src and src.index("umask 077") < src.index("cat >") < src.index("chmod")
+
+
+@pytest.mark.parametrize("path, saved, staged", [(".zoe-voice/.env.voice", "644", "600"), ("/etc/zoe-voice.env", "640", "600"),
+                                                 (".config/openbox/autostart", "755", "755"), (".zoe-voice/.env.voice", "600", "600")])
+def test_a_restored_env_file_is_never_readable_by_others(path, saved, staged):
+    """Review 5 December (SECURITY): restore applied the backup's recorded mode, so an env file saved as 0644 came back
+    world-readable. An ENV file is staged owner-only whatever was recorded; other settings keep their mode."""
+    assert pc._private_mode(path, saved) == staged
