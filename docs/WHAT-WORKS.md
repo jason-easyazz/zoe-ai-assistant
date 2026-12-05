@@ -33,7 +33,7 @@ Both first-sound and first-useful-words are tracked: a quick acknowledgement is 
 
 | Journey | Harness | Real-model replay | Panel |
 |---|---|---|---|
-| Interrupt and correct ("No, Friday" mid-answer, answered without a repeat, nothing changed) | not yet | lab run in progress 2026-12-05 | not yet |
+| Interrupt and correct ("No, Friday" mid-answer, answered without a repeat, nothing changed) | not yet | lab pass 2026-12-05 with #2808's seed flag + #2813 (real panel daemon and server code; simulated mic and room): stopped ~0.2 s, "No friday" heard in full, right Friday answer, no rows changed. Main: words lost; seed alone: wrong answer. Open before switch-on: seeds skip the speaker gate; "mm-hm" becomes a turn | not yet |
 | Recall a corrected fact the next day (and not for the next speaker; gone after a forget) | not yet | not yet | not yet |
 | Set and deliver one reminder: reaches the intended person once, on time, says what it is, and still does after a restart | harness yes, #2759 (2026-12-05); restart case not yet | not yet | not yet |
 | Switch speakers at the wall | not yet | not yet | not yet |
