@@ -563,11 +563,11 @@ VOICE_PATH_WIDE_PATTERNS = (
     # on CI alone (#2495 nearly shipped a barge-in NameError that way). They now land through the
     # voice lander like the server side, and the panel deploy itself is DRY_RUN first
     # (docs/knowledge/merge-and-deploy.md "Landing a panel-program PR"). The set is what
-    # scripts/setup/deploy-pi-voice.sh ships plus the reflex module and the panel unit/installers.
+    # scripts/setup/panel_care.py ships (SHIPPED_FILES) plus the reflex module and the panel unit/installers.
     "scripts/setup/zoe_voice_*.py",
     "scripts/setup/zoe_enroll_flow.py",
     "scripts/setup/zoe-voice.service",
-    "scripts/setup/deploy-pi-voice.sh",
+    "scripts/setup/panel_care.py",
     "scripts/setup/pi_voice_daemon_install.sh",
     "scripts/setup/pi-requirements.txt",
     "scripts/setup/fetch_speaker_models.sh",
