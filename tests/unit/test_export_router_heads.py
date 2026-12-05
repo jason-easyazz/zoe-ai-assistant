@@ -11,6 +11,8 @@ negative control, rename) runs in the slim CI lane.
   is left behind. Control: when both pass, both served pairs ARE replaced.
 * Publication is all-or-none: a rename failing after the first one succeeded
   rolls every served file back, and a fixture-write failure publishes nothing.
+* The agree head is never exported without its calibration, and a --calibration
+  naming a head that is not exported (a typo) is refused; both before any write.
 """
 import importlib.util
 import shutil
@@ -64,7 +66,7 @@ def exporter(monkeypatch):
     def fake_load(path):
         name = Path(path).stem.replace("router_head_", "")
         h = rhn.load_npz(str(MODELS / f"router_head_{name}.joblib"))
-        cls = MLPClassifier if name == "mlp" else LogisticRegression
+        cls = MLPClassifier if h.kind == "mlp" else LogisticRegression
         return cls(h, 1e-3 if name in bad else 0.0)
 
     sk = types.ModuleType("sklearn")
@@ -191,3 +193,49 @@ def test_control_fixture_is_published_with_the_heads(exporter, models, tmp_path)
     after = _snapshot(models)
     assert set(after) == set(before)
     assert after["router_head_mlp.npz"][1] != before["router_head_mlp.npz"][1]
+
+
+# ── the agree head needs its calibration ────────────────────────────────────
+
+@pytest.fixture
+def agree_models(tmp_path):
+    d = tmp_path / "models_agree"
+    d.mkdir()
+    for ext in (".joblib", ".npz", ".json"):
+        shutil.copy(MODELS / f"router_head_agree{ext}", d / f"router_head_agree{ext}")
+    return d
+
+
+def _calibration_file(tmp_path):
+    import json
+    cal = json.loads((MODELS / "router_head_agree.json").read_text(encoding="utf-8"))["calibration"]
+    p = tmp_path / "calibration.json"
+    p.write_text(json.dumps({k: cal[k] for k in ("temperature", "floors", "margin", "classes")}))
+    return p
+
+
+def test_agree_export_without_calibration_is_refused(exporter, agree_models, capsys):
+    before = _snapshot(agree_models)
+    with pytest.raises(SystemExit) as exc:
+        exporter.main(["--models-dir", str(agree_models), "--heads", "agree", "--random", "20"])
+    assert exc.value.code == 2
+    assert "calibration" in capsys.readouterr().err
+    assert _snapshot(agree_models) == before          # nothing written, nothing staged
+
+
+def test_calibration_for_a_head_not_exported_is_refused(exporter, agree_models, tmp_path, capsys):
+    before = _snapshot(agree_models)
+    with pytest.raises(SystemExit) as exc:
+        exporter.main(["--models-dir", str(agree_models), "--heads", "agree", "--random", "20",
+                       "--calibration", f"agre={_calibration_file(tmp_path)}"])
+    assert exc.value.code == 2
+    assert "agre" in capsys.readouterr().err
+    assert _snapshot(agree_models) == before
+
+
+def test_control_agree_export_with_calibration_is_written(exporter, agree_models, tmp_path):
+    import json
+    assert exporter.main(["--models-dir", str(agree_models), "--heads", "agree", "--random", "20",
+                          "--calibration", f"agree={_calibration_file(tmp_path)}"]) == 0
+    meta = json.loads((agree_models / "router_head_agree.json").read_text(encoding="utf-8"))
+    assert meta["calibration"]["temperature"] > 0 and meta["calibration"]["source"] == "calibration.json"
