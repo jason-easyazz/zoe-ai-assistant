@@ -46,6 +46,7 @@ from typing import Any, Callable, Iterable, Optional
 import numpy as np
 
 import user_erase_gate as erase_gate
+import kernel_door
 from typed_env import env_float, env_int, env_str
 
 logger = logging.getLogger(__name__)
@@ -1000,6 +1001,7 @@ async def finish_one(r: dict, res: dict, *, refs: Refs, names: list, model_label
     return counts
 
 
+@kernel_door.scoped      # a member confirming who spoke: one request scope (joins the caller's when one is open)
 async def confirm_who(db, user_id: str, segment_id: str, person_id: str) -> dict:
     """The owner's tap on a ``who_said`` item ("Who said this?"): ``person_id`` is a person id or ``"you"``. The turn's stored embedding joins that person's PENDANT print through the existing
     machinery (``omi_voices.tag`` - the member's own person, learning rules, never a child), or - for "you" - becomes a CONFIRMED wearer sample and the line is labelled "me". Idempotent."""

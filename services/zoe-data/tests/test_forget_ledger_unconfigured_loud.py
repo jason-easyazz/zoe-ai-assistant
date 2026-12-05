@@ -93,7 +93,7 @@ def test_confirmed_alias_spelling_carries_the_note_only_when_unconfigured(monkey
     _salt(monkeypatch, salt)
     monkeypatch.setattr(memory_forget_alias, "clear_asked", lambda _u: None)
 
-    async def _ok(_sid, _uid):
+    async def _ok(_sid, _uid, **_kw):
         return {"ok": True}
 
     async def _nothing(_uid):

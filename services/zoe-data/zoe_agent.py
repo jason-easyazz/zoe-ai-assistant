@@ -22,6 +22,9 @@ the _ZOE_SOUL system prompt can be shrunk to ~10 tokens (saving ~500ms prefill).
 
 from __future__ import annotations
 
+import kernel_door
+import lookup_door
+import memory_actor
 import asyncio
 import hashlib
 import json
@@ -1217,13 +1220,18 @@ async def _mempalace_add(
     user_id: str = "guest",
     tags: list[str] | None = None,
     added_by: str = "zoe_agent",
+    acting: "memory_actor.Acting | None" = None,
 ) -> bool:
     """Store a fact via MemoryService (PII scrubbed, idempotent, audit-logged).
 
     Returns True on success, False on any failure. Silent drops (PII reject,
     duplicate idempotency key) also return True because from the agent's
     perspective the memory "arrived" — it just didn't need a new row.
+
+    ``acting``: the member ``_dispatch_tool`` (the tool handler) took before it did anything else; only a direct call builds one HERE.
     """
+    if acting is None:
+        acting = memory_actor.member(user_id)
     if not summary or not summary.strip():
         return False
     # Write-quality gate (mem0-style): reject conversational candidates that
@@ -1259,6 +1267,7 @@ async def _mempalace_add(
                 memory_type="fact",
                 confidence=0.7,
                 status="approved",
+                acting=acting,
             )
         except MemoryServiceError as exc:
             logger.warning("mempalace_add failed (non-fatal): %s", exc)
@@ -1612,20 +1621,32 @@ async def _context_enhance(message: str, portrait: str, user_id: str) -> str:
 # ── HA control ───────────────────────────────────────────────────────────────
 
 async def _ha_control(entity_id: str, action: str, data: dict | None = None) -> dict:
-    """Call /devices/control on the HA bridge."""
+    """Send one device command to the HA bridge (``home_control.send``)."""
     import panel_principal
 
     if panel_principal.home_control_refused(f"agent ha_control {action}"):   # home control on a turn (2026-10-18)
         return {"error": panel_principal.HOME_CONTROL_REFUSAL}
+    import home_opening
+
+    # Unlocking or opening needs an adult member or a verified voice session: the one sender (``home_control.send``) asks,
+    # for the caller of this turn, and sends nothing otherwise. On whatever ZOE_OS_HOME says: the Zoe OS kernel's home door
+    # is asked only after that has passed, and both must agree.
     body = {"entity_id": entity_id, "action": action, "data": data or {}}
     try:
-        async with httpx.AsyncClient(timeout=_TOOL_TIMEOUT) as client:
-            r = await client.post(f"{_HA_BRIDGE}/devices/control", json=body)
-            r.raise_for_status()
-            return r.json()
+        import home_control
+
+        r = await home_control.send(_HA_BRIDGE, home_control.DEVICE, body, timeout=_TOOL_TIMEOUT, via="brain_tool")
+        r.raise_for_status()
+        return r.json()
+    except home_opening.Refused:      # adults only: nothing was sent
+        return {"error": home_opening.REFUSAL, "status": "refused"}
     except httpx.ConnectError:
         return {"error": "HA bridge offline — is homeassistant-mcp-bridge running?"}
     except Exception as exc:
+        import kernel_door
+
+        if isinstance(exc, kernel_door.Refused):      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): nothing was sent
+            return {"error": exc.line(), "status": "refused"}
         return {"error": str(exc)}
 
 
@@ -1695,7 +1716,9 @@ def _ddg_search_sync(query: str, max_results: int = 5, timeout_s: float = 10.0) 
     try:
         from ddgs import DDGS
         with DDGS(timeout=int(timeout_s)) as ddgs:
-            return list(ddgs.text(query, max_results=max_results)) or []
+            found = list(ddgs.text(query, max_results=max_results)) or []
+        lookup_door.sent(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
+        return found
     except Exception:
         pass
 
@@ -1740,6 +1763,7 @@ def _ddg_search_sync(query: str, max_results: int = 5, timeout_s: float = 10.0) 
         try:
             req = Request(url, headers=headers)
             with urlopen(req, timeout=timeout_s) as resp:
+                lookup_door.sent(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
                 body = _read_bounded_url_response(resp, _DDG_SEARCH_HTML_MAX_BYTES).decode(
                     "utf-8", errors="replace"
                 )
@@ -1766,6 +1790,8 @@ def _ddg_search_sync(query: str, max_results: int = 5, timeout_s: float = 10.0) 
         results = fetch_web_fallback_results(query, max_results=max_results, timeout_s=timeout_s)
         if results:
             return results
+    except kernel_door.Refused:      # refused NOW (the roster changed since the tool's own check): never "no rows", which the
+        raise                        # caller would follow with its next way out
     except Exception:
         pass
 
@@ -1903,6 +1929,7 @@ async def _google_maps_local_search(
     try:
         page = await ctx.new_page()
         await page.goto(search_url, wait_until="domcontentloaded", timeout=20000)
+        lookup_door.sent(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
         # Let the JS results panel render
         await page.wait_for_timeout(3500)
 
@@ -1979,6 +2006,7 @@ async def _google_maps_local_search(
                             wait_until="domcontentloaded",
                             timeout=12000,
                         )
+                        lookup_door.sent(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
                         fb_html = await fb_page.content()
                     finally:
                         await fb_page.close()
@@ -2066,6 +2094,10 @@ async def _web_research(query: str, user_id: str = "") -> str:
     5. Visit pages up to the depth limit; auto-fill any location/postcode gate
     6. Return extracted text so the LLM can synthesise the final answer
     """
+    try:
+        await lookup_door.acheck(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+    except kernel_door.Refused as exc:      # a caller the kernel does not know: nothing leaves the box in their name
+        return exc.line()
     try:
         from cloakbrowser import launch_context_async  # type: ignore[import]
     except ImportError:
@@ -2193,6 +2225,7 @@ async def _web_research(query: str, user_id: str = "") -> str:
                 wait_until="domcontentloaded",
                 timeout=20000,
             )
+            lookup_door.sent(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
             _add_urls(await ddg_page.content(), max_results=8)
         finally:
             await ddg_page.close()
@@ -2208,6 +2241,7 @@ async def _web_research(query: str, user_id: str = "") -> str:
                     wait_until="domcontentloaded",
                     timeout=20000,
                 )
+                lookup_door.sent(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
                 _add_urls(await ddg_page2.content(), max_results=6)
             finally:
                 await ddg_page2.close()
@@ -2296,6 +2330,7 @@ async def _web_research(query: str, user_id: str = "") -> str:
                 # the browser connects (so page.goto raises -> handled below).
                 await guard_browser_page(page)
                 await page.goto(url, wait_until="domcontentloaded", timeout=12000)
+                lookup_door.sent(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
                 # Let JS settle before any interaction
                 await page.wait_for_timeout(800)
                 await _dismiss_overlays(page)
@@ -2536,6 +2571,7 @@ async def _cloak_search(query: str, max_results: int = 5, timeout_ms: int = 2000
     try:
         page = await ctx.new_page()
         await page.goto(search_url, wait_until="domcontentloaded", timeout=timeout_ms)
+        lookup_door.sent(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
         html = await page.content()
     finally:
         await ctx.close()
@@ -2691,6 +2727,10 @@ async def _web_browse(url: str, user_id: str = "", timeout_ms: int = 25000) -> s
     stops the model being talked into fetching localhost / link-local / RFC1918
     (SSRF into Zoe's own services or the house network).
     """
+    try:
+        await lookup_door.acheck(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+    except kernel_door.Refused as exc:      # a caller the kernel does not know: nothing leaves the box in their name
+        return exc.line()
     import importlib.util as _ilu
     import re as _re
     from html import unescape as _unescape
@@ -2729,6 +2769,7 @@ async def _web_browse(url: str, user_id: str = "", timeout_ms: int = 25000) -> s
         # metadata cannot be fetched. Same guard the MCP browser tools install.
         await guard_browser_page(page)
         await page.goto(raw, wait_until="domcontentloaded", timeout=timeout_ms)
+        lookup_door.sent(lookup_door.WEB_FETCH)      # ZOE_OS_LOOKUPS=kernel: it has been sent: told to the kernel now; off = a flag read
         html = await page.content()
     except Exception as exc:  # noqa: BLE001
         logger.info("web_browse: load failed for %s: %s", raw[:80], exc)
@@ -2767,6 +2808,10 @@ async def _web_search_ddg(query: str, user_id: str = "") -> str:
     For local business discovery, multi-store price comparison, or any task
     requiring multiple site visits, use _web_research (backing deep_web_research).
     """
+    try:
+        await lookup_door.acheck(lookup_door.WEB_SEARCH)      # ZOE_OS_LOOKUPS=kernel: nothing leaves for someone off the roster; off = a flag read
+    except kernel_door.Refused as exc:      # a caller the kernel does not know: nothing leaves the box in their name
+        return exc.line()
     import asyncio as _asyncio
     import importlib.util as _ilu
 
@@ -2788,7 +2833,7 @@ async def _web_search_ddg(query: str, user_id: str = "") -> str:
         if tavily_enabled():
             loop = _asyncio.get_running_loop()
             tav = await loop.run_in_executor(
-                None, lambda: tavily_search_sync(query, max_results=6, timeout_s=8.0)
+                None, lookup_door.carry(lambda: tavily_search_sync(query, max_results=6, timeout_s=8.0))
             )
             if tav:
                 return _fmt(tav)
@@ -2799,10 +2844,12 @@ async def _web_search_ddg(query: str, user_id: str = "") -> str:
     try:
         loop = _asyncio.get_running_loop()
         results = await loop.run_in_executor(
-            None, lambda: _ddg_search_sync(query, max_results=6, timeout_s=10.0)
+            None, lookup_door.carry(lambda: _ddg_search_sync(query, max_results=6, timeout_s=10.0))
         )
         if results:
             return _fmt(results)
+    except kernel_door.Refused as exc:      # refused part-way (the roster changed under this search): FINAL, the browser
+        return exc.line()                   # fallback below is not tried for someone the door has just refused
     except Exception as exc:
         logger.info("web_search: ddgs failed (%s) — trying CloakBrowser", exc)
 
@@ -2968,6 +3015,12 @@ def _zoe_base_url() -> str:
 
 async def _dispatch_tool(tool_name: str, args: dict, user_id: str = "guest") -> str:
     """Dispatch a tool call and return result as string."""
+    import kernel_door
+
+    # the tool handler is the entry point of the write: ONE snapshot before anything is awaited, handed to the MCP tools
+    # (``handle_tool``) and to the memory write below
+    stamps_at = kernel_door.stamps_now("reminders", "calendar", "notes", "journal", "people", "memory", "lists")
+    acting = memory_actor.Member(str(user_id or ""), stamps_at)
     if tool_name in {
         "calendar_today",
         "calendar_list_events",
@@ -2985,7 +3038,7 @@ async def _dispatch_tool(tool_name: str, args: dict, user_id: str = "guest") -> 
             mcp_args = dict(args or {})
             # Keep MCP tools user-scoped where available.
             mcp_args.setdefault("_user_id", user_id)
-            return await _mcp_handle_tool(tool_name, mcp_args)
+            return await _mcp_handle_tool(tool_name, mcp_args, stamps_at=stamps_at)
         except Exception as exc:
             return json.dumps({"error": f"mcp_tool_failed:{tool_name}:{exc}"})
 
@@ -3010,6 +3063,7 @@ async def _dispatch_tool(tool_name: str, args: dict, user_id: str = "guest") -> 
             return await _mcp_handle_tool(
                 "panel_navigate",
                 {"url": url, "panel_id": panel_id, "_user_id": user_id},
+                stamps_at=stamps_at,
             )
         except Exception as exc:
             return json.dumps({"error": f"open_touch_page_failed:{exc}"})
@@ -3031,6 +3085,7 @@ async def _dispatch_tool(tool_name: str, args: dict, user_id: str = "guest") -> 
             summary=args.get("summary", ""),
             user_id=user_id,
             tags=args.get("tags"),
+            acting=acting,
         )
         return "Memory stored." if ok else "Memory storage failed (MemPalace unavailable)."
 
@@ -3054,6 +3109,7 @@ async def _dispatch_tool(tool_name: str, args: dict, user_id: str = "guest") -> 
             summary=summary,
             user_id=user_id,
             tags=[memory_type],
+            acting=acting,
         )
         return f"Memory stored: '{summary[:80]}'" if ok else "Memory storage failed."
 
@@ -3982,6 +4038,7 @@ async def _background_memory_save(
                     confidence=0.68,
                     status="approved",
                     tags=["conversation", "legacy_fallback"],
+                    acting=memory_actor.AUTOMATIC,
                 )
         except Exception as fallback_exc:
             logger.debug("background_memory_save fallback failed: %s", fallback_exc)

@@ -234,6 +234,72 @@ def profile_entry(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+# ── router promotion watch (informational) ───────────────────────────────────
+ROUTER_WATCH_MEANING = {
+    "recall_memory_handed_back": (
+        "of the clips whose EXPECTED router tool was recall_memory (owner label router_tool, else the baseline's "
+        "recorded router_tool on an OK baseline run), how many now carry NO router tool (the router handed the turn "
+        "to the brain); recall_memory_other_tool = they now carry a different tool"),
+    "chat_now_tool": (
+        "of the clips EXPECTED to be plain chat (owner label, else the baseline: no router tool and router domain "
+        "chat or absent), how many now carry a router tool (the router acted on chat)"),
+    "basis": ("derived from the per-clip route labels the replay records (router_tool / router_domain), compared "
+              "with the owner label or the baseline profile; clips with no labels on either side are 'unjudged'. "
+              "Informational only: these numbers never change the probe's status."),
+}
+
+
+def _expected_router(base: dict[str, Any] | None, owner: dict[str, Any] | None) -> tuple[str, Any, Any] | None:
+    """(source, router_tool, router_domain) a clip is expected to show, or None when unknown."""
+    if owner is not None and ("router_tool" in owner or "router_domain" in owner):
+        return "owner", owner.get("router_tool"), owner.get("router_domain")
+    if isinstance(base, dict) and base.get("verdict") == OK and isinstance(base.get("labels"), dict):
+        lab = base["labels"]
+        if "router_tool" not in lab and "router_domain" not in lab:
+            return None          # a label that names no router field says nothing about the router
+        return "baseline", lab.get("router_tool"), lab.get("router_domain")
+    return None
+
+
+def router_watch(rows: list[dict[str, Any]], baseline: dict[str, Any] | None,
+                 owner_labels: dict[str, dict[str, Any]], pinned_ids: list[str] | None,
+                 clip_id_of: Callable[[dict[str, Any]], str | None]) -> dict[str, Any]:
+    """Two counts a router-promotion replay watches (docs/knowledge/router-promotion-2026-12.md):
+    recall_memory hand-backs and chat clips that now act. Counts and clip ids only (no text);
+    pure; it NEVER feeds the pass/fail verdict. Meanings: ROUTER_WATCH_MEANING."""
+    by_id = {cid: r for r in rows or [] if (cid := clip_id_of(r))}
+    prof = baseline_profile(baseline)
+    ids = list(pinned_ids) if pinned_ids else list(by_id)
+    out: dict[str, Any] = {"recall_memory_expected": 0, "recall_memory_handed_back": 0,
+                           "recall_memory_other_tool": 0, "chat_expected": 0, "chat_now_tool": 0,
+                           "unjudged": 0, "handed_back_clips": [], "chat_now_tool_clips": [],
+                           "meaning": dict(ROUTER_WATCH_MEANING)}
+    for cid in ids:
+        exp = _expected_router(prof.get(cid), owner_labels.get(cid))
+        row = by_id.get(cid)
+        now = _labels_of(row) if row is not None else None
+        if now is not None and "router_tool" not in now and "router_domain" not in now:
+            now = None           # a replay label with no router field says nothing about the router
+        if exp is None or now is None:
+            out["unjudged"] += 1
+            continue
+        _, e_tool, e_dom = exp
+        tool = now.get("router_tool")
+        if e_tool == "recall_memory":
+            out["recall_memory_expected"] += 1
+            if tool is None:
+                out["recall_memory_handed_back"] += 1
+                out["handed_back_clips"].append(cid)
+            elif tool != "recall_memory":
+                out["recall_memory_other_tool"] += 1
+        elif e_tool is None and e_dom in (None, "chat"):
+            out["chat_expected"] += 1
+            if tool is not None:
+                out["chat_now_tool"] += 1
+                out["chat_now_tool_clips"].append(cid)
+    return out
+
+
 # ── self-test verdicts ───────────────────────────────────────────────────────
 def fault_caught(fault: str, clip_eval: dict[str, Any], expected_ok: int) -> tuple[bool, str]:
     """Did the per-clip checks go red on an injected fault? ``expected_ok`` is the

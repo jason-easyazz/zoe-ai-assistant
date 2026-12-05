@@ -6,6 +6,8 @@ Pytest suite for the production API: router contracts, agent harness behavior, c
 
 ## Local Contracts
 
+- `test_household_text_inventory.py` permits `household_text.py` in the pendant metadata allowlists only while its import closure remains stdlib plus `forget_reach`, import/render does no store I/O, and file I/O in the module stays confined to the explicit documentation CLI. Scan only repository source; prune data/model/cache directories before descent and never follow directory symlinks.
+
 - **Importing a local service module (`routers.*`, `zoe_agent`, `mcp_server`) does NOT by itself make a test Jetson-only.** What decides it is whether the *import chain* is green under the slim dep list — many routers lazy-import their heavy engines inside functions, so importing them needs only slim deps. Prove it (see the parent [tests/AGENTS.md](../../../tests/AGENTS.md): slim venv + no network + `TZ=UTC`) and mark `ci_safe`; if the chain drags in MemPalace/torch, a live service, or a live DB, leave it unmarked and it still runs on the Jetson.
 - Starting the full FastAPI lifespan (`TestClient(app)`) IS still Jetson-only.
 - CI-safe voice smoke (`test_voice_smoke_ci.py`) additionally MUST stay model/network/db free — fake STT (`_run_moonshine`) and every TTS provider, never load a model, never hit the network. Don't add `TestClient(app)` or heavy top-level imports to it.
@@ -25,7 +27,9 @@ Pytest suite for the production API: router contracts, agent harness behavior, c
 
 ## Work Guidance
 
-(empty)
+- `test_text_log_erase_safety.py` injects the actual STT rotation helper between inode verification and replacement, checks both writer locks, drives an erase landing mid-STT and between the capture WAV and TXT writes (also end-to-end in `test_telegram_media.py`), and plants capture symlinks and directory replacement races. `tests/unit/test_capture_erase_isolation.py` starts pytest with an inherited synthetic canary directory to check both shared conftests before imports and during a member erase.
+
+- `test_dreaming_passes_off_loop.py` injects source deletion/rejection between the synthesis pre-check and ingest, with unchanged, unreadable post-check and pre-existing-candidate controls. It also checks the real ingest creation receipt; deletion after the post-check is outside this race test.
 
 ## Verification
 
@@ -60,3 +64,17 @@ Background + plan: `docs/architecture/brain-tool-selection-reliability.md`.
 ## Child DOX Index
 
 - [samantha_live/AGENTS.md](samantha_live/AGENTS.md) — LIVE-integration proofs for the Samantha memory engine (real Gemma + real store), gated off CI, demo-users only: core loop (`test_live_core.py`), dedup/durability (`test_live_dedup.py`), and cross-user isolation / owner resolution / idle timing (`test_live_isolation.py`).
+- [scenarios/AGENTS.md](scenarios/AGENTS.md) — household scenarios (`ci_safe`): invented members speak on the panel or their phones through the REAL voice turn, against a simulated house (stateful Home Assistant / music fakes, the migrated schema in SQLite, a fixed clock, a stubbed brain), and the WORLD is checked. A behaviour finding in review becomes a scenario there.
+
+- `test_os_shadow_forget.py`, the forget-caller tests (`callers` / `entity` / `cascade_env` fixtures): behaviour only - each RUNS the caller over an in-memory store whose `erase_rows` forgets the shadow first, against the fake kernel (`forget_mode = "refuse_all"`, from the start or from the moment the eraser is entered), and each has a no-shadow-state or ordinary-failure control. Never prove a call, an order or an absence by reading source text; a structural (AST) check needs a mutation control. `STATE_CHECKS` pins what a forget costs with no shadow state.
+
+- `test_exact_words_transcript_postgres.py` is OPT-IN real-PostgreSQL coverage of the parked transcript flag (`exact_words._transcript_rows`, `park_transcript`, the "messages" finish, across a restart): `ZOE_TEST_PG_URL=postgresql://... python3 -B -m pytest -p no:cacheprovider -q services/zoe-data/tests/test_exact_words_transcript_postgres.py` from the repo root, against a THROWAWAY database only (its name must contain `test` or `scratch`, else it refuses). It builds its own schema from migration 0001's CREATE TABLE text and drops it. Not `ci_safe`; skips without the variable; `ZOE_REQUIRE_PG_TESTS=1` makes a missing URL a failure.
+
+- `test_os_shadow_settle.py` pins the state directory's settle rule on BOTH copies of the shared text (zoe-data's `os_shadow.py` and the lab kernel's `zoe_os/shadow_state.py`, loaded by path): the two blocks are character-identical, a new directory holds no data for the whole wait, every zoe-data writer settles first, a hand-copied directory is refused by the kernel side and is state-present for forgets, and a second process installing during forgets is either seen or has provably written nothing. Clock and sleep are injected: no test waits real seconds.
+
+- `test_os_shadow_forget.py` also covers observation/thread obligations with the real `night_store.MemoryBackend`, index loss,
+  a simulated restart and a failing replay. Its planned-eraser/replay AST comparison rejects both a new unplanned eraser and a removed replay step.
+
+- Planned forget failures use `Plan.failed()`; `Plan.ok()` cannot clear a failed plan. `test_os_shadow_forget.py` checks every planned caller's caught failures with AST mutation controls, and ordinary erase failures through disk parking and replay (six callers). Its `ordinary_callers` fixture confirms the kernel seam without sockets; executor calls still run off-loop, with synchronous joins for sandbox compatibility.
+
+- Failure markers retain replay obligations; they do not universally require an early reply. Entity-forget ordinary physical-erase failures keep the existing reply and cascade, with archived rows parked for replay.

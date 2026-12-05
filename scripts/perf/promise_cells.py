@@ -160,6 +160,7 @@ def rig(env: dict):
     saved_tz = reminder_scan._ZOE_TZ       # read from the environment when the module is first imported: pin it to the rig's clock
     saved_db = db_compat.get_compat_db
     saved_scheduler = reminder_scheduler.schedule_reminder     # the real one binds ``_get_compat_db`` at import: stub the whole boundary
+    saved_schedule_at = reminder_scan.schedule_reminder_at     # the locked schedule a reminder's job goes through (a pool connection + lock)
     with tempfile.TemporaryDirectory(prefix="promise_cells_") as tmp:
         path = str(Path(tmp) / "bar.db")
         _migrate(path, "0033_proactive_candidates.py", "0036_proactive_deliveries.py", "0041_proactive_ledger_lines.py",
@@ -184,6 +185,19 @@ def rig(env: dict):
             write outside this rig (or keep this rig's database after it exits)."""
             db.scheduled.append((user_id, message, item_id))
             return "stub"
+
+        async def fake_schedule_at(_db, reminder_id, user_id, send_at=None, **_kw):
+            """The locked reminder schedule (``reminder_scan.schedule_reminder_at``), stubbed at its seam: the real one borrows a pool
+            connection and takes an advisory lock this rig does not have. Like the real one it reads the reminder FROM ITS ROW (the
+            member and the title as stored now, not a copy taken earlier) and schedules nothing for a reminder that is gone."""
+            async with fake_db() as conn:
+                cur = await conn.execute("SELECT user_id, title FROM reminders WHERE id = ? AND is_active = 1 AND acknowledged = 0 "
+                                         "AND deleted = 0", (reminder_id,))
+                row = await cur.fetchone()
+            if row is None:
+                return None
+            db.scheduled.append((row["user_id"], row["title"] or "Reminder", reminder_id))
+            return reminder_id
         db.scheduled = []
 
         for k in _ENV_KEYS:
@@ -191,6 +205,7 @@ def rig(env: dict):
         os.environ.update({"ZOE_TIMEZONE": "UTC", "ZOE_PROACTIVE_SELECTOR": "1", "ZOE_RESTRAINT": "off", "ZOE_EXPERT_ENABLED": "0", **env})
         db_compat.get_compat_db = fake_db
         reminder_scheduler.schedule_reminder = fake_schedule
+        reminder_scan.schedule_reminder_at = fake_schedule_at
         reminder_scan._ZOE_TZ = zoneinfo.ZoneInfo("UTC")
         mp.reset()
         user_erase_gate.reset()
@@ -205,6 +220,7 @@ def rig(env: dict):
         finally:
             db_compat.get_compat_db = saved_db
             reminder_scheduler.schedule_reminder = saved_scheduler
+            reminder_scan.schedule_reminder_at = saved_schedule_at
             reminder_scan._ZOE_TZ = saved_tz
             for (mod, name), value in saved_globals.items():
                 setattr(mod, name, value)
