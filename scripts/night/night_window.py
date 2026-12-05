@@ -2416,7 +2416,12 @@ class NightWindow(bk.Window):
         for job in dropped:
             self._after_record(job, "skipped", f"dropped for time (priority {job.priority}): {max(0.0, left_s) / 60:.0f} min left before {cfg.flow_end // 60:02d}:{cfg.flow_end % 60:02d}, "
                                               f"the remaining stages need {sum(j.plan_s for j in runnable) / 60:.0f}")
-        for job in kept:
+        for i, job in enumerate(kept):
+            # A stage's kill time leaves the plan_s of every LATER kept stage with a higher priority (a lower number): an early low-priority stage that overruns its typical time must
+            # not eat the off-box backup's (priority 1) share. exec_job clips the timeout by keep_s (and skips the stage when what is left is under its min_s).
+            reserve_s = sum(j.plan_s for j in kept[i + 1:] if j.priority < job.priority)
+            if reserve_s:
+                job = dataclasses.replace(job, keep_s=job.keep_s + reserve_s)
             try:
                 rec = self.exec_job(job, "after", cfg.live_health_port, "", 1)
             except Exception as exc:  # noqa: BLE001 - one stage never stops the next

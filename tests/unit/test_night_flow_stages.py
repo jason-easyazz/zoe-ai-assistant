@@ -4,6 +4,7 @@ Uses the Host-seam doubles of test_night_window.py / test_night_presleep.py; not
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -214,6 +215,34 @@ def test_little_time_left_drops_the_low_priority_stages_with_a_line_each(tmp_pat
     assert by["offbox_backup"]["status"] != "skipped"                       # priority 1 survives
 
 
+def test_an_overrunning_early_stage_leaves_the_later_higher_priority_stages_their_planned_time(tmp_path):
+    """Review: plan_after keeps every stage, but each exec_job used to get ALL the time left, so a router_finish and a voice replay that each ran to their kill
+    time ate the off-box backup's (priority 1) share and it was skipped. Now an earlier stage's kill time keeps the plan_s of every later kept stage with a
+    higher priority. Control run: the reserve removed from run_after_jobs -> offbox_backup is skipped ('only 0 min left ...')."""
+    w, host, _ = run_flow(tmp_path)
+    w.cfg.flow_end = int(w.minutes_now()) + 115                             # e.g. 03:55 to 05:50, a candidate pending: ~56 min of plans fit
+    orig = host.run_watched
+    timeouts: dict = {}
+
+    def overrun(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
+        name = argv[-1] if "night-flow-stage" in argv else os.path.basename(argv[1])
+        timeouts[name] = timeout
+        res = orig(argv, timeout, env, tick, log_path, interval)
+        if name in (os.path.basename(str(w.cfg.selftrain_script)), "zoe-voice-regression.service"):
+            host.t += timeout - host.job_s                                   # ran to its kill time
+            return type(res)(124, "")
+        return res
+    host.run_watched = overrun
+    w.run_after_jobs()
+    by = {j["name"]: j for j in w.jobs if j["backend"] == "after"}
+    assert by["offbox_backup"]["status"] not in ("skipped", "no time"), by["offbox_backup"]
+    assert timeouts["zoe-offbox-backup.service"] >= nw.flow_stage("offbox_backup").budget_s     # it got at least its planned share
+    # the router stage (priority 4) left the voice replay (2), serena (3) and the off-box copy (1) their plans; the replay (2) left the off-box copy its plan
+    left0 = 115 * 60.0 - 60.0
+    rf = os.path.basename(str(w.cfg.selftrain_script))
+    assert timeouts[rf] <= left0 - sum(nw.flow_stage(n).budget_s for n in ("voice_regression", "serena_restart", "offbox_backup")) + 1
+
+
 def test_unknown_after_stage_is_refused_at_configuration(tmp_path):
     with pytest.raises(nw.Refused):
         make(tmp_path, argv=["--after-stages", "voice_regression,nonsense"])
@@ -375,6 +404,21 @@ def test_the_unit_runs_the_router_recovery_on_every_way_out_after_the_restore():
     assert stops[0].endswith("night_window.sh --restore-only")
     assert any(ln.startswith("ExecStopPost=-") and ln.endswith("router_selftrain.py --recover-if-marked") for ln in stops[1:]), \
         "the safety net behind a hard-killed router stage (a no-op that touches nothing without a marker)"
+
+
+def test_the_unit_stops_every_post_stage_unit_and_unsets_the_flow_variable_on_every_way_out():
+    """A killed or stopped night unit ends the `start --wait` CLIENT, not the post stage's own unit, and the wrapper's unset never runs: the unit's exit
+    net must stop every POST_STAGE_UNITS unit and unset NIGHT_FLOW_STAGE, or an off-box backup / restore drill keeps running (guards stood down) after
+    the unit - and the deploy / test pause that follows it - has ended. Control run: that ExecStopPost line deleted -> no line matches below."""
+    body = (REPO / "scripts" / "night" / "systemd" / "zoe-night-window.service").read_text()
+    stops = [ln for ln in body.splitlines() if ln.startswith("ExecStopPost=")]
+    assert stops[0].endswith("night_window.sh --restore-only")                          # the restore stays first
+    nets = [ln for ln in stops[1:] if ln.startswith("ExecStopPost=-") and "unset-environment NIGHT_FLOW_STAGE" in ln]
+    assert len(nets) == 1, "no exit net stops the post-stage units / unsets NIGHT_FLOW_STAGE"
+    stop_cmd = re.search(r"systemctl --user stop ([^;']+)", nets[0])
+    assert stop_cmd, nets[0]
+    assert set(stop_cmd.group(1).split()) == set(nw.POST_STAGE_UNITS.values())             # every post-stage unit, and nothing else
+    assert "router" not in nets[0]                                                         # never touches the router (self-train off = nothing router-related)
 
 
 def test_the_voice_regression_cap_covers_the_documented_quiet_wait_plus_the_replay():

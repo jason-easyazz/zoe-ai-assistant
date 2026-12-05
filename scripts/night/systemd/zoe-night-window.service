@@ -45,6 +45,10 @@ ExecStopPost=%h/assistant/scripts/night/night_window.sh --restore-only
 ExecStopPost=-/bin/sh -c 'p=info; [ "$$SERVICE_RESULT" = success ] || p=err; %h/assistant/scripts/night/night_window.sh --summary | /usr/bin/systemd-cat -t zoe-night-window -p $$p'
 # Behind the restore: heal a router stage that was hard-killed mid-swap or mid-GPU-window (the deploy marker / GPU marker on disk; a no-op that touches nothing - no brain check - when no marker is on disk). The flow runs the same recovery itself after a timed-out stage; this is the net for a unit kill.
 ExecStopPost=-/usr/bin/python3 %h/assistant/scripts/maintenance/router_selftrain.py --recover-if-marked
+# Behind that: a post stage's unit outlives a killed or stopped night unit (`start --wait` only ends the client), and so would NIGHT_FLOW_STAGE=1 in the user manager (it stands the off-box backup's
+# and the restore drill's night guards down). Stop every post-stage unit (a no-op for an inactive one: on a normal exit each stage already waited its unit out) and unset the variable, so nothing
+# of the flow keeps running once the unit - and with it the deploy / test pause - has ended. The unit list is POST_STAGE_UNITS in night_window.py (a test pins the two together).
+ExecStopPost=-/bin/sh -c 'systemctl --user stop zoe-voice-regression.service zoe-serena-pregate-restart.service zoe-offbox-backup.service zoe-backup-verify.service; systemctl --user unset-environment NIGHT_FLOW_STAGE'
 # The voice stack's memory rule (scripts/setup/systemd/llama-server.service: MemorySwapMax=0, "a swapped brain is a broken brain"): nothing here may ever be swapped. The 12B itself is a transient unit the script starts
 # with MemorySwapMax=0 and LimitMEMLOCK=infinity; this covers the job processes (the digest, dreaming and night-mind runners). No MemoryMax: a hard ceiling plus no swap would
 # turn a RAM spike into a kill of a job that the script's own 1,200 MiB MemAvailable floor handles more gracefully.

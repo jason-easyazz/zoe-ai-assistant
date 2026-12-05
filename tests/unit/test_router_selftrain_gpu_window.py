@@ -564,6 +564,7 @@ def night(tmp_path, monkeypatch):
     monkeypatch.setattr(rs, "take_run_lock", lambda *a, **k: -1)
     monkeypatch.setattr(rs, "unit_active", lambda u: False)                      # the window stopped everything
     monkeypatch.setattr(rs, "mem_available_mb", lambda: 9000)
+    monkeypatch.setattr(rs, "free_disk_mb", lambda p: 99999)
     monkeypatch.setattr(rs, "cuda_visible", lambda *a, **k: (True, "CUDA visible"))
     monkeypatch.setattr(rs, "check_candidate", lambda args: (tmp_path / "candidate_X.jsonl", [{"text": "a"}, {"text": "b"}], {}))
     monkeypatch.setattr(rs, "require_warm_start", lambda will_train=True: None)
@@ -619,7 +620,7 @@ def test_night_train_refuses_outside_a_sleep(night, monkeypatch):
     assert "only inside the night window" in str(ei.value) and night.calls == []
 
 
-@pytest.mark.parametrize("what", ["pending", "no_candidate", "no_cuda", "no_memory", "no_time"])
+@pytest.mark.parametrize("what", ["pending", "no_candidate", "no_cuda", "no_memory", "no_disk", "no_time"])
 def test_night_train_that_has_nothing_to_do_is_degraded_not_failed(night, monkeypatch, what):
     args = _night_args()
     if what == "pending":
@@ -630,9 +631,14 @@ def test_night_train_that_has_nothing_to_do_is_degraded_not_failed(night, monkey
         monkeypatch.setattr(rs, "cuda_visible", lambda *a, **k: (False, "no device"))
     elif what == "no_memory":
         monkeypatch.setattr(rs, "mem_available_mb", lambda: 500)
+    elif what == "no_disk":                                                     # the manual preflight's free-disk floor holds on the night path too
+        seen: list = []
+        monkeypatch.setattr(rs, "free_disk_mb", lambda p: seen.append(p) or rs.MIN_FREE_DISK_MB - 1)
     else:
         args = _night_args(rs.NIGHT_AFTER_TRAIN_RESERVE_S + rs.NIGHT_MIN_TRAIN_S - 1)
     assert rs.night_train(args) == 3 and night.calls == []                      # exit 3 = the window reports it `degraded`, never a red night
+    if what == "no_disk":                                                       # measured where the checkpoints + export land, before any write
+        assert seen and (seen[0] == rs.SELFTRAIN_DIR / "work" or seen[0] in (rs.SELFTRAIN_DIR / "work").parents)
 
 
 def test_a_stale_pending_candidate_is_dropped_and_a_new_round_starts(night):

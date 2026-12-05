@@ -607,6 +607,14 @@ def night_train(args) -> int:
             log(f"MemAvailable {avail} MB < {MIN_TRAIN_MEM_MB} MB even inside the sleep - not training")
             journal["outcome"] = "no_memory"
             return 3
+        # The same free-disk floor the manual preflight() holds, checked on the filesystem the trainer's checkpoints and the GGUF export
+        # are written to (SELFTRAIN_DIR/work), BEFORE any of those large writes: a low-disk night is degraded, never a full filesystem.
+        disk_at = next((p for p in (SELFTRAIN_DIR / "work", *(SELFTRAIN_DIR / "work").parents) if p.exists()), REPO)
+        disk = free_disk_mb(disk_at)
+        if disk < MIN_FREE_DISK_MB:
+            log(f"only {disk} MB free disk at {disk_at} (< {MIN_FREE_DISK_MB} MB) - not training")
+            journal["outcome"] = "no_disk"
+            return 3
         budget = args.budget_s if args.budget_s else 40 * 60.0
         train_s = budget - NIGHT_AFTER_TRAIN_RESERVE_S
         if train_s < NIGHT_MIN_TRAIN_S:
