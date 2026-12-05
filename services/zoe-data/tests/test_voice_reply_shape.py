@@ -192,3 +192,65 @@ async def test_responding_broadcast_and_synthesis_order(monkeypatch, nowait):
     assert spoken == SENTS[:3]
     names = bc.names()
     assert max(i for i, n in enumerate(names) if n == "voice:responding") < names.index("voice:done")
+
+
+@pytest.mark.asyncio
+async def test_a_responding_send_slower_than_two_seconds_never_lets_the_next_overtake_it(monkeypatch):
+    """Review: with ZOE_VOICE_RESPONDING_NOWAIT on, the first sentence's send takes 2.6 s (past the old 2 s wait). The later sends must
+    still arrive AFTER it, in sentence order, and before voice:done."""
+    import routers.voice_tts as vt
+
+    monkeypatch.setenv("ZOE_VOICE_RESPONDING_NOWAIT", "1")
+    bc = _wire(monkeypatch, _agent([s + " " for s in SENTS[:3]]))
+    orig = bc.broadcast
+
+    async def slow_first(channel, event, payload):
+        if event == "voice:responding" and payload.get("text") == SENTS[0]:
+            await asyncio.sleep(2.6)
+        await orig(channel, event, payload)
+
+    bc.broadcast = slow_first
+
+    async def tts(t, *_a, **_k):
+        if t == SENTS[2]:
+            await asyncio.sleep(3.2)     # the turn outlives the slow first send, so the finish does not cut it short
+        return b"RIFF-wav"
+
+    monkeypatch.setattr(vt, "_synthesize_kokoro_sidecar", tts)
+    resp = await _turn("what's the weather like this week")
+    _ = [c async for c in resp.body_iterator]
+    spoken = [p["text"] for p in bc.of("voice:responding") if not p.get("processing_ack")]
+    assert spoken == SENTS[:3], spoken
+    names = bc.names()
+    assert max(i for i, n in enumerate(names) if n == "voice:responding") < names.index("voice:done")
+
+
+@pytest.mark.asyncio
+async def test_a_stuck_responding_send_is_dropped_not_delivered_after_the_card(monkeypatch):
+    """A send that is still stuck when the turn finishes is cancelled (stale; the card carries the full reply): nothing reaches the
+    panel as voice:responding after the card or voice:done, and what did arrive is in order."""
+    import routers.voice_tts as vt
+
+    monkeypatch.setenv("ZOE_VOICE_RESPONDING_NOWAIT", "1")
+    bc = _wire(monkeypatch, _agent([s + " " for s in SENTS[:3]]))
+    orig = bc.broadcast
+
+    async def stuck_first(channel, event, payload):
+        if event == "voice:responding" and payload.get("text") == SENTS[0]:
+            await asyncio.sleep(4.0)
+        await orig(channel, event, payload)
+
+    bc.broadcast = stuck_first
+
+    async def tts(t, *_a, **_k):
+        return b"RIFF-wav"
+
+    monkeypatch.setattr(vt, "_synthesize_kokoro_sidecar", tts)
+    resp = await _turn("what's the weather like this week")
+    _ = [c async for c in resp.body_iterator]
+    await asyncio.sleep(4.5)             # anything not cancelled would land now
+    names = bc.names()
+    last_text = max((i for i, n in enumerate(names) if n == "voice:responding"), default=-1)
+    assert last_text < names.index("voice:done"), names
+    spoken = [p["text"] for p in bc.of("voice:responding") if not p.get("processing_ack")]
+    assert spoken == [s for s in SENTS[:3] if s in spoken], spoken

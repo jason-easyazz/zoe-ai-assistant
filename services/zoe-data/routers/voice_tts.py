@@ -5731,6 +5731,7 @@ async def voice_command(
                 # in order (each send waits for the one before it), so a slow panel socket never sits in front of synthesis.
                 # The card / voice:done wait (bounded) for the last one, so the panel never gets text after "done".
                 _responding_tail: list = [None]
+                _responding_live: set = set()
                 # FIRST_TEXT (first_text_trace, ZOE_FIRST_TEXT_LOG): the brain chain's wrappers mark when the first
                 # speakable text left each of them; the loop adds its own marks and logs one line per turn.
                 _ft_trace: Optional[dict] = None
@@ -5749,18 +5750,21 @@ async def voice_command(
 
                     async def _send() -> None:
                         if prev is not None:
-                            try:
-                                await asyncio.wait_for(asyncio.shield(prev), 2.0)
-                            except BaseException:  # noqa: BLE001 - order is best effort; never block the turn on it
-                                pass
+                            # STRICT order: wait for the earlier send to END (done, or cancelled by the finish below), however long
+                            # it takes. ``asyncio.wait`` neither raises its result nor cancels it. It cannot hang: every send's
+                            # own broadcast is capped just below.
+                            await asyncio.wait([prev])
                         try:
-                            await _bc_stream.broadcast(_panel_channel(panel_id), "voice:responding", payload)
-                        except Exception:
+                            await asyncio.wait_for(
+                                _bc_stream.broadcast(_panel_channel(panel_id), "voice:responding", payload), 5.0)
+                        except Exception:  # noqa: BLE001 - a slow/hung socket drops THIS (stale) text; never reorders the next
                             pass
 
                     task = asyncio.ensure_future(_send())
                     _BG_TASKS.add(task)
                     task.add_done_callback(_BG_TASKS.discard)
+                    _responding_live.add(task)
+                    task.add_done_callback(_responding_live.discard)
                     _responding_tail[0] = task
                     return None
 
@@ -5771,12 +5775,15 @@ async def voice_command(
                     nonlocal _card_sent, _screen_finished
                     if _screen_finished:
                         return
-                    _last_responding = _responding_tail[0]
-                    if _last_responding is not None and not _last_responding.done():
-                        try:
-                            await asyncio.wait_for(asyncio.shield(_last_responding), 2.0)
-                        except Exception:
-                            pass
+                    _pending = [t for t in _responding_live if not t.done()]
+                    if _pending:
+                        # Wait (bounded) for the queued texts; any still unsent after that are STALE (the card below carries the
+                        # full reply) and are cancelled, so no responding text can reach the panel after the card / voice:done.
+                        _, _late = await asyncio.wait(_pending, timeout=2.0)
+                        if _late:
+                            for _t in _late:
+                                _t.cancel()
+                            await asyncio.wait(_late)
                     if reply and not _card_sent:
                         try:
                             await _bc_stream.broadcast(_panel_channel(panel_id), "ui_action", {
