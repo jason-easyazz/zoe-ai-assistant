@@ -104,18 +104,19 @@ def _post(path: str, body: dict, timeout=60) -> dict:
 
 
 def extract_instructions(repo: Path) -> dict:
-    """ZOE_INSTRUCTIONS + group names, evaluated from the live TS sources with node's strip-types."""
-    import tempfile, shutil
-    zoe = (repo / INSTR_TS).read_text().split("\n")
-    a = next(i for i, l in enumerate(zoe) if l.startswith("export const ACTIVATOR_DOCTRINE"))
-    b = next(i for i, l in enumerate(zoe) if l.startswith("export const ZOE_INSTRUCTIONS"))
+    """ZOE_INSTRUCTIONS + group names, IMPORTED from the live TS sources (node strip-types, run inside the lab so its
+    imports resolve). Was a copy of three files into a temp dir, which broke once the prompt modules gained imports."""
+    import tempfile
+    lab = repo / "labs/flue-zoe-brain-2x"
     with tempfile.TemporaryDirectory() as d:
-        shutil.copy(repo / SOUL_TS, Path(d) / "soul.ts"); shutil.copy(repo / GROUPS_TS, Path(d) / "tool-groups.ts")
         (Path(d) / "gen.ts").write_text(
-            "import { GROUP_SUMMARY, GROUP_NAMES } from './tool-groups.ts';\nimport { ZOE_SOUL } from './soul.ts';\n"
-            + "\n".join(zoe[a:b + 1]) + "\nconsole.log(JSON.stringify({sys: ZOE_INSTRUCTIONS, names: GROUP_NAMES, summary: GROUP_SUMMARY}));\n")
-        r = subprocess.run(["node", "--experimental-strip-types", str(Path(d) / "gen.ts")], capture_output=True, text=True, check=True)
-    return json.loads(r.stdout)
+            f"import {{ ZOE_INSTRUCTIONS }} from '{lab / 'src/agents/zoe.ts'}';\n"
+            f"import {{ GROUP_SUMMARY, GROUP_NAMES }} from '{lab / 'src/tools/tool-groups.ts'}';\n"
+            "console.log(JSON.stringify({sys: ZOE_INSTRUCTIONS, names: GROUP_NAMES, summary: GROUP_SUMMARY}));\n"
+            "process.exit(0);\n")
+        r = subprocess.run(["node", "--experimental-strip-types", str(Path(d) / "gen.ts")], cwd=lab,
+                           capture_output=True, text=True, check=True, timeout=120)
+    return json.loads(r.stdout.strip().splitlines()[-1])
 
 
 def tool_decls(d: dict) -> list[dict]:
@@ -236,10 +237,22 @@ def unit_argv() -> list[str]:
 
 
 class Llama:
-    def __init__(self, out: Path, greedy: bool):
+    def __init__(self, out: Path, greedy: bool, cand: bool = False, draft_n: int | None = None):
+        """The live unit's exact flags on BENCH_PORT. ``cand``: the same flags on the candidate build
+        (``ZOE_BENCH_CAND_BIN``, a llama-server path) - the llama.cpp update comparison. ``draft_n``: override
+        ``--spec-draft-n-max`` (the MTP draft-length check)."""
         self.greedy, self.out = greedy, out
         argv = unit_argv()
-        env = dict(os.environ, LD_LIBRARY_PATH=str(HOME / "llama.cpp-b11194/build-jetson/bin"))
+        if cand:
+            cb = os.environ.get("ZOE_BENCH_CAND_BIN", "")
+            if not cb or not Path(cb).is_file():
+                raise RuntimeError("llama-cand arm: set ZOE_BENCH_CAND_BIN to the candidate llama-server")
+            argv[0] = cb
+        if draft_n is not None:
+            if "--spec-draft-n-max" in argv: argv[argv.index("--spec-draft-n-max") + 1] = str(draft_n)
+            else: argv += ["--spec-draft-n-max", str(draft_n)]
+        # the binary's own lib dir (was a fixed b11194 path, wrong once the live build moved to b11982)
+        env = dict(os.environ, LD_LIBRARY_PATH=str(Path(argv[0]).resolve().parent))
         self.log = open(out / "llama.log", "w")
         self.argv = argv
         self.proc = subprocess.Popen(argv, env=env, stdout=self.log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -250,6 +263,14 @@ class Llama:
             except Exception: time.sleep(1)
         else: raise RuntimeError("llama-server never healthy")
         self.history: dict[str, str] = {}
+        # chat-template fingerprint (the "template vs the July one" check): the same fixed messages rendered by THIS build
+        try:
+            req = urllib.request.Request(f"http://127.0.0.1:{BENCH_PORT}/apply-template", json.dumps({"messages": [
+                {"role": "system", "content": "S"}, {"role": "user", "content": "U"}, {"role": "assistant", "content": "A"},
+                {"role": "user", "content": "U2"}]}).encode(), {"Content-Type": "application/json"})
+            self.template = json.loads(urllib.request.urlopen(req, timeout=10).read()).get("prompt", "")
+        except Exception as e:  # noqa: BLE001 - a fingerprint, never fatal
+            self.template = f"<unavailable: {e}>"
 
     def begin(self, system: str): self.system = system; self.text = "<|turn>system\n" + system + "<turn|>\n"
 
@@ -355,8 +376,13 @@ class LG:
 
 # ---------------------------------------------------------------- arms ----------------------------
 def arm_spec(name: str):
-    """llama-prod | llama-greedy | lg-plain-greedy | lg-n{2,3,4}-{greedy,t07} | lg-n4-sel-greedy"""
-    if name.startswith("llama"): return ("llama", name == "llama-greedy", None, None, False)
+    """llama-prod | llama-greedy | llama[-greedy]-cand[-nK] | lg-plain-greedy | lg-n{2,3,4}-{greedy,t07} | lg-n4-sel-greedy
+
+    ``-cand`` = the candidate build (ZOE_BENCH_CAND_BIN) with the live flags; ``-nK`` = MTP draft length K."""
+    if name.startswith("llama"):
+        m = re.fullmatch(r"llama-(prod|greedy|cand|greedy-cand)(?:-n(\d))?", name)
+        if not m: raise SystemExit("bad arm " + name)
+        return ("llama", m.group(1).startswith("greedy"), int(m.group(2)) if m.group(2) else None, None, m.group(1).endswith("cand"))
     m = re.fullmatch(r"lg-(plain|n(\d))(-sel)?-(greedy|t07)", name)
     if not m: raise SystemExit("bad arm " + name)
     return ("lg", False, None if m.group(1) == "plain" else int(m.group(2)), 0.7 if m.group(4) == "t07" else None, bool(m.group(3)))
@@ -369,7 +395,7 @@ def run_arm(name: str, out: Path, wl: dict, a) -> dict:
     t0 = time.time()
     dl = DropLoop(); dl.start()
     try:
-        eng = Llama(adir, greedy) if kind == "llama" else LG(adir, a.lg_bin, n, temp, (out / "ids16k.bin") if sel else None, out / "sys.txt")
+        eng = Llama(adir, greedy, sel, n) if kind == "llama" else LG(adir, a.lg_bin, n, temp, (out / "ids16k.bin") if sel else None, out / "sys.txt")
     finally:
         dl.ev.set()
     guard = Guard(eng.proc); guard.start()
@@ -391,7 +417,7 @@ def run_arm(name: str, out: Path, wl: dict, a) -> dict:
         mem.update(nvmap_kb_end=nvmap_kb(eng.proc.pid), smaps_end=smaps(eng.proc.pid))
     finally:
         guard.stop_ev.set(); gpu1 = GPU_FREQ.read_text().strip(); eng.stop(); time.sleep(3)
-    meta = {"arm": name, "argv": eng.argv, "load_s": load_s, "memavail_base_kb": base, "memavail_min_kb": guard.min_kb,
+    meta = {"arm": name, "argv": eng.argv, "template": getattr(eng, "template", None), "load_s": load_s, "memavail_base_kb": base, "memavail_min_kb": guard.min_kb,
             "mem": mem, "gpu_hz_start": gpu0, "gpu_hz_end": gpu1, "tripped": guard.tripped}
     (adir / "rows.json").write_text(json.dumps(rows)); (adir / "meta.json").write_text(json.dumps(meta, indent=1))
     return meta
@@ -430,6 +456,8 @@ def cmd_window(a) -> None:
     # Stops the live brain: an explicit operator opt-in only (same gate as the other ZOE_PERF probes).
     if os.environ.get("ZOE_PERF") != "1":
         sys.exit("refusing: the window stops the live llama-server; set ZOE_PERF=1 to opt in (and hold the harness lock)")
+    if any(x.startswith("lg-") for x in a.arms.split(",")) and not a.lg_bin:
+        sys.exit("refusing: lg-* arms need --lg-bin")
     out = Path(a.out); wl = json.loads((out / "workload.json").read_text())
     log = lambda m: print(time.strftime("%H:%M:%S"), m, flush=True)
     t_start = time.time(); log("WINDOW START: stopping llama-server (brain)")
@@ -523,7 +551,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("prep"); p.add_argument("--out", required=True); p.add_argument("--repo", default="."); p.add_argument("--ids16k", action="store_true")
-    w = sub.add_parser("window"); w.add_argument("--out", required=True); w.add_argument("--lg-bin", required=True); w.add_argument("--arms", required=True)
+    w = sub.add_parser("window"); w.add_argument("--out", required=True); w.add_argument("--lg-bin", default="", help="little-gemma binary; needed only for lg-* arms"); w.add_argument("--arms", required=True)
     w.add_argument("--passes", type=int, default=2); w.add_argument("--budget-min", type=float, default=19.0)
     w.add_argument("--arm-min", type=float, default=2.5, help="do not start an arm with less than this left"); w.add_argument("--min-free-kb", type=int, default=5_000_000)
     s = sub.add_parser("summarize"); s.add_argument("--out", required=True)
