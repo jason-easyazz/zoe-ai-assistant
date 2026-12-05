@@ -518,3 +518,20 @@ def test_naming_a_feature_keeps_that_feature_switch(monkeypatch):
     b = _Bridge(monkeypatch, _fglair_house())
     _ask(classify_skybridge_intent("turn on the air con economy mode", None))
     assert b.sent and b.sent[-1][1]["entity_id"] == "switch.ac_uty_demo_economy_mode"
+
+
+def test_switches_that_share_a_non_climate_name_never_cost_a_climate_read(monkeypatch):
+    """The redirect's one climate read happens only when the shared name itself says air conditioner / heat pump: two "Air
+    Purifier" switches keep main's requests exactly (no climate listing)."""
+    reads = []
+    purifiers = [{"entity_id": f"switch.air_purifier_{s}", "name": f"Air Purifier {s.title()}", "domain": "switch", "state": "off",
+                  "on": False, "available": True, "dimmable": False, "brightness": None} for s in ("left", "right")]
+    b = _Bridge(monkeypatch, purifiers)
+
+    async def counted():
+        reads.append(1)
+        return []
+
+    monkeypatch.setattr(smart_home_service, "_climate_devices", counted)
+    _ask(classify_skybridge_intent("turn on the air purifier", None))
+    assert reads == []

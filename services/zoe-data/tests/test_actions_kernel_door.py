@@ -1126,8 +1126,8 @@ async def _everything_off(log):
 async def test_a_quiet_command_for_several_devices_is_sent_before_any_other_device_is_asked(door, monkeypatch, refuse):
     """Round 7 (#2703): "turn everything off" asked the kernel about the kettle plug (an ordinary command) before the lamps'
     off (QUIET) was sent, so a slow kernel delayed turning the lights off by the whole ask deadline. Every QUIET command is sent
-    first; only then is the kernel asked about the rest, all of them before the first of THEM is sent. A refusal of the plug
-    still sends nothing of the rest and raises; the lamps (which the kernel can never refuse) have already gone off.
+    first; only then is the kernel asked about the rest. An OFF is asked device by device (owner 2026-12-05, "every device"): a
+    refusal of the plug leaves it on and names it in the reply; the lamps (which the kernel can never refuse) have gone off.
     Control run: with ``first = []`` in ``resolve_smart_home`` (every command asked ahead, the order of 5b237c28e) the lamps'
     sends at the moment of the plug's ask are 0, not 2, and this fails."""
     asks, reports = _scripted_kernel(monkeypatch, refuse=refuse)
@@ -1140,11 +1140,12 @@ async def test_a_quiet_command_for_several_devices_is_sent_before_any_other_devi
         return await ask_door(area, verb, person, **ids)
 
     monkeypatch.setattr(os_shadow, "ask_door", slow_ask)
+    out = await _everything_off(log)
     if refuse:
-        with pytest.raises(action_doors.HomeRefused):
-            await _everything_off(log)
+        # owner 2026-12-05 ("every device"): an OFF refused for one device leaves the rest done and names it; nothing is raised
+        assert out["controlled_entities"] == ["light.kitchen_lamp", "light.hall_lamp"]
+        assert "can't switch off" in out["spoken_summary"]
     else:
-        out = await _everything_off(log)
         assert out["controlled_entities"] == ["light.kitchen_lamp", "light.hall_lamp", "switch.kettle_plug"]
     assert asks == ["switch.kettle_plug"] and sent_when_asked == [["light.hall_lamp", "light.kitchen_lamp"]]
     sent = [e[3]["entity_id"] for e in _sent(log, "house")]

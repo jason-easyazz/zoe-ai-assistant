@@ -571,18 +571,24 @@ def _climate_tokens(text: str) -> list[str]:
 
 
 def _shared_stem(targets: list[dict[str, Any]], query: str) -> bool:
-    """Do the matched devices' names share a leading run of 2+ words, with nothing the person said falling outside it (the words
-    do not tell them apart)? Pure: decides whether one climate read is worth making."""
+    """Do the matched devices' names share a leading run of 2+ words that itself names a climate unit ("Bedroom Air Conditioner"),
+    with nothing the person said falling outside it (the words do not tell them apart)? Pure: decides whether one climate read is
+    worth making (owner 2026-12-05: live on merge with the home flag off)."""
     names = [str(d.get("name") or "").strip().lower().split() for d in targets]
     stem = []
     for words in zip(*names):
         if len(set(words)) != 1:
             break
         stem.append(words[0])
-    if len(stem) < 2:
-        return False
+    if len(stem) < 2 or not _has_climate_noun(" ".join(stem)):
+        return False                       # the shared name must itself name an air conditioner / heat pump (owner 2026-12-05)
     rest = {t for n in names for t in _tokens(" ".join(n[len(stem):]))}
     return not (rest & set(_tokens(query)))
+
+
+def _join_names(names: list) -> str:
+    names = [str(n) for n in names if str(n)]
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
 
 
 def _feature_owner(units: list[dict[str, Any]], targets: list[dict[str, Any]], query: str) -> Optional[dict[str, Any]]:
@@ -1381,6 +1387,7 @@ async def resolve_smart_home(
                         "spoken_summary": home_opening.REFUSAL, "cards": [], "actions": []}
         ok_any = False
         controlled: list[str] = []
+        refused_off: list = []       # names left on because the speaker may not switch them off (a mixed "turn off", door on)
         timed_out: list = []
         _TIMED_OUT.set(timed_out)
         # Several devices with the Zoe OS home door on: every QUIET command (a light or a media player off) is sent FIRST, never
@@ -1411,13 +1418,34 @@ async def resolve_smart_home(
             try:
                 for n in first:
                     await _switch(n)               # QUIET: this send is told, never asked
-                if asking and rest:
-                    ahead = await home_control.ask_all([bodies[n] for n in rest], via="spoken")
-                for i, n in enumerate(rest):
-                    asked = {"asked": ahead[i]} if ahead else {}
-                    if ahead:
-                        ahead[i] = None            # handed to its send: that send closes it
-                    await _switch(n, **asked)
+                if asking and rest and not on:
+                    # OFF, several devices (owner 2026-12-05, "every device"): each is asked on its own; the ones the speaker may
+                    # switch off go off, and only a device beyond them is refused (named in the reply). ON stays all-or-nothing.
+                    import action_doors
+
+                    first_refusal: Optional[BaseException] = None
+                    for n in rest:
+                        try:
+                            ahead = await home_control.ask_all([bodies[n]], via="spoken")
+                        except (action_doors.HomeRefused, home_opening.Refused) as exc:
+                            refused_off.append(targets[n].get("name") or bodies[n]["entity_id"])
+                            first_refusal = first_refusal or exc
+                            ahead = []
+                            continue
+                        asked = {"asked": ahead[0]} if ahead else {}
+                        if ahead:
+                            ahead[0] = None
+                        await _switch(n, **asked)
+                    if first_refusal is not None and not done:
+                        raise first_refusal        # nothing at all was theirs to switch off: the refusal as before
+                else:
+                    if asking and rest:
+                        ahead = await home_control.ask_all([bodies[n] for n in rest], via="spoken")
+                    for i, n in enumerate(rest):
+                        asked = {"asked": ahead[i]} if ahead else {}
+                        if ahead:
+                            ahead[i] = None            # handed to its send: that send closes it
+                        await _switch(n, **asked)
             finally:
                 home_control.unsent(ahead)         # asked ahead and never sent (the turn was cancelled part-way)
             controlled.extend(bodies[n]["entity_id"] for n in sorted(done))      # in the targets' order, whatever went first
@@ -1438,6 +1466,9 @@ async def resolve_smart_home(
             if ok_any and timed_out:
                 spoken = (f"Turned {len(controlled)} of {len(targets)} devices {label}; the rest are taking longer than usual, "
                           "so I can't confirm them.")
+            elif ok_any and refused_off:
+                spoken = (f"Turned {len(controlled)} of {len(targets)} devices {label}. I can't switch off "
+                          f"{_join_names(refused_off)} for you.")
             elif ok_any:
                 spoken = f"Turned {len(targets)} devices {label}."
             elif timed_out:

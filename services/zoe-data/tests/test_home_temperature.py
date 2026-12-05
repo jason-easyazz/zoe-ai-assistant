@@ -1146,3 +1146,13 @@ def test_the_bridge_is_asked_to_check_limits_only_with_the_home_door_on(panel, m
     monkeypatch.delenv("ZOE_OS_HOME")
     _say("set the den air con to 22")
     assert panel["wire"].checked == []
+
+
+def test_a_mixed_off_switches_off_what_the_speaker_may_and_names_the_rest(lamps):
+    """Owner 2026-12-05 ("every device"): "turn off the lamps" said by the child, with the hall lamp for everyone and the study lamp
+    for adults: the hall lamp goes off and only the study lamp is refused, by name. ON stays all-or-nothing
+    (``test_an_area_command_is_an_adults_and_several_lights_are_all_or_nothing``)."""
+    lamps["wire"].posts.clear()
+    out = _as(KID, "turn off the lamps")
+    assert [p["entity_id"] for p in lamps["wire"].posts] == [HALL_LAMP]
+    assert out.startswith("Turned 1 of 2 devices off.") and "can't switch off" in out, out
