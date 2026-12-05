@@ -592,7 +592,7 @@ def _egress(lx: dict) -> str:
 
 # ── the block (what a brain seam would inject) ────────────────────────────────────────────────────────────────────────
 
-def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[int] = None) -> str:
+def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[int] = None, brain: bool = False) -> str:
     """The self-model as a compact block. Static sections first, volatile (who / now) last; sections are dropped in the neutral
     file's ``drop_order`` until the block fits ``cap``. Empty when the language or the registry is unavailable."""
     lx = lex(lang)
@@ -606,7 +606,8 @@ def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[
     abilities = [f"{gs[g]['label']} ({b['ask']}: \"{gs[g]['ask']}\")" for g in groups() if g in gs]
     # ungrouped tools that are ON in this process (web search is deliberately outside the groups): the block tells the brain
     # never to claim what is not listed, so an enabled one that is missing here would be denied (review on #2795)
-    abilities += [f"{ung[t]['label']} ({b['ask']}: \"{ung[t]['ask']}\")" for t in _enabled_ungrouped() if t in ung]
+    if brain:   # only the brain's block lists them: the self-model's own uses (and its block_chars log) stay as main's
+        abilities += [f"{ung[t]['label']} ({b['ask']}: \"{ung[t]['ask']}\")" for t in _enabled_ungrouped() if t in ung]
     sec["abilities"] = f"{b['abilities']}: " + "; ".join(abilities) + "."
     sec["cannot"] = f"{b['cannot']}: {join_list(_unsupported_names(lx), lx)}."
     dark = _dark_phrases(lx)
@@ -799,5 +800,5 @@ def brain_block() -> dict:
 
     from typed_env import flag
 
-    text = build_block("en", cap=BRAIN_BLOCK_CHARS) if flag("ZOE_CAPABILITY_BLOCK") else ""
+    text = build_block("en", cap=BRAIN_BLOCK_CHARS, brain=True) if flag("ZOE_CAPABILITY_BLOCK") else ""
     return {"version": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else "", "text": text}

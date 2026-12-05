@@ -620,3 +620,18 @@ def test_brain_block_lists_web_search_exactly_when_it_is_on(monkeypatch):
     assert label not in off
     time_label = sm.lex("en")["ungrouped"]["get_time"]["label"]
     assert time_label in on and time_label in off       # bot review on #2795: a core tool (get_time) is listed too
+
+
+
+def test_the_self_models_own_block_is_mains_the_brain_block_adds_the_extra_tools(monkeypatch):
+    """Review on #2795: build_block() also feeds the self-model's shadow log (block_chars) with the capability block off; the
+    ungrouped/core entries must appear only in the brain's block."""
+    monkeypatch.setenv("ZOE_WEB_SEARCH_TOOL", "1")
+    sm.reset()
+    try:
+        plain = sm.build_block("en")
+        brain = sm.build_block("en", brain=True)
+    finally:
+        sm.reset()
+    time_label = sm.lex("en")["ungrouped"]["get_time"]["label"]
+    assert time_label not in plain and time_label in brain
