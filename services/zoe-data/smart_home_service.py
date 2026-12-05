@@ -607,6 +607,24 @@ def _feature_owner(units: list[dict[str, Any]], targets: list[dict[str, Any]], q
     return hits[0] if len(hits) == 1 else None
 
 
+async def _owner_in_named_room(unit: dict[str, Any], query: str) -> bool:
+    """May the feature-switch redirect pick ``unit``? Yes when no room is named; when one is, the unit's SAVED room (the room
+    table, one read) must not be a different room ("the bedroom air conditioner" saved in the study: ask, never act). A room table
+    that cannot be read is a no (the question stands)."""
+    words = _climate_words(query)
+    if not words:
+        return True
+    said = " ".join(words)
+    rooms = await _rooms_of({str(unit.get("entity_id"))})
+    if rooms is None:
+        return False
+    saved = (rooms.get(str(unit.get("entity_id"))) or "").lower()
+    if not saved or re.search(rf"(?<![a-z0-9]){re.escape(saved)}(?![a-z0-9])", said):
+        return True
+    named = (_room_of(said) or "").lower()
+    return not named or named == saved
+
+
 def _has_climate_noun(query: str) -> bool:
     return bool(_CLIMATE_WORDS & set(_climate_tokens(query)))
 
@@ -627,7 +645,8 @@ def _climate_select(units: list[dict[str, Any]], query: str, room_eids: set[str]
     scored = [(sum(1 for w in want if w in set(_climate_tokens(f"{d.get('name', '')} {d.get('entity_id', '')}"))), d)
               for d in units]
     best = max((n for n, _ in scored), default=0)
-    if not best:
+    if not best or best < len(want):
+        # a word that is not in the unit's name ("fryer" in "the air fryer") means another device: never a partial match
         return [], False
     pool = [d for n, d in scored if n == best]
     return pool, len(pool) > 1
@@ -1314,7 +1333,7 @@ async def resolve_smart_home(
         unit_hits = [d for d in targets if d.get("domain") == "climate"]
         if len(unit_hits) == 1 and len(targets) > 1 and action in ("turn_on", "turn_off") and not entity_id and not entity_ids:
             owner = _feature_owner(unit_hits, [d for d in targets if d.get("domain") != "climate"], query)
-            if owner is not None:
+            if owner is not None and await _owner_in_named_room(owner, query):
                 targets, ambiguous = [owner], False
         # The read happens ONLY for that shape: two or more matched switches whose names share a multi-word stem and nothing said
         # tells them apart (a single "Heating Pad" plug or "Cooling Rack" switch is main's, requests and reply).
@@ -1323,7 +1342,7 @@ async def resolve_smart_home(
                 and _shared_stem(targets, query)):
             units = await _climate_devices()
             owner = _feature_owner(units or [], targets, query)
-            if owner is not None:
+            if owner is not None and await _owner_in_named_room(owner, query):
                 devices, wants_climate = devices + list(units), True
                 targets, ambiguous = [owner], False
         # Main's own resolution found NOTHING and the words carry a climate noun: only now are the climate units read (one
@@ -1452,8 +1471,8 @@ async def resolve_smart_home(
                         if ahead:
                             ahead[0] = None
                         await _switch(n, **asked)
-                    if first_refusal is not None and not done:
-                        raise first_refusal        # nothing at all was theirs to switch off: the refusal as before
+                    if first_refusal is not None and not done and not timed_out:
+                        raise first_refusal        # nothing at all was theirs to switch off (and nothing is uncertain): the refusal
                 else:
                     if asking and rest:
                         ahead = await home_control.ask_all([bodies[n] for n in rest], via="spoken")

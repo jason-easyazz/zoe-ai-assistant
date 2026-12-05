@@ -535,3 +535,20 @@ def test_switches_that_share_a_non_climate_name_never_cost_a_climate_read(monkey
     monkeypatch.setattr(smart_home_service, "_climate_devices", counted)
     _ask(classify_skybridge_intent("turn on the air purifier", None))
     assert reads == []
+
+
+def test_the_redirect_never_switches_a_unit_saved_in_another_room(monkeypatch):
+    """Review 5 December (7): "turn on the bedroom air conditioner" with that unit saved in the Study redirected to it without a
+    question. The redirect now checks the unit's saved room against the room the words name: a different room asks."""
+    b = _Bridge(monkeypatch, _fglair_house(), rooms={"climate.ac_uty_demo": "Study"})
+    out = _ask(classify_skybridge_intent("turn on the bedroom air conditioner", None))
+    assert b.sent == [] and "Which one" in out["spoken_summary"]
+
+
+@pytest.mark.parametrize("said", ["set the air fryer to 18", "make the air fryer warmer"])
+def test_a_word_outside_the_units_name_is_another_device(monkeypatch, said):
+    """Review 5 December (8): with a unit named "Air Conditioner" (id climate.air_conditioner), "the air fryer" scored on the
+    shared "air" and changed the unit. Every word beyond the climate nouns must be in the unit's name."""
+    b = _Bridge(monkeypatch, [_unit("climate.air_conditioner", "Air Conditioner")])
+    out = _ask(classify_skybridge_intent(said, None))
+    assert b.sent == [], out.get("spoken_summary")
