@@ -25,9 +25,10 @@ tier and before the router and the brain. Flag ``ZOE_SELF_MODEL``: ``off`` | ``s
 self-question costs one length check and a handful of anchored regexes; the answer is built from cached facts plus at most two
 cached probes and four small COUNT reads (never in shadow).
 
-Not here, deliberately: injecting the block into the brain's packet. ``zoe_flue_client`` is owned by the latency work; ``build_block``
-is the function that seam would call (docs/knowledge/self-model.md). Until then every self-question this module recognises is
-answered here, deterministically.
+The brain's packet: ``brain_block`` (flag ``ZOE_CAPABILITY_BLOCK``, default off) serves the static block at
+``GET /api/system/self-block``; the Flue sidecar fetches it (``labs/flue-zoe-brain-2x/src/capability-block.ts``) and puts it in the
+shared system-prompt prefix, so the brain knows what she can and cannot do on every turn. The self-questions this module
+recognises are still answered here, deterministically (docs/knowledge/self-model.md).
 """
 from __future__ import annotations
 
@@ -379,6 +380,15 @@ def tool_count() -> int:
     return len(names)
 
 
+def _enabled_ungrouped() -> list:
+    """Registered tools outside every group (ungrouped + core) that are ON in this process (web search only when its flag is on)."""
+    reg = facts().registry
+    # ungrouped tools plus the user-facing CORE tools (get_time is core, so neither a group nor ungrouped: bot review on #2795);
+    # build_block keeps only those the language file labels
+    names = list(dict.fromkeys([*(reg.get("ungrouped") or []), *(reg.get("core") or [])]))
+    return [t for t in names if t != reg.get("activator", "") and (t != "web_search" or facts().web_on)]
+
+
 def canonical_asks(lang: str = "en") -> dict:
     """group -> its one canonical ask, from the language file (the tool bench and the block read this)."""
     return {g: (lex(lang).get("groups") or {}).get(g, {}).get("ask", "") for g in groups()}
@@ -582,7 +592,7 @@ def _egress(lx: dict) -> str:
 
 # ── the block (what a brain seam would inject) ────────────────────────────────────────────────────────────────────────
 
-def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[int] = None) -> str:
+def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[int] = None, brain: bool = False) -> str:
     """The self-model as a compact block. Static sections first, volatile (who / now) last; sections are dropped in the neutral
     file's ``drop_order`` until the block fits ``cap``. Empty when the language or the registry is unavailable."""
     lx = lex(lang)
@@ -592,8 +602,16 @@ def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[
     b = lx["block"]
     gs = lx.get("groups") or {}
     sec: dict = {"header": b["header"], "surfaces": f"{b['surfaces']}: {_surfaces(lx)}."}
-    sec["abilities"] = f"{b['abilities']}: " + "; ".join(
-        f"{gs[g]['label']} ({b['ask']}: \"{gs[g]['ask']}\")" for g in groups() if g in gs) + "."
+    ung = lx.get("ungrouped") or {}
+    # the brain's block never lists an ability that is switched off here (it is in the "not switched on" list instead):
+    # "alarms" both offered and withheld would let the brain claim it (review on #2795)
+    off = {k for k, _st in facts().dark} if brain else set()
+    abilities = [f"{gs[g]['label']} ({b['ask']}: \"{gs[g]['ask']}\")" for g in groups() if g in gs and g not in off]
+    # ungrouped tools that are ON in this process (web search is deliberately outside the groups): the block tells the brain
+    # never to claim what is not listed, so an enabled one that is missing here would be denied (review on #2795)
+    if brain:   # only the brain's block lists them: the self-model's own uses (and its block_chars log) stay as main's
+        abilities += [f"{ung[t]['label']} ({b['ask']}: \"{ung[t]['ask']}\")" for t in _enabled_ungrouped() if t in ung]
+    sec["abilities"] = f"{b['abilities']}: " + "; ".join(abilities) + "."
     sec["cannot"] = f"{b['cannot']}: {join_list(_unsupported_names(lx), lx)}."
     dark = _dark_phrases(lx)
     if dark:
@@ -614,7 +632,9 @@ def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[
             break
         sec.pop(key, None)
         text = "\n".join(sec.values())
-    return text[:limit]
+    # the brain's block drops whole sections only, never cuts one mid-sentence (a cut "not switched on" list would leave an
+    # ability offered without its qualification; review on #2795); the self-model's own uses keep main's hard cap
+    return text if brain else text[:limit]
 
 
 # ── answers ───────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -767,3 +787,23 @@ if __name__ == "__main__":  # python3 services/zoe-data/self_model.py --snapshot
         print(f"wrote {SNAPSHOT}")
     else:
         print(build_block(sys.argv[2] if len(sys.argv) > 2 else "en", asyncio.run(live_state(counts=False))))
+
+
+# ── the brain block (the seam this module's docstring names: the Flue brain's fixed "about me" section) ────────────────────
+
+#: the brain block's size: the static sections only (no ``Live``: no clock, counts or probes), so it is byte-identical turn
+#: after turn and the brain's prompt cache keeps it; sections drop in ``drop_order`` (the hardware line, then memory) to fit
+BRAIN_BLOCK_CHARS = 2000
+
+
+def brain_block() -> dict:
+    """``{"version", "text"}`` for the Flue brain's always-present self block (``ZOE_CAPABILITY_BLOCK``, default off: ``text``
+    is "" and the brain's prompt is unchanged). Built from THIS process's registry and flags, so what she says she can do is
+    what this running service can do. Household-wide: nothing in it names a person. ``version`` is a content hash, so an
+    unchanged block is the same string and the brain keeps its cached copy."""
+    import hashlib
+
+    from typed_env import flag
+
+    text = build_block("en", cap=BRAIN_BLOCK_CHARS, brain=True) if flag("ZOE_CAPABILITY_BLOCK") else ""
+    return {"version": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else "", "text": text}
