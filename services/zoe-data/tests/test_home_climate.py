@@ -470,3 +470,11 @@ def test_a_full_device_name_with_a_room_word_still_reaches_that_unit(monkeypatch
     b = _Bridge(monkeypatch, [_unit("climate.demo_bl", "Bedroom Left Air Con")])
     _ask(_set("set_temperature", "bedroom left air con", degrees=22.0))
     assert b.sent and b.sent[-1][1]["entity_id"] == "climate.demo_bl"
+
+
+def test_a_partial_name_with_another_rooms_word_never_reaches_that_unit(monkeypatch):
+    """Review 5 December (5): "set the living room left air con to 22" selected "Dining Room Air Con" (the shared word "room").
+    A matched unit known to be in a DIFFERENT room than the one named is dropped; nothing in the living room, so it asks."""
+    b = _Bridge(monkeypatch, [_unit("climate.demo_dining", "Dining Room Air Con")])
+    out = _ask(_set("set_temperature", "living room left air con", degrees=22.0, device_unverified=True))
+    assert b.sent == [] and out["handled"] is True
