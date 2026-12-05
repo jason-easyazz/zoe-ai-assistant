@@ -1786,6 +1786,37 @@ async def test_a_parked_erase_whose_finish_fails_stays_parked_and_is_never_run_b
 
 
 @pytest.mark.asyncio
+async def test_the_replay_cannot_reject_a_curated_row_so_it_stays_parked_and_the_guardians_own_second_forget_finishes_it(kernel, callers, monkeypatch, caplog):
+    """The accepted gap (physical erase OFF): an interrupted GUARDIAN forget of an approved curated row cannot be finished by the
+    replay, which acts as the automatic caller and is refused over a curated row (``memory_authority.may_override``). The row is
+    LEFT parked with its warning line, the replay's authority is not widened, and the guardian's second forget finishes it."""
+    import logging
+
+    import memory_actor
+    import memory_service
+    import turn_forget
+
+    st = callers
+    await st.said()
+    monkeypatch.setattr(memory_service, "physical_erase_enabled", lambda: False)
+    real_review = st.svc.review
+
+    async def review(rid, *, decision, **kwargs):
+        if kwargs.get("acting") is memory_actor.AUTOMATIC:
+            return None                                 # the store's refusal of a non-curator over a curated row
+        return await real_review(rid, decision=decision, **kwargs)
+
+    monkeypatch.setattr(st.svc, "review", review)
+    with caplog.at_level(logging.WARNING):
+        assert await turn_forget.finish_parked(MEMBER, {"rows": ["r1"]}) == {"rows": ["r1"]}      # still parked
+    assert st.svc.rows["r1"].metadata["status"] == "approved"
+    assert any("parked rows not rejected=1 (left parked)" in r.getMessage() for r in caplog.records)
+    forgotten, out = await st.run("guardian")                                   # the grown-up asks again
+    assert forgotten, out
+    assert st.svc.rows["r1"].metadata["status"] == "rejected" and (MEMBER, "t1") not in st.backend.rows
+
+
+@pytest.mark.asyncio
 async def test_a_parked_id_is_erased_whatever_its_status_and_a_missing_row_is_the_only_thing_done_without_an_erase(kernel, callers):
     import turn_forget
 
