@@ -462,3 +462,11 @@ def test_a_room_word_in_another_units_name_is_never_this_room(monkeypatch):
     b = _Bridge(monkeypatch, [_unit("climate.demo_dining", "Dining Room Air Con")])
     out = _ask(_set("set_temperature", "living room", degrees=21.0, device_unverified=True))
     assert b.sent == [] and out["handled"] is True
+
+
+def test_a_full_device_name_with_a_room_word_still_reaches_that_unit(monkeypatch):
+    """Review 5 December (4): the room-only filter dropped "Bedroom Left Air Con" for "set the bedroom left air con to 22" (its
+    name holds a room word plus 'left'). The filter now applies only when the words are a room and nothing else."""
+    b = _Bridge(monkeypatch, [_unit("climate.demo_bl", "Bedroom Left Air Con")])
+    _ask(_set("set_temperature", "bedroom left air con", degrees=22.0))
+    assert b.sent and b.sent[-1][1]["entity_id"] == "climate.demo_bl"

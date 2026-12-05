@@ -895,7 +895,10 @@ def _climate_targets(units: list[dict[str, Any]], query: str, action: str, room_
             return in_room, len(in_room) > 1
     found = _climate_select(units, query, room_eids)
     said = " ".join(words)
-    if found[0] and words and (_room_of(said) or said in {r.lower() for r in rooms.values()}):
+    room_only = bool(words) and ((_room_of(said) or "").lower() == said or said in {r.lower() for r in rooms.values()})
+    if found[0] and room_only:
+        # ONLY when the words are a room and nothing else ("the living room"): words that also name the device ("the bedroom left
+        # air con") are a device-name request, and an exact device-name match stands
         # the words name a ROOM and no unit is in it: a unit the room table places ELSEWHERE is never picked by an old room word
         # in its name ("Bedroom Air Conditioner" moved to the study is not the bedroom's); the saved room wins
         kept = [d for d in found[0] if not _unit_room(d, rooms)]      # ANY known room (saved, or a room word in its name) is not this one
