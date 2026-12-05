@@ -107,6 +107,16 @@ def _write_disk(key: str, audio: bytes) -> None:
         logger.debug("ack bank: disk write failed (%s) - memory copy only", type(exc).__name__)
 
 
+def _prune(keep: set) -> None:
+    """Delete the cached WAVs of voices no longer in use (runs in a worker thread)."""
+    try:
+        for f in cache_dir().glob("*.wav"):
+            if f.name not in keep:
+                f.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 async def render(text: str, *, voice: Optional[str] = None, synth=None) -> Optional[bytes]:
     """Render ``text`` in ``voice`` (default: the live voice) and store it. Returns the WAV or None."""
     voice = voice or await _voice()
@@ -120,7 +130,7 @@ async def render(text: str, *, voice: Optional[str] = None, synth=None) -> Optio
     if not audio or audio[:4] != b"RIFF":
         return None
     _remember(key, audio)
-    _write_disk(key, audio)
+    await asyncio.to_thread(_write_disk, key, audio)   # mkdir + write + replace: never on the event loop
     return audio
 
 
@@ -135,7 +145,7 @@ async def get(text: str, *, synth=None) -> Optional[bytes]:
     hit = _MEM.get(key)
     if hit is not None:
         return hit
-    disk = _read_disk(key)
+    disk = await asyncio.to_thread(_read_disk, key)   # a memory miss reads the WAV in a worker thread, not on the voice turn
     if disk is not None:
         _remember(key, disk)
         return disk
@@ -201,7 +211,7 @@ async def warm(lang: str = "en", *, synth=None, pace_s: float = 0.05) -> int:
             key = _key(voice, text)
             if key in _MEM:
                 continue
-            disk = _read_disk(key)
+            disk = await asyncio.to_thread(_read_disk, key)
             if disk is not None:
                 _remember(key, disk)
                 continue
@@ -209,12 +219,7 @@ async def warm(lang: str = "en", *, synth=None, pace_s: float = 0.05) -> int:
                 rendered += 1
             if pace_s > 0:
                 await asyncio.sleep(pace_s)   # the sidecar also serves live turns: never hog it
-        try:
-            for f in cache_dir().glob("*.wav"):
-                if f.name not in keep:
-                    f.unlink(missing_ok=True)
-        except OSError:
-            pass
+        await asyncio.to_thread(_prune, keep)
         _warmed_voice = voice
         logger.info("ACK_BANK warm voice=%s lines=%d rendered=%d", voice, len(lines), rendered)
     except Exception as exc:  # noqa: BLE001 - a cold bank only means the old (synthesized / silent) behaviour

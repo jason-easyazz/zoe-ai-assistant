@@ -3870,11 +3870,20 @@ def heard_parts(parts: list[str], chunk_part: dict[int, int], played: Optional[f
 
 async def _save_heard_reply(*, panel_id: str, utt_id: str, wait_s: float, parts: list[str], chunk_part: dict[int, int],
                             text: str, session_id: str, user_id: str, speaker_verified: Optional[bool],
-                            interrupted: bool) -> None:
-    """Wait (bounded) for the panel's played report, then save only what was heard (ZOE_VOICE_SAVE_HEARD)."""
+                            interrupted: bool, erase_gen: Optional[int] = None) -> None:
+    """Wait (bounded) for the panel's played report, then save only what was heard (ZOE_VOICE_SAVE_HEARD).
+
+    ``erase_gen`` is the member's erase generation when the turn queued this (the caller snapshots it). A member erased during the
+    wait moves the generation (or is mid-erase): the deferred write then belongs to the world before the erase and is DROPPED, for
+    both the chat save and the memory passes (which would otherwise snapshot the generation AFTER the erase and write anew)."""
     import voice_turn_mailbox as _mailbox
 
+    if erase_gen is None:
+        erase_gen = _erase_gate.generation(user_id)
     played = await _mailbox.played_reports.wait_for(panel_id, utt_id, wait_s)
+    if _erase_gate.in_progress(user_id) or _erase_gate.generation(user_id) != erase_gen:
+        logger.info("VOICE_HEARD panel=%s dropped=member_erased_during_wait", panel_id[:40])
+        return
     kept = heard_parts(parts, chunk_part, played)
     reply = " ".join(p.strip() for p in kept).strip()
     logger.info("VOICE_HEARD panel=%s report=%s saved_parts=%d of %d", panel_id[:40], played is not None, len(kept),
@@ -6157,7 +6166,8 @@ async def voice_command(
                         _spawn_bg(_save_heard_reply(
                             panel_id=panel_id, utt_id=str((payload or {}).get("utt_id") or ""), wait_s=_heard_wait,
                             parts=list(full_reply_parts), chunk_part=dict(_chunk_part), text=text, session_id=session_id,
-                            user_id=effective_user, speaker_verified=_speaker_verified, interrupted=not _screen_finished))
+                            user_id=effective_user, speaker_verified=_speaker_verified, interrupted=not _screen_finished,
+                            erase_gen=_erase_gate.generation(effective_user)))
                     elif heard_reply:
                         # Safe during GeneratorExit unwind: neither call suspends
                         # (_schedule_voice_chat_save only spawns a bg task).

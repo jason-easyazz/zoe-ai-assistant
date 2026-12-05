@@ -464,3 +464,82 @@ def test_speculative_screen_output_waits_for_the_verdict(monkeypatch, action):
         assert "voice:done" in events, "the screen is still told the turn ended"
     else:
         assert "voice:transcript" in events and cards, rec.events
+
+
+# ── review round fixes: deferred heard-save vs a member erase; no blocking disk I/O on the event loop ─────────────────────────
+
+def _heard_save_harness(monkeypatch):
+    import routers.voice_tts as vt
+    seen: list = []
+
+    async def save(_sid, _user_text, reply, _uid, **_kw):
+        seen.append(("save", reply))
+
+    def passes(_text, reply, *_a, **_k):
+        async def _noop():
+            seen.append(("passes", reply))
+        return _noop()
+    monkeypatch.setattr(vt, "_schedule_voice_chat_save", save)
+    monkeypatch.setattr(vt, "_run_voice_memory_passes", passes)
+    monkeypatch.setattr(vt, "_spawn_bg", lambda coro: asyncio.ensure_future(coro))
+    return vt, seen
+
+
+def _run_heard_save(vt, *, erase_during_wait):
+    import user_erase_gate as gate
+
+    async def go():
+        snap = gate.generation("erase-test-member")
+        task = asyncio.ensure_future(vt._save_heard_reply(
+            panel_id="hall-panel", utt_id=UTT, wait_s=2.0, parts=["Kept."], chunk_part={1: 0}, text="hi",
+            session_id="s1", user_id="erase-test-member", speaker_verified=True, interrupted=False, erase_gen=snap))
+        await asyncio.sleep(0.05)                        # the save is waiting for the played report
+        if erase_during_wait:
+            with gate.erase_span("erase-test-member"):   # the member is deleted while it waits
+                pass
+        mailbox.played_reports.deliver("hall-panel", UTT, frozenset({1}))
+        await task
+        await asyncio.sleep(0.05)
+    asyncio.run(go())
+
+
+def test_a_member_erased_while_the_heard_save_waits_gets_no_deferred_write(monkeypatch):
+    vt, seen = _heard_save_harness(monkeypatch)
+    _run_heard_save(vt, erase_during_wait=True)
+    assert seen == [], f"a deleted member's reply must not be written after the erase: {seen}"
+
+
+def test_a_member_not_erased_still_gets_the_heard_save(monkeypatch):
+    vt, seen = _heard_save_harness(monkeypatch)
+    _run_heard_save(vt, erase_during_wait=False)
+    assert ("save", "Kept.") in seen and ("passes", "Kept.") in seen, seen
+
+
+def test_ack_bank_turn_path_does_no_blocking_disk_io(monkeypatch):
+    """get() (a disk hit), render() (write) and warm() (read + prune) touch the filesystem only off the event-loop thread."""
+    import voice_settings
+
+    async def resolve(_o=None):
+        return "af_one"
+    monkeypatch.setattr(voice_settings, "resolve_tts_voice", resolve)
+    loop_thread = {}
+    off_loop: list = []
+    for name in ("_read_disk", "_write_disk", "_prune"):
+        real = getattr(voice_ack_bank, name)
+
+        def wrap(*a, _real=real, _name=name, **k):
+            off_loop.append((_name, threading.get_ident() != loop_thread["id"]))
+            return _real(*a, **k)
+        monkeypatch.setattr(voice_ack_bank, name, wrap)
+
+    async def go():
+        loop_thread["id"] = threading.get_ident()
+        await voice_ack_bank.render("Sorry?", voice="af_one", synth=_fake_synth([]))
+        voice_ack_bank.reset()
+        assert await voice_ack_bank.get("Sorry?") == b"RIFFaf_one:Sorry?"       # a memory miss -> disk hit
+        voice_ack_bank.reset()
+        await voice_ack_bank.warm(synth=_fake_synth([]), pace_s=0)
+    asyncio.run(go())
+    names = {n for n, _ in off_loop}
+    assert {"_read_disk", "_write_disk", "_prune"} <= names, off_loop
+    assert all(ok for _n, ok in off_loop), f"disk work ran on the event-loop thread: {off_loop}"
