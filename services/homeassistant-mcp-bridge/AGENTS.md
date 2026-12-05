@@ -17,6 +17,8 @@ Small containerized bridge exposing Home Assistant control to Zoe over MCP. Runt
 
 - **The bridge answers HA failures with HTTP 200 + an `error` body** (e.g. `/entities`), so the access log cannot show them. `_make_request` is the single choke point that WARNs (rate-limited, one line per method/endpoint/status per minute), and a `uvicorn.access` filter drops only successful `GET /` and `GET /entities` polls. Consumers must treat an `error` key as "unknown", never as "empty" (zoe-data `panel_config._entity_index` does). Don't add a log-silencing change that hides a non-2xx.
 
+- **`POST /devices/control` climate actions are climate-only and carry one named field each**: `set_temperature`, `set_hvac_mode` (`hvac_mode`), `set_fan_mode` (`fan_mode`), `set_swing_mode` (`swing_mode`), `set_preset_mode` (`preset_mode`). Another domain, or a missing field, is a 400 with nothing sent. Before the call the bridge reads the unit's own state, FAIL-OPEN: bounded by `CLIMATE_STATE_READ_S` (1.5 s), it refuses (400, plain reason, nothing sent) only a temperature outside the unit's REPORTED `min_temp`/`max_temp` or a mode / fan / preset / swing not in its REPORTED list; a read that fails, times out or reports no limits / no list sends the command exactly as before and Home Assistant decides. The bridge keeps no list of its own.
+
 ## Work Guidance
 
 (empty)

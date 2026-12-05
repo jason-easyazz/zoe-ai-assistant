@@ -95,6 +95,22 @@ def _pi_hybrid_production_status() -> dict[str, Any]:
     }
 
 
+@router.get("/self-block")
+async def self_block(request: Request):
+    """The Flue brain's always-present "about me" block (``self_model.brain_block``; ``ZOE_CAPABILITY_BLOCK`` off = empty
+    text). Internal token only, as the user-model block: missing header 401, wrong or unprovisioned 403."""
+    from auth import _has_valid_internal_token
+
+    if not request.headers.get("X-Internal-Token"):
+        raise HTTPException(status_code=401, detail="self-block requires X-Internal-Token")
+    if not _has_valid_internal_token(request):
+        raise HTTPException(status_code=403, detail="self-block: invalid X-Internal-Token")
+    import self_model
+
+    # Off the event loop: a cold self-model reads lexicons, registry sources and the flag inventory from disk.
+    return await asyncio.to_thread(self_model.brain_block)
+
+
 @router.get("/platform")
 async def get_platform():
     return {
@@ -2386,6 +2402,17 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
 
     _pp.record_home_control(not (_pp.is_guest_id(user_id) or user_id.lower() in ("anonymous", "voice-daemon")))
     _pp._note_actor({"user_id": user_id})      # the Zoe OS action doors: this dispatch acts for the turn's member
+    try:
+        import os_shadow as _osh
+
+        if _osh.area_on("home"):
+            # the home door's ONE identity rule (home_opening.decide) reads this turn's caller: the trusted dispatch caller is the
+            # turn's member, so an adult keeps their level when the kernel is down too (flag off: one flag read, nothing noted)
+            import home_opening as _ho
+
+            _ho.note_turn({"user_id": user_id}, None)
+    except Exception:  # noqa: BLE001 - identity notes never block the dispatch
+        pass
     # Household authority table (flag-dark ZOE_PROBLEM_LOOP=shadow|on): LOG-ONLY evidence of what the table would say about
     # this call (AUTHORITY_SHADOW ... would=allow|ask|refuse). Fire-and-forget: it never delays, changes or refuses the dispatch.
     _authority_shadow(intent_name, dict(body.slots or {}), user_id)

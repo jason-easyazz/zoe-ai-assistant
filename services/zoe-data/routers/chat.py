@@ -1176,7 +1176,9 @@ async def _save_chat_message(
 
     Returns True only when the row was actually committed (False for empty
     content or a swallowed DB failure), so callers can decide whether the
-    reply still needs a recovery save.
+    reply still needs a recovery save. The insert is idempotent on ``message_id``
+    (primary key, ``ON CONFLICT DO NOTHING``): a second writer of the same id
+    gets True for the row the first one committed, and writes nothing.
 
     Mirrors the OpenClaw gateway pattern: the caller sends only the new message;
     the server owns the transcript. Zoe Agent reads this table for conversation
@@ -1210,7 +1212,7 @@ async def _save_chat_message(
         import memory_provenance as _mp
 
         if user_id and role == "user":
-            if count_turn:   # the voice lane saves the same user turn twice (at its start and with the reply): count it once
+            if count_turn:   # the voice lane has two writers of one user row (arrival + recovery, ONE id): only the first counts
                 _mp.note_user_turn(user_id, clean_content, session_id)
                 try:   # what "forget that" points at: the owner's previous TURN, never the newest memory write (turn_forget)
                     import turn_forget as _tf

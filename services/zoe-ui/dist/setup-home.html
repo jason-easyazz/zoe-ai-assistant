@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rooms &amp; devices · Zoe</title>
+<script src="/js/auth.js"></script>
+<style>
+  /* the same tokens as setup-device.html (the sibling phone page of the home set-up flow) */
+  :root {
+    --bg0:#0a0e1a; --bg1:#141b2e; --ink0:#fff; --ink1:rgba(255,255,255,.86);
+    --ink2:rgba(255,255,255,.58); --line:rgba(255,255,255,.12);
+    --accent:#f5b13c; --accent2:#6aa6ff; --warn:#ff6b6b;
+    --radius:18px; --font:-apple-system,BlinkMacSystemFont,"Segoe UI",system-ui,sans-serif;
+  }
+  * { box-sizing:border-box; }
+  html,body { margin:0; min-height:100%; }
+  body {
+    font-family:var(--font); color:var(--ink1);
+    background:radial-gradient(120% 80% at 50% 0%, var(--bg1), var(--bg0) 70%);
+    min-height:100dvh; display:flex; justify-content:center;
+    padding:max(24px,env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom));
+  }
+  .wrap { width:100%; max-width:460px; }
+  .brand { display:flex; align-items:center; gap:10px; margin-bottom:22px; }
+  .orb { width:34px; height:34px; border-radius:50%; background:linear-gradient(135deg,var(--accent2),var(--accent)); }
+  .brand b { color:var(--ink0); font-size:17px; font-weight:650; }
+  h1 { color:var(--ink0); font-size:26px; font-weight:700; letter-spacing:-.01em; margin:0 0 8px; }
+  h2 { color:var(--ink0); font-size:19px; font-weight:650; margin:26px 0 10px; }
+  h3 { color:var(--ink0); font-size:18px; font-weight:650; margin:0; }
+  .sub { color:var(--ink2); font-size:15px; line-height:1.5; margin:0 0 14px; }
+  .dev { border:1px solid var(--line); border-radius:var(--radius); background:rgba(255,255,255,.04); padding:16px 16px 14px; margin:0 0 12px; }
+  .meta { color:var(--ink2); font-size:12.5px; margin:2px 0 10px; word-break:break-all; }
+  .row { display:flex; align-items:center; gap:12px; margin-top:10px; }
+  .lab { flex:0 0 108px; color:var(--ink2); font-size:14.5px; }
+  .pick { flex:1; min-height:52px; font:inherit; font-size:16px; color:var(--ink0); background:rgba(255,255,255,.07);
+          border:1px solid var(--line); border-radius:14px; padding:0 12px; }
+  .pick:disabled { opacity:.55; }
+  .seg { flex:1; display:flex; gap:8px; }
+  .who { flex:1; min-height:52px; font:inherit; font-size:16px; font-weight:600; color:var(--ink1); background:rgba(255,255,255,.07);
+         border:1px solid var(--line); border-radius:14px; cursor:pointer; -webkit-tap-highlight-color:transparent; }
+  .who.on { color:#1a1203; background:var(--accent); border-color:var(--accent); }
+  .who:disabled { opacity:.45; cursor:default; }
+  .who.on:disabled { opacity:.8; }
+  .hint { color:var(--ink2); font-size:13.5px; line-height:1.5; margin:10px 0 0; }
+  .warn { color:var(--warn); font-size:14.5px; line-height:1.5; margin:0 0 10px; }
+  .empty { color:var(--ink2); font-size:15px; }
+  .toast { position:fixed; left:50%; bottom:calc(22px + env(safe-area-inset-bottom)); transform:translateX(-50%);
+           background:#000; color:#fff; font-size:15px; padding:12px 18px; border-radius:14px; opacity:0; pointer-events:none; transition:opacity .2s; max-width:88vw; }
+  .toast.on { opacity:.94; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="brand"><span class="orb"></span><b>Zoe</b></div>
+  <h1>Rooms &amp; devices</h1>
+  <p class="sub">Say which room each thing is in, what it is, and who may use it. “Everyone” includes children, guests and the wall panel when nobody is signed in.</p>
+  <div id="homeNote" aria-live="polite"></div>
+  <div id="homeDevices"><p class="empty">Loading…</p></div>
+</div>
+<div class="toast" id="homeToast" role="status"></div>
+<script src="/js/setup-home.js?v=1"></script>
+<script>
+  // auth.js's synchronous gate may already be redirecting to sign-in: send nothing from this page meanwhile
+  if (window.ZoeSetupHome && !window.__zoeAuthRedirecting) window.ZoeSetupHome.init(document);
+</script>
+</body>
+</html>
