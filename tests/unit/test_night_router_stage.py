@@ -281,3 +281,15 @@ def test_with_self_training_off_nothing_is_done_for_the_stage(tmp_path):
     assert rec["status"] == "skipped" and "ZOE_ROUTER_SELFTRAIN is off" in rec["notes"][0]
     assert not any("unloading the 12B and compacting for router_train" in e["msg"] for e in w.rec["events"])
     assert any("--armed" in " ".join(c[0]) and c[1] is False for c in host.cmds)      # asked, as a read
+
+
+def test_a_pending_candidate_with_self_training_off_is_never_finished(tmp_path):
+    """Review 5 December (2): a candidate left from an earlier armed night still entered the planner and launched
+    ``--finish-pending`` with the flag now off. The window asks ``--armed`` first: off = skipped, nothing planned or launched,
+    the candidate kept. Control run: the router_finish ``router_armed`` check removed -> --finish-pending is launched."""
+    w, host, _, _ = run_night(tmp_path, pending=True, fail_run=("--armed",))
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert not any("--finish-pending" in " ".join(j["argv"]) for j in host.jobs_run)
+    rec = next(j for j in w.jobs if j["name"] == "router_finish")
+    assert rec["status"] == "skipped" and "ZOE_ROUTER_SELFTRAIN is off" in rec["notes"][0]
+    assert (tmp_path / "pending.json").exists()

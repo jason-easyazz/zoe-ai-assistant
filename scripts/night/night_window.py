@@ -2404,6 +2404,9 @@ class NightWindow(bk.Window):
         for job in jobs:
             if job.name == "router_finish" and not cfg.selftrain_pending.exists():
                 self._after_record(job, "idle", "no candidate is pending (a candidate exists only if the router stage ran tonight or on an earlier night)")
+            elif job.name == "router_finish" and not self.router_armed():
+                # a candidate left from an earlier armed night, self-training now OFF: nothing is planned, read or launched for it
+                self._after_record(job, "skipped", "ZOE_ROUTER_SELFTRAIN is off (asked of the script before planning); the pending candidate is kept")
             elif not brain_ok and "brain" in flow_stage(job.name).needs:
                 self._after_record(job, "skipped", "the brain is not answering after the restore")
             else:
