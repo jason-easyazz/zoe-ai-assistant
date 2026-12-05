@@ -60,7 +60,9 @@ def _t(key, holds, status, why="", member=None, entity=None):
 # memory_forget_cascade.py. The omi_* family hangs off omi_recordings.forget_user / omi_devices.forget_user / omi_voices.forget_user.
 _OMI_M = "omi_recordings.forget_user"
 _CONTACTS_M = "contacts_store.forget_user"
+_ROUT_M, _ROUT_E = "routines_store.forget_user", "routines_store.erase_entity"
 _OWN = "Member-owned product data; the member edits and deletes it in the app. Not erased by delete_user."
+_DERIVED_M = "member_derived_forget.forget_user"     # what Zoe derived about the member (portrait, card, loops, proactive rows, offers)
 _NOWORDS = "No words and no biometrics: ids, flags, times or counters only."
 
 TABLES: tuple[Store, ...] = (
@@ -91,6 +93,15 @@ TABLES: tuple[Store, ...] = (
     _t("omi_day_reviews", WORDS, REACHED, member="omi_day_review.forget_user", entity="omi_day_review.erase_entity"),
     _t("omi_day_candidates", WORDS, REACHED, member="omi_day_review.forget_user", entity="omi_day_review.erase_entity"),
     _t("conversation_notes", WORDS, REACHED, member="conversation_notes.forget_user", entity="conversation_notes.erase_entity"),
+    # routines (0081, routines_store.py): checklists can hold health words (a medicine step), so they are REACHED from day one
+    _t("routines", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),
+    _t("routine_steps", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),
+    _t("routine_days", METADATA, REACHED, member=_ROUT_M),               # a date and open/closed times: deleted with the routine
+    _t("routine_day_steps", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),   # the day's lines (one-offs too); actor blanked on others'
+    # carer grants (0083, routines_store.py): ids and times only. Deleting a person never writes here (owner, 2026-12-01: deleting
+    # someone does not rewrite routine history); a deleted carer's leftover grant is INERT ON READ (``_carer_still_known``).
+    _t("carer_grants", METADATA, OUT_OF_SCOPE, "ids and times only, no words; a deleted person's grant is inert on read "
+       "(routines_store._carer_still_known) and no erase writes here, as main's member erase is unchanged"),
     # the superseded-value registry (0080): ids, closed labels and numbers only, but an age is household content, so WORDS-grade.
     # Also erased by the topic forget, "forget that" and MemoryService.erase_rows (pinned in tests/test_memory_value_registry.py).
     _t("memory_value_registry", WORDS, REACHED, member="memory_value_registry.forget_user", entity="memory_value_registry.erase_entity"),
@@ -111,15 +122,11 @@ TABLES: tuple[Store, ...] = (
     _t("learned_voiceprints_0071", METADATA, OUT_OF_SCOPE,
        "Not a store: the SQLite-only (lab / unit test) rebuild table of migration 0071, renamed to learned_voiceprints inside the "
        "same migration; it never exists on the Postgres box the dumps read."),
-    # --- derived rows only the ENTITY path reaches (delete_user leaves them: a member-erase gap, ledgered) ---
-    _t("user_portraits", DERIVED, GAP, "Entity forget deletes a portrait that names the entity; delete_user does not remove it.",
-       entity="memory_forget_cascade._run"),
-    _t("user_model_cards", DERIVED, GAP, "Entity forget deletes a card that names the entity; delete_user does not remove it.",
-       entity="memory_forget_cascade._run"),
-    _t("open_loops", WORDS, GAP, "Entity forget resolves a loop that names the entity; delete_user does not touch the rows.",
-       entity="memory_forget_cascade._run"),
-    _t("proactive_candidates", DERIVED, GAP, "Entity forget deletes candidates naming the entity; delete_user does not.",
-       entity="memory_forget_cascade._run"),
+    # --- rows Zoe DERIVES about the member: delete_user removes all of them, the entity forget the ones naming the entity ---
+    _t("user_portraits", DERIVED, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),
+    _t("user_model_cards", DERIVED, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),
+    _t("open_loops", WORDS, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),          # the entity forget resolves the loop instead
+    _t("proactive_candidates", DERIVED, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),
     _t("people", WORDS, GAP, "Entity forget soft-deletes the person row (kept with deleted=1); delete_user does not touch people.",
        entity="memory_forget_cascade._run"),
     _t("person_relationships", DERIVED, GAP, "Entity forget closes the edges (valid_to); delete_user does not.",
@@ -141,10 +148,7 @@ TABLES: tuple[Store, ...] = (
        entity="forget_redact.on_forget"),
     _t("chat_feedback", WORDS, GAP, "Holds a corrected_response (words); neither path reaches it."),
     _t("background_tasks", WORDS, GAP, "Holds the task text and its result; neither path reaches it."),
-    _t("pending_suggestions", WORDS, GAP, "Offer text naming people can outlive the forget (person offers are withdrawn by name; "
-       "anticipation offers naming the entity are deleted by the cascade; a TOPIC forget withdraws the offers holding the topic or a "
-       "name from the forgotten words: forget_topic._withdraw_offers); delete_user does not reach the table.",
-       entity="memory_forget_cascade._run"),
+    _t("pending_suggestions", WORDS, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),   # Zoe's offers; topic forget: forget_topic._withdraw_offers
     # --- member-owned product data: the member's own lists, notes, calendar, journal, money ---
     _t("notes", WORDS, GAP, _OWN + " Holds free text."),
     _t("journal_entries", WORDS, GAP, _OWN + " Holds free text."),
@@ -168,11 +172,11 @@ TABLES: tuple[Store, ...] = (
     _t("notifications", WORDS, REACHED, member="notifications_store.forget_user"),   # every row of the member, any writer; no entity eraser
     _t("music_listening_events", METADATA, OUT_OF_SCOPE, "Listening history: titles/artists, no household words; the music journal has its own controls."),
     # --- proactive / voice delivery plumbing ---
-    _t("proactive_deliveries", DERIVED, GAP, "Delivery ledger rows keyed by candidate; text is in the candidate, not here."),
+    _t("proactive_deliveries", DERIVED, REACHED, member=_DERIVED_M),   # delivery ledger rows keyed by candidate (cue words)
     _t("proactive_outcome_edges", DERIVED, REACHED, member="outcome_edges.erase_user"),   # opaque item ids + outcomes only: no word for an entity forget to erase
-    _t("proactive_ledger_lines", WORDS, GAP, "Holds the spoken line (words); neither path reaches it."),
-    _t("proactive_pending", WORDS, GAP, "Holds the message text; neither path reaches it."),
-    _t("proactive_scheduled", WORDS, GAP, "Holds the message text; neither path reaches it."),
+    _t("proactive_ledger_lines", WORDS, REACHED, member=_DERIVED_M),   # the line Zoe spoke to the member
+    _t("proactive_pending", WORDS, GAP, "Holds the message text of a queued send (reminders the member set); owner decision with reminders."),
+    _t("proactive_scheduled", WORDS, GAP, "Holds the message text of a scheduled send (reminders the member set); owner decision with reminders."),
     _t("proactive_responses", METADATA, OUT_OF_SCOPE, _NOWORDS),
     _t("voice_announcements", WORDS, GAP, "Holds the announcement message; short-lived (expires_at) but not erased on forget."),
     # --- identity / biometric enrolment ---
@@ -228,7 +232,8 @@ OTHER: tuple[Store, ...] = (
     Store("production_feedback_log", "file", WORDS, OUT_OF_SCOPE, "Stopped at the source: no longer written unless ZOE_TRAINING_FEEDBACK_LOG=1 (default off): it held the message and "
           "Zoe's reply verbatim with no retention. Nothing reads it; an opt-in copy would be outside the cascade, so do not opt in.", markers=("production-feedback.jsonl",)),
     Store("voice_stt_log", "file", WORDS, GAP, "ZOE_VOICE_STT_LOG (~/.zoe-voice/voice_stt.jsonl): the Moonshine transcript of each utterance, "
-          "no user id, no retention, outside the cascade. Rotated by size only.", markers=("voice_stt.jsonl",)),
+          "no user id, outside the cascade by default; rotated by size. With ZOE_FORGET_REACH_EXTRA=on (default off) local_text_logs takes it into "
+          "retention, the entity forget (step text_logs) and the member erase: a gap until the owner turns that on.", markers=("voice_stt.jsonl",)),
     Store("flue_session_log", "file", WORDS, GAP, "The Flue brain sidecar's append-only event log (labs/flue-zoe-brain-2x/data/zoe-brain.db): its own session history, "
           "which keeps the words (off the record included). Zoe only READS it (mode=ro) for the guest-notes backfill, and the notes made from it are erased by the forget "
           "cascade (conversation_notes.erase_entity); the log itself is outside the cascade.", markers=("zoe-brain.db",)),
@@ -265,6 +270,13 @@ OTHER: tuple[Store, ...] = (
           "naming it (cascade step night_extract); a member erase (struggle_detector.delete_user calls night_extract.delete_user) drops all of the member's facts and summary line; load_facts re-checks the ledger.",
           member="struggle_detector.delete_user", entity="night_extract.erase_entity",
           markers=(".night-extract.jsonl", ".night-extract-summary.json")),
+    Store("zoe_os_shadow_kernel", "db", WORDS, REACHED, "~/.zoe/os-shadow/ (ZOE_OS_SHADOW_DIR; ZOE_OS_LIST_SHADOW, default off): the Zoe OS kernel's spine "
+          "(kernel/zoe-os.db: an event and a receipt per shadowed write, holding the list item, the reminder note or the alarm time; ZOE_OS_SHADOW_VERBS names the verbs), its in-memory list driver and a roster / credential / pending-forget "
+          "file set (ids only). os_shadow.forget_user forgets the whole member in the kernel (fail-closed while the flag is shadow; with the flag off a kernel that "
+          "was once installed is still tried and a miss is parked in pending-forgets.json, locked and durable, and replayed; a park that cannot be made durable fails the erase; a forget is sent by id whatever the roster says; what a row or words eraser was about to erase when the kernel did not confirm is parked beside it in pending-erases.json by the eraser itself (MemoryService.erase_rows, exact_words; ids only: memory rows, index turns, transcript rows), and the same replay has turn_forget.finish_parked erase the words and the still-hidden rows once the kernel confirms; MemoryService.delete_user drops the member's entry); the entity forget runs the os_shadow cascade step "
+          "(os_shadow.erase_entity; its retry is a whole-member forget) and the topic forget os_shadow.erase_topic. With no kernel installed nothing is recorded "
+          "and no socket is touched.",
+          member="os_shadow.forget_user", entity="os_shadow.erase_entity", markers=("os-shadow", "pending-forgets.json", "pending-erases.json")),
     Store("self_improver_candidates", "file", DERIVED, REACHED, "~/.zoe/self-improver/candidate-cells.jsonl: synthetic asks the 12B "
           "invented in the SHAPE of a manner failure; a guard refuses any that shares a content word with the household's turn, a deny term, "
           "a name-like word, a number or an address, and no record names its turn or member. The entity forget sweeps it too (any ask naming "
@@ -274,6 +286,12 @@ OTHER: tuple[Store, ...] = (
           "member id + chat turn id + time + hashed subject keys, NO words (the packet fetches the turn's text from chat_messages by id). "
           "TTL 2 h, lost on restart; every forget path drops the member's markers (turn, topic, entity, delete_user).",
           member="correction_marker.forget_user", entity="correction_marker.forget_user", markers=("PENDING_CORRECTION",)),
+    Store("reminder_just_set", "memory", METADATA, REACHED, "intent_router._JUST_SET_REMINDER: in process only, member id -> {a keyed "
+          "digest of the conversation a create happened in (its chat session or panel; of the title it was asked with when no "
+          "conversation is named; HMAC under a random per-process key) -> the id of the reminder it made + "
+          "a monotonic time}, NO words (\"cancel that\" reads the title from the row when it cancels). 2 minutes, pruned on every "
+          "access, lost on restart; delete_user and the entity forget drop the member's whole map.",
+          member="forget_redact.clear_turn_caches", entity="forget_redact.clear_turn_caches", markers=("_JUST_SET_REMINDER",)),
     Store("warm_speaker_memo", "file", METADATA, REACHED, "~/.zoe/warm-speaker.json: panel id -> member id + time, the wake KV warm's likely speaker "
           "(a cache-shaping guess, never an identity, no words). Capped at 12 h; delete_user and voice-profile delete / consent revoke remove the member.",
           member="warm_speaker.forget_user", markers=("warm-speaker.json",)),
@@ -283,6 +301,11 @@ OTHER: tuple[Store, ...] = (
     Store("reminder_phone_ledger", "db", METADATA, REACHED, "app_settings rows reminder_phone:<member>:<hash>:<channel> = an outcome class: the "
           "at-most-once claim of a reminder's phone send (reminder_delivery.py). Ids only, no words; delete_user removes the member's rows.",
           member="reminder_delivery.forget_user", markers=("reminder_phone:",)),
+    Store("home_levels", "file", METADATA, REACHED, "home-levels.json beside the roster: the RETIRED per-child home-control levels (member "
+          "ids and a level name, no words). Nothing reads or writes it since who may use a device became a per-device setting "
+          "(home_devices); delete_user removes the whole file, and every orphaned temp copy of it (.home-levels-*, the old writer's "
+          "mkstemp prefix in the same directory), if an older install left them.",
+          member="home_devices.forget_retired_levels", markers=("home-levels.json", ".home-levels-")),
     Store("omi_audio_files", "file", BIOMETRIC, REACHED, "Pendant audio on disk goes with the recording (omi_recordings.forget_user removes rows and files).",
           member=_OMI_M, entity="omi_recordings.erase_entity", markers=("omi-audit.jsonl",)),
     Store("device_audit_logs", "file", METADATA, OUT_OF_SCOPE, "Audit trails of device/bluetooth/model-profile changes: ids and actions, no household words.",
@@ -309,7 +332,10 @@ OTHER: tuple[Store, ...] = (
     Store("backup_json_exports", "backup", WORDS, REACHED, "Palace JSON exports and compaction backups are redacted by the forget ledger "
           "(forget_redact.redact_export, scripts/maintenance/redact_backups.py).", entity="forget_redact.redact_export",
           markers=("memory-exports", "palace-backups")),
-    Store("backup_adhoc", "backup", WORDS, OUT_OF_SCOPE, "One-off backups an owner script makes (~/.zoe/backups/<tool>-<ts>/, mode 0700; the router-shadow one holds raw text, "
+    Store("backup_legacy_db", "backup", WORDS, GAP, "Neither forget path reaches the legacy SQLite snapshots a setup or migration script leaves beside "
+          "the old databases (data/*.backup.<stamp>.db, <db>.pre-panel-migration.<stamp>.db): whole copies, never rewritten and never aged out. "
+          "Listed by household_text.py as a kept copy; removing them is an owner cleanup.", markers=("pre-panel-migration",)),
+    Store("backup_adhoc", "backup", WORDS, GAP, "Neither forget path reaches one-off backups an owner script makes (~/.zoe/backups/<tool>-<ts>/, mode 0700; the router-shadow one holds raw text, "
           "the env one holds secrets): ENFORCED deletion after ADHOC_BACKUP_MAX_AGE_DAYS (14) by the hourly sweep "
           "(local_text_logs.prune_adhoc_backups, fails the job if it cannot). Older hand-made dumps in ~/.zoe-backups are a ledgered cleanup.",
           markers=("migrate-hermes-env-", "router-shadow-", "dead-units-")),

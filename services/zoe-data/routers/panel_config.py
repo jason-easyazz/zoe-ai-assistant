@@ -82,11 +82,14 @@ KIND_TOGGLE = "toggle"
 KIND_SCENE = "scene"
 KIND_TEMP = "temp"
 
-# `temp` means "numeric setpoint" — it is derived from an input_number/number
-# write entity and carries min/max/step/unit. (`climate.*` would also be a
-# setpoint, but there are none in this house and it writes via a different
-# service; add it here, with its own write_action, when one actually exists.)
+# `temp` means "numeric setpoint" — an input_number/number write entity, or a
+# `climate.*` one (an air conditioner, a thermostat). Both carry
+# min/max/step/unit; they differ in WHERE those live and in the write service,
+# which is why the write action is resolved per entity (`_write_action`) and
+# the bounds per domain (`_resolve_one`).
 _NUMBER_DOMAINS = {"input_number", "number"}
+_CLIMATE_DOMAIN = "climate"
+_CLIMATE_WRITE_ACTION = "set_temperature"
 
 # HA service to call for a write, by kind. Carried per-pin so the dock does not
 # hardcode a service name. `set_value` is unmapped in ha_control's action_map,
@@ -165,9 +168,17 @@ def resolve_kind(write_eid: str) -> str:
     domain = write_eid.partition(".")[0]
     if domain == "scene":
         return KIND_SCENE
-    if domain in _NUMBER_DOMAINS:
+    if domain in _NUMBER_DOMAINS or domain == _CLIMATE_DOMAIN:
         return KIND_TEMP
     return KIND_TOGGLE
+
+
+def _write_action(kind: str, write_eid: str) -> str:
+    """The bridge action a pin's write sends. Per kind, except a setpoint on a
+    climate entity: that is `set_temperature {temperature}`, not `set_value`."""
+    if kind == KIND_TEMP and write_eid.partition(".")[0] == _CLIMATE_DOMAIN:
+        return _CLIMATE_WRITE_ACTION
+    return _WRITE_ACTION[kind]
 
 
 def normalize_pin(item: Any) -> dict[str, str]:
@@ -284,7 +295,7 @@ def _resolve_one(
         "kind": kind,
         "read_eid": read_eid,
         "write_eid": write_eid,
-        "write_action": _WRITE_ACTION[kind],
+        "write_action": _write_action(kind, write_eid),
         # Stable key set: `min`/`max`/`step`/`unit`/`setpoint` are present (as
         # null) on every pin so the client never branches on key existence.
         "state": None,
@@ -329,7 +340,20 @@ def _resolve_one(
     # Unit is a display fact: prefer the entity being displayed.
     base["unit"] = read_attrs.get("unit_of_measurement") or write_attrs.get("unit_of_measurement")
 
-    if kind == KIND_TEMP:
+    if kind == KIND_TEMP and write_eid.partition(".")[0] == _CLIMATE_DOMAIN:
+        # A climate entity's STATE is its mode ("cool", "off"), not a number: the
+        # reading, the target and the bounds are all attributes. The bounds are
+        # the unit's own, so the dock's slider can never ask for a temperature the
+        # unit refuses. When the pin reads the same climate entity it writes, the
+        # tile shows the room's reading; a separate read sensor keeps its state.
+        base["min"] = write_attrs.get("min_temp")
+        base["max"] = write_attrs.get("max_temp")
+        base["step"] = write_attrs.get("target_temp_step")
+        base["setpoint"] = write_attrs.get("temperature")
+        if read_eid == write_eid:
+            base["state"] = write_attrs.get("current_temperature")
+            base["unit"] = base["unit"] or "°"
+    elif kind == KIND_TEMP:
         # Bounds come from the entity being WRITTEN — they constrain the write.
         base["min"] = write_attrs.get("min")
         base["max"] = write_attrs.get("max")
@@ -608,7 +632,7 @@ async def get_panel_config(
     """
     row = await _load_panel_row(db, device_id)
     entity_index = await _entity_index()
-    return build_config_payload(
+    out = build_config_payload(
         device_id=device_id,
         location=_row_value(row, "location"),
         stored_default_player=_row_value(row, "default_player"),
@@ -617,6 +641,14 @@ async def get_panel_config(
         entity_index=entity_index,
         room=await _load_room(db, _row_value(row, "room_id")),
     )
+    from typed_env import flag
+
+    # The same typed read as ``routines_store.enabled`` (which this never imports): off, nothing routines-shaped runs here.
+    if str(flag("ZOE_ROUTINES") or "off").strip().lower() == "on":
+        # ZOE_ROUTINES on: the ONE signal the kiosk uses to load its routines pieces (js/touch-routines-space.js, the tile,
+        # js/touch-routine-card.js). Off: the payload is exactly as before, and the kiosk loads and runs none of them.
+        out["routines"] = True
+    return out
 
 
 @router.get("/{device_id}/sleep-gate")
