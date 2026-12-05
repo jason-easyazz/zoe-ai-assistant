@@ -15,7 +15,7 @@ cd "$LANDING_REPO" || exit 1   # gh needs a repo cwd (cutover starts this from a
 mkdir -p "$C" "$P/logs"; touch "$C/hold.txt"
 while [ "$(date +%s)" -lt "$STOP_AT" ]; do
   while quiet; do sleep 300; done
-  bash "$LANDING_DIR/tidy_daily.sh" </dev/null >/dev/null 2>&1 &   # once a day: stray branches backed up then deleted, stale drafts listed (owner 2026-12-05)
+  bash "$LANDING_DIR/tidy_daily.sh" --apply </dev/null >/dev/null 2>&1 &   # once a day: stray branches backed up then deleted, stale drafts listed (owner 2026-12-05)
   for row in $(gh pr list --state open --limit 40 --json number,isDraft,headRefName --jq '.[] | select(.isDraft==false) | "\(.number):\(.headRefName)"'); do
     pr=${row%%:*}; br=${row#*:}
     landing_is_held "$pr" && continue

@@ -73,7 +73,7 @@ def rig(tmp_path):
     (binp / "gh").write_text(FAKE_GH)
     (binp / "gh").chmod(0o755)
     env = dict(os.environ, PATH=f"{binp}:{os.environ['PATH']}", ZOE_LANDING_HOME=str(home), ZOE_LANDING_REPO=str(work),
-               ZOE_TIDY_BACKUP=str(tmp_path / "backup"), FAKE_GH_STATE=str(tmp_path / "gh.json"), HOME=str(tmp_path))
+               LANDING_TIDY_BACKUP=str(tmp_path / "backup"), FAKE_GH_STATE=str(tmp_path / "gh.json"), HOME=str(tmp_path))
     return {"remote": remote, "work": work, "home": home, "bin": binp, "env": env, "tmp": tmp_path}
 
 
@@ -83,9 +83,9 @@ def seed_seen(rig, branch, tip, days_ago=30):
         fh.write(f"{branch}\t{tip}\t{int(time.time()) - days_ago * 86400}\n")
 
 
-def run(rig, state):
+def run(rig, state, args=("--apply",)):
     Path(rig["env"]["FAKE_GH_STATE"]).write_text(json.dumps(state))
-    subprocess.run(["bash", str(SCRIPT)], env=rig["env"], check=True, capture_output=True, text=True, timeout=120)
+    subprocess.run(["bash", str(SCRIPT), *args], env=rig["env"], check=True, capture_output=True, text=True, timeout=120)
 
 
 def remote_heads(rig):
@@ -141,3 +141,14 @@ def test_a_failed_pr_listing_deletes_nothing_and_does_not_mark_the_day_done(rig)
     run(rig, {"branches": ["main", "stray", "has-pr"], "open_heads": ["has-pr"], "fail_lists": ["closed"]})
     assert "stray" in remote_heads(rig)
     assert not list(rig["home"].glob(".tidy-daily-*"))
+
+
+def test_without_apply_it_is_a_dry_run_that_deletes_nothing(rig):
+    """scripts/AGENTS.md (review on #2801): destructive maintenance defaults to a dry run; without --apply the tidy names what
+    it would delete and deletes nothing."""
+    stray = commit(rig["work"], "stray", "s1")
+    commit(rig["work"], "has-pr", "p1")
+    seed_seen(rig, "stray", stray)
+    run(rig, {"branches": ["main", "stray", "has-pr"], "open_heads": ["has-pr"]}, args=())
+    assert "stray" in remote_heads(rig)
+    assert "would back up and delete 1 branch(es): stray" in (rig["home"] / "tidy.log").read_text()

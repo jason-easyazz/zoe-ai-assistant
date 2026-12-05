@@ -1,7 +1,7 @@
 #!/bin/bash
 # tidy_daily.sh: once a day (called from every autoland pass; a no-op after the first run of the day). Owner 2026-12-05.
 #   1. Back up, then delete (only if the backup holds the remote's CURRENT tip, and only while the remote is still there), remote branches with no open PR (and not the base of one, not main, not the branch of a PR
-#      closed in the last 30 days) whose tip this tidy has seen unchanged for 14+ days. Backups accumulate in $ZOE_TIDY_BACKUP
+#      closed in the last 30 days) whose tip this tidy has seen unchanged for 14+ days. Backups accumulate in $LANDING_TIDY_BACKUP
 #      (default ~/.zoe/backups/branch-tidy: repo.git + a dated bundle + deleted-<date>.txt + RESTORE.md). Nothing is
 #      deleted unless the day's bundle verifies.
 #   2. Write drafts untouched for 14+ days to $LANDING_HOME/tidy-report.txt ("land, close or keep?"; never closes).
@@ -11,8 +11,11 @@
 set -u
 cd "$LANDING_REPO" || exit 0
 LOG=$LANDING_HOME/tidy.log
-B=${ZOE_TIDY_BACKUP:-$HOME/.zoe/backups/branch-tidy}
+B=${LANDING_TIDY_BACKUP:-$HOME/.zoe/backups/branch-tidy}
 log() { echo "[$(date '+%F %T')] tidy $*" >> "$LOG"; }
+# Destructive maintenance defaults to a DRY RUN (scripts/AGENTS.md): without --apply it lists what it WOULD delete in
+# tidy.log and deletes nothing. autoland.sh passes --apply.
+APPLY=0; [ "${1:-}" = "--apply" ] && APPLY=1
 exec 8>"$LANDING_HOME/.tidy.lock"; flock -n 8 || exit 0      # one run at a time
 STAMP=$LANDING_HOME/.tidy-daily-$(date +%F)
 [ -e "$STAMP" ] && exit 0                                       # written only after a run that completed
@@ -52,6 +55,10 @@ while read -r br; do
   [ "$first" -le "$CUT_EPOCH" ] && echo "$br" >> "$W/del"
 done < "$W/cand"
 mv "$W/seen.new" "$SEEN"
+if [ -s "$W/del" ] && [ "$APPLY" -ne 1 ]; then
+  log "dry run (no --apply): would back up and delete $(wc -l < "$W/del") branch(es): $(tr '\n' ' ' < "$W/del")"
+  : > "$W/del"
+fi
 if [ -s "$W/del" ]; then
   mkdir -p "$B"; [ -d "$B/repo.git" ] || git init -q --bare "$B/repo.git"
   # A branch is deleted only if the backup holds exactly the remote tip read above, and only while the remote still points
