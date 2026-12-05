@@ -46,6 +46,8 @@ PORTRAIT_PROMPT_BUDGET_TOKENS = int(os.environ.get("PORTRAIT_PROMPT_BUDGET_TOKEN
 _PORTRAIT_MAX_FACTS = 120
 _PORTRAIT_MAX_INSIGHTS = 30
 
+from memory_extraction_rules import MOOD_RULE as _MOOD_RULE, PLAN_RULE as _PLAN_RULE, STANDING_RULE as _STANDING_RULE  # noqa: E402,E501
+
 PORTRAIT_SYNTHESIS_PROMPT = """\
 You are building a deep, warm understanding of a person based on everything they \
 have shared with their AI companion Zoe over time.
@@ -68,7 +70,8 @@ Write 250-400 words as flowing paragraphs. Be specific, warm, and honest. \
 Write as if you are briefing a dear friend who is about to have a meaningful \
 conversation with this person. Do not list raw facts back — synthesize them \
 into real understanding. Never guess a person's gender or family role from their \
-name, and never count a pet as one of someone's children.
+name, and never count a pet as one of someone's children. """ + _MOOD_RULE + """ A pattern needs more than \
+one remark. """ + _STANDING_RULE + """ """ + _PLAN_RULE + """
 
 [MEMORY FACTS — extracted from their conversations]:
 {memory_facts}

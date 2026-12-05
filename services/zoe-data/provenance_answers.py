@@ -1425,6 +1425,29 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
         return []
 
 
+#: how far back a forget follows a row's earlier versions (``supersedes_id`` links); a chain is a few corrections long
+EARLIER_VERSIONS_MAX = 20
+
+
+async def earlier_versions(user_id: str, ref: Any, *, svc: Any = None) -> list:
+    """The row's EARLIER versions: the ``superseded`` rows it replaced, following ``supersedes_id`` back (owned rows only). A forget
+    takes them too - they are served as "Before that ..." history, so forgetting only the newest version left the older value
+    answerable (the reference memory writer: forget removes the note and its whole superseded chain). RAISES on a store failure:
+    a forget must not report done with an older version still readable."""
+    svc = svc or _svc_default()
+    out, seen = [], {str(getattr(ref, "id", "") or "")}
+    prev = str((getattr(ref, "metadata", None) or {}).get("supersedes_id") or "")
+    while prev and prev not in seen and len(out) < EARLIER_VERSIONS_MAX:
+        seen.add(prev)
+        old = await asyncio.wait_for(svc.get(prev), READ_BUDGET_S)
+        if old is None or not _owns(old.metadata or {}, user_id):
+            break
+        if str((old.metadata or {}).get("status") or "").lower() == "superseded":
+            out.append(old)
+        prev = str((old.metadata or {}).get("supersedes_id") or "")
+    return out
+
+
 async def _erase_words(user_id: str, exp: "mp.Explained", *extra: str) -> int:
     """Erase the owner's words behind an explained answer: the quoted ``exact_words`` turn (by id when known - a displayed quote can
     be shortened), every indexed turn holding those words, and flag the saved transcript turn ``off_record`` so the nightly catch-up
@@ -1516,6 +1539,7 @@ async def forget_it(user_id: str, exp: "mp.Explained", *, svc: Any = None, speak
             mp.clear_explained(user_id)
             return f"Done - I forgot: \"{trim((ref.text or '').strip(), 80)}\"." if left else FORGET_GONE_REPLY
         twins = await twins_of(user_id, ref, svc=svc, strict=True)     # a failed lookup stops the forget BEFORE it starts
+        twins += await earlier_versions(user_id, ref, svc=svc)          # ... and the versions it replaced go with it
         await _speculation_barrier()
         plan = await _plan_forget(user_id, [ref.id, *(tw.id for tw in twins)], exp, ref.text or "")   # PARK FIRST, before the reject
         done = await svc.review(ref.id, decision="reject", actor=user_id, note="forget_explained", acting=acting)

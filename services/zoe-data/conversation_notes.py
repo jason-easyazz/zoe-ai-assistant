@@ -192,6 +192,8 @@ Write ONE JSON object:
 Rules:
 - Say "they" for the person. Use a name only if it was said in the conversation.
 - Only what the conversation says. If you are unsure, leave it out. Never a diagnosis or a judgement.
+- "mood" is only a feeling they said: never infer a trait or a mood from one remark. A plan is not done, a question confirms \
+nothing, and a one-off request is not a standing preference unless they said "always" or "from now on".
 - "skip": true if it was only commands (timers, lights, music, weather) or small talk with nothing to pick up later.
 {minor_rule}
 DATA>>>

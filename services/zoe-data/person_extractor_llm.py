@@ -96,9 +96,10 @@ def mentions_person(text: str) -> bool:
 
 def _rules() -> str:
     from date_locale import PROMPT_RULE
+    from memory_extraction_rules import FACT_RULES
     from people_roles import PROMPT_RULES as _ROLE_RULES
 
-    return f"{PROMPT_RULE}\n{_ROLE_RULES}"
+    return f"{PROMPT_RULE}\n{_ROLE_RULES}\n{FACT_RULES}"
 
 
 _EXTRACTION_RULES = _rules()

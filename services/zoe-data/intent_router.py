@@ -327,10 +327,10 @@ _SELF_IMPROVE_RE = re.compile(
 
 # "forget that" / "never mind what I said" — retract the last memory written.
 _FORGET_LAST_RE = re.compile(
-    r"^(?:please\s+)?"
+    r"^(?:no[,\s]+)?(?:wait[,\s]+)?(?:please\s+)?"      # "no wait, scratch that": the lead-in of a retraction said at once
     r"(?:forget\s+(?:that|what\s+i\s+(?:just\s+)?said|what\s+i\s+told\s+you|the\s+last\s+thing|that\s+memory)"
     r"|don'?t\s+remember\s+that"
-    r"|scrap\s+(?:that|what\s+i\s+said)"
+    r"|scra(?:p|tch)\s+(?:that|what\s+i\s+said)"
     r"|delete\s+that(?:\s+memory)?"
     r"|never\s+mind\s+(?:what\s+i\s+(?:just\s+)?said|that))"
     r"\.?\s*$",

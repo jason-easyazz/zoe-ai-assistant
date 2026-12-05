@@ -79,6 +79,7 @@ _HDR_STRONG = frozenset(("subject", "sent", "cc", "bcc", "reply-to"))
 
 _FWD_RE = re.compile(
     r"(?i)-{2,}[ \t]*(?:forwarded|original)[ \t]+message|begin forwarded message"
+    r"|<<<BEGIN UNTRUSTED [A-Z ]{3,40}>>>"      # any untrusted_content fence (a forwarded message, a pendant transcript)
     r"|\bforwarded[ \t]+(?:from|by|message|email|e-mail|text|mail)\b"
     r"|(?:^|\n)[ \t]*fwd?[ \t]*:[ \t]*\S"
     r"|\bon[ \t]+[^\n]{3,60}\bwrote[ \t]*:")
