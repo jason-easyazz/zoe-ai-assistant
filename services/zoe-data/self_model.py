@@ -25,9 +25,10 @@ tier and before the router and the brain. Flag ``ZOE_SELF_MODEL``: ``off`` | ``s
 self-question costs one length check and a handful of anchored regexes; the answer is built from cached facts plus at most two
 cached probes and four small COUNT reads (never in shadow).
 
-Not here, deliberately: injecting the block into the brain's packet. ``zoe_flue_client`` is owned by the latency work; ``build_block``
-is the function that seam would call (docs/knowledge/self-model.md). Until then every self-question this module recognises is
-answered here, deterministically.
+The brain's packet: ``brain_block`` (flag ``ZOE_CAPABILITY_BLOCK``, default off) serves the static block at
+``GET /api/system/self-block``; the Flue sidecar fetches it (``labs/flue-zoe-brain-2x/src/capability-block.ts``) and puts it in the
+shared system-prompt prefix, so the brain knows what she can and cannot do on every turn. The self-questions this module
+recognises are still answered here, deterministically (docs/knowledge/self-model.md).
 """
 from __future__ import annotations
 
@@ -767,3 +768,23 @@ if __name__ == "__main__":  # python3 services/zoe-data/self_model.py --snapshot
         print(f"wrote {SNAPSHOT}")
     else:
         print(build_block(sys.argv[2] if len(sys.argv) > 2 else "en", asyncio.run(live_state(counts=False))))
+
+
+# ── the brain block (the seam this module's docstring names: the Flue brain's fixed "about me" section) ────────────────────
+
+#: the brain block's size: the static sections only (no ``Live``: no clock, counts or probes), so it is byte-identical turn
+#: after turn and the brain's prompt cache keeps it; sections drop in ``drop_order`` (the hardware line, then memory) to fit
+BRAIN_BLOCK_CHARS = 1400
+
+
+def brain_block() -> dict:
+    """``{"version", "text"}`` for the Flue brain's always-present self block (``ZOE_CAPABILITY_BLOCK``, default off: ``text``
+    is "" and the brain's prompt is unchanged). Built from THIS process's registry and flags, so what she says she can do is
+    what this running service can do. Household-wide: nothing in it names a person. ``version`` is a content hash, so an
+    unchanged block is the same string and the brain keeps its cached copy."""
+    import hashlib
+
+    from typed_env import flag
+
+    text = build_block("en", cap=BRAIN_BLOCK_CHARS) if flag("ZOE_CAPABILITY_BLOCK") else ""
+    return {"version": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else "", "text": text}

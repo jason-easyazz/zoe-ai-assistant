@@ -600,3 +600,42 @@ def test_used_to_answer_after_anything_else_reuses_provenance(monkeypatch):
     monkeypatch.setattr(pa, "explain", fake_explain)
     out = run(sm.tier("what did you use for that?", UID, "s2", channel="chat"))
     assert out.reply == "PROVENANCE ANSWER" and called == [(UID, "chat")]
+
+
+# ── the brain block: ZOE_CAPABILITY_BLOCK (the seam this module names, wired 2026-12-05) ─────────────────────────────────
+def test_brain_block_is_empty_with_the_flag_off(monkeypatch):
+    """Flag off: empty text and version, so the Flue sidecar adds nothing and the brain's prompt is byte-identical."""
+    monkeypatch.delenv("ZOE_CAPABILITY_BLOCK", raising=False)
+    assert sm.brain_block() == {"version": "", "text": ""}
+
+
+def test_brain_block_is_static_bounded_and_names_no_person(monkeypatch):
+    """Flag on: the static sections only (no clock, counts or probes), within its budget, the same bytes and version on every
+    call (the prompt cache keeps it), and nothing that names a member or counts accounts."""
+    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
+    a, b = sm.brain_block(), sm.brain_block()
+    assert a == b and a["text"] and len(a["text"]) <= sm.BRAIN_BLOCK_CHARS and len(a["version"]) == 16
+    text = a["text"]
+    assert text.startswith(sm.lex("en")["block"]["header"])
+    for volatile in (sm.lex("en")["block"]["who"], sm.lex("en")["block"]["now"]):
+        assert f"\n{volatile}:" not in text, "a volatile section would change the bytes turn to turn"
+    assert "I can:" in text and "I cannot:" in text
+
+
+def test_the_self_block_route_is_internal_token_only(monkeypatch):
+    import auth
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from routers.system import router
+
+    monkeypatch.setattr(auth, "_ZOE_INTERNAL_TOKEN", "tok-sb")
+    monkeypatch.setenv("ZOE_CAPABILITY_BLOCK", "1")
+    app = FastAPI()
+    app.include_router(router)
+    c = TestClient(app, client=("127.0.0.1", 50000))
+    url = "/api/system/self-block"
+    assert c.get(url).status_code == 401, "loopback alone is not enough"
+    assert c.get(url, headers={"X-Internal-Token": "nope"}).status_code == 403
+    r = c.get(url, headers={"X-Internal-Token": "tok-sb"})
+    assert r.status_code == 200 and r.json() == sm.brain_block()
