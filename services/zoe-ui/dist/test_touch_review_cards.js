@@ -637,7 +637,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   await red(listEventsReachTheEstate, plant(homeHtml, "window.addEventListener('zoe:card-acted',function(){if(_listOn)_orbPoll();});", ''), 'a dot that stays lit after a clear');
   await red(flagOffIsTheOldPress, plant(homeHtml, "function(){if(_listOn)_orbPoll();}", "function(){_orbPoll();}"), 'a flag-off card action that polls the inbox');
   // Settings > Notifications reads the same flag: off = every pending row listed and the card's button named "Done", as before
-  assert(homeHtml.includes("return !touch||!/^reminder_(created|snoozed|acknowledged)$/") && homeHtml.includes("(touch?'Clear':'Done')"));
+  assert(homeHtml.includes("ns=touch?raw.filter(function(n){return !/^reminder_(created|snoozed|acknowledged)$/") && homeHtml.includes("(touch?'Clear':'Done')"));
   await red(listEventsReachTheEstate, plant(homeHtml, "if(!FULL[t]&&!CARD[t])return;", ''), 'a row that can open anything');
 
   const vsAt = homeHtml.indexOf('/js/touch-voice-session.js');
