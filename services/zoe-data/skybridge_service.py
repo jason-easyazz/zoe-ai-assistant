@@ -3557,6 +3557,16 @@ def _climate_amount(m: "re.Match[str]") -> float:
     return CLIMATE_DEFAULT_STEP
 
 
+def _is_room_only(words: str) -> bool:
+    """Are these words ONLY a room ("the bedroom", "my study", "the living room")? The resolver's own room words, read lazily."""
+    try:
+        import smart_home_service as _shs
+    except Exception:  # noqa: BLE001 - no room list: not a room
+        return False
+    w = _clean_device(words).strip().lower()
+    return bool(w) and (_shs._room_of(w) or "").lower() == w
+
+
 def _classify_climate_change(text: str) -> "SkybridgeIntent | None":
     """A change of temperature (``_CLIMATE_REL_RES``: ``set_temperature`` with ``delta``) or a setting that names a room and
     no device (``_CLIMATE_ROOM_SET_RES``). Words that name no climate device are ``device_unverified``: the resolver acts only
@@ -3569,6 +3579,10 @@ def _classify_climate_change(text: str) -> "SkybridgeIntent | None":
         named = bool(re.search(_CLIMATE_NOUN, dev))
         if dev and not named and _NOT_A_ROOM.search(dev) and not re.search(r"\b(?:temperature|thermostat)\b", dev):
             return None                     # "make the colours warmer": not the temperature
+        if dev and not named and not re.search(r"\b(?:temperature|thermostat)\b", dev) and not _is_room_only(dev):
+            # words that are neither a climate device, the temperature, nor ONLY a room ("make the soup warmer", "the kitchen
+            # freezer cooler"): not a climate command, so the turn never waits on the home hub's device listing
+            return None
         words = re.sub(r"\b(?:temperature|thermostat)\b", " ", f"{dev} {m.groupdict().get('room') or ''}")
         sign = 1.0 if m.group("dir") in ("warmer", "hotter", "up") else -1.0
         return ClimateIntent(domain="smart_home", action="set_temperature", query=_clean_device(words),

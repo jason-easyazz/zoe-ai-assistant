@@ -583,3 +583,14 @@ def test_a_room_word_plus_another_noun_is_not_the_rooms_unit(monkeypatch):
     assert b.sent == [] and out["handled"] is False
     _ask(_set("set_temperature", "kitchen", degrees=22.0, device_unverified=True))
     assert b.sent and b.sent[-1][1]["entity_id"] == "climate.demo_unit"
+
+
+@pytest.mark.parametrize("said, climate", [("make the soup warmer", False), ("make the kitchen freezer cooler", False),
+                                           ("make the bedroom warmer", True), ("make it a bit warmer", True),
+                                           ("make the air con cooler", True), ("make my study warmer", True)])
+def test_a_relative_change_is_a_climate_command_only_for_a_room_or_a_climate_word(said, climate):
+    """Review 5 December (10): "make the soup warmer" was classified as a climate command and waited on the home hub's listing
+    before going to the brain. A relative change is classified only when its words are a climate device, the temperature, ONLY
+    a room, or nothing at all."""
+    i = classify_skybridge_intent(said, None)
+    assert (i is not None and i.action == "set_temperature") is climate, (said, i)
