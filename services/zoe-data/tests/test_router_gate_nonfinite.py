@@ -36,11 +36,14 @@ def _arm(monkeypatch, probs):
     return calls
 
 
-# "people" (index 2) is the top class; its confidence is the odd value, the others stay finite.
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+# "people" (index 2) is the top class and its confidence is the odd value: NaN and +inf both win the head's argmax over the
+# finite 0.1 entries, so the odd value IS the selected confidence. (-inf can never be selected over a finite entry and was
+# always below the gate, so it is not a case of this fix: it sits in the unchanged truth table below.)
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
 def test_non_finite_confidence_is_gated_in_gate_reason_decide_and_head_verdict(monkeypatch, bad):
     assert router_two_stage.gate_reason("people", bad) == "below_gate"
     calls = _arm(monkeypatch, [0.1, 0.0, bad, 0.1])
+    assert int(np.argmax(np.asarray([0.1, 0.0, bad, 0.1]))) == 2      # the odd value is the one the head selects
     d = router_two_stage.decide("anything", VEC)
     assert d["gated"] is True and d["reason"] == "below_gate" and d["tool"] is None and d["domain"] == "chat"
     assert calls == []                                    # no tool decode was paid for
@@ -57,7 +60,7 @@ def test_control_a_finite_confident_head_still_reaches_the_tool_decode(monkeypat
 
 @pytest.mark.parametrize("top,conf,want", [
     ("chat", 0.99, "chat_top"), ("chat", float("nan"), "chat_top"),
-    ("people", -0.1, "below_gate"), ("people", 0.0, "below_gate"), ("people", 0.4999, "below_gate"),
+    ("people", float("-inf"), "below_gate"), ("people", -0.1, "below_gate"), ("people", 0.0, "below_gate"), ("people", 0.4999, "below_gate"),
     ("people", 0.5, "low_conf"), ("people", 0.5371, "low_conf"), ("people", 0.6999, "low_conf"),
     ("people", 0.70, None), ("people", 0.93, None), ("people", 1.0, None),
 ])

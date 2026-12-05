@@ -135,7 +135,7 @@ Always call `GET /api/panels` to discover panels dynamically. Never hardcode the
 ```bash
 # From Jetson repo root — deploy scripts/config to panel
 scripts/setup/touchscreen/install_touchscreen.sh \
-  --host <panel-address> --user pi \
+  --host "$PANEL_ADDRESS" --user pi \
   --server-url https://192.168.1.218 --panel-id zoe-touch-pi
 
 # After HTML/JS changes
