@@ -886,6 +886,8 @@ ROWS = {
     "child_verified":            ("guest", PANEL_USER, "voice", ADULT, KID, False, None),
     "session_voice_unverified":  ("guest", PANEL_USER, "voice", None, None, False, ADULT),
     "touch_in_voice_session":    ("guest", PANEL_USER, "touch", None, None, False, ADULT),
+    # a signed-in CHILD's own session on the panel while an adult's voice session is open there: the child, never the adult
+    "own_child_in_adult_session": (KID, {"user_id": KID, "role": "member", "panel_id": PANEL}, "touch", None, None, False, ADULT),
 }
 S, AC, AO = "sent", "refused:adults_only_check", "refused:adults_only"
 UN = "refused:unavailable"
@@ -918,6 +920,9 @@ TABLE = {
     "touch_in_voice_session": {
         "kernel": {"light": (S, ADULT), "heating": (S, ADULT), "lock": (S, ADULT), "cover": (S, ADULT)},
         "down":   {"light": (S, ADULT), "heating": (S, ADULT), "lock": (UN, ADULT), "cover": (UN, ADULT)}},
+    "own_child_in_adult_session": {
+        "kernel": {"light": (S, KID), "heating": (AO, KID), "lock": (AC, "-"), "cover": (AC, "-")},
+        "down":   {"light": (S, KID), "heating": (AO, KID), "lock": (AC, "-"), "cover": (AC, "-")}},
 }
 DEVICES = {"light": (HALL, "turn_on", None), "heating": (DEN, "set_temperature", {"temperature": 21}),
            "lock": (LOCK, "unlock", None), "cover": (GARAGE, "open_cover", None)}
@@ -1100,3 +1105,4 @@ def test_an_area_command_is_an_adults_and_several_lights_are_all_or_nothing(lamp
     assert ("light.on.adults", KID) in lamps["persons"]          # the study lamp was asked about, and refused, before any send
     assert _as(ADULT, "turn on the lamps") == "Turned 2 devices on."
     assert sorted(p["entity_id"] for p in lamps["wire"].posts) == [HALL_LAMP, STUDY]
+

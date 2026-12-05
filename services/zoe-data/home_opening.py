@@ -253,8 +253,9 @@ async def decide(user: Any = "turn", request: Any = None, turn: Optional[dict] =
 
         this turn                                                         asker            full
         a member's OWN authenticated session (not the panel / kiosk)      that member      that member if an adult, openings
-                                                                                           included (as main; a child's own
-                                                                                           session: the panel rule below, as main)
+                                                                                           included (as main); a NON-adult's
+                                                                                           own session: that member, never full
+                                                                                           (no voice row, PIN or adult session)
         voice verified as an ADULT (any session or none)                  that adult       that adult, openings included
         voice verified as a child / another non-adult member              that member      no
         voice of a NAMED GUEST (whatever session or PIN is open)          the panel        no
@@ -276,6 +277,10 @@ async def decide(user: Any = "turn", request: Any = None, turn: Optional[dict] =
     own = None if u.get("unauthenticated_override") else _own_member(u.get("user_id"))
     if own and await _adult(own):
         return Level(own, own)
+    if own:
+        # a NON-adult member's own session (a signed-in child) is that member, never more: no voice row, no PIN and no adult's
+        # voice session on a panel raises it to an adult's level (the session fallback below is for the shared panel only)
+        return Level(own, None)
     voice = _VOICE.get()
     if voice is None and _voice_turn(request) and not own:
         voice = VoiceTurn()                    # a voice lane that noted nobody: nobody identified, no PIN known
