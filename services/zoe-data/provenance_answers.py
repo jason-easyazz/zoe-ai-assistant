@@ -1371,11 +1371,21 @@ async def _finish_superseded(user_id: str, session_id: str, utterance: str, valu
 
 _TWIN_WINDOW_S = 300.0
 _TWIN_OVERLAP = 0.5
-#: a twin scan over a caller-supplied listing of at most this many rows runs on the loop; a longer one in a worker thread
-TWIN_INLINE_ROWS = 2000
+#: The twin WORK (candidate rows compared with a ref) allowed ON the event loop: per :func:`twins_of` call, or - with an
+#: ``inline_budget`` (:func:`new_inline_budget`; a forget's whole history, ``memory_space.history_of``) - in TOTAL across every
+#: call that shares it. Anything past it runs in a worker thread. The bound is on comparisons, not listing length: the worst row
+#: (same saved turn, so it reaches the content-word comparison) costs tens of microseconds, so 64 is low milliseconds at most -
+#: measured in test_memory_space_sources (the inline-budget timing test).
+TWIN_INLINE_WORK = 64
 
 
-async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = False, candidates: Optional[list] = None) -> list:
+def new_inline_budget() -> list:
+    """A shared, mutable on-loop allowance (``[comparisons left]``) for several :func:`twins_of` calls of one operation."""
+    return [TWIN_INLINE_WORK]
+
+
+async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = False, candidates: Optional[list] = None,
+                   inline_budget: Optional[list] = None) -> list:
     """The other approved rows ONE utterance left behind (the extractor's twin and the digest's): same owner, same evidence
     excerpt or turn id, or captured within five minutes of it with most of the same content words - so "forget it" does not leave
     the fact standing in a sibling. Never raises - unless ``strict`` (a write that must not go ahead blind: forget / correct), which
@@ -1385,8 +1395,11 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
     approved row of the owner, expired ones included, from the store's complete strict listing - instead of the newest
     :data:`SCAN_LIMIT` approved rows: an old or expired twin is still the member's words. The twin rule matches a turn id, an
     excerpt CONTAINED in another and a five-minute clock window, none of which a metadata ``where`` can express, so a complete
-    listing is the lookup; that scan runs in a worker thread, never on the event loop. Default None: every other caller is
-    unchanged."""
+    listing is the lookup; past the inline budget (below) that scan runs in a worker thread. Default None: every other caller is
+    unchanged.
+
+    ``inline_budget`` (:func:`new_inline_budget`): the scan runs on the loop only while the rows it compares fit what is left of
+    it, and spends it; otherwise it runs in a worker thread. Default: a fresh :data:`TWIN_INLINE_WORK` for this one call."""
     try:
         svc = svc or _svc_default()
         meta = ref.metadata or {}
@@ -1394,6 +1407,7 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
         words = mp.content_words(ref.text or "")
         excerpt = str(meta.get("source_excerpt") or "").strip().lower()
         turn = str(meta.get("user_turn_id") or "")
+        said_ref = mp.content_words(excerpt)
         # ``strict`` (a forget deciding what else to erase): a store failure RAISES instead of reading as "no twins"
         if candidates is None:
             listing = svc.list_by_status(user_id=user_id, status="approved", limit=SCAN_LIMIT, **({"strict": True} if strict else {}))
@@ -1426,20 +1440,21 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
                 # a twin restates the SAME fact. Each side's words the other lacks: when both hold a word the speaker actually SAID
                 # (it is in the utterance), they name two different things from one breath ("my bike ... my tools in the shed"), not
                 # two wordings of one claim; a word only the extractor chose ("arrives" for "flying in") is wording and stays a twin
-                said = mp.content_words(excerpt) | mp.content_words(r_ex)
+                said = said_ref | mp.content_words(r_ex)
                 if said and (words - rw) & said and (rw - words) & said:
                     continue
                 out.append(r)
             return out
 
-        if candidates is not None:
-            # a complete listing can be long: the scan is pure CPU, so past TWIN_INLINE_ROWS it runs OFF the event loop (the caller
-            # bounds the total). A short one runs inline: a worker hop for a handful of rows costs more than the scan, and a forget
-            # with no shadow state makes NO executor hop (test_os_shadow_forget: the spy on the loop).
-            if len(candidates) <= TWIN_INLINE_ROWS:
-                return scan(list(candidates))
-            return await asyncio.to_thread(scan, list(candidates))
-        return scan(rows)
+        # the scan is pure CPU: on the loop only within the inline budget (a worker hop for a handful of rows costs more than the
+        # scan, and a forget of a small store with no shadow state makes NO executor hop - test_os_shadow_forget's spy on the loop);
+        # everything else OFF the loop, so no listing length and no history length can hold the event loop
+        todo = list(candidates if candidates is not None else rows)
+        budget = inline_budget if inline_budget is not None else new_inline_budget()
+        if len(todo) <= budget[0]:
+            budget[0] -= len(todo)
+            return scan(todo)
+        return await asyncio.to_thread(scan, todo)
     except Exception as exc:  # noqa: BLE001
         if strict:
             raise

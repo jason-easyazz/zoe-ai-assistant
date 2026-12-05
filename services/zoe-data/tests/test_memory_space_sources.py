@@ -1204,7 +1204,7 @@ def test_a_twin_search_past_its_bound_fails_the_forget_and_changes_nothing(svc, 
 
 
 def test_the_twin_scan_of_a_complete_listing_runs_off_the_event_loop(svc, monkeypatch):
-    """With a ``candidates`` listing longer than ``TWIN_INLINE_ROWS``, ``pa.twins_of`` hands the scan to a worker thread; a short one
+    """With a ``candidates`` listing longer than ``TWIN_INLINE_WORK``, ``pa.twins_of`` hands the scan to a worker thread; a short one
     runs inline (no hop at all). Control: the ``asyncio.to_thread`` call in ``provenance_answers.twins_of`` replaced by a direct
     ``scan(...)`` -> red (no hand-off recorded); the inline branch removed -> the short-listing line goes red."""
     import asyncio
@@ -1223,6 +1223,110 @@ def test_the_twin_scan_of_a_complete_listing_runs_off_the_event_loop(svc, monkey
     monkeypatch.setattr(pa.asyncio, "to_thread", spy)
     got = run(pa.twins_of(ME, ref, svc=svc, strict=True, candidates=[ref, twin]))
     assert [r.id for r in got] == ["demo-tw-thread"] and handed == [], "a short listing is scanned inline: no worker hop"
-    monkeypatch.setattr(pa, "TWIN_INLINE_ROWS", 1)
+    monkeypatch.setattr(pa, "TWIN_INLINE_WORK", 1)
     got = run(pa.twins_of(ME, ref, svc=svc, strict=True, candidates=[ref, twin]))
     assert [r.id for r in got] == ["demo-tw-thread"] and handed == ["scan"]
+
+
+# ── the twin scans of a forget hold the event loop for a BOUNDED amount of work, however long the history or listing ──────────
+
+def _loop_scan_spy(monkeypatch):
+    """Count the twin comparisons ``pa.twins_of``'s ``scan`` makes ON the calling (event-loop) thread - one per candidate row, seen
+    as the ``_owns`` call ``scan`` makes for it - and every ``asyncio.to_thread`` hand-off."""
+    import asyncio
+    import sys
+    import threading
+    import provenance_answers as pa
+
+    me, seen = threading.get_ident(), {"loop": 0, "thread": 0, "handed": 0}
+    real_owns, real_to_thread = pa._owns, asyncio.to_thread
+
+    def owns(meta, user_id):
+        if sys._getframe(1).f_code.co_name == "scan":
+            seen["loop" if threading.get_ident() == me else "thread"] += 1
+        return real_owns(meta, user_id)
+
+    async def to_thread(fn, *a, **k):
+        seen["handed"] += 1
+        return await real_to_thread(fn, *a, **k)
+    monkeypatch.setattr(pa, "_owns", owns)
+    monkeypatch.setattr(pa.asyncio, "to_thread", to_thread)
+    return seen
+
+
+def _approved_noise(svc, head, n):
+    """``n`` more approved rows of the same owner that are nobody's twin (their own turn, quote and words, a year away)."""
+    _text, meta = svc._col.rows[head]
+    for i in range(n):
+        svc._col.rows[f"demo-ap-{i:04d}"] = (f"Stamp album volume {i} sits on the hallway shelf.",
+                                             {**meta, "status": "approved", "user_turn_id": f"demo-turn-ap{i:04d}",
+                                              "source_excerpt": f"stamp album volume {i}", "added_at": "2024-01-01T00:00:00Z",
+                                              "supersedes_id": "", "superseded_by_id": ""})
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_long_history_over_a_short_listing_scans_off_the_loop_past_one_shared_allowance(svc, monkeypatch, forget):
+    """200 earlier versions over a 10-row approved listing = 201 scans x 10 rows = 2,010 comparisons, each scan small enough to fit
+    a per-call bound: the on-loop total must still stay within ONE ``pa.TWIN_INLINE_WORK`` for the whole forget; the rest goes to
+    worker threads. Control (next test): an allowance that is not shared / not bounded -> the on-loop count is the full 2,010."""
+    import provenance_answers as pa
+
+    head, ids = _versions(svc, 200)
+    _approved_noise(svc, head, 9)
+    seen = _loop_scan_spy(monkeypatch)
+    assert run(forget(svc, head)) == "forgotten"
+    assert [_status(svc, v) for v in [head, *ids]] == ["rejected"] * 201
+    assert 0 < seen["loop"] <= pa.TWIN_INLINE_WORK, seen
+    assert seen["handed"] > 0 and seen["thread"] >= 2009 - pa.TWIN_INLINE_WORK, seen
+
+
+def test_control_an_unshared_inline_allowance_is_seen_scanning_on_the_loop(svc, monkeypatch):
+    """The spy above is not vacuous: the same history with no effective inline bound (``TWIN_INLINE_WORK`` huge - what a per-call
+    row bound amounts to when every scan is short) scans all 2,009 comparisons ON the loop (the head never meets itself), and the assertion above would fail."""
+    import provenance_answers as pa
+
+    head, ids = _versions(svc, 200)
+    _approved_noise(svc, head, 9)
+    monkeypatch.setattr(pa, "TWIN_INLINE_WORK", 10 ** 9)
+    seen = _loop_scan_spy(monkeypatch)
+    assert run(memory_space.forget_row(ME, head, svc=svc)) == "forgotten"
+    assert seen["loop"] == 201 * 10 - 1 and seen["thread"] == 0, seen      # (the head's own scan skips the head)
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_listing_past_the_inline_allowance_is_never_scanned_on_the_loop(svc, monkeypatch, forget):
+    """A forget over an approved listing longer than ``pa.TWIN_INLINE_WORK`` (100 rows): no comparison on the loop, every scan
+    handed to a worker thread."""
+    import provenance_answers as pa
+
+    head, _ids = _versions(svc, 3)
+    _approved_noise(svc, head, 99)
+    seen = _loop_scan_spy(monkeypatch)
+    assert run(forget(svc, head)) == "forgotten"
+    assert seen["loop"] == 0 and seen["handed"] >= 4 and seen["thread"] >= 4 * 99, seen      # the ref itself is never compared
+    assert pa.TWIN_INLINE_WORK < 100
+
+
+def test_the_inline_allowance_is_low_milliseconds_of_worst_case_work():
+    """The arithmetic behind ``pa.TWIN_INLINE_WORK``, measured: ``TWIN_INLINE_WORK`` worst-case rows (the same saved turn and quote
+    and nearly the same words, so every row runs the whole comparison, content words included), scanned on the loop. Best of five
+    (scheduler noise is not the scan): well under 25 ms - measured 3.8 ms best-of-five on this Jetson (~60 us a row)."""
+    import asyncio
+    import time
+    import provenance_answers as pa
+
+    words = "honestly I drink milky peppermint tea with honey every single afternoon after the long school run home"
+    meta = {"user_id": ME, "user_turn_id": "demo-turn-w", "source_excerpt": words, "added_at": "2026-01-01T00:00:00Z"}
+    ref = SimpleNamespace(id="demo-w-ref", text=words, metadata=dict(meta))
+    rows = [SimpleNamespace(id=f"demo-w-{i:03d}", text=f"{words} cardamom{i}", metadata=dict(meta)) for i in range(pa.TWIN_INLINE_WORK)]
+
+    async def once():
+        t = time.perf_counter()
+        got = await pa.twins_of(ME, ref, svc=object(), strict=True, candidates=rows)
+        return time.perf_counter() - t, got
+    best = None
+    for _ in range(5):
+        dt, got = asyncio.run(once())
+        best = dt if best is None else min(best, dt)
+    assert len(got) == pa.TWIN_INLINE_WORK, "every worst-case row is a twin: the whole comparison ran"
+    assert best < 0.025, f"{pa.TWIN_INLINE_WORK} worst-case comparisons took {best * 1000:.1f} ms on the loop"

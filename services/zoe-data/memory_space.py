@@ -617,14 +617,18 @@ async def history_of(user_id: str, ref: Any, *, svc: Any) -> tuple:
     strict listing :func:`_retired_index` already read, not the newest page) of ``ref`` and of EVERY row found WHATEVER ITS
     STATUS (a superseded or archived earlier version can have a live twin from the utterance that made it: those words must go
     too), and each twin's own history in turn, until a pass finds nothing new. Complete or it RAISES :class:`ChainIncomplete`,
-    with ONE :data:`CHAIN_WALK_LIMIT` over the whole set and ONE :data:`TWIN_WORK_LIMIT` over the twin comparisons (each row's
-    scan runs off the event loop, ``pa.twins_of``), all before anything changes."""
+    with ONE :data:`CHAIN_WALK_LIMIT` over the whole set and ONE :data:`TWIN_WORK_LIMIT` over the twin comparisons, all before
+    anything changes. The scans hold the event loop for at most ONE ``pa.TWIN_INLINE_WORK`` allowance over the whole walk; every
+    other scan runs in a worker thread (``pa.twins_of``)."""
     # approved = the COMPLETE twin candidates (expired included); own_ids = the only ids the walk may read
     by_successor, approved, own_ids = await _retired_index(user_id, svc)
     seen = {ref.id: ref}
     await _walk(user_id, [ref], by_successor, seen, svc, own_ids)
     twins: dict = {}
     looked = set()
+    # ONE on-loop allowance for every twin scan of this forget: past pa.TWIN_INLINE_WORK comparisons in total, each scan runs in a
+    # worker thread - each a yield - so the loop is held for at most that much scanning however long the history is
+    inline = pa.new_inline_budget()
     while True:
         todo = [r for rid, r in seen.items() if rid not in looked]
         if not todo:
@@ -635,7 +639,8 @@ async def history_of(user_id: str, ref: Any, *, svc: Any) -> tuple:
             if len(looked) * len(approved) > TWIN_WORK_LIMIT:
                 raise ChainIncomplete("this fact's history is too large for a forget to check for twins, so the forget did not start")
             try:
-                found_twins = await pa.twins_of(user_id, r, svc=svc, strict=True, candidates=approved)
+                found_twins = await pa.twins_of(user_id, r, svc=svc, strict=True, candidates=approved,
+                                                  inline_budget=inline)
             except Exception as exc:  # noqa: BLE001 - "could not look" is never "no twins"
                 raise ChainIncomplete(
                     f"the twins could not all be read ({type(exc).__name__}), so the forget did not start") from exc
