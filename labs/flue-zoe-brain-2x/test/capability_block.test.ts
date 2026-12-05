@@ -37,6 +37,7 @@ before(async () => {
   um = await import('../src/user-model.ts');
   ident = await import('../src/request-identity.ts');
   assert.ok(await waitFor(() => stub.selfHits.length >= 1), 'createApp did not prefetch the block'); // reached the stub
+  await cb.refreshCapability();   // let every start-up fetch (module load + the harness's own createApp) settle first
   bootHits = stub.selfHits.length;
 });
 after(async () => {
@@ -112,7 +113,7 @@ it('wire: flag off => byte-identical prompts; flag on => baseline + block on eve
 it('start-up: createApp prefetched the block, so the first warm and the first real turn bind the same suffix', async () => {
   // Review 5 December (#2795): a cold cache bound '' on the wake warm and the block on the first real turn, throwing the
   // warmed prefix away. The sidecar now fetches at start (before() saw that fetch reach the stub).
-  assert.equal(bootHits, 1, 'createApp made exactly one start-up fetch');
+  assert.ok(bootHits >= 1, 'createApp made a start-up fetch');
   await settle(); // as at start-up: one fetch, before any turn
   const warm = cb.turnCapabilitySuffix(turnSignal('sam'));
   const first = cb.turnCapabilitySuffix(turnSignal('sam'));
@@ -136,4 +137,43 @@ it('a first fetch that fails retries soon (zoe-data still starting), not after t
   } finally {
     Date.now = realNow;
   }
+});
+
+it('start-up race: the app module does not finish loading until the about-me fetch has settled, so the first turn has the block', async () => {
+  // Review on #2795: the earlier start-up test awaited the fetch itself, so it could not see the race. Here a CHILD process
+  // imports the real app module against a zoe-data stub that answers only after 600 ms, then asks for the very first turn's
+  // suffix without waiting: before the fix (no top-level await) the import returned at once and the first turn bound ''.
+  const { execFileSync } = await import('node:child_process');
+  const { writeFileSync, mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const src = fileURLToPath(new URL('../src/', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'capblk-'));
+  const script = join(dir, 'boot.ts');
+  writeFileSync(script, `
+import { createServer } from 'node:http';
+const srv = createServer((req, res) => {
+  if ((req.url ?? '').startsWith('/api/system/self-block')) {
+    setTimeout(() => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ version: 'v9', text: 'ABOUT ME\\\\nI can: things.' })), 600);
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'application/json' }).end('{"version":"","text":""}');
+});
+await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+process.env.ZOE_DATA_URL = 'http://127.0.0.1:' + srv.address().port;
+process.env.ZOE_BRAIN_OPEN = '1';
+const t0 = Date.now();
+await import(${JSON.stringify(join(src, 'app.ts'))});
+const waited = Date.now() - t0;
+const cb = await import(${JSON.stringify(join(src, 'capability-block.ts'))});
+const first = cb.turnCapabilitySuffix(new AbortController().signal);
+console.log(JSON.stringify({ waited, hasBlock: first.includes('ABOUT ME') }));
+process.exit(0);
+`);
+  const out = execFileSync(process.execPath, ['--experimental-strip-types', '--no-warnings', script],
+    { cwd: fileURLToPath(new URL('..', import.meta.url)), encoding: 'utf8', timeout: 30000 });
+  const res = JSON.parse(out.trim().split('\n').pop() ?? '{}');
+  assert.ok(res.waited >= 500, `the app module loaded before the fetch settled (${res.waited} ms)`);
+  assert.equal(res.hasBlock, true, 'the very first turn bound no block');
 });

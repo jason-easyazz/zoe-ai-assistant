@@ -51,6 +51,12 @@ import { optionalZoeTools } from './tools/zoe-tools.ts';
  * behaviour ("setProvider at module top level, before any agent runs") is
  * unchanged.
  */
+let lastPrefetch: Promise<void> = Promise.resolve();
+
+/** The sidecar accepts no turn before the first "about me" fetch has settled (bounded): a wake warm that arrived first would
+ *  render without the block and the first real turn with it, throwing the warmed prefix away (review on #2795). */
+export const CAPABILITY_STARTUP_WAIT_MS = 2500;
+
 export function createApp(): Hono {
   // Seam M: the Gemma rock. The same OpenAI-compatible llama-server the live Pi
   // `local-gemma` extension points at, wrapped by the capped wire handler that
@@ -70,7 +76,7 @@ export function createApp(): Hono {
 
   // The "about me" block (src/capability-block.ts): fetch it NOW, so the first wake warm and the first real turn render
   // the same system prompt. Background, never throws; flag off on zoe-data = an empty block (prompt unchanged).
-  void prefetchCapability();
+  lastPrefetch = prefetchCapability();
 
   const app = new Hono();
 
@@ -119,4 +125,8 @@ export function createApp(): Hono {
   return app;
 }
 
-export default createApp();
+const app = createApp();
+// Top-level await: the Node server imports this module before it listens, so no request is served until the prefetch has
+// settled or the bound passed (a failed fetch leaves an empty block and retries soon; never throws).
+await Promise.race([lastPrefetch, new Promise((r) => setTimeout(r, CAPABILITY_STARTUP_WAIT_MS))]);
+export default app;
