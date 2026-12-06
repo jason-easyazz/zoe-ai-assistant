@@ -468,9 +468,36 @@ if __name__ == "__main__":
 INTENDED_SINCE_MAIN = {"spoken_quick_add_no_title": ("returned", None, "What should I call it?")}
 
 
+#: The spoken move now goes through the shared reschedule rule (``calendar_service.reschedule_fields``): its UPDATE also writes the
+#: day, the end (the event keeps its length) and the absolute instants, and a move that landed records the ``calendar_changed``
+#: receipt the write-claim guard reads. Main's statement was ``SET start_time = $1, all_day = 0, ...`` with ``[time, id, user]``.
+MOVE_WAS = "UPDATE events SET start_time = $1, all_day = 0, updated_at = NOW() WHERE id = $2 AND user_id = $3 AND deleted = 0"
+MOVE_NOW = ("UPDATE events SET start_date = $1, start_time = $2, all_day = $3, end_date = $4, end_time = $5, start_at = $6, "
+            "end_at = $7, updated_at = NOW() WHERE id = $8 AND user_id = $9 AND deleted = 0")
+SPOKEN_MOVES = {"spoken_move_own": True, "spoken_move_own_from_the_card": True, "spoken_move_another_members_household_event": False}
+
+
+def _intended_spoken_move(rec: list, receipted: bool) -> list:
+    out = []
+    hits = 0
+    for e in rec:
+        if e[0] == "pg" and e[1] == MOVE_WAS:
+            hits += 1
+            time, event_id, user = e[2]
+            out.append(["pg", MOVE_NOW, [DAY, time, 0, None, None, None, None, event_id, user]])
+            if receipted:
+                out.append(["receipt", user, "calendar_changed", event_id, "skybridge:move_event"])
+        else:
+            out.append(e)
+    assert hits == 1, "main's record no longer holds the spoken move's UPDATE; drop the entry"
+    return out
+
+
 def expected_now(on_main: dict) -> dict:
     """The record of main with the named intended differences applied (the fixture itself is not changed)."""
     out = {name: [list(e) for e in rec] for name, rec in on_main.items()}
+    for name, receipted in SPOKEN_MOVES.items():
+        out[name] = _intended_spoken_move(out[name], receipted)
     for name, (kind, was, now) in INTENDED_SINCE_MAIN.items():
         hits = [e for e in out[name] if e[0] == kind and e[1] == was]
         assert len(hits) == 1, f"{name}: main's record no longer holds {kind}={was!r}; drop the entry"

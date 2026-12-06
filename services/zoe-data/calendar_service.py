@@ -377,15 +377,61 @@ async def _own_row_write(asked, pending):
     return result
 
 
-async def spoken_move_event_record(db, *, event_id: str, user_id: str, start_time, owner: object = None, visibility: object = None,
+def reschedule_fields(row: dict, *, start_date: Optional[str] = None, start_time: Optional[str] = None) -> dict:
+    """The ONE reschedule rule: the columns that change when ``row`` starts at ``start_date`` / ``start_time`` instead (either may be
+    None = keep the stored one). The event keeps its length (the end moves with the start, across midnight too), an all-day event
+    given a time becomes a timed one, an all-day event given only a day stays all-day on the new day, and ``start_at`` / ``end_at``
+    are re-derived in the event's own zone (``derive_instants``), so the absolute instants never go stale."""
+    from datetime import datetime as _dt, timedelta
+
+    old_d = parse_date(row.get("start_date"))
+    new_d = parse_date(start_date) or old_d
+    all_day = bool(row.get("all_day"))
+    out: dict = {"start_date": new_d.isoformat() if new_d else row.get("start_date")}
+    if all_day and not start_time:
+        shift = (new_d - old_d) if (new_d and old_d) else timedelta(0)
+        end_d = parse_date(row.get("end_date"))
+        out.update(start_time=row.get("start_time"), all_day=1,
+                   end_date=(end_d + shift).isoformat() if end_d else row.get("end_date"), end_time=row.get("end_time"))
+        merged = {**row, **out}
+        out["start_at"], out["end_at"] = derive_instants(merged)
+        return out
+    old_t, new_t = parse_time(row.get("start_time")), parse_time(start_time) or parse_time(row.get("start_time"))
+    out["start_time"] = new_t.strftime("%H:%M") if new_t else row.get("start_time")
+    out["all_day"] = 0
+    end_t = parse_time(row.get("end_time"))
+    if all_day or end_t is None or old_d is None or old_t is None or new_d is None or new_t is None:
+        # no usable old length (an all-day event made timed, or an event with no end): the end is dropped rather than left on a
+        # day/time it no longer matches; a stored ``duration`` (minutes) still says how long it runs
+        end_d = parse_date(row.get("end_date"))
+        shift = (new_d - old_d) if (new_d and old_d) else timedelta(0)
+        out["end_date"] = new_d.isoformat() if (all_day and new_d) else ((end_d + shift).isoformat() if end_d else row.get("end_date"))
+        out["end_time"] = None
+    else:
+        old_start = _dt.combine(old_d, old_t)
+        old_end = _dt.combine(parse_date(row.get("end_date")) or old_d, end_t)
+        if parse_date(row.get("end_date")) is None and old_end < old_start:
+            old_end += timedelta(days=1)
+        new_end = _dt.combine(new_d, new_t) + (old_end - old_start)
+        out["end_date"], out["end_time"] = new_end.date().isoformat(), new_end.strftime("%H:%M")
+    out["start_at"], out["end_at"] = derive_instants({**row, **out})
+    return out
+
+
+async def spoken_move_event_record(db, *, event_id: str, user_id: str, start_time, row: dict,
+                                   start_date: Optional[str] = None, owner: object = None, visibility: object = None,
                                    stamps_at: Optional[dict] = None):
-    """The spoken "move ... to 3pm" (Skybridge): the speaker's OWN event only. ``owner`` / ``visibility``: the stored row's."""
+    """The spoken "move ... to 3pm on Friday" (Skybridge): the speaker's OWN event only. ``row``: the stored row (its length and
+    zone are kept: ``reschedule_fields``); ``owner`` / ``visibility``: the stored row's."""
     asked = await _gate("event.edit", actor=user_id, event_id=event_id, owner=owner, visibility=visibility, stamps_at=stamps_at)
+    fields = reschedule_fields(row, start_date=start_date, start_time=start_time)
+    cols = list(fields)
+    sets = ", ".join(f"{k} = ${i}" for i, k in enumerate(cols, 1))
+    n = len(cols)
     return await _own_row_write(asked, db.execute(
-        # Giving an all-day event a time makes it a timed event — clear all_day so
-        # the row can't be both (renderers/spoken summaries would disagree).
-        "UPDATE events SET start_time = $1, all_day = 0, updated_at = NOW() WHERE id = $2 AND user_id = $3 AND deleted = 0",
-        start_time,
+        # Giving an all-day event a time makes it a timed event (``all_day`` is part of the fields), so the row is never both.
+        f"UPDATE events SET {sets}, updated_at = NOW() WHERE id = ${n + 1} AND user_id = ${n + 2} AND deleted = 0",
+        *[fields[k] for k in cols],
         event_id,
         user_id,
     ))

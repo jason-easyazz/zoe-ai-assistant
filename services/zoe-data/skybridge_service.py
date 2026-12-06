@@ -2088,19 +2088,65 @@ def _calendar_create_notime_from_text(message: str, context: dict[str, Any] | No
     return title or None
 
 
-def _calendar_update_from_text(message: str, context: dict[str, Any] | None) -> tuple[str, str] | None:
-    match = re.search(
-        r"\b(?:change|move|reschedule)\s+(?P<target>.+?)\s+to\s+(?P<time>\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?)\b",
-        message,
-        re.IGNORECASE,
-    )
+#: ``SkybridgeIntent.query`` of a spoken move whose destination names a day or date the parser cannot apply ("to next week", "to Friday
+#: evening"): nothing is written; Zoe asks instead of moving only the time.
+MOVE_DESTINATION_UNCLEAR = "move_destination_unclear"
+_MOVE_DAY_WORD_RE = re.compile(
+    r"\b(?:" + "|".join(_WEEKDAYS) + r"|tomorrow|today|tonight|weekend|week|month|year|fortnight|" + MONTH_PATTERN
+    + r"|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}(?:st|nd|rd|th))\b", re.IGNORECASE)
+_MOVE_DAY_PHRASE_RE = re.compile(
+    r"\b(?:(?:next|this|coming|on)\s+)*(?:" + "|".join(_WEEKDAYS) + r"|tomorrow|today|tonight)\b"
+    r"|\b(?:on\s+)?(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?(?:\s+of)?\s+(?:" + MONTH_PATTERN + r")(?:\s+\d{4})?\b"
+    r"|\b\d{4}-\d{1,2}-\d{1,2}\b", re.IGNORECASE)
+_MOVE_CLOCK_ONLY_RE = re.compile(r"^(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?$", re.IGNORECASE)
+
+
+def _move_destination(dest: str, target: str, context: dict[str, Any] | None) -> tuple[str, date | None] | str | None:
+    """What a spoken move's destination says: ``(time "HH:MM" or "" = keep the time, day or None = keep the day)``,
+    ``MOVE_DESTINATION_UNCLEAR`` when it names a day/date (or leaves words) that cannot be applied, or None when it is no
+    calendar destination at all ("to the kitchen")."""
+    text = re.sub(r"\b(?:please|thanks|thank you)\b", " ", dest.strip(" .!?"), flags=re.IGNORECASE)
+    day: date | None = None
+    names_a_day = bool(_MOVE_DAY_WORD_RE.search(text))
+    phrase = _MOVE_DAY_PHRASE_RE.search(text)
+    if phrase:
+        found = _calendar_date_from_text(" " + phrase.group(0).lower() + " ", _today())
+        if found and found[1] == found[2]:
+            day = found[1]
+        text = text[:phrase.start()] + " " + text[phrase.end():]
+    elif names_a_day:
+        return MOVE_DESTINATION_UNCLEAR
+    if day is None and names_a_day:
+        return MOVE_DESTINATION_UNCLEAR
+    if names_a_day and _MOVE_DAY_WORD_RE.search(text):      # a second day word ("Friday or Saturday", "Friday next week")
+        return MOVE_DESTINATION_UNCLEAR
+    rest = re.sub(r"\s+", " ", re.sub(r"\b(?:on|at|for|the|by|around)\b", " ", text, flags=re.IGNORECASE)).strip()
+    if not rest:
+        return ("", day) if day else None
+    if not _MOVE_CLOCK_ONLY_RE.match(rest):
+        return MOVE_DESTINATION_UNCLEAR if day else None
+    clock = _parse_contextual_time(rest, target, context)
+    if not clock:
+        return MOVE_DESTINATION_UNCLEAR if day else None
+    return clock, day
+
+
+def _calendar_update_from_text(message: str, context: dict[str, Any] | None) -> tuple[str, str, date | None] | tuple[str, str, str] | None:
+    """``(target, time, day)`` for "move/change/reschedule <event> to <when>"; ``day`` is the new date (None = keep the event's day),
+    or ``MOVE_DESTINATION_UNCLEAR`` (in the third slot, time "") when the destination names a day the parser cannot apply."""
+    match = re.search(r"\b(?:change|move|reschedule)\s+(?P<target>.+)\s+to\s+(?P<dest>.+?)\s*$", message, re.IGNORECASE)
     if not match:
         return None
     if _context_domain(context) != "calendar" and not re.search(r"\b(calendar|schedule|event|appointment|meeting)\b", message, re.IGNORECASE):
         return None
     target = _clean_action_text(match.group("target"))
-    target_time = _parse_contextual_time(match.group("time"), target, context)
-    return (target, target_time) if target_time else None
+    dest = _move_destination(match.group("dest"), target, context)
+    if dest is None:
+        return None
+    if dest == MOVE_DESTINATION_UNCLEAR:
+        return target, "", MOVE_DESTINATION_UNCLEAR
+    clock, day = dest
+    return target, clock, day
 
 
 def _birthday_from_text(text: str) -> str:
@@ -2429,8 +2475,11 @@ def classify_skybridge_intent(
         return SkybridgeIntent(domain="voice", action="show")
     calendar_update = _calendar_update_from_text(raw_message, context)
     if calendar_update:
-        target, target_time = calendar_update
-        return SkybridgeIntent(domain="calendar", action="update_time", target_text=target, target_time=target_time)
+        target, target_time, day = calendar_update
+        if day == MOVE_DESTINATION_UNCLEAR:
+            return SkybridgeIntent(domain="calendar", action="update_time", target_text=target, query=MOVE_DESTINATION_UNCLEAR)
+        return SkybridgeIntent(domain="calendar", action="update_time", target_text=target, target_time=target_time,
+                               start_date=day)
     list_add = _list_add_from_text(raw_message)
     if list_add:
         item, list_type = list_add
@@ -4244,6 +4293,60 @@ async def _calendar_refusal(db: Any, user_id: str, event_id: Any, intent: Skybri
                   "cards": [_status_card(f"I can't {verb} that event", line)], "actions": []}
 
 
+_MOVE_TARGET_STOP = {"my", "the", "a", "an", "at", "on", "from", "calendar", "appointment", "event", "schedule", "agenda", "for", "of", "in", "to"}
+_MOVE_TARGET_CLOCK_RE = re.compile(r"\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)(?!\w)|\b\d{1,2}:\d{2}\b", re.IGNORECASE)
+
+
+def _named_in_target(target: str) -> tuple[date | None, str, list[str], bool]:
+    """What a spoken move/delete NAMES about its event: ``(day, clock "HH:MM" or "", title words, said "all day")``. The day or the
+    clock is only taken when it is written as one ("Friday", "3 pm", "2026-12-09"); a bare number stays a title word."""
+    text = target
+    day: date | None = None
+    phrase = _MOVE_DAY_PHRASE_RE.search(text)
+    if phrase:
+        found = _calendar_date_from_text(" " + phrase.group(0).lower() + " ", _today())
+        if found and found[1] == found[2]:
+            day = found[1]
+        text = text[:phrase.start()] + " " + text[phrase.end():]
+    clock = ""
+    clock_match = _MOVE_TARGET_CLOCK_RE.search(text)
+    if clock_match:
+        clock = _parse_time(clock_match.group(0))
+        text = text[:clock_match.start()] + " " + text[clock_match.end():]
+    all_day = bool(re.search(r"\ball[ -]?day\b", text, re.IGNORECASE))
+    text = re.sub(r"\ball[ -]?day\b", " ", text, flags=re.IGNORECASE)
+    words = [w for w in re.split(r"\W+", text.lower()) if len(w) > 1 and w not in _MOVE_TARGET_STOP]
+    return day, clock, words, all_day
+
+
+def _agreeing_events(events: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
+    """The events that agree with EVERY identifier the person named (day, clock, each title word, "all day"): a different-titled event
+    that merely shares the named day is not "the dentist"."""
+    day, clock, words, all_day = _named_in_target(target)
+    out = []
+    for event in events:
+        if day and str(event.get("start_date") or "")[:10] != day.isoformat():
+            continue
+        if clock and str(event.get("start_time") or "")[:5] != clock:
+            continue
+        if all_day and not event.get("all_day"):
+            continue
+        haystack = " ".join(str(event.get(key) or "") for key in ("title", "category", "location")).lower()
+        if any(word not in haystack for word in words):
+            continue
+        out.append(event)
+    return out
+
+
+def _move_when(day: date) -> str:
+    today = _today()
+    if day == today:
+        return "today"
+    if day == today + timedelta(days=1):
+        return "tomorrow"
+    return f"{day.strftime('%A')} {day.day} {day.strftime('%B')}"
+
+
 async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, db: Any, context: dict[str, Any] | None,
                                         *, stamps_at: Optional[dict] = None) -> dict[str, Any]:
     if stamps_at is None:      # the request's snapshot when handed in; only a direct call takes one HERE
@@ -4256,9 +4359,21 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
             "cards": [_status_card("Sign in to change calendar", "Zoe needs to know who is speaking before moving appointments.")],
             "actions": [],
         }
-    candidates = _context_events(context)
+    if intent.query == MOVE_DESTINATION_UNCLEAR:
+        # The destination named a day or date this parser cannot apply: nothing is changed (moving only the time would put the
+        # event on the wrong day); Zoe asks.
+        return {
+            "handled": True,
+            "intent": _intent_dict(intent),
+            "spoken_summary": "Which day and time should I move it to?",
+            "cards": [_status_card("Which day and time?", "I did not change anything. Say the new day and time, for example: move it to Friday at 3 pm.",
+                                   status="Not moved")],
+            "actions": [],
+        }
+    named_day = _named_in_target(intent.target_text)[0]
+    candidates = [] if named_day else _context_events(context)
     if not candidates:
-        start = _context_calendar_date(context)
+        start = named_day or _context_calendar_date(context)
         rows = await db.fetch(
             """
             SELECT *
@@ -4280,8 +4395,10 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
             "cards": [_status_card("Which appointment?", "I could not find a visible calendar event to move. Show the calendar first or name the event.")],
             "actions": [],
         }
+    # Only events that agree with everything named (title words, day, time) are in the running; none or several = ask, write nothing.
+    candidates = _agreeing_events(candidates, intent.target_text)
     scored = sorted(((event, _score_event_for_target(event, intent.target_text)) for event in candidates), key=lambda pair: pair[1], reverse=True)
-    top_score = scored[0][1]
+    top_score = scored[0][1] if scored else 0
     matches = [event for event, score in scored if score == top_score and score > 0]
     if len(matches) != 1:
         return {
@@ -4297,7 +4414,8 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
     if refused:
         return refused
     update_result = await calendar_service.spoken_move_event_record(
-        db, event_id=event_id, user_id=user_id, start_time=intent.target_time, owner=stored.get("user_id"),
+        db, event_id=event_id, user_id=user_id, start_time=intent.target_time or None, row=stored,
+        start_date=intent.start_date.isoformat() if intent.start_date else None, owner=stored.get("user_id"),
         visibility=stored.get("visibility"), stamps_at=stamps_at)
     if _affected_rows(update_result) == 0:
         return {
@@ -4308,10 +4426,17 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
             "actions": [],
         }
     await _maybe_commit(db)
-    start = date.fromisoformat(str(event.get("start_date") or _context_calendar_date(context).isoformat())[:10])
+    write_receipts.record(user_id, "calendar_changed", event_id, "skybridge:move_event")     # the write-claim guard's proof of a real move
+    start = intent.start_date or date.fromisoformat(str(event.get("start_date") or _context_calendar_date(context).isoformat())[:10])
     refreshed = await _resolve_calendar(SkybridgeIntent("calendar", "show", start.isoformat(), start, start), user_id, db)
     refreshed["intent"] = {"domain": "calendar", "action": "update_time", "event_id": event_id}
-    refreshed["spoken_summary"] = f"Moved {event.get('title') or 'the event'} to {intent.target_time}."
+    title = event.get("title") or "the event"
+    if intent.start_date and intent.target_time:
+        refreshed["spoken_summary"] = f"Moved {title} to {_move_when(intent.start_date)} at {intent.target_time}."
+    elif intent.start_date:
+        refreshed["spoken_summary"] = f"Moved {title} to {_move_when(intent.start_date)}."
+    else:
+        refreshed["spoken_summary"] = f"Moved {title} to {intent.target_time}."
     refreshed["actions"] = [{"type": "updated", "domain": "calendar", "id": event_id}]
     return refreshed
 

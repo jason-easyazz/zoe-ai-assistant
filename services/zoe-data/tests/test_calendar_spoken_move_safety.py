@@ -1,0 +1,175 @@
+"""A spoken move never drops the day, never picks a differently titled event, keeps the event's length and absolute instants, and
+leaves every other row alone. Synthetic calendar (the scenarios' migrated SQLite store); invented words only."""
+from __future__ import annotations
+
+import asyncio
+from datetime import date
+
+import pytest
+
+import calendar_scenarios as sc
+
+pytestmark = pytest.mark.ci_safe
+
+ANN = sc.ANN
+WED, THU, FRI = "2099-06-10", "2099-06-11", "2099-06-12"     # TODAY is Wed (the scenarios' frozen day)
+
+
+@pytest.fixture()
+def world():
+    log: list = []
+    w = sc.World(sc.Path(__file__).resolve().parents[1], log)
+    w.con.execute("DELETE FROM events")
+    w.log = log
+    yield w
+    w.con.close()
+    sc._restore()
+
+
+def ev(w, eid, title, day, start, end=None, *, tz=None, all_day=0, user=ANN, source=None, ro=0, rrule=None):
+    w.con.execute(
+        "INSERT INTO events (id, user_id, title, start_date, start_time, end_date, end_time, all_day, visibility, timezone,"
+        " source, read_only, rrule) VALUES (?,?,?,?,?,?,?,?,'family',?,?,?,?)",
+        (eid, user, title, day, start, day if end else None, end, all_day, tz, source or "local", ro, rrule))
+    if tz and start:
+        s, e = w.cal.derive_instants({"start_date": day, "start_time": start, "end_time": end, "timezone": tz, "all_day": all_day})
+        w.con.execute("UPDATE events SET start_at=?, end_at=? WHERE id=?", (s, e, eid))
+    w.con.commit()
+
+
+def snapshot(w):
+    return {r["id"]: dict(r) for r in w.con.execute("SELECT * FROM events")}
+
+
+def say(w, text, ctx=None):
+    sky = w.sky
+    intent = sky.classify_skybridge_intent(text, ctx or {"domain": "calendar"})
+    assert intent is not None and intent.action == "update_time", (text, intent)
+    return intent, asyncio.run(sky._resolve_calendar_update_time(intent, ANN, w.pg, ctx))
+
+
+def row(w, eid):
+    return dict(w.con.execute("SELECT * FROM events WHERE id=?", (eid,)).fetchone())
+
+
+# ---- the destination parser ---------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("text, day, clock", [
+    ("move the dentist appointment to 3 pm on Friday", FRI, "15:00"),
+    ("move the dentist appointment to Friday at 3 pm", FRI, "15:00"),
+    ("move the dentist appointment to tomorrow at 10", THU, "10:00"),
+    ("move the dentist appointment to tomorrow", THU, ""),
+    ("reschedule the dentist appointment to 3pm", None, "15:00"),
+])
+def test_destination_phrasings_keep_the_day(world, text, day, clock):
+    intent = world.sky.classify_skybridge_intent(text, {"domain": "calendar"})
+    assert intent.action == "update_time" and intent.query == ""
+    assert (intent.start_date.isoformat() if intent.start_date else None) == day and intent.target_time == clock
+
+
+@pytest.mark.parametrize("text", [
+    "move the dentist appointment to next week",
+    "move the dentist appointment to Friday or Saturday",
+    "move the dentist appointment to Friday evening",
+    "move the dentist appointment to this weekend at 3 pm",
+    "move the dentist appointment to 3 pm on the 40th",
+])
+def test_a_destination_it_cannot_apply_writes_nothing_and_asks(world, text):
+    ev(world, "e1", "dentist", THU, "09:00", "10:00")
+    before = snapshot(world)
+    intent = world.sky.classify_skybridge_intent(text, {"domain": "calendar"})
+    assert intent.action == "update_time" and intent.query == world.sky.MOVE_DESTINATION_UNCLEAR
+    _, out = say(world, text)
+    assert out["spoken_summary"] == "Which day and time should I move it to?"
+    assert snapshot(world) == before            # zero rows changed
+    assert not [e for e in world.log if e[0] in ("receipt", "broadcast")]
+
+
+# ---- the writer ---------------------------------------------------------------------------------------------------------------------
+def test_move_to_a_day_and_time_keeps_id_and_length_and_recomputes_instants(world):
+    ev(world, "dent", "dentist", WED, "09:00", "10:30", tz="Australia/Perth")
+    ev(world, "other", "gym", WED, "09:00", "10:00")
+    before = snapshot(world)
+    _, out = say(world, "move the dentist appointment to 3 pm on Friday")
+    assert out["spoken_summary"] == "Moved dentist to Friday 12 June at 15:00."
+    r = row(world, "dent")
+    assert (r["start_date"], r["start_time"], r["end_date"], r["end_time"]) == (FRI, "15:00", FRI, "16:30")
+    assert (r["start_at"], r["end_at"]) == ("2099-06-12T07:00:00Z", "2099-06-12T08:30:00Z")       # Perth is UTC+8
+    assert row(world, "other") == before["other"]
+    assert ["receipt", ANN, "calendar_changed", "dent", "skybridge:move_event"] in world.log
+
+
+def test_same_day_move_moves_the_end_and_instants_too(world):
+    ev(world, "dent", "dentist", WED, "09:00", "10:00", tz="Australia/Perth")
+    say(world, "move the dentist appointment to 2 pm")
+    r = row(world, "dent")
+    assert (r["start_time"], r["end_time"], r["end_date"]) == ("14:00", "15:00", WED)
+    assert (r["start_at"], r["end_at"]) == ("2099-06-10T06:00:00Z", "2099-06-10T07:00:00Z")
+
+
+def test_a_move_across_midnight_carries_the_end_date(world):
+    ev(world, "late", "movie", WED, "22:00", "23:30")
+    intent = world.sky.SkybridgeIntent("calendar", "update_time", target_text="movie", target_time="23:00", start_date=date(2099, 6, 11))
+    asyncio.run(world.sky._resolve_calendar_update_time(intent, ANN, world.pg, {"domain": "calendar"}))
+    r = row(world, "late")
+    assert (r["start_time"], r["end_time"]) == ("23:00", "00:30") and r["end_date"] == "2099-06-12"
+
+
+def test_day_only_move_keeps_the_time_and_an_all_day_event_stays_all_day(world):
+    ev(world, "dent", "dentist", WED, "09:00", "10:00")
+    ev(world, "fair", "fair", WED, None, None, all_day=1)
+    say(world, "move the dentist appointment to Friday")
+    r = row(world, "dent")
+    assert (r["start_date"], r["start_time"], r["end_date"], r["end_time"]) == (FRI, "09:00", FRI, "10:00")
+    say(world, "move the fair to Friday")
+    r = row(world, "fair")
+    assert (r["start_date"], r["all_day"], r["start_time"]) == (FRI, 1, None)
+
+
+# ---- which event --------------------------------------------------------------------------------------------------------------------
+def test_the_named_title_and_day_pick_the_right_one(world):
+    ev(world, "dent-thu", "dentist", THU, "09:00", "10:00")
+    ev(world, "dent-fri", "dentist", FRI, "09:00", "10:00")
+    ev(world, "other-fri", "gym", FRI, "08:00", "09:00")
+    say(world, "move the Friday dentist appointment to 3 pm")
+    assert row(world, "dent-fri")["start_time"] == "15:00"
+    assert row(world, "dent-thu")["start_time"] == "09:00" and row(world, "other-fri")["start_time"] == "08:00"
+
+
+def test_a_different_title_on_the_named_day_is_not_the_dentist(world):
+    ev(world, "dent-thu", "dentist", THU, "09:00", "10:00")
+    ev(world, "gym-fri", "gym", FRI, "08:00", "09:00")
+    before = snapshot(world)
+    _, out = say(world, "move the dentist appointment on Friday to 3 pm")
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert snapshot(world) == before
+
+
+def test_two_events_that_both_agree_ask(world):
+    ev(world, "a", "dentist", FRI, "09:00", "10:00")
+    ev(world, "b", "dentist checkup", FRI, "11:00", "12:00")
+    before = snapshot(world)
+    _, out = say(world, "move the dentist on Friday to 3 pm")
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert snapshot(world) == before
+
+
+# ---- refusals that stay ------------------------------------------------------------------------------------------------------------
+def test_repeating_and_imported_events_still_refuse(world):
+    ev(world, "weekly", "standup", FRI, "09:00", "09:30", rrule="FREQ=WEEKLY")
+    ev(world, "feed", "holiday", FRI, "10:00", "11:00", source="ics", ro=1)
+    ev(world, "ok", "dentist", FRI, "12:00", "13:00")
+    before = snapshot(world)
+    for text in ("move the standup on Friday to 3 pm", "move the holiday on Friday to 3 pm"):
+        _, out = say(world, text)
+        assert "move" in out["spoken_summary"].lower() or "change" in out["spoken_summary"].lower() or "calendar" in out["spoken_summary"].lower()
+        assert snapshot(world) == before
+    assert not [e for e in world.log if e[0] == "receipt"]
+
+
+def test_a_time_match_on_a_differently_titled_event_does_not_beat_the_named_title(world):
+    ev(world, "dent", "dentist", WED, "09:00", "10:00")
+    ev(world, "gym", "gym", WED, "15:00", "16:00")
+    before = snapshot(world)
+    _, out = say(world, "move the dentist at 3 pm to 4 pm")
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert snapshot(world) == before
