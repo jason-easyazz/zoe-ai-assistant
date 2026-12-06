@@ -76,6 +76,19 @@ _SAME_DAY_FALLBACK_LOGGED: set[str] = set()
 # its default time has already passed.
 _SAME_DAY_GRACE_MIN = 2
 
+# CATCH-UP WINDOW. A reminder carries a durable ``schedule_pending`` marker (alembic 0087), set in the SAME transaction as its create
+# and cleared in the same transaction as its first ``proactive_scheduled`` row. A live one-off that is past due and STILL carries
+# the marker is one the process died on between the commit and the schedule. Only such a row is recovered; a row without the marker
+# (created before 0087, or deliberately unscheduled) is never woken. Within this many minutes of its due time it is fired ONCE, late,
+# with a plain "I missed this reminder at HH:MM" note; older than that it is NOT fired (a three-hour-old "take the bread out" is
+# noise, not help) and a "missed reminder" notification is left through ``notifications_store`` (so its off switch, erase gate and
+# forget checks apply), once: the marker is cleared afterwards, so a deleted notice is never recreated. Past
+# ``_MISSED_NOTICE_HORIZON_DAYS`` the row is left alone and silent. The code does not know WHY it was missed, so it never says so.
+CATCH_UP_WINDOW_MIN = 120
+_MISSED_NOTICE_HORIZON_DAYS = 7
+LATE_NOTE = "I missed this reminder at "
+_LATE_NOTE_NO_TIME = "I missed this reminder: "
+
 
 def zoe_now(now_utc: datetime | None = None) -> datetime:
     """Current wall-clock time in ZOE_TIMEZONE — THE household clock. The write
@@ -372,6 +385,89 @@ async def _current_row(db, stale, now_utc: datetime, *, snoozed: bool = False) -
     return {k: _row_get(fresh, k) for k in ("id", "user_id", "title", "due_date", "due_time", "snoozed_until", "recurring_pattern")}
 
 
+def _clock(due_time_raw) -> str | None:
+    """The reminder's own clock time as ``HH:MM``, ONLY if the strict parser accepts it. Stored text is never copied into a notice."""
+    hm = _parse_due_time(due_time_raw) if due_time_raw else None
+    return f"{hm[0]:02d}:{hm[1]:02d}" if hm else None
+
+
+def late_text(due_time_raw, title: str, run_at: datetime | None = None) -> str:
+    """THE late wording, the one formatter. A parsed ``due_time`` is shown as HH:MM; a date-only row (no stored time) shows the household
+    default time it is run at (``run_at``); a stored time the parser rejects shows NO time (it may be free text)."""
+    clock = _clock(due_time_raw)
+    if clock is None and not due_time_raw and run_at is not None:
+        clock = zoe_now(run_at).strftime("%H:%M")
+    return f"{LATE_NOTE}{clock}: {title}" if clock else f"{_LATE_NOTE_NO_TIME}{title}"
+
+
+def late_text_matches(message: str, due_time_raw, title: str) -> bool:
+    """Is ``message`` the late wording of THIS reminder as it is now (same formatter, current title and time)? A date-only row has no
+    stored time to rebuild from, so its HH:MM is read back from the message and must be a plain clock time."""
+    if not message:
+        return False
+    if due_time_raw:
+        return message == late_text(due_time_raw, title)
+    m = re.fullmatch(re.escape(LATE_NOTE) + r"([01]\d|2[0-3]):([0-5]\d): " + re.escape(title), message, flags=re.S)
+    return m is not None
+
+
+def notice_text(due_time_raw, run_at: datetime | None = None) -> str:
+    clock = _clock(due_time_raw)
+    if clock is None and not due_time_raw and run_at is not None:
+        clock = zoe_now(run_at).strftime("%H:%M")
+    return f"I missed a reminder at {clock}. Open reminders to see it." if clock else "I missed a reminder. Open reminders to see it."
+
+
+async def _has_pending_marker(db, rid: str, owner: str) -> bool:
+    async with db.execute("SELECT schedule_pending FROM reminders WHERE id = ? AND user_id = ?", (rid, owner)) as cur:
+        r = await cur.fetchone()
+    if r is None:
+        return False
+    v = _row_get(r, "schedule_pending")
+    return bool(r[0] if v is None and isinstance(r, (tuple, list)) else v)
+
+
+async def _recover_past_due(db, row, run_at: datetime, now_utc: datetime) -> str | None:
+    """The scheduling OBLIGATION: a live one-off whose due time has passed and which still carries the create-time
+    ``schedule_pending`` marker (the process died after the create committed, before its job existed). Runs inside the per-reminder
+    lock, through ``schedule_reminder`` and so the same claim path as every delivery. No marker = nothing here is owed. See
+    ``CATCH_UP_WINDOW_MIN``."""
+    from proactive.triggers.reminders import NOT_SCHEDULED, schedule_reminder  # deferred
+
+    import user_erase_gate as _gate
+
+    gen = _gate.generation(owner := row["user_id"])             # the member's erase generation when this recovery began
+    rid = row["id"]
+    if not await _has_pending_marker(db, rid, owner):
+        log.debug("reminder_scan: reminder %s is past-due with no schedule obligation; leaving it", rid)
+        return None
+    late = now_utc - run_at
+    if late <= timedelta(minutes=CATCH_UP_WINDOW_MIN):
+        if await schedule_reminder(user_id=owner, message=late_text(row["due_time"], row["title"], run_at), send_at=now_utc, item_id=rid) == NOT_SCHEDULED:
+            return None
+        log.info("reminder_scan: reminder %s was never scheduled and is %d min late; firing once now", rid, int(late.total_seconds() // 60))
+        return rid
+    if late <= timedelta(days=_MISSED_NOTICE_HORIZON_DAYS):
+        import notifications_store  # deferred
+
+        # ONE notice per reminder: a deterministic dedupe id, and the marker is cleared once the store has ANSWERED (made it, already
+        # has it, or declined on purpose: off, erase gate, forgotten name) so a deleted notice is not made again. A transient failure
+        # ("failed") leaves the marker, and the next scan tries again.
+        # The notice carries NO words of the reminder (a time and a pointer only; the id is in ``data``), so no forgotten name can be in it.
+        _nid, why = await notifications_store.create_with_reason(
+            owner, "reminder_missed", "Missed reminder", notice_text(row["due_time"], run_at),
+            {"reminder_id": rid}, dedupe_id=rid, scheduled_at=gen,
+            conn=db)               # on the connection this recovery already holds, in its transaction: no second borrow
+        if why == "failed":
+            log.warning("reminder_scan: reminder %s: the missed notice could not be stored; will retry on the next scan", rid)
+            return None
+        import reminder_service  # deferred
+
+        await reminder_service.clear_schedule_pending(db, rid, owner)
+        log.info("reminder_scan: reminder %s was never scheduled and is past the catch-up window; marked missed, not fired", rid)
+    return None
+
+
 async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = None) -> str | None:
     """Schedule ONE reminder row into APScheduler (Tier 1) if it has a parseable,
     in-window, future due time and isn't already scheduled.
@@ -468,6 +564,8 @@ async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = N
                     "has passed — firing in %d min (same-day fallback)",
                     rid, _SAME_DAY_GRACE_MIN,
                 )
+        elif due_date:                    # a recurring row returned above; a dateless one rolls to tomorrow, never past
+            return await _recover_past_due(db, row, run_at, now_utc)
         else:
             log.debug("reminder_scan: reminder %s is past-due (%s), skipping", rid, run_at)
             return None
@@ -503,7 +601,7 @@ def _snooze_time(row, send_at, from_snooze: bool, now_utc: datetime):
 
 async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: datetime | None = None, *, from_snooze: bool = False,
                                replace: bool = False, write=None, report: dict | None = None,
-                               unlocked_row: dict | None = None) -> str | None:
+                               unlocked_row: dict | None = None, message: str | None = None) -> str | None:
     """THE locked way to schedule a job for a row of ``reminders`` at an explicit time: serialised per reminder on ONE connection
     (``_serialised``), the reminder re-read INSIDE the lock, so the title, owner and (``from_snooze``) snooze time written are the
     ones in the row NOW. A reminder that is gone, re-owned or no longer live writes nothing and registers no job; the insert itself is
@@ -516,6 +614,8 @@ async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: date
     test-only unlocked shim (a handle with no ``transaction``: nothing to re-read; its ``write`` is committed at once).
     ``report``: a dict that gets ``scheduling_pending = True`` when the schedule COMMITTED but its job did not register (the row stays
     unfired and the scan re-arms it): the caller's change happened, only the job is late.
+    ``message``: a late reminder's own words (``LATE_NOTE`` + time + the title) kept through a deferral; used only when it EQUALS the late note rebuilt from the reminder's CURRENT title
+    (an edited, renamed or redacted title is never resurrected from the old copy), else the row's title is used.
     Returns the reminder id when scheduled, else None."""
     from proactive.triggers import reminders as _rem
     from proactive.triggers.reminders import NOT_SCHEDULED, replace_unfired_rows, schedule_reminder  # deferred
@@ -545,7 +645,9 @@ async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: date
             return None
         if replace and locked:                  # (the unlocked shim has no table to replace in)
             await replace_unfired_rows(reminder_id, row["user_id"])
-        if await schedule_reminder(user_id=row["user_id"], message=row["title"] or "Reminder", send_at=send_at,
+        title = row["title"] or "Reminder"
+        text = message if late_text_matches(message, _row_get(row, "due_time"), title) else title
+        if await schedule_reminder(user_id=row["user_id"], message=text, send_at=send_at,
                                    item_id=reminder_id) == NOT_SCHEDULED:
             return None
     if report is not None and pending_registrations is not None and pending_registrations.failed:
