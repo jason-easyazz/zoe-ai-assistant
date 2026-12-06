@@ -87,6 +87,18 @@ def test_no_identity_or_flag_off_means_no_id(door, monkeypatch):
     assert rti.turn_request_id() is None
 
 
+def test_flag_off_bind_turn_hashes_nothing(door, monkeypatch):
+    """Every voice command binds its turn; with the flag off that must cost one flag read and no digest."""
+    calls = []
+    monkeypatch.setattr(rti, "_digest", lambda *a: calls.append(a) or "rt-x")
+    monkeypatch.setenv("ZOE_REMINDER_REQUEST_ID", "0")
+    rti.bind_turn("voice", "hall", "a" * 32)
+    assert calls == [] and rti.turn_request_id() is None
+    monkeypatch.setenv("ZOE_REMINDER_REQUEST_ID", "1")         # positive control: on, the same bind hashes once
+    rti.bind_turn("voice", "hall", "a" * 32)
+    assert len(calls) == 1
+
+
 # -- voice: one utterance retried ---------------------------------------------------------------------------------------------
 
 def test_the_same_voice_utterance_retried_makes_one_reminder(door):
