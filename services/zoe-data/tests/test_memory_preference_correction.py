@@ -35,6 +35,7 @@ def test_other_wordings_share_the_key(new, old):
     ("Dana's favourite tea is Earl Grey", OLD),                      # a different person
     ("User's favourite tea is Earl Grey", "Dana likes smoked tea"),  # ... either way round
     ("User likes jazz music", "User likes rock music"),              # two "likes" rows can both be true
+    ("User's son's favourite tea is Earl Grey", "User's daughter's tea of choice is jasmine"),   # different children
     ("User's favourite tea is Earl Grey", "User's mother's tea of choice is jasmine"),   # a relative's preference
     ("User's favourite breakfast is toast", "User likes a flat white with breakfast"),   # trailing qualifier
 ])
@@ -80,3 +81,7 @@ def test_shared_attribute_key_is_exactly_as_on_main(text, key):
 def test_preference_key_is_separate():
     assert mq._preference_key("User likes smoked lapsang souchong tea") == "favourite tea"
     assert mq._preference_key("User's tea of choice is jasmine") == "favourite tea"
+
+
+def test_same_relative_in_other_words_is_the_same_owner():
+    assert mq.classify_against_existing("User's mum's favourite tea is Earl Grey", [("m1", "User's mother's tea of choice is jasmine")]) == ("update", "m1")

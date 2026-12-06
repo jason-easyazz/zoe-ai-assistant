@@ -763,10 +763,16 @@ _PREF_CUE_WORDS = {"like", "likes", "love", "loves", "prefer", "prefers", "enjoy
                    "choice", "of"}
 
 
+_PREF_OWNER_SYNONYMS = {
+    "dad": "father", "daddy": "father", "papa": "father",
+    "mum": "mother", "mom": "mother", "mommy": "mother", "mummy": "mother", "mama": "mother",
+}
+
+
 def _pref_owner(raw: str) -> str:
     """Whose preference: "" for the member ("User's", "my", "I"), else the owner words ("mother", "dana")."""
     toks = [t for t in re.findall(r"[a-z]+", (raw or "").lower()) if t not in _PREF_OWNER_SELF and t != "s"]
-    toks = [_ATTR_SYNONYMS.get(t, t) for t in toks]
+    toks = [_PREF_OWNER_SYNONYMS.get(t, t) for t in toks]   # own map: son and daughter stay different owners
     return " ".join(toks)
 
 
