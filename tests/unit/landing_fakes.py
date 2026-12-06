@@ -166,6 +166,9 @@ class Rig:
             # the probe-vs-chat locks (landing_quiet_chat_take / quiet_for_probe.py): never the box's real /tmp ones
             "ZOE_PROBE_GATE_LOCK": str(self.tmp / "probe-gate.lock"),
             "ZOE_CHAT_TURN_LOCK": str(self.tmp / "chat-turn.lock"),
+            # the batched voice check (landing_batch.sh) is default-on in production; these suites pin the SOLO path, so it is off unless a test asks
+            # (tests/unit/test_landing_batch_probe.py turns it on)
+            "ZOE_LANDING_BATCH_PROBE": "0",
         }
         env.update(extra)
         return env

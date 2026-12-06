@@ -392,3 +392,6 @@ landing_window_open(){
   if [ -n "$pid" ] && [ -e "/proc/$pid" ] && grep -q night_window "/proc/$pid/cmdline" 2>/dev/null; then return 0; fi
   echo "STALE ${age}s"; return 1
 }
+
+# the batched voice check (landing_batch.sh): needs everything above
+. "$LANDING_DIR/landing_batch.sh"

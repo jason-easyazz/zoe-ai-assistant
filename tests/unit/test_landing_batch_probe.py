@@ -1,0 +1,259 @@
+"""scripts/landing - the BATCHED VOICE CHECK (landing_batch.sh, batch_evidence.py; ZOE_LANDING_BATCH_PROBE), 2026-12-06.
+
+Real git (a throwaway origin + the "live checkout" clone), the fake `gh` (landing_fakes.py) and a STUB lander that stands in for
+land_voice_pr.sh: in probe-only mode it judges the combined commit (a `bad_*` file in the tree = a failing probe) and writes an artifact,
+in per-PR mode it only logs the evidence handed to it. Synthetic data only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from tests.unit.landing_fakes import LANDING, NEEDS_TOOLS, REPO, Rig, epoch
+
+pytestmark = [pytest.mark.ci_safe, NEEDS_TOOLS]
+
+NOON = str(epoch("2026-10-29", "12:00"))
+CHECKER = REPO / "scripts" / "maintenance" / "voice_gate_check.py"
+GENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@example.invalid", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+STUB = r'''#!/bin/bash
+# stub land_voice_pr.sh. probe-only: the combined commit fails iff its tree holds a bad_* file; per-PR: log the evidence it was handed.
+if [ -n "${ZOE_LANDING_PROBE_COMMIT:-}" ]; then
+  c=$ZOE_LANDING_PROBE_COMMIT
+  files=$(git -C "$ZOE_LANDING_REPO" ls-tree -r --name-only "$c" | grep -v '^base' | sort | tr '\n' ',')
+  echo "probe $files" >> "$CALLS"
+  [ -n "${PUSH_DURING_PROBE:-}" ] && python3 - "$FAKE_GH_STATE" "$PUSH_DURING_PROBE" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1])); s["prs"][sys.argv[2]]["headRefOid"] = "f" * 40; json.dump(s, open(sys.argv[1], "w"))
+PY
+  st=pass; case "$files" in *bad_*) st=fail;; esac
+  tree=$(git -C "$ZOE_LANDING_REPO" rev-parse "$c^{tree}")
+  printf '{"status":"%s","timestamp":"2026-10-29T00:00:00Z","revision":{"commit":"%s","tree":"%s","dirty":false,"clean_verified":true}}' "$st" "$c" "$tree" > "$ZOE_LANDING_PROBE_OUT"
+  [ "$st" = pass ] && exit 0; exit 4
+fi
+echo "land $1 evidence=${ZOE_LANDING_BATCH_EVIDENCE:-none}" >> "$CALLS"
+[ -n "${ZOE_LANDING_BATCH_EVIDENCE:-}" ] && cp "$ZOE_LANDING_BATCH_EVIDENCE" "$CALLS.ev.$1"   # the queue deletes its evidence dir when done
+exit 0
+'''
+
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True, env=GENV).stdout.strip()
+
+
+class World:
+    def __init__(self, tmp: Path):
+        self.rig = Rig(tmp)
+        self.tmp = tmp
+        self.origin = tmp / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True, env=GENV)
+        self.repo = self.rig.repo
+        subprocess.run(["git", "clone", "-q", str(self.origin), str(self.repo)], check=True, env=GENV, capture_output=True)
+        self.put("base.txt", "base\n")
+        git(self.repo, "add", "-A"); git(self.repo, "commit", "-q", "-m", "base")
+        git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/main")
+        self.base = git(self.repo, "rev-parse", "HEAD")
+        self.heads: dict[str, str] = {}
+        self.copy = tmp / "landing-copy"
+        shutil.copytree(LANDING, self.copy)
+        (self.copy / "land_voice_pr.sh").write_text(STUB)
+        self.calls = tmp / "calls.log"
+        self.calls.touch()
+        (self.rig.home / "voice-day-ok").write_text("2026-10-29\n")
+
+    def put(self, rel: str, text: str) -> None:
+        (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / rel).write_text(text)
+
+    def branch(self, pr: str, files: dict[str, str]) -> str:
+        git(self.repo, "checkout", "-q", "-B", f"b{pr}", self.base)
+        for rel, text in files.items():
+            self.put(rel, text)
+        git(self.repo, "add", "-A"); git(self.repo, "commit", "-q", "-m", f"pr{pr}")
+        git(self.repo, "push", "-q", "-f", "origin", f"b{pr}")
+        self.heads[pr] = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "checkout", "-q", "--detach", self.base)
+        return self.heads[pr]
+
+    def state(self) -> None:
+        self.rig.set_state({"prs": {pr: {"headRefOid": h} for pr, h in self.heads.items()}, "threads": {}})
+
+    def queue(self, *prs: str) -> Path:
+        q = self.tmp / "queue.txt"
+        q.write_text("".join(f"{pr} /w/{pr} b{pr} t{pr}\n" for pr in prs))
+        return q
+
+    def run_queue(self, *prs: str, **extra: str) -> subprocess.CompletedProcess:
+        self.state()
+        env = self.rig.env(**{"ZOE_LANDING_NOW_EPOCH": NOON, "ZOE_LANDING_BATCH_PROBE": "1", "CALLS": str(self.calls),
+                              "ZOE_LANDING_WORKTREES": str(self.tmp / "wts"), "ZOE_LANDING_ARTIFACT_DIR": str(self.rig.home / "probe-artifacts"),
+                              **GENV_KEYS, **extra})
+        (self.tmp / "wts").mkdir(exist_ok=True)
+        return subprocess.run(["bash", str(self.copy / "land_queue.sh"), str(self.queue(*prs))], env=env, cwd=self.repo,
+                              capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+
+    def log(self) -> list[str]:
+        return [ln for ln in self.calls.read_text().splitlines() if ln]
+
+    def results(self) -> dict[str, str]:
+        return dict(ln.split() for ln in (self.rig.home / "last-results.txt").read_text().splitlines())
+
+
+GENV_KEYS = {k: GENV[k] for k in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+                                   "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM")}
+
+
+@pytest.fixture()
+def world(tmp_path):
+    return World(tmp_path)
+
+
+def test_three_clean_prs_are_covered_by_one_probe_and_each_lands_with_its_own_evidence(world):
+    for n in "123":
+        world.branch(n, {f"f{n}.txt": n})
+    r = world.run_queue("1", "2", "3")
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = world.log()
+    assert [c for c in log if c.startswith("probe")] == ["probe f1.txt,f2.txt,f3.txt,"], "ONE probe of the combined tree"
+    lands = [c for c in log if c.startswith("land")]
+    assert [c.split()[1] for c in lands] == ["1", "2", "3"], "landed in queue order, one lander per PR"
+    for n, c in zip("123", lands):
+        assert c.split("evidence=")[1].endswith(f"/{n}.json")
+        rec = json.loads(Path(f"{world.calls}.ev.{n}").read_text())
+        assert rec["pr"] == n and rec["probed_head"] == world.heads[n] and rec["members"] == ["1", "2", "3"]
+        assert rec["prefix_tree"] == git(world.repo, "rev-parse", f"{rec['prefix_commit']}^{{tree}}")
+    assert world.results() == {"1": "0", "2": "0", "3": "0"}
+
+
+def test_a_failing_pr_is_isolated_by_bisection_and_parked_like_a_solo_probe_fail(world):
+    world.branch("1", {"f1.txt": "1"})
+    world.branch("2", {"bad_2.txt": "x"})
+    world.branch("3", {"f3.txt": "3"})
+    r = world.run_queue("1", "2", "3")
+    assert r.returncode == 0, r.stdout + r.stderr
+    probes = [c for c in world.log() if c.startswith("probe")]
+    assert probes == ["probe bad_2.txt,f1.txt,f3.txt,", "probe f1.txt,", "probe bad_2.txt,f3.txt,", "probe bad_2.txt,", "probe f3.txt,"]
+    assert world.results() == {"1": "0", "2": "4", "3": "0"}
+    lands = [c.split()[1] for c in world.log() if c.startswith("land")]
+    assert lands == ["1", "3"], "the failing PR never reaches a lander (and never arms)"
+    snap = json.loads((world.rig.home / "probe-artifacts" / "2.json").read_text())
+    assert snap["revision"]["commit"] == world.heads["2"], "filed under the PR's OWN head, so the voice loop's retry/park rule reads it"
+    assert snap["status"] == "fail"
+
+
+def test_a_pr_that_conflicts_is_skipped_and_requeued_the_rest_are_probed(world):
+    world.branch("1", {"shared.txt": "one"})
+    world.branch("2", {"shared.txt": "two"})
+    world.branch("3", {"f3.txt": "3"})
+    r = world.run_queue("1", "2", "3")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert [c for c in world.log() if c.startswith("probe")] == ["probe f3.txt,shared.txt,"]
+    assert world.results()["2"] == "5" and "does not merge cleanly" in r.stdout
+    assert [c.split()[1] for c in world.log() if c.startswith("land")] == ["1", "3"]
+
+
+def test_a_push_during_the_probe_leaves_that_pr_uncovered(world):
+    for n in "123":
+        world.branch(n, {f"f{n}.txt": n})
+    r = world.run_queue("1", "2", "3", PUSH_DURING_PROBE="3")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert world.results()["3"] == "5" and "was pushed during the probe" in r.stdout
+    assert [c.split()[1] for c in world.log() if c.startswith("land")] == ["1", "2"]
+
+
+def test_the_switch_off_and_a_queue_of_one_run_the_solo_path_only(world):
+    for n in "12":
+        world.branch(n, {f"f{n}.txt": n})
+    world.run_queue("1", "2", ZOE_LANDING_BATCH_PROBE="0")
+    assert world.log() == ["land 1 evidence=none", "land 2 evidence=none"]
+    world.calls.write_text("")
+    world.run_queue("1")
+    assert world.log() == ["land 1 evidence=none"], "a batch of one behaves exactly as today"
+
+
+def test_held_drafts_and_unresolved_threads_stay_out_of_the_batch(world):
+    for n in "1234":
+        world.branch(n, {f"f{n}.txt": n})
+    (world.rig.home / "coord" / "hold.txt").write_text("1\n")
+    world.state()
+    st = json.loads(world.rig.state_file.read_text())
+    st["prs"]["2"]["isDraft"] = True
+    st["threads"]["3"] = {"total": 1, "unresolved": [0]}
+    world.rig.set_state(st)
+    # run_queue rewrites the state, so patch after: use the lower-level path
+    world.heads = dict(world.heads)
+    env = world.rig.env(ZOE_LANDING_NOW_EPOCH=NOON, ZOE_LANDING_BATCH_PROBE="1", CALLS=str(world.calls),
+                        ZOE_LANDING_WORKTREES=str(world.tmp / "wts"), **GENV_KEYS)
+    (world.tmp / "wts").mkdir(exist_ok=True)
+    r = subprocess.run(["bash", str(world.copy / "land_queue.sh"), str(world.queue("1", "2", "3", "4"))], env=env, cwd=world.repo,
+                       capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    assert r.returncode == 0, r.stdout + r.stderr
+    # 1 held, 2 draft, 3 has a thread: only #4 is eligible = no batch (needs 2+); every PR takes the ordinary path
+    assert [c for c in world.log() if c.startswith("probe")] == []
+    assert "on a hold list" in r.stdout
+
+
+def _bind(world, evidence: Path, head: str, out: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(["python3", str(LANDING / "batch_evidence.py"), "bind", "--repo", str(world.repo), "--evidence", str(evidence),
+                           "--head", head, "--checker", str(CHECKER), "--out", str(out)], capture_output=True, text=True, env=GENV)
+
+
+def test_evidence_binds_to_the_head_main_plus_earlier_members_produces_and_only_there(tmp_path):
+    w = World(tmp_path)
+    w.branch("1", {"services/zoe-data/fast_tiers.py": "T = 1\n"})
+    w.branch("2", {"services/zoe-data/voice_tts.py": "V = 1\n"})
+    w.run_queue("1", "2")
+    ev = Path(f"{w.calls}.ev.2")
+    rec = json.loads(ev.read_text())
+    # PR1 squash-merges into main; update-branch merges main into PR2's branch => the head's tree IS the probed prefix tree
+    git(w.repo, "checkout", "-q", "-B", "side", w.base)
+    w.put("services/zoe-data/fast_tiers.py", "T = 1\n")
+    git(w.repo, "add", "-A"); git(w.repo, "commit", "-q", "-m", "squash of #1")
+    m1 = git(w.repo, "rev-parse", "HEAD")
+    git(w.repo, "checkout", "-q", "--detach", w.heads["2"])
+    git(w.repo, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "merge", "-q", "--no-ff", "-m", "Merge main", m1)
+    n2 = git(w.repo, "rev-parse", "HEAD")
+    out = tmp_path / "slot.json"
+    r = _bind(w, ev, n2, out)
+    assert r.returncode == 0, r.stdout + r.stderr
+    art = json.loads(out.read_text())
+    assert art["revision"]["commit"] == n2 and art["revision"]["tree"] == git(w.repo, "rev-parse", f"{n2}^{{tree}}")
+    assert art["batch"]["probed_in_combination"] is True and art["batch"]["pr_head_in_combined_tree"] == w.heads["2"]
+    assert art["status"] == "pass"
+    # a head that differs from the probed prefix tree by a VOICE file is refused (a later push cannot ride on the batch's evidence)
+    w.put("services/zoe-data/extra_voice.py", "X = 1\n")
+    git(w.repo, "add", "-A"); git(w.repo, "commit", "-q", "-m", "late push")
+    late = git(w.repo, "rev-parse", "HEAD")
+    r = _bind(w, ev, late, tmp_path / "slot2.json")
+    assert r.returncode == 1 and "voice-relevant" in r.stdout and not (tmp_path / "slot2.json").exists()
+    # a docs-only difference is still fine (the same rule rebind uses)
+    git(w.repo, "reset", "-q", "--hard", n2)
+    (w.repo / "docs").mkdir(exist_ok=True)
+    w.put("docs/note.md", "n\n")
+    git(w.repo, "add", "-A"); git(w.repo, "commit", "-q", "-m", "docs")
+    assert _bind(w, ev, git(w.repo, "rev-parse", "HEAD"), tmp_path / "slot3.json").returncode == 0
+    # a rebased / unrelated head does not contain the probed PR head: refused
+    git(w.repo, "checkout", "-q", "--detach", w.base)
+    assert _bind(w, ev, git(w.repo, "rev-parse", "HEAD"), tmp_path / "slot4.json").returncode == 1
+    assert rec["probed_head"] == w.heads["2"]
+
+
+def test_the_lander_wires_probe_only_and_batch_modes_without_touching_the_solo_path():
+    code = (LANDING / "land_voice_pr.sh").read_text()
+    # probe-only exits BEFORE any arm; batch mode binds evidence instead of probing; both are env-gated and unset by default
+    assert code.index("PROBE-ONLY (batched voice check)") < code.index("gh pr merge \"$PR\" --squash --auto")
+    assert 'if [ -n "$BATCH_EVID" ]; then' in code and "batch_evidence.py\" bind" in code
+    assert "unset ZOE_LANDING_BATCH_EVIDENCE ZOE_LANDING_PROBE_COMMIT" in code, "the modes must not leak into child processes"
+    # the arm is still bound to HEAD_SHA, which a batch bind only ever sets to a head it just verified
+    assert '--match-head-commit "$HEAD_SHA"' in code
+    lib = (LANDING / "landing_lib.sh").read_text()
+    assert "landing_batch.sh" in lib
+    q = (LANDING / "land_queue.sh").read_text()
+    assert "landing_batch_prepare" in q and "ZOE_LANDING_BATCH_PROBE" in q
