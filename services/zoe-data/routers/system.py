@@ -2445,12 +2445,20 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
             from intent_router import Intent, execute_intent
             import reminder_service as _rs
 
+            _slots = dict(body.slots or {})
+            if intent_name == "reminder_create" and not _slots.get("request_id"):
+                # a retried tool call (same turn, same arguments) gets the same id; a different reminder in the turn another one
+                from reminder_turn_id import dispatch_request_id
+                _rid = dispatch_request_id(body.speculative_turn_id, _slots)
+                if _rid:
+                    _slots["request_id"] = _rid
+
             # a reminder for a day or time already gone: this endpoint keeps its 422 (its log and the brain's tool read the
             # status); only a spoken fast-path turn is answered with the sentence
             _tok = _rs.PAST_IS_AN_ERROR.set(True)
             try:
                 result = await execute_intent(
-                    Intent(name=intent_name, slots=dict(body.slots or {})), user_id=user_id
+                    Intent(name=intent_name, slots=_slots), user_id=user_id
                 )
             finally:
                 _rs.PAST_IS_AN_ERROR.reset(_tok)
