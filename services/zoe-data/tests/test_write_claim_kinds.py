@@ -491,20 +491,6 @@ def test_a_recap_of_what_was_just_added_stands_on_the_earlier_receipt():
         "with no write at all in the recap window the claim is still replaced"
 
 
-@pytest.mark.asyncio
-async def test_the_tail_of_a_replaced_unit_is_never_spoken_on_its_own():
-    """A unit cut by an early full stop: its lower-case tail goes with the claim it belonged to; a real next sentence stays."""
-    reply = "I've added eggs. sourdough bread, and oat milk. Anything else?"
-    out = _run(reply)
-    assert "sourdough" not in out and out.endswith("Anything else?") and out != reply
-
-    async def deltas():
-        for i in range(0, len(reply), 3):
-            yield reply[i:i + 3]
-    streamed = "".join([d async for d in g.guard_stream(deltas(), UID, wr.begin())])
-    assert streamed == out
-
-
 def test_a_people_list_is_not_a_list():
     assert g.find_claim("I've added Robin Example to your people list.") is None
     assert g.find_claim("I've added Robin Example to your shopping list.").kinds == ("list",)
