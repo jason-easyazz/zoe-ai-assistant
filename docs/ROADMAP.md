@@ -168,6 +168,10 @@ the long tail; charts and maps the panel can draw without web tiles; a phone han
 official connection; a planner and critic split for the night review only. Review set behind the interface items:
 [synthesis](research/generative-interface-review-synthesis-2026-12-01.md), [landscape](research/generative-interface-review-1-landscape-2026-12-01.md).
 
+**Permissions as settings** (owner approved 2026-12-06: "Go forth and build it"): P0 one vocabulary and the signed-in-child fix, then the
+rules store and decision function, home (the owner's three examples), each area, the settings pages; flag `ZOE_PERMISSIONS` (not yet
+registered). Not built. Record: [permissions-settings](architecture/permissions-settings.md).
+
 **Displaced from Next on 2026-12-05** (three work-pack items took Next 1 to 3). One line each; the full text is in git history before this change.
 
 - **The one everyday journey task** (the queued brief), then **memory curation and person cards** (owner decisions of 2026-11-30 are already recorded in [IDEAS.md](IDEAS.md)).

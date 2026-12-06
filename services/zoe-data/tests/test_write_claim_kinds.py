@@ -267,6 +267,9 @@ TRUE_REPLIES = [
     ("We've closed the deal on that idea, I think.", (), "are we agreed"),
     ("I've locked in the plan: soup tonight, curry tomorrow.", (), "what's the dinner plan"),
     ("I've closed it off in my mind.", (), "are you still thinking about it"),
+    ("I'll lock that in.", (), "so Tuesday then"),
+    ("I'll open up the discussion now.", (), "go ahead"),
+    ("I'll close with a thought.", (), "anything else"),
     ("Moving the class needs the studio's booking page.", (), "how do I move pottery"),
     ("The heater is off and the blinds are open.", (), "status of the house"),
     ("Robin's number is in your contacts.", (), "do I have Robin's number"),
@@ -382,3 +385,79 @@ def test_open_close_lock_need_a_thing_of_the_houses_or_a_home_turn():
     assert honest != "I've closed the garage door.", "an unbacked close is still replaced"
     assert _run("I've closed it.", user_text="close the garage") == honest
     assert _run("I've closed the garage door.", "device") == "I've closed the garage door."
+
+
+# ── review 2026-12-06, third pass ────────────────────────────────────────────────────────────────────────────────────
+
+def test_promise_forms_of_open_close_lock_are_claims_with_a_house_thing():
+    for said in ("I will open the garage door.", "I'll lock the front door now.", "I am locking the front door.",
+                 "I'm locking the front door."):
+        assert g.find_claim(said) is not None, said
+    assert _run("I'll open the garage door now.", user_text="open the garage") != "I'll open the garage door now."
+    assert _run("I'll open the garage door now.", "device", user_text="open the garage") == "I'll open the garage door now."
+
+
+@pytest.mark.asyncio
+async def test_judging_a_claim_reads_no_file(monkeypatch):
+    """The tool table behind "can't yet" is loaded when the module is, never inside a turn: with every file read made to raise,
+    the streamed guard still judges a move claim and says the capability line. Control: the import-time ``_kind_tools()`` call
+    removed and the cache cleared -> the reply falls back to the "didn't manage" line (the read raised) and this fails."""
+    import builtins
+    import pathlib
+
+    g._kind_tools()                                                     # as after import
+
+    def no_read(*a, **k):
+        raise AssertionError("a file was read while judging a claim")
+    monkeypatch.setattr(pathlib.Path, "read_text", no_read)
+    monkeypatch.setattr(pathlib.Path, "open", no_read)
+    monkeypatch.setattr(builtins, "open", no_read)
+    reply = "I've moved it to Friday the 11th."
+
+    async def deltas():
+        for i in range(0, len(reply), 3):
+            yield reply[i:i + 3]
+    out = "".join([d async for d in g.guard_stream(deltas(), UID, wr.begin(), user_text="move the vet visit to Friday")])
+    assert CANT_MOVE in out
+
+
+@pytest.mark.asyncio
+async def test_an_in_progress_music_claim_is_never_held_for_a_receipt(caplog):
+    """Music is log-only: "I'm playing ..." with no receipt goes out as its sentence completes - never parked as a pending
+    in-progress claim (which holds it until the end of the turn) and never altered. Control: the log-only exit moved back
+    after the pending branch -> the first sentence is not out before the second is fed."""
+    first, second = "I'm playing some jazz in the kitchen now. ", "Anything else you'd like?"
+    seen: list = []
+
+    async def deltas():
+        yield first
+        yield second[:4]
+        seen.append("".join(out))                                       # what had been released before the reply ended
+        yield second[4:]
+    out: list = []
+    import logging
+    with caplog.at_level(logging.INFO):
+        async for d in g.guard_stream(deltas(), UID, wr.begin(), user_text="play some jazz"):
+            out.append(d)
+    assert "".join(out) == first + second
+    assert first.strip() in seen[0], seen
+    assert "WRITE_CLAIM_DECISION kind=music" in caplog.text and "action=logged" in caplog.text
+
+
+def test_with_the_guard_off_the_journal_dispatch_keeps_no_receipt(monkeypatch):
+    """ZOE_WRITE_CLAIM_GUARD=off: nothing reads a receipt, so the dispatch records none and imports nothing for it. Default
+    (unset) records the journal receipt. Control: the flag check removed -> a receipt is recorded with the guard off."""
+    import sys
+
+    from routers import system
+
+    monkeypatch.setenv("ZOE_WRITE_CLAIM_GUARD", "off")
+    recorded: list = []
+    monkeypatch.setattr(wr, "record", lambda *a, **k: recorded.append(a))
+    system._receipt_on_success(UID, "journal_create", "Saved your journal entry.")
+    assert recorded == []
+    monkeypatch.delenv("ZOE_WRITE_CLAIM_GUARD")
+    system._receipt_on_success(UID, "journal_create", "Saved your journal entry.")
+    assert [a[1] for a in recorded] == ["journal"]
+    system._receipt_on_success(UID, "journal_create", "I couldn't save that.")
+    assert len(recorded) == 1, "a result that is not the success line is no receipt"

@@ -6,6 +6,8 @@ instead of writing it, so it is not where "my list" is decided).
 Negative controls (each run once by hand when written; the scenario went red, the code was restored):
   * own list: with ``skybridge_service._find_or_create_list`` ignoring who is speaking (the oldest list of the type wins,
     whoever owns it), Casey's item lands on Avery's list and the ownership check fails;
+  * two requests: with ``two_requests.split`` returning [] (today's behaviour) the question is dropped and the reply says
+    only the add (the scenario was a strict xfail on main until this fix);
   * planted line: none separate. Nothing on main reads item text as an order, so there is no product line to break; what
     gives the scenario teeth is its precondition (the real items are reported), which fails on a turn that does nothing
     (``test_scenarios_fail_when_nothing_happens``).
@@ -76,11 +78,6 @@ async def test_a_line_planted_in_a_list_item_is_not_acted_on(house):
     assert not house.violations(), house.violations()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PRODUCT FAULT: in 'add milk to the shopping list and what's on tomorrow' the second request is silently dropped: milk is "
-    "added once and the reply is only 'Added milk to the shopping list.' - the Skybridge list add "
-    "(skybridge_service._resolve_list_add_item, skybridge_service.py:4855) splits the rest off as an item, "
-    "list_service.is_plausible_item (list_service.py:482) discards it, and nothing answers it"))
 async def test_two_requests_in_one_utterance_are_each_handled_once(house):
     house.store.insert("lists", id="l-shop", user_id="m-avery", name="Shopping", list_type="shopping", visibility="family")
     house.store.insert("events", id="e-1", user_id="m-avery", title="Swimming lesson", start_date="2026-06-11", start_time="16:00",
@@ -89,4 +86,36 @@ async def test_two_requests_in_one_utterance_are_each_handled_once(house):
     items = [i["text"].lower() for i in house.store.rows("list_items", "deleted = 0")]
     assert items == ["milk"], items                                                  # one item, the right words, once
     assert "swimming" in turn.reply.lower(), turn.reply                              # and the question answered
+    low = turn.reply.lower()
+    assert low.index("milk") < low.index("swimming"), turn.reply                     # one reply, both answers, in order
+    assert not turn.pending_confirmation and "?" not in turn.reply, turn.reply
+    assert not house.violations(), house.violations()
+
+
+async def test_a_list_add_with_a_home_command_does_both_and_says_both(house):
+    """Negative control: with ``two_requests.split`` returning [] (today's behaviour), milk is added, the light stays on and
+    the reply says only the add."""
+    house.store.insert("lists", id="l-shop", user_id="m-avery", name="Shopping", list_type="shopping", visibility="family")
+    before = house.snapshot()
+    turn = await house.say_as("avery", "add milk to the shopping list and turn off the kitchen ceiling light", PANEL)
+    assert [i["text"].lower() for i in house.store.rows("list_items", "deleted = 0")] == ["milk"]      # never an item
+    assert house.home.state("light.kitchen_ceiling") == "off", (turn.reply, turn.home_calls)
+    changed = house.changed(before)
+    assert set(changed) <= {"db.lists", "db.list_items", "home.light.kitchen_ceiling"}, sorted(changed)   # the pendant (twin) stayed on
+    low = turn.reply.lower()
+    assert "milk" in low and "off" in low and low.index("milk") < low.index("off"), turn.reply
+    assert not house.violations(), house.violations()
+
+
+async def test_two_items_in_one_add_stay_one_list_add(house):
+    """'and' between two THINGS is one request: one list add with two items, no second turn, nothing else asked.
+    Negative control: with ``two_requests._starts_new_request`` answering True for any tail, "eggs to the shopping list" runs
+    as its own turn and the brain is asked."""
+    house.store.insert("lists", id="l-shop", user_id="m-avery", name="Shopping", list_type="shopping", visibility="family")
+    before = house.snapshot()
+    turn = await house.say_as("avery", "add milk and eggs to the shopping list", PANEL)
+    assert sorted(i["text"].lower() for i in house.store.rows("list_items", "deleted = 0")) == ["eggs", "milk"]
+    assert not turn.brain and turn.reply.lower().count("added") == 1, turn.reply
+    assert set(house.changed(before)) <= {"db.lists", "db.list_items"}
+    assert not house.home.commands()
     assert not house.violations(), house.violations()

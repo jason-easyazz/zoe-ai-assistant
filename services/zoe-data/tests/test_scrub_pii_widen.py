@@ -900,13 +900,15 @@ def test_the_net_is_linear_on_long_input():
 
 
 def test_many_labelled_secrets_in_one_text_stay_linear():
-    """Review (PR #2660): the net never rescans from the top; 1,600 labelled secrets in one text are scrubbed in one pass."""
+    """Review (PR #2660): the net never rescans from the top; 1,600 labelled secrets in one text are scrubbed in one pass.
+    Measured in CPU time (time.process_time), not wall time: a loaded CI runner inflates wall time (0.56-0.80 s seen) but not the
+    CPU this process burns, and a quadratic regression still blows well past the 0.5 s bound."""
     import time
     big = "password is abc. " * 1600
     scrub_pii("password is abc. " * 50)                      # warm the patterns
-    t0 = time.monotonic()
+    t0 = time.process_time()
     out, _ = scrub_pii(big)
-    took = time.monotonic() - t0
+    took = time.process_time() - t0
     assert "abc" not in out and took < 0.5, took
 
 

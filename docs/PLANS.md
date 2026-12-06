@@ -18,6 +18,7 @@ a link to the detail + where it's up to. Mark ✅ when done so nothing lingers h
 ## 🔨 Active
 
 - **Household-text inventory (A5-A7, PR #2513 review fixes):** code now distinguishes independent copies and records source evidence, fixes positional/aliased file-write discovery, and constrains the pendant metadata exceptions. Verification status and remaining erasure gaps are recorded in [household-text-inventory](knowledge/household-text-inventory.md); these changes add no erasers.
+- **📝 Permissions as settings (owner approved 2026-12-06):** who-may-do-what moves from about 250 hard-coded decisions to templates, rules and care links edited in Settings, decided by one kernel function behind `ZOE_PERMISSIONS`; spec, seed method, clean-up register and PR order P0-P5 in [permissions-settings](architecture/permissions-settings.md). Nothing built.
 
 ### Live flag state (read from the running zoe-data process AND `services/zoe-data/.env`, re-read 2026-11-13; `ZOE_CHANGE_NOTICES=on`, `ZOE_MUSIC_DISCOVERY=on` and `ZOE_GRAPH_RECALL_BOOST` are ON live; `ZOE_ROUTER_SHADOW_TEXT=0`)
 What is ON is not what the rest of this page may still call "flag-dark". Re-read it with `scripts/maintenance/zoe_ground_truth.sh` (brain lane) before trusting any line below about a flag.

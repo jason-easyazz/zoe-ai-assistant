@@ -77,7 +77,7 @@
       "turned": {"kind": "device", "particles": ["on", "off"]}, "switched": {"kind": "device", "particles": ["on", "off"]}, "flicked": {"kind": "device", "particles": ["on", "off"]}, "flipped": {"kind": "device", "particles": ["on", "off"]},
       "turning": {"kind": "device", "form": "progressive", "particles": ["on", "off"]}, "switching": {"kind": "device", "form": "progressive", "particles": ["on", "off"]}, "flicking": {"kind": "device", "form": "progressive", "particles": ["on", "off"]},
       "opened": {"kind": "device"}, "closed": {"kind": "device"}, "locked": {"kind": "device"}, "unlocked": {"kind": "device"},
-      "opening": {"kind": "device", "form": "progressive"}, "closing": {"kind": "device", "form": "progressive"},
+      "opening": {"kind": "device", "form": "progressive"}, "closing": {"kind": "device", "form": "progressive"}, "locking": {"kind": "device", "form": "progressive"}, "unlocking": {"kind": "device", "form": "progressive"},
       "moved": {"kind": "calendar", "action": "change", "particles": ["to", "forward", "back", "earlier", "later"], "unless_next": ["on", "in", "into", "out", "house", "away", "over", "up"]},
       "shifted": {"kind": "calendar", "action": "change", "particles": ["to", "forward", "back", "earlier", "later"], "unless_next": ["on", "in", "into", "out", "house", "away", "over", "up"]},
       "moving": {"kind": "calendar", "action": "change", "form": "progressive", "particles": ["to", "forward", "back", "earlier", "later"], "unless_next": ["on", "in", "into", "out", "house", "away", "over", "up"]},
@@ -116,7 +116,7 @@
     "fallback_kinds": ["journal", "device", "message"],
     "log_only_kinds": ["music"],
     "concrete_verbs": ["opened", "closed", "locked", "unlocked", "opening", "closing", "locking", "unlocking", "open", "close", "lock", "unlock"],
-    "concrete_objects": ["door", "doors", "gate", "gates", "garage", "blind", "blinds", "curtain", "curtains", "window", "windows", "shutter", "shutters", "lock", "locks", "valve", "roller door", "front door", "back door"],
+    "concrete_objects": ["door", "doors", "gate", "gates", "garage", "blind", "blinds", "curtain", "curtains", "window", "windows", "shutter", "shutters", "deadbolt", "valve", "roller door", "front door", "back door"],
     "home_request_verbs": ["open", "close", "lock", "unlock", "shut"],
     "when_verbs": ["moved", "shifted", "moving", "move", "shift"],
     "when_words": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "today", "tomorrow", "tonight", "morning", "afternoon", "evening", "noon", "midnight", "am", "pm", "oclock", "o'clock", "week", "weekend", "month", "january", "february", "march", "april", "june", "july", "august", "september", "october", "november", "december", "earlier", "later"],
@@ -159,6 +159,7 @@
       "reschedule": {"kind": "calendar", "action": "change"},
       "change": {"kind": "any", "needs_target": true, "action": "change"},
       "play": {"kind": "music"}, "queue": {"kind": "music"},
+      "open": {"kind": "device"}, "close": {"kind": "device"}, "lock": {"kind": "device"}, "unlock": {"kind": "device"},
       "turn": {"kind": "device", "particles": ["on", "off"]}, "switch": {"kind": "device", "particles": ["on", "off"]}, "flick": {"kind": "device", "particles": ["on", "off"]}, "flip": {"kind": "device", "particles": ["on", "off"]}
     },
     "kind_objects": {

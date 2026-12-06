@@ -22,7 +22,9 @@ import/export in ``calendar_ical.py`` and, later, the sync connectors).
 
 from __future__ import annotations
 
+import logging
 import re
+import unicodedata
 import uuid
 from typing import Optional
 
@@ -94,6 +96,72 @@ class EventRefused(kernel_door.Refused):
     fallback = "I'm not allowed to change that event."
 
 
+class BareTitle(EventRefused):
+    """The title is empty or only a day, a date, a time or filler ("Friday", "no, on Friday", "next Friday at 3"): a day alone
+    is never an event, so nothing was written. ``line()`` is the question every caller can say as it is."""
+
+    lines = {"bare_title": "What should I call it?"}
+    fallback = "What should I call it?"
+
+    def __init__(self) -> None:
+        super().__init__("bare_title")
+
+
+#: Lead-ins that only frame a day word ("no, on Friday", "um, next Friday").
+_TITLE_LEAD_INS = frozenset({"no", "on", "for", "this", "next", "last", "um", "uh", "the"})
+_TITLE_DAY_WORDS = frozenset({"today", "tomorrow", "tonight"})
+
+
+def _weekday_words() -> frozenset:
+    """The weekday names of every lexicon (lexicons_data/*.json: the words the rest of the calendar reads). Read ONCE, when this
+    module is imported (``routers.calendar`` imports it at start-up), never inside a write on the event loop."""
+    import lexicons
+
+    days: set = set()
+    for lang in lexicons.available():
+        lex = lexicons.load(lang)
+        days.update(str(w).lower() for w in (lex.get("recall_gate") or {}).get("weekdays") or () if " " not in str(w))
+        days.update(str(w).lower() for w in ((lex.get("time") or {}).get("weekdays") or {}) if " " not in str(w))
+    return frozenset(days)
+
+
+#: English weekdays built in: the guard still works when a lexicon file will not load.
+_BUILTIN_WEEKDAYS = frozenset({"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"})
+
+
+def _load_weekday_words() -> frozenset:
+    """The built-in English weekdays plus every lexicon's. A lexicon that will not load is logged ONCE and the built-in set stays."""
+    try:
+        return _BUILTIN_WEEKDAYS | _weekday_words()
+    except Exception as exc:  # noqa: BLE001 - never let a lexicon take the guard down
+        logging.getLogger(__name__).warning("calendar_service: weekday lexicon unavailable (%s); using the built-in English set", type(exc).__name__)
+        return _BUILTIN_WEEKDAYS
+
+
+_WEEKDAY_WORDS = _load_weekday_words()
+
+
+def is_bare_title(title: object) -> bool:
+    """True when ``title`` is empty / blank or is only ONE day word with optional lead-ins ("Friday", "No, Friday", "on Friday", "next
+    Friday", "this friday.", "Tomorrow", "um, Friday", "Fridays"): a day alone is not what an event is called. NOTHING else is
+    judged: a time ("Friday at 3"), a date ("12/25/2026", "March 5"), "Friday Night", "May Day", "Good Friday", a number or an emoji
+    all save exactly as they did before this guard."""
+    text = str(title or "").lower()
+    if any(unicodedata.category(c).startswith("S") for c in text):
+        return False      # an emoji or other symbol ("🎂", "Friday 🎂") is a name
+    words = "".join(" " if unicodedata.category(c).startswith("P") else c for c in text).split()
+    while words and words[0] in _TITLE_LEAD_INS:
+        words.pop(0)
+    if not str(title or "").strip():
+        return True      # empty or whitespace only
+    if not words:
+        return False      # only lead-ins ("No", "On") or only punctuation ("?", "--"): a title main would save
+    if len(words) != 1:
+        return False
+    day = words[0]
+    return day in _TITLE_DAY_WORDS or day in _WEEKDAY_WORDS or (day.endswith("s") and day[:-1] in _WEEKDAY_WORDS)
+
+
 def stamps_now() -> Optional[dict]:
     """A caller's first statement, before anything it awaits; handed back as ``stamps_at``. None unless the CALENDAR door is on."""
     return kernel_door.stamps_now("calendar")
@@ -146,8 +214,12 @@ async def create_event_record(
     extra: Optional[dict] = None,
     actor: Optional[str] = None,
     stamps_at: Optional[dict] = None,
+    check_title: bool = True,
 ) -> dict:
     """Insert one row into ``events`` and return a record dict.
+
+    A title that is empty or only a day/date/time or filler raises ``BareTitle`` (an ``EventRefused``: nothing written, ``line()``
+    asks "What should I call it?"). ``check_title=False`` is for an outside calendar's own events (the .ics import).
 
     Takes an already-open ``db`` handle (AsyncpgCompat / aiosqlite style) and
     issues the single canonical INSERT with ``?`` placeholders. Does NOT parse
@@ -164,6 +236,8 @@ async def create_event_record(
     appended to the INSERT only when given, so the 15-column statement every
     existing caller issues is byte-for-byte unchanged.
     """
+    if check_title and is_bare_title(title):
+        raise BareTitle()
     event_id = str(uuid.uuid4())
     all_day_int = 1 if all_day else 0
     extra_cols, extra_vals = _extra_columns(extra)
@@ -263,6 +337,8 @@ async def tool_delete_event_record(db, *, event_id: str, user_id: str, deleted_a
 async def spoken_create_event_record(db, *, event_id: str, user_id: str, title: str, start_date: str, start_time, end_date: str,
                                      end_time, all_day: int, stamps_at: Optional[dict] = None):
     """The spoken "add ... to my calendar" (Skybridge, a raw asyncpg handle): a family event of the speaker's."""
+    if is_bare_title(title):
+        raise BareTitle()
     asked = await _gate("event.create", actor=user_id, event_id=event_id, owner=user_id, visibility="family", stamps_at=stamps_at)
     return await kernel_door.write(asked, db.execute(
         """
@@ -331,6 +407,8 @@ async def suggested_create_event_record(conn, *, event_id: str, user_id: str, ti
                                         stamps_at: Optional[dict] = None):
     """An accepted calendar suggestion (inside the suggestion's own transaction, so the kernel hears ``done`` only once THAT has
     committed: ``kernel_door.reports_after``): a family all-day-less event on that day, the accepting member's."""
+    if is_bare_title(title):
+        raise BareTitle()
     asked = await _gate("event.create", actor=user_id, event_id=event_id, owner=user_id, visibility="family", stamps_at=stamps_at)
     return await kernel_door.write(asked, conn.execute(
         """INSERT INTO events (id, user_id, title, start_date, category, all_day, visibility, deleted)

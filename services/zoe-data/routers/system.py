@@ -2355,10 +2355,15 @@ def _authority_shadow(intent_name: str, slots: dict, user_id: str) -> None:
 # Brain tool writes whose executor records no write receipt of its own: a confirmed result here is the receipt the write-claim
 # guard checks "I've added that to your journal" against (write_receipts kind; the executor's success line is the proof).
 _RECEIPT_ON_SUCCESS = {"journal_create": ("journal", "Saved your journal entry.")}
+_GUARD_OFF = frozenset({"0", "false", "off", "no", "disabled"})      # write_claim_guard.mode()'s "off" values
 
 
 def _receipt_on_success(user_id: str, intent_name: str, result: object) -> None:
     try:
+        import typed_env
+
+        if typed_env.env_str("ZOE_WRITE_CLAIM_GUARD", "enforce").strip().lower() in _GUARD_OFF:
+            return                      # the guard is off: nothing reads a receipt, so none is kept (main's dispatch exactly)
         kind, ok_line = _RECEIPT_ON_SUCCESS[intent_name]
         if str(result).strip() == ok_line:
             import write_receipts
