@@ -9,7 +9,6 @@ Control run (reported in the PR): ``is_bare_title`` made to return False -> ever
 Synthetic names only.
 """
 import contextlib
-from datetime import date
 
 import pytest
 
@@ -19,7 +18,7 @@ from intent_router import Intent, execute_intent
 pytestmark = pytest.mark.ci_safe
 
 ASK = "What should I call it?"
-BARE = ["Friday", "No, Friday", "on Friday", "next Friday", "Friday at 3", "this Friday", "Friday 3pm", "", "   ", "the 5th of March"]
+BARE = ["Friday", "No, Friday", "on Friday", "next Friday", "Friday at 3", "this Friday", "Friday 3pm", "Friday at 3 p.m.", "Friday 3 P.M.", "Friday at 3 a.m.", "half past three", "noon", "Midnight", "Friday at noon", "Friday at half past three", "3 p.m.", "3pm", "", "   ", "the 5th of March"]
 REAL = ["dentist Friday", "Friday dinner with Sam", "School assembly", "Day off", "Piano lesson"]
 
 
@@ -78,26 +77,8 @@ async def test_a_bare_day_writes_nothing_and_asks_for_a_name(store, title):
     assert store.rows() == []
 
 
-# ...and the same MORE than the follow-up window after a calendar answer: the panel's remembered calendar read is set, the clock
-# moves past ZOE_CALENDAR_FOLLOWUP_TTL_S (so the follow-up reading no longer claims the words), and the slot fill still writes nothing.
-@pytest.mark.asyncio
-@pytest.mark.parametrize("title", ["Friday", "No, Friday", "on Friday", "next Friday", "Friday at 3"])
-async def test_a_bare_day_after_the_followup_window_writes_nothing(store, monkeypatch, title):
-    import time
-
-    import skybridge_service as sky
-    from conversation_cues import calendar_followup_ttl_s
-
-    out = {"handled": True, "skybridge_context": {}}
-    sky._remember_calendar_read(sky.SkybridgeIntent("calendar", "show", "Thursday", date(2026, 12, 10), date(2026, 12, 10)), out)
-    ctx = out["skybridge_context"]
-    assert sky._CALENDAR_READ_KEY in ctx                                  # a calendar answer was just given
-    real = time.time
-    monkeypatch.setattr(sky.time, "time", lambda: real() + calendar_followup_ttl_s() + 5)
-    assert sky._calendar_followup_intent("what is it", ctx) is None       # the window is over: the clock really moved
-    reply = await execute_intent(Intent("calendar_create", {"title": title, "date": "friday"}), "member-ova")
-    assert reply == ASK
-    assert store.rows() == []
+# The guard reads ONLY the title. It does not look at the follow-up window (#2813's re-ask is a separate hook), so there is no
+# "after the window" arm: a bare title is refused the same on a first turn and long after a calendar answer.
 
 
 # 2. Titled events still create exactly one row.

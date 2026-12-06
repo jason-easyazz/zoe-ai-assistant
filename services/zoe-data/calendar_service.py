@@ -110,8 +110,10 @@ _TITLE_FILLER = frozenset({
     "no", "nope", "yes", "yeah", "yep", "ok", "okay", "um", "uh", "er", "erm", "oh", "so", "well", "actually", "sorry", "i", "mean",
     "on", "for", "this", "next", "last", "at", "the", "a", "an", "in", "of", "to", "by", "around", "about", "every", "each", "and",
     "or", "then", "from", "until", "till", "please", "it", "its", "same", "day", "week", "weekend", "weekends", "month", "year",
-    "oclock", "o'clock", "o\u2019clock", "am", "pm", "a.m.", "p.m.", "noon", "midnight", "midday", "tonight", "today", "tomorrow",
+    "oclock", "o'clock", "o\u2019clock", "am", "pm", "a.m", "p.m", "noon", "midnight", "midday", "tonight", "today", "tomorrow",
     "yesterday", "morning", "afternoon", "evening", "night",
+    "half", "past", "quarter", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+    "fifteen", "twenty", "thirty", "forty", "fortyfive",
 })
 _TITLE_NUMBER_RE = re.compile(r"^\d{1,4}(?:[:.]\d{2})?(?:st|nd|rd|th)?(?:[ap]\.?m\.?)?$", re.IGNORECASE)
 
@@ -146,6 +148,7 @@ def is_bare_title(title: object) -> bool:
     if not tokens:
         return True
     known = _CALENDAR_WORDS
+    tokens = [t.rstrip(".") for t in tokens]      # "p.m." tokenises as "p.m": dots off both sides of the match (the filler set has none)
     return all(t in _TITLE_FILLER or t in known or _TITLE_NUMBER_RE.match(t) for t in tokens)
 
 
