@@ -379,3 +379,104 @@ async def test_unmarked_rows_behave_exactly_as_main(world, monkeypatch):
     await world.due()
     msgs = [m for _u, m in world.delivered]
     assert msgs == ["date only old"] and _missed(world) == []
+
+
+@pytest.mark.asyncio
+async def test_a_name_forgotten_before_the_commit_takes_the_notice_back(world, monkeypatch):
+    """Order A: the forget lands while the recovery's transaction is open (its row is invisible to the erase). After the commit the
+    recovery looks again under the erase lock and deletes the notice."""
+    import notifications_store as ns
+    real, state = ns._names_forgotten, {"held": 0}
+
+    async def forgotten_later(uid, text, conn=None):
+        if conn is not None and state["held"] == 0:
+            state["held"] = 1                                    # the check inside the transaction: not forgotten yet
+            return False
+        return True                                              # ... by the time the transaction has committed it is
+    monkeypatch.setattr(ns, "_names_forgotten", forgotten_later)
+    _seed(world, minutes_ago=60 * 24, pending=1)
+    await _scan(world)
+    assert _missed(world) == []
+    assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = 'r1'").fetchone()[0] == 0
+    await _scan(world)
+    assert _missed(world) == []
+
+
+@pytest.mark.asyncio
+async def test_a_name_forgotten_before_the_recovery_means_no_notice(world, monkeypatch):
+    """Order B: forgotten before the recovery starts: the store declines, nothing is written, the marker is cleared (a deliberate decline)."""
+    import notifications_store as ns
+
+    async def always(uid, text, conn=None):
+        return True
+    monkeypatch.setattr(ns, "_names_forgotten", always)
+    _seed(world, minutes_ago=60 * 24, pending=1)
+    await _scan(world)
+    assert _missed(world) == []
+    assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = 'r1'").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_failed_notice_insert_rolls_back_to_a_savepoint_and_keeps_the_marker(world, monkeypatch):
+    seen = []
+    real, calls = world.db.execute, {"n": 0}
+
+    def flaky(sql, params=()):
+        seen.append(sql)
+        if "INSERT INTO notifications" in sql:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("db down")
+        return real(sql, params)
+    monkeypatch.setattr(world.db, "execute", flaky)
+    _seed(world, minutes_ago=60 * 24, pending=1)
+    await _scan(world)
+    assert any(q.startswith("SAVEPOINT") for q in seen) and any(q.startswith("ROLLBACK TO SAVEPOINT") for q in seen)
+    assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = 'r1'").fetchone()[0] == 1
+    await _scan(world)
+    assert len(_missed(world)) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_late_wording_uses_the_household_clock_not_utc(world, monkeypatch):
+    import zoneinfo
+    monkeypatch.setattr(scan, "_ZOE_TZ", zoneinfo.ZoneInfo("Australia/Perth"))        # UTC+8
+    _seed(world, minutes_ago=600, pending=1)
+    world.db.conn.execute("UPDATE reminders SET due_time = NULL WHERE id = 'r1'")      # a date-only row: the clock time is derived
+    world.db.conn.commit()
+    run_at = datetime(2026, 12, 6, 1, 5, tzinfo=timezone.utc)                         # 09:05 in Perth
+    row = {"id": "r1", "user_id": "user-a", "title": "take the bread out", "due_date": "2026-12-06", "due_time": None}
+    await scan._recover_past_due(world.db, row, run_at, run_at + timedelta(minutes=30))
+    await world.due()
+    assert [m for _u, m in world.delivered] == [f"{scan.LATE_NOTE}09:05: take the bread out"]
+
+
+@pytest.mark.asyncio
+async def test_forgetting_a_name_also_matches_the_notice_data(world):
+    import memory_forget_cascade as cascade
+    import notifications_store as ns
+    world.db.conn.execute("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
+                          "VALUES ('x1', 'user-a', 'note', 'A note', 'plain words', '{\"who\": \"Dana\"}', 0, 'now')")
+    world.db.conn.commit()
+    assert await ns.erase_entity("user-a", cascade._name_re("Dana")) == 1
+    assert world.db.conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_the_forgotten_ledger_is_read_on_the_held_connection(world, monkeypatch):
+    """The forgotten-name check on the held path reads the ledger on the recovery's own connection, never a second borrowed one."""
+    import memory_forgotten as mf
+    asked = []
+
+    async def borrowed(*a, **k):
+        raise AssertionError("the ledger was read on a second connection")
+
+    async def on_held(db, user_id):
+        asked.append(db)
+        return frozenset()
+    monkeypatch.setattr(mf, "configured", lambda: True)
+    monkeypatch.setattr(mf, "active_hashes", borrowed)
+    monkeypatch.setattr(mf, "active_hashes_on", on_held)
+    _seed(world, minutes_ago=60 * 24, pending=1)
+    await _scan(world)
+    assert len(_missed(world)) == 1 and asked and all(d is world.db for d in asked[:1])

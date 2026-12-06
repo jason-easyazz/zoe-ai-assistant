@@ -67,10 +67,17 @@ def _account(user_id: str) -> Optional[str]:
     return m
 
 
-async def _names_forgotten(user_id: str, text: str) -> bool:
-    """Does the text name an entity the member has forgotten (the in-flight tombstone, then the durable ledger)? Fail closed."""
+async def _names_forgotten(user_id: str, text: str, conn: Any = None) -> bool:
+    """Does the text name an entity the member has forgotten (the in-flight tombstone, then the durable ledger)? Fail closed.
+    ``conn``: the caller's held connection: the ledger is read on it, and a failure RAISES (the caller's savepoint rolls back and the
+    create reports ``failed``, to be retried) rather than reading as a deliberate decline."""
     if not (text or "").strip():
         return False
+    if conn is not None:
+        import memory_forgotten
+        import memory_tombstones
+
+        return bool(memory_tombstones.matching_tombstone(user_id, text) or await memory_forgotten.matches(user_id, text, conn=conn))
     try:
         import memory_forgotten
         import memory_tombstones
@@ -125,10 +132,14 @@ async def create_with_reason(user_id: str, type: str, title: str, message: str, 
             if not live:
                 logger.info("NOTIFY event=dropped reason=erased_since_scheduled type=%s", type)
                 return None, "erased"
-            if await _names_forgotten(uid, f"{title} {message}"):
+            if conn is None and await _names_forgotten(uid, f"{title} {message}"):
                 logger.info("NOTIFY event=dropped reason=forgotten type=%s", type)
                 return None, "forgotten"
-            async with _held(conn) as db:
+
+            async def _work(db):
+                if conn is not None and await _names_forgotten(uid, f"{title} {message}", conn):
+                    logger.info("NOTIFY event=dropped reason=forgotten type=%s", type)
+                    return None, "forgotten"
                 ucur = await db.execute("SELECT role FROM users WHERE id = ?", (uid,))
                 urow = await ucur.fetchone()
                 if urow is None or str(urow[0] or "") in ("guest",):
@@ -137,14 +148,48 @@ async def create_with_reason(user_id: str, type: str, title: str, message: str, 
                 cur = await db.execute("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
                                        "VALUES (?,?,?,?,?,?,0,NOW()) ON CONFLICT (id) DO NOTHING",
                                        (nid, uid, type, title, message, json.dumps(payload)))
-                if conn is None:
+                return ((nid, "created") if (getattr(cur, "rowcount", 1) or 0) > 0 else (None, "duplicate"))
+
+            if conn is None:
+                async with _db() as db:
+                    outcome = await _work(db)
                     await db.commit()
-                made = (getattr(cur, "rowcount", 1) or 0) > 0
+            else:
+                # On the caller's connection, inside ITS transaction: a SAVEPOINT, so one failed statement (which on PostgreSQL aborts
+                # the whole transaction) is undone alone and the caller's work, and its retry, survive. The caller commits.
+                await conn.execute("SAVEPOINT notice_create")
+                try:
+                    outcome = await _work(conn)
+                except BaseException:
+                    await conn.execute("ROLLBACK TO SAVEPOINT notice_create")
+                    await conn.execute("RELEASE SAVEPOINT notice_create")
+                    raise
+                await conn.execute("RELEASE SAVEPOINT notice_create")
     except Exception as exc:  # noqa: BLE001
         logger.warning("NOTIFY event=failed type=%s (%s)", type, exc.__class__.__name__)
         return None, "failed"
-    logger.info("NOTIFY event=%s type=%s sensitive=%d", "created" if made else "duplicate", type, int(sensitive))
-    return (nid, "created") if made else (None, "duplicate")
+    logger.info("NOTIFY event=%s type=%s sensitive=%d", outcome[1], type, int(sensitive))
+    return outcome
+
+
+async def drop_if_unwanted(user_id: str, nid: str, scheduled_at: int, text: str, conn: Any) -> bool:
+    """AFTER the transaction that wrote notice ``nid`` on a held connection has committed: under the member's erase lock, delete it if an
+    erase ran since ``scheduled_at`` (a whole-user erase) or its words now name a forgotten entity (an entity forget that landed before
+    the commit could not see the uncommitted row). Runs on ``conn`` (committed and idle). True when it was deleted. Never raises."""
+    uid = _account(user_id)
+    if uid is None:
+        return False
+    try:
+        async with erase_gate.writing(uid, scheduled_at) as live:
+            if live and not await _names_forgotten(uid, text, conn):
+                return False
+            await conn.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (nid, uid))
+            await conn.commit()
+            logger.info("NOTIFY event=dropped reason=erased_or_forgotten_before_commit")
+            return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("NOTIFY recheck failed (%s)", exc.__class__.__name__)
+        return False
 
 
 async def create(user_id: str, type: str, title: str, message: str, data: Optional[dict] = None, *, dedupe_id: Optional[str] = None,
@@ -592,7 +637,7 @@ async def forget_user(user_id: str) -> int:
 
 
 async def erase_entity(user_id: str, rx: "re.Pattern[str]", *, strict: bool = False, reminder_ids: Iterable[str] = ()) -> int:
-    """Forget a name (``memory_forget_cascade``): every notification of the member whose title or words name it goes, whoever wrote it
+    """Forget a name (``memory_forget_cascade``): every notification of the member whose title, words or data name it goes, whoever wrote it
     (a missed-reminder notice carries the reminder's title). ``reminder_ids``: the ``reminder_missed`` notices of those reminders go too
     (their id is ``reminder_missed:<member>:<reminder id>``), named or not. Raises on a DB error (the cascade records the step as failed
     and retries it); ``strict`` is kept for the cascade's signature, a failure always raises."""
@@ -603,9 +648,10 @@ async def erase_entity(user_id: str, rx: "re.Pattern[str]", *, strict: bool = Fa
     try:
         async with erase_gate.erasing(uid):
             async with _db() as db:
-                cur = await db.execute("SELECT id, title, message FROM notifications WHERE user_id = ?", (uid,))
+                cur = await db.execute("SELECT id, title, message, data FROM notifications WHERE user_id = ?", (uid,))
                 rows = await cur.fetchall()
-                gone = [r[0] for r in rows if r[0] in doomed_ids or rx.search(f"{r[1] or ''} {r[2] or ''}")]
+                # title, words AND the data JSON (a row can carry content there too)
+                gone = [r[0] for r in rows if r[0] in doomed_ids or rx.search(f"{r[1] or ''} {r[2] or ''} {r[3] or ''}")]
                 for nid in gone:
                     await db.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (nid, uid))
                 await db.commit()
