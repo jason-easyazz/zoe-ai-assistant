@@ -64,15 +64,53 @@ def _load(name: str):
                 sys.modules.pop(n, None)
 
 
+_PATH_ENV = ("ZOE_VOICE_LOG", "SPEAKER_ID_SHADOW_LOG", "WAKE_GATE_KEEP_DIR")   # the paths the daemon reads at import
+
+
 @pytest.fixture(scope="module")
-def daemon():
+def daemon(tmp_path_factory):
+    """The daemon imported with every path it reads at import (its persistent log, the speaker-shadow metrics, the false-wake
+    keep dir, and HOME for ``~``) pointing into a temp dir, so nothing these tests do can touch a real panel's files."""
+    root = tmp_path_factory.mktemp("daemon_paths")
     mp = pytest.MonkeyPatch()
     for var in _ENV:
         mp.delenv(var, raising=False)
+    mp.setenv("HOME", str(root))
+    mp.setenv("ZOE_VOICE_LOG", str(root / "voice.log"))
+    mp.setenv("SPEAKER_ID_SHADOW_LOG", str(root / "speaker_shadow.jsonl"))
+    mp.setenv("WAKE_GATE_KEEP_DIR", str(root / "false-wakes"))
     try:
-        yield _load("zoe_voice_daemon_human_feel_test")
+        mod = _load("zoe_voice_daemon_human_feel_test")
+        mod._TEST_ROOT = root
+        yield mod
     finally:
         mp.undo()
+
+
+def test_every_path_the_daemon_reads_at_import_is_inside_the_temp_dir(daemon):
+    root = str(daemon._TEST_ROOT)
+    for value in (daemon._voice_log, daemon.SPEAKER_ID_SHADOW_LOG, daemon.WAKE_GATE_KEEP_DIR):
+        assert str(value).startswith(root), value
+    import logging
+
+    mine = [h for h in logging.getLogger().handlers if getattr(h, "baseFilename", "") == str(daemon._TEST_ROOT / "voice.log")]
+    assert mine, "the daemon's persistent log handler writes inside the temp dir"
+
+
+def test_control_an_unset_environment_would_have_pointed_outside_the_temp_dir(daemon, tmp_path, monkeypatch):
+    """Control: the daemon really does follow these env vars at import, so the assertion above is able to fail."""
+    outside = tmp_path / "elsewhere.log"
+    monkeypatch.setenv("ZOE_VOICE_LOG", str(outside))
+    other = _load("zoe_voice_daemon_human_feel_control")
+    try:
+        assert other._voice_log == str(outside) and not str(other._voice_log).startswith(str(daemon._TEST_ROOT))
+    finally:
+        import logging
+
+        for h in list(logging.getLogger().handlers):
+            if getattr(h, "baseFilename", "") == str(outside):
+                logging.getLogger().removeHandler(h)
+                h.close()
 
 
 def test_every_new_flag_defaults_off(daemon):
