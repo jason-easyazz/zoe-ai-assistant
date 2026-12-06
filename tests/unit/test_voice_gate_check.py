@@ -846,7 +846,7 @@ def test_w11_delivery_modules_are_voice_path():
 
 
 def test_panel_programs_are_voice_path():
-    """Owner, 2026-11-15: "panel programs should be tested". Every file deploy-pi-voice.sh ships
+    """Owner, 2026-11-15: "panel programs should be tested". Every file panel_care.py ships
     to the panel, the reflex module and the panel unit and installers are voice scope, so a
     panel-only PR lands through the voice lander, not the docs chain on CI alone. Other
     scripts/setup files (a mac helper, an env example) stay out."""
@@ -855,15 +855,16 @@ def test_panel_programs_are_voice_path():
     panel = ["scripts/setup/zoe_voice_daemon.py", "scripts/setup/zoe_voice_announce.py",
              "scripts/setup/zoe_voice_enroll_mode.py", "scripts/setup/zoe_voice_reflex.py",
              "scripts/setup/zoe_enroll_flow.py", "scripts/setup/zoe-voice.service",
-             "scripts/setup/deploy-pi-voice.sh", "scripts/setup/pi_voice_daemon_install.sh",
+             "scripts/setup/panel_care.py", "scripts/setup/pi_voice_daemon_install.sh",
              "scripts/setup/pi-requirements.txt"]
     assert touched_voice_files(panel + ["scripts/setup/mac_virtual_panel.sh",
                                         "scripts/setup/zoe-voice.env.example"], pats) == panel
     needs, hits, _ = scope_verdict(["scripts/setup/zoe_voice_daemon.py"], pats)
     assert needs is True and hits == ["scripts/setup/zoe_voice_daemon.py"]
     # every file the panel deploy ships is covered (the deploy script is the authority)
-    shipped = re.search(r"^SHIPPED_FILES=\(([^)]*)\)", (REPO / "scripts/setup/deploy-pi-voice.sh").read_text(),
-                        re.M).group(1).split()
+    shipped = re.findall(r'"([^"]+)"', re.search(r"^SHIPPED_FILES = \(([^)]*)\)",
+                         (REPO / "scripts/setup/panel_care.py").read_text(), re.M).group(1))
+    assert "zoe_voice_daemon.py" in shipped
     shipped_paths = [f"scripts/setup/{f}" for f in shipped]
     assert touched_voice_files(shipped_paths, pats) == shipped_paths
 

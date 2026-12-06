@@ -73,7 +73,7 @@ Generated from `household_text.py`; do not edit by hand.
 
 <!-- BEGIN GENERATED: household_text.py -->
 
-104 stores: a per-subject forget reaches 48, delete-my-data reaches 51, both 42, neither 47.
+104 stores: a per-subject forget reaches 49, delete-my-data reaches 51, both 42, neither 46.
 
 | store | class | location (pattern) | text | forget reaches | delete-my-data reaches | status | retention | owner | evidence |
 |---|---|---|---|---|---|---|---|---|---|
@@ -115,7 +115,7 @@ Generated from `household_text.py`; do not edit by hand.
 | `chat_feedback` | primary | `pg:chat_feedback` | a corrected response | - | - | gap | no age limit: kept until deleted | conversation_feedback.py | - |
 | `background_tasks` | primary | `pg:background_tasks` | a background task's text and result | - | - | gap | no age limit: kept until deleted | background_runner.py (read side; no live writer in zoe-data) | - |
 | `pending_suggestions` | primary | `pg:pending_suggestions` | offer text (may name people) | `memory_forget_cascade._run` | `member_derived_forget.forget_user` | reached | no age limit: kept until deleted | pending_suggestions.py, anticipation.py | - |
-| `notes` | primary | `pg:notes` | the member's notes | - | - | gap | no age limit: kept until deleted | note_service.py | - |
+| `notes` | primary | `pg:notes` | the member's notes | `forget_topic.execute` | - | gap | no age limit: kept until deleted | note_service.py | - |
 | `journal_entries` | primary | `pg:journal_entries` | the member's journal | - | - | gap | no age limit: kept until deleted | journal_service.py | - |
 | `lists` | primary | `pg:lists` | list names | - | - | gap | no age limit: kept until deleted | list_service.py | - |
 | `list_items` | primary | `pg:list_items` | list items (shopping and other lists) | - | - | gap | no age limit: kept until deleted | list_service.py | - |

@@ -29,7 +29,7 @@ python3 scripts/perf/barge_policy_sim.py --lab --controls --fuzz 3000
 
 ## Setup (owner, panel on)
 
-1. Deploy the daemon from a worktree: `scripts/setup/deploy-pi-voice.sh` (see voice-pipeline.md, "Pi lab").
+1. Deploy the daemon from a worktree: `python3 scripts/setup/panel_care.py deploy` (see voice-pipeline.md, "Pi lab").
 2. On `zoe-pi`, add `BARGE_DUCK_ENABLED=1` to `/home/pi/.zoe-voice/.env.voice` (nothing else; the grace, the 900 ms
    commit and the 400 ms resume stay at their defaults), then `systemctl --user restart zoe-voice`.
 3. Open a second terminal on `zoe-pi` and keep it running: `journalctl --user -u zoe-voice -f | grep -E "BARGE_DECIDE|Barge-in"`.
