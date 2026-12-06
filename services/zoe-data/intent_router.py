@@ -7006,6 +7006,26 @@ _CLIMATE_MODE_SLOT = {"cool": "cool", "heat": "heat", "dry": "dry", "fan": "fan_
                       "heat_cool": "heat_cool", "off": "off"}
 
 
+CLIMATE_NOT_ASKED = "I haven't switched anything on or off. Tell me the temperature or the mode you'd like."
+
+
+def _climate_turns(user_id: str) -> tuple:
+    """``(turns, how)``: what the member's own recent turns asked of a climate unit (``climate_ask`` tokens,
+    ``write_intent_gate.climate_asks``) and how to use it, from ``ZOE_WRITE_INTENT_GATE``:
+    ``"on"`` - a slot no turn backs is dropped (``[]`` when no turn is noted in the window, the set is incomplete, or it cannot
+    be read: then nothing is backed);  ``"shadow"`` - the same is worked out and LOGGED, and the slots are sent as on main;
+    ``"off"`` - turns are not noted at all, so there is nothing to check against and the slots run exactly as on main."""
+    try:
+        import write_intent_gate
+
+        how = write_intent_gate.mode()
+        if how == "off":
+            return [], "off"
+        return (write_intent_gate.climate_asks(user_id) or []), ("shadow" if how == "shadow" else "on")
+    except Exception:  # noqa: BLE001 - no evidence = nothing backed
+        return [], "on"
+
+
 async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
     """``smart_home`` with climate slots, through ``smart_home_service.resolve_smart_home`` (the one resolver, the one sender,
     the kernel's door): a mode, then a fan speed, then a temperature or a change, each its own command, said in order. The
@@ -7034,9 +7054,27 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
 
     steps: list = []
     mode = str(slots.get("mode") or "").strip().lower().replace(" ", "_")
+    fan = str(slots.get("fan") or "").strip().lower()
+    wants_degrees = slots.get("temperature") not in (None, "") or slots.get("delta") not in (None, "")
+    if mode or fan:
+        # A mode sent to a unit that is off turns it on, and "off" turns it off. The model adds these slots to plain set-point
+        # requests (live 2026-12-06), so each is sent only when every one of the person's own recent turns asked for it.
+        import climate_ask
+
+        turns, how = _climate_turns(user_id)
+        if how != "off":                        # off = turns are not noted: main's behaviour, nothing checked
+            verdict = "CLIMATE_SLOT_DROPPED" if how == "on" else "CLIMATE_SLOT_WOULD_DROP"    # shadow observes, never drops
+            why = "not_asked" if turns else "no_turn"
+            if mode and not climate_ask.backs_mode(mode, turns):
+                logger.info("%s slot=mode reason=%s", verdict, why)                             # codes only
+                mode = mode if how == "shadow" else ""
+            if fan and not climate_ask.backs_fan(fan, turns):
+                logger.info("%s slot=fan reason=%s", verdict, why)
+                fan = fan if how == "shadow" else ""
+            if not (mode or fan or wants_degrees):
+                return CLIMATE_NOT_ASKED        # only a slot the person never asked for: nothing is sent, said plainly
     if mode:
         steps.append(("set_hvac_mode", {"setting": _CLIMATE_MODE_SLOT.get(mode, mode)}))
-    fan = str(slots.get("fan") or "").strip().lower()
     if fan:
         steps.append(("set_fan_mode", {"setting": fan}))
     if slots.get("temperature") not in (None, ""):
