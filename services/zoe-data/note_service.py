@@ -6,8 +6,8 @@ WHERE NOTES LIVE. One Postgres table, ``notes``: ``user_id`` is the note's AUTHO
 
 Each entry point had its own statement (different columns, placeholders and WHERE); unifying them is a separate, later decision,
 so each is kept statement for statement under the name of the entry point it serves. Callers keep their own lookups, refusals,
-notices, memory mirror and commits. Nothing else writes ``notes``: there is no automatic maker and no per-note eraser (a note
-goes when its author deletes it, or with the member's account).
+notices, memory mirror and commits. Nothing else writes ``notes``: there is no automatic maker, and a note goes only when its
+author deletes it (or asks Zoe to forget it: ``tool_delete_note_record(erase=True)`` also blanks its words), or with the member's account.
 """
 from __future__ import annotations
 
@@ -103,9 +103,38 @@ async def tool_update_note_record(db, *, note_id: str, user_id: str, updates: li
     return await kernel_door.write(asked, db.execute(f"UPDATE notes SET {','.join(updates)} WHERE id=? AND user_id=?", params))
 
 
-async def tool_delete_note_record(db, *, note_id: str, user_id: str, stamps_at: Optional[dict] = None):
-    """The brain's ``note_delete`` tool: the member's OWN note only (told as ``private``, as the update is)."""
+#: the columns a member types words into: the forget's erase compares and blanks exactly these (``tool_delete_note_record``)
+ERASE_COLUMNS = ("title", "content", "category", "tags")
+
+
+async def tool_delete_note_record(db, *, note_id: str, user_id: str, stamps_at: Optional[dict] = None, erase: bool = False,
+                                  expect: Optional[dict] = None):
+    """The brain's ``note_delete`` tool: the member's OWN note only (told as ``private``, as the update is). Default: today's soft
+    delete, statement for statement.
+
+    ``erase`` (only a forget, ``forget_topic._forget_notes``; ``expect`` is then REQUIRED): COMPARE-AND-ERASE. The same
+    ``note.delete`` ask, then ONE statement that blanks title, body and tags, resets ``category`` to its column default
+    ``general`` and marks the row deleted, but ONLY while the row is still the revision the forget matched (``expect``: those four
+    columns and ``deleted`` as read; NULL and '' compare equal, both are "no words"). Returns the rows changed (0 or 1). Zero = the
+    note changed or went since the match: nothing is erased or marked deleted, and the kernel hears ``failed`` (the delete did not
+    happen), never ``done``."""
     asked = await _gate("note.delete", actor=user_id, note_id=note_id, owner=user_id, visibility="personal", stamps_at=stamps_at)
+    if erase:
+        if not isinstance(expect, dict):
+            kernel_door.wrote(asked, "failed")
+            raise ValueError("an erase needs the revision it matched")
+        same = " AND ".join(f"COALESCE({c}, '') = ?" for c in ERASE_COLUMNS)
+        try:
+            cur = await db.execute(
+                "UPDATE notes SET title='', content='', tags=NULL, category='general', deleted=1, updated_at=NOW() "
+                f"WHERE id=? AND user_id=? AND {same} AND COALESCE(deleted, 0) = ?",
+                (note_id, user_id, *[str(expect.get(c) or "") for c in ERASE_COLUMNS], int(expect.get("deleted") or 0)))
+        except BaseException:
+            kernel_door.wrote(asked, "failed")
+            raise
+        changed = int(getattr(cur, "rowcount", 0) or 0)
+        kernel_door.wrote(asked, "done" if changed else "failed")
+        return changed
     return await kernel_door.write(asked, db.execute("UPDATE notes SET deleted=1, updated_at=NOW() WHERE id=? AND user_id=?",
                                                      (note_id, user_id)))
 

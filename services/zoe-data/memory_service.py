@@ -3268,14 +3268,27 @@ class MemoryService:
             return []
         return rows[offset: offset + limit]
 
-    async def list_all_by_status_strict(self, *, user_id: str, status: str) -> list[MemoryRef]:
+    async def list_all_by_status_strict(self, *, user_id: str, status: str,
+                                        include_expired: bool = False) -> list[MemoryRef]:
         """Every row of ``user_id`` in ``status`` (no page limit); a storage failure RAISES ``MemoryServiceError`` instead of
-        reading as an empty list (``list_by_status`` swallows it). For callers that must not act on a partial or empty answer."""
+        reading as an empty list (``list_by_status`` swallows it). For callers that must not act on a partial or empty answer.
+        ``include_expired``: also the rows whose ``expires_at`` has passed (hidden from every read, but still the member's words:
+        a forget must reach them). Default False, unchanged for every other caller."""
         self._require(user_id, "user_id is required")
         try:
-            return list(await self._run_sync(self._list_by_status_sync, user_id, status))
+            return list(await self._run_sync(self._list_by_status_sync, user_id, status, include_expired))
         except Exception as exc:
             raise MemoryServiceError(f"list_all_by_status_strict failed: {exc}") from exc
+
+    async def list_all_rows_strict(self, *, user_id: str, include_expired: bool = False) -> list[MemoryRef]:
+        """Every row of ``user_id`` WHATEVER its status - a missing or unexpected status included (no page limit); a storage
+        failure RAISES ``MemoryServiceError``. For a forget's history walk: a row of the member's with no status, or one no list
+        names, is still the member's words and must be reachable. ``include_expired`` as ``list_all_by_status_strict``."""
+        self._require(user_id, "user_id is required")
+        try:
+            return list(await self._run_sync(self._list_all_rows_sync, user_id, include_expired))
+        except Exception as exc:
+            raise MemoryServiceError(f"list_all_rows_strict failed: {exc}") from exc
 
     async def sweep_soft_archive(
         self,
@@ -4668,6 +4681,70 @@ class MemoryService:
                     texts.append(str(doc or ""))
         return owned, texts
 
+    # ---- erase-pending leads (the Memories-page / guardian forget with NO shadow plan) ------------------------------------------
+    # A forget deletes rows, their audit trail and then scrubs the store file. With no durable plan, an exception or crash part way
+    # (a row deleted before its audit trail, or every row deleted before the scrub) would leave the person's repeat with no row to
+    # find. So the ids it is about to erase (ids only, never text) are noted in a small file beside the store BEFORE the first
+    # delete, keyed by the row the person asked about, and removed once everything confirmed. No row or audit write: a forget that
+    # confirms leaves the store exactly as before.
+    _scrub_pending_lock = threading.Lock()
+
+    def _scrub_pending_file(self) -> Path:
+        return Path(getattr(self, "_data_dir", _MEMPALACE_DATA)) / "scrub-pending.json"
+
+    def _scrub_pending_edit_sync(self, user_id: str, target: str, ids: Optional[list]) -> bool:
+        path = self._scrub_pending_file()
+        if not path.parent.is_dir():
+            return False        # no store directory (a stand-in store): there is nowhere to note it, as with no note API at all
+        assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "erase pending note")
+        with self._scrub_pending_lock:
+            try:
+                data = json.loads(path.read_text("utf-8"))
+            except FileNotFoundError:
+                data = {}       # an unreadable note is never overwritten: the leads in it may be the only ones left
+            mine = dict(data.get(user_id) or {})
+            if ids:
+                mine[target] = [str(i) for i in ids]
+            else:
+                mine.pop(target, None)
+            if mine:
+                data[user_id] = mine
+            else:
+                data.pop(user_id, None)
+            if data:
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data), "utf-8")
+                os.replace(tmp, path)
+            elif path.exists():
+                path.unlink()
+        return True
+
+    async def mark_scrub_pending(self, user_id: str, target: str, ids: Iterable[str]) -> Optional[bool]:
+        """Note the ``ids`` a forget of ``target`` is about to erase (ids only). True = noted; False = it could not be written;
+        None = there is no store directory to note it in (a stand-in store: treated as having no note API)."""
+        try:
+            return True if await self._run_sync(self._scrub_pending_edit_sync, user_id, target, list(ids)) else None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("MEMORY_ERASE_PENDING not noted (%s)", type(exc).__name__)
+            return False
+
+    async def clear_scrub_pending(self, user_id: str, target: str) -> None:
+        try:
+            await self._run_sync(self._scrub_pending_edit_sync, user_id, target, None)
+        except Exception as exc:  # noqa: BLE001 - a leftover note only costs one more (idempotent) erase on the next repeat
+            logger.warning("MEMORY_ERASE_PENDING not cleared (%s)", type(exc).__name__)
+
+    async def scrub_pending_ids(self, user_id: str, target: str) -> list:
+        """The ids noted for ``target`` by an earlier forget that did not finish; [] when none (no note file). RAISES when the note cannot be
+        read: the forget then answers "try again", never "gone" over residue that is still there."""
+        def read() -> list:
+            try:
+                data = json.loads(self._scrub_pending_file().read_text("utf-8"))
+            except FileNotFoundError:
+                return []       # no note file = nothing pending; ANY other failure raises (never "nothing pending")
+            return list((data.get(user_id) or {}).get(target) or [])
+        return await self._run_sync(read)
+
     def _delete_audit_for_rows_sync(self, row_ids: list[str], *, user_id: Optional[str] = None) -> int:
         """Delete the per-row audit trail (it carries the row's text in ``before`` / ``after`` and the
         forget note in ``reason``) of rows being erased. Tombstones are never matched: they name no row."""
@@ -5489,6 +5566,26 @@ class MemoryService:
             MemoryRef(id=rid, text=doc or "", metadata=dict(meta) if isinstance(meta, dict) else {})
             for rid, doc, meta in zip(ids, docs, metas)
         ]
+        rows.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
+        return rows
+
+    def _list_all_rows_sync(self, user_id: str, include_expired: bool = False) -> list[MemoryRef]:
+        col = self._collection()
+        # Metadata FIRST, no documents: a row whose ``wing`` matches while its ``user_id`` names another member is dropped here, so
+        # no other member's words are ever fetched into this request. Only the owner's own ids then have their documents read.
+        head = col.get(where={"$or": [{"user_id": user_id}, {"wing": user_id}]}, include=["metadatas"])
+        own = [rid for rid, meta in zip(head.get("ids") or [], head.get("metadatas") or [])
+               if str(((meta or {}).get("user_id") or (meta or {}).get("wing") or "")).strip().lower() == user_id.strip().lower()]
+        now = datetime.datetime.now(datetime.timezone.utc)
+        rows = []
+        for i in range(0, len(own), 200):
+            got = col.get(ids=own[i:i + 200], include=["documents", "metadatas"])
+            for rid, doc, meta in zip(got.get("ids") or [], got.get("documents") or [], got.get("metadatas") or []):
+                md = dict(meta) if isinstance(meta, dict) else {}
+                expires = md.get("expires_at")
+                if expires and not include_expired and _memory_expired(expires, now):
+                    continue
+                rows.append(MemoryRef(id=rid, text=doc or "", metadata=md))
         rows.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
         return rows
 
