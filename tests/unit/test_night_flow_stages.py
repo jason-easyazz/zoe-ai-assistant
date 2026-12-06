@@ -85,12 +85,25 @@ def test_the_12b_keeps_priority_inside_the_sleep():
     assert next(s for s in nw.FLOW_STAGES if s.name == "router_train").skippable
 
 
-def test_the_off_box_copy_of_the_store_happens_before_the_digest_mutates_it():
+def test_the_off_box_copy_of_the_store_happens_before_the_digest_mutates_it(tmp_path):
+    """The REAL order, run: the unit's pre-sleep phase, then the whole night, on one fake host. Backup, then the memory export, both before anything is stopped and before the
+    first 12B job (the digest, which mutates the store); the off-box upload only after the restore."""
+    w, host, cfg = run_flow(tmp_path)
+    nw.run_presleep(cfg, host, host.log)                               # ExecStartPre
+    assert w.run() in (nw.EXIT_OK, nw.EXIT_JOBS_FAILED), w.outcome     # ExecStart
+    cmds = host.joined()
+    backup, export = (next(i for i, c in enumerate(cmds) if c.endswith(f"start --wait {u}")) for u in cfg.presleep_units)
+    first_stop = next(i for i, c in enumerate(cmds) if "--user stop " in c)
+    jobs = [j["name"] for j in host.jobs_run]
+    assert jobs and "digest" in jobs[0], jobs                          # the digest is the first job of the night
+    digest = next(i for i, c in enumerate(cmds) if jobs[0] in c)
+    restore = host.idx(f"--user start {nw.ZOE_DATA}")
+    offbox = next(i for i, c in enumerate(cmds) if "night-flow-stage" in c and c.endswith(nw.POST_STAGE_UNITS["offbox_backup"]))
+    assert backup < export < first_stop < digest < restore < offbox, (backup, export, first_stop, digest, restore, offbox)
+    assert cfg.presleep_units == ("zoe-backup.service", "zoe-memory-export.service")
+    # the table says the same thing the run did
     order = {s.name: s.order for s in nw.FLOW_STAGES}
-    assert order["backup"] < order["memory_export"] < order["twelve_b_jobs"] < order["restore"]
-    assert next(s for s in nw.FLOW_STAGES if s.name == "memory_export").phase == "pre"
-    assert order["backup"] < order["offbox_backup"], "the post-restore off-box upload ships tonight's backup"
-    assert "digest" in nw.NightCfg().jobs and nw.NightCfg().presleep_units == ("zoe-backup.service", "zoe-memory-export.service")
+    assert order["backup"] < order["memory_export"] < order["twelve_b_jobs"] < order["restore"] < order["offbox_backup"]
 
 
 def test_the_presleep_runs_backup_then_export_before_any_stop(tmp_path):
@@ -389,9 +402,34 @@ def test_the_telegram_watchdog_stands_down_while_the_window_marker_exists(tmp_pa
     assert r.returncode == 0 and calls == ["curl"]
 
 
-def test_the_health_check_already_skips_the_spine_while_the_marker_exists():
-    src = (REPO / "scripts/maintenance/zoe_health.py").read_text()
-    assert "NIGHT_MARKER" in src and "night_open" in src and "night window open: spine probes skipped" in src
+def test_the_health_check_already_skips_the_spine_while_the_marker_exists(tmp_path, monkeypatch):
+    """The real ``zoe_health.probe``, run: with the marker present no spine port is asked and no spine check is reported (the services are stopped on purpose);
+    without it every spine port is asked and a dead one is reported (the control)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("zoe_health_for_night_test", REPO / "scripts/maintenance/zoe_health.py")
+    zh = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = zh
+    spec.loader.exec_module(zh)
+    marker = tmp_path / "WINDOW_OPEN"
+    monkeypatch.setattr(zh, "NIGHT_MARKER", marker)
+    asked: list = []
+
+    def http(port):
+        asked.append(port)
+        return False, "connection refused"                              # the spine is down, as it is during the sleep
+
+    def run(argv, timeout=5.0):
+        return 0, ""
+    spine_names = {f"{name} :{port}" for name, port in zh.SPINE.items()}
+    assert spine_names, "precondition: the health check has a spine"
+    marker.touch()
+    checks = zh.probe(http=http, run=run)                               # night_open not passed: the marker file decides
+    assert asked == [] and not spine_names & {c.name for c in checks}
+    assert {"postgres", "containers", "failed units"} <= {c.name for c in checks}, "everything that is not the spine is still checked"
+    marker.unlink()
+    checks = zh.probe(http=http, run=run)
+    assert sorted(asked) == sorted(zh.SPINE.values())
+    assert {c.name for c in checks if not c.ok} >= spine_names
 
 
 # ── a failing AWAKE stage degrades the night, never reddens it ──────────────────────────────────────────────────────

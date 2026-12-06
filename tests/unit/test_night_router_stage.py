@@ -69,7 +69,7 @@ def test_the_stage_runs_after_the_last_12b_job_inside_the_sleep_and_before_the_r
     assert w.run() == nw.EXIT_OK, w.outcome
     names = [j["name"] for j in host.jobs_run]
     assert names.index(STAGE) > names.index("zoe-nightly-dreaming.py")                       # AFTER the last 12B job
-    job_at = host.idx("--night-train")                                                       # the stage itself (the --armed read comes first)
+    job_at = host.idx("--night-train")                                                       # the stage itself
     assert host.idx("--user stop", 0) < job_at < host.idx(f"--user start {nw.BRAIN}")        # asleep first, the restore only after
     assert seen["--night-train"]["llm_up"] is False                                          # the 12B was unloaded BEFORE the trainer started
     assert host.idx("compact_memory", host.idx("zoe-nightly-dreaming.py")) < job_at          # ... and memory compacted

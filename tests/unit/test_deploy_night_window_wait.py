@@ -280,7 +280,7 @@ def test_the_household_wait_step_passes_the_whole_flow_as_its_night_bound_and_le
 # --- ONE lock across "is the night idle?" and the restart (review on #2778) -------------------------------------------
 # Without it the night timer could fire in the instant between the deploy's check and its restart. The deploy holds the lock for
 # the check + the restart; the night launcher takes it for an instant before it does anything. Negative controls run 2026-12-07,
-# each red here and then restored: the launcher's flock line removed (the launcher test: the driver started while the lock was
+# each red here and then restored: the launcher's flock replaced by `true` (the launcher test: the driver started while the lock was
 # held); the deploy's `flock -w 60 8` replaced by `true` (the deploy test: the restart happened while the lock was held).
 import sys  # noqa: E402
 import time  # noqa: E402
@@ -356,11 +356,21 @@ def test_the_restore_the_summary_and_the_stop_net_never_wait_on_the_start_lock(t
     holder.wait(timeout=10)
 
 
-def test_a_start_lock_that_never_frees_is_said_and_the_night_goes_on(tmp_path):
+@pytest.mark.parametrize("args", [("--presleep",), ("--after-stages", "offbox_backup")])
+def test_a_start_lock_that_never_frees_refuses_the_night_and_starts_nothing(tmp_path, args):
+    """Fail closed: night work never starts while a deploy holds the lock. Control: the same call with the lock free starts the driver (the tests above)."""
     (tmp_path / "night").mkdir()
     released = tmp_path / "released"
     holder = _hold(tmp_path / "night" / "start.lock", 6.0, released)
-    r, stamp = _launch(tmp_path, "--presleep", wait_s="1")
-    assert r.returncode == 0 and stamp.exists() and "start lock" in r.stderr and released.read_text() == "held"
+    r, stamp = _launch(tmp_path, *args, wait_s="1")
+    assert released.read_text() == "held"
+    assert r.returncode == 75 and not stamp.exists(), "the driver was started although the start lock was never free"
+    assert "REFUSED" in r.stderr and "nothing was started" in r.stderr
     holder.kill()
     holder.wait(timeout=10)
+
+
+def test_the_start_lock_wait_is_long_enough_for_a_restart_and_shorter_than_the_first_retry_slot():
+    sh = NIGHT_SH.read_text()
+    assert sh.count("${NIGHT_START_LOCK_WAIT_S:-900}") == 2          # the wait and the line that reports it
+    assert 180 < 900 < 65 * 60                                       # longer than a zoe-data restart, well inside the hour before the 03:05 retry slot

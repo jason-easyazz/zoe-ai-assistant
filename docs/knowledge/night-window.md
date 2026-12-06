@@ -130,7 +130,7 @@ During: the MemAvailable floor (1,200 MiB) is checked every 5 s once the 12B is 
 
 ### A deploy never restarts zoe-data inside a night that has just started (2026-12-07)
 
-`deploy.yml`'s "Restart zoe-data" step holds `~/.zoe/night-window/start.lock` across its last look at the night (the marker, the unit) and the restart itself. `night_window.sh` takes the same lock for an instant before it starts any night work, so a night whose timer fires in that gap waits for the restart to finish (seconds), and a night that started first is seen by the deploy's look. The restore, the summary, a dry run and the stage stop net never wait on it; a lock that is not free after 3 minutes is said on stderr and the night goes on. Tests: `tests/unit/test_deploy_night_window_wait.py`.
+`deploy.yml`'s "Restart zoe-data" step holds `~/.zoe/night-window/start.lock` across its last look at the night (the marker, the unit) and the restart itself. `night_window.sh` takes the same lock for an instant before it starts any night work, so a night whose timer fires in that gap waits for the restart to finish (seconds), and a night that started first is seen by the deploy's look. The restore, the summary, a dry run and the stage stop net never wait on it; It fails closed: night work never starts while the lock is held. The launcher waits up to 15 minutes (the deploy holds it for one check and one restart, and a dead holder frees it), then refuses with exit 75 and starts nothing; for the pre-sleep phase that is a skipped backup slot, for the night itself the 03:05 / 03:15 retry slots try again. Tests: `tests/unit/test_deploy_night_window_wait.py`.
 
 ### A post stage never claims a unit someone else started (2026-12-07)
 
