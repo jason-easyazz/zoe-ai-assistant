@@ -650,3 +650,36 @@ def test_a_coordinated_device_or_message_action_keeps_its_own_kind():
     assert g.find_claim("I've set a reminder to check the heater.").kinds == ("reminder",)
     assert g.find_claim("I've set a reminder for the fan and the oven.").kinds == ("reminder",)
     assert g.find_claim("I've set a reminder about the heater and the gate.").kinds == ("reminder",)
+
+
+@pytest.mark.asyncio
+async def test_the_real_streamed_path_loads_nothing_on_the_loop_before_the_warm_up(monkeypatch):
+    """Review: ``brain_dispatch._claim_guarded`` noted the pending capture BEFORE the stream started, and for a message of four
+    words or more that read the lexicon on the event loop when the turn beat the start-up warm-up. Through the real wrapper,
+    with a cold guard: every file read happens off the loop's thread, and the reply is still judged.
+    Control: ``note_pending_capture`` called in ``_claim_guarded`` again -> the lexicon is read on the loop's thread."""
+    import pathlib
+    import threading
+
+    import brain_dispatch
+
+    loop_thread, where = threading.get_ident(), []
+    real = pathlib.Path.read_text
+
+    def spy(self, *a, **k):
+        where.append((self.name, threading.get_ident()))
+        return real(self, *a, **k)
+    monkeypatch.setattr(pathlib.Path, "read_text", spy)
+    monkeypatch.setattr(g, "_WARMED", False)
+    g._langs.cache_clear()
+    g._kind_tools.cache_clear()
+    reply = "I've added oat milk to your shopping list."
+
+    async def deltas():
+        for i in range(0, len(reply), 3):
+            yield reply[i:i + 3]
+    stream = brain_dispatch._claim_guarded(deltas(), "please add oat milk to my shopping list", UID, {})
+    assert [n for n, t in where if t == loop_thread] == [], "wrapping the stream read a file on the loop"
+    out = "".join([d async for d in stream if not str(d).startswith("__")])
+    assert out != reply and g.warmed() is True
+    assert where and all(t != loop_thread for _n, t in where), [n for n, t in where if t == loop_thread]

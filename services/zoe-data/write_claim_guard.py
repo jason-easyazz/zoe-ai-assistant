@@ -163,6 +163,9 @@ class _Lang:
     # Kinds whose nouns name a kind only when no OTHER kind is named in the clause ("the aircon", "a text"): "I've set a reminder
     # to check the heater" is a reminder claim, never a reminder AND a device switch.
     fallback_kinds: frozenset = frozenset()
+    # "updated" claims a CHANGE of a thing that has a date or time ("updated the dentist appointment"); "I've updated my notes" /
+    # "updated your list" is Zoe saving to it, the plain kind
+    update_change_kinds: frozenset = frozenset()
     cant_by_kind: dict = None                 # receipt kind -> the honest line when NO tool can do that act at all (``_kind_tools``)
     log_only_kinds: frozenset = frozenset()   # kinds judged and logged, never replaced (their recognition is not proven yet)
     affirmatives: frozenset = frozenset()     # a short "yes" / "try again": the answer to a retry offer, never an unrelated turn
@@ -270,6 +273,7 @@ def _langs() -> tuple:
                                   for k, v in (lex.get("removal_only_targets") or {}).items() if not str(k).startswith("_")},
             change_kinds={str(k): str(v) for k, v in (lex.get("change_kinds") or {}).items()},
             fallback_kinds=frozenset(str(k) for k in (lex.get("fallback_kinds") or [])),
+            update_change_kinds=frozenset(str(k) for k in (lex.get("update_change_kinds") or [])),
             cant_by_kind={str(k): str(v).strip() for k, v in (lex.get("cant_by_kind") or {}).items() if str(v).strip()},
             log_only_kinds=frozenset(str(k) for k in (lex.get("log_only_kinds") or [])),
             affirmatives=words("affirmatives"),
@@ -544,6 +548,8 @@ def _action_kinds(kinds: tuple, action: str, lang: "_Lang") -> tuple:
     ``change_kinds``)."""
     if not action:
         return kinds
+    if action == "update":
+        return tuple((lang.change_kinds or {}).get(k, k) if k in lang.update_change_kinds else k for k in kinds)
     table, suffix = ((lang.removal_kinds, "_removed") if action == "remove" else (lang.change_kinds, "_changed"))
     out: list = []
     for k in kinds:
@@ -1252,7 +1258,8 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
 
 
 async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], started: float, *, user_text: str = "",
-                       lane: str = "brain", implied_kind: Optional[str] = None, session_id: str = "") -> AsyncIterator[str]:
+                       lane: str = "brain", implied_kind: Optional[str] = None, session_id: str = "",
+                       note_capture: bool = False) -> AsyncIterator[str]:
     """Pass ``inner`` through, replacing an unsupported write-claim sentence. Sentinels pass untouched; text is held back only
     while a unit could still become a claim (``_could_become_claim``). The output equals ``guard_text`` of the whole reply however
     the deltas are cut.
@@ -1266,6 +1273,8 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
             yield delta
         return
     await ensure_warm()     # a turn ahead of the start-up warm-up waits for it in a thread: no read or import on the loop
+    if note_capture:
+        note_pending_capture(user_id, user_text)    # (``brain_dispatch._claim_guarded``: after the warm-up, before any delta)
     held: list = []     # the deltas not yet released, as they arrived (an unchanged sentence goes out in the SAME pieces)
     head = ""           # the part of the CURRENT unit already released (it holds >= LEAD_TOKENS claim-free words)
     replaced = False
