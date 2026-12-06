@@ -31,6 +31,8 @@ elif a[:2] == ["pr", "list"]:
     if s in st.get("fail_lists", []):
         sys.exit(1)
     if "--draft" in a:
+        if "draft" in st.get("fail_lists", []):
+            sys.exit(1)
         emit([])
     elif s == "closed":
         emit([{"headRefName": b} for b in st.get("closed_heads", [])])
@@ -165,3 +167,15 @@ def test_a_dry_run_preview_never_suppresses_the_same_days_apply_run(rig):
     assert "stray" in remote_heads(rig) and not list(rig["home"].glob(".tidy-daily-*"))
     run(rig, state)                                     # --apply, same day
     assert "stray" not in remote_heads(rig)
+
+
+def test_a_failed_draft_listing_does_not_stamp_the_day_or_refresh_the_report(rig):
+    """Review on #2801: the stale-draft listing was the last step and its failure still stamped the day complete."""
+    state = {"branches": ["main"], "open_heads": []}
+    (rig["home"] / "tidy-report.txt").write_text("OLD REPORT\n")
+    run(rig, dict(state, fail_lists=["draft"]))
+    assert not list(rig["home"].glob(".tidy-daily-*")), "a failed draft listing must not stamp the day"
+    assert (rig["home"] / "tidy-report.txt").read_text() == "OLD REPORT\n", "and the last good report is kept, not overwritten"
+    run(rig, state)                                     # control: with the listing working the same run stamps and refreshes
+    assert list(rig["home"].glob(".tidy-daily-*"))
+    assert "OLD REPORT" not in (rig["home"] / "tidy-report.txt").read_text()

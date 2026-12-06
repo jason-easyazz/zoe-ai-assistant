@@ -88,10 +88,15 @@ if [ -s "$W/del" ]; then
   fi
 fi
 
+LISTED=1
 gh pr list --state open --draft --limit 400 --json number,title,updatedAt \
-  --jq ".[]|select(.updatedAt < \"${CUT}\")|\"#\(.number) \(.updatedAt[0:10]) \(.title[0:80])\"" > "$W/stale" 2>/dev/null
-{ echo "Drafts untouched since before $CUT ($(wc -l < "$W/stale")), $(date +%F): land, close or keep?"; cat "$W/stale"; } > "$LANDING_HOME/tidy-report.txt"
-log "$(wc -l < "$W/stale") stale draft(s) listed in tidy-report.txt"
-# a dry run never stamps the day, so a preview never suppresses the real (--apply) run (review on #2801)
-[ "$APPLY" -eq 1 ] && { touch "$STAMP"; find "$LANDING_HOME" -maxdepth 1 -name '.tidy-daily-*' ! -name ".tidy-daily-$(date +%F)" -delete 2>/dev/null; }
+  --jq ".[]|select(.updatedAt < \"${CUT}\")|\"#\(.number) \(.updatedAt[0:10]) \(.title[0:80])\"" > "$W/stale" 2>>"$LOG" || LISTED=0
+if [ "$LISTED" -eq 1 ]; then
+  { echo "Drafts untouched since before $CUT ($(wc -l < "$W/stale")), $(date +%F): land, close or keep?"; cat "$W/stale"; } > "$LANDING_HOME/tidy-report.txt"
+  log "$(wc -l < "$W/stale") stale draft(s) listed in tidy-report.txt"
+else
+  log "draft listing failed: the stale-draft report is not refreshed and today is NOT stamped complete (the next run retries)"
+fi
+# a dry run never stamps the day, so a preview never suppresses the real (--apply) run (review on #2801); neither does a failed listing
+[ "$APPLY" -eq 1 ] && [ "$LISTED" -eq 1 ] && { touch "$STAMP"; find "$LANDING_HOME" -maxdepth 1 -name '.tidy-daily-*' ! -name ".tidy-daily-$(date +%F)" -delete 2>/dev/null; }
 exit 0
