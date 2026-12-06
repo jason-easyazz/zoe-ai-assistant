@@ -742,6 +742,83 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower()).strip(" .!?,")
 
 
+# Preference wordings that all assert "the member's one liked <thing>": "favourite tea is X",
+# "likes/loves/prefers/enjoys X tea", "tea of choice is X". English cue words only (a pre-filter: a
+# miss means the old pairwise rules apply, never a wrong merge). The shared key is "favourite <thing>".
+_PREF_VERBS = r"(?:likes?|loves?|prefers?|enjoys?)"
+_PREF_FAV_RE = re.compile(
+    r"\b(?:favou?rite)\s+([a-z]+)\s+(?:is|are|=|:)\s+\S", re.IGNORECASE)
+_PREF_CHOICE_RE = re.compile(
+    r"\b([a-z]+)\s+of\s+choice\s+(?:is|are|=|:)\s+\S", re.IGNORECASE)
+_PREF_LIKES_RE = re.compile(
+    r"^\W*(?:(?:the\s+)?user|i|he|she|they|[a-z]+)\s+" + _PREF_VERBS + r"\s+(.+?)\W*$",
+    re.IGNORECASE)
+_PREF_MULTI_RE = re.compile(r"\b(?:and|or|&|,|but|also|too)\b|,", re.IGNORECASE)
+
+
+_PREF_OWNER_SELF = {"user", "users", "i", "my", "me", "the"}
+_PREF_QUALIFIERS = {"with", "at", "in", "on", "for", "from", "after", "before", "when", "while", "during", "every",
+                    "to", "by", "about", "than", "since", "if", "because", "which", "that", "where"}
+_PREF_CUE_WORDS = {"like", "likes", "love", "loves", "prefer", "prefers", "enjoy", "enjoys", "favourite", "favorite",
+                   "choice", "of"}
+
+
+_PREF_OWNER_SYNONYMS = {
+    "dad": "father", "daddy": "father", "papa": "father",
+    "mum": "mother", "mom": "mother", "mommy": "mother", "mummy": "mother", "mama": "mother",
+}
+
+
+def _pref_owner(raw: str) -> str:
+    """Whose preference: "" for the member ("User's", "my", "I"), else the owner words ("mother", "dana")."""
+    toks = [t for t in re.findall(r"[a-z]+", (raw or "").lower()) if t not in _PREF_OWNER_SELF and t != "s"]
+    toks = [_PREF_OWNER_SYNONYMS.get(t, t) for t in toks]   # own map: son and daughter stay different owners
+    return " ".join(toks)
+
+
+def _preference(text: str) -> Optional[tuple[str, bool, str]]:
+    """(thing, singular, owner) when ``text`` states a preference about ONE kind of thing, else None.
+
+    ``singular`` is True for the "favourite X is Y" / "X of choice is Y" forms (exactly one value) and
+    False for the "likes Y X" form (a person can like many). ``owner`` is who it belongs to ("" = the member),
+    so a relative's preference never matches the member's. "likes tea" (no value before the thing), "likes tea
+    and coffee" (several things) and "likes a flat white with breakfast" (a trailing qualifier: the last word
+    is not the thing) do not parse: they assert no replaceable value."""
+    t = text or ""
+    m = _PREF_FAV_RE.search(t)
+    if m:
+        return m.group(1).lower(), True, _pref_owner(t[:m.start()])
+    m = _PREF_CHOICE_RE.search(t)
+    if m:
+        return m.group(1).lower(), True, _pref_owner(t[:m.start()])
+    m = _PREF_LIKES_RE.match(t)
+    if not m:
+        return None
+    body = m.group(1).strip()
+    if _PREF_MULTI_RE.search(body):
+        return None
+    words = re.findall(r"[a-z']+", body.lower())
+    if len(words) < 2 or _PREF_QUALIFIERS & set(words):
+        return None
+    subj = re.match(r"^\W*((?:the\s+)?user|i|he|she|they|[a-z]+)\s+", t, re.IGNORECASE)
+    return words[-1], False, _pref_owner(subj.group(1) if subj else "")
+
+
+def _preference_key(text: str) -> Optional[str]:
+    """The key of the favourite/of-choice/likes supersede path ("favourite tea"). Separate from ``_attribute_key``, which
+    ``memory_authority`` also uses and which stays exactly as it was."""
+    pref = _preference(text)
+    return f"favourite {pref[0]}" if pref else None
+
+
+def _pref_same_value(a: str, b: str, thing: str) -> bool:
+    """Same liked value once the cue words ("likes", "favourite", "of choice") and the thing are set aside."""
+    def vals(x: str) -> set[str]:
+        return {t for t in _value_tokens(x) if t not in _PREF_CUE_WORDS and t != thing}
+    va, vb = vals(a), vals(b)
+    return bool(va and vb) and (va <= vb or vb <= va)
+
+
 def _attribute_key(text: str) -> Optional[str]:
     """Best-effort: the attribute a 'X is Y' statement is about ('father name').
 
@@ -868,6 +945,7 @@ def classify_against_existing(
     cand_attr = _attribute_key(text)
     best_dup: tuple[float, Optional[str], str] = (0.0, None, "")
     best_attr: tuple[float, Optional[str], str] = (0.0, None, "")
+    best_pref: tuple[float, Optional[str], str] = (0.0, None, "")
 
     for mem_id, mem_text in existing:
         if not mem_text:
@@ -880,6 +958,13 @@ def classify_against_existing(
         sim = _similarity(text, mem_text)
         if sim > best_dup[0]:
             best_dup = (sim, mem_id, mem_text)
+        # Same liked thing, one side a singular "favourite X is Y": the newer wording replaces the
+        # older whatever the phrasing (the words barely overlap, so the similarity gate is skipped).
+        cp, mp = _preference(text), _preference(mem_text)
+        if cp and mp:
+            if cp[0] == mp[0] and cp[2] == mp[2] and (cp[1] or mp[1]) and best_pref[1] is None:
+                best_pref = (sim, mem_id, mem_text)
+            continue  # two "likes" rows are not one attribute: leave them to the near-dup rule
         mem_attr = _attribute_key(mem_text)
         if cand_attr and mem_attr and sim > best_attr[0] and _attrs_match(cand_attr, mem_attr):
             best_attr = (sim, mem_id, mem_text)
@@ -892,6 +977,12 @@ def classify_against_existing(
         if cand_attr and not _same_value(text, best_dup[2], cand_attr):
             return "update", best_dup[1]
         return _merge_decision(text, best_dup[2], best_dup[1])
+
+    if best_pref[1]:
+        if _pref_same_value(text, best_pref[2], _preference(text)[0]):
+            # a restatement in other words: keep the richer row, never retire it
+            return ("skip", best_pref[1]) if _information(best_pref[2]) >= _information(text) else ("update", best_pref[1])
+        return "update", best_pref[1]
 
     # 2) Same attribute → it's the same fact. If they assert the same core value
     #    ("name is Neil" both ways) keep the richer one; if the value genuinely

@@ -1,0 +1,93 @@
+"""QA round 3: "my favourite tea is Earl Grey" retires the older "likes smoked lapsang souchong tea" however the old fact was worded
+(a preference of one kind of thing shares ONE attribute key). Narrow: "likes tea", several things, other people and two "likes"
+rows never supersede. Invented demo data, in-memory doubles, no database or model. ``ci_safe``."""
+from __future__ import annotations
+
+import pytest
+
+import memory_quality as mq  # noqa: E402
+from test_qa10_memory_corrections import UID, _Store, _idle, _texts, quiet  # noqa: F401  (fixture re-used)
+
+pytestmark = pytest.mark.ci_safe
+
+OLD = "User likes smoked lapsang souchong tea"
+NEW = "User's favourite tea is Earl Grey"
+
+
+def test_favourite_replaces_likes_row():
+    assert mq.classify_against_existing(NEW, [("m1", OLD)]) == ("update", "m1")
+
+
+@pytest.mark.parametrize("new,old", [
+    ("User's favourite coffee is a flat white", "User loves strong espresso coffee"),
+    ("User prefers oat milk latte", "User's favourite latte is soy"),
+    ("User's colour of choice is teal", "User enjoys deep green colour"),
+    ("User's tea of choice is Earl Grey", OLD),
+])
+def test_other_wordings_share_the_key(new, old):
+    assert mq.classify_against_existing(new, [("m1", old)]) == ("update", "m1")
+
+
+@pytest.mark.parametrize("new,old", [
+    ("User likes tea", OLD),                                         # no value: asserts nothing replaceable
+    ("User likes tea and coffee", OLD),                              # several things
+    ("User's favourite coffee is a flat white", OLD),                # a different thing
+    ("Dana's favourite tea is Earl Grey", OLD),                      # a different person
+    ("User's favourite tea is Earl Grey", "Dana likes smoked tea"),  # ... either way round
+    ("User likes jazz music", "User likes rock music"),              # two "likes" rows can both be true
+    ("User's son's favourite tea is Earl Grey", "User's daughter's tea of choice is jasmine"),   # different children
+    ("User's favourite tea is Earl Grey", "User's mother's tea of choice is jasmine"),   # a relative's preference
+    ("User's favourite breakfast is toast", "User likes a flat white with breakfast"),   # trailing qualifier
+])
+def test_no_wrong_supersede(new, old):
+    assert mq.classify_against_existing(new, [("m1", old)])[0] == "add"
+
+
+def test_same_value_is_not_a_correction():
+    assert mq.classify_against_existing(NEW, [("m1", "User's favourite tea is Earl Grey")])[0] == "skip"
+
+
+def test_end_to_end_recall_returns_only_the_new_value(quiet):
+    store = _Store(OLD)
+    _idle(store, NEW)
+    live = _texts(store, "tea")                 # what a "what kind of tea do I like" recall can serve
+    assert live == [NEW]
+    assert store.replaced == [(OLD, NEW)]
+
+
+def test_end_to_end_unrelated_likes_survive(quiet):
+    store = _Store(OLD)
+    _idle(store, "User likes tea and coffee")
+    assert OLD in _texts(store, "tea")
+
+
+def test_restating_the_same_value_in_other_words_keeps_the_richer_row():
+    old = "User's favourite tea is Earl Grey, which they drink with milk"
+    assert mq.classify_against_existing("User likes Earl Grey tea", [("m1", old)]) == ("skip", "m1")
+
+
+@pytest.mark.parametrize("text,key", [
+    ("User's favourite tea is Earl Grey", "favourite tea"),      # already keyed this way on main (possessive form)
+    ("User likes smoked lapsang souchong tea", None),            # main: no key; the preference path has its own
+    ("my dad's name is Neil", "father name"),
+    ("User's tea of choice is jasmine", "tea choice"),
+    ("The weather is nice", None),
+])
+def test_shared_attribute_key_is_exactly_as_on_main(text, key):
+    """memory_authority also uses _attribute_key: the preference path must not change what it returns."""
+    assert mq._attribute_key(text) == key
+
+
+def test_preference_key_is_separate():
+    assert mq._preference_key("User likes smoked lapsang souchong tea") == "favourite tea"
+    assert mq._preference_key("User's tea of choice is jasmine") == "favourite tea"
+
+
+def test_same_relative_in_other_words_is_the_same_owner():
+    assert mq.classify_against_existing("User's mum's favourite tea is Earl Grey", [("m1", "User's mother's tea of choice is jasmine")]) == ("update", "m1")
+
+
+def test_a_past_preference_never_retires_a_current_one():
+    assert mq.classify_against_existing("User's favourite tea was jasmine", [("m1", OLD)])[0] == "add"
+    assert mq.classify_against_existing("User's tea of choice was jasmine", [("m1", OLD)])[0] == "add"
+    assert mq.classify_against_existing(NEW, [("m1", OLD)]) == ("update", "m1")

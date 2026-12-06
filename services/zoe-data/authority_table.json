@@ -98,6 +98,7 @@
     "calendar_show": {"class": "read_private"},
     "reminder_list": {"class": "read_private"},
     "note_search": {"class": "read_private"},
+    "note_list": {"class": "read_private"},
     "people_search": {"class": "read_private"},
     "journal_streak": {"class": "read_private"},
     "journal_prompt": {"class": "read_private"},

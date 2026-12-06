@@ -778,6 +778,10 @@ def _build_memory_prompt_packet(
     return result
 
 
+_PEOPLE_LINES_RULE = ("(Lines tagged [people] are facts about other people, never the member's own notes or facts; "
+                      "the member's notes live in their notes list.)")
+
+
 def _fold_relational_block(
     packet: dict[str, Any], block: dict[str, Any]
 ) -> dict[str, Any]:
@@ -795,7 +799,9 @@ def _fold_relational_block(
     refs = block.get("refs") or []
     if not lines:
         return packet
-    section = "## People & important dates\n" + "\n".join(lines)
+    # one rule line, only when this section exists (the stable prompt prefix is untouched): a contact's notes are about
+    # that person ("what notes do I have?" must never read them out as the member's own)
+    section = ("## People & important dates\n" + _PEOPLE_LINES_RULE + "\n" + "\n".join(lines))
     existing = packet.get("packet") or ""
     packet["packet"] = f"{existing}\n\n{section}" if existing else section
     packet["refs"] = list(packet.get("refs") or []) + list(refs)
