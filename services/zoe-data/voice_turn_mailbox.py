@@ -108,9 +108,18 @@ def claim_fields(body: dict) -> dict:
     uid, score = body.get("voice_user_id"), body.get("voice_score")
     if isinstance(uid, str) and uid and isinstance(score, (int, float)) and not isinstance(score, bool):
         out["voice_user_id"], out["voice_score"] = uid[:128], float(score)
-    if isinstance(body.get("speaker"), dict):
+    if isinstance(body.get("speaker"), dict) and body["speaker"]:
         out["speaker"] = dict(body["speaker"])
     return out
+
+
+def deliver_claim(panel_id: str, utt_id: str, body: dict) -> bool:
+    """Deliver a late speaker claim. A POST with no valid claim fields ({} after ``claim_fields``) is REJECTED: it never fills the slot,
+    so the waiting turn sees no claim at all and treats the voice as unverified (fail closed), exactly as when nothing arrives."""
+    fields = claim_fields(body)
+    if not fields:
+        return False
+    return speaker_claims.deliver(panel_id, utt_id, fields)
 
 
 #: the speaker block for a claim that never arrived: "the gate ran and nobody matched" - an unverified voice, never the member

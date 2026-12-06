@@ -7503,6 +7503,18 @@ async def voice_stt_stream_chunk(payload: dict, caller: dict = Depends(_require_
     return {"ok": sess.feed(seq, pcm), "samples": sess.samples_fed}
 
 
+def _device_panel_only(caller: Optional[dict], what: str) -> str:
+    """The panel whose DEVICE credential made this call. A late ``what`` is the panel's own report about its own turn: a member's
+    session (accepted by ``_require_voice_auth`` for other voice lanes) must never write into a panel's turn, whatever panel_id it
+    names, so only the device token's own panel is accepted (403 otherwise)."""
+    c = caller or {}
+    own = str(c.get("panel_id") or "").strip()
+    if c.get("source") != "device" or not own:
+        logger.warning("voice %s refused: caller is not a panel device credential (source=%s)", what, c.get("source"))
+        raise HTTPException(status_code=403, detail=f"a {what} is accepted only from the panel's device credential")
+    return own
+
+
 @router.post("/turn_stream/speaker")
 async def voice_turn_stream_speaker(payload: dict, caller: dict = Depends(_require_voice_auth)):
     """The speaker claim of a turn the panel POSTed without waiting for it (panel ``SPEAKER_ID_ASYNC``, server
@@ -7513,9 +7525,11 @@ async def voice_turn_stream_speaker(payload: dict, caller: dict = Depends(_requi
 
     if not _flag_lc("ZOE_SPEAKER_LATE_CLAIM"):
         raise HTTPException(status_code=409, detail="late speaker claims are off (ZOE_SPEAKER_LATE_CLAIM)")
-    panel_id = _lane_panel_id(payload, caller, "turn_stream")
+    panel_id = _device_panel_only(caller, "speaker claim")
     utt_id = str((payload or {}).get("utt_id") or "")
-    ok = _mailbox.speaker_claims.deliver(panel_id, utt_id, _mailbox.claim_fields(payload or {}))
+    if not _mailbox.claim_fields(payload or {}):
+        raise HTTPException(status_code=400, detail="no valid speaker claim fields")
+    ok = _mailbox.deliver_claim(panel_id, utt_id, payload or {})
     return {"ok": ok}
 
 
@@ -7531,7 +7545,7 @@ async def voice_turn_stream_played(payload: dict, caller: dict = Depends(_requir
     chunks = _mailbox.played_chunks(payload or {})
     if chunks is None:
         raise HTTPException(status_code=400, detail="played_chunks must be a list of chunk indexes")
-    panel_id = _lane_panel_id(payload, caller, "turn_stream")
+    panel_id = _device_panel_only(caller, "played report")
     ok = _mailbox.played_reports.deliver(panel_id, str((payload or {}).get("utt_id") or ""), chunks)
     return {"ok": ok}
 

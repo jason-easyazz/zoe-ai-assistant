@@ -543,3 +543,58 @@ def test_ack_bank_turn_path_does_no_blocking_disk_io(monkeypatch):
     names = {n for n, _ in off_loop}
     assert {"_read_disk", "_write_disk", "_prune"} <= names, off_loop
     assert all(ok for _n, ok in off_loop), f"disk work ran on the event-loop thread: {off_loop}"
+
+
+# ── round 3 (security): who may post a late claim / played report, and what counts as a claim ─────────────────────────────────
+
+def _claim_client(monkeypatch, caller):
+    import routers.voice_tts as vt
+    monkeypatch.setenv("ZOE_SPEAKER_LATE_CLAIM", "1")
+    monkeypatch.setenv("ZOE_VOICE_SAVE_HEARD", "1")
+    app = base._app(monkeypatch, [], claim_ok=True, filler=False)
+    app.dependency_overrides[vt._require_voice_auth] = lambda: caller
+    return TestClient(app)
+
+
+_MEMBER_SESSION = {"source": "session", "user_id": "some-member", "role": "member"}
+_DEVICE = {"source": "device", "panel_id": "hall-panel", "user_id": "voice-daemon"}
+_GOOD = {"utt_id": UTT, "voice_user_id": MEMBER, "voice_score": 0.9, "panel_id": "hall-panel"}
+
+
+def test_a_member_session_cannot_post_a_late_claim_or_played_report_for_any_panel(monkeypatch):
+    with _claim_client(monkeypatch, _MEMBER_SESSION) as c:
+        assert c.post("/api/voice/turn_stream/speaker", json=_GOOD).status_code == 403
+        assert c.post("/api/voice/turn_stream/played", json={"utt_id": UTT, "panel_id": "hall-panel",
+                                                             "played_chunks": [1]}).status_code == 403
+    assert asyncio.run(mailbox.speaker_claims.wait_for("hall-panel", UTT, 0.05)) is None, "a refused claim reached the turn"
+    assert asyncio.run(mailbox.played_reports.wait_for("hall-panel", UTT, 0.05)) is None
+
+
+def test_the_panels_device_credential_posts_for_its_own_panel_only(monkeypatch):
+    with _claim_client(monkeypatch, _DEVICE) as c:
+        # naming another panel does not redirect it: the claim lands under the token's own panel
+        assert c.post("/api/voice/turn_stream/speaker", json={**_GOOD, "panel_id": "other-panel"}).json() == {"ok": True}
+    assert asyncio.run(mailbox.speaker_claims.wait_for("other-panel", UTT, 0.05)) is None
+    got = asyncio.run(mailbox.speaker_claims.wait_for("hall-panel", UTT, 0.05))
+    assert got and got["voice_user_id"] == MEMBER
+
+
+@pytest.mark.parametrize("body", [
+    {"utt_id": UTT}, {"utt_id": UTT, "speaker": {}}, {"utt_id": UTT, "voice_user_id": MEMBER},
+    {"utt_id": UTT, "voice_user_id": "", "voice_score": 0.9}, {"utt_id": UTT, "voice_user_id": MEMBER, "voice_score": True},
+    {"utt_id": UTT, "speaker": "yes"}])
+def test_an_empty_or_malformed_late_claim_is_rejected_and_never_satisfies_the_mailbox(monkeypatch, body):
+    with _claim_client(monkeypatch, _DEVICE) as c:
+        assert c.post("/api/voice/turn_stream/speaker", json=body).status_code == 400
+    assert mailbox.deliver_claim("hall-panel", UTT, body) is False
+    assert asyncio.run(mailbox.speaker_claims.wait_for("hall-panel", UTT, 0.05)) is None   # nothing arrived = unverified
+    # ...and a real claim can still follow the rejected one (the slot was not burned)
+    assert mailbox.deliver_claim("hall-panel", UTT, _GOOD) is True
+
+
+def test_a_turn_whose_only_claim_is_empty_is_an_unverified_voice(monkeypatch):
+    monkeypatch.setenv("ZOE_SPEAKER_LATE_CLAIM", "1")
+    monkeypatch.setenv("ZOE_SPEAKER_LATE_CLAIM_WAIT_S", "0.2")
+    assert mailbox.deliver_claim("hall-panel", UTT, {"utt_id": UTT}) is False
+    turns, _ = _window_run(monkeypatch, window="", extra={"speaker_pending": True, "utt_id": UTT})
+    assert len(turns) == 1 and turns[0]["verdict"] is False and turns[0]["user_id"] != MEMBER, turns
