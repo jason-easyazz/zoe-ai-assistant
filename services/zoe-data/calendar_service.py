@@ -131,7 +131,7 @@ except Exception:  # noqa: BLE001 - a lexicon that will not load leaves today / 
 
 
 def is_bare_title(title: object) -> bool:
-    """True when ``title`` is empty or is only ONE day word with optional lead-ins ("Friday", "No, Friday", "on Friday", "next
+    """True when ``title`` is empty / blank or is only ONE day word with optional lead-ins ("Friday", "No, Friday", "on Friday", "next
     Friday", "this friday.", "Tomorrow", "um, Friday", "Fridays"): a day alone is not what an event is called. NOTHING else is
     judged: a time ("Friday at 3"), a date ("12/25/2026", "March 5"), "Friday Night", "May Day", "Good Friday", a number or an emoji
     all save exactly as they did before this guard."""
@@ -141,8 +141,10 @@ def is_bare_title(title: object) -> bool:
     words = "".join(" " if unicodedata.category(c).startswith("P") else c for c in text).split()
     while words and words[0] in _TITLE_LEAD_INS:
         words.pop(0)
+    if not str(title or "").strip():
+        return True      # empty or whitespace only
     if not words:
-        return True      # nothing or only lead-ins ("", "no, on")
+        return False      # only lead-ins ("No", "On") or only punctuation ("?", "--"): a title main would save
     if len(words) != 1:
         return False
     day = words[0]

@@ -18,8 +18,8 @@ from intent_router import Intent, execute_intent
 pytestmark = pytest.mark.ci_safe
 
 ASK = "What should I call it?"
-BARE = ["Friday", "No, Friday", "on Friday", "next Friday", "this friday.", "Tomorrow", "um, Friday", "Fridays", "", "   ", "no, on"]
-REAL = ["Friday Night", "Friday at 3", "Friday at 3 p.m.", "12/25/2026", "2026-12-25", "March 5", "May Day", "Good Friday", "One on One", "🎂", "🏊", "Friday 🎂", "dentist Friday", "Friday dinner with Sam", "School assembly", "Day off", "Piano lesson", "3 p.m.", "noon"]
+BARE = ["Friday", "No, Friday", "on Friday", "next Friday", "this friday.", "Tomorrow", "um, Friday", "Fridays", "", "   "]
+REAL = ["no, on", "No", "On", "This", "The", "?", "--", "Friday Night", "Friday at 3", "Friday at 3 p.m.", "12/25/2026", "2026-12-25", "March 5", "May Day", "Good Friday", "One on One", "🎂", "🏊", "Friday 🎂", "dentist Friday", "Friday dinner with Sam", "School assembly", "Day off", "Piano lesson", "3 p.m.", "noon"]
 
 
 class _Cursor:
@@ -246,5 +246,5 @@ def test_the_bare_title_check_does_no_file_io(monkeypatch):
     monkeypatch.setattr(builtins, "open", lambda *a, **k: (opened.append(a), real_open(*a, **k))[1])
     monkeypatch.setattr(lexicons, "load", lambda *a, **k: opened.append("load") or {})
     monkeypatch.setattr(lexicons, "available", lambda *a, **k: opened.append("available") or ())
-    assert cal.is_bare_title("next Friday at 3") and not cal.is_bare_title("dentist Friday")
+    assert cal.is_bare_title("next Friday") and not cal.is_bare_title("next Friday at 3") and not cal.is_bare_title("dentist Friday")
     assert opened == []
