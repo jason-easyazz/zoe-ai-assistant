@@ -382,6 +382,7 @@ def row_to_dict(row) -> dict | None:
         return None
     data = dict(row)
     data.pop("request_id", None)
+    data.pop("schedule_pending", None)  # alembic 0087's marker is internal too
     data.pop("request_fp", None)      # alembic 0086's column is internal: every payload, broadcast and list stays what main sent
     for key in ("is_active", "acknowledged", "deleted"):
         if key in data and data[key] is not None:
@@ -402,6 +403,27 @@ async def _create_notification(db, *, user_id: str, notif_type: str, title: str,
             json.dumps(data or {}),
         ),
     )
+
+
+async def clear_schedule_pending(db, reminder_id: str, owner: str) -> None:
+    """The create-time schedule obligation (alembic 0087's ``schedule_pending``, set by the column's DEFAULT in the create's own INSERT)
+    is met or withdrawn: called in the SAME transaction as the first ``proactive_scheduled`` row (``schedule_reminder``), or after the
+    recovery pass has decided (``reminder_scan._recover_past_due``). The one place outside the create that writes it (the one door)."""
+    await db.execute("UPDATE reminders SET schedule_pending = 0 WHERE id = ? AND user_id = ?", (reminder_id, owner))
+
+
+async def _ensure_scheduled(db, reminder: dict, *, schedule: bool, now_utc: datetime | None) -> None:
+    """A replayed create returns the first reminder untouched, but the first attempt may have died between its commit and its job:
+    the schedule is an obligation, so make sure it exists (idempotent: ``schedule_due_reminder`` skips when an unfired job exists,
+    and never re-sends a reminder that was scheduled once). No receipt, no broadcast: the first create did those. Best-effort."""
+    if not schedule or not reminder.get("id") or reminder.get("deleted"):
+        return
+    try:
+        from proactive.triggers.reminder_scan import schedule_due_reminder
+        with _jobs_on(db):
+            await schedule_due_reminder(db, reminder, now_utc=now_utc)
+    except Exception:
+        logger.exception("replayed reminder %s could not be scheduled yet (the scan will retry)", reminder.get("id"))
 
 
 async def create_reminder_record(payload: ReminderCreate, *, user: Mapping[str, object], db,
@@ -431,7 +453,9 @@ async def create_reminder_record(payload: ReminderCreate, *, user: Mapping[str, 
         # no receipt, no broadcast: the first create did all of those. The same id for a different reminder is refused.
         first = await _existing_for_request(db, user_id, request_id)
         if first:
-            return _replay(first, payload)
+            replayed = _replay(first, payload)
+            await _ensure_scheduled(db, replayed, schedule=schedule, now_utc=now_utc)
+            return replayed
     reminder_id = str(uuid.uuid4())
     due_date = normalize_due_date(payload.due_date, now_utc=now_utc)
     due_time = normalize_due_time(payload.due_time)
@@ -498,7 +522,9 @@ async def create_reminder_record(payload: ReminderCreate, *, user: Mapping[str, 
         )
         await db.commit()
     if lost_race is not None:     # a concurrent create of this same request won the insert: this call IS the retry (no job, receipt or broadcast)
-        return _replay(lost_race, payload)
+        replayed = _replay(lost_race, payload)
+        await _ensure_scheduled(db, replayed, schedule=schedule, now_utc=now_utc)
+        return replayed
 
     def _vouch() -> None:
         # The receipt the write-claim guard checks a reply against (write_receipts.py): the row is committed.
