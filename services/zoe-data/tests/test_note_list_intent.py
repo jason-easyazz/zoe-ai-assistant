@@ -117,3 +117,22 @@ def test_packet_carries_the_people_rule_line_only_with_people_lines():
     assert "never the member's own notes or facts" in packet["packet"]
     assert packet["packet"].startswith("## What I know about you\n- x [mem:1]")      # the vector packet is untouched
     assert m._fold_relational_block({"packet": "p", "refs": [], "count": 0}, {"lines": [], "refs": []})["packet"] == "p"
+
+
+def test_contact_fact_reaches_the_brain_as_about_the_contact(monkeypatch):
+    """The fallback path (no direct answer): the REAL compose + fold builds the people section from a contact row, and the
+    brain sees it labelled as the contact's, with the rule line, never as the member's own note."""
+    from routers import memories as m
+
+    async def fetch(_db, _uid, _focus):
+        return {"people": [{"id": "p1", "name": "Dana", "relationship": "friend", "notes": "allergic to peanuts"}],
+                "relationships": [], "dates": [], "facts": {}}
+
+    monkeypatch.setattr(zc, "compose_enabled", lambda: True)
+    monkeypatch.setattr(zc, "person_dossier_enabled", lambda: False)
+    monkeypatch.setattr(zc, "_fetch_relational", fetch)
+    block = _run(zc.compose_relational_block(ME, "what notes do I have?", object(), focus_ids=["p1"]))
+    packet = m._fold_relational_block({"packet": "", "refs": [], "count": 0}, block)["packet"]
+    assert "- about Dana (friend): allergic to peanuts [people]" in packet
+    assert "never the member's own notes or facts" in packet
+    assert "- Dana" not in packet
