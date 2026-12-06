@@ -7076,7 +7076,7 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
     fan = str(slots.get("fan") or "").strip().lower()
     wants_degrees = slots.get("temperature") not in (None, "") or slots.get("delta") not in (None, "")
     if mode or fan:
-        asked = _climate_asked(user_id)
+        asked = _climate_said(user_id)
         if mode and not _mode_backed(_CLIMATE_MODE_SLOT.get(mode, mode), asked):
             logger.info("CLIMATE_SLOT_DROPPED slot=mode reason=%s", "not_asked" if asked else "no_turn")   # codes only
             mode = ""
