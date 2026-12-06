@@ -1129,6 +1129,39 @@ def test_a_failed_scrub_with_no_shadow_plan_is_finished_by_the_repeat(svc, monke
 
 
 @pytest.mark.parametrize("forget", _forgetters())
+def test_an_exception_between_the_target_delete_and_its_scrub_leaves_a_lead_for_the_repeat(svc, monkeypatch, forget):
+    """No shadow plan. The target's rows are deleted and the scrub then RAISES (a crash / exception, not an unconfirmed answer):
+    the content-free marker written BEFORE the delete is the repeat's lead - it scrubs again and the marker goes. Control: the
+    marker written only after an unconfirmed result -> the repeat answers "gone" and the residue stays (red)."""
+    _erasing_store(svc, monkeypatch)
+    state = {"calls": 0, "residue": set(), "pending": set()}
+    real_delete = svc._delete_ids
+
+    def delete(ids):
+        state["pending"].update(ids)
+        return real_delete(ids)
+
+    async def scrub(_needles):
+        state["calls"] += 1
+        if state["calls"] == 2 and not state.get("done"):
+            state["residue"] |= state["pending"]
+            raise RuntimeError("the process stopped between the delete and the scrub")
+        state["residue"].clear()
+        state["pending"].clear()
+        return {"ok": True}
+    monkeypatch.setattr(svc, "_physical_erase", scrub)
+    monkeypatch.setattr(svc, "_delete_ids", delete)
+    head, ids = _versions(svc, 2)
+    with pytest.raises(Exception):
+        run(forget(svc, head))
+    assert state["residue"] and _status(svc, head) is None, "precondition: the target is gone with residue"
+    state["done"] = True
+    assert run(forget(svc, head)) == "forgotten", "the repeat found nothing to finish"
+    assert not state["residue"], state
+    assert [_status(svc, v) for v in [head, *ids, memory_space._marker_id(head)]] == [None] * 4, "a row or the marker is left"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
 def test_a_physical_scrub_that_did_not_confirm_is_not_forgotten(svc, monkeypatch, forget):
     """erase_rows answering physical.ok == false: the request FAILS (the route says 'try again') and a durable plan stays parked.
     Control: ignoring ``physical.ok`` -> returns 'forgotten' (red)."""
