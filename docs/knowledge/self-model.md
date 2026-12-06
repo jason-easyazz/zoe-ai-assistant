@@ -45,6 +45,16 @@ what-are-you-running-on, what-can't-you-do, who-made-you, who-are-you, what-did-
 * **"can you X?" is answered only for an X on the closed unsupported list** ("No - I can't order or buy anything for you. I can add it
   to your shopping list, though. Want me to?"). "Can you set a timer?" is a request and goes on to the router and the brain untouched;
   so does "can you read me a book" and "can you call me Bob".
+* **"can you X?" about an OPTIONAL ability (2026-12-05)**: an X that asks for a `dark_flags` ability in the language file's
+  `dark_asks` (the ability's own word - "google" - or one of its verbs with one of its objects: "look stuff up on the internet")
+  is answered "Not yet - I can't look things up on the live web right now. It isn't switched on here." while that ability is
+  off, and handed to the brain (which then holds the tool) while it is on. The on/off check (`dark_ability_on`) reads the flag
+  at the moment of asking, never the cached `facts()`, so a description that has not refreshed can neither grant nor deny it;
+  the tool itself (`/api/system/web-search`) also reads the flag live and 404s while off. Only `web_lookup` has `dark_asks`
+  today (en only; a language without them hands the ask to the brain as before). Pinned by `tests/scenarios/test_capabilities.py`
+  (held-out wording; on / off / description stale in both directions; worst-case brain). What the real brain says when the
+  ability is ON is not covered there (the brain is a stub); once PR #2795's sidecar block (`ZOE_CAPABILITY_BLOCK`, cached up to
+  `ZOE_CAPABILITY_BLOCK_TTL_MS`) lands, a stale block can still only mislead the brain's WORDS, never the tool.
 * **"are you always listening?"** is the wake-word truth: she listens for the wake word on the device; nothing is recorded or sent
   before it; after it the audio goes to this box, never the cloud; the web voice session listens while it is open. Two clauses are added
   only while true: short clips are kept for testing (`ZOE_VOICE_SAVE_AUDIO`). When background capture is on (zoe-data's own `AMBIENT_CAPTURE_ENABLED`, or an
