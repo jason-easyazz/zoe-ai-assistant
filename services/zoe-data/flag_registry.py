@@ -379,6 +379,7 @@ _ENTRIES = (
     _f('ZOE_HARNESS_PANEL_WAIT_S', 'float', 2700.0, doc='docs/knowledge/voice-pipeline.md'),
     _f('ZOE_HARNESS_QUIET_END', 'str', '22:00'),
     _f('ZOE_HARNESS_QUIET_START', 'str', '07:00', doc='scripts/AGENTS.md'),
+    _f('ZOE_HARNESS_UNIT_ENV', 'bool', True, doc='docs/knowledge/harness-scratch-db.md', note='read only by scripts/perf/harness_scratch.py (a harness, not the service); 0 = the two checkout .env files instead of the unit env'),
     _f('ZOE_HA_BRIDGE_URL', 'str', 'http://127.0.0.1:8007', doc='docs/knowledge/operator-skills/openclaw/ha-patterns/SKILL.md', note='live .env: http://127.0.0.1:8007', divergent_ok={'services/zoe-data/routers/stubs.py': 'settings display only: echoes the URL when one is configured, shows nothing otherwise'}),
     _f('ZOE_HA_CALL_TIMEOUT_S', 'float', 4.0, doc='docs/knowledge/voice-pipeline.md'),
     _f('ZOE_HA_CONTROL_SCOPE', 'str', 'panel', doc='services/zoe-data/AGENTS.md'),
