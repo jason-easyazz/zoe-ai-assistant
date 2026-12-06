@@ -348,6 +348,6 @@ def test_the_docs_page_carries_the_generated_inventory_and_the_policy():
 def test_notifications_are_reached_by_the_member_erase():
     """Household notifications (``notifications_store``) were a gap until 2026-11-12: the member erase now deletes every row of the member."""
     (s,) = [s for s in fr.STORES if s.key == "notifications"]
-    assert s.status == fr.REACHED and s.member == "notifications_store.forget_user"
+    assert s.status == fr.REACHED and s.member == "notifications_store.forget_user" and s.entity == "notifications_store.erase_entity"
     assert _called_from(s.member, (MEMBER_SITE,), "delete_user")
     assert "notifications" not in fr.GAPS

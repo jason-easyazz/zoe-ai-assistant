@@ -117,7 +117,7 @@ async def fire_notification(
                 # ``db=None`` locked section borrows exactly ONE connection and everything in it runs on that one.
                 from proactive.triggers.reminder_scan import schedule_reminder_at
                 await schedule_reminder_at(None, item_id, user_id, next_ok.astimezone(timezone.utc),
-                                           unlocked_row={"user_id": user_id, "title": message})
+                                           unlocked_row={"user_id": user_id, "title": message}, message=message)
             else:
                 # Every other notification (morning / evening / weekly, ``flag_needs_human_review``'s issue id or "board", ...):
                 # exactly main's deferral. Their ``item_id`` is not a reminders row, so no locked path and no reminder lookup.

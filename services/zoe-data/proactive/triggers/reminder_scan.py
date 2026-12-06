@@ -565,7 +565,7 @@ def _snooze_time(row, send_at, from_snooze: bool, now_utc: datetime):
 
 async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: datetime | None = None, *, from_snooze: bool = False,
                                replace: bool = False, write=None, report: dict | None = None,
-                               unlocked_row: dict | None = None) -> str | None:
+                               unlocked_row: dict | None = None, message: str | None = None) -> str | None:
     """THE locked way to schedule a job for a row of ``reminders`` at an explicit time: serialised per reminder on ONE connection
     (``_serialised``), the reminder re-read INSIDE the lock, so the title, owner and (``from_snooze``) snooze time written are the
     ones in the row NOW. A reminder that is gone, re-owned or no longer live writes nothing and registers no job; the insert itself is
@@ -578,6 +578,8 @@ async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: date
     test-only unlocked shim (a handle with no ``transaction``: nothing to re-read; its ``write`` is committed at once).
     ``report``: a dict that gets ``scheduling_pending = True`` when the schedule COMMITTED but its job did not register (the row stays
     unfired and the scan re-arms it): the caller's change happened, only the job is late.
+    ``message``: a late reminder's own words (``LATE_NOTE`` + time + the title) kept through a deferral; used only while it still ends with
+    the reminder's CURRENT title (an edited or redacted title is never resurrected from the old copy), else the row's title is used.
     Returns the reminder id when scheduled, else None."""
     from proactive.triggers import reminders as _rem
     from proactive.triggers.reminders import NOT_SCHEDULED, replace_unfired_rows, schedule_reminder  # deferred
@@ -607,7 +609,9 @@ async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: date
             return None
         if replace and locked:                  # (the unlocked shim has no table to replace in)
             await replace_unfired_rows(reminder_id, row["user_id"])
-        if await schedule_reminder(user_id=row["user_id"], message=row["title"] or "Reminder", send_at=send_at,
+        title = row["title"] or "Reminder"
+        text = message if (message and message.startswith(LATE_NOTE) and message.endswith(title)) else title
+        if await schedule_reminder(user_id=row["user_id"], message=text, send_at=send_at,
                                    item_id=reminder_id) == NOT_SCHEDULED:
             return None
     if report is not None and pending_registrations is not None and pending_registrations.failed:

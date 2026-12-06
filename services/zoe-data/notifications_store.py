@@ -20,7 +20,8 @@ import json
 import logging
 import time
 import uuid
-from typing import Any, Optional
+import re
+from typing import Any, Iterable, Optional
 
 import user_erase_gate as erase_gate
 from typed_env import env_str
@@ -575,6 +576,36 @@ async def forget_user(user_id: str) -> int:
     _REFRESHED.pop(uid, None)
     logger.info("NOTIFY forget rows=%d", n)
     return n
+
+
+async def erase_entity(user_id: str, rx: "re.Pattern[str]", *, strict: bool = False, reminder_ids: Iterable[str] = ()) -> int:
+    """Forget a name (``memory_forget_cascade``): every notification of the member whose title or words name it goes, whoever wrote it
+    (a missed-reminder notice carries the reminder's title). ``reminder_ids``: the ``reminder_missed`` notices of those reminders go too
+    (their id is ``reminder_missed:<member>:<reminder id>``), named or not. Raises on a DB error (the cascade records the step as failed
+    and retries it); ``strict`` is kept for the cascade's signature, a failure always raises."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return 0
+    doomed_ids = {f"reminder_missed:{uid}:{r}" for r in reminder_ids}
+    try:
+        async with erase_gate.erasing(uid):
+            async with _db() as db:
+                cur = await db.execute("SELECT id, title, message FROM notifications WHERE user_id = ?", (uid,))
+                rows = await cur.fetchall()
+                gone = [r[0] for r in rows if r[0] in doomed_ids or rx.search(f"{r[1] or ''} {r[2] or ''}")]
+                for nid in gone:
+                    await db.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (nid, uid))
+                await db.commit()
+    except Exception as exc:  # noqa: BLE001
+        from conversation_notes import _no_store
+
+        if _no_store(exc):
+            return 0
+        logger.error("NOTIFY entity forget failed (%s): rows NOT erased", exc.__class__.__name__)
+        raise
+    _REFRESHED.pop(uid, None)
+    logger.info("NOTIFY entity forget rows=%d", len(gone))
+    return len(gone)
 
 
 def reset() -> None:

@@ -24,12 +24,14 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+import proactive.engine as _engine
 import proactive.triggers.reminder_scan as scan
 import reminder_service as svc
 from models import ReminderCreate
 from test_reminder_one_job_per_reminder import _ACTOR, world  # noqa: F401  (the real-table, fake-scheduler world)
 
 pytestmark = pytest.mark.ci_safe
+_REAL_FIRE = _engine.fire_notification      # the world fixture replaces the engine's sender; the quiet-hours test needs the real one
 
 
 def _seed(w, title="take the bread out", minutes_ago=30.0, pattern=None, rid="r1", pending=1, **cols):
@@ -290,3 +292,47 @@ async def test_migration_marks_only_future_due_unscheduled_old_rows(world, monke
     assert len(world.db.unfired("fut")) == 1
     await world.due()
     assert [m for _u, m in world.delivered] == ["fut"] and _missed(world) == []   # on time (no late note); the past-due old row stays silent
+
+
+@pytest.mark.asyncio
+async def test_forgetting_a_name_removes_the_missed_notice_that_names_it(world):
+    """The notice carries the reminder's title, so the entity forget must reach it (forget_reach: notifications has an entity eraser)."""
+    import memory_forget_cascade as cascade
+    import notifications_store as ns
+    _seed(world, rid="n1", title="ring Dana about the lift", minutes_ago=60 * 24, pending=1)
+    _seed(world, rid="n2", title="buy bread", minutes_ago=60 * 24, pending=1)
+    await _scan(world)
+    assert len(_missed(world)) == 2
+    assert "notifications" in cascade.ALL_LABELS
+    gone = await ns.erase_entity("user-a", cascade._name_re("Dana"))
+    assert gone == 1
+    left = _missed(world)
+    assert len(left) == 1 and "Dana" not in left[0]["message"] and "bread" in left[0]["message"]
+    assert world.db.conn.execute("SELECT COUNT(*) FROM notifications WHERE message LIKE '%Dana%' OR title LIKE '%Dana%'").fetchone()[0] == 0
+    await _scan(world)                                            # the marker was cleared with the notice: it does not come back
+    assert len(_missed(world)) == 1
+
+
+@pytest.mark.asyncio
+async def test_erase_entity_can_name_the_reminder_by_id(world):
+    import memory_forget_cascade as cascade
+    import notifications_store as ns
+    _seed(world, rid="n1", title="the usual", minutes_ago=60 * 24, pending=1)
+    await _scan(world)
+    assert await ns.erase_entity("user-a", cascade._name_re("nobody-here"), reminder_ids=["n1"]) == 1
+    assert _missed(world) == []
+
+
+@pytest.mark.asyncio
+async def test_quiet_hours_keep_the_late_wording_through_the_deferral(world, monkeypatch):
+    _seed(world, minutes_ago=30)
+    await _scan(world)
+    monkeypatch.setattr(_engine, "fire_notification", _REAL_FIRE)        # the real sender, with quiet hours forced on
+    monkeypatch.setattr(_engine, "_is_in_quiet_hours", lambda *a, **k: True)
+    real_serialised = scan._serialised
+    monkeypatch.setattr(scan, "_serialised", lambda db, rid: real_serialised(db or world.db, rid))    # the engine passes db=None (a pool connection)
+    await world.due()
+    assert world.deliveries == []                                        # deferred, not delivered
+    rows = world.db.conn.execute("SELECT message, fired FROM proactive_scheduled WHERE item_id = 'r1' ORDER BY fired DESC").fetchall()
+    assert [r[1] for r in rows] == [1, 0]                                # the old row is spent; ONE follow-up is waiting
+    assert rows[1][0].startswith(scan.LATE_NOTE) and "take the bread out" in rows[1][0]
