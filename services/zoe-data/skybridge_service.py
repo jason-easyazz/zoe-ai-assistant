@@ -2346,7 +2346,7 @@ def _is_people_directory_ask(text: str) -> bool:
 
 
 def classify_skybridge_intent(
-    message: str, context: dict[str, Any] | None = None, *, _filler_retry: bool = True
+    message: str, context: dict[str, Any] | None = None, *, _filler_retry: bool = True, speaker: str | None = None
 ) -> SkybridgeIntent | None:
     """Classify only domains that Skybridge can resolve to real data cards."""
     raw_message = message or ""
@@ -2453,7 +2453,9 @@ def classify_skybridge_intent(
         list_type, explicit = _effective_list_type(list_type, list_name)
         return SkybridgeIntent(domain="lists", action="rename_item", item_text=old_item, target_text=new_item,
                                list_type=list_type, list_type_explicit=explicit, list_name=list_name)
-    list_correct = _list_correct_last_from_text(raw_message)
+    # "No, Friday" / "I meant tomorrow" also fit the list-correction shape: when the calendar answer just spoken is NEWER than the
+    # list add, the words answer the calendar (the re-ask below); otherwise (older, or no fresh calendar answer) the list wins.
+    list_correct = None if _calendar_reask_is_newer_than_list_add(raw_message, context, speaker) else _list_correct_last_from_text(raw_message)
     if list_correct:
         new_item, guarded = list_correct
         return SkybridgeIntent(domain="lists", action="correct_last_item", item_text=new_item, query="guard" if guarded else "")
@@ -2513,7 +2515,7 @@ def classify_skybridge_intent(
     # smart_home runs AFTER list/calendar parsing (so "add lights to the shopping
     # list" stays a list write) but BEFORE the generic clock/weather/people
     # fallbacks. Household-shared like clock/music — no identity gate.
-    calendar_followup = _calendar_followup_intent(raw_message, context)
+    calendar_followup = _calendar_followup_intent(raw_message, context) or _calendar_reask_intent(raw_message, context)
     if calendar_followup is not None:
         return calendar_followup
     smart_home_intent = _smart_home_followup_intent(raw_message, context) or _classify_home(raw_message, text)
@@ -2597,7 +2599,7 @@ def classify_skybridge_intent(
         # for me"), like HA's skip words. Only ever ADDS a claim - a phrase that already matched is untouched.
         bare = conversation_cues.strip_command_filler(raw_message)
         if bare != raw_message.strip():
-            return classify_skybridge_intent(bare, context, _filler_retry=False)
+            return classify_skybridge_intent(bare, context, _filler_retry=False, speaker=speaker)
     return None
 
 
@@ -2915,7 +2917,20 @@ async def _room_eids_for_context(
         return set()
 
 
-async def resolve_skybridge_request(
+async def resolve_skybridge_request(message: str, user_id: str, **kw: Any) -> dict[str, Any]:
+    """Resolve a typed or spoken Skybridge request (see ``_resolve_skybridge_request``), with the turn's surface (its panel id)
+    bound for the list adds it makes: a later "No, Friday" at THIS panel is not pre-empted by an add made elsewhere."""
+    import list_service
+
+    panel = str((kw.get("context") or {}).get("panel_id") or "").strip() if isinstance(kw.get("context"), dict) else ""
+    token = list_service.current_surface.set(panel)
+    try:
+        return await _resolve_skybridge_request(message, user_id, **kw)
+    finally:
+        list_service.current_surface.reset(token)
+
+
+async def _resolve_skybridge_request(
     message: str,
     user_id: str,
     *,
@@ -2941,7 +2956,7 @@ async def resolve_skybridge_request(
         stamps_at = kernel_door.stamps_now("memory", "lists", "calendar", "people")
     if acting is None:
         acting = memory_actor.Member(str(user_id or ""), stamps_at)
-    intent = classify_skybridge_intent(message, context)
+    intent = classify_skybridge_intent(message, context, speaker=str(user_id or ""))
     if intent is None:
         return {
             "handled": False,
@@ -3330,6 +3345,43 @@ def _calendar_followup_intent(raw_message: str, context: dict[str, Any] | None) 
     except ValueError:
         return None
     return SkybridgeIntent("calendar", "show", str(mem.get("label") or "today"), start, end)
+
+
+def _calendar_reask_intent(raw_message: str, context: dict[str, Any] | None) -> "SkybridgeIntent | None":
+    """"No, Friday." / "what about Friday?" right after a calendar READ -> the same member-scoped read for the day named.
+
+    The lab case (2026-12-05): Zoe answers "what's on Thursday?" from this read, the person says "No, Friday" over the answer and
+    the panel sends those words as the next turn. Alone they name nothing to look up, the brain's history does not hold a fast-tier
+    answer, and it answered "nothing on Friday" with no tool call while the day had two events. A READ only, inside the same
+    freshness window as the follow-up above; with no fresh calendar answer before it, the words are not claimed here."""
+    mem = context.get(_CALENDAR_READ_KEY) if isinstance(context, dict) else None
+    if not isinstance(mem, dict):
+        return None
+    from conversation_cues import calendar_followup_ttl_s, calendar_reask_day
+
+    if time.time() - float(mem.get("ts") or 0.0) > calendar_followup_ttl_s():
+        return None
+    day = calendar_reask_day(raw_message)
+    parsed = _calendar_date_from_text(f" {day} ", _today()) if day else None
+    if parsed is None:
+        return None
+    label, start, end = parsed
+    return SkybridgeIntent("calendar", "show", label, start, end)
+
+
+def _calendar_reask_is_newer_than_list_add(raw_message: str, context: dict[str, Any] | None, speaker: str | None = None) -> bool:
+    """True when a calendar re-ask applies AND the calendar read it follows is more recent than the SPEAKER's own newest list add
+    (the resolver only ever corrects the speaker's own row, so another member's add is not a competing window). With a known
+    speaker who has no add of their own in the window, the list correction could only be declined, so the calendar answers. With no
+    speaker (a classify-only caller) or no list add at all, it is False and the older precedence is untouched."""
+    from list_service import recent_add_age_s
+
+    known = speaker is not None
+    surface = str((context or {}).get("panel_id") or "").strip() if isinstance(context, dict) else ""
+    list_age = recent_add_age_s(speaker, scoped=known, surface=surface)
+    if (list_age is None and not (known and recent_add_age_s() is not None)) or _calendar_reask_intent(raw_message, context) is None:
+        return False
+    return list_age is None or time.time() - float(context[_CALENDAR_READ_KEY].get("ts") or 0.0) < list_age
 
 
 # Smart-home device anchors: a word clearly about a controllable household

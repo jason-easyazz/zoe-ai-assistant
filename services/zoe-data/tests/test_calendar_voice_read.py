@@ -176,6 +176,164 @@ def test_the_lexicons_calendar_examples_resolve_and_non_examples_do_not():
     assert lexicons.load("fr").get("calendar_followup") is None and not conversation_cues.calendar_followup("")
 
 
+# -- 2b. a correction naming another day ("No, Friday" spoken over / after the answer) --------------------------------
+# The panel lab of 2026-12-05: "what's on Thursday?" answered from this read, "No, Friday" said over it, the seed turn reached
+# the brain with no history of the fast-tier answer and it said "nothing on Friday" with no tool call. Frozen today = Thursday
+# 2026-06-11, so "Friday" is 2026-06-12 and "Saturday" 2026-06-13.
+
+REASKS = ["No, Friday.", "No friday", "what about Friday?", "Friday then", "I meant Friday", "sorry, on Friday"]
+
+
+@pytest.mark.parametrize("utterance", REASKS)
+async def test_a_correction_naming_another_day_reads_that_day(utterance):
+    rows = [_event("Book club", "19:00", day="2026-06-12"), _event("Swim", "08:00", day="2026-06-13")]
+    first = await _read("what's on my calendar on Saturday", events=rows)
+    assert "Swim" in first["spoken_summary"] and "Book club" not in first["spoken_summary"]
+    second = await _read(utterance, events=rows, context=first["skybridge_context"])
+    assert second["handled"] is True and (second["intent"]["domain"], second["intent"]["action"]) == ("calendar", "show")
+    assert "Book club" in second["spoken_summary"] and "Swim" not in second["spoken_summary"], second["spoken_summary"]
+
+
+async def test_a_correction_with_no_calendar_answer_before_it_is_not_claimed():
+    for utterance in REASKS:
+        assert sky.classify_skybridge_intent(utterance, None) is None, utterance
+        assert sky.classify_skybridge_intent(utterance, {"intent": {"domain": "lists", "action": "show"}, "cards": []}) is None
+
+
+async def test_the_correction_window_is_the_followup_window(monkeypatch):
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = first["skybridge_context"]
+    assert sky.classify_skybridge_intent("No, Friday.", ctx) is not None                     # control: inside
+    monkeypatch.setenv("ZOE_CALENDAR_FOLLOWUP_TTL_S", "90")
+    ctx[sky._CALENDAR_READ_KEY]["ts"] = time.time() - 91
+    assert sky.classify_skybridge_intent("No, Friday.", ctx) is None                         # outside
+
+
+@pytest.mark.parametrize("utterance", ["I work on Friday", "add Friday to my calendar", "remind me on Friday",
+                                       "Friday is my favourite day", "no thanks", "no, Friday and Saturday"])
+async def test_other_sentences_with_a_day_are_not_a_correction(utterance):
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    got = sky.classify_skybridge_intent(utterance, first["skybridge_context"])
+    assert got is None or got.action != "show" or got.start_date.isoformat() != "2026-06-12", utterance
+
+
+async def test_a_guest_correction_is_the_challenge_never_the_events():
+    rows = [_event("Therapist", "09:00", day="2026-06-12")]
+    first = await _read("what's on my calendar on Saturday", events=rows)
+    second = await _read("No, Friday.", user="guest", events=rows, context=first["skybridge_context"])
+    assert second.get("auth_required") is True and "Therapist" not in str(second)
+
+
+def test_the_lexicons_reask_examples_resolve_and_non_examples_do_not():
+    sec = lexicons.load("en")["calendar_reask"]
+    assert all(conversation_cues.calendar_reask_day(x) for x in sec["examples"])
+    assert not any(conversation_cues.calendar_reask_day(x) for x in sec["not_reasks"])
+    assert conversation_cues.calendar_reask_day("") is None
+
+
+# -- 2c. which follow-up window is the newer: the calendar answer just spoken, or a list add ---------------------------------
+# "No, Friday" / "I meant tomorrow" also fit the list-correction shape. The MOST RECENT window wins; with no fresh calendar
+# answer the older list precedence is untouched.
+
+def _list_add_aged(age_s):
+    import list_service
+
+    list_service.clear_recent_adds()
+    list_service.note_recent_add("casey", "list-1", "item-1")
+    key = next(iter(list_service._RECENT_ADDS))
+    lid, iid, _ = list_service._RECENT_ADDS[key]
+    list_service._RECENT_ADDS[key] = (lid, iid, time.monotonic() - age_s)
+
+
+@pytest.mark.parametrize("utterance", ["No, Friday.", "I meant Friday"])
+async def test_a_calendar_answer_newer_than_the_list_add_wins(utterance):
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = first["skybridge_context"]
+    ctx[sky._CALENDAR_READ_KEY]["ts"] = time.time() - 5
+    _list_add_aged(60)
+    got = sky.classify_skybridge_intent(utterance, ctx)
+    assert (got.domain, got.action) == ("calendar", "show") and got.start_date.isoformat() == "2026-06-12"
+
+
+@pytest.mark.parametrize("utterance", ["No, Friday.", "I meant Friday"])
+async def test_a_list_add_newer_than_the_calendar_answer_keeps_the_list_correction(utterance):
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = first["skybridge_context"]
+    ctx[sky._CALENDAR_READ_KEY]["ts"] = time.time() - 60
+    _list_add_aged(5)
+    got = sky.classify_skybridge_intent(utterance, ctx)
+    assert (got.domain, got.action) == ("lists", "correct_last_item")
+
+
+async def test_with_no_calendar_answer_a_list_add_still_owns_the_words():
+    _list_add_aged(5)
+    got = sky.classify_skybridge_intent("No, Friday.", None)
+    assert (got.domain, got.action) == ("lists", "correct_last_item")
+
+
+async def test_another_members_newer_list_add_does_not_turn_my_re_ask_into_a_list_write():
+    """Member A adds, A hears a calendar answer, member B adds, then A says "No, Friday": A's own add is the older window."""
+    import list_service
+
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = first["skybridge_context"]
+    ctx[sky._CALENDAR_READ_KEY]["ts"] = time.time() - 20
+    _list_add_aged(60)                                     # A (casey) adds 60 s ago
+    list_service.note_recent_add("robin", "list-2", "item-2")   # B adds just now (newer than the calendar answer)
+    got = sky.classify_skybridge_intent("No, Friday.", ctx, speaker="casey")
+    assert (got.domain, got.action) == ("calendar", "show") and got.start_date.isoformat() == "2026-06-12"
+    # control: B's own correction right after B's add is still B's list correction (B's add is newer than the calendar answer)
+    got_b = sky.classify_skybridge_intent("No, Friday.", ctx, speaker="robin")
+    assert (got_b.domain, got_b.action) == ("lists", "correct_last_item")
+
+
+async def test_a_speaker_with_no_add_of_their_own_gets_the_calendar_not_a_declined_list_correction():
+    import list_service
+
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = first["skybridge_context"]
+    list_service.clear_recent_adds()
+    list_service.note_recent_add("robin", "list-2", "item-2")
+    got = sky.classify_skybridge_intent("No, Friday.", ctx, speaker="casey")
+    assert (got.domain, got.action) == ("calendar", "show")
+
+
+@pytest.mark.parametrize("add_surface, expected", [
+    ("phone", ("calendar", "show")),            # the speaker's newer add was made ELSEWHERE: the panel's re-ask answers the calendar
+    ("panel-a", ("lists", "correct_last_item")),  # control: the same add made at THIS panel keeps the list correction
+    (None, ("lists", "correct_last_item")),       # control: an add of unknown surface still counts (the old behaviour)
+])
+async def test_an_add_on_another_surface_does_not_pre_empt_this_panels_re_ask(add_surface, expected):
+    import list_service
+
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = dict(first["skybridge_context"], panel_id="panel-a")
+    ctx[sky._CALENDAR_READ_KEY] = dict(ctx[sky._CALENDAR_READ_KEY], ts=time.time() - 60)
+    list_service.clear_recent_adds()
+    token = list_service.current_surface.set(add_surface)
+    try:
+        list_service.note_recent_add("casey", "list-1", "item-1")        # newer than the calendar answer
+    finally:
+        list_service.current_surface.reset(token)
+    got = sky.classify_skybridge_intent("No, Friday.", ctx, speaker="casey")
+    assert (got.domain, got.action) == expected
+
+
+async def test_the_resolver_binds_the_turns_panel_as_the_surface_and_unbinds_it():
+    import list_service
+
+    await _read("what's on my calendar?", context={"panel_id": "panel-a"})
+    assert list_service.current_surface.get() is None            # nothing leaks out of the request
+    seen = []
+    orig = sky.classify_skybridge_intent
+    sky.classify_skybridge_intent = lambda *a, **k: (seen.append(list_service.current_surface.get()), orig(*a, **k))[1]
+    try:
+        await _read("what's on my calendar?", context={"panel_id": "panel-a"})
+    finally:
+        sky.classify_skybridge_intent = orig
+    assert seen and seen[0] == "panel-a"
+
+
 # -- 3. the router veto does not eat a create it fully understood -----------------------------------------------------
 
 CREATE = "schedule a meeting for 10 o'clock tonight"
