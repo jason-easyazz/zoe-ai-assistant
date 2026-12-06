@@ -593,3 +593,51 @@ def test_with_the_guard_off_start_up_creates_no_warm_up_task(monkeypatch):
     assert len(guarded) == 1 and "warm_write_claim_guard" in ast.unparse(guarded[0])
     outside = ast.unparse(tree).count("warm_write_claim_guard") - ast.unparse(guarded[0]).count("warm_write_claim_guard")
     assert outside == 0, "the warm-up task is created somewhere the flag does not gate"
+
+
+@pytest.mark.asyncio
+async def test_a_turn_ahead_of_the_warm_up_loads_nothing_on_the_event_loop(monkeypatch):
+    """Review: start-up starts the warm-up without waiting, so a turn could arrive first and do the cold file reads and imports
+    on the event loop. A streamed turn now waits for the load in a worker thread; a one-shot reply on the loop is passed
+    through unjudged (and logged). Control: ``await ensure_warm()`` removed from ``guard_stream`` -> the reads below happen on
+    the loop's thread."""
+    import pathlib
+    import threading
+
+    loop_thread, where = threading.get_ident(), []
+    real = pathlib.Path.read_text
+
+    def spy(self, *a, **k):
+        where.append((self.name, threading.get_ident()))
+        return real(self, *a, **k)
+    monkeypatch.setattr(pathlib.Path, "read_text", spy)
+    monkeypatch.setattr(g, "_WARMED", False)
+    g._langs.cache_clear()
+    g._kind_tools.cache_clear()
+    reply = "I've moved it to Friday the 11th."
+
+    async def deltas():
+        for i in range(0, len(reply), 3):
+            yield reply[i:i + 3]
+    out = "".join([d async for d in g.guard_stream(deltas(), UID, wr.begin(), user_text="move the vet visit to Friday")])
+    assert CANT_MOVE in out and g.warmed() is True
+    assert where, "the cold load read the lexicon"
+    assert all(t != loop_thread for _name, t in where), [n for n, t in where if t == loop_thread]
+
+
+def test_a_one_shot_reply_ahead_of_the_warm_up_is_passed_not_judged_on_the_loop(monkeypatch, caplog):
+    import asyncio
+    import logging
+
+    import brain_dispatch
+
+    monkeypatch.setattr(g, "_WARMED", False)
+    reply = "I've added milk to your shopping list."
+
+    async def on_loop():
+        return brain_dispatch._claim_guarded_text(reply, "add milk", UID, wr.begin(), {})
+    with caplog.at_level(logging.INFO):
+        assert asyncio.run(on_loop()) == reply
+    assert "WRITE_CLAIM_UNWARMED" in caplog.text
+    monkeypatch.setattr(g, "_WARMED", True)
+    assert asyncio.run(on_loop()) != reply, "once warmed, the same unbacked claim is replaced"

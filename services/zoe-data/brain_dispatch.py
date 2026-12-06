@@ -1033,6 +1033,14 @@ def _tool_text_guarded_text(reply: str) -> str:
         return reply
 
 
+def _on_event_loop() -> bool:
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
 def _receipts_begin() -> float:
     try:
         import write_receipts
@@ -1067,6 +1075,11 @@ def _claim_guarded_text(reply: str, message: str, user_id: str, started: float, 
     try:
         import write_claim_guard
 
+        if not write_claim_guard.warmed() and write_claim_guard.mode() != "off" and _on_event_loop():
+            # A one-shot reply ahead of the start-up warm-up, on the event loop, in a function that cannot wait: it is not
+            # judged (judging would read files and import modules on the loop). Seconds after start-up at most; logged.
+            logger.info("WRITE_CLAIM_UNWARMED action=passed lane=one_shot")
+            return reply
         write_claim_guard.note_pending_capture(user_id, message)     # (see _claim_guarded)
         return write_claim_guard.guard_text(reply, user_id, started, user_text=message,
                                             implied_kind=implied_kind, session_id=session_id)

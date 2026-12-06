@@ -42,6 +42,7 @@ Stdlib only; never raises into a turn.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -1242,6 +1243,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
         async for delta in inner:
             yield delta
         return
+    await ensure_warm()     # a turn ahead of the start-up warm-up waits for it in a thread: no read or import on the loop
     held: list = []     # the deltas not yet released, as they arrived (an unchanged sentence goes out in the SAME pieces)
     head = ""           # the part of the CURRENT unit already released (it holds >= LEAD_TOKENS claim-free words)
     replaced = False
@@ -1441,9 +1443,25 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
                 pass
 
 
+#: True once ``warm`` has run (successfully or not): from then on the guard's lazy loads are already done, or were tried once
+_WARMED = False
+
+
+def warmed() -> bool:
+    return _WARMED
+
+
+async def ensure_warm() -> None:
+    """A turn that arrives before the start-up warm-up has finished waits for the load in a worker thread (the event loop keeps
+    running); nothing is read or imported on the loop. Once warmed, this is one boolean test."""
+    if not _WARMED:
+        await asyncio.to_thread(warm)
+
+
 def warm() -> bool:
     """Blocking (run it in a thread at start-up): read and parse the lexicon and the tool table now, so the first judged claim of
     a voice reply reads no file inside the streaming guard. With the guard off nothing is read. Never raises."""
+    global _WARMED
     try:
         if mode() == "off":
             return False
@@ -1455,6 +1473,9 @@ def warm() -> bool:
         request_kind("warm-up line with nothing in it")
         _first_clause_head("Warm-up line, with nothing in it.")   # imports first_clause (and its flag reader)
         import claim_correction  # noqa: F401 - imported by the first REPLACED claim of a session otherwise
+        _WARMED = True
         return True
-    except Exception:  # noqa: BLE001 - a warm-up must never break start-up; the first turn then pays the lazy read
+    except Exception as exc:  # noqa: BLE001 - a warm-up must never break start-up; the guard then loads lazily, as before
+        logger.warning("write_claim_guard.warm failed (%s): lazy loads stay inline", type(exc).__name__)
+        _WARMED = True                  # tried once: a failing load is not retried on every turn
         return False
