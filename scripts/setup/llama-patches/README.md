@@ -144,9 +144,17 @@ systemctl --user restart llama-server
 curl -sf http://127.0.0.1:11434/health
 
 # 3. measure
-#   a) voice replay gate: PASS required
+#   a) voice replay gate: PASS required (compares against the saved baseline; reads status from the results file)
+python3 scripts/maintenance/voice_regression_probe.py
+python3 -c "import json,os;print(json.load(open(os.path.expanduser('~/.cache/zoe/voice_regression_last.json')))['status'])"
 #   b) byte-identical outputs vs the stock build on a fixed prompt set at temperature 0
-#      (run the set against stock first, save; run again on the patched build; diff)
+#      (run the set against stock first, save; run again on the patched build; diff). prompts.txt = one prompt per line.
+run_set() { while IFS= read -r p; do
+    jq -n --arg p "$p" '{prompt:$p,n_predict:48,temperature:0,seed:1,cache_prompt:false}' \
+      | curl -sf http://127.0.0.1:11434/completion -d @- | jq -r .content; done < prompts.txt; }
+run_set > out-stock.txt      # before step 2 (stock build still serving)
+run_set > out-patched.txt    # after step 2 (patched build serving)
+diff out-stock.txt out-patched.txt && echo IDENTICAL
 #   c) after 24 h: RSS and MemAvailable
 systemctl --user show llama-server -p MainPID | cut -d= -f2 | xargs -I{} grep VmRSS /proc/{}/status
 grep MemAvailable /proc/meminfo

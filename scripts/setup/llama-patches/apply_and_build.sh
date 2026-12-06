@@ -70,14 +70,15 @@ fi
 nice -n 19 cmake -B "$BDIR" "${CMAKE_ARGS[@]}"
 
 # build in the background-able foreground; abort the compile if the box needs the memory back
-nice -n 19 cmake --build "$BDIR" --target llama-server -j"$JOBS" &
+# setsid: the build leads its own process group, so a pause signals cmake AND every compiler it spawned
+setsid nice -n 19 cmake --build "$BDIR" --target llama-server -j"$JOBS" &
 bp=$!
 while kill -0 "$bp" 2>/dev/null; do
   sleep 20
   if ! why=$(clear_to_build); then
-    echo "pausing build: $why"; pkill -P "$bp" || true; kill "$bp" 2>/dev/null || true; wait "$bp" || true
+    echo "pausing build: $why"; kill -TERM -- "-$bp" 2>/dev/null || kill "$bp" 2>/dev/null || true; wait "$bp" || true
     until why=$(clear_to_build); do sleep 60; done
-    echo "resuming"; nice -n 19 cmake --build "$BDIR" --target llama-server -j"$JOBS" & bp=$!
+    echo "resuming"; setsid nice -n 19 cmake --build "$BDIR" --target llama-server -j"$JOBS" & bp=$!
   fi
 done
 wait "$bp"

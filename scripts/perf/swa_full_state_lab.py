@@ -137,12 +137,13 @@ def main() -> int:
     ap.add_argument("--deep", type=int, default=1000, help="tokens cut off A's end for the deep case")
     ap.add_argument("--shallow", type=int, default=200, help="tokens cut off A's end for the shallow case")
     ap.add_argument("--label", default="run")
+    ap.add_argument("--log-dir", default="/tmp", help="where the server logs go (default /tmp)")
     ap.add_argument("--json")
     a = ap.parse_args()
     if a.port < 1024 or a.port == 11434:
         raise SystemExit("refusing: pick a scratch port, never the live brain")
 
-    log = f"/tmp/swa_full_state_lab_{a.label}.log"
+    log = os.path.join(a.log_dir, f"swa_full_state_lab_{a.label}.log")
     base = filler(a.prefix_words, 7)
     tail_a = " Question: what is the colour of the sea? Answer:"
     results: dict = {"label": a.label, "env_LLAMA_SWA_FULL_STATE": os.environ.get("LLAMA_SWA_FULL_STATE")}

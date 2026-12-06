@@ -6,6 +6,7 @@ first test fails.
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -127,8 +128,13 @@ def test_each_cold_control_gets_a_fresh_server_and_no_prompt_cache(monkeypatch, 
     monkeypatch.setattr(mod, "complete", fake_complete)
     monkeypatch.setattr(mod, "tokens", lambda port, text: list(range(3000)))
     monkeypatch.setattr(mod, "detok", lambda port, toks: "x")
-    monkeypatch.setattr(sys, "argv", ["x", "--server", "/bin/true", "--model", "m", "--label", "unit-fresh"])
+    monkeypatch.chdir(tmp_path)
+    before = set(os.listdir(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["x", "--server", "/bin/true", "--model", "m", "--label", "unit-fresh",
+                                      "--log-dir", str(tmp_path)])
     assert mod.main() == 0
+    assert all(Path(p).parent == tmp_path for p in started), "every server log lives under the test's tmp dir"
+    assert set(os.listdir(tmp_path)) - before == {Path(p).name for p in started}, "nothing else was written"
     assert len(started) == 3, "one lab server plus a FRESH cold server for each of the two controls"
     assert len(cold_calls) == 2 and len({p for p, _ in cold_calls}) == 2, "the two cold answers come from different servers"
     assert all(cp is False for _, cp in cold_calls), "the cold reference never uses the prompt cache"
@@ -245,3 +251,20 @@ def test_a_dead_child_is_never_accepted_even_if_something_answers(monkeypatch, t
             mod.Server(_args(mod, tmp_path, other.server_address[1]), 256, str(tmp_path / "l.log"))
     finally:
         other.shutdown()
+
+
+def test_control_without_a_log_dir_the_logs_go_to_the_default_tmp(monkeypatch, tmp_path):
+    """Control for the test above: the default really is outside tmp_path, so the --log-dir assertions can fail."""
+    mod = _lab()
+    started: list = []
+
+    class FakeServer:
+        def __init__(self, a, cache_ram, log):
+            started.append(log)
+            raise SystemExit("stop")
+
+    monkeypatch.setattr(mod, "Server", FakeServer)
+    monkeypatch.setattr(sys, "argv", ["x", "--server", "/bin/true", "--model", "m", "--label", "unit-ctl"])
+    with pytest.raises(SystemExit):
+        mod.main()
+    assert started and not str(started[0]).startswith(str(tmp_path)) and started[0].startswith("/tmp/swa_full_state_lab_")
