@@ -766,11 +766,16 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
         # a failed physical erase is NOT "forgotten": the text is still on disk. The rows stay rejected; a retry finishes it.
         erased = await svc.erase_rows(user_id, [g for g in gone if g != ref.id], actor=user_id, reason=reason, acting=acting, audit_first=True)
         plan.note_erase(result=erased)
-        unconfirmed = unconfirmed or _physical_unconfirmed(erased)
+        if _physical_unconfirmed(erased):
+            # the scrub of the history rows did not confirm: the TARGET row stays (rejected), so the retry still finds it and its
+            # scrub covers the whole palace; with no durable plan it is the only lead left
+            raise RuntimeError("physical erase did not confirm")
     if can_erase:
         done = await svc.erase_rows(user_id, [ref.id], actor=user_id, reason=reason, acting=acting, audit_first=True)
         plan.note_erase(result=done)
-        unconfirmed = unconfirmed or _physical_unconfirmed(done)
+        unconfirmed = _physical_unconfirmed(done)
+        if unconfirmed:
+            await _keep_scrub_marker(svc, user_id, ref.id, plan)
     if unconfirmed:     # the scrub did not confirm: the plan (when there is one) stays parked; the person is told, never "forgotten"
         raise RuntimeError("physical erase did not confirm")
     await plan.ok()
@@ -778,6 +783,20 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     if status == "rejected" and len(gone) == 1 + len(chain) and not chain_new and not words_erased and not physical:
         return "gone"          # already forgotten earlier and nothing was left to remove
     return "forgotten"
+
+
+async def _keep_scrub_marker(svc: Any, owner: str, row_id: str, plan: Any, note: str = "scrub_pending") -> None:
+    """The target's own scrub did not confirm and its row is already deleted. With a durable plan (the shadow store) the replay
+    finishes it; with NONE, nothing would: the person's repeat would find no row and answer "gone" while residue stays. So put the
+    row back as a content-free REJECTED marker (no words, no links): the repeat finds it, erases it and scrubs again. Best effort -
+    the request fails either way ('try again')."""
+    if getattr(plan, "entry", None) is not None or not hasattr(svc, "_write_row"):
+        return
+    try:
+        await svc._run_sync(svc._write_row, row_id, "forgotten", {
+            "user_id": owner, "wing": owner, "status": "rejected", "review_note": note})
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("MEMORY_SPACE scrub marker not written (%s)", type(exc).__name__)
 
 
 def _physical_unconfirmed(result: Any) -> bool:
@@ -863,11 +882,14 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
     if can_erase and len(gone) > 1:
         erased = await svc.erase_rows(owner, [g for g in gone if g != ref.id], actor=actor, reason="forgotten by a guardian", acting=acting, audit_first=True)
         plan.note_erase(result=erased)
-        unconfirmed = _physical_unconfirmed(erased)
+        if _physical_unconfirmed(erased):       # the target stays (rejected): the retry still finds it (see forget_row)
+            raise RuntimeError("physical erase did not confirm")
     if can_erase:
         done = await svc.erase_rows(owner, [ref.id], actor=actor, reason="forgotten by a guardian", acting=acting, audit_first=True)
         plan.note_erase(result=done)
-        unconfirmed = unconfirmed or _physical_unconfirmed(done)
+        unconfirmed = _physical_unconfirmed(done)
+        if unconfirmed:
+            await _keep_scrub_marker(svc, owner, ref.id, plan, "guardian_forget")   # the note a guardian retry resumes on
     if unconfirmed:
         raise RuntimeError("physical erase did not confirm")
     await plan.ok()

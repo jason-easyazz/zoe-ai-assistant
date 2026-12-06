@@ -1093,6 +1093,42 @@ def test_the_page_and_guardian_forgets_ask_for_audit_first(svc, monkeypatch, for
 
 
 @pytest.mark.parametrize("forget", _forgetters())
+@pytest.mark.parametrize("fails_at", ["history_scrub", "target_scrub"])
+def test_a_failed_scrub_with_no_shadow_plan_is_finished_by_the_repeat(svc, monkeypatch, forget, fails_at):
+    """No shadow state, so no durable plan. A scrub that does not confirm leaves residue of rows already deleted; the person's repeat
+    must still find a row to erase (the target is kept, or put back as a content-free rejected marker) and scrub again, never answer
+    "gone" with residue on disk. Control: no marker / target erased after a failed history scrub -> the repeat finds nothing and the
+    residue stays (red)."""
+    _erasing_store(svc, monkeypatch)
+    state = {"calls": 0, "residue": set(), "fail_on": 1 if fails_at == "history_scrub" else 2, "pending": set()}
+    real_erase = svc.erase_rows
+    real_delete = svc._delete_ids
+
+    def delete(ids):
+        state["pending"].update(ids)
+        return real_delete(ids)
+
+    async def scrub(_needles):
+        state["calls"] += 1
+        if state["calls"] == state["fail_on"] and not state.get("done"):
+            state["residue"] |= state["pending"]
+            return {"ok": False}
+        state["residue"].clear()
+        state["pending"].clear()
+        return {"ok": True}
+    monkeypatch.setattr(svc, "_physical_erase", scrub)
+    monkeypatch.setattr(svc, "_delete_ids", delete)
+    head, ids = _versions(svc, 2)
+    with pytest.raises(RuntimeError):
+        run(forget(svc, head))
+    assert state["residue"], "precondition: the failed scrub left residue"
+    state["done"] = True
+    assert run(forget(svc, head)) == "forgotten", "the repeat found nothing to finish"
+    assert not state["residue"], state
+    assert [_status(svc, v) for v in [head, *ids]] == [None] * 3
+
+
+@pytest.mark.parametrize("forget", _forgetters())
 def test_a_physical_scrub_that_did_not_confirm_is_not_forgotten(svc, monkeypatch, forget):
     """erase_rows answering physical.ok == false: the request FAILS (the route says 'try again') and a durable plan stays parked.
     Control: ignoring ``physical.ok`` -> returns 'forgotten' (red)."""
