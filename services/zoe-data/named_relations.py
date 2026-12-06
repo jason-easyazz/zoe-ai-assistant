@@ -399,7 +399,9 @@ async def _mint_owned_people(db, user_id: str, rel: NamedRelation) -> int:
     and may be only an id. The owner link is therefore the row's own ``user_id`` plus the
     ``relationship`` column, which is also what the contact UI and the people recall read. A
     listed name that already resolves to someone with a different name is left alone (the fact
-    keeps it); an existing row of the same name only gains the role when it has none. Never
+    keeps it); an existing row of the same name only gains the role when it has none (with
+    ``ZOE_PEOPLE_STRICT_ATTACH``: only a row whose WHOLE name is the listed name - a contact
+    matched by one shared word gets no role and no second row is minted). Never
     raises; returns the number of rows created."""
     import uuid
 
@@ -417,6 +419,13 @@ async def _mint_owned_people(db, user_id: str, rel: NamedRelation) -> int:
             existing = res.person_id
             if existing:
                 if await _name_clash(db, user_id, name):
+                    continue
+                if res.tier != "exact" and pe.strict_attach_enabled():
+                    # ZOE_PEOPLE_STRICT_ATTACH: "my kids are Sam and Mika" is about A Sam - the one contact who shares
+                    # that word ("Sam Jones") is not thereby the member's child. Only the exact name takes the role; the
+                    # list itself is already kept, names and all, as the member's fact.
+                    logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=first_name_only - listed role not stamped",
+                                user_id, res.tier)
                     continue
                 await _set_role_if_blank(db, user_id, existing, role)
                 continue
@@ -489,6 +498,13 @@ async def _apply_one(rel: NamedRelation, *, user_id: str, source: str, session_i
         await pe._hold_fact_belief(user_id, rel.owner, fact, origin=source, basis="ambiguous_name",
                                    extra={"ambiguous_name": rel.owner, "fact_type": "named_relations"})
         return 0
+    basis = await pe._attach_hold_basis(owner_res, user_id, db, excerpt)
+    if basis:
+        # one person answers to the owner's name, but not surely THIS person (ZOE_PEOPLE_STRICT_ATTACH): held, like the above
+        logger.info("PERSON_NOT_GUESSED user=%s tier=%s basis=%s - named relations held", user_id, owner_res.tier, basis)
+        await pe._hold_fact_belief(user_id, rel.owner, fact, origin=source, basis=basis,
+                                   extra=pe._held_extra(owner_res, rel.owner, fact_type="named_relations"))
+        return 0
     owner_id = owner_res.person_id
     mem_id = await pe._ingest_to_mempalace(
         fact, user_id, rel.owner, owner_id, memory_type="person", source=source,
@@ -505,7 +521,8 @@ async def _apply_one(rel: NamedRelation, *, user_id: str, source: str, session_i
             if await _name_clash(db, user_id, name) or await _kept_pet(db, user_id, rel, name):
                 logger.debug("named_relations: edge for a listed name withheld (clash/pet)")
                 continue
-            await pe._write_relationship(user_id, *edge, db, evidence=_evidence(pe, user_id, source, turn_text if turn_text is not None else excerpt, name))
+            await pe._write_relationship(user_id, *edge, db, evidence=_evidence(pe, user_id, source, turn_text if turn_text is not None else excerpt, name),
+                                         context_text=excerpt)
             wrote = 1
         except Exception as exc:  # noqa: BLE001 - one bad name never costs the others
             logger.debug("named_relations: edge write failed (%s)", type(exc).__name__)
