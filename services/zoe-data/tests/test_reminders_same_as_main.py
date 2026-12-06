@@ -139,8 +139,31 @@ def _main_without_the_snooze_precancel(record):
     return None
 
 
+#: The FOURTH deliberate change (issue #2819): a create ensures the member's ``users`` row first (``reminders.user_id`` is a foreign
+#: key to it, and the row used to appear only on a first chat turn, so a new member's first reminder was a 500). Main's record plus
+#: exactly that one idempotent statement, directly before the ``INSERT INTO reminders``, is the record here.
+ENSURE_USER = "INSERT INTO users (id, name, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING"
+
+
+def _without_the_user_row(record):
+    """Filters the ensure statement out. It must be present EXACTLY once per ``INSERT INTO reminders`` (so none in a scenario that
+    creates nothing), so a missing or doubled statement fails here instead of being silently filtered."""
+    inserts = sum(1 for e in record if e[0] == "sql" and str(e[1]).startswith("INSERT INTO reminders"))
+    ensures = sum(1 for e in record if e[0] == "sql" and e[1] == ENSURE_USER)
+    assert ensures == inserts, f"the user-row insert is present {ensures} times for {inserts} reminder insert(s)"
+    out = []
+    for i, e in enumerate(record):
+        if e[0] == "sql" and e[1] == ENSURE_USER:
+            nxt = record[i + 1]
+            assert nxt[0] == "sql" and nxt[1].startswith("INSERT INTO reminders") and e[2] == [nxt[2][1]] * 2 + ["member"], (e, nxt[:2])
+            continue
+        out.append(e)
+    return out
+
+
 @pytest.mark.parametrize("name", sorted(ON_MAIN))
 def test_every_moved_entry_point_does_exactly_what_main_did(here, name):
+    here = {**here, name: _without_the_user_row(list(here[name]))}
     if name in CHANGED_HERE:
         record = list(here[name])
         assert record.count(CHANGED_HERE[name]) == 1
