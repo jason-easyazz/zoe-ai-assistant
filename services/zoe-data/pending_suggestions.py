@@ -1260,5 +1260,9 @@ async def execute_suggestion(suggestion_id: str, user_id: str, *, acting: "Optio
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:
+        from calendar_service import EventRefused
+
+        if isinstance(exc, EventRefused):      # a calendar title that is only a day: "What should I call it?" (or the kernel's own sentence)
+            return {"ok": False, "error": exc.line()}
         logger.warning("pending_suggestions.execute failed: %s", exc)
         return {"ok": False, "error": str(exc)}

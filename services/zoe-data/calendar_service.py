@@ -117,7 +117,8 @@ _TITLE_NUMBER_RE = re.compile(r"^\d{1,4}(?:[:.]\d{2})?(?:st|nd|rd|th)?(?:[ap]\.?
 
 
 def _calendar_words() -> frozenset:
-    """Day, month, day-part and plan words of every lexicon (lexicons_data/*.json: the same words the rest of the calendar reads)."""
+    """Day, month, day-part and plan words of every lexicon (lexicons_data/*.json: the same words the rest of the calendar reads).
+    Read ONCE, when this module is imported (``routers.calendar`` imports it at start-up), never inside a write on the event loop."""
     import lexicons
 
     words: set = set()
@@ -132,13 +133,19 @@ def _calendar_words() -> frozenset:
     return frozenset(w for entry in words for w in entry.split())
 
 
+try:
+    _CALENDAR_WORDS: frozenset = _calendar_words()
+except Exception:  # noqa: BLE001 - a lexicon that will not load leaves the filler and number words (fail open: more titles pass)
+    _CALENDAR_WORDS = frozenset()
+
+
 def is_bare_title(title: object) -> bool:
     """True when ``title`` is empty or made only of day / date / time words and filler: not what an event is called.
     "dentist Friday" and "Friday dinner with Sam" carry a real word, so they are NOT bare."""
     tokens = re.findall(r"[^\W_]+(?:['\u2019.:][^\W_]+)*", str(title or "").lower())
     if not tokens:
         return True
-    known = _calendar_words()
+    known = _CALENDAR_WORDS
     return all(t in _TITLE_FILLER or t in known or _TITLE_NUMBER_RE.match(t) for t in tokens)
 
 

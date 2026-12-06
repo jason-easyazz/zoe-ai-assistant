@@ -9,6 +9,7 @@ Control run (reported in the PR): ``is_bare_title`` made to return False -> ever
 Synthetic names only.
 """
 import contextlib
+from datetime import date
 
 import pytest
 
@@ -68,12 +69,32 @@ def test_real_titles_are_not_bare(title):
     assert not cal.is_bare_title(title)
 
 
-# 1. The expert's slot fill (the path that wrote "Friday"): a first turn, and the same long after a calendar answer (the guard
-#    reads only the title, so the 90 s window the re-ask uses changes nothing: both arms assert zero rows).
+# 1. The expert's slot fill (the path that wrote "Friday"), a first turn.
 @pytest.mark.asyncio
 @pytest.mark.parametrize("title", BARE)
-@pytest.mark.parametrize("arm", ["first_turn", "after_window"])
-async def test_a_bare_day_writes_nothing_and_asks_for_a_name(store, title, arm):
+async def test_a_bare_day_writes_nothing_and_asks_for_a_name(store, title):
+    reply = await execute_intent(Intent("calendar_create", {"title": title, "date": "friday"}), "member-ova")
+    assert reply == ASK
+    assert store.rows() == []
+
+
+# ...and the same MORE than the follow-up window after a calendar answer: the panel's remembered calendar read is set, the clock
+# moves past ZOE_CALENDAR_FOLLOWUP_TTL_S (so the follow-up reading no longer claims the words), and the slot fill still writes nothing.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", ["Friday", "No, Friday", "on Friday", "next Friday", "Friday at 3"])
+async def test_a_bare_day_after_the_followup_window_writes_nothing(store, monkeypatch, title):
+    import time
+
+    import skybridge_service as sky
+    from conversation_cues import calendar_followup_ttl_s
+
+    out = {"handled": True, "skybridge_context": {}}
+    sky._remember_calendar_read(sky.SkybridgeIntent("calendar", "show", "Thursday", date(2026, 12, 10), date(2026, 12, 10)), out)
+    ctx = out["skybridge_context"]
+    assert sky._CALENDAR_READ_KEY in ctx                                  # a calendar answer was just given
+    real = time.time
+    monkeypatch.setattr(sky.time, "time", lambda: real() + calendar_followup_ttl_s() + 5)
+    assert sky._calendar_followup_intent("what is it", ctx) is None       # the window is over: the clock really moved
     reply = await execute_intent(Intent("calendar_create", {"title": title, "date": "friday"}), "member-ova")
     assert reply == ASK
     assert store.rows() == []
@@ -145,3 +166,50 @@ async def test_the_mcp_tool_refuses_a_bare_title(monkeypatch):
                                          actor_context={"user_id": "member-ova"})
     assert out.get("status") == "refused" and ASK in out["error"]
     assert db.rows() == []
+
+
+# A suggestion accepted with a bare title says the ask (not str(exc)) and writes nothing.
+@pytest.mark.asyncio
+async def test_accepting_a_bare_title_suggestion_says_what_to_call_it(monkeypatch):
+    import pending_suggestions as ps
+
+    class _Tx:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _Conn(_Store):
+        def transaction(self):
+            return _Tx()
+
+        async def fetchrow(self, *a):
+            return {"action_type": "calendar_create", "pre_filled_slots": '{"title": "Friday", "start_date": "2099-07-10"}'}
+
+    conn = _Conn()
+
+    @contextlib.asynccontextmanager
+    async def bounded(_pool):
+        yield conn
+
+    monkeypatch.setattr(ps, "bounded_conn", bounded)
+    monkeypatch.setattr(ps, "get_pool", lambda: object())
+    out = await ps.execute_suggestion("s1", "member-ova")
+    assert out == {"ok": False, "error": ASK}
+    assert conn.rows() == []
+
+
+# The check never reads a file: the words are read once at import (a cold cache would block the event loop in a write).
+def test_the_bare_title_check_does_no_file_io(monkeypatch):
+    import builtins
+
+    import lexicons
+
+    opened = []
+    real_open = builtins.open
+    monkeypatch.setattr(builtins, "open", lambda *a, **k: (opened.append(a), real_open(*a, **k))[1])
+    monkeypatch.setattr(lexicons, "load", lambda *a, **k: opened.append("load") or {})
+    monkeypatch.setattr(lexicons, "available", lambda *a, **k: opened.append("available") or ())
+    assert cal.is_bare_title("next Friday at 3") and not cal.is_bare_title("dentist Friday")
+    assert opened == []
