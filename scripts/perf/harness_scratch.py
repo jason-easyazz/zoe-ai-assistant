@@ -34,6 +34,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -115,11 +116,75 @@ def parse_env_file(path: Path) -> dict:
     return out
 
 
-def service_env(service_dir: Path) -> dict:
-    """What systemd hands the live zoe-data: the repo-root .env, then the service .env (which wins)."""
-    root = Path(service_dir).resolve().parents[1]
+#: set to ``0`` to read only the two checkout files (``.env`` at the repo root, then the service ``.env``) instead of what the live
+#: unit loads. Default on: a harness that measures a different configuration from the house measures nothing about the house.
+UNIT_ENV_VAR = "ZOE_HARNESS_UNIT_ENV"
+UNIT_NAME = "zoe-data.service"
+_ENV_FILES_LINE = re.compile(r"^EnvironmentFiles=(?P<path>.*?)(?:\s+\(ignore_errors=(?:yes|no)\))?\s*$")
+
+
+def _systemctl_show(prop: str, unit: str = UNIT_NAME) -> Optional[str]:
+    """``systemctl --user show <unit> -p <prop>`` output, or None when systemctl is missing, fails or times out (CI, a laptop)."""
+    try:
+        res = subprocess.run(["systemctl", "--user", "show", unit, "-p", prop], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return res.stdout if res.returncode == 0 else None
+
+
+def parse_unit_environment_files(text: Optional[str]) -> list:
+    """The EnvironmentFile paths, in load order, from ``systemctl show -p EnvironmentFiles`` output (the ``(ignore_errors=...)``
+    suffix is dropped: a file that is missing simply contributes nothing, as ``parse_env_file`` returns {} for it)."""
+    paths: list = []
+    for raw in (text or "").splitlines():
+        m = _ENV_FILES_LINE.match(raw.strip())
+        if m and m.group("path").strip():
+            paths.append(Path(m.group("path").strip()))
+    return paths
+
+
+def parse_unit_environment(text: Optional[str]) -> dict:
+    """The ``Environment=`` assignments from ``systemctl show -p Environment`` output (names to values; shell-style quoting)."""
+    out: dict = {}
+    for raw in (text or "").splitlines():
+        if not raw.startswith("Environment="):
+            continue
+        try:
+            words = shlex.split(raw[len("Environment="):])
+        except ValueError:
+            continue
+        for word in words:
+            key, sep, value = word.partition("=")
+            if sep and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+                out[key] = value
+    return out
+
+
+def service_env(service_dir: Path, *, log=None) -> dict:
+    """What systemd hands the live zoe-data. With the unit visible to ``systemctl --user`` (and loading this ``service_dir``'s
+    ``.env``): its ``Environment=`` first, then every EnvironmentFile in the unit's own order, a later file winning (the unit's
+    drop-in ``switch-on.env`` loads last, so the house's switch-on flags win) - systemd's rule is that an EnvironmentFile overrides
+    ``Environment=``. Otherwise (no systemctl, another checkout, ``ZOE_HARNESS_UNIT_ENV=0``): the repo-root ``.env`` then the
+    service ``.env`` (which wins), as before. ``log`` (default: stderr) is told WHICH source was used, as file names only: never
+    a value. Before this read the unit's files (2026-12-06) every replay stack ran with the switch-on flags OFF."""
+    say = log or (lambda m: print(m, file=sys.stderr))
+    service_dir = Path(service_dir)
+    root = service_dir.resolve().parents[1]
+    if os.environ.get(UNIT_ENV_VAR, "1").strip() != "0":
+        files = parse_unit_environment_files(_systemctl_show("EnvironmentFiles"))
+        mine = (service_dir / ".env").resolve()
+        if files and any(f.resolve() == mine for f in files):
+            env = parse_unit_environment(_systemctl_show("Environment"))
+            for f in files:
+                env.update(parse_env_file(f))
+            say(f"harness env: the unit's own ({UNIT_NAME}): Environment= then {len(files)} EnvironmentFile(s) in order: "
+                + ", ".join(f.name for f in files))
+            return env
+        say("harness env: systemctl does not describe this service (or is unavailable): the checkout .env files only")
+    else:
+        say(f"harness env: {UNIT_ENV_VAR}=0: the checkout .env files only")
     env = parse_env_file(root / ".env")
-    env.update(parse_env_file(Path(service_dir) / ".env"))
+    env.update(parse_env_file(service_dir / ".env"))
     return env
 
 
