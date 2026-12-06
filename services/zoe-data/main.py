@@ -1194,6 +1194,8 @@ async def lifespan(app: FastAPI):
         import startup_warmups
         asyncio.create_task(asyncio.to_thread(startup_warmups.prebuild_route_tables, app), name="route_table_prebuild")
         asyncio.create_task(asyncio.to_thread(startup_warmups.warm_safety_patterns), name="safety_pattern_warm")   # first-sound 12-05
+        if startup_warmups.write_claim_guard_wanted():       # guard off: one flag read, no task, no thread
+            asyncio.create_task(asyncio.to_thread(startup_warmups.warm_write_claim_guard), name="write_claim_guard_warm")
     except Exception:  # noqa: BLE001 - never raises into lifespan
         pass
     _schedule_unclear_turn_warm()
