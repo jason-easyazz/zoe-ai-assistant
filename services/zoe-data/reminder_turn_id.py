@@ -34,12 +34,12 @@ def _digest(*parts: object) -> str:
 
 def bind_turn(source: str, *ident: object) -> None:
     """Name the turn this task is running (``source`` + the parts that make it unique), or clear it when any part is unusable."""
-    from typed_env import flag
-    if not flag("ZOE_REMINDER_REQUEST_ID"):     # flag off: one flag read, nothing hashed on the event loop
-        _TURN_IDENTITY.set(None)
-        return
     clean = [str(p).strip() for p in ident]
     if not clean or not all(clean) or not _SAFE_ID.match(clean[-1]):
+        _TURN_IDENTITY.set(None)                # no usable id (older daemon/client): the flag is never read
+        return
+    from typed_env import flag
+    if not flag("ZOE_REMINDER_REQUEST_ID"):     # an id but the flag off: one flag read, nothing hashed
         _TURN_IDENTITY.set(None)
         return
     _TURN_IDENTITY.set(_digest(source, *clean))

@@ -5132,7 +5132,8 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
         # Pass the claim we already scored: re-scoring here would append a
         # second shadow row + journal line for this one spoken turn.
         return _do_single_turn(pa, wav, prompt_on_empty=prompt_on_empty,
-                               voice_claim=voice_claim, window=window, wake_turn=wake_turn)
+                               voice_claim=voice_claim, window=window, wake_turn=wake_turn,
+                               utt_id=utt_id)   # same utterance: the same reminder request id if the stream was processed
 
     # The server answered WITHOUT running the brain (pre-brain utterance gate):
     #  * incomplete - the transcript ends mid-clause; _turn_with_monitor listens a
@@ -5239,7 +5240,8 @@ def _post_turn_riding_restart(turn_payload: dict, on_restart=None, path: str = "
 
 def _do_single_turn(pa: pyaudio.PyAudio, wav: bytes, *, prompt_on_empty: bool = True,
                     conversation: bool = False, voice_claim: object = _CLAIM_UNSET,
-                    window: str = "", text: "str | None" = None, wake_turn: bool = False) -> bool:
+                    window: str = "", text: "str | None" = None, wake_turn: bool = False,
+                    utt_id: str = "") -> bool:
     """Process one recorded WAV: combined STT+LLM+TTS via /api/voice/turn.
 
     ``wake_turn``: a wake-word turn whose transcript is only the wake word plays no reply
@@ -5287,7 +5289,7 @@ def _do_single_turn(pa: pyaudio.PyAudio, wav: bytes, *, prompt_on_empty: bool = 
     turn_payload: dict = {"text": text, "panel_id": PANEL_ID} if text else {"audio_base64": audio_b64_wav, "panel_id": PANEL_ID}
     # One id per blocking turn, minted before the POST: a retry of this POST resends the same dict, so the server's reminder
     # request id (reminder_turn_id) is the same for the same utterance. Additive key; an older server ignores it.
-    turn_payload["utt_id"] = uuid.uuid4().hex
+    turn_payload["utt_id"] = utt_id or uuid.uuid4().hex   # a stream fallback passes the stream's id: one utterance, one id
     if voice_claim:
         # A claim + raw score; the server applies its own threshold.
         turn_payload["voice_user_id"], turn_payload["voice_score"] = voice_claim

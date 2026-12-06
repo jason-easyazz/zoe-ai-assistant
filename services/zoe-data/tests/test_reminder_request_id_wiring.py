@@ -76,14 +76,29 @@ def test_the_id_is_stable_across_retries_and_differs_by_turn_and_part(door):
     assert len({a1, p1, p2}) == 3 and all(len(x) <= 128 for x in (a1, p1, p2))
 
 
-def test_no_identity_or_flag_off_means_no_id(door, monkeypatch):
-    assert rti.turn_request_id() is None                      # nothing bound: never reads the flag, never invents an id
+def _count_flag_reads(monkeypatch):
+    import typed_env
+    reads = []
+    real = typed_env.flag
+    monkeypatch.setattr(typed_env, "flag", lambda name, *a, **k: reads.append(name) or real(name, *a, **k))
+    return reads
+
+
+def test_no_identity_never_reads_the_flag(door, monkeypatch):
+    reads = _count_flag_reads(monkeypatch)
+    rti._TURN_IDENTITY.set(None)
+    assert rti.turn_request_id() is None and reads == []       # nothing bound: no flag read, no invented id
     rti.bind_turn("voice", "hall", "")                         # an older daemon: no utt_id
-    assert rti.turn_request_id() is None
     rti.bind_turn("voice", "hall", "short")                    # not a plausible id
-    assert rti.turn_request_id() is None
-    rti.bind_turn("voice", "hall", "a" * 32)
+    rti.bind_turn("chat", "member-a", "")                      # a chat client without client_msg_id
+    assert rti.turn_request_id() is None and reads == []
+
+
+def test_an_id_with_the_flag_off_reads_it_once_and_makes_no_id(door, monkeypatch):
     monkeypatch.setenv("ZOE_REMINDER_REQUEST_ID", "0")
+    reads = _count_flag_reads(monkeypatch)
+    rti.bind_turn("voice", "hall", "a" * 32)
+    assert reads == ["ZOE_REMINDER_REQUEST_ID"]
     assert rti.turn_request_id() is None
 
 
