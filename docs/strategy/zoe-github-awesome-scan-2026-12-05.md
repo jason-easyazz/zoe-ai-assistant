@@ -113,8 +113,8 @@ below proposes replacing a locked component.
   API keys/demo data; optional Google Calendar, Home Assistant, Immich, Music Assistant;
   optional AI drafting needs an Anthropic/OpenAI/Gemini key.
 - **Implication for Zoe:** the Pi touch panel's content model, nearly ready-made — calendar,
-  tasks, dinner, timers, memories. Either run Burrow's `/panel` as the panel's dashboard
-  surface with Zoe as the voice layer, or replicate its module list as Zoe tools. Caution:
+  tasks, dinner, timers, memories. Do not run Burrow (patterns only, nothing installed);
+  replicate its module list as Zoe tools. Caution:
   don't split the household surface in two; check Bun-on-ARM and its demo-data defaults
   before adopting whole. (NetworkChuck's video build used a Pi 5 + 27-inch Waveshare
   touchscreen + a Hermes agent on Proxmox — separate from the repo.)
