@@ -1,7 +1,10 @@
 ---
 type: scorecard
+title: What works in the house
+description: One line per thing a person would notice, each with how far it has really got (merged, on, replayed) and the date of the evidence, plus the measured voice-feel baseline.
 audience: owner + all agents
 updated: 2026-12-06
+timestamp: 2026-12-06T00:00:00+08:00
 ---
 # What works in the house
 
@@ -14,8 +17,8 @@ One line per thing a person would notice. Every claim says how far it has really
 
 A level is only claimed with evidence; "not yet" is a normal answer. A pass at one level never stands in for another
 (the household harness, a real-model replay and the panel each catch different failures). Update a line when its state
-changes; keep the date of the evidence, not of the edit. Ideas live in [IDEAS.md](IDEAS.md), the order of work in
-[ROADMAP.md](ROADMAP.md), deferred findings in the follow-ups register.
+changes; keep the date of the evidence, not of the edit. Ideas live in [IDEAS.md](../IDEAS.md), the order of work in
+[ROADMAP.md](../ROADMAP.md), deferred findings in the follow-ups register.
 
 ## How it feels now (the numbers a person feels)
 
