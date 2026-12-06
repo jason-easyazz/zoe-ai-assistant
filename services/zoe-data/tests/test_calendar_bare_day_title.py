@@ -203,9 +203,8 @@ async def test_the_mcp_tool_refuses_a_bare_title(monkeypatch):
     assert db.rows() == []
 
 
-# A suggestion accepted with a bare title says the ask (not str(exc)) and writes nothing.
-@pytest.mark.asyncio
-async def test_accepting_a_bare_title_suggestion_says_what_to_call_it(monkeypatch):
+def _accept(monkeypatch, slots_json, boom=None):
+    """Accept one synthetic suggestion through the real ``execute_suggestion`` on a fake connection."""
     import pending_suggestions as ps
 
     class _Tx:
@@ -219,8 +218,11 @@ async def test_accepting_a_bare_title_suggestion_says_what_to_call_it(monkeypatc
         def transaction(self):
             return _Tx()
 
+        async def execute(self, sql, *params):      # asyncpg style: positional parameters
+            self.calls.append((sql, params))
+
         async def fetchrow(self, *a):
-            return {"action_type": "calendar_create", "pre_filled_slots": '{"title": "Friday", "start_date": "2099-07-10"}'}
+            return {"action_type": "calendar_create", "pre_filled_slots": slots_json}
 
     conn = _Conn()
 
@@ -230,9 +232,54 @@ async def test_accepting_a_bare_title_suggestion_says_what_to_call_it(monkeypatc
 
     monkeypatch.setattr(ps, "bounded_conn", bounded)
     monkeypatch.setattr(ps, "get_pool", lambda: object())
+    if boom is not None:
+        async def raising(*_a, **_k):
+            raise boom
+
+        monkeypatch.setattr(ps, "_execute_action", raising)
+    return ps, conn
+
+
+# A suggestion accepted with a bare OR EMPTY title says the ask (not str(exc)) and writes nothing: no default name is invented.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slots", ['{"title": "Friday", "start_date": "2099-07-10"}', '{"title": "", "start_date": "2099-07-10"}',
+                                   '{"start_date": "2099-07-10"}', '{"title": "  ", "description": "", "start_date": "2099-07-10"}'])
+async def test_accepting_a_bare_or_empty_title_suggestion_says_what_to_call_it(monkeypatch, slots):
+    ps, conn = _accept(monkeypatch, slots)
     out = await ps.execute_suggestion("s1", "member-ova")
     assert out == {"ok": False, "error": ASK}
     assert conn.rows() == []
+
+
+@pytest.mark.asyncio
+async def test_a_titled_suggestion_still_creates_one_row(monkeypatch):
+    ps, conn = _accept(monkeypatch, '{"title": "Dentist", "start_date": "2099-07-10"}')
+    out = await ps.execute_suggestion("s1", "member-ova")
+    assert out["ok"] is True and len(conn.rows()) == 1
+
+
+# Every OTHER calendar refusal answers exactly as on main: {"ok": False, "error": str(exc)} (the closed code), not a new sentence.
+@pytest.mark.asyncio
+async def test_another_calendar_refusal_keeps_mains_response(monkeypatch):
+    ps, _conn = _accept(monkeypatch, "{}", boom=cal.EventRefused("not_owner"))
+    out = await ps.execute_suggestion("s1", "member-ova")
+    assert out == {"ok": False, "error": "not_owner"}
+
+
+# A lexicon that will not load must not turn the guard off: the built-in English weekdays stay.
+def test_a_failing_lexicon_loader_keeps_the_builtin_weekdays(monkeypatch, caplog):
+    import lexicons
+
+    def boom(*_a, **_k):
+        raise OSError("synthetic: lexicon unreadable")
+
+    monkeypatch.setattr(lexicons, "available", boom)
+    with caplog.at_level("WARNING"):
+        words = cal._load_weekday_words()
+    assert {"friday", "monday", "sunday"} <= words
+    assert sum("weekday lexicon unavailable" in r.getMessage() for r in caplog.records) == 1
+    monkeypatch.setattr(cal, "_WEEKDAY_WORDS", words)
+    assert cal.is_bare_title("No, Friday") and not cal.is_bare_title("Friday Night")
 
 
 # The check never reads a file: the words are read once at import (a cold cache would block the event loop in a write).

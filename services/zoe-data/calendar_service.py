@@ -22,6 +22,7 @@ import/export in ``calendar_ical.py`` and, later, the sync connectors).
 
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 import uuid
@@ -124,10 +125,20 @@ def _weekday_words() -> frozenset:
     return frozenset(days)
 
 
-try:
-    _WEEKDAY_WORDS = _weekday_words()
-except Exception:  # noqa: BLE001 - a lexicon that will not load leaves today / tomorrow / tonight (fail open: more titles pass)
-    _WEEKDAY_WORDS = frozenset()
+#: English weekdays built in: the guard still works when a lexicon file will not load.
+_BUILTIN_WEEKDAYS = frozenset({"monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"})
+
+
+def _load_weekday_words() -> frozenset:
+    """The built-in English weekdays plus every lexicon's. A lexicon that will not load is logged ONCE and the built-in set stays."""
+    try:
+        return _BUILTIN_WEEKDAYS | _weekday_words()
+    except Exception as exc:  # noqa: BLE001 - never let a lexicon take the guard down
+        logging.getLogger(__name__).warning("calendar_service: weekday lexicon unavailable (%s); using the built-in English set", type(exc).__name__)
+        return _BUILTIN_WEEKDAYS
+
+
+_WEEKDAY_WORDS = _load_weekday_words()
 
 
 def is_bare_title(title: object) -> bool:
