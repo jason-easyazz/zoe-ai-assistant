@@ -123,6 +123,16 @@ UNIT_NAME = "zoe-data.service"
 _ENV_FILES_LINE = re.compile(r"^EnvironmentFiles=(?P<path>.*?)(?:\s+\(ignore_errors=(?:yes|no)\))?\s*$")
 
 
+def _unit_env_on() -> bool:
+    """``ZOE_HARNESS_UNIT_ENV`` (registered, default on), read through the registry's typed reader like every other flag."""
+    zd = str(REPO / "services" / "zoe-data")
+    if zd not in sys.path:
+        sys.path.insert(0, zd)
+    import typed_env
+
+    return bool(typed_env.flag(UNIT_ENV_VAR))
+
+
 def _systemctl_show(prop: str, unit: str = UNIT_NAME) -> Optional[str]:
     """``systemctl --user show <unit> -p <prop>`` output, or None when systemctl is missing, fails or times out (CI, a laptop)."""
     try:
@@ -170,7 +180,7 @@ def service_env(service_dir: Path, *, log=None) -> dict:
     say = log or (lambda m: print(m, file=sys.stderr))
     service_dir = Path(service_dir)
     root = service_dir.resolve().parents[1]
-    if os.environ.get(UNIT_ENV_VAR, "1").strip() != "0":
+    if _unit_env_on():
         files = parse_unit_environment_files(_systemctl_show("EnvironmentFiles"))
         mine = (service_dir / ".env").resolve()
         if files and any(f.resolve() == mine for f in files):
