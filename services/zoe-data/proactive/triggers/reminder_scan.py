@@ -554,8 +554,6 @@ async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = N
     # fires shortly from now (once), instead of being accepted and never firing.
     if run_at <= now_utc:
         if used_default_time and due_date == zoe_now(now_utc).date().isoformat():
-            if await _has_pending_marker(db, rid, row["user_id"]):    # an interrupted create: the same late note / missed notice as a timed one
-                return await _recover_past_due(db, row, run_at, now_utc)
             if await _fired_today(db, rid, now_utc):
                 return None
             run_at = now_utc + timedelta(minutes=_SAME_DAY_GRACE_MIN)

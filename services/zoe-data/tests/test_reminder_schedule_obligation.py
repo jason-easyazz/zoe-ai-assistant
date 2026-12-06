@@ -217,29 +217,6 @@ async def test_a_create_carries_the_marker_and_the_schedule_clears_it(world):
 
 
 @pytest.mark.asyncio
-async def test_date_only_today_marked_row_gets_the_late_note_or_the_notice(world, monkeypatch):
-    """A date-only reminder due today (default time already gone) that carries the marker takes the same recovery as a timed one."""
-    monkeypatch.setattr(scan, "_default_due_hm", lambda: (0, 5))
-    now = scan.zoe_now()
-    if now.hour == 0 and now.minute < 10:
-        pytest.skip("too close to local midnight")
-    late = timedelta(hours=now.hour, minutes=now.minute - 5)
-    for rid, pending in (("dm", 1), ("do", 0)):
-        world.db.conn.execute("INSERT OR IGNORE INTO users (id, name, role) VALUES ('user-a', 'A', 'admin')")
-        world.db.conn.execute("INSERT INTO reminders (id, user_id, title, due_date, due_time, is_active, acknowledged, deleted, schedule_pending) "
-                              "VALUES (?, 'user-a', ?, ?, NULL, 1, 0, 0, ?)", (rid, f"title {rid}", now.date().isoformat(), pending))
-    world.db.conn.commit()
-    await _scan(world)
-    await world.due()
-    msgs = [m for _u, m in world.delivered]
-    if late <= timedelta(minutes=scan.CATCH_UP_WINDOW_MIN):
-        assert any(m.startswith(scan.LATE_NOTE) and "title dm" in m for m in msgs)
-    else:
-        assert not any("title dm" in m for m in msgs) and len(_missed(world)) == 1
-    assert any(m == "title do" for m in msgs)                      # the unmarked one keeps main's two-minute fallback, unchanged
-
-
-@pytest.mark.asyncio
 async def test_a_transient_store_failure_is_retried_on_the_next_scan(world, monkeypatch):
     _seed(world, minutes_ago=60 * 24, pending=1)
     real, calls = world.db.execute, {"n": 0}
@@ -519,3 +496,21 @@ async def test_an_erase_generation_change_before_the_insert_drops_the_notice(wor
     _seed(world, minutes_ago=60 * 24, pending=1)
     await _scan(world)
     assert _missed(world) == []
+
+
+@pytest.mark.asyncio
+async def test_a_new_date_only_reminder_for_today_keeps_the_two_minute_fallback(world, monkeypatch):
+    """A brand-new date-only reminder for today (default time already gone) carries the marker (every new row does) and must be
+    scheduled two minutes ahead exactly as on main: no missed notice, no late note, one delivery of its plain title."""
+    monkeypatch.setattr(scan, "_default_due_hm", lambda: (0, 5))
+    now = scan.zoe_now()
+    if now.hour == 0 and now.minute < 10:
+        pytest.skip("too close to local midnight")
+    world.db.conn.execute("INSERT OR IGNORE INTO users (id, name, role) VALUES ('user-a', 'A', 'admin')")
+    world.db.conn.execute("INSERT INTO reminders (id, user_id, title, due_date, due_time, is_active, acknowledged, deleted, schedule_pending) "
+                          "VALUES ('new', 'user-a', 'call mum', ?, NULL, 1, 0, 0, 1)", (now.date().isoformat(),))
+    world.db.conn.commit()
+    await _scan(world)
+    assert len(world.db.unfired("new")) == 1 and _missed(world) == []
+    await world.due()
+    assert [m for _u, m in world.delivered] == ["call mum"]
