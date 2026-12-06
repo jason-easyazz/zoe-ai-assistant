@@ -459,3 +459,20 @@ if __name__ == "__main__":
     # one line per scenario: a change to one shows as one line in a diff
     text = "{\n" + ",\n".join(f" {json.dumps(k)}: {json.dumps(record[k], sort_keys=True)}" for k in sorted(record)) + "\n}\n"
     Path(sys.argv[2]).write_text(text, "utf-8") if len(sys.argv) > 2 else print(text)
+
+
+#: Deliberate behaviour changes since the captured record of main (``fixtures/calendar_as_on_main.json`` stays main's, untouched; it is
+#: regenerated from the new main after the change lands, never from the branch). Each entry names the one result that differs.
+#: A day or a time with no name ("Friday") is not an event: the quick add with no title now asks what to call it instead of ``None``
+#: (``calendar_service.is_bare_title``; nothing is written in either case).
+INTENDED_SINCE_MAIN = {"spoken_quick_add_no_title": ("returned", None, "What should I call it?")}
+
+
+def expected_now(on_main: dict) -> dict:
+    """The record of main with the named intended differences applied (the fixture itself is not changed)."""
+    out = {name: [list(e) for e in rec] for name, rec in on_main.items()}
+    for name, (kind, was, now) in INTENDED_SINCE_MAIN.items():
+        hits = [e for e in out[name] if e[0] == kind and e[1] == was]
+        assert len(hits) == 1, f"{name}: main's record no longer holds {kind}={was!r}; drop the entry"
+        hits[0][1] = now
+    return out

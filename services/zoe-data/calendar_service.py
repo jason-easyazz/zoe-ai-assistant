@@ -23,6 +23,7 @@ import/export in ``calendar_ical.py`` and, later, the sync connectors).
 from __future__ import annotations
 
 import re
+import unicodedata
 import uuid
 from typing import Optional
 
@@ -162,6 +163,9 @@ def is_bare_title(title: object) -> bool:
     <number>"), so "One on One", "Two by two", "Ten pin bowling", "Three Kings" and "Twelve days" are titles."""
     toks = re.findall(r"[^\W_]+(?:['\u2019.:][^\W_]+)*", str(title or "").lower())
     toks = [t.rstrip(".") for t in toks]      # "p.m." tokenises as "p.m": the dot off
+    rest = re.sub(r"[^\W_]+(?:['\u2019.:][^\W_]+)*", "", str(title or ""))
+    if any(not (c.isspace() or unicodedata.category(c).startswith("P")) for c in rest):
+        return False      # an emoji or other symbol ("🎂", "Friday 🎂") is a name, not a day or a time
     n = len(toks)
 
     def at(i: int) -> str:
