@@ -479,6 +479,29 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     if len(rows) > MAX_ROWS:
         res.too_many = True            # nothing is touched - rows AND words: ask which part
         return res
+    # Each found row's HISTORY and TWINS (``memory_space.history_of``, the same walk the screen / guardian / "forget it" forgets take):
+    # the digest's paraphrase one utterance left beside the member's own words, and the earlier value a correction superseded, are the
+    # same fact even when their wording holds no topic word. A walk that cannot complete is "could not look": not confirmed.
+    hidden_history: list = []          # rows of that history already archived / rejected: not hidden again, erased with the rest
+    if rows and hasattr(svc, "list_all_by_status_strict"):
+        try:
+            import memory_space
+
+            have = {r.id for r in rows}
+            for r in list(rows):
+                twins, chain = await memory_space.history_of(user_id, r, svc=svc)
+                for h in [*twins, *chain]:
+                    if h.id in have:
+                        continue
+                    have.add(h.id)
+                    status = str((getattr(h, "metadata", {}) or {}).get("status") or "approved").lower()
+                    (hidden_history if status in ("archived", "rejected") else rows).append(h)
+        except Exception as exc:  # noqa: BLE001
+            logger.info("forget_topic: history not complete (%s) - nothing changed", type(exc).__name__)
+            res.store_down = True
+            return res
+        res.shield_ids = [r.id for r in rows] + [h.id for h in hidden_history]
+        res.found = len(rows)
     if held:
         res.held = len(held)
         import memory_tombstones
@@ -522,7 +545,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         return found
 
     try:    # PARK FIRST (os_shadow.plan_erase): the rows, the index turns and the transcript turns this forget will touch, before any step
-        plan = await os_shadow.plan_erase(user_id, rows=[r.id for r in rows], words=_words_plan)
+        plan = await os_shadow.plan_erase(user_id, rows=[r.id for r in rows] + [h.id for h in hidden_history], words=_words_plan)
     except Exception as exc:  # noqa: BLE001 - the plan could not be made durable: nothing is started
         logger.warning("forget_topic: plan not parked (%s)", type(exc).__name__)
         res.store_down = True
@@ -623,7 +646,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
         else:
             archived.append(r)
     carried = turn_forget.unerased(user_id)      # rows an earlier, unconfirmed forget of this member already hid
-    erase_ids = [r.id for r in archived] + carried
+    erase_ids = list(dict.fromkeys([r.id for r in archived] + [h.id for h in hidden_history] + carried))
     failed_before_erase = plan.has_failed
     if erase_ids and hasattr(svc, "erase_rows"):
         try:

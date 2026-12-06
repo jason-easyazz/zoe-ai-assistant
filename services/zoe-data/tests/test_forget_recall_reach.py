@@ -159,6 +159,46 @@ def test_the_corrected_pair_both_values_go_when_the_topic_is_forgotten(svc):
     assert not any(_tea(v) for v in _served(svc).values())
 
 
+def test_a_corrected_earlier_value_with_no_topic_word_goes_through_the_history_walk(svc):
+    """The lapsang / Earl Grey flap: "I drink lapsang souchong" was corrected by "actually my favourite tea is earl grey". The old
+    row names no topic word and no value of the new one; only the supersession chain links it. Stacked on #2766: the topic forget
+    takes each found row's history and twins through ``memory_space.history_of`` (the screen / guardian / "forget it" walk)."""
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new")
+    _seed(svc, "r-new", SAID, supersedes_id="r-old")
+    _seed(svc, "r-control", CONTROL)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.forgotten == 2 and not res.store_down, res
+    assert svc._col.rows["r-old"][1]["status"] == "archived"           # not left behind as a history answer ("before that ...")
+    assert svc._col.rows["r-control"][1]["status"] == "approved"
+
+
+def test_the_history_walk_is_what_takes_the_earlier_value(svc, monkeypatch):
+    """Control for the test above: with #2766's walk not consulted, the corrected earlier value stays."""
+    import memory_space
+
+    async def no_history(*_a, **_k):
+        return [], []
+
+    monkeypatch.setattr(memory_space, "history_of", no_history)
+    _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new")
+    _seed(svc, "r-new", SAID, supersedes_id="r-old")
+    asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert svc._col.rows["r-old"][1]["status"] == "superseded"
+
+
+def test_a_history_walk_that_cannot_complete_changes_nothing(svc, monkeypatch):
+    import memory_space
+
+    async def broken(*_a, **_k):
+        raise memory_space.ChainIncomplete("could not read")
+
+    monkeypatch.setattr(memory_space, "history_of", broken)
+    _seed(svc, "r-new", SAID)
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.store_down and svc._col.rows["r-new"][1]["status"] == "approved"
+    assert not _tea(_served(svc)["load_for_prompt"])                    # ... and withheld meanwhile (the shield)
+
+
 def test_a_family_row_the_member_stated_themself_is_theirs_and_is_forgotten(svc):
     """The chat-scope suspect: a row the member stated with household scope carries THEIR id, so it is found and forgotten."""
     _seed(svc, "r-shared-own", "User's favourite tea is Earl Grey.", visibility="family")
