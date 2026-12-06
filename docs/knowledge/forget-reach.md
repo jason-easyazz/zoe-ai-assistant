@@ -199,7 +199,7 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `chat_feedback` | pg_table | words | gap | - | Holds a corrected_response (words); neither path reaches it. |
 | `background_tasks` | pg_table | words | gap | - | Holds the task text and its result; neither path reaches it. |
 | `pending_suggestions` | pg_table | words | reached | member: `member_derived_forget.forget_user` / entity: `memory_forget_cascade._run` | - |
-| `notes` | pg_table | words | gap | - | Member-owned product data; the member edits and deletes it in the app. Not erased by delete_user. Holds free text. |
+| `notes` | pg_table | words | gap | entity: `forget_topic.execute` | Member-owned product data; the member edits and deletes it in the app. Not erased by delete_user. Holds free text. A topic forget that NAMES a note ("forget the note about X") deletes the member's own matching notes through the note_delete tool (forget_topic._forget_notes) and never says forgotten while one is left; a general topic forget deletes none but says how many still mention it (forget_topic._notes_still_saying). Another member's note is never touched. |
 | `journal_entries` | pg_table | words | gap | - | Member-owned product data; the member edits and deletes it in the app. Not erased by delete_user. Holds free text. |
 | `lists` | pg_table | words | gap | - | Member-owned product data; the member edits and deletes it in the app. Not erased by delete_user. List items name people and places. |
 | `list_items` | pg_table | words | gap | - | Member-owned product data; the member edits and deletes it in the app. Not erased by delete_user. The items themselves; the household shopping list etc. |

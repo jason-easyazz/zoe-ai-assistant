@@ -48,7 +48,8 @@ _QUANT = (r"(?:everything|anything|all(?:\s+of\s+it)?"
           # words people actually use; the noun is REQUIRED (bare "forget about my day" stays a dismissal)
           r"|(?:all\s+)?(?:the|that|this|those|these)\s+(?:(?:little|small|whole|other|sad|silly)\s+)?"
           r"(?:thing|things|bit|bits|part|parts|stuff|story|stories|detail|details|info|information|note|notes)"
-          r"(?:\s+(?:i|we)\s+(?:just\s+)?(?:told\s+you|said|mentioned))?)")
+          r"(?:\s+(?:i|we)\s+(?:just\s+)?(?:told\s+you|said|mentioned))?"
+          r"|(?:all\s+)?my\s+notes?)")     # "delete my note about X" (a NAMED note: ``names_note``)
 # the quantifier is REQUIRED: "forget about my day" is a dismissal, not an instruction to erase anything
 _TOPIC_RE = re.compile(
     r"^[\s,.!?;:-]*" + _OPENER + _VERB + r"\s+" + _QUANT + r"\s+(?:you\s+know\s+)?about\s+"
@@ -502,9 +503,10 @@ def reply(res: Result, topic: str) -> str:
     return f"Done — I forgot: \"{res.preview}\"{tail}."
 
 
-async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None) -> str:
+async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None, note: bool = False) -> str:
     """The ``memory_forget_entity`` intent with a ``topic`` slot. Guests have no memory store: fail closed. ``acting``: the
-    snapshot of the request when its entry point took one; a direct call gets one built in ``forget``, before it awaits."""
+    snapshot of the request when its entry point took one; a direct call gets one built in ``forget``, before it awaits.
+    ``note``: the utterance NAMED a note (``names_note``): the member's own matching notes are deleted too (``_forget_notes``)."""
     if acting is None:
         acting = memory_actor.member(user_id)
     try:
@@ -516,5 +518,126 @@ async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Ac
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: service unavailable (%s)", type(exc).__name__)
         return "I couldn't reach the memory store right now, so nothing was changed."
-    return reply(await forget(svc, user_id, topic, acting=acting), topic)
+    if note:
+        return await _forget_notes(svc, user_id, topic, acting=acting)
+    res = await forget(svc, user_id, topic, acting=acting)
+    return reply(res, topic) + await _notes_still_saying(user_id, res, topic)
+
+
+# -- the member's NOTES (2026-12-06) ---------------------------------------------------------------------------------------------------
+# The live test: "forget the note about the shed router wifi password" erased the MEMORY row about making the note and replied
+# "Done - I forgot", while the note (a row of ``notes``, the member's own product data) was untouched and note_search read it back,
+# secret included, thirty seconds later. A forget that NAMES a note now deletes the member's own matching notes through the note
+# delete the brain's tool uses (``mcp_server`` ``note_delete`` -> ``note_service.tool_delete_note_record``: the same lookup, kernel
+# door and UI notice as any delete); a general topic forget never deletes a note (a person wrote it on purpose) but says which
+# still mention the topic. Another member's note, shared or not, is never deleted: the reply says one still mentions it.
+_NAMED_NOTE_RE = re.compile(
+    r"^[\s,.!?;:-]*" + _OPENER + r"(?:forget|delete|remove|erase|scrap)\s+(?:all\s+)?(?:the|that|this|those|these|my)\s+"
+    r"(?:(?:little|small|whole|other)\s+)?notes?\b", re.IGNORECASE)
+
+
+def names_note(text: str) -> bool:
+    """Does a topic-forget utterance NAME a note ("forget the note about X", "delete my notes about X")? "Don't remember the note
+    about X" does not (it asks Zoe not to keep something, not to delete what the member wrote). Pure; never raises."""
+    try:
+        t = (text or "").replace("’", "'").replace("‘", "'").strip()
+        return parse(t) is not None and bool(_NAMED_NOTE_RE.match(t))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def _topic_notes(user_id: str, groups: list, *, shared: bool) -> list:
+    """The live notes holding the whole topic (title + body, ``row_matches``): the member's own, and with ``shared`` every
+    household note too. ONE query on the member's notes (``idx_notes_user``), narrowed by the topic's narrowest word group; the
+    exact match is ``row_matches``. RAISES when the notes cannot be read."""
+    if not groups:
+        return []
+    from db_compat import get_compat_db
+
+    words = sorted(min(groups, key=len))
+    like = " OR ".join(["LOWER(COALESCE(title, '')) LIKE ? OR LOWER(content) LIKE ?"] * len(words))
+    whose = "(user_id = ? OR visibility = 'family')" if shared else "user_id = ?"
+    async with get_compat_db() as db:
+        cur = await db.execute(f"SELECT id, user_id, title, content FROM notes WHERE deleted = 0 AND {whose} AND ({like})",
+                               (user_id, *[f"%{w}%" for w in words for _ in (0, 1)]))
+        rows = [dict(r) for r in await cur.fetchall()]
+    return [r for r in rows if row_matches(groups, f"{r.get('title') or ''} {r.get('content') or ''}")]
+
+
+async def _delete_note(user_id: str, note_id: str) -> bool:
+    """Delete one of the member's own notes through the brain's ``note_delete`` tool (found as theirs, asked at the kernel notes
+    door, the UI told). True only when the tool says it was deleted; a refusal or any failure is False. Never raises."""
+    try:
+        import json
+        import mcp_server
+
+        out = json.loads(await mcp_server.handle_tool("note_delete", {"note_id": note_id},
+                                                      actor_context={"user_id": user_id, "source": "forget_topic"}))
+        return isinstance(out, dict) and out.get("status") == "deleted"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("forget_topic: note delete failed (%s)", type(exc).__name__)
+        return False
+
+
+def _count(n: int, one: str, many: str) -> str:
+    return one if n == 1 else many.format(n=n)
+
+
+async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]") -> str:
+    """"Forget the note about X": the member's own matching notes are deleted, THEN the memory of the topic is forgotten. A note
+    that could not be deleted (refused, failed, unreadable) stops the forget: nothing is called forgotten while it is still there."""
+    groups = topic_groups(topic)
+    try:
+        found = await _topic_notes(user_id, groups, shared=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.info("forget_topic: notes unreadable (%s)", type(exc).__name__)
+        return "I couldn't reach your notes just now, so nothing was deleted or forgotten. Please ask me again in a moment."
+    own = [n for n in found if n.get("user_id") == user_id]
+    others = len(found) - len(own)
+    kept = (" " + _count(others, "A shared note still mentions it - it isn't yours, so I left it.",
+                         "{n} shared notes still mention it - they aren't yours, so I left them.")) if others else ""
+    deleted = sum([await _delete_note(user_id, str(n["id"])) for n in own])
+    about = "about " + re.sub(r"\bmy\b", "your", topic.strip(), flags=re.IGNORECASE)     # "my bike" said back as "your bike"
+    if deleted < len(own):
+        left = len(own) - deleted
+        logger.info("forget_topic: user=%s notes=%d deleted=%d", user_id, len(own), deleted)
+        done = (f"I deleted {deleted} of your {len(own)} notes {about}, but couldn't delete the rest just now"
+                if deleted else _count(left, f"I couldn't delete your note {about} just now",
+                                       f"I couldn't delete your {{n}} notes {about} just now"))
+        return (done + _count(left, ", so one is still in Notes", ", so {n} are still in Notes")
+                + ", and nothing else was changed. Say it again in a minute." + kept)
+    res = await forget(svc, user_id, topic, acting=acting)
+    head = _count(deleted, f"I deleted your note {about}", f"I deleted your {{n}} notes {about}") if deleted else ""
+    if res.store_down and head:
+        return (head + ", but I couldn't reach my memory just now, so I can't say the rest is forgotten. "
+                "I won't bring it up meanwhile - please tell me again in a moment." + kept)
+    if res.store_down or res.too_many or res.failed:
+        return (head + ". " if head else "") + reply(res, topic) + kept
+    remembered = res.forgotten or res.turns_retracted or res.words_erased or res.finished_earlier
+    logger.info("forget_topic: user=%s notes_deleted=%d shared_left=%d", user_id, deleted, others)
+    if not deleted:
+        tail = " I've forgotten what I'd remembered about it." if remembered else " Nothing was changed."
+        return f"I couldn't find a note of yours {about}." + tail + kept
+    return "Done — " + head + (" and forgot what I'd remembered about it." if remembered else ".") + kept
+
+
+async def _notes_still_saying(user_id: str, res: Result, topic: str) -> str:
+    """A general topic forget ("forget about X", no note named) never deletes a note, but the reply never stands alone as
+    "forgotten" while the member's own notes still say it: the tail names how many, and how to delete them. "" when none match,
+    when the forget did not run (store down, too many), or when the notes cannot be read. Costs ONE indexed query on the member's
+    notes (``_topic_notes``). Never raises."""
+    if res.store_down or res.too_many:
+        return ""
+    try:
+        n = len(await _topic_notes(user_id, topic_groups(topic), shared=False))
+    except Exception as exc:  # noqa: BLE001
+        logger.info("forget_topic: notes unreadable for the tail (%s)", type(exc).__name__)
+        return ""
+    if not n:
+        return ""
+    about = topic.strip()
+    return " " + _count(n, "One of your notes still mentions it - I don't delete notes unless you ask, so say "
+                           f"'delete my note about {about}' or remove it in Notes.",
+                        "{n} of your notes still mention it - I don't delete notes unless you ask, so say "
+                        f"'delete my notes about {about}' or remove them in Notes.")
 

@@ -1,0 +1,229 @@
+"""A forget that NAMES a note reaches the note; a general topic forget never deletes one and never says a bare "forgotten" while
+the member's own notes still say it (live test 2026-12-06: "forget the note about ..." erased only the memory row about making the
+note, replied "Done - I forgot", and note_search read the note back, secret included, thirty seconds later).
+
+The notes live in the notes-and-journal scenarios' SQLite world (``notes_journal_scenarios.World``: the ``notes`` table in its 0001
+shape behind the pooled ``?`` handle); the delete is the REAL brain ``note_delete`` tool (``mcp_server.handle_tool`` ->
+``note_service.tool_delete_note_record``) and the read-back is the real ``note_search`` tool. The memory side of the forget
+(``forget_topic.forget``) is stubbed to a ``Result``: its own suites pin it. Invented ids and words only.
+
+Negative control (in this file): ``test_control_a_skipped_delete_is_read_back`` replaces the delete with one that reports success
+and deletes nothing; the same read-back the live case asserts on then still finds the note.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+
+import pytest
+
+import forget_topic
+import intent_router
+
+pytestmark = pytest.mark.ci_safe
+
+A, B = "member-a", "member-b"
+LIVE = "forget the note about the shed router wifi password"
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+@pytest.fixture
+def world(monkeypatch):
+    import calendar_scenarios
+    import db_compat
+    import mcp_server
+    import notes_journal_scenarios
+
+    log: list = []
+    w = notes_journal_scenarios.World(log)
+    w.log = log
+
+    @contextlib.asynccontextmanager
+    async def pooled():
+        yield w.db
+
+    monkeypatch.setattr(db_compat, "get_compat_db", pooled)
+    monkeypatch.setattr(mcp_server, "_pg_get_db", pooled)
+    w.con.execute("DELETE FROM notes")
+    w.con.commit()
+    try:
+        yield w
+    finally:
+        w.con.close()
+        calendar_scenarios._restore()
+
+
+def _note(w, note_id, user_id, title, content, visibility="personal"):
+    w.con.execute("INSERT INTO notes (id, user_id, title, content, visibility) VALUES (?, ?, ?, ?, ?)",
+                  (note_id, user_id, title, content, visibility))
+    w.con.commit()
+
+
+def _live_ids(w) -> set:
+    return {r[0] for r in w.con.execute("SELECT id FROM notes WHERE deleted = 0")}
+
+
+def _search(w, user_id, query) -> list:
+    import mcp_server
+
+    return run(mcp_server._execute_tool(w.db, "note_search", {"query": query}, {"user_id": user_id}))["notes"]
+
+
+@pytest.fixture
+def memory(monkeypatch):
+    """The memory side: a stub ``forget`` returning ``memory.res`` (one row forgotten unless a test sets another)."""
+    import memory_service
+
+    class M:
+        res = forget_topic.Result(found=1, forgotten=1, preview="User created note titled 'the shed router'")
+        calls: list = []
+
+    async def fake(svc, user_id, topic, *, acting=None):
+        M.calls.append((user_id, topic))
+        return M.res
+
+    monkeypatch.setattr(forget_topic, "forget", fake)
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: object())
+    monkeypatch.setattr(memory_service, "is_guest_memory_user", lambda _u: False)
+    return M
+
+
+def _say(text, user_id=A):
+    intent = intent_router.detect_intent(text, log_miss=False)
+    assert intent.name == "memory_forget_entity" and intent.slots.get("topic"), intent
+    return run(forget_topic.execute(user_id, intent.slots["topic"], note=bool(intent.slots.get("note"))))
+
+
+# ── the live case ────────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_the_live_case_deletes_the_note_and_search_finds_nothing(world, memory):
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    assert _search(world, A, "shed router")                                   # the precondition: the note reads back
+    reply = _say(LIVE)
+    assert "n-shed" not in _live_ids(world)                                   # soft-deleted by the real tool
+    assert _search(world, A, "shed router") == [] and _search(world, A, "plover") == []
+    assert reply.startswith("Done — I deleted your note about the shed router wifi password")
+    assert "forgot what I'd remembered" in reply and "n-shed" not in reply and "plover" not in reply
+    assert memory.calls[-1] == (A, "the shed router wifi password")         # the memory of it is forgotten too
+
+
+def test_control_a_skipped_delete_is_read_back(world, memory, monkeypatch):
+    """The control: a delete that says yes and does nothing. The live case's read-back sees the note, so that test is not
+    vacuous."""
+    async def says_yes(_user_id, _note_id):
+        return True
+
+    monkeypatch.setattr(forget_topic, "_delete_note", says_yes)
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    _say(LIVE)
+    assert _search(world, A, "shed router")
+
+
+# ── which notes go ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+def test_two_own_notes_go_others_and_unrelated_stay(world, memory):
+    _note(world, "n-1", A, "shed router", "the old one blinks")
+    _note(world, "n-2", A, "spare key", "under the shed router shelf", visibility="family")      # A's own household note
+    _note(world, "n-3", A, "the garden hose", "replace in spring")                              # A's, another topic
+    _note(world, "n-4", B, "shed router", "reboot weekly", visibility="family")                 # B's, shared with A
+    _note(world, "n-5", B, "shed router", "B's private one")                                    # B's, private: unseen by A
+    reply = _say("delete my notes about the shed router")
+    assert _live_ids(world) == {"n-3", "n-4", "n-5"}
+    assert "deleted your 2 notes about the shed router" in reply
+    assert "A shared note still mentions it" in reply and "isn't yours" in reply
+    assert "member-b" not in reply and "n-4" not in reply
+
+
+@pytest.mark.parametrize("how", ["refused", "raises"])
+def test_a_refused_or_failing_delete_is_never_called_forgotten(world, memory, monkeypatch, how):
+    import note_service
+
+    async def refuse(*_a, **_k):
+        raise note_service.NoteRefused("adults_only") if how == "refused" else RuntimeError("store down")
+
+    monkeypatch.setattr(note_service, "tool_delete_note_record", refuse)
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    memory.calls.clear()
+    reply = _say(LIVE)
+    assert "n-shed" in _live_ids(world)
+    assert "still in Notes" in reply
+    low = reply.lower()
+    assert "forgot" not in low and "deleted your" not in low and not reply.startswith("Done")
+    assert memory.calls == []                                                 # nothing forgotten while the note is there
+
+
+def test_no_own_note_says_so_and_still_forgets_the_memory(world, memory):
+    reply = _say("forget the note about the shed router")
+    assert reply.startswith("I couldn't find a note of yours about the shed router.") and "forgotten what I'd remembered" in reply
+
+
+# ── a general topic forget ───────────────────────────────────────────────────────────────────────────────────────────
+
+def test_a_general_forget_keeps_the_note_and_says_it_is_still_there(world, memory):
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    reply = run(forget_topic.execute(A, "the shed router"))
+    assert "n-shed" in _live_ids(world)
+    on_main = forget_topic.reply(memory.res, "the shed router")
+    assert reply.startswith(on_main) and reply != on_main
+    assert "One of your notes still mentions it" in reply and "'delete my note about the shed router'" in reply
+    offered = "delete my note about the shed router"                          # the phrase offered really is a named-note forget
+    assert forget_topic.names_note(offered) and forget_topic.parse(offered) == "the shed router"
+
+
+def test_a_general_forget_with_no_matching_note_is_as_on_main_and_costs_one_query(world, memory):
+    _note(world, "n-3", A, "the garden hose", "replace in spring")
+    world.log.clear()
+    reply = run(forget_topic.execute(A, "the shed router"))
+    assert reply == forget_topic.reply(memory.res, "the shed router")
+    assert [e for e in world.log if e[0] == "sql"] and len([e for e in world.log if e[0] == "sql"]) == 1
+
+
+def test_a_forget_that_did_not_run_reads_no_notes(world, memory):
+    memory.res = forget_topic.Result(store_down=True)
+    _note(world, "n-shed", A, "the shed router", "wifi password")
+    world.log.clear()
+    reply = run(forget_topic.execute(A, "the shed router"))
+    assert reply == forget_topic.reply(memory.res, "the shed router") and world.log == []
+
+
+# ── which words name a note ──────────────────────────────────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("text,topic", [
+    (LIVE, "the shed router wifi password"),
+    ("delete my note about the shed router", "the shed router"),
+    ("forget my notes about the shed router", "the shed router"),
+    ("remove the note about the shed router", "the shed router"),
+    ("please delete all my notes about the garden hose", "the garden hose"),
+    ("ok forget that note about the shed router", "the shed router"),
+])
+def test_named_note_forgets(text, topic):
+    assert forget_topic.names_note(text)
+    intent = intent_router.detect_intent(text, log_miss=False)
+    assert intent.name == "memory_forget_entity" and intent.slots == {"topic": topic, "note": True}
+
+
+@pytest.mark.parametrize("text", [
+    "make a note to forget the milk",
+    "don't forget the note for the plumber",
+    "forget it",
+    "note that I forgot my keys",
+    "forget about the note",
+    "don't remember the note about the shed router",
+    "forget what I told you about the shed router",
+    "stop saving the notes about the shed router",
+    "remind me to delete the note about the shed router",
+    "what's in my note about the shed router",
+    "delete the note",
+    "forget the notebook about the shed",
+    "add a note about forgetting the shed router",
+    "forget that I wrote a note about the shed router",
+    "I forgot the note about the shed router",
+    "forget the thing about the shed router",
+])
+def test_these_never_delete_a_note(text):
+    assert not forget_topic.names_note(text)
+    intent = intent_router.detect_intent(text, log_miss=False)
+    assert not (intent and intent.slots.get("note")), intent
