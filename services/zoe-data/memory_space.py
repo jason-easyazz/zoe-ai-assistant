@@ -717,7 +717,7 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     if not rid:
         return "gone"
     ref = await _read_target(svc, rid)
-    if ref is None:         # already erased: unless its scrub never confirmed (a marker is left), nothing here to forget
+    if ref is None:         # already erased: unless its scrub never confirmed (its id is still noted as scrub-pending), nothing here to forget
         return "forgotten" if await _finish_marked(svc, user_id, rid, actor=user_id, acting=acting) else "gone"
     if not pa._owns(ref.metadata or {}, user_id):
         return "gone"
@@ -764,23 +764,21 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
         words_erased += await pa._erase_history_words(user_id, _explained_for(c.id, c), c.text or "")
     words_erased += await pa._erase_history_words(user_id, exp, ref.text or "")
     words_erased += await pa._apply_parked_words(user_id, plan)    # every parked words id applied before the plan is cleared
-    if can_erase and len(gone) > 1:
-        # a failed physical erase is NOT "forgotten": the text is still on disk. The rows stay rejected; a retry finishes it.
-        erased = await svc.erase_rows(user_id, [g for g in gone if g != ref.id], actor=user_id, reason=reason, acting=acting, audit_first=True)
-        plan.note_erase(result=erased)
-        if _physical_unconfirmed(erased):
-            # the scrub of the history rows did not confirm: the TARGET row stays (rejected), so the retry still finds it and its
-            # scrub covers the whole palace; with no durable plan it is the only lead left
-            raise RuntimeError("physical erase did not confirm")
     if can_erase:
-        marker = await _mark_scrub_pending(svc, user_id, ref.id, plan)      # BEFORE the delete: it must exist across any crash
-        done = await svc.erase_rows(user_id, [ref.id], actor=user_id, reason=reason, acting=acting, audit_first=True)
+        # a failed physical erase is NOT "forgotten": the text is still on disk. The rows stay rejected; a retry finishes it. ORDER: the
+        # rest of the history, THEN the requested row alone, so an interruption leaves the row the repeat looks for
+        retry, noted = await _begin_erase_note(svc, user_id, gone, ref.id, plan)
+        rest = [g for g in gone if g != ref.id]
+        if rest:
+            erased = await svc.erase_rows(user_id, rest, actor=user_id, reason=reason, acting=acting, finish_missing=retry)
+            plan.note_erase(result=erased)
+            if _physical_unconfirmed(erased):   # the TARGET stays (rejected): the repeat finds it, and its scrub covers the palace
+                raise RuntimeError("physical erase did not confirm")
+        done = await svc.erase_rows(user_id, [ref.id], actor=user_id, reason=reason, acting=acting, finish_missing=retry)
         plan.note_erase(result=done)
-        unconfirmed = _physical_unconfirmed(done)
-        if not unconfirmed:
-            await _clear_scrub_marker(svc, user_id, marker, actor=user_id, acting=acting)
-    if unconfirmed:     # the scrub did not confirm: the plan (when there is one) stays parked; the person is told, never "forgotten"
-        raise RuntimeError("physical erase did not confirm")
+        if _physical_unconfirmed(done):         # the plan (when there is one) stays parked; the person is told, never "forgotten"
+            raise RuntimeError("physical erase did not confirm")
+        await _end_erase_note(svc, user_id, ref.id, noted)
     await plan.ok()
     logger.info("MEMORY_SPACE_FORGET user=%s rows=%d chain=%d", user_id, len(gone), len(chain))
     if status == "rejected" and len(gone) == 1 + len(chain) and not chain_new and not words_erased and not physical:
@@ -788,48 +786,37 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     return "forgotten"
 
 
-def _marker_id(row_id: str) -> str:
-    return f"{row_id}.scrub-pending"
+async def _begin_erase_note(svc: Any, owner: str, gone: list, target: str, plan: Any) -> tuple:
+    """``(retry, noted)`` before a history forget's physical erases. With NO durable plan the ids about to go are noted BEFORE the
+    first delete in a small file beside the store (``MemoryService.mark_scrub_pending``: ids only, no row or audit write - a forget
+    that confirms leaves the store as main's does): an exception or crash part way (a row deleted before its audit trail, every row
+    deleted before the scrub) would otherwise leave the person's repeat with no row to find. ``retry`` = an earlier forget of this
+    ``target`` left its note: the repeat's erases run with ``finish_missing`` (clean the audit trail and scrub even for rows already
+    gone). A repeat that finds the target itself gone does the same through :func:`_finish_marked`. With a plan, nothing is noted."""
+    prior = list(await svc.scrub_pending_ids(owner, target)) if hasattr(svc, "scrub_pending_ids") else []
+    noted = False
+    if getattr(plan, "entry", None) is None and hasattr(svc, "mark_scrub_pending"):
+        noted = await svc.mark_scrub_pending(owner, target, [*dict.fromkeys([*prior, *gone])])
+    return bool(prior), noted
 
 
-async def _mark_scrub_pending(svc: Any, owner: str, row_id: str, plan: Any) -> Optional[str]:
-    """BEFORE the target row is deleted: with NO durable plan (no shadow store) a crash or exception between that delete and its
-    scrub would leave the person's repeat with no row to find ("gone") and residue on disk. So a content-free REJECTED marker (no
-    words, no links) is written under a derived id first; it exists across any crash point. A repeat that finds the target absent
-    but the marker present finishes the scrub (:func:`_finish_marked`). With a plan the replay does it: no marker. Best effort:
-    returns the marker id, or None when none was needed or it could not be written."""
-    if getattr(plan, "entry", None) is not None or not hasattr(svc, "_write_row"):
-        return None
-    mid = _marker_id(row_id)
-    try:
-        await svc._run_sync(svc._write_row, mid, "forgotten", {
-            "user_id": owner, "wing": owner, "status": "rejected", "review_note": "scrub_pending"})
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("MEMORY_SPACE scrub marker not written (%s)", type(exc).__name__)
-        return None
-    return mid
-
-
-async def _clear_scrub_marker(svc: Any, owner: str, marker: Optional[str], *, actor: str, acting: Any) -> None:
-    """The target's scrub confirmed: the marker (it holds no words) goes too."""
-    if not marker:
-        return
-    try:
-        await svc.erase_rows(owner, [marker], actor=actor, reason="scrub confirmed", acting=acting, audit_first=True)
-    except Exception as exc:  # noqa: BLE001 - a leftover content-free marker is harmless; the next repeat clears it
-        logger.warning("MEMORY_SPACE scrub marker not cleared (%s)", type(exc).__name__)
+async def _end_erase_note(svc: Any, owner: str, target: str, noted: bool) -> None:
+    """Every erase and scrub of the forget confirmed: its note of pending ids goes."""
+    if noted:
+        await svc.clear_scrub_pending(owner, target)
 
 
 async def _finish_marked(svc: Any, owner: str, row_id: str, *, actor: str, acting: Any) -> bool:
-    """The repeat of a forget whose target row is already gone: a scrub marker (:func:`_mark_scrub_pending`) means its scrub never
-    confirmed. Erase the marker and scrub again; RAISES while the scrub still does not confirm. False = no marker (really gone)."""
-    mid = _marker_id(row_id)
-    marker = await _read_target(svc, mid)
-    if marker is None or not pa._owns(marker.metadata or {}, owner):
+    """The repeat of a forget whose target row is already gone: when an earlier forget's note of the ids it was erasing is still
+    there, it did not finish. Erase them again with ``finish_missing`` (audit trail and scrub for rows already gone); RAISES while
+    that does not confirm. False = nothing noted (really gone)."""
+    ids = list(await svc.scrub_pending_ids(owner, row_id)) if hasattr(svc, "scrub_pending_ids") else []
+    if not ids:
         return False
-    if _physical_unconfirmed(await svc.erase_rows(owner, [mid, row_id], actor=actor, reason="forgotten by request (scrub finished)",
-                                                  acting=acting, audit_first=True, finish_missing=True)):
+    if _physical_unconfirmed(await svc.erase_rows(owner, ids, actor=actor, reason="forgotten by request (finished)", acting=acting,
+                                                  finish_missing=True)):
         raise RuntimeError("physical erase did not confirm")
+    await svc.clear_scrub_pending(owner, row_id)
     return True
 
 
@@ -910,25 +897,23 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
         from memory_service import physical_erase_enabled
 
         can_erase = physical_erase_enabled()
-    unconfirmed = False
     for c in (*twins, *chain):      # EVERY row's words first (see forget_row's ORDER), then the rest of the rows, the target LAST
         await pa._erase_history_words(owner, _explained_for(c.id, c), c.text or "")
     await pa._erase_history_words(owner, _explained_for(rid, ref), ref.text or "")
     await pa._apply_parked_words(owner, plan)               # every parked words id applied before the plan is cleared
-    if can_erase and len(gone) > 1:
-        erased = await svc.erase_rows(owner, [g for g in gone if g != ref.id], actor=actor, reason="forgotten by a guardian", acting=acting, audit_first=True)
-        plan.note_erase(result=erased)
-        if _physical_unconfirmed(erased):       # the target stays (rejected): the retry still finds it (see forget_row)
-            raise RuntimeError("physical erase did not confirm")
     if can_erase:
-        marker = await _mark_scrub_pending(svc, owner, ref.id, plan)      # BEFORE the delete (see forget_row)
-        done = await svc.erase_rows(owner, [ref.id], actor=actor, reason="forgotten by a guardian", acting=acting, audit_first=True)
+        retry, noted = await _begin_erase_note(svc, owner, gone, ref.id, plan)      # see forget_row
+        rest = [g for g in gone if g != ref.id]
+        if rest:
+            erased = await svc.erase_rows(owner, rest, actor=actor, reason="forgotten by a guardian", acting=acting, finish_missing=retry)
+            plan.note_erase(result=erased)
+            if _physical_unconfirmed(erased):   # the target stays (rejected): the repeat finds it
+                raise RuntimeError("physical erase did not confirm")
+        done = await svc.erase_rows(owner, [ref.id], actor=actor, reason="forgotten by a guardian", acting=acting, finish_missing=retry)
         plan.note_erase(result=done)
-        unconfirmed = _physical_unconfirmed(done)
-        if not unconfirmed:
-            await _clear_scrub_marker(svc, owner, marker, actor=actor, acting=acting)
-    if unconfirmed:
-        raise RuntimeError("physical erase did not confirm")
+        if _physical_unconfirmed(done):
+            raise RuntimeError("physical erase did not confirm")
+        await _end_erase_note(svc, owner, ref.id, noted)
     await plan.ok()
     logger.info("MEMORY_SPACE_GUARDIAN_FORGET rows=%d", len(gone))
     return "forgotten"

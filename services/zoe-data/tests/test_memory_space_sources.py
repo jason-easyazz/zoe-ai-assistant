@@ -999,7 +999,10 @@ def test_a_crash_in_a_versions_words_step_is_finished_by_the_replay_from_the_par
 
 def _erasing_store(svc, monkeypatch):
     """The real erase_rows over the stand-in store (as the crash test above), physical erase on, no audit / byte scrub."""
+    import tempfile
+
     monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "1")
+    monkeypatch.setattr(svc, "_data_dir", tempfile.mkdtemp(prefix="zoe-erase-pending-"))     # the pending-ids note lands here
 
     async def scrubbed(_needles):
         return {}
@@ -1059,37 +1062,6 @@ def test_an_interruption_after_each_step_leaves_the_target_so_the_retry_finishes
     for n in range(1, 5):
         assert run(xw.get_backend().get(ME, [f"demo-turn-{n}"])) == [], f"version {n}'s indexed turn is still readable"
         assert OFF_RECORD_JSON_MARK in str(words.rows[f"demo-msg-{n}"][1] or ""), f"version {n}'s saved transcript line is still readable"
-
-
-@pytest.mark.parametrize("audit_first", [False, True])
-def test_erase_rows_keeps_main_order_unless_asked_for_audit_first(svc, monkeypatch, audit_first):
-    """The shared physical eraser deletes the rows and THEN their audit trail (main's order, used by the spoken "forget it" and every
-    other caller) unless ``audit_first=True`` - which only the Memories-page and guardian forgets pass. Control: the default
-    flipped to audit-first -> the False case is red."""
-    _erasing_store(svc, monkeypatch)
-    order = []
-    monkeypatch.setattr(svc, "_delete_audit_for_rows_sync", lambda *a, **k: order.append("audit") or 0)
-    monkeypatch.setattr(svc, "_delete_ids", lambda ids: order.append("rows") or [svc._col.rows.pop(i, None) for i in ids])
-    put(svc, TEA_1)
-    head = row_id(svc, ME, "milky")
-    kw = {"audit_first": True} if audit_first else {}
-    run(svc.erase_rows(ME, [head], actor=ME, acting=memory_actor.member(ME), **kw))
-    assert order == (["audit", "rows"] if audit_first else ["rows", "audit"]), order
-
-
-@pytest.mark.parametrize("forget", _forgetters())
-def test_the_page_and_guardian_forgets_ask_for_audit_first(svc, monkeypatch, forget):
-    _erasing_store(svc, monkeypatch)
-    seen = []
-    real = svc.erase_rows
-
-    async def spy(user_id, rows, **kw):
-        seen.append(kw.get("audit_first"))
-        return await real(user_id, rows, **kw)
-    monkeypatch.setattr(svc, "erase_rows", spy)
-    head, _ids = _versions(svc, 1)
-    assert run(forget(svc, head)) == "forgotten"
-    assert seen and all(v is True for v in seen), seen
 
 
 @pytest.mark.parametrize("forget", _forgetters())
@@ -1158,7 +1130,8 @@ def test_an_exception_between_the_target_delete_and_its_scrub_leaves_a_lead_for_
     state["done"] = True
     assert run(forget(svc, head)) == "forgotten", "the repeat found nothing to finish"
     assert not state["residue"], state
-    assert [_status(svc, v) for v in [head, *ids, memory_space._marker_id(head)]] == [None] * 4, "a row or the marker is left"
+    assert [_status(svc, v) for v in [head, *ids]] == [None] * 3, "a row is left"
+    assert run(svc.scrub_pending_ids(ME, head)) == [], "the pending note is left"
 
 
 @pytest.mark.parametrize("forget", _forgetters())
