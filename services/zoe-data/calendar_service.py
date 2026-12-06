@@ -428,12 +428,19 @@ async def spoken_move_event_record(db, *, event_id: str, user_id: str, start_tim
     cols = list(fields)
     sets = ", ".join(f"{k} = ${i}" for i, k in enumerate(cols, 1))
     n = len(cols)
+    # Conditional on the row being what the caller checked (title, day, times, all-day, recurrence, source): a change between the check
+    # and this write leaves 0 rows changed, and the caller asks instead of overwriting it. ``COALESCE`` keeps NULL = NULL comparable
+    # on both Postgres and SQLite.
+    guard = (("title", ""), ("start_date", ""), ("start_time", ""), ("end_date", ""), ("end_time", ""), ("all_day", 0),
+             ("rrule", ""), ("source", ""))
+    where = " AND ".join(f"COALESCE({col}, {'0' if col == 'all_day' else chr(39) * 2}) = ${n + 3 + i}" for i, (col, _d) in enumerate(guard))
     return await _own_row_write(asked, db.execute(
         # Giving an all-day event a time makes it a timed event (``all_day`` is part of the fields), so the row is never both.
-        f"UPDATE events SET {sets}, updated_at = NOW() WHERE id = ${n + 1} AND user_id = ${n + 2} AND deleted = 0",
+        f"UPDATE events SET {sets}, updated_at = NOW() WHERE id = ${n + 1} AND user_id = ${n + 2} AND deleted = 0 AND {where}",
         *[fields[k] for k in cols],
         event_id,
         user_id,
+        *[(int(row.get(col) or 0) if col == "all_day" else (row.get(col) if row.get(col) is not None else d)) for col, d in guard],
     ))
 
 

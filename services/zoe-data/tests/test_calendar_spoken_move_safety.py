@@ -263,3 +263,50 @@ def test_next_weekday_in_the_target_asks(world):
     _, out = say(world, "move the dentist next Friday to 3 pm")
     assert out["spoken_summary"] == "I need to know which event to move."
     assert snapshot(world) == before
+
+
+def test_a_one_letter_title_word_is_a_real_constraint(world):
+    ev(world, "xr", "X ray", WED, "09:00", "10:00")
+    ev(world, "ym", "Y meeting", WED, "11:00", "12:00")
+    say(world, "move the X appointment to 3 pm")
+    assert row(world, "xr")["start_time"] == "15:00" and row(world, "ym")["start_time"] == "11:00"
+
+
+def test_a_one_letter_title_word_excludes_the_other_events(world):
+    ev(world, "ym", "Y meeting", WED, "11:00", "12:00")
+    before = snapshot(world)
+    _, out = say(world, "move the X appointment to 3 pm")
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert snapshot(world) == before
+
+
+@pytest.mark.parametrize("said", ["on 40 June", "on the 40th", "on 2099-13-45", "this week", "on Friday and Saturday"])
+def test_a_source_date_that_cannot_be_read_asks(world, said):
+    ev(world, "e", "dentist", WED, "09:00", "10:00")
+    before = snapshot(world)
+    _, out = say(world, f"move the dentist {said} to 3 pm")
+    assert out["spoken_summary"] in ("I need to know which event to move.", "I could not find a calendar event to move.")
+    assert snapshot(world) == before
+
+
+def test_an_event_renamed_between_the_check_and_the_write_is_not_moved(world, monkeypatch):
+    ev(world, "e", "dentist", WED, "09:00", "10:00")
+    real = world.cal.spoken_move_event_record
+
+    async def renamed_first(*a, **k):
+        world.con.execute("UPDATE events SET title='gym' WHERE id='e'")      # a concurrent edit after the check, before the write
+        world.con.commit()
+        return await real(*a, **k)
+
+    monkeypatch.setattr(world.cal, "spoken_move_event_record", renamed_first)
+    _, out = say(world, "move the dentist to 3 pm")
+    assert out["spoken_summary"] == "I need to know which event to move."
+    r = row(world, "e")
+    assert (r["title"], r["start_time"], r["end_time"]) == ("gym", "09:00", "10:00")
+    assert not [e for e in world.log if e[0] == "receipt"]
+
+
+def test_a_title_with_a_number_word_prefix_is_not_read_as_a_time(world):
+    ev(world, "e", "lunch at Tennessee grill", WED, "12:00", "13:00")
+    say(world, "move lunch at Tennessee grill to 3 pm")
+    assert row(world, "e")["start_time"] == "15:00"

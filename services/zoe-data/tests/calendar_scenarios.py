@@ -473,7 +473,11 @@ INTENDED_SINCE_MAIN = {"spoken_quick_add_no_title": ("returned", None, "What sho
 #: receipt the write-claim guard reads. Main's statement was ``SET start_time = $1, all_day = 0, ...`` with ``[time, id, user]``.
 MOVE_WAS = "UPDATE events SET start_time = $1, all_day = 0, updated_at = NOW() WHERE id = $2 AND user_id = $3 AND deleted = 0"
 MOVE_NOW = ("UPDATE events SET start_date = $1, start_time = $2, all_day = $3, end_date = $4, end_time = $5, start_at = $6, "
-            "end_at = $7, updated_at = NOW() WHERE id = $8 AND user_id = $9 AND deleted = 0")
+            "end_at = $7, updated_at = NOW() WHERE id = $8 AND user_id = $9 AND deleted = 0 AND COALESCE(title, '') = $10 AND "
+            "COALESCE(start_date, '') = $11 AND COALESCE(start_time, '') = $12 AND COALESCE(end_date, '') = $13 AND "
+            "COALESCE(end_time, '') = $14 AND COALESCE(all_day, 0) = $15 AND COALESCE(rrule, '') = $16 AND COALESCE(source, '') = $17")
+#: the stored values the conditional UPDATE is guarded on (title, day, start time, end day, end time, all-day, rrule, source): the seed rows
+MOVE_GUARD = {"ev-ann-private": ["snark", DAY, "11:00", "", "", 0, "", "local"], "ev-bob-family": ["quango", DAY, "12:00", "", "", 0, "", "local"]}
 SPOKEN_MOVES = {"spoken_move_own": True, "spoken_move_own_from_the_card": True, "spoken_move_another_members_household_event": False}
 
 
@@ -484,7 +488,7 @@ def _intended_spoken_move(rec: list, receipted: bool) -> list:
         if e[0] == "pg" and e[1] == MOVE_WAS:
             hits += 1
             time, event_id, user = e[2]
-            out.append(["pg", MOVE_NOW, [DAY, time, 0, None, None, None, None, event_id, user]])
+            out.append(["pg", MOVE_NOW, [DAY, time, 0, None, None, None, None, event_id, user, *MOVE_GUARD[event_id]]])
             if receipted:
                 out.append(["receipt", user, "calendar_changed", event_id, "skybridge:move_event"])
         else:

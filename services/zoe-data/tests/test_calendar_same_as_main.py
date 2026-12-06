@@ -97,7 +97,7 @@ def test_the_record_shows_writes_hooks_and_the_store_not_only_replies(here):
     assert len(inserts) == 1 and "womble" in inserts[0][2] and "shed" in inserts[0][2]
     assert any(r["title"] == "womble" for r in here["rest_create"][-1][1]["events"])
     moved = [e for e in here["spoken_move_own"] if e[0] == "pg" and e[1].startswith("UPDATE events")]
-    assert moved and moved[0][2] == ["2099-06-16", "09:00", 0, None, None, None, None, "ev-ann-private", "ann-0001"]
+    assert moved and moved[0][2][:9] == ["2099-06-16", "09:00", 0, None, None, None, None, "ev-ann-private", "ann-0001"]
     assert here["ics_import"][-1][1]["event_attendees"] and here["ics_import"][-1][1]["event_alarms"]
     # every kind of ending is in the record: a result, an HTTP refusal with its words, and a spoken "no"
     assert here["rest_edit_private_event_by_another_member"][-2] == ["raised", 404, "Event not found"]

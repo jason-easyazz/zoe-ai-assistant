@@ -2098,6 +2098,9 @@ _MOVE_DAY_PHRASE_RE = re.compile(
     r"\b(?:(?:next|this|coming|on)\s+)*(?:" + "|".join(_WEEKDAYS) + r"|tomorrow|today|tonight)\b"
     r"|\b(?:on\s+)?(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?(?:\s+of)?\s+(?:" + MONTH_PATTERN + r")(?:\s+\d{4})?\b"
     r"|\b\d{4}-\d{1,2}-\d{1,2}\b", re.IGNORECASE)
+_MOVE_DATE_LEFTOVER_RE = re.compile(
+    r"\b(?:\d{1,2}(?:st|nd|rd|th)|\d{4}-\d{1,2}-\d{1,2}|\d{1,2}\s+(?:" + MONTH_PATTERN + r")|weekend|week|tomorrow|today|tonight|"
+    + "|".join(_WEEKDAYS) + r")\b", re.IGNORECASE)
 _NEXT_WEEKDAY_RE = re.compile(r"\bnext\s+(?:" + "|".join(_WEEKDAYS) + r")\b", re.IGNORECASE)
 _MOVE_CLOCK_ONLY_RE = re.compile(r"^(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?$", re.IGNORECASE)
 
@@ -4330,7 +4333,11 @@ def _named_in_target(target: str) -> "tuple[date | None, set[str], list[str], bo
         found = _calendar_date_from_text(" " + phrase.group(0).lower() + " ", _today())
         if found and found[1] == found[2]:
             day = found[1]
+        else:
+            unclear = True                  # "40 June": a date we cannot read is asked about, never dropped
         text = text[:phrase.start()] + " " + text[phrase.end():]
+    if _MOVE_DATE_LEFTOVER_RE.search(text):
+        unclear = True                      # a second or unreadable day/date word ("the 40th", "this week", "Friday and Saturday")
     clocks: set[str] = set()
     clock_match = _MOVE_TARGET_CLOCK_RE.search(text)
     if clock_match:
@@ -4352,11 +4359,13 @@ def _named_in_target(target: str) -> "tuple[date | None, set[str], list[str], bo
             clocks = _loose_clocks(loose)
             unclear = unclear or not clocks
             text = text[:loose.start()] + " " + text[loose.end():]
-        elif re.search(r"\bat\s+(?:\d|" + "|".join(_NUMBER_WORDS) + r")", text, re.IGNORECASE):
+        elif re.search(r"\bat\s+(?:\d|noon|midnight|(?:" + "|".join(_NUMBER_WORDS) + r")ish\b)", text, re.IGNORECASE):
             unclear = True                  # "at" + something that is not a time we can read: ask, never ignore it
     all_day = bool(re.search(r"\ball[ -]?day\b", text, re.IGNORECASE))
     text = re.sub(r"\ball[ -]?day\b", " ", text, flags=re.IGNORECASE)
-    words = [w for w in re.split(r"\W+", text.lower()) if len(w) > 1 and w not in _MOVE_TARGET_STOP]
+    # title words: letters/digits, a possessive's "'s" dropped, a one-character word ("X appointment") kept unless it is a stopword
+    words = [re.sub(r"['\u2019]s$", "", w) for w in re.findall(r"[a-z0-9]+(?:['\u2019][a-z]+)?", text.lower())]
+    words = [w for w in words if w and w not in _MOVE_TARGET_STOP]
     return day, clocks, words, all_day, unclear
 
 
@@ -4469,6 +4478,15 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
         db, event_id=event_id, user_id=user_id, start_time=intent.target_time or None, row=stored,
         start_date=intent.start_date.isoformat() if intent.start_date else None, owner=stored.get("user_id"),
         visibility=stored.get("visibility"), stamps_at=stamps_at)
+    if _affected_rows(update_result) == 0 and stored.get("user_id") == user_id:
+        # the member's own event changed between the check and the write (the UPDATE is conditional on what was checked): nothing moved
+        return {
+            "handled": True,
+            "intent": _intent_dict(intent),
+            "spoken_summary": "I need to know which event to move.",
+            "cards": [_status_card("Which event should move?", "That event changed just now, so I did not move it. Say the event title and the new time.")],
+            "actions": [],
+        }
     if _affected_rows(update_result) == 0:
         return {
             "handled": True,
