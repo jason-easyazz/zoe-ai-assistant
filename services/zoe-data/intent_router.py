@@ -6995,6 +6995,24 @@ _CLIMATE_MODE_SLOT = {"cool": "cool", "heat": "heat", "dry": "dry", "fan": "fan_
                       "heat_cool": "heat_cool", "off": "off"}
 
 
+#: the user's own words that ask for a mode or for the unit to run ("put it on cool", "turn the aircon on and set it to 23")
+_CLIMATE_MODE_ASK_RX = re.compile(r"\b(?:on|cool|cooling|cold|heat|heating|dry|fan|auto|automatic|mode|start|run|running)\b", re.IGNORECASE)
+
+
+def _mode_was_asked(user_id: str) -> bool:
+    """Did the PERSON ask for a mode (or for the unit to run) this turn? The brain's home tool sometimes adds ``mode: cool`` to a
+    plain "set the temperature to 23", and a mode sent to a unit that is off turns it on (live 2026-12-06: every temperature
+    request was preceded by a mode command, so the unit started running). True when no turn is noted: without the person's
+    words there is no evidence the mode was added, and the call runs as it always has."""
+    try:
+        import write_intent_gate
+
+        said = write_intent_gate.noted_turn(user_id)
+    except Exception:  # noqa: BLE001
+        return True
+    return said is None or bool(_CLIMATE_MODE_ASK_RX.search(said))
+
+
 async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
     """``smart_home`` with climate slots, through ``smart_home_service.resolve_smart_home`` (the one resolver, the one sender,
     the kernel's door): a mode, then a fan speed, then a temperature or a change, each its own command, said in order. The
@@ -7023,6 +7041,10 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
 
     steps: list = []
     mode = str(slots.get("mode") or "").strip().lower().replace(" ", "_")
+    wants_degrees = slots.get("temperature") not in (None, "") or slots.get("delta") not in (None, "")
+    if mode and mode != "off" and wants_degrees and not _mode_was_asked(user_id):
+        logger.info("CLIMATE_MODE_DROPPED reason=not_asked")      # codes only: a temperature request never changes the power state
+        mode = ""
     if mode:
         steps.append(("set_hvac_mode", {"setting": _CLIMATE_MODE_SLOT.get(mode, mode)}))
     fan = str(slots.get("fan") or "").strip().lower()

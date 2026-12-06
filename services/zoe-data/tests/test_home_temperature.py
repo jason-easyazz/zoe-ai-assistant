@@ -271,6 +271,44 @@ def test_the_brains_slots_run_the_same_resolver(monkeypatch, slots, sent):
         assert reply in ("Which room — the den or the loft?", "What temperature?"), reply
 
 
+@pytest.mark.parametrize("said, slots, sent", [
+    # the person asked only for a temperature and the model added a mode: the mode is dropped, the power state is untouched
+    ("set the den to 22 degrees", {"mode": "cool", "temperature": 22, "room": "den"},
+     [{"entity_id": DEN, "action": "set_temperature", "data": {"temperature": 22.0}}]),
+    ("make the den two degrees warmer", {"mode": "heat", "delta": 2, "room": "den"},
+     [{"entity_id": DEN, "action": "set_temperature", "data": {"temperature": 24.0}}]),
+    # the person asked for the mode, or for it to run: both commands go, mode first
+    ("put the den on cool at 22", {"mode": "cool", "temperature": 22, "room": "den"},
+     [{"entity_id": DEN, "action": "set_hvac_mode", "data": {"hvac_mode": "cool"}},
+      {"entity_id": DEN, "action": "set_temperature", "data": {"temperature": 22.0}}]),
+    ("turn the den aircon on and set it to 22", {"mode": "cool", "temperature": 22, "room": "den"},
+     [{"entity_id": DEN, "action": "set_hvac_mode", "data": {"hvac_mode": "cool"}},
+      {"entity_id": DEN, "action": "set_temperature", "data": {"temperature": 22.0}}]),
+    # a mode alone is never dropped, and "off" with a temperature is never dropped (it cannot turn anything on)
+    ("den please", {"mode": "fan", "room": "den"}, [{"entity_id": DEN, "action": "set_hvac_mode", "data": {"hvac_mode": "fan_only"}}]),
+    # no turn noted (a channel that notes none): as it always ran
+    (None, {"mode": "cool", "temperature": 22, "room": "den"},
+     [{"entity_id": DEN, "action": "set_hvac_mode", "data": {"hvac_mode": "cool"}},
+      {"entity_id": DEN, "action": "set_temperature", "data": {"temperature": 22.0}}]),
+])
+def test_a_temperature_request_never_changes_the_power_state(monkeypatch, said, slots, sent):
+    """Live 2026-12-06: "set the temperature to 23" reached the dispatch as ``{mode: cool, temperature: 23}`` (the model added
+    the mode), the mode command went first and the unit, which was off, started running. A mode that comes WITH a temperature
+    is sent only when the person's own words ask for a mode or for the unit to run. Control: ``_mode_was_asked`` returning True
+    always -> the first two cases send a mode command too."""
+    import intent_router
+    import write_intent_gate
+
+    write_intent_gate.reset_state()
+    monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
+    if said is not None:
+        write_intent_gate.note_turn("member-x", said)
+    h = _House(monkeypatch, TWO, ROOMS)
+    asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", **slots}), "member-x"))
+    write_intent_gate.reset_state()
+    assert h.sent == sent
+
+
 # ── 4. WHO: the one sender, the REAL kernel, and each device's setting ───────────────────────────────────────────────────────
 class _Wire:
     """The bridge on the other side of ``home_control.send``: every POST is recorded, in order with every kernel ask."""

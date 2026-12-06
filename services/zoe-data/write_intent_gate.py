@@ -243,6 +243,12 @@ def note_reply(user_id: str, reply: str) -> None:
         return
 
 
+def noted_turn(user_id: str) -> Optional[str]:
+    """The user's own words for the brain turn in progress, or None when none is noted (or it went stale). For a caller that
+    must tell what the PERSON asked from what the model added to a tool call. Words are data; never logged here."""
+    return _noted(user_id)
+
+
 def _noted(user_id: str) -> Optional[str]:
     got = _turns.get((user_id or "").strip())
     if got is None or time.monotonic() - got[1] > _TURN_TTL_S:
