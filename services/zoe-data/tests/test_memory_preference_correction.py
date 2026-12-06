@@ -62,7 +62,7 @@ def test_end_to_end_unrelated_likes_survive(quiet):
 
 
 def test_restating_the_same_value_in_other_words_keeps_the_richer_row():
-    old = "User's favourite tea is Earl Grey, which they drink with milk"
+    old = "User's favourite tea is Earl Grey, a smoky blend"
     assert mq.classify_against_existing("User likes Earl Grey tea", [("m1", old)]) == ("skip", "m1")
 
 
@@ -90,4 +90,16 @@ def test_same_relative_in_other_words_is_the_same_owner():
 def test_a_past_preference_never_retires_a_current_one():
     assert mq.classify_against_existing("User's favourite tea was jasmine", [("m1", OLD)])[0] == "add"
     assert mq.classify_against_existing("User's tea of choice was jasmine", [("m1", OLD)])[0] == "add"
+    assert mq.classify_against_existing(NEW, [("m1", OLD)]) == ("update", "m1")
+
+
+@pytest.mark.parametrize("new,old", [
+    ("User's favourite tea is not Earl Grey", OLD),                                            # negated: rules one out only
+    ("User's favourite tea isn't Earl Grey", OLD),
+    ("User's favourite tea is no longer Earl Grey", OLD),
+    ("User's favourite tea is Earl Grey at work", "User's tea of choice is jasmine at home"),   # separate contexts
+    ("User's favourite tea is Earl Grey with milk", OLD),
+])
+def test_negated_or_qualified_preferences_never_retire_a_current_one(new, old):
+    assert mq.classify_against_existing(new, [("m1", old)])[0] == "add"
     assert mq.classify_against_existing(NEW, [("m1", OLD)]) == ("update", "m1")

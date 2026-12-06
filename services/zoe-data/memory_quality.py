@@ -759,6 +759,7 @@ _PREF_MULTI_RE = re.compile(r"\b(?:and|or|&|,|but|also|too)\b|,", re.IGNORECASE)
 _PREF_OWNER_SELF = {"user", "users", "i", "my", "me", "the"}
 _PREF_QUALIFIERS = {"with", "at", "in", "on", "for", "from", "after", "before", "when", "while", "during", "every",
                     "to", "by", "about", "than", "since", "if", "because", "which", "that", "where"}
+_PREF_NEGATORS = {"not", "no", "never", "longer", "cannot"}
 _PREF_CUE_WORDS = {"like", "likes", "love", "loves", "prefer", "prefers", "enjoy", "enjoys", "favourite", "favorite",
                    "choice", "of"}
 
@@ -785,11 +786,12 @@ def _preference(text: str) -> Optional[tuple[str, bool, str]]:
     and coffee" (several things) and "likes a flat white with breakfast" (a trailing qualifier: the last word
     is not the thing) do not parse: they assert no replaceable value."""
     t = text or ""
-    m = _PREF_FAV_RE.search(t)
+    m = _PREF_FAV_RE.search(t) or _PREF_CHOICE_RE.search(t)
     if m:
-        return m.group(1).lower(), True, _pref_owner(t[:m.start()])
-    m = _PREF_CHOICE_RE.search(t)
-    if m:
+        # a negated ("is not Earl Grey") or qualified ("... at work") value asserts no replaceable single value
+        vwords = set(re.findall(r"[a-z']+", t[m.end() - 1:].lower()))
+        if vwords & (_PREF_NEGATORS | _PREF_QUALIFIERS) or any(w.endswith("n't") for w in vwords):
+            return None
         return m.group(1).lower(), True, _pref_owner(t[:m.start()])
     m = _PREF_LIKES_RE.match(t)
     if not m:
