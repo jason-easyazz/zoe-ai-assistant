@@ -30,6 +30,66 @@ export interface IncomingDeps {
   session: (chatId: number) => string;
   /** Send a reply back to the chat. */
   reply: (text: string) => Promise<unknown>;
+  /** May this unlinked sender get the linking reply now? Stamps when it says yes. Default: the shared 24 h gate. */
+  unlinkedOnce?: (telegramId: number) => boolean;
+}
+
+/** An unlinked sender gets the linking reply at most once per this window. */
+export const UNLINKED_REPLY_WINDOW_MS = 24 * 60 * 60 * 1000;
+const MAX_TRACKED_STRANGERS = 10_000;
+
+/**
+ * At most one linking reply per sender per window. The ONLY state kept about a stranger is
+ * their id and when we last answered, in memory (a restart forgets it: at most one extra
+ * reply). The stamp is written BEFORE the caller sends, so a send that fails or hangs cannot
+ * turn into a reply on every message. Bounded: the oldest stamps go first past the cap.
+ */
+export function createUnlinkedReplyGate(
+  windowMs: number = UNLINKED_REPLY_WINDOW_MS,
+  now: () => number = Date.now,
+  maxTracked: number = MAX_TRACKED_STRANGERS,
+): (telegramId: number) => boolean {
+  const stamps = new Map<number, number>(); // insertion order = stamp order
+  return (telegramId) => {
+    const t = now();
+    const last = stamps.get(telegramId);
+    if (last !== undefined && t - last < windowMs) return false;
+    stamps.delete(telegramId);
+    stamps.set(telegramId, t);
+    for (const [id, at] of stamps) {
+      if (stamps.size <= maxTracked && t - at < windowMs) break;
+      stamps.delete(id);
+    }
+    return true;
+  };
+}
+
+/** The process-wide gate, shared by text and voice so a stranger cannot double up across kinds. */
+export const unlinkedReplyGate = createUnlinkedReplyGate();
+
+/** The brain request never reached zoe-data: nothing can have been done. */
+export const NO_ANSWER_REPLY = 'Sorry, no answer came back from me that time. Please ask again.';
+/** The request may have reached zoe-data: a write may have happened, and we cannot tell. */
+export const UNCONFIRMED_REPLY =
+  "Sorry, no answer came back, so I couldn't confirm whether anything was done. Please check before you ask again.";
+
+/** True only when a brain-call failure PROVES the request never reached zoe-data (fetch's connect errors). */
+export function brainNeverReached(err: unknown): boolean {
+  const code = (err as { cause?: { code?: unknown } } | null)?.cause?.code;
+  return typeof code === 'string' && ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code);
+}
+
+/**
+ * Run the brain turn; on an error or timeout return the ONE fixed sentence instead of
+ * silence (the failure is still logged, without the text). `ok: false` = the sentence.
+ */
+export async function askOrExplain(ask: () => Promise<string>): Promise<{ ok: boolean; text: string }> {
+  try {
+    return { ok: true, text: await ask() };
+  } catch (err) {
+    console.error(`Zoe brain error: ${describeError(err)}`);
+    return { ok: false, text: brainNeverReached(err) ? NO_ANSWER_REPLY : UNCONFIRMED_REPLY };
+  }
 }
 
 /** Onboarding reply for an unlinked sender (id interpolated for manual linking). */
@@ -46,8 +106,9 @@ export function unlinkedMessage(telegramId: number): string {
  * `chatId` the chat to reply into; `text` the message body.
  *
  * Identity is the gate: a linked sender runs the brain as their real Zoe user;
- * an unlinked sender is guided to link and NEVER reaches the brain (so an unknown
- * id can access no data). Linking requires a signed token minted in an
+ * an unlinked sender is guided to link (at most once a day) and NEVER reaches the
+ * brain (so an unknown id can access no data). A brain error gets one fixed
+ * sentence, never silence and never a claim that something was or wasn't done. Linking requires a signed token minted in an
  * authenticated Zoe session, so "linked ⇒ allowed" needs no separate allow-list.
  */
 export async function handleIncoming(
@@ -59,13 +120,13 @@ export async function handleIncoming(
 ): Promise<void> {
   const userId = await deps.resolve(telegramId);
   if (!userId) {
-    await deps.reply(unlinkedMessage(telegramId));
+    if ((deps.unlinkedOnce ?? unlinkedReplyGate)(telegramId)) await deps.reply(unlinkedMessage(telegramId));
     return;
   }
   // A FORWARDED message is someone else's words: fenced as untrusted data, never the member's command (src/untrusted.ts).
   const asked = opts.forwarded ? framedForward(text) : text;
-  const answer = await deps.ask(asked, deps.session(chatId), userId);
-  await deps.reply(answer);
+  const answer = await askOrExplain(() => deps.ask(asked, deps.session(chatId), userId));
+  await deps.reply(answer.text);
 }
 
 /** Reply text for a `/start` with no/invalid/expired payload vs a successful link. */

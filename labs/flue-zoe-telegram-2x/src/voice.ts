@@ -23,7 +23,7 @@
  * size are checked BEFORE `getFile`; the download URL embeds the bot token and
  * is never logged (we log `file_unique_id`).
  */
-import { unlinkedMessage } from './handler.ts';
+import { askOrExplain, unlinkedMessage, unlinkedReplyGate } from './handler.ts';
 import { describeError, redactSecrets } from './redact.ts';
 import { framedForward } from './untrusted.ts';
 
@@ -116,6 +116,8 @@ export interface VoiceDeps {
   synthesize: (text: string) => Promise<Uint8Array | null>;
   reply: (text: string) => Promise<unknown>;
   replyVoice: (ogg: Uint8Array) => Promise<unknown>;
+  /** Linking-reply throttle (src/handler.ts); default the shared 24 h gate. */
+  unlinkedOnce?: (telegramId: number) => boolean;
   /** Per-stage timings sink (the measurement). Defaults to console.log. */
   log?: (line: string) => void;
 }
@@ -181,7 +183,7 @@ export async function handleVoiceNote(
   const log = deps.log ?? ((line: string) => console.log(line));
   const userId = await deps.resolve(telegramId);
   if (!userId) {
-    await deps.reply(unlinkedMessage(telegramId));
+    if ((deps.unlinkedOnce ?? unlinkedReplyGate)(telegramId)) await deps.reply(unlinkedMessage(telegramId));
     return;
   }
   const refusal = refusalFor(note, opts);
@@ -218,9 +220,13 @@ export async function handleVoiceNote(
     return;
   }
 
-  const answer = await deps.ask(framedTranscript(transcript, note), deps.session(chatId), userId, eraseToken);
+  const answer = await askOrExplain(() => deps.ask(framedTranscript(transcript, note), deps.session(chatId), userId, eraseToken));
   lap('brain_ms');
-  const delivered = await deliverReply(answer, deps, opts.mode);
+  if (!answer.ok) {
+    await deps.reply(answer.text); // the failure sentence goes as text, never synthesised
+    return;
+  }
+  const delivered = await deliverReply(answer.text, deps, opts.mode);
   lap('reply_ms');
   log(
     `TELEGRAM_VOICE kind=${note.kind} file=${note.fileUniqueId} dur=${note.duration}s mode=${opts.mode} ` +

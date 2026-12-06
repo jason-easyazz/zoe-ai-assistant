@@ -6,7 +6,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it, test } from 'node:test';
 
-import { bearerMatches, handleNotify, isLoopbackAddress, type NotifyDeps } from '../src/notify.ts';
+import { bearerMatches, handleNotify, isLoopbackAddress, sendDefinitelyNotSent, type NotifyDeps } from '../src/notify.ts';
 import { waitFor } from './helpers/mock-zoe-data.ts';
 import { startChannelHarness, type ChannelHarness } from './helpers/harness.ts';
 
@@ -45,12 +45,30 @@ test('NEGATIVE: every refusal sends nothing', async () => {
   }
 });
 
-test('a resolver or Telegram failure is a 502, never a throw', async () => {
-  const boom = async () => {
-    throw new Error('down');
+/**
+ * zoe-data re-sends on 502 and never on 504. NEGATIVE CONTROL run: with handleNotify's catch
+ * back to a flat 502, the timeout / reset / unknown cases came back 502 (a safe-retry) and this failed.
+ */
+test('a send failure is 502 only when it provably was not sent, else 504 (may have been sent)', async () => {
+  const fail = (err: unknown) => async () => {
+    throw err;
   };
-  assert.equal((await handleNotify('Bearer seekrit', OK, deps({ resolve: boom }).d)).status, 502);
-  assert.equal((await handleNotify('Bearer seekrit', OK, deps({ send: boom }).d)).status, 502);
+  const named = (name: string, error?: unknown) => Object.assign(new Error('x'), { name, error });
+  assert.equal((await handleNotify('Bearer seekrit', OK, deps({ resolve: fail(new Error('down')) }).d)).status, 502);
+  const cases: Array<[unknown, number]> = [
+    [named('GrammyError'), 502], // Telegram answered with an error (400, 403, 429 ...)
+    [named('HttpError', Object.assign(new Error('refused'), { code: 'ECONNREFUSED' })), 502], // node-fetch shape
+    [named('HttpError', Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } })), 502],
+    [named('HttpError', new Error("Request to 'sendMessage' timed out after 500 seconds")), 504],
+    [named('HttpError', Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })), 504],
+    [new Error('something else'), 504],
+  ];
+  for (const [err, status] of cases) {
+    const r = await handleNotify('Bearer seekrit', OK, deps({ send: fail(err) }).d);
+    assert.equal(r.status, status, String((err as Error).name) + ' ' + JSON.stringify((err as { error?: unknown }).error));
+    assert.equal(r.body.ok, false);
+  }
+  assert.equal(sendDefinitelyNotSent(undefined), false);
 });
 
 test('loopback and bearer checks are exact', () => {
