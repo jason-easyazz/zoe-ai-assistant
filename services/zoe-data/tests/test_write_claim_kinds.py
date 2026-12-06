@@ -299,7 +299,7 @@ TRUE_REPLIES = [
     ("I've made a note of the gate code.", ("note",), "note the gate code is 4471"),
     ("I've added that entry to your journal.", ("journal",), "add to my journal: windy kayak trip"),
     ("I've set a timer for ten minutes.", ("timer",), "set a timer for ten minutes"),
-    ("Your alarm is now set for 7.", ("timer_changed",), "move my alarm to 7"),
+    ("Your alarm is now set for 7.", (), "what time is my alarm"),            # a state report: not a claim, with or without a receipt
     ("I've turned the lamp off.", ("device",), "turn the lamp off"),
     ("I've set the aircon to 22.", ("device",), "set the aircon to 22"),
     ("I've opened the garage door.", ("device",), "open the garage door"),
@@ -477,18 +477,25 @@ def test_device_and_message_nouns_count_only_behind_their_own_verbs():
 
 # ── live round 2, 2026-12-06 ─────────────────────────────────────────────────────────────────────────────────────────
 
-def test_a_recap_of_what_was_just_added_stands_on_the_earlier_receipt():
-    """"what did I just add?" answered "I just added eggs ..." was replaced with a failure line: the write was real, one turn
-    earlier, and the question was not a recap cue. Control: the cue removed -> the truthful recap is replaced again."""
-    wr.record(UID, "list", "row-0", "earlier turn")
+def test_this_pr_adds_no_recap_cue():
+    """Review: a recap cue lets ANY receipt of the kind from the last half hour back a claim, because a receipt carries no
+    item words (an added cue + an unrelated earlier list receipt passed "I've added diamonds to your shopping list").
+    So no recap cue is added here: the set is main's. The live "what did I just add?" case (a truthful recap replaced) stays
+    open until receipts carry an item fingerprint."""
+    import json
+
+    now = json.loads(g.DATA_PATH.read_text(encoding="utf-8"))["en"]["recap_cues"]
+    for cue in ("what did i", "what did you", "what have i", "what have you", "did i", "have i"):
+        assert cue not in now, cue
+    wr.record(UID, "list", "row-other", "an unrelated earlier add")
     started = wr.begin()
-    for said in ("what did I just add?", "what did you add?"):
-        reply = "I just added eggs, sourdough bread, and oat milk."
-        assert g.guard_text(reply, UID, started, user_text=said) == reply, said
-    wr.reset()
-    started = wr.begin()
-    assert g.guard_text("I just added eggs.", UID, started, user_text="what did I just add?") != "I just added eggs.", \
-        "with no write at all in the recap window the claim is still replaced"
+    for said in ("what did I just add?", "Did I ask you to add diamonds?", "what have I got on the list?"):   # none is one of main's cues
+        reply = "I've added diamonds to your shopping list."
+        assert g.guard_text(reply, UID, started, user_text=said) != reply, said
+
+
+def test_a_state_report_about_an_alarm_is_not_a_claim():
+    assert g.find_claim("Your alarm is now set for 7.") is None
 
 
 def test_a_people_list_is_not_a_list():
