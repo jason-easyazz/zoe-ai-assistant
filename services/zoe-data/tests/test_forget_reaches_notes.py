@@ -84,12 +84,17 @@ def memory(monkeypatch):
     class M:
         res = forget_topic.Result(found=1, forgotten=1, preview="User created note titled 'the shed router'")
         calls: list = []
+        refusal = None             # what the dry check (``_refusal``) answers: None = the forget would run
 
-    async def fake(svc, user_id, topic, *, acting=None):
+    async def fake(svc, user_id, topic, *, acting=None, also=None):
         M.calls.append((user_id, topic))
         return M.res
 
+    async def dry(svc, user_id, topic, also=None):
+        return M.refusal
+
     monkeypatch.setattr(forget_topic, "forget", fake)
+    monkeypatch.setattr(forget_topic, "_refusal", dry)
     monkeypatch.setattr(memory_service, "get_memory_service", lambda: object())
     monkeypatch.setattr(memory_service, "is_guest_memory_user", lambda _u: False)
     return M
@@ -309,12 +314,40 @@ def test_a_general_forget_whose_notes_cannot_be_read_says_so(world, memory, monk
     assert reply == forget_topic.reply(memory.res, "the shed router") + " I couldn't check your notes just now, so one may still mention it."
 
 
-def test_a_forget_that_did_not_run_reads_no_notes(world, memory):
+def _statements(w) -> tuple:
+    """(reads, writes) the notes store saw."""
+    sql = [e[1] for e in w.log if e[0] == "sql"]
+    writes = [q for q in sql if q.startswith("UPDATE")]
+    return len(sql) - len(writes), len(writes)
+
+
+def test_a_forget_that_did_not_run_writes_no_notes(world, memory):
     memory.res = forget_topic.Result(store_down=True)
     _note(world, "n-shed", A, "the shed router", "wifi password")
+    _soft_delete(world, A, "n-shed")
     world.log.clear()
     reply = run(forget_topic.execute(A, "the shed router"))
-    assert reply == forget_topic.reply(memory.res, "the shed router") and world.log == []
+    assert reply == forget_topic.reply(memory.res, "the shed router") and _statements(world) == (1, 0)
+    assert "wifi" in _raw(world, "n-shed")["content"]
+
+
+# ── the cost of an ordinary topic forget is bounded (review round 4) ─────────────────────────────────────────────────
+
+@pytest.mark.parametrize("old,cap,writes,more", [(0, 20, 0, False), (3, 20, 3, False), (3, 2, 2, True)])
+def test_earlier_deleted_notes_cost_at_most_the_cap(world, memory, monkeypatch, old, cap, writes, more):
+    """One read always; one compare-and-erase (after its lookup) per earlier-deleted matching note, at most ``RESIDUE_CAP``; the
+    rest are said, never a bare "forgotten"."""
+    monkeypatch.setattr(forget_topic, "RESIDUE_CAP", cap)
+    for i in range(old):
+        _note(world, f"n-old{i}", A, "the shed router", f"old text {i}")
+        _soft_delete(world, A, f"n-old{i}")
+    world.log.clear()
+    reply = run(forget_topic.execute(A, "the shed router"))
+    assert _statements(world) == (1 + writes, writes)                          # each write's lookup is the tool's own read
+    assert len([i for i in range(old) if not _raw(world, f"n-old{i}")["content"]]) == writes
+    assert reply.endswith("More old notes you'd deleted still hold it - say it again and I'll clear the rest.") == more
+    if not old:
+        assert reply == forget_topic.reply(memory.res, "the shed router")
 
 
 # ── which words name a note ──────────────────────────────────────────────────────────────────────────────────────────
@@ -446,3 +479,103 @@ def test_an_erase_that_changed_nothing_tells_the_kernel_it_failed(world, monkeyp
     out = run(mcp_server._execute_tool(world.db, "note_delete", {"note_id": "n-shed", "_erase": mcp_server.FORGET_ERASE,
                                                                  "_expect": stale}, {"user_id": A}))
     assert out["status"] == "changed" and heard == ["failed"] and _raw(world, "n-shed")["content"] == "wifi password is plover-42"
+
+
+# ── the real memory side (review round 4): a note's memory MIRROR goes with it; a refused forget touches no note ────────
+
+@pytest.fixture
+def real_memory(monkeypatch):
+    """A real ``MemoryService`` on a collection stand-in that honours ``where`` (the pattern of test_qa4_memory_fixes)."""
+    import exact_words
+    import memory_service
+    import turn_forget
+    from test_memory_authority import _Col
+
+    for k in ("ZOE_MEMORY_AUTHORITY", "ZOE_AFFECT_CONSENT_GATE"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "0")
+    svc = memory_service.MemoryService(data_dir="/nonexistent/zoe-test-forget-notes")
+    col = _Col()
+    svc._collection = lambda: col
+    svc.col = col
+    from routers import notes
+
+    svc.mirror_writer = notes._store_note_memory      # taken BEFORE the notes world stands in for it (ask for this fixture first)
+
+    async def nothing(**_kw):
+        return None
+
+    async def not_opted_out(_uid):
+        return False
+
+    async def no_conversation_notes(*_a, **_k):      # their table is not in the notes world's SQLite store; pinned elsewhere
+        return 0
+
+    import conversation_notes
+
+    svc._append_audit = nothing
+    monkeypatch.setattr(conversation_notes, "erase_topic", no_conversation_notes)
+    monkeypatch.setattr(memory_service, "_user_opted_out", not_opted_out)
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: svc)
+    turn_forget.reset()
+    exact_words.set_backend(exact_words.MemoryBackend())
+    yield svc
+    exact_words.set_backend(None)
+    turn_forget.reset()
+
+
+FILLER = "bring the ladder round to the side gate and check the gutters for leaves before the rain comes " * 4
+
+
+def _mirror(svc, note: dict) -> str:
+    """The screen's create writes the note's memory mirror (``routers/notes._store_note_memory``, the real writer)."""
+    run(svc.mirror_writer(None, A, note, "created"))
+    rows = [(rid, t) for rid, (t, m) in svc.col.rows.items() if m.get("entity_id") == note["id"]]
+    assert len(rows) == 1, svc.col.rows
+    return rows[0][0]
+
+
+def _served(svc, rid) -> bool:
+    return any(r.id == rid for r in run(svc.load_for_prompt(A, limit=50)) + run(svc.search("gutters ladder", user_id=A, limit=50)))
+
+
+@pytest.mark.parametrize("erase", ["0", "1"])
+def test_a_named_note_forget_takes_its_memory_mirror_by_identity(real_memory, world, monkeypatch, erase):
+    """The note's topic words sit past the 300 characters its mirror keeps, so only the mirror's identity (``entity_id``) finds
+    it. Physical erase off: archived (never served); on: handed to ``erase_rows`` and its text leaves the store (``erase_rows``
+    needs a live palace directory, so it is stood in for, as test_memory_space does)."""
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", erase)
+    erased: list = []
+
+    async def erase_rows(user_id, ids, **_k):
+        erased.extend(ids)
+        for i in ids:
+            real_memory.col.rows.pop(i, None)
+        return {"rows_removed": len(ids)}
+
+    monkeypatch.setattr(real_memory, "erase_rows", erase_rows)
+    body = FILLER + "the code for the shed router is plover-42"
+    _note(world, "n-long", A, "gate jobs", body)
+    rid = _mirror(real_memory, {"id": "n-long", "title": "gate jobs", "content": body})
+    assert "shed" not in real_memory.col.rows[rid][0] and _served(real_memory, rid)     # the precondition: no topic word in it
+    reply = _say("forget the note about the shed router")
+    assert reply.startswith("Done — I deleted your note about the shed router"), reply
+    assert not _raw(world, "n-long")["content"]
+    assert not _served(real_memory, rid)
+    if erase == "1":
+        assert rid in erased and rid not in real_memory.col.rows
+    else:
+        assert real_memory.col.rows[rid][1].get("status") == "archived"
+
+
+def test_a_refused_forget_touches_no_note(real_memory, world):
+    """More memory rows than ``MAX_ROWS`` hold the topic: the forget refuses, and the dry check made that answer BEFORE the note
+    was touched."""
+    for i in range(forget_topic.MAX_ROWS + 1):
+        run(real_memory.ingest(f"User fixed the shed router on day {i} of the month {i * 7}", user_id=A, source="brain_tool"))
+    assert len([1 for t, m in real_memory.col.rows.values() if "shed router" in t]) > forget_topic.MAX_ROWS
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    reply = _say("forget the note about the shed router")
+    assert "haven't forgotten any" in reply and "deleted" not in reply.lower()
+    row = _raw(world, "n-shed")
+    assert row["deleted"] == 0 and row["content"] == "wifi password is plover-42" and row["title"] == "the shed router"
