@@ -24,6 +24,7 @@ from __future__ import annotations
 import copy
 import re
 from typing import Any, Optional
+import typed_env
 
 PREF_KEY = "communication"
 VERSION = 1
@@ -70,7 +71,12 @@ def preset_categories(preset: str, channels: Optional[list[str]] = None) -> dict
 
 def defaults_for_role(role: str) -> Optional[dict]:
     """The starting document for a role, or ``None`` = receives nothing (every non-owner in P1)."""
-    if str(role or "").strip().lower() not in OWNER_ROLES:
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity  # permissions P0 (D17): the one admin set
+
+        if not permissions_identity.is_admin_account(role):
+            return None
+    elif str(role or "").strip().lower() not in OWNER_ROLES:
         return None
     return {
         "version": VERSION,
