@@ -144,7 +144,8 @@ def instruction_patterns() -> list:
     from intent_router import _FORGET_ENTITY_RE, _FORGET_LAST_RE
 
     return [memory_quality._FORGET_WHOLE_RE, memory_quality._FORGET_I_SAID_RE, memory_quality._FORGET_CLAUSE_RE,
-            _FORGET_LAST_RE, _FORGET_ENTITY_RE, forget_topic._TOPIC_RE, forget_topic._CLAUSE_RE]
+            _FORGET_LAST_RE, _FORGET_ENTITY_RE, forget_topic._TOPIC_RE, forget_topic._CLAUSE_RE,
+            forget_topic._FIRST_PERSON_CLAUSE_RE, forget_topic._ABOUT_RE, forget_topic._STOP_REMEMBERING_RE]
 
 
 def is_forget_instruction(text: str) -> bool:
@@ -498,6 +499,12 @@ async def finish_parked(user_id: str, entry: dict) -> dict:
     if not left:
         with _LOCK:
             _unerased.pop(user_id, None)
+        try:    # the rows an unfinished topic forget withheld from recall are gone now: its recall shield lifts (memory_tombstones)
+            import memory_tombstones
+
+            memory_tombstones.unshield_rows(user_id, row_ids)
+        except Exception:  # noqa: BLE001 - never raises; a shield left up only withholds rows that no longer exist
+            pass
     return {"rows": left} if left else {}
 
 

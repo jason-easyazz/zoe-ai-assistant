@@ -351,3 +351,47 @@ def test_notifications_are_reached_by_the_member_erase():
     assert s.status == fr.REACHED and s.member == "notifications_store.forget_user"
     assert _called_from(s.member, (MEMBER_SITE,), "delete_user")
     assert "notifications" not in fr.GAPS
+
+
+# ── 7. what RECALL serves a chat turn, and whether the TOPIC forget reaches it (2026-12-06) ─────────────────────────────────────
+
+def test_every_recall_source_the_packet_builder_reads_has_a_topic_forget_decision():
+    """A new reader awaited by ``memory_for_prompt`` (the recall packet) fails here until ``forget_reach.RECALL_SOURCES`` says what the
+    topic forget does about it; an entry whose reader the builder no longer awaits is stale."""
+    readers = fr.recall_readers((SVC / "routers" / "memories.py").read_text(encoding="utf-8"))
+    named = {s.reader for s in fr.RECALL_SOURCES}
+    assert not (readers - named), f"recall sources with no topic-forget decision: {sorted(readers - named)}"
+    assert not (named - readers), f"stale recall-source entries: {sorted(named - readers)}"
+
+
+def test_a_new_recall_reader_is_caught():
+    src = (SVC / "routers" / "memories.py").read_text(encoding="utf-8")
+    hacked = src.replace("    if continuity:\n        focus = _continuity_focus(",
+                         "    _x = await portrait_cache.read(user_id)\n    if continuity:\n        focus = _continuity_focus(", 1)
+    assert hacked != src
+    assert "portrait_cache.read" in fr.recall_readers(hacked) - {s.reader for s in fr.RECALL_SOURCES}
+
+
+def test_reached_recall_sources_name_a_real_topic_forget_step_and_every_entry_says_why():
+    bad = []
+    for s in fr.RECALL_SOURCES:
+        if s.status not in (fr.REACHED, fr.GAP, fr.OUT_OF_SCOPE) or not s.why:
+            bad.append(f"{s.key}: status/why")
+        if s.status == fr.REACHED:
+            mod = s.topic.split(".")[0]
+            if mod != "forget_topic" or not fr.function_defined(SVC / "forget_topic.py", s.topic):
+                bad.append(f"{s.key}: topic step {s.topic!r} is not a forget_topic function")
+            elif not _called_from(s.topic, (SVC / "forget_topic.py",), "_forget") and s.topic != "forget_topic.forget":
+                bad.append(f"{s.key}: {s.topic} is not called from forget_topic._forget")
+        elif s.topic:
+            bad.append(f"{s.key}: a {s.status} entry names a topic step")
+    assert not bad, bad
+
+
+def test_the_palace_reads_apply_the_recall_shield():
+    """The shield that makes a parked forget's "I won't bring it up meanwhile" true sits on every palace recall read."""
+    tree = ast.parse((SVC / "memory_service.py").read_text(encoding="utf-8"))
+    fns = {n.name: n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    for name in ("_filter_visible", "_semantic_search"):
+        calls = {getattr(c.func, "id", "") for c in ast.walk(fns[name]) if isinstance(c, ast.Call)}
+        assert "_recall_shielded" in calls, name

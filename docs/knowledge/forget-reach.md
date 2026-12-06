@@ -110,6 +110,31 @@ answer both ways), and **control** (the layer's hooks off: the name IS served, s
 - Adding a derived layer: a `Layer` row + a `Probe` class (seed / erase / served / disable). A new layer that is erase-only goes in the open-problems
   line; one the probe cannot drive goes in `UNPROBED` and that line.
 
+## A topic forget reaches what recall serves (2026-12-06)
+
+What happened, by shape (a demo account, invented wording): "forget what I told you about my favourite tea" logged `found=0`, replied
+"Done - I've forgotten", and the fact was recalled in a fresh session. The topic forget listed only the member's OWN rows and matched a
+row only when its TEXT held every topic word, while the recall packet (`routers/memories.memory_for_prompt`) serves every row the member
+can see: a digest paraphrase in US spelling, a row that names only the value, a paraphrase whose topic words are only in its
+`source_excerpt`, and family-visible rows another member shared. The fix, in `forget_topic.py`:
+
+- **Reach**: a row is the topic's when its text, retired quote or source excerpt holds the topic (spelling synonyms folded), or when it
+  holds a VALUE the member's own words give the topic ("my favourite tea is Earl Grey" -> rows naming Earl Grey; 1-3 words, from the
+  clause holding the topic). A family row another member shared is not theirs to erase: it is withheld from this member and the reply
+  says so (`held`).
+- **Read-back**: after the erase, `MemoryService.served_rows` is read and the reply says "forgotten" only when nothing recall serves
+  still matches (`left`); an unreadable read-back is never "forgotten" (`unverified`).
+- **Recall shield** (`memory_tombstones.shield` / `recall_hidden`, applied in `MemoryService._filter_visible` and `_semantic_search`):
+  a forget that does not complete withholds what it found AND the topic words from the member's recall until a forget of the topic
+  completes, so "I won't bring it up meanwhile" is true. In-process (a restart drops it; the durable halves are the parked plan and the
+  retry marker). An explicit re-teach drops the words part, never the ids of rows still to erase.
+- **Residue is not unreachable**: rows deleted with only the on-disk scrub unverified (`MEMORY_PHYSICAL_ERASE incomplete`) are reported
+  forgotten with "leftover traces are still being cleared"; the plan stays parked for the shadow's replay.
+
+`forget_reach.RECALL_SOURCES` is the recall-source x topic-forget table; `tests/test_forget_reach_inventory.py` fails when the packet
+builder awaits a reader no entry names. Known topic-forget gaps there (both flag-dark by default): the night-mind notes block
+(`ZOE_NIGHT_MIND`) and the relational block (`ZOE_MEMORY_COMPOSE_ENABLED`). Behaviour is pinned by `tests/test_forget_recall_reach.py`.
+
 ## Forget commands are never mined (QA round 10a, 2026-11-14)
 
 What happened, by shape: a member taught a fact about a relative ("my brother <name> lives in <place>"), then said "forget that I
