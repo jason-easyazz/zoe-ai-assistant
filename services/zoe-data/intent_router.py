@@ -4126,7 +4126,7 @@ async def _execute_note_list_direct(intent: Intent, user_id: str) -> Optional[st
             rows = [dict(r) for r in await cursor.fetchall()]
         return _format_response(intent, json.dumps({"notes": rows}, default=str))
     except Exception as exc:
-        logger.warning("note_list direct execution unavailable: %s", exc)
+        logger.warning("note_list direct execution unavailable: %s", type(exc).__name__)  # class only: a DB error can carry query text and note content
         return None
 
 

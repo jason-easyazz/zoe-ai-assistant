@@ -138,3 +138,19 @@ def test_contact_leak_packet_labels_contact_fact_as_about_the_contact(monkeypatc
     assert "- about Dana (friend): allergic to peanuts [people]" in packet
     assert "never the member's own notes or facts" in packet
     assert "- Dana" not in packet
+
+
+def test_a_db_failure_logs_only_the_exception_class(monkeypatch, caplog):
+    secret = "SECRET-NOTE-BODY-123"
+
+    @contextlib.asynccontextmanager
+    async def boom():
+        raise RuntimeError(f"insert failed: {secret}")
+        yield  # pragma: no cover
+
+    import database
+    monkeypatch.setattr(database, "get_db_ctx", boom)
+    with caplog.at_level("DEBUG"):
+        out = _run(ir._execute_note_list_direct(ir.Intent("note_list", {}), ME))
+    assert out is None
+    assert "RuntimeError" in caplog.text and secret not in caplog.text
