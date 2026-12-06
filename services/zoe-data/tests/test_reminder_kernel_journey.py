@@ -230,9 +230,15 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(os_shadow, "ASK_DEADLINE_S", 2.0)       # a cold child process on a busy box; the lost-reply test restores 0.150
     monkeypatch.setattr(kernel_door, "STRICT_SCOPE", True, raising=False)
     house.kernel = kernel
-    import write_receipts
+    calls: list = []
+    real_record = rs.write_receipts.record
 
-    write_receipts.reset(ADULT)
+    def spy(user_id, kind, row_id="", source=""):
+        calls.append((user_id, kind, row_id, source))
+        return real_record(user_id, kind, row_id, source)
+
+    monkeypatch.setattr(rs.write_receipts, "record", spy)
+    house.receipt_calls = calls
     kernel.start()
     try:
         yield house
@@ -298,9 +304,9 @@ async def test_happy_path_decision_commit_schedule_delivery(world):
     assert k.receipts("reminder.create", "uncertain") == []
     # 2. COMMIT: exactly one row, and the write receipt the reply guard reads
     assert count(house, "reminders", "deleted = 0") == 1
-    import write_receipts
-
-    assert [r.row_id for r in write_receipts.since(ADULT, 0.0, ["reminder"], turn="")] == [rid]
+    # the write receipt the reply guard reads: observed at the call (a spy that calls through), not read back from the process-wide
+    # store, which another test in the same CI shard may have left stubbed or swapped
+    assert [c for c in house.receipt_calls if c[:3] == (ADULT, "reminder", rid)] == [(ADULT, "reminder", rid, "create_reminder_record")]
     # 3. SCHEDULE: one unfired scheduled row and one job
     assert count(house, "proactive_scheduled", "fired = 0 AND item_id = ?", (rid,)) == 1
     assert len(house.scheduler.jobs) == 1
@@ -476,9 +482,6 @@ def delivery(monkeypatch):
 
     real_send_push = engine._send_push                 # the production one, taken BEFORE the household swaps in its inbox
     house = Household(monkeypatch)
-    import write_receipts
-
-    write_receipts.reset(ADULT)
     house.store.insert("users", id=ADULT, name="Demo A", role="user")
     house.store.insert("auth_users", user_id=ADULT, username=ADULT, role="user")
     monkeypatch.setattr(engine, "_send_push", real_send_push)
