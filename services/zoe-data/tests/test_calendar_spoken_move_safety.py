@@ -173,3 +173,39 @@ def test_a_time_match_on_a_differently_titled_event_does_not_beat_the_named_titl
     _, out = say(world, "move the dentist at 3 pm to 4 pm")
     assert out["spoken_summary"] == "I need to know which event to move."
     assert snapshot(world) == before
+
+
+def test_two_agreeing_events_ask_even_when_one_scores_higher(world):
+    ev(world, "a", "dentist", FRI, "09:00", "10:00")
+    ev(world, "b", "dentist friday", FRI, "11:00", "12:00")      # the extra word would win a score tie-break
+    before = snapshot(world)
+    _, out = say(world, "move the dentist on Friday to 3 pm")
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert snapshot(world) == before
+
+
+@pytest.mark.parametrize("said", ["at 3", "at three", "3 o'clock", "at 3:00"])
+def test_a_source_time_without_am_pm_picks_the_event_at_that_time(world, said):
+    ev(world, "morning", "dentist", WED, "09:00", "10:00")
+    ev(world, "afternoon", "dentist", WED, "15:00", "16:00")
+    say(world, f"move the dentist {said} to 4 pm")
+    assert row(world, "afternoon")["start_time"] == "16:00" and row(world, "morning")["start_time"] == "09:00"
+
+
+@pytest.mark.parametrize("said", ["at 3", "at three", "3 o'clock", "at 25", "at noonish"])
+def test_a_named_source_time_that_matches_nothing_or_cannot_be_read_asks(world, said):
+    ev(world, "morning", "dentist", WED, "09:00", "10:00")
+    before = snapshot(world)
+    _, out = say(world, f"move the dentist {said} to 4 pm")
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert snapshot(world) == before
+
+
+def test_a_title_word_in_the_location_is_not_the_title(world):
+    ev(world, "gym", "gym", WED, "09:00", "10:00")
+    world.con.execute("UPDATE events SET location='dentist street' WHERE id='gym'")
+    world.con.commit()
+    before = snapshot(world)
+    _, out = say(world, "move the dentist to 3 pm")
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert snapshot(world) == before

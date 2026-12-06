@@ -4295,44 +4295,83 @@ async def _calendar_refusal(db: Any, user_id: str, event_id: Any, intent: Skybri
 
 _MOVE_TARGET_STOP = {"my", "the", "a", "an", "at", "on", "from", "calendar", "appointment", "event", "schedule", "agenda", "for", "of", "in", "to"}
 _MOVE_TARGET_CLOCK_RE = re.compile(r"\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)(?!\w)|\b\d{1,2}:\d{2}\b", re.IGNORECASE)
+_NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+                 "eleven": 11, "twelve": 12, "noon": 12, "midnight": 0}
+_MOVE_TARGET_LOOSE_CLOCK_RE = re.compile(
+    r"\b(?:at\s+(?P<at>\d{1,2}|" + "|".join(_NUMBER_WORDS) + r")(?::(?P<atm>\d{2}))?|(?P<oc>\d{1,2}|" + "|".join(_NUMBER_WORDS)
+    + r")\s*o'?\s*clock)\b", re.IGNORECASE)
 
 
-def _named_in_target(target: str) -> tuple[date | None, str, list[str], bool]:
-    """What a spoken move/delete NAMES about its event: ``(day, clock "HH:MM" or "", title words, said "all day")``. The day or the
-    clock is only taken when it is written as one ("Friday", "3 pm", "2026-12-09"); a bare number stays a title word."""
+def _loose_clocks(match: "re.Match[str]") -> "set[str]":
+    """The clock times "at 3", "at three", "3 o'clock", "at noon" can mean: a bare hour 1-11 is either am or pm."""
+    raw = (match.group("at") or match.group("oc")).lower()
+    hour = _NUMBER_WORDS[raw] if raw in _NUMBER_WORDS else int(raw)
+    minute = int(match.group("atm") or 0) if match.group("atm") else 0
+    if hour > 23 or minute > 59:
+        return set()
+    if raw in ("noon", "midnight") or hour == 0 or hour >= 13:
+        return {f"{hour:02d}:{minute:02d}"}
+    return {f"{hour % 12:02d}:{minute:02d}", f"{hour % 12 + 12:02d}:{minute:02d}"}      # "at 3" = 3 am or 3 pm; 12 = noon or midnight
+
+
+def _named_in_target(target: str) -> "tuple[date | None, set[str], list[str], bool, bool]":
+    """What a spoken move/delete NAMES about its event: ``(day, clocks, title words, said "all day", unclear)``. ``clocks`` is every
+    "HH:MM" the words can mean ("3 pm" one, "at 3" two); ``unclear`` is True when a day-time looking phrase ("at 25", "at noonish")
+    could not be read - the caller then asks instead of ignoring it. A bare number elsewhere stays a title word."""
     text = target
     day: date | None = None
+    unclear = False
     phrase = _MOVE_DAY_PHRASE_RE.search(text)
     if phrase:
         found = _calendar_date_from_text(" " + phrase.group(0).lower() + " ", _today())
         if found and found[1] == found[2]:
             day = found[1]
         text = text[:phrase.start()] + " " + text[phrase.end():]
-    clock = ""
+    clocks: set[str] = set()
     clock_match = _MOVE_TARGET_CLOCK_RE.search(text)
     if clock_match:
-        clock = _parse_time(clock_match.group(0))
+        parsed = _parse_time(clock_match.group(0))
+        bare = re.fullmatch(r"(\d{1,2}):(\d{2})", clock_match.group(0))
+        if parsed:
+            clocks = {parsed}
+        elif bare and 1 <= int(bare.group(1)) <= 12 and int(bare.group(2)) <= 59:      # "3:00" with no am/pm: am or pm
+            hour, minute = int(bare.group(1)) % 12, int(bare.group(2))
+            clocks = {f"{hour:02d}:{minute:02d}", f"{hour + 12:02d}:{minute:02d}"}
+            parsed = "x"
+        else:
+            clocks = set()
+        unclear = unclear or not parsed
         text = text[:clock_match.start()] + " " + text[clock_match.end():]
+    else:
+        loose = _MOVE_TARGET_LOOSE_CLOCK_RE.search(text)
+        if loose:
+            clocks = _loose_clocks(loose)
+            unclear = unclear or not clocks
+            text = text[:loose.start()] + " " + text[loose.end():]
+        elif re.search(r"\bat\s+(?:\d|" + "|".join(_NUMBER_WORDS) + r")", text, re.IGNORECASE):
+            unclear = True                  # "at" + something that is not a time we can read: ask, never ignore it
     all_day = bool(re.search(r"\ball[ -]?day\b", text, re.IGNORECASE))
     text = re.sub(r"\ball[ -]?day\b", " ", text, flags=re.IGNORECASE)
     words = [w for w in re.split(r"\W+", text.lower()) if len(w) > 1 and w not in _MOVE_TARGET_STOP]
-    return day, clock, words, all_day
+    return day, clocks, words, all_day, unclear
 
 
 def _agreeing_events(events: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
-    """The events that agree with EVERY identifier the person named (day, clock, each title word, "all day"): a different-titled event
-    that merely shares the named day is not "the dentist"."""
-    day, clock, words, all_day = _named_in_target(target)
+    """The events that agree with EVERY identifier the person named (day, clock, each title word as a word of the TITLE, "all day"):
+    a different-titled event that merely shares the named day, time or location is not "the dentist". An unreadable time = none."""
+    day, clocks, words, all_day, unclear = _named_in_target(target)
+    if unclear:
+        return []
     out = []
     for event in events:
         if day and str(event.get("start_date") or "")[:10] != day.isoformat():
             continue
-        if clock and str(event.get("start_time") or "")[:5] != clock:
+        if clocks and str(event.get("start_time") or "")[:5] not in clocks:
             continue
         if all_day and not event.get("all_day"):
             continue
-        haystack = " ".join(str(event.get(key) or "") for key in ("title", "category", "location")).lower()
-        if any(word not in haystack for word in words):
+        title = str(event.get("title") or "").lower()
+        if any(not re.search(r"\b" + re.escape(word), title) for word in words):
             continue
         out.append(event)
     return out
@@ -4397,9 +4436,7 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
         }
     # Only events that agree with everything named (title words, day, time) are in the running; none or several = ask, write nothing.
     candidates = _agreeing_events(candidates, intent.target_text)
-    scored = sorted(((event, _score_event_for_target(event, intent.target_text)) for event in candidates), key=lambda pair: pair[1], reverse=True)
-    top_score = scored[0][1] if scored else 0
-    matches = [event for event, score in scored if score == top_score and score > 0]
+    matches = candidates      # exactly one agrees with everything named, or Zoe asks: no tie is ever broken by a score
     if len(matches) != 1:
         return {
             "handled": True,
