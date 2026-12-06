@@ -229,6 +229,38 @@ async def test_a_non_string_request_id_flag_off_is_ignored_as_main_and_flag_on_r
     assert _n(w) == 3
 
 
+@pytest.mark.asyncio
+async def test_a_retry_after_the_reminder_was_deleted_makes_a_fresh_one(rid_world):
+    w = rid_world
+    first = await _make(w, "req-del")
+    await svc.delete_reminder_record(w.db, _ACTOR, first["id"])
+    again = await _make(w, "req-del")
+    assert again["id"] != first["id"] and _n(w) == 2
+    rows = {r["id"]: r for r in w.db.conn.execute("SELECT id, deleted, request_id FROM reminders")}
+    assert rows[first["id"]]["deleted"] == 1 and rows[first["id"]]["request_id"] is None      # the deleted row stays deleted
+    assert rows[again["id"]]["deleted"] == 0 and rows[again["id"]]["request_id"] == "req-del"
+    assert (await _make(w, "req-del"))["id"] == again["id"]                                    # and the new one is replayed as usual
+
+
+@pytest.mark.asyncio
+async def test_control_without_freeing_the_id_a_deleted_reminders_id_blocks_the_retry(rid_world, monkeypatch):
+    """Control: if the deleted row kept its id, the retry would find nothing to replay (deleted rows are skipped) and the insert
+    would conflict: no fresh reminder. The freeing UPDATE is what makes the test above pass."""
+    w = rid_world
+    first = await _make(w, "req-del2")
+    await svc.delete_reminder_record(w.db, _ACTOR, first["id"])
+    real = w.db.execute
+
+    def no_free(sql, params=()):
+        if sql.startswith("UPDATE reminders SET request_id = NULL"):
+            return real("SELECT 1", ())
+        return real(sql, params)
+    monkeypatch.setattr(w.db, "execute", no_free)
+    with pytest.raises(svc.ReminderRequestIdRefused):
+        await _make(w, "req-del2")                       # an honest refusal, never a "created" answer for a row that was not written
+    assert _n(w) == 1
+
+
 def test_the_migration_upgrades_and_downgrades_a_real_sqlite_table(tmp_path):
     import sqlalchemy as sa
     from alembic.migration import MigrationContext

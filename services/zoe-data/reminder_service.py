@@ -127,7 +127,7 @@ def _replay(first: dict, payload: ReminderCreate) -> dict:
 
 
 async def _existing_for_request(db, user_id: str, request_id: str) -> dict | None:
-    cur = await db.execute("SELECT * FROM reminders WHERE user_id = ? AND request_id = ?", [user_id, request_id])
+    cur = await db.execute("SELECT * FROM reminders WHERE user_id = ? AND request_id = ? AND deleted = 0", [user_id, request_id])
     row = await cur.fetchone()
     if row is None:
         return None
@@ -433,6 +433,10 @@ async def create_reminder_record(payload: ReminderCreate, *, user: Mapping[str, 
       # first, as the chat path does (a refused change above never gets here, so a refusal creates no row).
       await ensure_user_row(db, user_id)
       if request_id:
+        # A deleted reminder gives its id back: whichever path deleted it (the delete SQL is main's, byte for byte), the id is freed
+        # here, so a retry of a request whose reminder was later deleted makes a fresh one, never "succeeds" with the deleted row.
+        await db.execute("UPDATE reminders SET request_id = NULL, request_fp = NULL WHERE user_id = ? AND request_id = ? AND deleted = 1",
+                         (user_id, request_id))
         # ONE atomic statement: the row, or nothing when (user_id, request_id) exists (a concurrent retry won the race)
         cur = await db.execute(
             """INSERT INTO reminders (
@@ -445,6 +449,8 @@ async def create_reminder_record(payload: ReminderCreate, *, user: Mapping[str, 
              due_date, due_time, recurring_pattern, payload.visibility, request_id, _fingerprint(payload)))
         if await cur.fetchone() is None:
             lost_race = await _existing_for_request(db, user_id, request_id)
+            if lost_race is None:      # the id is held by a row we cannot replay: never answer "done" for a write that did not happen
+                raise ReminderRequestIdRefused("request_id is in use and could not be replayed", "I couldn't set that reminder just now, please try again.")
       else:
         await db.execute(
             """INSERT INTO reminders (
