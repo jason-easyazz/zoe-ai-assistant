@@ -10,6 +10,7 @@ import base64
 import http.client
 import importlib.util
 import json
+import re
 import shutil
 import socketserver
 import subprocess
@@ -204,6 +205,8 @@ def test_text_turn_goes_through_the_same_send_and_playback_path(daemon, monkeypa
     assert daemon._do_single_turn(None, b"", prompt_on_empty=False, text=daemon.PULL_PHRASE) is True
     (path, data), = posts
     assert path == "/api/voice/command"
+    utt = data.pop("utt_id", None)           # the one id per utterance a retry resends (reminder request id)
+    assert isinstance(utt, str) and re.fullmatch(r"[0-9a-f]{32}", utt)
     assert data == {"text": daemon.PULL_PHRASE, "panel_id": daemon.PANEL_ID}
     assert len(played) == 1
 
