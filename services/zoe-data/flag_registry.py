@@ -870,6 +870,7 @@ _ENTRIES = (
     _f('ZOE_REMINDER_DEFAULT_TIME', 'str', '', doc='services/zoe-data/AGENTS.md'),
     _f('ZOE_REMINDER_MAX_ATTEMPTS', 'int', 5, doc='docs/knowledge/feature-audit-2026-09-25.md'),
     _f('ZOE_REMINDER_PHONE_DELIVERY', 'str', 'off', allowed=('off', 'shadow', 'on'), doc='docs/knowledge/reminder-phone-delivery.md'),
+    _f('ZOE_REMINDER_REQUEST_ID', 'bool', False, doc='services/zoe-data/AGENTS.md', note='2026-12-06 (issue #2819): a reminder create that carries a request_id is idempotent per (member, request_id): a retry returns the first reminder, never a second; the same id with different arguments is refused; default OFF (a create then ignores any request_id, as before)'),
     _f('ZOE_REMINDER_STUCK_CLAIM_S', 'int', 600),
     _f('ZOE_REPLY_POLISH', 'str', 'on', allowed=('off', 'shadow', 'on'), doc='services/zoe-data/AGENTS.md', note='kill switch: off'),
     _f('ZOE_REPO_ROOT', 'str', ''),

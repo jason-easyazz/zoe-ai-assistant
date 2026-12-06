@@ -183,6 +183,8 @@ class ReminderCreate(BaseModel):
     due_time: Optional[str] = None
     recurring_pattern: Optional[str] = None
     visibility: str = "personal"
+    # A retry token (issue #2819): the same (member, request_id) twice is ONE reminder. Honoured only with ZOE_REMINDER_REQUEST_ID on.
+    request_id: Optional[str] = None
 
 
 class ReminderUpdate(BaseModel):
