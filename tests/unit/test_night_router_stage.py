@@ -7,6 +7,7 @@ window logic runs, nothing real is touched, no clock is read.
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -313,10 +314,18 @@ def test_with_self_training_off_nothing_is_done_for_the_stage(tmp_path, monkeypa
     w.cfg.selftrain_script, w.cfg.selftrain_pending = spying(w.cfg.selftrain_script), spying(w.cfg.selftrain_pending)
     assert w.run() == nw.EXIT_OK, w.outcome
     assert stage_runs(host) == []
-    rec = next(j for j in w.jobs if j["name"] == "router_train")
-    assert rec["status"] == "skipped" and "ZOE_ROUTER_SELFTRAIN is off" in rec["notes"][0]
-    fin = next(j for j in w.jobs if j["name"] == "router_finish")
-    assert fin["status"] == "skipped" and "ZOE_ROUTER_SELFTRAIN is off" in fin["notes"][0]
+    # Review 6 December (4): off = the stages are NOT BUILT - no router job record, no router event, nothing router-shaped in the per-job list or the counts; the night
+    # carries exactly ONE static line derived from the one read. Control run: the off records built again -> a router record is found.
+    assert [j["name"] for j in w.jobs if j["name"].startswith("router")] == [], "no router job record while off"
+    routerish = re.compile(r"router_train|router_finish|router stage|ZOE_ROUTER_SELFTRAIN|self-train")
+    assert not [e["msg"] for e in w.rec["events"] if routerish.search(e["msg"])], [e["msg"] for e in w.rec["events"] if routerish.search(e["msg"])]
+    assert w.rec["router_selftrain"] == "off"
+    report = json.loads(next(w.cfg.report_dir.glob("*.json")).read_text())
+    assert report["router_selftrain"] == "off" and not [j for j in report["jobs"] if j["name"].startswith("router")]
+    line = nw.summary_line({**w.rec, "outcome": "ok", "exit": 0, "jobs": w.jobs})
+    assert len(routerish.findall(line)) == 0 and line.count("router_selftrain=off") == 1, line          # the one token, nothing in jobs= or the counts
+    md = next(w.cfg.report_dir.glob("*.md")).read_text()
+    assert [ln for ln in md.splitlines() if routerish.search(ln)] == ["Router self-training: off (ZOE_ROUTER_SELFTRAIN read once; no router stage was built)"]
     assert not any("unloading the 12B and compacting for router_train" in e["msg"] for e in w.rec["events"])
     router_cmds = [c for c in host.cmds if STAGE in " ".join(c[0])] + [a for a in launched if STAGE in str(a)]
     assert router_cmds == [], f"router commands launched: {router_cmds}"           # not one: the flag is read in-process
@@ -342,6 +351,43 @@ def test_on_a_real_night_the_flag_read_is_one_call_on_a_loaded_module(monkeypatc
     assert nw.read_router_selftrain_flag() is True and sys.path == path_before and set(sys.modules) == modules_before
 
 
+@pytest.mark.parametrize("value", ["off", "on"])
+def test_a_run_refused_before_the_repass_preflight_still_reads_the_flag_without_an_import(tmp_path, monkeypatch, value):
+    """Review 6 December (5): a run REFUSED at its first preflight (so the pendant re-pass preflight - which used to be what loaded typed_env - never ran) still reaches
+    the after-restore stages through the 4B-fallback path, and the router flag read there used to import typed_env and touch sys.path. The reader is now loaded ONCE at the
+    start of every run (NightWindow.__init__ -> load_typed_env), and the read only calls it. Control run while writing: the __init__ load removed and the lazy import put back
+    in read_router_selftrain_flag -> the spy sees an import of typed_env and a sys.path change."""
+    import builtins
+    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", value)
+    monkeypatch.delitem(sys.modules, "typed_env", raising=False)                      # nothing has loaded the reader before this run starts
+    w, host, _, _ = run_night(tmp_path, pending=False)
+    w.preflight = lambda: (_ for _ in ()).throw(nw.Refused("household activity"))     # refused at the FIRST preflight: repass_preflight never runs
+    w.fallback_clearance = lambda: ""                                                  # ...but the box is clear, so after_restore runs the full after-restore path
+    seen = {"reads": 0, "imports": [], "path_changed": False, "modules_new": set()}
+    real_read, real_import = nw.read_router_selftrain_flag, builtins.__import__
+
+    def spy_read():
+        seen["reads"] += 1
+        path0, mods0 = list(sys.path), set(sys.modules)
+
+        def spy_import(name, *a, **k):
+            seen["imports"].append(name)
+            return real_import(name, *a, **k)
+        monkeypatch.setattr(builtins, "__import__", spy_import)
+        try:
+            return real_read()
+        finally:
+            monkeypatch.setattr(builtins, "__import__", real_import)
+            seen["path_changed"] = seen["path_changed"] or sys.path != path0
+            seen["modules_new"] |= set(sys.modules) - mods0
+    monkeypatch.setattr(nw, "read_router_selftrain_flag", spy_read)
+    assert w.run() == nw.EXIT_REFUSED
+    assert seen["reads"] == 1, "the after-restore path asked the router question exactly once"
+    # (typed_env's own env_bool does a function-local `import inspect` of an already-loaded stdlib module: a sys.modules lookup, no load; not the reader being imported)
+    assert not {"typed_env", "router_selftrain_flag"} & set(seen["imports"]) and not seen["path_changed"] and seen["modules_new"] == set(), seen
+    assert w.router_armed() is (value == "on")
+
+
 def test_a_pending_candidate_with_self_training_off_is_never_finished(tmp_path, monkeypatch):
     """Review 5 December (2): a candidate left from an earlier armed night still entered the planner and launched
     ``--finish-pending`` with the flag now off. The window asks ``--armed`` first: off = skipped, nothing planned or launched,
@@ -350,8 +396,7 @@ def test_a_pending_candidate_with_self_training_off_is_never_finished(tmp_path, 
     w, host, _, _ = run_night(tmp_path, pending=True)
     assert w.run() == nw.EXIT_OK, w.outcome
     assert not any("--finish-pending" in " ".join(j["argv"]) for j in host.jobs_run)
-    rec = next(j for j in w.jobs if j["name"] == "router_finish")
-    assert rec["status"] == "skipped" and "ZOE_ROUTER_SELFTRAIN is off" in rec["notes"][0]
+    assert not any(j["name"] == "router_finish" for j in w.jobs), "not built while off: no record"
     assert (tmp_path / "pending.json").exists()
 
 

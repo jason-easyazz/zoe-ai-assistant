@@ -343,7 +343,7 @@ def job_idle_evidence(name: str, text: str) -> str:
 JOB_OUTCOMES = ("ran", "idle", "off", "skipped", "failed")
 #: the switch behind each job that has one (names only; never read here - the job reads its own flag and says ``status=flag_off`` / ``status=off``)
 JOB_FLAGS = {"extract_prepass": "ZOE_NIGHT_EXTRACT", "struggle_proposals": "ZOE_STRUGGLE_PROPOSALS", "self_review": "ZOE_SELF_REVIEW", "omi_cleanread": "ZOE_OMI_CLEAN_READ",
-             "omi_day_review": "ZOE_OMI_DAY_REVIEW", "omi_repass": "ZOE_OMI_NIGHT_REPASS", "router_train": "ZOE_ROUTER_SELFTRAIN", "router_finish": "ZOE_ROUTER_SELFTRAIN"}
+             "omi_day_review": "ZOE_OMI_DAY_REVIEW", "omi_repass": "ZOE_OMI_NIGHT_REPASS"}
 _FLAG_OFF_LINE = re.compile(r"^NIGHT_JOB \S+ (?:rc=\d+ )?status=(?:flag_off|off)\b")
 _NOTHING_LINE = re.compile(r"^NIGHT_JOB \S+ (?:rc=\d+ )?status=(?:nothing_to_do|lane_day_only)\b")
 
@@ -351,7 +351,8 @@ _NOTHING_LINE = re.compile(r"^NIGHT_JOB \S+ (?:rc=\d+ )?status=(?:nothing_to_do|
 def job_outcome(rec: "dict[str, Any]") -> "tuple[str, str]":
     """``(outcome, reason)`` for one job / stage record, outcome in ``JOB_OUTCOMES``. Pure; reads only ``status`` and ``notes`` (the job's own NIGHT_JOB lines and the window's notes):
 
-    * off     - the job ran clean or was skipped and says its switch is off (``status=flag_off`` / ``status=off``, or the router's in-process flag read): the flag is named;
+    * off     - the job ran clean or was skipped and says its switch is off (``status=flag_off`` / ``status=off``): the flag is named. (The router stages have no off record at
+                all: with ZOE_ROUTER_SELFTRAIN off they are not built, and the night carries the single ``router_selftrain: off`` line instead.)
     * idle    - clean, with nothing to do (status ``idle``, or ``status=nothing_to_do`` / ``lane_day_only`` in its line);
     * ran     - clean, and it did its work;
     * skipped - not started: no time, a precondition (e.g. off-box backup not configured), dropped for time, not run;
@@ -361,7 +362,7 @@ def job_outcome(rec: "dict[str, Any]") -> "tuple[str, str]":
     name = str(rec.get("name") or "")
     first = notes[0] if notes else ""
     if status in (*OK_JOB_STATUSES, "skipped"):
-        if any(_FLAG_OFF_LINE.match(n) or "no input: flag_off" in n for n in notes) or (name in ("router_train", "router_finish") and first.startswith(ROUTER_OFF_WHY)):
+        if any(_FLAG_OFF_LINE.match(n) or "no input: flag_off" in n for n in notes):
             return "off", f"its flag {JOB_FLAGS.get(name, '(unnamed)')} is off"
     if status == "ok":
         nothing = next((n for n in notes if _NOTHING_LINE.match(n)), "")
@@ -1116,38 +1117,43 @@ def build_pre_jobs(cfg: NightCfg) -> "list[JobSpec]":
 ROUTER_TRAIN_MIN_S = 49 * 60.0
 
 
+def load_typed_env():
+    """The typed registry reader (``services/zoe-data/typed_env.py``), loaded in ONE place: ``NightWindow.__init__`` calls this at the very start of every window run,
+    unconditionally, so every later flag read (``repass_flag``, ``read_router_selftrain_flag``) is one call on a module that is already loaded - no import, no ``sys.path``
+    change - whichever path the run takes (a refusal before the re-pass preflight included). Idempotent: a loaded module is returned as it is."""
+    mod = sys.modules.get("typed_env")
+    if mod is not None:
+        return mod
+    zoe_data = str(REPO / "services" / "zoe-data")
+    sys.path.insert(0, zoe_data)
+    try:
+        import typed_env as mod  # noqa: PLC0415 - the registry's reader, loaded once per run here and nowhere else
+    finally:
+        sys.path.remove(zoe_data)
+    return mod
+
+
 #: ZOE_ROUTER_SELFTRAIN is read through the typed registry reader, like every other flag read (a raw read here would breach docs/knowledge/flag-ratchet.json), once per run.
-#: With the flag off neither router stage is built to run: nothing router-related is launched, looked up or opened.
+#: With the flag off neither router stage is built: nothing router-related is launched, looked up, opened, recorded or logged; the night carries ONE line, ``router_selftrain: off``.
 def read_router_selftrain_flag() -> bool:
     """ZOE_ROUTER_SELFTRAIN (default off) as ``typed_env.env_bool`` reads it - the same call ``router_selftrain.py --armed`` makes (through ``scripts/lib/router_selftrain_flag.py``), so
-    the two cannot disagree. On a real night ``typed_env`` is ALREADY loaded: the pendant re-pass preflight read its own flag through it before anything was stopped (``repass_flag``, as on
-    main). The read is then one call on a loaded module - no import, no ``sys.path`` change. Only where nothing loaded it yet (a rehearsal, a test) is it loaded here, the way
-    ``repass_flag`` does it (path added, module imported, path removed)."""
+    the two cannot disagree. ONLY a call on the module ``load_typed_env`` already loaded at the start of the run: it never imports and never touches ``sys.path``. If the module is
+    somehow absent it raises, and ``router_armed`` counts that as off with its event line."""
     typed_env = sys.modules.get("typed_env")
     if typed_env is None:
-        zoe_data = str(REPO / "services" / "zoe-data")
-        sys.path.insert(0, zoe_data)
-        try:
-            import typed_env  # noqa: PLC0415 - the registry's reader; loaded once, on first use
-        finally:
-            sys.path.remove(zoe_data)
+        raise LookupError("typed_env is not loaded (load_typed_env runs at the start of the window); the router flag counts as off")
     return typed_env.env_bool("ZOE_ROUTER_SELFTRAIN", False)
-
-
-#: the report line for a router stage while ZOE_ROUTER_SELFTRAIN is off (the window read it in-process once, before anything router-related was touched)
-ROUTER_OFF_WHY = "ZOE_ROUTER_SELFTRAIN is off (read in-process before anything was touched)"
 
 
 def build_post_jobs(cfg: NightCfg, router_armed: "Optional[bool]" = None) -> "list[JobSpec]":
     """The jobs that run INSIDE the sleep after the 12B jobs (``cfg.post_jobs``). ``router_train``: ``router_selftrain.py --night-train`` - GPU training of the router on the
     mined candidate, export, and offline scoring of candidate and incumbent on one scratch rig; it leaves ``pending.json`` and promotes NOTHING (the ratchet needs the brain and the live
     sidecar, so it runs after the restore: ``build_after_jobs``). Best effort, budgeted (``--budget-s``: it plans inside its own kill time), skipped under ``ROUTER_TRAIN_MIN_S``.
-    Never run while ZOE_ROUTER_SELFTRAIN is off. ``router_armed=False`` (the run already read the flag in-process: off) builds the stage as
-    skipped WITHOUT touching the script's path; ``None`` (the dry-run plan) looks the script up as before."""
+    Never built while ZOE_ROUTER_SELFTRAIN is off: ``router_armed=False`` (the run already read the flag in-process: off) builds NOTHING - no job, no record, no event, the
+    script's path untouched; the night's only router trace is the one ``router_selftrain: off`` line. ``None`` (the dry-run plan) looks the script up as before."""
     t = cfg.job_timeout_s
     if router_armed is False:
-        return [JobSpec("router_train", [], t.get("router_train", 3300.0), best_effort=True, keep_s=cfg.post_margin_min * 60.0, skip_reason=ROUTER_OFF_WHY)
-                for j in cfg.post_jobs if j == "router_train"]
+        return []
     specs = {"router_train": JobSpec("router_train", [cfg.py, str(cfg.selftrain_script), "--night-train"] if cfg.selftrain_script.exists() else [], t.get("router_train", 3300.0),
                                      best_effort=True, keep_s=cfg.post_margin_min * 60.0, budget_flag="--budget-s", min_s=ROUTER_TRAIN_MIN_S,
                                      skip_reason="" if cfg.selftrain_script.exists() else f"{cfg.selftrain_script.name} not found")}
@@ -1224,9 +1230,9 @@ def build_after_jobs(cfg: NightCfg, router_armed: "Optional[bool]" = None) -> "l
     jobs: "list[JobSpec]" = []
     for st in (s for s in FLOW_STAGES if s.phase == "post" and s.name in cfg.after_stages):
         common = dict(best_effort=True, priority=st.priority, plan_s=st.budget_s)
-        if st.name == "router_finish" and router_armed is False:     # self-training off: the stage is a skipped line; the script's path is not even looked up
-            jobs.append(JobSpec("router_finish", [], t.get(st.name, st.cap_s), skip_reason=ROUTER_OFF_WHY, **common))
-        elif st.name == "router_finish":
+        if st.name == "router_finish" and router_armed is False:     # self-training off: the stage is not built at all (no record, no event); the script's path is not looked up
+            continue
+        if st.name == "router_finish":
             ok = cfg.selftrain_script.exists()
             jobs.append(JobSpec("router_finish", [cfg.py, str(cfg.selftrain_script), "--finish-pending"] if ok else [], t.get(st.name, st.cap_s), min_s=10 * 60.0,
                                 grace_s=ROUTER_FINISH_GRACE_S, skip_reason="" if ok else f"{cfg.selftrain_script.name} not found", **common))
@@ -1417,7 +1423,8 @@ def summary_line(rec: "dict[str, Any]") -> str:
     a = rec.get("arith") or {}
     outcome = re.sub(r"\s+", " ", str(rec.get("outcome", "?")))[:90]
     return (f"NIGHT_WINDOW_SUMMARY run={rec.get('run_id', '?')} outcome={outcome!r} exit={rec.get('exit', '?')} min={rec.get('elapsed_min', '?')}/{rec.get('cap_min', '?')} "
-            f"levers={a.get('chosen', '-')!r} decode_tps={sp.get('decode_tps', '-')}{' DECODE_SLOW' if rec.get('decode_alert') else ''} {counts} jobs={jobs} restore={str(rec.get('restore_status') or '-')[:60]!r}")
+            f"levers={a.get('chosen', '-')!r} decode_tps={sp.get('decode_tps', '-')}{' DECODE_SLOW' if rec.get('decode_alert') else ''} {counts}"
+            f"{' router_selftrain=off' if rec.get('router_selftrain') == 'off' else ''} jobs={jobs} restore={str(rec.get('restore_status') or '-')[:60]!r}")
 
 
 def latest_night_summary(report_dir: Path) -> str:
@@ -1538,6 +1545,10 @@ class NightWindow(bk.Window):
         self.end_by_epoch: "Optional[float]" = None     # the absolute --end-by deadline, set once per preflight (``end_by_deadline``)
         self.floor_armed = False
         self.router_armed_answer: "Optional[bool]" = None   # ``router_armed()``'s ONE answer for this run (asked lazily, at most once, before anything router-related)
+        try:
+            load_typed_env()                           # the ONE load of the flag reader, at the very start of every run, whatever path the run takes later
+        except Exception:  # noqa: BLE001 - an unloadable reader: the router read then counts the flag as off (with its event line); the re-pass preflight fails as before
+            pass
         self.stack_stopped = False                     # the sleep/stop phase STARTED at least once (kept after the restore clears ``stopped``): a refusal after it is not a no-op night
         self.stopped: "list[str]" = []                 # units this window stopped and has not brought back yet (stop order)
         self.stop_set: "tuple[str, ...]" = ()
@@ -2435,12 +2446,8 @@ class NightWindow(bk.Window):
     @staticmethod
     def repass_flag() -> str:
         """``ZOE_OMI_NIGHT_REPASS`` (off | shadow | on) through the typed registry reader, like every other flag read."""
-        sys.path.insert(0, str(REPO / "services" / "zoe-data"))
-        try:
-            from typed_env import env_str
-        finally:
-            sys.path.remove(str(REPO / "services" / "zoe-data"))
-        return env_str("ZOE_OMI_NIGHT_REPASS", "off").strip().lower()
+        typed_env = load_typed_env()                 # already loaded at the start of the run (NightWindow.__init__): a lookup, not an import
+        return typed_env.env_str("ZOE_OMI_NIGHT_REPASS", "off").strip().lower()
 
     def repass_preflight(self) -> None:
         """Before any service is stopped: is the pendant re-pass runtime there (venv + pinned models, as ``setup_omi_repass.sh --check`` defines them) and can the
@@ -2521,11 +2528,7 @@ class NightWindow(bk.Window):
         if not specs:
             return
         try:
-            for job in specs:
-                if job.name == "router_train" and armed is False:
-                    # self-training off: NOTHING is done for it (no 12B unload, no sudo, no compaction, no metrics, no stage run, no file looked at)
-                    self._post_record(job, "skipped", ROUTER_OFF_WHY)
-                    continue
+            for job in specs:                     # self-training off: specs is empty - no 12B unload, no sudo, no compaction, no record, no event, no file looked at
                 left = self.time_left_s() - job.keep_s
                 if job.min_s and left < job.min_s:
                     self.exec_job(job, "post", 0, "", 1)            # records the clear 'skipped - only N min left' line without touching the 12B
@@ -2552,12 +2555,9 @@ class NightWindow(bk.Window):
         except Exception as exc:  # noqa: BLE001 - an unanswerable question is a skipped stage
             self.event(f"could not ask whether the router stage is armed ({type(exc).__name__}); skipped")
             self.router_armed_answer = False
+        if not self.router_armed_answer:
+            self.rec["router_selftrain"] = "off"        # the ONE static line an off night carries about the router (report field, summary token, markdown line); on = unchanged
         return self.router_armed_answer
-
-    def _post_record(self, job: "JobSpec", status: str, why: str) -> None:
-        self.jobs.append({"name": job.name, "backend": "post", "status": status, "rc": None, "wall_s": None, "tokens_prompt": None,
-                          "tokens_predicted": None, "mem_low_mib": None, "notes": [why], "best_effort": True})
-        self.event(f"job {job.name}: {status} - {why}")
 
     def _after_record(self, job: "JobSpec", status: str, why: str) -> None:
         self.jobs.append({"name": job.name, "backend": "after", "status": status, "rc": None, "wall_s": None, "tokens_prompt": None, "tokens_predicted": None,
@@ -2594,10 +2594,8 @@ class NightWindow(bk.Window):
         brain_ok = self.poll_health(HEALTH[BRAIN].url, HEALTH[BRAIN].ok, 5.0, guard=False)
         runnable: "list[JobSpec]" = []
         for job in jobs:
-            if job.name == "router_finish" and not armed:
-                # self-training OFF: nothing is planned, read or launched for it - not even pending.json is looked at (a candidate from an earlier armed night stays as it is)
-                self._after_record(job, "skipped", ROUTER_OFF_WHY + "; any pending candidate is kept")
-            elif job.name == "router_finish" and not cfg.selftrain_pending.exists():
+            # self-training OFF: router_finish was never built - nothing planned, recorded or launched, not even pending.json looked at (an earlier candidate stays as it is)
+            if job.name == "router_finish" and not cfg.selftrain_pending.exists():
                 self._after_record(job, "idle", "no candidate is pending (a candidate exists only if the router stage ran tonight or on an earlier night)")
             elif not brain_ok and "brain" in flow_stage(job.name).needs:
                 self._after_record(job, "skipped", "the brain is not answering after the restore")
@@ -3587,6 +3585,8 @@ class NightWindow(bk.Window):
             for phase, c in (r.get("clocks") or {}).items():
                 L.append(f"- box at {phase}: {describe_state(c)}" + ("; **WARNINGS: " + "; ".join(c.get("warnings") or []) + "**" if c.get("warnings") else ""))
             L.append("")
+        if r.get("router_selftrain") == "off":
+            L += ["Router self-training: off (ZOE_ROUTER_SELFTRAIN read once; no router stage was built)", ""]
         if self.jobs:
             c = outcome_counts(self.jobs)
             L += ["## Jobs", "", "Outcome counts: " + ", ".join(f"{k} {v}" for k, v in c.items()) + " (ran = did work; idle = nothing to do; off = its flag is off; skipped = not started; failed = anything else)", "",
@@ -3766,12 +3766,15 @@ class NightWindow(bk.Window):
             for job in build_jobs(cfg, default_pick["levers"].ctx if default_pick else 16384):
                 self.log(f"  job {job.name}: " + (shlex.join(job.argv) if job.argv else f"SKIPPED ({job.skip_reason})") + f" [timeout {job.timeout_s:.0f}s; 4B fallback {'yes' if job.fallback_4b and cfg.fallback_4b else 'no'}]")
             for job in build_post_jobs(cfg):
-                self.log(f"  post-job {job.name} (INSIDE the sleep after the last 12B job; 12B unloaded + memory compacted; BEFORE the restore; a no-op in the script while its flag is off): "
+                self.log(f"  post-job {job.name} (INSIDE the sleep after the last 12B job; 12B unloaded + memory compacted; BEFORE the restore; built ONLY while ZOE_ROUTER_SELFTRAIN is on): "
                          + (shlex.join(job.argv) if job.argv else f"SKIPPED ({job.skip_reason})") + f" [timeout {job.timeout_s:.0f}s; skipped under {job.min_s / 60:.0f} min left]")
             for job in build_after_jobs(cfg):
                 st = flow_stage(job.name)
                 self.log(f"  after-restore stage {st.order} {job.name} (needs {'+'.join(st.needs)}; plan {job.plan_s / 60:.0f} min, cap {job.timeout_s / 60:.0f}; drop priority {job.priority}): "
                          + (shlex.join(job.argv) if job.argv else f"SKIPPED ({job.skip_reason})"))
+            if "router_train" in cfg.post_jobs or "router_finish" in cfg.after_stages:
+                self.log("  router_train / router_finish are built only while ZOE_ROUTER_SELFTRAIN is on (read once, in-process, by the real run; the dry run does not read it): "
+                         "with it off neither exists - no record, no event - and the report carries the one line router_selftrain: off")
             self.log(f"  the post stages end by {cfg.flow_end // 60:02d}:{cfg.flow_end % 60:02d}")
             self.log("  every job gets GEMMA_SERVER_URL=http://127.0.0.1:%d/v1, ZOE_DIGEST_LLM_TIMEOUT_SCALE=<from the measured decode speed>, MALLOC_ARENA_MAX=2 (nothing else is added; the environment is never printed)" % cfg.port)
         self.log("DRY-RUN: nothing was changed." + (f" A real run started now would be REFUSED ({len(self.dry_refusals)} reason(s) above)." if self.dry_refusals else ""))

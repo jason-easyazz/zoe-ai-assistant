@@ -660,8 +660,6 @@ OUTCOME_TABLE = [
     ({"name": "omi_day_review", "status": "idle", "notes": ["NIGHT_JOB omi_day_review status=flag_off days=0 calls=0", "no input: flag_off: the day review is switched off"]}, "off", "ZOE_OMI_DAY_REVIEW"),
     ({"name": "self_review", "status": "idle", "notes": ["NIGHT_JOB self_review status=flag_off household=0", "no input: flag_off: the self-review is switched off"]}, "off", "ZOE_SELF_REVIEW"),
     ({"name": "omi_repass", "status": "ok", "notes": ["NIGHT_JOB omi_repass status=flag_off mode=off"]}, "off", "ZOE_OMI_NIGHT_REPASS"),
-    ({"name": "router_train", "status": "skipped", "notes": [None]}, "off", "ZOE_ROUTER_SELFTRAIN"),
-    ({"name": "router_finish", "status": "skipped", "notes": [None]}, "off", "ZOE_ROUTER_SELFTRAIN"),
     ({"name": "omi_cleanread", "status": "ok", "notes": ["NIGHT_JOB omi_cleanread status=nothing_to_do turns=0"]}, "idle", "nothing_to_do"),
     ({"name": "digest", "status": "idle", "notes": ['NIGHT_JOB digest {"verdict": "idle"}', "no input: digest verdict idle"]}, "idle", "digest verdict idle"),
     ({"name": "omi_day_review", "status": "idle", "notes": ["no input: lane_day_only: the review runs on the day lane"]}, "idle", "day lane"),
@@ -680,7 +678,6 @@ OUTCOME_TABLE = [
 
 def _rec(r):
     r = dict(r)
-    r["notes"] = [nw.ROUTER_OFF_WHY + ("; any pending candidate is kept" if r["name"] == "router_finish" else "") if n is None else n for n in r["notes"]]
     return r
 
 
@@ -711,7 +708,7 @@ def test_the_json_and_markdown_reports_carry_the_same_outcomes(tmp_path):
     assert [j["status"] for j in js["jobs"]] == [r["status"] for r, _w, _y in OUTCOME_TABLE], "the window's own status is untouched"
     md = next(cfg.report_dir.glob("*.md")).read_text()
     assert "| omi_cleanread | 12B | off: its flag ZOE_OMI_CLEAN_READ is off | ok |" in md
-    assert "Outcome counts: ran 2, idle 4, off 8, skipped 3, failed 4" in md
+    assert "Outcome counts: ran 2, idle 4, off 6, skipped 3, failed 4" in md
 
 
 # ── one summary line per night: a retry slot that skipped says so, distinctly (2026-12-06) ────────────────────────────
