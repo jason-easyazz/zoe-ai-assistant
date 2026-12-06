@@ -249,11 +249,15 @@ def test_identity_on_a_failed_lookup_keeps_todays_user(identity_on, token, monke
 
 
 def test_flag_off_internal_token_never_looks_the_account_up(flag_off, token, monkeypatch):
+    calls = []
+
     async def must_not_run(uid, db=None):
-        raise AssertionError("looked up with the flag off")
+        calls.append(uid)  # resolve_acting_user swallows exceptions, so record the call instead of raising
+        return "admin", False
 
     monkeypatch.setattr(pi, "account_role", must_not_run)
     got = asyncio.run(auth.resolve_acting_user(_token_request()))
+    assert calls == [], "looked the account up with the flag off"
     assert got == {"user_id": "kid-b", "role": "user", "username": "kid-b", "permissions": []}
 
 
