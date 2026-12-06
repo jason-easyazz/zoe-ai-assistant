@@ -482,7 +482,7 @@ def test_a_recap_of_what_was_just_added_stands_on_the_earlier_receipt():
     earlier, and the question was not a recap cue. Control: the cue removed -> the truthful recap is replaced again."""
     wr.record(UID, "list", "row-0", "earlier turn")
     started = wr.begin()
-    for said in ("what did I just add?", "what did you add?", "did I add anything?"):
+    for said in ("what did I just add?", "what did you add?"):
         reply = "I just added eggs, sourdough bread, and oat milk."
         assert g.guard_text(reply, UID, started, user_text=said) == reply, said
     wr.reset()
@@ -523,3 +523,28 @@ def test_importing_the_guard_and_the_flag_off_path_read_no_file(monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(g)                                             # leave a clean module for the tests that follow
+
+
+def test_a_did_i_question_is_not_a_recap_that_any_earlier_receipt_backs():
+    """Review: "did I" / "have I" as recap cues let any list receipt from the last half hour back "I added bread" in answer to
+    "Did I ask you to add bread to my shopping list?". They are not recap cues: with only an unrelated earlier receipt, the
+    unbacked claim is replaced."""
+    wr.record(UID, "list", "row-other", "an unrelated earlier add")
+    started = wr.begin()
+    reply = "I added bread to your shopping list."
+    assert g.guard_text(reply, UID, started, user_text="Did I ask you to add bread to my shopping list?") != reply
+    assert g.guard_text(reply, UID, started, user_text="Have I got bread on my shopping list?") != reply
+
+
+def test_the_warm_up_imports_what_the_first_guarded_turn_would():
+    """Review: the first guarded stream called ``_is_forget_request``, whose first call imports forget_topic and memory_quality
+    on the event loop. ``warm`` imports them at start-up: after it, a guarded turn imports no new module."""
+    import sys
+
+    assert g.warm() is True
+    before = set(sys.modules)
+    assert g.guard_text("I've forgotten.", UID, wr.begin(), user_text="forget my tea") is not None
+    assert g.guard_text("I've moved it to Friday.", UID, wr.begin(), user_text="move the vet visit to Friday") is not None
+    assert g.guard_text("I've added milk to your shopping list.", UID, wr.begin(), user_text="add milk", session_id="warm-s") is not None
+    assert {"forget_topic", "memory_quality"} <= set(sys.modules)
+    assert set(sys.modules) - before == set(), sorted(set(sys.modules) - before)

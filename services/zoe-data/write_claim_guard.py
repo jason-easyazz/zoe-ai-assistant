@@ -1451,6 +1451,10 @@ def warm() -> bool:
         _kind_tools()
         _emotional("warm-up line with nothing in it")     # memory_gate's cue file, read lazily by the first judged turn
         standing_allowed("warm-up line with nothing in it")
+        _is_forget_request("warm-up line with nothing in it")   # imports forget_topic and memory_quality: never on a turn
+        request_kind("warm-up line with nothing in it")
+        _first_clause_head("Warm-up line, with nothing in it.")   # imports first_clause (and its flag reader)
+        import claim_correction  # noqa: F401 - imported by the first REPLACED claim of a session otherwise
         return True
     except Exception:  # noqa: BLE001 - a warm-up must never break start-up; the first turn then pays the lazy read
         return False

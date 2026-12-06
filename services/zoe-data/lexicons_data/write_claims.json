@@ -131,7 +131,7 @@
     "temporal_clause_starts": ["i", "i've", "ive", "i'm", "im", "i'd", "i'll", "you", "you've", "youve", "you're", "youre", "you'd", "we", "we've", "weve", "we're", "he", "she", "they", "it", "it's", "that", "that's", "there", "everyone", "someone"],
     "discourse_openers": ["okay", "ok", "so", "well", "right", "alright", "hmm", "hm", "oh", "um", "uh", "now", "then", "and", "but", "sure", "wait", "hey", "actually", "ah"],
     "clause_starts": ["it", "it's", "that", "that's", "this", "they", "there", "he", "she", "i'm", "i'll", "you'll", "let's", "please", "don't", "won't", "no"],
-    "recap_cues": ["what did i", "what did you", "what have i", "what have you", "what was it i", "did i", "have i", "did you", "have you", "has it", "was it", "is it on", "is it in", "did it", "are they on", "are they in", "you added", "you said you", "did that", "is that on", "did we"],
+    "recap_cues": ["what did i", "what did you", "what have i", "what have you", "what was it i", "did you", "have you", "has it", "was it", "is it on", "is it in", "did it", "are they on", "are they in", "you added", "you said you", "did that", "is that on", "did we"],
     "promise_verbs": {
       "add": {"kind": "any", "needs_target": true},
       "put": {"kind": "any", "needs_target": true},
