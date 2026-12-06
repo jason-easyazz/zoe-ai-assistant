@@ -201,11 +201,14 @@ class _Lang:
 
 @lru_cache(maxsize=1)
 def _langs() -> tuple:
+    global _KIND_TABLE
     try:
         raw = json.loads(DATA_PATH.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001 - a missing / broken data file means NO claims are recognised, never a crash
         logger.warning("write_claim_guard: lexicon unreadable at %s - guard inactive", DATA_PATH)
         return ()
+    # the kind -> tools table rides on this ONE read of the lexicon (main's read): no second read of the file
+    _KIND_TABLE = {str(k): tuple(v or ()) for k, v in (raw.get("_kind_tools") or {}).items() if not str(k).startswith("_")}
     out = []
     for code, lex in raw.items():
         if code.startswith("_") or not isinstance(lex, dict) or not lex.get("enabled"):
@@ -377,6 +380,21 @@ def home_turn(user_text: str) -> bool:
     return False
 
 
+def _lazy(fn):
+    """A memoised thunk: ``fn`` runs at most once, the first time :func:`_truth` asks."""
+    box: list = []
+
+    def get() -> bool:
+        if not box:
+            box.append(bool(fn()))
+        return box[0]
+    return get
+
+
+def _truth(value) -> bool:
+    return bool(value()) if callable(value) else bool(value)
+
+
 def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: bool = True,
                forget_turn: bool = False, calendar_turn: bool = False, home_turn: bool = False) -> Optional[Claim]:
     """The write this sentence CLAIMS to have made, or None. Pure. Every claim clause of the unit counts: the Claim names the
@@ -495,7 +513,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                           or _subject_then_modifiers(toks, i, lang, extra, aux_ok))
                 if not (active or passive):
                     continue
-                if not _particle_after(toks, i, parts) and not (forget_turn and verb_kind == "forget"):
+                if not _particle_after(toks, i, parts) and not (verb_kind == "forget" and _truth(forget_turn)):
                     continue            # "I've taken note of it" is no removal; "I've taken it OFF your calendar" is
                 if unless_next and i + 1 < len(toks) and toks[i + 1] in unless_next:
                     continue            # "I've moved on to the next bit" is no calendar move
@@ -633,23 +651,34 @@ def _coordinated(padded: str, phrases_: tuple) -> bool:
     return False
 
 
-@lru_cache(maxsize=1)
-def _kind_tools() -> tuple:
-    """(kind -> tool names that can make that act, the brain's tool names now): ``_kind_tools`` in the lexicon against the
-    registry snapshot the self-model reads (``self_model_registry.json``, mirrored from the sidecar's tool groups)."""
+#: kind -> the brain tools that can make that act (from the lexicon's ``_kind_tools``, filled by :func:`_langs`)
+_KIND_TABLE: dict = {}
+#: the brain's tool names now (``self_model_registry.json``), or None until :func:`warm` has read it. It is read ONLY by the
+#: start-up warm-up: a guarded turn never opens it, so a cold turn reads exactly the one file main reads (the lexicon).
+_TOOLS: Optional[frozenset] = None
+
+
+def _load_tools() -> None:
+    """Read the registry snapshot the self-model reads (mirrored from the sidecar's tool groups). Blocking: warm-up only."""
+    global _TOOLS
     try:
-        table = json.loads(DATA_PATH.read_text(encoding="utf-8")).get("_kind_tools") or {}
         reg = json.loads((DATA_PATH.parent / "self_model_registry.json").read_text(encoding="utf-8"))
-        tools = set(reg.get("core") or ()) | {t for _, names in (reg.get("groups") or ()) for t in names}
-        return {str(k): tuple(v or ()) for k, v in table.items() if not str(k).startswith("_")}, frozenset(tools)
+        _TOOLS = frozenset(set(reg.get("core") or ()) | {t for _, names in (reg.get("groups") or ()) for t in names})
     except Exception:  # noqa: BLE001 - unknown capability = the "didn't manage" line, never a crash
-        return {}, frozenset()
+        _TOOLS = None
+
+
+def _kind_tools() -> tuple:
+    """``(kind -> tool names, the tools that exist)``. Before the warm-up the tool set is unknown (empty): every kind then
+    counts as doable and an unbacked claim gets the "didn't manage" line, as on main."""
+    _langs()
+    return _KIND_TABLE, _TOOLS
 
 
 def can_do(kind: str) -> bool:
     """False only when the table names the kind and none of its tools exists: the act is a capability gap ("can't yet")."""
     table, tools = _kind_tools()
-    return kind not in table or any(t in tools for t in table[kind])
+    return tools is None or kind not in table or any(t in tools for t in table[kind])
 
 
 def _honest_line(kinds: tuple, lang: "_Lang") -> str:
@@ -1207,7 +1236,7 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
         standing = standing_allowed(user_text)
         emotional = _emotional(user_text)
         implied_kind = implied_kind or request_kind(user_text)
-        forget_turn = _is_forget_request(user_text)
+        forget_turn = _lazy(lambda: _is_forget_request(user_text))      # asked only when a clause needs it (it imports)
         cal_turn = calendar_turn(user_text)
         hm_turn = home_turn(user_text)
         for i, sentence in enumerate(split_sentences(reply)):
@@ -1285,7 +1314,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     standing = standing_allowed(user_text)
     emotional = _emotional(user_text)
     implied_kind = implied_kind or request_kind(user_text)
-    forget_turn = _is_forget_request(user_text)
+    forget_turn = _lazy(lambda: _is_forget_request(user_text))      # asked only when a clause needs it (it imports)
     cal_turn = calendar_turn(user_text)
     hm_turn = home_turn(user_text)
     quiet = None        # the claim dropped silently on an emotional turn (guard_text does the same)
@@ -1497,7 +1526,7 @@ def warm() -> bool:
         if mode() == "off":
             return False
         _langs()
-        _kind_tools()
+        _load_tools()
         _emotional("warm-up line with nothing in it")     # memory_gate's cue file, read lazily by the first judged turn
         standing_allowed("warm-up line with nothing in it")
         _is_forget_request("warm-up line with nothing in it")   # imports forget_topic and memory_quality: never on a turn

@@ -40,6 +40,7 @@ def _clean(monkeypatch):
     monkeypatch.delenv("ZOE_WRITE_CLAIM_GUARD", raising=False)
     wr.reset()
     g._LAST_REPLACED.clear()
+    g._load_tools()                 # a warmed process: the tool registry is read at start-up, never by a turn
     yield
     wr.reset()
     g._LAST_REPLACED.clear()
@@ -613,7 +614,7 @@ async def test_a_turn_ahead_of_the_warm_up_loads_nothing_on_the_event_loop(monke
     monkeypatch.setattr(pathlib.Path, "read_text", spy)
     monkeypatch.setattr(g, "_WARMED", False)
     g._langs.cache_clear()
-    g._kind_tools.cache_clear()
+    g._TOOLS = None
     reply = "I've moved it to Friday the 11th."
 
     async def deltas():
@@ -672,7 +673,7 @@ async def test_the_real_streamed_path_loads_nothing_on_the_loop_before_the_warm_
     monkeypatch.setattr(pathlib.Path, "read_text", spy)
     monkeypatch.setattr(g, "_WARMED", False)
     g._langs.cache_clear()
-    g._kind_tools.cache_clear()
+    g._TOOLS = None
     reply = "I've added oat milk to your shopping list."
 
     async def deltas():
@@ -683,3 +684,42 @@ async def test_the_real_streamed_path_loads_nothing_on_the_loop_before_the_warm_
     out = "".join([d async for d in stream if not str(d).startswith("__")])
     assert out != reply and g.warmed() is True
     assert where and all(t != loop_thread for _n, t in where), [n for n, t in where if t == loop_thread]
+
+
+def test_a_cold_one_shot_turn_reads_only_the_file_main_reads(monkeypatch):
+    """Review (round 12): on a cold one-shot turn (the LiveKit voice path) the PR read the lexicon a second time and the tool
+    registry, on the event loop; main reads the lexicon once. Cold, a one-shot turn now opens the lexicon exactly once and
+    never the registry (the registry is the warm-up's alone), and imports nothing for the forget check unless a clause needs
+    it. Until warm, an unbacked claim gets the "didn't manage" line, as on main; the "can't yet" line joins once warm."""
+    import builtins
+    import pathlib
+    import sys
+
+    reads: list = []
+    real_read, real_open = pathlib.Path.read_text, builtins.open
+
+    def spy_read(self, *a, **k):
+        reads.append(self.name)
+        return real_read(self, *a, **k)
+
+    def spy_open(f, *a, **k):
+        reads.append(str(f).rsplit("/", 1)[-1])
+        return real_open(f, *a, **k)
+    monkeypatch.setattr(pathlib.Path, "read_text", spy_read)
+    monkeypatch.setattr(builtins, "open", spy_open)
+    monkeypatch.setattr(g, "_WARMED", False)
+    monkeypatch.setattr(g, "_TOOLS", None)
+    g._langs.cache_clear()
+    had = {m: sys.modules.pop(m, None) for m in ("forget_topic", "memory_quality")}
+    try:
+        out = g.guard_text("I've moved it to Friday the 11th.", UID, wr.begin(), user_text="move the vet visit to Friday")
+        assert reads.count("write_claims.json") == 1, reads
+        assert "self_model_registry.json" not in reads, reads
+        assert out.startswith("I didn't manage to change that"), out        # cold: main's kind of line, no capability lookup
+        assert not ({"forget_topic", "memory_quality"} & set(sys.modules)), "the forget check imported with no forget clause"
+    finally:
+        for m, mod in had.items():
+            if mod is not None:
+                sys.modules[m] = mod
+    g._load_tools()
+    assert CANT_MOVE in g.guard_text("I've moved it to Friday the 11th.", UID, wr.begin(), user_text="move the vet visit to Friday")
