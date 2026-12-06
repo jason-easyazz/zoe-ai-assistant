@@ -199,3 +199,24 @@ def test_with_the_flag_off_the_chain_still_holds_the_first_sentence(monkeypatch)
     seen, deltas = _chain_timing(monkeypatch, on=False)
     assert seen[0][1] >= deltas.index(" four.") + 1
     assert "".join(p for p, _ in seen) == "".join(deltas)
+
+
+def test_a_double_space_in_the_released_clause_never_lets_tool_plumbing_through(flag):
+    """Review (codex): the clause went out with a double space; the whole-sentence scrub collapses it, so the head no longer matched
+    and the suffix used to be passed raw ("use the home tool"). The suffix is always scrubbed, as on the flag-off path."""
+    clause, rest = "The kitchen  light is a warm white bulb, ", "I would use the home tool to turn it on. "
+    flag(False)
+    want = rp.polish(clause + rest, "hi", True)
+    flag(True)
+    p = rp.PolishStream(rp.closer_lexicon_for("hi"), True)
+    out = p.feed(clause)
+    assert out, "the clause must be released early for this to test the reconciliation"
+    out += p.feed(rest) + p.finish()
+    assert "home tool" not in out, out
+    assert " ".join(out.split()) == " ".join(want.split()), (out, want)
+
+
+def test_head_end_compares_whitespace_normalised():
+    assert rp._head_end("a b, rest", "a  b, ") == len("a b, ")
+    assert rp._head_end("a b,rest", "a  b, ") == -1
+    assert rp._head_end("xyz", "abc") == -1

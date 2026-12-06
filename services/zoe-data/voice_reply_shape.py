@@ -53,9 +53,25 @@ def spoken_limit(user_text: str) -> int:
         return 0
 
 
+_FINAL_STOP_RX = re.compile(r"[.!?…]+(?=[\"')\]”’]*$)")
+
+
 def ends_sentence(unit: str) -> bool:
-    """Does this spoken unit end a sentence (so it counts toward the limit)?"""
-    return bool(_SENT_END_RX.search((unit or "").rstrip()))
+    """Does this spoken unit end a sentence (so it counts toward the limit)? A unit that ends in an abbreviation ("You'll see Dr.",
+    "e.g.", "St.", an initial, "No." before a number) is a FRAGMENT, not a sentence: the voice loop's splitter can cut there, and
+    counting it would stop the spoken reply halfway through its sentence. Uses the repo's one abbreviation list (narration_filter)."""
+    t = (unit or "").rstrip()
+    if not _SENT_END_RX.search(t):
+        return False
+    try:
+        from narration_filter import _is_abbreviation_dot
+
+        m = _FINAL_STOP_RX.search(t)
+        if m and _is_abbreviation_dot(t, m):
+            return False
+    except Exception:  # noqa: BLE001 - no abbreviation check: count it as before
+        pass
+    return True
 
 
 def count_sentences(text: str) -> int:

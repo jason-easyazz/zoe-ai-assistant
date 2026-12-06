@@ -94,6 +94,25 @@ async def test_the_limit_never_cuts_a_sentence(monkeypatch):
     assert done["reply"].endswith(SENTS[3])
 
 
+@pytest.mark.asyncio
+async def test_an_abbreviation_fragment_does_not_use_up_the_spoken_limit(monkeypatch):
+    """Review (codex): "You'll see Dr." is a fragment, not a sentence; the limit must not stop after it."""
+    monkeypatch.setenv("ZOE_SPOKEN_MAX_SENTENCES", "2")
+    spoken: list = []
+    parts = ["It's booked for tomorrow. ", "You'll see Dr. Patel at nine. ", "Bring your card. "]
+    _bc, done = await _run(monkeypatch, parts, text="when is my appointment", tts_log=spoken)
+    assert "Patel at nine." in " ".join(spoken), spoken
+    assert "Bring your card." not in spoken, spoken        # the control: the limit still applies to real sentences
+    assert done["reply"].endswith("Bring your card.")
+
+
+def test_ends_sentence_knows_abbreviations():
+    for frag in ("You'll see Dr.", "Dr.", "Mr.", "e.g.", "Turn left on Main St.", "Ask J.", "Mrs."):
+        assert vrs.ends_sentence(frag) is False, frag
+    for real in ("You'll see Dr. Patel at nine.", "Done.", "It costs 3.5 dollars.", "Really?", "Wow!", "It is 5 o'clock."):
+        assert vrs.ends_sentence(real) is True, real
+
+
 def test_spoken_limit_setting():
     import os
 

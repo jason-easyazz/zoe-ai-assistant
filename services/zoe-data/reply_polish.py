@@ -222,6 +222,18 @@ def feeling_turn_policy(message: str, user_id: str, session_id: str) -> tuple:
 
 # -- the stream --------------------------------------------------------------------------------------------
 
+def _head_end(got: str, head: str) -> int:
+    """Index in ``got`` just past the words of ``head``, comparing whitespace-normalised (runs of whitespace = one space), or -1."""
+    if got.startswith(head):
+        return len(head)
+    want = " ".join(head.split())
+    for k in range(1, len(got) + 1):
+        seg = got[:k]
+        if " ".join(seg.split()) == want and (not head[-1:].isspace() or seg[-1:].isspace()):
+            return k
+    return -1
+
+
 class PolishStream:
     """Incremental :func:`polish`. ``feed(delta)`` returns the text safe to emit now; ``finish()`` what is held."""
 
@@ -318,11 +330,17 @@ class PolishStream:
             got = self._sentence(whole)
         finally:
             del self._out[before]
-        if got.startswith(head):
-            rest = got[len(head):]
+        cut = _head_end(got, head)
+        if cut >= 0:
+            rest = got[cut:]
         else:
-            logger.warning("REPLY_POLISH first clause: whole-sentence result did not keep the clause; rest passed as it came")
-            rest = sent
+            # the scrub collapses runs of whitespace in the WHOLE sentence, so a head that went out with a double space can differ
+            # from the same words in ``got`` (handled by ``_head_end``); if it still does not match, the rest is scrubbed on its own
+            # and never passed raw (tool plumbing must not reach the person on any path)
+            logger.warning("REPLY_POLISH first clause: whole-sentence result did not keep the clause; rest scrubbed on its own")
+            body = sent.strip()
+            lead, tail = sent[: len(sent) - len(sent.lstrip())], sent[len(sent.rstrip()):]
+            rest = (lead + scrub(body) + tail) if scrub(body) else ""
         if got and len(self._out) > before and self._out[-1] == got:
             if rest:
                 self._out[-1] = rest        # ``released()`` = the head (already recorded) + the rest
