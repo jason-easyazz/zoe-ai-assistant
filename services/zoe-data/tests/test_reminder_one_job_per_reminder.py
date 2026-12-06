@@ -29,6 +29,7 @@ pytestmark = pytest.mark.ci_safe
 _ACTOR = {"user_id": "user-a", "role": "admin"}
 
 _SCHEMA = """
+CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, role TEXT);
 CREATE TABLE reminders (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, description TEXT, reminder_type TEXT,
   category TEXT, priority TEXT, due_date TEXT, due_time TEXT, recurring_pattern TEXT, is_active INT, acknowledged INT,
   snoozed_until TEXT, visibility TEXT, deleted INT, schedule_generation INT DEFAULT 0, updated_at TEXT);
