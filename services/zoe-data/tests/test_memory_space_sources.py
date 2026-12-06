@@ -1135,6 +1135,42 @@ def test_an_exception_between_the_target_delete_and_its_scrub_leaves_a_lead_for_
 
 
 @pytest.mark.parametrize("forget", _forgetters())
+def test_a_repeat_erases_the_ids_an_earlier_attempt_noted_too(svc, monkeypatch, forget):
+    """A history row deleted by an earlier attempt (gone from the store, so the repeat's walk no longer finds it) is still erased -
+    its audit trail cleaned - because the repeat unions the noted ids with what it found. Control: only the newly found ids passed
+    to erase_rows -> the earlier row's id is missing from the repeat's erase (red)."""
+    _erasing_store(svc, monkeypatch)
+    head, ids = _versions(svc, 2)
+    run(svc.mark_scrub_pending(ME, head, [head, *ids]))
+    for rid in ids:                                   # the earlier attempt deleted the history rows, then stopped
+        svc._col.rows.pop(rid, None)
+    erased = []
+    real = svc.erase_rows
+
+    async def spy(user_id, rows, **kw):
+        erased.append((list(rows), kw.get("finish_missing")))
+        return await real(user_id, rows, **kw)
+    monkeypatch.setattr(svc, "erase_rows", spy)
+    assert run(forget(svc, head)) == "forgotten"
+    assert {i for rows, _fm in erased for i in rows} >= set(ids), erased
+    assert all(fm for _rows, fm in erased), "the repeat must run with finish_missing"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_nothing_is_deleted_when_the_erase_note_cannot_be_kept(svc, monkeypatch, forget):
+    """No shadow plan and the pending note cannot be written: the request fails BEFORE any row is deleted."""
+    _erasing_store(svc, monkeypatch)
+
+    async def cannot(*_a, **_k):
+        return False
+    monkeypatch.setattr(svc, "mark_scrub_pending", cannot)
+    head, ids = _versions(svc, 2)
+    with pytest.raises(RuntimeError):
+        run(forget(svc, head))
+    assert all(_status(svc, v) is not None for v in [head, *ids]), "a row was deleted with no lead kept"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
 def test_a_physical_scrub_that_did_not_confirm_is_not_forgotten(svc, monkeypatch, forget):
     """erase_rows answering physical.ok == false: the request FAILS (the route says 'try again') and a durable plan stays parked.
     Control: ignoring ``physical.ok`` -> returns 'forgotten' (red)."""

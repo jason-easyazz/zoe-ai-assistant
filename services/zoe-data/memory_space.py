@@ -767,8 +767,8 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     if can_erase:
         # a failed physical erase is NOT "forgotten": the text is still on disk. The rows stay rejected; a retry finishes it. ORDER: the
         # rest of the history, THEN the requested row alone, so an interruption leaves the row the repeat looks for
-        retry, noted = await _begin_erase_note(svc, user_id, gone, ref.id, plan)
-        rest = [g for g in gone if g != ref.id]
+        retry, noted, taken = await _begin_erase_note(svc, user_id, gone, ref.id, plan)
+        rest = [g for g in taken if g != ref.id]
         if rest:
             erased = await svc.erase_rows(user_id, rest, actor=user_id, reason=reason, acting=acting, finish_missing=retry)
             plan.note_erase(result=erased)
@@ -787,17 +787,20 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
 
 
 async def _begin_erase_note(svc: Any, owner: str, gone: list, target: str, plan: Any) -> tuple:
-    """``(retry, noted)`` before a history forget's physical erases. With NO durable plan the ids about to go are noted BEFORE the
+    """``(retry, noted, ids)`` before a history forget's physical erases (``ids``: what this attempt took plus what an earlier attempt noted). With NO durable plan the ids about to go are noted BEFORE the
     first delete in a small file beside the store (``MemoryService.mark_scrub_pending``: ids only, no row or audit write - a forget
     that confirms leaves the store as main's does): an exception or crash part way (a row deleted before its audit trail, every row
     deleted before the scrub) would otherwise leave the person's repeat with no row to find. ``retry`` = an earlier forget of this
     ``target`` left its note: the repeat's erases run with ``finish_missing`` (clean the audit trail and scrub even for rows already
     gone). A repeat that finds the target itself gone does the same through :func:`_finish_marked`. With a plan, nothing is noted."""
     prior = list(await svc.scrub_pending_ids(owner, target)) if hasattr(svc, "scrub_pending_ids") else []
+    ids = [*dict.fromkeys([*prior, *gone])]     # the repeat erases what it newly found AND what the earlier attempt noted
     noted = False
     if getattr(plan, "entry", None) is None and hasattr(svc, "mark_scrub_pending"):
-        noted = await svc.mark_scrub_pending(owner, target, [*dict.fromkeys([*prior, *gone])])
-    return bool(prior), noted
+        noted = await svc.mark_scrub_pending(owner, target, ids)
+        if not noted:       # no lead for a repeat could be kept: nothing is deleted ("couldn't start the forget, try again")
+            raise RuntimeError("could not note the erase before starting it")
+    return bool(prior), noted, ids
 
 
 async def _end_erase_note(svc: Any, owner: str, target: str, noted: bool) -> None:
@@ -902,8 +905,8 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
     await pa._erase_history_words(owner, _explained_for(rid, ref), ref.text or "")
     await pa._apply_parked_words(owner, plan)               # every parked words id applied before the plan is cleared
     if can_erase:
-        retry, noted = await _begin_erase_note(svc, owner, gone, ref.id, plan)      # see forget_row
-        rest = [g for g in gone if g != ref.id]
+        retry, noted, taken = await _begin_erase_note(svc, owner, gone, ref.id, plan)      # see forget_row
+        rest = [g for g in taken if g != ref.id]
         if rest:
             erased = await svc.erase_rows(owner, rest, actor=actor, reason="forgotten by a guardian", acting=acting, finish_missing=retry)
             plan.note_erase(result=erased)
