@@ -144,7 +144,8 @@ def instruction_patterns() -> list:
     from intent_router import _FORGET_ENTITY_RE, _FORGET_LAST_RE
 
     return [memory_quality._FORGET_WHOLE_RE, memory_quality._FORGET_I_SAID_RE, memory_quality._FORGET_CLAUSE_RE,
-            _FORGET_LAST_RE, _FORGET_ENTITY_RE, forget_topic._TOPIC_RE, forget_topic._CLAUSE_RE]
+            _FORGET_LAST_RE, _FORGET_ENTITY_RE, forget_topic._TOPIC_RE, forget_topic._CLAUSE_RE,
+            forget_topic._FIRST_PERSON_CLAUSE_RE, forget_topic._ABOUT_RE, forget_topic._STOP_REMEMBERING_RE]
 
 
 def is_forget_instruction(text: str) -> bool:

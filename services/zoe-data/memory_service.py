@@ -1206,6 +1206,14 @@ def is_guest_memory_user(user_id: str | None) -> bool:
     return is_unidentified(user_id)
 
 
+def _recall_shielded(user_id: str, row_id: Any, text: Any) -> bool:
+    """A row an unfinished forget of ``user_id``'s keeps out of their recall (``memory_tombstones.recall_hidden``). A dict lookup
+    when the member has no shield; never raises."""
+    import memory_tombstones
+
+    return memory_tombstones.recall_hidden(user_id, str(row_id or ""), str(text or ""))
+
+
 def _memory_status_visible(metadata: Mapping[str, Any]) -> bool:
     status = str(metadata.get("status", "approved") or "approved").strip().lower()
     return status not in _BLOCKED_READ_STATUSES
@@ -5150,7 +5158,7 @@ class MemoryService:
     def _scope_where(user_id: str) -> dict[str, Any]:
         return {"$or": [{"user_id": user_id}, {"wing": user_id}, {"visibility": "family"}]}
 
-    def _visible_rows(self, user_id: str, now: datetime.datetime) -> list[MemoryRef]:
+    def _visible_rows(self, user_id: str, now: datetime.datetime, *, shield: bool = True) -> list[MemoryRef]:
         """Every row this user may read (unexpired, visible, status-visible) —
         the shared filter under both the ranked and the recency reads."""
         col = self._collection()
@@ -5158,11 +5166,26 @@ class MemoryService:
             where=self._scope_where(user_id),
             include=["documents", "metadatas"],
         )
-        return self._filter_visible(result, user_id, now)
+        return self._filter_visible(result, user_id, now, shield=shield)
+
+    async def served_rows(self, user_id: str, *, shield: bool = True) -> list[MemoryRef]:
+        """Every row the recall reads may serve ``user_id`` (their own rows and family-visible rows, unexpired, status-visible),
+        unranked and uncut. A topic forget reads it to find what recall serves that its own-row listing cannot (a family row
+        another member shared) and to READ BACK, after it erased, that nothing it was asked to forget is still served.
+        ``shield=False``: rows the recall shield withholds included. RAISES on a store failure ("could not look" is never
+        "nothing there")."""
+        if is_guest_memory_user(user_id):
+            return []
+        self._require(user_id, "user_id is required")
+        now = datetime.datetime.now(datetime.timezone.utc)
+        try:
+            return await self._run_sync(functools.partial(self._visible_rows, user_id, now, shield=shield))
+        except Exception as exc:
+            raise MemoryServiceError(f"served_rows failed: {type(exc).__name__}") from exc
 
     @staticmethod
     def _filter_visible(
-        result: Mapping[str, Any], user_id: str, now: datetime.datetime
+        result: Mapping[str, Any], user_id: str, now: datetime.datetime, *, shield: bool = True
     ) -> list[MemoryRef]:
         docs = result.get("documents") or []
         metas = result.get("metadatas") or []
@@ -5177,6 +5200,8 @@ class MemoryService:
             if not _memory_visible_to_user(meta, user_id):
                 continue
             if not _memory_status_visible(meta):
+                continue
+            if shield and _recall_shielded(user_id, rid, doc):
                 continue
             filtered.append(MemoryRef(id=rid, text=doc or "", metadata=dict(meta)))
         return filtered
@@ -5303,6 +5328,8 @@ class MemoryService:
                     if not _memory_status_visible(md):
                         continue
                 elif not self._valid_as_of(col, md, as_of_ts):
+                    continue
+                if _recall_shielded(user_id, rid, doc):
                     continue
                 seen.add(rid)
                 hits.append(MemoryRef(id=rid, text=doc or "", metadata=md, score=float(dist or 0.0)))

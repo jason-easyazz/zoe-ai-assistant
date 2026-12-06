@@ -346,6 +346,64 @@ BY_KEY = {s.key: s for s in STORES}
 GAPS = tuple(s.key for s in STORES if s.status == GAP)
 
 
+# -- what RECALL serves a chat turn, and whether a TOPIC forget reaches it (2026-12-06) ------------------------------------------------
+# The live test that found this: "forget what I told you about my favourite tea" logged found=0, replied "Done - I've forgotten", and
+# the tea was recalled in the next session. The store inventory above says which STORE each forget path erases; this one says which
+# SOURCE the recall packet (``routers/memories.memory_for_prompt``, what the Flue seam and the recall_memory tool inject) reads, and what
+# the topic forget (``forget_topic``) does about it. ``tests/test_forget_reach_inventory.py`` fails when the packet builder awaits a
+# reader no entry names (a new recall source without a forget decision), or an entry names a function that does not exist.
+@dataclass(frozen=True)
+class RecallSource:
+    key: str
+    reader: str            # the callable memory_for_prompt AWAITS, exactly as written there
+    status: str            # REACHED (the topic forget erases or withholds it) | GAP (a known hole) | OUT_OF_SCOPE (not a source)
+    topic: str = ""        # "module.function" the topic forget runs for it ("" for a gap / not a source)
+    why: str = ""
+
+
+RECALL_SOURCES: tuple[RecallSource, ...] = (
+    RecallSource("palace_ranked", "svc.load_for_prompt", REACHED, "forget_topic._owned_rows",
+                 "own rows (approved/pending/disputed/superseded) holding the topic in text, retired quote or source excerpt, or a value "
+                 "the member's own words give it; archived then erased. A family row ANOTHER member shared: forget_topic._held_rows "
+                 "withholds it from this member (memory_tombstones.shield, held). Read back after: forget_topic._still_served."),
+    RecallSource("palace_search", "svc.search", REACHED, "forget_topic._owned_rows",
+                 "the same rows through the semantic search (MemoryService._semantic_search applies the recall shield)."),
+    RecallSource("palace_second_hop", "_second_hop", REACHED, "forget_topic._owned_rows", "multi_hop_recall: more svc.search calls."),
+    RecallSource("palace_recent", "svc.load_recent_for_prompt", REACHED, "forget_topic._owned_rows",
+                 "continuity mode's recency read: the same visible rows (MemoryService._filter_visible applies the shield)."),
+    RecallSource("durable_hop", "personalisation_hop.build", REACHED, "forget_topic._owned_rows",
+                 "load_durable_for_hop: the member's own approved rows (shielded in _filter_visible)."),
+    RecallSource("recall_gate_pool", "recall_gate.packet_surface", REACHED, "forget_topic._owned_rows",
+                 "enforce pulls load_durable_for_hop rows (shielded); shadow returns the packet untouched."),
+    RecallSource("exact_words", "exact_words.lookup", REACHED, "forget_topic._erase_words",
+                 "the indexed verbatim turns holding the topic are deleted and their transcript turns flagged off the record."),
+    RecallSource("contact_offers", "_fold_pending_contact_offers", REACHED, "forget_topic._withdraw_offers",
+                 "pending 'add X as a contact?' offers about the topic or a name a forgotten turn said."),
+    RecallSource("pending_corrections", "_fold_pending_corrections", REACHED, "forget_topic.forget",
+                 "correction_marker.forget_user in forget's finally: every pending correction of the member goes."),
+    RecallSource("night_notes", "night_mind.prompt_block", GAP, "",
+                 "ZOE_NIGHT_MIND=enforce only (default off): dated quotes of the member's words. The topic forget flags the transcript "
+                 "turns off the record (no new note) but does not erase notes already made; the entity forget and 'forget that' do."),
+    RecallSource("relational_block", "compose_packet", GAP, "",
+                 "ZOE_MEMORY_COMPOSE_ENABLED only (default off): people / relationships / dates / portrait lines. The entity cascade "
+                 "reaches them by name; a topic is not a name, so a topic forget does not."),
+    RecallSource("restraint_filter", "restraint.apply_to_packet", OUT_OF_SCOPE, "", "a filter over rows already read, not a source."),
+    RecallSource("restraint_extra", "restraint.filter_extra", OUT_OF_SCOPE, "", "a filter over the night-note lines, not a source."),
+)
+
+
+def recall_readers(source: str) -> frozenset[str]:
+    """Every callable ``memory_for_prompt`` (the recall packet builder, in ``source`` = routers/memories.py) AWAITS, as written."""
+    tree = ast.parse(source)
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "memory_for_prompt")
+    out: set[str] = set()
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Await):
+            calls = [node.value.body, node.value.orelse] if isinstance(node.value, ast.IfExp) else [node.value]
+            out.update(ast.unparse(c.func) for c in calls if isinstance(c, ast.Call))
+    return frozenset(out)
+
+
 # -- discovery ------------------------------------------------------------------------------------------------------------------------
 _CREATE = re.compile(r"CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z_]\w*)\s*\(", re.I)
 _ALTER_USER = re.compile(r"ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(\w+)\s+ADD\s+COLUMN\s+(?:IF\s+NOT\s+EXISTS\s+)?user_id\b", re.I)

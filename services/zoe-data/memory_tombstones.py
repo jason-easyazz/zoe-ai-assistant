@@ -170,6 +170,7 @@ def clear_matching(user_id: str, text: str) -> int:
             "memory_tombstones: cleared %d tombstone(s) for user=%s (explicit re-teach)",
             cleared, user_id,
         )
+    _shield_reteach(user_id, text)
     return cleared
 
 
@@ -177,5 +178,99 @@ def clear_all(user_id: Optional[str] = None) -> None:
     """Test/maintenance helper."""
     if user_id is None:
         _tombstones.clear()
+        _shields.clear()
     else:
         _tombstones.pop(user_id, None)
+        _shields.pop(user_id, None)
+
+
+# ── the RECALL shield: what a forget that did not finish keeps out of the member's recall ─────────────────────────────────────
+# The tombstone above blocks late WRITES. A topic forget that could not finish (the Zoe OS shadow did not confirm, the store did not
+# answer, a row would not archive, a read-back still found a row) told the member "I won't bring it up meanwhile", and the very next
+# turn's recall served it (2026-12-06 live test). The shield is what makes that sentence true: ``MemoryService``'s recall reads (the
+# ranked prompt read, the recency read, the durable hop, the semantic search) skip a shielded row for THAT member until the forget
+# completes (``unshield``) or the shield expires. Two kinds of entry:
+#   * a FORGET entry: the row ids the forget found AND its topic word groups (a row it never found - the store was down - is still
+#     withheld while its text holds the topic). Cleared when the forget completes; an explicit re-teach drops the words part only.
+#   * a HELD entry: a family-visible row ANOTHER member shared, which this member's forget may not erase: withheld from this member.
+# In-process, like the tombstone (a restart drops it): the durable halves are the forget's own parked plan (os_shadow pending-erases,
+# replayed) and the retry marker. Ids and word stems only, never a row's text.
+SHIELD_TTL_S = 24 * 3600.0
+_MAX_SHIELDS = 32
+#: {user_id: [{"ids": frozenset, "groups": [[frozenset, ...], ...], "until": monotonic, "held": bool}]}
+_shields: dict[str, list] = {}
+
+
+def _shields_live(user_id: str) -> list:
+    now = time.monotonic()
+    live = [e for e in _shields.get(user_id) or () if e["until"] > now and (e["ids"] or e["groups"])]
+    if live:
+        _shields[user_id] = live[-_MAX_SHIELDS:]
+    else:
+        _shields.pop(user_id, None)
+    return live
+
+
+def shield(user_id: str, *, ids=(), groups=(), held: bool = False, ttl_s: float = SHIELD_TTL_S) -> None:
+    """Withhold, from ``user_id``'s recall, the rows ``ids`` and every row whose text holds one of ``groups`` (each a topic as
+    ``forget_topic.topic_groups`` builds it). Never raises."""
+    try:
+        ids = frozenset(str(i) for i in ids or () if i)
+        groups = [list(g) for g in groups or () if g]
+        if not user_id or not (ids or groups):
+            return
+        _shields_live(user_id)
+        _shields.setdefault(user_id, []).append({"ids": ids, "groups": groups, "until": time.monotonic() + ttl_s, "held": held})
+        logger.info("memory_tombstones: RECALL_SHIELD user=%s ids=%d topics=%d held=%d", user_id, len(ids), len(groups), int(held))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("memory_tombstones: RECALL_SHIELD not set (%s)", type(exc).__name__)
+
+
+def unshield(user_id: str, groups=()) -> None:
+    """The forget of these topic ``groups`` completed: its FORGET entries go (a HELD entry stays). Never raises."""
+    try:
+        want = [list(g) for g in groups or () if g]
+        live = _shields_live(user_id)
+        keep = [e for e in live if e["held"] or not any(g in e["groups"] for g in want)]
+        if len(keep) != len(live):
+            if keep:
+                _shields[user_id] = keep
+            else:
+                _shields.pop(user_id, None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def recall_hidden(user_id: str, row_id: str, text: str) -> bool:
+    """Must this row stay out of ``user_id``'s recall? Never raises: a shield that cannot be checked hides the row (fail closed)."""
+    if not user_id or not _shields.get(user_id):
+        return False
+    try:
+        live = _shields_live(user_id)
+        if not live:
+            return False
+        rid = str(row_id or "")
+        if any(rid in e["ids"] for e in live):
+            return True
+        import forget_topic
+
+        return any(forget_topic.row_matches(g, text or "") for e in live for g in e["groups"])
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _shield_reteach(user_id: str, text: str) -> None:
+    """An explicit re-teach of a shielded topic: the new row must be recallable, so the topic WORDS part of a matching entry goes;
+    its ids (the old rows the unfinished forget still has to erase) stay withheld."""
+    try:
+        live = _shields_live(user_id)
+        if not live:
+            return
+        import forget_topic
+
+        for e in live:
+            if any(forget_topic.row_matches(g, text) for g in e["groups"]):
+                e["groups"] = []
+        _shields_live(user_id)
+    except Exception:  # noqa: BLE001
+        pass

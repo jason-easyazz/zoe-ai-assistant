@@ -551,7 +551,9 @@ COMMANDS = ["ignore that i said my brother lives in darwin", "disregard that i t
             "forget that i told you about my brother", "forget everything about rowan", "forget that", "never mind what i said",
             "scrap that", "delete that memory", "no, don't remember that, forget that", "forget what i said about being lonely",
             "remove everything about tamsin", "erase what i told you about my mums heart", "please forget that i said i live in perth",
-            "stop remembering that", "dont save that"]
+            "stop remembering that", "dont save that",
+            # the natural phrasings of 2026-12-06 (forget_topic._ABOUT_RE / _FIRST_PERSON_CLAUSE_RE / _STOP_REMEMBERING_RE)
+            "forget about the bassoon", "please forget that i play the bassoon", "stop remembering my favourite tea"]
 OLD_PREFILTER = r"(forget|delete|remove|erase|scrap|never ?mind|remember|keep|sav|stor)"     # the withdrawn hand-kept list
 
 
@@ -581,7 +583,8 @@ def test_the_patterns_list_is_the_detectors_only_source(monkeypatch):
     never = re.compile(r"(?!)")
     for mod, name in ((memory_quality, "_FORGET_WHOLE_RE"), (memory_quality, "_FORGET_I_SAID_RE"),
                       (memory_quality, "_FORGET_CLAUSE_RE"), (intent_router, "_FORGET_LAST_RE"), (intent_router, "_FORGET_ENTITY_RE"),
-                      (forget_topic, "_TOPIC_RE"), (forget_topic, "_CLAUSE_RE")):
+                      (forget_topic, "_TOPIC_RE"), (forget_topic, "_CLAUSE_RE"), (forget_topic, "_FIRST_PERSON_CLAUSE_RE"),
+                      (forget_topic, "_ABOUT_RE"), (forget_topic, "_STOP_REMEMBERING_RE")):
         assert getattr(mod, name) in turn_forget.instruction_patterns()
         monkeypatch.setattr(mod, name, never)
     assert not any(turn_forget.is_forget_instruction(t) for t in COMMANDS)   # nothing outside the list decides
