@@ -102,6 +102,29 @@ def test_the_guard_refuses_live_paths(tmp_path):
     assert_isolated(tmp_path)                                    # a scratch folder passes
 
 
+def done_targets(rows: list, action: str) -> list:
+    """The reminder id each ``done`` receipt closes. A ``done`` names no id itself; the kernel links it to the ``allowed`` receipt it
+    closes (``caused_by``), and THAT names the reminder. A ``done`` with no such cause names nothing (``None``)."""
+    by_seq = {seq: payload for seq, payload, _ in rows}
+    out = []
+    for _seq, payload, causes in rows:
+        if payload.get("action") == action and payload.get("outcome") == "done":
+            named = [by_seq[c].get("reminder") for c in causes if c in by_seq and by_seq[c].get("outcome") == "allowed"]
+            out.append(named[0] if len(named) == 1 else None)
+    return out
+
+
+def test_control_a_done_receipt_naming_another_reminder_is_caught():
+    """The check the happy path makes (``done_targets == [the new row's id]``) must go red when the ``done`` closes ANOTHER reminder's
+    ask, or closes nothing."""
+    rows = [(1, {"action": "reminder.create", "outcome": "allowed", "reminder": "id-new"}, []),
+            (2, {"action": "reminder.create", "outcome": "allowed", "reminder": "id-other"}, []),
+            (3, {"action": "reminder.create", "outcome": "done"}, [2])]
+    assert done_targets(rows, "reminder.create") == ["id-other"] != ["id-new"]
+    assert done_targets([rows[0], (3, rows[2][1], [])], "reminder.create") == [None]
+    assert done_targets([rows[0], (3, rows[2][1], [1])], "reminder.create") == ["id-new"]          # and the right link passes
+
+
 # ── the real kernel, on a scratch folder ───────────────────────────────────────────────────────────────────────────────────────
 class Kernel:
     """``shadow_daemon.py`` as a child process. ``freeze`` / ``thaw`` stop and resume it (a reply that arrives too late);
@@ -167,6 +190,18 @@ class Kernel:
         with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as con:
             rows = con.execute("SELECT payload FROM events WHERE kind = ?", (kind,)).fetchall()
         return [json.loads(p) for (p,) in rows]
+
+    def receipt_rows(self) -> list:
+        """``[(seq, payload, caused_by seqs)]`` of every action receipt, as the kernel stored them."""
+        db = self.state / "kernel" / "zoe-os.db"
+        if not db.exists():
+            return []
+        with closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as con:
+            rows = con.execute("SELECT seq, payload, caused_by FROM events WHERE kind = 'action_receipt'").fetchall()
+        return [(seq, json.loads(p), json.loads(c) if c else []) for seq, p, c in rows]
+
+    def done_targets(self, action: str) -> list:
+        return done_targets(self.receipt_rows(), action)
 
     def receipts(self, action: str, outcome: str | None = None) -> list:
         return [p for p in self.events("action_receipt")
@@ -244,6 +279,7 @@ async def test_happy_path_decision_commit_schedule_delivery(world):
     allowed = k.receipts("reminder.create", "allowed")
     assert [p.get("reminder") for p in allowed] == [rid] and [p.get("owner") for p in allowed] == [ADULT], allowed
     assert len(done) == 1 and len(k.receipts("reminder.create")) == 2, k.receipts("reminder.create")
+    assert k.done_targets("reminder.create") == [rid], k.receipt_rows()          # the done closes THIS reminder's ask, not another's
     assert k.receipts("reminder.create", "uncertain") == []
     # 2. COMMIT: exactly one row, and the write receipt the reply guard reads
     assert count(house, "reminders", "deleted = 0") == 1

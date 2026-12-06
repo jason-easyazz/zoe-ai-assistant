@@ -82,22 +82,86 @@ async def test_control_sqlite_without_the_ensure_the_foreign_key_fails(sqlite_st
 
 
 # ── PostgreSQL (opt-in, scratch only) ──────────────────────────────────────────────────────────────────────────────────────────
-URL = os.environ.get("ZOE_TEST_PG_URL") or (os.environ.get("POSTGRES_URL") if os.environ.get("CI") else None)
+# Only ``ZOE_TEST_PG_URL`` is read (never ``POSTGRES_URL``, so a shell that exports the live URL cannot reach here). The URL must be
+# PROVEN scratch before anything connects: not the live server by host and port (the live DSN is loaded the way
+# ``scripts/perf/harness_scratch.py`` loads it: ``ZOE_LIVE_DSN`` and the ``POSTGRES_URL`` of the repo-root and service ``.env`` files, of
+# this tree and of the main checkout; the value is never printed) AND a database whose name carries the scratch marker.
+URL = os.environ.get("ZOE_TEST_PG_URL")
 REQUIRED = bool(os.environ.get("ZOE_REQUIRE_PG_TESTS"))
 if REQUIRED:
     assert URL, "ZOE_REQUIRE_PG_TESTS is set but no scratch PostgreSQL URL (ZOE_TEST_PG_URL) was supplied"
 needs_pg = pytest.mark.skipif(not URL, reason="no scratch PostgreSQL (ZOE_TEST_PG_URL)")
+SCRATCH_DB_MARKERS = ("zoe_scratch", "scratch")
+
+
+def _harness():
+    sys.path[:0] = [str(HERE.parents[2] / "scripts" / "perf")]
+    try:
+        import harness_scratch
+        return harness_scratch
+    finally:
+        sys.path.pop(0)
+
+
+def live_dsns() -> list:
+    """Every live DSN this box can name, by the harness's own loader (names of files only; values stay in memory)."""
+    hs, found = _harness(), []
+    if os.environ.get("ZOE_LIVE_DSN"):
+        found.append(os.environ["ZOE_LIVE_DSN"])
+    dirs = [HERE.parent]                                                      # this tree's services/zoe-data
+    try:
+        import subprocess
+        common = subprocess.run(["git", "-C", str(HERE), "rev-parse", "--git-common-dir"], capture_output=True, text=True,
+                                timeout=10).stdout.strip()
+        if common:
+            dirs.append((Path(HERE) / common).resolve().parent / "services" / "zoe-data")    # the main checkout (the live one)
+    except Exception:  # noqa: BLE001 - no git: the host/port rule and the name marker still apply
+        pass
+    for d in dirs:
+        dsn = hs.service_env(d).get("POSTGRES_URL")
+        if dsn:
+            found.append(dsn)
+    return found
+
+
+def assert_scratch_dsn(url: str, live: list) -> None:
+    """Refuse unless ``url`` is provably a scratch database: not the live server (any database on a live DSN's host and port, nor the
+    default local port), and a database name with the scratch marker."""
+    hs = _harness()
+    if not url:
+        raise RuntimeError("refusing: no database URL")
+    for dsn in [None, *live]:
+        hs.assert_not_live(url, dsn)
+    name = hs.dsn_identity(url)[2]
+    if not name.startswith(SCRATCH_DB_MARKERS):
+        raise RuntimeError("refusing: the database name carries no scratch marker (zoe_scratch... / scratch...)")
+    for dsn in live:
+        if hs.dsn_identity(url)[:2] == hs.dsn_identity(dsn)[:2]:
+            raise RuntimeError("refusing: that URL shares a host and port with the live database")
+
+
+@pytest.mark.ci_safe
+def test_the_postgres_guard_refuses_anything_live_looking_and_accepts_scratch():
+    live = ["postgresql://zoe:x@db.example.invalid:6543/zoe"]
+    refused = [
+        "postgresql://zoe:x@127.0.0.1:5432/zoe_scratch",            # the live port on this box, whatever the name
+        "postgresql://zoe:x@127.0.0.1:5432/zoe",
+        "postgresql://zoe:x@db.example.invalid:6543/zoe_scratch",    # the live server (host and port), scratch-looking name
+        "postgresql://zoe:x@db.example.invalid:6543/zoe",
+        "postgresql://zoe:x@other.example.invalid:6000/zoe",         # another server, but no scratch marker
+        "postgresql://zoe:x@127.0.0.1:50105/zoe",                   # a local scratch port, but not a scratch database name
+        "",
+    ]
+    for url in refused:
+        with pytest.raises((RuntimeError, _harness().Refused)):
+            assert_scratch_dsn(url, live)
+    assert_scratch_dsn("postgresql://zoe_scratch:x@127.0.0.1:50105/zoe_scratch", live)      # what harness_scratch.py up makes
 
 
 @pytest.fixture
 async def pg(quiet):
     asyncpg = pytest.importorskip("asyncpg")
-    sys.path[:0] = [str(HERE.parents[2] / "scripts" / "perf")]
-    try:
-        import harness_scratch
-        harness_scratch.assert_not_live(URL, os.environ.get("ZOE_LIVE_DSN"))     # refuse the live server before connecting
-    finally:
-        sys.path.pop(0)
+    assert_scratch_dsn(URL, live_dsns())                                       # before anything connects
     import db_pool
 
     conn = await asyncpg.connect(URL)
