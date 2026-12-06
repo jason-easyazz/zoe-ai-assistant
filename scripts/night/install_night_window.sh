@@ -100,7 +100,22 @@ rollback_failed() {
     ctl enable --now "$t" || say "WARNING: could not re-enable $t: run  systemctl --user enable --now $t  (it is in the snapshot; --uninstall also restores it)"
   done
 }
-fail_install() { say "$*: putting back what this run switched off"; rollback_failed; incomplete "install did not finish ($*)"; }
+# The NEW timers THIS run switched on (review on #2778): a failed install switches them off again BEFORE it puts the old ones back, so a half-finished install never
+# leaves the new night timers running beside the old nightly schedule. A timer that was already enabled before this run (a re-install over a working one) is not
+# in the list and is left as it was. A timer is listed BEFORE its enable is tried: `enable --now` can enable it and then fail to start it.
+ENABLED_TIMERS=""
+enable_new() {
+  local t=$1
+  [ "$(timer_enabled "$t")" = enabled ] || ENABLED_TIMERS="$ENABLED_TIMERS $t"
+  ctl enable --now "$t"
+}
+rollback_enabled() {
+  local t
+  for t in $ENABLED_TIMERS; do
+    ctl disable --now "$t" || say "WARNING: could not switch $t off again: run  systemctl --user disable --now $t  (it would run beside the old nightly timers)"
+  done
+}
+fail_install() { say "$*: switching off what this run switched on, putting back what it switched off"; rollback_enabled; rollback_failed; incomplete "install did not finish ($*)"; }
 
 install() {
   local missing=0 f
@@ -126,12 +141,14 @@ install() {
     if [ "$DRY" = 1 ] && [ -z "$was_t" ]; then was_t=$(timer_enabled "$t"); fi
     [ "$was_t" = enabled ] || continue
     say "disabling $t: the night flow runs its job itself (run --uninstall to undo)"
+    # listed (before the try: a disable can stop the timer and then fail) only when it is enabled NOW: on a re-install it is already off, this run changes nothing about
+    # it, and a failure later in this run must not switch it back on beside night timers that an earlier install left running
+    if [ "$DRY" = 1 ] || [ "$(timer_enabled "$t")" = enabled ]; then DISABLED_TIMERS="$DISABLED_TIMERS $t"; fi
     ctl disable --now "$t" || fail_install "could not disable $t (it would run beside the night flow)"
-    DISABLED_TIMERS="$DISABLED_TIMERS $t"
   done
-  ctl enable --now zoe-night-presleep-catchup.timer || fail_install "could not enable zoe-night-presleep-catchup.timer"
-  ctl enable --now zoe-night-window-restore-retry.timer || fail_install "could not enable zoe-night-window-restore-retry.timer"
-  ctl enable --now zoe-night-window.timer || fail_install "could not enable zoe-night-window.timer"
+  enable_new zoe-night-presleep-catchup.timer || fail_install "could not enable zoe-night-presleep-catchup.timer"
+  enable_new zoe-night-window-restore-retry.timer || fail_install "could not enable zoe-night-window-restore-retry.timer"
+  enable_new zoe-night-window.timer || fail_install "could not enable zoe-night-window.timer"
   say "done. Next: $HERE/night_window.sh --dry-run   (the arithmetic for tonight), then  systemctl --user list-timers | grep night"
 }
 

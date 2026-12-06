@@ -453,3 +453,53 @@ def test_a_second_install_never_overwrites_an_existing_snapshot(tmp_path):
     snap2 = box2.snap.read_text()
     assert snap2.startswith("installed=then\nzoe-backup.timer_was=disabled\n") and "zoe-dreaming.timer_was=enabled" in snap2
     assert "disable --now zoe-backup.timer" not in box2.log.read_text(), "the recorded (first) state decides, not the live one"
+
+
+# ---- a failed install never leaves the NEW timers on (review on #2778, 2026-12-07) ---------------------------------
+NEW_TIMERS = ("zoe-night-presleep-catchup.timer", "zoe-night-window-restore-retry.timer", "zoe-night-window.timer")
+
+
+def _half_enabling(box):
+    """Make the double behave like systemd can: a FAILING `enable --now` has already enabled the timer (the symlink is made) before the start fails."""
+    sc = Path(box.env["NIGHT_SYSTEMCTL"])
+    body = sc.read_text()
+    probe = f'if [ -e {box.failf} ]; then'
+    assert body.count(probe) == 1
+    half = f'case "$*" in *"enable --now"*) if [ -e {box.failf} ] && grep -qF -- "enable --now $u" {box.failf}; then touch "$D/$u.enabled"; fi ;; esac\n'
+    sc.write_text(body.replace(probe, half + probe))
+
+
+@pytest.mark.parametrize("half", [False, True])
+@pytest.mark.parametrize("step", range(3))
+def test_a_failure_at_each_enable_step_leaves_no_new_timer_on_and_the_old_ones_back(tmp_path, step, half):
+    """Control run 2026-12-07: `rollback_enabled` removed from fail_install -> red at step 1 and 2 (the catch-up timer, then the restore-retry timer too, stay on)
+    and, with the half-enabling double, at every step."""
+    box = Box(tmp_path)
+    if half:
+        _half_enabling(box)
+    box.fail(f"enable --now {NEW_TIMERS[step]}")
+    r = box.run()
+    assert r.returncode != 0 and "INCOMPLETE" in r.stdout, r.stdout + r.stderr
+    for t in NEW_TIMERS:
+        assert box.state(t) == ("disabled", "inactive"), (t, box.state(t))           # none of the new timers is left on
+    _assert_original(box)                                                           # and the old nightly schedule is back
+    log = box.log.read_text()
+    for t in NEW_TIMERS[:step]:                                                     # every one that had been switched on was switched off again, before the old came back
+        assert log.rindex(f"disable --now {t}") < log.rindex("enable --now zoe-backup.timer"), t
+    box.fail()
+    assert box.run().returncode == 0                                                # a re-run completes
+    for t in NEW_TIMERS:
+        assert box.state(t) == ("enabled", "active"), t
+
+
+def test_a_failed_re_install_changes_nothing_a_working_install_had(tmp_path):
+    """Over a working install: the new timers were already on and the old ones already off. A re-install that fails must leave exactly that - not switch the working
+    night timers off, and not switch the old timers back on beside them."""
+    box = Box(tmp_path)
+    assert box.run().returncode == 0
+    before = {t: box.state(t) for t in (*NEW_TIMERS, *REPLACED)}
+    assert all(before[t] == ("enabled", "active") for t in NEW_TIMERS) and before["zoe-backup.timer"] == ("disabled", "inactive")
+    box.fail("enable --now zoe-night-window.timer")
+    r = box.run()
+    assert r.returncode != 0 and "INCOMPLETE" in r.stdout
+    assert {t: box.state(t) for t in before} == before
