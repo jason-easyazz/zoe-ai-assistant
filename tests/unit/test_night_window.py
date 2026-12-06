@@ -297,7 +297,12 @@ class FakeHost(nw.NightHost):
 
 
 def make(tmp_path, *, cfg_kw=None, argv=(), host_cls=None, **host_kw):
-    args = nw.build_parser().parse_args(list(argv))
+    argv = list(argv)
+    if not any(a.startswith("--router-selftrain") for a in argv):
+        # what the unit does: systemd expands ZOE_ROUTER_SELFTRAIN from its env file into --router-selftrain=... (the window itself never reads the variable).
+        # The autouse fixture below sets it on (as before); a test of the OFF path sets it off itself.
+        argv.append(f"--router-selftrain={os.environ.get('ZOE_ROUTER_SELFTRAIN', 'off')}")
+    args = nw.build_parser().parse_args(argv)
     cfg_kw = {"night_mind_script": tmp_path / "absent" / "zoe-night-mind.py", "omi_day_review_script": tmp_path / "absent" / "zoe-omi-day-review.py",
               "struggle_proposals_script": tmp_path / "absent" / "zoe-struggle-proposals.py",
               "self_review_script": tmp_path / "absent" / "zoe-self-review.py",
@@ -323,8 +328,8 @@ def make(tmp_path, *, cfg_kw=None, argv=(), host_cls=None, **host_kw):
 @pytest.fixture(autouse=True)
 def _private_locks(tmp_path, monkeypatch):
     monkeypatch.setattr(bk.Window, "HARNESS_LOCK", str(tmp_path / "harness.lock"))
-    # the window reads ZOE_ROUTER_SELFTRAIN in-process (it used to ask the script `--armed`, which the FakeHost answered rc 0): armed by default here, as before;
-    # a test of the OFF path sets it off itself. Never the box's own value.
+    # make() hands ZOE_ROUTER_SELFTRAIN to the window as --router-selftrain (as the unit does): armed by default here, as before; a test of the OFF path sets it off
+    # itself. Never the box's own value.
     monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "on")
 
 

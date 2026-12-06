@@ -116,11 +116,39 @@ def test_too_little_time_skips_the_stage_with_a_clear_line_and_never_unloads_ear
     assert not any("unloading the 12B and compacting for router_train" in e["msg"] for e in w.rec["events"])
 
 
-def test_the_window_does_not_read_the_flag_the_script_is_the_authority():
-    """A ZOE_* read in night_window.py would breach docs/knowledge/flag-ratchet.json; with the flag off the script prints one NIGHT_JOB line and exits 0
-    (tests/unit/test_router_selftrain_gpu_window.py pins that half)."""
+_ENV_READERS = {"get", "getenv", "env_bool", "env_str", "env_int", "env_float"}
+
+
+def raw_flag_reads(src: str, flag: str = "ZOE_ROUTER_SELFTRAIN") -> "list[int]":
+    """Line numbers where ``src`` READS ``flag`` from the environment: a call of get / getenv / env_bool / env_str / env_int / env_float with the flag name as an argument,
+    or a subscript ``...[flag]``. AST, not a substring: the name in a docstring, comment or help text is not a read."""
+    import ast
+    hits = []
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.Call):
+            fn = node.func.attr if isinstance(node.func, ast.Attribute) else node.func.id if isinstance(node.func, ast.Name) else ""
+            if fn in _ENV_READERS and any(isinstance(a, ast.Constant) and a.value == flag for a in [*node.args, *(k.value for k in node.keywords)]):
+                hits.append(node.lineno)
+        elif isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant) and node.slice.value == flag:
+            hits.append(node.lineno)
+    return hits
+
+
+def test_the_window_does_not_read_the_flag_the_unit_passes_it_as_an_argument():
+    """The whole claim (2026-12-06): night_window.py never reads ZOE_ROUTER_SELFTRAIN from its environment - no os.environ / getenv / env_bool / env_str read of it, found
+    by an AST scan - and the ONLY way the value enters is the --router-selftrain argument (the unit expands it from its EnvironmentFile), parsed by parse_router_selftrain into
+    cfg.router_selftrain, which router_armed returns. Control run while writing: a raw os.environ.get read added to night_window.py -> the scan finds it."""
+    import ast
     src = (REPO / "scripts" / "night" / "night_window.py").read_text()
-    assert not re.search(r"environ(\.get)?\W+[\"']ZOE_ROUTER", src) and "getenv(\"ZOE_ROUTER" not in src
+    assert raw_flag_reads(src) == [], raw_flag_reads(src)
+    assert "import router_selftrain_flag" not in src and src.count("typed_env") == 1        # main's own repass_flag import, nothing more
+    tree = ast.parse(src)
+    sets = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Attribute) and t.attr == "router_selftrain" for t in n.targets)]
+    assert len(sets) == 1 and ast.unparse(sets[0].value) == "parse_router_selftrain(args.router_selftrain)", [ast.unparse(n) for n in sets]
+    arm = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "router_armed")
+    assert "self.cfg.router_selftrain" in ast.unparse(arm)
+    # in-file negative control: the scanner does see a raw read
+    assert len(raw_flag_reads(src + "\nimport os\n_x = os.environ.get('ZOE_ROUTER_SELFTRAIN')\n_y = os.environ['ZOE_ROUTER_SELFTRAIN']\n")) == 2
 
 
 def test_without_post_jobs_nothing_changes(tmp_path):
@@ -281,13 +309,9 @@ def test_with_self_training_off_nothing_is_done_for_the_stage(tmp_path, monkeypa
     pending.json is ever looked at (exists / stat / open / read). Control run: the old order put back in run_after_jobs (pending.json checked,
     then a second ``--armed``) -> pending.json is stat'ed and --armed is asked twice.
 
-    Review 6 December (2): not even that one ``--armed`` LAUNCH - the window reads the flag in-process through the script's own reader. Off:
-    ZERO router commands (host runs, watched runs, and any real subprocess), exactly ONE flag read for the run, nothing looked at. Control run:
-    the subprocess ``--armed`` call put back in router_armed -> "router commands launched"."""
+    Review 6 December (2)-(6): not even an ``--armed`` LAUNCH, and no flag read at all - the unit passes the value as --router-selftrain. Off: ZERO router commands
+    (host runs, watched runs, and any real subprocess), nothing looked at, no router record or event, one static line."""
     monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "off")
-    reads: list = []
-    real_read = nw.read_router_selftrain_flag
-    monkeypatch.setattr(nw, "read_router_selftrain_flag", lambda: reads.append(1) or real_read())
     launched: list = []
     import subprocess as _sp
     for name in ("run", "Popen", "call", "check_call", "check_output"):
@@ -311,6 +335,7 @@ def test_with_self_training_off_nothing_is_done_for_the_stage(tmp_path, monkeypa
         return Spy(p)
 
     w, host, _, _ = run_night(tmp_path, pending=True)
+    assert w.cfg.router_selftrain is False                                             # the unit passed --router-selftrain=off
     w.cfg.selftrain_script, w.cfg.selftrain_pending = spying(w.cfg.selftrain_script), spying(w.cfg.selftrain_pending)
     assert w.run() == nw.EXIT_OK, w.outcome
     assert stage_runs(host) == []
@@ -325,67 +350,68 @@ def test_with_self_training_off_nothing_is_done_for_the_stage(tmp_path, monkeypa
     line = nw.summary_line({**w.rec, "outcome": "ok", "exit": 0, "jobs": w.jobs})
     assert len(routerish.findall(line)) == 0 and line.count("router_selftrain=off") == 1, line          # the one token, nothing in jobs= or the counts
     md = next(w.cfg.report_dir.glob("*.md")).read_text()
-    assert [ln for ln in md.splitlines() if routerish.search(ln)] == ["Router self-training: off (ZOE_ROUTER_SELFTRAIN read once; no router stage was built)"]
+    assert [ln for ln in md.splitlines() if routerish.search(ln)] == ["Router self-training: off (ZOE_ROUTER_SELFTRAIN as the unit passed it; no router stage was built)"]
     assert not any("unloading the 12B and compacting for router_train" in e["msg"] for e in w.rec["events"])
     router_cmds = [c for c in host.cmds if STAGE in " ".join(c[0])] + [a for a in launched if STAGE in str(a)]
     assert router_cmds == [], f"router commands launched: {router_cmds}"           # not one: the flag is read in-process
-    assert reads == [1], reads                                                         # exactly one flag read for the whole run (the answer is cached)
     assert looked == [], looked                                                        # the script's path and pending.json were never looked at
     assert (tmp_path / "pending.json").exists()                                        # the candidate is kept as it was
 
 
-def test_on_a_real_night_the_flag_read_is_one_call_on_a_loaded_module(monkeypatch):
-    """Review 6 December (3): with the flag off the read must not import anything or touch ``sys.path``. On a real night ``typed_env`` is already loaded - the
-    pendant re-pass preflight read its own flag through it before anything was stopped, as on main - so the router read is one call on that module.
-    Control run: the reader made to go through ``scripts/lib/router_selftrain_flag`` again -> a new module appears in ``sys.modules``."""
-    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "off")
-    [w_cls] = [c for c in vars(nw).values() if isinstance(c, type) and hasattr(c, "repass_flag")]
-    w_cls.repass_flag()                                   # what a real night has done before any router question (main's own flag read)
-    assert "typed_env" in sys.modules
-    monkeypatch.delitem(sys.modules, "router_selftrain_flag", raising=False)
-    path_before, modules_before = list(sys.path), set(sys.modules)
-    assert nw.read_router_selftrain_flag() is False
-    assert sys.path == path_before, "the flag read changed sys.path"
-    assert set(sys.modules) == modules_before, sorted(set(sys.modules) - modules_before)
-    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "on")
-    assert nw.read_router_selftrain_flag() is True and sys.path == path_before and set(sys.modules) == modules_before
+class _PathSpy(list):
+    """sys.path stand-in that records every mutation with the function that made it."""
+    def __init__(self, seq, log):
+        super().__init__(seq)
+        self.log = log
+
+    def _note(self, op):
+        who = sys._getframe(2).f_code.co_name
+        if who != "load_dream_window":                     # main's configure() reads the household dreaming setting this way; unrelated to the router flag
+            self.log.append((op, who))
+
+    def insert(self, *a):
+        self._note("insert"); return super().insert(*a)
+
+    def append(self, *a):
+        self._note("append"); return super().append(*a)
+
+    def remove(self, *a):
+        self._note("remove"); return super().remove(*a)
 
 
-@pytest.mark.parametrize("value", ["off", "on"])
-def test_a_run_refused_before_the_repass_preflight_still_reads_the_flag_without_an_import(tmp_path, monkeypatch, value):
-    """Review 6 December (5): a run REFUSED at its first preflight (so the pendant re-pass preflight - which used to be what loaded typed_env - never ran) still reaches
-    the after-restore stages through the 4B-fallback path, and the router flag read there used to import typed_env and touch sys.path. The reader is now loaded ONCE at the
-    start of every run (NightWindow.__init__ -> load_typed_env), and the read only calls it. Control run while writing: the __init__ load removed and the lazy import put back
-    in read_router_selftrain_flag -> the spy sees an import of typed_env and a sys.path change."""
+@pytest.mark.parametrize("path", ["refused_before_repass", "normal"])
+def test_with_the_flag_off_nothing_imports_typed_env_or_touches_sys_path_except_mains_repass_read(tmp_path, monkeypatch, path):
+    """Review 6 December (6): the window takes the router flag ONLY as the unit's argument, so neither construction nor any path of the run imports typed_env or touches
+    sys.path for it. The only typed_env import (and its sys.path insert / remove) is main's own, in repass_flag, on the normal path with the pendant re-pass requested.
+    Control run while writing: a typed_env load put back at NightWindow construction -> the spy sees an import from __init__ (both paths fail)."""
     import builtins
-    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", value)
-    monkeypatch.delitem(sys.modules, "typed_env", raising=False)                      # nothing has loaded the reader before this run starts
-    w, host, _, _ = run_night(tmp_path, pending=False)
-    w.preflight = lambda: (_ for _ in ()).throw(nw.Refused("household activity"))     # refused at the FIRST preflight: repass_preflight never runs
-    w.fallback_clearance = lambda: ""                                                  # ...but the box is clear, so after_restore runs the full after-restore path
-    seen = {"reads": 0, "imports": [], "path_changed": False, "modules_new": set()}
-    real_read, real_import = nw.read_router_selftrain_flag, builtins.__import__
+    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "off")
+    monkeypatch.setenv("ZOE_OMI_NIGHT_REPASS", "off")
+    monkeypatch.delitem(sys.modules, "typed_env", raising=False)
+    imports: list = []
+    mutations: list = []
+    real_import = builtins.__import__
 
-    def spy_read():
-        seen["reads"] += 1
-        path0, mods0 = list(sys.path), set(sys.modules)
-
-        def spy_import(name, *a, **k):
-            seen["imports"].append(name)
-            return real_import(name, *a, **k)
-        monkeypatch.setattr(builtins, "__import__", spy_import)
-        try:
-            return real_read()
-        finally:
-            monkeypatch.setattr(builtins, "__import__", real_import)
-            seen["path_changed"] = seen["path_changed"] or sys.path != path0
-            seen["modules_new"] |= set(sys.modules) - mods0
-    monkeypatch.setattr(nw, "read_router_selftrain_flag", spy_read)
-    assert w.run() == nw.EXIT_REFUSED
-    assert seen["reads"] == 1, "the after-restore path asked the router question exactly once"
-    # (typed_env's own env_bool does a function-local `import inspect` of an already-loaded stdlib module: a sys.modules lookup, no load; not the reader being imported)
-    assert not {"typed_env", "router_selftrain_flag"} & set(seen["imports"]) and not seen["path_changed"] and seen["modules_new"] == set(), seen
-    assert w.router_armed() is (value == "on")
+    def spy_import(name, *a, **k):
+        if name in ("typed_env", "router_selftrain_flag"):
+            imports.append((name, sys._getframe(1).f_code.co_name))
+        return real_import(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", spy_import)
+    monkeypatch.setattr(sys, "path", _PathSpy(sys.path, mutations))
+    extra = ["--pre-jobs", "omi_repass"] if path == "normal" else []
+    w, host, cfg = make(tmp_path, argv=POST + ["--after-stages", "router_finish", *extra], cfg_kw=stage_kw(tmp_path, True), start=at(2, 0), job_s=300.0)
+    assert imports == [] and mutations == [], ("construction", imports, mutations)
+    if path == "refused_before_repass":
+        w.preflight = lambda: (_ for _ in ()).throw(nw.Refused("household activity"))     # refused at the FIRST preflight: repass_preflight never runs
+        w.fallback_clearance = lambda: ""                                                  # ...the box is clear, so the after-restore path runs in full
+        assert w.run() == nw.EXIT_REFUSED
+        assert imports == [] and mutations == [], (imports, mutations)
+    else:
+        w.run()
+        assert imports and {c for _n, c in imports} == {"repass_flag"}, imports        # main's own read, exactly there
+        assert mutations and {c for _op, c in mutations} == {"repass_flag"}, mutations
+    assert not [j for j in w.jobs if j["name"].startswith("router")] and w.rec.get("router_selftrain") == "off"
+    assert not any(STAGE in " ".join(c[0]) for c in host.cmds)
 
 
 def test_a_pending_candidate_with_self_training_off_is_never_finished(tmp_path, monkeypatch):
@@ -400,27 +426,22 @@ def test_a_pending_candidate_with_self_training_off_is_never_finished(tmp_path, 
     assert (tmp_path / "pending.json").exists()
 
 
-@pytest.mark.parametrize("value", [None, "off", "on", "1", "yes", "", "maybe", "UNREADABLE"])
-def test_the_in_process_flag_read_equals_what_armed_returns(tmp_path, monkeypatch, value):
-    """Parity: the window's in-process answer is exactly ``router_selftrain.py --armed``'s (0 = armed, anything else - 10, or a crash - not armed), for the flag
-    absent, off, on, the other spellings typed_env accepts, empty, an unrecognised value, and an unreadable source (the reader cannot be imported). Both go through
-    the ONE reader in scripts/lib/router_selftrain_flag.py; an unreadable flag is off for the window, with its event line."""
+@pytest.mark.parametrize("value", [None, "off", "on", "1", "yes", "YES", " on ", "", "maybe", "0", "false"])
+def test_the_argument_parse_equals_what_armed_returns(monkeypatch, value):
+    """Parity: the window's parse of the unit's --router-selftrain value equals ``router_selftrain.py --armed`` with that value in its environment (0 = armed), for the
+    flag absent (the unit then expands its Environment= default, "off"), off, on, the other spellings typed_env accepts, padding, empty, unrecognised, 0 and false.
+    Control run while writing: the parse made to treat "maybe" as on -> the "maybe" case fails."""
     if value is None:
         monkeypatch.delenv("ZOE_ROUTER_SELFTRAIN", raising=False)
-    elif value == "UNREADABLE":
-        monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "on")
-        monkeypatch.setitem(sys.modules, "typed_env", None)                  # the source cannot be read: importing it raises
     else:
         monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", value)
     monkeypatch.setattr(sys, "argv", ["router_selftrain.py", "--armed"])
-    try:
-        script_armed = rs.main() == 0
-    except Exception:  # noqa: BLE001 - a crashed --armed exits non-zero: the old window counted that as not armed
-        script_armed = False
-    w, host, _, _ = run_night(tmp_path)
-    assert w.router_armed() is script_armed, (value, script_armed)
-    assert not any(STAGE in " ".join(c[0]) for c in host.cmds)                 # learned without a launch
-    if value == "UNREADABLE":
-        assert script_armed is False and any("could not ask whether the router stage is armed" in e["msg"] for e in w.rec["events"])
-    if value in ("on", "1", "yes"):
-        assert script_armed is True
+    script_armed = rs.main() == 0
+    passed = "off" if value is None else value                                     # what systemd puts into --router-selftrain=${ZOE_ROUTER_SELFTRAIN}
+    assert nw.parse_router_selftrain(passed) is script_armed, (value, script_armed)
+    assert nw.configure(nw.build_parser().parse_args([f"--router-selftrain={passed}"])).router_selftrain is script_armed
+    assert script_armed is (value in ("on", "1", "yes", "YES", " on "))
+
+
+def test_a_run_without_the_argument_has_the_router_stages_off():
+    assert nw.configure(nw.build_parser().parse_args([])).router_selftrain is False

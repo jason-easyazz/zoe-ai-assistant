@@ -1,7 +1,8 @@
 """ZOE_ROUTER_SELFTRAIN, read the one canonical way - the ONE reader of the router self-train flag.
 
-``router_selftrain.py`` (``scheduled_flag_on``, so ``--armed``, ``--night-train`` and ``--finish-pending``) and the night window
-(``night_window.py``, in-process, once per run) both call ``selftrain_armed``: the window no longer launches the script to learn the flag.
+``router_selftrain.py`` (``scheduled_flag_on``, so ``--armed``, ``--night-train`` and ``--finish-pending``) calls ``selftrain_armed``. The night
+window does NOT: the night unit hands it the value as an argument (``--router-selftrain=${ZOE_ROUTER_SELFTRAIN}``, from the same EnvironmentFile),
+parsed by ``night_window.parse_router_selftrain`` with typed_env's bool rule (a test pins the two against ``--armed``).
 
 Side-effect free at import: stdlib only, no I/O, no logging setup, no directory creation, no ``sys.path`` change. The zoe-data
 directory is appended (END of ``sys.path``, so nothing in it can shadow a caller's own modules) only when the flag is read, for

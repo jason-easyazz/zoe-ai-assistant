@@ -18,6 +18,11 @@ After=zoe-backup.service zoe-memory-export.service
 [Service]
 Type=oneshot
 WorkingDirectory=%h/assistant
+# The router self-train flag reaches the driver ONLY as an argument (ExecStart's --router-selftrain=${ZOE_ROUTER_SELFTRAIN}, expanded by systemd); the driver never reads it from its
+# environment. This default only keeps systemd from warning about an unset variable when the env file has no such line (= off). systemd's rule (systemd.exec, EnvironmentFile=):
+# settings from EnvironmentFile= OVERRIDE settings made with Environment=, whatever the order of the lines. So setting ZOE_ROUTER_SELFTRAIN in the env file this unit loads
+# (services/zoe-data/.env, below) is what reaches --router-selftrain.
+Environment=ZOE_ROUTER_SELFTRAIN=off
 # the same environment zoe-dreaming.service gives the nightly passes (the unit's own EnvironmentFile; never printed by the tool)
 EnvironmentFile=%h/assistant/services/zoe-data/.env
 Environment=ZOE_DATA_DB=%h/assistant/services/zoe-data/data/zoe.db
@@ -31,6 +36,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 #                                       (the typed registry reader the night already has loaded) and launches, looks up and opens nothing of the router's
 #   --jobs digest,extract_prepass,dreaming,night_mind,struggle_proposals,self_review,omi_cleanread,omi_day_review   the window's own order (docs/knowledge/night-window.md section 5); dreaming runs here, the installer disables zoe-dreaming.timer
 #   --ngl 34 --ctx 8192 --kv q8_0       the layer count that LOADS on a fragmented Tegra (38 was refused twice on 2026-10-09), the context the jobs' 3-8k prompts need, the KV that fits
+#   --router-selftrain=${ZOE_ROUTER_SELFTRAIN}   the router self-train flag, expanded by systemd from the EnvironmentFile (Environment= default off above): the ONLY way it enters the driver
 #   --skip-if-done                      the 03:05 / 03:15 retry slots of the timer exit 0 at once on a night whose window already RAN (only a REFUSED one is retried)
 #   --end-by 03:55                      zoe-data and the voice stack are back before the Sunday 04:00 consolidation loop and the 04:10 voice-gate blackout; the household wakes after
 # The hard cap (95 min), the batch sizes (512 / 128), UMA and mlock are the code's measured defaults.
@@ -40,7 +46,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 # mutates the store); the sleep; then, after the single restore, --after-stages in flow order until 05:50: the router ratchet (only with a candidate pending), the voice regression probe, the Serena restart behind it, the
 # off-box backup and the restore drill. Each stage is isolated; none can touch the restore. The units behind those stages have NO timers any more.
 ExecStartPre=-%h/assistant/scripts/night/night_window.sh --presleep
-ExecStart=%h/assistant/scripts/night/night_window.sh --pre-jobs omi_repass --post-jobs router_train --after-stages router_finish,voice_regression,serena_restart,offbox_backup,backup_verify --jobs digest,extract_prepass,dreaming,night_mind,struggle_proposals,self_review,omi_cleanread,omi_day_review --ngl 34 --ctx 8192 --kv q8_0 --end-by 03:55 --skip-if-done
+ExecStart=%h/assistant/scripts/night/night_window.sh --pre-jobs omi_repass --post-jobs router_train --after-stages router_finish,voice_regression,serena_restart,offbox_backup,backup_verify --jobs digest,extract_prepass,dreaming,night_mind,struggle_proposals,self_review,omi_cleanread,omi_day_review --ngl 34 --ctx 8192 --kv q8_0 --end-by 03:55 --skip-if-done --router-selftrain=${ZOE_ROUTER_SELFTRAIN}
 # Restore on EVERY way out first (success, failure, timeout, kill), then ONE journal line about the night (`journalctl --user -t zoe-night-window`; priority err when the unit failed).
 # A retry slot (03:05 / 03:15) that skipped because tonight already ran prints NIGHT_WINDOW_RETRY_SKIPPED instead, never a second copy of the night's summary.
 # NOTHING router-related here: the router stop net (router_selftrain.py --recover-if-marked) is the drop-in zoe-night-window.service.d/50-router-recover.conf, which only the

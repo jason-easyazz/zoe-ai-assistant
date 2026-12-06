@@ -754,3 +754,22 @@ def test_the_worst_case_catch_up_still_leaves_every_post_stage_its_plan():
     jobs = nw.build_after_jobs(nw.NightCfg(after_stages=nw.POST_STAGE_NAMES))
     kept, dropped = nw.plan_after(jobs, left_s)
     assert dropped == [] and left_s >= sum(j.plan_s for j in jobs), (left_s, sum(j.plan_s for j in jobs))
+
+
+# ── the router flag reaches the driver ONLY as the unit's argument (2026-12-06) ───────────────────────────────────────
+
+def test_the_unit_passes_the_router_flag_as_one_argument_with_an_overridable_default():
+    """(c) The unit carries Environment=ZOE_ROUTER_SELFTRAIN=off BEFORE its EnvironmentFile lines, at least one EnvironmentFile, and exactly one
+    --router-selftrain=${ZOE_ROUTER_SELFTRAIN} on the main ExecStart (no other Exec line). systemd.exec: settings from EnvironmentFile= override Environment=
+    whatever the order, so the env file's value is what reaches the argument; the default only avoids an unset-variable warning. The runbook's switch-on file
+    (services/zoe-data/.env) must be one the unit loads. Pure: parses the template, no systemd needed."""
+    lines = [ln for ln in (SYSTEMD / "zoe-night-window.service").read_text().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    env_default = [i for i, ln in enumerate(lines) if ln == "Environment=ZOE_ROUTER_SELFTRAIN=off"]
+    env_files = [i for i, ln in enumerate(lines) if ln.startswith("EnvironmentFile=")]
+    assert len(env_default) == 1 and env_files and env_default[0] < min(env_files)
+    assert any(lines[i].endswith("/services/zoe-data/.env") for i in env_files), "the file the runbook tells the owner to set the flag in is loaded by the night unit"
+    execs = [ln for ln in lines if ln.startswith("Exec")]
+    carrying = [ln for ln in execs if "ZOE_ROUTER_SELFTRAIN" in ln]
+    assert len(carrying) == 1 and carrying[0].startswith("ExecStart=") and carrying[0].count("--router-selftrain=${ZOE_ROUTER_SELFTRAIN}") == 1, carrying
+    doc = (REPO / "docs/knowledge/night-flow-plan-2026-12-01.md").read_text()
+    assert "override Environment= settings regardless of line order" in doc and "services/zoe-data/.env" in doc
