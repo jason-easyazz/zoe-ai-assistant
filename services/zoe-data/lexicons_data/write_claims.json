@@ -40,7 +40,7 @@
       "logged": {"kind": "any", "needs_target": true},
       "jotted": {"kind": "note", "needs_target": false},
       "noted": {"kind": "any", "needs_target": true},
-      "updated": {"kind": "any", "needs_target": true},
+      "updated": {"kind": "any", "needs_target": true, "action": "change"},
       "adding": {"kind": "any", "needs_target": true, "form": "progressive"},
       "putting": {"kind": "any", "needs_target": true, "form": "progressive"},
       "popping": {"kind": "any", "needs_target": true, "form": "progressive"},
@@ -109,7 +109,7 @@
       "memory": ["memory", "memories", "thought", "thoughts"],
       "journal": ["journal", "journals", "entry", "entries"],
       "device": ["aircon", "air con", "air conditioner", "air conditioning", "thermostat", "temperature", "heater", "heating", "fan", "blinds", "curtains", "light", "lights", "lamp", "lamps", "garage door"],
-      "message": ["message", "messages", "text message", "sms", "email", "emails"]
+      "message": ["message", "messages", "text message", "text", "texts", "sms", "email", "emails"]
     },
     "removal_only_targets": {"contact": ["contact", "contacts", "address book"], "memory": ["detail", "details", "fact", "facts", "bit"]},
     "change_kinds": {"calendar": "calendar_changed", "reminder": "reminder_changed", "timer": "timer_changed", "note": "note_changed", "list": "list", "memory": "memory", "journal": "journal", "device": "device", "message": "message"},

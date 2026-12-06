@@ -548,3 +548,41 @@ def test_the_warm_up_imports_what_the_first_guarded_turn_would():
     assert g.guard_text("I've added milk to your shopping list.", UID, wr.begin(), user_text="add milk", session_id="warm-s") is not None
     assert {"forget_topic", "memory_quality"} <= set(sys.modules)
     assert set(sys.modules) - before == set(), sorted(set(sys.modules) - before)
+
+
+def test_updated_claims_a_change_and_a_sent_text_is_a_message():
+    """Review: "updated" was judged as a create (a create receipt backed "I've updated the dentist appointment"), and "sent a
+    text" was not recognised at all."""
+    assert g.find_claim("I've updated the dentist appointment on your calendar.").kinds == ("calendar_changed",)
+    assert _run("I've updated the dentist appointment on your calendar.", "calendar") != "I've updated the dentist appointment on your calendar."
+    assert g.find_claim("I've updated your shopping list.").kinds == ("list",)          # a list has no separate change kind
+    assert g.find_claim("I've sent a text to Robin.").kinds == ("message",)
+    assert g.find_claim("I've read the text you pasted.") is None
+    assert g.find_claim("I've made the text bigger for you.") is None
+
+
+def test_with_the_guard_off_start_up_creates_no_warm_up_task(monkeypatch):
+    """Review: start-up created the warm-up task and dispatched a thread before the flag was checked. ``main`` asks
+    ``startup_warmups.write_claim_guard_wanted`` first (one flag read, the guard is not imported) and creates nothing when it
+    is off. Control: the ``if`` removed from main.py -> the source check below fails."""
+    import ast
+    import pathlib
+    import sys
+
+    import startup_warmups
+
+    monkeypatch.setenv("ZOE_WRITE_CLAIM_GUARD", "off")
+    had = sys.modules.pop("write_claim_guard", None)
+    try:
+        assert startup_warmups.write_claim_guard_wanted() is False
+        assert "write_claim_guard" not in sys.modules, "asking whether the guard is wanted imported it"
+    finally:
+        if had is not None:
+            sys.modules["write_claim_guard"] = had
+    monkeypatch.delenv("ZOE_WRITE_CLAIM_GUARD")
+    assert startup_warmups.write_claim_guard_wanted() is True
+    tree = ast.parse((pathlib.Path(startup_warmups.__file__).parent / "main.py").read_text(encoding="utf-8"))
+    guarded = [n for n in ast.walk(tree) if isinstance(n, ast.If) and "write_claim_guard_wanted" in ast.unparse(n.test)]
+    assert len(guarded) == 1 and "warm_write_claim_guard" in ast.unparse(guarded[0])
+    outside = ast.unparse(tree).count("warm_write_claim_guard") - ast.unparse(guarded[0]).count("warm_write_claim_guard")
+    assert outside == 0, "the warm-up task is created somewhere the flag does not gate"

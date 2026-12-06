@@ -85,6 +85,17 @@ def prebuild_route_tables(app) -> int:
     return built
 
 
+def write_claim_guard_wanted() -> bool:
+    """Is the write-claim guard on? ONE flag read, no import of the guard: start-up creates no warm-up task or thread when it
+    is off (``ZOE_WRITE_CLAIM_GUARD`` = off / 0 / false / no / disabled). Never raises."""
+    try:
+        import typed_env
+
+        return typed_env.env_str("ZOE_WRITE_CLAIM_GUARD", "enforce").strip().lower() not in ("0", "false", "off", "no", "disabled")
+    except Exception:  # noqa: BLE001 - unreadable = the guard's own default (on)
+        return True
+
+
 def warm_write_claim_guard() -> bool:
     """Blocking (run it in a thread): the write-claim guard's lexicon and tool table (two small JSON files), so the first judged
     claim of a voice reply reads no file on the event loop. Guard off = nothing read. Never raises."""
