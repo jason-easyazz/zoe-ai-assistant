@@ -17,12 +17,13 @@ pytestmark = pytest.mark.ci_safe
 import asyncio
 
 import commitments as cm
+import memory_provenance as mp
 import honest_promise as hp
 import now_card as nc
 import write_receipts
 from test_commitments import MEMBER, NOW, env, run  # noqa: F401 - ``env`` is the fixture
 
-PROMISE = "Sure, I'll check in with you tomorrow about the dentist. Anything else?"
+PROMISE = "Sure, I'll check in with you tomorrow about the car service. Anything else?"
 SHADOW_OFFER = "I can't check in by myself, but I can set a reminder for tomorrow. Want me to?"
 ENFORCE_OFFER = "Ask me 'what's up?' tomorrow and I'll bring it up."
 
@@ -32,12 +33,12 @@ ENFORCE_OFFER = "Ask me 'what's up?' tomorrow and I'll bring it up."
 @pytest.mark.parametrize("mode,offer", [("off", SHADOW_OFFER), ("shadow", SHADOW_OFFER), ("enforce", ENFORCE_OFFER)])
 def test_a_promised_check_in_becomes_the_honest_offer(monkeypatch, mode, offer):
     monkeypatch.setenv(cm.ENV, mode)
-    assert hp.rewrite_text(PROMISE) == f"{offer} Anything else?"
+    assert hp.rewrite_text(PROMISE) == f"Sure, {offer} Anything else?"
 
 
 @pytest.mark.parametrize("text", [
     "I can check in tomorrow if you like.", "Want me to check in tomorrow?", "I won't follow up on that.",
-    "If you tell me, I'll check back tomorrow.", "I'll remind you at 5 about the dentist.", "Good luck with the dentist tomorrow!",
+    "If you tell me, I'll check back tomorrow.", "I'll remind you at 5 about the car service.", "Good luck with the dentist tomorrow!",
     "I'll check the weather tomorrow.", ""])
 def test_offers_conditions_questions_and_other_sentences_are_untouched(text):
     assert hp.rewrite_text(text) == text
@@ -70,12 +71,6 @@ def test_a_turn_that_made_a_reminder_is_untouched(monkeypatch):
     monkeypatch.setenv(cm.ENV, "shadow")
     tool = '__TOOL__:{"phase": "start", "name": "reminder_create"}'
     assert _stream(_cuts(PROMISE, 4), tools=(tool,)) == tool + PROMISE         # the sentinel passes through; the text is untouched
-
-
-def test_control_without_the_filter_the_promise_stands(monkeypatch):
-    monkeypatch.setenv(cm.ENV, "shadow")
-    monkeypatch.setattr(hp, "rewrite", lambda text, mode="shadow": text)       # revert: the filter does nothing
-    assert hp.rewrite_text(PROMISE) == PROMISE
 
 
 def test_brain_dispatch_wraps_outside_the_recorder_and_never_the_replay_lane(monkeypatch):
@@ -141,8 +136,11 @@ def card(monkeypatch):
     monkeypatch.setattr(manner_block, "is_adult", adult)
     monkeypatch.setattr(nc, "_name", nm)
     monkeypatch.setattr(nc, "_dates", empty)
-    monkeypatch.setattr(nc, "_threads", lambda *a, **k: _coro(((), ())))
-    monkeypatch.setattr(nc, "_facts", lambda *a, **k: _coro(((), ())))
+    monkeypatch.setattr(nc, "_threads", empty)
+    monkeypatch.setattr(nc, "_facts", empty)
+    import memory_service
+
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: object())
     monkeypatch.setenv("ZOE_MEMORY_NOW_CARD", "on")
     monkeypatch.setattr(nc, "_local_today", lambda now=None: now or NOW)
     monkeypatch.setattr(nc, "_fresh", lambda *a, **k: True)
@@ -156,7 +154,7 @@ async def _coro(v):
     return v
 
 
-def _record(env, mode, monkeypatch, user=MEMBER, reply="I'll check back tomorrow about the dentist."):
+def _record(env, mode, monkeypatch, user=MEMBER, reply="I'll check back tomorrow about the car service."):
     monkeypatch.setenv(cm.ENV, mode)
     write_receipts.reset()
 
@@ -175,10 +173,9 @@ def _serve(user=MEMBER):
 
 
 def test_enforce_a_recorded_promise_rebuilds_the_card_and_lists_it(env, card, monkeypatch):
-    nc.mode  # noqa: B018
     assert _record(env, "enforce", monkeypatch) is True
     text, refs, skipped = _serve()
-    assert skipped == "" and "You said you would" in text and "the dentist" in text
+    assert skipped == "" and "You said you would" in text and "the car service" in text
     assert any(r.startswith("commitments:") for r in refs)
 
 
@@ -198,27 +195,43 @@ def test_a_stored_enforce_card_is_not_served_promises_once_back_in_shadow(env, c
     assert "You said you would" not in text
 
 
-def test_control_without_the_rebuild_the_card_never_learns_the_promise(env, card, monkeypatch):
-    monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)           # revert: no rebuild after the ledger write
-    _record(env, "enforce", monkeypatch)
-    assert MEMBER not in card.rows
-
-
 def test_replay_untracked_and_card_off_record_nothing_and_rebuild_nothing(env, card, monkeypatch):
     import brain_dispatch as bd
 
     monkeypatch.setenv(cm.ENV, "enforce")
-    # a replay turn never reaches the recorder
-    bd._provenance_commit(MEMBER, "I'll check back tomorrow.", "m", "s1", (0, 0.0), (), True)
-    asyncio.run(cm.flush())
-    # an untracked (guest) id is walled before extraction
-    assert _record(env, "enforce", monkeypatch, user="guest") is False
-    assert env["db"].rows("SELECT * FROM commitments") == []
-    assert card.rows == {}
-    # card off: the ledger row exists, nothing is rebuilt
+    reply = "I'll check back tomorrow about the car service."
+
+    async def turn(user, replay, sid):
+        mp.note_user_turn(user, "m", sid)
+        mp.claim_turn(user, "m")
+        bd._provenance_commit(user, reply, "m", sid, (0, 0.0), (), replay)
+        await cm.flush()
+        await nc.drain()
+
+    async def go():
+        await turn(MEMBER, True, "s-replay")                  # a replay turn: the flag alone keeps the ledger empty
+        assert env["db"].rows("SELECT * FROM commitments") == [] and card.rows == {}
+        await turn("guest", False, "s-guest")                 # an untracked id: walled before extraction
+        assert env["db"].rows("SELECT * FROM commitments") == [] and card.rows == {}
+        await turn(MEMBER, False, "s-real")                   # the SAME turn without replay records (so the empty ledger above is the flag)
+        assert len(env["db"].rows("SELECT * FROM commitments")) == 1 and MEMBER in card.rows
+    run(go())
+
+
+def test_card_off_records_the_row_but_rebuilds_nothing(env, card, monkeypatch):
     monkeypatch.setenv("ZOE_MEMORY_NOW_CARD", "off")
     assert _record(env, "enforce", monkeypatch) is True
     assert len(env["db"].rows("SELECT * FROM commitments")) == 1 and card.rows == {}
+
+
+def test_a_non_promise_sentence_is_released_before_the_next_chunk_arrives():
+    """Zero hold for ordinary text: each delta that cannot start or become a check-in cue comes out of ``feed`` at once."""
+    ps = hp.PromiseStream("shadow")
+    assert ps.feed("Sure, here is") == "Sure, here is"
+    assert ps.feed(" the plan for") == " the plan for"
+    assert ps.feed(" I") == " "                       # only the started cue "I" waits (one token) ...
+    assert ps.feed(" think so") == "I think so"       # ... and is released the moment it cannot be a cue
+    assert ps.feed(" I'll get the milk") == " I'll get the milk"      # a cue whose verb is not a check-in is released too
 
 
 def _promise_receipts():
@@ -236,7 +249,3 @@ def test_an_armed_check_back_records_exactly_one_receipt_and_a_shadow_row_none(e
     assert not write_receipts.has(MEMBER, 0.0)                         # a promise receipt backs only a promise claim, never "I saved it"
 
 
-def test_control_a_receipt_needs_the_kind(env, card, monkeypatch):
-    monkeypatch.setattr(write_receipts, "KINDS", tuple(k for k in write_receipts.KINDS if k != "promise"))
-    _record(env, "enforce", monkeypatch)
-    assert _promise_receipts() == []

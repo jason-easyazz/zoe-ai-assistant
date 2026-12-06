@@ -12,8 +12,8 @@ a turn that made a reminder (a reminder tool ran: the promise is backed). Only t
 is byte-identical. Unflagged on purpose: an honesty fix the owner asked for. Stdlib only, never raises into a turn. Nothing is created.
 
 Wiring: ``brain_dispatch`` wraps the stream OUTSIDE the commitments recorder, so the ledger still sees what she actually said.
-Streaming: a sentence is held only while it can still turn into a promise (<= 5 leading words, or from the cue to the sentence end,
-<= 300 chars); every other delta passes at once. A promise cue that starts after the 5th word of a sentence is not caught.
+Streaming: text passes at once; only a trailing partial cue ("I", "I'l") or text from a cue while it could still become a check-in verb
+phrase is held (<= 300 chars), so ordinary sentences add no latency. The rewrite replaces the sentence FROM its cue ("Sure, " stays).
 """
 from __future__ import annotations
 
@@ -40,7 +40,6 @@ _WHEN = re.compile(
     r"(?:minutes?|hours?|days?))\b", re.I)
 _BOUNDARY = re.compile(r"[.!?]+[\"')\]]*\s|\n")
 _MAX_HOLD = 300
-_LEAD_WORDS = 5
 
 
 def _mode() -> str:
@@ -55,7 +54,7 @@ def _mode() -> str:
 def offer(sentence: str, mode: str) -> str:
     """The honest line for one promising sentence."""
     m = _WHEN.search(sentence)
-    when = m.group(1) if m else ""
+    when = re.sub(r"^on\s+", "", m.group(1), flags=re.I) if m else ""
     if mode == "enforce":
         return f"Ask me 'what's up?' {when} and I'll bring it up." if when else "Ask me 'what's up?' and I'll bring it up."
     return f"I can't check in by myself, but I can set a reminder{' for ' + when if when else ''}. Want me to?"
@@ -66,21 +65,68 @@ def promises_checkin(sentence: str) -> bool:
     return bool(s) and not s.rstrip().endswith("?") and bool(_CHECKIN.search(s)) and not _VETO.search(s)
 
 
+_CUES = ("i'll", "i will", "i'm going to", "i am going to")
+_ADVERBS = ("also", "just", "definitely", "gladly", "happily")
+_PHRASES = ("check back", "check in", "check on you", "check with you", "check up on you", "follow up", "circle back", "touch base",
+            "get back to you", "come back to you", "come back to this", "come back to that", "come back to it", "ask again",
+            "ask you again", "ask how", "ask you how", "bring it up with you", "bring this up with you", "bring that up with you")
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", text.lower().replace("\u2019", "'")).strip()
+
+
+def _could_be_checkin(from_cue: str) -> bool:
+    """``from_cue`` starts at a promise cue ("I'll ..."): True while what follows could still become a check-in verb phrase."""
+    m = _CUE.match(from_cue)
+    if m is None:
+        return False
+    rest = _norm(from_cue[m.end():]) + (" " if from_cue[m.end():].endswith(" ") else "")
+    rest = rest.lstrip()
+    while True:
+        adv = next((a for a in _ADVERBS if rest.startswith(a + " ")), "")
+        if not adv:
+            break
+        rest = rest[len(adv) + 1:].lstrip()
+    if any(a.startswith(rest.rstrip()) for a in _ADVERBS) and not rest.endswith(" "):
+        return True                                           # a started adverb ("I'll al")
+    r = rest.rstrip()
+    return any(ph.startswith(r) for ph in _PHRASES) or any(r.startswith(ph) for ph in _PHRASES)
+
+
+def _cue_tail(seg: str) -> int:
+    """Index where a still-unfinished cue ("I", "I'", "I will", "I'm going") starts at the END of ``seg``, or -1."""
+    for m in re.finditer(r"(?<!\w)I(?![A-Za-z])", seg):
+        tail = _norm(seg[m.start():])
+        if seg[m.start():].endswith(" ") and tail:
+            tail += " "
+        if any(c.startswith(tail) for c in _CUES) and (tail.rstrip() == tail or True):
+            return m.start()
+    return -1
+
+
+def _emit(prefix: str, seg: str, mode: str, st: dict) -> str:
+    """One finished sentence (``prefix`` was released already, ``seg`` is the rest): ``seg`` or its honest rewrite from the cue on."""
+    full = prefix + seg
+    body = full.rstrip()
+    if not promises_checkin(body):
+        return seg
+    m = _CHECKIN.search(full)
+    if m is None or m.start() < len(prefix):
+        return seg
+    first = not st.get("done")
+    st["done"] = True
+    return full[len(prefix):m.start()] + ((offer(body, mode) + full[len(body):]) if first else "")
+
+
 def rewrite(text: str, mode: str = "shadow") -> str:
-    """``text`` with the first check-in-promising sentence replaced by the honest line (later ones dropped). Pure."""
+    """``text`` with the first check-in-promising sentence replaced (from its cue) by the honest line (later ones dropped). Pure."""
     if not text or not _CUE.search(text):
         return text
-    out, last, done = [], 0, False
+    out, last, st = [], 0, {}
     for m in list(_BOUNDARY.finditer(text)) + [re.compile(r"$").search(text)]:
-        sent, end = text[last:m.end()], m.end()
-        body = sent.rstrip()
-        if promises_checkin(body):
-            trail = sent[len(body):]
-            out.append((offer(body, mode) + trail) if not done else "")
-            done = True
-        else:
-            out.append(sent)
-        last = end
+        out.append(_emit("", text[last:m.end()], mode, st))
+        last = m.end()
     return "".join(out)
 
 
@@ -96,50 +142,42 @@ def rewrite_text(text: str) -> str:
 
 
 class PromiseStream:
-    """Incremental ``rewrite``: ``feed(delta)`` returns the text safe to release, ``finish()`` the rest."""
+    """Incremental ``rewrite``: ``feed(delta)`` returns the text safe to release, ``finish()`` the rest. Text is released at once unless
+    it could still start / become a check-in promise (a trailing partial cue, or from a cue until the verb phrase is decided)."""
 
     def __init__(self, mode: str) -> None:
-        self.mode, self._held, self._passing, self._prev = mode, "", False, ""
-        self.done = False
+        self.mode, self._held, self._prefix, self._st = mode, "", "", {}
 
-    def _sentence(self, sent: str) -> str:
-        body = sent.rstrip()
-        if promises_checkin(body):
-            first, self.done = not self.done, True
-            return (offer(body, self.mode) + sent[len(body):]) if first else ""
-        return sent
+    def _release(self, seg: str) -> str:
+        self._prefix += seg
+        return seg
 
     def feed(self, delta: str) -> str:
-        out = []
-        text = delta
-        if self._passing:                               # this sentence was already released: pass to its end
-            probe = self._prev[-1:] + text
-            m = _BOUNDARY.search(probe)
-            self._prev = (self._prev + text)[-1:]
-            if not m:
-                return text
-            cut = max(0, m.end() - len(probe) + len(text))
-            out.append(text[:cut]); text = text[cut:]; self._passing = False
-            if not text:
-                return "".join(out)
-        text = self._held + text
+        out: list = []
+        text = self._held + delta
         self._held = ""
         while text:
             m = _BOUNDARY.search(text)
             if m:
-                out.append(self._sentence(text[:m.end()])); text = text[m.end():]
+                out.append(_emit(self._prefix, text[:m.end()], self.mode, self._st))
+                self._prefix, text = "", text[m.end():]
                 continue
-            if _CUE.search(text) and len(text) <= _MAX_HOLD or len(text.split()) <= _LEAD_WORDS and not text.endswith((".", "!", "?")) \
-                    and len(text) <= _MAX_HOLD:
-                self._held = text                        # could still be a promise: wait for more
+            cut = next((c.start() for c in _CUE.finditer(text) if _could_be_checkin(text[c.start():])), -1)
+            if cut < 0:
+                cut = _cue_tail(text)
+            if cut < 0 or len(text) - cut > _MAX_HOLD:
+                out.append(self._release(text))
             else:
-                out.append(text); self._passing = True; self._prev = text[-1:]
+                out.append(self._release(text[:cut]))
+                self._held = text[cut:]
             break
         return "".join(out)
 
     def finish(self) -> str:
         text, self._held = self._held, ""
-        return self._sentence(text) if text else ""
+        out = _emit(self._prefix, text, self.mode, self._st) if text else ""
+        self._prefix = ""
+        return out
 
 
 async def filter_stream(inner: AsyncIterator[str]) -> AsyncIterator[str]:
