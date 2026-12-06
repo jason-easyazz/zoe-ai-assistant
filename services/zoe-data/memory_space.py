@@ -798,9 +798,9 @@ async def _begin_erase_note(svc: Any, owner: str, gone: list, target: str, plan:
     noted = False
     if getattr(plan, "entry", None) is None and hasattr(svc, "mark_scrub_pending"):
         noted = await svc.mark_scrub_pending(owner, target, ids)
-        if not noted:       # no lead for a repeat could be kept: nothing is deleted ("couldn't start the forget, try again")
+        if noted is False:  # (None = no store directory, a stand-in: nothing to note in) no lead for a repeat could be kept: nothing is deleted ("couldn't start the forget, try again")
             raise RuntimeError("could not note the erase before starting it")
-    return bool(prior), noted, ids
+    return bool(prior), bool(noted), ids
 
 
 async def _end_erase_note(svc: Any, owner: str, target: str, noted: bool) -> None:

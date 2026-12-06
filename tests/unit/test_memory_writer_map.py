@@ -153,6 +153,8 @@ def test_control_a_raw_write_through_any_alias_of_a_collection_factory_is_seen(t
 _READ_ONLY_METHODS = frozenset({
     "load_for_prompt", "load_durable_for_hop", "recheck_durable", "load_recent_for_prompt", "search", "history", "list_by_status",
     "get", "export_user", "collection_sizes_by_user", "index_health", "list_by_entity", "list_all_by_status_strict", "list_all_rows_strict",
+    # the ids-only erase-pending note (a small file beside the store, #2766): it never writes a memory row or an audit row
+    "mark_scrub_pending", "clear_scrub_pending", "scrub_pending_ids",
 })
 
 

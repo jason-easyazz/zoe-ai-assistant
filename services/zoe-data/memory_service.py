@@ -4692,9 +4692,11 @@ class MemoryService:
     def _scrub_pending_file(self) -> Path:
         return Path(getattr(self, "_data_dir", _MEMPALACE_DATA)) / "scrub-pending.json"
 
-    def _scrub_pending_edit_sync(self, user_id: str, target: str, ids: Optional[list]) -> None:
-        assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "erase pending note")
+    def _scrub_pending_edit_sync(self, user_id: str, target: str, ids: Optional[list]) -> bool:
         path = self._scrub_pending_file()
+        if not path.parent.is_dir():
+            return False        # no store directory (a stand-in store): there is nowhere to note it, as with no note API at all
+        assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "erase pending note")
         with self._scrub_pending_lock:
             try:
                 data = json.loads(path.read_text("utf-8")) if path.exists() else {}
@@ -4710,18 +4712,18 @@ class MemoryService:
             else:
                 data.pop(user_id, None)
             if data:
-                path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_suffix(".tmp")
                 tmp.write_text(json.dumps(data), "utf-8")
                 os.replace(tmp, path)
             elif path.exists():
                 path.unlink()
+        return True
 
-    async def mark_scrub_pending(self, user_id: str, target: str, ids: Iterable[str]) -> bool:
-        """Note the ``ids`` a forget of ``target`` is about to erase (ids only). False when it could not be written (best effort)."""
+    async def mark_scrub_pending(self, user_id: str, target: str, ids: Iterable[str]) -> Optional[bool]:
+        """Note the ``ids`` a forget of ``target`` is about to erase (ids only). True = noted; False = it could not be written;
+        None = there is no store directory to note it in (a stand-in store: treated as having no note API)."""
         try:
-            await self._run_sync(self._scrub_pending_edit_sync, user_id, target, list(ids))
-            return True
+            return True if await self._run_sync(self._scrub_pending_edit_sync, user_id, target, list(ids)) else None
         except Exception as exc:  # noqa: BLE001
             logger.warning("MEMORY_ERASE_PENDING not noted (%s)", type(exc).__name__)
             return False

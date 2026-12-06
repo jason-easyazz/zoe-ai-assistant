@@ -75,9 +75,10 @@ SITES = {
     ('memory_service.py', '_undo_night_write', 'erase_rows'): ('automatic', 1),
     ('memory_service.py', 'archive_by_entity', 'review'): ('passes_on', 1),
     ('memory_service.py', 'sweep_soft_archive', 'review'): ('passes_on', 1),
-    ('memory_space.py', 'forget_row', 'erase_rows'): ('member', 1),
+    ('memory_space.py', 'forget_row', 'erase_rows'): ('member', 2),   # the rest of the history, then the requested row alone
     ('memory_space.py', 'forget_row', 'review'): ('member', 2),
-    ('memory_space.py', 'guardian_forget', 'erase_rows'): ('member', 1),
+    ('memory_space.py', 'guardian_forget', 'erase_rows'): ('member', 2),
+    ('memory_space.py', '_finish_marked', 'erase_rows'): ('passes_on', 1),   # a repeat of forget_row / guardian_forget finishing an erase whose target is gone
     ('memory_space.py', 'guardian_forget', 'review'): ('member', 1),
     ('memory_space.py', '_reject_versions', 'review'): ('passes_on', 1),   # told by forget_row / guardian_forget (the history's other versions)
     ('memory_space.py', 'retire_twins', 'review'): ('passes_on', 1),

@@ -223,6 +223,10 @@ NOT_RUN = {
     # scenario to equal; the behaviour is pinned by ``test_memory_space_sources.py`` (history deeper than 64, wider than 1,000,
     # a loop, a failed read, a retired target) and its writer is listed in ``tests/memory_writers.py`` (``passes_on``).
     ("memory_space.py", "_reject_versions", "review"),
+    # The repeat of a screen / guardian forget whose target is already erased (#2766) finishes the erase it noted. ``main`` has no such
+    # step (its repeat answers "gone"), so no main record exists; pinned by ``test_memory_space_sources.py`` (the failed-scrub and
+    # exception-between-delete-and-scrub tests).
+    ("memory_space.py", "_finish_marked", "erase_rows"),
     # The replay of a parked forget with physical erase OFF (#2766) rejects the parked rows it finds still approved: on ``main`` it
     # returned with them untouched, so they stayed readable for ever. No main record exists for that state (the scenario above runs
     # with erase ON, where the replay is unchanged - its record still equals main's); pinned by ``test_memory_space_sources.py``
