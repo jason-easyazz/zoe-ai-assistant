@@ -174,14 +174,14 @@ const run = (box, code) => vm.runInContext(code, box);
       if (/<input(?![^>]*type="range")|<textarea|contenteditable|createElement\('input'\)/.test(blk)) bad.push('a text field in Settings');
       if (/(?<![\w.])fetch\(/.test(blk)) bad.push('a fetch in Settings that skips zfetch');
       if (/location\.(href|assign|replace)|window\.open|data-go|\.html['"?#]/.test(blk)) bad.push('Settings routes off the estate');
-      ["apiGet('/api/enrollment/state')", "apiGet('/api/omi/my-pendant')", "apiGet('/api/omi/health')", "apiGet('/api/notifications/pending')",
+      ["apiGet('/api/enrollment/state')", "apiGet('/api/omi/my-pendant')", "apiGet('/api/omi/health')", "apiGet('/api/notifications/pending')", "apiGet('/api/notifications/pending?panel=1')",
         "zfetch('/sw.js'", "if(a==='pendlink')panelVoice(", "if(a==='notecard')orbPress(", "Pendant sync isn’t switched on.",
         "Say: “Zoe, learn my voice”"].forEach((x) => { if (!blk.includes(x)) bad.push('missing: ' + x); });
       if (!/if\(guest\)\{wireSetSys\(\);return host\.onclick=setClick;\}\s*wireSetVoiceId\(\);/.test(blk)) bad.push('a guest is not stopped before the member rows');
       if (!/var secs=guest\?\[\s*\{t:'This panel'[^\n]*\n\s*\{t:'System'[^\n]*\n\s*\{t:'Everything else'[^\n]*sign in for the rest[^\n]*\n\s*\]:/.test(blk)) bad.push('guest sections are not exactly panel, system, how to get the rest');
       if (!near(s, 'function wirePanelSettings(){', 900).includes('if(_setGuest()){')) bad.push('the panel rows are editable for a guest');
       if (/ink-faint[^'"]*["'][^>]*>[^<]*(Couldn’t|unavailable|Loading)/.test(blk)) bad.push('faint state copy in Settings');
-      if (!/function orbPress\(idlePrompt\)[\s\S]{0,400}orb\.addEventListener\('click',function\(\)\{orbPress\(\);\}\)/.test(s)) bad.push('the orb and Settings do not share one press path');
+      if (!/function orbPress\(idlePrompt\)[\s\S]{0,600}orb\.addEventListener\('click',function\(\)\{orbPress\(\);\}\)/.test(s)) bad.push('the orb and Settings do not share one press path');
       return bad;
     },
     smallWallText(t) {
@@ -239,7 +239,7 @@ const run = (box, code) => vm.runInContext(code, box);
       classList: { toggle() {}, add() {}, remove() {} }, querySelector: () => null, querySelectorAll: () => [] });
     const host = { onclick: null, get innerHTML() { return hostHTML; }, set innerHTML(v) { hostHTML = v; Object.keys(store).forEach((k) => delete store[k]); } };
     const box = {
-      urls: [], pending: {}, store, host, live, meta, _cur: 'settings', JSON, Date, Promise, encodeURIComponent, String, Object, Math, isFinite,
+      urls: [], pending: {}, store, host, live, meta, _cur: 'settings', _listOn: null, JSON, Date, Promise, encodeURIComponent, String, Object, Math, isFinite,
       localStorage: { getItem: (k) => (k === 'zoe_session' && box.meta ? JSON.stringify(box.meta) : null) },
       sid: () => box.live,
       document: { getElementById: (id) => (id === 'setSecs' ? host : hostHTML.includes('id="' + id + '"') ? mk(id) : null), querySelector: () => null },
@@ -292,6 +292,11 @@ const run = (box, code) => vm.runInContext(code, box);
       vm.runInContext('wireSettings()', b);
       await answerAll(b);
       if (!/Your voice is enrolled/.test(shown(b))) bad.push('setup: member rows never shown');
+      // flag on, known from the orb poll (`_listOn`): the panel read, asked once, in parallel with the inbox read
+      const pend = (box) => box.urls.filter((u) => u.indexOf('/api/notifications/pending') === 0);
+      const on = settingsBox(text, 'M1', MEMBER); on._listOn = true;
+      vm.runInContext('wireSettings()', on);
+      if (pend(on).join() !== '/api/notifications/pending?panel=1') bad.push('flag on must ask the panel read, asked: ' + pend(on).join());
       b.live = 'G1'; b.meta = GUEST;
       vm.runInContext('sessionCheck()', b);
       if (/enrolled|PendantX|NoteX|id="set(Vid|Pend|Note)"/.test(shown(b))) bad.push('private rows stay after the member -> guest change');
@@ -307,6 +312,73 @@ const run = (box, code) => vm.runInContext(code, box);
       await answerAll(b);
       const hit = shown(b).match(/enrolled|PendantX|NoteX|NightX|VoiceX|130 min/);
       if (hit) bad.push('a member answer was painted after the same id became a guest: ' + hit[0]);
+      return bad;
+    },
+    // (f) Settings opened BEFORE the first inbox poll answered (`_listOn` null: not known = off). Flag on: main's drawing first (main's
+    // one URL, the receipts as main lists them); once the poll answers on, the page knows, and the poll's touch side (`paintTouch`,
+    // pinned in test_touch_review_cards.js) wires the list again - the touch list: the waiting note, no receipts. Flag off: main's
+    // drawing, and nothing after it. The fake server drops receipts only for ?panel=1, as the real one does with the flag on.
+    async beforeFirstPoll(text) {
+      const bad = [];
+      for (const flagOn of [true, false]) {
+        const b = settingsBox(text, 'M1', MEMBER);
+        vm.runInContext('wireSettings()', b);
+        const receipts = Array.from({ length: 10 }, (_, i) => ({ type: 'reminder_created', title: 'Receipt' + i }));
+        const note = { type: 'info', title: 'NoteZ' };
+        const answer = (url) => ({ notifications: flagOn && url.indexOf('panel=1') < 0 ? receipts : flagOn ? [note] : receipts.concat([note]) });
+        const answerPending = async () => {
+          const asked = b.urls.filter((u) => u.indexOf('/api/notifications/pending') === 0);
+          b.pending['/api/notifications/pending'].res(answer(asked[asked.length - 1]));
+          b.pending['/api/proactive/inbox'].res(flagOn ? { notify: 1, notify_touch: true } : { notify: 1 });
+          await flush(); await flush();
+        };
+        await answerPending();
+        const asked = b.urls.filter((u) => /\/api\/(notifications|proactive)\//.test(u));
+        if (JSON.stringify(asked) !== JSON.stringify(['/api/notifications/pending', '/api/proactive/inbox']))
+          bad.push((flagOn ? 'flag on' : 'flag off') + ', before the poll: not main\'s requests: ' + JSON.stringify(asked));
+        if (!/Receipt0/.test(shown(b))) bad.push((flagOn ? 'flag on' : 'flag off') + ', before the poll: not main\'s drawing');
+        if (!flagOn) continue;
+        b._listOn = true;                                   // the poll answered on: paintTouch wires the list again
+        vm.runInContext('wireSetNotes()', b);
+        await answerPending();
+        const s = shown(b);
+        if (!s.includes('NoteZ')) bad.push('flag on, after the poll: the waiting note is not listed');
+        if (/Receipt/.test(s)) bad.push('flag on, after the poll: a receipt is listed');
+      }
+      return bad;
+    },
+    // (g) FLAG OFF, before and after the first poll: ONE read of `_listOn` (a getter counts them), no touch-side function entered,
+    // and main's requests only - exactly one GET of '/api/notifications/pending' (no query) beside the inbox read; the notifications
+    // rendered as returned; and `wireSetNotes` is main's captured text plus that one selection line.
+    async flagOffIsMain(text) {
+      const bad = [];
+      const MAIN_WSN = "  function wireSetNotes(){var s0=sessKey();\n    Promise.all([apiGet('/api/notifications/pending'),apiGet('/api/proactive/inbox').catch(function(){return null;})]).then(function(r){\n      var ns=(r[0]&&r[0].notifications)||[],card=!!(r[1]&&('notify' in r[1]));\n      if(!ns.length){_setLine('setNote','<div class=\"srow2\"><span>No new notifications</span></div>',s0);return;}\n      _setLine('setNote',ns.map(function(n){return '<div class=\"srow2\"><span>'+esc(n.title||'Notification')\n          +(n.message?' <small style=\"color:var(--ink-soft)\">'+esc(String(n.message).slice(0,120))+'</small>':'')+'</span></div>';}).join('')\n        +(card?'<div class=\"srow2\"><span>Done, That’s me and the rest are on the card</span><button class=\"sbtn\" data-act=\"notecard\">Show the card</button></div>'\n          :'<div class=\"srow2\"><span class=\"lderr\">The notifications card isn’t switched on here.</span></div>'),s0);\n    }).catch(function(e){_setErr('setNote','notifications',e,s0);});\n  }";
+      const norm = (t) => t.split('\n').map((l) => l.trim()).filter(Boolean).join('\n');
+      const a = text.indexOf('  function wireSetNotes(){var s0=sessKey();'), cur = text.slice(a, text.indexOf('\n  }\n', a) + 4);
+      if (norm(cur.replace('    if(_listOn===true)return wireSetNotesTouch(s0);\n', '')) !== norm(MAIN_WSN)) bad.push('wireSetNotes is not main\'s text plus the one selection');
+      if ((cur.match(/_listOn/g) || []).length !== 1) bad.push('wireSetNotes names _listOn ' + (cur.match(/_listOn/g) || []).length + ' times');
+      for (const polled of [false, true]) {
+        const b = settingsBox(text, 'M1', MEMBER);
+        let flag = polled ? false : null, reads = 0, entered = 0;
+        Object.defineProperty(b, '_listOn', { get() { reads += 1; return flag; }, set(v) { flag = v; }, configurable: true });
+        const touch = b.wireSetNotesTouch;
+        b.wireSetNotesTouch = function () { entered += 1; return touch.apply(this, arguments); };
+        reads = 0;
+        vm.runInContext('wireSettings()', b);              // opening Settings (it wires the notifications list once)
+        if (reads !== 1) bad.push('flag off' + (polled ? ' (polled)' : ' (before the first poll)') + ': _listOn read ' + reads + ' times');
+        // main renders the notifications array AS RETURNED: flag off, no extra pass (a filter) may run over it
+        const realFilter = Array.prototype.filter; let passes = 0;
+        Array.prototype.filter = function (...a) {
+          if (this.length && this[0] && typeof this[0] === 'object' && 'title' in this[0]) passes++;
+          return realFilter.apply(this, a);
+        };
+        try { await answerAll(b); await answerAll(b); } finally { Array.prototype.filter = realFilter; }
+        if (entered) bad.push('flag off' + (polled ? ' (polled)' : ' (before the first poll)') + ': a touch-side function was entered');
+        if (passes) bad.push('flag off' + (polled ? ' (polled)' : ' (before the first poll)') + ': the notifications were filtered ' + passes + ' time(s); main renders them as returned');
+        const asked = b.urls.filter((u) => /\/api\/(notifications|proactive)\//.test(u));
+        if (JSON.stringify(asked) !== JSON.stringify(['/api/notifications/pending', '/api/proactive/inbox'])) bad.push('flag off' + (polled ? ' (polled)' : ' (before the first poll)') + ' differs from main, asked: ' + JSON.stringify(asked));
+        if (!shown(b).includes('NoteX')) bad.push('flag off: the note is not listed');
+      }
       return bad;
     },
     async memberSees(text) {         // (d)
@@ -327,6 +399,11 @@ const run = (box, code) => vm.runInContext(code, box);
     ['the downgrade repaint', 'downgradeClears', 'if(PRIVATE_BOXES[_cur])show(_cur);}', '}'],
     ['the display-row drop', 'lateAnswer', "if(_cur!=='settings'||!sessLive(s0))return;var pr=", "if(_cur!=='settings')return;var pr="],
     ['the voice-row drop', 'lateAnswer', "        if(_cur!=='settings'||!sessLive(s0))return;\n        var voices=", "        if(_cur!=='settings')return;\n        var voices="],
+    ['flag known on but the touch list never drawn', 'beforeFirstPoll', "    if(_listOn===true)return wireSetNotesTouch(s0);\n", ""],
+    ['a second read of the flag in wireSetNotes', 'flagOffIsMain', "    if(_listOn===true)return wireSetNotesTouch(s0);\n", "    if(_listOn===true||_listOn===1)return wireSetNotesTouch(s0);\n"],
+    ['the touch list taken whatever the flag', 'flagOffIsMain', "    if(_listOn===true)return wireSetNotesTouch(s0);\n", "    if(_listOn===true||true)return wireSetNotesTouch(s0);\n"],
+    ['the flag-off main URL (an always-?panel=1 read)', 'flagOffIsMain', "Promise.all([apiGet('/api/notifications/pending'),", "Promise.all([apiGet('/api/notifications/pending?panel=1'),"],
+    ['the flag-off raw render (an always-filter pass over the notifications)', 'flagOffIsMain', "      var ns=(r[0]&&r[0].notifications)||[],card=", "      var ns=((r[0]&&r[0].notifications)||[]).filter(function(n){return true;}),card="],
     ['the idle-logout-row drop', 'lateAnswer', "if(_cur!=='settings'||!sessLive(s0))return;var cur=", "if(_cur!=='settings')return;var cur="],
   ]) {
     let bad;
@@ -335,6 +412,7 @@ const run = (box, code) => vm.runInContext(code, box);
       bad = vm.runInContext('_setGuest()', b) === true ? [] : ['seen'];
     } else bad = await privacy[k](plant(from, to));
     check('control: removing ' + name + ' is seen', () => assert(bad.length > 0, 'check ' + k + ' did not see the planted fault'));
+    if (bad.length) console.log('   control red: ' + name + ' -> ' + bad[0]);
   }
   {   // control: comparing the session id alone (the earlier form) lets the same-id downgrade through
     const idOnly = HOME.split('function sessLive(s0){return sessKey()===s0;}').join('function sessLive(s0){return String(s0).split("|")[0]===sid();}')
@@ -497,6 +575,81 @@ const run = (box, code) => vm.runInContext(code, box);
     check('calendar: rows keyed and acted on by the occurrence; writes keep the series; read-only and source honoured', () => assert.deepStrictEqual(calText(HOME), []));
     check('control: a calendar row keyed by series id is seen', () => assert(calText(plant(`return '<div class="cwe" data-eid="'+esc(ekey(e))+'"`, `return '<div class="cwe" data-eid="'+esc(String(e.id))+'"`)).length > 0));
     check('control: a read-only Day row with Edit / Delete is seen', () => assert(calText(plant("(eRO(e)?'':'<span class=\"lact\">", "(false?'':'<span class=\"lact\">")).length > 0));
+  }
+  // ── the orb press's notifications list is a member's: bound to the session that asked, closed on a session change ──
+  // orbList (home.html) for real, inside the real SESSCHECK block: the /open answer arrives AFTER the session changed.
+  function orbBox(text) {
+    const b = scBox(text, 'home');
+    const fn = /\n  function orbList\(idlePrompt,more\)\{[\s\S]*?\n  \}\n/.exec(text);
+    assert(fn, 'orbList missing');
+    Object.assign(b, { drawn: [], spoke: [], polls: 0, closedCards: 0, kind: '', pending: null, _convLive: false, _orbBusy: false,
+      orb: { classList: { add() {}, remove() {} } }, _panelDevId: () => 'panel-x', listOpen: () => b.kind === 'notifications', panelVoice(t) { b.spoke.push(t); }, _orbPoll() { b.polls++; },
+      CustomEvent: function (type, init) { this.type = type; this.detail = init.detail; },
+      zfetch() { return new Promise((res) => { b.pending = res; }); } });
+    // the card node: a rendered card builds a NEW element (showCard), closing removes it; a rejected card touches neither
+    b.window = { dispatchEvent(e) { b.drawn.push(e.detail); b.kind = 'notifications'; b.els['zvs-card'] = {}; },
+      ZoeVoiceSession: { cardKind: () => b.kind, closeCard() { b.closedCards++; b.kind = ''; delete b.els['zvs-card']; } } };
+    vm.runInContext(fn[0], b);
+    return b;
+  }
+  const CARD = { card_token: 't1', items: [{ id: 'n1', text: 'MemberA private note' }] };
+  async function pressThen(text, change) {
+    const b = orbBox(text);
+    vm.runInContext('orbList()', b);
+    if (change) change(b);
+    b.pending({ ok: true, json: () => CARD });
+    await flush(); await flush(); await flush();
+    return b;
+  }
+  const orbRace = {
+    async signOut(text) { const b = await pressThen(text, (x) => { x.live = ''; x.meta = null; });
+      return b.drawn.length ? ['the list drew after the member signed out'] : []; },
+    async otherMember(text) { const b = await pressThen(text, (x) => { x.live = 'M2'; x.meta = Object.assign({}, MEMBER, { session_id: 'M2', user_id: 'member-b', username: 'member-b' }); });
+      return b.drawn.length ? ["member A's list drew in member B's session"] : []; },
+    async sameSession(text) { const b = await pressThen(text, null);           // in-test control: no change, the list is drawn
+      return b.drawn.length === 1 ? [] : ['the list is not drawn for the session that asked']; },
+    async clearOnChange(text) { const b = await pressThen(text, null), bad = [];
+      b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 1 || b.kind) bad.push('an open notifications list stays after the session changed');
+      b.kind = 'voice-other'; b.live = 'M1'; b.meta = MEMBER; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 1) bad.push('a card that is not the notifications list was closed');
+      return bad; },
+    async voicePushedCardStays(text) {   // flag off / a spoken turn: a notifications card the VOICE path pushed is not the press's - as on main, a session change leaves it
+      const b = orbBox(text), bad = [];
+      b.kind = 'notifications'; b.els['zvs-card'] = {};   // pushed by the voice path: orbList never drew it
+      b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 0 || b.kind !== 'notifications') bad.push('a voice-pushed notifications card was closed by a session change');
+      return bad; },
+    async rejectedCardStillClosesTheList(text) {   // A's press card is open; a private card for B arrives and the session REJECTS it (the node is untouched); the session changes
+      const b = await pressThen(text, null), bad = [];
+      // the rejected card: touch-voice-session returns early, so nothing is rendered and no node changes
+      b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 1 || b.kind) bad.push("a rejected card for another member left A's notifications list open across a session change");
+      return bad; },
+    async renderedCardReplacesTheList(text) {   // control: another card IS rendered in place of the press's: it is not the press's list, so it stays
+      const b = await pressThen(text, null), bad = [];
+      b.els['zvs-card'] = {};                   // showCard built a new element
+      b.live = 'G1'; b.meta = GUEST; vm.runInContext('sessionCheck()', b);
+      if (b.closedCards !== 0) bad.push('a card rendered in place of the press list was closed');
+      return bad; },
+  };
+  for (const k of Object.keys(orbRace)) { const bad = await orbRace[k](HOME); check('orb list session: ' + k, () => assert.deepStrictEqual(bad, [])); }
+  // controls, run for real on planted copies of the page
+  {
+    const noGuard = plant("        if(!sessLive(s0))return;\n        if(d&&d.card_token", "        if(d&&d.card_token");
+    const a = await orbRace.signOut(noGuard), b = await orbRace.otherMember(noGuard);
+    check('control: an orb list answer drawn without the session check is seen (sign-out and other member)', () => assert(a.length > 0 && b.length > 0));
+    const noClose = plant("if(document.getElementById('zvs-card')===_touchEl&&vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications'){_touchEl=null;vs.closeCard();}}}", '}}');
+    const c = await orbRace.clearOnChange(noClose);
+    check('control: a session change that leaves the notifications list open is seen', () => assert(c.length > 0));
+    // negative control for the voice-pushed card: drop the "the press drew it" gate and the voice card is closed too
+    const anyCard = plant("if(typeof _touchEl!=='undefined'&&_touchEl){var vs=typeof window!=='undefined'?window.ZoeVoiceSession:null;\n      if(document.getElementById('zvs-card')===_touchEl&&vs&&", "{var vs=typeof window!=='undefined'?window.ZoeVoiceSession:null;\n      if(vs&&");
+    const d = await orbRace.voicePushedCardStays(anyCard);
+    // negative control for the rejected card: the old blanket reset (any voice-card event forgets the press's card) fails the new case
+    const blanket = plant("if(typeof _touchEl!=='undefined'&&_touchEl){", "if(false){");
+    const e = await orbRace.rejectedCardStillClosesTheList(blanket);
+    check('control: forgetting the press card on any incoming card is seen', () => assert(e.length > 0));
+    check('control: closing every notifications card (not just the press\'s) is seen', () => assert(d.length > 0));
   }
   check('page: no member-vs-guest decision outside sessionMember', () => {
     const s = mainScript(HOME);
