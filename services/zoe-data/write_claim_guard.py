@@ -171,6 +171,9 @@ class _Lang:
     when_words: frozenset = frozenset()
     # "opened" / "closed" / "locked" are everyday words ("I've closed that chapter"): a device claim only with a thing of the
     # house's in the clause (door, gate, blind ...), or a pronoun in a turn that asked for something at home (review 2026-12-06).
+    # A target noun of these kinds counts only behind one of the kind's own verbs: "I've SET the heater" / "I've SENT a message"
+    # are claims; "I've made a light version" and "I've created a message for you to copy" are not (review 2026-12-06).
+    target_verbs: dict = None                 # kind -> frozenset of verb tokens
     concrete_verbs: frozenset = frozenset()
     concrete_objects: frozenset = frozenset()
     home_request_verbs: frozenset = frozenset()
@@ -267,6 +270,7 @@ def _langs() -> tuple:
             log_only_kinds=frozenset(str(k) for k in (lex.get("log_only_kinds") or [])),
             affirmatives=words("affirmatives"),
             when_verbs=words("when_verbs"), when_words=words("when_words"),
+            target_verbs={str(k): frozenset(_phrase(x) for x in (v or [])) for k, v in (lex.get("target_verbs") or {}).items()},
             concrete_verbs=words("concrete_verbs"), concrete_objects=words("concrete_objects"),
             home_request_verbs=words("home_request_verbs"),
         ))
@@ -449,7 +453,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                         # add milk to your shopping list at 3pm", "I'll remember your appointment is on Friday") do not turn the
                         # promise into a list / calendar write that needs a different receipt.
                         kinds = (p_kind,) if ((p_kind != "any" and not p_needs) or _own_object(p_kind, padded, lang)) \
-                            else _named_kinds(padded, lang)
+                            else _named_kinds(padded, lang, tok)
                         if not kinds:
                             if any(_has_phrase(padded, o) for o in lang.other_targets):
                                 continue
@@ -498,7 +502,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     # A bare "Adding milk to your shopping list by tapping +" / "Setting a timer helps you focus" is an instruction or a
                     # description; only "now" / "for you" (or a first-person subject: "I'm adding") makes it Zoe's own write.
                     continue
-                kinds = (verb_kind,) if ((verb_kind == "forget" and not needs_target) or own) else _named_kinds(padded, lang)
+                kinds = (verb_kind,) if ((verb_kind == "forget" and not needs_target) or own) else _named_kinds(padded, lang, tok)
                 # (a completed FORGET keeps its explicit kind: "I've forgotten that memory" is a deletion claim, not a memory write)
                 implied = bool(progressive and implied_kind and cued)
                 if not pre and not _completion_ellipsis(toks[i + 1:], bool(kinds) or implied, lang):
@@ -582,10 +586,13 @@ def standing_allowed(user_text: str) -> bool:
     return not any(toks[:len(p)] == list(p) for lang in langs for p in lang.standing_skip_openers)
 
 
-def _named_kinds(padded: str, lang: "_Lang") -> tuple:
+def _named_kinds(padded: str, lang: "_Lang", verb: Optional[str] = None) -> tuple:
     """The known target kinds a clause names ("… to your shopping list" -> ("list",)). A ``fallback_kinds`` noun ("the heater")
     counts only when no other kind is named ("I've set a reminder to check the heater" is a reminder claim)."""
     named = tuple(kind for kind, phrases_ in lang.targets.items() if any(_has_phrase(padded, p) for p in phrases_))
+    if verb is not None and lang.target_verbs:
+        # ``verb``: the claim verb of the clause (None = a user's request, where any naming counts)
+        named = tuple(k for k in named if k not in lang.target_verbs or verb in lang.target_verbs[k])
     primary = tuple(k for k in named if k not in lang.fallback_kinds)
     return primary or named
 

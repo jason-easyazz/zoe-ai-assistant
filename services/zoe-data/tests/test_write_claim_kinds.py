@@ -268,6 +268,10 @@ TRUE_REPLIES = [
     ("I've locked in the plan: soup tonight, curry tomorrow.", (), "what's the dinner plan"),
     ("I've closed it off in my mind.", (), "are you still thinking about it"),
     ("I'll lock that in.", (), "so Tuesday then"),
+    ("I've made a light version for you.", (), "can you make that recipe lighter"),          # review: an adjective, not a device
+    ("I've created a message for you to copy.", (), "help me write to the plumber"),         # review: a draft, nothing sent
+    ("I've put a message together below.", (), "draft something for the school"),
+    ("I've saved the heating instructions in your notes.", ("note",), "save the heating instructions"),
     ("I'll open up the discussion now.", (), "go ahead"),
     ("I'll close with a thought.", (), "anything else"),
     ("Moving the class needs the studio's booking page.", (), "how do I move pottery"),
@@ -461,3 +465,11 @@ def test_with_the_guard_off_the_journal_dispatch_keeps_no_receipt(monkeypatch):
     assert [a[1] for a in recorded] == ["journal"]
     system._receipt_on_success(UID, "journal_create", "I couldn't save that.")
     assert len(recorded) == 1, "a result that is not the success line is no receipt"
+
+
+def test_device_and_message_nouns_count_only_behind_their_own_verbs():
+    assert g.find_claim("I've made a light version for you.") is None
+    assert g.find_claim("I've created a message for you to copy.") is None
+    assert g.find_claim("I've set the heater to 21.").kinds == ("device",)
+    assert g.find_claim("I've sent a message to the plumber.").kinds == ("message",)
+    assert g.find_claim("I've saved the heating instructions in your notes.").kinds == ("note",)

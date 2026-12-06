@@ -115,6 +115,7 @@
     "change_kinds": {"calendar": "calendar_changed", "reminder": "reminder_changed", "timer": "timer_changed", "note": "note_changed", "list": "list", "memory": "memory", "journal": "journal", "device": "device", "message": "message"},
     "fallback_kinds": ["journal", "device", "message"],
     "log_only_kinds": ["music"],
+    "target_verbs": {"device": ["set", "setting", "changed", "changing", "change", "started", "starting", "start", "updated", "cancelled", "canceled", "cancel"], "message": ["sent", "sending", "send"]},
     "concrete_verbs": ["opened", "closed", "locked", "unlocked", "opening", "closing", "locking", "unlocking", "open", "close", "lock", "unlock"],
     "concrete_objects": ["door", "doors", "gate", "gates", "garage", "blind", "blinds", "curtain", "curtains", "window", "windows", "shutter", "shutters", "deadbolt", "valve", "roller door", "front door", "back door"],
     "home_request_verbs": ["open", "close", "lock", "unlock", "shut"],
