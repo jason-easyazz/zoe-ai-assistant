@@ -517,3 +517,20 @@ def test_a_weekday_still_selects_the_day_when_no_displayed_event_is_titled_that_
     ev(world, "fri", "lunch", FRI, "12:00", "13:00")
     say(world, "move Friday lunch to 3 pm")
     assert row(world, "fri")["start_time"] == "15:00" and row(world, "thu")["start_time"] == "12:00"
+
+
+def test_a_displayed_events_full_title_with_a_clock_phrase_beats_the_time_reading(world):
+    ev(world, "d8", "Dinner at 8", WED, "19:00", "20:00")
+    ev(world, "morning", "Dinner", WED, "08:00", "09:00")
+    card = dict(row(world, "d8"))
+    ctx = {"intent": {"domain": "calendar"}, "cards": [{"content": {"source": "calendar_show", "start_date": WED, "events": [card]}}]}
+    say(world, "move Dinner at 8 to 3 pm", ctx)
+    assert row(world, "d8")["start_time"] == "15:00" and row(world, "morning")["start_time"] == "08:00"
+
+
+def test_a_clock_phrase_still_selects_by_time_when_no_displayed_event_is_titled_that_way(world):
+    ev(world, "eve", "Dinner", WED, "20:00", "21:00")
+    ev(world, "morning", "Dinner", WED, "08:00", "09:00")
+    say(world, "move Dinner at 8 to 3 pm")
+    # 8 is 08:00 or 20:00: both Dinners agree, so Zoe asks and moves neither
+    assert row(world, "eve")["start_time"] == "20:00" and row(world, "morning")["start_time"] == "08:00"

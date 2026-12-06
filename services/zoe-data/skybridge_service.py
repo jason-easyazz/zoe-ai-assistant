@@ -4342,7 +4342,7 @@ def _named_in_target(target: str, literal: bool = False) -> "tuple[date | None, 
     """What a spoken move/delete NAMES about its event: ``(day, clocks, title words, said "all day", unclear)``. ``clocks`` is every
     "HH:MM" the words can mean ("3 pm" one, "at 3" two); ``unclear`` is True when a day-time looking phrase ("at 25", "at noonish")
     could not be read - the caller then asks instead of ignoring it. A bare number elsewhere stays a title word. ``literal``: a
-    weekday/date word is part of a displayed event's own title ("Friday lunch"), so it is a title word, not a day."""
+    weekday/date or clock phrase is part of a displayed event's own title ("Friday lunch", "Dinner at 8"), so it is title words, not a day or time."""
     text = target
     day: date | None = None
     unclear = False
@@ -4356,7 +4356,7 @@ def _named_in_target(target: str, literal: bool = False) -> "tuple[date | None, 
     if not literal and _MOVE_DATE_LEFTOVER_RE.search(text):
         unclear = True                      # a second or unreadable day/date word ("the 40th", "this week", "Friday and Saturday")
     clocks: set[str] = set()
-    clock_match = _MOVE_TARGET_CLOCK_RE.search(text)
+    clock_match = None if literal else _MOVE_TARGET_CLOCK_RE.search(text)
     if clock_match:
         parsed = _parse_time(clock_match.group(0))
         bare = re.fullmatch(r"(\d{1,2}):(\d{2})", clock_match.group(0))
@@ -4370,7 +4370,7 @@ def _named_in_target(target: str, literal: bool = False) -> "tuple[date | None, 
             clocks = set()
         unclear = unclear or not parsed
         text = text[:clock_match.start()] + " " + text[clock_match.end():]
-    else:
+    elif not literal:
         loose = _MOVE_TARGET_LOOSE_CLOCK_RE.search(text)
         if loose:
             clocks = _loose_clocks(loose)
@@ -4439,10 +4439,10 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
                                    status="Not moved")],
             "actions": [],
         }
-    named_day = _named_in_target(intent.target_text)[0]
+    named_day, named_clocks = _named_in_target(intent.target_text)[:2]
     literal = False
-    if named_day:
-        # "move Friday lunch": when a DISPLAYED event is titled exactly that, the weekday is part of its name, not a day to look on
+    if named_day or named_clocks:
+        # "move Friday lunch" / "move Dinner at 8": when a DISPLAYED event is titled exactly that, the weekday or time is part of its name
         words = _named_in_target(intent.target_text, True)[2]
         if words and any(set(_title_tokens(str(e.get("title") or ""))) == set(words) for e in _context_events(context)):
             literal, named_day = True, None
