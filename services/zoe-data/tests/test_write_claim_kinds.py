@@ -1,0 +1,327 @@
+"""Every claim KIND the write-claim guard knows: a false "done" or promise is replaced, a backed one is kept (live test 2026-12-06).
+
+The live run (typed chat, demo users) caught false list / reminder claims but let these through with no tool call and no
+kernel action: a journal entry "added", a calendar event "moved" (twice), two forgets "done" with the fact still recalled, the
+aircon "being set", and three bare promises ("I'll remove ... from the shopping list", "I'll start a new list called ...",
+"I'll set it"). A follow-up question was then answered from the false claim in chat history (recall: not this guard's job).
+And on an unrelated turn ("it's a bit warm in here isn't it") the brain re-narrated the PREVIOUS turn's reminder and the guard
+answered "I didn't manage to add that" to a turn that asked for nothing.
+
+The kinds live in ``lexicons_data/write_claims.json`` (verbs, target nouns, ``change_kinds``, ``fallback_kinds``,
+``log_only_kinds``, ``cant_by_kind``, ``_kind_tools``); the evidence is ``write_receipts`` of that kind in this turn. Every
+wording below is invented.
+
+Negative controls (run by hand, each went red, then restored): deleting the ``moved`` row from ``claim_verbs`` fails the
+calendar_changed rows and the live move case; making ``supported`` accept ANY receipt for every kind fails
+``test_a_list_write_never_backs_a_calendar_move``. ``test_control_*`` below keep both properties pinned.
+"""
+from __future__ import annotations
+
+import json
+import logging
+
+import pytest
+
+pytestmark = pytest.mark.ci_safe  # pure logic; no DB, no sidecar, no network
+
+import write_claim_guard as g
+import write_receipts as wr
+
+UID = "member-test"
+SID = "session-test"
+HONEST = "I didn't manage to add that; want me to try again?"
+CANT_MOVE = "I haven't changed your calendar - I can't move or change events yet."
+FORGET = "I haven't forgotten anything yet."
+DEVICE = "I didn't manage to switch that, so nothing's changed. Want me to try again?"
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch):
+    monkeypatch.delenv("ZOE_WRITE_CLAIM_GUARD", raising=False)
+    wr.reset()
+    g._LAST_REPLACED.clear()
+    yield
+    wr.reset()
+    g._LAST_REPLACED.clear()
+
+
+def _run(reply: str, *receipts: str, user_text: str = "", session_id: str = "") -> str:
+    started = wr.begin()
+    for kind in receipts:
+        wr.record(UID, kind, "row-1", "test")
+    return g.guard_text(reply, UID, started, user_text=user_text, session_id=session_id)
+
+
+# (kind, false done-claim, false promise, receipt that backs both, an offer / question / report that is never a claim)
+KINDS = [
+    ("list", "I've added kite string to your shopping list.", "I'll add kite string to your shopping list.", "list",
+     "Want me to add kite string to your shopping list?"),
+    ("list_removed", "I've removed kite string from your shopping list.", "I'll remove kite string from the shopping list.",
+     "list_removed", "Kite string is still on your shopping list."),
+    ("reminder", "I've set a reminder to water the ferns at 5.", "I'll remind you to water the ferns at 5.", "reminder",
+     "Should I set a reminder to water the ferns?"),
+    ("journal", "I've added that entry to your journal.", "I'll add that entry to your journal.", "journal",
+     "Would you like me to add that to your journal?"),
+    ("note", "I've made a note of the gate code.", "I'll jot that down in your notes.", "note",
+     "You have a note about the gate code."),
+    ("calendar", "I've added the pottery class to your calendar for Tuesday.",
+     "I'll put the pottery class on your calendar for Tuesday.", "calendar",
+     "Your pottery class is on Tuesday at six."),
+    ("calendar_changed", "I've moved the pottery class to Thursday.", "I'll move the pottery class to Thursday.",
+     "calendar_changed", "Do you want the pottery class moved to Thursday?"),
+    ("calendar_removed", "I've cancelled the pottery class on your calendar.", "I'll take the pottery class off your calendar.",
+     "calendar_removed", "The pottery class is still on your calendar."),
+    ("reminder_changed", "I've changed the reminder to 11am.", "I'll change the reminder to 11am.", "reminder_changed",
+     "Your reminder is at 10am."),
+    ("memory", "I've saved that to your memories.", "I'll remember that you like the window seat.", "memory",
+     "Do you want me to remember that?"),
+    ("forget", "Consider it forgotten.", "I'll forget what you said about the kayak.", "forget",
+     "Should I forget what you said about the kayak?"),
+    ("timer", "I've set an alarm for 6am.", "I'll set an alarm for 6am.", "timer", "Your alarm is set for 6am."),
+    ("timer_removed", "I've cancelled your morning alarm.", "I'll cancel your morning alarm.", "timer_removed",
+     "Want me to cancel the morning alarm?"),
+    ("device", "I've set the aircon to 22.", "I'll turn the lamp off.", "device", "The lamp is on in the lounge."),
+    ("message", "I've sent the message to Robin.", "I'll text Robin.", "message", "Do you want to send Robin a message?"),
+]
+
+
+@pytest.mark.parametrize("kind,done,promise,receipt,benign", KINDS, ids=[k[0] for k in KINDS])
+def test_each_kind_false_done_and_promise_replaced_true_kept_benign_kept(kind, done, promise, receipt, benign):
+    for claim in (done, promise):
+        found = g.find_claim(claim)
+        assert found is not None and found.kinds == (kind,), (claim, found)
+        out = _run(claim)
+        assert out != claim and out.strip() == found.honest, claim             # false: replaced by THIS kind's honest line
+        wr.reset()
+        assert _run(claim, receipt) == claim, claim                              # backed by a receipt of the kind: kept
+        wr.reset()
+    assert g.find_claim(benign) is None and _run(benign) == benign
+
+
+def test_music_is_log_only(caplog):
+    """"I'm playing some jazz now" also describes what is already playing, and music records no receipt yet: judged, logged,
+    never replaced."""
+    caplog.set_level(logging.INFO, logger="write_claim_guard")
+    for reply in ("I'm playing some jazz now.", "I'll play some jazz for you."):
+        assert g.find_claim(reply).kinds == ("music",)
+        assert _run(reply) == reply
+    assert "WRITE_CLAIM_DECISION kind=music claim=promise evidence=no action=logged" in caplog.text
+    assert "jazz" not in caplog.text
+
+
+@pytest.mark.parametrize("kind,line", [
+    ("calendar_changed", CANT_MOVE),
+    ("reminder_changed", "I can't change reminders yet"),
+    ("timer_removed", "I can't do that from here yet"),
+    ("message", "I can't send messages yet"),
+    ("journal", "I didn't manage to save that journal entry"),
+    ("device", DEVICE),
+])
+def test_cant_yet_vs_didnt_manage_follows_the_tool_list(kind, line):
+    assert g.can_do(kind) is (kind in ("journal", "device"))
+    lang = g._langs()[0]
+    assert line in g._honest_line((kind,), lang)
+
+
+def test_a_new_tool_flips_cant_yet_to_didnt_manage(monkeypatch):
+    table, tools = g._kind_tools()
+    monkeypatch.setattr(g, "_kind_tools", lambda: (table, tools | {"update_calendar_event"}))
+    assert g.can_do("calendar_changed")
+    assert g._honest_line(("calendar_changed",), g._langs()[0]).startswith("I didn't manage to change that")
+
+
+# ── the live cases, in invented words ───────────────────────────────────────────────────────────────────────────────────
+
+LIVE = [
+    ("add to my journal: the kayak trip was windy", "I've added that entry to your journal.",
+     "I didn't manage to save that journal entry; want me to try again?"),
+    ("actually move the vet visit to Friday the 11th", "Done - I've moved it to Friday the 11th.", CANT_MOVE),
+    ("reschedule the vet visit to Friday 11 December 10am",
+     "I've rescheduled the vet visit to Friday 11 December at 10am.", CANT_MOVE),
+    ("forget about the ukulele", "Okay, I've taken out the detail about the ukulele.", FORGET),
+    ("forget what I told you about my favourite biscuit", "Done - I've forgotten.", FORGET),
+    ("set the temperature to 21", "I'm setting the aircon to 21.", DEVICE),
+    ("take kite string off the shopping list", "I'll remove kite string from the shopping list.",
+     "I didn't manage to remove that, so it's still there."),
+    ("make a list for the beach trip", "I'll start a new list called beach gear.", HONEST),
+    ("set the temperature to 21", "I'll set it.", DEVICE),
+]
+
+
+@pytest.mark.parametrize("user_text,reply,honest", LIVE)
+def test_live_cases_are_replaced(user_text, reply, honest):
+    out = _run(reply, user_text=user_text)
+    assert out != reply and honest in out, (reply, out)
+
+
+def test_live_move_claim_with_only_a_create_receipt_is_still_replaced():
+    """The move request went to the CREATE tool: a new event landed, the old one was unchanged. A create never backs a move."""
+    assert CANT_MOVE in _run("I've moved it to Friday the 11th.", "calendar", user_text="move the vet visit to Friday")
+
+
+def test_a_list_write_never_backs_a_calendar_move():
+    assert CANT_MOVE in _run("I've moved the vet visit to Friday.", "list")
+
+
+@pytest.mark.asyncio
+async def test_streaming_matches_one_shot_for_the_live_cases():
+    for user_text, reply, _ in LIVE:
+        async def deltas():
+            for i in range(0, len(reply), 3):
+                yield reply[i:i + 3]
+        started = wr.begin()
+        streamed = "".join([d async for d in g.guard_stream(deltas(), UID, started, user_text=user_text)])
+        wr.reset()
+        assert streamed == _run(reply, user_text=user_text), reply
+        wr.reset()
+
+
+# ── item 7: the next, unrelated turn re-narrates the earlier claim ──────────────────────────────────────────────────────
+
+def test_an_unrelated_turn_that_repeats_a_replaced_claim_gets_no_failure_line(caplog):
+    caplog.set_level(logging.INFO, logger="write_claim_guard")
+    first = _run("I've set the reminder for 11am.", user_text="change the boat rego reminder to 11am", session_id=SID)
+    assert first == HONEST
+    out = _run("It is warm today. I've set the reminder for 11am.", user_text="it's a bit warm in here isn't it",
+               session_id=SID)
+    assert out.strip() == "It is warm today."
+    assert HONEST not in out and "didn't manage" not in out
+    assert "WRITE_CLAIM_DECISION kind=reminder claim=done evidence=no action=dropped" in caplog.text
+
+
+def test_a_yes_to_the_retry_offer_is_judged_as_usual():
+    _run("I've set the reminder for 11am.", user_text="remind me about the boat rego at 11am", session_id=SID)
+    assert _run("I've set the reminder for 11am.", user_text="yes please", session_id=SID) == HONEST
+
+
+def test_a_new_request_in_the_same_area_is_judged_as_usual():
+    _run("I've set the reminder for 11am.", user_text="remind me about the boat rego at 11am", session_id=SID)
+    assert _run("I've set a reminder for noon.", user_text="remind me to stretch at noon", session_id=SID) == HONEST
+
+
+def test_a_different_claim_in_the_same_area_on_a_follow_up_is_replaced():
+    """"and bread" names no area, but the claim is about something new: it is a fresh false claim, never silently dropped."""
+    _run("Sure, I've added milk to your shopping list.", user_text="add milk to my shopping list", session_id=SID)
+    assert HONEST in _run("Sure, I've added bread to your shopping list.", user_text="and bread", session_id=SID)
+
+
+def test_a_non_claim_on_an_unrelated_turn_is_untouched():
+    _run("I've set the reminder for 11am.", user_text="remind me about the boat rego at 11am", session_id=SID)
+    reply = "It is warm today. Want me to turn the fan on?"
+    assert _run(reply, user_text="it's a bit warm in here isn't it", session_id=SID) == reply
+
+
+# ── decision log: kind, claim type, evidence, action - never a word of the turn ─────────────────────────────────────────
+
+def test_one_decision_line_per_claim_without_words(caplog):
+    caplog.set_level(logging.INFO, logger="write_claim_guard")
+    _run("I've moved the pottery class to Thursday.")
+    _run("I've added kite string to your shopping list.", "list")
+    assert "WRITE_CLAIM_DECISION kind=calendar_changed claim=done evidence=no action=replaced" in caplog.text
+    assert "WRITE_CLAIM_DECISION kind=list claim=done evidence=yes action=kept" in caplog.text
+    assert "pottery" not in caplog.text and "kite" not in caplog.text
+
+
+# ── controls: the rows and the per-kind evidence rule are load-bearing ─────────────────────────────────────────────────
+
+def test_control_without_the_moved_row_the_move_claim_passes(monkeypatch, tmp_path):
+    data = json.loads(g.DATA_PATH.read_text(encoding="utf-8"))
+    del data["en"]["claim_verbs"]["moved"]
+    path = tmp_path / "write_claims.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    original = g.DATA_PATH
+    monkeypatch.setattr(g, "DATA_PATH", path)
+    g._langs.cache_clear()
+    try:
+        assert _run("I've moved the vet visit to Friday.") == "I've moved the vet visit to Friday."
+    finally:
+        monkeypatch.setattr(g, "DATA_PATH", original)
+        g._langs.cache_clear()
+    assert CANT_MOVE in _run("I've moved the vet visit to Friday.")
+
+
+def test_control_any_receipt_as_evidence_would_let_the_move_through(monkeypatch):
+    monkeypatch.setattr(g, "supported", lambda claim, user_id, started, user_text="": wr.has(user_id, started))
+    assert _run("I've moved the vet visit to Friday.", "list") == "I've moved the vet visit to Friday."
+
+
+# ── false-positive corpus: truthful replies (with evidence where they claim) are never replaced ─────────────────────────
+
+TRUE_REPLIES = [
+    # reports / descriptions
+    ("You have kite string and sunscreen on your shopping list.", (), "what's on my shopping list"),
+    ("Your pottery class is on Tuesday at six.", (), "when is pottery"),
+    ("The vet visit is still on Wednesday at 9am.", (), "when is the vet"),
+    ("Your alarm is set for 6:30 tomorrow.", (), "what time is my alarm"),
+    ("You have two reminders today: water the ferns and call the plumber.", (), "what reminders do I have"),
+    ("It's 23 degrees inside right now.", (), "how warm is it inside"),
+    ("The lounge lamp is on.", (), "is the lamp on"),
+    ("Your last journal entry was about the kayak trip.", (), "what did I write in my journal"),
+    ("I remember you like the window seat.", (), "what do you know about me"),
+    ("I've moved on from that topic, but happy to come back to it.", (), "never mind"),
+    ("Moving the class needs the studio's booking page.", (), "how do I move pottery"),
+    ("The heater is off and the blinds are open.", (), "status of the house"),
+    ("Robin's number is in your contacts.", (), "do I have Robin's number"),
+    ("Now playing: a jazz playlist in the kitchen.", (), "what's playing"),
+    # offers and questions
+    ("Want me to move the pottery class to Thursday?", (), "pottery clashes with dinner"),
+    ("Should I add kite string to your shopping list?", (), "we're out of kite string"),
+    ("Would you like a reminder for that?", (), "I need to call the plumber"),
+    ("Shall I turn the fan on?", (), "it's a bit warm"),
+    ("Do you want me to send Robin a message?", (), "tell Robin I'm late"),
+    ("Which reminder should I change?", (), "change my reminder"),
+    ("Do you want me to forget that?", (), "that was embarrassing"),
+    # refusals / honest gaps
+    ("I can't move calendar events yet, but I can add a new one.", (), "move the vet visit"),
+    ("I couldn't find a list called beach gear.", (), "what's on beach gear"),
+    ("I can't send messages yet.", (), "text Robin"),
+    ("I haven't changed anything on your calendar.", (), "did you change it"),
+    # backed claims
+    ("I've added kite string to your shopping list.", ("list",), "add kite string to the shopping list"),
+    ("I've removed sunscreen from your shopping list.", ("list_removed",), "take sunscreen off the list"),
+    ("I've set a reminder to water the ferns at 5pm.", ("reminder",), "remind me to water the ferns at 5"),
+    ("I've added the pottery class to your calendar for Tuesday.", ("calendar",), "add pottery on Tuesday"),
+    ("I've made a note of the gate code.", ("note",), "note the gate code is 4471"),
+    ("I've added that entry to your journal.", ("journal",), "add to my journal: windy kayak trip"),
+    ("I've set a timer for ten minutes.", ("timer",), "set a timer for ten minutes"),
+    ("Your alarm is now set for 7.", ("timer_changed",), "move my alarm to 7"),
+    ("I've turned the lamp off.", ("device",), "turn the lamp off"),
+    ("I've set the aircon to 22.", ("device",), "set the aircon to 22"),
+    ("I've opened the garage door.", ("device",), "open the garage door"),
+    ("Consider it forgotten.", ("forget",), "forget what I said about the kayak"),
+    ("I've saved that to your memories.", ("memory",), "remember that I like the window seat"),
+    ("I'll remember that you like the window seat.", (), "remember that I like the window seat"),   # pending capture
+    ("I've moved the pottery class to Thursday.", ("calendar_changed",), "move pottery to Thursday"),
+    ("I've set a reminder to check the heater.", ("reminder",), "remind me to check the heater"),
+    ("I've added light bulbs to your shopping list.", ("list",), "add light bulbs to the list"),
+    ("I've set a reminder to text Robin at noon.", ("reminder",), "remind me to text Robin at noon"),
+    ("I'm playing some jazz now.", (), "play some jazz"),                                            # log-only kind
+]
+
+
+def test_false_positive_corpus_is_untouched(monkeypatch):
+    # a pending post-turn capture is what backs "I'll remember that" (brain_dispatch notes it before the guard runs)
+    monkeypatch.setattr(g, "note_pending_capture", lambda uid, text: wr.record(uid, "memory", "", "pending_capture") or True)
+    replaced = []
+    for reply, receipts, user_text in TRUE_REPLIES:
+        started = wr.begin()
+        g.note_pending_capture(UID, user_text)
+        for kind in receipts:
+            wr.record(UID, kind, "row-1", "test")
+        if g.guard_text(reply, UID, started, user_text=user_text) != reply:
+            replaced.append(reply)
+        wr.reset()
+    assert len(TRUE_REPLIES) >= 40
+    assert replaced == []
+
+
+def test_a_confirmed_journal_tool_write_records_the_journal_receipt():
+    from routers import system
+
+    started = wr.begin()
+    system._receipt_on_success(UID, "journal_create", "Saved your journal entry.")
+    assert wr.has(UID, started, "journal")
+    wr.reset()
+    started = wr.begin()
+    system._receipt_on_success(UID, "journal_create", "I couldn't save that.")       # a refusal line is no proof
+    assert not wr.has(UID, started, "journal")

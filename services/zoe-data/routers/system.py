@@ -2352,6 +2352,22 @@ def _authority_shadow(intent_name: str, slots: dict, user_id: str) -> None:
         return
 
 
+# Brain tool writes whose executor records no write receipt of its own: a confirmed result here is the receipt the write-claim
+# guard checks "I've added that to your journal" against (write_receipts kind; the executor's success line is the proof).
+_RECEIPT_ON_SUCCESS = {"journal_create": ("journal", "Saved your journal entry.")}
+
+
+def _receipt_on_success(user_id: str, intent_name: str, result: object) -> None:
+    try:
+        kind, ok_line = _RECEIPT_ON_SUCCESS[intent_name]
+        if str(result).strip() == ok_line:
+            import write_receipts
+
+            write_receipts.record(user_id, kind, "", f"intent_dispatch:{intent_name}")
+    except Exception:  # noqa: BLE001 - bookkeeping never touches the dispatch
+        return
+
+
 class _IntentDispatchBody(BaseModel):
     user_id: str
     intent: str
@@ -2461,6 +2477,8 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
         _log_dispatch(intent_name, 500, False, f"error_{type(exc).__name__}", started)
         raise HTTPException(status_code=500, detail="intent execution failed") from exc
     _log_dispatch(intent_name, 200, result is not None, "" if result is not None else "no_result", started)
+    if intent_name in _RECEIPT_ON_SUCCESS and result is not None:
+        _receipt_on_success(user_id, intent_name, result)
     return {"intent": intent_name, "ok": result is not None, "result": result or ""}
 
 
