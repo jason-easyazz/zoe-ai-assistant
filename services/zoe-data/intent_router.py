@@ -6998,13 +6998,16 @@ _CLIMATE_MODE_SLOT = {"cool": "cool", "heat": "heat", "dry": "dry", "fan": "fan_
 CLIMATE_NOT_ASKED = "I haven't switched anything on or off. Tell me the temperature or the mode you'd like."
 
 
-def _climate_turns(user_id: str) -> list:
+def _climate_turns(user_id: str) -> Optional[list]:
     """What the member's own recent turns asked of a climate unit (``climate_ask`` tokens, ``write_intent_gate.climate_asks``).
     ``[]`` when no turn is noted in the window, the set is incomplete, or it cannot be read: then nothing backs a mode or fan
-    command, and none is inferred from the model's slots."""
+    command, and none is inferred from the model's slots. ``None`` when turns are not being noted at all
+    (``ZOE_WRITE_INTENT_GATE`` off): there is nothing to check against, so the slots run exactly as on main."""
     try:
         import write_intent_gate
 
+        if write_intent_gate.mode() == "off":
+            return None
         return write_intent_gate.climate_asks(user_id) or []
     except Exception:  # noqa: BLE001 - no evidence = nothing backed
         return []
@@ -7046,14 +7049,15 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
         import climate_ask
 
         turns = _climate_turns(user_id)
-        if mode and not climate_ask.backs_mode(mode, turns):
-            logger.info("CLIMATE_SLOT_DROPPED slot=mode reason=%s", "not_asked" if turns else "no_turn")     # codes only
-            mode = ""
-        if fan and not climate_ask.backs_fan(turns):
-            logger.info("CLIMATE_SLOT_DROPPED slot=fan reason=%s", "not_asked" if turns else "no_turn")
-            fan = ""
-        if not (mode or fan or wants_degrees):
-            return CLIMATE_NOT_ASKED            # only a slot the person never asked for: nothing is sent, said plainly
+        if turns is not None:                   # None = turns are not noted (the write-intent gate is off): main's behaviour
+            if mode and not climate_ask.backs_mode(mode, turns):
+                logger.info("CLIMATE_SLOT_DROPPED slot=mode reason=%s", "not_asked" if turns else "no_turn")     # codes only
+                mode = ""
+            if fan and not climate_ask.backs_fan(fan, turns):
+                logger.info("CLIMATE_SLOT_DROPPED slot=fan reason=%s", "not_asked" if turns else "no_turn")
+                fan = ""
+            if not (mode or fan or wants_degrees):
+                return CLIMATE_NOT_ASKED        # only a slot the person never asked for: nothing is sent, said plainly
     if mode:
         steps.append(("set_hvac_mode", {"setting": _CLIMATE_MODE_SLOT.get(mode, mode)}))
     if fan:

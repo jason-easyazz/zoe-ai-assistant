@@ -309,6 +309,8 @@ _POWER_CASES = [
     ("don't cool it, put the den on heat at 22", {"mode": "heat", "temperature": 22}, [_temp(22.0)], SAME),    # any negation: nothing backed
     ("don't cool it, put the den on heat at 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
     ("put the den on heat at 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),                   # asked heat, model said cool
+    ("turn on the lights and set the den aircon to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),   # another device's "on"
+    ("put the den fan on low and set it to 22", {"fan": "high", "temperature": 22}, [_temp(22.0)], SAME),      # asked low, model said high
     # the person asked for it: sent, mode first
     ("put the den on cool at 22", {"mode": "cool", "temperature": 22}, [_mode("cool"), _temp(22.0)], True),
     ("turn the den aircon on and set it to 22", {"mode": "cool", "temperature": 22}, [_mode("cool"), _temp(22.0)], True),
@@ -447,14 +449,38 @@ def test_the_turn_store_keeps_tokens_never_the_words(monkeypatch):
     write_intent_gate.reset_state()
 
 
+def test_with_turns_not_noted_the_slots_run_as_on_main(monkeypatch):
+    """Review: with ZOE_WRITE_INTENT_GATE off no turn is noted, and the filter then dropped even an explicit "turn it on".
+    When turns are not being noted there is nothing to check against: the slots run exactly as on main (mode, then the
+    temperature). Control: ``_climate_turns`` returning [] with the gate off -> only the temperature is sent."""
+    import intent_router
+    import write_intent_gate
+
+    write_intent_gate.reset_state()
+    monkeypatch.setattr(write_intent_gate, "mode", lambda: "off")
+    unit = _unit(DEN, "Den Unit", target=23.0, on=False, state="off")
+    h = _House(monkeypatch, [unit], ROOMS)
+    monkeypatch.setattr(smart_home_service, "_ha_post", _stateful(h, unit))
+    asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", "room": "den", "mode": "cool",
+                                                                                 "temperature": 22}), "member-x"))
+    assert h.sent == [_mode("cool"), _temp(22.0)] and unit["on"] is True
+
+
+def test_the_window_is_thirty_seconds():
+    import write_intent_gate
+
+    assert write_intent_gate.CLIMATE_WINDOW_S == 30.0
+
+
 @pytest.mark.parametrize("said, tokens", [
     ("it's cold; set the temperature to 22", set()), ("the fan is noisy; set the temperature to 22", set()),
+    ("turn on the lights and set the aircon to 22", set()), ("turn off the lights", set()), ("high fan please", {"fan_speed:high"}),
     ("I want to dry my clothes, set it to 22", set()), ("make it cooler in the den", set()), ("turn the heating up", set()),
     ("do not, under any circumstances, turn it on; set it to 22", set()), ("never mind, don't put it on cool", set()),
     ("turn it on", {"power_on"}), ("switch on the den aircon", {"power_on"}), ("start the aircon", {"power_on"}),
     ("turn the den aircon off", {"off"}), ("put it on heat", {"heat"}), ("set it to heat mode", {"heat"}),
-    ("cool mode please", {"cool"}), ("den on fan only please", {"fan_only"}), ("put the fan on low", {"fan_speed"}),
-    ("put it on cool with the fan on low please", {"cool", "fan_speed"}), ("turn it on to cool", {"cool"}),
+    ("cool mode please", {"cool"}), ("den on fan only please", {"fan_only"}), ("put the fan on low", {"fan_speed:low"}),
+    ("put it on cool with the fan on low please", {"cool", "fan_speed:low"}), ("turn it on to cool", {"cool"}),
 ])
 def test_what_counts_as_an_ask(said, tokens):
     import climate_ask

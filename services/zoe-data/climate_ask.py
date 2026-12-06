@@ -6,8 +6,8 @@ every temperature request started the unit). This module reads a turn's text ONC
 ask tokens below - never the words.
 
 Tokens: ``power_on`` ("turn it on", "switch on the aircon", "start the aircon"), ``off`` ("turn it off"), a mode by name
-(``cool`` / ``heat`` / ``dry`` / ``fan_only`` / ``auto``: "put it on cool", "heat mode", "set it to dry") and ``fan_speed``
-("fan on low", "low fan"). A word merely mentioned is no ask: "it's cold, set it to 22" and "the fan is noisy" give nothing.
+(``cool`` / ``heat`` / ``dry`` / ``fan_only`` / ``auto``: "put it on cool", "heat mode", "set it to dry") and ``fan_speed:<speed>``
+("fan on low", "low fan"). ``power_on`` / ``off`` are about the CLIMATE unit ("it", "the aircon", "my heater"), never another device. A word merely mentioned is no ask: "it's cold, set it to 22" and "the fan is noisy" give nothing.
 
 Fail closed: a turn that holds ANY negation ("don't", "not", "never", "without", "no need") backs nothing at all - "do not, under
 any circumstances, turn it on; set it to 22" must never read as an ask to turn it on, and no scope rule for negation is safe
@@ -21,13 +21,16 @@ import re
 
 _NEGATION_RX = re.compile(r"\b(?:don'?t|dont|do not|doesn'?t|not|never|without|no need|instead of|rather than|n't)\b|n't\b",
                           re.IGNORECASE)
-_THING = r"(?:it|that|this|them|the [a-z' -]{1,30}?|my [a-z' -]{1,30}?|our [a-z' -]{1,30}?)"
+# "it" / "that", or a CLIMATE thing by name ("the den aircon", "my heater"): "turn on the lights and set the aircon to 22" asks
+# for the lights, not for the unit to run
+_CLIMATE_NOUN = r"(?:air ?con(?:ditioner|ditioning)?|a ?c|unit|heater|heating|cooling|climate|heat pump|split system)"
+_THING = rf"(?:it|that|(?:the|my|our)\s+(?:[a-z']+\s+){{0,3}}?{_CLIMATE_NOUN})"
 _POWER_ON_RX = re.compile(
-    rf"\b(?:turn|switch|power|pop)\s+(?:{_THING}\s+)?on\b(?!\s+(?:the|my|our|a|an|in|at|to|cool|heat|dry|fan|auto|low|medium|high)\b)"
+    rf"\b(?:turn|switch|power|pop)\s+{_THING}\s+on\b(?!\s+(?:the|my|our|a|an|in|at|to|cool|heat|dry|fan|auto|low|medium|high)\b)"
     rf"|\b(?:turn|switch|power)\s+on\s+{_THING}\b"
-    r"|\b(?:start|run|fire up)\s+(?:the |my |our )?(?:[a-z]+ )?(?:air ?con(?:ditioner|ditioning)?|a ?c|heater|heating|cooling)\b",
+    rf"|\b(?:start|run|fire up)\s+(?:the |my |our )?(?:[a-z']+ )?{_CLIMATE_NOUN}\b",
     re.IGNORECASE)
-_OFF_RX = re.compile(rf"\b(?:turn|switch|power|shut)\s+(?:{_THING}\s+)?off\b|\b(?:turn|switch|power)\s+off\s+{_THING}\b", re.IGNORECASE)
+_OFF_RX = re.compile(rf"\b(?:turn|switch|power|shut)\s+{_THING}\s+off\b|\b(?:turn|switch|power)\s+off\s+{_THING}\b", re.IGNORECASE)
 # a mode is ASKED when it is the thing a command sets: "... on|to|into|in <mode>" or "<mode> mode", ending the clause (or
 # followed by "mode" / "at" / "and" / "please" / "with")
 _END = r"(?=\s*(?:mode\b|at\b|and\b|please\b|with\b|then\b|[.,;!?]|$))"
@@ -38,12 +41,14 @@ _MODE_RX = {
 }
 _MODE_RX["fan_only"] = re.compile(rf"\b(?:on|to|into|in)\s+fan(?: only)?(?=\s*(?:mode\b|please\b|[.,;!?]|$))|\bfan(?: only)? mode\b"
                                   r"|\b(?:just|only) the fan\b", re.IGNORECASE)
-_SPEED = r"(?:low|medium|high|auto|quiet|max|full)"
+#: the fan speeds a person can ask for by name; the token carries the speed ("fan_speed:low"), so "low" never backs "high"
+FAN_SPEEDS = ("low", "medium", "high", "auto", "quiet")
+_SPEED = "(" + "|".join(FAN_SPEEDS) + ")"
 _FAN_SPEED_RX = re.compile(rf"\bfan(?: speed)?\s+(?:on|to|at|up to|down to)\s+{_SPEED}\b|\b{_SPEED}\s+fan\b"
-                           rf"|\bfan speed\b[^.?!;,]{{0,20}}\b{_SPEED}\b", re.IGNORECASE)
+                           rf"|\bfan speed\b[^.?!;,]{{0,20}}?\b{_SPEED}\b", re.IGNORECASE)
 
 #: every token a turn can back
-TOKENS = frozenset({"power_on", "off", "fan_speed", *_MODE_WORDS})
+TOKENS = frozenset({"power_on", "off", *_MODE_WORDS, *(f"fan_speed:{s}" for s in FAN_SPEEDS)})
 #: the tool's mode slot -> the token that backs it
 MODE_TOKEN = {"cool": "cool", "heat": "heat", "dry": "dry", "fan": "fan_only", "fan_only": "fan_only", "auto": "auto",
               "heat_cool": "auto", "off": "off"}
@@ -59,8 +64,8 @@ def asks(text: str) -> frozenset:
         out.add("power_on")
     if _OFF_RX.search(said):
         out.add("off")
-    if _FAN_SPEED_RX.search(said):
-        out.add("fan_speed")
+    for m in _FAN_SPEED_RX.finditer(said):
+        out.add("fan_speed:" + next(g for g in m.groups() if g).lower())
     return frozenset(out)
 
 
@@ -78,5 +83,7 @@ def backs_mode(mode: str, turns: list) -> bool:
     return all(one(t) for t in turns)
 
 
-def backs_fan(turns: list) -> bool:
-    return bool(turns) and all("fan_speed" in t for t in turns)
+def backs_fan(speed: str, turns: list) -> bool:
+    """Do ALL the noted turns ask for THIS fan speed? "fan on low" never backs a model's "high"."""
+    token = "fan_speed:" + str(speed or "").strip().lower()
+    return token in TOKENS and bool(turns) and all(token in t for t in turns)

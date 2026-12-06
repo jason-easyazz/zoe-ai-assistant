@@ -248,7 +248,7 @@ def note_reply(user_id: str, reply: str) -> None:
 # A tool call carries no turn id, so a caller that must not act on the wrong turn's ask reads EVERY turn the member noted
 # inside the window. Entries older than the window are dropped when the next turn is noted and are never returned.
 _climate: dict = {}
-CLIMATE_WINDOW_S = 45.0
+CLIMATE_WINDOW_S = 30.0
 _CLIMATE_KEPT = 16
 
 
