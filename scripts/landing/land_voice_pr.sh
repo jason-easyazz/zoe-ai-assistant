@@ -34,7 +34,8 @@ DEADLINE=$(bash "$LANDING_DIR/night_busy.sh" deadline); PROBE_NEED=1500
 left(){ echo $(( DEADLINE - $(landing_now) )); }
 # need_probe_time <what>: not enough time before the window for the probe -> leave NOTHING behind (callers have not taken the lock / stopped Kokoro yet)
 need_probe_time(){ [ "$(left)" -ge "$PROBE_NEED" ] || { echo "[$(date +%T)] #$PR only $(left)s before the night window guard ($PROBE_NEED needed for the probe) while $1 - exit 9, re-queued"; exit 9; }; }
-gh pr merge "$PR" --disable-auto >/dev/null 2>&1   # never let an earlier arm fire before this probe
+# PROBE-ONLY never touches auto-merge (no disable, no arm): the lead's own landing disarms/arms it later, bound to its head
+[ -z "$PROBE_COMMIT" ] && gh pr merge "$PR" --disable-auto >/dev/null 2>&1   # never let an earlier arm fire before this probe
 ST0=$(gh pr view "$PR" --json state --jq .state); [ "$ST0" = MERGED ] && { log "already merged"; exit 0; }; [ "$ST0" = CLOSED ] && { log "PR is CLOSED - nothing to land"; exit 0; }
 # 2026-10-28: a DRAFT is never landed (#2200 was merged as a draft before its cross-review finished). This lander also no longer
 # runs `gh pr ready` - un-drafting is the owner's act, never the lander's.
@@ -120,13 +121,13 @@ if bash "$LANDING_DIR/night_busy.sh" voice; then log "night pause appeared while
 need_probe_time "about to take the brain lock"
 # 2026-10-29: a push during the waits above (deploy, CPU, panel) also wastes the probe - look at the head once more before Kokoro is stopped.
 CUR=$(gh pr view "$PR" --json headRefOid --jq .headRefOid 2>/dev/null); [ "$CUR" != "${LEAD_HEAD:-$HEAD_SHA}" ] && { log "head moved (or unreadable: '${CUR:0:8}') before the probe started - nothing stopped; re-queue (exit 5)"; exit 5; }
-exec 9>/tmp/zoe-brain-window.lock; flock -w $(( $(left) - PROBE_NEED + 60 )) 9 || { log "brain-window lock busy (waited as long as the night deadline allows) - exit 9"; exit 9; }
+exec 9>"${ZOE_BRAIN_WINDOW_LOCK:-/tmp/zoe-brain-window.lock}"; flock -w $(( $(left) - PROBE_NEED + 60 )) 9 || { log "brain-window lock busy (waited as long as the night deadline allows) - exit 9"; exit 9; }
 need_probe_time "holding the brain lock"
 # Kokoro is paused only now - after wait_deploy - so a long deploy wait no longer costs minutes of TTS downtime (units log review 2026-10-04)
 # 2026-10-29: the TEST-LANE lock is taken BEFORE Kokoro is stopped (landing_probe_window, landing_lib.sh): flock is not FIFO, agents' test runs
 # kept winning the lane and the probe waited 60+ min with Kokoro already stopped = Zoe mute in the daytime. A lane not won in time = exit 9, Kokoro untouched.
 landing_pre_stop(){ ! bash "$LANDING_DIR/night_busy.sh" voice && [ "$(left)" -ge 900 ]; }   # re-run after the lane wait
-run_probe(){ KOKORO_TRAP=1; flock -w 120 /tmp/zoe-voice-harness.lock timeout -k 20 "$(landing_probe_timeout "$(left)")" nice -n 5 "$LANDING_PYTHON" scripts/maintenance/voice_regression_probe.py --samples 20 --stt remote --service-dir "$PWT/services/zoe-data" </dev/null 8>&- 2>&1 | grep -E 'probe —|medians|status=|SKIP|ERROR' | cut -c1-200; }
+run_probe(){ KOKORO_TRAP=1; flock -w 120 "${ZOE_VOICE_HARNESS_LOCK:-/tmp/zoe-voice-harness.lock}" timeout -k 20 "$(landing_probe_timeout "$(left)")" nice -n 5 "$LANDING_PYTHON" scripts/maintenance/voice_regression_probe.py --samples 20 --stt remote --service-dir "$PWT/services/zoe-data" </dev/null 8>&- 2>&1 | grep -E 'probe —|medians|status=|SKIP|ERROR' | cut -c1-200; }
 # The probe always runs to completion (capped by `timeout`); a push mid-probe shows up as artifact revision != current head below -> exit 5, nothing armed.
 PROBE_T0=$(date +%s)
 landing_probe_window $(( $(left) - 900 > 60 ? $(left) - 900 : 60 )) "$PR" "${LEAD_HEAD:-$HEAD_SHA}" run_probe; PROBE_RC=$?; KOKORO_TRAP=0   # the window restarted Kokoro; the trap restarts it only if we die mid-probe

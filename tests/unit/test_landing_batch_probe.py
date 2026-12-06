@@ -57,7 +57,9 @@ class World:
         self.repo = self.rig.repo
         subprocess.run(["git", "clone", "-q", str(self.origin), str(self.repo)], check=True, env=GENV, capture_output=True)
         self.put("base.txt", "base\n")
-        git(self.repo, "add", "-A"); git(self.repo, "commit", "-q", "-m", "base")
+        git(self.repo, "add", "-A")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m", "base"], check=True, capture_output=True,
+                       env={**GENV, "GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z", "GIT_AUTHOR_DATE": "2020-01-01T00:00:00Z"})   # old: wait_deploy's age rule passes
         git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/main")
         self.base = git(self.repo, "rev-parse", "HEAD")
         self.heads: dict[str, str] = {}
@@ -322,3 +324,54 @@ def test_a_solo_lander_still_takes_the_hold_and_updates_the_branch(world):
     r = subprocess.run(["bash", str(sliced), "1", "", "b1", "t"], env=env, cwd=world.repo, capture_output=True, text=True, timeout=120,
                        stdin=subprocess.DEVNULL)
     assert "voice hold taken" in r.stdout and any(c.startswith("pr update-branch") for c in world.rig.gh_calls()), r.stdout + r.stderr
+
+
+FAKE_AWK = """#!/bin/bash
+# a quiet CPU for the lander's load gate; everything else is the real awk
+case "$*" in *loadavg*) echo 0.10; exit 0;; esac
+exec /usr/bin/awk "$@"
+"""
+FAKE_CURL = """#!/bin/bash
+# Kokoro's health port answers; every other URL (the file:// household-quiet read) goes to the real curl
+case "$*" in *10201*) echo '{"pipeline_loaded":true}'; exit 0;; esac
+exec /usr/bin/curl "$@"
+"""
+STUB_PROBE_PYTHON = """#!/bin/bash
+# stands in for `python3 scripts/maintenance/voice_regression_probe.py --service-dir <wt>/services/zoe-data`: a PASSING probe of that worktree's commit
+for a in "$@"; do case "$prev" in --service-dir) sd=$a;; esac; prev=$a; done
+wt=${sd%/services/zoe-data}
+c=$(git -C "$wt" rev-parse HEAD); t=$(git -C "$wt" rev-parse "HEAD^{tree}")
+mkdir -p "$(dirname "$ZOE_VOICE_ARTIFACT")"
+printf '{"status":"pass","timestamp":"2026-10-29T00:00:00Z","revision":{"commit":"%s","tree":"%s","dirty":false,"clean_verified":true}}' "$c" "$t" > "$ZOE_VOICE_ARTIFACT"
+echo "probe - ok"
+"""
+
+
+@pytest.mark.skipif(not os.path.exists("/usr/bin/awk") or not os.path.exists("/usr/bin/curl"), reason="needs /usr/bin/awk and curl")
+def test_probe_only_runs_the_whole_probe_with_a_passing_stub_and_still_never_arms_or_touches_auto_merge(world):
+    """The REAL land_voice_pr.sh, start to finish, in probe-only mode: night gate, lock + lane + household-quiet + Kokoro order, a STUBBED passing
+    probe, the artifact copied out, exit 0 - and across all of it not one `gh pr merge` (no arm, no disable-auto), no update-branch, no gate rerun."""
+    world.branch("1", {"f1.txt": "1"})
+    world.rig.set_state({"prs": {"1": {"headRefOid": world.heads["1"], "armed": True}}, "threads": {"1": {"total": 0, "unresolved": []}}})
+    for name, body in (("awk", FAKE_AWK), ("curl", FAKE_CURL)):
+        (world.rig.bin / name).write_text(body); (world.rig.bin / name).chmod(0o755)
+    py = world.tmp / "probe-python"; py.write_text(STUB_PROBE_PYTHON); py.chmod(0o755)
+    (world.tmp / "env").write_text("")
+    (world.tmp / "wts").mkdir(exist_ok=True)
+    out = world.tmp / "out.json"
+    env = world.rig.env(**{"ZOE_LANDING_NOW_EPOCH": NOON, "LANDING_PROBE_COMMIT": world.base, "LANDING_PROBE_OUT": str(out),
+                           "LANDING_PROBE_LEAD_HEAD": world.heads["1"], "ZOE_LANDING_ENV_FILE": str(world.tmp / "env"), "ZOE_LANDING_PANEL_HOST": "",
+                           "ZOE_LANDING_WORKTREES": str(world.tmp / "wts"), "ZOE_LANDING_PYTHON": str(py), "ZOE_LANDING_SETTLE_S": "0",
+                           "ZOE_VOICE_ARTIFACT": str(world.tmp / "slot" / "voice_regression_last.json"),
+                           "ZOE_TEST_LANE_LOCK": str(world.tmp / "lane.lock"), "ZOE_BRAIN_WINDOW_LOCK": str(world.tmp / "brain.lock"),
+                           "ZOE_VOICE_HARNESS_LOCK": str(world.tmp / "harness.lock"), "ZOE_LANDING_VOICE_HOLD_SWEEP": "0", **GENV_KEYS})
+    r = subprocess.run(["bash", str(LANDING / "land_voice_pr.sh"), "1", "", "b1", "t"], env=env, cwd=world.repo, capture_output=True, text=True,
+                       timeout=240, stdin=subprocess.DEVNULL)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "combined probe PASS" in r.stdout, r.stdout
+    art = json.loads(out.read_text())
+    assert art["status"] == "pass" and art["revision"]["commit"] == world.base
+    calls = world.rig.gh_calls()
+    assert not any(c.startswith("pr merge") for c in calls), f"probe-only must not touch auto-merge at all: {calls}"
+    assert not any(c.startswith("pr update-branch") or c.startswith("run rerun") for c in calls), calls
+    assert not (world.rig.home / "coord" / "voice-hold").exists()
