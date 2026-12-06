@@ -655,7 +655,7 @@ def _deploy_locked(panel, a, data, local, remote, remote_mode, want_mode, old_bu
             raise _Abort("the swap did not complete")
         say(f"==> swapped; restarting {panel.unit}")
         if not panel.restart():                                                          # 5. restart
-            say("    restart command failed; verifying anyway")
+            raise _Abort(f"systemctl restart {panel.unit} failed")
         reason = verify(panel, log_offset, expect_md5={n: local[n] for n in SHIPPED_FILES},
                         expect_build=build_sha, expect_code_sha=code_sha,
                         expect_mode={n: want_mode[n] for n in SHIPPED_FILES})            # 6. verify
@@ -704,10 +704,12 @@ def _recover_deploy(panel, reason, local, remote, remote_mode, old_build, old_co
         if panel.job(" && ".join(back), fenced=False).returncode != 0:
             again = "copying the backup back failed"
         else:
-            panel.restart()
-            again = verify(panel, log2, expect_md5={n: remote[n] for n in SHIPPED_FILES},
-                           expect_build=old_build.get("sha", "unknown"), expect_code_sha=old_code_sha,
-                           expect_mode={n: remote_mode[n] for n in SHIPPED_FILES})
+            if not panel.restart():
+                again = f"systemctl restart {panel.unit} failed during the revert"
+            else:
+                again = verify(panel, log2, expect_md5={n: remote[n] for n in SHIPPED_FILES},
+                               expect_build=old_build.get("sha", "unknown"), expect_code_sha=old_code_sha,
+                               expect_mode={n: remote_mode[n] for n in SHIPPED_FILES})
     except BaseException as exc:  # noqa: BLE001 - a hung or dropped revert is a failed revert, never a silent exit
         again = f"the revert could not complete ({_interrupted(exc)})"
     if again is None:
@@ -949,13 +951,17 @@ def cmd_restore(a: argparse.Namespace) -> int:
             _stage_settings(panel, todo, sfx)
             if panel.job(" && ".join(f"mv -f {q(f['path'] + sfx)} {q(f['path'])}" for f, _ in todo)).returncode != 0:
                 raise _Abort("renaming the restored files into place did not complete")
+            bad = _check_settings(panel, [(f, md5(d)) for f, d in todo])
+            if bad:
+                raise _Abort(f"the restored files are not what the backup holds: {bad}")
             if not voice:
                 panel.keep_lock = False
-                say("==> restored")
+                say("==> restored and checked (content and mode)")
                 return 0
             if panel.job("systemctl --user daemon-reload").returncode != 0:
                 raise _Abort("systemctl --user daemon-reload failed")
-            panel.restart()
+            if not panel.restart():
+                raise _Abort(f"systemctl restart {panel.unit} failed")
             reason = verify(panel, offset)
             if reason:
                 raise _Abort(reason)
@@ -1013,25 +1019,48 @@ def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path,
         if panel.job(" && ".join(script), fenced=False).returncode != 0:
             again = "renaming the previous settings back did not complete"
         else:
-            again = None
-            if voice:
+            again = _check_settings(panel, [(f, f["md5"]) for f, _ in back], absent=added)
+            if again:
+                again = f"the previous settings were put back but do not check out: {again}"
+            elif voice:
                 if panel.job("systemctl --user daemon-reload").returncode != 0:
                     again = "systemctl --user daemon-reload failed"
+                elif not panel.restart():
+                    again = f"systemctl restart {panel.unit} failed during the recovery"
                 else:
-                    panel.restart()
                     again = verify(panel, offset)
     except BaseException as exc:  # noqa: BLE001 - a hung or dropped recovery is a failed recovery
         again = f"the recovery could not complete ({_interrupted(exc)})"
     if again is None:
         panel.keep_lock = False
         raise Fail(4, f"restore FAILED ({reason}); the previous settings are back"
-                      + (" and verified healthy" if voice else ""))
+                      + (" and verified healthy" if voice else " and checked (content and mode)"))
     panel.keep_lock = True                 # an unrecovered panel keeps the lock: a human looks before anything runs again
     panel.stop_jobs()
     say("==> by hand: copy each file under the pre-restore copy back to its panel path, then "
         f"systemctl --user daemon-reload && systemctl --user restart {panel.unit}")
     raise Fail(5, f"restore FAILED ({reason}) AND putting the previous settings back failed ({again}); "
                   f"the pre-restore copy is {before}")
+
+
+def _check_settings(panel: Panel, files, absent=()) -> str | None:
+    """Read the live settings back: each file's md5 and mode (through any link) must be what staging promised (the mode
+    _private_mode gives it), and every path in ``absent`` must be gone. Returns the first mismatch, or None."""
+    for f, want_md5 in files:
+        out = panel.out(f"p={q(f['path'])}; if [ -f \"$p\" ]; then echo \"$(md5sum < \"$p\" | cut -c1-32) $(stat -L -c %a \"$p\")\"; "
+                        "else echo MISSING; fi").strip()
+        want_mode = _private_mode(f["path"], f["mode"])
+        if out == "MISSING" or len(out.split()) != 2:
+            return f"{f['path']} is not readable back ({out or 'no answer'})"
+        got_md5, got_mode = out.split()
+        if got_md5 != want_md5:
+            return f"{f['path']} has the wrong content"
+        if got_mode != want_mode:
+            return f"{f['path']} has mode {got_mode}, expected {want_mode}"
+    for p in absent:
+        if panel.out(f"[ -e {q(p)} ] && echo THERE || echo GONE").strip() != "GONE":
+            return f"{p} should be gone but is still there"
+    return None
 
 
 def _private_mode(path: str, mode: str) -> str:

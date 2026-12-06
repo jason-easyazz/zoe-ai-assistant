@@ -55,6 +55,12 @@ if [[ "$*" == *"mv -f "*"zoe_voice_daemon.py"* ]] && [ ! -e "$FAKE_STATE/swapped
   # a remote writer that OUTLIVES the local ssh: the first rename now, every later one 12 s later, in the background
   [ "${FAKE_LINGER_MV:-0}" = 1 ] && pre='mv(){ if [ -e "$FAKE_STATE/first_mv" ]; then ( data=$(cat "$2"); sleep 12; printf "%s\n" "$data" > "$3" ) >/dev/null 2>&1 </dev/null & else touch "$FAKE_STATE/first_mv"; command mv "$@"; fi; }; export -f mv; '
 fi
+if [ -n "${FAKE_TAMPER:-}" ] && [[ "$*" == *"mv -f "*".panel-care.new"* ]] \
+   && { [ "${FAKE_TAMPER_ALWAYS:-0}" = 1 ] || [ ! -e "$FAKE_STATE/tampered" ]; }; then   # a rename that lands WRONG (content or mode)
+  touch "$FAKE_STATE/tampered"
+  [ "$FAKE_TAMPER" = content ] && pre='mv(){ command mv "$@"; echo tampered >> "$3"; }; export -f mv; '
+  [ "$FAKE_TAMPER" = mode ] && pre='mv(){ command mv "$@"; chmod 666 "$3"; }; export -f mv; '
+fi
 exec bash -c "$pre$*"
 """
 
@@ -94,7 +100,9 @@ case "$2" in
       code="$(sha256sum < "$d" | cut -c1-64)"; grep -q FAKE_NO_CODE_SHA "$d" && code=""
       printf '{"status": "%s", "build": "%s", "code_sha256": "%s", "uptime_s": 1}' "$st" "$sha" "$code" > "$S/health.json"
     fi
-    grep -q FAKE_NO_LISTEN "$d" || echo "INFO Listening on panel=test | wake phrase: x" >> "$log" ;;
+    grep -q FAKE_NO_LISTEN "$d" || echo "INFO Listening on panel=test | wake phrase: x" >> "$log"
+    # the daemon came up, but the restart command itself reports failure (once)
+    if [ "${FAKE_RESTART_EXIT1_ONCE:-0}" = 1 ] && [ ! -e "$S/exit1_done" ]; then touch "$S/exit1_done"; exit 1; fi ;;
 esac
 """
 
@@ -156,7 +164,7 @@ class World:
         for k in ("FAKE_SSH_DOWN", "FAKE_CORRUPT_STAGE", "FAKE_RESTART_BROKEN", "PANEL_SSH_HOST", "FAKE_DROP_PUSH_AT",
                   "FAKE_DROP_AFTER_MV", "FAKE_HANG_AFTER_MV", "FAKE_HANG_RESTART_ALWAYS", "FAKE_LINGER_MV",
                   "FAKE_TIMEOUT_BROKEN", "FAKE_PGREP_STUCK", "FAKE_RELOAD_FAILS_ONCE", "FAKE_LISTJOBS_FAILS",
-                  "FAKE_PGREP_BROKEN", "FAKE_MANAGER_JOB"):
+                  "FAKE_PGREP_BROKEN", "FAKE_MANAGER_JOB", "FAKE_RESTART_EXIT1_ONCE", "FAKE_TAMPER", "FAKE_TAMPER_ALWAYS"):
             monkeypatch.delenv(k, raising=False)
         self.extra: list[str] = []
         self.restart_fake()
@@ -248,7 +256,7 @@ def test_parse_failure_swaps_nothing_and_restarts_nothing(w, capsys):
 
 
 @pytest.mark.parametrize("marker, says", [
-    ("FAKE_NO_START", "is not active"),
+    ("FAKE_NO_START", "systemctl restart zoe-voice failed"),
     ("FAKE_NO_HEALTH", "/health on port 9 did not answer"),
     ("FAKE_TRACEBACK", "traceback after the restart (RuntimeError)"),
     ("FAKE_NO_LISTEN", "no 'Listening on panel=' line"),
@@ -453,8 +461,24 @@ def test_a_hung_restart_is_reverted(w, capsys):
     assert w.run("deploy") == 4
     out = capsys.readouterr().out
     # the restart is a tracked remote job now: the PANEL's own timeout ends it (not just the local ssh), then the revert runs
-    assert "restart command failed" in out and "DEPLOY FAILED" in out
+    assert "restart" in out and "failed" in out and "DEPLOY FAILED" in out
     _back_on_v1(w)
+
+
+def test_a_failed_restart_command_reverts_even_when_the_daemon_came_up(w, monkeypatch, capsys):
+    v2 = _v2(w)
+    monkeypatch.setenv("FAKE_RESTART_EXIT1_ONCE", "1")                   # restart exits 1, yet the new daemon is healthy
+    assert w.run("deploy") == 4
+    out = capsys.readouterr().out
+    assert "systemctl restart zoe-voice failed" in out and "back on the previous version" in out
+    assert "deployed and verified" not in out
+    _back_on_v1(w)
+    assert w.build() != v2
+
+
+def test_control_the_same_deploy_without_a_failing_restart_lands(w):
+    _v2(w)
+    assert w.run("deploy") == 0
 
 
 def test_control_a_restart_inside_its_timeout_is_not_a_failure(w):
@@ -657,6 +681,57 @@ def test_restore_puts_settings_back_and_verifies(w, settings, capsys):
     assert "restored and verified" in capsys.readouterr().out
     assert len(list((w.tmp / "backups").glob("*-pre-restore"))) == 1
     assert w.run("restore", str(dest)) == 0 and w.restarts() == 1        # idempotent: nothing to restore
+
+
+@pytest.mark.parametrize("tamper", ["content", "mode"])
+def test_a_kiosk_only_restore_that_lands_wrong_is_reported_failed_and_put_back(w, settings, monkeypatch, capsys, tamper):
+    w.run("backup")
+    (dest,) = list((w.tmp / "backups").iterdir())
+    (w.home / "kiosk/config.json").write_text('{"url": "changed"}')
+    mode_before = (w.home / "kiosk/config.json").stat().st_mode & 0o777
+    capsys.readouterr()
+    monkeypatch.setenv("FAKE_TAMPER", tamper)
+    assert w.run("restore", str(dest), "--only", "kiosk/config.json") == 4      # never 0: the file was checked
+    out = capsys.readouterr().out
+    assert "RESTORE FAILED" in out and "not what the backup holds" in out
+    assert "previous settings are back and checked" in out
+    assert (w.home / "kiosk/config.json").read_text() == '{"url": "changed"}'
+    assert (w.home / "kiosk/config.json").stat().st_mode & 0o777 == mode_before and w.restarts() == 0
+
+
+def test_a_voice_restore_that_lands_wrong_is_not_left_running_on_it(w, settings, monkeypatch, capsys):
+    w.run("backup")
+    (dest,) = list((w.tmp / "backups").iterdir())
+    (w.home / settings).write_text("ZOE_URL=https://changed\n")
+    capsys.readouterr()
+    monkeypatch.setenv("FAKE_TAMPER", "content")
+    assert w.run("restore", str(dest)) == 4
+    assert "not what the backup holds" in capsys.readouterr().out
+    assert (w.home / settings).read_text() == "ZOE_URL=https://changed\n" and w.healthy()
+
+
+def test_a_recovery_whose_settings_do_not_check_out_never_claims_they_are_back(w, settings, monkeypatch, capsys):
+    w.run("backup")
+    (dest,) = list((w.tmp / "backups").iterdir())
+    (w.home / "kiosk/config.json").write_text('{"url": "changed"}')
+    capsys.readouterr()
+    monkeypatch.setenv("FAKE_TAMPER", "content")
+    monkeypatch.setenv("FAKE_TAMPER_ALWAYS", "1")                        # the recovery's own rename lands wrong too
+    assert w.run("restore", str(dest), "--only", "kiosk/config.json") == 5
+    out = capsys.readouterr().out
+    assert "previous settings are back" not in out and "do not check out" in out
+    assert (w.home / ".zoe-voice" / pc.LOCK).exists()                    # unrecovered: lock kept
+
+
+def test_a_restore_restart_that_fails_after_the_daemon_came_up_is_reverted(w, settings, monkeypatch, capsys):
+    w.run("backup")
+    (dest,) = list((w.tmp / "backups").iterdir())
+    (w.home / settings).write_text("ZOE_URL=https://changed\n")
+    capsys.readouterr()
+    monkeypatch.setenv("FAKE_RESTART_EXIT1_ONCE", "1")
+    assert w.run("restore", str(dest)) == 4
+    assert "systemctl restart zoe-voice failed" in capsys.readouterr().out
+    assert (w.home / settings).read_text() == "ZOE_URL=https://changed\n"
 
 
 def test_restore_that_breaks_the_daemon_is_reverted(w, settings, capsys):
