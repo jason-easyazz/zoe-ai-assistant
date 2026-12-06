@@ -106,131 +106,47 @@ class BareTitle(EventRefused):
         super().__init__("bare_title")
 
 
-#: Words that only frame a day or time ("no, on Friday", "for next Friday at 3"): they never name an event.
-_TITLE_FILLER = frozenset({
-    "no", "nope", "yes", "yeah", "yep", "ok", "okay", "um", "uh", "er", "erm", "oh", "so", "well", "actually", "sorry", "i", "mean",
-    "on", "for", "this", "next", "last", "at", "the", "a", "an", "in", "of", "to", "by", "around", "about", "every", "each", "and",
-    "or", "then", "from", "until", "till", "please", "it", "its", "same",
-})
-#: Day-shaped words besides the lexicon's weekdays / day parts. Clock words are NOT here: a number counts as a time only in a clock shape.
-_TITLE_RELATIVE = frozenset({"today", "tomorrow", "tonight", "yesterday", "weekend", "weekends", "week", "month", "noon", "midnight"})
-_TITLE_NUMBER_WORDS = frozenset({"one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
-                                 "fifteen", "twenty", "thirty", "forty"})
-_TITLE_NUMBER_RE = re.compile(r"^\d{1,4}(?:[:.]\d{2})?(?:st|nd|rd|th)?(?:[ap]\.?m\.?)?$", re.IGNORECASE)
-_TITLE_CLOCK_NUMBER_RE = re.compile(r"^\d{1,2}[:.]\d{2}$|^\d{1,2}[ap]\.?m\.?$", re.IGNORECASE)      # "10:30", "3pm": a clock by itself
-_TITLE_DATE_NUMBER_RE = re.compile(r"^\d{1,2}(?:st|nd|rd|th)?$|^(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)$",
-                                   re.IGNORECASE)
-_TITLE_MERIDIEM = frozenset({"am", "pm", "a.m", "p.m", "oclock", "o'clock", "o\u2019clock"})
-_TITLE_AT = frozenset({"at", "by", "around"})
+#: Lead-ins that only frame a day word ("no, on Friday", "um, next Friday").
+_TITLE_LEAD_INS = frozenset({"no", "on", "for", "this", "next", "last", "um", "uh", "the"})
+_TITLE_DAY_WORDS = frozenset({"today", "tomorrow", "tonight"})
 
 
-def _calendar_words() -> "tuple[frozenset, frozenset]":
-    """(day words, month words) of every lexicon (lexicons_data/*.json: the same words the rest of the calendar reads): weekdays, day
-    parts, single-word plan cues; and the months. Read ONCE, when this module is imported (``routers.calendar`` imports it at
-    start-up), never inside a write on the event loop."""
+def _weekday_words() -> frozenset:
+    """The weekday names of every lexicon (lexicons_data/*.json: the words the rest of the calendar reads). Read ONCE, when this
+    module is imported (``routers.calendar`` imports it at start-up), never inside a write on the event loop."""
     import lexicons
 
     days: set = set()
-    months: set = set()
     for lang in lexicons.available():
         lex = lexicons.load(lang)
-        gate = lex.get("recall_gate") or {}
-        for key in ("weekdays", "dayparts", "plan_cues"):
-            days.update(str(w).lower() for w in gate.get(key) or () if " " not in str(w))
-        months.update(str(w).lower() for w in gate.get("months") or ())
-        when = lex.get("time") or {}
-        for key in ("days", "weekdays", "parts"):
-            days.update(str(w).lower() for w in (when.get(key) or {}) if " " not in str(w))
-    return frozenset(days), frozenset(months)
+        days.update(str(w).lower() for w in (lex.get("recall_gate") or {}).get("weekdays") or () if " " not in str(w))
+        days.update(str(w).lower() for w in ((lex.get("time") or {}).get("weekdays") or {}) if " " not in str(w))
+    return frozenset(days)
 
 
 try:
-    _CALENDAR_DAY_WORDS, _CALENDAR_MONTH_WORDS = _calendar_words()
-except Exception:  # noqa: BLE001 - a lexicon that will not load leaves the relative words (fail open: more titles pass)
-    _CALENDAR_DAY_WORDS, _CALENDAR_MONTH_WORDS = frozenset(), frozenset()
-
-
-def _is_number(t: str) -> bool:
-    return t in _TITLE_NUMBER_WORDS or bool(_TITLE_NUMBER_RE.match(t))
+    _WEEKDAY_WORDS = _weekday_words()
+except Exception:  # noqa: BLE001 - a lexicon that will not load leaves today / tomorrow / tonight (fail open: more titles pass)
+    _WEEKDAY_WORDS = frozenset()
 
 
 def is_bare_title(title: object) -> bool:
-    """True when ``title`` is empty or is only a day / date / time EXPRESSION with its framing words ("no, on Friday", "next Friday
-    at 3 o'clock", "3 p.m.", "half past three", "the 5th of March"): not what an event is called. Any other word makes it a title:
-    "dentist Friday", "Friday dinner with Sam", "May Day", "Good Friday", "Christmas Day", "New Year", "Half term".
-    A month counts only in a date shape (next to a day number), never as a bare word ("May", "May Day"). A number is a time ONLY in
-    a clock shape (digits with am/pm or hh:mm, after "at"/"by"/"around", before am/pm/o'clock, or in "half past / quarter to
-    <number>"), so "One on One", "Two by two", "Ten pin bowling", "Three Kings" and "Twelve days" are titles."""
-    toks = re.findall(r"[^\W_]+(?:['\u2019.:][^\W_]+)*", str(title or "").lower())
-    toks = [t.rstrip(".") for t in toks]      # "p.m." tokenises as "p.m": the dot off
-    rest = re.sub(r"[^\W_]+(?:['\u2019.:][^\W_]+)*", "", str(title or ""))
-    if any(not (c.isspace() or unicodedata.category(c).startswith("P")) for c in rest):
-        return False      # an emoji or other symbol ("🎂", "Friday 🎂") is a name, not a day or a time
-    n = len(toks)
-
-    def at(i: int) -> str:
-        return toks[i] if 0 <= i < n else ""
-
-    def near_month(i: int) -> bool:      # the nearest non-filler word either side is a month
-        for step in (-1, 1):
-            j = i + step
-            while 0 <= j < n and toks[j] in _TITLE_FILLER:
-                j += step
-            if 0 <= j < n and toks[j] in _CALENDAR_MONTH_WORDS:
-                return True
+    """True when ``title`` is empty or is only ONE day word with optional lead-ins ("Friday", "No, Friday", "on Friday", "next
+    Friday", "this friday.", "Tomorrow", "um, Friday", "Fridays"): a day alone is not what an event is called. NOTHING else is
+    judged: a time ("Friday at 3"), a date ("12/25/2026", "March 5"), "Friday Night", "May Day", "Good Friday", a number or an emoji
+    all save exactly as they did before this guard."""
+    text = str(title or "").lower()
+    if any(unicodedata.category(c).startswith("S") for c in text):
+        return False      # an emoji or other symbol ("🎂", "Friday 🎂") is a name
+    words = "".join(" " if unicodedata.category(c).startswith("P") else c for c in text).split()
+    while words and words[0] in _TITLE_LEAD_INS:
+        words.pop(0)
+    if not words:
+        return True      # nothing or only lead-ins ("", "no, on")
+    if len(words) != 1:
         return False
-
-    def clock_number(i: int) -> bool:
-        t = toks[i]
-        if _TITLE_CLOCK_NUMBER_RE.match(t) or at(i - 1) in _TITLE_AT or at(i + 1) in _TITLE_MERIDIEM:
-            return True
-        if at(i + 1) == "o" and at(i + 2) == "clock":
-            return True
-        if at(i - 1) in ("past", "to") and (at(i - 2) in ("half", "quarter") or _is_number(at(i - 2))):
-            return True
-        if at(i + 1) in ("past", "to") and _is_number(at(i + 2)):
-            return True
-        return bool(_TITLE_DATE_NUMBER_RE.match(t)) and near_month(i)
-
-    for i, t in enumerate(toks):
-        if t in _TITLE_FILLER or t in _CALENDAR_DAY_WORDS or t in _TITLE_RELATIVE:
-            continue
-        if t in _CALENDAR_MONTH_WORDS:
-            if not any(_TITLE_DATE_NUMBER_RE.match(toks[j]) for j in _near_non_filler(toks, i)):
-                return False      # a month on its own, or beside a word that is not a day number: a name ("May", "May Day")
-        elif _is_number(t):
-            if not clock_number(i):
-                return False
-        elif t in _TITLE_MERIDIEM:
-            if not _is_number(at(i - 1)):
-                return False
-        elif t == "o":
-            if not (_is_number(at(i - 1)) and at(i + 1) == "clock"):
-                return False
-        elif t == "clock":
-            if at(i - 1) != "o":
-                return False
-        elif t in ("half", "quarter"):
-            if not (at(i + 1) in ("past", "to") and _is_number(at(i + 2))):
-                return False
-        elif t == "past":
-            if not (at(i - 1) in ("half", "quarter") or _is_number(at(i - 1))):
-                return False
-        else:
-            return False
-    return True
-
-
-def _near_non_filler(toks: list, i: int) -> list:
-    """Indexes of the nearest non-filler word before and after ``toks[i]``."""
-    out = []
-    for step in (-1, 1):
-        j = i + step
-        while 0 <= j < len(toks) and toks[j] in _TITLE_FILLER:
-            j += step
-        if 0 <= j < len(toks):
-            out.append(j)
-    return out
+    day = words[0]
+    return day in _TITLE_DAY_WORDS or day in _WEEKDAY_WORDS or (day.endswith("s") and day[:-1] in _WEEKDAY_WORDS)
 
 
 def stamps_now() -> Optional[dict]:
