@@ -899,13 +899,14 @@ def cmd_restore(a: argparse.Namespace) -> int:
     items = [f for f in manifest["files"] if not a.only or f["path"] in a.only]
     if a.only and len(items) != len(a.only):
         raise Fail(2, f"--only names a path that is not in this backup: {sorted(set(a.only) - {f['path'] for f in items})}")
-    todo, manual, existed, planned, mode_only = [], [], set(), {}, {}
+    todo, manual, existed, planned, mode_only, selected = [], [], set(), {}, {}, {}
     for f in items:
         data = (src / _local_rel(f["path"])).read_bytes()
         if md5(data) != f["md5"]:
             raise Fail(2, f"the backup copy of {f['path']} does not match its manifest md5; refusing")
         live, w, mode = _probe_setting(panel, f["path"])
         want = _private_mode(f["path"], f["mode"])      # env files: owner-only, whatever the backup recorded
+        selected[f["path"]] = (live, w, mode)           # EVERY selected target, matching ones too: rechecked under the lock
         if live == f["md5"] and mode == want:
             continue
         if live == f["md5"]:
@@ -931,7 +932,7 @@ def cmd_restore(a: argparse.Namespace) -> int:
     try:
         # the plan was read BEFORE the lock; the pre-restore snapshot (what a recovery puts back, and what it deletes) must be
         # what the lock protects, so the plan is re-read and the snapshot taken under it
-        moved = sorted(t["path"] for t, _ in todo if _probe_setting(panel, t["path"]) != planned[t["path"]])
+        moved = sorted(p for p, was in selected.items() if _probe_setting(panel, p) != was)
         if moved:
             raise Fail(3, f"REFUSED: {', '.join(moved)} changed on the panel between reading it and taking the lock "
                           "(another panel_care run?). Nothing was changed; re-run.")

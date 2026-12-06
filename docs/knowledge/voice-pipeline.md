@@ -1736,10 +1736,9 @@ per chunk (a vDSO call, tens of ns) is the whole per-chunk cost, against chunks 
   `_PLAYOUT` with duck off would grow it without a reset.
 - **Deploy (owner-run, Pi step is manual):** after the replay gate and landing, from a clean worktree at the merged commit
   (never the live checkout) run `python3 scripts/setup/panel_care.py deploy --dry-run`, then
-  `python3 scripts/setup/panel_care.py deploy` (keeps `.bak-<ts>`, restarts `zoe-voice`, verifies, reverts itself on a failed check). No `.env.voice`
+  `python3 scripts/setup/panel_care.py deploy` (keeps a backup set in `~/.zoe-voice/.panel-care-backups/<ts>/`, restarts `zoe-voice`, verifies, reverts itself on a failed check). No `.env.voice`
   change: there is no flag. Read the lines with `ssh zoe-pi "grep -E 'PCM_WRITE|FIRST_SOUND' /home/pi/.zoe-voice/voice.log"`.
-  **Rollback:** `cp -p /home/pi/.zoe-voice/zoe_voice_daemon.py.bak-<ts> /home/pi/.zoe-voice/zoe_voice_daemon.py` then
-  `systemctl --user restart zoe-voice` (a failed deploy reverts itself; by hand: `docs/knowledge/panel-care.md`). Nothing server-side changes.
+  **Rollback:** a failed deploy reverts itself; by hand, follow "Roll back by hand" in `docs/knowledge/panel-care.md` (copy the files from the backup set under `.panel-care-backups/<ts>/`, then `systemctl --user restart zoe-voice`). Nothing server-side changes.
 - Pinned by `tests/unit/test_voice_daemon_first_sound_log.py`. It covers field order, sentinels, underrun
   arithmetic, close carry on wake and follow-up, talk counting, no text, the two existing lines byte-identical, and
   identical playback, POSTs and barge decisions with the instrument stubbed out or raising.
@@ -1877,9 +1876,9 @@ new fields, and an old server ignores them, so the order is only a convenience.
 - *Long speech, back to the flat 12 s cap with no redeploy:* in `.env.voice` set
   `RECORD_SECONDS_HARD_MAX=12 CONV_RECORD_SECONDS_HARD_MAX=12 RECORD_SNAP_S=0 ZOE_CONTINUE_WINDOW_S=0`,
   then `ssh zoe-pi "systemctl --user restart zoe-voice"`.
-- *Whole daemon:* the deploy script printed the exact commands; they are
-  `cp -p /home/pi/.zoe-voice/zoe_voice_daemon.py.bak-<ts> /home/pi/.zoe-voice/zoe_voice_daemon.py`
-  (same for `zoe_voice_announce.py`) and `systemctl --user restart zoe-voice`. A server rollback needs
+- *Whole daemon:* the deploy prints the backup set it made; restore the files from it as in "Roll back by hand" in
+  `docs/knowledge/panel-care.md` (`cp -p ~/.zoe-voice/.panel-care-backups/<ts>/<file> ~/.zoe-voice/<file>` for each file, including
+  `zoe_voice_announce.py`), then `systemctl --user restart zoe-voice`. A server rollback needs
   nothing on the Pi: an old server ignores the new fields.
 
 ## Panel cut-offs — the pause after the chime, and the continuation (2026-11-06)

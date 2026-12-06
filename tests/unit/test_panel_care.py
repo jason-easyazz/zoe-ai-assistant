@@ -734,6 +734,25 @@ def test_a_restore_restart_that_fails_after_the_daemon_came_up_is_reverted(w, se
     assert (w.home / settings).read_text() == "ZOE_URL=https://changed\n"
 
 
+def test_a_matching_file_that_changes_before_the_lock_is_taken_refuses_the_restore(w, settings, monkeypatch, capsys):
+    w.run("backup")
+    (dest,) = list((w.tmp / "backups").iterdir())
+    unit = w.home / ".config/systemd/user/zoe-voice.service"
+    unit.write_text("[Service]\nExecStart=changed\n")                       # needs restoring; the env file still matches
+    real_lock = pc._lock
+
+    def racing_lock(panel):
+        (w.home / settings).write_text("ZOE_URL=https://someone-else\n")      # another run changes it before the lock
+        return real_lock(panel)
+
+    monkeypatch.setattr(pc, "_lock", racing_lock)
+    capsys.readouterr()
+    assert w.run("restore", str(dest)) == 3
+    out = capsys.readouterr().out
+    assert "REFUSED" in out and "changed on the panel between" in out
+    assert "ExecStart=changed" in unit.read_text()                          # nothing was restored
+
+
 def test_restore_that_breaks_the_daemon_is_reverted(w, settings, capsys):
     (w.home / settings).write_text("FAKE_BREAK=1\n")
     w.run("backup")
