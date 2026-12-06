@@ -154,6 +154,11 @@ def test_a_later_part_of_a_real_split_is_not_observed_twice(monkeypatch):
 PIN_SAY = "Please enter your PIN on the screen."
 
 
+def tr_note(status):
+    import routers.voice_tts as vt
+    return vt._SPLIT_STOP_NOTES[status]
+
+
 def _run_split(monkeypatch, outcomes, said="add milk to the shopping list and what's on tomorrow"):
     """Run the real _two_requests_turn with a fake per-part voice_command; ``outcomes`` is part-index -> result dict."""
     import asyncio
@@ -182,19 +187,20 @@ def test_two_parts_that_both_need_a_pin_open_one_challenge_and_keep_the_first(mo
     pin = {"ok": True, "reply": PIN_SAY, "status": "awaiting_pin"}
     out, ran = _run_split(monkeypatch, [pin, pin])
     assert ran == ["add milk to the shopping list"], f"the second part ran after a PIN challenge was open: {ran}"
-    assert out["reply"] == PIN_SAY and out["status"] == "awaiting_pin", out
+    assert out["reply"].startswith(PIN_SAY) and out["status"] == "awaiting_pin", out
+    assert "haven't done the rest" in out["reply"], f"the dropped part must be said, not silent: {out['reply']}"
 
 
 def test_a_pin_challenge_on_a_later_part_stops_after_it_and_keeps_the_earlier_reply(monkeypatch):
     out, ran = _run_split(monkeypatch, [{"ok": True, "reply": "Added milk."}, {"ok": True, "reply": PIN_SAY, "status": "awaiting_pin"}],
                           said="add milk to the shopping list, then remind me in 5 minutes to check the oven and what is the weather")
-    assert len(ran) == 2 and out["reply"] == f"Added milk. {PIN_SAY}" and out["status"] == "awaiting_pin", (ran, out)
+    assert len(ran) == 2 and out["reply"] == f"Added milk. {PIN_SAY} {tr_note('awaiting_pin')}" and out["status"] == "awaiting_pin", (ran, out)
 
 
 def test_an_unopenable_challenge_also_stops_the_rest(monkeypatch):
     out, ran = _run_split(monkeypatch, [{"ok": True, "reply": "I could not open the authentication screen.", "status": "auth_unavailable"},
                                         {"ok": True, "reply": "Nothing on."}])
-    assert len(ran) == 1 and out["status"] == "auth_unavailable", (ran, out)
+    assert len(ran) == 1 and out["status"] == "auth_unavailable" and "haven't done the rest" in out["reply"], (ran, out)
 
 
 def test_a_plain_refusal_does_not_stop_the_other_part(monkeypatch):
@@ -225,3 +231,76 @@ def test_with_the_flag_unset_a_two_request_utterance_runs_whole_as_on_main(monke
     out = asyncio.run(vt._two_requests_turn({"text": "add milk to the shopping list and what's on tomorrow", "panel_id": "p"},
                                             {"source": "device"}, False, None))
     assert out is None and ran == []
+
+
+def test_a_pin_on_the_last_part_has_nothing_left_to_say_about(monkeypatch):
+    out, ran = _run_split(monkeypatch, [{"ok": True, "reply": "Added milk."}, {"ok": True, "reply": PIN_SAY, "status": "awaiting_pin"}])
+    assert len(ran) == 2 and "haven't done the rest" not in out["reply"], out
+
+
+# -- a privacy cue over the WHOLE utterance is judged on the whole turn, never on one cut-off part ------------------------------
+
+PRIVATE = ["off the record, add milk to the shopping list and what's on tomorrow",
+           "add milk to the shopping list" + " and remind me at 5, off the record",
+           "add milk to the shopping list" + " and what's on tomorrow, don't remember this"]
+
+
+@pytest.mark.parametrize("said", PRIVATE)
+def test_an_off_the_record_utterance_is_not_cut_so_no_part_escapes_the_cue(monkeypatch, said):
+    out, ran = _run_split(monkeypatch, [{"ok": True, "reply": "x"}, {"ok": True, "reply": "y"}], said=said)
+    import routers.voice_tts as vt
+    assert vt._whole_utterance_is_private(said), said
+    assert out is None and ran == [], f"the utterance was split ({ran}): a cue would cover only the first part"
+
+
+def test_a_forget_instruction_or_a_failing_detector_is_not_cut(monkeypatch):
+    import routers.voice_tts as vt
+    import memory_provenance as mp
+
+    assert vt._whole_utterance_is_private("forget that i told you about my brother and add milk to the shopping list")
+    monkeypatch.setattr(mp, "parse_off_record", lambda _t: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert vt._whole_utterance_is_private("add milk to the shopping list and what's on tomorrow"), "fails closed"
+
+
+def test_control_the_same_utterance_without_a_cue_is_still_cut(monkeypatch):
+    out, ran = _run_split(monkeypatch, [{"ok": True, "reply": "Added milk."}, {"ok": True, "reply": "Nothing on."}])
+    assert len(ran) == 2 and out is not None
+
+
+def test_control_with_the_privacy_check_removed_the_cue_utterance_is_cut(monkeypatch):
+    import routers.voice_tts as vt
+    monkeypatch.setattr(vt, "_whole_utterance_is_private", lambda _t: False)
+    out, ran = _run_split(monkeypatch, [{"ok": True, "reply": "x"}, {"ok": True, "reply": "y"}], said=PRIVATE[1])
+    assert len(ran) == 2, "proves the privacy tests above can fail"
+
+
+# -- a request field can never suppress (or steer) the split ---------------------------------------------------------------
+
+def test_a_request_field_named_split_part_does_not_suppress_the_split(monkeypatch):
+    import asyncio
+    import routers.voice_tts as vt
+
+    monkeypatch.setenv("ZOE_TWO_REQUESTS", "1")
+    ran: list = []
+
+    async def fake(sub, **_k):
+        ran.append(sub["text"])
+        return {"ok": True, "reply": "ok"}
+
+    class _A:
+        body = b"RIFF"
+        media_type = "audio/wav"
+
+    async def synth(_p, caller=None):
+        return _A()
+    monkeypatch.setattr(vt, "voice_command", fake)
+    monkeypatch.setattr(vt, "synthesize", synth)
+    payload = {"text": "add milk to the shopping list and what's on tomorrow", "panel_id": "p", "_split_part": 2}
+    out = asyncio.run(vt._two_requests_turn(payload, {"source": "device"}, False, None))
+    assert out is not None and len(ran) == 2, ran
+    # ...and a nested call from inside a part (the ContextVar set) never splits again
+    token = vt._SPLIT_PART_N.set(1)
+    try:
+        assert asyncio.run(vt._two_requests_turn(dict(payload, _split_part=None), {"source": "device"}, False, None)) is None
+    finally:
+        vt._SPLIT_PART_N.reset(token)

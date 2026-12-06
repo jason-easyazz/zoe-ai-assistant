@@ -3837,6 +3837,23 @@ async def _run_voice_memory_passes(
 #: a part ended in one of these = the turn now needs the PERSON (an identity / PIN challenge is open, or could not be opened): the rest
 #: of the utterance does not run. (role_blocked is a plain refusal: the other part still runs.)
 _SPLIT_STOP_STATUSES = frozenset({"awaiting_pin", "auth_unavailable"})
+_SPLIT_STOP_NOTES = {
+    "awaiting_pin": "I haven't done the rest yet, so ask me again once you're signed in.",
+    "auth_unavailable": "I haven't done the rest yet, so ask me again once that's sorted.",
+}
+
+
+def _whole_utterance_is_private(text: str) -> bool:
+    """Does a privacy cue cover the WHOLE utterance (off the record / "don't remember this", a forget instruction, a distress
+    hand-off)? Those are judged on the whole turn: cutting it first would leave the cue on the first part only and let the rest be
+    remembered. Fails closed: a detector that errors means "private" (the utterance is not split)."""
+    try:
+        import memory_provenance as _mp
+        import turn_forget as _tf
+
+        return bool(_mp.parse_off_record(text) is not None or _mp._distress(text) or _tf.is_forget_instruction(text))
+    except Exception:  # noqa: BLE001
+        return True
 
 
 async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_epoch=None) -> Optional[dict]:
@@ -3854,11 +3871,15 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
     try:
         from typed_env import flag as _flag
 
-        if not _flag("ZOE_TWO_REQUESTS") or (payload or {}).get("_split_part"):
+        # Re-entry is decided by the ContextVar only (set by this function around each part), never by a request field.
+        if not _flag("ZOE_TWO_REQUESTS") or _SPLIT_PART_N.get() is not None:
             return None
         import two_requests as _two
 
-        parts = _two.split(_normalize_voice_command_text(str((payload or {}).get("text", ""))))
+        whole = _normalize_voice_command_text(str((payload or {}).get("text", "")))
+        if _whole_utterance_is_private(whole):
+            return None      # a cue that covers the WHOLE utterance is judged on the whole turn (as before), never on a cut-off part
+        parts = _two.split(whole)
     except Exception as exc:  # noqa: BLE001 - the split is a nicety; on any doubt the turn runs whole, as before
         logger.warning("voice/command two-requests split skipped: %s", exc)
         return None
@@ -3867,6 +3888,7 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
     logger.info("voice/command two requests in one utterance: %d parts", len(parts))
     results: list[dict] = []
     skipped: list[str] = []
+    stopped_note = ""
     token, epoch_token = _TEXT_ONLY_TURN.set(True), _SPLIT_FORGET_EPOCH.set(forget_epoch)
     try:
         for n, part in enumerate(parts):
@@ -3874,7 +3896,7 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
                 # a part asked a question ("which list?"): the next words are its answer, so the rest waits - and is named
                 skipped.append(f"After that, ask me \"{part.rstrip('.?! ')}\" again.")
                 continue
-            sub = {**(payload or {}), "text": part, "_split_part": n + 1}
+            sub = {**(payload or {}), "text": part}
             part_token = _SPLIT_PART_N.set(n + 1)
             try:
                 res = await voice_command(sub, caller=caller, stream=False, db=db)
@@ -3894,7 +3916,10 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
             results.append(res)
             if str(res.get("status") or "") in _SPLIT_STOP_STATUSES:
                 # the person must act (enter a PIN) before anything else can run: a second part would open a second challenge and
-                # replace the first part's pending request. Stop; the first part's request stays pending; only its challenge is said.
+                # replace the first part's pending request. Stop; the first part's request stays pending; it is said plainly that
+                # the rest was NOT done (never silently dropped).
+                if n + 1 < len(parts):
+                    stopped_note = _SPLIT_STOP_NOTES[str(res.get("status"))]
                 break
     finally:
         _TEXT_ONLY_TURN.reset(token)
@@ -3903,6 +3928,8 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
     asks = [r for r in replies if r.endswith("?")]
     ordered = [r for r in replies if r and not r.endswith("?")] + skipped + asks
     reply = " ".join(r if r[-1] in ".!?" else r + "." for r in ordered if r)
+    if stopped_note:
+        reply = f"{reply} {stopped_note}".strip()
     merged = {k: v for r in results for k, v in r.items() if k not in ("reply", "audio_base64", "content_type")}
     out: dict = {**merged, "ok": True, "panel_id": (payload or {}).get("panel_id") or merged.get("panel_id"), "reply": reply,
                  "audio_base64": None, "content_type": "audio/wav",
