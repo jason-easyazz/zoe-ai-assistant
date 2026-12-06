@@ -752,6 +752,7 @@ _ENTRIES = (
     _f('ZOE_PANEL_SPEAKER_HEALTH_PATH', 'str', '', doc='services/zoe-data/AGENTS.md'),
     _f('ZOE_PANEL_TOKEN_VIA_CF', 'str', 'guest', doc='services/zoe-data/AGENTS.md'),
     _f('ZOE_PERF', 'str', '', doc='docs/knowledge/person-half-enforce-pack-2026-10-09.md'),
+    _f('ZOE_PERMISSIONS', 'list', (), doc='services/zoe-data/AGENTS.md', note='permissions-as-settings: areas decided by the permissions table; empty = main. Closed elements: permissions_identity.PERMISSION_ELEMENTS (identity = P0 one resolver)'),
     _f('ZOE_PERSONALISATION_HOP', 'bool', True, doc='docs/knowledge/samantha-bar.md'),
     _f('ZOE_PERSONALISATION_HOP_PLACEMENT', 'str', 'block', doc='docs/knowledge/samantha-bar.md'),
     _f('ZOE_PERSONALISATION_HOP_WORDING', 'str', 'natural', doc='docs/knowledge/samantha-bar.md'),
