@@ -363,8 +363,8 @@ def test_probe_only_runs_the_whole_probe_with_a_passing_stub_and_still_never_arm
                            "LANDING_PROBE_LEAD_HEAD": world.heads["1"], "ZOE_LANDING_ENV_FILE": str(world.tmp / "env"), "ZOE_LANDING_PANEL_HOST": "",
                            "ZOE_LANDING_WORKTREES": str(world.tmp / "wts"), "ZOE_LANDING_PYTHON": str(py), "ZOE_LANDING_SETTLE_S": "0",
                            "ZOE_VOICE_ARTIFACT": str(world.tmp / "slot" / "voice_regression_last.json"),
-                           "ZOE_TEST_LANE_LOCK": str(world.tmp / "lane.lock"), "ZOE_BRAIN_WINDOW_LOCK": str(world.tmp / "brain.lock"),
-                           "ZOE_VOICE_HARNESS_LOCK": str(world.tmp / "harness.lock"), "ZOE_LANDING_VOICE_HOLD_SWEEP": "0", **GENV_KEYS})
+                           "ZOE_TEST_LANE_LOCK": str(world.tmp / "lane.lock"), "LANDING_BRAIN_WINDOW_LOCK": str(world.tmp / "brain.lock"),
+                           "LANDING_VOICE_HARNESS_LOCK": str(world.tmp / "harness.lock"), "ZOE_LANDING_VOICE_HOLD_SWEEP": "0", **GENV_KEYS})
     r = subprocess.run(["bash", str(LANDING / "land_voice_pr.sh"), "1", "", "b1", "t"], env=env, cwd=world.repo, capture_output=True, text=True,
                        timeout=240, stdin=subprocess.DEVNULL)
     assert r.returncode == 0, r.stdout + r.stderr
