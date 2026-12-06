@@ -4708,14 +4708,16 @@ class MemoryService:
     @_memory_door.reporting
     async def erase_rows(self, user_id: str, ids: Iterable[str], *, acting: "memory_actor.Acting", actor: str,
                          reason: str = "forgotten by request", gate_held: bool = False, lock_held: bool = False,
-                         reach_shadow: bool = True, finish_missing: bool = False) -> dict[str, Any]:
+                         reach_shadow: bool = True, finish_missing: bool = False,
+                         audit_first: bool = False) -> dict[str, Any]:
         """HARD-erase specific rows of ONE user, the part of "forgotten means forever" that is the drawers:
         a content-free ``forget_erase`` intent row (counts and short id hashes, never text or name), the
         rows themselves, their per-row audit trail, a ``forget_erase_done`` row, then the physical erase
         (:func:`erase_residue_sync`: free pages, FTS5, write-ahead log, orphan HNSW dirs, verified). Only
         rows ``user_id`` owns are touched. ``reason`` must never carry the forgotten name. Fail-closed: if the
         intent row cannot be written nothing is deleted. ``finish_missing`` is the parked replay: clean the owned audit trail and
-        physical residue even when the rows already went, and raise if physical cleanup fails. Returns counts only."""
+        physical residue even when the rows already went, and raise if physical cleanup fails. ``audit_first`` (the Memories-page and guardian forgets only): delete a row's audit trail BEFORE the row, so a
+        crash between the two leaves a row a retry can still find; the default is the order every other caller has always had. Returns counts only."""
         memory_actor.check(acting)
         if _memory_door.on(acting):
             # a member's forget with the door on: made first, told afterwards (naming no row: ``memory_door.tell_after``). Only here
@@ -4783,13 +4785,18 @@ class MemoryService:
                 await self._run_sync(
                     self._append_audit_sync, tomb_id, user_id, actor, "forget_erase",
                     _delete_tombstone_body(owned), None, reason)
-                # The audit trail goes BEFORE the rows: a crash between the two then leaves a row a retry can still find and finish,
-                # never a deleted row whose audit text (its full words) nothing would ever look for again.
-                if finish_missing:
-                    audit_removed = await self._run_sync(functools.partial(self._delete_audit_for_rows_sync, user_id=user_id), want)
+                async def _audit_gone() -> int:
+                    if finish_missing:
+                        return await self._run_sync(functools.partial(self._delete_audit_for_rows_sync, user_id=user_id), want)
+                    return await self._run_sync(self._delete_audit_for_rows_sync, owned)
+                if audit_first:
+                    # BEFORE the rows: a crash between the two leaves a row a retry can still find and finish, never a deleted
+                    # row whose audit text (its full words) nothing would ever look for again.
+                    audit_removed = await _audit_gone()
+                    await self._run_sync(self._delete_ids, owned)
                 else:
-                    audit_removed = await self._run_sync(self._delete_audit_for_rows_sync, owned)
-                await self._run_sync(self._delete_ids, owned)
+                    await self._run_sync(self._delete_ids, owned)
+                    audit_removed = await _audit_gone()
                 await self._run_sync(
                     self._append_audit_sync, tomb_id, user_id, actor, "forget_erase_done",
                     {"rows_removed": len(owned)}, None, "")

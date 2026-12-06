@@ -25,6 +25,7 @@ from types import SimpleNamespace
 
 import pytest
 
+import memory_actor
 import memory_authority as auth
 import memory_service
 import memory_space
@@ -938,13 +939,14 @@ def test_an_expired_archived_duplicate_is_forgotten_too(svc, forget):
 
 
 @pytest.mark.parametrize("forget", _forgetters())
-def test_a_crash_before_a_versions_words_is_finished_by_the_replay(svc, words, monkeypatch, forget):
-    """Physical erase on; the forget stops AFTER the rows are erased but BEFORE an earlier version's words go (a crash injected
-    into that version's words step). The version's saved turn is worded unlike its quote and text, so only its turn id leads to
-    it - and with the row erased, only the PARKED plan holds that id. The replay of the parked plan
-    (``turn_forget.finish_parked``) then leaves nothing of the version readable: no row, no index turn, the saved transcript turn
-    off the record. Control run: ``_chain_turns`` returning ``[]`` (only the target's turn id parked) -> red for both forgetters
-    (the version's turn stayed in the index and on the record)."""
+def test_a_crash_in_a_versions_words_step_is_finished_by_the_replay_from_the_parked_turn_id(svc, words, monkeypatch, forget):
+    """Physical erase on, a durable plan parked. The forget stops IN an earlier version's words step - which now runs BEFORE any
+    history row is erased - so every row is still in the store (rejected) and that version's words are still readable. The
+    version's saved turn is worded unlike its quote and text, so only its turn id leads to it; the PARKED plan holds that id.
+    The replay of the parked plan (``turn_forget.finish_parked``) then leaves that turn off the index and the record
+    even though this process never finished the step. (The state "row erased, words still there" can no longer arise from this
+    forget: the rows go after every version's words.) Control run: ``_chain_turns`` returning ``[]`` (only the target's turn id
+    parked) -> red for both forgetters (the version's turn stayed in the index and on the record)."""
     import exact_words as xw
     import os_shadow
     import provenance_answers as pa
@@ -1057,6 +1059,37 @@ def test_an_interruption_after_each_step_leaves_the_target_so_the_retry_finishes
     for n in range(1, 5):
         assert run(xw.get_backend().get(ME, [f"demo-turn-{n}"])) == [], f"version {n}'s indexed turn is still readable"
         assert OFF_RECORD_JSON_MARK in str(words.rows[f"demo-msg-{n}"][1] or ""), f"version {n}'s saved transcript line is still readable"
+
+
+@pytest.mark.parametrize("audit_first", [False, True])
+def test_erase_rows_keeps_main_order_unless_asked_for_audit_first(svc, monkeypatch, audit_first):
+    """The shared physical eraser deletes the rows and THEN their audit trail (main's order, used by the spoken "forget it" and every
+    other caller) unless ``audit_first=True`` - which only the Memories-page and guardian forgets pass. Control: the default
+    flipped to audit-first -> the False case is red."""
+    _erasing_store(svc, monkeypatch)
+    order = []
+    monkeypatch.setattr(svc, "_delete_audit_for_rows_sync", lambda *a, **k: order.append("audit") or 0)
+    monkeypatch.setattr(svc, "_delete_ids", lambda ids: order.append("rows") or [svc._col.rows.pop(i, None) for i in ids])
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    kw = {"audit_first": True} if audit_first else {}
+    run(svc.erase_rows(ME, [head], actor=ME, acting=memory_actor.member(ME), **kw))
+    assert order == (["audit", "rows"] if audit_first else ["rows", "audit"]), order
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_the_page_and_guardian_forgets_ask_for_audit_first(svc, monkeypatch, forget):
+    _erasing_store(svc, monkeypatch)
+    seen = []
+    real = svc.erase_rows
+
+    async def spy(user_id, rows, **kw):
+        seen.append(kw.get("audit_first"))
+        return await real(user_id, rows, **kw)
+    monkeypatch.setattr(svc, "erase_rows", spy)
+    head, _ids = _versions(svc, 1)
+    assert run(forget(svc, head)) == "forgotten"
+    assert seen and all(v is True for v in seen), seen
 
 
 @pytest.mark.parametrize("forget", _forgetters())
