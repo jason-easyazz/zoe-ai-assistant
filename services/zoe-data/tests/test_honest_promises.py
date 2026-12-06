@@ -98,6 +98,8 @@ def test_the_veto_is_read_in_the_cues_clause_only(monkeypatch):
     assert hp.rewrite_text("I can't promise much, but I'll check in tomorrow.").startswith("I can't promise much, but I can't check in")
     assert hp.rewrite_text("I can check in tomorrow, if you like.") == "I can check in tomorrow, if you like."
     assert hp.rewrite_text("I won't check in tomorrow.") == "I won't check in tomorrow."
+    for offer_like in ("If you like, I'll check in tomorrow.", "If you tell me, I'll check back tomorrow.", "Let me know, I'll check in tomorrow."):
+        assert hp.rewrite_text(offer_like) == offer_like and _stream(_cuts(offer_like, 3)) == offer_like       # a leading conditional is an offer
 
 
 def test_a_long_promise_is_rewritten_the_same_streamed_and_whole(monkeypatch):
@@ -107,10 +109,9 @@ def test_a_long_promise_is_rewritten_the_same_streamed_and_whole(monkeypatch):
     for n in (1, 7, 64, 5000):
         assert _stream(_cuts(long, n)) == hp.rewrite_text(long)
     assert hp.rewrite_text(long).startswith(SHADOW_OFFER) and hp.rewrite_text(long).endswith(" Done.")
-    over = "I'll check in tomorrow about " + "x " * 1000 + ". Done."          # past the hold cap: decided on what there is, the rest dropped
+    over = "I'll check in tomorrow about " + "x " * 1000 + ". Second sentence. Third one!"      # past the hold cap: released AS SAID, nothing dropped
     got = _stream(_cuts(over, 50))
-    assert got.startswith("I can't check in by myself") and "x" not in got               # the real remainder (a thousand "x ") is absent
-    assert got.endswith("Done.")
+    assert got == over == hp.rewrite_text(over) and "Second sentence. Third one!" in got
 
 
 def test_only_a_backing_tool_stops_the_rewriting_in_either_order(monkeypatch):

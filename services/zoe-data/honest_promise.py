@@ -61,21 +61,24 @@ def offer(sentence: str, mode: str) -> str:
     return f"I can't check in by myself, but I can set a reminder{' for ' + when if when else ''}. Want me to?"
 
 
+_COND = re.compile(r"\bif\s+(?:you|i)\b|\bwhen\s+you\b|\bonce\s+you\b|\bunless\b|\blet\s+me\s+know\b|\btell\s+me\b|\bwant\s+me\s+to\b|"
+                   r"\bwould\s+you\s+(?:like|want)\b|\bshall\s+I\b|\bshould\s+I\b", re.I)
 _CLAUSE = re.compile(r"[,;:\u2014\u2013]|\s-\s")
 
 
 def _verdict(sent: str, p: int) -> bool:
     """Is the check-in cue at ``p`` in ``sent`` an unconditional promise? The veto (offers, conditions, negations, "I can ...") is
     read in the CLAUSE that holds the cue only, so "I'll check in tomorrow, but I can help now" is still a promise."""
-    s, e = 0, len(sent)
+    s, e, ps = 0, len(sent), 0
     for m in _CLAUSE.finditer(sent):
         if m.end() <= p:
-            s = m.end()
+            ps, s = s, m.end()
         elif m.start() >= p:
             e = m.start()
             break
     clause = sent[s:e].strip()
-    return bool(clause) and not clause.endswith("?") and not _VETO.search(clause)
+    lead = sent[ps:s].strip() if s else ""               # a conditional clause just before ("If you like, ...") belongs to the cue's clause
+    return bool(clause) and not clause.endswith("?") and not _VETO.search(clause) and not (lead and _COND.search(lead))
 
 
 _CUES = ("i'll", "i will", "i'm going to", "i am going to")
@@ -142,13 +145,13 @@ def _trail(boundary: str) -> str:
 class PromiseStream:
     """Incremental ``rewrite``: ``feed(delta)`` returns the text safe to release, ``finish()`` the rest. Text is released at once unless
     it could still start a check-in promise (a trailing partial cue, or from a cue whose verb could still become a check-in phrase);
-    such a sentence is held to its end (<= ``_MAX_HOLD`` chars, then decided on what it has and the rest of it dropped), so stream ==
-    one-shot (``rewrite`` IS feed + finish). ``can_arm(sentence_from_cue) -> bool`` picks the enforce wording: only a promise the
+    such a sentence is held to its end (<= ``_MAX_HOLD`` chars; past that it is released exactly as said, logged, nothing dropped), so
+    stream == one-shot (``rewrite`` IS feed + finish). ``can_arm(sentence_from_cue) -> bool`` picks the enforce wording: only a promise the
     recorder will really arm gets "ask me what's up"; anything else gets the reminder offer."""
 
     def __init__(self, mode: str, can_arm=None) -> None:
         self.mode, self.can_arm = mode, can_arm
-        self._held, self._prefix, self._sup, self._done = "", "", None, False
+        self._held, self._prefix, self._done = "", "", False
 
     def _release(self, seg: str) -> str:
         self._prefix += seg
@@ -172,12 +175,6 @@ class PromiseStream:
         out: list = []
         text = delta
         while True:
-            if self._sup is not None:                       # the rest of a rewritten sentence is dropped, up to its end
-                m = _BOUNDARY.search(text)
-                if m is None:
-                    break
-                out.append(_trail(m.group()) if self._sup else "")
-                self._sup, self._prefix, text = None, "", text[m.end():]
             text = self._held + text
             self._held = ""
             if not text:
@@ -197,19 +194,19 @@ class PromiseStream:
                     out.append(self._release(text[:t]))
                     self._held = text[t:]
                 break
+            if lim - cue > _MAX_HOLD:                       # held too long: released AS SAID (never rewritten, never dropped)
+                logger.info("HONEST_PROMISE released unrewritten: sentence past the %d-char hold", _MAX_HOLD)
+                end = m.end() if m else len(text)
+                out.append(self._release(text[:end]))
+                if not m:
+                    break
+                self._prefix, text = "", text[end:]
+                continue
             if m:                                           # the sentence is complete: decide it
                 o, _ = self._decide(text[:m.start() + len(m.group().rstrip())], _trail(m.group()))
                 out.append(o)
                 self._prefix, text = "", text[m.end():]
                 continue
-            if len(text) - cue > _MAX_HOLD:                 # held long enough: decide on what there is
-                o, state = self._decide(text, "")
-                out.append(o)
-                if state:
-                    self._sup = state == "first"
-                else:
-                    self._prefix += text
-                break
             out.append(self._release(text[:cue]))
             self._held = text[cue:]
             break
@@ -217,13 +214,13 @@ class PromiseStream:
 
     def finish_raw(self) -> str:
         """Release what is held exactly as it was said (a tool call began: the turn is no longer rewritten)."""
-        text, self._held, self._prefix, self._sup = self._held, "", "", None
+        text, self._held, self._prefix = self._held, "", ""
         return text
 
     def finish(self) -> str:
         text, self._held = self._held, ""
         out = self._decide(text, "")[0] if text else ""
-        self._prefix, self._sup = "", None
+        self._prefix = ""
         return out
 
 
