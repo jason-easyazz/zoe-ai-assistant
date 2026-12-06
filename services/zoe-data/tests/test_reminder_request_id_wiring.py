@@ -54,7 +54,7 @@ def _titles(w):
 
 
 def _rids(w):
-    return sorted(r[0] for r in w.db.conn.execute("SELECT request_id FROM reminders"))
+    return sorted((r[0] for r in w.db.conn.execute("SELECT request_id FROM reminders")), key=lambda x: (x is not None, x or ""))
 
 
 # -- the id itself ------------------------------------------------------------------------------------------------------------
@@ -124,7 +124,7 @@ def _split_turn(monkeypatch, door, said, utt="e" * 32, lose_reply_after_part=Non
         rti.bind_turn("voice", sub.get("panel_id"), sub.get("utt_id"))
         n = len(ran) + 1
         ran.append(sub["text"])
-        title = sub["text"].split(" to ", 1)[1]
+        title = sub["text"].split(" about ", 1)[1]
         hours = 2.0 if "5" in sub["text"] else 3.0
         d, t = _at(hours)
         reply = await intent_router.execute_intent(Intent("reminder_create", {"title": title, "date": d, "time": t}), "user-a")
@@ -141,19 +141,19 @@ def _split_turn(monkeypatch, door, said, utt="e" * 32, lose_reply_after_part=Non
     return out, ran
 
 
-SAID = "remind me at 5 to call mum and remind me at 6 to feed the cat"
+SAID = "remind me at 5 about mum and remind me at 6 about the cat"   # (a reminder after "to ..." is the first task's own words, so two_requests keeps that one turn)
 
 
 def test_a_split_sentence_makes_two_reminders_with_two_ids(monkeypatch, door):
     out, ran = _split_turn(monkeypatch, door, SAID)
     assert len(ran) == 2, (ran, out)
-    assert _titles(door) == ["call mum", "feed the cat"] and len(set(_rids(door))) == 2 and None not in _rids(door)
+    assert _titles(door) == ["mum", "the cat"] and len(set(_rids(door))) == 2 and None not in _rids(door)
 
 
 def test_the_whole_split_retried_still_makes_exactly_two(monkeypatch, door):
     _split_turn(monkeypatch, door, SAID)
     _split_turn(monkeypatch, door, SAID)                       # the whole reply was lost; the same utterance (same utt_id) again
-    assert _titles(door) == ["call mum", "feed the cat"]
+    assert _titles(door) == ["mum", "the cat"]
 
 
 def test_lost_reply_after_part_one_then_a_retry_makes_part_two_once(monkeypatch, door):
@@ -162,11 +162,11 @@ def test_lost_reply_after_part_one_then_a_retry_makes_part_two_once(monkeypatch,
 
     real = dict(vt.__dict__)
     _split_turn(monkeypatch, door, SAID)                       # run both, then wipe part 2's row = "it never ran"
-    door.db.conn.execute("DELETE FROM reminders WHERE title = 'feed the cat'")
+    door.db.conn.execute("DELETE FROM reminders WHERE title = 'the cat'")
     door.jobs.clear()
     door.db.conn.commit()
     _split_turn(monkeypatch, door, SAID)
-    assert _titles(door) == ["call mum", "feed the cat"], _titles(door)
+    assert _titles(door) == ["mum", "the cat"], _titles(door)
     assert real  # (module untouched)
 
 
@@ -174,7 +174,7 @@ def test_control_without_an_id_the_split_retry_duplicates_part_one(monkeypatch, 
     monkeypatch.setattr(rti, "turn_request_id", lambda: None)
     _split_turn(monkeypatch, door, SAID)
     _split_turn(monkeypatch, door, SAID)
-    assert _titles(door).count("call mum") == 2
+    assert _titles(door).count("mum") == 2
 
 
 # -- voice_command binds the utterance from the payload -------------------------------------------------------------------------
