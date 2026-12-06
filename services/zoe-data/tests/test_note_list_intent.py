@@ -60,7 +60,9 @@ def _ask(monkeypatch, notes, phrase="what notes do I have?"):
     return _run(go())
 
 
-def test_member_with_no_notes_is_told_so_and_no_contact_text_leaks(monkeypatch):
+def test_member_with_no_notes_is_told_so_from_the_notes_table_only(monkeypatch):
+    # scope: the direct answer reads only `notes`; the contact-text leak path (the packet) is covered by
+    # test_contact_leak_packet_labels_contact_fact_as_about_the_contact below
     out = _ask(monkeypatch, [(OTHER, "Not mine", 0)])
     assert out == "You don't have any notes."
     assert "peanut" not in out.lower() and "dana" not in out.lower()
@@ -119,7 +121,7 @@ def test_packet_carries_the_people_rule_line_only_with_people_lines():
     assert m._fold_relational_block({"packet": "p", "refs": [], "count": 0}, {"lines": [], "refs": []})["packet"] == "p"
 
 
-def test_contact_fact_reaches_the_brain_as_about_the_contact(monkeypatch):
+def test_contact_leak_packet_labels_contact_fact_as_about_the_contact(monkeypatch):
     """The fallback path (no direct answer): the REAL compose + fold builds the people section from a contact row, and the
     brain sees it labelled as the contact's, with the rule line, never as the member's own note."""
     from routers import memories as m
