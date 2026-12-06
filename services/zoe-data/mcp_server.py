@@ -2539,13 +2539,15 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
 
     elif name == "note_delete":
         nid = args["note_id"]
+        erase = args.pop("_erase", False) is True      # only an in-process forget sets it (forget_topic._delete_note); not in the schema
         cursor = await db.execute("SELECT id FROM notes WHERE id=? AND user_id=? AND deleted=0", (nid, user_id))
         if not await cursor.fetchone():
             return {"error": f"Note {nid} not found"}
         import note_service
 
         try:
-            await note_service.tool_delete_note_record(db, note_id=nid, user_id=user_id, stamps_at=stamps_at)
+            await note_service.tool_delete_note_record(db, note_id=nid, user_id=user_id, stamps_at=stamps_at,
+                                                       **({"erase": True} if erase else {}))
         except kernel_door.Refused as exc:
             return {"error": exc.line() + " Nothing was deleted.", "status": "refused"}
         await _notify_ui("notes", "note_deleted", {"id": nid})

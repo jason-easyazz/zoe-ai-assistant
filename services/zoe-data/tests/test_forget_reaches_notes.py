@@ -7,8 +7,9 @@ shape behind the pooled ``?`` handle); the delete is the REAL brain ``note_delet
 ``note_service.tool_delete_note_record``) and the read-back is the real ``note_search`` tool. The memory side of the forget
 (``forget_topic.forget``) is stubbed to a ``Result``: its own suites pin it. Invented ids and words only.
 
-Negative control (in this file): ``test_control_a_skipped_delete_is_read_back`` replaces the delete with one that reports success
-and deletes nothing; the same read-back the live case asserts on then still finds the note.
+Negative controls (in this file): ``test_control_a_skipped_delete_is_read_back`` replaces the delete with one that reports success
+and deletes nothing; the same read-back the live case asserts on then still finds the note. ``test_control_a_soft_delete_leaves_the_
+words_in_the_raw_row`` removes the blanking (the plain soft delete): the raw row still holds the words.
 """
 from __future__ import annotations
 
@@ -110,6 +111,46 @@ def test_the_live_case_deletes_the_note_and_search_finds_nothing(world, memory):
     assert memory.calls[-1] == (A, "the shed router wifi password")         # the memory of it is forgotten too
 
 
+def _raw(w, note_id) -> dict:
+    """The RAW row, deleted or not: what is still in the table, whatever the active-row reads say."""
+    return dict(w.con.execute("SELECT title, content, tags, deleted FROM notes WHERE id = ?", (note_id,)).fetchone())
+
+
+def test_the_forgotten_note_s_words_are_gone_from_the_raw_row(world, memory):
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    world.con.execute("UPDATE notes SET tags = 'router,wifi' WHERE id = 'n-shed'")
+    world.con.commit()
+    _say(LIVE)
+    row = _raw(world, "n-shed")
+    assert row["deleted"] == 1 and not row["title"] and not row["content"] and not row["tags"], row
+    left = [v for r in world.con.execute("SELECT * FROM notes") for v in tuple(r) if "plover" in str(v) or "router" in str(v)]
+    assert not left, left                                                     # no column of any row keeps a word of it
+
+
+def test_control_a_soft_delete_leaves_the_words_in_the_raw_row(world, memory, monkeypatch):
+    """The control: the blanking step removed (the delete runs as the plain soft delete). The note leaves every read, yet the raw
+    row still holds the words - exactly what the test above rules out."""
+    import note_service
+
+    real = note_service.tool_delete_note_record
+
+    async def soft(*a, erase=False, **k):
+        return await real(*a, **k)
+
+    monkeypatch.setattr(note_service, "tool_delete_note_record", soft)
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    _say(LIVE)
+    assert _search(world, A, "plover") == [] and "plover" in _raw(world, "n-shed")["content"]
+
+
+def test_the_brain_s_own_note_delete_still_only_soft_deletes(world):
+    import mcp_server
+
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    out = run(mcp_server._execute_tool(world.db, "note_delete", {"note_id": "n-shed"}, {"user_id": A}))
+    assert out["status"] == "deleted" and _raw(world, "n-shed")["content"] == "wifi password is plover-42"
+
+
 def test_control_a_skipped_delete_is_read_back(world, memory, monkeypatch):
     """The control: a delete that says yes and does nothing. The live case's read-back sees the note, so that test is not
     vacuous."""
@@ -179,6 +220,15 @@ def test_a_general_forget_with_no_matching_note_is_as_on_main_and_costs_one_quer
     reply = run(forget_topic.execute(A, "the shed router"))
     assert reply == forget_topic.reply(memory.res, "the shed router")
     assert [e for e in world.log if e[0] == "sql"] and len([e for e in world.log if e[0] == "sql"]) == 1
+
+
+def test_a_general_forget_whose_notes_cannot_be_read_says_so(world, memory, monkeypatch):
+    async def down(*_a, **_k):
+        raise RuntimeError("pool down")
+
+    monkeypatch.setattr(forget_topic, "_topic_notes", down)
+    reply = run(forget_topic.execute(A, "the shed router"))
+    assert reply == forget_topic.reply(memory.res, "the shed router") + " I couldn't check your notes just now, so one may still mention it."
 
 
 def test_a_forget_that_did_not_run_reads_no_notes(world, memory):

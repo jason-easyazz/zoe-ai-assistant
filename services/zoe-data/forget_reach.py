@@ -150,8 +150,8 @@ TABLES: tuple[Store, ...] = (
     _t("background_tasks", WORDS, GAP, "Holds the task text and its result; neither path reaches it."),
     _t("pending_suggestions", WORDS, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),   # Zoe's offers; topic forget: forget_topic._withdraw_offers
     # --- member-owned product data: the member's own lists, notes, calendar, journal, money ---
-    _t("notes", WORDS, GAP, _OWN + " Holds free text. A topic forget that NAMES a note (\"forget the note about X\") deletes the "
-       "member's own matching notes through the note_delete tool (forget_topic._forget_notes) and never says forgotten while one is "
+    _t("notes", WORDS, GAP, _OWN + " Holds free text. A topic forget that NAMES a note (\"forget the note about X\") deletes and "
+       "erases (title, body and tags blanked) the member's own matching notes through the note_delete tool (forget_topic._forget_notes) and never says forgotten while one is "
        "left; a general topic forget deletes none but says how many still mention it (forget_topic._notes_still_saying). Another "
        "member's note is never touched.", entity="forget_topic.execute"),
     _t("journal_entries", WORDS, GAP, _OWN + " Holds free text."),

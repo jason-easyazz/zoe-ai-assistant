@@ -6,8 +6,8 @@ WHERE NOTES LIVE. One Postgres table, ``notes``: ``user_id`` is the note's AUTHO
 
 Each entry point had its own statement (different columns, placeholders and WHERE); unifying them is a separate, later decision,
 so each is kept statement for statement under the name of the entry point it serves. Callers keep their own lookups, refusals,
-notices, memory mirror and commits. Nothing else writes ``notes``: there is no automatic maker and no per-note eraser (a note
-goes when its author deletes it, or with the member's account).
+notices, memory mirror and commits. Nothing else writes ``notes``: there is no automatic maker, and a note goes only when its
+author deletes it (or asks Zoe to forget it: ``tool_delete_note_record(erase=True)`` also blanks its words), or with the member's account.
 """
 from __future__ import annotations
 
@@ -103,9 +103,15 @@ async def tool_update_note_record(db, *, note_id: str, user_id: str, updates: li
     return await kernel_door.write(asked, db.execute(f"UPDATE notes SET {','.join(updates)} WHERE id=? AND user_id=?", params))
 
 
-async def tool_delete_note_record(db, *, note_id: str, user_id: str, stamps_at: Optional[dict] = None):
-    """The brain's ``note_delete`` tool: the member's OWN note only (told as ``private``, as the update is)."""
+async def tool_delete_note_record(db, *, note_id: str, user_id: str, stamps_at: Optional[dict] = None, erase: bool = False):
+    """The brain's ``note_delete`` tool: the member's OWN note only (told as ``private``, as the update is). ``erase`` (a forget
+    that names the note, ``forget_topic._forget_notes``): the same delete, asked at the door as ``note.delete``, and in the SAME
+    statement the note's words (title, body, tags) are blanked, so nothing of it stays readable in the row. Default: today's soft
+    delete, statement for statement."""
     asked = await _gate("note.delete", actor=user_id, note_id=note_id, owner=user_id, visibility="personal", stamps_at=stamps_at)
+    if erase:
+        return await kernel_door.write(asked, db.execute(
+            "UPDATE notes SET title='', content='', tags=NULL, deleted=1, updated_at=NOW() WHERE id=? AND user_id=?", (note_id, user_id)))
     return await kernel_door.write(asked, db.execute("UPDATE notes SET deleted=1, updated_at=NOW() WHERE id=? AND user_id=?",
                                                      (note_id, user_id)))
 

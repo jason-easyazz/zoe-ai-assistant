@@ -565,13 +565,14 @@ async def _topic_notes(user_id: str, groups: list, *, shared: bool) -> list:
 
 
 async def _delete_note(user_id: str, note_id: str) -> bool:
-    """Delete one of the member's own notes through the brain's ``note_delete`` tool (found as theirs, asked at the kernel notes
-    door, the UI told). True only when the tool says it was deleted; a refusal or any failure is False. Never raises."""
+    """Delete AND erase one of the member's own notes through the brain's ``note_delete`` tool (found as theirs, asked at the kernel
+    notes door as ``note.delete``, the UI told; ``_erase`` blanks its title, body and tags in the same statement,
+    ``note_service.tool_delete_note_record``). True only when the tool says it was deleted; a refusal or any failure is False. Never raises."""
     try:
         import json
         import mcp_server
 
-        out = json.loads(await mcp_server.handle_tool("note_delete", {"note_id": note_id},
+        out = json.loads(await mcp_server.handle_tool("note_delete", {"note_id": note_id, "_erase": True},
                                                       actor_context={"user_id": user_id, "source": "forget_topic"}))
         return isinstance(out, dict) and out.get("status") == "deleted"
     except Exception as exc:  # noqa: BLE001
@@ -623,16 +624,16 @@ async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional
 
 async def _notes_still_saying(user_id: str, res: Result, topic: str) -> str:
     """A general topic forget ("forget about X", no note named) never deletes a note, but the reply never stands alone as
-    "forgotten" while the member's own notes still say it: the tail names how many, and how to delete them. "" when none match,
-    when the forget did not run (store down, too many), or when the notes cannot be read. Costs ONE indexed query on the member's
+    "forgotten" while the member's own notes still say it: the tail names how many, and how to delete them. "" when none match
+    or the forget did not run (store down, too many); when the notes cannot be read it says so. Costs ONE indexed query on the member's
     notes (``_topic_notes``). Never raises."""
     if res.store_down or res.too_many:
         return ""
     try:
         n = len(await _topic_notes(user_id, topic_groups(topic), shared=False))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - the forget ran, so the reply must not stand alone as "forgotten"
         logger.info("forget_topic: notes unreadable for the tail (%s)", type(exc).__name__)
-        return ""
+        return " I couldn't check your notes just now, so one may still mention it."
     if not n:
         return ""
     about = topic.strip()
