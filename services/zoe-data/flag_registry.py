@@ -465,6 +465,7 @@ _ENTRIES = (
     _f('ZOE_KOKORO_VOICE', 'str', 'af_sky', doc='docs/knowledge/voice-pipeline.md'),
     _f('ZOE_KOKORO_VOICES', 'str', '', doc='docs/knowledge/voice-pipeline.md'),
     _f('ZOE_KV_MISS_ALERT_STATE', 'str', ''),
+    _f('ZOE_LANDING_BATCH_PROBE', 'bool', True, doc='docs/knowledge/landing-tooling.md', note='read only by scripts/landing/landing_batch.sh (operator tooling, not the service); 0 = the solo per-PR probe path'),
     _f('ZOE_LAN_HOSTS', 'str', '', doc='services/zoe-data/AGENTS.md'),
     _f('ZOE_LATENCY_BASELINE', 'str', ''),
     _f('ZOE_LATENCY_RESULTS', 'str', ''),
