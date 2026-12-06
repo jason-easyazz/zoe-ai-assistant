@@ -94,6 +94,7 @@ def lab(monkeypatch):
               "ZOE_RECALL_EVERY_TURN", "ZOE_RISK_CUES", "ZOE_SEAM_RECALL_INJECT", "ZOE_TRAFFIC_CLASS", "ZOE_RESTRAINT"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("ZOE_NIGHT_MIND", "serve")
+    monkeypatch.setenv("ZOE_COMMITMENTS", "enforce")        # promise lines are listed (and served) only while a check-back can fire
     monkeypatch.setenv("ZOE_SEAM_CONTINUITY_INJECT", "0")
     monkeypatch.setenv("ZOE_IDENTITY_BLOCK", "0")
     st = DictStore()

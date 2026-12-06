@@ -485,6 +485,7 @@ async def record(user_id: str, session_id: str, reply_id: str, promises: Sequenc
         return 0
     gen = erase_gate.generation(user_id) if scheduled_at is None else scheduled_at
     made = 0
+    armed: list = []
     try:
         from db_compat import get_compat_db
 
@@ -517,10 +518,24 @@ async def record(user_id: str, session_id: str, reply_id: str, promises: Sequenc
                     logger.info("COMMITMENT mode=%s event=recorded kind=%s lang=%s due_in_s=%d tool=%d about=%d", md, p.kind, p.lang,
                                 int((p.due - when).total_seconds()), has_tool, int(bool(p.about)))
                     if md == "enforce" and p.kind == "check_back":
-                        await _arm_candidate(db, user_id, cid, "checkback", p, due_hold=True, now=when)
+                        if await _arm_candidate(db, user_id, cid, "checkback", p, due_hold=True, now=when):
+                            armed.append(cid)
                 await db.commit()
+            try:        # a check-back really armed in the pull queue (enforce only) is a receipt the write-claim guard can see; a shadow row never is
+                import write_receipts
+                for cid in armed:
+                    write_receipts.record(user_id, "promise", cid, "commitments.arm")
+            except Exception:  # noqa: BLE001
+                pass
     except Exception as exc:  # noqa: BLE001 - a missing table (0044 not applied) or a DB blip costs only the record
         logger.warning("commitments: record failed (%s) - the promise is not tracked", type(exc).__name__)
+    if made:        # the ledger changed: the member's now card is rebuilt in the background so a new promise shows today, not tomorrow
+        try:
+            import now_card
+
+            now_card.mark_dirty(user_id)
+        except Exception:  # noqa: BLE001
+            pass
     return made
 
 

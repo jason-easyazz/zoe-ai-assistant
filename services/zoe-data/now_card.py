@@ -281,6 +281,8 @@ async def _promises(uid: str, mutes: list) -> tuple:
     one or a forgotten one is left out, as for every other line."""
     import commitments
 
+    if commitments.mode() != "enforce":      # a promise that cannot fire (shadow arms nothing) must not be listed
+        return ()
     rows = await commitments.open_promises(uid, PROMISES_MAX * 2)
     return tuple((cid, due, about, kind) for cid, kind, due, about in rows
                  if _speakable(about, None, f"commitments:{cid}", mutes))[:PROMISES_MAX]
@@ -366,6 +368,20 @@ def invalidate(uid: Optional[str] = None) -> None:
         _ROWS.clear()
     else:
         _ROWS.pop(uid, None)
+
+
+def mark_dirty(uid: str) -> bool:
+    """The commitments ledger gained a row for ``uid``: drop the cached row and rebuild the card in the background. A no-op (False)
+    while the card is off or the id is ineligible; never raises, never waits."""
+    try:
+        uid = (uid or "").strip()
+        if not uid or mode() == "off" or build_eligible(uid):
+            return False
+        invalidate(uid)
+        _spawn(rebuild(uid))
+        return True
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _no_table(exc: BaseException) -> bool:
@@ -538,6 +554,8 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
         try:
             import commitments
 
+            if commitments.mode() != "enforce":     # a card stored while enforcing: a promise that cannot fire is not served
+                raise RuntimeError("promises are listed only in enforce")
             promised = {f"commitments:{i}": a for i, a in (await commitments.still_open(uid, pids)).items()}
             whole.update(promised)         # the WHOLE subject: a mute or forget named past the 90-char display cut still matches
         except Exception:  # noqa: BLE001 - an unknown status is not "still open": the line is dropped

@@ -38,9 +38,10 @@ from typing import Deque, Dict, Iterable, Optional
 # the resolver really made (``smart_home_service.record_device_receipt``, 2026-11-07: "I'll turn the lights on for you." with no
 # tool call): a write receipt never vouches for it, nor it for a write.
 KINDS = ("list", "calendar", "reminder", "note", "timer", "memory", "forget",
-         "list_removed", "calendar_removed", "reminder_removed", "timer_removed", "device")
-#: kinds that are an ACTION, not a stored write: they back only a claim of their own kind
-NOT_A_WRITE = frozenset({"device"})
+         "list_removed", "calendar_removed", "reminder_removed", "timer_removed", "device", "promise")
+#: kinds that are an ACTION, not a stored write: they back only a claim of their own kind. "promise" = a check-back ARMED in the pull queue
+#: (``commitments.record``, enforce only): it backs a promise claim, never "I've saved it"
+NOT_A_WRITE = frozenset({"device", "promise"})
 _COMPATIBLE = {"calendar": {"calendar", "reminder"}, "reminder": {"calendar", "reminder"},
                "note": {"note", "memory"}, "memory": {"note", "memory"},
                "calendar_removed": {"calendar_removed", "reminder_removed"},

@@ -1187,7 +1187,36 @@ async def _child_floor_stream(floor: Any, message: str, session_id: str, user_id
             await aclose()
 
 
+def _honest_promise_text(reply: str, started: float, user_id: str, kwargs: dict[str, Any]) -> str:
+    """One-shot form of ``honest_promise``: the returned text only (``reply`` stays what she said, for the ledger). A turn that made a
+    reminder is untouched; the replay harness is never rewritten."""
+    if kwargs.get("replay_isolation") or not reply:
+        return reply
+    try:
+        import honest_promise
+        import write_receipts
+
+        if write_receipts.has(user_id, started, "reminder"):
+            return reply
+        return honest_promise.rewrite_text(reply)
+    except Exception:  # noqa: BLE001
+        return reply
+
+
 def _brain_streaming_lanes(message: str, session_id: str, user_id: str = "", *, _route_: tuple, **kwargs: Any) -> AsyncIterator[str]:
+    """The lanes, then the honest-promise filter OUTSIDE the commitments recorder (so the ledger still sees what she said)."""
+    out = _brain_streaming_lanes_tracked(message, session_id, user_id, _route_=_route_, **kwargs)
+    if kwargs.get("replay_isolation"):
+        return out
+    try:
+        import honest_promise
+
+        return honest_promise.wrap(out)
+    except Exception:  # noqa: BLE001 - a filter must never stop a turn
+        return out
+
+
+def _brain_streaming_lanes_tracked(message: str, session_id: str, user_id: str = "", *, _route_: tuple, **kwargs: Any) -> AsyncIterator[str]:
     use_flue, failover, observed = _lane_choice(_route_)
     if use_flue:
         if failover:
@@ -1230,11 +1259,11 @@ async def brain_oneshot(message: str, session_id: str, user_id: str = "", **kwar
             else:
                 reply = await _flue_oneshot_labeled(message, session_id, user_id, **kwargs)
             reply = _claim_guarded_text(reply, message, user_id, started, kwargs, implied, session_id)
-            return reply
+            return _honest_promise_text(reply, started, user_id, kwargs)
         lane = _fallback_lane()
         _log_lane(attempted=lane, served=lane, outcome="dispatched", session_id=session_id)
         reply = await _fallback_oneshot(message, session_id, user_id, **kwargs)
         reply = _claim_guarded_text(reply, message, user_id, started, kwargs, implied, session_id)
-        return reply
+        return _honest_promise_text(reply, started, user_id, kwargs)
     finally:
         _provenance_commit(user_id, reply, message, session_id, token, replay=bool(kwargs.get("replay_isolation")))
