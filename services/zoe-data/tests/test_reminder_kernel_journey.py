@@ -20,9 +20,8 @@ Variants:
     ``uncertain`` after the kernel restarts (the delay is a launcher that sleeps after the real handler returns);
   * zoe-data restarts between create and due time: the job is rebuilt by ``reconcile_scheduled_jobs`` while the old process's job
     also fires: one delivery, because of the claim;
-  * LOST REPLY AFTER THE COMMIT, then the client retries: today a SECOND reminder (strict xfail: no idempotency key). "The same id
-    with different arguments must not cause a second write" is BLOCKED by the same missing key: ``ReminderCreate`` and the route
-    carry no request id, so there is nothing to retry against and no test can be written for it;
+  * LOST REPLY AFTER THE COMMIT, then the client retries: with a request id (``ZOE_REMINDER_REQUEST_ID``, issue #2819) the retry is
+    the first reminder, and the same id with different words is refused; without one it is a second reminder, as ever;
   * DELIVERY: an accepting sender versus one that accepts nothing (see the section at the end for what holds today and the gaps).
 
 ISOLATION: the test refuses to run when the database URL is live, or when the kernel socket or state folder resolves under the
@@ -249,9 +248,9 @@ def world(monkeypatch, tmp_path):
             shutil.rmtree(state, ignore_errors=True)
 
 
-def _payload(minutes: int = 4) -> ReminderCreate:
+def _payload(minutes: int = 4, request_id: str | None = None) -> ReminderCreate:
     due = house_now_plus(minutes)
-    return ReminderCreate(title=TITLE, due_date=due[0], due_time=due[1])
+    return ReminderCreate(title=TITLE, due_date=due[0], due_time=due[1], request_id=request_id)
 
 
 _CLOCK = {}
@@ -264,10 +263,10 @@ def house_now_plus(minutes: int):
     return t.strftime("%Y-%m-%d"), t.strftime("%H:%M")
 
 
-async def make_reminder(house, user_id: str = ADULT) -> dict:
+async def make_reminder(house, user_id: str = ADULT, request_id: str | None = None) -> dict:
     _CLOCK["house"] = house
     with kernel_door.request_scope():
-        return await rs.create_reminder_record(_payload(), user={"user_id": user_id, "role": "user"}, db=house.store.handle(),
+        return await rs.create_reminder_record(_payload(request_id=request_id), user={"user_id": user_id, "role": "user"}, db=house.store.handle(),
                                                stamps_at=rs.stamps_now())
 
 
@@ -410,26 +409,32 @@ async def test_zoe_data_restart_between_create_and_due_time_still_one_delivery(w
     assert not house.violations(), house.violations()
 
 
-@pytest.mark.xfail(strict=True, raises=KnownGap, reason="no idempotency key yet: a retry creates a second reminder")
-async def test_retry_after_a_lost_reply_after_the_commit_makes_one_reminder(world):
-    """The commit LANDED but the caller never got the response, so the client asks again with the same words. The route takes no
-    request id (``ReminderCreate`` has none), so today the second call is a second reminder, and so a second delivery. When a
-    key lands this flips to a pass and the mark must come off; the companion case, the SAME key with DIFFERENT arguments must not
-    write a second row, cannot be written until then."""
-    first = await make_reminder(world)
+async def test_retry_after_a_lost_reply_after_the_commit_makes_one_reminder(world, monkeypatch):
+    """The commit LANDED but the caller never got the response, so the client asks again with the same words and the SAME request
+    id (``ZOE_REMINDER_REQUEST_ID``, issue #2819): the retry returns the first reminder, one row, one delivery. (This was a strict
+    xfail until the request id landed.) Without an id a retry is a second reminder, as ever: ``test_retry_without_a_request_id``."""
+    monkeypatch.setenv("ZOE_REMINDER_REQUEST_ID", "1")
+    first = await make_reminder(world, request_id="req-lost-reply")
     assert first["id"] and count(world, "reminders", "deleted = 0") == 1       # setup: the first create committed one row
-    await make_reminder(world)                                                  # the retry
-    _the_gap_is_still_there(count(world, "reminders", "deleted = 0") != 1, "the retry made a second reminder")
+    again = await make_reminder(world, request_id="req-lost-reply")             # the retry
+    assert again["id"] == first["id"] and count(world, "reminders", "deleted = 0") == 1, "the retry made a second reminder"
+    assert count(world, "proactive_scheduled", "item_id = ?", (first["id"],)) == 1
 
 
-async def test_control_a_setup_crash_in_the_retry_gap_test_is_red_not_xfail(world, monkeypatch):
-    async def crash(*_a, **_k):
-        raise RuntimeError("setup crashed")
+async def test_retry_with_the_same_request_id_but_different_words_is_refused_and_writes_nothing(world, monkeypatch):
+    monkeypatch.setenv("ZOE_REMINDER_REQUEST_ID", "1")
+    first = await make_reminder(world, request_id="req-mismatch")
+    changed = _payload(request_id="req-mismatch")
+    changed.title = "something else entirely"
+    with kernel_door.request_scope(), pytest.raises(rs.ReminderRequestIdRefused):
+        await rs.create_reminder_record(changed, user={"user_id": ADULT, "role": "user"}, db=world.store.handle(), stamps_at=rs.stamps_now())
+    assert first["id"] and count(world, "reminders", "deleted = 0") == 1
 
-    monkeypatch.setattr(sys.modules[__name__], "make_reminder", crash)
-    assert _marker(test_retry_after_a_lost_reply_after_the_commit_makes_one_reminder, "xfail").kwargs["raises"] is KnownGap
-    with pytest.raises(RuntimeError):                                           # not KnownGap: pytest would report a failure
-        await test_retry_after_a_lost_reply_after_the_commit_makes_one_reminder(world)
+
+async def test_retry_without_a_request_id_is_a_second_reminder_as_ever(world):
+    await make_reminder(world)
+    await make_reminder(world)
+    assert count(world, "reminders", "deleted = 0") == 2
 
 
 async def test_control_a_record_that_drops_the_receipt_fails_the_commit_stage(world):
