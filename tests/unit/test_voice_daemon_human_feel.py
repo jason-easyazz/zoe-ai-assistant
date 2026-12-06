@@ -625,3 +625,34 @@ def test_the_cancelled_speculation_retry_is_not_relabelled_a_wake_turn(daemon):
                for c in ast.walk(n) if isinstance(c, ast.Call) and ast.unparse(c.func) == "_turn_fn"]
     assert len(retries) == 1, "the cancelled-speculation retry call was not found"
     assert "wake_turn" not in {k.arg for k in retries[0].keywords}
+
+
+def _claim_logs(daemon, monkeypatch, caplog, *, async_on: bool):
+    import logging
+
+    monkeypatch.setattr(daemon, "SPEAKER_ID_ASYNC", async_on)
+    _gate(daemon, monkeypatch, ("casey", 0.9123))
+    monkeypatch.setattr(daemon, "_api_post", lambda *a, **k: {"ok": True})
+    real = daemon._SpeakerJob
+
+    class _DoneEarly(real):                     # the claim is scored before the turn posts: the early-attach path
+        def __init__(self, wav):
+            super().__init__(wav)
+            assert self.wait(5) == ("casey", 0.9123)
+
+    monkeypatch.setattr(daemon, "_SpeakerJob", _DoneEarly)
+    with caplog.at_level(logging.DEBUG, logger=daemon.log.name):
+        _stream(daemon, monkeypatch, prompt_on_empty=False)
+    return " | ".join(r.getMessage() for r in caplog.records)
+
+
+def test_an_early_async_claim_logs_its_timing_but_never_the_member_or_the_score(daemon, monkeypatch, caplog):
+    text = _claim_logs(daemon, monkeypatch, caplog, async_on=True)
+    assert "claim ready before the POST" in text
+    assert "casey" not in text and "0.912" not in text and "0.9123" not in text
+
+
+def test_control_the_inline_path_still_logs_what_the_capture_would_catch(daemon, monkeypatch, caplog):
+    """Control: the same capture on main's own inline line DOES see the member and score, so the test above can fail."""
+    text = _claim_logs(daemon, monkeypatch, caplog, async_on=False)
+    assert "casey" in text and "0.912" in text

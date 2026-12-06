@@ -3950,6 +3950,7 @@ class _SpeakerJob:
         self.claim: object = _CLAIM_UNSET
         self.deferred_utt: "str | None" = None
         self.posted = False
+        self._t0 = time.monotonic()
         self._thread = threading.Thread(target=self._run, args=(wav,), daemon=True, name="speaker-async")
         self._thread.start()
 
@@ -3974,6 +3975,10 @@ class _SpeakerJob:
         resp = _api_post("/api/voice/turn_stream/speaker", body, timeout=5, retries=1)
         self.posted = bool(resp.get("ok", False))
         log.info("speaker-async: claim posted utt=%s ok=%s", utt[:12], self.posted)
+
+    def age_ms(self) -> int:
+        """Milliseconds since scoring started (timing only: no member, no score, ever goes in a log line)."""
+        return int((time.monotonic() - self._t0) * 1000)
 
     def attach_or_defer(self, utt_id: str) -> object:
         """The claim when it is already scored (attach inline), else ``_CLAIM_UNSET`` after arranging the late POST."""
@@ -4895,7 +4900,7 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
             voice_claim = speaker_job.attach_or_defer(utt_id)
             speaker_pending = voice_claim is _CLAIM_UNSET
             if not speaker_pending and voice_claim:   # the sentinel is a truthy object(): test it first
-                log.info("Speaker claim: %s (%.3f)", voice_claim[0], voice_claim[1])
+                log.info("speaker-async: claim ready before the POST (%d ms after scoring started)", speaker_job.age_ms())
     if voice_claim is _CLAIM_UNSET and speaker_job is None:
         try:
             voice_claim = _speaker_claim_to_attach(wav)
