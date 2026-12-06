@@ -2327,6 +2327,13 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Host and Origin check (ZOE_HOST_ORIGIN_CHECK=off|shadow|enforce, default shadow = log only, no response changes;
+# middleware/host_origin.py). Outside CORS, so a cross-site simple request is judged before CORS lets it through; inside the
+# relay gate, which stays outermost. It reads the same browser-origin list as CORS and the WebSocket guard.
+from middleware.host_origin import HostOriginMiddleware  # noqa: E402
+
+app.add_middleware(HostOriginMiddleware, allowed_origins=_allowed_browser_origins)
+
 # Relay ingress gate (flag-dark, ZOE_RELAY_INGRESS - a no-op while it is off). Added LAST so it is the OUTERMOST middleware: a
 # relayed request without a bound client certificate AND a matching device credential is refused before CORS or any route runs.
 app.add_middleware(relay_ingress.RelayIngressMiddleware)
