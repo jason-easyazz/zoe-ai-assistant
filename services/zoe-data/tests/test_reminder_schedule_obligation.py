@@ -514,3 +514,39 @@ async def test_forgetting_an_accented_or_quoted_name_matches_the_notice_data(wor
                           "VALUES ('y', 'user-a', 'note', 'A note', 'plain words', ?, 0, 'now')", (payload,))
     world.db.conn.commit()
     assert await ns.erase_entity("user-a", cascade._name_re("Dana-Lee")) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_member_erase_before_the_commit_takes_the_notice_back(world, monkeypatch):
+    """A WHOLE-MEMBER erase that runs while the recovery's transaction is open (generation bumped): after the commit the notice is gone."""
+    import notifications_store as ns
+    import user_erase_gate as gate
+    real = ns.create_with_reason
+
+    async def erase_meanwhile(*a, **k):
+        out = await real(*a, **k)
+        async with gate.erasing("user-a"):                       # the erase starts and finishes before our commit
+            pass
+        return out
+    monkeypatch.setattr(ns, "create_with_reason", erase_meanwhile)
+    _seed(world, minutes_ago=60 * 24, pending=1)
+    await _scan(world)
+    assert _missed(world) == []
+
+
+@pytest.mark.asyncio
+async def test_a_non_reminder_deferral_leaves_the_reminders_table_alone(world):
+    """schedule_reminder for an item that is not a reminder (an issue id, 'board') writes no ``reminders`` statement; a reminder item does."""
+    from proactive.triggers.reminders import schedule_reminder
+    seen = []
+    real = world.db.execute
+
+    def spy(sql, params=()):
+        seen.append(sql)
+        return real(sql, params)
+    world.db.execute = spy
+    try:
+        await schedule_reminder(user_id="user-a", message="digest", send_at=datetime.now(timezone.utc) + timedelta(hours=1), item_id="board")
+    finally:
+        world.db.execute = real
+    assert not [q for q in seen if q.lstrip().upper().startswith(("UPDATE REMINDERS", "INSERT INTO REMINDERS", "DELETE FROM REMINDERS"))]
