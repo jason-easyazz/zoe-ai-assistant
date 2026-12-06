@@ -22,6 +22,7 @@ import write_receipts
 from guest_policy import require_feature_access
 from models import ReminderCreate
 from push import broadcaster
+from user_rows import ensure_user_row
 
 logger = logging.getLogger(__name__)
 
@@ -422,6 +423,9 @@ async def create_reminder_record(payload: ReminderCreate, *, user: Mapping[str, 
                         stamps_at=stamps_at)
     lost_race: dict | None = None
     async with _reported(asked):
+      # A member who has not chatted yet has no ``users`` row, and ``reminders.user_id`` is a foreign key to it: ensure it
+      # first, as the chat path does (a refused change above never gets here, so a refusal creates no row).
+      await ensure_user_row(db, user_id)
       if request_id:
         # ONE atomic statement: the row, or nothing when (user_id, request_id) exists (a concurrent retry won the race)
         cur = await db.execute(

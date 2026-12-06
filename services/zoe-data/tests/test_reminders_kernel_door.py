@@ -58,6 +58,9 @@ FROZEN = datetime(2026, 6, 10, 4, 0, tzinfo=timezone.utc)
 #: code at all): an independent record, so a change that alters flag-on and flag-off alike still fails the flag-off test.
 BEFORE_THE_DOOR = {
     "create_reminder_record": [
+        # the ONE deliberate addition since the door was captured (issue #2819): the member's ``users`` row, which
+        # ``reminders.user_id`` points at, is ensured first (``user_rows.ensure_user_row``, the chat path's own statement)
+        "INSERT INTO users (id, name, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
         "INSERT INTO reminders ( id, user_id, title, description, reminder_type, category, priority, due_date, due_time, "
         "recurring_pattern, is_active, acknowledged, snoozed_until, visibility, deleted ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, 0)",
         "INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, NOW())",
