@@ -62,6 +62,13 @@ from tts_waterfall import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
+# Set while one PART of a two-request utterance runs (_two_requests_turn): the part's words are kept, its audio is not made.
+_TEXT_ONLY_TURN: contextvars.ContextVar[bool] = contextvars.ContextVar("zoe_voice_text_only_turn", default=False)
+# ...and the speaker-forget epoch the whole utterance read before its first await (warm_speaker), so no part reads a later one.
+_SPLIT_FORGET_EPOCH: contextvars.ContextVar = contextvars.ContextVar("zoe_voice_split_forget_epoch", default=None)
+# ...and WHICH part (1-based) of a two-request utterance runs now; None = an ordinary turn. Set only by _two_requests_turn, never read
+# from the request payload (a caller's own ``_split_part`` field must not change what a turn does, least of all with the flag off).
+_SPLIT_PART_N: contextvars.ContextVar = contextvars.ContextVar("zoe_voice_split_part_n", default=None)
 
 # Strong references to fire-and-forget background tasks. asyncio only keeps a
 # WEAK reference to tasks created by ensure_future, so a GC mid-flight could
@@ -2608,6 +2615,8 @@ async def synthesize(payload: dict, caller: dict = Depends(_require_voice_auth))
     text = (payload or {}).get("text", "")
     if not text or not str(text).strip():
         raise HTTPException(status_code=400, detail="text is required")
+    if _TEXT_ONLY_TURN.get():     # one part of a two-request turn: only its words are used (_two_requests_turn speaks them all)
+        return Response(content=b"", media_type="audio/wav")
 
     # Pre-process: strip markdown and normalise units so TTS sounds natural.
     text = _clean_for_speech(_voice_preprocess(str(text).strip()))[:1200]
@@ -3833,6 +3842,134 @@ async def _run_voice_memory_passes(
 
 
 
+#: a part ended in one of these = the turn now needs the PERSON (an identity / PIN challenge is open, or could not be opened): the rest
+#: of the utterance does not run. (role_blocked is a plain refusal: the other part still runs.)
+_SPLIT_STOP_STATUSES = frozenset({"awaiting_pin", "auth_unavailable"})
+_SPLIT_STOP_NOTES = {
+    "awaiting_pin": "I haven't done the rest yet, so ask me again once you're signed in.",
+    "auth_unavailable": "I haven't done the rest yet, so ask me again once that's sorted.",
+}
+
+
+def _whole_utterance_is_private(text: str) -> bool:
+    """Does a privacy cue cover the WHOLE utterance (off the record / "don't remember this", a forget instruction, a distress
+    hand-off)? Those are judged on the whole turn: cutting it first would leave the cue on the first part only and let the rest be
+    remembered. Fails closed: a detector that errors means "private" (the utterance is not split)."""
+    try:
+        import memory_provenance as _mp
+        import turn_forget as _tf
+
+        return bool(_mp.parse_off_record(text) is not None or _mp._distress(text) or _tf.is_forget_instruction(text))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_epoch=None) -> Optional[dict]:
+    """"add milk to the shopping list and what's on tomorrow": a fast-path command with a SECOND request riding on it. Each part
+    (``two_requests.split``) runs as its own turn through ``voice_command`` (the first on its fast path, the rest wherever they
+    belong: another fast path or the brain), and the replies are said together, in order, as ONE reply. None = one request (the
+    usual case: the caller runs the turn exactly as before). ``ZOE_TWO_REQUESTS`` (default OFF, issue #2819: until a retry cannot repeat the first action) turns it on.
+
+    Each part is a whole turn: it records its own words and reply, shows its own card and has its own speaker check. The parts
+    run text-only (their audio would be thrown away); the combined reply is synthesised once (non-stream) or sentence by
+    sentence by /turn_stream. A part that ends on a question (a confirmation, "which one?") is said LAST, so a "yes" answers it;
+    a part left waiting on a confirmation stops the rest (the next words answer it), and each part not run is named. A part
+    that produced nothing is named too: never a silent half.
+    """
+    try:
+        from typed_env import flag as _flag
+
+        # Re-entry is decided by the ContextVar only (set by this function around each part), never by a request field.
+        if not _flag("ZOE_TWO_REQUESTS") or _SPLIT_PART_N.get() is not None:
+            return None
+        import two_requests as _two
+
+        whole = _normalize_voice_command_text(str((payload or {}).get("text", "")))
+        if _whole_utterance_is_private(whole):
+            return None      # a cue that covers the WHOLE utterance is judged on the whole turn (as before), never on a cut-off part
+        parts = _two.split(whole)
+    except Exception as exc:  # noqa: BLE001 - the split is a nicety; on any doubt the turn runs whole, as before
+        logger.warning("voice/command two-requests split skipped: %s", exc)
+        return None
+    if len(parts) < 2:
+        return None
+    logger.info("voice/command two requests in one utterance: %d parts", len(parts))
+    results: list[dict] = []
+    skipped: list[str] = []
+    stopped_note = ""
+    token, epoch_token = _TEXT_ONLY_TURN.set(True), _SPLIT_FORGET_EPOCH.set(forget_epoch)
+    try:
+        for n, part in enumerate(parts):
+            if results and results[-1].get("pending_confirmation"):
+                # a part asked a question ("which list?"): the next words are its answer, so the rest waits - and is named
+                skipped.append(f"After that, ask me \"{part.rstrip('.?! ')}\" again.")
+                continue
+            sub = {**(payload or {}), "text": part}
+            part_token = _SPLIT_PART_N.set(n + 1)
+            try:
+                res = await voice_command(sub, caller=caller, stream=False, db=db)
+                if hasattr(res, "body_iterator"):
+                    res = await _drain_turn_reply(res)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one part failing never hides the other; it is said plainly below
+                logger.warning("voice/command two-requests part %d failed: %s", n + 1, type(exc).__name__)
+                res = {}
+            finally:
+                _SPLIT_PART_N.reset(part_token)
+            res = res if isinstance(res, dict) else {}
+            if not str(res.get("reply") or "").strip():
+                # never a silent half: a part that produced nothing is named, so the person knows to ask again
+                res = dict(res, reply=f"I didn't manage \"{part.rstrip('.?! ')}\" - could you ask me that again?")
+            results.append(res)
+            if str(res.get("status") or "") in _SPLIT_STOP_STATUSES:
+                # the person must act (enter a PIN) before anything else can run: a second part would open a second challenge and
+                # replace the first part's pending request. Stop; the first part's request stays pending; it is said plainly that
+                # the rest was NOT done (never silently dropped).
+                if n + 1 < len(parts):
+                    stopped_note = _SPLIT_STOP_NOTES[str(res.get("status"))]
+                break
+    finally:
+        _TEXT_ONLY_TURN.reset(token)
+        _SPLIT_FORGET_EPOCH.reset(epoch_token)
+    replies = [str(r.get("reply") or "").strip() for r in results]
+    asks = [r for r in replies if r.endswith("?")]
+    ordered = [r for r in replies if r and not r.endswith("?")] + skipped + asks
+    reply = " ".join(r if r[-1] in ".!?" else r + "." for r in ordered if r)
+    if stopped_note:
+        reply = f"{reply} {stopped_note}".strip()
+    merged = {k: v for r in results for k, v in r.items() if k not in ("reply", "audio_base64", "content_type")}
+    out: dict = {**merged, "ok": True, "panel_id": (payload or {}).get("panel_id") or merged.get("panel_id"), "reply": reply,
+                 "audio_base64": None, "content_type": "audio/wav",
+                 "pending_confirmation": any(bool(r.get("pending_confirmation")) for r in results),
+                 "intent": "two_requests:" + "+".join(str(r.get("intent") or "brain") for r in results)}
+    if not stream and reply:
+        try:
+            audio = await synthesize({"text": reply}, caller=caller)
+            out["audio_base64"] = base64.b64encode(audio.body).decode("ascii") or None
+            out["content_type"] = audio.media_type
+        except Exception as exc:  # noqa: BLE001 - a reply with no audio is still the reply (the panel shows it)
+            logger.warning("voice/command two-requests TTS failed: %s", exc)
+    return out
+
+
+async def _drain_turn_reply(resp) -> dict:
+    """A part answered with a streamed body (the brain's stream wire): its reply is the ``done`` frame's."""
+    import json as _json
+
+    reply = ""
+    async for chunk in resp.body_iterator:
+        for line in (chunk.decode("utf-8", "ignore") if isinstance(chunk, bytes) else str(chunk)).splitlines():
+            if line.startswith("{"):
+                try:
+                    frame = _json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(frame, dict) and frame.get("done"):
+                    reply = str(frame.get("reply") or reply)
+    return {"reply": reply}
+
+
 @router.post("/command")
 async def voice_command(
     payload: dict,
@@ -3858,8 +3995,15 @@ async def voice_command(
     try:  # read FIRST, before any await: a revoke that completes during this turn must win over its speaker note
         import warm_speaker as _ws_mod
         _ws_forget_epoch = _ws_mod.forget_epoch()
+        if _TEXT_ONLY_TURN.get():      # one part of a two-request utterance: the epoch the whole utterance read first
+            _ws_forget_epoch = _SPLIT_FORGET_EPOCH.get()
     except Exception:  # noqa: BLE001 - the memo is a cache hint; no epoch = the old unconditional note
         _ws_forget_epoch = None
+    # AFTER the two epoch reads (no await may come before them): the parts run in this task's context, so they keep the
+    # utterance's erase epoch, and its forget epoch is handed to them
+    _two_out = await _two_requests_turn(payload, caller, stream, db, forget_epoch=_ws_forget_epoch)
+    if _two_out is not None:      # two requests in one utterance: each ran as its own turn, one reply (two_requests.py)
+        return _two_out
     text = str((payload or {}).get("text", "")).strip()
     # SERVER-DECIDED identity (2026-10-18): the panel is the token's own (``_lane_panel_id``); ``identified_user_id`` counts only
     # on the internal PIN replay (``panel_auth.submit_pin``, source ``pin_resume``). Over HTTP it is a raw payload field: ignored.
@@ -3906,6 +4050,7 @@ async def voice_command(
 
     _ng_learn.bind_ask(False)
     if (_ng_learn.mode() != "off" and _named_guests.current() is None and not identified_user_id
+            and _SPLIT_PART_N.get() in (None, 1)      # one voice, one observation per utterance
             and _speaker_verified is False):
         _learned = await _ng_learn.observe(payload, caller, session_id=str((payload or {}).get("session_id") or panel_id),
                                            wake=not (payload or {}).get("window"), text=text)

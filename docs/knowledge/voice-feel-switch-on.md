@@ -139,6 +139,57 @@ traffic; it can only be confirmed or dropped once household turns appear in `FLU
 **Cache re-prefill, [live].** 48 `PANEL_KV_MISS` lines since 2026-10-18 (26 `first`, 22 `warm`); all predate #2484's
 `cause=`, so the cause of any miss is still unknown. That is the first thing to read after a day of household use.
 
+## 2026-12-05 pack: panel side (talking to Zoe should feel like talking to a human)
+
+Owner-approved 2026-12-05. Every item is built **dark** in `scripts/setup/zoe_voice_daemon.py`; flags are the daemon's own
+(unprefixed, registered in `scripts/setup/zoe-voice.env.example`), read once at import from the panel's `.env.voice`, so
+each takes effect on a `zoe-voice` restart on the panel. The zoe-data half is its own PR (flags `ZOE_ACK_CACHED`,
+`ZOE_ACK_CHAT`, `ZOE_SPEAKER_LATE_CLAIM`, `ZOE_VOICE_SAVE_HEARD`, `ZOE_STT_EMPTY_REPAIR`; see voice-pipeline.md).
+Baseline numbers are the 2026-12-05 deep dive's (123 live turns 11-15..12-05; speech end to first offered sound p50
+2.73 s / p90 5.78 s).
+
+| Flag | What changes | Expected effect | Needs on zoe-data | Order |
+|---|---|---|---|---|
+| `SPEAKER_ID_ASYNC` | The speaker embedding runs on a thread; the turn is POSTed at once with `speaker_pending`, the claim follows on `POST /api/voice/turn_stream/speaker`. A claim already scored rides inline as today | `post_ms` p50 184 ms / p90 468 ms is mostly the embedding: -120..-180 ms on every acted-on turn (sim: p50 2.73 -> 2.55 s) | `ZOE_SPEAKER_LATE_CLAIM=1` **first** (an older server ignores `speaker_pending`: the turn would run as a guest) | 1 |
+| `VAD_TAIL_AB=day` + `ZOE_VAD_CLEAN_TAIL_MS=560` + `ZOE_VAD_HESITATION_TAIL_MS=1200` | Two-week A/B: arm B = the patient tail, arm A = today's 640/800; one `TAIL_AB` row per turn | Judge on `still_talking` per 100 (today 9.2; hesitating falls 27 %) and `close=`/`server_first_ms` per arm | none | 2 |
+| `FOLLOW_UP_HANDOFF` | The barge monitor's open mic goes straight to the follow-up window; an answer already under way records at once with no cue; otherwise the cue plays on the open stream | No first-word loss on immediate answers (today: close + beep + re-open + 150 ms drain) | none | 3 |
+| `VOICE_PLAYED_REPORT` | After a barge-in the panel posts which reply chunks were fully played | History keeps only what was heard | `ZOE_VOICE_SAVE_HEARD=1` (without it the report is ignored) | 4 |
+| `BARGE_SEED_HARD_STOP` | On the hard-stop barge path the interrupting words become the next turn (no beep) | Live: 2 of 4 hard-stop barges went unanswered | none | 5 (after the ear test) |
+
+`BARGE_GRACE` (log-only, always on): the highest Silero probability inside the two halves of the 800 ms onset grace, per
+monitor. It is the evidence for a shorter grace: if the second half never reaches `BARGE_IN_THRESHOLD` over a week of
+replies, a 400 ms grace is echo-safe on the Jabra; nothing reads it today.
+
+### Deploy (panel, an operator step)
+
+1. Land the zoe-data PR first and set its flags (`ZOE_SPEAKER_LATE_CLAIM=1` before `SPEAKER_ID_ASYNC`).
+2. `DRY_RUN=1 bash scripts/setup/deploy-pi-voice.sh`, then `bash scripts/setup/deploy-pi-voice.sh` (it verifies `/health`
+   and the shipped md5s, and prints the rollback on failure).
+3. On the panel (`ssh zoe-pi`), add the chosen flags to `/home/pi/.zoe-voice/.env.voice`, then
+   `systemctl --user restart zoe-voice`. Rollback: remove the line(s) and restart (each flag is independent).
+
+### Ear tests (a person must do these; nothing here was heard)
+
+- **Hard-stop seed** (`BARGE_SEED_HARD_STOP=1`, duck off): ask a long question ("tell me about the history of tea"), cut in
+  1-2 s into the answer with a full sentence. Pass: the reply stops, no beep, your sentence is answered. Repeat with the TV
+  on at normal volume and with a cough instead of words: a cough must not become a turn (expect a junk/empty drop, no
+  reply). Check `Barge-in seed:` in `voice.log`.
+- **Duck + seed** (`BARGE_DUCK_ENABLED=1`, the existing path): same script; additionally a short "mm" must only dip the
+  volume and the reply must resume (`BARGE_DECIDE outcome=resume`).
+- **Follow-up hand-off** (`FOLLOW_UP_HANDOFF=1`): ask a question whose answer ends in a question; answer the instant she
+  stops, starting with a distinct first word ("Tuesday works"). Pass: no beep, the transcript starts with your first word.
+  Then wait 1 s before answering: the cue plays, then you are heard as today.
+- **Patient tail** (`VAD_TAIL_AB=turn` for a quick check): say a sentence with a mid-thought "um..." pause of ~1 s.
+  On arm B rows (`TAIL_AB arm=B`) the pause should not end the turn.
+
+### Judging the A/B (two weeks)
+
+`grep TAIL_AB voice.log` - per arm: share of `still_talking=1` among rows with `obs_ms>=1000` (a fast first sound, such
+as a cached acknowledgement, shortens the observed window; both arms are affected alike), and the p50 of
+`server_first_ms` plus the close's `quiet_ms`. Keep arm B if its `still_talking` rate is lower and its p50 is not more
+than ~50 ms slower. Note: on a hesitating fall the deep 640 ms tail still closes a long run of deep quiet (by design),
+so the hesitation tail acts only on quiet that keeps returning to the ambiguous band.
+
 ## Where the numbers come from
 
 - Live logs: `~/.zoe-logs/zoe-data.app.log*` (`FLUE_PREPOST`, `PANEL_KV_MISS`, `SEAM_HOUSEHOLD`, `FLUE_PROMPT_CACHE`,
