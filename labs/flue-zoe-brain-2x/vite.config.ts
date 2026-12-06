@@ -1,5 +1,6 @@
 import { flue } from '@flue/vite';
 import { defineConfig } from 'vite';
+import { bindHost } from './bind-host.ts';
 
 /**
  * Vite build for the lab-only Zoe-brain sidecar.
@@ -17,5 +18,6 @@ import { defineConfig } from 'vite';
  * Build config for flue-zoe-brain-2x.service — the live Zoe brain (:3579).
  */
 export default defineConfig({
-  plugins: [flue()],
+  // bindHost: the built server listens on loopback only (ZOE_BRAIN_HOST, default 127.0.0.1); see bind-host.ts.
+  plugins: [bindHost(), flue()],
 });
