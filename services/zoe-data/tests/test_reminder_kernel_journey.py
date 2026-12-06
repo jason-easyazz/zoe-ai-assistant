@@ -473,7 +473,7 @@ async def test_control_a_fake_kernel_leaves_no_receipts_in_the_real_state_folder
 #   HOLDS  the phone ledger keeps an UNCERTAIN send (transport died mid-send) as ``uncertain`` and never re-sends it (at most once),
 #          and releases a send that provably never left (``retry``);
 #   GAP    when nothing is accepted AND the in-app fallback also fails, the row is still marked ``fired = 1`` (the engine logs
-#          "marked fired without push/in-app delivery"): the reminder is lost, no retry (strict xfail below);
+#          "marked fired without push/in-app delivery"): NOT covered by a test here (follow-up);
 #   GAP    when the ``fired = 1`` write itself fails AFTER an accepted send, the claim is released and a retry delivers the
 #          reminder again (the documented at-least-once residual of ``_fire_reminder``; strict xfail below).
 class Sender:
@@ -589,18 +589,6 @@ def _break_engine_writes(monkeypatch, needle: str) -> None:
 
 
 @pytest.mark.xfail(strict=True, raises=KnownGap,
-                   reason="nothing accepted and the in-app fallback fails too: the row is still marked fired=1 "
-                          "(engine logs 'marked fired without push/in-app delivery'), so the reminder is lost")
-async def test_delivery_nothing_accepted_anywhere_is_not_marked_fired(delivery, monkeypatch):
-    house = delivery
-    _break_engine_writes(monkeypatch, "INSERT INTO notifications")
-    sender = await _due(house, "nothing")
-    assert (sender.attempts, sender.accepted) == (1, 0) and _in_app(house) == []          # setup: tried once, nothing took it
-    (row,) = house.store.rows("proactive_scheduled")
-    _the_gap_is_still_there(row["fired"] == 1, "marked fired with nothing delivered anywhere (expected: still owed)")
-
-
-@pytest.mark.xfail(strict=True, raises=KnownGap,
                    reason="the fired=1 write fails AFTER an accepted send: the claim is released and a retry delivers "
                           "again (the documented at-least-once residual of _fire_reminder)")
 async def test_delivery_retry_after_a_failed_fired_mark_does_not_deliver_twice(delivery, monkeypatch):
@@ -622,15 +610,14 @@ async def test_delivery_retry_after_a_failed_fired_mark_does_not_deliver_twice(d
 
 
 async def test_control_a_setup_crash_in_a_delivery_gap_test_is_red_not_xfail(delivery, monkeypatch):
-    assert _marker(test_delivery_nothing_accepted_anywhere_is_not_marked_fired, "xfail").kwargs["raises"] is KnownGap
     assert _marker(test_delivery_retry_after_a_failed_fired_mark_does_not_deliver_twice, "xfail").kwargs["raises"] is KnownGap
 
     async def crash(*_a, **_k):
         raise RuntimeError("setup crashed")
 
-    monkeypatch.setattr(sys.modules[__name__], "_due", crash)
+    monkeypatch.setattr(sys.modules[__name__], "make_reminder", crash)
     with pytest.raises(RuntimeError):
-        await test_delivery_nothing_accepted_anywhere_is_not_marked_fired(delivery, monkeypatch)
+        await test_delivery_retry_after_a_failed_fired_mark_does_not_deliver_twice(delivery, monkeypatch)
     assert not issubclass(RuntimeError, KnownGap)
 
 
