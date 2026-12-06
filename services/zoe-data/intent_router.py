@@ -3054,7 +3054,8 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
                 due_time=slots.get("time") or None,
                 category=slots.get("category") or "general",
                 recurring_pattern=slots.get("recurrence") or None,
-                request_id=slots.get("request_id"),     # a retrying brain tool call sends one (ZOE_REMINDER_REQUEST_ID)
+                # a retrying brain tool call sends one; a voice/chat turn gets its turn's (reminder_turn_id; None = flag off or no turn identity)
+                request_id=slots.get("request_id") or _turn_request_id(),
             )
             reminder = await create_reminder_record(payload, user=user, db=db, stamps_at=stamps_at)
         reply = _format_response(intent, json.dumps(reminder, default=str))
@@ -4563,6 +4564,14 @@ def _note_forget_session(user_id: str) -> None:
         forget_session.note_forget(user_id)
     except Exception:  # noqa: BLE001
         pass
+
+
+def _turn_request_id():
+    try:
+        from reminder_turn_id import turn_request_id
+        return turn_request_id()
+    except Exception:  # noqa: BLE001 - the id is a safety net; without it a create is main's
+        return None
 
 
 async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Optional[memory_actor.Acting]" = None,

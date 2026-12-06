@@ -50,6 +50,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+import typed_env
 from typed_env import env_bool
 
 logger = logging.getLogger(__name__)
@@ -66,6 +67,16 @@ LABELS = {"routines": "Routines", "people": "People", "school": "School", "dates
 NEVER = frozenset({"affect", "family_conflict", "grief", "mood"})
 TEXT_MAX = 280
 ADMIN_ROLES = frozenset({"admin", "family-admin"})
+
+
+def _admin_roles() -> frozenset:
+    """The admin role set for ONE decision (one flag read): ``ADMIN_ROLES``, or the unified set when ``identity`` is listed in
+    ``ZOE_PERMISSIONS`` (permissions P0, D17)."""
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity
+
+        return permissions_identity.ADMIN_ACCOUNT_ROLES
+    return ADMIN_ROLES
 
 
 class CurationRefused(Exception):
@@ -133,7 +144,8 @@ async def account(db, user_id: str) -> Account:
 async def require_curator(db, user: dict) -> Account:
     """The curator behind an already-identified member session (``memory_space.require_member`` ran first): an adult admin."""
     me = await account(db, str(user.get("user_id") or ""))
-    if str(user.get("role") or "") not in ADMIN_ROLES or me.role not in ADMIN_ROLES or me.kind != "adult":
+    admins = _admin_roles()
+    if str(user.get("role") or "") not in admins or me.role not in admins or me.kind != "adult":
         raise CurationRefused(403, "Only a grown-up household admin can add memories for someone.")
     return me
 
@@ -160,7 +172,7 @@ async def policy(db, curator: Account, member_id: str) -> Policy:
     is re-read from the account here (never trusted from the caller's ``Account``), so a forged one curates nothing."""
     _require_enabled()
     real = await account(db, curator.user_id)
-    if real.role not in ADMIN_ROLES or real.kind != "adult":
+    if real.role not in _admin_roles() or real.kind != "adult":
         raise CurationRefused(403, "Only a grown-up household admin can add memories for someone.")
     if member_id == curator.user_id:
         raise CurationRefused(400, "These are your own memories: add them on your own Memories page.")
@@ -711,7 +723,7 @@ async def by_voice(text: str, member_id: str, *, svc: Any = None) -> Optional[st
     acting = memory_actor.member(member_id)      # the curator's snapshot from when they spoke: before the connection, the account and the people are read
     async with get_compat_db() as db:
         me = await account(db, member_id)
-        if me.role not in ADMIN_ROLES or me.kind != "adult":
+        if me.role not in _admin_roles() or me.kind != "adult":
             return None
         matches = [m for m in await members_for(db, me) if m["name"].split(" ")[0].lower() == name.lower()]
         if not matches:

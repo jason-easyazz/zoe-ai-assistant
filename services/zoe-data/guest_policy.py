@@ -17,6 +17,7 @@ from fastapi import HTTPException
 from prometheus_client import Counter
 
 from memory_metrics import REGISTRY
+import typed_env
 
 # Intent names considered household-safe by default.
 PUBLIC_HOUSEHOLD_INTENTS: frozenset[str] = frozenset({
@@ -209,6 +210,11 @@ def default_capability_matrix() -> dict[str, dict[str, Any]]:
 
 
 def _canonical_role(role: str | None) -> str:
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        # permissions P0 (D33): a child / family_member / super_admin is no longer folded into the guest row
+        import permissions_identity
+
+        return permissions_identity.matrix_role(role)
     r = str(role or "guest").strip().lower()
     r = _ROLE_ALIAS.get(r, r)
     if r not in FIXED_ROLES:

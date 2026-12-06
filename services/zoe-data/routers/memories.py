@@ -23,6 +23,7 @@ from fastapi.responses import JSONResponse
 
 from auth import (
     _has_valid_internal_token,
+    admin_role_or,
     get_current_user,
     require_admin,
     require_internal_token,
@@ -248,7 +249,7 @@ async def review_memory(
     if current is None:
         raise HTTPException(status_code=404, detail="Memory not found")
     owner = current.metadata.get("user_id") or current.metadata.get("wing")
-    is_admin = (user.get("role") or "").lower() == "admin"
+    is_admin = admin_role_or((user.get("role") or "").lower(), ("admin",))
     if owner and owner != user["user_id"] and not is_admin:
         raise HTTPException(status_code=403, detail="Cannot review another user's memory")
     import memory_space
