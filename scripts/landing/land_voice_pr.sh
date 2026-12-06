@@ -14,12 +14,15 @@ set -u; PR=$1; WT=$2; BR=$3; TITLE=$4; cd "$LANDING_REPO" || exit 1
 # 1) the night gate is the FIRST thing, before any gh/ssh call (a paused invocation used to live ~5 s - long enough for the window to see it);
 # 2) every wait below is bounded by DEADLINE, and the probe never STARTS unless PROBE_NEED seconds remain; 3) the brain lock is held only for the
 # probe itself and dropped the moment it ends; 4) the post-probe CI wait is bounded by DEADLINE (an armed merge stays armed, bound to its head).
-if bash "$LANDING_DIR/night_busy.sh" voice; then echo "[$(date +%T)] #$PR night pause (night_busy voice) - exit 9"; exit 9; fi
+# The gate and DEADLINE come from ONE call, one clock reading (`voice-deadline`): asked separately, "may run" at 01:54:59 could be followed by tomorrow's deadline at 01:55:00.
+# No number back = no budget known = not landing (fail closed).
+if DEADLINE=$(bash "$LANDING_DIR/night_busy.sh" voice-deadline); then echo "[$(date +%T)] #$PR night pause (night_busy voice) - exit 9"; exit 9; fi
+[[ $DEADLINE =~ ^[0-9]+$ ]] || { echo "[$(date +%T)] #$PR night gate gave no deadline - not landing (exit 9)"; exit 9; }
 log(){ echo "[$(date +%T)] #$PR $*"; }; avail(){ awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
 # 2026-10-29: the operator hold lists (coord/hold.txt, chain-hold.txt) bind the voice lander too - a held PR is not touched at all
 # (no disarm, no update-branch, no probe). It used to read neither, so a held voice PR was landed anyway.
 if landing_is_held "$PR"; then log "on a hold list - not landing (exit 10)"; exit 10; fi
-DEADLINE=$(bash "$LANDING_DIR/night_busy.sh" deadline); PROBE_NEED=1500
+PROBE_NEED=1500
 left(){ echo $(( DEADLINE - $(landing_now) )); }
 # need_probe_time <what>: not enough time before the window for the probe -> leave NOTHING behind (callers have not taken the lock / stopped Kokoro yet)
 need_probe_time(){ [ "$(left)" -ge "$PROBE_NEED" ] || { echo "[$(date +%T)] #$PR only $(left)s before the night window guard ($PROBE_NEED needed for the probe) while $1 - exit 9, re-queued"; exit 9; }; }

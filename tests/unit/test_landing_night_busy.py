@@ -333,3 +333,64 @@ def test_an_unreadable_or_odd_night_unit_state_is_busy_never_idle(rig, kind, hhm
 def test_only_inactive_or_failed_counts_as_idle(rig, text):
     day_ok(rig, "always")
     assert busy(rig, "deploy", "12:00", FAKE_STATE_UNIT="zoe-night-window.service", FAKE_STATE_TEXT=text) == RUN
+
+
+# ---- voice-deadline: the voice answer and the deadline from ONE clock reading (review on #2778) ------------------
+
+def voice_deadline(rig, hhmm, day=DAY, sec=0, **extra):
+    r = rig.run("night_busy.sh", "voice-deadline", ZOE_LANDING_NOW_EPOCH=str(epoch(day, hhmm, sec)), **extra)
+    return r.returncode, r.stdout.strip()
+
+
+def test_voice_deadline_answers_like_voice_and_adds_the_deadline_only_when_voice_may_run(rig):
+    assert voice_deadline(rig, "23:30") == (RUN, str(epoch("2026-10-30", "01:50")))
+    assert voice_deadline(rig, "00:30") == (RUN, str(epoch(DAY, "01:50")))
+    assert voice_deadline(rig, "01:55") == (PAUSE, "")                       # paused: no number, the lander does not start
+    assert voice_deadline(rig, "12:00") == (PAUSE, "")                       # the daytime pause, no lift
+    for hhmm in ("06:59", "12:00", "01:54", "01:55", "02:30", "04:30"):      # same exit code as `voice`, every slot
+        assert voice_deadline(rig, hhmm)[0] == busy(rig, "voice", hhmm), hhmm
+
+
+def test_a_may_run_before_0155_never_comes_with_tomorrows_deadline(rig):
+    """The last second before the pause: voice still says "may run", and the deadline from the SAME reading is today's 01:50 (already past = no budget), never ~24 hours."""
+    rc, out = voice_deadline(rig, "01:54", sec=59)
+    assert rc == RUN and int(out) == epoch(DAY, "01:50") and int(out) < epoch(DAY, "01:54", 59)
+    rc, out = voice_deadline(rig, "01:49", sec=59)
+    assert rc == RUN and int(out) == epoch(DAY, "01:50")
+
+
+def _ticking_date(rig, start: int, step: int):
+    """A `date` first on PATH whose bare `+%s` (the landing clock) starts at `start` and jumps `step` seconds on every read; every other use is the real date."""
+    real = __import__("shutil").which("date")
+    counter = rig.tmp / "clock-reads"
+    counter.write_text("0")
+    shim = rig.bin / "date"
+    shim.write_text(f'#!/bin/bash\nif [ "$#" = 1 ] && [ "$1" = "+%s" ]; then n=$(cat "{counter}"); echo $(( {start} + n * {step} )); echo $(( n + 1 )) > "{counter}"; exit 0; fi\n'
+                    f'exec {real} "$@"\n')
+    shim.chmod(0o755)
+    return counter
+
+
+def test_the_0149_59_to_0155_crossing_one_call_reads_the_clock_once_and_two_calls_disagree(rig):
+    """The crossing itself, with a clock that moves between reads (01:49:59, then 01:55:00). ONE `voice-deadline` call: may run, today's 01:50, the clock read once.
+    Control - the old two calls on the same moving clock: `voice` says may run, then `deadline` answers TOMORROW's 01:50 (the ~24 h budget this fix removes)."""
+    start = epoch(DAY, "01:49", 59)
+    counter = _ticking_date(rig, start, 301)
+    r = rig.run("night_busy.sh", "voice-deadline")
+    assert (r.returncode, r.stdout.strip()) == (RUN, str(epoch(DAY, "01:50"))) and counter.read_text().strip() == "1"
+    counter.write_text("0")
+    assert rig.run("night_busy.sh", "voice").returncode == RUN
+    assert int(rig.run("night_busy.sh", "deadline").stdout) == epoch("2026-10-30", "01:50")
+    (rig.bin / "date").unlink()
+
+
+def test_the_voice_lander_takes_its_gate_and_its_deadline_from_one_call_and_fails_closed():
+    import re
+    from tests.unit.landing_fakes import LANDING
+    src = (LANDING / "land_voice_pr.sh").read_text()
+    code = "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
+    assert code.count('DEADLINE=$(bash "$LANDING_DIR/night_busy.sh" voice-deadline)') == 1
+    assert not re.search(r'night_busy\.sh"? deadline', code) and code.count("DEADLINE=") == 1, "the deadline is never computed by a second call"
+    first = next(ln for ln in code.splitlines() if "night_busy.sh" in ln)
+    assert "voice-deadline" in first and "exit 9" in first, "the one call is still the first night gate"
+    assert '[[ $DEADLINE =~ ^[0-9]+$ ]] ||' in code

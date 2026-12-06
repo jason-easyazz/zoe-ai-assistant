@@ -1,5 +1,5 @@
 #!/bin/bash
-# night_busy.sh voice|deploy|test|deadline -> exit 0 when that kind of work must PAUSE now, 1 when it may run.
+# night_busy.sh voice|voice-deadline|deploy|test|deadline -> exit 0 when that kind of work must PAUSE now, 1 when it may run.
 # Replaces the fixed 01:50-04:55 blackout (owner, 2026-10-19: "doesn't the night brain only take like 15 minutes").
 # The window is ONE orchestrator since 2026-11-09: it starts 02:00 (+<=2 min jitter; 02:30 until the router-train stage, 2026-12-01), runs the backup and the memory export, sleeps Zoe ~02:20,
 # re-passes the pendant audio, runs the 12B jobs, trains the router on the GPU if time allows, and is over by 03:55. (Measured 10-12..10-18, before the fold: started 02:50 and FINISHED 02:52-03:10.)
@@ -44,13 +44,24 @@ finished_tonight(){
 # A lander that started at 01:20, or sat 30 min on CI with the probe lock held, used to straddle the window's stops and made the window refuse
 # (2026-10-26, a lost 12B night). The window's busy check pgreps `land_voice_pr.sh` and probes /tmp/zoe-brain-window.lock,
 # so BOTH must be gone by this instant.
+# `night_busy.sh voice-deadline` (review on #2778): the voice answer AND the deadline from ONE clock reading. Exit code as `voice`; when voice may run (exit 1) it also
+# prints the deadline. A lander that asked `voice` and then `deadline` in two calls could be told "may run" at 01:54:59 and get TOMORROW's 01:50 a second later (the roll at
+# 01:55), i.e. ~24 hours of budget across tonight's window. One reading cannot disagree with itself: "may run" before 01:55 always comes with today's 01:50.
+deadline_of_now(){
+  local d
+  d=$(date -d "$today 01:50" +%s); [ "$now" -ge "$(date -d "$today 01:55" +%s)" ] && d=$(date -d "$(date -d "$today +1 day" +%F) 01:50" +%s)
+  skip_night && d=$(date -d "$(date -d "$today +1 day" +%F) 01:50" +%s)
+  echo "$d"
+}
+if [ "$kind" = voice-deadline ]; then
+  kind=voice
+  trap 'rc=$?; [ "$rc" = 1 ] && deadline_of_now; exit $rc' EXIT
+fi
 if [ "$kind" = deadline ]; then
   # The deadline rolls to tomorrow only when the voice PAUSE (01:55) has begun: between 01:50 and 01:55 `voice` still says "may run", and a lander asking then must get
   # today's (already past) 01:50, i.e. no budget, never ~24 hours.
-  d=$(date -d "$today 01:50" +%s); [ "$now" -ge "$(date -d "$today 01:55" +%s)" ] && d=$(date -d "$(date -d "$today +1 day" +%F) 01:50" +%s)
-  # a night lifted by night-skip (today's date, timer inactive) has no 01:50 deadline: print the next real one, tomorrow's (one hop)
-  skip_night && d=$(date -d "$(date -d "$today +1 day" +%F) 01:50" +%s)
-  echo "$d"; exit 0
+  # a night lifted by night-skip (today's date, timer inactive) has no 01:50 deadline: the next real one, tomorrow's (one hop)
+  deadline_of_now; exit 0
 fi
 active zoe-night-window.service && exit 0
 case "$kind" in

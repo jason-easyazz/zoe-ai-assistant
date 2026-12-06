@@ -78,9 +78,10 @@ def test_the_stage_runs_after_the_last_12b_job_inside_the_sleep_and_before_the_r
     assert wake_order(host) == list(nw.RESTORE_ORDER)                                        # the window's own restore, in its own order
 
 
-def test_the_stage_stops_and_starts_no_service_itself(tmp_path):
-    """From the 12B's unload (the stage path's first act: just BEFORE the stage) through the stage and up to the restore's explicit speech stop (just AFTER it), nothing
-    stops, starts or restarts speech, router, zoe-data or the brain: those belong to the window's own sleep and restore."""
+def test_the_window_stops_and_starts_no_service_around_the_stage(tmp_path):
+    """What the WINDOW does around the stage (the stage here is a stand-in, so this says nothing about the stage's own commands - the next test runs the real one): from the
+    12B's unload (the stage path's first act) through the stage and up to the restore's explicit speech stop, the window stops, starts or restarts none of speech, router,
+    zoe-data or the brain."""
     w, host, _, seen = run_night(tmp_path)
     assert w.run() == nw.EXIT_OK
     cmds = host.joined()

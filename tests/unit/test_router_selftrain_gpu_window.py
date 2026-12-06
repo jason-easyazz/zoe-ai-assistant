@@ -1064,6 +1064,48 @@ def test_recover_if_marked_heals_an_interrupted_swap_whatever_the_flag_says(tmp_
     assert rs.main() == 0 and reached == [] and reads == []          # no marker: nothing runs, no flag read
 
 
+def test_the_real_recovery_puts_the_last_known_good_model_back_with_the_flag_off_and_control(tmp_path, monkeypatch):
+    """The test above shows ``--recover-if-marked`` REACHES the recovery with the flag off; this one runs the REAL ``recover()`` (and the real ``restore_lkg`` /
+    ``validate_lkg`` / ``restart_and_verify_sidecar``) on a fake interrupted swap: the served file holds an unverified candidate, the marker names the archived
+    last-known-good. Only the outside world is replaced (the health probe, the sidecar's /props answer, the systemctl seam). Flag OFF throughout."""
+    import io
+    served, archive = tmp_path / "served.gguf", tmp_path / "archive"
+    archive.mkdir()
+    lkg = archive / "router-lkg.gguf"
+    lkg.write_bytes(rs.GGUF_MAGIC + b"last-known-good" * 8)
+    served.write_bytes(rs.GGUF_MAGIC + b"UNVERIFIED-candidate" * 8)
+    marker, gpu_marker = tmp_path / "deploy_in_progress.json", tmp_path / "gpu_window_open.json"
+    for name, value in (("DEPLOY_MARKER", marker), ("GPU_MARKER", gpu_marker), ("SERVED_GGUF", served), ("ARCHIVE_DIR", archive), ("MIN_GGUF_BYTES", 16)):
+        monkeypatch.setattr(rs, name, value)
+    monkeypatch.delenv("ZOE_ROUTER_SELFTRAIN", raising=False)                                   # OFF
+    flag_reads: list = []
+    real_flag = rs.scheduled_flag_on
+    monkeypatch.setattr(rs, "scheduled_flag_on", lambda env=None: flag_reads.append(1) or real_flag({}))
+    units: list = []
+    monkeypatch.setattr(rs, "systemctl", lambda *a, **k: units.append(a) or rs.subprocess.CompletedProcess(a, 0, "", ""))
+    monkeypatch.setattr(rs, "http_ok", lambda url, timeout=5: True)                              # the brain and the restarted sidecar answer
+    monkeypatch.setattr(rs.urllib.request, "urlopen", lambda url, timeout=10: io.BytesIO(json.dumps({"model_path": str(served)}).encode()))
+    monkeypatch.setattr(sys, "argv", ["router_selftrain.py", "--recover-if-marked"])
+
+    # control first: no marker -> the candidate stays where it is, nothing is restarted
+    assert rs.main() == 0 and served.read_bytes() != lkg.read_bytes() and units == []
+
+    marker.write_text(json.dumps({"last_known_good": str(lkg), "served": str(served), "stamp": "t"}))
+    assert rs.main() == 0
+    assert served.read_bytes() == lkg.read_bytes(), "the last-known-good model is back on the served path"
+    assert ("restart", rs.SIDECAR_UNIT) in units and not [u for u in units if u[0] in ("stop", "start") and rs.BRAIN_UNIT in u]
+    assert not marker.exists(), "a verified restore clears the marker"
+    assert flag_reads == [], "healing a swap never depends on (or reads) the self-training flag"
+
+    # a marker that points OUTSIDE the archive is refused and the served file is left alone (the real validate_lkg)
+    served.write_bytes(rs.GGUF_MAGIC + b"UNVERIFIED-candidate" * 8)
+    stray = tmp_path / "stray.gguf"
+    stray.write_bytes(rs.GGUF_MAGIC + b"somebody-elses-file" * 8)
+    marker.write_text(json.dumps({"last_known_good": str(stray), "served": str(served), "stamp": "t"}))
+    units.clear()
+    assert rs.main() == 1 and served.read_bytes() != stray.read_bytes() and units == [] and marker.exists()
+
+
 def test_armed_answers_from_the_scripts_own_flag(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["router_selftrain.py", "--armed"])
     monkeypatch.setattr(rs, "scheduled_flag_on", lambda env=None: False)

@@ -403,6 +403,8 @@ The rule itself lives in [scripts/AGENTS.md](../../scripts/AGENTS.md) ("Brain-wi
   gate first, every wait deadline-bounded, no probe start with under 25 min left, lock held only for the probe, post-probe
   CI wait bounded. The window waits for a held lock instead of refusing, and retries at 03:05 / 03:15 only after a refused start (see
   [night-window.md](night-window.md) section 16).
+  The lander takes its night gate and that deadline from ONE call (`night_busy.sh voice-deadline`, one clock reading, 2026-12-07): asked in two
+  calls, "may run" at 01:54:59 could be followed a second later by tomorrow's deadline, a day of budget across tonight's window.
 
 The operator-local gate that landers consult is `~/.zoe/agent-tools/night_busy.sh voice|deploy|test` (exit 0 =
 pause, 1 = may run). This section keeps the why.
