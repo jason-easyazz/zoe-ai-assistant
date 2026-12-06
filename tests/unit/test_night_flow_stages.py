@@ -199,6 +199,8 @@ def test_a_post_stage_that_raises_is_isolated(tmp_path):
 
     def boom(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "zoe-voice-regression.service" in argv:
+            host.start_stage_unit("zoe-voice-regression.service")                       # our start ran and the driver's poll saw it, then the stage was aborted
+            tick()
             raise nw.Aborted("signal 15")
         return orig(argv, timeout, env, tick, log_path, interval)
     host.run_watched = boom
@@ -495,6 +497,8 @@ def test_a_killed_run_stops_exactly_the_units_it_started_and_no_others(tmp_path,
 
     def die_in_offbox(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "zoe-offbox-backup.service" in argv:
+            host.start_stage_unit("zoe-offbox-backup.service")                            # our start ran: a new InvocationID, the unit is running ...
+            tick()                                                                        # ... and the driver's poll saw it (the ownership proof)
             raise SystemExit(143)                                                         # the driver is killed while the off-box stage runs (BaseException: nothing in it catches)
         return orig(argv, timeout, env, tick, log_path, interval)
     host.run_watched = die_in_offbox
@@ -503,14 +507,17 @@ def test_a_killed_run_stops_exactly_the_units_it_started_and_no_others(tmp_path,
     # (a) killed in the 2nd unit: the 1st was seen finishing, only the 2nd is left
     with pytest.raises(SystemExit):
         w.run_after_jobs()
-    assert nw.read_own_stages(nw.own_stages_path(cfg, "inv-night")) == ["zoe-offbox-backup.service"]
+    assert list(nw.read_own_stages(nw.own_stages_path(cfg, "inv-night"))) == ["zoe-offbox-backup.service"]
+    assert nw.read_own_stages(nw.own_stages_path(cfg, "inv-night"))["zoe-offbox-backup.service"]["id"] == host.invocations["zoe-offbox-backup.service"]
     nw.stop_own_stages(cfg, "inv-night", host, log=lambda _m: None)
     stops = [c for c in host.joined() if c.startswith("systemctl --user stop ")]
     assert stops == ["systemctl --user stop zoe-offbox-backup.service"], "(3) the replay the driver saw finish is not stopped again; nothing else is"
     assert host.joined()[-1] == "systemctl --user unset-environment NIGHT_FLOW_STAGE"
     assert not nw.own_stages_path(cfg, "inv-night").exists(), "the net removes its file"
     # (b) two started, killed with both open (a hard kill leaves both records): exactly those two
-    nw.own_stages_path(cfg, "inv-night").write_text(json.dumps({"units": ["zoe-voice-regression.service", "zoe-backup-verify.service"]}))
+    for u in ("zoe-voice-regression.service", "zoe-backup-verify.service"):
+        host.start_stage_unit(u)
+    nw.own_stages_path(cfg, "inv-night").write_text(json.dumps({"stages": {u: {"pre": "", "id": host.invocations[u]} for u in ("zoe-voice-regression.service", "zoe-backup-verify.service")}}))
     n0 = len(host.joined())
     nw.stop_own_stages(cfg, "inv-night", host, log=lambda _m: None)
     assert sorted(c for c in host.joined()[n0:] if c.startswith("systemctl --user stop ")) == ["systemctl --user stop zoe-backup-verify.service", "systemctl --user stop zoe-voice-regression.service"]
@@ -538,9 +545,100 @@ def test_a_state_file_from_another_invocation_is_ignored_and_old_ones_are_cleane
     net()
     assert _stops(host) == [], "another invocation's file never causes a stop"
     assert not other.exists() and fresh_other.exists(), "a stale file is deleted unread; a fresh one (another live run) is left"
-    nw.own_stages_path(cfg, "inv-now").write_text(json.dumps({"units": ["zoe-backup.service", "../etc", "zoe-offbox-backup.service"]}))
+    host.start_stage_unit("zoe-offbox-backup.service")
+    host.start_stage_unit("zoe-backup.service")
+    nw.own_stages_path(cfg, "inv-now").write_text(json.dumps({"stages": {u: {"pre": "", "id": host.invocations.get(u, "x")} for u in ("zoe-backup.service", "../etc", "zoe-offbox-backup.service")}}))
     net()
     assert [c for c in _stops(host) if " stop " in c] == ["systemctl --user stop zoe-offbox-backup.service"], "only post-stage unit names are ever acted on"
+
+
+def _own(cfg, recs, inv="inv-night"):
+    cfg.night_dir.mkdir(parents=True, exist_ok=True)
+    nw.own_stages_path(cfg, inv).write_text(json.dumps({"stages": recs}))
+
+
+def test_the_exit_net_stops_a_unit_only_while_it_runs_under_the_invocation_this_run_confirmed(tmp_path):
+    """Review of e1db08387: the record was written before `systemctl start`, so a kill in between - or a start that no-oped on a unit someone else was running - left a record
+    for a unit this run never started, and the net stopped it. Ownership is now PROVEN: the net stops only a unit running under the InvocationID the driver confirmed after its
+    own start. Control run while writing: owned_now made to return True for any recorded unit -> the foreign-restart and unconfirmed cases below are stopped and this fails."""
+    w, host, cfg, net = _net(tmp_path)
+    off, ver, voice = "zoe-offbox-backup.service", "zoe-backup-verify.service", "zoe-voice-regression.service"
+    host.start_stage_unit(off)
+    ours = host.invocations[off]
+    host.start_stage_unit(ver)
+    mine_then = host.invocations[ver]
+    host.start_stage_unit(ver)                                                           # someone else restarted the drill after ours ended: a NEW invocation
+    host.start_stage_unit(voice)                                                         # running, but our start was never confirmed (killed between start and the poll)
+    _own(cfg, {off: {"pre": "", "id": ours}, ver: {"pre": "", "id": mine_then}, voice: {"pre": "old", "id": ""}})
+    assert net() == nw.EXIT_OK
+    assert [c for c in _stops(host) if " stop " in c] == [f"systemctl --user stop {off}"], "only the proven-ours unit is stopped"
+    assert _stops(host)[-1] == "systemctl --user unset-environment NIGHT_FLOW_STAGE", "the flow variable is still cleared"
+    assert ver in host.stage_running and voice in host.stage_running
+
+
+def test_a_unit_started_elsewhere_between_the_check_and_our_start_is_not_stopped_by_the_timeout(tmp_path, monkeypatch):
+    """The driver's own timeout stop holds the same proof: if the InvocationID it confirmed is not the one running now, it does not stop the unit."""
+    monkeypatch.setenv("INVOCATION_ID", "inv-night")
+    w, host, cfg = run_flow(tmp_path)
+    w.cfg.after_stages = ("offbox_backup",)
+    w.restore_ok = True
+    orig = host.run_watched
+
+    def started_then_replaced(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
+        res = orig(argv, timeout, env, tick, log_path, interval)                         # ours ran and was confirmed, then timed out (still running) ...
+        host.start_stage_unit("zoe-offbox-backup.service")                                # ... and an operator restarted it: a new invocation
+        return res
+    host.job_rc["-c"] = 124
+    host.run_watched = started_then_replaced
+    w.run_after_jobs()
+    assert "systemctl --user stop zoe-offbox-backup.service" not in host.joined()
+    assert "zoe-offbox-backup.service" in host.stage_running
+    host2_w, host2, _ = run_flow(tmp_path / "b")
+    host2_w.cfg.after_stages = ("offbox_backup",)
+    host2_w.restore_ok = True
+    host2.job_rc["-c"] = 124
+    host2_w.run_after_jobs()
+    assert "systemctl --user stop zoe-offbox-backup.service" in host2.joined(), "control: our own timed-out run IS stopped"
+
+
+def test_a_stage_that_runs_to_its_deadline_is_stopped_and_cleaned_up_before_the_flow_end(tmp_path, monkeypatch):
+    """Review of e1db08387: a post stage could run to one minute before the flow end, then the kill grace, `systemctl stop` and the unset pushed past it. Each stage's kill time
+    now keeps its own stop + cleanup (stage_cleanup_s). Fake clock, worst case of every bound. Control run while writing: the reserve set to 0 -> the clock ends past the flow end."""
+    monkeypatch.setenv("INVOCATION_ID", "inv-night")
+    w, host, cfg = run_flow(tmp_path, start=at(5, 0))
+    w.cfg.after_stages = ("offbox_backup",)
+    w.restore_ok = True
+    orig_run = host.run
+
+    def to_the_deadline(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
+        host.start_stage_unit(argv[-1])
+        tick()
+        host.t += timeout + grace_s                                                       # killed at its kill time, the whole SIGTERM grace used
+        return nw.bk.Result(124, "timeout")
+
+    def slow_cleanup(argv, timeout=60.0, mutating=True, env=None):
+        r = orig_run(argv, timeout, mutating, env)
+        if argv[:3] in (["systemctl", "--user", "stop"], ["systemctl", "--user", "unset-environment"]):
+            host.t += timeout                                                             # each cleanup step takes its whole bound
+        return r
+    host.run_watched, host.run = to_the_deadline, slow_cleanup
+    w.run_after_jobs()
+    rec = next(j for j in w.jobs if j["name"] == "offbox_backup")
+    assert rec["status"] == "timeout"
+    assert "systemctl --user stop zoe-offbox-backup.service" in host.joined()
+    assert host.t <= at(cfg.flow_end // 60, cfg.flow_end % 60), "stopped and cleaned up before the flow end"
+
+
+def test_a_stage_that_cannot_fit_its_minimum_plus_the_cleanup_reserve_is_skipped_with_a_plain_line(tmp_path):
+    """serena_restart (plan 60 s, minimum 60 s) at 05:47: the plan keeps it (2 min left after the report margin), but its minimum plus the 165 s stop/cleanup reserve does not fit.
+    Control run while writing: the reserve set to 0 -> the stage runs."""
+    w, host, cfg = run_flow(tmp_path, start=at(5, 47))
+    w.cfg.after_stages = ("serena_restart",)
+    w.restore_ok = True
+    w.run_after_jobs()
+    rec = next(j for j in w.jobs if j["name"] == "serena_restart")
+    assert rec["status"] == "skipped" and "kept for stopping and cleaning up the stage" in rec["notes"][0], rec
+    assert not after_runs(host)
 
 
 def test_the_voice_regression_cap_covers_the_documented_quiet_wait_plus_the_replay():
@@ -554,7 +652,7 @@ def test_the_voice_regression_cap_covers_the_documented_quiet_wait_plus_the_repl
 
 
 def test_a_sleep_refused_before_any_stop_still_runs_the_independent_backup_stages(tmp_path):
-    w, host, cfg = run_flow(tmp_path)
+    w, host, cfg = run_flow(tmp_path, start=at(3, 16))                                   # the last retry slot: no slot is left to defer to
 
     def refuse():
         raise nw.Refused("household activity through the retry slots")
@@ -566,6 +664,49 @@ def test_a_sleep_refused_before_any_stop_still_runs_the_independent_backup_stage
     assert not any(c.startswith("systemctl --user stop ") for c in host.joined()), "nothing was stopped, nothing is restarted"
     names = {j["name"] for j in w.jobs if j["backend"] == "after"}
     assert names == set(nw.INDEPENDENT_AFTER_STAGES) == {"offbox_backup", "backup_verify"}
+
+
+@pytest.mark.parametrize("start, slot", [((2, 20), "03:05"), ((3, 10), "03:15")])
+def test_a_refusal_with_a_retry_slot_ahead_defers_the_independent_stages_so_the_slot_is_not_lost(tmp_path, start, slot):
+    """Codex on #2778: the independent stages run synchronously, so a refusal at 02:20 followed by two long backup stages kept the unit active across 03:05 and 03:15, and
+    systemd leaves a running unit alone - the night's 12B retry was lost. With a slot ahead they now wait for it (the slot runs them after its own restore, or on its own
+    refusal). Control run while writing: the deferral removed -> both backup units start here and this test fails."""
+    w, host, cfg = run_flow(tmp_path, start=at(*start))
+
+    def refuse():
+        raise nw.Refused("household activity")
+    w.preflight = refuse
+    w.fallback_clearance = lambda: "the panel is busy"
+    assert w.run() == nw.EXIT_REFUSED
+    assert after_runs(host) == [], "nothing runs that could hold the unit across the retry slot"
+    assert any(slot in e["msg"] and "retry slot" in e["msg"] for e in w.rec["events"]), "the event names the slot it waits for"
+    assert any("deferred to the next retry slot" in n for n in w.rec["notes"])
+    assert nw.retry_decision(cfg.report_dir, __import__("datetime").datetime.fromtimestamp(at(int(slot[:2]), int(slot[3:]) + 1)))[0], "the slot really runs (the report reads refused)"
+
+
+def test_the_retry_slots_the_deferral_counts_on_are_the_timers_own():
+    timer = (SYSTEMD / "zoe-night-window.timer").read_text()
+    slots = [int(h) * 60 + int(m) for h, m in re.findall(r"^OnCalendar=\*-\*-\* (\d\d):(\d\d):00$", timer, re.M)]
+    assert tuple(slots[1:]) == nw.RETRY_SLOTS_MIN and all(m >= nw.RETRY_FROM_MIN for m in nw.RETRY_SLOTS_MIN)
+
+
+def test_a_post_stage_unit_someone_else_already_started_is_skipped_never_claimed_or_stopped(tmp_path, monkeypatch):
+    """Codex on #2778: a backup an operator started by hand while the flow reached its stage was recorded as the flow's own, waited on with `start --wait`, and then
+    stopped by the stage timeout or the exit net. Control run while writing: the is-active check removed -> the unit is recorded in the own-stages file and started."""
+    monkeypatch.setenv("INVOCATION_ID", "inv-night")
+    w, host, cfg = run_flow(tmp_path)
+    host.busy.add("zoe-offbox-backup.service")
+    w.cfg.after_stages = ("offbox_backup", "backup_verify")
+    w.restore_ok = True
+    recorded: list = []
+    real = w.own_stage
+    w.own_stage = lambda unit, started, **kw: (recorded.append((unit, started)), real(unit, started=started, **kw))[1]
+    w.run_after_jobs()
+    assert [c.split()[-1] for c in after_runs(host)] == ["zoe-backup-verify.service"], "the stage after it still runs"
+    assert ("zoe-offbox-backup.service", True) not in recorded
+    assert not any(c == "systemctl --user stop zoe-offbox-backup.service" for c in host.joined())
+    rec = next(j for j in w.jobs if j["name"] == "offbox_backup")
+    assert rec["status"] == "skipped" and "already active" in rec["notes"][0]
 
 
 def test_the_independent_set_is_exactly_the_stages_that_need_no_sleep_brain_or_quiet():

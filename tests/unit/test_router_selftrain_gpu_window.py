@@ -1070,3 +1070,80 @@ def test_armed_answers_from_the_scripts_own_flag(monkeypatch):
     assert rs.main() == 10
     monkeypatch.setattr(rs, "scheduled_flag_on", lambda env=None: True)
     assert rs.main() == 0
+
+
+# --------------------------------------------------------------------------------------------------- PR #2778 review round (2026-12-06)
+def test_a_held_brain_window_lock_refuses_the_run_before_the_harness_lock(tmp_path, monkeypatch):
+    """A brain benchmark (measure_brain_prefix_cache.py --live) or a harness_quiet.py model-load lab holds /tmp/zoe-brain-window.lock; the GPU window must refuse
+    (nothing stopped) rather than stop the brain under it, even when that holder took it SHARED. Control run while writing: BRAIN_WINDOW_LOCK dropped from the default
+    paths -> the run enters with the lock held and this test fails."""
+    import fcntl
+    for name in ("BRAIN_WINDOW_LOCK", "HARNESS_LOCK", "TEST_LANE_LOCK"):
+        monkeypatch.setattr(gw, name, str(tmp_path / f"{name.lower()}.lock"))
+    assert gw.BRAIN_WINDOW_LOCK == gw.HeldLocks().paths[0], "the brain-window lock is taken first"
+    fd = gw.os.open(gw.BRAIN_WINDOW_LOCK, gw.os.O_CREAT | gw.os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_SH)
+    try:
+        with pytest.raises(gw.GuardRefusal, match="brain_window_lock"):
+            with gw.HeldLocks():
+                pytest.fail("entered with the brain-window lock held by a benchmark")
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        gw.os.close(fd)
+    probe = gw.os.open(gw.HARNESS_LOCK, gw.os.O_CREAT | gw.os.O_RDWR)
+    try:
+        fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)                 # the refusal released the harness lock (it was never kept)
+    finally:
+        gw.os.close(probe)
+    with gw.HeldLocks() as h:                                             # free again: all three held for the window
+        assert len(h._fds) == 3
+
+
+class StopRefusedHost(FakeHost):
+    """systemctl stop of one unit is rejected (rc 1) and the unit stays up."""
+
+    def __init__(self, refuse, **kw):
+        super().__init__(**kw)
+        self.refuse = refuse
+
+    def systemctl(self, *args, check=False):
+        if args[0] == "stop" and args[-1] == self.refuse:
+            self.calls.append(("systemctl", *args))
+            return SimpleNamespace(returncode=1)
+        return super().systemctl(*args, check=check)
+
+
+@pytest.mark.parametrize("refuse", [BRAIN, KOKORO])
+def test_a_rejected_service_stop_refuses_the_window_and_restores_what_was_stopped(tmp_path, refuse):
+    """A stop that systemd rejects must not let training start beside the live voice stack (the MemAvailable floor alone does not prove the GPU was released).
+    Control run while writing: the stop-result check removed -> the window opens with the unit still active and pytest.fail fires."""
+    host = StopRefusedHost(refuse)
+    with pytest.raises(gw.WindowUnavailable, match="could not stop"):
+        with host.window(tmp_path):
+            pytest.fail("window opened while a service stop was rejected")
+    assert host.brain_healthy_now and host.kokoro_healthy_now and not (tmp_path / "gpu_window_open.json").exists()
+
+
+def test_speech_counts_as_back_only_on_the_gpu(monkeypatch):
+    """A Kokoro that fell back to CPU still answers /health with 200; the window's restore must not call that healthy and clear its marker. Control run while
+    writing: _health_ok returning _http_ok for every url -> the cpu case passes as healthy and this test fails."""
+    answers = {"cuda": {"pipeline_loaded": True, "device": "cuda"}, "cpu": {"pipeline_loaded": True, "device": "cpu"},
+               "unloaded": {"pipeline_loaded": False, "device": "cuda"}, "none": None}
+    monkeypatch.setattr(gw, "_http_ok", lambda url, timeout=5: True)
+    for case, body in answers.items():
+        monkeypatch.setattr(gw, "_http_json", lambda url, timeout=5, b=body: b)
+        assert gw._health_ok(gw.KOKORO_HEALTH) is (case == "cuda"), case
+    assert gw._health_ok(gw.BRAIN_HEALTH) is True                      # the brain keeps the plain status check
+    assert gw.GpuWindow(marker=Path("/nonexistent")).healthy is gw._health_ok, "the real window uses the speech-aware check by default"
+
+
+def test_a_cpu_fallback_kokoro_fails_the_restore_and_keeps_the_marker(tmp_path, monkeypatch):
+    host = FakeHost()
+    monkeypatch.setattr(gw, "_http_ok", lambda url, timeout=5: host.healthy(url))
+    monkeypatch.setattr(gw, "_http_json", lambda url, timeout=5: {"pipeline_loaded": True, "device": "cpu"} if host.kokoro_healthy_now else None)
+    w = gw.GpuWindow(marker=tmp_path / "m.json", systemctl=host.systemctl, run=host.run, sleep=host.sleep, clock=host.clock,
+                     log=lambda m: None, compact_cmd="x")
+    with pytest.raises(gw.RestoreFailed):
+        with w:
+            pass
+    assert (tmp_path / "m.json").exists(), "the marker stays, so --recover retries and the failure is loud"

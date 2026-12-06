@@ -127,6 +127,15 @@ class FakeHost(nw.NightHost):
         self.start_refused_from = start_refused_from                 # N >= 1: the Nth and later `systemd-run` of the 12B are refused outright (rc 1), not a load failure
         self.trial_no_output, self.probe_hang_drop = trial_no_output, probe_hang_drop
         self.free_gap, self.gap_heal = free_gap, gap_heal          # MemFree = MemAvailable - gap (page cache that is 'available' but not FREE); each compaction heals gap_heal of it
+        self.invocations: "dict[str, str]" = {}                    # a unit's systemd InvocationID (show -p InvocationID); a new one per start
+        self.stage_running: "set[str]" = set()                     # post-stage units whose `start --wait` is running (or was cut off by a timeout and is still running)
+        self._inv_n = 0
+
+    def start_stage_unit(self, unit):
+        """What `systemctl --user start` does to a post-stage unit: a NEW InvocationID, and the unit runs."""
+        self._inv_n += 1
+        self.invocations[unit] = f"inv-{unit.split('.')[0]}-{self._inv_n}"
+        self.stage_running.add(unit)
 
     def mem_field_mb(self, path, name):
         return self.mem_available_mb(path) - (self.free_gap if name == "MemFree" else 0.0)
@@ -193,18 +202,23 @@ class FakeHost(nw.NightHost):
         if prog == "systemctl":
             sub, unit = argv[2], (argv[-1] if len(argv) > 3 else "")
             if sub == "is-active":
+                if unit in self.stage_running:
+                    return bk.Result(0, "activating\n")
                 if unit in self.busy:
                     return bk.Result(0, "active\n")
                 if unit == nw.NIGHT_UNITS["llm"]:
                     return bk.Result(0, "active\n" if self.llm_up else "failed\n")
                 return bk.Result(0, "active\n" if self.active.get(unit, False) else "inactive\n")
             if sub == "show":
+                if "InvocationID" in line:
+                    return bk.Result(0, self.invocations.get(unit, "") + "\n")
                 return bk.Result(0, f"/cg/{unit}\n" if "ControlGroup" in line else "MainPID=0\n")
             if sub == "cat":
                 return bk.Result(0, LIVE_UNIT)
             if sub in ("start", "restart") and unit in nw.HEALTH:
                 self.active[unit] = True
             if sub == "stop":
+                self.stage_running.discard(unit)
                 if unit in nw.HEALTH:
                     self.active[unit] = False
                 if unit == nw.NIGHT_UNITS["llm"]:
@@ -275,6 +289,9 @@ class FakeHost(nw.NightHost):
             return bk.Result(res.rc, "")
         name = os.path.basename(argv[1]) if len(argv) > 1 else argv[0]
         self.cmds.append((list(argv), True))
+        stage_unit = argv[-1] if "night-flow-stage" in argv else ""
+        if stage_unit:
+            self.start_stage_unit(stage_unit)
         self.in_job = True
         try:
             tick()
@@ -286,6 +303,8 @@ class FakeHost(nw.NightHost):
         rc = self.job_rc.get(name, self.job_rc.get("*", 0))
         if isinstance(rc, list):                                    # successive answers (the 12B run, then the 4B fallback); the last repeats
             rc = rc.pop(0) if len(rc) > 1 else rc[0]
+        if stage_unit and rc != 124:
+            self.stage_running.discard(stage_unit)                  # `start --wait` returned: the unit finished (a timeout leaves it running, as systemd would)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text(f"NIGHT_JOB {name} ok\nsecret household text that must stay out of the report\n")
         if "--out" in argv and not self.trial_no_output:            # the trial driver

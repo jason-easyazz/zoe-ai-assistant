@@ -438,6 +438,9 @@ def night_ran_today(report_dir: Path, today: str) -> str:
 #: ``--skip-if-done`` only SKIPS from this local time on (minutes after midnight): before it, the run is the timer's first (02:50) slot and always starts; from it on, the run is a RETRY
 #: slot (03:05, 03:15) and needs positive evidence of a refused night
 RETRY_FROM_MIN = 3 * 60
+#: the timer's retry slots (03:05, 03:15; minutes after midnight, the earliest each can fire - pinned to zoe-night-window.timer by a test). A sleep refused before any stop while a
+#: slot is still ahead DEFERS the sleep-independent stages to it: running them here would keep the unit active across the slot, and systemd leaves a running unit alone (the retry is lost)
+RETRY_SLOTS_MIN = (3 * 60 + 5, 3 * 60 + 15)
 
 
 def retry_decision(report_dir: Path, now: "dt.datetime") -> "tuple[bool, str]":
@@ -1189,6 +1192,8 @@ POST_STAGE_NAMES = tuple(s.name for s in FLOW_STAGES if s.phase == "post")
 #: the sleep was refused before anything was stopped. Left out on purpose: ``serena_restart`` (needs nothing, but it exists to clear the box for the replay and runs only behind it),
 #: ``router_finish`` (needs the brain; swaps the sidecar), ``voice_regression`` (needs a quiet household, the very thing that was missing).
 INDEPENDENT_AFTER_STAGES = tuple(s.name for s in FLOW_STAGES if s.phase == "post" and set(s.needs) <= {"nothing", "network"} and s.name != "serena_restart")
+#: ``systemctl is-active`` answers that mean a post-stage unit is already running: the flow then skips that stage and never claims (or stops) the unit
+UNIT_RUNNING_STATES = ("active", "activating", "deactivating", "reloading", "refreshing")
 #: How a post stage starts its unit. NIGHT_FLOW_STAGE=1 (set in the user manager for the length of the stage, always unset after) tells the off-box backup and the restore drill that the
 #: caller is the flow AFTER the sleep, so their "the night window owns the box" guards (clock band, night unit active) stand down; an OPEN sleep (the marker) still refuses them.
 FLOW_STAGE_SCRIPT = ('systemctl --user set-environment NIGHT_FLOW_STAGE=1; systemctl --user start --wait "$1"; rc=$?; '
@@ -1225,6 +1230,12 @@ def build_after_jobs(cfg: NightCfg, router_armed: "Optional[bool]" = None) -> "l
             unit = POST_STAGE_UNITS[st.name]
             jobs.append(JobSpec(st.name, ["bash", "-c", FLOW_STAGE_SCRIPT, "night-flow-stage", unit], t.get(st.name, st.cap_s), min_s=min(st.budget_s, 300.0), unit=unit, **common))
     return jobs
+
+
+def stage_cleanup_s(job: "JobSpec") -> float:
+    """What a POST stage may still take AFTER its kill time, kept inside the flow end: the SIGTERM grace run_watched gives it, then (a unit stage) the driver's bounded
+    `systemctl stop` + unset, or (router_finish) the recovery's floor."""
+    return job.grace_s + ((STAGE_STOP_TIMEOUT_S + STAGE_UNSET_TIMEOUT_S) if job.unit else 0.0) + (NightWindow.RECOVER_FLOOR_S if job.name == "router_finish" else 0.0)
 
 
 def plan_after(jobs: "list[JobSpec]", left_s: float) -> "tuple[list[JobSpec], list[JobSpec]]":
@@ -1428,12 +1439,19 @@ def latest_night_summary(report_dir: Path) -> str:
     return summary_line(best[1]) if best[1] else "NIGHT_WINDOW_SUMMARY none: no night report yet (refused before anything ran, or no run)"
 
 
-#: THIS run's post-stage units (``NightWindow.own_stage``): one file per run, keyed by systemd's ``INVOCATION_ID`` (by hand: the driver's pid). The unit's exit net
-#: (``--stop-own-stages``, ExecStopPost, same INVOCATION_ID) stops ONLY the units in its own file - never a backup, drill or replay someone else started, nothing after a retry slot
-#: that skipped (it starts nothing, so it has no file) - and unsets NIGHT_FLOW_STAGE only when its file still lists a unit (the only setter is this run's stage wrapper, which
-#: unsets it itself whenever it returns). Files of other invocations are never acted on; ones older than ``OWN_STAGES_STALE_H`` are deleted by the next exit net.
+#: THIS run's post-stage units (``NightWindow.own_stage``): one file per run, keyed by systemd's ``INVOCATION_ID`` (by hand: the driver's pid), ``{"stages": {unit: {"pre", "id"}}}``.
+#: ``pre`` is the unit's systemd InvocationID read BEFORE the start (the unit was inactive then: a running unit is skipped, never recorded); ``id`` is filled only once the driver
+#: has SEEN the unit running under a NEW InvocationID - proof that the run it is watching is the one it started. The unit's exit net (``--stop-own-stages``, ExecStopPost, same
+#: INVOCATION_ID) stops a unit ONLY while its current InvocationID still equals the recorded ``id``: never a backup, drill or replay someone else started (before, during or
+#: after this run), never a unit whose start was never confirmed, nothing after a retry slot that skipped (no file). The accepted side of the crash window: a run killed between the
+#: start and the confirmation (one poll, seconds) leaves its stage unit running UNOWNED - a backup that finishes beats a stopped foreign one. NIGHT_FLOW_STAGE is unset whenever the
+#: file lists any unit, confirmed or not (the only setter is this run's stage wrapper, which unsets it itself whenever it returns). Files of other invocations are never acted on;
+#: ones older than ``OWN_STAGES_STALE_H`` are deleted by the next exit net.
 OWN_STAGES_PREFIX = "own-stages-"
 OWN_STAGES_STALE_H = 48.0
+#: the driver's bound on `systemctl --user stop <stage unit>` (the stage units keep systemd's 90 s default TimeoutStopSec) and on the unset that follows it
+STAGE_STOP_TIMEOUT_S = 120.0
+STAGE_UNSET_TIMEOUT_S = 30.0
 
 
 def own_stages_key(invocation: "Optional[str]" = None) -> str:
@@ -1445,14 +1463,39 @@ def own_stages_path(cfg: "NightCfg", key: str) -> Path:
     return cfg.night_dir / (OWN_STAGES_PREFIX + (re.sub(r"[^A-Za-z0-9_-]", "", key)[:64] or "none") + ".json")
 
 
-def read_own_stages(path: Path) -> "list[str]":
-    """The units a run file lists, only names that are post-stage units (a damaged or foreign file can never make the net stop anything else)."""
+def read_own_stages(path: Path) -> "dict[str, dict[str, str]]":
+    """``{unit: {"pre", "id"}}`` from a run file, only names that are post-stage units (a damaged or foreign file can never make the net stop anything else). An entry without a
+    confirmed ``id`` (including an old ``{"units": [...]}`` file) is never stopped."""
     try:
         d = json.loads(path.read_text())
     except (OSError, ValueError):
-        return []
-    units = d.get("units") if isinstance(d, dict) else None
-    return [u for u in units if u in POST_STAGE_UNITS.values()] if isinstance(units, list) else []
+        return {}
+    if not isinstance(d, dict):
+        return {}
+    raw = d.get("stages")
+    if not isinstance(raw, dict):
+        raw = {u: {} for u in d.get("units", []) if isinstance(u, str)} if isinstance(d.get("units"), list) else {}
+    return {u: {"pre": str((r or {}).get("pre") or ""), "id": str((r or {}).get("id") or "")} for u, r in raw.items()
+            if u in POST_STAGE_UNITS.values() and isinstance(r, dict)}
+
+
+def unit_invocation(host: "bk.Host", unit: str) -> str:
+    """The unit's current systemd InvocationID ('' when unknown). Read-only."""
+    try:
+        return host.run(["systemctl", "--user", "show", "-p", "InvocationID", "--value", unit], mutating=False).out.strip()
+    except Exception:  # noqa: BLE001 - unknown is never proof of ownership
+        return ""
+
+
+def owned_now(host: "bk.Host", unit: str, rec_id: str) -> bool:
+    """True only when ``unit`` is running under exactly the InvocationID this run confirmed as its own start."""
+    if not rec_id:
+        return False
+    try:
+        state = host.run(["systemctl", "--user", "is-active", unit], mutating=False).out.strip()
+    except Exception:  # noqa: BLE001
+        return False
+    return state in UNIT_RUNNING_STATES and unit_invocation(host, unit) == rec_id
 
 
 def stop_own_stages(cfg: "NightCfg", invocation: str, host: "bk.Host", log: "Callable[[str], None]" = print) -> int:
@@ -1460,18 +1503,23 @@ def stop_own_stages(cfg: "NightCfg", invocation: str, host: "bk.Host", log: "Cal
     remove its file, and delete stale files of other invocations (never stopping anything for them). No INVOCATION_ID (a hand run) = nothing to identify, nothing stopped. Exit 0."""
     if invocation:
         path = own_stages_path(cfg, invocation)
-        units = read_own_stages(path)
-        for u in units:
+        recs = read_own_stages(path)
+        stopped: "list[str]" = []
+        for u, r in recs.items():
+            if not owned_now(host, u, r["id"]):
+                log(f"stop-own-stages: {u} left alone ({'its start was never confirmed' if not r['id'] else 'not running under the invocation this run started'})")
+                continue
             try:
-                host.run(["systemctl", "--user", "stop", u], timeout=120.0)
+                host.run(["systemctl", "--user", "stop", u], timeout=STAGE_STOP_TIMEOUT_S)
+                stopped.append(u)
             except Exception as exc:  # noqa: BLE001 - one unit never keeps the next running
                 log(f"stop-own-stages: could not stop {u} ({type(exc).__name__})")
-        if units:
+        if recs:
             try:
-                host.run(["systemctl", "--user", "unset-environment", "NIGHT_FLOW_STAGE"], timeout=30.0)
+                host.run(["systemctl", "--user", "unset-environment", "NIGHT_FLOW_STAGE"], timeout=STAGE_UNSET_TIMEOUT_S)
             except Exception as exc:  # noqa: BLE001
                 log(f"stop-own-stages: could not unset NIGHT_FLOW_STAGE ({type(exc).__name__})")
-        log(f"stop-own-stages: {'stopped ' + ', '.join(units) if units else 'nothing of this run was left running'}")
+        log(f"stop-own-stages: {'stopped ' + ', '.join(stopped) if stopped else 'nothing of this run was left running'}")
         with contextlib.suppress(OSError):
             path.unlink()
     else:
@@ -2349,7 +2397,7 @@ class NightWindow(bk.Window):
     def metrics(self, port: int) -> "dict[str, float]":
         return parse_metrics(self.host.run(["curl", "-sf", "-m", "5", f"http://127.0.0.1:{port}/metrics"], mutating=False).out)
 
-    def exec_job(self, job: JobSpec, backend: str, port: int, model_name: str, scale: int) -> "dict[str, Any]":
+    def exec_job(self, job: JobSpec, backend: str, port: int, model_name: str, scale: int, on_tick: "Optional[Callable[[], None]]" = None) -> "dict[str, Any]":
         rec: "dict[str, Any]" = {"name": job.name, "backend": backend, "status": "not run", "rc": None, "wall_s": None, "tokens_prompt": None, "tokens_predicted": None,
                                  "mem_low_mib": None, "notes": [], "best_effort": job.best_effort}
         self.jobs.append(rec)
@@ -2357,13 +2405,16 @@ class NightWindow(bk.Window):
             rec.update(status="skipped", notes=[job.skip_reason])
             self.event(f"job {job.name}: skipped - {job.skip_reason}")
             return rec
+        reserve = 0.0
         if backend == "after":
-            left = (self.cfg.flow_end - self.minutes_now()) * 60.0 - 60.0       # a POST stage (the box is awake again) must end before the flow's end
+            reserve = stage_cleanup_s(job)                                     # its kill, grace, stop and cleanup (or recovery) also end before the flow's end
+            left = (self.cfg.flow_end - self.minutes_now()) * 60.0 - 60.0 - reserve       # a POST stage (the box is awake again) must end before the flow's end
         else:
             left = self.time_left_s() if backend in ("12B", "pre", "post") else (self.cfg.blackout_list[0][0] - self.minutes_now()) * 60.0     # a 4B fallback must end before the voice gate
         left -= job.keep_s                                                          # a pre-job leaves the 12B stage its share of the window; a post-job its report margin
         if job.min_s and left < job.min_s:
-            why = f"only {max(0.0, left) / 60:.0f} min left before the {'restore' if backend == 'post' else 'end of the flow' if backend == 'after' else 'voice gate'}; this job needs {job.min_s / 60:.0f}"
+            why = (f"only {max(0.0, left) / 60:.0f} min left before the {'restore' if backend == 'post' else 'end of the flow' if backend == 'after' else 'voice gate'}"
+                   + (f" after {reserve:.0f}s kept for stopping and cleaning up the stage" if reserve else "") + f"; this job needs {job.min_s / 60:.0f}")
             rec.update(status="skipped", notes=[why])                              # "skipped" = a clear, deliberate line in the report; the next night retries it
             self.event(f"job {job.name}: skipped - {why}")
             return rec
@@ -2383,6 +2434,8 @@ class NightWindow(bk.Window):
             low[0] = min(low[0], self.mem())
             if backend in ("12B", "pre"):          # "post" runs with the 12B unloaded and the floor disarmed: the trainer has its own memory guard
                 self.guard()
+            if on_tick is not None:
+                on_tick()
 
         self.event(f"job {job.name} on the {backend}: {os.path.basename(job.argv[1]) if len(job.argv) > 1 else job.argv[0]} (timeout {timeout:.0f}s)")
         t0 = self.host.mono()
@@ -2591,10 +2644,27 @@ class NightWindow(bk.Window):
             reserve_s = sum(j.plan_s for j in kept[i + 1:] if j.priority < job.priority)
             if reserve_s:
                 job = dataclasses.replace(job, keep_s=job.keep_s + reserve_s)
+            if job.unit and (state := self.unit_state(job.unit)) in UNIT_RUNNING_STATES:
+                # someone else started it (by hand, a landing, a rehearsal): `start --wait` would only wait on THEIR run and the timeout / exit net would then stop it - skip, never claim
+                self._after_record(job, "skipped", f"{job.unit} is already {state} (started outside the flow): not started, not claimed, never stopped by the flow")
+                continue
+            confirmed = [""]
+            confirm = None
             if job.unit:
-                self.own_stage(job.unit, started=True)        # recorded BEFORE the start: a kill in between can never leave an unrecorded unit running
+                pre = unit_invocation(self.host, job.unit)
+                self.own_stage(job.unit, started=True, pre=pre)    # "starting": the net unsets NIGHT_FLOW_STAGE for it, but stops it only once confirmed below
+
+                def confirm(unit=job.unit, pre=pre) -> None:
+                    if confirmed[0]:
+                        return
+                    try:
+                        if self.unit_state(unit) in UNIT_RUNNING_STATES and (cur := unit_invocation(self.host, unit)) and cur != pre:
+                            confirmed[0] = cur
+                            self.own_stage(unit, started=True, pre=pre, confirmed=cur)
+                    except Exception:  # noqa: BLE001 - a missed confirmation only means the unit is never stopped by the flow
+                        pass
             try:
-                rec = self.exec_job(job, "after", cfg.live_health_port, "", 1)
+                rec = self.exec_job(job, "after", cfg.live_health_port, "", 1, on_tick=confirm)
             except Exception as exc:  # noqa: BLE001 - one stage never stops the next
                 self.event(f"job {job.name}: raised {type(exc).__name__}: {exc}; the next stage goes on")
                 rec = {"status": "killed"}
@@ -2602,32 +2672,39 @@ class NightWindow(bk.Window):
                 self.recover_router(job, rec)                  # every timeout / kill / failure path: the deploy may have been cut off mid-swap
             if job.unit and rec.get("status") in ("timeout", "killed"):
                 try:
-                    self.host.run(["systemctl", "--user", "stop", job.unit], timeout=120.0)
-                    self.host.run(["systemctl", "--user", "unset-environment", "NIGHT_FLOW_STAGE"], timeout=30.0)
+                    if owned_now(self.host, job.unit, confirmed[0]):
+                        self.host.run(["systemctl", "--user", "stop", job.unit], timeout=STAGE_STOP_TIMEOUT_S)
+                    else:
+                        self.event(f"job {job.name}: {job.unit} not stopped - it is not running under the invocation this run started")
+                    self.host.run(["systemctl", "--user", "unset-environment", "NIGHT_FLOW_STAGE"], timeout=STAGE_UNSET_TIMEOUT_S)
                     self.own_stage(job.unit, started=False)   # stopped by the driver itself: nothing left for the exit net
                 except Exception as exc:  # noqa: BLE001 - the record stays, so the unit's exit net stops it
                     self.event(f"job {job.name}: could not stop {job.unit} after its timeout ({type(exc).__name__})")
             elif job.unit:
                 self.own_stage(job.unit, started=False)       # `start --wait` returned (or the stage never started): the unit is finished, the wrapper unset the variable
 
-    def own_stage(self, unit: str, *, started: bool) -> None:
-        """Keep this run's record of the post-stage units it started (``own_stages_path``): add ``unit`` before its start, drop it once the driver has seen it finish or stopped
-        it. The unit's exit net (``--stop-own-stages``) stops only what is left. Never raises: a record that cannot be written is an event, and the stage still runs."""
+    def own_stage(self, unit: str, *, started: bool, pre: str = "", confirmed: str = "") -> None:
+        """Keep this run's record of the post-stage units it started (``own_stages_path``): add ``unit`` with its pre-start InvocationID before the start, add the
+        ``confirmed`` InvocationID once the driver has seen its own start running, drop it once the driver has seen it finish or stopped it. The unit's exit net
+        (``--stop-own-stages``) stops only what is left AND still runs under the confirmed id. Never raises: a record that cannot be written is an event, and the stage still runs."""
         if self.dry:
             return
         path = own_stages_path(self.cfg, own_stages_key())
         try:
-            units = read_own_stages(path)
-            units = sorted(set(units) | {unit}) if started else [u for u in units if u != unit]
-            if units:
+            recs = read_own_stages(path)
+            if started:
+                recs[unit] = {"pre": pre, "id": confirmed}
+            else:
+                recs.pop(unit, None)
+            if recs:
                 self.cfg.night_dir.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_suffix(".tmp")
-                tmp.write_text(json.dumps({"units": units}))
+                tmp.write_text(json.dumps({"stages": recs}))
                 os.replace(tmp, path)
             elif path.exists():
                 path.unlink()
         except OSError as exc:
-            self.event(f"could not record the post-stage unit {unit} ({type(exc).__name__}); the exit net will not know about it")
+            self.event(f"could not record the post-stage unit {unit} ({type(exc).__name__}); the exit net will not know about it (it is then never stopped by the net)")
 
     RECOVER_CAP_S = 900.0     #: the recovery's own cap (what the removed zoe-data scheduler gave it)
     RECOVER_FLOOR_S = 120.0   #: ...and the least it is ever given, even at or past the flow end: it is idempotent and normally takes seconds
@@ -3387,6 +3464,12 @@ class NightWindow(bk.Window):
             if self.restore_ok is None and not self.opened and not self.stopped:
                 # The sleep was REFUSED before anything was stopped (household activity through the retry slots, the lock held, ...) and no 4B fallback was cleared: nothing is down, but the
                 # restore-gated stages must not run on a box that is not known quiet. The stages that do not depend on the sleep still run - their timers are gone, so this is their only run tonight.
+                ahead = [m for m in RETRY_SLOTS_MIN if 0 <= self.minutes_now() < m]          # same night only: an evening run's report is dated the day before the slots
+                if ahead and str(self.outcome).startswith("refused"):          # a plain refusal: the report reads `refused`, so the next slot WILL run (retry_decision)
+                    self.event(f"the sleep was refused before any stop: the sleep-independent stages ({', '.join(INDEPENDENT_AFTER_STAGES)}) wait for the "
+                               f"{ahead[0] // 60:02d}:{ahead[0] % 60:02d} retry slot, which runs them if it is refused too or after its restore")
+                    self.rec["notes"].append("sleep-independent stages deferred to the next retry slot")
+                    return
                 self.event("the sleep was refused before any stop: running the sleep-independent stages " + ", ".join(INDEPENDENT_AFTER_STAGES))
                 self.run_after_jobs(only=INDEPENDENT_AFTER_STAGES)
             return

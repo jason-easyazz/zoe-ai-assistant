@@ -52,6 +52,7 @@ BRAIN_HEALTH = "http://127.0.0.1:11434/health"
 KOKORO_HEALTH = "http://127.0.0.1:10201/health"
 ZOE_DATA_HEALTH = "http://127.0.0.1:8000/health"
 
+BRAIN_WINDOW_LOCK = "/tmp/zoe-brain-window.lock"  # the model-loading coordination lock (scripts/AGENTS.md: benchmarks, harness_quiet.py labs, the night window)
 HARNESS_LOCK = "/tmp/zoe-voice-harness.lock"      # the repo-wide convention (AGENTS.md); the replay gate's `flock` uses the same path
 TEST_LANE_LOCK = os.environ.get("NIGHT_TEST_LANE_LOCK", "/tmp/zoe-test-lane.lock")     # the night window's own name for it
 NIGHT_BUSY = REPO / "scripts" / "landing" / "night_busy.sh"
@@ -160,6 +161,15 @@ def _http_json(url: str, timeout: int = 5) -> Optional[dict]:
         return None
 
 
+def _health_ok(url: str) -> bool:
+    """The window's health check. Speech counts as back only on the GPU (``pipeline_loaded`` and ``device == "cuda"``, the night window's own
+    ``_kokoro_ok``): a Kokoro that fell back to CPU still answers 200 but synthesises slower than real time and chops every reply."""
+    if url == KOKORO_HEALTH:
+        d = _http_json(url)
+        return isinstance(d, dict) and d.get("pipeline_loaded") is True and d.get("device") == "cuda"
+    return _http_ok(url)
+
+
 def compact_script() -> str:
     """The bake-off's compaction command, imported so there is exactly one copy in the repo."""
     perf = str(REPO / "scripts" / "perf")
@@ -262,7 +272,7 @@ class HeldLocks:
 
     The voice-replay gate runs `flock /tmp/zoe-voice-harness.lock probe` as a SUBPROCESS, so these are held ONLY around the
     GPU window and released before the replay - holding the harness lock across it would deadlock the replay on itself."""
-    paths: tuple = (HARNESS_LOCK, TEST_LANE_LOCK)
+    paths: tuple = field(default_factory=lambda: (BRAIN_WINDOW_LOCK, HARNESS_LOCK, TEST_LANE_LOCK))    # the brain-window lock FIRST, exclusive: a benchmark or lab holding it (even shared) refuses the run
     _fds: list = field(default_factory=list)
 
     def __enter__(self):
@@ -273,7 +283,7 @@ class HeldLocks:
             except OSError:
                 os.close(fd)
                 self.__exit__(None, None, None)
-                raise GuardRefusal(f"ABORT (guard): {path} is held (a voice harness / test run is in progress) - nothing was stopped")
+                raise GuardRefusal(f"ABORT (guard): {path} is held (a brain benchmark / model-loading lab / voice harness / test run is in progress) - nothing was stopped")
             self._fds.append(fd)
         return self
 
@@ -294,7 +304,7 @@ class GpuWindow:
     """with GpuWindow(marker=...) as w: <train>   -> brain and speech are stopped and memory compacted inside; restored always."""
 
     def __init__(self, *, marker: Path, systemctl: Callable = _systemctl, run: Callable = _run,
-                 healthy: Callable[[str], bool] = _http_ok, sleep: Callable[[float], None] = time.sleep,
+                 healthy: Callable[[str], bool] = _health_ok, sleep: Callable[[float], None] = time.sleep,
                  clock: Callable[[], float] = time.monotonic, log: Callable = print,
                  hold_timers: tuple = (), compact_cmd: Optional[str] = None):
         self.marker = Path(marker)
@@ -337,11 +347,11 @@ class GpuWindow:
         try:
             for t in self.held:
                 self.systemctl("stop", t)
-            if self.kokoro_was_active:
-                self.log(f"stopping {KOKORO_UNIT}")
-                self.systemctl("stop", KOKORO_UNIT)
-            self.log(f"stopping {BRAIN_UNIT}")
-            self.systemctl("stop", BRAIN_UNIT)
+            for unit in ((KOKORO_UNIT,) if self.kokoro_was_active else ()) + (BRAIN_UNIT,):
+                self.log(f"stopping {unit}")
+                rc = getattr(self.systemctl("stop", unit), "returncode", 1)
+                if rc != 0 or self._active(unit):        # a refused stop must not train beside the live voice stack: restore what was stopped and refuse
+                    raise WindowUnavailable(f"could not stop {unit} (stop rc {rc}, {'still active' if self._active(unit) else 'inactive'})")
             self.sleep(3)
             if not self.compact("before training"):
                 raise WindowUnavailable("compaction failed")
