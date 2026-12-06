@@ -268,8 +268,8 @@ def test_the_brains_slots_run_the_same_resolver(monkeypatch, slots, sent):
 
     write_intent_gate.reset_state()
     monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
-    asked = [{"cool": "put it on cool", "fan": "put it on fan only"}[slots["mode"]]] if slots.get("mode") else []   # noqa: E501
-    asked += ["put the fan on low"] if slots.get("fan") else []
+    asked = [{"cool": "put it on cool", "fan": "put it on fan only"}[slots["mode"]]] if slots.get("mode") else []
+    asked += ["set its fan to low"] if slots.get("fan") else []
     write_intent_gate.note_turn("member-x", " and ".join(asked) or "set it please")      # the person asked for these slots
     h = _House(monkeypatch, TWO, ROOMS)
     reply = asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", **slots}), "member-x"))
@@ -310,18 +310,24 @@ _POWER_CASES = [
     ("don't cool it, put the den on heat at 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
     ("put the den on heat at 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),                   # asked heat, model said cool
     ("turn on the lights and set the den aircon to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),   # another device's "on"
-    ("put the den fan on low and set it to 22", {"fan": "high", "temperature": 22}, [_temp(22.0)], SAME),      # asked low, model said high
+    ("put the den aircon fan on low and set it to 22", {"fan": "high", "temperature": 22}, [_temp(22.0)], SAME),      # asked low, model said high
     # the person asked for it: sent, mode first
-    ("put the den on cool at 22", {"mode": "cool", "temperature": 22}, [_mode("cool"), _temp(22.0)], True),
+    ("put the den aircon on cool at 22", {"mode": "cool", "temperature": 22}, [_mode("cool"), _temp(22.0)], True),
     ("turn the den aircon on and set it to 22", {"mode": "cool", "temperature": 22}, [_mode("cool"), _temp(22.0)], True),
     ("switch on the den aircon", {"mode": "cool"}, [_mode("cool")], True),
     ("turn the den aircon off", {"mode": "off"}, [_mode("off")], False),
-    ("put the den fan on low and set it to 22", {"fan": "low", "temperature": 22}, [_FAN_LOW, _temp(22.0)], SAME),
-    ("put the den on fan only please", {"mode": "fan"}, [_mode("fan_only")], True),
+    ("put the den aircon fan on low and set it to 22", {"fan": "low", "temperature": 22}, [_FAN_LOW, _temp(22.0)], SAME),
+    ("put the den aircon on fan only please", {"mode": "fan"}, [_mode("fan_only")], True),
     # a description is not a command; "no" is a negation
     ("the den aircon is in cool mode; set it to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
     ("the high fan is noisy; set the den to 22", {"fan": "high", "temperature": 22}, [_temp(22.0)], SAME),
     ("no, turn it on; set the den to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
+    # an ask about another device, or about no device in particular, is not about the unit
+    ("set the lights to cool and set the den aircon to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
+    ("put the den on cool at 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),          # "the den" is a room, not the unit
+    ("put the fan on low and set the den to 22", {"fan": "low", "temperature": 22}, [_temp(22.0)], SAME),   # which fan?
+    ("I cannot have it on, set the den to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
+    ("we won't need it on; set the den to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
 ]
 
 
@@ -382,7 +388,7 @@ def test_two_overlapping_turns_by_one_member_must_both_ask(monkeypatch):
     h, unit, _ = _run_slots(monkeypatch, ["set the den to 22", "turn the den aircon on"], {"mode": "cool", "temperature": 22}, False,
                             target=23.0)
     assert h.sent == [_temp(22.0)] and unit["on"] is False
-    h, unit, _ = _run_slots(monkeypatch, ["put the den on cool", "yes turn it on and make it 22"],
+    h, unit, _ = _run_slots(monkeypatch, ["put the den aircon on cool", "yes turn it on and make it 22"],
                             {"mode": "cool", "temperature": 22}, False, target=23.0)
     assert h.sent == [_mode("cool"), _temp(22.0)] and unit["on"] is True
 
@@ -422,7 +428,7 @@ def test_more_turns_than_are_kept_backs_nothing(monkeypatch):
     write_intent_gate.note_turn("member-x", "set the den to 22")                       # the pending turn: asked for no mode
     for _ in range(write_intent_gate._CLIMATE_KEPT):
         clock[0] += 0.5
-        write_intent_gate.note_turn("member-x", "put the den on cool")
+        write_intent_gate.note_turn("member-x", "put the den aircon on cool")
     assert write_intent_gate.climate_asks("member-x") is None
     h, unit, _ = None, None, None
     import intent_router
@@ -467,7 +473,7 @@ def test_the_turn_store_keeps_tokens_never_the_words(monkeypatch):
 
     write_intent_gate.reset_state()
     monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
-    write_intent_gate.note_turn("member-x", "my door code is 4417, put the den on cool at 22")
+    write_intent_gate.note_turn("member-x", "my door code is 4417, put the den aircon on cool at 22")
     kept, _overflow = write_intent_gate._climate["member-x"]
     assert [a for a, _at in kept] == [frozenset({"cool"})]
     assert all(tok in climate_ask.TOKENS for a, _at in kept for tok in a)
@@ -492,6 +498,28 @@ def test_with_turns_not_noted_the_slots_run_as_on_main(monkeypatch):
     assert h.sent == [_mode("cool"), _temp(22.0)] and unit["on"] is True
 
 
+def test_shadow_mode_observes_and_sends_as_main(monkeypatch, caplog):
+    """Review: ZOE_WRITE_INTENT_GATE=shadow enforced the filter. Shadow observes only: what would be dropped is worked out and
+    logged, and the slots are sent exactly as on main."""
+    import logging
+
+    import intent_router
+    import write_intent_gate
+
+    write_intent_gate.reset_state()
+    monkeypatch.setattr(write_intent_gate, "mode", lambda: "shadow")
+    write_intent_gate.note_turn("member-x", "set the den to 22")
+    unit = _unit(DEN, "Den Unit", target=23.0, on=False, state="off")
+    h = _House(monkeypatch, [unit], ROOMS)
+    monkeypatch.setattr(smart_home_service, "_ha_post", _stateful(h, unit))
+    with caplog.at_level(logging.INFO):
+        asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", "room": "den", "mode": "cool",
+                                                                                     "temperature": 22}), "member-x"))
+    write_intent_gate.reset_state()
+    assert h.sent == [_mode("cool"), _temp(22.0)] and unit["on"] is True
+    assert "CLIMATE_SLOT_WOULD_DROP slot=mode reason=not_asked" in caplog.text and "CLIMATE_SLOT_DROPPED" not in caplog.text
+
+
 def test_the_window_is_thirty_seconds():
     import write_intent_gate
 
@@ -499,18 +527,27 @@ def test_the_window_is_thirty_seconds():
 
 
 @pytest.mark.parametrize("said, tokens", [
+    # nothing asked of the unit: a word, a description, another device, a negation
     ("it's cold; set the temperature to 22", set()), ("the fan is noisy; set the temperature to 22", set()),
-    ("turn on the lights and set the aircon to 22", set()), ("turn off the lights", set()), ("set the fan to high", {"fan_speed:high"}),
-    ("the aircon is in cool mode; set it to 22", set()), ("the high fan is noisy; set it to 22", set()),
-    ("no, turn it on; set it to 22", set()), ("nope turn it on", set()), ("it's on cool, set it to 22", set()),
-    ("set it to 22 because the fan on low is noisy", set()), ("the aircon was on heat yesterday, set it to 21", set()),
-    ("set it to 22 and put it on cool", {"cool"}), ("switch it to auto", {"auto"}),
     ("I want to dry my clothes, set it to 22", set()), ("make it cooler in the den", set()), ("turn the heating up", set()),
+    ("the aircon is in cool mode; set it to 22", set()), ("the high fan is noisy; set it to 22", set()),
+    ("it's on cool, set it to 22", set()), ("the aircon was on heat yesterday, set it to 21", set()),
+    ("set it to 22 because the fan on low is noisy", set()),
+    ("turn on the lights and set the aircon to 22", set()), ("turn off the lights", set()),
+    ("set the lights to cool and set the aircon to 22", set()), ("set the tv to auto", set()),
+    ("put the den on cool at 22", set()), ("cool mode please", set()), ("put the fan on low", set()),
+    ("set the ceiling fan to high", set()),
     ("do not, under any circumstances, turn it on; set it to 22", set()), ("never mind, don't put it on cool", set()),
+    ("no, turn it on; set it to 22", set()), ("nope turn it on", set()), ("I cannot have it on, set it to 22", set()),
+    ("we won't need it on; set it to 22", set()), ("it shouldn't be on, turn it on later", set()), ("never turn it on", set()),
+    # asked of the unit
     ("turn it on", {"power_on"}), ("switch on the den aircon", {"power_on"}), ("start the aircon", {"power_on"}),
-    ("turn the den aircon off", {"off"}), ("put it on heat", {"heat"}), ("set it to heat mode", {"heat"}),
-    ("cool mode please", {"cool"}), ("put the den on fan only please", {"fan_only"}), ("put the fan on low", {"fan_speed:low"}),
-    ("put it on cool with the fan on low please", {"cool", "fan_speed:low"}), ("turn it on to cool", {"cool"}),
+    ("turn my heater on", {"power_on"}), ("turn the den aircon off", {"off"}),
+    ("put it on heat", {"heat"}), ("set it to heat mode", {"heat"}), ("put the den aircon on cool at 22", {"cool"}),
+    ("turn it on to cool", {"cool"}), ("set it to 22 and put it on cool", {"cool"}), ("switch it to auto", {"auto"}),
+    ("put the den aircon on fan only please", {"fan_only"}),
+    ("set the aircon fan to low", {"fan_speed:low"}), ("put its fan on high", {"fan_speed:high"}),
+    ("put it on cool and set its fan to low please", {"cool", "fan_speed:low"}),
 ])
 def test_what_counts_as_an_ask(said, tokens):
     import climate_ask

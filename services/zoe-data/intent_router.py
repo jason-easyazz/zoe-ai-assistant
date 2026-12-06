@@ -6998,19 +6998,21 @@ _CLIMATE_MODE_SLOT = {"cool": "cool", "heat": "heat", "dry": "dry", "fan": "fan_
 CLIMATE_NOT_ASKED = "I haven't switched anything on or off. Tell me the temperature or the mode you'd like."
 
 
-def _climate_turns(user_id: str) -> Optional[list]:
-    """What the member's own recent turns asked of a climate unit (``climate_ask`` tokens, ``write_intent_gate.climate_asks``).
-    ``[]`` when no turn is noted in the window, the set is incomplete, or it cannot be read: then nothing backs a mode or fan
-    command, and none is inferred from the model's slots. ``None`` when turns are not being noted at all
-    (``ZOE_WRITE_INTENT_GATE`` off): there is nothing to check against, so the slots run exactly as on main."""
+def _climate_turns(user_id: str) -> tuple:
+    """``(turns, how)``: what the member's own recent turns asked of a climate unit (``climate_ask`` tokens,
+    ``write_intent_gate.climate_asks``) and how to use it, from ``ZOE_WRITE_INTENT_GATE``:
+    ``"on"`` - a slot no turn backs is dropped (``[]`` when no turn is noted in the window, the set is incomplete, or it cannot
+    be read: then nothing is backed);  ``"shadow"`` - the same is worked out and LOGGED, and the slots are sent as on main;
+    ``"off"`` - turns are not noted at all, so there is nothing to check against and the slots run exactly as on main."""
     try:
         import write_intent_gate
 
-        if write_intent_gate.mode() == "off":
-            return None
-        return write_intent_gate.climate_asks(user_id) or []
+        how = write_intent_gate.mode()
+        if how == "off":
+            return [], "off"
+        return (write_intent_gate.climate_asks(user_id) or []), ("shadow" if how == "shadow" else "on")
     except Exception:  # noqa: BLE001 - no evidence = nothing backed
-        return []
+        return [], "on"
 
 
 async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
@@ -7048,14 +7050,16 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
         # requests (live 2026-12-06), so each is sent only when every one of the person's own recent turns asked for it.
         import climate_ask
 
-        turns = _climate_turns(user_id)
-        if turns is not None:                   # None = turns are not noted (the write-intent gate is off): main's behaviour
+        turns, how = _climate_turns(user_id)
+        if how != "off":                        # off = turns are not noted: main's behaviour, nothing checked
+            verdict = "CLIMATE_SLOT_DROPPED" if how == "on" else "CLIMATE_SLOT_WOULD_DROP"    # shadow observes, never drops
+            why = "not_asked" if turns else "no_turn"
             if mode and not climate_ask.backs_mode(mode, turns):
-                logger.info("CLIMATE_SLOT_DROPPED slot=mode reason=%s", "not_asked" if turns else "no_turn")     # codes only
-                mode = ""
+                logger.info("%s slot=mode reason=%s", verdict, why)                             # codes only
+                mode = mode if how == "shadow" else ""
             if fan and not climate_ask.backs_fan(fan, turns):
-                logger.info("CLIMATE_SLOT_DROPPED slot=fan reason=%s", "not_asked" if turns else "no_turn")
-                fan = ""
+                logger.info("%s slot=fan reason=%s", verdict, why)
+                fan = fan if how == "shadow" else ""
             if not (mode or fan or wants_degrees):
                 return CLIMATE_NOT_ASKED        # only a slot the person never asked for: nothing is sent, said plainly
     if mode:
