@@ -201,3 +201,27 @@ def test_a_plain_refusal_does_not_stop_the_other_part(monkeypatch):
     out, ran = _run_split(monkeypatch, [{"ok": True, "reply": "That is not available in the current role.", "status": "role_blocked"},
                                         {"ok": True, "reply": "Nothing on."}])
     assert len(ran) == 2 and "Nothing on." in out["reply"], (ran, out)
+
+
+# -- ships OFF (issue #2819): default-off = main's behaviour -------------------------------------------------------------------
+
+def test_the_flag_is_registered_default_off():
+    import flag_registry
+    assert flag_registry.spec("ZOE_TWO_REQUESTS").default is False
+
+
+def test_with_the_flag_unset_a_two_request_utterance_runs_whole_as_on_main(monkeypatch):
+    """No env at all: the utterance is not split and no part is run (the turn proceeds exactly as before this feature)."""
+    import asyncio
+    import routers.voice_tts as vt
+
+    monkeypatch.delenv("ZOE_TWO_REQUESTS", raising=False)
+    ran: list = []
+
+    async def fake_voice_command(sub, **_k):
+        ran.append(sub)
+        return {"ok": True, "reply": "x"}
+    monkeypatch.setattr(vt, "voice_command", fake_voice_command)
+    out = asyncio.run(vt._two_requests_turn({"text": "add milk to the shopping list and what's on tomorrow", "panel_id": "p"},
+                                            {"source": "device"}, False, None))
+    assert out is None and ran == []

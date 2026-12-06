@@ -3843,7 +3843,7 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
     """"add milk to the shopping list and what's on tomorrow": a fast-path command with a SECOND request riding on it. Each part
     (``two_requests.split``) runs as its own turn through ``voice_command`` (the first on its fast path, the rest wherever they
     belong: another fast path or the brain), and the replies are said together, in order, as ONE reply. None = one request (the
-    usual case: the caller runs the turn exactly as before). ``ZOE_TWO_REQUESTS`` (default on) turns it off.
+    usual case: the caller runs the turn exactly as before). ``ZOE_TWO_REQUESTS`` (default OFF, issue #2819: until a retry cannot repeat the first action) turns it on.
 
     Each part is a whole turn: it records its own words and reply, shows its own card and has its own speaker check. The parts
     run text-only (their audio would be thrown away); the combined reply is synthesised once (non-stream) or sentence by
