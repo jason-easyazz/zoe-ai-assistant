@@ -2546,7 +2546,9 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         # Only an in-process forget can ask for the erase: it hands over THIS object, which no JSON tool argument can be (a model
         # or MCP client sending "_erase": true gets today's soft delete).
         erase = args.pop("_erase", None) is FORGET_ERASE
-        cursor = await db.execute("SELECT id FROM notes WHERE id=? AND user_id=? AND deleted=0", (nid, user_id))
+        # the forget's erase may also reach a note the member ALREADY deleted (the soft delete kept its words); a plain delete never
+        cursor = await db.execute("SELECT id FROM notes WHERE id=? AND user_id=?" if erase else
+                                  "SELECT id FROM notes WHERE id=? AND user_id=? AND deleted=0", (nid, user_id))
         if not await cursor.fetchone():
             return {"error": f"Note {nid} not found"}
         import note_service

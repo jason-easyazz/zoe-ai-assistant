@@ -9,7 +9,9 @@ shape behind the pooled ``?`` handle); the delete is the REAL brain ``note_delet
 
 Negative controls (in this file): ``test_control_a_skipped_delete_is_read_back`` replaces the delete with one that reports success
 and deletes nothing; the same read-back the live case asserts on then still finds the note. ``test_control_a_soft_delete_leaves_the_
-words_in_the_raw_row`` removes the blanking (the plain soft delete): the raw row still holds the words.
+words_in_the_raw_row`` removes the blanking (the plain soft delete): the raw row still holds the words. By hand (2026-12-06): the
+earlier-deleted rows left out of ``forget_topic._split`` -> ``test_a_note_deleted_earlier_has_its_words_erased_by_a_later_forget``
+fails (both); ``category`` left out of the erase statement -> the raw-row and category tests fail.
 """
 from __future__ import annotations
 
@@ -113,18 +115,83 @@ def test_the_live_case_deletes_the_note_and_search_finds_nothing(world, memory):
 
 def _raw(w, note_id) -> dict:
     """The RAW row, deleted or not: what is still in the table, whatever the active-row reads say."""
-    return dict(w.con.execute("SELECT title, content, tags, deleted FROM notes WHERE id = ?", (note_id,)).fetchone())
+    return dict(w.con.execute("SELECT title, content, tags, category, deleted FROM notes WHERE id = ?", (note_id,)).fetchone())
+
+
+def _words_left(w, *words) -> list:
+    """Every value, in any column of any row, still holding one of ``words``."""
+    return [v for r in w.con.execute("SELECT * FROM notes") for v in tuple(r) if any(x in str(v) for x in words)]
 
 
 def test_the_forgotten_note_s_words_are_gone_from_the_raw_row(world, memory):
     _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
-    world.con.execute("UPDATE notes SET tags = 'router,wifi' WHERE id = 'n-shed'")
+    world.con.execute("UPDATE notes SET tags = 'router,wifi', category = 'router stuff' WHERE id = 'n-shed'")
     world.con.commit()
     _say(LIVE)
     row = _raw(world, "n-shed")
     assert row["deleted"] == 1 and not row["title"] and not row["content"] and not row["tags"], row
-    left = [v for r in world.con.execute("SELECT * FROM notes") for v in tuple(r) if "plover" in str(v) or "router" in str(v)]
-    assert not left, left                                                     # no column of any row keeps a word of it
+    assert row["category"] == "general", row                                  # back to the column default: no typed word left
+    assert not _words_left(world, "plover", "router")                         # no column of any row keeps a word of it
+
+
+def _soft_delete(w, user_id, note_id):
+    """The ordinary delete (the brain's note_delete, no erase): the row is hidden and keeps its words."""
+    import mcp_server
+
+    assert run(mcp_server._execute_tool(w.db, "note_delete", {"note_id": note_id}, {"user_id": user_id}))["status"] == "deleted"
+
+
+@pytest.mark.parametrize("how", ["named", "general"])
+def test_a_note_deleted_earlier_has_its_words_erased_by_a_later_forget(world, memory, how):
+    _note(world, "n-old", A, "the shed router", "wifi password is plover-42")
+    world.con.execute("UPDATE notes SET tags = 'wifi', category = 'router stuff' WHERE id = 'n-old'")
+    world.con.commit()
+    _soft_delete(world, A, "n-old")
+    assert "plover" in _raw(world, "n-old")["content"]                       # the precondition: the soft delete kept the words
+    reply = _say(LIVE) if how == "named" else run(forget_topic.execute(A, "the shed router"))
+    row = _raw(world, "n-old")
+    assert not row["title"] and not row["content"] and not row["tags"] and row["category"] == "general", row
+    assert not _words_left(world, "plover", "router")
+    assert "deleted your" not in reply and "notes still mention" not in reply   # residue, never "your note" to ask about
+    if how == "general":
+        assert reply == forget_topic.reply(memory.res, "the shed router")
+
+
+def test_an_old_deleted_note_that_cannot_be_cleared_is_said(world, memory, monkeypatch):
+    async def no(*_a, **_k):
+        return False
+
+    _note(world, "n-old", A, "the shed router", "wifi password is plover-42")
+    _soft_delete(world, A, "n-old")
+    monkeypatch.setattr(forget_topic, "_delete_note", no)
+    reply = run(forget_topic.execute(A, "the shed router"))
+    assert reply.endswith("An old note you'd deleted still holds it and I couldn't clear it just now - say it again in a minute.")
+
+
+def test_the_brain_s_note_delete_still_finds_no_deleted_note(world):
+    import mcp_server
+
+    _note(world, "n-old", A, "the shed router", "wifi password is plover-42")
+    _soft_delete(world, A, "n-old")
+    out = run(mcp_server._execute_tool(world.db, "note_delete", {"note_id": "n-old"}, {"user_id": A}))
+    assert "not found" in out["error"] and "plover" in _raw(world, "n-old")["content"]
+
+
+def test_another_member_s_deleted_note_is_never_touched(world, memory):
+    _note(world, "n-b", B, "the shed router", "wifi password is plover-42", visibility="family")
+    _soft_delete(world, B, "n-b")
+    reply = _say(LIVE)
+    assert _raw(world, "n-b")["content"] == "wifi password is plover-42" and "shared note" not in reply
+
+
+def test_a_topic_only_in_the_category_is_found_and_erased(world, memory):
+    _note(world, "n-cat", A, "spare key", "under the blue pot")
+    world.con.execute("UPDATE notes SET category = 'shed router' WHERE id = 'n-cat'")
+    world.con.commit()
+    reply = _say("forget the note about the shed router")
+    row = _raw(world, "n-cat")
+    assert row["deleted"] == 1 and row["category"] == "general" and not row["content"], row
+    assert reply.startswith("Done — I deleted your note about the shed router")
 
 
 def test_control_a_soft_delete_leaves_the_words_in_the_raw_row(world, memory, monkeypatch):
@@ -164,7 +231,7 @@ def test_a_tool_call_cannot_ask_for_the_erase(world):
 def test_control_a_skipped_delete_is_read_back(world, memory, monkeypatch):
     """The control: a delete that says yes and does nothing. The live case's read-back sees the note, so that test is not
     vacuous."""
-    async def says_yes(_user_id, _note_id):
+    async def says_yes(_user_id, _note_id, **_k):
         return True
 
     monkeypatch.setattr(forget_topic, "_delete_note", says_yes)

@@ -521,7 +521,7 @@ async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Ac
     if note:
         return await _forget_notes(svc, user_id, topic, acting=acting)
     res = await forget(svc, user_id, topic, acting=acting)
-    return reply(res, topic) + await _notes_still_saying(user_id, res, topic)
+    return reply(res, topic) + await _notes_still_saying(user_id, res, topic, stamps_at=getattr(acting, "stamps", None))
 
 
 # -- the member's NOTES (2026-12-06) ---------------------------------------------------------------------------------------------------
@@ -546,25 +546,47 @@ def names_note(text: str) -> bool:
         return False
 
 
+_NOTE_WORD_COLUMNS = ("title", "content", "category", "tags")     # every column of a note a member types words into
+
+
 async def _topic_notes(user_id: str, groups: list, *, shared: bool) -> list:
-    """The live notes holding the whole topic (title + body, ``row_matches``): the member's own, and with ``shared`` every
-    household note too. ONE query on the member's notes (``idx_notes_user``), narrowed by the topic's narrowest word group; the
-    exact match is ``row_matches``. RAISES when the notes cannot be read."""
+    """The notes holding the whole topic (title + body + category + tags, ``row_matches``): the member's own, live AND already
+    deleted (an ordinary delete is a soft delete: the row keeps its words; ``deleted`` says which), and with ``shared`` every
+    live household note too (never another member's deleted one). ONE query on the member's notes (``idx_notes_user``), narrowed
+    by the topic's narrowest word group; the exact match is ``row_matches``. RAISES when the notes cannot be read."""
     if not groups:
         return []
     from db_compat import get_compat_db
 
     words = sorted(min(groups, key=len))
-    like = " OR ".join(["LOWER(COALESCE(title, '')) LIKE ? OR LOWER(content) LIKE ?"] * len(words))
-    whose = "(user_id = ? OR visibility = 'family')" if shared else "user_id = ?"
+    one = " OR ".join(f"LOWER(COALESCE({c}, '')) LIKE ?" for c in _NOTE_WORD_COLUMNS)
+    like = " OR ".join([one] * len(words))
+    whose = "(user_id = ? OR (visibility = 'family' AND deleted = 0))" if shared else "user_id = ?"
     async with get_compat_db() as db:
-        cur = await db.execute(f"SELECT id, user_id, title, content FROM notes WHERE deleted = 0 AND {whose} AND ({like})",
-                               (user_id, *[f"%{w}%" for w in words for _ in (0, 1)]))
+        cur = await db.execute(f"SELECT id, user_id, title, content, category, tags, deleted FROM notes WHERE {whose} AND ({like})",
+                               (user_id, *[f"%{w}%" for w in words for _ in _NOTE_WORD_COLUMNS]))
         rows = [dict(r) for r in await cur.fetchall()]
-    return [r for r in rows if row_matches(groups, f"{r.get('title') or ''} {r.get('content') or ''}")]
+    return [r for r in rows if row_matches(groups, " ".join(str(r.get(c) or "") for c in _NOTE_WORD_COLUMNS))]
 
 
-async def _delete_note(user_id: str, note_id: str) -> bool:
+def _split(rows: list, user_id: str) -> tuple:
+    """(own live notes, own already-deleted rows = residue, others' live household notes)."""
+    own = [r for r in rows if r.get("user_id") == user_id]
+    return ([r for r in own if not r.get("deleted")], [r for r in own if r.get("deleted")],
+            [r for r in rows if r.get("user_id") != user_id])
+
+
+async def _clear_residue(user_id: str, residue: list, *, stamps_at: Optional[dict] = None) -> str:
+    """Blank the words of the member's own notes they ALREADY deleted (the row kept them): not a note to ask about, just residue.
+    "" when every one is cleared; else the sentence that says one could not be (never a bare "forgotten")."""
+    failed = len(residue) - sum([await _delete_note(user_id, str(r["id"]), stamps_at=stamps_at) for r in residue])
+    if failed:
+        logger.info("forget_topic: user=%s residue=%d uncleared=%d", user_id, len(residue), failed)
+        return " An old note you'd deleted still holds it and I couldn't clear it just now - say it again in a minute."
+    return ""
+
+
+async def _delete_note(user_id: str, note_id: str, *, stamps_at: Optional[dict] = None) -> bool:
     """Delete AND erase one of the member's own notes through the brain's ``note_delete`` tool (found as theirs, asked at the kernel
     notes door as ``note.delete``, the UI told; ``_erase`` blanks its title, body and tags in the same statement,
     ``note_service.tool_delete_note_record``). True only when the tool says it was deleted; a refusal or any failure is False. Never raises."""
@@ -573,7 +595,7 @@ async def _delete_note(user_id: str, note_id: str) -> bool:
         import mcp_server
 
         out = json.loads(await mcp_server.handle_tool("note_delete", {"note_id": note_id, "_erase": mcp_server.FORGET_ERASE},
-                                                      actor_context={"user_id": user_id, "source": "forget_topic"}))
+                                                      actor_context={"user_id": user_id, "source": "forget_topic"}, stamps_at=stamps_at))
         return isinstance(out, dict) and out.get("status") == "deleted"
     except Exception as exc:  # noqa: BLE001
         logger.warning("forget_topic: note delete failed (%s)", type(exc).__name__)
@@ -593,11 +615,13 @@ async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: notes unreadable (%s)", type(exc).__name__)
         return "I couldn't reach your notes just now, so nothing was deleted or forgotten. Please ask me again in a moment."
-    own = [n for n in found if n.get("user_id") == user_id]
-    others = len(found) - len(own)
+    own, residue, shared_rows = _split(found, user_id)
+    others = len(shared_rows)
     kept = (" " + _count(others, "A shared note still mentions it - it isn't yours, so I left it.",
                          "{n} shared notes still mention it - they aren't yours, so I left them.")) if others else ""
-    deleted = sum([await _delete_note(user_id, str(n["id"])) for n in own])
+    stamps_at = getattr(acting, "stamps", None)      # the request's snapshot, handed down (handle_tool takes one only when given none)
+    deleted = sum([await _delete_note(user_id, str(n["id"]), stamps_at=stamps_at) for n in own])
+    kept = await _clear_residue(user_id, residue, stamps_at=stamps_at) + kept
     about = "about " + re.sub(r"\bmy\b", "your", topic.strip(), flags=re.IGNORECASE)     # "my bike" said back as "your bike"
     if deleted < len(own):
         left = len(own) - deleted
@@ -622,23 +646,26 @@ async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional
     return "Done — " + head + (" and forgot what I'd remembered about it." if remembered else ".") + kept
 
 
-async def _notes_still_saying(user_id: str, res: Result, topic: str) -> str:
+async def _notes_still_saying(user_id: str, res: Result, topic: str, *, stamps_at: Optional[dict] = None) -> str:
     """A general topic forget ("forget about X", no note named) never deletes a note, but the reply never stands alone as
     "forgotten" while the member's own notes still say it: the tail names how many, and how to delete them. "" when none match
-    or the forget did not run (store down, too many); when the notes cannot be read it says so. Costs ONE indexed query on the member's
+    or the forget did not run (store down, too many); when the notes cannot be read it says so. Notes the member ALREADY deleted
+    (their rows keep the words) are erased here (``_clear_residue``), never counted as theirs to ask about. Costs ONE indexed query on the member's
     notes (``_topic_notes``). Never raises."""
     if res.store_down or res.too_many:
         return ""
     try:
-        n = len(await _topic_notes(user_id, topic_groups(topic), shared=False))
+        live, residue, _ = _split(await _topic_notes(user_id, topic_groups(topic), shared=False), user_id)
     except Exception as exc:  # noqa: BLE001 - the forget ran, so the reply must not stand alone as "forgotten"
         logger.info("forget_topic: notes unreadable for the tail (%s)", type(exc).__name__)
         return " I couldn't check your notes just now, so one may still mention it."
+    uncleared = await _clear_residue(user_id, residue, stamps_at=stamps_at) if residue else ""     # a note they deleted before: its words go now
+    n = len(live)
     if not n:
-        return ""
+        return uncleared
     about = topic.strip()
     return " " + _count(n, "One of your notes still mentions it - I don't delete notes unless you ask, so say "
                            f"'delete my note about {about}' or remove it in Notes.",
                         "{n} of your notes still mention it - I don't delete notes unless you ask, so say "
-                        f"'delete my notes about {about}' or remove them in Notes.")
+                        f"'delete my notes about {about}' or remove them in Notes.") + uncleared
 
