@@ -724,7 +724,7 @@ Production call sites outside the kernel (REST reads, the matrix, require_admin)
 | D28 | Who is "full" for home | roster role adult (`k/home_door.py:155`) | `manner_block.is_adult` + session / verified voice / PIN not for secure (`zd/home_opening.py:270-316`) | production; RESOLVED by strength (F4, 2.2) |
 | D29 | Home, kernel unreachable, an id off the roster | `unknown_person` (`k/home_door.py:153-154`) | treated as guest level (`zd/action_doors.py:378`) | kernel |
 | D30 | Quiet commands for an id off the roster | `unknown_person` (`k/home_door.py:153-154`) | made first, told after (`zd/action_doors.py:208, 370-371`) | production looser; RESOLVED by F3 (stop works for everyone) |
-| D31 | Home with `ZOE_OS_HOME` off (live today) | n/a | only `home_opening.refused`; plugs, heating, adults-only lights open to children, visitors, the panel (`zd/home_control.py:104-110`) | kernel table |
+| D31 | Home with `ZOE_OS_HOME` off (the default; switched on live 2026-12-06) | n/a | only `home_opening.refused`; plugs, heating, adults-only lights open to children, visitors, the panel (`zd/home_control.py:104-110`) | kernel table |
 | D32 | Room create / edit / delete / devices | adult (flag on) | any member when `ZOE_OS_HOME` is off (`zd/routers/rooms.py:290-304`) | kernel-on rule (adult) |
 | D33 | A signed-in child against the role matrix | a household member (`k/capability.py:23`) | folded to guest (`zd/guest_policy.py:211-216`) | P0 FIXES (the owner-approved step 0), not seeded |
 | D34 | Telegram / internal-token callers | n/a | role forced to `"user"` whoever the person is (`zd/auth.py:507-515`): a child on Telegram gets the member matrix | P0 resolves the real person (strength `claimed`) |
@@ -913,7 +913,7 @@ Each is a known, intended change. Every one is visible as a seed row and editabl
 | A child can no longer change another member's household reminder / event | D4, D7 (kernel flags off live) | S-REM-04, S-CAL-05 |
 | A child can no longer edit a household routine through the legacy entry points | D18 | S-RTN-07 |
 | A routine's non-adult creator can no longer edit a private routine set up for someone else | D23 | S-RTN-04 |
-| Plugs, heating, media and adults-only lights refuse children, visitors and the panel unless the device or a rule allows | D31 (`ZOE_OS_HOME` off live) | S-HOME-01 + item rules |
+| Plugs, heating, media and adults-only lights refuse children, visitors and the panel unless the device or a rule allows | D31 (only where `ZOE_OS_HOME` is off; on live since 2026-12-06, so already true there) | S-HOME-01 + item rules |
 | Room edits need an adult | D32 | S-HOME-01 |
 | A household alarm cannot be changed by an id off the roster | D12 | F6 |
 | A child CAN forget their own memories | owner floor 5 | F5 |
@@ -1484,6 +1484,9 @@ includes the new `version`.
 ---
 
 ## 10. Risks and open points
+
+**Decided 2026-12-06 (build coordinator):** the recommendation in each point below is adopted and is what gets built. Points
+marked (owner) ship as editable defaults and are named in the switch-on message; none of them holds a PR.
 
 Engineering points are for the session lead; points marked **(owner)** are household policy.
 
