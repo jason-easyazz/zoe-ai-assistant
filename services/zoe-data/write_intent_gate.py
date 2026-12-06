@@ -209,6 +209,9 @@ def note_turn(user_id: str, message: str) -> None:
         now = time.monotonic()
         _turns.pop(uid, None)
         _turns[uid] = (text, now)
+        _recent[uid] = (_recent.pop(uid, []) + [(text, now)])[-_RECENT_KEPT:]
+        while len(_recent) > _MAX:
+            _recent.pop(next(iter(_recent)))
         if is_refusal(text):
             _asked.pop(uid, None)         # "actually cancel that" / "no thanks" / "don't add it": the write conversation is over
             _offered.pop(uid, None)
@@ -243,10 +246,19 @@ def note_reply(user_id: str, reply: str) -> None:
         return
 
 
-def noted_turn(user_id: str) -> Optional[str]:
-    """The user's own words for the brain turn in progress, or None when none is noted (or it went stale). For a caller that
-    must tell what the PERSON asked from what the model added to a tool call. Words are data; never logged here."""
-    return _noted(user_id)
+#: user id -> the last few noted turns [(message, noted at)]: a tool call carries no turn id, so a caller that must not act on
+#: the wrong turn's words reads EVERY turn the member noted in the last moments (two overlapping turns: both must agree)
+_recent: dict = {}
+_RECENT_KEPT = 4
+
+
+def noted_recent(user_id: str, within_s: float) -> list:
+    """The member's own words for the brain turn(s) in progress: the latest noted turn (while not stale) and every other one
+    noted in the last ``within_s`` seconds, newest first. Empty when nothing is noted. For a caller that must tell what the
+    PERSON asked from what the model added to a tool call. Words are data; never logged here."""
+    now = time.monotonic()
+    got = [(t, at) for t, at in reversed(_recent.get((user_id or "").strip(), ())) if now - at <= _TURN_TTL_S]
+    return [t for i, (t, at) in enumerate(got) if i == 0 or now - at <= within_s]
 
 
 def _noted(user_id: str) -> Optional[str]:
@@ -257,6 +269,7 @@ def _noted(user_id: str) -> Optional[str]:
 
 
 def reset_state() -> None:
+    _recent.clear()
     _turns.clear()
     _asked.clear()
     _offered.clear()
