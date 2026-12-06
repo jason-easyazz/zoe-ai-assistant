@@ -323,6 +323,9 @@ def make(tmp_path, *, cfg_kw=None, argv=(), host_cls=None, **host_kw):
 @pytest.fixture(autouse=True)
 def _private_locks(tmp_path, monkeypatch):
     monkeypatch.setattr(bk.Window, "HARNESS_LOCK", str(tmp_path / "harness.lock"))
+    # the window reads ZOE_ROUTER_SELFTRAIN in-process (it used to ask the script `--armed`, which the FakeHost answered rc 0): armed by default here, as before;
+    # a test of the OFF path sets it off itself. Never the box's own value.
+    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "on")
 
 
 _FOUR = ("llama-server.service", "kokoro-tts.service", "functiongemma-router.service", "zoe-data.service")

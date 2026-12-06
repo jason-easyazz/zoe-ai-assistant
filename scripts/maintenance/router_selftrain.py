@@ -504,12 +504,12 @@ def choose_device(requested: str, *, probe=None) -> tuple:
 
 
 def scheduled_flag_on(env=None) -> bool:
-    """ZOE_ROUTER_SELFTRAIN (default off): arms zoe-data's weekly in-process job (if still installed) and the night window's router stage."""
-    if env is not None:   # a test's / caller's own mapping
-        return str(env.get("ZOE_ROUTER_SELFTRAIN", "off")).strip().lower() in ("on", "true", "1")
-    sys.path.append(str(REPO / "services" / "zoe-data"))   # END of sys.path: nothing in it may shadow this script's own modules
-    from typed_env import env_bool  # noqa: E402 - the registered flag, read the one canonical way (and visible to the flag inventory)
-    return env_bool("ZOE_ROUTER_SELFTRAIN", False)
+    """ZOE_ROUTER_SELFTRAIN (default off): arms zoe-data's weekly in-process job (if still installed) and the night window's router stage.
+    The ONE reader lives in scripts/lib/router_selftrain_flag.py, shared with the night window (which reads it in-process, never via --armed)."""
+    if str(REPO / "scripts" / "lib") not in sys.path:
+        sys.path.insert(0, str(REPO / "scripts" / "lib"))  # the sibling-import convention (scripts/AGENTS.md lib/)
+    import router_selftrain_flag  # noqa: PLC0415 - stdlib-only, side-effect free at import
+    return router_selftrain_flag.selftrain_armed(env)
 
 
 def require_before_end_by(clock, stage: str, now: datetime | None = None) -> None:

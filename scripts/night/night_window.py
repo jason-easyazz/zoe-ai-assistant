@@ -1074,17 +1074,27 @@ def build_pre_jobs(cfg: NightCfg) -> "list[JobSpec]":
 ROUTER_TRAIN_MIN_S = 49 * 60.0
 
 
-#: The window deliberately does NOT read ZOE_ROUTER_SELFTRAIN (a new flag read here would breach docs/knowledge/flag-ratchet.json, and the script is the one authority on its own flag):
-#: with the flag off ``router_selftrain.py --night-train`` prints one ``NIGHT_JOB router_train SKIPPED`` line, exits 0, and the stage costs the window one 12B unload it was about to do anyway.
-#: the report line for a router stage while ZOE_ROUTER_SELFTRAIN is off (the window asked the script ``--armed`` once, before anything router-related was touched)
-ROUTER_OFF_WHY = "ZOE_ROUTER_SELFTRAIN is off (asked of the script before anything was touched)"
+#: The window has no flag read of its own (a new literal read here would breach docs/knowledge/flag-ratchet.json): it calls the self-train script's ONE reader in-process, once per run.
+#: With the flag off neither router stage is built to run: nothing router-related is launched, looked up or opened.
+def read_router_selftrain_flag() -> bool:
+    """ZOE_ROUTER_SELFTRAIN, in-process, through the ONE reader the self-train script itself uses (``scripts/lib/router_selftrain_flag.py``; ``--armed`` calls the same
+    function), so the answer is exactly ``--armed``'s and no process is launched. Imported at read time: the window's import touches nothing of the router's."""
+    lib = str(REPO / "scripts" / "lib")
+    if lib not in sys.path:
+        sys.path.insert(0, lib)                     # the sibling-import convention (scripts/AGENTS.md lib/)
+    import router_selftrain_flag  # noqa: PLC0415 - stdlib-only, side-effect free at import
+    return router_selftrain_flag.selftrain_armed()
+
+
+#: the report line for a router stage while ZOE_ROUTER_SELFTRAIN is off (the window read it in-process once, before anything router-related was touched)
+ROUTER_OFF_WHY = "ZOE_ROUTER_SELFTRAIN is off (read in-process before anything was touched)"
 
 
 def build_post_jobs(cfg: NightCfg, router_armed: "Optional[bool]" = None) -> "list[JobSpec]":
     """The jobs that run INSIDE the sleep after the 12B jobs (``cfg.post_jobs``). ``router_train``: ``router_selftrain.py --night-train`` - GPU training of the router on the
     mined candidate, export, and offline scoring of candidate and incumbent on one scratch rig; it leaves ``pending.json`` and promotes NOTHING (the ratchet needs the brain and the live
     sidecar, so it runs after the restore: ``build_after_jobs``). Best effort, budgeted (``--budget-s``: it plans inside its own kill time), skipped under ``ROUTER_TRAIN_MIN_S``.
-    A no-op while ZOE_ROUTER_SELFTRAIN is off - the script checks, the window does not read the flag. ``router_armed=False`` (the run already asked ``--armed``: off) builds the stage as
+    Never run while ZOE_ROUTER_SELFTRAIN is off. ``router_armed=False`` (the run already read the flag in-process: off) builds the stage as
     skipped WITHOUT touching the script's path; ``None`` (the dry-run plan) looks the script up as before."""
     t = cfg.job_timeout_s
     if router_armed is False:
@@ -2383,14 +2393,14 @@ class NightWindow(bk.Window):
             self.rec["notes"].append(f"post-jobs failed: {type(exc).__name__}: {exc}")
 
     def router_armed(self) -> bool:
-        """Is the router stage armed tonight? Asked of the self-train script itself (``--armed``: 0 on, 10 off) so the window reads no
-        flag of its own. Anything else (it cannot be asked, it times out) counts as NOT armed: the stage is skipped, nothing touched. Asked AT MOST ONCE per run: the post-job (inside
-        the sleep) and the after-restore stage reuse the same answer, so a flag that is off costs the whole night exactly one read."""
+        """Is the router stage armed tonight? ZOE_ROUTER_SELFTRAIN read IN-PROCESS through the self-train script's own reader (``read_router_selftrain_flag``: the
+        answer ``router_selftrain.py --armed`` gives), so nothing router-related is launched, looked up or opened to learn it. A read that fails counts as NOT armed: the stage
+        is skipped, nothing touched. Read AT MOST ONCE per run: the post-job (inside the sleep) and the after-restore stage reuse the same answer, so a flag that is off costs
+        the whole night exactly one read and nothing else."""
         if self.router_armed_answer is not None:
             return self.router_armed_answer
         try:
-            r = self.host.run([self.cfg.py, str(self.cfg.selftrain_script), "--armed"], timeout=60.0, mutating=False)
-            self.router_armed_answer = r.rc == 0
+            self.router_armed_answer = bool(read_router_selftrain_flag())
         except Exception as exc:  # noqa: BLE001 - an unanswerable question is a skipped stage
             self.event(f"could not ask whether the router stage is armed ({type(exc).__name__}); skipped")
             self.router_armed_answer = False
