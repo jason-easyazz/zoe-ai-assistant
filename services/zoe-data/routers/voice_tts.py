@@ -3834,6 +3834,11 @@ async def _run_voice_memory_passes(
 
 
 
+#: a part ended in one of these = the turn now needs the PERSON (an identity / PIN challenge is open, or could not be opened): the rest
+#: of the utterance does not run. (role_blocked is a plain refusal: the other part still runs.)
+_SPLIT_STOP_STATUSES = frozenset({"awaiting_pin", "auth_unavailable"})
+
+
 async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_epoch=None) -> Optional[dict]:
     """"add milk to the shopping list and what's on tomorrow": a fast-path command with a SECOND request riding on it. Each part
     (``two_requests.split``) runs as its own turn through ``voice_command`` (the first on its fast path, the rest wherever they
@@ -3887,6 +3892,10 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
                 # never a silent half: a part that produced nothing is named, so the person knows to ask again
                 res = dict(res, reply=f"I didn't manage \"{part.rstrip('.?! ')}\" - could you ask me that again?")
             results.append(res)
+            if str(res.get("status") or "") in _SPLIT_STOP_STATUSES:
+                # the person must act (enter a PIN) before anything else can run: a second part would open a second challenge and
+                # replace the first part's pending request. Stop; the first part's request stays pending; only its challenge is said.
+                break
     finally:
         _TEXT_ONLY_TURN.reset(token)
         _SPLIT_FORGET_EPOCH.reset(epoch_token)

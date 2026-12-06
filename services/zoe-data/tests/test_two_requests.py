@@ -147,3 +147,57 @@ def test_a_later_part_of_a_real_split_is_not_observed_twice(monkeypatch):
     """The guard still does its job: the 2nd part of one utterance (set by the split itself) does not observe the voice again."""
     assert _learner_calls(monkeypatch, {}, flag="1", part=2) == 0
     assert _learner_calls(monkeypatch, {}, flag="1", part=1) == 1
+
+
+# -- a part that needs the PERSON (PIN / identity challenge) stops the rest ------------------------------------------------------
+
+PIN_SAY = "Please enter your PIN on the screen."
+
+
+def _run_split(monkeypatch, outcomes, said="add milk to the shopping list and what's on tomorrow"):
+    """Run the real _two_requests_turn with a fake per-part voice_command; ``outcomes`` is part-index -> result dict."""
+    import asyncio
+    import routers.voice_tts as vt
+
+    monkeypatch.setenv("ZOE_TWO_REQUESTS", "1")
+    ran: list = []
+
+    async def fake_voice_command(sub, caller=None, stream=False, db=None):
+        ran.append(sub["text"])
+        return dict(outcomes[len(ran) - 1])
+
+    class _Audio:
+        body = b"RIFF"
+        media_type = "audio/wav"
+
+    async def synth(_p, caller=None):
+        return _Audio()
+    monkeypatch.setattr(vt, "voice_command", fake_voice_command)
+    monkeypatch.setattr(vt, "synthesize", synth)
+    out = asyncio.run(vt._two_requests_turn({"text": said, "panel_id": "hall-panel"}, {"source": "device"}, False, None))
+    return out, ran
+
+
+def test_two_parts_that_both_need_a_pin_open_one_challenge_and_keep_the_first(monkeypatch):
+    pin = {"ok": True, "reply": PIN_SAY, "status": "awaiting_pin"}
+    out, ran = _run_split(monkeypatch, [pin, pin])
+    assert ran == ["add milk to the shopping list"], f"the second part ran after a PIN challenge was open: {ran}"
+    assert out["reply"] == PIN_SAY and out["status"] == "awaiting_pin", out
+
+
+def test_a_pin_challenge_on_a_later_part_stops_after_it_and_keeps_the_earlier_reply(monkeypatch):
+    out, ran = _run_split(monkeypatch, [{"ok": True, "reply": "Added milk."}, {"ok": True, "reply": PIN_SAY, "status": "awaiting_pin"}],
+                          said="add milk to the shopping list, then remind me in 5 minutes to check the oven and what is the weather")
+    assert len(ran) == 2 and out["reply"] == f"Added milk. {PIN_SAY}" and out["status"] == "awaiting_pin", (ran, out)
+
+
+def test_an_unopenable_challenge_also_stops_the_rest(monkeypatch):
+    out, ran = _run_split(monkeypatch, [{"ok": True, "reply": "I could not open the authentication screen.", "status": "auth_unavailable"},
+                                        {"ok": True, "reply": "Nothing on."}])
+    assert len(ran) == 1 and out["status"] == "auth_unavailable", (ran, out)
+
+
+def test_a_plain_refusal_does_not_stop_the_other_part(monkeypatch):
+    out, ran = _run_split(monkeypatch, [{"ok": True, "reply": "That is not available in the current role.", "status": "role_blocked"},
+                                        {"ok": True, "reply": "Nothing on."}])
+    assert len(ran) == 2 and "Nothing on." in out["reply"], (ran, out)
