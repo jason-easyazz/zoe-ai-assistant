@@ -235,10 +235,10 @@ def world(monkeypatch, tmp_path):
 
     def spy(user_id, kind, row_id="", source=""):
         calls.append((user_id, kind, row_id, source))
-        return real_record(user_id, kind, row_id, source)
+        return house.real_record(user_id, kind, row_id, source)       # through to the real store (a control swaps this out)
 
     monkeypatch.setattr(rs.write_receipts, "record", spy)
-    house.receipt_calls = calls
+    house.receipt_calls, house.real_record = calls, real_record
     kernel.start()
     try:
         yield house
@@ -269,6 +269,15 @@ async def make_reminder(house, user_id: str = ADULT) -> dict:
     with kernel_door.request_scope():
         return await rs.create_reminder_record(_payload(), user={"user_id": user_id, "role": "user"}, db=house.store.handle(),
                                                stamps_at=rs.stamps_now())
+
+
+def assert_write_receipt(house, rid: str) -> None:
+    """The write receipt the reply guard reads: the service CALLED ``write_receipts.record`` for this row (seen by the spy), AND the
+    receipt is STORED: read back from the user's list by this row's id (unique, so another test's leftover turn context or receipts
+    cannot hide or fake it). A ``record`` that silently drops the receipt fails the second half."""
+    assert [c for c in house.receipt_calls if c[:3] == (ADULT, "reminder", rid)] == [(ADULT, "reminder", rid, "create_reminder_record")]
+    stored = [r for r in rs.write_receipts.since(ADULT, 0.0) if r.kind == "reminder" and r.row_id == rid]
+    assert len(stored) == 1, f"record() was called but stored {len(stored)} receipts for this row"
 
 
 def count(house, table: str, where: str = "1=1", params=()) -> int:
@@ -304,9 +313,7 @@ async def test_happy_path_decision_commit_schedule_delivery(world):
     assert k.receipts("reminder.create", "uncertain") == []
     # 2. COMMIT: exactly one row, and the write receipt the reply guard reads
     assert count(house, "reminders", "deleted = 0") == 1
-    # the write receipt the reply guard reads: observed at the call (a spy that calls through), not read back from the process-wide
-    # store, which another test in the same CI shard may have left stubbed or swapped
-    assert [c for c in house.receipt_calls if c[:3] == (ADULT, "reminder", rid)] == [(ADULT, "reminder", rid, "create_reminder_record")]
+    assert_write_receipt(house, rid)
     # 3. SCHEDULE: one unfired scheduled row and one job
     assert count(house, "proactive_scheduled", "fired = 0 AND item_id = ?", (rid,)) == 1
     assert len(house.scheduler.jobs) == 1
@@ -423,6 +430,15 @@ async def test_control_a_setup_crash_in_the_retry_gap_test_is_red_not_xfail(worl
     assert _marker(test_retry_after_a_lost_reply_after_the_commit_makes_one_reminder, "xfail").kwargs["raises"] is KnownGap
     with pytest.raises(RuntimeError):                                           # not KnownGap: pytest would report a failure
         await test_retry_after_a_lost_reply_after_the_commit_makes_one_reminder(world)
+
+
+async def test_control_a_record_that_drops_the_receipt_fails_the_commit_stage(world):
+    """``record`` is still CALLED (the spy sees it) but stores nothing: the commit-stage receipt assertion must go red."""
+    world.real_record = lambda *a, **k: None
+    made = await make_reminder(world)
+    assert [c for c in world.receipt_calls if c[2] == made["id"]]              # it was called ...
+    with pytest.raises(AssertionError, match="stored 0 receipts"):             # ... and the stored-receipt half catches the drop
+        assert_write_receipt(world, made["id"])
 
 
 # ── control: the fake kernel cannot pass the real-receipt assertions ─────────────────────────────────────────────────────────
