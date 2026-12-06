@@ -2221,7 +2221,10 @@ def _report_played(utt_id: str, played_any: bool) -> None:
 
     def _send() -> None:
         _api_post("/api/voice/turn_stream/played", body, timeout=5, retries=1)
-    threading.Thread(target=_send, daemon=True, name="played-report").start()
+    try:
+        threading.Thread(target=_send, daemon=True, name="played-report").start()
+    except Exception as exc:  # noqa: BLE001 - the report is best-effort: a thread that cannot start must never end the turn
+        log.warning("PLAYED_REPORT skipped: could not start the report thread (%s)", type(exc).__name__)
 # PulseAudio's module-stream-restore persists a stream's volume per application:
 # a player that exits while ducked would leave EVERY later aplay stream (replies,
 # beeps, announcements) at -15 dB. The leaked baseline is healed on the next player.
@@ -5445,28 +5448,39 @@ def _follow_up_listen(pa: pyaudio.PyAudio, window_s: float | None = None,
         # FOLLOW_UP_HANDOFF: the barge monitor's stream, still open - no re-open, no 150 ms drain. Its ring (audio
         # heard after Zoe stopped, minus the echo guard) is scored first: a person who started answering already is
         # recording NOW, with their first word in the clip.
-        stream = handoff.stream
-        for data in handoff.ring:   # every ring chunk: the VAD state and the recording stay one contiguous stream
-            lookback.append(data)
-            prob = _vad_prob(vad, np.frombuffer(data, dtype=np.int16))
-            chunk_count += 1
-            max_prob_seen = max(max_prob_seen, prob)
-            speech_detected = speech_detected or prob >= FOLLOW_UP_VAD_THRESHOLD
-        if speech_detected:
-            log.info("Follow-up speech already under way at hand-off (VAD max=%.2f), recording - no beep",
-                     max_prob_seen)
-        elif handoff_beep:
-            # Nobody is talking yet: the cue as before, then drop what the open stream buffered DURING it (the beep
-            # and its echo) plus one chunk of tail - the gap the old close/open/drain cost is gone either way.
-            play_follow_up_beep()
-            _drain_stream_backlog(stream)
+        try:
+            stream = handoff.stream
+            for data in handoff.ring:   # every ring chunk: the VAD state and the recording stay one contiguous stream
+                lookback.append(data)
+                prob = _vad_prob(vad, np.frombuffer(data, dtype=np.int16))
+                chunk_count += 1
+                max_prob_seen = max(max_prob_seen, prob)
+                speech_detected = speech_detected or prob >= FOLLOW_UP_VAD_THRESHOLD
+            if speech_detected:
+                log.info("Follow-up speech already under way at hand-off (VAD max=%.2f), recording - no beep",
+                         max_prob_seen)
+            elif handoff_beep:
+                # Nobody is talking yet: the cue as before, then drop what the open stream buffered DURING it (the beep
+                # and its echo) plus one chunk of tail - the gap the old close/open/drain cost is gone either way.
+                play_follow_up_beep()
+                _drain_stream_backlog(stream)
+                try:
+                    stream.read(CHUNK_SIZE, exception_on_overflow=False)
+                except Exception:
+                    pass
+                lookback.clear()
+                vad = _new_vad_stream() or vad   # the beep was a gap in what we score: start fresh after it
+        except Exception as exc:  # noqa: BLE001 - a VAD / cue error must not escape with the hand-off stream open
+            log.warning("Follow-up hand-off scoring failed (%s) - closing the stream, normal listen", type(exc).__name__)
             try:
-                stream.read(CHUNK_SIZE, exception_on_overflow=False)
+                handoff.stream.close()
             except Exception:
                 pass
+            handoff = None
             lookback.clear()
-            vad = _new_vad_stream() or vad   # the beep was a gap in what we score: start fresh after it
-    else:
+            speech_detected, max_prob_seen, chunk_count = False, 0.0, 0
+            vad = _new_vad_stream() or vad
+    if handoff is None:
         _release_mic_handoff()
         try:
             stream = pa.open(**kw)

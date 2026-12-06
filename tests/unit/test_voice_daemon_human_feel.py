@@ -321,6 +321,25 @@ def test_played_report_off_sends_nothing(daemon, monkeypatch, flag, expected_cal
     assert len([t for t in started if t.name == "played-report"]) == expected_calls
 
 
+def test_a_report_thread_that_cannot_start_is_skipped_not_raised(daemon, monkeypatch):
+    monkeypatch.setattr(daemon, "VOICE_PLAYED_REPORT", True)
+    ev = threading.Event()
+    ev.set()
+    monkeypatch.setattr(daemon, "_barge_in_requested", ev)
+    calls: list = []
+    monkeypatch.setattr(daemon, "_api_post", lambda *a, **k: calls.append(a) or {"ok": True})
+    real_start = threading.Thread.start
+
+    def _start(self):
+        if self.name == "played-report":
+            raise RuntimeError("can't start new thread")
+        real_start(self)
+
+    monkeypatch.setattr(threading.Thread, "start", _start)
+    daemon._report_played("u1", True)        # best-effort: must not raise out of the turn
+    assert calls == []
+
+
 def test_the_stream_turn_tags_each_write_with_its_chunk_index(daemon, monkeypatch):
     fed: list = []
     monkeypatch.setattr(daemon, "_feed_pcm_chunk", lambda aplay, wav: fed.append(daemon._fs_local.chunk_tag) or aplay)
@@ -512,6 +531,29 @@ def test_an_answer_already_under_way_at_hand_off_keeps_its_first_word(daemon, ri
     probs = list(np.frombuffer(wav[44:], dtype=np.int16)[::daemon.CHUNK_SIZE] / 10000.0)
     assert probs[:2] == [0.95, 0.96], "the first word heard at hand-off opens the clip"
     assert mic.closed
+
+
+def test_a_vad_error_scoring_the_hand_off_closes_the_stream_and_falls_back_to_a_normal_listen(daemon, rig, monkeypatch):
+    monkeypatch.setattr(daemon, "FOLLOW_UP_HANDOFF", True)
+    real = daemon._vad_prob
+    seen = {"n": 0}
+
+    def flaky(vad, arr):
+        seen["n"] += 1
+        if seen["n"] == 1:
+            raise RuntimeError("vad blew up")
+        return real(vad, arr)
+
+    monkeypatch.setattr(daemon, "_vad_prob", flaky)
+    handed = _ListenMic(daemon, [])
+    daemon._stash_mic_handoff(daemon._MicHandoff(handed, [_chunk(daemon, 0.9)]))
+    fresh = _ListenMic(daemon, [0.97] + [0.9] * 6 + [0.01] * 20)
+    pa = MagicMock()
+    pa.get_sample_size.return_value = 2
+    pa.open.return_value = fresh
+    wav = daemon._follow_up_listen(pa, window_s=5.0, handoff_beep=True)    # must not raise
+    assert handed.closed, "the hand-off stream is not left open"
+    assert pa.open.call_count == 1 and wav is not None, "the normal listen ran on a fresh stream"
 
 
 def test_without_a_hand_off_the_listen_reopens_and_drains_as_before(daemon, rig, monkeypatch):
