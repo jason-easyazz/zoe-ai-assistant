@@ -5285,6 +5285,9 @@ def _do_single_turn(pa: pyaudio.PyAudio, wav: bytes, *, prompt_on_empty: bool = 
     _t_vid = _time.monotonic() - _t_vid_start
 
     turn_payload: dict = {"text": text, "panel_id": PANEL_ID} if text else {"audio_base64": audio_b64_wav, "panel_id": PANEL_ID}
+    # One id per blocking turn, minted before the POST: a retry of this POST resends the same dict, so the server's reminder
+    # request id (reminder_turn_id) is the same for the same utterance. Additive key; an older server ignores it.
+    turn_payload["utt_id"] = uuid.uuid4().hex
     if voice_claim:
         # A claim + raw score; the server applies its own threshold.
         turn_payload["voice_user_id"], turn_payload["voice_score"] = voice_claim
