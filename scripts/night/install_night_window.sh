@@ -2,9 +2,9 @@
 # install_night_window.sh - the OPERATOR installs (and removes) the night window. Nothing else does.
 #
 #   scripts/night/install_night_window.sh --dry-run     print every step; change nothing
-#   scripts/night/install_night_window.sh               copy the two units, daemon-reload, disable zoe-dreaming.timer (the window absorbs dreaming), enable the window timer
+#   scripts/night/install_night_window.sh               snapshot every replaced timer's state, copy the units, daemon-reload, disable the replaced timers, enable the window timers
 #   scripts/night/install_night_window.sh --check       what is installed / enabled right now (read-only)
-#   scripts/night/install_night_window.sh --uninstall   disable + remove the two units, re-enable zoe-dreaming.timer if install disabled it
+#   scripts/night/install_night_window.sh --uninstall   disable + remove the units, put every replaced timer back to its snapshot state (verified; INCOMPLETE + exit 1 otherwise)
 #   scripts/night/install_night_window.sh --with-router-recover [--dry-run]   the ROUTER SELF-TRAINING SWITCH-ON step: add the drop-in
 #                                                       zoe-night-window.service.d/50-router-recover.conf (the router stop net) to the installed night unit, daemon-reload
 #
@@ -12,8 +12,8 @@
 # NOTHING removes it when the flag is later switched off (an operator turns the flag off after a bad night, and an interrupted swap must still heal); --uninstall of the whole
 # night window removes it with the unit it belongs to.
 #
-# It also switches OFF zoe-backup.timer and zoe-memory-export.timer (the window starts those two services itself, in its pre-sleep phase - one orchestrator for the night);
-# their .service units stay. --uninstall re-enables whichever it switched off.
+# It also switches OFF zoe-backup.timer, zoe-memory-export.timer and the four timers the post stages replaced (voice regression, Serena pre-gate restart, off-box
+# backup, backup verify): the flow starts those services itself - one orchestrator for the night; their .service units stay. --uninstall restores each to its snapshot.
 # It only ADDS zoe-night-window.service / .timer to ~/.config/systemd/user and flips zoe-dreaming.timer; it edits no existing unit file and no drop-in.
 # Why dreaming is disabled: the window runs zoe-nightly-dreaming itself (on the 12B, and on the 4B afterwards if the 12B could not), so a second run at 02:32
 # would double the work and race the window for the model. --keep-dreaming-timer installs the window beside it anyway (not recommended).
@@ -56,16 +56,51 @@ check() {
   "$SYSTEMCTL" --user list-timers --no-pager 2>/dev/null | grep -E 'night-window|dreaming|NEXT' || true
 }
 
-# Put zoe-dreaming.timer back (only when install had switched it off) so a failed install never leaves the night without a schedule.
-DISABLED_TIMERS=""      # the backup / export timers THIS run switched off: a failed install puts them back, else the box has no nightly backup until --uninstall
-rollback_dreaming() {
+# THE SNAPSHOT ($STATE) is the rollback truth. Every timer the night flow replaces is recorded (enabled/disabled AND active/inactive) BEFORE anything is disabled,
+# written atomically (temp file, rename). An existing snapshot is NEVER overwritten - the first one is the truth (a re-run after a failed install, or a reinstall, sees
+# timers this tool already switched off); a timer it does not list yet is appended, read live, still before any disable. A failed install keeps the snapshot, puts back
+# what THIS run switched off, prints INCOMPLETE and exits 1; re-running it is safe. --uninstall restores each timer to ITS OWN recorded state, verifies it, and removes
+# the snapshot only when every timer is verified back; otherwise it keeps the snapshot, prints INCOMPLETE and exits 1, and a retry works.
+REPLACED_TIMERS=(zoe-backup.timer zoe-memory-export.timer zoe-dreaming.timer zoe-voice-regression.timer zoe-serena-pregate-restart.timer zoe-offbox-backup.timer zoe-backup-verify.timer)
+snap_get() { if [ -e "$STATE" ]; then sed -n "s/^$1=//p" "$STATE" | head -1; fi; }
+timer_enabled() { "$SYSTEMCTL" --user is-enabled "$1" 2>/dev/null || true; }
+timer_active() { "$SYSTEMCTL" --user is-active "$1" 2>/dev/null || true; }
+incomplete() { say "INCOMPLETE: $* - the snapshot $STATE is kept; fix the cause and re-run this command"; exit 1; }
+
+# Take (or complete) the snapshot. Never rewrites a recorded value.
+snapshot() {
+  local t add="" was act
+  for t in "${REPLACED_TIMERS[@]}"; do
+    [ -n "$(snap_get "${t}_was")" ] && continue
+    was=""
+    [ "$t" = zoe-dreaming.timer ] && was=$(snap_get dreaming_timer_was)      # a snapshot from an older installer named it so
+    [ -n "$was" ] || was=$(timer_enabled "$t")
+    act=$(timer_active "$t")
+    add+="${t}_was=${was:-unknown}"$'\n'"${t}_active=${act:-unknown}"$'\n'
+    if [ "$t" = zoe-dreaming.timer ] && [ -z "$(snap_get dreaming_timer_was)" ]; then add+="dreaming_timer_was=${was:-unknown}"$'\n'; fi
+  done
+  if [ "$DRY" = 1 ]; then
+    if [ -e "$STATE" ]; then echo "DRY-RUN: would keep the snapshot $STATE${add:+ and append: $(printf '%s' "$add" | tr '\n' ' ')}"
+    else echo "DRY-RUN: would write the snapshot $STATE: $(printf '%s' "$add" | tr '\n' ' ')"; fi
+    return 0
+  fi
+  mkdir -p "$STATE_DIR" || { say "INCOMPLETE: could not create $STATE_DIR - nothing was disabled"; exit 1; }
+  [ -e "$STATE" ] || add="installed=$(date -Iseconds)"$'\n'"dreaming_timer_left_enabled=$KEEP_DREAMING"$'\n'"$add"
+  [ -n "$add" ] || return 0
+  local tmp="$STATE.tmp.$$"
+  if { if [ -e "$STATE" ]; then cat "$STATE"; fi; printf '%s' "$add"; } > "$tmp" && mv -f "$tmp" "$STATE"; then return 0; fi
+  rm -f "${tmp:?}"
+  say "INCOMPLETE: could not write the snapshot $STATE - nothing was disabled"; exit 1
+}
+
+DISABLED_TIMERS=""      # the timers THIS run switched off: a failed install puts them back, so the box keeps its old nightly schedule until a re-run succeeds
+rollback_failed() {
   local t
   for t in $DISABLED_TIMERS; do
-    ctl enable --now "$t" || say "WARNING: could not re-enable $t: run  systemctl --user enable --now $t"
+    ctl enable --now "$t" || say "WARNING: could not re-enable $t: run  systemctl --user enable --now $t  (it is in the snapshot; --uninstall also restores it)"
   done
-  [ "${1:-0}" = 1 ] || return 0
-  ctl enable --now zoe-dreaming.timer || say "WARNING: could not re-enable zoe-dreaming.timer: run  systemctl --user enable --now zoe-dreaming.timer"
 }
+fail_install() { say "$*: putting back what this run switched off"; rollback_failed; incomplete "install did not finish ($*)"; }
 
 install() {
   local missing=0 f
@@ -79,42 +114,24 @@ install() {
   [ -e "$HOME/models/gemma4-12b-qat/gemma-4-12b-it-qat-q4_0.gguf" ] || echo "WARNING: the 12B QAT model file is missing" >&2
   [ -x "${NIGHT_PY:-$HOME/.zoe/venvs/zoe-data-py312/bin/python}" ] || echo "WARNING: the zoe-data py312 venv is missing: night_window.sh will not start" >&2
   sudo -n true 2>/dev/null || echo "WARNING: passwordless sudo is not available: the window cannot compact RAM and will refuse whenever RAM is fragmented (docs/knowledge/night-window.md)" >&2
-  local dreaming_was prior disabled_it=0
-  dreaming_was=$("$SYSTEMCTL" --user is-enabled zoe-dreaming.timer 2>/dev/null || true)
-  # A reinstall sees the timer this tool already disabled: the ORIGINAL state is in the record, and it must survive (else uninstall would leave neither nightly schedule running).
-  # the backup / export timers: their ORIGINAL state is read now, BEFORE the record below is rewritten (a reinstall must not lose "this tool switched it off")
-  local t was_t orig_backup orig_export
-  for t in zoe-backup.timer zoe-memory-export.timer; do
-    was_t=$("$SYSTEMCTL" --user is-enabled "$t" 2>/dev/null || true)
-    if [ -e "$STATE" ] && [ "$(sed -n "s/^${t}_was=//p" "$STATE" | head -1)" = enabled ]; then was_t=enabled; fi
-    case "$t" in zoe-backup.timer) orig_backup=$was_t ;; *) orig_export=$was_t ;; esac
+  snapshot                                                  # FIRST: before any copy, reload or disable
+  do_it mkdir -p "$DST" || fail_install "could not create $DST"
+  for u in "${UNITS[@]}"; do do_it cp "$SRC/$u" "$DST/$u" || fail_install "could not copy $u"; done
+  ctl daemon-reload || fail_install "daemon-reload failed"
+  # the window now runs the backup, the memory export and dreaming itself, and the post stages start the replaced services: their own timers would run them twice
+  local t was_t
+  for t in "${REPLACED_TIMERS[@]}"; do
+    if [ "$t" = zoe-dreaming.timer ] && [ "$KEEP_DREAMING" = 1 ]; then continue; fi
+    was_t=$(snap_get "${t}_was")
+    if [ "$DRY" = 1 ] && [ -z "$was_t" ]; then was_t=$(timer_enabled "$t"); fi
+    [ "$was_t" = enabled ] || continue
+    say "disabling $t: the night flow runs its job itself (run --uninstall to undo)"
+    ctl disable --now "$t" || fail_install "could not disable $t (it would run beside the night flow)"
+    DISABLED_TIMERS="$DISABLED_TIMERS $t"
   done
-  prior=""
-  [ -e "$STATE" ] && prior=$(sed -n 's/^dreaming_timer_was=//p' "$STATE")
-  if [ "$prior" = enabled ] && [ "$dreaming_was" != enabled ]; then dreaming_was=enabled; fi
-  do_it mkdir -p "$DST" "$STATE_DIR"
-  # The record is written BEFORE anything is flipped, so a failure half way can still be undone by --uninstall.
-  if [ "$DRY" = 0 ]; then
-    { echo "installed=$(date -Iseconds)"; echo "dreaming_timer_was=${dreaming_was:-unknown}"; echo "dreaming_timer_left_enabled=$KEEP_DREAMING"
-      echo "zoe-backup.timer_was=${orig_backup:-unknown}"; echo "zoe-memory-export.timer_was=${orig_export:-unknown}"; } > "$STATE"
-  else
-    echo "DRY-RUN: would write $STATE (dreaming_timer_was=${dreaming_was:-unknown})"
-  fi
-  for u in "${UNITS[@]}"; do do_it cp "$SRC/$u" "$DST/$u"; done
-  ctl daemon-reload
-  # the window now runs the backup and the memory export itself: their own timers would run them a second time (a clock of their own, racing the window's stops)
-  for t in zoe-backup.timer zoe-memory-export.timer; do
-    case "$t" in zoe-backup.timer) was_t=$orig_backup ;; *) was_t=$orig_export ;; esac
-    if [ "$was_t" = enabled ]; then say "disabling $t: the window runs it in its pre-sleep phase (run --uninstall to undo)"; ctl disable --now "$t" && DISABLED_TIMERS="$DISABLED_TIMERS $t" || { say "could not disable $t: it would run the backup / export a second time beside the window: rolling back"; rollback_dreaming 0; exit 1; }; fi
-  done
-  if [ "$KEEP_DREAMING" = 0 ] && [ "$dreaming_was" = enabled ]; then
-    say "disabling zoe-dreaming.timer: the window runs the dreaming job itself (run --uninstall to undo)"
-    disabled_it=1
-    ctl disable --now zoe-dreaming.timer || { say "could not disable zoe-dreaming.timer: rolling back"; rollback_dreaming 1; exit 1; }
-  fi
-  ctl enable --now zoe-night-presleep-catchup.timer || say "WARNING: could not enable zoe-night-presleep-catchup.timer: a night the box is down will not be made up at boot"
-  ctl enable --now zoe-night-window-restore-retry.timer || say "WARNING: could not enable zoe-night-window-restore-retry.timer: a failed restore will wait for the operator"
-  ctl enable --now zoe-night-window.timer || { say "could not enable zoe-night-window.timer: rolling back"; rollback_dreaming "$disabled_it"; exit 1; }
+  ctl enable --now zoe-night-presleep-catchup.timer || fail_install "could not enable zoe-night-presleep-catchup.timer"
+  ctl enable --now zoe-night-window-restore-retry.timer || fail_install "could not enable zoe-night-window-restore-retry.timer"
+  ctl enable --now zoe-night-window.timer || fail_install "could not enable zoe-night-window.timer"
   say "done. Next: $HERE/night_window.sh --dry-run   (the arithmetic for tonight), then  systemctl --user list-timers | grep night"
 }
 
@@ -129,28 +146,56 @@ router_recover() {
   say "done. Check:  systemctl --user cat zoe-night-window.service | grep recover-if-marked"
 }
 
+# Put one timer back to its recorded state and verify it. Prints nothing on success; prints the reason on failure.
+restore_timer() {
+  local t=$1 want act now_e now_a next
+  want=$(snap_get "${t}_was"); act=$(snap_get "${t}_active")
+  case "$want" in
+    enabled)
+      if [ "$act" = inactive ]; then ctl enable "$t" >/dev/null 2>&1 || { echo "enable failed"; return 0; }       # recorded enabled but not running: enable only
+      else ctl enable --now "$t" >/dev/null 2>&1 || { echo "enable --now failed"; return 0; }; fi ;;              # an enabled timer normally runs (active, or not recorded)
+    disabled)
+      now_e=$(timer_enabled "$t"); now_a=$(timer_active "$t")
+      if [ "$now_e" = enabled ] || { [ "$act" = inactive ] && [ "$now_a" = active ]; }; then ctl disable --now "$t" >/dev/null 2>&1 || { echo "disable failed"; return 0; }; fi ;;
+    *) return 0 ;;                                          # static / masked / not-found / unknown: this tool never changed it, nothing to restore
+  esac
+  [ "$DRY" = 1 ] && return 0
+  now_e=$(timer_enabled "$t")
+  [ "$now_e" = "$want" ] || { echo "is-enabled says '${now_e}', recorded '$want'"; return 0; }
+  if [ "$act" = active ] || [ "$act" = inactive ]; then
+    now_a=$(timer_active "$t")
+    [ "$now_a" = "$act" ] || { echo "is-active says '${now_a}', recorded '$act'"; return 0; }
+  fi
+  if [ "$want" = enabled ] && [ "$act" = active ]; then                     # an enabled timer that was running before must have a next run again
+    next=$("$SYSTEMCTL" --user show -p NextElapseUSecRealtime --value "$t" 2>/dev/null || true)
+    case "$next" in ""|n/a|0) echo "no next run (NextElapseUSecRealtime '${next}')"; return 0 ;; esac
+  fi
+  return 0
+}
+
 uninstall() {
-  local was=""
-  [ -e "$STATE" ] && was=$(sed -n 's/^dreaming_timer_was=//p' "$STATE")
   ctl disable --now zoe-night-window.timer || true
   ctl disable --now zoe-night-window-restore-retry.timer || true
   ctl disable --now zoe-night-presleep-catchup.timer || true
-  local t
-  for t in zoe-backup.timer zoe-memory-export.timer; do
-    if [ -e "$STATE" ] && [ "$(sed -n "s/^${t}_was=//p" "$STATE" | head -1)" = enabled ]; then say "re-enabling $t (install had disabled it)"; ctl enable --now "$t" || say "WARNING: could not re-enable $t"; fi
-  done
-  for u in "${UNITS[@]}"; do do_it rm -f "$DST/$u"; done
+  for u in "${UNITS[@]}"; do do_it rm -f "${DST:?}/$u"; done
   # the router stop net goes with the unit it belongs to (a flag-off never removes it; removing the whole night window does)
-  do_it rm -f "$DST/$ROUTER_DROPIN_DIR/$ROUTER_DROPIN"
-  if [ "$DRY" = 1 ]; then echo "DRY-RUN: rmdir $DST/$ROUTER_DROPIN_DIR (if empty)"; else rmdir "$DST/$ROUTER_DROPIN_DIR" 2>/dev/null || true; fi
-  ctl daemon-reload
-  if [ "$was" = enabled ]; then
-    say "re-enabling zoe-dreaming.timer (install had disabled it)"
-    ctl enable --now zoe-dreaming.timer
-  else
-    say "zoe-dreaming.timer was not enabled by this tool's install; left as it is"
+  do_it rm -f "${DST:?}/${ROUTER_DROPIN_DIR:?}/${ROUTER_DROPIN:?}"
+  if [ "$DRY" = 1 ]; then echo "DRY-RUN: rmdir $DST/$ROUTER_DROPIN_DIR (if empty)"; else rmdir "${DST:?}/${ROUTER_DROPIN_DIR:?}" 2>/dev/null || true; fi
+  ctl daemon-reload || true
+  if [ ! -e "$STATE" ]; then
+    say "no snapshot ($STATE): no timer was changed by this tool's install, none restored"
+    say "done. If a window was running, '$HERE/night_window.sh --restore-only' wakes whatever it stopped."
+    return 0
   fi
-  do_it rm -f "$STATE"
+  local t why bad=""
+  for t in "${REPLACED_TIMERS[@]}"; do
+    [ -n "$(snap_get "${t}_was")" ] || continue
+    why=$(restore_timer "$t")
+    if [ -n "$why" ]; then say "NOT restored: $t ($why)"; bad="$bad $t"
+    else say "$t back to its recorded state ($(snap_get "${t}_was"), $(snap_get "${t}_active"))"; fi
+  done
+  [ -z "$bad" ] || incomplete "uninstall could not restore or verify:$bad"
+  do_it rm -f "${STATE:?}"
   say "done. If a window was running, '$HERE/night_window.sh --restore-only' wakes whatever it stopped."
 }
 

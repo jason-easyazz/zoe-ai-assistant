@@ -567,7 +567,8 @@ def test_the_exit_net_stops_a_unit_only_while_it_runs_under_the_invocation_this_
     ours = host.invocations[off]
     host.start_stage_unit(ver)
     mine_then = host.invocations[ver]
-    host.start_stage_unit(ver)                                                           # someone else restarted the drill after ours ended: a NEW invocation
+    host.stage_running.discard(ver)                                                      # ours ended ...
+    host.start_stage_unit(ver)                                                           # ... and someone else restarted the drill: a NEW invocation
     host.start_stage_unit(voice)                                                         # running, but our start was never confirmed (killed between start and the poll)
     _own(cfg, {off: {"pre": "", "id": ours}, ver: {"pre": "", "id": mine_then}, voice: {"pre": "old", "id": ""}})
     assert net() == nw.EXIT_OK
@@ -586,7 +587,8 @@ def test_a_unit_started_elsewhere_between_the_check_and_our_start_is_not_stopped
 
     def started_then_replaced(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         res = orig(argv, timeout, env, tick, log_path, interval)                         # ours ran and was confirmed, then timed out (still running) ...
-        host.start_stage_unit("zoe-offbox-backup.service")                                # ... and an operator restarted it: a new invocation
+        host.stage_running.discard("zoe-offbox-backup.service")                           # ... and an operator stopped it ...
+        host.start_stage_unit("zoe-offbox-backup.service")                                # ... and restarted it: a new invocation
         return res
     host.job_rc["-c"] = 124
     host.run_watched = started_then_replaced
@@ -599,6 +601,73 @@ def test_a_unit_started_elsewhere_between_the_check_and_our_start_is_not_stopped
     host2.job_rc["-c"] = 124
     host2_w.run_after_jobs()
     assert "systemctl --user stop zoe-offbox-backup.service" in host2.joined(), "control: our own timed-out run IS stopped"
+
+
+def _foreign_start_before_ours(host, unit):
+    """A separate `systemctl start` lands between the driver's last "not running" read and its own start: the unit is running, with a new InvocationID, but it left
+    "inactive" 1 us before the driver's t0 (taken from the same clock right after that read). The driver's own start is then a no-op."""
+    orig = host.run_watched
+
+    def run_watched(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
+        if unit in argv:
+            host.start_stage_unit(unit)
+            host.inactive_exit[unit] = int(host.t * 1_000_000) - 1
+        return orig(argv, timeout, env, tick, log_path, interval)                         # our start no-ops on the running unit; the poll sees it running under a new id
+    host.run_watched = run_watched
+
+
+def test_a_foreign_start_between_the_check_and_ours_is_never_claimed_stopped_by_the_timeout_or_by_the_exit_net(tmp_path, monkeypatch):
+    """Review of e4c2377bd: our start no-oped on a unit someone else had just started, the poll saw a new InvocationID and claimed it, and the timeout / exit net could
+    stop a foreign unit. A unit is ours only if it left "inactive" at or after the driver's t0. Control run while writing: the timestamp comparison dropped -> fails."""
+    monkeypatch.setenv("INVOCATION_ID", "inv-night")
+    off = "zoe-offbox-backup.service"
+    # (a) the stage times out: the driver does not stop it
+    w, host, cfg = run_flow(tmp_path / "a")
+    w.cfg.after_stages, w.restore_ok = ("offbox_backup",), True
+    host.job_rc["-c"] = 124
+    _foreign_start_before_ours(host, off)
+    seen: list = []
+    real = w.own_stage
+    w.own_stage = lambda unit, started, **kw: (seen.append(kw.get("confirmed", "")), real(unit, started=started, **kw))[1]
+    w.run_after_jobs()
+    assert [c for c in seen if c] == [], "the foreign unit is never recorded as ours"
+    assert f"systemctl --user stop {off}" not in host.joined(), "the stage timeout does not stop a unit it cannot prove it started"
+    assert off in host.stage_running
+    # (b) the driver is killed while waiting: the exit net leaves the unit alone
+    w2, host2, cfg2 = run_flow(tmp_path / "b")
+    w2.cfg.after_stages, w2.restore_ok = ("offbox_backup",), True
+    _foreign_start_before_ours(host2, off)
+    inner = host2.run_watched
+
+    def killed(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
+        host2.run_watched = inner
+        inner(argv, timeout, env, tick, log_path, interval)
+        host2.stage_running.add(off)                                                       # still running (foreign) when the driver dies
+        raise SystemExit(143)
+    host2.run_watched = killed
+    with pytest.raises(SystemExit):
+        w2.run_after_jobs()
+    assert nw.read_own_stages(nw.own_stages_path(cfg2, "inv-night"))[off]["id"] == "", "only ever 'starting', never confirmed"
+    nw.stop_own_stages(cfg2, "inv-night", host2, log=lambda _m: None)
+    assert f"systemctl --user stop {off}" not in host2.joined(), "--stop-own-stages leaves the foreign unit alone"
+    assert host2.joined()[-1] == "systemctl --user unset-environment NIGHT_FLOW_STAGE"
+    # (c) positive control: our OWN start (InactiveExit >= t0) that times out IS stopped
+    w3, host3, _ = run_flow(tmp_path / "c")
+    w3.cfg.after_stages, w3.restore_ok = ("offbox_backup",), True
+    host3.job_rc["-c"] = 124
+    w3.run_after_jobs()
+    assert f"systemctl --user stop {off}" in host3.joined()
+
+
+def test_an_unreadable_start_timestamp_is_never_proof_of_ownership(tmp_path, monkeypatch):
+    monkeypatch.setenv("INVOCATION_ID", "inv-night")
+    w, host, cfg = run_flow(tmp_path)
+    w.cfg.after_stages, w.restore_ok = ("offbox_backup",), True
+    host.job_rc["-c"] = 124
+    orig = host.run
+    host.run = lambda argv, timeout=60.0, mutating=True, env=None: (nw.bk.Result(0, "n/a\n") if "InactiveExitTimestampMonotonic" in argv else orig(argv, timeout, mutating, env))
+    w.run_after_jobs()
+    assert "systemctl --user stop zoe-offbox-backup.service" not in host.joined(), "fail closed: never stop"
 
 
 def test_a_stage_that_runs_to_its_deadline_is_stopped_and_cleaned_up_before_the_flow_end(tmp_path, monkeypatch):

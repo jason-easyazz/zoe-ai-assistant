@@ -128,13 +128,17 @@ class FakeHost(nw.NightHost):
         self.trial_no_output, self.probe_hang_drop = trial_no_output, probe_hang_drop
         self.free_gap, self.gap_heal = free_gap, gap_heal          # MemFree = MemAvailable - gap (page cache that is 'available' but not FREE); each compaction heals gap_heal of it
         self.invocations: "dict[str, str]" = {}                    # a unit's systemd InvocationID (show -p InvocationID); a new one per start
+        self.inactive_exit: "dict[str, int]" = {}                  # InactiveExitTimestampMonotonic (us) per unit
         self.stage_running: "set[str]" = set()                     # post-stage units whose `start --wait` is running (or was cut off by a timeout and is still running)
         self._inv_n = 0
 
     def start_stage_unit(self, unit):
         """What `systemctl --user start` does to a post-stage unit: a NEW InvocationID, and the unit runs."""
+        if unit in self.stage_running:
+            return                                                  # `start` on a running unit is a no-op: same invocation, same timestamps
         self._inv_n += 1
         self.invocations[unit] = f"inv-{unit.split('.')[0]}-{self._inv_n}"
+        self.inactive_exit[unit] = int(self.t * 1_000_000)        # InactiveExitTimestampMonotonic: the fake's monotonic clock (mono() == t) in microseconds
         self.stage_running.add(unit)
 
     def mem_field_mb(self, path, name):
@@ -210,6 +214,8 @@ class FakeHost(nw.NightHost):
                     return bk.Result(0, "active\n" if self.llm_up else "failed\n")
                 return bk.Result(0, "active\n" if self.active.get(unit, False) else "inactive\n")
             if sub == "show":
+                if "InactiveExitTimestampMonotonic" in line:
+                    return bk.Result(0, f"{self.inactive_exit.get(unit, 0)}\n")
                 if "InvocationID" in line:
                     return bk.Result(0, self.invocations.get(unit, "") + "\n")
                 return bk.Result(0, f"/cg/{unit}\n" if "ControlGroup" in line else "MainPID=0\n")

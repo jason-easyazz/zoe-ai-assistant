@@ -110,10 +110,12 @@ Per job the report records wall time, prompt and generated tokens (the 12B's `/m
 
 ```bash
 scripts/night/install_night_window.sh --dry-run   # prints every step
-scripts/night/install_night_window.sh             # adds zoe-night-window.service/.timer to ~/.config/systemd/user, daemon-reload,
-                                                  # disables zoe-dreaming.timer (the window absorbs it), enables the window timer, records what it changed
+scripts/night/install_night_window.sh             # FIRST snapshots every replaced timer (enabled + active) to ~/.zoe/night-window/INSTALLED (atomic, never
+                                                  # overwritten), then copies the units, daemon-reloads, disables the replaced timers, enables the window timers;
+                                                  # any failure: INCOMPLETE, exit 1, snapshot kept, safe to re-run
 scripts/night/install_night_window.sh --check     # read-only status
-scripts/night/install_night_window.sh --uninstall # removes the two units, re-enables zoe-dreaming.timer if the install disabled it
+scripts/night/install_night_window.sh --uninstall # removes the units, restores each replaced timer to ITS snapshot state and verifies it; the snapshot
+                                                  # is deleted only when all are verified, else INCOMPLETE, exit 1, snapshot kept, retry
 ```
 
 The installer adds two new files and flips one timer; it edits no existing unit and no drop-in. It warns when the parked 12B unit, the model file, the py312 venv or passwordless sudo is missing. The service is `Type=oneshot`, `TimeoutStartSec=6000`, and `ExecStopPost=night_window.sh --restore-only` runs on every way out (success, failure, timeout, kill).
@@ -399,7 +401,7 @@ At 02:50 the box is quieter than at 20:54 (the real run MEASURES MemAvailable af
 
 - **A night-mind night, by run id.** The pass stamps `night_observations.run_id` = the night date, opens threads with `opened_run` = the night date and writes one `night_runs` row per member-night. `scripts/maintenance/night_mind_retire_run.py --night-date 2026-10-10` counts them (a dry run, counts only); `--apply` marks them `retracted` (rows are kept for audit; readers serve `current` only, and a thread without a current observation is not served); `--user ID` limits it to one member. For the FIRST night nothing existed before, so this undoes it completely. Later nights can also rewrite earlier rows (a change moment turns older observations into `history`); retiring night N does not undo that (the script's docstring says so).
 - **The digest's and dreaming's facts.** There is no per-run switch: they are ordinary memory rows with provenance. The undo is the 02:41 `zoe-memory-export` copy taken just before the window (`~/.zoe/memory-exports/`, 14 kept, plain JSON) plus the tombstone / forget paths for single facts; the Postgres dump from the 02:35 backup covers `open_loops` and `memory_items`.
-- **The whole window.** `systemctl --user disable --now zoe-night-window.timer` (or `scripts/night/install_night_window.sh --uninstall`, which re-enables `zoe-dreaming.timer`); `night_window.sh --restore-only` wakes anything a half-finished run left stopped.
+- **The whole window.** `systemctl --user disable --now zoe-night-window.timer` (or `scripts/night/install_night_window.sh --uninstall`, which restores every replaced timer to its snapshot state, verified); `night_window.sh --restore-only` wakes anything a half-finished run left stopped.
 
 ### The RAM and time arithmetic, with today's numbers
 
@@ -425,7 +427,7 @@ The load is about 15 s. A member-night of the night mind is 3 calls: a MOMENTS c
 cd /home/zoe/assistant                                # the checkout must be on main with this PR merged and zoe-data/units untouched
 scripts/night/night_window.sh --dry-run --anytime     # 1. read-only: does it fit TODAY, what would it run (a "REFUSED ... starts between 01:30 and 03:40" line is the hour, not a fault)
 scripts/night/install_night_window.sh --dry-run       # 2. prints every step
-scripts/night/install_night_window.sh                 # 3. copies the 2 units to ~/.config/systemd/user, daemon-reload, DISABLES zoe-dreaming.timer (the window runs dreaming), enables the window timer
+scripts/night/install_night_window.sh                 # 3. snapshots the replaced timers, copies the units, daemon-reload, DISABLES the replaced timers (zoe-dreaming among them), enables the window timers
 scripts/night/install_night_window.sh --check         # 4. read-only status
 systemctl --user list-timers | grep -E 'night|dreaming'    # 5. next elapse should be 02:50 tonight; zoe-dreaming.timer should be gone from the list
 ```

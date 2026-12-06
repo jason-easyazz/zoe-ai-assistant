@@ -309,3 +309,147 @@ def test_the_sequence_stops_when_a_result_cannot_be_checkpointed(tmp_path, monke
     monkeypatch.setattr(nw.os, "replace", lambda *a, **k: (_ for _ in ()).throw(OSError("read-only filesystem")))
     nw.run_presleep(cfg, host, host.log)
     assert [c.split()[-1] for c in started(host)] == ["zoe-backup.service"], "an unrecorded backup must not be followed by more work (the next slot would repeat it)"
+
+
+# ── installer snapshot / rollback contract (outside reliability audit, 2026-12-06) ─────────────────────────────────────────────────────────────────
+# (a) every replaced timer's state is snapshotted BEFORE any disable, atomically, and an existing snapshot is never overwritten; (b) a failed install or a failed
+# uninstall restore keeps the snapshot and exits non-zero "INCOMPLETE", and a retry completes; uninstall restores each timer to its OWN recorded state.
+
+INSTALLER = str(REPO / "scripts/night/install_night_window.sh")
+REPLACED = ("zoe-backup.timer", "zoe-memory-export.timer", "zoe-dreaming.timer", "zoe-voice-regression.timer", "zoe-serena-pregate-restart.timer",
+            "zoe-offbox-backup.timer", "zoe-backup-verify.timer")
+ORIGINALLY_DISABLED = "zoe-backup-verify.timer"
+
+
+class Box:
+    """A systemctl double with per-timer enabled / active state files, a next run for every enabled+active timer, injectable failures (one pattern per line in
+    `fail`), and an order probe: a `disable --now` of a timer whose state the snapshot does not hold yet is logged as DISABLED-BEFORE-SNAPSHOT."""
+
+    def __init__(self, tmp_path):
+        self.d, self.log, self.failf = tmp_path / "state", tmp_path / "ctl.log", tmp_path / "fail"
+        self.d.mkdir(parents=True)
+        self.unit_dir, self.night = tmp_path / "u", tmp_path / "n"
+        self.snap = self.night / "INSTALLED"
+        for t in REPLACED:
+            if t != ORIGINALLY_DISABLED:
+                (self.d / f"{t}.enabled").touch()
+                (self.d / f"{t}.active").touch()
+        sc = tmp_path / "fakectl"
+        sc.write_text(f"""#!/bin/bash
+echo "$@" >> {self.log}
+D={self.d}
+u="${{@: -1}}"
+if [ -e {self.failf} ]; then while IFS= read -r f; do [ -n "$f" ] && case "$*" in *"$f"*) exit 1 ;; esac; done < {self.failf}; fi
+case "$*" in
+  *is-enabled*) if [ -e "$D/$u.enabled" ]; then echo enabled; else echo disabled; exit 1; fi ;;
+  *is-active*) if [ -e "$D/$u.active" ]; then echo active; else echo inactive; exit 3; fi ;;
+  *NextElapseUSecRealtime*) if [ -e "$D/$u.enabled" ] && [ -e "$D/$u.active" ]; then echo "Mon 2026-12-07 02:00:00 AWST"; fi ;;
+  *"disable --now"*) grep -q "^${{u}}_was=" {self.snap} 2>/dev/null || echo "DISABLED-BEFORE-SNAPSHOT $u" >> {self.log}; rm -f "$D/$u.enabled" "$D/$u.active" ;;
+  *"enable --now"*) touch "$D/$u.enabled" "$D/$u.active" ;;
+  *" disable "*) rm -f "$D/$u.enabled" ;;
+  *" enable "*) touch "$D/$u.enabled" ;;
+esac
+exit 0
+""")
+        sc.chmod(0o755)
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "NIGHT_DIR": str(self.night), "NIGHT_UNIT_DIR": str(self.unit_dir), "NIGHT_SYSTEMCTL": str(sc)}
+
+    def run(self, *a):
+        return subprocess.run(["bash", INSTALLER, *a], capture_output=True, text=True, timeout=60, env=self.env)
+
+    def fail(self, *patterns):
+        self.failf.write_text("\n".join(patterns) + "\n") if patterns else self.failf.unlink(missing_ok=True)
+
+    def state(self, t):
+        return ("enabled" if (self.d / f"{t}.enabled").exists() else "disabled", "active" if (self.d / f"{t}.active").exists() else "inactive")
+
+
+def _assert_original(box):
+    for t in REPLACED:
+        assert box.state(t) == (("disabled", "inactive") if t == ORIGINALLY_DISABLED else ("enabled", "active")), t
+
+
+def test_the_snapshot_holds_every_replaced_timer_and_is_taken_before_the_first_disable(tmp_path):
+    """Control run while writing: `snapshot` moved after the disable loop, with the loop reading the live state -> DISABLED-BEFORE-SNAPSHOT is logged and the first
+    assertion fails. (With the loop keyed on the snapshot, as it is, a misplaced snapshot disables nothing - the second assertion catches that.)"""
+    box = Box(tmp_path)
+    r = box.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    log = box.log.read_text()
+    assert "DISABLED-BEFORE-SNAPSHOT" not in log, "a timer was disabled before the snapshot recorded it"
+    assert log.index("disable --now zoe-backup.timer") > 0 and "disable --now zoe-offbox-backup.timer" in log, "control: the replaced timers WERE disabled"
+    snap = box.snap.read_text()
+    for t in REPLACED:
+        want = ("disabled", "inactive") if t == ORIGINALLY_DISABLED else ("enabled", "active")
+        assert f"{t}_was={want[0]}" in snap and f"{t}_active={want[1]}" in snap, t
+    assert "disable --now zoe-backup-verify.timer" not in log, "an originally-disabled timer is not touched"
+    assert not list(box.night.glob("INSTALLED.tmp.*")), "written through a temp file and renamed"
+
+
+@pytest.mark.parametrize("step", ["unitdir", "daemon-reload", "disable --now zoe-backup.timer", "disable --now zoe-dreaming.timer", "disable --now zoe-offbox-backup.timer",
+                                  "enable --now zoe-night-presleep-catchup.timer", "enable --now zoe-night-window-restore-retry.timer", "enable --now zoe-night-window.timer"])
+def test_a_failure_at_any_install_step_keeps_the_snapshot_exits_non_zero_and_a_re_run_completes(tmp_path, step):
+    """Control run while writing: fail_install made to delete the snapshot -> `box.snap.exists()` fails for every step."""
+    box = Box(tmp_path)
+    if step == "unitdir":
+        box.unit_dir.mkdir()
+        box.unit_dir.chmod(0o555)                                                   # the copy step fails
+    else:
+        box.fail(step)
+    r = box.run()
+    assert r.returncode != 0 and "INCOMPLETE" in r.stdout, r.stdout + r.stderr
+    assert box.snap.exists(), "a failed install keeps the snapshot"
+    first = box.snap.read_text()
+    _assert_original(box)                                                           # what this run switched off was put back
+    box.unit_dir.chmod(0o755) if box.unit_dir.exists() else None
+    box.fail()
+    r2 = box.run()
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert box.snap.read_text() == first, "the re-run kept the first snapshot"
+    r3 = box.run("--uninstall")
+    assert r3.returncode == 0 and not box.snap.exists(), r3.stdout
+    _assert_original(box)
+
+
+def test_uninstall_with_a_timer_that_will_not_re_enable_keeps_the_snapshot_then_a_retry_restores_and_removes_it(tmp_path):
+    """Control run while writing: the `[ -z "$bad" ] || incomplete` line made a no-op -> the uninstall exits 0 and deletes the snapshot; the first assertion fails."""
+    box = Box(tmp_path)
+    assert box.run().returncode == 0
+    box.fail("enable --now zoe-memory-export.timer")
+    r = box.run("--uninstall")
+    assert r.returncode != 0 and "INCOMPLETE" in r.stdout and "NOT restored: zoe-memory-export.timer" in r.stdout, r.stdout
+    assert box.snap.exists(), "the rollback information is kept"
+    assert box.state("zoe-backup.timer") == ("enabled", "active"), "the others were still restored"
+    box.fail()
+    r2 = box.run("--uninstall")
+    assert r2.returncode == 0, r2.stdout + r2.stderr
+    assert not box.snap.exists(), "removed only once every timer is verified back"
+    _assert_original(box)
+
+
+def test_an_originally_disabled_timer_is_still_disabled_after_uninstall(tmp_path):
+    """Control run while writing: restore_timer made to enable every recorded timer -> zoe-backup-verify.timer ends enabled and this fails."""
+    box = Box(tmp_path)
+    assert box.run().returncode == 0
+    assert box.run("--uninstall").returncode == 0
+    assert box.state(ORIGINALLY_DISABLED) == ("disabled", "inactive")
+    assert f"enable --now {ORIGINALLY_DISABLED}" not in box.log.read_text() and f"enable {ORIGINALLY_DISABLED}" not in box.log.read_text()
+
+
+def test_a_second_install_never_overwrites_an_existing_snapshot(tmp_path):
+    """The first snapshot is the truth. Control run while writing: snapshot() made to re-read every timer -> the reinstall records the timers it had disabled itself
+    as disabled and this fails."""
+    box = Box(tmp_path)
+    assert box.run().returncode == 0
+    first = box.snap.read_text()
+    assert box.state("zoe-backup.timer") == ("disabled", "inactive")                 # the live box now reads disabled ...
+    assert box.run().returncode == 0
+    assert box.snap.read_text() == first, "... and the reinstall did not record that"
+    # an older, partial snapshot is completed (appended), never rewritten
+    box2 = Box(tmp_path / "b")
+    box2.night.mkdir()
+    box2.snap.write_text("installed=then\nzoe-backup.timer_was=disabled\nzoe-backup.timer_active=inactive\n")
+    assert box2.run().returncode == 0
+    snap2 = box2.snap.read_text()
+    assert snap2.startswith("installed=then\nzoe-backup.timer_was=disabled\n") and "zoe-dreaming.timer_was=enabled" in snap2
+    assert "disable --now zoe-backup.timer" not in box2.log.read_text(), "the recorded (first) state decides, not the live one"

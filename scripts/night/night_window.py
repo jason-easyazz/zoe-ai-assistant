@@ -1440,8 +1440,9 @@ def latest_night_summary(report_dir: Path) -> str:
 
 
 #: THIS run's post-stage units (``NightWindow.own_stage``): one file per run, keyed by systemd's ``INVOCATION_ID`` (by hand: the driver's pid), ``{"stages": {unit: {"pre", "id"}}}``.
-#: ``pre`` is the unit's systemd InvocationID read BEFORE the start (the unit was inactive then: a running unit is skipped, never recorded); ``id`` is filled only once the driver
-#: has SEEN the unit running under a NEW InvocationID - proof that the run it is watching is the one it started. The unit's exit net (``--stop-own-stages``, ExecStopPost, same
+#: ``pre`` is the unit's systemd InvocationID read BEFORE the start (the unit was inactive then: a running unit is skipped, never recorded) and ``t0_us`` the driver's CLOCK_MONOTONIC
+#: just before its start; ``id`` is filled only once the driver has SEEN the unit running under a NEW InvocationID whose ``InactiveExitTimestampMonotonic`` is at or after ``t0_us``
+#: - proof that the run it is watching is the one it started (a start someone else made between the check and ours left "inactive" before t0 and is never claimed). The unit's exit net (``--stop-own-stages``, ExecStopPost, same
 #: INVOCATION_ID) stops a unit ONLY while its current InvocationID still equals the recorded ``id``: never a backup, drill or replay someone else started (before, during or
 #: after this run), never a unit whose start was never confirmed, nothing after a retry slot that skipped (no file). The accepted side of the crash window: a run killed between the
 #: start and the confirmation (one poll, seconds) leaves its stage unit running UNOWNED - a backup that finishes beats a stopped foreign one. NIGHT_FLOW_STAGE is unset whenever the
@@ -1475,7 +1476,7 @@ def read_own_stages(path: Path) -> "dict[str, dict[str, str]]":
     raw = d.get("stages")
     if not isinstance(raw, dict):
         raw = {u: {} for u in d.get("units", []) if isinstance(u, str)} if isinstance(d.get("units"), list) else {}
-    return {u: {"pre": str((r or {}).get("pre") or ""), "id": str((r or {}).get("id") or "")} for u, r in raw.items()
+    return {u: {"pre": str((r or {}).get("pre") or ""), "id": str((r or {}).get("id") or ""), "t0_us": str((r or {}).get("t0_us") or "")} for u, r in raw.items()
             if u in POST_STAGE_UNITS.values() and isinstance(r, dict)}
 
 
@@ -1485,6 +1486,16 @@ def unit_invocation(host: "bk.Host", unit: str) -> str:
         return host.run(["systemctl", "--user", "show", "-p", "InvocationID", "--value", unit], mutating=False).out.strip()
     except Exception:  # noqa: BLE001 - unknown is never proof of ownership
         return ""
+
+
+def unit_inactive_exit_us(host: "bk.Host", unit: str) -> "Optional[int]":
+    """systemd's ``InactiveExitTimestampMonotonic`` for the unit: CLOCK_MONOTONIC microseconds of the moment it last left "inactive" (its start job began executing).
+    None when it cannot be read, parsed, or was never set (0): unknown is never proof of ownership."""
+    try:
+        v = int(host.run(["systemctl", "--user", "show", "-p", "InactiveExitTimestampMonotonic", "--value", unit], mutating=False).out.strip())
+    except Exception:  # noqa: BLE001
+        return None
+    return v if v > 0 else None
 
 
 def owned_now(host: "bk.Host", unit: str, rec_id: str) -> bool:
@@ -2644,23 +2655,27 @@ class NightWindow(bk.Window):
             reserve_s = sum(j.plan_s for j in kept[i + 1:] if j.priority < job.priority)
             if reserve_s:
                 job = dataclasses.replace(job, keep_s=job.keep_s + reserve_s)
-            if job.unit and (state := self.unit_state(job.unit)) in UNIT_RUNNING_STATES:
-                # someone else started it (by hand, a landing, a rehearsal): `start --wait` would only wait on THEIR run and the timeout / exit net would then stop it - skip, never claim
-                self._after_record(job, "skipped", f"{job.unit} is already {state} (started outside the flow): not started, not claimed, never stopped by the flow")
-                continue
             confirmed = [""]
             confirm = None
             if job.unit:
                 pre = unit_invocation(self.host, job.unit)
-                self.own_stage(job.unit, started=True, pre=pre)    # "starting": the net unsets NIGHT_FLOW_STAGE for it, but stops it only once confirmed below
+                if (state := self.unit_state(job.unit)) in UNIT_RUNNING_STATES:
+                    # someone else started it (by hand, a landing, a rehearsal): `start --wait` would only wait on THEIR run and the timeout / exit net would then stop it - skip, never claim
+                    self._after_record(job, "skipped", f"{job.unit} is already {state} (started outside the flow): not started, not claimed, never stopped by the flow")
+                    continue
+                t0_us = int(self.host.mono() * 1_000_000)          # CLOCK_MONOTONIC us, taken right after the last "not running" read and before our start (the stage wrapper)
+                self.own_stage(job.unit, started=True, pre=pre, t0_us=t0_us)    # "starting": the net unsets NIGHT_FLOW_STAGE for it, but stops it only once confirmed below
 
-                def confirm(unit=job.unit, pre=pre) -> None:
+                def confirm(unit=job.unit, pre=pre, t0_us=t0_us) -> None:
+                    # OURS only when running under a NEW InvocationID that left "inactive" at or after t0: a start someone else made between the check and ours left it
+                    # earlier (InactiveExit < t0), our start then no-oped, and that unit is never claimed. Unreadable timestamp = not ours.
                     if confirmed[0]:
                         return
                     try:
-                        if self.unit_state(unit) in UNIT_RUNNING_STATES and (cur := unit_invocation(self.host, unit)) and cur != pre:
+                        if (self.unit_state(unit) in UNIT_RUNNING_STATES and (cur := unit_invocation(self.host, unit)) and cur != pre
+                                and (left_at := unit_inactive_exit_us(self.host, unit)) is not None and left_at >= t0_us):
                             confirmed[0] = cur
-                            self.own_stage(unit, started=True, pre=pre, confirmed=cur)
+                            self.own_stage(unit, started=True, pre=pre, confirmed=cur, t0_us=t0_us)
                     except Exception:  # noqa: BLE001 - a missed confirmation only means the unit is never stopped by the flow
                         pass
             try:
@@ -2683,7 +2698,7 @@ class NightWindow(bk.Window):
             elif job.unit:
                 self.own_stage(job.unit, started=False)       # `start --wait` returned (or the stage never started): the unit is finished, the wrapper unset the variable
 
-    def own_stage(self, unit: str, *, started: bool, pre: str = "", confirmed: str = "") -> None:
+    def own_stage(self, unit: str, *, started: bool, pre: str = "", confirmed: str = "", t0_us: int = 0) -> None:
         """Keep this run's record of the post-stage units it started (``own_stages_path``): add ``unit`` with its pre-start InvocationID before the start, add the
         ``confirmed`` InvocationID once the driver has seen its own start running, drop it once the driver has seen it finish or stopped it. The unit's exit net
         (``--stop-own-stages``) stops only what is left AND still runs under the confirmed id. Never raises: a record that cannot be written is an event, and the stage still runs."""
@@ -2693,7 +2708,7 @@ class NightWindow(bk.Window):
         try:
             recs = read_own_stages(path)
             if started:
-                recs[unit] = {"pre": pre, "id": confirmed}
+                recs[unit] = {"pre": pre, "id": confirmed, "t0_us": str(t0_us)}
             else:
                 recs.pop(unit, None)
             if recs:
