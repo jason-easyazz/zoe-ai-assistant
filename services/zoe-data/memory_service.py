@@ -4699,9 +4699,9 @@ class MemoryService:
         assert_write_allowed(getattr(self, "_data_dir", _MEMPALACE_DATA), user_id, "erase pending note")
         with self._scrub_pending_lock:
             try:
-                data = json.loads(path.read_text("utf-8")) if path.exists() else {}
-            except (OSError, ValueError):
-                data = {}
+                data = json.loads(path.read_text("utf-8"))
+            except FileNotFoundError:
+                data = {}       # an unreadable note is never overwritten: the leads in it may be the only ones left
             mine = dict(data.get(user_id) or {})
             if ids:
                 mine[target] = [str(i) for i in ids]
@@ -4735,12 +4735,13 @@ class MemoryService:
             logger.warning("MEMORY_ERASE_PENDING not cleared (%s)", type(exc).__name__)
 
     async def scrub_pending_ids(self, user_id: str, target: str) -> list:
-        """The ids noted for ``target`` by an earlier forget that did not finish; [] when none."""
+        """The ids noted for ``target`` by an earlier forget that did not finish; [] when none (no note file). RAISES when the note cannot be
+        read: the forget then answers "try again", never "gone" over residue that is still there."""
         def read() -> list:
             try:
                 data = json.loads(self._scrub_pending_file().read_text("utf-8"))
-            except (OSError, ValueError):
-                return []
+            except FileNotFoundError:
+                return []       # no note file = nothing pending; ANY other failure raises (never "nothing pending")
             return list((data.get(user_id) or {}).get(target) or [])
         return await self._run_sync(read)
 

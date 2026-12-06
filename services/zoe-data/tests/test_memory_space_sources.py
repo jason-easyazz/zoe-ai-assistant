@@ -1171,6 +1171,38 @@ def test_nothing_is_deleted_when_the_erase_note_cannot_be_kept(svc, monkeypatch,
 
 
 @pytest.mark.parametrize("forget", _forgetters())
+@pytest.mark.parametrize("damage", ["corrupt", "unreadable"])
+def test_an_unreadable_erase_note_is_try_again_never_gone(svc, monkeypatch, forget, damage):
+    """The target is gone and its erase note is the only lead; the note cannot be read (corrupt, or an I/O / permission error). The
+    forget RAISES (the route answers "try again"); it never answers "gone" over residue that is still there, and the note is left
+    as it was. Control: ``scrub_pending_ids`` reading any failure as [] -> the repeat answers "gone" (red)."""
+    _erasing_store(svc, monkeypatch)
+    head, ids = _versions(svc, 1)
+    assert run(svc.mark_scrub_pending(ME, head, [head, *ids])) is True
+    for rid in (head, *ids):
+        svc._col.rows.pop(rid, None)
+    note = svc._scrub_pending_file()
+    if damage == "corrupt":
+        note.write_text("{not json")
+    else:
+        real = type(note).read_text
+
+        def deny(self, *a, **k):
+            if self.name == "scrub-pending.json":
+                raise PermissionError("denied")
+            return real(self, *a, **k)
+        monkeypatch.setattr(type(note), "read_text", deny)
+    with pytest.raises(Exception):
+        run(forget(svc, head))
+    assert note.exists(), "the unreadable note was removed"
+
+
+def test_a_missing_erase_note_still_reads_as_nothing_pending(svc, monkeypatch):
+    _erasing_store(svc, monkeypatch)
+    assert run(svc.scrub_pending_ids(ME, "no-such-row")) == []
+
+
+@pytest.mark.parametrize("forget", _forgetters())
 def test_a_physical_scrub_that_did_not_confirm_is_not_forgotten(svc, monkeypatch, forget):
     """erase_rows answering physical.ok == false: the request FAILS (the route says 'try again') and a durable plan stays parked.
     Control: ignoring ``physical.ok`` -> returns 'forgotten' (red)."""
