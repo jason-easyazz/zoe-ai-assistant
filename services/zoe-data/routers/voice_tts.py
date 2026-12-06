@@ -5125,7 +5125,9 @@ async def voice_command(
                 "intent": f"skybridge:{(_skybridge_result.get('intent') or {}).get('domain', 'unknown')}",
                 "skybridge": True,
             }
-        _VOICE_SESSIONS.setdefault(panel_id, {})["skybridge_context"] = {}
+        # ZOE_CALENDAR_REASK_CARRY (default off = {} as before): keep the calendar-read memo across this unclaimed turn
+        from skybridge_service import unclaimed_turn_context as _sky_unclaimed_ctx
+        _VOICE_SESSIONS.setdefault(panel_id, {})["skybridge_context"] = _sky_unclaimed_ctx(_skybridge_context)
     except Exception as _skybridge_exc:
         # Surfaced at warning (was debug): when this fires the turn falls through to
         # the legacy intent path, which is the silent bounce-to-domain-page behavior.
