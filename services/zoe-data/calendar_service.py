@@ -377,6 +377,12 @@ async def _own_row_write(asked, pending):
     return result
 
 
+#: the stored columns a spoken move is guarded on (``t`` text, ``i`` integer): see ``spoken_move_event_record``
+MOVE_GUARD = (("title", "t"), ("start_date", "t"), ("start_time", "t"), ("end_date", "t"), ("end_time", "t"), ("all_day", "i"),
+              ("timezone", "t"), ("end_timezone", "t"), ("duration", "i"), ("rrule", "t"), ("rdates", "t"), ("recurring", "t"),
+              ("recurrence_id", "t"), ("series_id", "t"), ("source", "t"), ("read_only", "i"), ("visibility", "t"), ("calendar_id", "t"))
+
+
 def reschedule_fields(row: dict, *, start_date: Optional[str] = None, start_time: Optional[str] = None) -> dict:
     """The ONE reschedule rule: the columns that change when ``row`` starts at ``start_date`` / ``start_time`` instead (either may be
     None = keep the stored one). The event keeps its length (the end moves with the start, across midnight too), an all-day event
@@ -428,19 +434,20 @@ async def spoken_move_event_record(db, *, event_id: str, user_id: str, start_tim
     cols = list(fields)
     sets = ", ".join(f"{k} = ${i}" for i, k in enumerate(cols, 1))
     n = len(cols)
-    # Conditional on the row being what the caller checked (title, day, times, all-day, recurrence, source): a change between the check
-    # and this write leaves 0 rows changed, and the caller asks instead of overwriting it. ``COALESCE`` keeps NULL = NULL comparable
-    # on both Postgres and SQLite.
-    guard = (("title", ""), ("start_date", ""), ("start_time", ""), ("end_date", ""), ("end_time", ""), ("all_day", 0),
-             ("rrule", ""), ("source", ""))
-    where = " AND ".join(f"COALESCE({col}, {'0' if col == 'all_day' else chr(39) * 2}) = ${n + 3 + i}" for i, (col, _d) in enumerate(guard))
+    # Conditional on the row being what the caller checked: everything the refusal check, the agreement check and ``reschedule_fields``
+    # read (title, day, times, zone, duration, recurrence, provider/source, read-only, visibility, calendar). A change between the check
+    # and this write leaves 0 rows changed, and the caller asks instead of overwriting it. ``COALESCE`` keeps NULL comparable on both
+    # Postgres and SQLite; a calendar that became read-only is guarded by the sub-select.
+    where = " AND ".join(
+        f"COALESCE({col}, {'0' if kind == 'i' else chr(39) * 2}) = ${n + 3 + i}" for i, (col, kind) in enumerate(MOVE_GUARD))
     return await _own_row_write(asked, db.execute(
         # Giving an all-day event a time makes it a timed event (``all_day`` is part of the fields), so the row is never both.
-        f"UPDATE events SET {sets}, updated_at = NOW() WHERE id = ${n + 1} AND user_id = ${n + 2} AND deleted = 0 AND {where}",
+        f"UPDATE events SET {sets}, updated_at = NOW() WHERE id = ${n + 1} AND user_id = ${n + 2} AND deleted = 0 AND {where}"
+        " AND NOT EXISTS (SELECT 1 FROM calendars c WHERE c.id = events.calendar_id AND COALESCE(c.writable, 1) = 0)",
         *[fields[k] for k in cols],
         event_id,
         user_id,
-        *[(int(row.get(col) or 0) if col == "all_day" else (row.get(col) if row.get(col) is not None else d)) for col, d in guard],
+        *[(int(row.get(col) or 0) if kind == "i" else ("" if row.get(col) is None else row.get(col))) for col, kind in MOVE_GUARD],
     ))
 
 

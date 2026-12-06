@@ -154,16 +154,94 @@ def test_two_events_that_both_agree_ask(world):
 
 
 # ---- refusals that stay ------------------------------------------------------------------------------------------------------------
-def test_repeating_and_imported_events_still_refuse(world):
+def test_repeating_events_still_refuse(world):
     ev(world, "weekly", "standup", FRI, "09:00", "09:30", rrule="FREQ=WEEKLY")
-    ev(world, "feed", "holiday", FRI, "10:00", "11:00", source="ics", ro=1)
+    ev(world, "legacy", "yoga", FRI, "10:00", "11:00")
+    world.con.execute("UPDATE events SET recurring='weekly' WHERE id='legacy'")
     ev(world, "ok", "dentist", FRI, "12:00", "13:00")
+    world.con.commit()
     before = snapshot(world)
-    for text in ("move the standup on Friday to 3 pm", "move the holiday on Friday to 3 pm"):
+    for text in ("move the standup on Friday to 3 pm", "move the yoga on Friday to 3 pm"):
         _, out = say(world, text)
-        assert "move" in out["spoken_summary"].lower() or "change" in out["spoken_summary"].lower() or "calendar" in out["spoken_summary"].lower()
+        assert out["spoken_summary"] == __import__("calendar_read").REPEATING_MOVE_LINE
         assert snapshot(world) == before
     assert not [e for e in world.log if e[0] == "receipt"]
+
+
+@pytest.mark.parametrize("source", ["subscription", "google", "caldav", "microsoft", "ha"])
+def test_a_provider_or_feed_event_refuses_even_when_not_flagged_read_only(world, source):
+    ev(world, "p", "holiday", FRI, "10:00", "11:00", source=source)
+    before = snapshot(world)
+    _, out = say(world, "move the holiday on Friday to 3 pm")
+    assert "change it there" in out["spoken_summary"]
+    assert snapshot(world) == before and not [e for e in world.log if e[0] == "receipt"]
+
+
+def test_a_read_only_import_refuses_but_an_ordinary_ics_file_import_stays_editable(world):
+    """On main a file imported once (``source = 'ics'``, not read-only) is the member's own copy and stays editable
+    (``calendar_read.PROVIDER_SOURCES`` leaves ``ics`` out on purpose); a read-only row, or one in a read-only calendar, refuses."""
+    ev(world, "ro", "holiday", FRI, "10:00", "11:00", source="ics", ro=1)
+    world.con.execute("INSERT INTO calendars (id, user_id, name, source, writable, created_at, updated_at) VALUES"
+                      " ('cal-ro', ?, 'School feed', 'ics', 0, '2099-01-01', '2099-01-01')", (ANN,))
+    ev(world, "incal", "concert", FRI, "14:00", "15:00", source="ics")
+    world.con.execute("UPDATE events SET calendar_id='cal-ro' WHERE id='incal'")
+    ev(world, "file", "picnic", FRI, "16:00", "17:00", source="ics")
+    world.con.commit()
+    before = snapshot(world)
+    for text in ("move the holiday on Friday to 3 pm", "move the concert on Friday to 3 pm"):
+        _, out = say(world, text)
+        assert "can't change it" in out["spoken_summary"] or "change it there" in out["spoken_summary"]
+    assert snapshot(world) == before
+    say(world, "move the picnic on Friday to 3 pm")
+    assert row(world, "file")["start_time"] == "15:00" and row(world, "file")["source"] == "ics"
+
+
+@pytest.mark.parametrize("change", ["read_only = 1", "source = 'google'", "visibility = 'personal'", "timezone = 'Asia/Tokyo'",
+                                    "duration = 90", "rrule = 'FREQ=DAILY'", "start_time = '08:00'"])
+def test_a_row_that_changes_between_the_check_and_the_write_is_not_moved(world, monkeypatch, change):
+    ev(world, "e", "dentist", WED, "09:00", "10:00")
+    real = world.cal.spoken_move_event_record
+
+    async def changed_first(*a, **k):
+        world.con.execute(f"UPDATE events SET {change} WHERE id='e'")      # a concurrent edit after the check, before the write
+        world.con.commit()
+        return await real(*a, **k)
+
+    monkeypatch.setattr(world.cal, "spoken_move_event_record", changed_first)
+    _, out = say(world, "move the dentist to 3 pm")
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert row(world, "e")["end_time"] == "10:00" and row(world, "e")["start_time"] in ("09:00", "08:00")
+    assert not [e for e in world.log if e[0] == "receipt"]
+
+
+def test_a_calendar_that_became_read_only_between_the_check_and_the_write_is_not_moved(world, monkeypatch):
+    world.con.execute("INSERT INTO calendars (id, user_id, name, source, writable, created_at, updated_at) VALUES"
+                      " ('cal-1', ?, 'Mine', 'local', 1, '2099-01-01', '2099-01-01')", (ANN,))
+    ev(world, "e", "dentist", WED, "09:00", "10:00")
+    world.con.execute("UPDATE events SET calendar_id='cal-1' WHERE id='e'")
+    world.con.commit()
+    real = world.cal.spoken_move_event_record
+
+    async def locked_first(*a, **k):
+        world.con.execute("UPDATE calendars SET writable=0 WHERE id='cal-1'")
+        world.con.commit()
+        return await real(*a, **k)
+
+    monkeypatch.setattr(world.cal, "spoken_move_event_record", locked_first)
+    _, out = say(world, "move the dentist to 3 pm")
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert row(world, "e")["start_time"] == "09:00"
+
+
+def test_a_stale_card_cannot_hide_a_second_agreeing_event_in_the_store(world):
+    ev(world, "a", "dentist", WED, "09:00", "10:00")
+    card = dict(row(world, "a"))
+    ev(world, "b", "dentist", WED, "13:00", "14:00")           # made after the card was built
+    ctx = {"intent": {"domain": "calendar"}, "cards": [{"content": {"source": "calendar_show", "start_date": WED, "events": [card]}}]}
+    before = snapshot(world)
+    _, out = say(world, "move the dentist to 3 pm", ctx)
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert snapshot(world) == before
 
 
 def test_a_time_match_on_a_differently_titled_event_does_not_beat_the_named_title(world):

@@ -472,17 +472,24 @@ INTENDED_SINCE_MAIN = {"spoken_quick_add_no_title": ("returned", None, "What sho
 #: day, the end (the event keeps its length) and the absolute instants, and a move that landed records the ``calendar_changed``
 #: receipt the write-claim guard reads. Main's statement was ``SET start_time = $1, all_day = 0, ...`` with ``[time, id, user]``.
 MOVE_WAS = "UPDATE events SET start_time = $1, all_day = 0, updated_at = NOW() WHERE id = $2 AND user_id = $3 AND deleted = 0"
+_GUARD_COLS = (("title", "''"), ("start_date", "''"), ("start_time", "''"), ("end_date", "''"), ("end_time", "''"), ("all_day", "0"),
+               ("timezone", "''"), ("end_timezone", "''"), ("duration", "0"), ("rrule", "''"), ("rdates", "''"), ("recurring", "''"),
+               ("recurrence_id", "''"), ("series_id", "''"), ("source", "''"), ("read_only", "0"), ("visibility", "''"),
+               ("calendar_id", "''"))
 MOVE_NOW = ("UPDATE events SET start_date = $1, start_time = $2, all_day = $3, end_date = $4, end_time = $5, start_at = $6, "
-            "end_at = $7, updated_at = NOW() WHERE id = $8 AND user_id = $9 AND deleted = 0 AND COALESCE(title, '') = $10 AND "
-            "COALESCE(start_date, '') = $11 AND COALESCE(start_time, '') = $12 AND COALESCE(end_date, '') = $13 AND "
-            "COALESCE(end_time, '') = $14 AND COALESCE(all_day, 0) = $15 AND COALESCE(rrule, '') = $16 AND COALESCE(source, '') = $17")
-#: the stored values the conditional UPDATE is guarded on (title, day, start time, end day, end time, all-day, rrule, source): the seed rows
-MOVE_GUARD = {"ev-ann-private": ["snark", DAY, "11:00", "", "", 0, "", "local"], "ev-bob-family": ["quango", DAY, "12:00", "", "", 0, "", "local"]}
+            "end_at = $7, updated_at = NOW() WHERE id = $8 AND user_id = $9 AND deleted = 0 AND "
+            + " AND ".join(f"COALESCE({c}, {d}) = ${10 + i}" for i, (c, d) in enumerate(_GUARD_COLS))
+            + " AND NOT EXISTS (SELECT 1 FROM calendars c WHERE c.id = events.calendar_id AND COALESCE(c.writable, 1) = 0)")
+#: the stored values the conditional UPDATE is guarded on (``_GUARD_COLS`` in order): the seed rows
+MOVE_GUARD = {"ev-ann-private": ["snark", DAY, "11:00", "", "", 0, "", "", 0, "", "", "", "", "", "local", 0, "personal", ""],
+              "ev-bob-family": ["quango", DAY, "12:00", "", "", 0, "", "", 0, "", "", "", "", "", "local", 0, "family", ""]}
+#: the card-driven move now also reads the card's day from the store (a stale card must not hide a second event): the same SELECT the
+#: card-less move records, first
 SPOKEN_MOVES = {"spoken_move_own": True, "spoken_move_own_from_the_card": True, "spoken_move_another_members_household_event": False}
 
 
-def _intended_spoken_move(rec: list, receipted: bool) -> list:
-    out = []
+def _intended_spoken_move(rec: list, receipted: bool, lead: "list | None" = None) -> list:
+    out = [lead] if lead else []
     hits = 0
     for e in rec:
         if e[0] == "pg" and e[1] == MOVE_WAS:
@@ -500,8 +507,9 @@ def _intended_spoken_move(rec: list, receipted: bool) -> list:
 def expected_now(on_main: dict) -> dict:
     """The record of main with the named intended differences applied (the fixture itself is not changed)."""
     out = {name: [list(e) for e in rec] for name, rec in on_main.items()}
+    select = next(e for e in out["spoken_move_own"] if e[0] == "pg" and e[1].startswith("SELECT * FROM events WHERE (visibility"))
     for name, receipted in SPOKEN_MOVES.items():
-        out[name] = _intended_spoken_move(out[name], receipted)
+        out[name] = _intended_spoken_move(out[name], receipted, select if name == "spoken_move_own_from_the_card" else None)
     for name, (kind, was, now) in INTENDED_SINCE_MAIN.items():
         hits = [e for e in out[name] if e[0] == kind and e[1] == was]
         assert len(hits) == 1, f"{name}: main's record no longer holds {kind}={was!r}; drop the entry"

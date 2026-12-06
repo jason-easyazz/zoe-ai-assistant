@@ -4423,22 +4423,25 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
             "actions": [],
         }
     named_day = _named_in_target(intent.target_text)[0]
-    candidates = [] if named_day else _context_events(context)
-    if not candidates:
-        start = named_day or _context_calendar_date(context)
-        rows = await db.fetch(
-            """
-            SELECT *
-            FROM events
-            WHERE (visibility = 'family' OR user_id = $1)
-              AND deleted = 0
-              AND start_date = $2
-            ORDER BY start_time
-            """,
-            user_id,
-            start.isoformat(),
-        )
-        candidates = [row_to_event(row) for row in rows]
+    # The card is only a hint: the named day's (or the card's day's) events are ALWAYS read from the store too, and a stale card can
+    # never hide a second agreeing event. The store's row wins over the card's copy of the same id.
+    start = named_day or _context_calendar_date(context)
+    rows = await db.fetch(
+        """
+        SELECT *
+        FROM events
+        WHERE (visibility = 'family' OR user_id = $1)
+          AND deleted = 0
+          AND start_date = $2
+        ORDER BY start_time
+        """,
+        user_id,
+        start.isoformat(),
+    )
+    stored_events = [row_to_event(row) for row in rows]
+    by_id = {str(e.get("id")): e for e in ([] if named_day else _context_events(context))}
+    by_id.update({str(e.get("id")): e for e in stored_events})
+    candidates = list(by_id.values())
     if not candidates:
         return {
             "handled": True,
