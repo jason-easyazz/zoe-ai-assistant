@@ -483,7 +483,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   await red(askSiblingsGoTogether, { rc: plant(rcSrc, 'if (j && Array.isArray(j.gone)) {', 'if (false) {') }, 'a sibling row left behind');
 
   // ── the orb press itself: the REAL block of touch/home.html in a vm ──────────────────────────────────────────────────────
-  function orbBoot(html, inbox, openReply, listIsOpen) {
+  function orbBoot(html, inbox, openReply, listIsOpen, extra) {   // extra: page globals the block reads (e.g. _cur, wireSetNotes)
     const a = html.indexOf('  var _pullT=null,_dotVoiceOnly=false,_dotNotes=false'), b = html.indexOf('  if(cmdin){', a);
     assert(a > 0 && b > a, 'orb block not found in home.html');
     const cls = new Set(); const log = { toasts: [], voice: [], shown: [], fetched: [], zf: [], cards: [], closed: 0 };
@@ -512,6 +512,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
         state: () => ({ open: !!ctx._voiceMember, member_id: ctx._voiceMember }), cardMember: () => ctx._cardMember } };
     ctx._voiceMember = 'Member-A';                        // whose voice session is open now (ids are compared without case)
     ctx._cardMember = 'Member-A';                         // whose private card is on screen
+    Object.assign(ctx, extra || {});
     vm.createContext(ctx);
     vm.runInContext(html.slice(a, b), ctx);
     const emit = (type, detail) => (listeners[type] || []).forEach((fn) => fn({ detail }));
@@ -699,7 +700,30 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   await red(moreRowsAreFetched, plant(homeHtml, "if(more&&!listOpen())return;", ""), 'a closed list that re-opens');
   await red(moreRowsAreFetched, plant(homeHtml, "==='notifications')orbList('',true);", "==='notifications'){}"), 'an "And N more" that is a dead end');
   await red(moreRowsAreFetched, plant(homeHtml, "if(_listOn&&listOpen()&&String((e&&e.detail&&e.detail.kind)", "if(listOpen()&&String((e&&e.detail&&e.detail.kind)"), 'a flag-off page that fetches');
-  for (const fn of [pressShowsTheList, pressFallsBack, listEventsReachTheEstate, flagOffIsTheOldPress, selectorItemAndNotesPullsAloud, checksNeedAMemberSession]) await fn(homeHtml);
+  // Settings opened before the first poll draws as main (not known = off). The first poll that says ON wires an open Settings list
+  // again, ONCE, from the poll's touch side (paintTouch); a later poll does not, a poll that says off never does, nor with Settings shut.
+  async function firstOnPollRewiresSettings(html) {
+    const run = async (inbox, cur) => {
+      let wired = 0;
+      const o = orbBoot(html, inbox, FRAME, () => false, { _cur: cur, wireSetNotes: () => { wired += 1; } });
+      await flush(); await flush(); await flush();
+      o.ctx._orbPoll(); await flush(); await flush(); await flush();
+      return wired;
+    };
+    assert.strictEqual(await run({ notify_any: true, notify_touch: true }, 'settings'), 1, 'the first on poll wires the open Settings list once');
+    assert.strictEqual(await run({ notify_any: true }, 'settings'), 0, 'a poll that says off never wires it');
+    assert.strictEqual(await run({ notify_any: true, notify_touch: true }, 'home'), 0, 'Settings shut: nothing wired');
+  }
+  for (const fn of [pressShowsTheList, pressFallsBack, listEventsReachTheEstate, flagOffIsTheOldPress, selectorItemAndNotesPullsAloud, checksNeedAMemberSession, firstOnPollRewiresSettings]) await fn(homeHtml);
+  for (const [what, from, to, want] of [
+    ['an open Settings list never wired again', "if(typeof _cur!=='undefined'&&_cur==='settings'&&typeof wireSetNotes==='function')wireSetNotes();", '', 'the first on poll wires the open Settings list once'],
+    ['Settings wired again on every poll', 'if(!_touchSeen){_touchSeen=true;', 'if(true){_touchSeen=true;', 'the first on poll wires the open Settings list once'],
+  ]) {
+    let msg = '';
+    try { await firstOnPollRewiresSettings(plant(homeHtml, from, to)); } catch (e) { msg = String(e && e.message || e).split('\n')[0]; }
+    assert(msg.includes(want), 'negative control did not go red as expected: ' + what + ' -> ' + msg);
+    console.log('control red: ' + what + ' -> ' + msg);
+  }
   // negative control: take the member-session guard out and the kiosk is navigated into the screen
   await anotherMembersCardGoesWhenASessionOpens(homeHtml);
   await red(anotherMembersCardGoesWhenASessionOpens, plant(homeHtml, "function(e){if(!_listOn)return;var d=(e&&e.detail)||{},v=window.ZoeVoiceSession,", "function(e){var d=(e&&e.detail)||{},v=window.ZoeVoiceSession,"), 'a flag-off page that drops the card');

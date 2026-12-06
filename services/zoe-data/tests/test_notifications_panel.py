@@ -222,7 +222,7 @@ def test_a_notifications_dot_press_opens_the_list_never_the_voiceless_pull_and_c
     paint = paint[:paint.index("}")]
     assert "_dotVoiceOnly=!!(on&&voiceOnly)" in paint and "_dotNotes" not in paint     # the painter is main's; flag off nothing else runs
     touch = html[html.index("function paintTouch(d,on,pullable){"):]
-    touch = touch[:touch.index("}")]
+    touch = touch[:touch.index("\n")]                                                # the one-line function (it holds inner braces)
     assert "_dotNotes=!!(on&&" in touch and "_dotPull=!!(on&&pullable)" in touch       # the touch press's two inputs, worked out apart
     assert "var pullable=!!(d&&!d.quiet&&d.enabled&&d.count>0);" in html and "paintTouch(d,mine||" in html
     # ONE press path (orbPress): the orb and Settings > Notifications "Show the card" both run it

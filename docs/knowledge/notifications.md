@@ -84,8 +84,8 @@ request of its own), which picks the functions to run; after it, no code tests t
 picks `mainShowCard` (main's own text) or `touchShowCard` once per card; `js/touch-review-cards.js` `render(card, d, on)` picks
 `mainRow`/`mainFoot`/`mainRefused` or their `touch*` twins once per drawing, and an accepted act picks `mainAccept` or
 `touchAccept` once; every `main*` function and `gone()` is main's text (the harness compares them). In `touch/home.html` the orb
-press (`orbPressList`), the poll (`paintTouch`), Settings (`wireSetNotes`: known off = main's lines; not known yet or on =
-`wireSetNotesUnsure`) and the session hooks each read `_listOn` once.
+press (`orbPressList`), the poll (`paintTouch`), Settings (`wireSetNotes`: one read of `_listOn`; not known yet counts as off, so main's lines run, and with
+the flag on the first poll that says so re-wires an open Settings list from `paintTouch`) and the session hooks each read `_listOn` once.
 The spoken "what's up?" count with touch on is the card's count: `card_rows` is the one place a member's rows are folded
 (receipts out, a run of pendant-sync notices = one), used by the card and by the pull (`_touch_pull`); off, the count is main's.
 

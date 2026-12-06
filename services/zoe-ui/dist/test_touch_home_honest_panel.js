@@ -239,7 +239,7 @@ const run = (box, code) => vm.runInContext(code, box);
       classList: { toggle() {}, add() {}, remove() {} }, querySelector: () => null, querySelectorAll: () => [] });
     const host = { onclick: null, get innerHTML() { return hostHTML; }, set innerHTML(v) { hostHTML = v; Object.keys(store).forEach((k) => delete store[k]); } };
     const box = {
-      urls: [], pending: {}, store, host, live, meta, _cur: 'settings', JSON, Date, Promise, encodeURIComponent, String, Object, Math, isFinite,
+      urls: [], pending: {}, store, host, live, meta, _cur: 'settings', _listOn: null, JSON, Date, Promise, encodeURIComponent, String, Object, Math, isFinite,
       localStorage: { getItem: (k) => (k === 'zoe_session' && box.meta ? JSON.stringify(box.meta) : null) },
       sid: () => box.live,
       document: { getElementById: (id) => (id === 'setSecs' ? host : hostHTML.includes('id="' + id + '"') ? mk(id) : null), querySelector: () => null },
@@ -314,9 +314,10 @@ const run = (box, code) => vm.runInContext(code, box);
       if (hit) bad.push('a member answer was painted after the same id became a guest: ' + hit[0]);
       return bad;
     },
-    // (f) Settings opened BEFORE the first inbox poll (_listOn still false), flag on: ten newer receipts must not push the one
-    // waiting note out. The fake server drops receipts only for ?panel=1, as the real one does with the flag on; with the flag
-    // off the server answers both URLs the same (receipts and the note), so the note is listed either way.
+    // (f) Settings opened BEFORE the first inbox poll answered (`_listOn` null: not known = off). Flag on: main's drawing first (main's
+    // one URL, the receipts as main lists them); once the poll answers on, the page knows, and the poll's touch side (`paintTouch`,
+    // pinned in test_touch_review_cards.js) wires the list again - the touch list: the waiting note, no receipts. Flag off: main's
+    // drawing, and nothing after it. The fake server drops receipts only for ?panel=1, as the real one does with the flag on.
     async beforeFirstPoll(text) {
       const bad = [];
       for (const flagOn of [true, false]) {
@@ -325,27 +326,46 @@ const run = (box, code) => vm.runInContext(code, box);
         const receipts = Array.from({ length: 10 }, (_, i) => ({ type: 'reminder_created', title: 'Receipt' + i }));
         const note = { type: 'info', title: 'NoteZ' };
         const answer = (url) => ({ notifications: flagOn && url.indexOf('panel=1') < 0 ? receipts : flagOn ? [note] : receipts.concat([note]) });
-        let seen = 0;
-        for (let round = 0; round < 3; round++) {          // answer every pending read as it is asked (a follow-up read included)
+        const answerPending = async () => {
           const asked = b.urls.filter((u) => u.indexOf('/api/notifications/pending') === 0);
-          if (asked.length > seen) { b.pending['/api/notifications/pending'].res(answer(asked[asked.length - 1])); seen = asked.length; }
-          if (round === 0) b.pending['/api/proactive/inbox'].res(flagOn ? { notify: 1, notify_touch: true } : { notify: 1 });
+          b.pending['/api/notifications/pending'].res(answer(asked[asked.length - 1]));
+          b.pending['/api/proactive/inbox'].res(flagOn ? { notify: 1, notify_touch: true } : { notify: 1 });
           await flush(); await flush();
-        }
+        };
+        await answerPending();
+        const asked = b.urls.filter((u) => /\/api\/(notifications|proactive)\//.test(u));
+        if (JSON.stringify(asked) !== JSON.stringify(['/api/notifications/pending', '/api/proactive/inbox']))
+          bad.push((flagOn ? 'flag on' : 'flag off') + ', before the poll: not main\'s requests: ' + JSON.stringify(asked));
+        if (!/Receipt0/.test(shown(b))) bad.push((flagOn ? 'flag on' : 'flag off') + ', before the poll: not main\'s drawing');
+        if (!flagOn) continue;
+        b._listOn = true;                                   // the poll answered on: paintTouch wires the list again
+        vm.runInContext('wireSetNotes()', b);
+        await answerPending();
         const s = shown(b);
-        if (!s.includes('NoteZ')) bad.push((flagOn ? 'flag on' : 'flag off') + ': the waiting note is not listed before the first poll');
-        if (flagOn && /Receipt/.test(s)) bad.push('flag on: a receipt is listed');
-        if (!flagOn && !/Receipt0/.test(s)) bad.push('flag off: rows changed from main (receipts must still list)');
+        if (!s.includes('NoteZ')) bad.push('flag on, after the poll: the waiting note is not listed');
+        if (/Receipt/.test(s)) bad.push('flag on, after the poll: a receipt is listed');
       }
       return bad;
     },
-    // (g) FLAG OFF, before and after the first poll: the read is main's byte for byte - exactly one GET of
-    // '/api/notifications/pending' (no query), beside the inbox read, and nothing else. Main: apiGet('/api/notifications/pending').
+    // (g) FLAG OFF, before and after the first poll: ONE read of `_listOn` (a getter counts them), no touch-side function entered,
+    // and main's requests only - exactly one GET of '/api/notifications/pending' (no query) beside the inbox read; the notifications
+    // rendered as returned; and `wireSetNotes` is main's captured text plus that one selection line.
     async flagOffIsMain(text) {
       const bad = [];
+      const MAIN_WSN = "  function wireSetNotes(){var s0=sessKey();\n    Promise.all([apiGet('/api/notifications/pending'),apiGet('/api/proactive/inbox').catch(function(){return null;})]).then(function(r){\n      var ns=(r[0]&&r[0].notifications)||[],card=!!(r[1]&&('notify' in r[1]));\n      if(!ns.length){_setLine('setNote','<div class=\"srow2\"><span>No new notifications</span></div>',s0);return;}\n      _setLine('setNote',ns.map(function(n){return '<div class=\"srow2\"><span>'+esc(n.title||'Notification')\n          +(n.message?' <small style=\"color:var(--ink-soft)\">'+esc(String(n.message).slice(0,120))+'</small>':'')+'</span></div>';}).join('')\n        +(card?'<div class=\"srow2\"><span>Done, That’s me and the rest are on the card</span><button class=\"sbtn\" data-act=\"notecard\">Show the card</button></div>'\n          :'<div class=\"srow2\"><span class=\"lderr\">The notifications card isn’t switched on here.</span></div>'),s0);\n    }).catch(function(e){_setErr('setNote','notifications',e,s0);});\n  }";
+      const norm = (t) => t.split('\n').map((l) => l.trim()).filter(Boolean).join('\n');
+      const a = text.indexOf('  function wireSetNotes(){var s0=sessKey();'), cur = text.slice(a, text.indexOf('\n  }\n', a) + 4);
+      if (norm(cur.replace('    if(_listOn===true)return wireSetNotesTouch(s0);\n', '')) !== norm(MAIN_WSN)) bad.push('wireSetNotes is not main\'s text plus the one selection');
+      if ((cur.match(/_listOn/g) || []).length !== 1) bad.push('wireSetNotes names _listOn ' + (cur.match(/_listOn/g) || []).length + ' times');
       for (const polled of [false, true]) {
-        const b = settingsBox(text, 'M1', MEMBER); if (polled) b._listOn = false;
-        vm.runInContext('wireSettings()', b);
+        const b = settingsBox(text, 'M1', MEMBER);
+        let flag = polled ? false : null, reads = 0, entered = 0;
+        Object.defineProperty(b, '_listOn', { get() { reads += 1; return flag; }, set(v) { flag = v; }, configurable: true });
+        const touch = b.wireSetNotesTouch;
+        b.wireSetNotesTouch = function () { entered += 1; return touch.apply(this, arguments); };
+        reads = 0;
+        vm.runInContext('wireSettings()', b);              // opening Settings (it wires the notifications list once)
+        if (reads !== 1) bad.push('flag off' + (polled ? ' (polled)' : ' (before the first poll)') + ': _listOn read ' + reads + ' times');
         // main renders the notifications array AS RETURNED: flag off, no extra pass (a filter) may run over it
         const realFilter = Array.prototype.filter; let passes = 0;
         Array.prototype.filter = function (...a) {
@@ -353,10 +373,10 @@ const run = (box, code) => vm.runInContext(code, box);
           return realFilter.apply(this, a);
         };
         try { await answerAll(b); await answerAll(b); } finally { Array.prototype.filter = realFilter; }
+        if (entered) bad.push('flag off' + (polled ? ' (polled)' : ' (before the first poll)') + ': a touch-side function was entered');
         if (passes) bad.push('flag off' + (polled ? ' (polled)' : ' (before the first poll)') + ': the notifications were filtered ' + passes + ' time(s); main renders them as returned');
         const asked = b.urls.filter((u) => /\/api\/(notifications|proactive)\//.test(u));
-        if (JSON.stringify(asked) !== JSON.stringify(['/api/notifications/pending', '/api/proactive/inbox']))
-          bad.push('flag off' + (polled ? ' (polled)' : ' (before the first poll)') + ' differs from main, asked: ' + JSON.stringify(asked));
+        if (JSON.stringify(asked) !== JSON.stringify(['/api/notifications/pending', '/api/proactive/inbox'])) bad.push('flag off' + (polled ? ' (polled)' : ' (before the first poll)') + ' differs from main, asked: ' + JSON.stringify(asked));
         if (!shown(b).includes('NoteX')) bad.push('flag off: the note is not listed');
       }
       return bad;
@@ -379,7 +399,9 @@ const run = (box, code) => vm.runInContext(code, box);
     ['the downgrade repaint', 'downgradeClears', 'if(PRIVATE_BOXES[_cur])show(_cur);}', '}'],
     ['the display-row drop', 'lateAnswer', "if(_cur!=='settings'||!sessLive(s0))return;var pr=", "if(_cur!=='settings')return;var pr="],
     ['the voice-row drop', 'lateAnswer', "        if(_cur!=='settings'||!sessLive(s0))return;\n        var voices=", "        if(_cur!=='settings')return;\n        var voices="],
-    ['the inbox-answer follow-up (the poll-only _listOn choice)', 'beforeFirstPoll', "if(r[1]&&r[1].notify_touch===true){if(sessKey()===s0)wireSetNotesTouch(s0,r[1]);return;}", ""],
+    ['flag known on but the touch list never drawn', 'beforeFirstPoll', "    if(_listOn===true)return wireSetNotesTouch(s0);\n", ""],
+    ['a second read of the flag in wireSetNotes', 'flagOffIsMain', "    if(_listOn===true)return wireSetNotesTouch(s0);\n", "    if(_listOn===true||_listOn===1)return wireSetNotesTouch(s0);\n"],
+    ['the touch list taken whatever the flag', 'flagOffIsMain', "    if(_listOn===true)return wireSetNotesTouch(s0);\n", "    if(_listOn===true||true)return wireSetNotesTouch(s0);\n"],
     ['the flag-off main URL (an always-?panel=1 read)', 'flagOffIsMain', "Promise.all([apiGet('/api/notifications/pending'),", "Promise.all([apiGet('/api/notifications/pending?panel=1'),"],
     ['the flag-off raw render (an always-filter pass over the notifications)', 'flagOffIsMain', "      var ns=(r[0]&&r[0].notifications)||[],card=", "      var ns=((r[0]&&r[0].notifications)||[]).filter(function(n){return true;}),card="],
     ['the idle-logout-row drop', 'lateAnswer', "if(_cur!=='settings'||!sessLive(s0))return;var cur=", "if(_cur!=='settings')return;var cur="],
@@ -390,6 +412,7 @@ const run = (box, code) => vm.runInContext(code, box);
       bad = vm.runInContext('_setGuest()', b) === true ? [] : ['seen'];
     } else bad = await privacy[k](plant(from, to));
     check('control: removing ' + name + ' is seen', () => assert(bad.length > 0, 'check ' + k + ' did not see the planted fault'));
+    if (bad.length) console.log('   control red: ' + name + ' -> ' + bad[0]);
   }
   {   // control: comparing the session id alone (the earlier form) lets the same-id downgrade through
     const idOnly = HOME.split('function sessLive(s0){return sessKey()===s0;}').join('function sessLive(s0){return String(s0).split("|")[0]===sid();}')
