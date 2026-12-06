@@ -813,7 +813,8 @@ def detect_intent(
         _topic = None
     if _topic and not _is_entity_forget_shape(text or ""):
         # "forget the note about X" NAMES a note: the member's own matching notes are deleted too (forget_topic.names_note)
-        return Intent("memory_forget_entity", {"topic": _topic, **({"note": True} if _ft.names_note(text or "") else {})})
+        return Intent("memory_forget_entity", {"topic": _topic, **({"note": True, **({"many": True} if _ft.names_notes_plural(text or "") else {})}
+                                              if _ft.names_note(text or "") else {})})
 
     if _FORGET_LAST_RE.match(t) or _is_forget_command(t):
         return Intent("memory_forget_last", {})
@@ -4709,7 +4710,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         import forget_topic
         _note_forget_session(user_id)
         return await forget_topic.execute(user_id, str(intent.slots.get("topic") or ""), acting=acting,
-                                          note=bool(intent.slots.get("note")))
+                                          note=bool(intent.slots.get("note")), many=bool(intent.slots.get("many")))
 
     if intent.name == "memory_forget_entity" and intent.slots.get("undo"):
         # "keep the contact": put back the contact(s) + edges the last forget cascade removed.

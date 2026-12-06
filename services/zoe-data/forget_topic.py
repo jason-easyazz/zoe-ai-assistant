@@ -524,10 +524,11 @@ def reply(res: Result, topic: str) -> str:
     return f"Done — I forgot: \"{res.preview}\"{tail}."
 
 
-async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None, note: bool = False) -> str:
+async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]" = None, note: bool = False, many: bool = False) -> str:
     """The ``memory_forget_entity`` intent with a ``topic`` slot. Guests have no memory store: fail closed. ``acting``: the
     snapshot of the request when its entry point took one; a direct call gets one built in ``forget``, before it awaits.
-    ``note``: the utterance NAMED a note (``names_note``): the member's own matching notes are deleted too (``_forget_notes``)."""
+    ``note``: the utterance NAMED a note (``names_note``): the member's own matching notes are deleted too (``_forget_notes``). ``many``: it said so in the plural ("all my notes about X"); otherwise
+    several matching notes are asked about, not erased."""
     if acting is None:
         acting = memory_actor.member(user_id)
     try:
@@ -540,7 +541,7 @@ async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Ac
         logger.info("forget_topic: service unavailable (%s)", type(exc).__name__)
         return "I couldn't reach the memory store right now, so nothing was changed."
     if note:
-        return await _forget_notes(svc, user_id, topic, acting=acting)
+        return await _forget_notes(svc, user_id, topic, acting=acting, many=many)
     try:      # the ONE read of the member's notes, before the forget: their earlier-deleted rows' memory mirrors go with it
         live, residue, _ = _split(await _topic_notes(user_id, topic_groups(topic), shared=False), user_id)
     except Exception as exc:  # noqa: BLE001 - the forget still runs; the reply says the notes could not be checked
@@ -560,6 +561,32 @@ async def execute(user_id: str, topic: str, *, acting: "Optional[memory_actor.Ac
 _NAMED_NOTE_RE = re.compile(
     r"^[\s,.!?;:-]*" + _OPENER + r"(?:forget|delete|remove|erase|scrap)\s+(?:all\s+)?(?:the|that|this|those|these|my)\s+"
     r"(?:(?:little|small|whole|other)\s+)?notes?\b", re.IGNORECASE)
+
+
+_PLURAL_NOTE_RE = re.compile(r"\b(?:all\s+(?:the|that|this|those|these|my)|those|these)\s+(?:(?:little|small|whole|other)\s+)?notes?\b"
+                             r"|\bnotes\b", re.IGNORECASE)
+
+
+def names_notes_plural(text: str) -> bool:
+    """Is the named-note request EXPLICITLY plural ("forget all my notes about X", "delete my notes about X", "those notes")? A
+    singular one ("the note about X") must resolve to exactly one note (``_forget_notes``). Pure; never raises."""
+    try:
+        t = (text or "").replace("’", "'").replace("‘", "'").strip()
+        m = _NAMED_NOTE_RE.match(t)
+        return bool(m) and bool(_PLURAL_NOTE_RE.search(t[:m.end()]))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+#: the notes table's column default (alembic 0001, ``category TEXT DEFAULT 'general'``; ``note_service`` writes it too): what EVERY
+#: note without a chosen category holds, so it is never evidence that a note is about a topic
+DEFAULT_CATEGORY = "general"
+
+
+def _match_text(r: dict) -> str:
+    """The words of a note a topic is matched against: every typed column, the default category never (it is not a word anyone chose)."""
+    return " ".join(str(r.get(c) or "") for c in _NOTE_WORD_COLUMNS
+                    if not (c == "category" and str(r.get(c) or "").strip().lower() == DEFAULT_CATEGORY))
 
 
 def names_note(text: str) -> bool:
@@ -592,7 +619,7 @@ async def _topic_notes(user_id: str, groups: list, *, shared: bool) -> list:
         cur = await db.execute(f"SELECT id, user_id, title, content, category, tags, deleted FROM notes WHERE {whose} AND ({like})",
                                (user_id, *[f"%{w}%" for w in words for _ in _NOTE_WORD_COLUMNS]))
         rows = [dict(r) for r in await cur.fetchall()]
-    return [r for r in rows if row_matches(groups, " ".join(str(r.get(c) or "") for c in _NOTE_WORD_COLUMNS))]
+    return [r for r in rows if row_matches(groups, _match_text(r))]
 
 
 def _split(rows: list, user_id: str) -> tuple:
@@ -654,7 +681,12 @@ def _count(n: int, one: str, many: str) -> str:
     return one if n == 1 else many.format(n=n)
 
 
-async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]") -> str:
+def _short(title: Any) -> str:
+    t = " ".join(str(title or "").split())
+    return (t[:40].rstrip() + "...") if len(t) > 40 else (t or "an untitled note")
+
+
+async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional[memory_actor.Acting]", many: bool = False) -> str:
     """"Forget the note about X": FIRST the dry check (``_refusal``: would the memory forget refuse? then no note is touched), then
     the member's own matching notes are erased, THEN the memory of the topic is forgotten together with the memory rows mirrored
     from those notes (``_mirrors``, by identity). A note that could not be erased (refused, failed, changed since the match) stops
@@ -669,6 +701,11 @@ async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional
     others = len(shared_rows)
     kept = (" " + _count(others, "A shared note still mentions it - it isn't yours, so I left it.",
                          "{n} shared notes still mention it - they aren't yours, so I left them.")) if others else ""
+    if len(own) > 1 and not many:           # "the note about X" is ONE note: which? Nothing is changed or forgotten meanwhile
+        about = "about " + re.sub(r"\bmy\b", "your", topic.strip(), flags=re.IGNORECASE)
+        names = "; ".join(f'"{_short(n.get("title"))}"' for n in own[:8]) + (f" and {len(own) - 8} more" if len(own) > 8 else "")
+        return (f"{len(own)} of your notes mention {about[6:]}: {names}. Which one do you mean? I haven't deleted or forgotten "
+                "anything yet - or say 'delete all my notes " + about + "' to remove them all.")
     mirrors = _mirrors(own + residue)       # the memory rows mirrored from these notes go with the forget (by identity)
     refused = await _refusal(svc, user_id, topic, mirrors)
     if refused is not None:                 # the forget would refuse (store down, too many): NO note is touched
