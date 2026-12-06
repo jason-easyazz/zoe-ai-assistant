@@ -2116,9 +2116,7 @@ def _move_destination(dest: str, target: str, context: dict[str, Any] | None) ->
     if phrase:
         if _NEXT_WEEKDAY_RE.search(phrase.group(0)):
             return MOVE_DESTINATION_UNCLEAR      # "next Friday" is this coming Friday or the one after: ask, never pick
-        found = _calendar_date_from_text(" " + phrase.group(0).lower() + " ", _today())
-        if found and found[1] == found[2]:
-            day = found[1]
+        _read, day = _phrase_day(phrase.group(0))
         text = text[:phrase.start()] + " " + text[phrase.end():]
     elif names_a_day:
         return MOVE_DESTINATION_UNCLEAR
@@ -4299,7 +4297,7 @@ async def _calendar_refusal(db: Any, user_id: str, event_id: Any, intent: Skybri
                   "cards": [_status_card(f"I can't {verb} that event", line)], "actions": []}
 
 
-_MOVE_TARGET_STOP = {"my", "the", "a", "an", "at", "on", "from", "calendar", "appointment", "event", "schedule", "agenda", "for", "of", "in", "to"}
+_MOVE_TARGET_STOP = {"my", "the", "a", "an", "at", "on", "from", "calendar", "appointment", "event", "meeting", "schedule", "agenda", "for", "of", "in", "to"}
 _MOVE_TARGET_CLOCK_RE = re.compile(r"\b\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)(?!\w)|\b\d{1,2}:\d{2}\b", re.IGNORECASE)
 _NUMBER_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
                  "eleven": 11, "twelve": 12, "noon": 12, "midnight": 0}
@@ -4320,23 +4318,42 @@ def _loose_clocks(match: "re.Match[str]") -> "set[str]":
     return {f"{hour % 12:02d}:{minute:02d}", f"{hour % 12 + 12:02d}:{minute:02d}"}      # "at 3" = 3 am or 3 pm; 12 = noon or midnight
 
 
-def _named_in_target(target: str) -> "tuple[date | None, set[str], list[str], bool, bool]":
+def _title_tokens(text: str) -> list[str]:
+    """Title words of ``text``: Unicode letters/digits (so "午餐" and "café" are words), a possessive's "'s" dropped, one-character words
+    kept, stopwords removed."""
+    words = [re.sub(r"['\u2019]s$", "", w) for w in re.findall(r"[^\W_]+(?:['\u2019][^\W_]+)?", text.lower())]
+    return [w for w in words if w and w not in _MOVE_TARGET_STOP]
+
+
+def _phrase_day(phrase_text: str) -> "tuple[bool, date | None]":
+    """``(read, day)`` for a day phrase: "this <today's weekday>" is TODAY (the shared parser would advance a week); anything else
+    follows ``_calendar_date_from_text``. ``read`` is False when it names no single day."""
+    lowered = phrase_text.lower()
+    this = re.search(r"\bthis\s+(" + "|".join(_WEEKDAYS) + r")\b", lowered)
+    if this and _WEEKDAYS[this.group(1)] == _today().weekday():
+        return True, _today()
+    found = _calendar_date_from_text(" " + lowered + " ", _today())
+    if found and found[1] == found[2]:
+        return True, found[1]
+    return False, None
+
+
+def _named_in_target(target: str, literal: bool = False) -> "tuple[date | None, set[str], list[str], bool, bool]":
     """What a spoken move/delete NAMES about its event: ``(day, clocks, title words, said "all day", unclear)``. ``clocks`` is every
     "HH:MM" the words can mean ("3 pm" one, "at 3" two); ``unclear`` is True when a day-time looking phrase ("at 25", "at noonish")
-    could not be read - the caller then asks instead of ignoring it. A bare number elsewhere stays a title word."""
+    could not be read - the caller then asks instead of ignoring it. A bare number elsewhere stays a title word. ``literal``: a
+    weekday/date word is part of a displayed event's own title ("Friday lunch"), so it is a title word, not a day."""
     text = target
     day: date | None = None
     unclear = False
-    phrase = _MOVE_DAY_PHRASE_RE.search(text)
+    phrase = None if literal else _MOVE_DAY_PHRASE_RE.search(text)
     if phrase:
         unclear = bool(_NEXT_WEEKDAY_RE.search(phrase.group(0)))      # "next Friday": which one? ask
-        found = _calendar_date_from_text(" " + phrase.group(0).lower() + " ", _today())
-        if found and found[1] == found[2]:
-            day = found[1]
-        else:
+        read, day = _phrase_day(phrase.group(0))
+        if not read:
             unclear = True                  # "40 June": a date we cannot read is asked about, never dropped
         text = text[:phrase.start()] + " " + text[phrase.end():]
-    if _MOVE_DATE_LEFTOVER_RE.search(text):
+    if not literal and _MOVE_DATE_LEFTOVER_RE.search(text):
         unclear = True                      # a second or unreadable day/date word ("the 40th", "this week", "Friday and Saturday")
     clocks: set[str] = set()
     clock_match = _MOVE_TARGET_CLOCK_RE.search(text)
@@ -4363,16 +4380,16 @@ def _named_in_target(target: str) -> "tuple[date | None, set[str], list[str], bo
             unclear = True                  # "at" + something that is not a time we can read: ask, never ignore it
     all_day = bool(re.search(r"\ball[ -]?day\b", text, re.IGNORECASE))
     text = re.sub(r"\ball[ -]?day\b", " ", text, flags=re.IGNORECASE)
-    # title words: letters/digits, a possessive's "'s" dropped, a one-character word ("X appointment") kept unless it is a stopword
-    words = [re.sub(r"['\u2019]s$", "", w) for w in re.findall(r"[a-z0-9]+(?:['\u2019][a-z]+)?", text.lower())]
-    words = [w for w in words if w and w not in _MOVE_TARGET_STOP]
+    words = _title_tokens(text)
+    if not words and any(not (ch.isspace() or ch.isalnum() or ch in ".,!?'\u2019-") for ch in text):
+        unclear = True                      # something was named that is not a word we can match ("🍽"): ask, never ignore it
     return day, clocks, words, all_day, unclear
 
 
-def _agreeing_events(events: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
+def _agreeing_events(events: list[dict[str, Any]], target: str, literal: bool = False) -> list[dict[str, Any]]:
     """The events that agree with EVERY identifier the person named (day, clock, each title word as a word of the TITLE, "all day"):
     a different-titled event that merely shares the named day, time or location is not "the dentist". An unreadable time = none."""
-    day, clocks, words, all_day, unclear = _named_in_target(target)
+    day, clocks, words, all_day, unclear = _named_in_target(target, literal)
     if unclear:
         return []
     out = []
@@ -4423,6 +4440,12 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
             "actions": [],
         }
     named_day = _named_in_target(intent.target_text)[0]
+    literal = False
+    if named_day:
+        # "move Friday lunch": when a DISPLAYED event is titled exactly that, the weekday is part of its name, not a day to look on
+        words = _named_in_target(intent.target_text, True)[2]
+        if words and any(set(_title_tokens(str(e.get("title") or ""))) == set(words) for e in _context_events(context)):
+            literal, named_day = True, None
     # The card is only a hint: the named day's (or the card's day's) events are ALWAYS read from the store too, and a stale card can
     # never hide a second agreeing event. The store's row wins over the card's copy of the same id.
     start = named_day or _context_calendar_date(context)
@@ -4453,7 +4476,7 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
             "actions": [],
         }
     # Only events that agree with everything named (title words, day, time) are in the running; none or several = ask, write nothing.
-    candidates = _agreeing_events(candidates, intent.target_text)
+    candidates = _agreeing_events(candidates, intent.target_text, literal)
     matches = candidates      # exactly one agrees with everything named, or Zoe asks: no tie is ever broken by a score
     if len(matches) != 1:
         return {
@@ -4472,7 +4495,7 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
     # with everything the person named, or nothing is written.
     if stored.get("id") != event_id or (event.get("user_id") and stored.get("user_id") != event.get("user_id")) \
             or str(stored.get("start_date") or "")[:10] != str(event.get("start_date") or "")[:10] \
-            or not _agreeing_events([stored], intent.target_text):
+            or not _agreeing_events([stored], intent.target_text, literal):
         return {
             "handled": True,
             "intent": _intent_dict(intent),

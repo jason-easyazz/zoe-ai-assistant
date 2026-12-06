@@ -461,3 +461,59 @@ def test_an_event_that_moved_to_another_day_since_the_card_asks(world):
     _, out = say(world, "move the dentist to 3 pm", ctx)
     assert out["spoken_summary"] == "I need to know which event to move."
     assert snapshot(world) == before
+
+
+def test_a_generic_meeting_word_is_not_a_title_constraint(world):
+    ev(world, "e", "Project sync", WED, "15:00", "16:00")
+    say(world, "move my 3pm meeting to 4pm")
+    assert row(world, "e")["start_time"] == "16:00"
+
+
+@pytest.mark.parametrize("target, title, moves", [("café catchup", "Café catchup", True), ("午餐", "午餐", True),
+                                                  ("午餐", "dentist", False), ("café catchup", "dentist", False)])
+def test_non_latin_and_accented_title_words_are_matched(world, target, title, moves):
+    ev(world, "e", title, WED, "09:00", "10:00")
+    before = snapshot(world)
+    intent = world.sky.SkybridgeIntent("calendar", "update_time", target_text=target, target_time="15:00")
+    out = asyncio.run(world.sky._resolve_calendar_update_time(intent, ANN, world.pg, {"domain": "calendar"}))
+    if moves:
+        assert row(world, "e")["start_time"] == "15:00"
+    else:
+        assert out["spoken_summary"] == "I need to know which event to move." and snapshot(world) == before
+
+
+def test_a_symbol_only_target_asks_instead_of_matching_everything(world):
+    ev(world, "e", "dentist", WED, "09:00", "10:00")
+    before = snapshot(world)
+    intent = world.sky.SkybridgeIntent("calendar", "update_time", target_text="🍽", target_time="15:00")
+    out = asyncio.run(world.sky._resolve_calendar_update_time(intent, ANN, world.pg, {"domain": "calendar"}))
+    assert out["spoken_summary"] == "I need to know which event to move." and snapshot(world) == before
+
+
+def test_this_todays_weekday_means_today_not_next_week(world):
+    ev(world, "e", "dentist", WED, "09:00", "10:00")
+    intent, _out = say(world, "move the dentist appointment to 3 pm this Wednesday")
+    assert intent.start_date == date(2099, 6, 10)
+    r = row(world, "e")
+    assert (r["start_date"], r["start_time"], r["end_time"]) == (WED, "15:00", "16:00")
+
+
+def test_this_other_weekday_still_means_the_coming_one(world):
+    intent = world.sky.classify_skybridge_intent("move the dentist appointment to 3 pm this Friday", {"domain": "calendar"})
+    assert intent.start_date == date(2099, 6, 12)
+
+
+def test_a_displayed_events_full_title_beats_the_weekday_reading(world):
+    ev(world, "fl", "Friday lunch", THU, "12:00", "13:00")
+    ev(world, "l", "lunch", FRI, "12:00", "13:00")
+    card = dict(row(world, "fl"))
+    ctx = {"intent": {"domain": "calendar"}, "cards": [{"content": {"source": "calendar_show", "start_date": THU, "events": [card]}}]}
+    say(world, "move Friday lunch to 3 pm", ctx)
+    assert row(world, "fl")["start_time"] == "15:00" and row(world, "l")["start_time"] == "12:00"
+
+
+def test_a_weekday_still_selects_the_day_when_no_displayed_event_is_titled_that_way(world):
+    ev(world, "thu", "lunch", THU, "12:00", "13:00")
+    ev(world, "fri", "lunch", FRI, "12:00", "13:00")
+    say(world, "move Friday lunch to 3 pm")
+    assert row(world, "fri")["start_time"] == "15:00" and row(world, "thu")["start_time"] == "12:00"
