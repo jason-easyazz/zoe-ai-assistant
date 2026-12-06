@@ -742,6 +742,42 @@ def _normalize(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower()).strip(" .!?,")
 
 
+# Preference wordings that all assert "the member's one liked <thing>": "favourite tea is X",
+# "likes/loves/prefers/enjoys X tea", "tea of choice is X". English cue words only (a pre-filter: a
+# miss means the old pairwise rules apply, never a wrong merge). The shared key is "favourite <thing>".
+_PREF_VERBS = r"(?:likes?|loves?|prefers?|enjoys?)"
+_PREF_FAV_RE = re.compile(
+    r"\b(?:favou?rite)\s+([a-z]+)\s+(?:is|are|was|=|:)\s+\S", re.IGNORECASE)
+_PREF_CHOICE_RE = re.compile(
+    r"\b([a-z]+)\s+of\s+choice\s+(?:is|are|was|=|:)\s+\S", re.IGNORECASE)
+_PREF_LIKES_RE = re.compile(
+    r"^\W*(?:(?:the\s+)?user|i|he|she|they|[a-z]+)\s+" + _PREF_VERBS + r"\s+(.+?)\W*$",
+    re.IGNORECASE)
+_PREF_MULTI_RE = re.compile(r"\b(?:and|or|&|,|but|also|too)\b|,", re.IGNORECASE)
+
+
+def _preference(text: str) -> Optional[tuple[str, bool]]:
+    """(thing, singular) when ``text`` states a preference about ONE kind of thing, else None.
+
+    ``singular`` is True for the "favourite X is Y" / "X of choice is Y" forms (exactly one value) and
+    False for the "likes Y X" form (a person can like many). "likes tea" (no value before the thing)
+    and "likes tea and coffee" (several things) do not parse: they assert no replaceable value."""
+    t = text or ""
+    m = _PREF_FAV_RE.search(t) or _PREF_CHOICE_RE.search(t)
+    if m:
+        return m.group(1).lower(), True
+    m = _PREF_LIKES_RE.match(t)
+    if not m:
+        return None
+    body = m.group(1).strip()
+    if _PREF_MULTI_RE.search(body):
+        return None
+    words = re.findall(r"[a-z']+", body.lower())
+    if len(words) < 2:
+        return None
+    return words[-1], False
+
+
 def _attribute_key(text: str) -> Optional[str]:
     """Best-effort: the attribute a 'X is Y' statement is about ('father name').
 
@@ -750,6 +786,9 @@ def _attribute_key(text: str) -> Optional[str]:
     synonyms (dad/father, mum/mother) so distilled rephrasings still key to the
     same attribute. Returns None when the text isn't an attribute assertion
     (then we fall back to pure similarity for the dedup decision)."""
+    pref = _preference(text)
+    if pref:
+        return f"favourite {pref[0]}"
     m = _ATTR_RE.search(text or "")
     if not m:
         return None
@@ -868,6 +907,7 @@ def classify_against_existing(
     cand_attr = _attribute_key(text)
     best_dup: tuple[float, Optional[str], str] = (0.0, None, "")
     best_attr: tuple[float, Optional[str], str] = (0.0, None, "")
+    best_pref: tuple[float, Optional[str], str] = (0.0, None, "")
 
     for mem_id, mem_text in existing:
         if not mem_text:
@@ -880,6 +920,13 @@ def classify_against_existing(
         sim = _similarity(text, mem_text)
         if sim > best_dup[0]:
             best_dup = (sim, mem_id, mem_text)
+        # Same liked thing, one side a singular "favourite X is Y": the newer wording replaces the
+        # older whatever the phrasing (the words barely overlap, so the similarity gate is skipped).
+        cp, mp = _preference(text), _preference(mem_text)
+        if cp and mp:
+            if cp[0] == mp[0] and (cp[1] or mp[1]) and best_pref[1] is None:
+                best_pref = (sim, mem_id, mem_text)
+            continue  # two "likes" rows are not one attribute: leave them to the near-dup rule
         mem_attr = _attribute_key(mem_text)
         if cand_attr and mem_attr and sim > best_attr[0] and _attrs_match(cand_attr, mem_attr):
             best_attr = (sim, mem_id, mem_text)
@@ -892,6 +939,11 @@ def classify_against_existing(
         if cand_attr and not _same_value(text, best_dup[2], cand_attr):
             return "update", best_dup[1]
         return _merge_decision(text, best_dup[2], best_dup[1])
+
+    if best_pref[1] and cand_attr:
+        if _same_value(text, best_pref[2], cand_attr):
+            return _merge_decision(text, best_pref[2], best_pref[1])
+        return "update", best_pref[1]
 
     # 2) Same attribute → it's the same fact. If they assert the same core value
     #    ("name is Neil" both ways) keep the richer one; if the value genuinely

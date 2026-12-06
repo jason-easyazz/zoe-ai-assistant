@@ -1,0 +1,58 @@
+"""QA round 3: "my favourite tea is Earl Grey" retires the older "likes smoked lapsang souchong tea" however the old fact was worded
+(a preference of one kind of thing shares ONE attribute key). Narrow: "likes tea", several things, other people and two "likes"
+rows never supersede. Invented demo data, in-memory doubles, no database or model. ``ci_safe``."""
+from __future__ import annotations
+
+import pytest
+
+import memory_quality as mq  # noqa: E402
+from test_qa10_memory_corrections import UID, _Store, _idle, _texts, quiet  # noqa: F401  (fixture re-used)
+
+pytestmark = pytest.mark.ci_safe
+
+OLD = "User likes smoked lapsang souchong tea"
+NEW = "User's favourite tea is Earl Grey"
+
+
+def test_favourite_replaces_likes_row():
+    assert mq.classify_against_existing(NEW, [("m1", OLD)]) == ("update", "m1")
+
+
+@pytest.mark.parametrize("new,old", [
+    ("User's favourite coffee is a flat white", "User loves strong espresso coffee"),
+    ("User prefers oat milk latte", "User's favourite latte is soy"),
+    ("User's colour of choice is teal", "User enjoys deep green colour"),
+    ("User's tea of choice is Earl Grey", OLD),
+])
+def test_other_wordings_share_the_key(new, old):
+    assert mq.classify_against_existing(new, [("m1", old)]) == ("update", "m1")
+
+
+@pytest.mark.parametrize("new,old", [
+    ("User likes tea", OLD),                                         # no value: asserts nothing replaceable
+    ("User likes tea and coffee", OLD),                              # several things
+    ("User's favourite coffee is a flat white", OLD),                # a different thing
+    ("Dana's favourite tea is Earl Grey", OLD),                      # a different person
+    ("User's favourite tea is Earl Grey", "Dana likes smoked tea"),  # ... either way round
+    ("User likes jazz music", "User likes rock music"),              # two "likes" rows can both be true
+])
+def test_no_wrong_supersede(new, old):
+    assert mq.classify_against_existing(new, [("m1", old)])[0] == "add"
+
+
+def test_same_value_is_not_a_correction():
+    assert mq.classify_against_existing(NEW, [("m1", "User's favourite tea is Earl Grey")])[0] == "skip"
+
+
+def test_end_to_end_recall_returns_only_the_new_value(quiet):
+    store = _Store(OLD)
+    _idle(store, NEW)
+    live = _texts(store, "tea")                 # what a "what kind of tea do I like" recall can serve
+    assert live == [NEW]
+    assert store.replaced == [(OLD, NEW)]
+
+
+def test_end_to_end_unrelated_likes_survive(quiet):
+    store = _Store(OLD)
+    _idle(store, "User likes tea and coffee")
+    assert OLD in _texts(store, "tea")
