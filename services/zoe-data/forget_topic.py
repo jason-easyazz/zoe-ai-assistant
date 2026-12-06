@@ -579,27 +579,31 @@ def _split(rows: list, user_id: str) -> tuple:
 async def _clear_residue(user_id: str, residue: list, *, stamps_at: Optional[dict] = None) -> str:
     """Blank the words of the member's own notes they ALREADY deleted (the row kept them): not a note to ask about, just residue.
     "" when every one is cleared; else the sentence that says one could not be (never a bare "forgotten")."""
-    failed = len(residue) - sum([await _delete_note(user_id, str(r["id"]), stamps_at=stamps_at) for r in residue])
+    failed = sum([await _delete_note(user_id, r, stamps_at=stamps_at) != "deleted" for r in residue])   # changed counts: left alone
     if failed:
         logger.info("forget_topic: user=%s residue=%d uncleared=%d", user_id, len(residue), failed)
         return " An old note you'd deleted still holds it and I couldn't clear it just now - say it again in a minute."
     return ""
 
 
-async def _delete_note(user_id: str, note_id: str, *, stamps_at: Optional[dict] = None) -> bool:
+async def _delete_note(user_id: str, note: dict, *, stamps_at: Optional[dict] = None) -> str:
     """Delete AND erase one of the member's own notes through the brain's ``note_delete`` tool (found as theirs, asked at the kernel
-    notes door as ``note.delete``, the UI told; ``_erase`` blanks its title, body and tags in the same statement,
-    ``note_service.tool_delete_note_record``). True only when the tool says it was deleted; a refusal or any failure is False. Never raises."""
+    notes door as ``note.delete``, the UI told), but only the exact revision ``note`` is (as ``_topic_notes`` read it: the
+    tool's ``_expect``; ``note_service.tool_delete_note_record`` compares and erases in one statement). ``"deleted"``;
+    ``"changed"`` (edited or deleted since the match: left alone); ``"failed"`` (refused, any error). Never raises."""
     try:
         import json
         import mcp_server
 
-        out = json.loads(await mcp_server.handle_tool("note_delete", {"note_id": note_id, "_erase": mcp_server.FORGET_ERASE},
-                                                      actor_context={"user_id": user_id, "source": "forget_topic"}, stamps_at=stamps_at))
-        return isinstance(out, dict) and out.get("status") == "deleted"
+        expect = {c: note.get(c) for c in (*_NOTE_WORD_COLUMNS, "deleted")}
+        out = json.loads(await mcp_server.handle_tool(
+            "note_delete", {"note_id": str(note["id"]), "_erase": mcp_server.FORGET_ERASE, "_expect": expect},
+            actor_context={"user_id": user_id, "source": "forget_topic"}, stamps_at=stamps_at))
+        status = out.get("status") if isinstance(out, dict) else None
+        return status if status in ("deleted", "changed") else "failed"
     except Exception as exc:  # noqa: BLE001
         logger.warning("forget_topic: note delete failed (%s)", type(exc).__name__)
-        return False
+        return "failed"
 
 
 def _count(n: int, one: str, many: str) -> str:
@@ -620,17 +624,22 @@ async def _forget_notes(svc: Any, user_id: str, topic: str, *, acting: "Optional
     kept = (" " + _count(others, "A shared note still mentions it - it isn't yours, so I left it.",
                          "{n} shared notes still mention it - they aren't yours, so I left them.")) if others else ""
     stamps_at = getattr(acting, "stamps", None)      # the request's snapshot, handed down (handle_tool takes one only when given none)
-    deleted = sum([await _delete_note(user_id, str(n["id"]), stamps_at=stamps_at) for n in own])
+    outcome = [await _delete_note(user_id, n, stamps_at=stamps_at) for n in own]
     kept = await _clear_residue(user_id, residue, stamps_at=stamps_at) + kept
     about = "about " + re.sub(r"\bmy\b", "your", topic.strip(), flags=re.IGNORECASE)     # "my bike" said back as "your bike"
-    if deleted < len(own):
-        left = len(own) - deleted
-        logger.info("forget_topic: user=%s notes=%d deleted=%d", user_id, len(own), deleted)
-        done = (f"I deleted {deleted} of your {len(own)} notes {about}, but couldn't delete the rest just now"
-                if deleted else _count(left, f"I couldn't delete your note {about} just now",
-                                       f"I couldn't delete your {{n}} notes {about} just now"))
-        return (done + _count(left, ", so one is still in Notes", ", so {n} are still in Notes")
-                + ", and nothing else was changed. Say it again in a minute." + kept)
+    deleted, changed = outcome.count("deleted"), outcome.count("changed")
+    failed = len(own) - deleted - changed
+    if changed or failed:      # a note left in place: the memory forget does not run, so "forgotten" is never said beside it
+        logger.info("forget_topic: user=%s notes=%d deleted=%d changed=%d failed=%d", user_id, len(own), deleted, changed, failed)
+        parts = [_count(deleted, f"I deleted one of your notes {about}", f"I deleted {{n}} of your notes {about}")] if deleted else []
+        if changed:
+            parts.append(_count(changed, f"your note {about} changed while I was looking, so I left it as it is now",
+                                f"{{n}} of your notes {about} changed while I was looking, so I left them as they are now"))
+        if failed:
+            parts.append(_count(failed, f"I couldn't delete your note {about} just now, so it's still in Notes",
+                                f"I couldn't delete {{n}} of your notes {about} just now, so they're still in Notes"))
+        text = "; ".join(parts)
+        return (text[0].upper() + text[1:] + ". Nothing else was changed - say it again if you still want it gone." + kept)
     res = await forget(svc, user_id, topic, acting=acting)
     head = _count(deleted, f"I deleted your note {about}", f"I deleted your {{n}} notes {about}") if deleted else ""
     if res.store_down and head:

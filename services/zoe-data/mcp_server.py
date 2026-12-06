@@ -2546,6 +2546,7 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         # Only an in-process forget can ask for the erase: it hands over THIS object, which no JSON tool argument can be (a model
         # or MCP client sending "_erase": true gets today's soft delete).
         erase = args.pop("_erase", None) is FORGET_ERASE
+        expect = args.pop("_expect", None) if erase else None      # the revision the forget matched: honoured only with the token
         # the forget's erase may also reach a note the member ALREADY deleted (the soft delete kept its words); a plain delete never
         cursor = await db.execute("SELECT id FROM notes WHERE id=? AND user_id=?" if erase else
                                   "SELECT id FROM notes WHERE id=? AND user_id=? AND deleted=0", (nid, user_id))
@@ -2554,10 +2555,12 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
         import note_service
 
         try:
-            await note_service.tool_delete_note_record(db, note_id=nid, user_id=user_id, stamps_at=stamps_at,
-                                                       **({"erase": True} if erase else {}))
+            done = await note_service.tool_delete_note_record(db, note_id=nid, user_id=user_id, stamps_at=stamps_at,
+                                                              **({"erase": True, "expect": expect} if erase else {}))
         except kernel_door.Refused as exc:
             return {"error": exc.line() + " Nothing was deleted.", "status": "refused"}
+        if erase and not done:      # compare-and-erase found another revision (edited or deleted since the match): nothing changed
+            return {"id": nid, "status": "changed"}
         await _notify_ui("notes", "note_deleted", {"id": nid})
         return {"id": nid, "status": "deleted"}
 

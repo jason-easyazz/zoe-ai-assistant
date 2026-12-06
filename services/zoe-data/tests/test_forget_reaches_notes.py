@@ -11,7 +11,8 @@ Negative controls (in this file): ``test_control_a_skipped_delete_is_read_back``
 and deletes nothing; the same read-back the live case asserts on then still finds the note. ``test_control_a_soft_delete_leaves_the_
 words_in_the_raw_row`` removes the blanking (the plain soft delete): the raw row still holds the words. By hand (2026-12-06): the
 earlier-deleted rows left out of ``forget_topic._split`` -> ``test_a_note_deleted_earlier_has_its_words_erased_by_a_later_forget``
-fails (both); ``category`` left out of the erase statement -> the raw-row and category tests fail.
+fails (both); ``category`` left out of the erase statement -> the raw-row and category tests fail; the matched revision dropped
+from the erase's WHERE -> ``test_a_note_changed_between_the_match_and_the_erase_is_left_alone`` fails (the recipe is erased).
 """
 from __future__ import annotations
 
@@ -159,7 +160,7 @@ def test_a_note_deleted_earlier_has_its_words_erased_by_a_later_forget(world, me
 
 def test_an_old_deleted_note_that_cannot_be_cleared_is_said(world, memory, monkeypatch):
     async def no(*_a, **_k):
-        return False
+        return "failed"
 
     _note(world, "n-old", A, "the shed router", "wifi password is plover-42")
     _soft_delete(world, A, "n-old")
@@ -201,7 +202,7 @@ def test_control_a_soft_delete_leaves_the_words_in_the_raw_row(world, memory, mo
 
     real = note_service.tool_delete_note_record
 
-    async def soft(*a, erase=False, **k):
+    async def soft(*a, erase=False, expect=None, **k):
         return await real(*a, **k)
 
     monkeypatch.setattr(note_service, "tool_delete_note_record", soft)
@@ -231,8 +232,8 @@ def test_a_tool_call_cannot_ask_for_the_erase(world):
 def test_control_a_skipped_delete_is_read_back(world, memory, monkeypatch):
     """The control: a delete that says yes and does nothing. The live case's read-back sees the note, so that test is not
     vacuous."""
-    async def says_yes(_user_id, _note_id, **_k):
-        return True
+    async def says_yes(_user_id, _note, **_k):
+        return "deleted"
 
     monkeypatch.setattr(forget_topic, "_delete_note", says_yes)
     _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
@@ -354,3 +355,94 @@ def test_these_never_delete_a_note(text):
     assert not forget_topic.names_note(text)
     intent = intent_router.detect_intent(text, log_miss=False)
     assert not (intent and intent.slots.get("note")), intent
+
+
+# ── erase only the exact revision matched (outside audit, 2026-12-06) ────────────────────────────────────────────────
+# The race, made deterministic: the step between the match (``_topic_notes``) and the erase (``_delete_note``) is wrapped so the
+# row is changed first, by the real tools where one exists.
+
+def _between(monkeypatch, w, change):
+    real = forget_topic._delete_note
+
+    async def changed_first(user_id, note, **k):
+        await change(w)
+        return await real(user_id, note, **k)
+
+    monkeypatch.setattr(forget_topic, "_delete_note", changed_first)
+
+
+async def _edit_to_a_recipe(w):
+    import mcp_server
+
+    out = await mcp_server._execute_tool(w.db, "note_update", {"note_id": "n-shed", "title": "cake", "content": "two eggs and flour"},
+                                         {"user_id": A})
+    assert out["status"] == "updated"
+
+
+async def _recategorise(w):
+    w.con.execute("UPDATE notes SET category = 'baking' WHERE id = 'n-shed'")
+    w.con.commit()
+
+
+async def _member_deletes(w):
+    import mcp_server
+
+    out = await mcp_server._execute_tool(w.db, "note_delete", {"note_id": "n-shed"}, {"user_id": A})
+    assert out["status"] == "deleted"
+
+
+@pytest.mark.parametrize("change,live", [(_edit_to_a_recipe, 0), (_recategorise, 0), (_member_deletes, 1)])
+def test_a_note_changed_between_the_match_and_the_erase_is_left_alone(world, memory, monkeypatch, change, live):
+    """The auditor's case (and two more): matched, then changed, then the erase. The row as it is NOW stays intact, nothing is
+    called deleted or forgotten, the reply says the note changed, and the memory forget does not run."""
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    _between(monkeypatch, world, change)
+    memory.calls.clear()
+    reply = _say(LIVE)
+    row = _raw(world, "n-shed")
+    assert row["deleted"] == live and row["content"], row
+    if change is _edit_to_a_recipe:
+        assert row["title"] == "cake" and row["content"] == "two eggs and flour"
+    if change is _recategorise:
+        assert row["category"] == "baking" and "plover" in row["content"]
+    low = reply.lower()
+    assert "changed while i was looking" in low and "forgot" not in low and "deleted your" not in low and "i deleted" not in low
+    assert memory.calls == []
+
+
+def test_an_unchanged_note_still_erases_through_the_compare(world, memory, monkeypatch):
+    async def nothing(_w):
+        return None
+
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    _between(monkeypatch, world, nothing)
+    reply = _say(LIVE)
+    assert not _raw(world, "n-shed")["content"] and reply.startswith("Done — I deleted your note")
+
+
+def test_an_earlier_deleted_note_that_changed_is_left_and_said(world, memory, monkeypatch):
+    async def touched(w):
+        w.con.execute("UPDATE notes SET content = 'something else entirely' WHERE id = 'n-shed'")
+        w.con.commit()
+
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    _soft_delete(world, A, "n-shed")
+    _between(monkeypatch, world, touched)
+    reply = run(forget_topic.execute(A, "the shed router"))
+    assert _raw(world, "n-shed")["content"] == "something else entirely"
+    assert reply.endswith("An old note you'd deleted still holds it and I couldn't clear it just now - say it again in a minute.")
+
+
+def test_an_erase_that_changed_nothing_tells_the_kernel_it_failed(world, monkeypatch):
+    """The door was asked and said yes; the compare-and-erase then matched no row: the kernel hears ``failed`` (no delete
+    happened), never ``done``; the tool answers ``changed``."""
+    import kernel_door
+    import mcp_server
+
+    heard = []
+    monkeypatch.setattr(kernel_door, "wrote", lambda decision, outcome="done": heard.append(outcome))
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    stale = {"title": "the shed router", "content": "an older text", "category": "general", "tags": None, "deleted": 0}
+    out = run(mcp_server._execute_tool(world.db, "note_delete", {"note_id": "n-shed", "_erase": mcp_server.FORGET_ERASE,
+                                                                 "_expect": stale}, {"user_id": A}))
+    assert out["status"] == "changed" and heard == ["failed"] and _raw(world, "n-shed")["content"] == "wifi password is plover-42"
