@@ -1298,3 +1298,21 @@ def test_build_metadata_that_is_not_a_json_object_is_unreadable_never_a_crash(te
     got = panel.build()
     assert got == want and isinstance(got, dict)
     got.get("sha")                                     # what every caller does
+
+
+def test_the_requirements_report_never_prints_a_url_or_a_credential():
+    """Review (security): the requirements-change report printed whole lines of pi-requirements.txt, which can hold a
+    credential-bearing index URL or a direct reference. A plain pin is shown whole; anything else shows only the option's or
+    the package's name. The secret here is invented."""
+    secret = "demo-user:demo-token-123"
+    old = "numpy==1.26.4\n--index-url https://%s@pkgs.example/simple\nwheelpkg @ https://%s@pkgs.example/w.whl\n" % (secret, secret)
+    new = ("numpy==2.0.0\nsounddevice[extra]>=0.4,<0.6\n--extra-index-url=https://%s@other.example/simple\n"
+           "wheelpkg @ https://%s@pkgs.example/w2.whl\n-r /home/someone/private/extra.txt\n# a comment\n" % (secret, secret))
+    out = pc._requirements_diff(old, new)
+    text = "\n".join(out)
+    assert "demo-token-123" not in text and "demo-user" not in text and "https://" not in text and "example" not in text
+    assert "/home/someone" not in text
+    assert "- numpy==1.26.4" in out and "+ numpy==2.0.0" in out and "+ sounddevice[extra]>=0.4,<0.6" in out
+    assert "- --index-url <redacted>" in out and "+ --extra-index-url <redacted>" in out and "+ -r <redacted>" in out
+    assert "+ wheelpkg <redacted>" in out and "- wheelpkg <redacted>" in out
+    assert pc._requirement_shown("numpy==1.26.4  # pinned") == "numpy==1.26.4"

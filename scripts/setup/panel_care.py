@@ -458,10 +458,30 @@ def cmd_check(a: argparse.Namespace) -> int:
 
 # ── deploy ──────────────────────────────────────────────────────────────────────────────────────────────
 
+_REQ_PLAIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,\s-]*\])?\s*(?:(?:===|==|~=|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+"
+                           r"(?:\s*,\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+)*)?$")
+_REQ_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def _requirement_shown(line: str) -> str:
+    """What a requirements line may show in a report. A plain pin ("name==1.2", "name[extra]>=1,<2") is shown whole. Anything
+    else is NOT: an option line ("--index-url https://user:token@host/simple") or a direct reference ("name @ https://...") can
+    carry a credential, so only the option's name or the package's name is shown, with the rest redacted."""
+    text = line.split(" #", 1)[0].strip()
+    if _REQ_PLAIN_RE.match(text):
+        return text
+    if text.startswith("-"):
+        return re.split(r"[\s=]", text, 1)[0] + " <redacted>"
+    name = _REQ_NAME_RE.match(text)
+    return (name.group(0) if name else "(a line)") + " <redacted>"
+
+
 def _requirements_diff(old: str | None, new: str) -> list[str]:
+    """The changed requirement lines, shown safely (:func:`_requirement_shown`): never a URL, a token or a path."""
     pins = lambda t: {ln.strip() for ln in (t or "").splitlines() if ln.strip() and not ln.lstrip().startswith("#")}  # noqa: E731
     o, n = pins(old), pins(new)
-    return [f"- {x}" for x in sorted(o - n)] + [f"+ {x}" for x in sorted(n - o)]
+    return ([f"- {x}" for x in sorted({_requirement_shown(x) for x in o - n})]
+            + [f"+ {x}" for x in sorted({_requirement_shown(x) for x in n - o})])
 
 
 def _lock(panel: Panel) -> None:
