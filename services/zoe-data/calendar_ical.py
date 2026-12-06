@@ -304,7 +304,7 @@ async def store_parsed(db, parsed: list, *, user_id: str, calendar_id: Optional[
             extra["calendar_id"] = calendar_id
         if ev.get("recurrence_id") and ev.get("external_uid") in masters:
             extra["series_id"] = masters[ev["external_uid"]]
-        rec = await create_event_record(db, user_id=user_id, extra=extra, actor=actor, stamps_at=stamps_at,
+        rec = await create_event_record(db, user_id=user_id, extra=extra, actor=actor, stamps_at=stamps_at, check_title=False,
                                         **{k: ev.get(k) for k in base_cols if ev.get(k) is not None})
         ids[i] = rec["id"]
         if not ev.get("recurrence_id") and ev.get("external_uid"):

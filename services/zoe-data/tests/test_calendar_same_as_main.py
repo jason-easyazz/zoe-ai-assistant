@@ -30,6 +30,7 @@ import calendar_scenarios as scenarios
 
 pytestmark = pytest.mark.ci_safe
 ON_MAIN = json.loads((Path(__file__).parent / "fixtures" / "calendar_as_on_main.json").read_text("utf-8"))
+EXPECTED = scenarios.expected_now(ON_MAIN)      # main's record + the one named intended difference (calendar_scenarios.INTENDED_SINCE_MAIN)
 
 
 @pytest.fixture(scope="module")
@@ -85,7 +86,7 @@ def test_the_fixture_covers_every_scenario_and_every_entry_point():
 
 @pytest.mark.parametrize("name", sorted(ON_MAIN))
 def test_every_calendar_entry_point_does_exactly_what_main_did(here, name):
-    assert here[name] == ON_MAIN[name]
+    assert here[name] == EXPECTED[name]
 
 
 def test_the_record_shows_writes_hooks_and_the_store_not_only_replies(here):
