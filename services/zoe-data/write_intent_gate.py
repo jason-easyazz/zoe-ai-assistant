@@ -248,6 +248,7 @@ def note_reply(user_id: str, reply: str) -> None:
 # A tool call carries no turn id, so a caller that must not act on the wrong turn's ask reads EVERY turn the member noted
 # inside the window. Entries older than the window are dropped when the next turn is noted and are never returned.
 _climate: dict = {}
+_climate_evicted_at = 0.0
 CLIMATE_WINDOW_S = 30.0
 _CLIMATE_KEPT = 16
 
@@ -259,8 +260,9 @@ def climate_asks(user_id: str) -> Optional[list]:
     try:
         now = time.monotonic()
         kept, overflowed_at = _climate.get((user_id or "").strip(), ([], 0.0))
-        if overflowed_at and now - overflowed_at <= CLIMATE_WINDOW_S:
-            return None
+        if (overflowed_at and now - overflowed_at <= CLIMATE_WINDOW_S) or (
+                _climate_evicted_at and now - _climate_evicted_at <= CLIMATE_WINDOW_S):
+            return None             # a turn inside the window was dropped (this member's, or a member evicted at the cap)
         return [asks for asks, at in reversed(kept) if now - at <= CLIMATE_WINDOW_S]
     except Exception:  # noqa: BLE001
         return None
@@ -274,8 +276,10 @@ def _note_climate(uid: str, text: str, now: float) -> None:
     if len(kept) >= _CLIMATE_KEPT:
         kept, overflowed_at = kept[1:], now          # a turn still inside the window was dropped: readers are told (None)
     _climate[uid] = (kept + [(climate_ask.asks(text), now)], overflowed_at)
+    global _climate_evicted_at
     while len(_climate) > _MAX:
         _climate.pop(next(iter(_climate)))
+        _climate_evicted_at = now       # some member's window was lost: nobody's set is known complete until it has passed
 
 
 def _noted(user_id: str) -> Optional[str]:
@@ -286,7 +290,9 @@ def _noted(user_id: str) -> Optional[str]:
 
 
 def reset_state() -> None:
+    global _climate_evicted_at
     _climate.clear()
+    _climate_evicted_at = 0.0
     _turns.clear()
     _asked.clear()
     _offered.clear()

@@ -268,7 +268,7 @@ def test_the_brains_slots_run_the_same_resolver(monkeypatch, slots, sent):
 
     write_intent_gate.reset_state()
     monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
-    asked = [{"cool": "put it on cool", "fan": "put it on fan only"}[slots["mode"]]] if slots.get("mode") else []
+    asked = [{"cool": "put it on cool", "fan": "put it on fan only"}[slots["mode"]]] if slots.get("mode") else []   # noqa: E501
     asked += ["put the fan on low"] if slots.get("fan") else []
     write_intent_gate.note_turn("member-x", " and ".join(asked) or "set it please")      # the person asked for these slots
     h = _House(monkeypatch, TWO, ROOMS)
@@ -317,7 +317,11 @@ _POWER_CASES = [
     ("switch on the den aircon", {"mode": "cool"}, [_mode("cool")], True),
     ("turn the den aircon off", {"mode": "off"}, [_mode("off")], False),
     ("put the den fan on low and set it to 22", {"fan": "low", "temperature": 22}, [_FAN_LOW, _temp(22.0)], SAME),
-    ("den on fan only please", {"mode": "fan"}, [_mode("fan_only")], True),
+    ("put the den on fan only please", {"mode": "fan"}, [_mode("fan_only")], True),
+    # a description is not a command; "no" is a negation
+    ("the den aircon is in cool mode; set it to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
+    ("the high fan is noisy; set the den to 22", {"fan": "high", "temperature": 22}, [_temp(22.0)], SAME),
+    ("no, turn it on; set the den to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
 ]
 
 
@@ -433,6 +437,28 @@ def test_more_turns_than_are_kept_backs_nothing(monkeypatch):
     write_intent_gate.reset_state()
 
 
+def test_a_member_evicted_at_the_cap_leaves_every_window_incomplete(monkeypatch):
+    """Review: at the member cap a whole member's turns were evicted with no mark, so their earlier "set it to 22" could be
+    lost and a later "turn it on" back a mode for the pending call. An eviction marks every member's set incomplete until the
+    window has passed: nothing is backed meanwhile."""
+    import write_intent_gate
+
+    write_intent_gate.reset_state()
+    monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
+    monkeypatch.setattr(write_intent_gate, "_MAX", 3)
+    clock = [9000.0]
+    monkeypatch.setattr(write_intent_gate.time, "monotonic", lambda: clock[0])
+    write_intent_gate.note_turn("member-x", "set the den to 22")
+    for i in range(3):
+        write_intent_gate.note_turn(f"member-other-{i}", "hello")              # pushes member-x out at the cap
+    write_intent_gate.note_turn("member-x", "turn the den aircon on")
+    assert write_intent_gate.climate_asks("member-x") is None
+    clock[0] += write_intent_gate.CLIMATE_WINDOW_S + 1
+    write_intent_gate.note_turn("member-x", "turn the den aircon on")
+    assert write_intent_gate.climate_asks("member-x") == [frozenset({"power_on"})]
+    write_intent_gate.reset_state()
+
+
 def test_the_turn_store_keeps_tokens_never_the_words(monkeypatch):
     """Review: the first version kept each member's last messages in the process, where a forget could not reach them. Only the
     ask tokens are kept: nothing of what was said is in the store."""
@@ -474,12 +500,16 @@ def test_the_window_is_thirty_seconds():
 
 @pytest.mark.parametrize("said, tokens", [
     ("it's cold; set the temperature to 22", set()), ("the fan is noisy; set the temperature to 22", set()),
-    ("turn on the lights and set the aircon to 22", set()), ("turn off the lights", set()), ("high fan please", {"fan_speed:high"}),
+    ("turn on the lights and set the aircon to 22", set()), ("turn off the lights", set()), ("set the fan to high", {"fan_speed:high"}),
+    ("the aircon is in cool mode; set it to 22", set()), ("the high fan is noisy; set it to 22", set()),
+    ("no, turn it on; set it to 22", set()), ("nope turn it on", set()), ("it's on cool, set it to 22", set()),
+    ("set it to 22 because the fan on low is noisy", set()), ("the aircon was on heat yesterday, set it to 21", set()),
+    ("set it to 22 and put it on cool", {"cool"}), ("switch it to auto", {"auto"}),
     ("I want to dry my clothes, set it to 22", set()), ("make it cooler in the den", set()), ("turn the heating up", set()),
     ("do not, under any circumstances, turn it on; set it to 22", set()), ("never mind, don't put it on cool", set()),
     ("turn it on", {"power_on"}), ("switch on the den aircon", {"power_on"}), ("start the aircon", {"power_on"}),
     ("turn the den aircon off", {"off"}), ("put it on heat", {"heat"}), ("set it to heat mode", {"heat"}),
-    ("cool mode please", {"cool"}), ("den on fan only please", {"fan_only"}), ("put the fan on low", {"fan_speed:low"}),
+    ("cool mode please", {"cool"}), ("put the den on fan only please", {"fan_only"}), ("put the fan on low", {"fan_speed:low"}),
     ("put it on cool with the fan on low please", {"cool", "fan_speed:low"}), ("turn it on to cool", {"cool"}),
 ])
 def test_what_counts_as_an_ask(said, tokens):

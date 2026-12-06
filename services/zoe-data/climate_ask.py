@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 
-_NEGATION_RX = re.compile(r"\b(?:don'?t|dont|do not|doesn'?t|not|never|without|no need|instead of|rather than|n't)\b|n't\b",
+_NEGATION_RX = re.compile(r"\b(?:no|nope|nah|don'?t|dont|do not|doesn'?t|not|never|without|instead of|rather than|stop)\b|n't\b",
                           re.IGNORECASE)
 # "it" / "that", or a CLIMATE thing by name ("the den aircon", "my heater"): "turn on the lights and set the aircon to 22" asks
 # for the lights, not for the unit to run
@@ -31,21 +31,28 @@ _POWER_ON_RX = re.compile(
     rf"|\b(?:start|run|fire up)\s+(?:the |my |our )?(?:[a-z']+ )?{_CLIMATE_NOUN}\b",
     re.IGNORECASE)
 _OFF_RX = re.compile(rf"\b(?:turn|switch|power|shut)\s+{_THING}\s+off\b|\b(?:turn|switch|power)\s+off\s+{_THING}\b", re.IGNORECASE)
-# a mode is ASKED when it is the thing a command sets: "... on|to|into|in <mode>" or "<mode> mode", ending the clause (or
-# followed by "mode" / "at" / "and" / "please" / "with")
+# A mode or a fan speed is ASKED only inside a COMMAND: a command verb, then (within the same clause, with no "is" / "was" /
+# "because" / "but" ... in between) "on | to | into | in <mode>" ending the clause, or the bare "<mode> mode" as its own clause
+# ("cool mode please"). A description is not a command: "the aircon is in cool mode; set it to 22" and "the high fan is noisy;
+# set it to 22" ask for a temperature and nothing else.
+_VERB = r"\b(?:put|set|switch|turn|change|make|run|keep|pop)\b"
+_SAME_CLAUSE = r"(?:(?!\b(?:is|are|was|were|been|it's|its|that's|because|since|but|when|while|if|though|as)\b)[^.?!;,]){0,40}?"
 _END = r"(?=\s*(?:mode\b|at\b|and\b|please\b|with\b|then\b|[.,;!?]|$))"
+_CLAUSE_START = r"(?:^|[.;!?,]\s*|\band\s+|\bthen\s+)"
 _MODE_WORDS = {"cool": r"cool(?:ing)?", "heat": r"heat(?:ing)?", "dry": r"dry", "fan_only": r"fan(?: only)?", "auto": r"auto(?:matic)?"}
 _MODE_RX = {
-    mode: re.compile(rf"\b(?:on|to|into|in)\s+{words}{_END}|\b{words}\s+mode\b", re.IGNORECASE)
+    mode: re.compile(rf"{_VERB}{_SAME_CLAUSE}\b(?:on|to|into|in)\s+{words}{_END}|{_CLAUSE_START}{words}\s+mode\b(?=\s*(?:please\b|[.,;!?]|$))",
+                     re.IGNORECASE)
     for mode, words in _MODE_WORDS.items()
 }
-_MODE_RX["fan_only"] = re.compile(rf"\b(?:on|to|into|in)\s+fan(?: only)?(?=\s*(?:mode\b|please\b|[.,;!?]|$))|\bfan(?: only)? mode\b"
-                                  r"|\b(?:just|only) the fan\b", re.IGNORECASE)
+_MODE_RX["fan_only"] = re.compile(
+    rf"{_VERB}{_SAME_CLAUSE}\b(?:on|to|into|in)\s+fan(?: only)?(?=\s*(?:mode\b|please\b|[.,;!?]|$))"
+    rf"|{_CLAUSE_START}fan(?: only)? mode\b(?=\s*(?:please\b|[.,;!?]|$))|{_VERB}{_SAME_CLAUSE}\b(?:just|only) the fan\b", re.IGNORECASE)
 #: the fan speeds a person can ask for by name; the token carries the speed ("fan_speed:low"), so "low" never backs "high"
 FAN_SPEEDS = ("low", "medium", "high", "auto", "quiet")
 _SPEED = "(" + "|".join(FAN_SPEEDS) + ")"
-_FAN_SPEED_RX = re.compile(rf"\bfan(?: speed)?\s+(?:on|to|at|up to|down to)\s+{_SPEED}\b|\b{_SPEED}\s+fan\b"
-                           rf"|\bfan speed\b[^.?!;,]{{0,20}}?\b{_SPEED}\b", re.IGNORECASE)
+_FAN_SPEED_RX = re.compile(rf"{_VERB}{_SAME_CLAUSE}\bfan(?: speed)?\s+(?:on|to|at|up to|down to)\s+{_SPEED}\b"
+                           rf"|{_VERB}{_SAME_CLAUSE}\b(?:on|to)\s+(?:a\s+)?{_SPEED}\s+fan\b", re.IGNORECASE)
 
 #: every token a turn can back
 TOKENS = frozenset({"power_on", "off", *_MODE_WORDS, *(f"fan_speed:{s}" for s in FAN_SPEEDS)})
