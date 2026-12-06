@@ -989,7 +989,7 @@ def test_open_promises_and_still_open_read_only_this_members_open_rows(env, monk
                         "VALUES (?, ?, 's', 'r', 'check_back', ?, ?, 'en', ?, ?)", (pid, uid, due, about, status, due))
         db.conn.execute("INSERT INTO proactive_candidates (id, user_id, kind, source_ref, text, hint, salience, on_open, cue_words, "
                         "expires_at, surfaced_count, created_at, updated_at) VALUES (?, ?, 'commitment', ?, 't', '', 0.9, 0, '', ?, 0, ?, ?)",
-                        ("c" + pid, uid, f"commitments:{pid}", due, due, due))        # ARMED: only a check-back with a queued candidate is listed
+                        ("c" + pid, uid, f"commitments:{pid}", "2999-01-01T00:00:00Z", due, due))        # ARMED: only a check-back with a queued candidate is listed
     db.conn.commit()
 
     async def forgotten(_uid, about, **_k):

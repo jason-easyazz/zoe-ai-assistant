@@ -1187,7 +1187,7 @@ async def _child_floor_stream(floor: Any, message: str, session_id: str, user_id
             await aclose()
 
 
-def _receipts_now() -> float:
+def _receipts_clock() -> float:
     try:
         import write_receipts
 
@@ -1196,22 +1196,34 @@ def _receipts_now() -> float:
         return 0.0
 
 
-def _backed(user_id: str, started: float):
-    """A promise is backed when a reminder was made or a check-back armed since the turn began (write receipts, as the write-claim guard reads them)."""
+def _receipts_turn() -> str:
+    """This turn's receipt id (the one the write-claim guard's ``begin`` set when the stream was built), or a fresh one when the guard
+    is off. Taken AFTER the lane stream is built, so a tool's receipt (recorded in this context) carries it."""
+    try:
+        import write_receipts
+
+        return write_receipts.current_turn() or str(write_receipts.begin().turn)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _backed(user_id: str, started: float, turn: str):
+    """A check-in is backed when a REMINDER was made in THIS turn (a write receipt of this turn's id, as the write-claim guard reads
+    them). A "promise" receipt is recorded after the reply ends, so it can only belong to an earlier turn's reply and never backs this one."""
     def backed() -> bool:
         import write_receipts
 
-        return write_receipts.has(user_id, started, "reminder") or write_receipts.has(user_id, started, "promise")
+        return bool(turn) and write_receipts.has(user_id, started, "reminder", turn=turn)
 
     return backed
 
 
 def _can_arm(user_id: str, message: str):
-    """``honest_promise``'s enforce test: would the recorder arm a check-back for this sentence (``commitments.would_arm``, async)?"""
+    """``honest_promise``'s enforce test: would the recorder arm a check-back for this sentence (``commitments.armed_now``, async: an ALREADY armed check-back)?"""
     import commitments
 
     async def can_arm(before: str, through: str) -> bool:
-        return await commitments.would_arm(user_id, message, before, through)
+        return await commitments.armed_now(user_id, message, before, through)
 
     return can_arm
 
@@ -1228,7 +1240,7 @@ async def _honest_promise_text(reply: str, started: float, user_id: str, kwargs:
         if honest_promise._mode() == "off":
             return reply
 
-        if write_receipts.has(user_id, started, "reminder") or write_receipts.has(user_id, started, "promise"):
+        if write_receipts.has(user_id, started, "reminder"):          # this turn's id (``started`` is the turn's TurnStart)
             return reply
         return await honest_promise.rewrite_text_async(reply, _can_arm(user_id, message))
     except Exception:  # noqa: BLE001
@@ -1237,14 +1249,14 @@ async def _honest_promise_text(reply: str, started: float, user_id: str, kwargs:
 
 def _brain_streaming_lanes(message: str, session_id: str, user_id: str = "", *, _route_: tuple, **kwargs: Any) -> AsyncIterator[str]:
     """The lanes, then the honest-promise filter OUTSIDE the commitments recorder (so the ledger still sees what she said)."""
-    started = _receipts_now()
+    started = _receipts_clock()
     out = _brain_streaming_lanes_tracked(message, session_id, user_id, _route_=_route_, **kwargs)
     if kwargs.get("replay_isolation"):
         return out
     try:
         import honest_promise
 
-        return honest_promise.wrap(out, _can_arm(user_id, message), _backed(user_id, started))
+        return honest_promise.wrap(out, _can_arm(user_id, message), _backed(user_id, started, _receipts_turn()))
     except Exception:  # noqa: BLE001 - a filter must never stop a turn
         return out
 

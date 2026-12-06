@@ -81,6 +81,11 @@ def now() -> float:
     return time.monotonic()
 
 
+def current_turn() -> str:
+    """The id of the turn this context is in ("" = none): what a reader binds a receipt lookup to (``has(..., turn=current_turn())``)."""
+    return _CURRENT_TURN.get()
+
+
 def begin() -> TurnStart:
     """A turn is starting: writes at or after this instant, made in this context, belong to it."""
     started = TurnStart(now())

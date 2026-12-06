@@ -415,6 +415,11 @@ def _parse_iso(text: str) -> Optional[datetime]:
         return None
 
 
+def _now_utc() -> datetime:
+    """The clock the armed / expiry reads use (one place, so a test can pin it)."""
+    return datetime.now(timezone.utc)
+
+
 def _walled(user_id: str, message: str) -> str:
     """Why a reply's promises must NOT be recorded ('' = record): a guest / unregistered id, an off-the-record turn, a distress turn."""
     import memory_provenance as mp
@@ -431,19 +436,30 @@ def _walled(user_id: str, message: str) -> str:
     return ""
 
 
-async def would_arm(user_id: str, message: str, before: str, through: str) -> bool:
-    """True when the promise that ``through`` adds to ``before`` (the reply up to a sentence's start / its end) would be recorded AND
-    armed as a check-back right now: enforce, a tracked member, no off-record / distress wall, a NEW check-back that ``extract`` finds in
-    the reply the recorder will see (the same ``extract`` on the same text, one ``now``), and a subject that is not a forgotten entity -
-    the SAME ``_names_forgotten`` call ``record`` makes. A later sentence or a database failure at record time are the cases it cannot see."""
+async def armed_now(user_id: str, message: str, before: str, through: str, *, now: Optional[datetime] = None) -> bool:
+    """True when the promise that ``through`` adds to ``before`` (the reply up to a sentence's start / its end) is ALREADY backed by an
+    armed, non-expired check-back in the pull queue (enforce, a tracked member, no off-record / distress wall, a subject not forgotten,
+    and an open commitment row with the same subject and due time whose candidate has not expired). The recorder runs after the reply,
+    so a promise made in THIS reply is never reported armed ahead of it: the "ask me what's up" wording is only ever said about a
+    check-back that exists. Never raises."""
     try:
         if mode() != "enforce" or _walled(user_id, message):
             return False
-        now = datetime.now(timezone.utc)
+        from db_compat import get_compat_db
+
+        now = now or _now_utc()
         seen = {(p.kind, p.due, p.about) for p in extract(before, now=now)}
         for p in extract(through, now=now):
-            if p.kind == "check_back" and (p.kind, p.due, p.about) not in seen and not await _names_forgotten(user_id, p.about):
-                return True
+            if p.kind != "check_back" or (p.kind, p.due, p.about) in seen or await _names_forgotten(user_id, p.about):
+                continue
+            async with get_compat_db() as db:
+                cur = await db.execute(
+                    "SELECT 1 FROM commitments WHERE user_id = ? AND kind = 'check_back' AND status IN ('open', 'owned') AND about = ? AND due_at = ? "
+                    "AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id AND c.kind = 'commitment' "
+                    "AND c.source_ref = 'commitments:' || commitments.id AND c.expires_at > ?) LIMIT 1",
+                    (user_id, p.about, _iso(p.due), _iso(now)))
+                if await cur.fetchone():
+                    return True
         return False
     except Exception:  # noqa: BLE001
         return False
@@ -945,8 +961,8 @@ async def open_promises(user_id: str, limit: int = 2) -> list:
         cur = await db.execute(
             "SELECT id, kind, due_at, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') "
             "AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
-            "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id) "
-            "ORDER BY due_at, id LIMIT ?", (uid, max(1, int(limit)) * 3))
+            "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id AND c.expires_at > ?) "
+            "ORDER BY due_at, id LIMIT ?", (uid, _iso(_now_utc()), max(1, int(limit)) * 3))
         rows = [(str(r["id"]), str(r["kind"] or ""), str(r["due_at"] or ""), str(r["about"] or "")) for r in await cur.fetchall()]
     out = []
     for row in rows:                      # asked AFTER the connection is returned (the forget check may borrow its own)
@@ -969,8 +985,9 @@ async def still_open(user_id: str, ids: Sequence[str], *, armed: bool = False) -
     marks = ",".join("?" for _ in want)
     async with get_compat_db() as db:
         gate = (" AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
-                "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id)") if armed else ""
+                "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id AND c.expires_at > ?)") if armed else ""
+        extra = (_iso(_now_utc()),) if armed else ()
         cur = await db.execute(f"SELECT id, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') AND id IN ({marks}){gate}",
-                               (user_id, *want))
+                               (user_id, *want, *extra))
         rows = [(str(r["id"]), str(r["about"] or "")) for r in await cur.fetchall()]
     return {i: a for i, a in rows if not (a.strip() and await _names_forgotten(user_id, a, strict=True))}
