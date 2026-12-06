@@ -237,6 +237,41 @@ def test_a_chat_message_retried_with_its_client_msg_id_makes_one_reminder(door):
     assert _titles(door) == ["water the plants", "water the plants"]
 
 
+def test_the_chat_stream_route_binds_the_client_msg_id(door, monkeypatch):
+    """Through the real stream generator: the turn is bound from client_msg_id before anything else runs."""
+    import routers.chat as chat
+    seen = []
+
+    class _Stop(Exception):
+        pass
+
+    async def stop(*_a, **_k):
+        seen.append(rti._TURN_IDENTITY.get())
+        raise _Stop
+    monkeypatch.setattr(chat, "_ensure_user_and_chat_session", stop)
+
+    async def drive(cmid):
+        gen = chat.chat_stream_generator("remind me to water the plants", "web_1234", {"user_id": "user-a"}, client_msg_id=cmid)
+        try:
+            async for _ in gen:
+                pass
+        except _Stop:
+            pass
+    asyncio.run(drive("m" * 16))
+    asyncio.run(drive(None))
+    assert seen[0] and seen[1] is None
+
+
+def test_the_chat_non_stream_route_binds_the_client_msg_id():
+    """The non-stream handler passes the body's client_msg_id to the bind (one call, inside the request)."""
+    import ast
+    import inspect
+    import routers.chat as chat
+    tree = ast.parse(inspect.getsource(chat.chat).lstrip())
+    calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_bind_reminder_turn"]
+    assert len(calls) == 1 and isinstance(calls[0].args[2], ast.Name) and calls[0].args[2].id == "_client_msg_id"
+
+
 # -- brain tool path ------------------------------------------------------------------------------------------------------------
 
 def _dispatch(door, slots, turn="spec-turn-0001"):
