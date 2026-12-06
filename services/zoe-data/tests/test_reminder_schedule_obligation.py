@@ -480,3 +480,37 @@ async def test_the_forgotten_ledger_is_read_on_the_held_connection(world, monkey
     _seed(world, minutes_ago=60 * 24, pending=1)
     await _scan(world)
     assert len(_missed(world)) == 1 and asked and all(d is world.db for d in asked[:1])
+
+
+@pytest.mark.asyncio
+async def test_a_failed_recheck_deletes_the_notice_anyway(world, monkeypatch):
+    """Fail closed: if the privacy re-check itself errors, the notice is removed (a lost notice beats forgotten text left readable)."""
+    import notifications_store as ns
+    real, state = ns._names_forgotten, {"n": 0}
+
+    async def breaks_after(uid, text, conn=None):
+        state["n"] += 1
+        if state["n"] > 1:
+            raise RuntimeError("ledger down")
+        return False
+    monkeypatch.setattr(ns, "_names_forgotten", breaks_after)
+    _seed(world, minutes_ago=60 * 24, pending=1)
+    await _scan(world)
+    assert state["n"] >= 2 and _missed(world) == []
+
+
+@pytest.mark.asyncio
+async def test_forgetting_an_accented_or_quoted_name_matches_the_notice_data(world):
+    import memory_forget_cascade as cascade
+    import notifications_store as ns
+    payload = json.dumps({"who": "Zoë", "also": 'the "Dana-Lee" one'})            # json.dumps escapes both: ë and \"
+    assert "\\u00eb" in payload
+    for i, name in enumerate(("Zoë", "Dana-Lee")):
+        world.db.conn.execute("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
+                              "VALUES (?, 'user-a', 'note', 'A note', 'plain words', ?, 0, 'now')", (f"x{i}", payload))
+    world.db.conn.commit()
+    assert await ns.erase_entity("user-a", cascade._name_re("Zoë")) == 2
+    world.db.conn.execute("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
+                          "VALUES ('y', 'user-a', 'note', 'A note', 'plain words', ?, 0, 'now')", (payload,))
+    world.db.conn.commit()
+    assert await ns.erase_entity("user-a", cascade._name_re("Dana-Lee")) == 1

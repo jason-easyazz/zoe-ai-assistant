@@ -87,6 +87,28 @@ async def _names_forgotten(user_id: str, text: str, conn: Any = None) -> bool:
         return True
 
 
+def _data_words(raw: Any) -> str:
+    """Every string (keys and values) of a notification's ``data`` JSON, DECODED: ``json.dumps`` escapes non-ASCII and quotes, so a name
+    with an accent or a quote is not found in the serialized text."""
+    out: list[str] = []
+
+    def walk(v: Any) -> None:
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, dict):
+            for k, x in v.items():
+                out.append(str(k))
+                walk(x)
+        elif isinstance(v, (list, tuple)):
+            for x in v:
+                walk(x)
+    try:
+        walk(json.loads(raw) if isinstance(raw, str) and raw else raw)
+    except ValueError:
+        pass
+    return " ".join(out)
+
+
 def _parse(raw: Any) -> dict:
     try:
         d = json.loads(raw) if isinstance(raw, str) and raw else (raw or {})
@@ -188,7 +210,21 @@ async def drop_if_unwanted(user_id: str, nid: str, scheduled_at: int, text: str,
             logger.info("NOTIFY event=dropped reason=erased_or_forgotten_before_commit")
             return True
     except Exception as exc:  # noqa: BLE001
-        logger.warning("NOTIFY recheck failed (%s)", exc.__class__.__name__)
+        # FAIL CLOSED: the check could not be made, so the notice (which may carry forgotten words) is removed anyway. A lost notice is
+        # better than forgotten text left readable. If the delete on the held connection fails too, a second one is tried.
+        logger.error("NOTIFY recheck failed (%s): deleting the notice instead", exc.__class__.__name__)
+        for attempt in ("held", "borrowed"):
+            try:
+                if attempt == "held":
+                    await conn.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (nid, uid))
+                    await conn.commit()
+                else:
+                    async with _db() as db:
+                        await db.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (nid, uid))
+                        await db.commit()
+                return True
+            except Exception as exc2:  # noqa: BLE001
+                logger.error("NOTIFY fail-closed delete (%s) failed (%s)", attempt, exc2.__class__.__name__)
         return False
 
 
@@ -651,7 +687,7 @@ async def erase_entity(user_id: str, rx: "re.Pattern[str]", *, strict: bool = Fa
                 cur = await db.execute("SELECT id, title, message, data FROM notifications WHERE user_id = ?", (uid,))
                 rows = await cur.fetchall()
                 # title, words AND the data JSON (a row can carry content there too)
-                gone = [r[0] for r in rows if r[0] in doomed_ids or rx.search(f"{r[1] or ''} {r[2] or ''} {r[3] or ''}")]
+                gone = [r[0] for r in rows if r[0] in doomed_ids or rx.search(f"{r[1] or ''} {r[2] or ''} {r[3] or ''} {_data_words(r[3])}")]
                 for nid in gone:
                     await db.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (nid, uid))
                 await db.commit()
