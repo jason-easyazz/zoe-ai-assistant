@@ -313,12 +313,13 @@ async def test_quiet_hours_keep_the_late_wording_through_the_deferral(world, mon
 async def test_a_renamed_reminder_keeps_none_of_the_old_late_text(world):
     """The late wording is rebuilt from the CURRENT title and must equal it exactly: 'Call Dana' renamed to 'Dana' does not bring back 'Call'."""
     _seed(world, rid="r1", title="Dana", minutes_ago=5)
+    hm = world.db.conn.execute("SELECT due_time FROM reminders WHERE id = 'r1'").fetchone()[0]
     later = datetime.now(timezone.utc) + timedelta(hours=1)
-    await scan.schedule_reminder_at(world.db, "r1", "user-a", later, message=f"{scan.LATE_NOTE}09:00: Call Dana")
-    await scan.schedule_reminder_at(world.db, "r1", "user-a", later, message=f"{scan.LATE_NOTE}09:00: Dana")
+    await scan.schedule_reminder_at(world.db, "r1", "user-a", later, message=f"{scan.LATE_NOTE}{hm}: Call Dana")
+    await scan.schedule_reminder_at(world.db, "r1", "user-a", later, message=f"{scan.LATE_NOTE}{hm}: Dana")
     msgs = [r[0] for r in world.db.conn.execute("SELECT message FROM proactive_scheduled WHERE item_id = 'r1' ORDER BY rowid").fetchall()]
     assert msgs[0] == "Dana"                                      # old text refused, the current title used
-    assert msgs[-1] == f"{scan.LATE_NOTE}09:00: Dana"             # an exact match is kept
+    assert msgs[-1] == f"{scan.LATE_NOTE}{hm}: Dana"             # an exact match is kept
 
 
 @pytest.mark.asyncio
@@ -455,3 +456,66 @@ async def test_the_missed_notice_carries_none_of_the_reminders_words(world):
         assert word not in blob
     assert note["message"].startswith("I missed a reminder at ") and "Open reminders" in note["message"]
     assert json.loads(note["data"]) == {"reminder_id": "n1"}
+
+
+def _set_time(world, rid, raw):
+    world.db.conn.execute("UPDATE reminders SET due_time = ? WHERE id = ?", (raw, rid))
+    world.db.conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_only_the_parsed_clock_time_ever_reaches_a_notice(world):
+    """A stored time the parser rejects (legacy free text) is never copied into the notice or the late text."""
+    _seed(world, rid="bad", title="plain title", minutes_ago=60 * 24, pending=1)
+    _set_time(world, "bad", "after Dana's lunch")
+    await _scan(world)
+    (note,) = _missed(world)
+    assert note["message"] == "I missed a reminder. Open reminders to see it."
+    assert "dana" not in " ".join(str(note[k]) for k in note.keys()).lower()
+    assert scan.late_text("after Dana's lunch", "plain title") == "I missed this reminder: plain title"
+    assert scan.late_text("8:42 AM", "t") == "I missed this reminder at 08:42: t"        # a parsed value is shown normalised
+    assert scan.notice_text("9:05 pm") == "I missed a reminder at 21:05. Open reminders to see it."
+
+
+@pytest.mark.asyncio
+async def test_quiet_hours_keep_the_late_wording_for_a_stored_12_hour_time(world, monkeypatch):
+    _seed(world, minutes_ago=30)
+    row = world.db.conn.execute("SELECT due_time FROM reminders WHERE id = 'r1'").fetchone()
+    hh, mm = (int(x) for x in row[0].split(":"))
+    _set_time(world, "r1", f"{hh % 12 or 12}:{mm:02d} {'AM' if hh < 12 else 'PM'}")            # e.g. "8:42 AM"
+    await _scan(world)
+    monkeypatch.setattr(_engine, "fire_notification", _REAL_FIRE)
+    monkeypatch.setattr(_engine, "_is_in_quiet_hours", lambda *a, **k: True)
+    real_serialised = scan._serialised
+    monkeypatch.setattr(scan, "_serialised", lambda db, rid: real_serialised(db or world.db, rid))
+    await world.due()
+    rows = world.db.conn.execute("SELECT message, fired FROM proactive_scheduled WHERE item_id = 'r1' ORDER BY fired DESC").fetchall()
+    assert [r[1] for r in rows] == [1, 0] and rows[1][0].startswith(scan.LATE_NOTE) and "take the bread out" in rows[1][0]
+
+
+@pytest.mark.asyncio
+async def test_a_member_erase_in_progress_drops_the_notice_without_waiting_for_the_erase_lock(world):
+    """The notice is made on the held connection WITHOUT the erase lock (waiting for it there could deadlock against an erase that holds
+    it while it waits for a connection): an erase in progress makes the store decline, and the recovery returns at once."""
+    import asyncio
+    import user_erase_gate as gate
+    _seed(world, minutes_ago=60 * 24, pending=1)
+    with gate.erase_span("user-a"):
+        async with gate.erasing("user-a", bump=False):               # the erase LOCK is held, as a real erase holds it
+            await asyncio.wait_for(_scan(world), timeout=5)           # a lock wait here would hang
+    assert _missed(world) == []
+
+
+@pytest.mark.asyncio
+async def test_an_erase_generation_change_before_the_insert_drops_the_notice(world, monkeypatch):
+    import notifications_store as ns
+    import user_erase_gate as gate
+    real = ns.create_with_reason
+
+    async def erased_first(*a, **k):
+        gate._generation["user-a"] = gate.generation("user-a") + 1      # an erase finished after the recovery began
+        return await real(*a, **k)
+    monkeypatch.setattr(ns, "create_with_reason", erased_first)
+    _seed(world, minutes_ago=60 * 24, pending=1)
+    await _scan(world)
+    assert _missed(world) == []

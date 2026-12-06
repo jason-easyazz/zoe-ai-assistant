@@ -127,7 +127,13 @@ async def create_with_reason(user_id: str, type: str, title: str, message: str, 
     nid = f"{type}:{uid}:{dedupe_id}" if dedupe_id else f"{type}:{uuid.uuid4().hex}"
     payload = {**(data or {}), **({"sensitive": True} if sensitive else {})}
     try:
-        async with erase_gate.writing(uid, gen) as live:
+        # On the caller's HELD connection the erase lock is NOT taken (a member erase holds it while it waits for a connection; waiting
+        # for it here, with a connection and the reminder's lock already held, could deadlock). The generation is checked instead, here
+        # and again right before the insert, in the same transaction: an erase that started or finished since ``scheduled_at`` drops it.
+        def _erased() -> bool:
+            return erase_gate.generation(uid) != gen or erase_gate.in_progress(uid)
+        gate = contextlib.nullcontext(not _erased()) if conn is not None else erase_gate.writing(uid, gen)
+        async with gate as live:
             if not live:
                 logger.info("NOTIFY event=dropped reason=erased_since_scheduled type=%s", type)
                 return None, "erased"
@@ -136,6 +142,9 @@ async def create_with_reason(user_id: str, type: str, title: str, message: str, 
                 return None, "forgotten"
 
             async def _work(db):
+                if conn is not None and _erased():
+                    logger.info("NOTIFY event=dropped reason=erased_since_scheduled type=%s", type)
+                    return None, "erased"
                 if conn is not None and await _names_forgotten(uid, f"{title} {message}", conn):
                     logger.info("NOTIFY event=dropped reason=forgotten type=%s", type)
                     return None, "forgotten"
