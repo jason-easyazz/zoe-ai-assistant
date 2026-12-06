@@ -61,17 +61,22 @@ while IFS= read -r line; do case "$line" in ''|'#'*) continue;; esac; export "$l
 export ZOE_VOICE_REPLAY_STT=remote ZOE_REPLAY_BASE_URL=http://127.0.0.1:8000; unset ZOE_BASE_URL
 # P-2 (2026-10-19): this probe is THE landing gate - exempt from harness quiet hours (scripts/maintenance/harness_quiet.py), still yields to the panel
 export ZOE_HARNESS_LANDING=1
-# PROBE-ONLY never touches a branch: a lead that turned CONFLICTING since the batch pre-check is NOT auto-resolved (that pushes to the PR) - re-queue
-[ -n "$PROBE_COMMIT" ] && [ "$(gh pr view "$PR" --json mergeable --jq .mergeable)" = CONFLICTING ] && { log "PROBE-ONLY: lead is CONFLICTING - not resolving, not probing (exit 5, re-queued)"; exit 5; }
+# PROBE-ONLY never touches a branch: the conflict resolver pushes to the PR, so it is skipped BY MODE (not by a second state read, which could race)
+if [ -z "$PROBE_COMMIT" ]; then
 [ "$(gh pr view "$PR" --json mergeable --jq .mergeable)" = CONFLICTING ] && { if "$LANDING_RESOLVE_SCRIPT" "$PR"; then log "conflict auto-resolved before the probe"; sleep 20; else log "CONFLICTING and not auto-resolvable - exit 5"; exit 5; fi; }
+fi
 # wait out any running docs chain BEFORE updating the branch (2026-10-13: #2013 merged after #2004 updated -> BEHIND after its probe, a wasted cycle)
 for i in $(seq 1 90); do landing_running docs_merge_chain.sh || break; need_probe_time "waiting for the docs chain"; log "docs chain running - waiting"; sleep 60; done
 # 2026-11-10 voice hold (landing_lib.sh): nothing else lands from here to the merge; ONE EXIT trap releases it on every way out.
 KOKORO_TRAP=0; ARMED=0
-lander_exit(){ [ "$KOKORO_TRAP" = 1 ] && systemctl --user start kokoro-tts.service >/dev/null 2>&1; [ "$ARMED" = 1 ] && landing_disarm_unless_merged "$PR"; landing_voice_hold_release; }
+lander_exit(){ [ "$KOKORO_TRAP" = 1 ] && systemctl --user start kokoro-tts.service >/dev/null 2>&1; [ "$ARMED" = 1 ] && landing_disarm_unless_merged "$PR"; [ -z "$PROBE_COMMIT" ] && landing_voice_hold_release; return 0; }
 trap lander_exit EXIT
+# PROBE-ONLY neither takes nor releases the voice hold: taking it would sweep other PRs' auto-merge off (and its release would re-arm them), and a hold
+# held across the batch would block each member lander's own take. Main moving during the combined probe is reconciled at bind time (tree diff check).
+if [ -z "$PROBE_COMMIT" ]; then
 landing_voice_hold_take "$PR" || { log "voice hold not taken (hold lock busy, unwritable, or the open-PR list unreadable) - nothing updated; re-queue (exit 9)"; exit 9; }
 log "voice hold taken (the chain holds its merges until this lander exits)"
+fi
 if [ -n "$PROBE_COMMIT" ]; then HEAD_SHA=$PROBE_COMMIT; log "PROBE-ONLY of the combined commit ${HEAD_SHA:0:8} (lead head ${LEAD_HEAD:0:8}); no branch is touched"
 else
 gh pr update-branch "$PR" >/dev/null 2>&1 && log "branch updated" || log "update-branch: $(gh pr view "$PR" --json mergeStateStatus --jq .mergeStateStatus)"

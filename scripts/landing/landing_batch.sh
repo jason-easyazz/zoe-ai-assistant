@@ -12,7 +12,7 @@
 #      cannot merge unprobed. FAIL: bisect - halves are re-probed on their own combined trees, down to single PRs; a single PR that fails is filed under its OWN
 #      head as rc 4 (the voice loop then retries a speed-only fail once, or parks it, exactly as for a solo probe).
 # A queue of one, ZOE_LANDING_BATCH_PROBE=0, or a lander override that cannot batch = today's path unchanged.
-#   ZOE_LANDING_BATCH_PROBE   1 (default) / 0 = off          LANDING_BATCH_MAX  members per combined probe (default 6; the rest probe in later sets)
+#   ZOE_LANDING_BATCH_PROBE   1 (default) / 0 = off          (plain shell variable, not a ZOE_ flag) LANDING_BATCH_MAX  members per combined probe (default 6; the rest probe in later sets)
 #   LANDING_BATCH_LANDER  TEST ONLY: the script run in probe-only mode (default land_voice_pr.sh)
 LANDING_BATCH_DIR=$LANDING_HOME/batch-evidence
 declare -gA BATCH_RC=() BATCH_EVID=()   # per PR: the exit code to record without running a lander / the batch evidence file to hand the lander

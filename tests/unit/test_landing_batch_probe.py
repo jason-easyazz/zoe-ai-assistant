@@ -259,25 +259,66 @@ def test_the_lander_wires_probe_only_and_batch_modes_without_touching_the_solo_p
     assert "landing_batch_prepare" in q and "ZOE_LANDING_BATCH_PROBE" in q
 
 
-def test_probe_only_never_resolves_or_updates_a_branch_when_the_lead_turned_conflicting(world):
-    """The REAL land_voice_pr.sh in probe-only mode: a lead that went CONFLICTING after the batch pre-check is re-queued (exit 5) - the conflict
-    resolver (which pushes to the PR branch) and update-branch are never run, and nothing is armed."""
+def _probe_only_prefix(world, *, conflicting: bool, extra_state: dict | None = None):
+    """Run the REAL top of land_voice_pr.sh (everything before the probe/bind block: night gate, checks, conflict step, docs-chain wait,
+    voice-hold step, update-branch step) in probe-only mode against fakes, then stop. Returns (CompletedProcess, marker path)."""
     world.branch("1", {"f1.txt": "1"})
-    world.rig.set_state({"prs": {"1": {"headRefOid": world.heads["1"], "mergeable": "CONFLICTING"}}, "threads": {"1": {"total": 0, "unresolved": []}}})
+    prs = {"1": {"headRefOid": world.heads["1"], "mergeable": "CONFLICTING" if conflicting else "MERGEABLE"}}
+    prs.update((extra_state or {}).get("prs", {}))
+    world.rig.set_state({"prs": prs, "threads": {"1": {"total": 0, "unresolved": []}}})
     marker = world.tmp / "resolver-ran"
     resolver = world.tmp / "resolve.sh"
     resolver.write_text(f"#!/bin/bash\ntouch {marker}\nexit 0\n")
     resolver.chmod(0o755)
     (world.tmp / "env").write_text("")
+    code = (LANDING / "land_voice_pr.sh").read_text()
+    cut = code.index('if [ -n "$BATCH_EVID" ]; then\n  # batch mode')
+    script = code[:cut] + '\necho SLICE_END_REACHED HEAD_SHA=$HEAD_SHA\nexit 0\n'
+    sliced = world.copy / "land_voice_pr_prefix.sh"
+    sliced.write_text(script)
     env = world.rig.env(**{"ZOE_LANDING_NOW_EPOCH": NOON, "LANDING_PROBE_COMMIT": world.base, "LANDING_PROBE_OUT": str(world.tmp / "out.json"),
                            "LANDING_PROBE_LEAD_HEAD": world.heads["1"], "ZOE_LANDING_RESOLVE_SCRIPT": str(resolver),
                            "ZOE_LANDING_ENV_FILE": str(world.tmp / "env"), "ZOE_LANDING_PANEL_HOST": "",
-                           "ZOE_LANDING_WORKTREES": str(world.tmp / "wts"), "ZOE_LANDING_VOICE_HOLD_SWEEP": "0", **GENV_KEYS})
+                           "ZOE_LANDING_WORKTREES": str(world.tmp / "wts"), **GENV_KEYS})
     (world.tmp / "wts").mkdir(exist_ok=True)
-    r = subprocess.run(["bash", str(LANDING / "land_voice_pr.sh"), "1", "", "b1", "t"], env=env, cwd=world.repo, capture_output=True,
-                       text=True, timeout=120, stdin=subprocess.DEVNULL)
-    assert r.returncode == 5, r.stdout + r.stderr
-    assert "PROBE-ONLY: lead is CONFLICTING" in r.stdout
-    assert not marker.exists(), "the resolver must not run in probe-only mode"
+    r = subprocess.run(["bash", str(sliced), "1", "", "b1", "t"], env=env, cwd=world.repo, capture_output=True, text=True, timeout=120,
+                       stdin=subprocess.DEVNULL)
+    return r, marker
+
+
+@pytest.mark.parametrize("conflicting", [True, False])
+def test_probe_only_never_resolves_updates_arms_or_touches_the_voice_hold(world, conflicting):
+    """Probe-only skips the resolver / update-branch / hold BY MODE (no second state read to race): even for a CONFLICTING lead, and with another PR's
+    auto-merge recorded as disarmed by a hold, nothing is resolved, updated, armed or re-armed, and the hold file is neither written nor released."""
+    other = "9"
+    disarmed = world.rig.home / "coord" / "voice-hold-disarmed.txt"
+    disarmed.write_text(f"{other} {'c' * 40}\n")
+    r, marker = _probe_only_prefix(world, conflicting=conflicting, extra_state={"prs": {other: {"headRefOid": "c" * 40}}})
+    assert r.returncode == 0 and "SLICE_END_REACHED" in r.stdout, r.stdout + r.stderr
+    assert f"HEAD_SHA={world.base}" in r.stdout, "probe-only probes the combined commit, not the PR head"
+    assert not marker.exists(), "the conflict resolver must not run in probe-only mode"
     calls = world.rig.gh_calls()
-    assert not any(c.startswith("pr update-branch") or "--auto" in c and "--disable-auto" not in c for c in calls), calls
+    assert not any(c.startswith("pr update-branch") for c in calls), calls
+    assert not any(c.startswith("pr merge") and "--auto" in c and "--disable-auto" not in c for c in calls), calls
+    assert "voice hold taken" not in r.stdout
+    assert not (world.rig.home / "coord" / "voice-hold").exists(), "the hold must not be taken"
+    assert disarmed.read_text() == f"{other} {'c' * 40}\n", "release/re-arm must not run (it would re-arm other PRs' auto-merge)"
+    assert not any(c.startswith(f"pr merge {other}") for c in calls), calls
+    assert not any("pr list" in c for c in calls), "the hold sweep (which disarms others) must not run"
+
+
+def test_a_solo_lander_still_takes_the_hold_and_updates_the_branch(world):
+    """Control: without probe-only the same real code DOES take the hold and run update-branch (so the guard above is what skipped them)."""
+    world.branch("1", {"f1.txt": "1"})
+    world.rig.set_state({"prs": {"1": {"headRefOid": world.heads["1"]}}, "threads": {"1": {"total": 0, "unresolved": []}}})
+    code = (LANDING / "land_voice_pr.sh").read_text()
+    cut = code.index('if [ -n "$BATCH_EVID" ]; then\n  # batch mode')
+    sliced = world.copy / "solo_prefix.sh"
+    sliced.write_text(code[:cut] + '\necho SLICE_END_REACHED\nexit 0\n')
+    (world.tmp / "env").write_text("")
+    (world.tmp / "wts").mkdir(exist_ok=True)
+    env = world.rig.env(**{"ZOE_LANDING_NOW_EPOCH": NOON, "ZOE_LANDING_ENV_FILE": str(world.tmp / "env"), "ZOE_LANDING_PANEL_HOST": "",
+                           "ZOE_LANDING_WORKTREES": str(world.tmp / "wts"), "ZOE_LANDING_VOICE_HOLD_SWEEP": "0", **GENV_KEYS})
+    r = subprocess.run(["bash", str(sliced), "1", "", "b1", "t"], env=env, cwd=world.repo, capture_output=True, text=True, timeout=120,
+                       stdin=subprocess.DEVNULL)
+    assert "voice hold taken" in r.stdout and any(c.startswith("pr update-branch") for c in world.rig.gh_calls()), r.stdout + r.stderr
