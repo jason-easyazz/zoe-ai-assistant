@@ -11,6 +11,7 @@ import shutil
 import tempfile
 import threading
 import time
+import uuid
 import wave
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -31,6 +32,8 @@ from log_redaction import utterance_tag as _utt_tag
 from typed_env import env_bool, env_float, env_int, env_list, env_str
 from user_filters import is_unidentified as _is_unidentified
 import voice_first_sound as _first_sound
+import first_text_trace as _first_text_trace
+import voice_reply_shape as _reply_shape
 import voice_speculation as _speculation
 import voice_phrases as _vp
 import voice_stt_stream as _stt_stream
@@ -59,6 +62,13 @@ from tts_waterfall import (
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/voice", tags=["voice"])
+# Set while one PART of a two-request utterance runs (_two_requests_turn): the part's words are kept, its audio is not made.
+_TEXT_ONLY_TURN: contextvars.ContextVar[bool] = contextvars.ContextVar("zoe_voice_text_only_turn", default=False)
+# ...and the speaker-forget epoch the whole utterance read before its first await (warm_speaker), so no part reads a later one.
+_SPLIT_FORGET_EPOCH: contextvars.ContextVar = contextvars.ContextVar("zoe_voice_split_forget_epoch", default=None)
+# ...and WHICH part (1-based) of a two-request utterance runs now; None = an ordinary turn. Set only by _two_requests_turn, never read
+# from the request payload (a caller's own ``_split_part`` field must not change what a turn does, least of all with the flag off).
+_SPLIT_PART_N: contextvars.ContextVar = contextvars.ContextVar("zoe_voice_split_part_n", default=None)
 
 # Strong references to fire-and-forget background tasks. asyncio only keeps a
 # WEAK reference to tasks created by ensure_future, so a GC mid-flight could
@@ -1205,6 +1215,12 @@ _FIRST_UNIT_SOFT_CAP = 90    # word-boundary flush by here even without punctuat
 
 def _fast_first_audio_enabled() -> bool:
     return env_bool("ZOE_VOICE_FAST_FIRST_AUDIO", default=True)
+
+
+def _responding_nowait() -> bool:
+    """ZOE_VOICE_RESPONDING_NOWAIT (default off): do not await the per-sentence voice:responding broadcast before synthesis
+    (deep dive 2026-12-05, cause 7: it sat on the critical path of every spoken unit, unbounded if a panel socket stalls)."""
+    return env_bool("ZOE_VOICE_RESPONDING_NOWAIT", default=False)
 
 
 # ── Inter-sentence delivery pacing (ZOE_VOICE_TTS_MIN_SENTENCE_CADENCE_MS) ────
@@ -2599,6 +2615,8 @@ async def synthesize(payload: dict, caller: dict = Depends(_require_voice_auth))
     text = (payload or {}).get("text", "")
     if not text or not str(text).strip():
         raise HTTPException(status_code=400, detail="text is required")
+    if _TEXT_ONLY_TURN.get():     # one part of a two-request turn: only its words are used (_two_requests_turn speaks them all)
+        return Response(content=b"", media_type="audio/wav")
 
     # Pre-process: strip markdown and normalise units so TTS sounds natural.
     text = _clean_for_speech(_voice_preprocess(str(text).strip()))[:1200]
@@ -3535,15 +3553,50 @@ async def _handle_introduce_intent(
 
 
 class _ArrivalRow:
-    """The user row ``voice_command`` is writing the moment a turn ARRIVES. ``saved`` is True only once the insert is CONFIRMED
-    (``_save_chat_message`` returns False on a swallowed failure); ``settled`` is set when the attempt is over either way, so
-    the reply's later save can wait for the outcome and write the row itself when the first attempt failed."""
+    """The user row of ONE spoken turn. ``voice_command`` writes it the moment the turn ARRIVES; ``saved`` is True only once an
+    insert is CONFIRMED (``_save_chat_message`` returns False on a swallowed failure); ``settled`` is set when that attempt is over
+    either way, so the reply's later save can wait for the outcome and write the row itself when the first attempt failed.
 
-    __slots__ = ("session_id", "text", "saved", "settled")
+    ONE ROW BY CONSTRUCTION: the row's id (``mid``) is minted HERE, once per turn, and every writer of the turn's user row goes
+    through ``write`` under that id (``chat_messages.id`` is the primary key and the insert is ``ON CONFLICT DO NOTHING``), so an
+    arrival insert that commits after the reply's recovery save gave up on it is a no-op instead of a second row. The row's
+    content (session, words, user, speaker verdict) is fixed here too, so it is the same whichever insert wins. The turn is
+    COUNTED (``count_turn``: provenance numbering + the "forget that" turn note) by whichever writer reaches the save first.
 
-    def __init__(self, session_id: str, text: str) -> None:
+    The turn KEEPS this identity when its words are rewritten mid-turn (an STT snap acted on, or a confirmed "Did you mean ...?"):
+    ``also_said`` records the rewritten words, so the reply's save still names this row instead of minting a second one."""
+
+    __slots__ = ("session_id", "text", "saved", "settled", "mid", "user_id", "speaker_verified", "counted", "aliases")
+
+    def __init__(self, session_id: str, text: str, user_id: Optional[str] = None,
+                 speaker_verified: Optional[bool] = None) -> None:
         self.session_id, self.text, self.saved = session_id, text, False
         self.settled = asyncio.Event()
+        self.mid = uuid.uuid4().hex                   # the turn's ONE user-row id (in-memory mint, no I/O)
+        self.user_id, self.speaker_verified = user_id, speaker_verified
+        self.counted = False
+        self.aliases: set = set()                     # the words this turn was rewritten to (``also_said``)
+
+    def also_said(self, text: str) -> None:
+        """The turn's words were rewritten to ``text`` (the row keeps the words as said; the identity and the count stay)."""
+        if text and text != self.text:
+            self.aliases.add(text)
+
+    def names(self, text: str) -> bool:
+        """True when ``text`` is this turn's words, as said or as rewritten mid-turn."""
+        return text == self.text or text in self.aliases
+
+    async def write(self, save, user_id: Optional[str] = None) -> bool:
+        """Insert the turn's user row under its minted id through ``save`` (``routers.chat._save_chat_message``). True when the row
+        is committed (by this insert or, on a conflict, by the other writer's). The FIRST call counts the turn; every later one
+        passes ``count_turn=False``. ``user_id`` is only a fallback for a row made without one."""
+        count, self.counted = not self.counted, True   # claimed before the await: the save counts synchronously at its start
+        ok = bool(await save(
+            self.session_id, "user", self.text, user_id=self.user_id or user_id, count_turn=count, message_id=self.mid,
+            **({"speaker_verified": False} if self.speaker_verified is False else {})))
+        if ok:
+            self.saved = True      # never cleared: a later writer's failed attempt does not un-commit the row
+        return ok
 
 
 #: the arrival row of the turn running in this task. ``_schedule_voice_chat_save`` reads it so the exchange's user row is written
@@ -3552,6 +3605,13 @@ class _ArrivalRow:
 #: plain calls inside the same task; ``voice_command`` resets it at the start of every turn.
 _USER_TURN_SAVED: "contextvars.ContextVar[Optional[_ArrivalRow]]" = contextvars.ContextVar(
     "voice_user_turn_saved", default=None)
+def _turn_words_rewritten(text: str) -> None:
+    """This turn's words were rewritten (STT snap): the arrival row keeps naming the turn (``_ArrivalRow.also_said``)."""
+    arrival = _USER_TURN_SAVED.get()
+    if arrival is not None:
+        arrival.also_said(text)
+
+
 #: how long the reply's save waits for the arrival insert to settle before it writes the user row itself (never lose a row).
 _ARRIVAL_SETTLE_TIMEOUT_S = 10.0
 
@@ -3593,8 +3653,8 @@ async def _schedule_voice_chat_save(
         return
     arrival = _USER_TURN_SAVED.get()
     # An EMPTY user_text is intentional (the streaming finalizer: the user turn was saved pre-stream), so it names the turn by
-    # session alone; a non-empty one must also match the arrival's text.
-    if arrival is None or arrival.session_id != session_id or (user_text and arrival.text != user_text):
+    # session alone; a non-empty one must also be the arrival's words, as said or as an STT snap rewrote them (``names``).
+    if arrival is None or arrival.session_id != session_id or (user_text and not arrival.names(user_text)):
         arrival = None
     user_text = user_text or (arrival.text if arrival is not None else "")   # the row to recover when the arrival insert failed
     # ZOE_VOICE_SESSION_BRIDGE (default OFF): hold a CONFIRMED speaker's exchange in memory for the bridge a session rollover
@@ -3615,19 +3675,20 @@ async def _schedule_voice_chat_save(
             # here or every insert dies on the session FK (the silent zero-
             # voice-rows outage behind W0).
             await _ensure_user_and_chat_session(session_id, user_id)
-            write_user = bool(user_text)
-            if arrival is not None:
+            row = arrival
+            if row is not None:
                 # the arrival insert is the user row's first attempt: wait for its OUTCOME (bounded), and only a confirmed
-                # insert makes this one redundant - a swallowed failure must not leave the turn with no user row at all
+                # insert makes this one redundant - a swallowed failure must not leave the turn with no user row at all. The
+                # recovery reuses the turn's minted id, so an arrival insert that lands after this gave up adds no second row.
                 try:
-                    await asyncio.wait_for(arrival.settled.wait(), _ARRIVAL_SETTLE_TIMEOUT_S)
+                    await asyncio.wait_for(row.settled.wait(), _ARRIVAL_SETTLE_TIMEOUT_S)
                 except asyncio.TimeoutError:
                     pass
-                write_user = not arrival.saved
-            if write_user:
-                # count_turn=False: voice_command already numbered this user turn when it arrived
-                await _svc(session_id, "user", user_text, user_id=user_id, count_turn=False,
-                           **({"speaker_verified": False} if speaker_verified is False else {}))
+            elif user_text:
+                # no arrival row for these words: this save is the user row's only writer (it mints the id, and counts the turn)
+                row = _ArrivalRow(session_id, user_text, user_id, speaker_verified)
+            if row is not None and not row.saved:
+                await row.write(_svc, user_id)
             if reply:
                 await _svc(session_id, "assistant", reply, user_id=user_id)
 
@@ -3781,6 +3842,134 @@ async def _run_voice_memory_passes(
 
 
 
+#: a part ended in one of these = the turn now needs the PERSON (an identity / PIN challenge is open, or could not be opened): the rest
+#: of the utterance does not run. (role_blocked is a plain refusal: the other part still runs.)
+_SPLIT_STOP_STATUSES = frozenset({"awaiting_pin", "auth_unavailable"})
+_SPLIT_STOP_NOTES = {
+    "awaiting_pin": "I haven't done the rest yet, so ask me again once you're signed in.",
+    "auth_unavailable": "I haven't done the rest yet, so ask me again once that's sorted.",
+}
+
+
+def _whole_utterance_is_private(text: str) -> bool:
+    """Does a privacy cue cover the WHOLE utterance (off the record / "don't remember this", a forget instruction, a distress
+    hand-off)? Those are judged on the whole turn: cutting it first would leave the cue on the first part only and let the rest be
+    remembered. Fails closed: a detector that errors means "private" (the utterance is not split)."""
+    try:
+        import memory_provenance as _mp
+        import turn_forget as _tf
+
+        return bool(_mp.parse_off_record(text) is not None or _mp._distress(text) or _tf.is_forget_instruction(text))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_epoch=None) -> Optional[dict]:
+    """"add milk to the shopping list and what's on tomorrow": a fast-path command with a SECOND request riding on it. Each part
+    (``two_requests.split``) runs as its own turn through ``voice_command`` (the first on its fast path, the rest wherever they
+    belong: another fast path or the brain), and the replies are said together, in order, as ONE reply. None = one request (the
+    usual case: the caller runs the turn exactly as before). ``ZOE_TWO_REQUESTS`` (default OFF, issue #2819: until a retry cannot repeat the first action) turns it on.
+
+    Each part is a whole turn: it records its own words and reply, shows its own card and has its own speaker check. The parts
+    run text-only (their audio would be thrown away); the combined reply is synthesised once (non-stream) or sentence by
+    sentence by /turn_stream. A part that ends on a question (a confirmation, "which one?") is said LAST, so a "yes" answers it;
+    a part left waiting on a confirmation stops the rest (the next words answer it), and each part not run is named. A part
+    that produced nothing is named too: never a silent half.
+    """
+    try:
+        from typed_env import flag as _flag
+
+        # Re-entry is decided by the ContextVar only (set by this function around each part), never by a request field.
+        if not _flag("ZOE_TWO_REQUESTS") or _SPLIT_PART_N.get() is not None:
+            return None
+        import two_requests as _two
+
+        whole = _normalize_voice_command_text(str((payload or {}).get("text", "")))
+        if _whole_utterance_is_private(whole):
+            return None      # a cue that covers the WHOLE utterance is judged on the whole turn (as before), never on a cut-off part
+        parts = _two.split(whole)
+    except Exception as exc:  # noqa: BLE001 - the split is a nicety; on any doubt the turn runs whole, as before
+        logger.warning("voice/command two-requests split skipped: %s", exc)
+        return None
+    if len(parts) < 2:
+        return None
+    logger.info("voice/command two requests in one utterance: %d parts", len(parts))
+    results: list[dict] = []
+    skipped: list[str] = []
+    stopped_note = ""
+    token, epoch_token = _TEXT_ONLY_TURN.set(True), _SPLIT_FORGET_EPOCH.set(forget_epoch)
+    try:
+        for n, part in enumerate(parts):
+            if results and results[-1].get("pending_confirmation"):
+                # a part asked a question ("which list?"): the next words are its answer, so the rest waits - and is named
+                skipped.append(f"After that, ask me \"{part.rstrip('.?! ')}\" again.")
+                continue
+            sub = {**(payload or {}), "text": part}
+            part_token = _SPLIT_PART_N.set(n + 1)
+            try:
+                res = await voice_command(sub, caller=caller, stream=False, db=db)
+                if hasattr(res, "body_iterator"):
+                    res = await _drain_turn_reply(res)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - one part failing never hides the other; it is said plainly below
+                logger.warning("voice/command two-requests part %d failed: %s", n + 1, type(exc).__name__)
+                res = {}
+            finally:
+                _SPLIT_PART_N.reset(part_token)
+            res = res if isinstance(res, dict) else {}
+            if not str(res.get("reply") or "").strip():
+                # never a silent half: a part that produced nothing is named, so the person knows to ask again
+                res = dict(res, reply=f"I didn't manage \"{part.rstrip('.?! ')}\" - could you ask me that again?")
+            results.append(res)
+            if str(res.get("status") or "") in _SPLIT_STOP_STATUSES:
+                # the person must act (enter a PIN) before anything else can run: a second part would open a second challenge and
+                # replace the first part's pending request. Stop; the first part's request stays pending; it is said plainly that
+                # the rest was NOT done (never silently dropped).
+                if n + 1 < len(parts):
+                    stopped_note = _SPLIT_STOP_NOTES[str(res.get("status"))]
+                break
+    finally:
+        _TEXT_ONLY_TURN.reset(token)
+        _SPLIT_FORGET_EPOCH.reset(epoch_token)
+    replies = [str(r.get("reply") or "").strip() for r in results]
+    asks = [r for r in replies if r.endswith("?")]
+    ordered = [r for r in replies if r and not r.endswith("?")] + skipped + asks
+    reply = " ".join(r if r[-1] in ".!?" else r + "." for r in ordered if r)
+    if stopped_note:
+        reply = f"{reply} {stopped_note}".strip()
+    merged = {k: v for r in results for k, v in r.items() if k not in ("reply", "audio_base64", "content_type")}
+    out: dict = {**merged, "ok": True, "panel_id": (payload or {}).get("panel_id") or merged.get("panel_id"), "reply": reply,
+                 "audio_base64": None, "content_type": "audio/wav",
+                 "pending_confirmation": any(bool(r.get("pending_confirmation")) for r in results),
+                 "intent": "two_requests:" + "+".join(str(r.get("intent") or "brain") for r in results)}
+    if not stream and reply:
+        try:
+            audio = await synthesize({"text": reply}, caller=caller)
+            out["audio_base64"] = base64.b64encode(audio.body).decode("ascii") or None
+            out["content_type"] = audio.media_type
+        except Exception as exc:  # noqa: BLE001 - a reply with no audio is still the reply (the panel shows it)
+            logger.warning("voice/command two-requests TTS failed: %s", exc)
+    return out
+
+
+async def _drain_turn_reply(resp) -> dict:
+    """A part answered with a streamed body (the brain's stream wire): its reply is the ``done`` frame's."""
+    import json as _json
+
+    reply = ""
+    async for chunk in resp.body_iterator:
+        for line in (chunk.decode("utf-8", "ignore") if isinstance(chunk, bytes) else str(chunk)).splitlines():
+            if line.startswith("{"):
+                try:
+                    frame = _json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(frame, dict) and frame.get("done"):
+                    reply = str(frame.get("reply") or reply)
+    return {"reply": reply}
+
+
 @router.post("/command")
 async def voice_command(
     payload: dict,
@@ -3806,8 +3995,15 @@ async def voice_command(
     try:  # read FIRST, before any await: a revoke that completes during this turn must win over its speaker note
         import warm_speaker as _ws_mod
         _ws_forget_epoch = _ws_mod.forget_epoch()
+        if _TEXT_ONLY_TURN.get():      # one part of a two-request utterance: the epoch the whole utterance read first
+            _ws_forget_epoch = _SPLIT_FORGET_EPOCH.get()
     except Exception:  # noqa: BLE001 - the memo is a cache hint; no epoch = the old unconditional note
         _ws_forget_epoch = None
+    # AFTER the two epoch reads (no await may come before them): the parts run in this task's context, so they keep the
+    # utterance's erase epoch, and its forget epoch is handed to them
+    _two_out = await _two_requests_turn(payload, caller, stream, db, forget_epoch=_ws_forget_epoch)
+    if _two_out is not None:      # two requests in one utterance: each ran as its own turn, one reply (two_requests.py)
+        return _two_out
     text = str((payload or {}).get("text", "")).strip()
     # SERVER-DECIDED identity (2026-10-18): the panel is the token's own (``_lane_panel_id``); ``identified_user_id`` counts only
     # on the internal PIN replay (``panel_auth.submit_pin``, source ``pin_resume``). Over HTTP it is a raw payload field: ignored.
@@ -3854,6 +4050,7 @@ async def voice_command(
 
     _ng_learn.bind_ask(False)
     if (_ng_learn.mode() != "off" and _named_guests.current() is None and not identified_user_id
+            and _SPLIT_PART_N.get() in (None, 1)      # one voice, one observation per utterance
             and _speaker_verified is False):
         _learned = await _ng_learn.observe(payload, caller, session_id=str((payload or {}).get("session_id") or panel_id),
                                            wake=not (payload or {}).get("window"), text=text)
@@ -4109,6 +4306,14 @@ async def voice_command(
         # A voice the server matched to a NAMED GUEST is that guest, whatever member session the panel holds (a fresh PIN, a
         # binding): never member scope, member data or a member's attribution for their turn (review #2339).
         _scope_identity_user, _has_scope_identity, effective_user = None, False, "guest"
+    # The HOME door's own per-turn note (home_opening.decide, read by no other door): the fresh PIN member, the speaker
+    # verified THIS turn and a named guest's match. Who may open the house or use an adults-only device is decided from it.
+    import home_opening as _home_opening
+
+    _home_opening.note_voice_turn(
+        _recent_real_user,
+        identified_user_id if (_by_claim and _speaker_verified is True and _named_guests.current() is None) else None,
+        _named_guests.current() is not None)
     # Home control: a turn whose member the server verified is a member's turn whatever the caller verdict said (a relayed panel).
     if _scope_identity_user and panel_principal.home_control_verdict() is False:
         panel_principal.record_home_control(True)
@@ -4207,7 +4412,7 @@ async def voice_command(
                 _save_chat_message as _svc_user_turn,
             )
 
-            _arrival = _ArrivalRow(session_id, text)
+            _arrival = _ArrivalRow(session_id, text, effective_user, _speaker_verified)   # mints the turn's ONE user-row id
 
             async def _persist_user_turn() -> None:
                 try:
@@ -4215,10 +4420,8 @@ async def voice_command(
                     # never pass through POST /sessions/, so mint the parent row.
                     await _ensure_sess_user_turn(session_id, effective_user)
                     # `_save_chat_message` swallows a DB failure and returns False: only a CONFIRMED insert marks the row saved,
-                    # so the reply's later save writes the user row itself when this one did not land
-                    _arrival.saved = bool(await _svc_user_turn(
-                        session_id, "user", text, user_id=effective_user,
-                        **({"speaker_verified": False} if _speaker_verified is False else {})))
+                    # so the reply's later save writes the user row itself (under the same id) when this one did not land
+                    await _arrival.write(_svc_user_turn)   # sets _arrival.saved on a confirmed commit
                 finally:
                     _arrival.settled.set()
 
@@ -4441,6 +4644,7 @@ async def voice_command(
                 del _PENDING_CONFIRMATIONS[panel_id]
                 text = str(pending["stt_snap_text"])
                 _spacer.text = text
+                _turn_words_rewritten(text)   # still this spoken turn: one user row, counted once
                 try:
                     import stt_snap as _stt_snap_yes
 
@@ -4632,6 +4836,7 @@ async def voice_command(
                     _stt_snap.log_line(_snap, "acted", guest=_snap_guest)
                     text = _snap.text
                     _spacer.text = text
+                    _turn_words_rewritten(text)   # still this spoken turn: one user row, counted once
                     _router_decision = await _stt_snap.route_for(text)
                     _stt_snap.note_struggle(_snap, "acted", turn_text=text)
     except Exception as _snap_exc:
@@ -5667,6 +5872,46 @@ async def voice_command(
                 # panel on "thinking" (PR #1999 review).
                 _card_sent = False
                 _screen_finished = False
+                # ZOE_VOICE_RESPONDING_NOWAIT (default off): the per-sentence voice:responding text is sent in the background,
+                # in order (each send waits for the one before it), so a slow panel socket never sits in front of synthesis.
+                # The card / voice:done wait (bounded) for the last one, so the panel never gets text after "done".
+                _responding_tail: list = [None]
+                _responding_live: set = set()
+                # FIRST_TEXT (first_text_trace, ZOE_FIRST_TEXT_LOG): the brain chain's wrappers mark when the first
+                # speakable text left each of them; the loop adds its own marks and logs one line per turn.
+                _ft_trace: Optional[dict] = None
+                # ZOE_SPOKEN_MAX_SENTENCES (default off): speak about N sentences; the rest still goes to the card,
+                # the done line and the transcript (voice_reply_shape.py). Never mid-sentence.
+                _spoken_limit = _reply_shape.spoken_limit(text)
+                _spoken_sentences = 0
+                _spoken_capped = False
+                _spoken_parts: list[str] = []
+
+                def _send_responding(payload: dict):
+                    """voice:responding: awaited inline (default), or queued in order behind the previous send."""
+                    if not _responding_nowait():
+                        return _bc_stream.broadcast(_panel_channel(panel_id), "voice:responding", payload)
+                    prev = _responding_tail[0]
+
+                    async def _send() -> None:
+                        if prev is not None:
+                            # STRICT order: wait for the earlier send to END (done, or cancelled by the finish below), however long
+                            # it takes. ``asyncio.wait`` neither raises its result nor cancels it. It cannot hang: every send's
+                            # own broadcast is capped just below.
+                            await asyncio.wait([prev])
+                        try:
+                            await asyncio.wait_for(
+                                _bc_stream.broadcast(_panel_channel(panel_id), "voice:responding", payload), 5.0)
+                        except Exception:  # noqa: BLE001 - a slow/hung socket drops THIS (stale) text; never reorders the next
+                            pass
+
+                    task = asyncio.ensure_future(_send())
+                    _BG_TASKS.add(task)
+                    task.add_done_callback(_BG_TASKS.discard)
+                    _responding_live.add(task)
+                    task.add_done_callback(_responding_live.discard)
+                    _responding_tail[0] = task
+                    return None
 
                 async def _finish_panel_screen(reply: str) -> None:
                     """The answer card (FULL text — the estate scrolls, and a card REPLACES the
@@ -5675,6 +5920,15 @@ async def voice_command(
                     nonlocal _card_sent, _screen_finished
                     if _screen_finished:
                         return
+                    _pending = [t for t in _responding_live if not t.done()]
+                    if _pending:
+                        # Wait (bounded) for the queued texts; any still unsent after that are STALE (the card below carries the
+                        # full reply) and are cancelled, so no responding text can reach the panel after the card / voice:done.
+                        _, _late = await asyncio.wait(_pending, timeout=2.0)
+                        if _late:
+                            for _t in _late:
+                                _t.cancel()
+                            await asyncio.wait(_late)
                     if reply and not _card_sent:
                         try:
                             await _bc_stream.broadcast(_panel_channel(panel_id), "ui_action", {
@@ -5714,7 +5968,7 @@ async def voice_command(
 
                 try:
                     async def _emit_sentence(sentence: str, *, record: bool = True):
-                        nonlocal chunk_index, _t_first_audio
+                        nonlocal chunk_index, _t_first_audio, _spoken_sentences, _spoken_capped
                         s = sentence.strip()
                         if not s:
                             return
@@ -5723,10 +5977,21 @@ async def voice_command(
                         # acknowledgement, not part of what Zoe actually answered).
                         if record:
                             full_reply_parts.append(s)
-                        await _bc_stream.broadcast(_panel_channel(panel_id), "voice:responding", {
+                        _responding = _send_responding({
                             "panel_id": panel_id,
                             "text": s,
                         })
+                        if _responding is not None:
+                            await _responding
+                        if record and _spoken_limit and _spoken_sentences >= _spoken_limit:
+                            # Spoken length limit: this sentence is on the card and in the transcript, not spoken.
+                            _spoken_capped = True
+                            return
+                        if record:
+                            _spoken_parts.append(s)
+                            if _reply_shape.ends_sentence(s):
+                                _spoken_sentences += 1
+                            _first_text_trace.mark(_ft_trace, "unit")
 
                         # Prefer kokoro-sidecar (natural GPU voice); fall back to the
                         # /synthesize path (Kokoro-only by default) if it's down.
@@ -5735,6 +6000,7 @@ async def voice_command(
                         if wav_bytes:
                             await _pace_delivery()
                             if _t_first_audio is None:
+                                _first_text_trace.mark(_ft_trace, "audio")
                                 _t_first_audio = time.monotonic() - t_chat_start
                                 try:
                                     from voice_metrics import voice_stage_seconds
@@ -5809,6 +6075,7 @@ async def voice_command(
                     ) = await _voice_brain_kwargs(session_id, effective_user, text, _router_decision)
                     _observe_pre_brain_stages(t_chat_start - _t_cmd_start)
                     _t_brain_dispatch = time.monotonic()
+                    _ft_trace = _first_text_trace.begin()
                     _brain_stream = brain_streaming(
                         text, session_id, user_id=effective_user,
                         voice_mode=True, **_v_brain_kwargs, **_hearing_note_kwargs(text, payload, caller),
@@ -5860,11 +6127,15 @@ async def voice_command(
                             continue
                         if _t_first_token is None:
                             _t_first_token = time.monotonic() - t_chat_start
+                            if any(c.isalnum() for c in delta):
+                                _first_text_trace.mark(_ft_trace, "loop")
                             try:
                                 from voice_metrics import voice_stage_seconds
                                 voice_stage_seconds.labels(stage="llm_first_token").observe(_t_first_token)
                             except Exception:
                                 pass
+                        elif any(c.isalnum() for c in delta):
+                            _first_text_trace.mark(_ft_trace, "loop")
                         token_buf += delta
                         # Snap the FIRST audio out on a short clause so the reply
                         # starts almost immediately instead of after a full sentence.
@@ -5884,6 +6155,9 @@ async def voice_command(
                         token_buf = ""
 
                     final_reply = " ".join(part.strip() for part in full_reply_parts if part.strip()).strip()
+                    # REPLY_SHAPE (ZOE_REPLY_SHAPE_LOG): numbers only - sentences, questions, list/markdown, spoken vs card length
+                    _reply_shape.log_shape(final_reply, " ".join(_spoken_parts), _spoken_sentences, _spoken_capped,
+                                           lane="voice", turn=_turn_key)
                     await _finish_panel_screen(final_reply)
                     try:
                         from voice_metrics import voice_stage_seconds, voice_turn_count
@@ -5915,6 +6189,7 @@ async def voice_command(
                             logger.debug("voice stream: could not schedule voice:done: %s", _done_exc)
                     if _prefetched is not None:
                         _prefetched.close_nowait()  # no-op once the stream ran to its end
+                    _first_text_trace.log(_ft_trace, _turn_key)   # FIRST_TEXT: one line per voice brain turn, ids and ms only
                     if _v_packet is not None and _t_brain_dispatch is not None:
                         _log_voice_timing(
                             turn=_turn_key, session_id=session_id, path="stream",

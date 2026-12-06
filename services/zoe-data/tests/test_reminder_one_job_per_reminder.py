@@ -29,6 +29,7 @@ pytestmark = pytest.mark.ci_safe
 _ACTOR = {"user_id": "user-a", "role": "admin"}
 
 _SCHEMA = """
+CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, role TEXT);
 CREATE TABLE reminders (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, description TEXT, reminder_type TEXT,
   category TEXT, priority TEXT, due_date TEXT, due_time TEXT, recurring_pattern TEXT, is_active INT, acknowledged INT,
   snoozed_until TEXT, visibility TEXT, deleted INT, schedule_generation INT DEFAULT 0, updated_at TEXT);
@@ -139,6 +140,7 @@ class _World:
     def __init__(self, db):
         self.db = db
         self.jobs: dict[str, dict] = {}     # the scheduler: job id -> {run_at, kwargs}
+        self.on_register = None             # called once, just before the next job is added: the gap after the registration's own checks
         self.registrations = 0              # register_job calls (a re-arm of a job that exists would raise this)
         self.deliveries: list[str] = []     # fire_notification calls = what a panel would speak
         self.delivered: list[tuple] = []    # ... and WHO it was for and WHAT it said (read from the claimed row at fire time)
@@ -153,6 +155,9 @@ class _World:
 
     def register(self, func, run_at, job_id=None, kwargs=None):
         assert not self.db.in_txn, "a job was registered before its row was committed"
+        if self.on_register is not None:          # a delete landing while the registration is in flight (after the callback's own checks)
+            hook, self.on_register = self.on_register, None
+            hook()
         self.registrations += 1
         self.jobs[job_id] = {"run_at": run_at, "kwargs": dict(kwargs or {})}   # replace_existing semantics
 
@@ -174,6 +179,7 @@ class _World:
 @pytest.fixture
 def world(monkeypatch):
     monkeypatch.setattr(scan, "UNLOCKED_SHIM_FOR_TESTS", False)     # this file proves the lock: no shim
+    monkeypatch.setattr(scan, "_REARM_AFTER", "")                   # the recovery pass's cursor starts at the beginning in every test
     db = _Db()
     w = _World(db)
 
@@ -587,7 +593,11 @@ async def test_negative_control_without_the_recheck_a_gap_delete_leaves_a_job(wo
     async def _blind(_row_id):
         return True
 
+    async def _unchecked(*_a):                          # (the check after the registration would also remove this job: it is off too)
+        return None
+
     monkeypatch.setattr(rem, "_row_still_scheduled", _blind)
+    monkeypatch.setattr(rem, "_drop_job_if_unwanted", _unchecked)
     rid, row = await _due_unscheduled(world)
     world.gap_hook = lambda: svc.delete_reminder_record(world.db, _ACTOR, rid)
     await scan.schedule_due_reminder(world.db, row)
@@ -1139,20 +1149,15 @@ async def test_a_failed_snooze_leaves_the_kept_job_delivering(world):
 
 
 @pytest.mark.asyncio
-async def test_a_registration_failure_after_the_snoozes_commit_is_a_success_and_the_startup_reconcile_rearms_it(world, monkeypatch):
+async def test_a_registration_failure_after_the_snoozes_commit_is_a_success_and_the_scan_rearms_it(world, monkeypatch):
     await _snoozed_once(world)
     _registration_fails(monkeypatch)
     result = await svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 45)           # the snooze HAPPENED: success, not "unchanged"
     assert result["id"] == "rem-snz" and result["scheduling_pending"] is True
     assert len(world.db.unfired("rem-snz")) == 1 and world.jobs == {}                    # the replacement row stays; no job yet
     assert _state(world)[0] == result["snoozed_until"]
-    # The scan does NOT list a future-snoozed reminder, so it does not heal this row; the STARTUP RECONCILE does (as on main: it re-arms
-    # every unfired, unclaimed row whose job is missing, whatever its reminder's state), at the row's own send_at.
-    import db_compat
-    import proactive.engine as engine
     monkeypatch.setattr(rem, "register_job", world.register)
-    monkeypatch.setattr(engine, "_get_compat_db", db_compat.get_compat_db)
-    assert await engine.reconcile_scheduled_jobs() == 1
+    await _scan(world)                                                                   # the real scan pass re-arms it
     assert len(world.jobs) == 1 and len(world.db.unfired("rem-snz")) == 1
     await world.due()
     assert world.delivered == [("user-a", "check the oven")]                             # once, with the current title
@@ -1171,7 +1176,7 @@ async def test_a_registration_failure_after_the_due_schedules_commit_leaves_the_
     assert world.delivered == [("user-a", "check the oven")]
 
 
-# ── scheduled-row fixtures for the owner-scoping tests ─────────────────────────────────────────────────────────────────────
+# ── the scan's recovery pass re-arms ONLY a live reminder's own committed row ───────────────────────────────────────────────
 def _orphan_row(world, row_id, item_id, send_at, user="user-a"):
     world.db.conn.execute(
         "INSERT INTO proactive_scheduled (id, user_id, message, trigger_type, send_at, apscheduler_job_id, fired, item_id) "
@@ -1187,6 +1192,89 @@ def _live_bare_reminder(world, rid="rem-bare", owner="user-a"):
 
 def _iso(hours):
     return (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.mark.asyncio
+async def test_the_recovery_pass_rearms_a_reminders_row_but_never_a_non_reminders_deferral(world):
+    for n, item in enumerate(("issue-42", "board", "morning_checkin_manual")):          # quiet-hours deferrals of non-reminders
+        _orphan_row(world, f"nr-{n}", item, _iso(5))
+    _live_bare_reminder(world)
+    _orphan_row(world, "rm-1", "rem-bare", _iso(5))
+    _orphan_row(world, "col-1", "rem-bare", _iso(5), user="user-b")                       # an id that collides, under ANOTHER owner
+    await _scan(world)
+    assert set(world.jobs) == {"reminder-rm-1"}                                           # only the live reminder's own row
+
+
+@pytest.mark.asyncio
+async def test_a_reminders_row_whose_send_at_has_passed_is_armed_once_and_not_again(world):
+    _live_bare_reminder(world)
+    _orphan_row(world, "late-1", "rem-bare", _iso(-3))                                    # unfired, no job, send_at already passed
+    await _scan(world)
+    assert set(world.jobs) == {"reminder-late-1"}                                         # armed (it fires at once), not skipped
+    await world.due()
+    assert world.delivered == [("user-a", "x")] and len(world.deliveries) == 1            # delivered once, late
+    before = world.registrations
+    await _scan(world)                                                                    # the next pass: the row is fired
+    assert world.registrations == before and world.jobs == {}
+
+
+@pytest.mark.asyncio
+async def test_a_reminders_row_mid_delivery_is_not_armed_a_second_time(world):
+    _live_bare_reminder(world)
+    _orphan_row(world, "busy-1", "rem-bare", _iso(-1))
+    world.db.conn.execute("UPDATE proactive_scheduled SET claimed_at = ? WHERE id = 'busy-1'", [_iso(0)])    # claimed just now
+    world.db.conn.commit()
+    await _scan(world)
+    assert world.jobs == {}
+
+
+# ── EVERY waiting row is checked: no starvation behind a prefix of healthy ones ────────────────────────────────────────────
+def _many_rows(world, count=61, healthy=60):
+    """``count`` live reminders, each with one unfired row; the first ``healthy`` rows have a job, the rest (placed LAST in key order) not."""
+    for n in range(count):
+        rid, row = f"rem-{n:03d}", f"row-{n:03d}"
+        world.db.conn.execute("INSERT INTO reminders (id, user_id, title, is_active, acknowledged, deleted) VALUES (?, 'user-a', 't', 1, 0, 0)", [rid])
+        world.db.conn.execute(
+            "INSERT INTO proactive_scheduled (id, user_id, message, trigger_type, send_at, apscheduler_job_id, fired, item_id) "
+            "VALUES (?, 'user-a', 'x', 'reminder', ?, ?, 0, ?)", [row, _iso(5), f"reminder-{row}", rid])
+        if n < healthy:
+            world.jobs[f"reminder-{row}"] = {"run_at": datetime.now(timezone.utc) + timedelta(hours=5), "kwargs": {"pending_id": row}}
+    world.db.conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_missing_job_after_sixty_healthy_rows_is_armed_within_two_passes_and_healthy_rows_are_left_alone(world):
+    _many_rows(world)
+    before = world.registrations
+    passes = 0
+    while "reminder-row-060" not in world.jobs and passes < 5:
+        await _scan(world)
+        passes += 1
+    assert 1 <= passes <= 2 and "reminder-row-060" in world.jobs
+    assert world.registrations == before + 1                                  # ONLY the missing one was registered
+
+
+@pytest.mark.asyncio
+async def test_the_cursor_carries_a_small_budget_across_passes_until_every_row_has_been_checked(world, monkeypatch):
+    monkeypatch.setattr(scan, "_REARM_PAGE", 10)
+    monkeypatch.setattr(scan, "_REARM_BUDGET", 20)
+    _many_rows(world)
+    passes = 0
+    while "reminder-row-060" not in world.jobs and passes < 6:
+        await _scan(world)
+        passes += 1
+    assert passes <= 4                                                        # ceil(61 / 20)
+
+
+@pytest.mark.asyncio
+async def test_negative_control_a_plain_limit_never_reaches_the_row_behind_the_prefix(world, monkeypatch):
+    monkeypatch.setattr(scan, "_REARM_PAGE", 50)
+    monkeypatch.setattr(scan, "_REARM_BUDGET", 50)
+    _many_rows(world)
+    for _ in range(4):
+        scan._REARM_AFTER = ""                                                # no cursor carried: the old plain LIMIT
+        await _scan(world)
+    assert "reminder-row-060" not in world.jobs                               # starved, however many passes
 
 
 # ── every re-arm and replace is scoped to ITS member ────────────────────────────────────────────────────────────────────────
@@ -1212,3 +1300,144 @@ async def test_a_snooze_replaces_only_its_own_members_rows(world):
     await scan.schedule_snoozed_reminder(world.db, "rem-snz", "user-a")
     left = {r["id"] for r in world.db.conn.execute("SELECT id FROM proactive_scheduled WHERE item_id = 'rem-snz'").fetchall()}
     assert "b-old" in left and "a-old" not in left
+
+
+@pytest.mark.asyncio
+async def test_the_recovery_pass_borrows_nothing_while_it_holds_the_scans_connection(world):
+    _live_bare_reminder(world)
+    _orphan_row(world, "rm-1", "rem-bare", _iso(5))                      # a committed row of a live reminder: no job, not listed by the scan
+    await _scan(world)
+    assert set(world.jobs) == {"reminder-rm-1"}                          # it was re-armed...
+    assert world.db.borrowed == 0 and world.db.borrowed_in_txn == 0      # ...on the connection the scan already held
+
+
+# ── the pass re-checks the reminder INSIDE the lock; a short final page wraps ─────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_a_reminder_deleted_between_the_page_query_and_the_lock_is_not_rearmed(world):
+    _live_bare_reminder(world)
+    _orphan_row(world, "rm-1", "rem-bare", _iso(5))                      # committed, no job, listed by the page query
+    lk = world.db.locks.setdefault("reminder_sched|rem-bare", asyncio.Lock())
+    await lk.acquire()                                                   # the pass will wait at the reminder's lock...
+    scanning = asyncio.ensure_future(_scan(world))
+    for _ in range(40):
+        await asyncio.sleep(0)
+    assert not scanning.done()
+    world.db.conn.execute("UPDATE reminders SET deleted = 1 WHERE id = 'rem-bare'")        # ...and a delete lands in that gap
+    world.db.conn.commit()
+    lk.release()
+    await asyncio.wait_for(scanning, 5)
+    assert world.jobs == {}
+
+
+def _rows_with_one_missing(world, count, missing):
+    for n in range(count):
+        rid, row = f"rem-{n:03d}", f"row-{n:03d}"
+        world.db.conn.execute("INSERT INTO reminders (id, user_id, title, is_active, acknowledged, deleted) VALUES (?, 'user-a', 't', 1, 0, 0)", [rid])
+        world.db.conn.execute(
+            "INSERT INTO proactive_scheduled (id, user_id, message, trigger_type, send_at, apscheduler_job_id, fired, item_id) "
+            "VALUES (?, 'user-a', 'x', 'reminder', ?, ?, 0, ?)", [row, _iso(5), f"reminder-{row}", rid])
+        if n != missing:
+            world.jobs[f"reminder-{row}"] = {"run_at": datetime.now(timezone.utc) + timedelta(hours=5), "kwargs": {"pending_id": row}}
+    world.db.conn.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [0, 99, 199, 200])
+async def test_a_missing_job_among_201_rows_is_armed_within_two_passes(world, missing):
+    _rows_with_one_missing(world, 201, missing)
+    passes = 0
+    while f"reminder-row-{missing:03d}" not in world.jobs and passes < 4:
+        await _scan(world)
+        passes += 1
+    assert 1 <= passes <= 2
+
+
+# ── a delete landing AFTER both locks are gone, while the job is being registered: the check after the registration removes it ─
+def _delete_lands(world, rid):
+    def hook():
+        world.db.conn.execute("UPDATE reminders SET deleted = 1 WHERE id = ?", [rid])        # the soft delete...
+        world.db.conn.execute("DELETE FROM proactive_scheduled WHERE item_id = ?", [rid])    # ...and its cancel's removal of the rows
+        world.db.conn.commit()
+    return hook
+
+
+@pytest.mark.asyncio
+async def test_a_delete_during_the_recovery_passs_registration_leaves_no_job(world):
+    _live_bare_reminder(world)
+    _orphan_row(world, "rm-1", "rem-bare", _iso(5))
+    world.on_register = _delete_lands(world, "rem-bare")
+    await _scan(world)
+    assert world.jobs == {}
+
+
+@pytest.mark.asyncio
+async def test_a_delete_during_the_due_schedules_registration_leaves_no_job(world):
+    rid, row = await _due_unscheduled(world)
+    world.on_register = _delete_lands(world, rid)
+    await scan.schedule_due_reminder(world.db, row)
+    assert world.jobs == {}
+
+
+@pytest.mark.asyncio
+async def test_a_delete_during_the_snoozes_registration_leaves_no_job(world):
+    _live_reminder(world)
+    world.on_register = _delete_lands(world, "rem-snz")
+    await svc.snooze_reminder_record(world.db, _ACTOR, "rem-snz", 30)
+    assert world.jobs == {}
+
+
+@pytest.mark.asyncio
+async def test_a_delete_after_the_post_registration_check_is_removed_by_the_deletes_own_cancel(world):
+    rid = await _create(world)
+    assert len(world.jobs) == 1
+    await svc.delete_reminder_record(world.db, _ACTOR, rid)
+    assert world.jobs == {} and world.db.unfired(rid) == []
+
+
+# ── one bad row does not stall the pass; the rows behind it are still armed ──────────────────────────────────────────────────
+@pytest.mark.asyncio
+async def test_a_row_that_errors_is_skipped_and_the_next_missing_job_is_armed_in_the_same_pass(world, monkeypatch):
+    _rows_with_one_missing(world, 3, missing=-1)                      # three rows, all healthy...
+    world.jobs.clear()                                                # ...then none has a job
+    real = scan._current_row
+
+    async def _first_row_errors(conn, stale, *a, **k):
+        if stale["id"] == "rem-000":
+            raise RuntimeError("induced failure for one row")
+        return await real(conn, stale, *a, **k)
+
+    monkeypatch.setattr(scan, "_current_row", _first_row_errors)
+    await _scan(world)
+    assert set(world.jobs) == {"reminder-row-001", "reminder-row-002"}        # the erroring row is skipped, the rest are armed now
+
+
+# ── the pass is per ROW: every row counted once, the work per pass bounded by the budget ────────────────────────────────────
+@pytest.mark.asyncio
+async def test_400_rows_with_one_reminder_holding_100_are_all_examined_within_two_passes_and_never_over_budget(world, monkeypatch):
+    big = range(150, 250)                                                    # one reminder holds rows 150..249
+    missing = {10, 240, 241, 300, 399}                                       # some in the big reminder, late in key order; some elsewhere
+    for n in range(400):
+        rid, row = ("rem-big" if n in big else f"rem-{n:03d}"), f"row-{n:03d}"
+        if n in (150,):
+            world.db.conn.execute("INSERT INTO reminders (id, user_id, title, is_active, acknowledged, deleted) VALUES ('rem-big', 'user-a', 't', 1, 0, 0)")
+        elif n not in big:
+            world.db.conn.execute("INSERT INTO reminders (id, user_id, title, is_active, acknowledged, deleted) VALUES (?, 'user-a', 't', 1, 0, 0)", [rid])
+        world.db.conn.execute(
+            "INSERT INTO proactive_scheduled (id, user_id, message, trigger_type, send_at, apscheduler_job_id, fired, item_id) "
+            "VALUES (?, 'user-a', 'x', 'reminder', ?, ?, 0, ?)", [row, _iso(5), f"reminder-{row}", rid])
+        if n not in missing:
+            world.jobs[f"reminder-{row}"] = {"run_at": datetime.now(timezone.utc) + timedelta(hours=5), "kwargs": {"pending_id": row}}
+    world.db.conn.commit()
+    lookups = {"n": 0}
+    real_exists = lambda jid: jid in world.jobs                             # noqa: E731
+    def counting(jid):
+        lookups["n"] += 1
+        return real_exists(jid)
+    monkeypatch.setattr("proactive.scheduler.job_exists", counting)
+    wanted = {f"reminder-row-{n:03d}" for n in missing}
+    for pass_no in (1, 2):
+        before_regs, before_lookups = world.registrations, lookups["n"]
+        await _scan(world)
+        assert world.registrations - before_regs <= scan._REARM_BUDGET                      # registrations per pass
+        assert lookups["n"] - before_lookups <= scan._REARM_BUDGET + (world.registrations - before_regs)   # the pass's lookups (+ one per re-arm)
+    assert wanted <= set(world.jobs) and world.registrations == len(missing)               # every missing job armed within 2 passes, once each

@@ -1215,13 +1215,19 @@ ROUTINE_DOOR_VERBS = ("routine.create", "routine.edit", "routine.delete", "routi
 PEOPLE_DOOR_VERBS = ("contact.create", "contact.edit", "contact.delete")
 #: The two ACTION areas (``labs/zoe-os/zoe_os/music_door.py`` / ``home_door.py``; the service doors are ``action_doors``, called
 #: by the one sender of each: ``music_service._ma_response``, ``home_control.send``). Nothing is stored for either. Ids and closed
-#: codes only: never a track, a device, a room or a scene name. A home verb is ``<class>.<act>``, both closed.
+#: codes only: never a track, a device, a room or a scene name. A home verb is ``<kind>.<act>.<who>``, all closed.
 MUSIC_FLAG = "ZOE_OS_MUSIC"
 MUSIC_DOOR_VERBS = ("music.play", "music.stop", "music.louder", "music.quieter", "music.queue", "music.library")
 HOME_FLAG = "ZOE_OS_HOME"
-HOME_CLASSES = ("light", "switch", "climate", "cover", "lock", "scene", "media", "other")
+HOME_KINDS = ("light", "fan", "plug", "heating", "media", "cover", "lock", "other")
 HOME_ACTS = ("on", "off", "set", "open", "close")
-HOME_DOOR_VERBS = (*(f"{c}.{a}" for c in HOME_CLASSES for a in HOME_ACTS), "level.set")
+HOME_WHOS = ("everyone", "household", "adults")
+HOME_SECURE_KINDS = ("lock", "cover")       # always adults: ``<secure kind>.*.<anything but adults>`` is not a verb
+HOME_DOOR_VERBS = (
+    *(f"{k}.{a}.{w}" for k in HOME_KINDS for a in (*HOME_ACTS, *(("quieter",) if k == "media" else ()))
+      for w in HOME_WHOS if w == "adults" or k not in HOME_SECURE_KINDS),
+    *(f"scene.{a}" for a in HOME_ACTS), *(f"scene.lights.{w}" for w in HOME_WHOS), "unseen.open", "mixed.set",
+    *(f"device.set.{k}.{w}" for k in HOME_KINDS for w in HOME_WHOS if w == "adults" or k not in HOME_SECURE_KINDS))
 AREAS = {"lists": _Area(LISTS_FLAG, LISTS_ASK_MS_FLAG, DOOR_VERBS, LIST_SHADOW_VERBS, "list_ask", "list_report", "list", "items", False),
          "reminders": _Area(REMINDERS_FLAG, None, REMINDER_DOOR_VERBS, REMINDER_SHADOW_VERBS, "door_ask", "door_report", "target",
                             None, True),

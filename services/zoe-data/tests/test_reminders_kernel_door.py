@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import json
 import logging
+import re
 import shutil
 import tempfile
 import time
@@ -37,6 +38,18 @@ from test_os_shadow import SVC
 
 pytestmark = pytest.mark.ci_safe
 
+
+def _has_year_date(sent: str) -> bool:
+    """True when the fixture's year appears as a DATE ("2099-06-15"). A bare "2099" substring is not a leak: the sent JSON carries
+    nanosecond stamp numbers (e.g. 1796132209989943815) that contain it by chance."""
+    return re.search(r"(?<!\d)2099[-/.]\d", sent) is not None
+
+
+def test_year_date_check_catches_a_real_leak_and_ignores_stamp_digits():
+    assert _has_year_date(json.dumps({"ask": {"target": "due 2099-06-16"}}))                 # a real leak is still caught
+    assert _has_year_date(json.dumps({"ask": {"target": "2099/06/16"}}))
+    assert not _has_year_date(json.dumps({"stamps": {"kid": 1796132209989943815}}))          # digits inside a stamp are not a date
+
 OWNER, KID, OTHER = "member-ova", "member-kip", "member-adu"
 RID, WORD = "rem_bar_0001", "womble"
 FROZEN = datetime(2026, 6, 10, 4, 0, tzinfo=timezone.utc)
@@ -45,6 +58,9 @@ FROZEN = datetime(2026, 6, 10, 4, 0, tzinfo=timezone.utc)
 #: code at all): an independent record, so a change that alters flag-on and flag-off alike still fails the flag-off test.
 BEFORE_THE_DOOR = {
     "create_reminder_record": [
+        # the ONE deliberate addition since the door was captured (issue #2819): the member's ``users`` row, which
+        # ``reminders.user_id`` points at, is ensured first (``user_rows.ensure_user_row``, the chat path's own statement)
+        "INSERT INTO users (id, name, role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
         "INSERT INTO reminders ( id, user_id, title, description, reminder_type, category, priority, due_date, due_time, "
         "recurring_pattern, is_active, acknowledged, snoozed_until, visibility, deleted ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, 0)",
         "INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, NOW())",
@@ -274,7 +290,7 @@ async def test_every_door_asks_once_with_ids_only_and_reports_done(door, caplog,
     assert (ask["target"] == RID) is (name != "create_reminder_record") and len(ask["target"]) <= 80
     assert _reports(door, 1) == [(1, "done")] and door.ops("door_report")[0]["stamps"] == ask["stamps"]
     sent = json.dumps(door.calls)
-    assert WORD not in sent and "2099" not in sent and "15:00" not in sent            # never the title, the day or the time
+    assert WORD not in sent and not _has_year_date(sent) and "15:00" not in sent      # never the title, the day or the time
     lines = [r.getMessage() for r in caplog.records if "ZOE_OS_ACT" in r.getMessage()]
     assert len(lines) == 1 and f"area=reminders verb={verb} decision=allow reason=- ask_ms=" in lines[0]
     assert all(word not in "".join(lines) for word in (WORD, KID, RID))
@@ -671,7 +687,7 @@ def test_nobody_but_a_door_puts_an_ask_to_the_kernel_and_the_service_never_impor
 
     # the doors, by their path from the service root (``routers/alarms.py`` shares a file name with a door and is NOT one)
     doors = {"list_service.py", "reminder_service.py", "alarms.py", "skybridge_service.py", "calendar_service.py", "os_shadow.py",
-             "kernel_door.py", "action_doors.py", "home_level.py", "memory_door.py", "lookup_door.py", "message_door.py", "routine_door.py"}      # (``note_service.py`` / ``journal_service.py`` ask through ``kernel_door.gate``: no exemption needed)
+             "kernel_door.py", "action_doors.py", "home_devices.py", "memory_door.py", "lookup_door.py", "message_door.py", "routine_door.py"}      # (``note_service.py`` / ``journal_service.py`` ask through ``kernel_door.gate``: no exemption needed)
     for path in _modules():
         if path.relative_to(SVC).as_posix() not in doors:
             assert offends(path.read_text("utf-8")) == [], path.name

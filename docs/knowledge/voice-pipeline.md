@@ -1066,6 +1066,9 @@ produces a "Job failed" that looks like a hard failure while the service is actu
 
 ## Brain build + flags — B0.4: llama.cpp b11194, FlashAttention on, q8_0 K+V (2026-09-27)
 
+> **Build moved 2026-12-05 to b13004** (`~/llama.cpp-b13004/build-jetson`, commit `a105b19`; same flags, same cmake set; first token
+> ~12% sooner, decode ~8% faster, long-input prefill ~29% faster - [A/B](llama-cpp-bump-b13004-ab.md)). b11982 stays on disk for rollback.
+>
 > **Build moved 2026-10-30 to b11982** (`~/llama.cpp-b11982/build-jetson`, commit `8a199ad31`; same flags, same cmake set;
 > +6% prompt processing, otherwise equal - [A/B](llama-cpp-bump-b11982-ab.md), [switch runbook](llama-cpp-b11982-switch-runbook.md)).
 > The recipe below is the b11194 record; for b11982 substitute the tag. b11194 stays on disk for rollback.

@@ -15,6 +15,44 @@ import pytest
 
 from memory_service import scrub_pii
 
+
+# Timing checks compare the scrubber with ITSELF, never with a wall-clock budget: a fixed "under 0.5 s" fails on a slow shared
+# runner (2026-12-06: 0.81 s and 0.91 s on CI for work that is linear) and says nothing about growth. A quadratic scan takes
+# about 4x as long for twice the input; linear work about 2x. Best of three runs each, so one noisy run cannot decide it.
+_LINEAR_RATIO = 3.2          # 2N must cost less than this many times N (4x = quadratic)
+_TIMER_FLOOR_S = 0.002       # a timing under this is treated as this: two near-zero timings are not a ratio
+_CEILING_S = 5.0             # a generous absolute stop that still catches a blow-up
+
+
+def _best(fn, runs: int = 3) -> float:
+    best = float("inf")
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        fn()
+        best = min(best, time.perf_counter() - t0)
+    return best
+
+
+def _assert_linear(make, n: int, work=None) -> None:
+    """``work(make(2n))`` costs under ``_LINEAR_RATIO`` times ``work(make(n))`` and under the absolute ceiling. ``work`` is
+    ``scrub_pii`` unless a test hands in its own (the control below)."""
+    work = work or scrub_pii
+    work(make(8))                                        # build any lazy patterns outside the timing
+    small, big = _best(lambda: work(make(n))), _best(lambda: work(make(2 * n)))
+    assert big < _CEILING_S, (n, big)
+    assert big <= _LINEAR_RATIO * max(small, _TIMER_FLOOR_S), f"not linear: n={n} took {small:.4f}s, 2n took {big:.4f}s"
+
+
+def test_the_linear_check_itself_catches_a_quadratic():
+    """The control for ``_assert_linear``, through ``_assert_linear`` itself: it raises on quadratic work and passes linear
+    work. If the helper stopped checking, the quadratic case would no longer raise and this test would fail."""
+    def quadratic(text):
+        return sum(1 for i in range(len(text)) for _ in range(len(text) // 40))
+
+    _assert_linear(lambda n: "x" * n, 200_000, work=lambda t: sum(1 for _ in t))
+    with pytest.raises(AssertionError, match="not linear"):
+        _assert_linear(lambda n: "x" * n, 12_000, work=quadratic)
+
 pytestmark = pytest.mark.ci_safe
 
 R = "[REDACTED]"
@@ -891,22 +929,21 @@ def test_the_net_takes_every_labelled_secret_the_grammar_missed(text):
 
 
 def test_the_net_is_linear_on_long_input():
-    import time
-    for big in ("password is " + " " * 20000 + "x", "pin " * 5000, "password " + "1 " * 10000, "door code is " + "a," * 10000,
-                "passwords are " + "\"" + "a " * 10000):
-        t0 = time.monotonic()
-        scrub_pii(big)
-        assert time.monotonic() - t0 < 2.0
+    for make in (lambda n: "password is " + " " * (2 * n) + "x", lambda n: "pin " * (n // 2), lambda n: "password " + "1 " * n,
+                 lambda n: "door code is " + "a," * n, lambda n: "passwords are " + "\"" + "a " * n):
+        _assert_linear(make, 10000)
 
 
 def test_many_labelled_secrets_in_one_text_stay_linear():
-    """Review (PR #2660): the net never rescans from the top; 1,600 labelled secrets in one text are scrubbed in one pass."""
+    """Review (PR #2660): the net never rescans from the top; 1,600 labelled secrets in one text are scrubbed in one pass.
+    Measured in CPU time (time.process_time), not wall time: a loaded CI runner inflates wall time (0.56-0.80 s seen) but not the
+    CPU this process burns, and a quadratic regression still blows well past the 0.5 s bound."""
     import time
     big = "password is abc. " * 1600
     scrub_pii("password is abc. " * 50)                      # warm the patterns
-    t0 = time.monotonic()
+    t0 = time.process_time()
     out, _ = scrub_pii(big)
-    took = time.monotonic() - t0
+    took = time.process_time() - t0
     assert "abc" not in out and took < 0.5, took
 
 
@@ -954,11 +991,9 @@ def test_a_text_with_nothing_to_redact_keeps_its_spacing_exactly():
 
 
 def test_ten_thousand_spaces_stay_linear():
-    import time
-    for big in ("the door code is" + " " * 10000 + "5791", "my account number is 1" + " 2" * 10000, "password " + " - " * 5000 + "x"):
-        t0 = time.monotonic()
-        scrub_pii(big)
-        assert time.monotonic() - t0 < 0.5
+    for make in (lambda n: "the door code is" + " " * n + "5791", lambda n: "my account number is 1" + " 2" * n,
+                 lambda n: "password " + " - " * (n // 2) + "x"):
+        _assert_linear(make, 10000)
 
 
 @pytest.mark.parametrize("text,gone,kept", [
@@ -977,11 +1012,9 @@ def test_a_number_on_the_line_after_ordinary_text_is_kept():
 
 def test_many_unclosed_quotes_stay_linear():
     """Review (PR #2660): the closing quotes are indexed once; 8,000 unclosed quoted values are not 8,000 scans of the text."""
-    import time
-    big = 'password is "abc.\n' * 8000
-    t0 = time.monotonic()
-    out, _ = scrub_pii(big)
-    assert time.monotonic() - t0 < 0.5 and "abc" not in out
+    _assert_linear(lambda n: 'password is "abc.\n' * n, 8000)
+    out, _ = scrub_pii('password is "abc.\n' * 8000)
+    assert "abc" not in out
 
 
 def test_a_card_split_over_lines_is_still_a_card():
@@ -1013,10 +1046,9 @@ def test_fillers_dash_connectors_crlf_and_long_line_runs(text, gone):
 
 
 def test_many_digit_lines_after_a_secret_stay_linear():
-    import time
-    t0 = time.monotonic()
+    _assert_linear(lambda n: "my pin is 1" + "\n2" * n, 20000)
     out, _ = scrub_pii("my pin is 1" + "\n2" * 20000)
-    assert time.monotonic() - t0 < 0.5 and out == "my pin is [REDACTED]"
+    assert out == "my pin is [REDACTED]"
 
 
 @pytest.mark.parametrize("text,gone", [
@@ -1142,9 +1174,10 @@ def test_a_huge_excerpt_and_a_huge_turn_do_not_hold_the_loop(monkeypatch):
     import memory_service as ms
 
     big = 'password is "abc.\n' * 8000
-    t0 = time.monotonic()
     out = ms.scrub_source_excerpt(big)
-    assert time.monotonic() - t0 < 0.05 and out is None           # over-length: no excerpt, and nothing was scrubbed
+    assert out is None                                            # over-length: no excerpt, and nothing was scrubbed
+    # "nothing was scrubbed" as a comparison, not a wall-clock budget: far cheaper than scrubbing the same text
+    assert _best(lambda: ms.scrub_source_excerpt(big)) <= 0.25 * _best(lambda: scrub_pii(big)) + _TIMER_FLOOR_S
 
     async def run():
         ticks, done = [], asyncio.Event()
@@ -1191,9 +1224,9 @@ def test_struggle_detector_scrubs_only_what_a_summary_keeps():
 
     big = 'password is "abc.\n' * 8000
     sd._scrub("warm the import and the patterns")
-    t0 = time.monotonic()
     out = sd._scrub(big)
-    assert time.monotonic() - t0 < 0.05 and out is None, "an over-length turn gives no words, and is not scrubbed"
+    assert out is None, "an over-length turn gives no words, and is not scrubbed"
+    assert _best(lambda: sd._scrub(big)) <= 0.25 * _best(lambda: scrub_pii(big)) + _TIMER_FLOOR_S, "not scrubbed: far cheaper than a scrub"
     assert sd._scrub("my password is zebrafiddle") == "my password is [REDACTED]"
 
 

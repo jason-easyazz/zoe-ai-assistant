@@ -598,3 +598,15 @@ def test_two_overlapping_permission_changes_both_stick(on, carers):
     assert perms["tick_ordinary"] is False and perms["see_medicine"] is False and perms["see_routines"] is True
     with pytest.raises(rs.StoreError):
         run(rs.set_carer_permissions(ALEX, gid, {}))                          # nothing to change
+
+
+def test_a_medicine_answer_never_says_yes_while_another_line_is_not_taken(on, carers):
+    """Landing review of #2785 (follow-up). Control run: with "Yes" back to "taken and nothing still to do", a skipped line
+    still gets "Yes, Sam has taken tablets."."""
+    ev = run(rs.create_routine(SAM, "Evening", "dinner", steps=[("vitamins", "medicine")]))
+    run(rs.day_copy(SAM, carers["id"]))
+    run(rs.day_copy(SAM, ev["id"]))
+    ids = dict(on.q("SELECT text, id FROM routine_day_steps"))
+    run(rs.act_tapped(SAM, ids["tablets"], "done", verified=True))
+    run(rs.act_tapped(SAM, ids["vitamins"], "skip", verified=True))
+    assert say("has Sam taken his tablets") == "Not all: Sam has taken tablets. Sam skipped vitamins today."

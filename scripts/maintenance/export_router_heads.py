@@ -22,6 +22,11 @@ Run it wherever the TRAINING pins are installed (scikit-learn/joblib from
   # verify the committed npz still matches the committed joblib, write nothing:
   python3 scripts/maintenance/export_router_heads.py --check --corpus
 
+  # the ZOE_ROUTER_POLICY=agree head (17 areas) carries its calibration
+  # (temperature, per-area floors, margin, classes) inside its JSON:
+  python3 scripts/maintenance/export_router_heads.py --heads agree \\
+      --calibration agree=labs/setfit-router/artifacts_gen4/calibration.json
+
 Parity = max |numpy - sklearn| over predict_proba on (a) the router corpus
 embedded with the prod bge-small model (needle 81-case corpus + the SetFit
 training set + semantic_router.ROUTES) and (b) --random unit vectors (plus the
@@ -147,6 +152,28 @@ def max_abs(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.max(np.abs(np.asarray(a, np.float64) - np.asarray(b, np.float64))))
 
 
+CALIBRATION_KEYS = ("temperature", "floors", "margin", "classes")
+# heads router_two_stage reads a calibration block from: an export without one would
+# publish a head the agree policy cannot use (refused before anything is written)
+CALIBRATED_HEADS = ("agree",)
+
+
+def calibration_meta(path: Path, classes: list[str]) -> dict:
+    """The calibration block a policy head carries in its JSON (router_two_stage
+    reads it). Refuses a calibration whose classes are not the head's, in order:
+    the floors are looked up by name, the probabilities by position."""
+    cal = json.loads(path.read_text(encoding="utf-8"))
+    missing = [k for k in CALIBRATION_KEYS if k not in cal]
+    if missing:
+        raise SystemExit(f"{path}: calibration lacks {missing}")
+    if [str(c) for c in cal["classes"]] != classes:
+        raise SystemExit(f"{path}: calibration classes != head classes_")
+    return {"temperature": float(cal["temperature"]),
+            "floors": {str(k): float(v) for k, v in sorted(cal["floors"].items())},
+            "margin": float(cal["margin"]), "classes": classes,
+            "source": path.name, "source_sha256": _sha256(path)}
+
+
 def compare(est, head, sets: dict[str, np.ndarray]) -> dict[str, dict]:
     out = {}
     for name, X in sets.items():
@@ -248,7 +275,24 @@ def main(argv: list[str] | None = None) -> int:
                     help="write the ci_safe parity fixture (50 corpus vectors + sklearn "
                          "probabilities); requires --corpus")
     ap.add_argument("--report", type=Path, help="write the parity report JSON here")
+    ap.add_argument("--calibration", action="append", default=[], metavar="HEAD=PATH",
+                    help="embed this calibration.json (temperature, floors, margin, classes) in "
+                         "HEAD's JSON; with --check, verify the committed block matches it")
     args = ap.parse_args(argv)
+    cal_paths = {}
+    for item in args.calibration:
+        name, sep, p = item.partition("=")
+        if not sep or not p:
+            ap.error(f"--calibration needs HEAD=PATH, got {item!r}")
+        cal_paths[name] = Path(p)
+    heads = args.heads.split(",")
+    stray = sorted(set(cal_paths) - set(heads))
+    if stray:
+        ap.error(f"--calibration names head(s) {stray} not in --heads {heads} (a typo would silently drop it)")
+    uncalibrated = [h for h in heads if h in CALIBRATED_HEADS and h not in cal_paths]
+    if uncalibrated and not args.check:
+        ap.error(f"head(s) {uncalibrated} serve ZOE_ROUTER_POLICY=agree and need their calibration: "
+                 f"pass --calibration {uncalibrated[0]}=PATH (nothing written)")
     if args.check and (args.fixture or args.report):
         ap.error("--check is read-only: it cannot be combined with --fixture/--report")
     if args.fixture and not args.corpus:
@@ -274,7 +318,7 @@ def main(argv: list[str] | None = None) -> int:
     # set exactly as it was — a mixed pair of heads is never left behind.
     staged: list[tuple[Path, Path]] = []
     try:
-        for name in args.heads.split(","):
+        for name in heads:
             src = args.models_dir / f"router_head_{name}.joblib"
             npz, js = (Path(p) for p in rhn.sidecar_paths(str(src)))
             est = joblib.load(src)
@@ -282,10 +326,15 @@ def main(argv: list[str] | None = None) -> int:
             meta = {"format": rhn.FORMAT, **meta,
                     "source": src.name, "source_sha256": _sha256(src),
                     "exported_with": report["versions"]}
+            if name in cal_paths:
+                meta["calibration"] = calibration_meta(cal_paths[name], meta["classes"])
             sets.update(random_vectors(args.random, meta["n_features_in"]))
             if args.check:
                 head = rhn.load_npz(str(src))
                 committed = json.loads(js.read_text(encoding="utf-8"))
+                if name in cal_paths and committed.get("calibration") != meta["calibration"]:
+                    print(f"FAIL {js.stem}: calibration differs from the --calibration file")
+                    failed = True
                 if committed.get("source_sha256") != meta["source_sha256"]:
                     print(f"FAIL {name}: {js.name} was exported from a different joblib "
                           f"({committed.get('source_sha256', '')[:12]} != "

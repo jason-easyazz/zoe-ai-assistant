@@ -2,7 +2,7 @@
 
 ## Context
 
-Jason wants the touch panel (Pi "zoe-touch" @192.168.1.61) to learn users' voice **and** visual characteristics to help prove identity. Constraint he added explicitly: **run as much of the process as possible on the Pi to ease stress on the Jetson** (Orin NX 16GB is memory-critical — few hundred MB free steady-state).
+Jason wants the touch panel (Pi "zoe-touch" @<panel-address>) to learn users' voice **and** visual characteristics to help prove identity. Constraint he added explicitly: **run as much of the process as possible on the Pi to ease stress on the Jetson** (Orin NX 16GB is memory-critical — few hundred MB free steady-state).
 
 Exploration found the voice half already built and dormant: the panel daemon (`scripts/setup/zoe_voice_daemon.py`) computes resemblyzer 256-dim voice embeddings locally and POSTs to `/api/voice/identify` (cosine match server-side, `speaker_profiles` table, `ZOE_SPEAKER_ID_THRESHOLD=0.82`), gated by `SPEAKER_ID_ENABLED=false`. Identity merge precedence lives at `services/zoe-data/routers/voice_tts.py:2671-2703`; panel auth (device-token → bound_user, fail-closed guest, PIN step-up) in `services/zoe-data/routers/panel_auth.py`. No camera/vision code exists anywhere; the live brain has no vision tower and must not get one (RAM).
 

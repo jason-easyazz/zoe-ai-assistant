@@ -319,6 +319,7 @@ async def filter_stream(turn: AsyncIterator[str], message: str, passthrough: Ite
     kind = classify(message) if m != "off" else ""
     held: list = []
     skip = set(passthrough)
+    t_hold = None
     try:
         async for delta in turn:
             if delta.startswith(("__TOOL__:", "__THINKING__:", "__UI__:")):
@@ -329,6 +330,10 @@ async def filter_stream(turn: AsyncIterator[str], message: str, passthrough: Ite
                 held.append(delta)                  # shadow: the original chunk goes out NOW; the copy is only compared
                 yield delta
             else:
+                if t_hold is None:
+                    import time as _time
+
+                    t_hold = _time.monotonic()
                 held.append(delta)
         if held:
             raw = "".join(held)
@@ -341,6 +346,12 @@ async def filter_stream(turn: AsyncIterator[str], message: str, passthrough: Ite
             changed = fixed != raw
             if changed:
                 logger.info("CLEAN_GOODBYE mode=%s kind=%s would_change=1", m, kind)
+            if m == "enforce" and t_hold is not None:
+                import time as _time
+
+                # The whole reply is held on these turns (a goodbye is judged as a whole: its sentence count, a hook anywhere,
+                # the farewell word). Numbers and the kind label only - how long the text waited here.
+                logger.info("CLEAN_GOODBYE_HOLD kind=%s chars=%d held_ms=%d", kind, len(raw), int((_time.monotonic() - t_hold) * 1000))
             if m == "enforce":
                 yield fixed if changed else raw
     finally:

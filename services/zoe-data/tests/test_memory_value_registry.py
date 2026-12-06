@@ -163,7 +163,7 @@ def test_revision_chains_onto_the_head_of_main_and_there_is_one_head():
     assert "0079" in revs, "0080 chains onto 0079 (PR #2474, calendar feed): rebase onto main once it has landed"
     assert mod.down_revision in revs
     assert "0080" in downs, "a later migration chains onto 0080 (0081_routines, routines stage 1)"
-    assert revs - downs == {"0084"}, f"expected the single head 0084 (care roles and permissions, on 0083), got {sorted(revs - downs)}"
+    assert revs - downs == {"0086"}, f"expected the single head 0086 (reminder request id, on 0085), got {sorted(revs - downs)}"
 
 
 def test_sqlite_upgrade_twice_then_downgrade_twice(tmp_path):

@@ -15,6 +15,7 @@ import lookup_door
 from agent_safety import SSRFBlocked, assert_panel_host, is_allowed_panel_host
 from auth import (
     GUEST_USER_ID,
+    admin_role_or,
     get_current_user,
     require_admin,
     require_signed_in,
@@ -93,6 +94,22 @@ def _pi_hybrid_production_status() -> dict[str, Any]:
             "Only allowlisted low-risk groups can be enabled here.",
         ],
     }
+
+
+@router.get("/self-block")
+async def self_block(request: Request):
+    """The Flue brain's always-present "about me" block (``self_model.brain_block``; ``ZOE_CAPABILITY_BLOCK`` off = empty
+    text). Internal token only, as the user-model block: missing header 401, wrong or unprovisioned 403."""
+    from auth import _has_valid_internal_token
+
+    if not request.headers.get("X-Internal-Token"):
+        raise HTTPException(status_code=401, detail="self-block requires X-Internal-Token")
+    if not _has_valid_internal_token(request):
+        raise HTTPException(status_code=403, detail="self-block: invalid X-Internal-Token")
+    import self_model
+
+    # Off the event loop: a cold self-model reads lexicons, registry sources and the flag inventory from disk.
+    return await asyncio.to_thread(self_model.brain_block)
 
 
 @router.get("/platform")
@@ -623,12 +640,13 @@ async def trigger_memory_consolidation(
         run_weekly_consolidation_for_all,
     )  # type: ignore[import]
     target_user = user_id or user["user_id"]
-    if target_user != user["user_id"] and user.get("role") != "admin":
+    is_admin = admin_role_or(user.get("role"), ("admin",))
+    if target_user != user["user_id"] and not is_admin:
         raise HTTPException(
             status_code=403,
             detail="Admin role required to consolidate another user",
         )
-    if user_id == "all" and user.get("role") == "admin":
+    if user_id == "all" and is_admin:
         return {"results": await run_weekly_consolidation_for_all(db=db)}
     return await run_weekly_consolidation(target_user)
 
@@ -643,9 +661,10 @@ async def trigger_memory_digest(
     from memory_digest import run_memory_digest, run_digest_for_all_active_users  # type: ignore[import]
     target_user = user_id or user["user_id"]
     # Only admins can trigger digest for other users
-    if target_user != user["user_id"] and user.get("role") != "admin":
+    is_admin = admin_role_or(user.get("role"), ("admin",))
+    if target_user != user["user_id"] and not is_admin:
         raise HTTPException(status_code=403, detail="Admin role required to digest another user")
-    if user_id == "all" and user.get("role") == "admin":
+    if user_id == "all" and is_admin:
         results = await run_digest_for_all_active_users(db=db)
         return {"results": results}
     result = await run_memory_digest(target_user, db=db)
@@ -655,7 +674,7 @@ async def trigger_memory_digest(
 @router.post("/run-digest")
 async def trigger_run_digest(user: dict = Depends(get_current_user)):
     """Manually trigger full nightly dreaming cycle including evolution notice (admin only)."""
-    if user.get("role") != "admin":
+    if not admin_role_or(user.get("role"), ("admin",)):
         raise HTTPException(status_code=403, detail="Admin role required")
     from memory_digest import run_digest_for_all_active_users  # type: ignore[import]
     digest_results = await run_digest_for_all_active_users()
@@ -681,7 +700,7 @@ async def trigger_agent_sync(user: dict = Depends(get_current_user)):
     Admin-only. Runs the same sync as Phase 5 of the Sunday dreaming cycle.
     Also hot-reloads Multica autopilot schedules into APScheduler.
     """
-    if user.get("role") != "admin":
+    if not admin_role_or(user.get("role"), ("admin",)):
         raise HTTPException(status_code=403, detail="Admin role required")
     from agent_sync import run_agent_sync  # type: ignore[import]
     result = await run_agent_sync()
@@ -946,7 +965,7 @@ async def a2a_task_result(task_id: str, user: dict = Depends(get_a2a_caller)):
         raise HTTPException(status_code=404, detail="Task not found")
     caller_user_id = user.get("user_id", "")
     # A2A agents (role=agent) can read any task; session users only see their own
-    if user.get("role") not in ("admin", "agent") and row["user_id"] != caller_user_id:
+    if user.get("role") != "agent" and not admin_role_or(user.get("role"), ("admin",)) and row["user_id"] != caller_user_id:
         raise HTTPException(status_code=403, detail="Not your task")
 
     def _ts(val):
@@ -2386,6 +2405,17 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
 
     _pp.record_home_control(not (_pp.is_guest_id(user_id) or user_id.lower() in ("anonymous", "voice-daemon")))
     _pp._note_actor({"user_id": user_id})      # the Zoe OS action doors: this dispatch acts for the turn's member
+    try:
+        import os_shadow as _osh
+
+        if _osh.area_on("home"):
+            # the home door's ONE identity rule (home_opening.decide) reads this turn's caller: the trusted dispatch caller is the
+            # turn's member, so an adult keeps their level when the kernel is down too (flag off: one flag read, nothing noted)
+            import home_opening as _ho
+
+            _ho.note_turn({"user_id": user_id}, None)
+    except Exception:  # noqa: BLE001 - identity notes never block the dispatch
+        pass
     # Household authority table (flag-dark ZOE_PROBLEM_LOOP=shadow|on): LOG-ONLY evidence of what the table would say about
     # this call (AUTHORITY_SHADOW ... would=allow|ask|refuse). Fire-and-forget: it never delays, changes or refuses the dispatch.
     _authority_shadow(intent_name, dict(body.slots or {}), user_id)

@@ -1,7 +1,8 @@
 """The now card (``ZOE_MEMORY_NOW_CARD`` = off | shadow | on, default off). Record + rules: docs/knowledge/now-card.md.
 
-A household member's turn carries one small card of what is live for them today (speaker, <= 2 open threads in their own words,
-the next date within 7 days, one fact they stated), BUILT AT NIGHT from existing stores with no model (``rebuild``) and read BY KEY
+A household member's turn carries one small card of what is live for them today (speaker, <= 2 open promises Zoe made them,
+<= 2 open threads in their own words, the next date within 7 days, one fact
+they stated), BUILT AT NIGHT from existing stores with no model (``rebuild``) and read BY KEY
 per turn (``block_for``). Never inferred / derived / pending rows, ``open_loops`` (a model's paraphrase), private or off-the-wall
 classes, muted topics or forgotten names (strict lookups: an outage drops the line); a minor gets no night-mind thread (D7). A
 spoken turn needs a CONFIRMED voice. The seam (``zoe_flue_client``) sends it on one envelope line the sidecar appends to the
@@ -24,6 +25,8 @@ logger = logging.getLogger(__name__)
 
 MAX_TOKENS = 180                 # the whole card, header included (lane C: 120-180 tokens per member)
 THREADS_MAX = 2
+PROMISES_MAX = 2
+PROMISE_CHARS = 90
 QUOTE_CHARS = 110
 FACT_CHARS = 120
 DATE_WINDOW_DAYS = 7
@@ -73,6 +76,26 @@ def _day(raw: Any) -> Optional[_dt.date]:
         return None
 
 
+#: what Zoe promised to DO (commitments.KINDS); ``about`` holds only the subject ("about the plumber"), so without the action a
+#: promised reminder and a promised check-back read the same (review on #2796)
+_PROMISE_ACTION = {"remind": "remind them ", "check_back": "check back "}
+
+
+def _due_day(raw: Any) -> Optional[_dt.date]:
+    """A promise's deadline as the HOUSEHOLD-local date. commitments stores UTC instants (``_iso``); slicing the UTC string gave
+    the wrong day near midnight (a Perth 07:00 Monday deadline read as Sunday; review on #2796). A bare date stays as it is."""
+    text = str(raw or "").strip()
+    if len(text) <= 10:
+        return _day(text)
+    try:
+        when = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return _day(text)
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=_dt.timezone.utc)
+    return _local_today(when).date()
+
+
 def _local_today(now: Optional[_dt.datetime] = None) -> _dt.datetime:
     try:
         from time_utils import zoe_timezone
@@ -89,6 +112,7 @@ class Inputs:
     threads: tuple = ()       # (observation id, day iso, quote)
     dates: tuple = ()         # (person id, label, month, day)
     facts: tuple = ()         # (memory id, text)
+    promises: tuple = ()      # (commitment id, due iso, about[, kind]) - what Zoe said she would do, still open
 
 
 def next_date(dates: tuple, today: _dt.date) -> Optional[tuple]:
@@ -110,20 +134,23 @@ def next_date(dates: tuple, today: _dt.date) -> Optional[tuple]:
 
 
 def compose(inp: Inputs, today: _dt.date) -> list:
-    """``[kind, text, ref]`` lines; ``[]`` when only the speaker is left. Over budget: drop fact, then threads, then the date. Pure."""
+    """``[kind, text, ref]`` lines; ``[]`` when only the speaker is left. Over budget: drop the fact, then the threads,
+    the date and last the promises (what Zoe owes them). Pure."""
     head = [["speaker", f"Speaking with: {_cut(inp.name, 40)}", "user"]] if inp.name.strip() else []
     threads = [["thread", f"{_fmt(_dt.date.fromisoformat(day[:10]))} they said “{_cut(q, QUOTE_CHARS)}”", f"night_observations:{oid}"]
                for oid, day, q in inp.threads[:THREADS_MAX]]
     nd = next_date(inp.dates, today)
     date = [["date", f"Coming up: {nd[1]}, {_fmt(nd[0])}", f"person:{nd[2]}"]] if nd else []
     fact = [["fact", f"They told you: {_cut(inp.facts[0][1], FACT_CHARS)}", f"memory:{inp.facts[0][0]}"]] if inp.facts else []
+    promises = [["promise", f"You said you would: {_cut(_PROMISE_ACTION.get(p[3] if len(p) > 3 else '', '') + p[2], PROMISE_CHARS)}"
+                 + (f" (by {_fmt(d)})" if (d := _due_day(p[1])) else ""), f"commitments:{p[0]}"] for p in inp.promises[:PROMISES_MAX]]
     while True:
-        lines = head + threads + date + fact
+        lines = head + promises + threads + date + fact
         if not any(k != "speaker" for k, _t, _r in lines):
             return []
         if est_tokens(render(today.isoformat(), lines)) <= MAX_TOKENS:
             return lines
-        for group in (fact, threads, date):
+        for group in (fact, threads, date, promises):
             if group:
                 group.pop()
                 break
@@ -249,6 +276,16 @@ async def _facts(uid: str, mutes: list, svc: Any) -> tuple:
     return tuple(out)
 
 
+async def _promises(uid: str, mutes: list) -> tuple:
+    """Open promises Zoe made this member (``commitments``): a private or off-the-wall subject (health, money, grief ...), a muted
+    one or a forgotten one is left out, as for every other line."""
+    import commitments
+
+    rows = await commitments.open_promises(uid, PROMISES_MAX * 2)
+    return tuple((cid, due, about, kind) for cid, kind, due, about in rows
+                 if _speakable(about, None, f"commitments:{cid}", mutes))[:PROMISES_MAX]
+
+
 async def gather(uid: str, today: _dt.date, svc: Any = None) -> "tuple[Inputs, list]":
     """Each source fails closed on its own: one that cannot be read contributes nothing (and is named in ``errors``)."""
     import manner_block
@@ -274,6 +311,7 @@ async def gather(uid: str, today: _dt.date, svc: Any = None) -> "tuple[Inputs, l
         threads=await guard("threads", _threads(uid, today, mutes), ()) if adult else (),
         dates=await guard("dates", _dates(uid, mutes), ()),
         facts=await guard("facts", _facts(uid, mutes, svc), ()),
+        promises=await guard("promises", _promises(uid, mutes), ()),
     ), errors
 
 
@@ -386,6 +424,20 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
         # lines gathered before the member's erase (a night pass): checked right before and right after the write
         if await erase_watermark.guarded_write(uid, "now_card", write, undo) is None:
             return {"user_id": uid, "status": "erased_since_cycle"}
+        # a promise gathered before an entity forget erased it must not stay stored (review on #2796): re-check the written
+        # promises; any no longer open (or an unreadable check) removes the card. A forget after this check is caught by
+        # erase_entity itself.
+        pids = [str(r).split(":", 1)[1] for k, _t, r in lines if k == "promise" and str(r).startswith("commitments:")]
+        if pids:
+            try:
+                import commitments
+
+                still = await commitments.still_open(uid, pids)
+            except Exception:  # noqa: BLE001 - cannot check: fail closed
+                still = {}
+            if any(p not in still for p in pids):
+                await undo(uid)
+                return {"user_id": uid, "status": "promise_gone_since_gather"}
         invalidate(uid)
         kinds = [k for k, _t, _r in lines]
         out = {"status": "ok" if lines else "empty", "tokens": est_tokens(text), "lines": len(lines), "threads": kinds.count("thread"),
@@ -480,6 +532,16 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
                                  for o in obs if o.get("thread_id"))
         except Exception:  # noqa: BLE001
             obs_ids = None
+    promised: Optional[dict] = None
+    pids = [r.split(":", 1)[1] for k, _t, r in lines if k == "promise"]
+    if pids:
+        try:
+            import commitments
+
+            promised = {f"commitments:{i}": a for i, a in (await commitments.still_open(uid, pids)).items()}
+            whole.update(promised)         # the WHOLE subject: a mute or forget named past the 90-char display cut still matches
+        except Exception:  # noqa: BLE001 - an unknown status is not "still open": the line is dropped
+            promised = None
     facts: Optional[set] = None
     mem = [r.split(":", 1)[1] for k, _t, r in lines if k == "fact"]
     if mem:
@@ -499,6 +561,9 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
             continue
         if kind == "fact" and (facts is None or ref not in facts):
             continue
+        if kind == "promise" and (promised is None or ref not in promised
+                                  or not _speakable(whole.get(ref) or text, None, ref, mutes)):
+            continue                              # the card's own rules on the FULL subject, re-checked at serve (review on #2796)
         if kind != "speaker":
             texts = [t for t in dict.fromkeys((text, whole.get(ref, ""))) if t]
             refs = [r for r in (ref, thread_of.get(ref, "")) if r]
@@ -603,6 +668,37 @@ async def forget_user(uid: str) -> int:
     return await erase_entity(uid, "") if (uid or "").strip() else 0
 
 
+def _card_has_promises(card_json: str) -> bool:
+    try:
+        lines = json.loads(card_json or "[]")
+        lines = lines.get("lines") or [] if isinstance(lines, dict) else lines
+        return any(k == "promise" for k, _t, _r in lines)
+    except Exception:  # noqa: BLE001 - unreadable: treat as carrying one (drop it)
+        return True
+
+
+async def _promises_may_name(uid: str, card_json: str, pattern: Any) -> bool:
+    """A promise line shows only the first PROMISE_CHARS of its subject, so a forgotten name past the cut is not in the stored
+    card (review on #2796). True when any promise on the card names it in its FULL subject, or cannot be checked any more
+    (closed, already erased, or the read failed): the card is then dropped - the next night rebuilds it."""
+    try:
+        lines = json.loads(card_json or "[]")
+        if isinstance(lines, dict):
+            lines = lines.get("lines") or []
+        ids = [str(r).split(":", 1)[1] for k, _t, r in lines if k == "promise" and str(r).startswith("commitments:")]
+    except Exception:  # noqa: BLE001 - an unreadable card: drop it
+        return True
+    if not ids:
+        return False
+    try:
+        import commitments
+
+        full = await commitments.still_open(uid, ids)
+    except Exception:  # noqa: BLE001 - cannot check: fail closed
+        return True
+    return any(i not in full or pattern.search(str(full[i] or "")) for i in ids)
+
+
 async def erase_entity(uid: str, name: str) -> int:
     """Delete the card when it names ``name`` (whole word; "" = always, the member erase); the next night rebuilds it. Raises on a
     store failure: a forget that could not erase must not be confirmed."""
@@ -612,8 +708,16 @@ async def erase_entity(uid: str, name: str) -> int:
 
     try:
         row = await _store.read(uid)
-        if row is None or (name and not name_pattern(name).search(str(row[1] or "") + "\n" + str(row[0] or ""))):
+        if row is None:
             return 0
+        if name and not name_pattern(name).search(str(row[1] or "") + "\n" + str(row[0] or "")):
+            if mode() in ("off", "", "False", "false", "0"):
+                # card off: no reads at all - a stored card that carries ANY promise is dropped (its full subjects cannot be
+                # checked without the store, and a card is never served while off); otherwise main's path exactly
+                if not _card_has_promises(str(row[0] or "")):
+                    return 0
+            elif not await _promises_may_name(uid, str(row[0] or ""), name_pattern(name)):
+                return 0
         n = int(await _store.remove(uid) or 0)
     except Exception as exc:  # noqa: BLE001
         if _no_table(exc):
