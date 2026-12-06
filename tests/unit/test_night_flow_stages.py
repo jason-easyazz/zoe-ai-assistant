@@ -144,6 +144,21 @@ def test_every_unit_a_flow_stage_names_has_a_template_in_the_repo():
     assert missing_templates(units) == [], "a flow stage names a unit with no template in scripts/setup/systemd or scripts/night/systemd (a ghost stage)"
 
 
+def test_the_night_still_waits_for_a_running_training_job_as_main_did(tmp_path):
+    """Main's protection, kept (review on #2778): the flow no longer STARTS zoe-training.service, but a job running under that name must still hold the sleep back -
+    the unit orders itself after it and the driver's busy check names it. Control in-test: the same night with the unit idle is not held."""
+    unit = (SYSTEMD / "zoe-night-window.service").read_text()
+    after = next(ln for ln in unit.splitlines() if ln.startswith("After="))
+    assert "zoe-training.service" in after.split("=", 1)[1].split()
+    assert "zoe-training.service" in nw.NightCfg().busy_units
+    w, host, cfg = make(tmp_path)
+    assert "zoe-training.service" in cfg.busy_units
+    assert w.busy_now() == ""                                               # control: nothing running, the night is not held
+    real = w.unit_state
+    w.unit_state = lambda u: "active" if u == "zoe-training.service" else real(u)
+    assert w.busy_now() == "zoe-training.service is running"
+
+
 def test_the_ghost_check_catches_a_re_added_ghost_unit_negative_control():
     ghost = nw.FlowStage("ghost_prep", "pre", 0, ("nothing",), 60.0, 60.0, False, 0, "zoe-ghost-prep.service (presleep)")
     assert missing_templates(flow_units(stages=(ghost, *nw.FLOW_STAGES))) == ["zoe-ghost-prep.service"]
@@ -350,7 +365,8 @@ def test_the_unit_carries_every_post_stage_in_flow_order_and_a_plain_presleep():
     line = next(ln for ln in body.splitlines() if ln.startswith("ExecStart="))
     stages = re.search(r"--after-stages (\S+)", line).group(1).split(",")
     assert stages == list(nw.POST_STAGE_NAMES)
-    assert re.search(r"^ExecStartPre=-\S+ --presleep$", body, re.M) and "presleep-extra" not in body and "zoe-training" not in body
+    assert re.search(r"^ExecStartPre=-\S+ --presleep$", body, re.M) and "presleep-extra" not in body
+    assert not [ln for ln in body.splitlines() if ln.startswith("Exec") and "zoe-training" in ln], "the flow never STARTS the old training unit"
     with pytest.raises(SystemExit):
         nw.build_parser().parse_args(["--presleep-extra", "x.service"])          # retired by removal: the mechanism had no other user
     parsed = nw.configure(nw.build_parser().parse_args(line.split("night_window.sh", 1)[1].split()))

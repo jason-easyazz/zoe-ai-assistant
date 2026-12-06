@@ -97,8 +97,12 @@ def test_the_window_stops_and_starts_no_service_around_the_stage(tmp_path):
 
 
 def test_the_real_stage_issues_no_stop_start_or_restart_of_any_unit_and_control(tmp_path, monkeypatch):
-    """The test above runs the WINDOW around a stand-in script, so it proves what the window does. This one runs the REAL stage (``router_selftrain.night_train``) with
-    only its heavy work replaced (trainer, export, scoring, the candidate read) and watches every process it spawns: it may ASK systemd (is-active), never change it."""
+    """The test above runs the WINDOW around a stand-in script, so it proves what the window does. This one runs the REAL stage body, ``router_selftrain.night_train``.
+
+    EXACTLY what it proves: the stage's OWN code - its guards, its ordering, its bookkeeping, everything between the replaced calls - issues no systemd change and no
+    sudo / kill / docker. What it does NOT prove: anything inside the five calls replaced here (``run_trainer``, ``export_gguf``, ``run_eval``, ``check_candidate``,
+    ``build_training_set``), which in a real night spawn the trainer, the exporter and a scratch sidecar. Those replacements are made to FAIL the test if they are handed
+    a systemctl command or asked to touch a household unit, and the last block checks from the source that none of the real five calls ``systemctl`` at all."""
     import subprocess
     from types import SimpleNamespace
     spawned: list = []
@@ -124,7 +128,12 @@ def test_the_real_stage_issues_no_stop_start_or_restart_of_any_unit_and_control(
     monkeypatch.setattr(rs, "build_training_set", lambda c, s: tmp_path / "merged.jsonl")
     ran: list = []
 
+    def no_unit_change(what, argv=()):
+        words = [str(x) for x in argv]
+        assert "systemctl" not in " ".join(words) and not {rs.BRAIN_UNIT, rs.SIDECAR_UNIT} & set(words), f"{what} was handed a service command: {words}"
+
     def fake_trainer(cmd, timeout_s=None):
+        no_unit_change("the trainer", cmd)
         ran.append("train")
         (Path(cmd[cmd.index("--out") + 1]) / "merged").mkdir(parents=True, exist_ok=True)
         return 31.0
@@ -140,6 +149,13 @@ def test_the_real_stage_issues_no_stop_start_or_restart_of_any_unit_and_control(
     assert systemd_calls, "precondition: the stage asked systemd whether the household services are down"
     assert not [c for c in systemd_calls if any(v in c for v in changing)], systemd_calls
     assert not [c for c in spawned if os.path.basename(c[0]) in ("sudo", "pkill", "killall", "docker")], spawned
+    # the five replaced calls, read from the source: none of the real ones calls systemctl (or the module's systemctl helper) - so what they were replaced with hides no stop
+    import ast
+    import inspect
+    for fn in (rs.run_trainer, rs.export_gguf, rs.run_eval, rs.check_candidate, rs.build_training_set):
+        src = inspect.getsource(fn)
+        called = {n.func.id for n in ast.walk(ast.parse(src.lstrip() if not src.startswith("def") else src)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        assert "systemctl" not in called and "systemctl" not in src, f"{fn.__name__} touches systemd: the claim above no longer holds"
     # control: the same watch SEES a stop when one is issued (the module's own helper, the way any code path in it would stop a unit)
     spawned.clear()
     rs.systemctl("stop", rs.BRAIN_UNIT, check=False)
@@ -391,18 +407,22 @@ def test_with_self_training_off_nothing_is_done_for_the_stage(tmp_path, monkeypa
     w.cfg.selftrain_script, w.cfg.selftrain_pending = spying(w.cfg.selftrain_script), spying(w.cfg.selftrain_pending)
     assert w.run() == nw.EXIT_OK, w.outcome
     assert stage_runs(host) == []
-    # Review 6 December (4): off = the stages are NOT BUILT - no router job record, no router event, nothing router-shaped in the per-job list or the counts; the night
-    # carries exactly ONE static line derived from the one read. Control run: the off records built again -> a router record is found.
+    # Review 6 December (4): off = the stages are NOT BUILT - no router job record, no router event, nothing router-shaped in the per-job list or the counts.
+    # Review 7 December: and NOTHING written about the router at all - no report field, no summary token, no markdown line (off = one value read, main's report).
+    # Control run 2026-12-07: router_armed() writing rec["router_selftrain"] = "off" again -> the three "nothing written" assertions below fail.
     assert [j["name"] for j in w.jobs if j["name"].startswith("router")] == [], "no router job record while off"
     routerish = re.compile(r"router_train|router_finish|router stage|ZOE_ROUTER_SELFTRAIN|self-train")
     assert not [e["msg"] for e in w.rec["events"] if routerish.search(e["msg"])], [e["msg"] for e in w.rec["events"] if routerish.search(e["msg"])]
-    assert w.rec["router_selftrain"] == "off"
-    report = json.loads(next(w.cfg.report_dir.glob("*.json")).read_text())
-    assert report["router_selftrain"] == "off" and not [j for j in report["jobs"] if j["name"].startswith("router")]
+    anything_router = re.compile(r"router_train|router_finish|router stage|router_selftrain|ZOE_ROUTER_SELFTRAIN|self-?train", re.I)   # not the router SERVICE's own stop/start lines (main's report has those)
+    assert "router_selftrain" not in w.rec
+    report_text = next(w.cfg.report_dir.glob("*.json")).read_text()
+    report = json.loads(report_text)
+    assert "router_selftrain" not in report and not [j for j in report["jobs"] if j["name"].startswith("router")]
+    assert not [k for k in report if anything_router.search(k)], [k for k in report if anything_router.search(k)]
     line = nw.summary_line({**w.rec, "outcome": "ok", "exit": 0, "jobs": w.jobs})
-    assert len(routerish.findall(line)) == 0 and line.count("router_selftrain=off") == 1, line          # the one token, nothing in jobs= or the counts
+    assert not anything_router.search(line), line
     md = next(w.cfg.report_dir.glob("*.md")).read_text()
-    assert [ln for ln in md.splitlines() if routerish.search(ln)] == ["Router self-training: off (ZOE_ROUTER_SELFTRAIN as the unit passed it; no router stage was built)"]
+    assert [ln for ln in md.splitlines() if anything_router.search(ln)] == []
     assert not any("unloading the 12B and compacting for router_train" in e["msg"] for e in w.rec["events"])
     router_cmds = [c for c in host.cmds if STAGE in " ".join(c[0])] + [a for a in launched if STAGE in str(a)]
     assert router_cmds == [], f"router commands launched: {router_cmds}"           # not one: the flag is read in-process
@@ -462,7 +482,7 @@ def test_with_the_flag_off_nothing_imports_typed_env_or_touches_sys_path_except_
         w.run()
         assert imports and {c for _n, c in imports} == {"repass_flag"}, imports        # main's own read, exactly there
         assert mutations and {c for _op, c in mutations} == {"repass_flag"}, mutations
-    assert not [j for j in w.jobs if j["name"].startswith("router")] and w.rec.get("router_selftrain") == "off"
+    assert not [j for j in w.jobs if j["name"].startswith("router")] and "router_selftrain" not in w.rec
     assert not any(STAGE in " ".join(c[0]) for c in host.cmds)
 
 

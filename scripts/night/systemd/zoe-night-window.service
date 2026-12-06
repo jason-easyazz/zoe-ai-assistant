@@ -13,7 +13,10 @@
 # A refusal (exit 2: lock held, panel busy, RAM does not fit) and a restore failure (exit 4) show up as a failed unit on purpose.
 [Unit]
 Description=Zoe night window (the 12B dreams; Zoe sleeps for about an hour)
-After=zoe-backup.service zoe-memory-export.service
+# zoe-training.service is NOT started by this flow and has no template here (the old 02:00 generation-0 job; its timer and unit were removed from the box 2026-10-18).
+# The name stays in After= and in the driver's busy check (NightCfg.busy_units) as main had it: ordering against a unit that does not exist is a no-op, and if
+# anything ever runs under that name again the night still waits for it instead of sleeping Zoe beside a training job.
+After=zoe-training.service zoe-backup.service zoe-memory-export.service
 
 [Service]
 Type=oneshot
