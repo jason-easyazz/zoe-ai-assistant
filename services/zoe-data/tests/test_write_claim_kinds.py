@@ -840,3 +840,18 @@ def test_coordinated_verbs_each_need_the_receipt_of_their_own_action(reply, rece
     for kind in receipts:
         wr.record(UID, kind, "row-1", "test")
     assert (_stream_all(reply, started) == reply) is kept, receipts
+
+
+# ---- a change blocker is the change verb's OWN object, not any word in the clause (review on #2822, 2026-12-07) ---------
+@pytest.mark.parametrize("reply, kept", [
+    # worse than main before the fix: a false "done" passed because the note's SUBJECT held a blocker word
+    ("I've updated your notes about the course.", False),
+    ("I've changed your reminder about the course to 3pm.", False),
+    ("I've moved your calendar event about the topic to Friday.", False),
+    # controls: the non-write constructions the blockers exist for are still no claim
+    ("I've changed my mind about that reminder.", True), ("I've changed course on that.", True),
+    ("I've changed the subject.", True), ("I've changed tack.", True),
+])
+def test_a_change_blocker_counts_only_as_the_verbs_own_object(reply, kept):
+    assert (_run(reply) == reply) is kept, reply
+    assert (_stream_all(reply, wr.begin()) == reply) is kept, reply

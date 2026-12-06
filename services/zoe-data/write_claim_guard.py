@@ -486,7 +486,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     if (now_ or sure or standing_) and _particle_after(toks, i, p_particles) \
                             and not (p_unless and i + 1 < len(toks) and toks[i + 1] in p_unless) \
                             and not (tok in lang.when_verbs and not calendar_turn and not _names_when(toks, padded, lang)) \
-                            and not (p_action in ("change", "update") and any(_has_phrase(padded, b) for b in lang.change_blockers)) \
+                            and not (p_action in ("change", "update") and _changes_no_stored_thing(toks, i, lang)) \
                             and not (tok in lang.concrete_verbs and not home_turn and not _names_house_thing(padded, lang)) \
                             and _own_object(p_kind, padded, lang) is not False:
                         # "I'll add that to your list right now": a write promised for THIS turn. Never with an "if" anywhere in
@@ -532,7 +532,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     continue            # "I've taken note of it" is no removal; "I've taken it OFF your calendar" is
                 if unless_next and i + 1 < len(toks) and toks[i + 1] in unless_next:
                     continue            # "I've moved on to the next bit" is no calendar move
-                if action in ("change", "update") and any(_has_phrase(padded, b) for b in lang.change_blockers):
+                if action in ("change", "update") and _changes_no_stored_thing(toks, i, lang):
                     continue            # "I've changed my mind about that reminder" changes no reminder
                 if tok in lang.when_verbs and not calendar_turn and not _names_when(toks, padded, lang):
                     continue            # "I've moved to the next topic." names nothing of the calendar's
@@ -623,6 +623,14 @@ def _own_object(kind: str, padded: str, lang: "_Lang") -> Optional[bool]:
     if objects is None:
         return None
     return any(_has_phrase(padded, o) for o in objects)
+
+
+def _changes_no_stored_thing(toks: list, i: int, lang: "_Lang") -> bool:
+    """The change verb at ``i`` has one of ``change_blockers`` as its OWN object - "changed my mind (about that reminder)",
+    "changed course", "changed the subject": no stored thing is changed. Only the words straight after the verb count: a
+    blocker word later in the clause is content ("I've updated your notes about the course" is still a note-change claim)."""
+    rest = toks[i + 1:]
+    return any(rest[:len(b.split())] == b.split() for b in lang.change_blockers)
 
 
 def _particle_after(toks: list, i: int, particles: frozenset) -> bool:
