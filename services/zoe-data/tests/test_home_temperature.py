@@ -268,7 +268,9 @@ def test_the_brains_slots_run_the_same_resolver(monkeypatch, slots, sent):
 
     write_intent_gate.reset_state()
     monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
-    write_intent_gate.note_turn("member-x", "put it on cool with the fan mode low please")     # the person asked for these
+    asked = [{"cool": "put it on cool", "fan": "put it on fan only"}[slots["mode"]]] if slots.get("mode") else []
+    asked += ["put the fan on low"] if slots.get("fan") else []
+    write_intent_gate.note_turn("member-x", " and ".join(asked) or "set it please")      # the person asked for these slots
     h = _House(monkeypatch, TWO, ROOMS)
     reply = asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", **slots}), "member-x"))
     assert h.sent == sent, reply
@@ -285,108 +287,179 @@ def _mode(v):
 
 
 _FAN_LOW = {"entity_id": DEN, "action": "set_fan_mode", "data": {"fan_mode": "low"}}
+SAME = "same"        # the unit's power state after the call is whatever it was before
 
-# (the person's words, the model's slots, the commands that may be sent). Each runs against a unit that is ON and one that is
-# OFF, and the unit's final power state is checked: only a command the person asked for may change it.
+# (the person's words, the model's slots, the commands that may be sent, the unit's power state afterwards). Each runs against
+# a unit that is ON and one that is OFF.
 _POWER_CASES = [
-    # plain set point, the model added a mode: only the temperature
-    ("set the den to 22 degrees", {"mode": "cool", "temperature": 22}, [_temp(22.0)]),
-    ("set the temperature on the den unit to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)]),      # "on the den unit" is no "on"
-    ("set the den aircon to 22 but don't turn it on", {"mode": "cool", "temperature": 22}, [_temp(22.0)]),   # a negated ask
-    ("make the den two degrees warmer", {"mode": "heat", "delta": 2}, [_temp(24.0)]),                        # relative change
-    ("set the den to 22", {"mode": "off", "temperature": 22}, [_temp(22.0)]),                                # injected off
-    ("set the den to 22", {"mode": "fan", "temperature": 22}, [_temp(22.0)]),                                # injected fan mode
-    ("set the den to 22", {"fan": "low", "temperature": 22}, [_temp(22.0)]),                                 # injected fan speed
-    ("set the den to 22", {"mode": "cool"}, []),                                                             # mode-only tool output
-    (None, {"mode": "cool", "temperature": 22}, [_temp(22.0)]),                                              # no noted turn
-    (None, {"mode": "cool"}, []),
+    # a set point; the model added a slot the person never asked for: only the temperature goes, power untouched
+    ("set the den to 22 degrees", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
+    ("set the temperature on the den unit to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),   # "on the den unit"
+    ("set the den aircon to 22 but don't turn it on", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
+    ("do not, under any circumstances, turn it on; set it to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
+    ("it's cold; set the temperature to 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),      # a word, not an ask
+    ("the fan is noisy; set the temperature to 22", {"fan": "low", "temperature": 22}, [_temp(22.0)], SAME),
+    ("make the den two degrees warmer", {"mode": "heat", "delta": 2}, [_temp(24.0)], SAME),                    # relative change
+    ("set the den to 22", {"mode": "off", "temperature": 22}, [_temp(22.0)], SAME),                            # injected off
+    ("set the den to 22", {"mode": "fan", "temperature": 22}, [_temp(22.0)], SAME),                            # injected fan mode
+    ("set the den to 22", {"fan": "low", "temperature": 22}, [_temp(22.0)], SAME),                             # injected fan speed
+    ("set the den to 22", {"mode": "cool"}, [], SAME),                                                         # mode-only tool output
+    (None, {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),                                          # no noted turn
+    (None, {"mode": "cool"}, [], SAME),
+    ("don't cool it, put the den on heat at 22", {"mode": "heat", "temperature": 22}, [_temp(22.0)], SAME),    # any negation: nothing backed
+    ("don't cool it, put the den on heat at 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),
+    ("put the den on heat at 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)], SAME),                   # asked heat, model said cool
     # the person asked for it: sent, mode first
-    ("put the den on cool at 22", {"mode": "cool", "temperature": 22}, [_mode("cool"), _temp(22.0)]),
-    ("turn the den aircon on and set it to 22", {"mode": "cool", "temperature": 22}, [_mode("cool"), _temp(22.0)]),
-    ("switch on the den aircon", {"mode": "cool"}, [_mode("cool")]),
-    ("don't cool it, put the den on heat at 22", {"mode": "heat", "temperature": 22}, [_mode("heat"), _temp(22.0)]),
-    ("don't cool it, put the den on heat at 22", {"mode": "cool", "temperature": 22}, [_temp(22.0)]),        # the negated mode
-    ("turn the den aircon off", {"mode": "off"}, [_mode("off")]),
-    ("put the den fan on low and set it to 22", {"fan": "low", "temperature": 22}, [_FAN_LOW, _temp(22.0)]),
-    ("den on fan only please", {"mode": "fan"}, [_mode("fan_only")]),
+    ("put the den on cool at 22", {"mode": "cool", "temperature": 22}, [_mode("cool"), _temp(22.0)], True),
+    ("turn the den aircon on and set it to 22", {"mode": "cool", "temperature": 22}, [_mode("cool"), _temp(22.0)], True),
+    ("switch on the den aircon", {"mode": "cool"}, [_mode("cool")], True),
+    ("turn the den aircon off", {"mode": "off"}, [_mode("off")], False),
+    ("put the den fan on low and set it to 22", {"fan": "low", "temperature": 22}, [_FAN_LOW, _temp(22.0)], SAME),
+    ("den on fan only please", {"mode": "fan"}, [_mode("fan_only")], True),
 ]
 
 
-def _final_on(was_on, sent):
-    on = was_on
-    for cmd in sent:
-        if cmd["action"] == "set_hvac_mode":
-            on = cmd["data"]["hvac_mode"] != "off"
-    return on
+def _stateful(h, unit):
+    """Make the fake house's one unit change with what is sent to it, so its final power state is OBSERVED, not derived."""
+    async def post(path, payload, **asked):
+        h.sent.append(payload)
+        if payload.get("entity_id") == unit["entity_id"] and payload.get("action") == "set_hvac_mode":
+            unit["state"] = payload["data"]["hvac_mode"]
+            unit["on"] = unit["state"] != "off"
+        return {"message": "Successfully executed"}
+    return post
 
 
-@pytest.mark.parametrize("was_on", [True, False], ids=["unit_on", "unit_off"])
-@pytest.mark.parametrize("said, slots, sent", _POWER_CASES)
-def test_only_the_persons_own_words_change_the_power_state(monkeypatch, said, slots, sent, was_on):
-    """Live 2026-12-06: "set the temperature to 23" reached the dispatch as ``{mode: cool, temperature: 23}`` (the model added
-    the mode), the mode went first and the unit, which was off, started running. Rule: a mode or fan command is sent only when
-    the person's own noted words ask for it; with no words noted, none is inferred from the model's slots. Exact commands and
-    the unit's final power state are asserted, for a unit that is on and one that is off.
-    Controls: ``_mode_backed`` returning True always -> every "injected" case sends a mode; the negation strip removed ->
-    "but don't turn it on" sends cool; the old ``\\bon\\b`` rule -> "on the den unit" sends cool."""
+def _run_slots(monkeypatch, noted, slots, was_on, *, target=22.0):
     import intent_router
     import write_intent_gate
 
     write_intent_gate.reset_state()
     monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
-    if said is not None:
+    for said in noted:
         write_intent_gate.note_turn("member-x", said)
-    unit = _unit(DEN, "Den Unit", target=22.0, on=was_on, state="cool" if was_on else "off")
+    unit = _unit(DEN, "Den Unit", target=target, on=was_on, state="cool" if was_on else "off")
     h = _House(monkeypatch, [unit], ROOMS)
+    monkeypatch.setattr(smart_home_service, "_ha_post", _stateful(h, unit))
+
+    async def list_devices(climate=False):                  # the SAME dict each read, so a sent mode shows in the next read
+        return [unit]
+    monkeypatch.setattr(smart_home_service, "list_devices", list_devices)
     reply = asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", "room": "den", **slots}),
                                                      "member-x"))
     write_intent_gate.reset_state()
+    return h, unit, reply
+
+
+@pytest.mark.parametrize("was_on", [True, False], ids=["unit_on", "unit_off"])
+@pytest.mark.parametrize("said, slots, sent, final", _POWER_CASES)
+def test_only_the_persons_own_words_change_the_power_state(monkeypatch, said, slots, sent, final, was_on):
+    """Live 2026-12-06: "set the temperature to 23" reached the dispatch as ``{mode: cool, temperature: 23}`` (the model added
+    the mode), the mode went first and the unit, which was off, started running. Rule: a mode or fan command is sent only when
+    the person's own noted words ask for it; with no words noted, none is inferred from the model's slots. The exact commands
+    and the fake unit's OBSERVED power state are asserted, for a unit that is on and one that is off.
+    Controls: ``climate_ask.backs_mode`` returning True always -> every unasked case sends a mode and the off unit ends on;
+    the negation rule removed -> "but don't turn it on" sends cool."""
+    import intent_router
+
+    h, unit, reply = _run_slots(monkeypatch, [] if said is None else [said], slots, was_on)
     assert h.sent == sent, reply
-    asked_power = any(c["action"] == "set_hvac_mode" for c in sent)
-    assert _final_on(was_on, h.sent) == (was_on if not asked_power else sent[0]["data"]["hvac_mode"] != "off")
+    assert unit["on"] is (was_on if final == SAME else final), (said, slots, unit["state"])
     if not sent:
         assert reply == intent_router.CLIMATE_NOT_ASKED
 
 
 def test_two_overlapping_turns_by_one_member_must_both_ask(monkeypatch):
-    """A tool call carries no turn id, and a later turn by the same member replaces the words a pending turn would consult.
-    Both turns noted within the window must back the command: "set it to 22" overlapped by "turn the den aircon on" (another
-    turn's words) does not turn the first turn's set point into a mode command. Control: reading only the latest noted turn ->
-    the mode is sent."""
+    """A tool call carries no turn id. Every turn noted inside the window must back the command: "set it to 22" overlapped by
+    "turn the den aircon on" (another turn's words) does not turn the first turn's set point into a mode command.
+    Control: reading only the newest noted turn -> the mode is sent and the off unit ends on."""
+    h, unit, _ = _run_slots(monkeypatch, ["set the den to 22", "turn the den aircon on"], {"mode": "cool", "temperature": 22}, False,
+                            target=23.0)
+    assert h.sent == [_temp(22.0)] and unit["on"] is False
+    h, unit, _ = _run_slots(monkeypatch, ["put the den on cool", "yes turn it on and make it 22"],
+                            {"mode": "cool", "temperature": 22}, False, target=23.0)
+    assert h.sent == [_mode("cool"), _temp(22.0)] and unit["on"] is True
+
+
+def test_an_old_turn_never_backs_a_later_tool_call(monkeypatch):
+    """Review: the newest noted turn was honoured for five minutes. A turn older than the window backs nothing: an old "turn it
+    on" does not start the unit when a later tool call arrives with a mode slot."""
     import intent_router
     import write_intent_gate
 
     write_intent_gate.reset_state()
     monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
-    write_intent_gate.note_turn("member-x", "set the den to 22")
+    clock = [1000.0]
+    monkeypatch.setattr(write_intent_gate.time, "monotonic", lambda: clock[0])
     write_intent_gate.note_turn("member-x", "turn the den aircon on")
-    h = _House(monkeypatch, [_unit(DEN, "Den Unit", target=23.0, on=False, state="off")], ROOMS)
-    asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", "room": "den", "mode": "cool",
-                                                                                 "temperature": 22}), "member-x"))
-    assert h.sent == [_temp(22.0)]
-    h.sent.clear()
-    write_intent_gate.reset_state()
-    write_intent_gate.note_turn("member-x", "put the den on cool")
-    write_intent_gate.note_turn("member-x", "yes turn it on and make it 22")
+    assert write_intent_gate.climate_asks("member-x") == [frozenset({"power_on"})]
+    clock[0] += write_intent_gate.CLIMATE_WINDOW_S + 1
+    assert write_intent_gate.climate_asks("member-x") == []
+    unit = _unit(DEN, "Den Unit", target=23.0, on=False, state="off")
+    h = _House(monkeypatch, [unit], ROOMS)
+    monkeypatch.setattr(smart_home_service, "_ha_post", _stateful(h, unit))
     asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", "room": "den", "mode": "cool",
                                                                                  "temperature": 22}), "member-x"))
     write_intent_gate.reset_state()
-    assert h.sent == [_mode("cool"), _temp(22.0)]
+    assert h.sent == [_temp(22.0)] and unit["on"] is False
 
 
-def test_a_stale_noted_turn_backs_nothing(monkeypatch):
-    import intent_router
+def test_more_turns_than_are_kept_backs_nothing(monkeypatch):
+    """Review: a cap on kept turns could drop a conflicting turn that is still inside the window. When a turn inside the window
+    is dropped, the reader is told the set is incomplete (None) and nothing is backed until the window has passed."""
     import write_intent_gate
 
     write_intent_gate.reset_state()
     monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
-    write_intent_gate.note_turn("member-x", "put the den on cool at 22")
-    monkeypatch.setattr(write_intent_gate, "_TURN_TTL_S", -1.0)                  # the note went stale
-    h = _House(monkeypatch, [_unit(DEN, "Den Unit", target=23.0, on=False, state="off")], ROOMS)
+    clock = [5000.0]
+    monkeypatch.setattr(write_intent_gate.time, "monotonic", lambda: clock[0])
+    write_intent_gate.note_turn("member-x", "set the den to 22")                       # the pending turn: asked for no mode
+    for _ in range(write_intent_gate._CLIMATE_KEPT):
+        clock[0] += 0.5
+        write_intent_gate.note_turn("member-x", "put the den on cool")
+    assert write_intent_gate.climate_asks("member-x") is None
+    h, unit, _ = None, None, None
+    import intent_router
+    unit = _unit(DEN, "Den Unit", target=23.0, on=False, state="off")
+    h = _House(monkeypatch, [unit], ROOMS)
+    monkeypatch.setattr(smart_home_service, "_ha_post", _stateful(h, unit))
     asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", "room": "den", "mode": "cool",
                                                                                  "temperature": 22}), "member-x"))
+    assert h.sent == [_temp(22.0)] and unit["on"] is False
+    clock[0] += write_intent_gate.CLIMATE_WINDOW_S + 1
+    assert write_intent_gate.climate_asks("member-x") == []
     write_intent_gate.reset_state()
-    assert h.sent == [_temp(22.0)]
+
+
+def test_the_turn_store_keeps_tokens_never_the_words(monkeypatch):
+    """Review: the first version kept each member's last messages in the process, where a forget could not reach them. Only the
+    ask tokens are kept: nothing of what was said is in the store."""
+    import climate_ask
+    import write_intent_gate
+
+    write_intent_gate.reset_state()
+    monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
+    write_intent_gate.note_turn("member-x", "my door code is 4417, put the den on cool at 22")
+    kept, _overflow = write_intent_gate._climate["member-x"]
+    assert [a for a, _at in kept] == [frozenset({"cool"})]
+    assert all(tok in climate_ask.TOKENS for a, _at in kept for tok in a)
+    assert "4417" not in repr(write_intent_gate._climate)
+    write_intent_gate.reset_state()
+
+
+@pytest.mark.parametrize("said, tokens", [
+    ("it's cold; set the temperature to 22", set()), ("the fan is noisy; set the temperature to 22", set()),
+    ("I want to dry my clothes, set it to 22", set()), ("make it cooler in the den", set()), ("turn the heating up", set()),
+    ("do not, under any circumstances, turn it on; set it to 22", set()), ("never mind, don't put it on cool", set()),
+    ("turn it on", {"power_on"}), ("switch on the den aircon", {"power_on"}), ("start the aircon", {"power_on"}),
+    ("turn the den aircon off", {"off"}), ("put it on heat", {"heat"}), ("set it to heat mode", {"heat"}),
+    ("cool mode please", {"cool"}), ("den on fan only please", {"fan_only"}), ("put the fan on low", {"fan_speed"}),
+    ("put it on cool with the fan on low please", {"cool", "fan_speed"}), ("turn it on to cool", {"cool"}),
+])
+def test_what_counts_as_an_ask(said, tokens):
+    import climate_ask
+
+    assert set(climate_ask.asks(said)) == tokens, said
 
 
 # ── 4. WHO: the one sender, the REAL kernel, and each device's setting ───────────────────────────────────────────────────────

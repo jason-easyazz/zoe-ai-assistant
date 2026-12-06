@@ -209,9 +209,7 @@ def note_turn(user_id: str, message: str) -> None:
         now = time.monotonic()
         _turns.pop(uid, None)
         _turns[uid] = (text, now)
-        _recent[uid] = (_recent.pop(uid, []) + [(text, now)])[-_RECENT_KEPT:]
-        while len(_recent) > _MAX:
-            _recent.pop(next(iter(_recent)))
+        _note_climate(uid, text, now)
         if is_refusal(text):
             _asked.pop(uid, None)         # "actually cancel that" / "no thanks" / "don't add it": the write conversation is over
             _offered.pop(uid, None)
@@ -246,19 +244,38 @@ def note_reply(user_id: str, reply: str) -> None:
         return
 
 
-#: user id -> the last few noted turns [(message, noted at)]: a tool call carries no turn id, so a caller that must not act on
-#: the wrong turn's words reads EVERY turn the member noted in the last moments (two overlapping turns: both must agree)
-_recent: dict = {}
-_RECENT_KEPT = 4
+# What each recent turn ASKED of a climate unit (``climate_ask.asks``: tokens such as "power_on" or "cool", never the words).
+# A tool call carries no turn id, so a caller that must not act on the wrong turn's ask reads EVERY turn the member noted
+# inside the window. Entries older than the window are dropped when the next turn is noted and are never returned.
+_climate: dict = {}
+CLIMATE_WINDOW_S = 45.0
+_CLIMATE_KEPT = 16
 
 
-def noted_recent(user_id: str, within_s: float) -> list:
-    """The member's own words for the brain turn(s) in progress: the latest noted turn (while not stale) and every other one
-    noted in the last ``within_s`` seconds, newest first. Empty when nothing is noted. For a caller that must tell what the
-    PERSON asked from what the model added to a tool call. Words are data; never logged here."""
-    now = time.monotonic()
-    got = [(t, at) for t, at in reversed(_recent.get((user_id or "").strip(), ())) if now - at <= _TURN_TTL_S]
-    return [t for i, (t, at) in enumerate(got) if i == 0 or now - at <= within_s]
+def climate_asks(user_id: str) -> Optional[list]:
+    """The ask tokens of every turn this member noted in the last ``CLIMATE_WINDOW_S`` seconds, newest first. ``[]`` = no turn
+    in the window (an older turn never counts). ``None`` = more turns were noted in the window than are kept, so the set is
+    not complete and nothing may be inferred from it. Tokens only; never raises."""
+    try:
+        now = time.monotonic()
+        kept, overflowed_at = _climate.get((user_id or "").strip(), ([], 0.0))
+        if overflowed_at and now - overflowed_at <= CLIMATE_WINDOW_S:
+            return None
+        return [asks for asks, at in reversed(kept) if now - at <= CLIMATE_WINDOW_S]
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _note_climate(uid: str, text: str, now: float) -> None:
+    import climate_ask
+
+    kept, overflowed_at = _climate.pop(uid, ([], 0.0))
+    kept = [(a, at) for a, at in kept if now - at <= CLIMATE_WINDOW_S]
+    if len(kept) >= _CLIMATE_KEPT:
+        kept, overflowed_at = kept[1:], now          # a turn still inside the window was dropped: readers are told (None)
+    _climate[uid] = (kept + [(climate_ask.asks(text), now)], overflowed_at)
+    while len(_climate) > _MAX:
+        _climate.pop(next(iter(_climate)))
 
 
 def _noted(user_id: str) -> Optional[str]:
@@ -269,7 +286,7 @@ def _noted(user_id: str) -> Optional[str]:
 
 
 def reset_state() -> None:
-    _recent.clear()
+    _climate.clear()
     _turns.clear()
     _asked.clear()
     _offered.clear()

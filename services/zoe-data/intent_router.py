@@ -6995,54 +6995,19 @@ _CLIMATE_MODE_SLOT = {"cool": "cool", "heat": "heat", "dry": "dry", "fan": "fan_
                       "heat_cool": "heat_cool", "off": "off"}
 
 
-# What the PERSON's own words must hold before a mode / fan command the model put in a tool call is sent. A mode sent to a unit
-# that is off turns it on, and "off" turns it off: when the person's words do not back it, it is never inferred from the
-# model's slots (live 2026-12-06: every "set the temperature to 23" arrived with ``mode: cool`` and started the unit).
-_CLIMATE_NEGATED_RX = re.compile(r"\b(?:don'?t|dont|do not|without|not|never|no need to|instead of)\b[^.?!;,]{0,40}", re.IGNORECASE)
-_CLIMATE_POWER_ON_RX = re.compile(
-    r"\b(?:turn|switch|power)\s+on\b"                                              # "switch on the aircon"
-    r"|\b(?:turn|switch|power|put|pop)\b[^.?!;,]{0,25}\bon\b(?!\s+(?:the|my|our|a|in|at)\b)"   # "turn it on", "put it on cool"
-    r"|\b(?:start|run|fire up)\b[^.?!;,]{0,20}\b(?:air ?con\w*|a ?c|unit|heater|heating|cooling)\b", re.IGNORECASE)
-_CLIMATE_MODE_RX = {
-    "cool": re.compile(r"\b(?:cool|cooling|cold)\b", re.IGNORECASE),
-    "heat": re.compile(r"\b(?:heat|heating|heater)\b", re.IGNORECASE),
-    "dry": re.compile(r"\b(?:dry|dehumidify|dehumidifier)\b", re.IGNORECASE),
-    "fan_only": re.compile(r"\bfan (?:mode|only)\b|\b(?:just|only) the fan\b|\b(?:on|to) fan\b", re.IGNORECASE),
-    "auto": re.compile(r"\b(?:auto|automatic)\b", re.IGNORECASE),
-    "off": re.compile(r"\b(?:turn|switch|power|shut)\b[^.?!;,]{0,25}\boff\b|\b(?:turn|switch|power)\s+off\b", re.IGNORECASE),
-}
-_CLIMATE_MODE_RX["heat_cool"] = _CLIMATE_MODE_RX["auto"]
-_CLIMATE_FAN_RX = re.compile(r"\bfan\b", re.IGNORECASE)
-#: a tool call carries no turn id: every turn the member noted this recently must back the command (two overlapping turns)
-_CLIMATE_TURN_WINDOW_S = 30.0
 CLIMATE_NOT_ASKED = "I haven't switched anything on or off. Tell me the temperature or the mode you'd like."
 
 
-def _climate_said(user_id: str) -> list:
-    """The member's own words for the turn(s) in progress, negated asks removed ("... but don't turn it on"). Empty when none is
-    noted (or it went stale): then nothing backs a mode or fan command."""
+def _climate_turns(user_id: str) -> list:
+    """What the member's own recent turns asked of a climate unit (``climate_ask`` tokens, ``write_intent_gate.climate_asks``).
+    ``[]`` when no turn is noted in the window, the set is incomplete, or it cannot be read: then nothing backs a mode or fan
+    command, and none is inferred from the model's slots."""
     try:
         import write_intent_gate
 
-        return [_CLIMATE_NEGATED_RX.sub(" ", t) for t in write_intent_gate.noted_recent(user_id, _CLIMATE_TURN_WINDOW_S)]
-    except Exception:  # noqa: BLE001 - no words = nothing backed
+        return write_intent_gate.climate_asks(user_id) or []
+    except Exception:  # noqa: BLE001 - no evidence = nothing backed
         return []
-
-
-def _mode_backed(mode: str, said: list) -> bool:
-    """Every noted turn asks for THIS mode by name, or (for a mode that runs the unit) asks for it to be turned on without
-    naming another mode."""
-    rx = _CLIMATE_MODE_RX.get(mode)
-
-    def one(t: str) -> bool:
-        if rx and rx.search(t):
-            return True
-        if mode == "off" or not _CLIMATE_POWER_ON_RX.search(t):
-            return False
-        # "turn it on" backs the mode the model chose - unless the person named a different one ("put it on heat")
-        return not any(r.search(t) for m, r in _CLIMATE_MODE_RX.items() if m != "off")
-
-    return bool(said) and all(one(t) for t in said)
 
 
 async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
@@ -7076,15 +7041,19 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
     fan = str(slots.get("fan") or "").strip().lower()
     wants_degrees = slots.get("temperature") not in (None, "") or slots.get("delta") not in (None, "")
     if mode or fan:
-        asked = _climate_said(user_id)
-        if mode and not _mode_backed(_CLIMATE_MODE_SLOT.get(mode, mode), asked):
-            logger.info("CLIMATE_SLOT_DROPPED slot=mode reason=%s", "not_asked" if asked else "no_turn")   # codes only
+        # A mode sent to a unit that is off turns it on, and "off" turns it off. The model adds these slots to plain set-point
+        # requests (live 2026-12-06), so each is sent only when every one of the person's own recent turns asked for it.
+        import climate_ask
+
+        turns = _climate_turns(user_id)
+        if mode and not climate_ask.backs_mode(mode, turns):
+            logger.info("CLIMATE_SLOT_DROPPED slot=mode reason=%s", "not_asked" if turns else "no_turn")     # codes only
             mode = ""
-        if fan and not (asked and all(_CLIMATE_FAN_RX.search(t) for t in asked)):
-            logger.info("CLIMATE_SLOT_DROPPED slot=fan reason=%s", "not_asked" if asked else "no_turn")
+        if fan and not climate_ask.backs_fan(turns):
+            logger.info("CLIMATE_SLOT_DROPPED slot=fan reason=%s", "not_asked" if turns else "no_turn")
             fan = ""
         if not (mode or fan or wants_degrees):
-            return CLIMATE_NOT_ASKED            # only a slot the person never asked for: nothing is sent, asked plainly
+            return CLIMATE_NOT_ASKED            # only a slot the person never asked for: nothing is sent, said plainly
     if mode:
         steps.append(("set_hvac_mode", {"setting": _CLIMATE_MODE_SLOT.get(mode, mode)}))
     if fan:
