@@ -16,6 +16,7 @@ import lookup_door
 from agent_safety import SSRFBlocked, assert_panel_host, is_allowed_panel_host
 from auth import (
     GUEST_USER_ID,
+    admin_role_or,
     get_current_user,
     require_admin,
     require_signed_in,
@@ -640,12 +641,13 @@ async def trigger_memory_consolidation(
         run_weekly_consolidation_for_all,
     )  # type: ignore[import]
     target_user = user_id or user["user_id"]
-    if target_user != user["user_id"] and user.get("role") != "admin":
+    is_admin = admin_role_or(user.get("role"), ("admin",))
+    if target_user != user["user_id"] and not is_admin:
         raise HTTPException(
             status_code=403,
             detail="Admin role required to consolidate another user",
         )
-    if user_id == "all" and user.get("role") == "admin":
+    if user_id == "all" and is_admin:
         return {"results": await run_weekly_consolidation_for_all(db=db)}
     return await run_weekly_consolidation(target_user)
 
@@ -660,9 +662,10 @@ async def trigger_memory_digest(
     from memory_digest import run_memory_digest, run_digest_for_all_active_users  # type: ignore[import]
     target_user = user_id or user["user_id"]
     # Only admins can trigger digest for other users
-    if target_user != user["user_id"] and user.get("role") != "admin":
+    is_admin = admin_role_or(user.get("role"), ("admin",))
+    if target_user != user["user_id"] and not is_admin:
         raise HTTPException(status_code=403, detail="Admin role required to digest another user")
-    if user_id == "all" and user.get("role") == "admin":
+    if user_id == "all" and is_admin:
         results = await run_digest_for_all_active_users(db=db)
         return {"results": results}
     result = await run_memory_digest(target_user, db=db)
@@ -672,7 +675,7 @@ async def trigger_memory_digest(
 @router.post("/run-digest")
 async def trigger_run_digest(user: dict = Depends(get_current_user)):
     """Manually trigger full nightly dreaming cycle including evolution notice (admin only)."""
-    if user.get("role") != "admin":
+    if not admin_role_or(user.get("role"), ("admin",)):
         raise HTTPException(status_code=403, detail="Admin role required")
     from memory_digest import run_digest_for_all_active_users  # type: ignore[import]
     digest_results = await run_digest_for_all_active_users()
@@ -698,7 +701,7 @@ async def trigger_agent_sync(user: dict = Depends(get_current_user)):
     Admin-only. Runs the same sync as Phase 5 of the Sunday dreaming cycle.
     Also hot-reloads Multica autopilot schedules into APScheduler.
     """
-    if user.get("role") != "admin":
+    if not admin_role_or(user.get("role"), ("admin",)):
         raise HTTPException(status_code=403, detail="Admin role required")
     from agent_sync import run_agent_sync  # type: ignore[import]
     result = await run_agent_sync()
@@ -963,7 +966,7 @@ async def a2a_task_result(task_id: str, user: dict = Depends(get_a2a_caller)):
         raise HTTPException(status_code=404, detail="Task not found")
     caller_user_id = user.get("user_id", "")
     # A2A agents (role=agent) can read any task; session users only see their own
-    if user.get("role") not in ("admin", "agent") and row["user_id"] != caller_user_id:
+    if user.get("role") != "agent" and not admin_role_or(user.get("role"), ("admin",)) and row["user_id"] != caller_user_id:
         raise HTTPException(status_code=403, detail="Not your task")
 
     def _ts(val):
@@ -2462,12 +2465,20 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
             from intent_router import Intent, execute_intent
             import reminder_service as _rs
 
+            _slots = dict(body.slots or {})
+            if intent_name == "reminder_create" and not _slots.get("request_id"):
+                # a retried tool call (same turn, same arguments) gets the same id; a different reminder in the turn another one
+                from reminder_turn_id import dispatch_request_id
+                _rid = dispatch_request_id(body.speculative_turn_id, _slots)
+                if _rid:
+                    _slots["request_id"] = _rid
+
             # a reminder for a day or time already gone: this endpoint keeps its 422 (its log and the brain's tool read the
             # status); only a spoken fast-path turn is answered with the sentence
             _tok = _rs.PAST_IS_AN_ERROR.set(True)
             try:
                 result = await execute_intent(
-                    Intent(name=intent_name, slots=dict(body.slots or {})), user_id=user_id
+                    Intent(name=intent_name, slots=_slots), user_id=user_id
                 )
             finally:
                 _rs.PAST_IS_AN_ERROR.reset(_tok)

@@ -11,7 +11,7 @@ from database import init_db
 from gemma_endpoint import gemma_base
 from typed_env import env_bool, env_float, env_int, env_list, env_str
 from push import broadcaster
-from auth import require_internal_token
+from auth import admin_role_or, require_internal_token
 import relay_ingress
 from routers import (
     calendar_router,
@@ -2789,7 +2789,7 @@ async def _resolve_subscribable_panel(panel_id: str, session_id: str | None, web
         if await _panel_allows_guest_push(panel_id) and await _panel_push_proven(websocket, panel_id):
             return panel_id
         return None
-    if role in {"admin", "agent"}:
+    if role == "agent" or admin_role_or(role, ("admin",)):
         # Trusted roles may subscribe to an explicit panel channel as-is.
         return panel_id or None
     if not panel_id:
