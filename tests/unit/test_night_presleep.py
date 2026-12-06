@@ -438,6 +438,36 @@ def test_an_originally_disabled_timer_is_still_disabled_after_uninstall(tmp_path
     assert f"enable --now {ORIGINALLY_DISABLED}" not in box.log.read_text() and f"enable {ORIGINALLY_DISABLED}" not in box.log.read_text()
 
 
+LEGACY_SNAPSHOT = ("installed=2026-11-11T00:00:00+08:00\ndreaming_timer_was=enabled\ndreaming_timer_left_enabled=0\n"
+                   "zoe-backup.timer_was=enabled\nzoe-memory-export.timer_was=enabled\n")   # the older installer's record format, as found on a box
+
+
+def _legacy_box(tmp_path):
+    box = Box(tmp_path)
+    box.night.mkdir(parents=True)
+    box.snap.write_text(LEGACY_SNAPSHOT)
+    for t in ("zoe-dreaming.timer", "zoe-backup.timer", "zoe-memory-export.timer"):     # the older installer stopped them
+        (box.d / f"{t}.enabled").unlink()
+        (box.d / f"{t}.active").unlink()
+    return box
+
+
+@pytest.mark.parametrize("reinstall_first", [False, True])
+def test_uninstall_restores_dreaming_from_an_older_installers_record(tmp_path, reinstall_first):
+    """An older installer recorded the dreaming timer as dreaming_timer_was. Control run while writing: uninstall/restore_timer reading only
+    zoe-dreaming.timer_was -> the dreaming timer stays disabled and this fails (both paths)."""
+    box = _legacy_box(tmp_path)
+    if reinstall_first:
+        r = box.run()
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert "zoe-dreaming.timer_was=enabled" in box.snap.read_text(), "the reinstall kept the original record, not the stopped state"
+    r = box.run("--uninstall")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert box.state("zoe-dreaming.timer")[0] == "enabled", r.stdout
+    assert box.state("zoe-backup.timer")[0] == "enabled" and box.state("zoe-memory-export.timer")[0] == "enabled"
+    assert not box.snap.exists()
+
+
 def test_a_second_install_never_overwrites_an_existing_snapshot(tmp_path):
     """The first snapshot is the truth. Control run while writing: snapshot() made to re-read every timer -> the reinstall records the timers it had disabled itself
     as disabled and this fails."""

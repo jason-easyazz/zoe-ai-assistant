@@ -63,6 +63,8 @@ check() {
 # the snapshot only when every timer is verified back; otherwise it keeps the snapshot, prints INCOMPLETE and exits 1, and a retry works.
 REPLACED_TIMERS=(zoe-backup.timer zoe-memory-export.timer zoe-dreaming.timer zoe-voice-regression.timer zoe-serena-pregate-restart.timer zoe-offbox-backup.timer zoe-backup-verify.timer)
 snap_get() { if [ -e "$STATE" ]; then sed -n "s/^$1=//p" "$STATE" | head -1; fi; }
+# the recorded enablement of a timer; a snapshot from an older installer named the dreaming timer's record dreaming_timer_was
+rec_was() { local v; v=$(snap_get "${1}_was"); if [ -z "$v" ] && [ "$1" = zoe-dreaming.timer ]; then v=$(snap_get dreaming_timer_was); fi; printf '%s' "$v"; }
 timer_enabled() { "$SYSTEMCTL" --user is-enabled "$1" 2>/dev/null || true; }
 timer_active() { "$SYSTEMCTL" --user is-active "$1" 2>/dev/null || true; }
 incomplete() { say "INCOMPLETE: $* - the snapshot $STATE is kept; fix the cause and re-run this command"; exit 1; }
@@ -179,7 +181,7 @@ router_recover() {
 # Put one timer back to its recorded state and verify it. Prints nothing on success; prints the reason on failure.
 restore_timer() {
   local t=$1 want act now_e now_a next
-  want=$(snap_get "${t}_was"); act=$(snap_get "${t}_active")
+  want=$(rec_was "$t"); act=$(snap_get "${t}_active")
   case "$want" in
     enabled)
       if [ "$act" = inactive ]; then ctl enable "$t" >/dev/null 2>&1 || { echo "enable failed"; return 0; }       # recorded enabled but not running: enable only
@@ -221,10 +223,10 @@ uninstall() {
   fi
   local t why bad=""
   for t in "${REPLACED_TIMERS[@]}"; do
-    [ -n "$(snap_get "${t}_was")" ] || continue
+    [ -n "$(rec_was "$t")" ] || continue
     why=$(restore_timer "$t")
     if [ -n "$why" ]; then say "NOT restored: $t ($why)"; bad="$bad $t"
-    else say "$t back to its recorded state ($(snap_get "${t}_was"), $(snap_get "${t}_active"))"; fi
+    else say "$t back to its recorded state ($(rec_was "$t"), $(snap_get "${t}_active"))"; fi
   done
   [ -z "$bad" ] || incomplete "uninstall could not restore or verify:$bad"
   do_it rm -f "${STATE:?}"
