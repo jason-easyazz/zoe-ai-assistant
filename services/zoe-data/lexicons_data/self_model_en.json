@@ -64,7 +64,7 @@
   "alarms": "set wake-up alarms"
  },
  "dark_asks": {
-  "web_lookup": {"verbs": ["search", "look(?:ing)? (?:\\w+ )?up", "look(?:ing)? for", "find", "browse", "check", "read", "go on", "get on", "use", "access", "get (?:to|at)"], "objects": ["the web", "the internet", "the net", "online", "on ?line", "websites?", "web ?pages?", "search engines?"], "alone": ["google\\w*", "bing", "duck ?duck ?go", "web search(?:es)?", "internet searche?s?"]}
+  "web_lookup": {"verbs": ["search", "look(?:ing)? (?:\\w+ )?up", "look(?:ing)? for", "find", "browse", "check", "read", "go on", "get on", "use", "access", "get (?:to|at)"], "objects": ["the web", "the internet", "the net", "online", "on ?line", "websites?", "web ?pages?", "search engines?"], "alone": ["google\\w*", "bing", "duck ?duck ?go", "web search(?:es)?", "internet searche?s?"], "local": ["my", "our"], "local_objects": ["notes?", "lists?", "calendar", "reminders?", "journal", "events?", "memor(?:y|ies)", "photos?", "messages?", "contacts?", "files?", "recipes?"], "place": ["online", "on ?line", "(?:on|over|via|using|through|from) (?:the )?(?:web|internet|net)", "(?:on|using|with|via) (?:google\\w*|bing|duck ?duck ?go)", "web search(?:es)?", "internet searche?s?"]}
  },
  "off_record_phrases": ["off the record"],
  "memory": {

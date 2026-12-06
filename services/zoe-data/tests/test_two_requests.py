@@ -28,8 +28,6 @@ TWO = [
     ("add cheese to my to do list and play some jazz", ["add cheese to my to do list", "play some jazz"]),
     ("remind me in 20 minutes to call the plumber and what's on tomorrow",
      ["remind me in 20 minutes to call the plumber", "what's on tomorrow"]),
-    ("remind me to take the bins out and set a timer for 5 minutes",
-     ["remind me to take the bins out", "set a timer for 5 minutes"]),
     ("set a timer for 5 minutes and what's on tomorrow", ["set a timer for 5 minutes", "what's on tomorrow"]),
     ("set a timer for ten minutes and will it rain today", ["set a timer for ten minutes", "will it rain today"]),
     ("turn off the kitchen ceiling light and what's on tomorrow", ["turn off the kitchen ceiling light", "what's on tomorrow"]),
@@ -55,6 +53,10 @@ ONE = [
     "set a timer for 5 minutes and 30 seconds", "set a timer for the pasta and the sauce",
     "what's on tomorrow and add milk", "what's the weather and turn off the lights", "tell me a joke",
     "add a reminder to turn off the oven and turn off the kitchen light",
+    "remind me tomorrow to turn off the oven and set a timer for 5 minutes",       # inside the reminder's task (codex, #2814)
+    "remind me to take the bins out and set a timer for 5 minutes",
+    "turn off the kitchen light and can you wait until tomorrow", "turn off the kitchen light and in an hour",
+    "turn off the kitchen light and do it at six", "set a timer for ten minutes and after dinner",
     "turn on the lamp", "add milk", "remind me in 4 minutes to take the bread out", "set a timer for 5 minutes",
 ]
 

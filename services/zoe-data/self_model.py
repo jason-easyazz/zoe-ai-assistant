@@ -272,7 +272,12 @@ def _dark_ask_res(lang: str) -> tuple:
     declared = {d["key"] for d in neutral().get("dark_flags", ())}
     for key, spec in (lex(lang).get("dark_asks") or {}).items():
         if key in declared:
-            out.append((key, tuple(_word_re(spec.get(part) or ["(?!x)x"]) for part in ("verbs", "objects", "alone"))))
+            ask = tuple(_word_re(spec.get(part) or ["(?!x)x"]) for part in ("verbs", "objects", "alone"))
+            # a request that names one of the person's OWN things ("my notes", "our calendar") is about that thing, not the web: it
+            # counts as a web ask only when it also names the web as the PLACE to look ("search my notes online")
+            local = re.compile(r"(?<!\w)(?:" + "|".join(spec.get("local") or ["(?!x)x"]) + r")\s+(?:\w+\s+)?(?:"
+                               + "|".join(spec.get("local_objects") or ["(?!x)x"]) + r")(?!\w)")
+            out.append((key, ask + (local, _word_re(spec.get("place") or ["(?!x)x"]))))
     return tuple(out)
 
 
@@ -303,8 +308,10 @@ def classify_can_you(x: str, lang: str) -> tuple:
                 return "unsupported", uid
         elif rx.search(x):
             return "unsupported", uid
-    for key, (verbs, objects, alone) in _dark_ask_res(lang):
+    for key, (verbs, objects, alone, local, place) in _dark_ask_res(lang):
         if alone.search(x) or (verbs.search(x) and objects.search(x)):
+            if local.search(x) and not place.search(x):
+                continue                     # "search my notes for Google" / "find my notes about the internet": a local lookup
             return "dark", key
     words = set(re.findall(r"\w+", x))
     for group, spec in (lex(lang).get("groups") or {}).items():

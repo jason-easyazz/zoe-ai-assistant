@@ -53,6 +53,13 @@ _BACK_REFERENCE = re.compile(
     r"\b(?:on|in|to|of|from|with|about|for|do|does|did|show|read|check|cancel|delete|remove|change|move|make|undo|keep)\s+"
     r"(?:it|them|that|those|this|these)\b")
 
+# A timing / modifier clause with no verb of its own ("wait until tomorrow", "can you wait until tomorrow", "in an hour", "at 5",
+# "after dinner", "do it at six"): it changes WHEN the first request happens, so it is never a separate request.
+_MODIFIER = re.compile(
+    r"(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?"
+    r"(?:(?:wait|hold\s+off|delay|postpone|leave\s+it|do\s+(?:it|that|this))\b"
+    r"|(?:in|at|after|before|until|till|by|for|within|around|tomorrow|tonight|later|today|this|next|every|once|when)\s+(?!you\b)\S)")
+
 # A command that can only be meant for Zoe, whatever came before it.
 _ZOE_COMMAND = re.compile(
     _LEAD + r"(?:remind\s+(?:me|us)\s+(?:to|about|at|in|on|tomorrow|tonight|next|this|every)\s+\S|set\s+(?:(?:a|an|the|me\s+a)\s+)?(?:[\w-]+\s+){0,2}?(?:timer|alarm|reminder)\b"
@@ -95,8 +102,10 @@ def first_command(text: str) -> str:
 
 def _starts_new_request(kind: str, head: str, tail: str) -> bool:
     """Whether ``tail`` (lower-cased, after a joiner) is a separate request after a ``kind`` command whose words so far are ``head``."""
-    if _BACK_REFERENCE.search(tail):
+    if _BACK_REFERENCE.search(tail) or _MODIFIER.match(tail):
         return False
+    if kind == "reminder" and _ZOE_COMMAND.match(tail) and not _QUESTION.match(tail) and re.search(r"\bto\s+\S", head):
+        return False                       # "remind me tomorrow to turn off the oven and set a timer ...": inside the reminder's task
     if _QUESTION.match(tail) or _ZOE_COMMAND.match(tail):
         return True
     if kind == "reminder":
