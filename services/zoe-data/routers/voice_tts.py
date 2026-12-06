@@ -32,6 +32,7 @@ from log_redaction import utterance_tag as _utt_tag
 from typed_env import env_bool, env_float, env_int, env_list, env_str
 from user_filters import is_unidentified as _is_unidentified
 import voice_first_sound as _first_sound
+import voice_heard as _voice_heard
 import voice_speculation as _speculation
 import voice_phrases as _vp
 import voice_stt_stream as _stt_stream
@@ -5719,6 +5720,9 @@ async def voice_command(
                 # panel on "thinking" (PR #1999 review).
                 _card_sent = False
                 _screen_finished = False
+                # ZOE_VOICE_HEARD_ONLY (default OFF -> None, nothing tagged): this reply's recorded sentences, so the panel's
+                # barge report can cut the saved reply back to what was actually played (voice_heard.py).
+                _heard_reply = _voice_heard.begin(panel_id, session_id, effective_user)
 
                 async def _finish_panel_screen(reply: str) -> None:
                     """The answer card (FULL text — the estate scrolls, and a card REPLACES the
@@ -5775,6 +5779,7 @@ async def voice_command(
                         # acknowledgement, not part of what Zoe actually answered).
                         if record:
                             full_reply_parts.append(s)
+                        _heard_keys = _heard_reply.sentence(s, record) if _heard_reply is not None else {}
                         await _bc_stream.broadcast(_panel_channel(panel_id), "voice:responding", {
                             "panel_id": panel_id,
                             "text": s,
@@ -5797,6 +5802,7 @@ async def voice_command(
                                 "chunk": chunk_index,
                                 "text": s[:80],
                                 "provider": _tts_provider,
+                                **_heard_keys,
                             })
                             yield (header + "\n").encode()
                             yield base64.b64encode(wav_bytes) + b"\n"
@@ -5817,6 +5823,7 @@ async def voice_command(
                             "chunk": chunk_index,
                             "text": s[:80],
                             "provider": audio_resp.headers.get("X-Zoe-TTS-Provider", "fallback"),
+                            **_heard_keys,
                         })
                         yield (header + "\n").encode()
                         yield base64.b64encode(audio_resp.body) + b"\n"
@@ -6631,6 +6638,29 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
 
     if _spec_gate is not None:
         _spec_gate.speculative_transcript = transcript
+
+    # ── The turn after a barge-in (ZOE_VOICE_HEARD_ONLY, default OFF -> None, no work) ──
+    # The panel marks the turn it sends after a barge-in with how much of the interrupted reply had played: the saved reply is
+    # cut back to that (voice_heard.py). A whole-utterance "stop" over a reply then just stops: a ``skipped`` done frame, no
+    # brain, nothing spoken, no follow-up window - unless media is playing, where "stop" may be meant for the music and the
+    # turn goes on as the command it is on main.
+    _barge_kind = _voice_heard.on_barge_turn(payload, panel_id, transcript, speculative=_spec_gate is not None, spawn=_spawn_bg)
+    if _barge_kind == "stop":
+        if await _media_playing():
+            logger.info("voice/turn_stream panel=%s barge stop left to the command path: media is playing", panel_id)
+        else:
+            try:
+                from voice_metrics import voice_turn_count
+                voice_turn_count.labels(outcome="barge_stop", path="turn_stream").inc()
+            except Exception:
+                pass
+            _stop_frame = _voice_heard.stop_frame(payload)
+
+            async def _barge_stopped():
+                yield (_json.dumps(_stop_frame) + "\n").encode()
+            return StreamingResponse(
+                _barge_stopped(), media_type="application/x-zoe-audio-stream", headers={"Cache-Control": "no-cache"}
+            )
 
     if not transcript:
         try:

@@ -1530,6 +1530,52 @@ succeeds (`healed leaked stream volume`). The honest trade (research §5): a tru
   false-commit rate this shows; phase 3 (heard prefix on the wire + sidecar trim) pairs with A1.
   Rollback: remove the flag, restart.
 
+### What a barge-in leaves in the history, and a "stop" that just stops (`ZOE_VOICE_HEARD_ONLY`, default OFF, 2026-11-28)
+
+Two faults, both on the streamed panel lane. (1) The stream saved every sentence it had *synthesised*
+as what the person heard; synthesis runs ahead of the speaker and a barge-in kills playback, so the
+saved reply (and the Flue sidecar's own history, which holds the whole generated reply) claimed
+sentences that never played. (2) Conversation enders count only in conversation mode, so "stop" over
+a one-shot reply became a turn of its own (the music-stop fast path, or the brain) and drew a spoken
+answer.
+
+Mechanics (`services/zoe-data/voice_heard.py`; daemon: `_HeardLedger`, `_note_barge`,
+`_attach_barge_report`):
+
+- **Server tags, daemon reports.** With the flag on, each recorded sentence's chunk header carries
+  `rid` (the reply) and `seq` (its index); fillers and acks carry none. The daemon keeps a playback
+  ledger for the persistent player (a row per chunk: starts at max(bytes offered, previous end),
+  lasts its PCM duration) and, when a barge-in kills that player, works out what had played less
+  `BARGE_PLAYOUT_LATENCY_MS`. The NEXT turn it sends (the barge seed) carries
+  `"barge": {"v": 1, "rid", "played", "part_seq", "part_ms", "part_total_ms", "played_ms"}`. Never on
+  a wake turn, a window turn, a speculative turn, or more than 60 s later; a held turn's merged retry
+  repeats it. A player the ledger did not feed (a one-blob reply, an announcement) reports `{"v": 1}`.
+- **The cut.** `on_barge_turn` rewrites the newest assistant row of that session, only if it still
+  holds the full reply, to the sentences played to their end plus the heard part of the one in flight
+  (by character share, cut back to a finished word; under 15 % counts as nothing), then ` …`, with
+  `interrupted: true` in the row's metadata. Nothing heard = the row is just `…`.
+- **The brain is told once.** The session's next brain turn opens with one plain line
+  (`voice_heard.take_note` via `zoe_flue_client._heard_only_line`): the same slot and reasoning as the
+  write-claim correction. Not a delimited block, so the sidecar keeps it beside the reply it corrects;
+  it rides in the latest user message, so the cached prefix is untouched. The core lane reads the
+  rewritten row through `_load_voice_history`.
+- **Stop.** A marked barge turn whose WHOLE utterance is a stop phrase (the conversation enders plus
+  `be quiet / quiet / shh / shush / hush / enough / stop it / shut up / zip it`, wake name and courtesy
+  words at the edges ignored) is answered with one done frame, `skipped: "barge_stop"`: no brain, no
+  speech, and the daemon's existing `skipped` handling ends the follow-up chain (an open conversation
+  also gets `conversation_end`). "stop the music" is not a whole-utterance stop. While Music Assistant
+  or a media player is PLAYING the turn is left to the command path, as on main.
+- **Log.** One `VOICE_BARGE kind=stop|words|noise panel= played=<n>/<sent>[ cut=1] played_ms=` line per
+  marked turn; never the words.
+
+Compatibility: an old daemon sends no `barge` key and ignores the header tags, so nothing is cut and
+no turn is treated as a barge; an old (or flag-off) server ignores the key. Flag off: no tags, no
+rewrite, no note, "stop" is the turn it was (pinned: `tests/test_voice_heard_only.py`,
+`tests/unit/test_voice_daemon_heard_report.py`). Not covered: the blocking `/turn` lane, one-blob
+replies, the memory passes and the session bridge (they still see the full reply), and the note is
+English only. Before turning it on: deploy the daemon (`deploy-pi-voice.sh`), then check on the panel
+that `played` in `VOICE_BARGE` matches what was audibly heard.
+
 ### Brain side of a barge-in — abort the Flue turn (flag-dark, 2026-10-03)
 
 Stopping playback does not stop the brain. With `ZOE_FLUE_ABORT_ON_CANCEL` off (the default), a
