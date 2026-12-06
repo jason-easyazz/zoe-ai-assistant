@@ -803,3 +803,40 @@ def test_a_continuation_request_after_a_replaced_claim_still_gets_its_failure_li
     _run("I've set a reminder to call Robin at 11am.", user_text="remind me to call Robin at 11am", session_id=SID_)
     out = _run("Okay. I've set a reminder to call Sam at 11am.", user_text="and Sam too", session_id=SID_)
     assert out.startswith("Okay.") and HONEST in out
+
+
+def _stream_all(reply: str, started) -> str:
+    """The reply fed to guard_stream one character at a time (the receipts are already recorded)."""
+    import asyncio
+
+    async def go():
+        async def deltas():
+            for ch in reply:
+                yield ch
+        return "".join([d async for d in g.guard_stream(deltas(), UID, started)])
+    return asyncio.run(go())
+
+
+# ---- two verbs joined without a new subject: each target takes ITS verb's action (review on #2822, 2026-12-07) ---------
+@pytest.mark.parametrize("reply, receipts, kept", [
+    # worse than main before the fix: both receipts are there, the reply is true, and it was replaced ("didn't manage to add")
+    ("I've started a timer and removed milk from your shopping list.", ("timer", "list_removed"), True),
+    ("I've started a timer and cancelled your reminder.", ("timer", "reminder_removed"), True),
+    ("I've sent the message and added milk to your shopping list.", ("message", "list"), True),
+    # controls: each half still needs its OWN receipt, and of its own action
+    ("I've started a timer and removed milk from your shopping list.", ("timer",), False),
+    ("I've started a timer and removed milk from your shopping list.", ("list_removed",), False),
+    ("I've started a timer and removed milk from your shopping list.", ("timer", "list"), False),      # an ADD receipt is not a removal
+    ("I've started a timer and cancelled your reminder.", ("timer",), False),
+    ("I've sent the message and added milk to your shopping list.", ("message",), False),
+    # one verb, unchanged
+    ("I've started a timer.", ("timer",), True), ("I've started a timer.", (), False),
+])
+def test_coordinated_verbs_each_need_the_receipt_of_their_own_action(reply, receipts, kept):
+    out = _run(reply, *receipts)
+    assert (out == reply) is kept, (receipts, out)
+    # the streamed reply is judged the same way
+    started = wr.begin()
+    for kind in receipts:
+        wr.record(UID, kind, "row-1", "test")
+    assert (_stream_all(reply, started) == reply) is kept, receipts

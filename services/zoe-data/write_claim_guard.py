@@ -564,7 +564,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                         continue        # "The restaurant was booked solid": a past passive with no target noun claims no write
                     else:
                         kinds = () if verb_kind == "any" else (verb_kind,)
-                found.append((_action_kinds(kinds, action, lang), progressive))
+                found.append((_coordinated_action_kinds(kinds, tok, action, toks, lang), progressive))
                 prev_claimed = True
                 break                   # one claim per clause: its target nouns are already all in ``kinds``
         if found:
@@ -575,6 +575,28 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
             # sentence); judged then, every kind still needs its own receipt.
             return Claim(kinds=ordered, lang=lang.code, honest=honest, in_progress=any(p for _, p in found))
     return None
+
+
+def _coordinated_action_kinds(kinds: tuple, verb: str, action: str, toks: list, lang: "_Lang") -> tuple:
+    """The receipt kinds of a clause whose verb is a limited one (``verb_kinds``) joined to ANOTHER claim verb without a new
+    subject: "I've started a timer and removed milk from your shopping list". ``_named_kinds`` keeps the second verb's target
+    (the list) in ``kinds``; here each target takes the action of the verb it belongs to - the timer is STARTED (a timer
+    receipt), the milk is REMOVED (a list-removal receipt) - instead of both taking the first verb's. Any other clause: exactly
+    ``_action_kinds(kinds, action)``."""
+    if not (lang.verb_kinds and verb in lang.verb_kinds):
+        return _action_kinds(kinds, action, lang)
+    cut = next((i for i in range(len(toks) - 1) if toks[i] in lang.coordinators and toks[i + 1] in lang.verbs), None)
+    if cut is None:
+        return _action_kinds(kinds, action, lang)
+    head, tail = " " + " ".join(toks[:cut]) + " ", " " + " ".join(toks[cut + 1:]) + " "
+    mine = tuple(k for k in kinds if k not in lang.targets or any(_has_phrase(head, p) for p in lang.targets[k]))
+    theirs = tuple(k for k in kinds if k not in mine and any(_has_phrase(tail, p) for p in lang.targets[k]))
+    tail_action = lang.verbs[toks[cut + 1]][4]
+    out = list(_action_kinds(mine, action, lang))
+    for k in _action_kinds(theirs, tail_action, lang):
+        if k not in out:
+            out.append(k)
+    return tuple(out)
 
 
 def _action_kinds(kinds: tuple, action: str, lang: "_Lang") -> tuple:
