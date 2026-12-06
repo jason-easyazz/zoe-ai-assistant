@@ -1,0 +1,51 @@
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 8ce8e01..2b5b481 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -103,6 +103,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+             model, no_alloc, hparams, type_k, type_v,
+             v_trans, offload, unified, size_swa, n_seq_max,
+             hparams.n_swa, hparams.swa_type, mem_other_swa, filter_swa, reuse, share);
++
++    // a full-size SWA cache can hold every position, so keep them all when a sequence state is saved
++    kv_swa->set_keep_masked_swa(swa_full);
+ }
+ 
+ void llama_kv_cache_iswa::clear(bool data) {
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 80742ed..09bac63 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -2394,7 +2394,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
+             add_cell = add_cell && (seq_id == -1 || cells.seq_has(i, seq_id));
+ 
+             // check the cell is not SWA-masked
+-            if (add_cell && seq_id != -1) {
++            if (add_cell && seq_id != -1 && !keep_masked_swa) {
+                 const bool is_masked = llama_hparams::is_masked_swa(n_swa, swa_type, cells.pos_get(i), cells.seq_pos_max(seq_id));
+ 
+                 add_cell = !is_masked;
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index acff46e..0cff580 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -120,6 +120,10 @@ public:
+ 
+     ~llama_kv_cache() = default;
+ 
++    // when set, state_write() of a single sequence also saves the cells that fall outside the sliding window.
++    // used with a full-size SWA cache (--swa-full), so a restored state still holds every position
++    void set_keep_masked_swa(bool keep) { keep_masked_swa = keep; }
++
+     //
+     // llama_memory_i
+     //
+@@ -301,6 +305,8 @@ private:
+     // SWA
+     const uint32_t n_swa = 0;
+ 
++    bool keep_masked_swa = false;
++
+     const bool is_indexer = false;
+ 
+     // env: LLAMA_ATTN_ROT_DISABLE

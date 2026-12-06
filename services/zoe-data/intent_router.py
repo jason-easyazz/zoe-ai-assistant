@@ -3618,8 +3618,14 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamp
     failure (so ok:false still means real failure)."""
     slots = intent.slots or {}
     title = str(slots.get("title") or "").strip()
-    if not title:
-        return None
+    try:
+        from calendar_service import BareTitle, is_bare_title
+        if is_bare_title(title):      # a day alone is never an event: nothing is written, she asks what to call it
+            return BareTitle().line()
+    except Exception as exc:      # noqa: BLE001 - the door cannot load: the next block answers as main did
+        logger.debug("calendar title check unavailable: %s", exc)
+        if not title:
+            return None
     raw_date = slots.get("date")
     now = _zoe_now()
     if raw_date:
