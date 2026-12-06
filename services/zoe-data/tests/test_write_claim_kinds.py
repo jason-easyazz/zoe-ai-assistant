@@ -40,7 +40,7 @@ def _clean(monkeypatch):
     monkeypatch.delenv("ZOE_WRITE_CLAIM_GUARD", raising=False)
     wr.reset()
     g._LAST_REPLACED.clear()
-    g._load_tools()                 # a warmed process: the tool registry is read at start-up, never by a turn
+    g.warm()                        # a warmed process, as after start-up: the registry and the modules a turn needs are loaded
     yield
     wr.reset()
     g._LAST_REPLACED.clear()
@@ -717,6 +717,10 @@ def test_a_cold_one_shot_turn_reads_only_the_file_main_reads(monkeypatch):
         assert "self_model_registry.json" not in reads, reads
         assert out.startswith("I didn't manage to change that"), out        # cold: main's kind of line, no capability lookup
         assert not ({"forget_topic", "memory_quality"} & set(sys.modules)), "the forget check imported with no forget clause"
+        # round 13: a bare "I've forgotten." on a forget turn would need the forget-request check; cold, it is not asked
+        cold = g.guard_text("Done - I've forgotten.", UID, wr.begin(), user_text="forget what I told you about my favourite biscuit")
+        assert not ({"forget_topic", "memory_quality"} & set(sys.modules)), "a cold one-shot turn imported for the forget check"
+        assert cold == "Done - I've forgotten.", "cold = main: main does not judge a bare forgotten"
     finally:
         for m, mod in had.items():
             if mod is not None:

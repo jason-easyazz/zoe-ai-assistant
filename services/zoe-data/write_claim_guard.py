@@ -1236,7 +1236,9 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
         standing = standing_allowed(user_text)
         emotional = _emotional(user_text)
         implied_kind = implied_kind or request_kind(user_text)
-        forget_turn = _lazy(lambda: _is_forget_request(user_text))      # asked only when a clause needs it (it imports)
+        # asked only when a clause needs it, and only once warm: the check imports two modules, and before the warm-up a
+        # one-shot turn judges exactly as main does (main has no bare-"forgotten" recognition)
+        forget_turn = _lazy(lambda: _WARMED and _is_forget_request(user_text))
         cal_turn = calendar_turn(user_text)
         hm_turn = home_turn(user_text)
         for i, sentence in enumerate(split_sentences(reply)):
@@ -1314,7 +1316,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     standing = standing_allowed(user_text)
     emotional = _emotional(user_text)
     implied_kind = implied_kind or request_kind(user_text)
-    forget_turn = _lazy(lambda: _is_forget_request(user_text))      # asked only when a clause needs it (it imports)
+    forget_turn = _lazy(lambda: _WARMED and _is_forget_request(user_text))   # (the stream is always warm by here)
     cal_turn = calendar_turn(user_text)
     hm_turn = home_turn(user_text)
     quiet = None        # the claim dropped silently on an emotional turn (guard_text does the same)
