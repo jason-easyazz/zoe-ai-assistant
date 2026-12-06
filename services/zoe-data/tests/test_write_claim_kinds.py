@@ -625,9 +625,10 @@ async def test_a_turn_ahead_of_the_warm_up_loads_nothing_on_the_event_loop(monke
     assert all(t != loop_thread for _name, t in where), [n for n, t in where if t == loop_thread]
 
 
-def test_a_one_shot_reply_ahead_of_the_warm_up_is_passed_not_judged_on_the_loop(monkeypatch, caplog):
+def test_a_one_shot_reply_ahead_of_the_warm_up_is_judged_as_on_main(monkeypatch):
+    """One-shot before the warm-up = main's behaviour: it is judged inline (the first load happens there, as it always has on
+    main). Only the streamed path waits off the loop. An unbacked claim is never passed through because the guard was cold."""
     import asyncio
-    import logging
 
     import brain_dispatch
 
@@ -636,8 +637,16 @@ def test_a_one_shot_reply_ahead_of_the_warm_up_is_passed_not_judged_on_the_loop(
 
     async def on_loop():
         return brain_dispatch._claim_guarded_text(reply, "add milk", UID, wr.begin(), {})
-    with caplog.at_level(logging.INFO):
-        assert asyncio.run(on_loop()) == reply
-    assert "WRITE_CLAIM_UNWARMED" in caplog.text
-    monkeypatch.setattr(g, "_WARMED", True)
-    assert asyncio.run(on_loop()) != reply, "once warmed, the same unbacked claim is replaced"
+    assert asyncio.run(on_loop()) != reply
+
+
+def test_a_coordinated_device_or_message_action_keeps_its_own_kind():
+    """Review: a fallback kind was dropped whenever a primary kind sat in the same clause, so one receipt backed two actions."""
+    assert g.find_claim("I have set the reminder and the heater to 21.").kinds == ("reminder", "device")
+    assert set(g.find_claim("I have sent the message and added milk to your shopping list.").kinds) == {"message", "list"}
+    assert _run("I have set the reminder and the heater to 21.", "reminder") != "I have set the reminder and the heater to 21."
+    assert _run("I have set the reminder and the heater to 21.", "reminder", "device") == "I have set the reminder and the heater to 21."
+    # the heater as what the reminder is ABOUT stays a reminder claim only
+    assert g.find_claim("I've set a reminder to check the heater.").kinds == ("reminder",)
+    assert g.find_claim("I've set a reminder for the fan and the oven.").kinds == ("reminder",)
+    assert g.find_claim("I've set a reminder about the heater and the gate.").kinds == ("reminder",)

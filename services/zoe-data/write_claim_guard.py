@@ -602,7 +602,29 @@ def _named_kinds(padded: str, lang: "_Lang", verb: Optional[str] = None) -> tupl
         # ``verb``: the claim verb of the clause (None = a user's request, where any naming counts)
         named = tuple(k for k in named if k not in lang.target_verbs or verb in lang.target_verbs[k])
     primary = tuple(k for k in named if k not in lang.fallback_kinds)
-    return primary or named
+    if not primary:
+        return named
+    # A fallback noun beside a primary kind is usually part of what the primary thing is ABOUT ("a reminder to check the
+    # heater"). It is its own claimed action only when it is a coordinated object ("set the reminder AND the heater to 21",
+    # "sent the message and added milk to your list"): then both kinds are kept and each needs its own receipt.
+    return tuple(k for k in named if k not in lang.fallback_kinds or _coordinated(padded, lang.targets[k]))
+
+
+_DET = r"(?:the|my|your|our|a|an)\s+"
+
+
+def _coordinated(padded: str, phrases_: tuple) -> bool:
+    """One of ``phrases_`` is joined to the clause's objects by "and" / "," - and is not the object of "for" / "about"
+    ("a reminder for the fan and the oven" is about them)."""
+    for p in phrases_:
+        if not _has_phrase(padded, p):
+            continue
+        q = re.escape(p)
+        if re.search(rf"\b(?:for|about|regarding)\s+(?:{_DET})?{q}\b", padded):
+            continue
+        if re.search(rf"\b{q}\s+and\b|\band\s+(?:{_DET})?{q}\b", padded):
+            return True
+    return False
 
 
 @lru_cache(maxsize=1)
