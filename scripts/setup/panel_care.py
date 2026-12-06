@@ -164,7 +164,12 @@ class Panel:
         jid = f"{int(time.time() * 1000)}-{os.getpid()}"
         t = int(self.ssh_timeout if timeout is None else timeout)
         cmd = (f"setsid -w bash -c {q(JOB_WRAPPER)} _ {q(lock)} {jid} {q(self.gen)} {t} "
-               f"{q(script)} </dev/null >{q(lock)}/job-{jid}.log 2>&1 & p=$!; wait $p; rc=$?; rm -f {q(lock)}/job-{jid}.pid {q(lock)}/job-{jid}.log; exit $rc")
+               f"{q(script)} </dev/null >{q(lock)}/job-{jid}.log 2>&1 & p=$!; wait $p; rc=$?; "
+               # the session LEADER ending (or being killed) says nothing about the rest of its session: the pid file goes only
+               # when pgrep -s positively says the whole session is gone (exit 1); otherwise stop_jobs / the unlock own it
+               f"f={q(lock)}/job-{jid}.pid; s=$(cat \"$f\" 2>/dev/null); "
+               f"if [ -n \"$s\" ]; then pgrep -s \"$s\" >/dev/null; [ $? = 1 ] && rm -f \"$f\"; fi; "
+               f"rm -f {q(lock)}/job-{jid}.log; exit $rc")
         return self.run(cmd, timeout=t + 3)
 
     def stop_jobs(self) -> bool:
@@ -460,6 +465,14 @@ def _unlock(panel: Panel) -> None:
     if panel.keep_lock:
         say(f"    the lock {panel.p(LOCK)} is KEPT: a remote job could not be confirmed stopped, or the panel was not "
             "verified recovered")
+        return
+    # Every tracked job, from the moment it is launched, is stopped and CONFIRMED gone before the lock goes - also when the
+    # run ends early (a backup job whose ssh dropped, a pre-live job, Ctrl-C). stop_jobs retires the generation first, so
+    # a job that never reached the panel cannot start later either. Not confirmed = the lock is kept.
+    if not panel.stop_jobs():
+        panel.keep_lock = True
+        say(f"    the lock {panel.p(LOCK)} is KEPT: a remote job of this run could not be confirmed stopped - check the "
+            "sessions in its job-*.pid files (pgrep -s <id>) are gone, then remove it by hand")
         return
     lk = q(panel.p(LOCK))
     try:
@@ -884,15 +897,18 @@ def cmd_restore(a: argparse.Namespace) -> int:
     items = [f for f in manifest["files"] if not a.only or f["path"] in a.only]
     if a.only and len(items) != len(a.only):
         raise Fail(2, f"--only names a path that is not in this backup: {sorted(set(a.only) - {f['path'] for f in items})}")
-    todo, manual, existed, planned = [], [], set(), {}
+    todo, manual, existed, planned, mode_only = [], [], set(), {}, {}
     for f in items:
         data = (src / _local_rel(f["path"])).read_bytes()
         if md5(data) != f["md5"]:
             raise Fail(2, f"the backup copy of {f['path']} does not match its manifest md5; refusing")
-        live, w = _probe_setting(panel, f["path"])
-        if live == f["md5"]:
+        live, w, mode = _probe_setting(panel, f["path"])
+        want = _private_mode(f["path"], f["mode"])      # env files: owner-only, whatever the backup recorded
+        if live == f["md5"] and mode == want:
             continue
-        planned[f["path"]] = (live, w)
+        if live == f["md5"]:
+            mode_only[f["path"]] = f"{mode} -> {want}"
+        planned[f["path"]] = (live, w, mode)
         if w.startswith("E"):
             existed.add(f["path"])
         (todo if w.endswith("W") else manual).append((f, data))
@@ -900,10 +916,11 @@ def cmd_restore(a: argparse.Namespace) -> int:
         say(f"    NOT writable as the panel user, restore by hand with sudo: {f['path']} "
             f"(copy {src / _local_rel(f['path'])} over, mode {f['mode']})")
     if not todo:
-        say("==> nothing to restore: every writable file already matches the backup")
+        say("==> nothing to restore: every writable file already matches the backup (content and mode)")
         return 0
     voice = any(f["path"].startswith(VOICE_SETTINGS) for f, _ in todo)
-    say(f"==> restore {len(todo)} file(s) from {src}: {' '.join(f['path'] for f, _ in todo)}")
+    say(f"==> restore {len(todo)} file(s) from {src}: "
+        + " ".join(f["path"] + (f" (mode only: {mode_only[f['path']]})" if f["path"] in mode_only else "") for f, _ in todo))
     say(f"    then {'restart ' + panel.unit + ' and verify; revert on failure' if voice else 'no restart (kiosk files apply at the next kiosk start)'}")
     if a.dry_run:
         say("==> dry run: nothing was changed")
@@ -962,12 +979,13 @@ def cmd_restore(a: argparse.Namespace) -> int:
 TMP = ".panel-care.new"
 
 
-def _probe_setting(panel: Panel, path: str) -> tuple[str, str]:
-    """(md5 of the live file or "", E|N exists + W|R writable) - read-only."""
+def _probe_setting(panel: Panel, path: str) -> tuple[str, str, str]:
+    """(md5 of the live file or "", E|N exists + W|R writable, octal mode through any link or "") - read-only."""
     live = panel.run(f"md5sum < {q(path)} 2>/dev/null | cut -c1-32").stdout.decode().strip()
     w = panel.out(f"p={q(path)}; if [ -e \"$p\" ]; then e=E; [ -w \"$p\" ] && w=W || w=R; "
                   f"else e=N; [ -w \"$(dirname \"$p\")\" ] && w=W || w=R; fi; echo $e$w").strip()
-    return live, w
+    mode = panel.out(f"stat -L -c %a {q(path)} 2>/dev/null").strip()
+    return live, w, mode
 
 
 def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path, voice: bool) -> None:

@@ -106,6 +106,22 @@ Known limit: a restore staging write whose ssh was cut can reach the panel after
 nothing ever renames it live (each run stages and renames under its own generation's name); delete it by hand.
 Deploy staging has no such leftover: its per-run directory is gone, so a late write fails.
 
+**Remote jobs, and the files that track them.** Every tracked job runs through `Panel.job` (the generation-checked
+wrapper). Jobs: deploy backup copy, swap, restart (deploy, restore and both recoveries), revert copy-back, prune,
+restore rename, restore `daemon-reload`, the recovery's rename and `daemon-reload`. The lock is never removed
+until `stop_jobs` has confirmed every one of them gone, on every way out (success, refusal, error, Ctrl-C).
+
+| File (in `~/.zoe-voice/`) | Created by | Removed by | What confirms the session is gone |
+|---|---|---|---|
+| `.panel-care.lock/` | `_lock` (`mkdir`) | `_unlock`, only after `stop_jobs` confirms, and only while `gen` is still this run's; kept on any unverified outcome | `stop_jobs` (below) |
+| `.panel-care.lock/gen` | `_lock`; rewritten by `stop_jobs` under `gen.lock` | with the lock dir | n/a (the fence: a job of an older generation refuses to start) |
+| `.panel-care.lock/gen.lock` | the job wrapper / `stop_jobs` (`flock`) | with the lock dir | n/a |
+| `.panel-care.lock/job-<id>.pid` (session id) | the job wrapper, under `gen.lock`, before the job runs | the waiter only when `pgrep -s` exits 1 (whole session gone, not just the leader); else `stop_jobs` after every session is gone and the user manager has no job for the unit; else with the lock dir after that confirmation | `pgrep -s <id>` exit 1 (an error is "alive"), then `systemctl --user list-jobs` exit 0 with no job for the unit |
+| `.panel-care.lock/job-<id>.log` | the waiter's redirect | the waiter; else with the lock dir | n/a |
+| `.panel-care.lock/new.<gen>/` (deploy staging) | `_deploy_locked` (plain `mkdir`, `cat >` over stdin) | the swap (renamed live), `unstage`, the recovery, the unlock | not a job: a late write fails, its directory is gone |
+| `.panel-care-backups/<ts>/` | the backup job | the prune job (beyond `--keep`) | as for any job |
+| `<path>.panel-care.new.<gen>` (restore staging, beside the target) | `_stage_settings` (plain, stdin, umask 077) | the rename job; the recovery's sweep | not a job: see the known limit above |
+
 ## Roll back by hand
 
 First make sure no panel_care job is alive: for each `~/.zoe-voice/.panel-care.lock/job-*.pid`,
@@ -141,7 +157,7 @@ wins). The example is the one documented list; `tests/unit/test_panel_as_code.py
 daemon reads a name the example does not list. For values (non-secret only) use
 `scripts/maintenance/panel_env_drift.py --show-values`.
 
-`restore` checks each backup copy against its manifest md5, skips files already identical, and lists files
+`restore` checks each backup copy against its manifest md5, skips files already identical in content AND mode (an env file must be owner-only; a mode-only fix is listed as `mode only: <now> -> <wanted>` and goes through the same verify-or-revert), and lists files
 the panel user cannot write (`/etc`, `/opt`) with what to copy by hand with sudo. It takes the lock, re-reads
 each file it will write (a change since the plan = exit 3, nothing written), then takes a fresh `-pre-restore`
 backup under the lock, and refuses (exit 3) if a file it would overwrite could not be saved. A changed

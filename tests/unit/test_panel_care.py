@@ -1039,3 +1039,103 @@ def test_ctrl_c_while_a_restore_recovery_stops_its_jobs_is_exit_5_and_keeps_the_
     out = capsys.readouterr().out
     assert "could NOT be confirmed stopped" in out and "pre-restore" in out and "is KEPT" in out
     assert (w.home / ".zoe-voice" / pc.LOCK).is_dir()
+
+
+def test_a_backup_job_whose_ssh_dropped_is_stopped_before_the_unlock(w, monkeypatch):
+    """Review 6 December (5): a dropped ssh during the BACKUP job (before the swap) left the job running while the unlock
+    removed the lock. Every tracked job is now stopped and confirmed gone before any unlock. Here the backup job keeps
+    running on the panel (and would write a marker 3 s later); the run must kill it before it releases the lock."""
+    _v2(w)
+    real_job, started = pc.Panel.job, []
+
+    def job(self, script, *a, **kw):
+        if "ABSENT" in script and not started:
+            real_run = pc.Panel.run
+
+            def launch_and_drop(self2, cmd, stdin=None, timeout=None):
+                started.append(subprocess.Popen([str(w.tmp / "bin" / "ssh"), ALIAS, cmd],
+                                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+                time.sleep(1)                                            # the job is running on the panel now...
+                raise pc.Fail(2, "ssh: connection dropped")              # ...and the local side loses it
+
+            monkeypatch.setattr(pc.Panel, "run", launch_and_drop)
+            try:
+                return real_job(self, script + " && sleep 3 && touch late-backup-marker", *a, **kw)
+            finally:
+                monkeypatch.setattr(pc.Panel, "run", real_run)
+        return real_job(self, script, *a, **kw)
+
+    monkeypatch.setattr(pc.Panel, "job", job)
+    assert w.run("deploy") == 2 and started
+    time.sleep(4)
+    started[0].wait(timeout=10)
+    assert not (w.home / "late-backup-marker").exists()                 # killed before the unlock
+    assert not (w.home / ".zoe-voice" / pc.LOCK).exists() and w.panel() == 'print("v1")\n'
+
+
+def test_a_surviving_child_of_a_killed_job_leader_keeps_its_pid_file(w):
+    """Review 6 December (5): the waiter removed the job's pid file as soon as the session LEADER ended, so a child of that
+    session that survived (its own process group) became invisible to stop_jobs, which then said STOPPED. The waiter now
+    removes it only when pgrep -s says the whole session is gone."""
+    panel = pc.Panel(pc.parser().parse_args(["--host", ALIAS, "--ssh-timeout", "6", "check"]))
+    lock = w.home / ".zoe-voice" / pc.LOCK
+    lock.mkdir()
+    (lock / "gen").write_text("g1\n")
+    panel.gen = "g1"
+    captured = []
+    panel.run = lambda cmd, stdin=None, timeout=None: captured.append(cmd) or subprocess.CompletedProcess([], 0, b"", b"")
+    child = "python3 -c 'import os, time; os.setpgid(0, 0); time.sleep(30)' & sleep 30"   # a child in its own group
+    panel.job(child)
+    del panel.run
+    waiter = subprocess.Popen([str(w.tmp / "bin" / "ssh"), ALIAS, captured[0]],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    sid = None
+    try:
+        for _ in range(100):
+            pids = list(lock.glob("job-*.pid"))
+            if pids and pids[0].read_text().strip():
+                sid = int(pids[0].read_text())
+                if len(subprocess.run(["pgrep", "-s", str(sid)], capture_output=True, text=True).stdout.split()) >= 3:
+                    break
+            time.sleep(0.05)
+        assert sid
+        os.killpg(sid, 9)                                                # the recovery kills the leader's group
+        waiter.wait(timeout=10)                                          # the waiter sees the leader end
+        assert subprocess.run(["pgrep", "-s", str(sid)], capture_output=True).returncode == 0   # the child lives on
+        assert panel.stop_jobs() is False                                # ...and stop_jobs still sees it
+    finally:
+        if sid:
+            for pid in subprocess.run(["pgrep", "-s", str(sid)], capture_output=True, text=True).stdout.split():
+                try:
+                    os.kill(int(pid), 9)
+                except OSError:
+                    pass
+        waiter.kill()
+
+
+def test_restore_fixes_a_mode_only_drift_of_an_env_file_to_owner_only(w, settings, capsys):
+    """Review 6 December (5): restore skipped a file whose CONTENT matched without looking at its MODE, so an env file left
+    0644 stayed world-readable after "nothing to restore". Mode is compared too (env files: owner-only)."""
+    assert w.run("backup") == 0
+    (dest,) = list((w.tmp / "backups").iterdir())
+    (w.home / settings).chmod(0o644)                                     # same content, world-readable
+    capsys.readouterr()
+    assert w.run("restore", str(dest), "--dry-run") == 0
+    assert "mode only: 644 -> 600" in capsys.readouterr().out
+    assert w.run("restore", str(dest)) == 0
+    assert (w.home / settings).stat().st_mode & 0o777 == 0o600 and SECRET in (w.home / settings).read_text()
+
+
+def test_a_mode_only_restore_that_fails_verification_reverts_the_mode(w, settings, monkeypatch):
+    """Review 6 December (5): a mode-only fix goes through the same verify-or-revert as content."""
+    unit = w.home / ".config/systemd/user/zoe-voice.service"
+    unit.chmod(0o644)
+    assert w.run("backup") == 0
+    (dest,) = list((w.tmp / "backups").iterdir())
+    unit.chmod(0o600)
+    monkeypatch.setenv("FAKE_RELOAD_FAILS_ONCE", "1")
+    assert w.run("restore", str(dest), "--only", ".config/systemd/user/zoe-voice.service") == 4
+    assert unit.stat().st_mode & 0o777 == 0o600                          # reverted to what it was
+    time.sleep(1.1)                                                      # backup stamps have one-second resolution
+    assert w.run("restore", str(dest), "--only", ".config/systemd/user/zoe-voice.service") == 0
+    assert unit.stat().st_mode & 0o777 == 0o644
