@@ -30,6 +30,7 @@ import calendar_scenarios as scenarios
 
 pytestmark = pytest.mark.ci_safe
 ON_MAIN = json.loads((Path(__file__).parent / "fixtures" / "calendar_as_on_main.json").read_text("utf-8"))
+EXPECTED = scenarios.expected_now(ON_MAIN)      # main's record + the one named intended difference (calendar_scenarios.INTENDED_SINCE_MAIN)
 
 
 @pytest.fixture(scope="module")
@@ -85,7 +86,7 @@ def test_the_fixture_covers_every_scenario_and_every_entry_point():
 
 @pytest.mark.parametrize("name", sorted(ON_MAIN))
 def test_every_calendar_entry_point_does_exactly_what_main_did(here, name):
-    assert here[name] == ON_MAIN[name]
+    assert here[name] == EXPECTED[name]
 
 
 def test_the_record_shows_writes_hooks_and_the_store_not_only_replies(here):
@@ -96,7 +97,7 @@ def test_the_record_shows_writes_hooks_and_the_store_not_only_replies(here):
     assert len(inserts) == 1 and "womble" in inserts[0][2] and "shed" in inserts[0][2]
     assert any(r["title"] == "womble" for r in here["rest_create"][-1][1]["events"])
     moved = [e for e in here["spoken_move_own"] if e[0] == "pg" and e[1].startswith("UPDATE events")]
-    assert moved and moved[0][2] == ["09:00", "ev-ann-private", "ann-0001"]
+    assert moved and moved[0][2][:9] == ["2099-06-16", "09:00", 0, None, None, None, None, "ev-ann-private", "ann-0001"]
     assert here["ics_import"][-1][1]["event_attendees"] and here["ics_import"][-1][1]["event_alarms"]
     # every kind of ending is in the record: a result, an HTTP refusal with its words, and a spoken "no"
     assert here["rest_edit_private_event_by_another_member"][-2] == ["raised", 404, "Event not found"]

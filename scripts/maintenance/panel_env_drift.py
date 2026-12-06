@@ -45,7 +45,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 SETUP = REPO / "scripts" / "setup"
 TEMPLATE = SETUP / "zoe-voice.env.example"
-# The files the panel runs (deploy-pi-voice.sh ships the first five; zoe_face_id.py is installed by hand).
+# The files the panel runs (panel_care.py SHIPPED_FILES ships the first five; zoe_face_id.py is installed by hand).
 SOURCES = ("zoe_voice_daemon.py", "zoe_voice_announce.py", "zoe_voice_enroll_mode.py",
            "zoe_speaker_resnet34.py", "zoe_enroll_flow.py", "zoe_face_id.py")
 ENV_HELPERS = {"_env", "_int_env", "_float_env", "_prob_env", "_count_env", "getenv"}

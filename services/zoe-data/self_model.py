@@ -264,12 +264,39 @@ def _object_span(x: str, lang: str, uid: str) -> Optional[str]:
     return None
 
 
+@lru_cache(maxsize=None)
+def _dark_ask_res(lang: str) -> tuple:
+    """((key, (verbs, objects, alone)), ...): how this language asks for an OPTIONAL ability ("can you look things up online?"),
+    from the language file's ``dark_asks``. An ask is the ability's own word ("google") or a verb with one of its objects."""
+    out = []
+    declared = {d["key"] for d in neutral().get("dark_flags", ())}
+    for key, spec in (lex(lang).get("dark_asks") or {}).items():
+        if key in declared:
+            ask = tuple(_word_re(spec.get(part) or ["(?!x)x"]) for part in ("verbs", "objects", "alone"))
+            # a request that names one of the person's OWN things ("my notes", "our calendar") is about that thing, not the web: it
+            # counts as a web ask only when it also names the web as the PLACE to look ("search my notes online")
+            local = re.compile(r"(?<!\w)(?:" + "|".join(spec.get("local") or ["(?!x)x"]) + r")\s+(?:\w+\s+)?(?:"
+                               + "|".join(spec.get("local_objects") or ["(?!x)x"]) + r")(?!\w)")
+            out.append((key, ask + (local, _word_re(spec.get("place") or ["(?!x)x"]))))
+    return tuple(out)
+
+
+def dark_ability_on(key: str) -> bool:
+    """Is the optional ability ``key`` switched on NOW? Read from the process environment at call time, never from the cached
+    description (``facts()``): an "about me" that has not refreshed can never say yes to an ability that is off, or no to one
+    that is on."""
+    spec = next((d for d in neutral().get("dark_flags", ()) if d["key"] == key), None)
+    return bool(spec) and flag_state(spec["flag"], spec.get("default", "off")) == "on"
+
+
 def classify_can_you(x: str, lang: str) -> tuple:
     """``("unsupported", id)`` for a thing on the closed list, ``("supported", group)`` for one a tool group does,
     ``("unknown", "")`` otherwise. Only the first is ever answered here. The REQUESTED ACTION decides, never a word inside its
     object: a request that opens with an action a tool group does ("add", "remind me", "set a timer") is supported whatever it
     mentions ("add a fan to my shopping list", "remind me to book a flight"); a closed-list item with ``verbs`` is refused only
-    as the object of one of those verbs ("turn off the fan", "find me a flight"); the rest are the verb-initial cues."""
+    as the object of one of those verbs ("turn off the fan", "find me a flight"); the rest are the verb-initial cues.
+    ``("dark", key)`` is an OPTIONAL ability (``dark_flags``: "can you look things up online?"): answered here only while it is
+    off (an honest "not yet"); while it is on, the brain, which then holds the tool, answers."""
     for group, rx in _action_res(lang):
         if rx.match(x):
             return "supported", group
@@ -281,6 +308,11 @@ def classify_can_you(x: str, lang: str) -> tuple:
                 return "unsupported", uid
         elif rx.search(x):
             return "unsupported", uid
+    for key, (verbs, objects, alone, local, place) in _dark_ask_res(lang):
+        if alone.search(x) or (verbs.search(x) and objects.search(x)):
+            if local.search(x) and not place.search(x):
+                continue                     # "search my notes for Google" / "find my notes about the internet": a local lookup
+            return "dark", key
     words = set(re.findall(r"\w+", x))
     for group, spec in (lex(lang).get("groups") or {}).items():
         if words & set(spec.get("words") or ()):
@@ -361,7 +393,8 @@ def facts() -> Facts:
 
 def reset() -> None:
     """Drop every cache (tests; a config reload)."""
-    for fn in (registry, lex, neutral, facts, _cues, _unsupported_res, _inventory, _action_res, _verb_res, _object_end_re):
+    for fn in (registry, lex, neutral, facts, _cues, _unsupported_res, _inventory, _action_res, _verb_res, _object_end_re,
+               _dark_ask_res):
         getattr(fn, "cache_clear", lambda: None)()          # (a test may have swapped one for a plain function)
     _probe_cache.clear()
     _count_cache.clear()
@@ -686,6 +719,8 @@ async def answer(q: Question, user_id: str = "", *, channel: Optional[str] = Non
             return fill(a[q.kind], slots, limit=cap) or None
         if q.kind == "can_you":
             verdict, uid = classify_can_you(q.x, q.lang)
+            if verdict == "dark" and not dark_ability_on(uid) and a.get("can_you_dark"):
+                return fill(a["can_you_dark"], {"thing": lx["dark"][uid]}) or None
             if verdict != "unsupported":
                 return None
             spec = lx["unsupported"][uid]
@@ -745,8 +780,10 @@ async def tier(text: str, user_id: str, session_id: str = "", *, channel: Option
             return None
         verdict = "-"
         if q.kind == "can_you":
-            verdict = classify_can_you(q.x, q.lang)[0]
-            if verdict != "unsupported":
+            verdict, uid = classify_can_you(q.x, q.lang)
+            if verdict == "dark" and not dark_ability_on(uid):
+                verdict = "dark_off"                 # an optional ability that is off: the honest "not yet" (answer())
+            if verdict not in ("unsupported", "dark_off"):
                 logger.info("SELF_MODEL mode=%s kind=can_you lang=%s verdict=%s answered=0", m, q.lang, verdict)
                 return None
         if m == "shadow":
