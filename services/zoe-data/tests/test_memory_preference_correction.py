@@ -63,3 +63,20 @@ def test_end_to_end_unrelated_likes_survive(quiet):
 def test_restating_the_same_value_in_other_words_keeps_the_richer_row():
     old = "User's favourite tea is Earl Grey, which they drink with milk"
     assert mq.classify_against_existing("User likes Earl Grey tea", [("m1", old)]) == ("skip", "m1")
+
+
+@pytest.mark.parametrize("text,key", [
+    ("User's favourite tea is Earl Grey", "favourite tea"),      # already keyed this way on main (possessive form)
+    ("User likes smoked lapsang souchong tea", None),            # main: no key; the preference path has its own
+    ("my dad's name is Neil", "father name"),
+    ("User's tea of choice is jasmine", "tea choice"),
+    ("The weather is nice", None),
+])
+def test_shared_attribute_key_is_exactly_as_on_main(text, key):
+    """memory_authority also uses _attribute_key: the preference path must not change what it returns."""
+    assert mq._attribute_key(text) == key
+
+
+def test_preference_key_is_separate():
+    assert mq._preference_key("User likes smoked lapsang souchong tea") == "favourite tea"
+    assert mq._preference_key("User's tea of choice is jasmine") == "favourite tea"

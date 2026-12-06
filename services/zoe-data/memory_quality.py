@@ -798,6 +798,13 @@ def _preference(text: str) -> Optional[tuple[str, bool, str]]:
     return words[-1], False, _pref_owner(subj.group(1) if subj else "")
 
 
+def _preference_key(text: str) -> Optional[str]:
+    """The key of the favourite/of-choice/likes supersede path ("favourite tea"). Separate from ``_attribute_key``, which
+    ``memory_authority`` also uses and which stays exactly as it was."""
+    pref = _preference(text)
+    return f"favourite {pref[0]}" if pref else None
+
+
 def _pref_same_value(a: str, b: str, thing: str) -> bool:
     """Same liked value once the cue words ("likes", "favourite", "of choice") and the thing are set aside."""
     def vals(x: str) -> set[str]:
@@ -814,9 +821,6 @@ def _attribute_key(text: str) -> Optional[str]:
     synonyms (dad/father, mum/mother) so distilled rephrasings still key to the
     same attribute. Returns None when the text isn't an attribute assertion
     (then we fall back to pure similarity for the dedup decision)."""
-    pref = _preference(text)
-    if pref:
-        return f"favourite {pref[0]}"
     m = _ATTR_RE.search(text or "")
     if not m:
         return None
@@ -968,7 +972,7 @@ def classify_against_existing(
             return "update", best_dup[1]
         return _merge_decision(text, best_dup[2], best_dup[1])
 
-    if best_pref[1] and cand_attr:
+    if best_pref[1]:
         if _pref_same_value(text, best_pref[2], _preference(text)[0]):
             # a restatement in other words: keep the richer row, never retire it
             return ("skip", best_pref[1]) if _information(best_pref[2]) >= _information(text) else ("update", best_pref[1])
