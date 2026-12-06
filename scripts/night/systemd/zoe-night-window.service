@@ -48,9 +48,10 @@ ExecStart=%h/assistant/scripts/night/night_window.sh --pre-jobs omi_repass --pos
 ExecStopPost=%h/assistant/scripts/night/night_window.sh --restore-only
 ExecStopPost=-/bin/sh -c 'p=info; [ "$$SERVICE_RESULT" = success ] || p=err; %h/assistant/scripts/night/night_window.sh --summary | /usr/bin/systemd-cat -t zoe-night-window -p $$p'
 # Behind the restore: a post stage's unit outlives a killed or stopped night unit (`start --wait` only ends the client), and so would NIGHT_FLOW_STAGE=1 in the user manager (it stands the off-box backup's
-# and the restore drill's night guards down). Stop every post-stage unit (a no-op for an inactive one: on a normal exit each stage already waited its unit out) and unset the variable, so nothing
-# of the flow keeps running once the unit - and with it the deploy / test pause - has ended. The unit list is POST_STAGE_UNITS in night_window.py (a test pins the two together).
-ExecStopPost=-/bin/sh -c 'systemctl --user stop zoe-voice-regression.service zoe-serena-pregate-restart.service zoe-offbox-backup.service zoe-backup-verify.service; systemctl --user unset-environment NIGHT_FLOW_STAGE'
+# and the restore drill's night guards down). --stop-own-stages stops ONLY the post-stage units THIS invocation started and did not see finish (the driver records each one, keyed by
+# INVOCATION_ID, before it starts it) and unsets the variable only if one was still open - so a backup, drill or replay started by hand, a landing or a rehearsal is never touched, and a
+# retry slot that skipped stops nothing. Logic and tests: night_window.py stop_own_stages, tests/unit/test_night_flow_stages.py.
+ExecStopPost=-%h/assistant/scripts/night/night_window.sh --stop-own-stages
 # The voice stack's memory rule (scripts/setup/systemd/llama-server.service: MemorySwapMax=0, "a swapped brain is a broken brain"): nothing here may ever be swapped. The 12B itself is a transient unit the script starts
 # with MemorySwapMax=0 and LimitMEMLOCK=infinity; this covers the job processes (the digest, dreaming and night-mind runners). No MemoryMax: a hard ceiling plus no swap would
 # turn a RAM spike into a kill of a job that the script's own 1,200 MiB MemAvailable floor handles more gracefully.

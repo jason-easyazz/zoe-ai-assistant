@@ -1436,6 +1436,63 @@ def latest_night_summary(report_dir: Path) -> str:
     return summary_line(best[1]) if best[1] else "NIGHT_WINDOW_SUMMARY none: no night report yet (refused before anything ran, or no run)"
 
 
+#: THIS run's post-stage units (``NightWindow.own_stage``): one file per run, keyed by systemd's ``INVOCATION_ID`` (by hand: the driver's pid). The unit's exit net
+#: (``--stop-own-stages``, ExecStopPost, same INVOCATION_ID) stops ONLY the units in its own file - never a backup, drill or replay someone else started, nothing after a retry slot
+#: that skipped (it starts nothing, so it has no file) - and unsets NIGHT_FLOW_STAGE only when its file still lists a unit (the only setter is this run's stage wrapper, which
+#: unsets it itself whenever it returns). Files of other invocations are never acted on; ones older than ``OWN_STAGES_STALE_H`` are deleted by the next exit net.
+OWN_STAGES_PREFIX = "own-stages-"
+OWN_STAGES_STALE_H = 48.0
+
+
+def own_stages_key(invocation: "Optional[str]" = None) -> str:
+    inv = os.environ.get("INVOCATION_ID", "") if invocation is None else invocation
+    return inv or f"pid{os.getpid()}"
+
+
+def own_stages_path(cfg: "NightCfg", key: str) -> Path:
+    return cfg.night_dir / (OWN_STAGES_PREFIX + (re.sub(r"[^A-Za-z0-9_-]", "", key)[:64] or "none") + ".json")
+
+
+def read_own_stages(path: Path) -> "list[str]":
+    """The units a run file lists, only names that are post-stage units (a damaged or foreign file can never make the net stop anything else)."""
+    try:
+        d = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return []
+    units = d.get("units") if isinstance(d, dict) else None
+    return [u for u in units if u in POST_STAGE_UNITS.values()] if isinstance(units, list) else []
+
+
+def stop_own_stages(cfg: "NightCfg", invocation: str, host: "bk.Host", log: "Callable[[str], None]" = print) -> int:
+    """The unit's exit net (``--stop-own-stages``): stop the post-stage units THIS invocation started and has not seen finish, unset NIGHT_FLOW_STAGE if it still had one open,
+    remove its file, and delete stale files of other invocations (never stopping anything for them). No INVOCATION_ID (a hand run) = nothing to identify, nothing stopped. Exit 0."""
+    if invocation:
+        path = own_stages_path(cfg, invocation)
+        units = read_own_stages(path)
+        for u in units:
+            try:
+                host.run(["systemctl", "--user", "stop", u], timeout=120.0)
+            except Exception as exc:  # noqa: BLE001 - one unit never keeps the next running
+                log(f"stop-own-stages: could not stop {u} ({type(exc).__name__})")
+        if units:
+            try:
+                host.run(["systemctl", "--user", "unset-environment", "NIGHT_FLOW_STAGE"], timeout=30.0)
+            except Exception as exc:  # noqa: BLE001
+                log(f"stop-own-stages: could not unset NIGHT_FLOW_STAGE ({type(exc).__name__})")
+        log(f"stop-own-stages: {'stopped ' + ', '.join(units) if units else 'nothing of this run was left running'}")
+        with contextlib.suppress(OSError):
+            path.unlink()
+    else:
+        log("stop-own-stages: no INVOCATION_ID (not run by the unit); nothing to identify, nothing stopped")
+    cutoff = time.time() - OWN_STAGES_STALE_H * 3600.0
+    with contextlib.suppress(OSError):
+        for f in cfg.night_dir.glob(OWN_STAGES_PREFIX + "*.json"):
+            with contextlib.suppress(OSError):
+                if f.stat().st_mtime < cutoff:
+                    f.unlink()                       # an old file is only deleted, never acted on
+    return EXIT_OK
+
+
 #: ``--skip-if-done`` leaves this note when a retry slot (03:05, 03:15) did nothing; the unit's ExecStopPost ``--summary`` of THAT invocation (same systemd ``INVOCATION_ID``) then prints
 #: one NIGHT_WINDOW_RETRY_SKIPPED line instead of a second (and third) copy of the night's NIGHT_WINDOW_SUMMARY. One summary line per night.
 RETRY_SKIP_FILE = "retry-skipped.json"
@@ -2559,6 +2616,8 @@ class NightWindow(bk.Window):
             reserve_s = sum(j.plan_s for j in kept[i + 1:] if j.priority < job.priority)
             if reserve_s:
                 job = dataclasses.replace(job, keep_s=job.keep_s + reserve_s)
+            if job.unit:
+                self.own_stage(job.unit, started=True)        # recorded BEFORE the start: a kill in between can never leave an unrecorded unit running
             try:
                 rec = self.exec_job(job, "after", cfg.live_health_port, "", 1)
             except Exception as exc:  # noqa: BLE001 - one stage never stops the next
@@ -2570,8 +2629,30 @@ class NightWindow(bk.Window):
                 try:
                     self.host.run(["systemctl", "--user", "stop", job.unit], timeout=120.0)
                     self.host.run(["systemctl", "--user", "unset-environment", "NIGHT_FLOW_STAGE"], timeout=30.0)
-                except Exception as exc:  # noqa: BLE001
+                    self.own_stage(job.unit, started=False)   # stopped by the driver itself: nothing left for the exit net
+                except Exception as exc:  # noqa: BLE001 - the record stays, so the unit's exit net stops it
                     self.event(f"job {job.name}: could not stop {job.unit} after its timeout ({type(exc).__name__})")
+            elif job.unit:
+                self.own_stage(job.unit, started=False)       # `start --wait` returned (or the stage never started): the unit is finished, the wrapper unset the variable
+
+    def own_stage(self, unit: str, *, started: bool) -> None:
+        """Keep this run's record of the post-stage units it started (``own_stages_path``): add ``unit`` before its start, drop it once the driver has seen it finish or stopped
+        it. The unit's exit net (``--stop-own-stages``) stops only what is left. Never raises: a record that cannot be written is an event, and the stage still runs."""
+        if self.dry:
+            return
+        path = own_stages_path(self.cfg, own_stages_key())
+        try:
+            units = read_own_stages(path)
+            units = sorted(set(units) | {unit}) if started else [u for u in units if u != unit]
+            if units:
+                self.cfg.night_dir.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps({"units": units}))
+                os.replace(tmp, path)
+            elif path.exists():
+                path.unlink()
+        except OSError as exc:
+            self.event(f"could not record the post-stage unit {unit} ({type(exc).__name__}); the exit net will not know about it")
 
     RECOVER_CAP_S = 900.0     #: the recovery's own cap (what the removed zoe-data scheduler gave it)
     RECOVER_FLOOR_S = 120.0   #: ...and the least it is ever given, even at or past the flow end: it is idempotent and normally takes seconds
@@ -3716,6 +3797,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sweep-stages", default="all", help="stages of the grid to run: all | 0-4 | 5,6,7 (0 control, 1 offload, 2 q4km, 3 quant, 4 ngl, 5 kv, 6 batch, 7 threads, 8 draft); later stages start from the best row an earlier run saved")
     ap.add_argument("--sweep-fresh", action="store_true", help="ignore the rows an earlier invocation saved in sweep-state.json")
     ap.add_argument("--summary", action="store_true", help="print ONE line about the newest real night (outcome, exit, minutes, jobs, restore) from its report and exit; read-only (the timer unit pipes it to the journal)")
+    ap.add_argument("--stop-own-stages", action="store_true", help="the unit's exit net: stop only the post-stage units THIS invocation (systemd INVOCATION_ID) started and did not see finish, then exit 0")
     ap.add_argument("--restore-only", action="store_true", help="put back whatever the marker file says a window stopped (idempotent)")
     ap.add_argument("--skip-if-done", action="store_true", help="exit 0 at once when a real night window already RAN today, whatever its outcome (the timer's retry slots only make up for a REFUSED night)")
     ap.add_argument("--anytime", action="store_true", help="allow a start outside 01:30-03:40 (manual runs)")
@@ -3875,6 +3957,9 @@ def main(argv: "Optional[list[str]]" = None, host_factory: "Optional[Callable[[C
     if args.summary:
         print(summary_for_invocation(cfg, os.environ.get("INVOCATION_ID", "")))
         return EXIT_OK
+    if args.stop_own_stages:
+        lg = bk.Logger(None)
+        return stop_own_stages(cfg, os.environ.get("INVOCATION_ID", ""), (host_factory or (lambda l: NightHost(l)))(lg), lg)
     if args.presleep:
         if cfg.night_only and not args.anytime and not args.catchup and not (60 <= (lambda n: n.hour * 60 + n.minute)(dt.datetime.now()) < cfg.end_by):
             print("presleep: outside the night hours; not started (pass --anytime to force)", file=sys.stderr)

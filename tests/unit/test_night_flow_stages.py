@@ -456,18 +456,91 @@ def test_the_router_stop_net_is_a_drop_in_that_survives_a_flag_off():
 
 
 def test_the_unit_stops_every_post_stage_unit_and_unsets_the_flow_variable_on_every_way_out():
-    """A killed or stopped night unit ends the `start --wait` CLIENT, not the post stage's own unit, and the wrapper's unset never runs: the unit's exit
-    net must stop every POST_STAGE_UNITS unit and unset NIGHT_FLOW_STAGE, or an off-box backup / restore drill keeps running (guards stood down) after
-    the unit - and the deploy / test pause that follows it - has ended. Control run: that ExecStopPost line deleted -> no line matches below."""
+    """A killed or stopped night unit ends the `start --wait` CLIENT, not the post stage's own unit, and the wrapper's unset never runs. The exit net must stop what THIS
+    invocation started - and only that (2026-12-06: the old net stopped all four post-stage units whoever started them, also after a retry slot that skipped at once, killing a
+    hand-run backup, drill or replay). (5) The unit calls the driver's --stop-own-stages and names no unit inline. Control run while writing: stop_own_stages made to stop every
+    POST_STAGE_UNITS unit again -> the skipped-retry and killed-run tests below fail."""
     body = (REPO / "scripts" / "night" / "systemd" / "zoe-night-window.service").read_text()
     stops = [ln for ln in body.splitlines() if ln.startswith("ExecStopPost=")]
     assert stops[0].endswith("night_window.sh --restore-only")                          # the restore stays first
-    nets = [ln for ln in stops[1:] if ln.startswith("ExecStopPost=-") and "unset-environment NIGHT_FLOW_STAGE" in ln]
-    assert len(nets) == 1, "no exit net stops the post-stage units / unsets NIGHT_FLOW_STAGE"
-    stop_cmd = re.search(r"systemctl --user stop ([^;']+)", nets[0])
-    assert stop_cmd, nets[0]
-    assert set(stop_cmd.group(1).split()) == set(nw.POST_STAGE_UNITS.values())             # every post-stage unit, and nothing else
-    assert "router" not in nets[0]                                                         # never touches the router (self-train off = nothing router-related)
+    nets = [ln for ln in stops[1:] if ln.startswith("ExecStopPost=-") and ln.endswith("night_window.sh --stop-own-stages")]
+    assert len(nets) == 1, "the exit net is one plain call of the driver's --stop-own-stages"
+    assert not [ln for ln in stops if any(u in ln for u in nw.POST_STAGE_UNITS.values()) or "unset-environment" in ln], "no unit or variable is named inline any more"
+    assert "router" not in nets[0]
+
+
+def _net(tmp_path, inv="inv-night"):
+    w, host, cfg = make(tmp_path)
+    return w, host, cfg, (lambda: nw.stop_own_stages(cfg, inv, host, log=lambda _m: None))
+
+
+def _stops(host):
+    return [c for c in host.joined() if c.startswith("systemctl --user stop ") or c.startswith("systemctl --user unset-environment")]
+
+
+def test_a_retry_slot_that_skipped_leaves_a_separately_running_backup_alone(tmp_path, monkeypatch):
+    w, host, cfg, net = _net(tmp_path, "inv-0305")
+    host.busy.add("zoe-offbox-backup.service")                                           # started by hand / a landing / a rehearsal, not by this invocation
+    monkeypatch.setattr(nw, "retry_decision", lambda report_dir, now: (False, "tonight's window already ran (x.json)"))
+    monkeypatch.setenv("INVOCATION_ID", "inv-0305")
+    assert nw.main(["--skip-if-done", "--report-dir", str(cfg.report_dir), "--night-dir", str(cfg.night_dir)]) == nw.EXIT_OK
+    assert net() == nw.EXIT_OK
+    assert _stops(host) == [], "zero stop calls and no unset after a skipped retry"
+
+
+def test_a_killed_run_stops_exactly_the_units_it_started_and_no_others(tmp_path, monkeypatch):
+    monkeypatch.setenv("INVOCATION_ID", "inv-night")
+    w, host, cfg = run_flow(tmp_path)
+    orig = host.run_watched
+
+    def die_in_offbox(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
+        if "zoe-offbox-backup.service" in argv:
+            raise SystemExit(143)                                                         # the driver is killed while the off-box stage runs (BaseException: nothing in it catches)
+        return orig(argv, timeout, env, tick, log_path, interval)
+    host.run_watched = die_in_offbox
+    w.cfg.after_stages = ("voice_regression", "offbox_backup")
+    w.restore_ok = True
+    # (a) killed in the 2nd unit: the 1st was seen finishing, only the 2nd is left
+    with pytest.raises(SystemExit):
+        w.run_after_jobs()
+    assert nw.read_own_stages(nw.own_stages_path(cfg, "inv-night")) == ["zoe-offbox-backup.service"]
+    nw.stop_own_stages(cfg, "inv-night", host, log=lambda _m: None)
+    stops = [c for c in host.joined() if c.startswith("systemctl --user stop ")]
+    assert stops == ["systemctl --user stop zoe-offbox-backup.service"], "(3) the replay the driver saw finish is not stopped again; nothing else is"
+    assert host.joined()[-1] == "systemctl --user unset-environment NIGHT_FLOW_STAGE"
+    assert not nw.own_stages_path(cfg, "inv-night").exists(), "the net removes its file"
+    # (b) two started, killed with both open (a hard kill leaves both records): exactly those two
+    nw.own_stages_path(cfg, "inv-night").write_text(json.dumps({"units": ["zoe-voice-regression.service", "zoe-backup-verify.service"]}))
+    n0 = len(host.joined())
+    nw.stop_own_stages(cfg, "inv-night", host, log=lambda _m: None)
+    assert sorted(c for c in host.joined()[n0:] if c.startswith("systemctl --user stop ")) == ["systemctl --user stop zoe-backup-verify.service", "systemctl --user stop zoe-voice-regression.service"]
+
+
+def test_a_unit_the_driver_saw_finish_is_not_stopped_again(tmp_path, monkeypatch):
+    monkeypatch.setenv("INVOCATION_ID", "inv-night")
+    w, host, cfg = run_flow(tmp_path)
+    w.run()                                                                               # every stage runs to its end
+    assert not nw.own_stages_path(cfg, "inv-night").exists(), "nothing left open, no file"
+    n0 = len(host.joined())
+    nw.stop_own_stages(cfg, "inv-night", host, log=lambda _m: None)
+    assert [c for c in host.joined()[n0:] if c.startswith("systemctl --user")] == []
+
+
+def test_a_state_file_from_another_invocation_is_ignored_and_old_ones_are_cleaned(tmp_path):
+    w, host, cfg, net = _net(tmp_path, "inv-now")
+    cfg.night_dir.mkdir(parents=True, exist_ok=True)
+    other = nw.own_stages_path(cfg, "inv-yesterday")
+    other.write_text(json.dumps({"units": list(nw.POST_STAGE_UNITS.values())}))
+    fresh_other = nw.own_stages_path(cfg, "inv-other-running")
+    fresh_other.write_text(json.dumps({"units": ["zoe-backup-verify.service"]}))
+    old = __import__("time").time() - (nw.OWN_STAGES_STALE_H + 1) * 3600
+    os.utime(other, (old, old))
+    net()
+    assert _stops(host) == [], "another invocation's file never causes a stop"
+    assert not other.exists() and fresh_other.exists(), "a stale file is deleted unread; a fresh one (another live run) is left"
+    nw.own_stages_path(cfg, "inv-now").write_text(json.dumps({"units": ["zoe-backup.service", "../etc", "zoe-offbox-backup.service"]}))
+    net()
+    assert [c for c in _stops(host) if " stop " in c] == ["systemctl --user stop zoe-offbox-backup.service"], "only post-stage unit names are ever acted on"
 
 
 def test_the_voice_regression_cap_covers_the_documented_quiet_wait_plus_the_replay():
