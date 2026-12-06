@@ -5508,16 +5508,22 @@ class MemoryService:
         return rows
 
     def _list_all_rows_sync(self, user_id: str, include_expired: bool = False) -> list[MemoryRef]:
-        result = self._collection().get(where={"$or": [{"user_id": user_id}, {"wing": user_id}]},
-                                        include=["documents", "metadatas"])
+        col = self._collection()
+        # Metadata FIRST, no documents: a row whose ``wing`` matches while its ``user_id`` names another member is dropped here, so
+        # no other member's words are ever fetched into this request. Only the owner's own ids then have their documents read.
+        head = col.get(where={"$or": [{"user_id": user_id}, {"wing": user_id}]}, include=["metadatas"])
+        own = [rid for rid, meta in zip(head.get("ids") or [], head.get("metadatas") or [])
+               if str(((meta or {}).get("user_id") or (meta or {}).get("wing") or "")).strip().lower() == user_id.strip().lower()]
         now = datetime.datetime.now(datetime.timezone.utc)
         rows = []
-        for rid, doc, meta in zip(result.get("ids") or [], result.get("documents") or [], result.get("metadatas") or []):
-            md = dict(meta) if isinstance(meta, dict) else {}
-            expires = md.get("expires_at")
-            if expires and not include_expired and _memory_expired(expires, now):
-                continue
-            rows.append(MemoryRef(id=rid, text=doc or "", metadata=md))
+        for i in range(0, len(own), 200):
+            got = col.get(ids=own[i:i + 200], include=["documents", "metadatas"])
+            for rid, doc, meta in zip(got.get("ids") or [], got.get("documents") or [], got.get("metadatas") or []):
+                md = dict(meta) if isinstance(meta, dict) else {}
+                expires = md.get("expires_at")
+                if expires and not include_expired and _memory_expired(expires, now):
+                    continue
+                rows.append(MemoryRef(id=rid, text=doc or "", metadata=md))
         rows.sort(key=lambda r: r.metadata.get("added_at", ""), reverse=True)
         return rows
 

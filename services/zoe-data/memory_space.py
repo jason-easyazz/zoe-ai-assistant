@@ -744,23 +744,44 @@ async def forget_row(user_id: str, row_id: str, *, svc: Any = None) -> str:
     chain_new = sum(1 for c in chain if str((c.metadata or {}).get("status") or "").lower() != "rejected")
     gone.extend(await _reject_versions(user_id, chain, svc, actor=user_id, note="forget_memory_space", acting=acting))
     physical = False
+    unconfirmed = False
+    can_erase = False
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
 
-        if physical_erase_enabled():
-            # a failed physical erase is NOT "forgotten": the text is still on disk. The rows stay rejected; a retry finishes it.
-            erased = await svc.erase_rows(user_id, gone, actor=user_id, reason="forgotten by request (memories screen)", acting=acting)
-            plan.note_erase(result=erased)
-            physical = True
-    erased = await pa._erase_history_words(user_id, exp, ref.text or "")
+        can_erase = physical_erase_enabled()
+    reason = "forgotten by request (memories screen)"
+    # ORDER: the rest of the history first, its words, and the TARGET row LAST - so an interruption anywhere leaves the row the
+    # person asked about, and the repeat request still finds it and walks the rest (a deleted target would answer "gone").
+    if can_erase:
+        physical = True
+    if can_erase and len(gone) > 1:
+        # a failed physical erase is NOT "forgotten": the text is still on disk. The rows stay rejected; a retry finishes it.
+        erased = await svc.erase_rows(user_id, [g for g in gone if g != ref.id], actor=user_id, reason=reason, acting=acting)
+        plan.note_erase(result=erased)
+        unconfirmed = unconfirmed or _physical_unconfirmed(erased)
+    erased = 0
     for c in (*twins, *chain):      # EVERY row taken: its own turn id, quote and text leave the index and the transcript too
         erased += await pa._erase_history_words(user_id, _explained_for(c.id, c), c.text or "")
+    erased += await pa._erase_history_words(user_id, exp, ref.text or "")
     erased += await pa._apply_parked_words(user_id, plan)    # every parked words id applied before the plan is cleared
+    if can_erase:
+        done = await svc.erase_rows(user_id, [ref.id], actor=user_id, reason=reason, acting=acting)
+        plan.note_erase(result=done)
+        unconfirmed = unconfirmed or _physical_unconfirmed(done)
+    if unconfirmed:     # the scrub did not confirm: the plan (when there is one) stays parked; the person is told, never "forgotten"
+        raise RuntimeError("physical erase did not confirm")
     await plan.ok()
     logger.info("MEMORY_SPACE_FORGET user=%s rows=%d chain=%d", user_id, len(gone), len(chain))
     if status == "rejected" and len(gone) == 1 + len(chain) and not chain_new and not erased and not physical:
         return "gone"          # already forgotten earlier and nothing was left to remove
     return "forgotten"
+
+
+def _physical_unconfirmed(result: Any) -> bool:
+    """True when an ``erase_rows`` answer says the physical scrub did not confirm (``physical.ok`` is False)."""
+    phys = result.get("physical") if isinstance(result, dict) else None
+    return isinstance(phys, dict) and phys.get("ok") is False
 
 
 def _chain_words(chain: list) -> list:
@@ -827,16 +848,26 @@ async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = Non
             raise RuntimeError("memory store refused the guardian's forget")
         gone.append(row.id)
     gone.extend(await _reject_versions(owner, chain, svc, actor=actor, note="guardian_forget", acting=acting, origin="admin"))
+    can_erase = False
     if hasattr(svc, "erase_rows"):
         from memory_service import physical_erase_enabled
 
-        if physical_erase_enabled():
-            erased = await svc.erase_rows(owner, gone, actor=actor, reason="forgotten by a guardian", acting=acting)
-            plan.note_erase(result=erased)
-    await pa._erase_history_words(owner, _explained_for(rid, ref), ref.text or "")
+        can_erase = physical_erase_enabled()
+    unconfirmed = False
+    if can_erase and len(gone) > 1:     # the rest of the history first, the TARGET row last (see forget_row): a repeat can always find it
+        erased = await svc.erase_rows(owner, [g for g in gone if g != ref.id], actor=actor, reason="forgotten by a guardian", acting=acting)
+        plan.note_erase(result=erased)
+        unconfirmed = _physical_unconfirmed(erased)
     for c in (*twins, *chain):      # EVERY row taken: its own turn id, quote and text leave the index and the transcript too
         await pa._erase_history_words(owner, _explained_for(c.id, c), c.text or "")
+    await pa._erase_history_words(owner, _explained_for(rid, ref), ref.text or "")
     await pa._apply_parked_words(owner, plan)               # every parked words id applied before the plan is cleared
+    if can_erase:
+        done = await svc.erase_rows(owner, [ref.id], actor=actor, reason="forgotten by a guardian", acting=acting)
+        plan.note_erase(result=done)
+        unconfirmed = unconfirmed or _physical_unconfirmed(done)
+    if unconfirmed:
+        raise RuntimeError("physical erase did not confirm")
     await plan.ok()
     logger.info("MEMORY_SPACE_GUARDIAN_FORGET rows=%d", len(gone))
     return "forgotten"

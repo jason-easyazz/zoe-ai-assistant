@@ -995,6 +995,108 @@ def test_a_crash_before_a_versions_words_is_finished_by_the_replay(svc, words, m
     assert run(xw.get_backend().get(ME, ["demo-turn-crash"])) == [], "the replay did not find the version's turn"
     assert OFF_RECORD_JSON_MARK in str(words.rows["demo-msg-crash"][1] or ""), "the version's saved turn is still on the record"
 
+def _erasing_store(svc, monkeypatch):
+    """The real erase_rows over the stand-in store (as the crash test above), physical erase on, no audit / byte scrub."""
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "1")
+
+    async def scrubbed(_needles):
+        return {}
+    monkeypatch.setattr(svc, "_physical_erase", scrubbed)
+    monkeypatch.setattr(svc, "_append_audit_sync", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "_delete_audit_for_rows_sync", lambda *a, **k: 0)
+    monkeypatch.setattr(svc, "_delete_ids", lambda ids: [svc._col.rows.pop(i, None) for i in ids])
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+@pytest.mark.parametrize("stop_at", ["first_erase", "words", "target_erase"])
+def test_an_interruption_after_each_step_leaves_the_target_so_the_retry_finishes(svc, monkeypatch, forget, stop_at):
+    """No shadow state. The forget stops at each step; until the LAST erase the requested row is still in the store (so the repeat
+    request does not answer "gone"), and the repeat takes everything. Control: erasing the target first -> the 'first_erase' case
+    shows the target deleted while the history is not (red)."""
+    import provenance_answers as pa
+
+    _erasing_store(svc, monkeypatch)
+    head, ids = _versions(svc, 3)
+    everyone = [head, *ids]
+    real_erase, real_words = svc.erase_rows, pa._erase_history_words
+    calls = {"erase": 0}
+
+    async def erase(user_id, rows, **kw):
+        calls["erase"] += 1
+        want_stop = (stop_at == "first_erase" and calls["erase"] == 1) or (stop_at == "target_erase" and calls["erase"] == 2)
+        if stop_at == "target_erase" and calls["erase"] == 2:
+            assert list(rows) == [head]          # the target goes alone, last
+        if want_stop and stop_at == "first_erase":
+            assert head not in list(rows), "the target was in the first erase"
+            raise RuntimeError("stopped before the first erase")
+        out = await real_erase(user_id, rows, **kw)
+        if want_stop:
+            raise RuntimeError("stopped after the target erase")
+        return out
+
+    async def words(*a, **k):
+        if stop_at == "words" and not calls.get("w"):
+            calls["w"] = 1
+            raise RuntimeError("stopped in the words step")
+        return await real_words(*a, **k)
+    monkeypatch.setattr(svc, "erase_rows", erase)
+    monkeypatch.setattr(pa, "_erase_history_words", words)
+    with pytest.raises(RuntimeError):
+        run(forget(svc, head))
+    if stop_at != "target_erase":
+        assert _status(svc, head) is not None, "the requested row was erased before the rest: a repeat would say gone"
+    assert run(forget(svc, head)) == "forgotten" if stop_at != "target_erase" else True
+    assert [_status(svc, v) for v in everyone] == [None] * 4
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_physical_scrub_that_did_not_confirm_is_not_forgotten(svc, monkeypatch, forget):
+    """erase_rows answering physical.ok == false: the request FAILS (the route says 'try again') and a durable plan stays parked.
+    Control: ignoring ``physical.ok`` -> returns 'forgotten' (red)."""
+    import os_shadow
+
+    _erasing_store(svc, monkeypatch)
+    real_erase = svc.erase_rows
+
+    async def unconfirmed(user_id, rows, **kw):
+        out = await real_erase(user_id, rows, **kw)
+        return {**out, "physical": {"ok": False}}
+    monkeypatch.setattr(svc, "erase_rows", unconfirmed)
+    plans = []
+    real_note = os_shadow.Plan.note_erase
+
+    def note(self, *, result):
+        plans.append(self)
+        return real_note(self, result=result)
+    monkeypatch.setattr(os_shadow.Plan, "note_erase", note)
+    head, _ids = _versions(svc, 2)
+    with pytest.raises(RuntimeError, match="did not confirm"):
+        run(forget(svc, head))
+    assert plans, "the failed scrub was never recorded on the plan"
+
+
+def test_the_complete_listing_never_fetches_another_members_document():
+    """A row whose wing is this member but whose user_id is another's matches the query; its DOCUMENT must never be fetched."""
+    fetched = []
+
+    class Col:
+        rows = {"mine-1": ("my words", {"user_id": ME, "wing": ME}),
+                "theirs-1": ("their private words", {"user_id": OTHER, "wing": ME})}
+
+        def get(self, where=None, ids=None, include=None):
+            sel = list(ids) if ids is not None else list(self.rows)
+            out = {"ids": sel, "metadatas": [self.rows[i][1] for i in sel]}
+            if "documents" in (include or []):
+                fetched.extend(sel)
+                out["documents"] = [self.rows[i][0] for i in sel]
+            return out
+
+    fake = SimpleNamespace(_collection=lambda: Col())
+    got = memory_service.MemoryService._list_all_rows_sync(fake, ME, True)
+    assert [r.id for r in got] == ["mine-1"]
+    assert "theirs-1" not in fetched, fetched
+
+
 # ── round 9: a sensitive excerpt is never quoted; the let-go scan reads the store a fixed number of times ──────────
 
 def test_a_public_row_never_quotes_a_sensitive_excerpt(svc):
