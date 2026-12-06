@@ -1409,13 +1409,14 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
         words = mp.content_words(ref.text or "")
         excerpt = str(meta.get("source_excerpt") or "").strip().lower()
         turn = str(meta.get("user_turn_id") or "")
-        said_ref = mp.content_words(excerpt)
         # ``strict`` (a forget deciding what else to erase): a store failure RAISES instead of reading as "no twins"
         if candidates is None:
             listing = svc.list_by_status(user_id=user_id, status="approved", limit=SCAN_LIMIT, **({"strict": True} if strict else {}))
             rows = await asyncio.wait_for(listing, READ_BUDGET_S)
 
-        def scan(rows: list) -> list:
+        def scan(rows: list, said_ref: Optional[frozenset] = None) -> list:
+            # ``said_ref``: the reference excerpt's words, tokenised ONCE by a caller scanning a whole listing; None (every
+            # caller main had) tokenises it per matching row, exactly as main does
             out = []
             for r in rows:
                 if r.id == ref.id or not _owns(r.metadata or {}, user_id):
@@ -1442,7 +1443,7 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
                 # a twin restates the SAME fact. Each side's words the other lacks: when both hold a word the speaker actually SAID
                 # (it is in the utterance), they name two different things from one breath ("my bike ... my tools in the shed"), not
                 # two wordings of one claim; a word only the extractor chose ("arrives" for "flying in") is wording and stays a twin
-                said = said_ref | mp.content_words(r_ex)
+                said = (mp.content_words(excerpt) if said_ref is None else said_ref) | mp.content_words(r_ex)
                 if said and (words - rw) & said and (rw - words) & said:
                     continue
                 out.append(r)
@@ -1456,12 +1457,13 @@ async def twins_of(user_id: str, ref: Any, *, svc: Any = None, strict: bool = Fa
         # shared allowance: the scan is pure CPU, on the loop only within the inline budget (a worker hop for a handful of rows
         # costs more than the scan, and a forget of a small store with no shadow state makes NO executor hop -
         # test_os_shadow_forget's spy on the loop); everything else OFF the loop, so no listing or history length holds the loop
-        todo = list(candidates if candidates is not None else rows)
+        todo = candidates if candidates is not None else rows
+        said_ref = frozenset(mp.content_words(excerpt))
         budget = inline_budget if inline_budget is not None else new_inline_budget()
-        if len(todo) <= budget[0]:
+        if len(todo) <= budget[0]:                               # decided from the length alone: nothing is copied on the loop
             budget[0] -= len(todo)
-            return scan(todo)
-        return await asyncio.to_thread(scan, todo)
+            return scan(todo, said_ref)
+        return await asyncio.to_thread(scan, todo, said_ref)       # the listing is the caller's, awaited: read in place
     except Exception as exc:  # noqa: BLE001
         if strict:
             raise

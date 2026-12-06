@@ -1422,3 +1422,52 @@ def test_the_spoken_forget_it_of_a_quoted_turn_makes_exactly_mains_calls(monkeyp
              ("svc.review", "demo-sp-ref", "reject", "forget_explained"),
              ("svc.review", "demo-sp-twin", "reject", "forget_explained")]
     assert _split_words_steps(calls, 0) == (head, pairs, tail), calls
+
+
+# ── review 2026-12-06 (#2766): the callers main had run main's exact work; a caller's listing is never copied on the loop ─────
+
+def _twin_ref(excerpt="i ride my bike to the shed"):
+    return memory_service.MemoryRef(id="ref", text="User rides a bike to the shed",
+                                    metadata={"user_id": UID, "status": "approved", "source_excerpt": excerpt})
+
+
+class _Listing:
+    def __init__(self, *rows):
+        self._rows = list(rows)
+
+    async def list_by_status(self, **_kw):
+        return self._rows
+
+
+def test_a_caller_main_had_does_not_tokenise_the_excerpt_unless_a_row_reaches_that_check(monkeypatch):
+    """``twins_of`` with neither ``candidates`` nor ``inline_budget`` (the spoken "forget it", a correction, the screen's fix):
+    with no row reaching the said-words check, the reference excerpt is never tokenised - main tokenises it only there. Control:
+    ``said_ref = mp.content_words(excerpt)`` hoisted above the listing again -> red (the excerpt appears in the calls)."""
+    seen, real = [], mp.content_words
+    monkeypatch.setattr(mp, "content_words", lambda text: (seen.append(text), real(text))[1])
+    ref = _twin_ref()
+    assert asyncio.run(pa.twins_of(UID, ref, svc=_Listing())) == []
+    assert seen == [ref.text], seen
+
+
+def test_a_callers_listing_is_decided_by_its_length_and_never_copied_on_the_loop():
+    """A caller-given listing longer than the allowance: nothing iterates it on the event loop's thread (the inline-or-thread
+    choice reads ``len`` only; the one pass over it is the scan, in the worker). Control: ``todo = list(candidates)`` before the
+    choice again -> red (an iteration on the loop's thread)."""
+    import threading
+
+    loop_thread, where = threading.get_ident(), []
+
+    class Watched(list):
+        def __iter__(self):
+            where.append(threading.get_ident())
+            return super().__iter__()
+
+    rows = Watched(memory_service.MemoryRef(id=f"r{i}", text=f"unrelated demo row {i}", metadata={"user_id": UID, "status": "approved"})
+                   for i in range(5))
+    got = asyncio.run(pa.twins_of(UID, _twin_ref(), svc=_Listing(), candidates=rows, inline_budget=[2]))
+    assert got == [] and where and loop_thread not in where, where
+    where.clear()
+    budget = [50]
+    asyncio.run(pa.twins_of(UID, _twin_ref(), svc=_Listing(), candidates=rows, inline_budget=budget))
+    assert where == [loop_thread] and budget == [45], "within the allowance: scanned once, on the loop, no copy"

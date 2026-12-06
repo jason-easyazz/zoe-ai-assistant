@@ -602,7 +602,7 @@ def test_a_history_deeper_than_64_is_taken_whole(svc, forget):
 def test_an_old_duplicate_past_the_newest_1000_retired_rows_is_found(svc, forget):
     """An archived duplicate of the fact, OLDER than 1,001 unrelated retired rows (so not in a newest-1000 page), pointing at the
     head only by ``duplicate_of``: it is rejected too. Control: ``chain_of`` listing with ``list_by_status(limit=pa.SCAN_LIMIT)``
-    instead of ``list_all_by_status_strict`` -> red (the duplicate stayed archived)."""
+    instead of ``list_all_rows_strict`` -> red (the duplicate stayed archived)."""
     put(svc, TEA_1)
     head = row_id(svc, ME, "milky")
     for i in range(1001):
@@ -612,6 +612,25 @@ def test_an_old_duplicate_past_the_newest_1000_retired_rows_is_found(svc, forget
     assert run(forget(svc, head)) == "forgotten"
     assert _status(svc, "demo-old-dup") == "rejected" and _status(svc, head) == "rejected"
     assert _status(svc, "demo-noise-0000") == "archived", "an unrelated row is never taken"
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+@pytest.mark.parametrize("status", [None, "", "quarantined"])
+def test_an_earlier_version_with_a_missing_or_unexpected_status_is_taken(svc, forget, status):
+    """Review 2026-12-06: the history was listed per known status, so an earlier version whose status is missing, empty or one
+    no list names was never in the index and stayed readable after "forgotten". The index is now the member's rows whatever
+    their status. Control: ``_index_rows`` skipping rows whose status is not a known one -> red (the version keeps its status)."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    _clone(svc, head, "demo-odd-status", superseded_by_id=head)
+    text, meta = svc._col.rows["demo-odd-status"]
+    if status is None:
+        meta.pop("status", None)
+    else:
+        meta["status"] = status
+    svc._col.rows["demo-odd-status"] = (text, meta)
+    assert run(forget(svc, head)) == "forgotten"
+    assert _status(svc, head) == "rejected" and _status(svc, "demo-odd-status") == "rejected"
 
 
 def test_a_cycle_in_the_history_ends_and_takes_every_row(svc):
@@ -630,9 +649,9 @@ def _break_listing(svc, monkeypatch, how):
     if how == "listing_fails":
         async def down(**_kw):
             raise memory_service.MemoryServiceError("store down")
-        monkeypatch.setattr(svc, "list_all_by_status_strict", down)
+        monkeypatch.setattr(svc, "list_all_rows_strict", down)
     elif how == "no_full_listing":
-        monkeypatch.setattr(svc, "list_all_by_status_strict", None)
+        monkeypatch.setattr(svc, "list_all_rows_strict", None)
     elif how == "version_read_fails":
         real = svc.get
 

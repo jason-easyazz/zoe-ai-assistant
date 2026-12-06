@@ -1199,9 +1199,9 @@ def callers(kernel, monkeypatch):
         async def list_by_status(self, *, user_id, status, limit=1000, offset=0, strict=False):
             return [r for r in self.rows.values() if r.metadata["status"] == status and r.metadata["user_id"] == user_id][offset:offset + limit]
 
-        async def list_all_by_status_strict(self, *, user_id, status, include_expired=False):
-            # the screen forget's complete history read (``memory_space._retired_index``): every row of the status, none cut off
-            return [r for r in self.rows.values() if r.metadata["status"] == status and r.metadata["user_id"] == user_id]
+        async def list_all_rows_strict(self, *, user_id, include_expired=False):
+            # the screen forget's complete history read (``memory_space._retired_index``): every row of the member, any status
+            return [r for r in self.rows.values() if r.metadata["user_id"] == user_id]
 
         async def review(self, rid, *, decision, **kwargs):
             self.reviews.append(rid)

@@ -521,13 +521,13 @@ class ChainIncomplete(RuntimeError):
 #: consolidation duplicate (``duplicate_of``, pointing at the row it duplicates). The walk follows each FORWARD (read the row it
 #: names) and in REVERSE (the rows that name this one), so the history is walked as one graph.
 HISTORY_LINKS = ("supersedes_id", "superseded_by_id", "duplicate_of")
-#: every status a row can hold: the reverse index covers them all (a link may sit on a row of any status)
-HISTORY_STATUSES = ("approved", "rejected", "superseded", "archived", "pending", "disputed")
+# The reverse index is built from the owner's rows WHATEVER their status (``list_all_rows_strict``): a link may sit on a row of
+# any status, and a row with a missing or unexpected status is still the member's words ("forgotten means forever").
 
 
 async def _retired_index(user_id: str, svc: Any, *, inline_budget: Optional[list] = None) -> tuple:
     """``(by_successor, approved, own_ids)``: the owner's rows by every row they link to (any :data:`HISTORY_LINKS` key, any
-    :data:`HISTORY_STATUSES` status) - the REVERSE edges of the history graph - every approved row (the complete twin
+    status, a missing or unexpected one included) - the REVERSE edges of the history graph - every approved row (the complete twin
     candidates), and the id of EVERY row that is the owner's (the only ids a history walk may read: a link naming any other id
     is another member's row or no row, and is never loaded), from the store's UNBOUNDED strict listing, expired rows included.
     RAISES :class:`ChainIncomplete` when it cannot be read in full.
@@ -536,43 +536,39 @@ async def _retired_index(user_id: str, svc: Any, *, inline_budget: Optional[list
     when every row listed fits what is left of ``inline_budget`` (``pa.new_inline_budget()``, shared with the twin scans of the
     same forget: a tiny store makes NO executor hop), else in ONE worker thread (:func:`_index_rows`, pure CPU over the rows
     already read - no store, no loop, no context variable)."""
-    lister = getattr(svc, "list_all_by_status_strict", None)
+    lister = getattr(svc, "list_all_rows_strict", None)
     if lister is None:
         raise ChainIncomplete("this memory store cannot list every earlier version, so the forget did not start")
-    listings = []
-    for status in HISTORY_STATUSES:
-        try:
-            # expired rows too: hidden from every read, but still the member's words (a forget must reach them)
-            listing = await asyncio.wait_for(lister(user_id=user_id, status=status, include_expired=True), pa.READ_BUDGET_S)
-        except Exception as exc:  # noqa: BLE001 - "could not look" is never "no history"
-            raise ChainIncomplete(
-                f"the earlier versions could not be read ({type(exc).__name__}), so the forget did not start") from exc
-        listings.append((status, list(listing)))
-    rows = sum(len(listing) for _status, listing in listings)
+    try:
+        # ONE listing, not filtered by status; expired rows too: hidden from every read, but still the member's words
+        listing = await asyncio.wait_for(lister(user_id=user_id, include_expired=True), pa.READ_BUDGET_S)
+    except Exception as exc:  # noqa: BLE001 - "could not look" is never "no history"
+        raise ChainIncomplete(
+            f"the earlier versions could not be read ({type(exc).__name__}), so the forget did not start") from exc
     budget = inline_budget if inline_budget is not None else pa.new_inline_budget()
-    if rows <= budget[0]:
-        budget[0] -= rows
-        return _index_rows(user_id, listings)
-    return await asyncio.to_thread(_index_rows, user_id, listings)
+    if len(listing) <= budget[0]:
+        budget[0] -= len(listing)
+        return _index_rows(user_id, listing)
+    return await asyncio.to_thread(_index_rows, user_id, listing)
 
 
-def _index_rows(user_id: str, listings: list) -> tuple:
-    """:func:`_retired_index`'s CPU half over ``[(status, rows)]`` already read: pure (reads row metadata only), so it may run in
-    a worker thread."""
+def _index_rows(user_id: str, listing: list) -> tuple:
+    """:func:`_retired_index`'s CPU half over the rows already read: pure (reads row metadata only), so it may run in a worker
+    thread. A row's status is read from the row; one with none, or one no list names, is indexed like any other."""
     by_successor: dict = {}
     approved: list = []
     own_ids: set = set()
-    for status, listing in listings:
-        for r in listing:
-            if not pa._owns(r.metadata or {}, user_id):
-                continue
-            own_ids.add(r.id)
-            if status == "approved":
-                approved.append(r)
-            for key in HISTORY_LINKS:
-                target = str((r.metadata or {}).get(key) or "").strip()
-                if target and target != r.id:
-                    by_successor.setdefault(target, []).append(r)
+    for r in listing:
+        meta = r.metadata or {}
+        if not pa._owns(meta, user_id):
+            continue
+        own_ids.add(r.id)
+        if meta.get("status") == "approved":
+            approved.append(r)
+        for key in HISTORY_LINKS:
+            target = str(meta.get(key) or "").strip()
+            if target and target != r.id:
+                by_successor.setdefault(target, []).append(r)
     return by_successor, approved, own_ids
 
 
@@ -620,7 +616,7 @@ async def chain_of(user_id: str, ref: Any, *, svc: Any) -> list:
     only.
 
     COMPLETE or it RAISES (:class:`ChainIncomplete`): the retired rows come from the store's UNBOUNDED strict listing
-    (``list_all_by_status_strict``: every superseded and archived row, not the newest page), every version is read strictly, the
+    (``list_all_rows_strict``: every row of the member whatever its status, not the newest page), every version is read strictly, the
     walk has no depth limit (a cycle ends it because no row is visited twice), and a store without that listing, a failed or
     timed-out read, or a history larger than :data:`CHAIN_WALK_LIMIT` raises BEFORE the caller changes anything - a forget never
     takes part of a history and says it took it all."""
