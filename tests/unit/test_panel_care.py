@@ -97,6 +97,7 @@ case "$2" in
     if ! grep -q FAKE_NO_HEALTH "$d"; then
       sha="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("sha","unknown"))' "$HOME/.zoe-voice/BUILD.json" 2>/dev/null || echo unknown)"
       st=ok; grep -q FAKE_DEGRADED "$d" && st=degraded
+      grep -q FAKE_OTHER_BUILD "$HOME/.zoe-voice/.env.voice" 2>/dev/null && sha=someone-elses-build   # a DIFFERENT daemon answers
       code="$(sha256sum < "$d" | cut -c1-64)"; grep -q FAKE_NO_CODE_SHA "$d" && code=""
       printf '{"status": "%s", "build": "%s", "code_sha256": "%s", "uptime_s": 1}' "$st" "$sha" "$code" > "$S/health.json"
     fi
@@ -688,7 +689,7 @@ def test_a_kiosk_only_restore_that_lands_wrong_is_reported_failed_and_put_back(w
     w.run("backup")
     (dest,) = list((w.tmp / "backups").iterdir())
     (w.home / "kiosk/config.json").write_text('{"url": "changed"}')
-    mode_before = (w.home / "kiosk/config.json").stat().st_mode & 0o777
+    mode_before = 0o600                                                         # settings are always restored owner-only
     capsys.readouterr()
     monkeypatch.setenv("FAKE_TAMPER", tamper)
     assert w.run("restore", str(dest), "--only", "kiosk/config.json") == 4      # never 0: the file was checked
@@ -751,6 +752,54 @@ def test_a_matching_file_that_changes_before_the_lock_is_taken_refuses_the_resto
     out = capsys.readouterr().out
     assert "REFUSED" in out and "changed on the panel between" in out
     assert "ExecStart=changed" in unit.read_text()                          # nothing was restored
+
+
+def test_a_delayed_recovery_fence_cannot_take_over_a_later_runs_lock(w, tmp_path):
+    """Review (P1): stop_jobs wrote a new generation without checking the lock was still the caller's, so a fence arriving late
+    could overwrite a LATER run's generation and kill its jobs. Compare-and-set: it refuses and kills nothing."""
+    a = pc.parser().parse_args(["--host", ALIAS, "--ssh-timeout", "6", "check"])
+    panel = pc.Panel(a)
+    pc._lock(panel)                                                      # this (old) run's lock, generation panel.gen
+    gen_file = w.home / ".zoe-voice" / pc.LOCK / "gen"
+    gen_file.write_text("gLATER-run\n")                                  # the lock was cleared and a later run took its own
+    bystander = subprocess.Popen(["sleep", "60"], start_new_session=True)  # the later run's job (its own session)
+    try:
+        (w.home / ".zoe-voice" / pc.LOCK / "job-1.pid").write_text(f"{bystander.pid}\n")
+        assert panel.stop_jobs() is False
+        assert gen_file.read_text().strip() == "gLATER-run"              # not overwritten
+        assert bystander.poll() is None                                  # not killed
+    finally:
+        bystander.kill()
+        bystander.wait()
+
+
+def test_control_the_fence_of_the_current_owner_still_stops_its_jobs(w):
+    a = pc.parser().parse_args(["--host", ALIAS, "--ssh-timeout", "6", "check"])
+    panel = pc.Panel(a)
+    pc._lock(panel)
+    assert panel.stop_jobs() is True
+
+
+def test_a_restore_whose_restart_brings_up_a_different_daemon_is_reverted(w, settings, capsys):
+    """Review (P1): restore called verify without the expected build / hashes, so any daemon answering /health ok counted."""
+    (w.home / settings).write_text("FAKE_OTHER_BUILD=1\n")
+    w.run("backup")
+    (dest,) = list((w.tmp / "backups").iterdir())
+    (w.home / settings).write_text("ZOE_URL=https://good\n")
+    capsys.readouterr()
+    assert w.run("restore", str(dest)) == 4
+    assert "not this one" in capsys.readouterr().out
+    assert (w.home / settings).read_text() == "ZOE_URL=https://good\n" and w.healthy()
+
+
+def test_a_restored_kiosk_file_recorded_world_writable_comes_back_owner_only(w, settings):
+    """Review (P1): only the env files were forced private; other settings got the recorded mode (0666 here)."""
+    (w.home / "kiosk/config.json").chmod(0o666)
+    w.run("backup")
+    (dest,) = list((w.tmp / "backups").iterdir())
+    (w.home / "kiosk/config.json").write_text('{"url": "changed"}')
+    assert w.run("restore", str(dest), "--only", "kiosk/config.json") == 0
+    assert (w.home / "kiosk/config.json").stat().st_mode & 0o777 == 0o600
 
 
 def test_restore_that_breaks_the_daemon_is_reverted(w, settings, capsys):
@@ -876,10 +925,11 @@ def test_restore_staging_creates_the_file_private_before_writing(tmp_path):
 
 
 @pytest.mark.parametrize("path, saved, staged", [(".zoe-voice/.env.voice", "644", "600"), ("/etc/zoe-voice.env", "640", "600"),
-                                                 (".config/openbox/autostart", "755", "755"), (".zoe-voice/.env.voice", "600", "600")])
+                                                 (".config/openbox/autostart", "755", "700"), (".zoe-voice/.env.voice", "600", "600"),
+                                                 ("kiosk/config.json", "666", "600"), ("kiosk/launch.sh", "777", "700")])
 def test_a_restored_env_file_is_never_readable_by_others(path, saved, staged):
     """Review 5 December (SECURITY): restore applied the backup's recorded mode, so an env file saved as 0644 came back
-    world-readable. An ENV file is staged owner-only whatever was recorded; other settings keep their mode."""
+    world-readable. EVERY settings file is staged owner-only (group/other bits removed), whatever was recorded."""
     assert pc._private_mode(path, saved) == staged
 
 
@@ -1001,7 +1051,7 @@ def test_a_symlinked_setting_is_saved_and_restored_with_its_target_mode(w, setti
     assert modes["kiosk/config.json"] == "640"
     (k / "real.json").write_text('{"url": "changed"}')
     assert w.run("restore", str(dest), "--only", "kiosk/config.json") == 0
-    assert (k / "config.json").read_text() == '{"url": "x"}' and (k / "config.json").stat().st_mode & 0o777 == 0o640
+    assert (k / "config.json").read_text() == '{"url": "x"}' and (k / "config.json").stat().st_mode & 0o777 == 0o600   # owner-only, never the link's 777
 
 
 def test_a_failed_list_jobs_is_cannot_confirm_never_stopped(w, monkeypatch, capsys):
@@ -1223,7 +1273,7 @@ def test_restore_fixes_a_mode_only_drift_of_an_env_file_to_owner_only(w, setting
 def test_a_mode_only_restore_that_fails_verification_reverts_the_mode(w, settings, monkeypatch):
     """Review 6 December (5): a mode-only fix goes through the same verify-or-revert as content."""
     unit = w.home / ".config/systemd/user/zoe-voice.service"
-    unit.chmod(0o644)
+    unit.chmod(0o700)
     assert w.run("backup") == 0
     (dest,) = list((w.tmp / "backups").iterdir())
     unit.chmod(0o600)
@@ -1232,4 +1282,4 @@ def test_a_mode_only_restore_that_fails_verification_reverts_the_mode(w, setting
     assert unit.stat().st_mode & 0o777 == 0o600                          # reverted to what it was
     time.sleep(1.1)                                                      # backup stamps have one-second resolution
     assert w.run("restore", str(dest), "--only", ".config/systemd/user/zoe-voice.service") == 0
-    assert unit.stat().st_mode & 0o777 == 0o644
+    assert unit.stat().st_mode & 0o777 == 0o700

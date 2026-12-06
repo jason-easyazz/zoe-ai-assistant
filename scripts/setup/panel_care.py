@@ -100,6 +100,7 @@ class Panel:
         self.timeouts = (a.verify_timeout, a.ready_timeout, a.log_timeout)
         self.settle = a.settle
         self.ssh_timeout, self.restart_timeout = a.ssh_timeout, a.restart_timeout
+        self.identity: dict = {}  # the daemon this panel is expected to run after a settings restore
         self.keep_lock = False   # set when a remote job could not be confirmed stopped
         self.gen = ""            # this run's job generation (written into the lock dir by ``_lock``)
 
@@ -177,11 +178,16 @@ class Panel:
         session, and CONFIRM none is left. On success the recovery's own jobs run under the new generation. False = not
         confirmed (the lock is then kept)."""
         lock = q(self.p(LOCK))
+        old_gen = self.gen
         new_gen = f"r{int(time.time() * 1000)}-{os.getpid()}"
         # A probe that FAILS is "unknown", never "nothing running": a missing lock dir, an unreadable pid file, a pgrep error
         # (exit >1) or a failed `systemctl list-jobs` keep the loop waiting, and if no positive answer comes inside the
         # window the answer is STILL_RUNNING (cannot confirm -> exit 5, lock kept).
-        script = (f"L={lock}; [ -d \"$L\" ] || {{ echo STILL_RUNNING; exit 0; }}; exec 9>\"$L/gen.lock\"; flock -w 10 9 || {{ echo STILL_RUNNING; exit 0; }}; echo {q(new_gen)} > \"$L/gen\" || {{ echo STILL_RUNNING; exit 0; }}; flock -u 9; "
+        script = (f"L={lock}; [ -d \"$L\" ] || {{ echo STILL_RUNNING; exit 0; }}; exec 9>\"$L/gen.lock\"; flock -w 10 9 || {{ echo STILL_RUNNING; exit 0; }}; "
+                  # compare-and-set: a fence that arrives late (its ssh timed out, the lock was cleared and a LATER run took a new one)
+                  # must not overwrite that run's generation or kill its jobs - it only writes if the lock is still the caller's
+                  f"[ \"$(cat \"$L/gen\" 2>/dev/null)\" = {q(old_gen)} ] || {{ echo STILL_RUNNING; exit 0; }}; "
+                  f"echo {q(new_gen)} > \"$L/gen\" || {{ echo STILL_RUNNING; exit 0; }}; flock -u 9; "
                   "for f in \"$L\"/job-*.pid; do [ -f \"$f\" ] && kill -KILL -- \"-$(cat \"$f\")\" 2>/dev/null; done; "
                   "for i in $(seq 1 20); do alive=0; "
                   "for f in \"$L\"/job-*.pid; do [ -f \"$f\" ] || continue; s=$(cat \"$f\" 2>/dev/null); "
@@ -425,6 +431,7 @@ def cmd_check(a: argparse.Namespace) -> int:
     if remote[REQUIREMENTS] != local[REQUIREMENTS]:
         say(f"  requirements differ: {REQUIREMENTS} changed - see 'deploy' for the by-hand install")
     state, body = panel.active(), panel.health()
+    unproven = False
     say(f"unit {panel.unit}: {state}")
     if body is None:
         say("/health: no answer")
@@ -437,9 +444,11 @@ def cmd_check(a: argparse.Namespace) -> int:
             say("  the RUNNING daemon is not the source daemon (code_sha256 differs): a restart is pending, or a deploy "
                 "was interrupted")
         elif not running:
+            unproven = True
             say("  /health reports no code_sha256: which daemon file the process loaded cannot be checked")
     healthy = state == "active" and bool(body) and body.get("status") == "ok"
-    say("no drift, healthy" if not drift and healthy else
+    say(("no drift, healthy" + (" (the running daemon's file is unproven: /health has no code_sha256)" if unproven else ""))
+        if not drift and healthy else
         f"{'DRIFT' if drift else 'no drift'}, {'healthy' if healthy else 'NOT healthy'}")
     return 0 if not drift and healthy else 1
 
@@ -892,6 +901,16 @@ def cmd_env_diff(a: argparse.Namespace) -> int:
     return 1 if total else 0
 
 
+def _daemon_identity(panel: Panel) -> dict:
+    """What verify() must see after a settings restore: the daemon files, build and (when /health reports it) the daemon's code
+    sha are NOT changed by a restore, so the daemon that answers /health afterwards has to be the one on disk now."""
+    ident = {"expect_md5": panel.md5s(list(SHIPPED_FILES)), "expect_mode": panel.modes(list(SHIPPED_FILES)),
+             "expect_build": panel.build().get("sha", "unknown")}
+    if (panel.health() or {}).get("code_sha256"):
+        ident["expect_code_sha"] = panel.sha256(panel.p(DAEMON))
+    return ident
+
+
 def cmd_restore(a: argparse.Namespace) -> int:
     panel = Panel(a)
     src = a.backup_dir
@@ -944,6 +963,7 @@ def cmd_restore(a: argparse.Namespace) -> int:
                           "restore could not be undone. Nothing was changed.")
         say(f"    the current settings were saved first: {before}")
         offset = panel.log_size()
+        panel.identity = _daemon_identity(panel)
         # Stage every file next to its target (same filesystem, not live), then ONE remote job renames them all in.
         # From the first staged write on, EVERY way out goes through _recover_restore.
         panel.keep_lock = True                 # from the first staged write on: kept unless an outcome is verified
@@ -963,7 +983,7 @@ def cmd_restore(a: argparse.Namespace) -> int:
                 raise _Abort("systemctl --user daemon-reload failed")
             if not panel.restart():
                 raise _Abort(f"systemctl restart {panel.unit} failed")
-            reason = verify(panel, offset)
+            reason = verify(panel, offset, **panel.identity)
             if reason:
                 raise _Abort(reason)
         except BaseException as exc:  # noqa: BLE001 - deliberately everything, KeyboardInterrupt included
@@ -1029,7 +1049,7 @@ def _recover_restore(panel: Panel, reason: str, todo, saved: dict, before: Path,
                 elif not panel.restart():
                     again = f"systemctl restart {panel.unit} failed during the recovery"
                 else:
-                    again = verify(panel, offset)
+                    again = verify(panel, offset, **panel.identity)
     except BaseException as exc:  # noqa: BLE001 - a hung or dropped recovery is a failed recovery
         again = f"the recovery could not complete ({_interrupted(exc)})"
     if again is None:
@@ -1065,14 +1085,13 @@ def _check_settings(panel: Panel, files, absent=()) -> str | None:
 
 
 def _private_mode(path: str, mode: str) -> str:
-    """The mode a staged settings file gets: its saved mode, except that an ENV file (secrets) is never readable or writable by
-    group or others, whatever mode the backup recorded."""
+    """The mode a staged settings file gets: its saved mode with group and other bits removed. EVERY settings file is private the same way (a kiosk config or unit file
+    can hold a credential too): owner bits only, so a recorded 0644/0777 never comes back world-readable."""
     try:
         m = int(str(mode), 8)
     except ValueError:
         return "600"
-    if any(path.endswith(e) for e in ENV_FILES):
-        m &= 0o700
+    m &= 0o700
     return format(m, "o")
 
 
