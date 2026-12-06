@@ -301,7 +301,8 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     except Exception:  # noqa: BLE001 - never raises; a failure leaves the marker for the next healthy pass
         pass
     try:
-        rows = await _owned_rows(svc, user_id, groups, also)
+        # main's call exactly when there is no note copy to add (recorded callers and stand-ins take three arguments)
+        rows = await (_owned_rows(svc, user_id, groups, also) if also is not None else _owned_rows(svc, user_id, groups))
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable (%s)", type(exc).__name__)
         res.store_down = True
@@ -491,7 +492,8 @@ async def _refusal(svc: Any, user_id: str, topic: str, also: Any = None) -> Opti
     rule (``_too_many``), changing nothing: run BEFORE a note is deleted, so a refused forget has touched no note. The Result the
     refusal would give, else None. Costs one more read of the member's memory rows (the forget reads them again)."""
     try:
-        rows = await _owned_rows(svc, user_id, topic_groups(topic), also)
+        rows = await (_owned_rows(svc, user_id, topic_groups(topic), also) if also is not None
+                      else _owned_rows(svc, user_id, topic_groups(topic)))
     except Exception as exc:  # noqa: BLE001
         logger.info("forget_topic: store unavailable for the dry check (%s)", type(exc).__name__)
         return Result(store_down=True)
