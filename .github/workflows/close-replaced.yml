@@ -1,0 +1,52 @@
+# close-replaced: when a PR merges, close every open PR its description says it "Replaces #N" / "Supersedes #N".
+#
+# Owner 2026-12-05: keep GitHub tidy AS PRs are processed. A PR that replaces another writes "Replaces #N" in its body;
+# this closes #N with a note the moment the replacement merges, whoever (or whatever: auto-merge, the lander) merged it.
+# The replaced PR's branch is kept (scripts/landing/tidy_daily.sh spares branches of PRs closed in the last 30 days).
+name: close-replaced
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  pull-requests: write
+
+jobs:
+  close-replaced:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/github-script@v9
+        with:
+          script: |
+            const merged = context.payload.pull_request;
+            // Only a LINE THAT STARTS with "Replaces #N" / "Supersedes #N" counts (an optional list bullet is allowed). Fenced and
+            // inline code, quoted (>) lines and any line that negates it ("does not replace", "never", "n't") are ignored, so
+            // prose that merely mentions a number cannot close an unrelated PR.
+            const lines = [];
+            let fence = null;
+            for (const raw of String(merged.body || '').split(/\r?\n/)) {
+              const f = raw.match(/^\s*(`{3,}|~{3,})/);
+              if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length) fence = null; continue; }
+              if (f) { fence = f[1]; continue; }
+              if (/^\s*>/.test(raw)) continue;
+              lines.push(raw.replace(/`+[^`]*`+/g, ''));
+            }
+            const START = /^\s*(?:[-*+]\s+)?(?:replaces|supersedes)\s+(#\d+(?:\s*(?:,|and|&)\s*#\d+)*)\b/i;
+            const nums = [...new Set(lines.filter(l => !/\b(?:not|never|no longer)\b|n't/i.test(l))
+              .flatMap(l => { const m = l.match(START); return m ? [...m[1].matchAll(/#(\d+)/g)].map(x => Number(x[1])) : []; }))]
+              .filter(n => n !== merged.number);
+            for (const n of nums) {
+              try {   // one bad reference (missing, or an issue) must not stop the others being closed
+                const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: n });
+                if (pr.state !== 'open') { core.info(`#${n} already ${pr.state}`); continue; }
+                if (!pr.head.repo || pr.head.repo.full_name !== `${context.repo.owner}/${context.repo.repo}`) { core.info(`#${n} is from another repository: left open`); continue; }
+                await github.rest.issues.createComment({ ...context.repo, issue_number: n,
+                  body: `Closed automatically: replaced by #${merged.number}, which merged. The branch is kept; reopen if anything here is still wanted.` });
+                await github.rest.pulls.update({ ...context.repo, pull_number: n, state: 'closed' });
+                core.info(`closed #${n} (replaced by #${merged.number})`);
+              } catch (e) {
+                core.warning(`#${n}: not closed (${e.message})`);
+              }
+            }

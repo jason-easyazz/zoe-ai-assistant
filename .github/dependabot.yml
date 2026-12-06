@@ -178,3 +178,7 @@ updates:
     ignore:
       - dependency-name: "fastapi"
       - dependency-name: "pydantic"
+      # httpx is pinned below 0.28 on purpose (auth test compatibility; see
+      # services/zoe-auth/requirements.txt).
+      - dependency-name: "httpx"
+        versions: [">=0.28"]

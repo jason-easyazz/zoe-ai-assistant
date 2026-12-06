@@ -9,7 +9,7 @@ All project documentation, organized by category. The root of the repository hol
 - `governance/` — `ZOE_DESIGN_PRINCIPLES.md` (the design charter — NORMATIVE for large design changes), `emotional-safety-note.md` (NORMATIVE for anything that shapes, reads or keeps how a person feels: persona boundaries, kids, guests, affective retention, crisis language, persona drift), cleanup safety, critical-files list, manifest system.
 - `architecture/`, `api/`, `guides/`, `developer/`, `deployment/`, `adr/` — technical reference by audience.
 - `strategy/`, `research/`, `reviews/`, `post-mortems/`, `implementation/`, `performance/` — working documents.
-- `ROADMAP.md` — the ONE ordered list of what is next (Now at most 5, Next at most 10, Later). `PLANS.md` is the per-workstream status index; `IDEAS.md` the pin board.
+- `ROADMAP.md` — the ONE ordered list of what is next (Now at most 5, Next at most 10, Later). `PLANS.md` is the per-workstream status index; `IDEAS.md` the pin board. `FOLLOW-UPS.md` is the register of review findings and small bugs deferred from merged PRs (fixed in batches, one PR per area).
 
 ## Local Contracts
 
