@@ -85,52 +85,56 @@ REQUEST_ID_MAX = 128
 
 
 def _request_id_for(payload: ReminderCreate) -> str | None:
-    """The caller's request id, or None: none supplied, or ``ZOE_REMINDER_REQUEST_ID`` off (the id is then ignored, exactly as
-    before; the flag is read only when an id arrives). Raises ``ReminderRequestIdRefused`` for an over-long id (flag on only)."""
+    """The caller's request id, or None: none supplied, or ``ZOE_REMINDER_REQUEST_ID`` off (the id is then ignored, whatever it is,
+    exactly as before; the flag is read only when an id arrives). With the flag on, a non-string or over-long id is refused."""
     raw = getattr(payload, "request_id", None)
-    if raw is None or not str(raw).strip():
+    if raw is None:
         return None
     from typed_env import flag
     if not flag("ZOE_REMINDER_REQUEST_ID"):
         return None
-    rid = str(raw).strip()
+    if not isinstance(raw, str):
+        raise ReminderRequestIdRefused("request_id must be a string", "That request id isn't valid, so I haven't set the reminder.")
+    rid = raw.strip()
+    if not rid:
+        return None
     if len(rid) > REQUEST_ID_MAX:
         raise ReminderRequestIdRefused(f"request_id is longer than {REQUEST_ID_MAX} characters",
                                        "That request id is too long, so I haven't set the reminder.")
     return rid
 
 
-def _wanted(payload: ReminderCreate, now_utc: datetime | None) -> dict:
-    """What a create asks for, normalised as a fresh create would. Never raises: a part that cannot be resolved now (a date that
-    has since passed) is left out of the comparison."""
-    wanted: dict = {"title": payload.title, "description": payload.description, "category": payload.category,
-                    "priority": payload.priority, "visibility": payload.visibility}
-    try:
-        due_date = normalize_due_date(payload.due_date, now_utc=now_utc)
-        due_time = normalize_due_time(payload.due_time)
-        pattern, due_date = normalize_recurrence_fields(payload.recurring_pattern, due_date, due_time, now_utc=now_utc)
-        wanted.update(due_date=due_date, due_time=due_time, recurring_pattern=pattern)
-    except Exception:
-        pass
-    return wanted
+_FP_FIELDS = ("title", "description", "reminder_type", "category", "priority", "due_date", "due_time", "recurring_pattern", "visibility")
 
 
-def _replay(first: dict, payload: ReminderCreate, now_utc: datetime | None) -> dict:
-    """The stored reminder for a repeated request id, when this request asks for the same thing; else refused, nothing written. A
-    field the caller left unset matches whatever the first create filled in."""
-    for key, want in _wanted(payload, now_utc).items():
-        if want in (None, ""):
-            continue
-        if str(first.get(key) or "") != str(want):
-            raise ReminderRequestIdRefused(
-                "request_id was already used for a different reminder",
-                "That request was already used for a different reminder, so I haven't set this one.")
+def _fingerprint(payload: ReminderCreate) -> str:
+    """A hash of the RAW submitted fields (what the caller sent, never dates resolved against a clock): the same request retried
+    later hashes the same, a different request under the same id never does."""
+    import hashlib
+    raw = json.dumps([getattr(payload, k, None) for k in _FP_FIELDS], ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _replay(first: dict, payload: ReminderCreate) -> dict:
+    """The stored reminder for a repeated request id when this is the same request; else refused, nothing written. A stored row with
+    no fingerprint cannot be shown to be the same request, so it fails closed too."""
+    if first.get("request_fp") != _fingerprint(payload):
+        raise ReminderRequestIdRefused(
+            "request_id was already used for a different reminder",
+            "That request was already used for a different reminder, so I haven't set this one.")
+    first.pop("request_fp", None)
     return first
 
 
 async def _existing_for_request(db, user_id: str, request_id: str) -> dict | None:
     cur = await db.execute("SELECT * FROM reminders WHERE user_id = ? AND request_id = ?", [user_id, request_id])
-    return row_to_dict(await cur.fetchone())
+    row = await cur.fetchone()
+    if row is None:
+        return None
+    fp = dict(row).get("request_fp")
+    out = row_to_dict(row)
+    out["request_fp"] = fp          # for ``_replay`` only: it is removed before the row is returned
+    return out
 
 
 def stamps_now() -> dict | None:
@@ -360,7 +364,8 @@ def row_to_dict(row) -> dict | None:
     if row is None:
         return None
     data = dict(row)
-    data.pop("request_id", None)      # alembic 0086's column is internal: every payload, broadcast and list stays what main sent
+    data.pop("request_id", None)
+    data.pop("request_fp", None)      # alembic 0086's column is internal: every payload, broadcast and list stays what main sent
     for key in ("is_active", "acknowledged", "deleted"):
         if key in data and data[key] is not None:
             data[key] = bool(data[key])
@@ -409,7 +414,7 @@ async def create_reminder_record(payload: ReminderCreate, *, user: Mapping[str, 
         # no receipt, no broadcast: the first create did all of those. The same id for a different reminder is refused.
         first = await _existing_for_request(db, user_id, request_id)
         if first:
-            return _replay(first, payload, now_utc)
+            return _replay(first, payload)
     reminder_id = str(uuid.uuid4())
     due_date = normalize_due_date(payload.due_date, now_utc=now_utc)
     due_time = normalize_due_time(payload.due_time)
@@ -433,11 +438,11 @@ async def create_reminder_record(payload: ReminderCreate, *, user: Mapping[str, 
             """INSERT INTO reminders (
                 id, user_id, title, description, reminder_type, category, priority,
                 due_date, due_time, recurring_pattern, is_active, acknowledged,
-                snoozed_until, visibility, deleted, request_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, 0, ?)
+                snoozed_until, visibility, deleted, request_id, request_fp
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, NULL, ?, 0, ?, ?)
             ON CONFLICT (user_id, request_id) WHERE request_id IS NOT NULL DO NOTHING RETURNING id""",
             (reminder_id, user_id, payload.title, payload.description, reminder_type, payload.category, payload.priority,
-             due_date, due_time, recurring_pattern, payload.visibility, request_id))
+             due_date, due_time, recurring_pattern, payload.visibility, request_id, _fingerprint(payload)))
         if await cur.fetchone() is None:
             lost_race = await _existing_for_request(db, user_id, request_id)
       else:
@@ -473,7 +478,7 @@ async def create_reminder_record(payload: ReminderCreate, *, user: Mapping[str, 
         )
         await db.commit()
     if lost_race is not None:     # a concurrent create of this same request won the insert: this call IS the retry (no job, receipt or broadcast)
-        return _replay(lost_race, payload, now_utc)
+        return _replay(lost_race, payload)
 
     def _vouch() -> None:
         # The receipt the write-claim guard checks a reply against (write_receipts.py): the row is committed.

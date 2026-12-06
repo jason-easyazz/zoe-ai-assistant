@@ -13,6 +13,7 @@ import importlib.util
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 
 import reminder_service as svc
 import write_receipts
@@ -34,6 +35,7 @@ def _migration():
 @pytest.fixture
 def rid_world(world, monkeypatch):          # noqa: F811
     world.db.conn.execute("ALTER TABLE reminders ADD COLUMN request_id TEXT")
+    world.db.conn.execute("ALTER TABLE reminders ADD COLUMN request_fp TEXT")
     world.db.conn.execute(_migration()._INDEX)
     monkeypatch.setenv("ZOE_REMINDER_REQUEST_ID", "1")
     receipts = []
@@ -186,7 +188,67 @@ async def test_a_retry_after_the_time_has_passed_still_returns_the_first(rid_wor
     assert again["id"] == first["id"] and _n(w) == 1                         # not a "reminder in the past" error, not a second row
 
 
-def test_the_migration_adds_a_nullable_column_and_a_partial_unique_index():
+@pytest.mark.asyncio
+async def test_a_relative_date_retried_on_a_later_day_is_the_same_request(rid_world):
+    """"tomorrow" resolves to a different date a day later; the fingerprint is of what was SENT, so the retry is still the first."""
+    from datetime import datetime, timedelta, timezone
+    w = rid_world
+    mk = lambda **k: ReminderCreate(title="bins out", due_date="tomorrow", due_time="08:00", request_id="req-rel", **k)  # noqa: E731
+    first = await svc.create_reminder_record(mk(), user=_ACTOR, db=w.db)
+    again = await svc.create_reminder_record(mk(), user=_ACTOR, db=w.db, now_utc=datetime.now(timezone.utc) + timedelta(days=1))
+    assert again["id"] == first["id"] and _n(w) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_different_time_under_the_same_id_is_refused_even_when_the_date_cannot_be_resolved(rid_world):
+    """A changed due time, or a date that no longer normalises, must refuse (fail closed), never replay."""
+    w = rid_world
+    d, t = _at(1.0)
+    await svc.create_reminder_record(ReminderCreate(title="x", due_date=d, due_time=t, request_id="req-9"), user=_ACTOR, db=w.db)
+    for kw in ({"due_time": "23:59"}, {"due_date": "not a date"}, {"recurring_pattern": "daily"}, {"category": "work"}):
+        args = {"title": "x", "due_date": d, "due_time": t, "request_id": "req-9", **kw}
+        with pytest.raises(HTTPException) as exc:
+            await svc.create_reminder_record(ReminderCreate(**args), user=_ACTOR, db=w.db)
+        assert exc.value.status_code == 422, kw
+    assert _n(w) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_non_string_request_id_flag_off_is_ignored_as_main_and_flag_on_refused(rid_world, monkeypatch):
+    w = rid_world
+    d, t = _at(1.0)
+    mk = lambda rid: ReminderCreate(title="x", due_date=d, due_time=t, request_id=rid)  # noqa: E731
+    monkeypatch.setenv("ZOE_REMINDER_REQUEST_ID", "0")
+    for rid in (12345, {"a": 1}, [1]):
+        r = await svc.create_reminder_record(mk(rid), user=_ACTOR, db=w.db)       # main: an unknown field, ignored
+        assert r["id"]
+    assert _n(w) == 3
+    monkeypatch.setenv("ZOE_REMINDER_REQUEST_ID", "1")
+    with pytest.raises(svc.ReminderRequestIdRefused):
+        await svc.create_reminder_record(mk(12345), user=_ACTOR, db=w.db)
+    assert _n(w) == 3
+
+
+def test_the_migration_upgrades_and_downgrades_a_real_sqlite_table(tmp_path):
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
     m = _migration()
-    assert (m.revision, m.down_revision) == ("0086", "0085")
-    assert "UNIQUE" in m._INDEX and "(user_id, request_id)" in m._INDEX and "WHERE request_id IS NOT NULL" in m._INDEX
+    eng = sa.create_engine(f"sqlite:///{tmp_path / 't.db'}")
+    with eng.begin() as conn:
+        conn.exec_driver_sql("CREATE TABLE reminders (id TEXT PRIMARY KEY, user_id TEXT, title TEXT)")
+        conn.exec_driver_sql("INSERT INTO reminders VALUES ('a', 'u', 't')")
+        with Operations.context(MigrationContext.configure(conn)):
+            m.upgrade()
+            cols = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(reminders)")}
+            assert {"request_id", "request_fp"} <= cols
+            conn.exec_driver_sql("INSERT INTO reminders (id, user_id, title, request_id) VALUES ('b', 'u', 't', 'r')")
+            with pytest.raises(sa.exc.IntegrityError):                                  # the partial unique index is live
+                conn.exec_driver_sql("INSERT INTO reminders (id, user_id, title, request_id) VALUES ('c', 'u', 't', 'r')")
+    with eng.begin() as conn:
+        with Operations.context(MigrationContext.configure(conn)):
+            m.downgrade()
+        cols = {r[1] for r in conn.exec_driver_sql("PRAGMA table_info(reminders)")}
+        assert "request_id" not in cols and "request_fp" not in cols and {"id", "user_id", "title"} <= cols
+        assert not conn.exec_driver_sql("SELECT name FROM sqlite_master WHERE name = 'uq_reminders_user_request'").fetchall()
+        assert conn.exec_driver_sql("SELECT COUNT(*) FROM reminders").scalar() == 2      # the rows survive
