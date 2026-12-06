@@ -414,10 +414,15 @@ async def _recover_past_due(db, row, run_at: datetime, now_utc: datetime) -> str
     if late <= timedelta(days=_MISSED_NOTICE_HORIZON_DAYS):
         import notifications_store  # deferred
 
-        # ONE notice per reminder: a deterministic dedupe id, and the marker is cleared so a deleted notice is not made again.
-        await notifications_store.create(
+        # ONE notice per reminder: a deterministic dedupe id, and the marker is cleared once the store has ANSWERED (made it, already
+        # has it, or declined on purpose: off, erase gate, forgotten name) so a deleted notice is not made again. A transient failure
+        # ("failed") leaves the marker, and the next scan tries again.
+        _id, why = await notifications_store.create_with_reason(
             owner, "reminder_missed", "Missed reminder", f"I missed this reminder at {at}: {row['title']}",
             {"reminder_id": rid, "due_date": row["due_date"], "due_time": row["due_time"]}, dedupe_id=rid)
+        if why == "failed":
+            log.warning("reminder_scan: reminder %s: the missed notice could not be stored; will retry on the next scan", rid)
+            return None
         import reminder_service  # deferred
 
         await reminder_service.clear_schedule_pending(db, rid, owner)
@@ -511,6 +516,8 @@ async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = N
     # fires shortly from now (once), instead of being accepted and never firing.
     if run_at <= now_utc:
         if used_default_time and due_date == zoe_now(now_utc).date().isoformat():
+            if await _has_pending_marker(db, rid, row["user_id"]):    # an interrupted create: the same late note / missed notice as a timed one
+                return await _recover_past_due(db, row, run_at, now_utc)
             if await _fired_today(db, rid, now_utc):
                 return None
             run_at = now_utc + timedelta(minutes=_SAME_DAY_GRACE_MIN)

@@ -48,6 +48,8 @@ def _seed(w, title="take the bread out", minutes_ago=30.0, pattern=None, rid="r1
 
 @pytest.fixture(autouse=True)
 def _notifications(world, monkeypatch):
+    import db_compat
+    monkeypatch.setattr("proactive.engine._get_compat_db", db_compat.get_compat_db)     # start-up reconcile reads through the world's pool
     monkeypatch.delenv("ZOE_NOTIFICATIONS", raising=False)             # default ON
     world.db.conn.create_function("NOW", 0, lambda: datetime.now(timezone.utc).isoformat())
     world.db.conn.execute("INSERT OR IGNORE INTO users (id, name, role) VALUES ('user-a', 'A', 'admin')")
@@ -62,6 +64,12 @@ async def _scan(w):
     await scan.ReminderScanTrigger().check(w.db)
 
 
+async def _restart(w):
+    """The start-up path itself (``main`` calls it once): the unscheduled-reminder pass is part of ``reconcile_scheduled_jobs``."""
+    import proactive.engine as engine
+    await engine.reconcile_scheduled_jobs()
+
+
 def _missed(w):
     return w.db.conn.execute("SELECT * FROM notifications WHERE type = 'reminder_missed'").fetchall()
 
@@ -69,7 +77,7 @@ def _missed(w):
 @pytest.mark.asyncio
 async def test_restart_after_the_due_time_fires_once_late_and_never_again(world):
     rid = _seed(world, minutes_ago=30)
-    await _scan(world)                                            # the restart's reconcile / first scan
+    await _restart(world)                                         # ONLY the start-up reconcile runs: it must schedule the row
     await world.due()
     assert len(world.deliveries) == 1
     msg = world.delivered[0][1]
@@ -139,9 +147,10 @@ async def test_replay_with_a_request_id_ensures_the_schedule_and_delivers_once(w
 async def test_recurring_reconciles_only_the_next_occurrence(world):
     _seed(world, minutes_ago=60 * 24 * 3, pattern="FREQ=DAILY")   # anchored three days ago: three occurrences missed
     await _scan(world)
-    assert len(world.jobs) <= 1 and len(world.db.unfired("r1")) <= 1
-    await world.due(datetime.now(timezone.utc) + timedelta(minutes=1))
-    assert world.deliveries == [] or all(not m.startswith(scan.LATE_NOTE) for _u, m in world.delivered)
+    await _scan(world)
+    assert len(world.jobs) == 1 and len(world.db.unfired("r1")) == 1     # exactly the NEXT occurrence, once
+    await world.due(datetime.now(timezone.utc) + timedelta(days=2))
+    assert len(world.deliveries) == 1 and not world.delivered[0][1].startswith(scan.LATE_NOTE)
     assert _missed(world) == []
 
 
@@ -203,3 +212,81 @@ async def test_a_create_carries_the_marker_and_the_schedule_clears_it(world):
     assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = ?", (r["id"],)).fetchone()[0] == 0   # scheduled -> cleared
     r2 = await svc.create_reminder_record(ReminderCreate(title="water plants", due_date=d, due_time=t), user=_ACTOR, db=world.db, schedule=False)
     assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = ?", (r2["id"],)).fetchone()[0] == 1   # owed until its own caller schedules it
+
+
+@pytest.mark.asyncio
+async def test_date_only_today_marked_row_gets_the_late_note_or_the_notice(world, monkeypatch):
+    """A date-only reminder due today (default time already gone) that carries the marker takes the same recovery as a timed one."""
+    monkeypatch.setattr(scan, "_default_due_hm", lambda: (0, 5))
+    now = scan.zoe_now()
+    if now.hour == 0 and now.minute < 10:
+        pytest.skip("too close to local midnight")
+    late = timedelta(hours=now.hour, minutes=now.minute - 5)
+    for rid, pending in (("dm", 1), ("do", 0)):
+        world.db.conn.execute("INSERT OR IGNORE INTO users (id, name, role) VALUES ('user-a', 'A', 'admin')")
+        world.db.conn.execute("INSERT INTO reminders (id, user_id, title, due_date, due_time, is_active, acknowledged, deleted, schedule_pending) "
+                              "VALUES (?, 'user-a', ?, ?, NULL, 1, 0, 0, ?)", (rid, f"title {rid}", now.date().isoformat(), pending))
+    world.db.conn.commit()
+    await _scan(world)
+    await world.due()
+    msgs = [m for _u, m in world.delivered]
+    if late <= timedelta(minutes=scan.CATCH_UP_WINDOW_MIN):
+        assert any(m.startswith(scan.LATE_NOTE) and "title dm" in m for m in msgs)
+    else:
+        assert not any("title dm" in m for m in msgs) and len(_missed(world)) == 1
+    assert any(m == "title do" for m in msgs)                      # the unmarked one keeps main's two-minute fallback, unchanged
+
+
+@pytest.mark.asyncio
+async def test_a_transient_store_failure_is_retried_on_the_next_scan(world, monkeypatch):
+    import notifications_store as ns
+    _seed(world, minutes_ago=60 * 24, pending=1)
+    real = ns._db
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("db down")
+        return real()
+    monkeypatch.setattr(ns, "_db", flaky)
+    await _scan(world)
+    assert _missed(world) == []
+    assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = 'r1'").fetchone()[0] == 1    # still owed
+    await _scan(world)                                            # the retry
+    assert len(_missed(world)) == 1
+    assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = 'r1'").fetchone()[0] == 0
+    await _scan(world)
+    assert len(_missed(world)) == 1
+
+
+@pytest.mark.asyncio
+async def test_migration_marks_only_future_due_unscheduled_old_rows(world, monkeypatch):
+    monkeypatch.setattr(scan, "_LOOKAHEAD_HOURS", 24 * 10)     # the scan sees days ahead here (production: 25 h)
+    """After 0087 adds the column (existing rows 0), a live one-off with no schedule row and a due date in the future is marked and
+    then scheduled once on time; a past-due old row stays silent."""
+    import importlib.util
+    from pathlib import Path
+    spec = importlib.util.spec_from_file_location("m0087", Path(scan.__file__).resolve().parents[2] / "alembic" / "versions" / "0087_reminder_schedule_pending.py")
+    mig = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mig)
+    future = (scan.zoe_now() + timedelta(days=3))
+    world.db.conn.execute("INSERT OR IGNORE INTO users (id, name, role) VALUES ('user-a', 'A', 'admin')")
+    for rid, when, extra in (("fut", future, ""), ("past", scan.zoe_now() - timedelta(minutes=45), ""),
+                             ("fut-done", future, "acknowledged")):
+        world.db.conn.execute("INSERT INTO reminders (id, user_id, title, due_date, due_time, is_active, acknowledged, deleted, schedule_pending) "
+                              "VALUES (?, 'user-a', ?, ?, ?, 1, ?, 0, 0)",
+                              (rid, rid, when.date().isoformat(), when.strftime("%H:%M"), 1 if extra else 0))
+    world.db.conn.commit()
+    world.db.conn.execute(mig.MARK_FUTURE_SQLITE)
+    world.db.conn.execute(mig.MARK_FUTURE_SQLITE)                 # a rerun changes nothing
+    world.db.conn.commit()
+    marks = dict(world.db.conn.execute("SELECT id, schedule_pending FROM reminders").fetchall())
+    assert marks == {"fut": 1, "past": 0, "fut-done": 0}
+    await _scan(world)
+    assert len(world.db.unfired("fut")) == 1 and world.db.unfired("past") == []            # the future one is scheduled once
+    assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = 'fut'").fetchone()[0] == 0
+    await _scan(world)
+    assert len(world.db.unfired("fut")) == 1
+    await world.due()
+    assert [m for _u, m in world.delivered] == ["fut"] and _missed(world) == []   # on time (no late note); the past-due old row stays silent

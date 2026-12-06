@@ -91,18 +91,19 @@ def is_sensitive(n: dict) -> bool:
 
 
 # -- the store ---------------------------------------------------------------------------------------------------------------------
-async def create(user_id: str, type: str, title: str, message: str, data: Optional[dict] = None, *, dedupe_id: Optional[str] = None,
-                 sensitive: bool = False, scheduled_at: Optional[int] = None) -> Optional[str]:
-    """One notification for ``user_id``; the id when a row was inserted, else None (off, not a member, a member being erased or erased
+async def create_with_reason(user_id: str, type: str, title: str, message: str, data: Optional[dict] = None, *, dedupe_id: Optional[str] = None,
+                 sensitive: bool = False, scheduled_at: Optional[int] = None) -> tuple[Optional[str], str]:
+    """Same as ``create`` but returns ``(id, reason)``: reason is ``created``, ``duplicate``, ``failed`` (a DB error: worth retrying) or a
+    deliberate decline (``off``, ``not_member``, ``erased``, ``forgotten``, ``no_member``). One notification for ``user_id``; the id when a row was inserted, else None (off, not a member, a member being erased or erased
     since scheduled, a member with no household account, a forgotten name in the words, a duplicate ``dedupe_id``, a DB error).
     ``scheduled_at`` = the erase generation when the creator was scheduled (default now). The member rule is ``omi_devices.assign``'s:
     the erase gate first (an erase in progress or since scheduled refuses), then the account must still exist and not be a guest,
     read under that gate. Never raises."""
     if not enabled():
-        return None
+        return None, "off"
     uid = _account(user_id)
     if uid is None:
-        return None
+        return None, "not_member"
     gen = erase_gate.generation(uid) if scheduled_at is None else scheduled_at
     nid = f"{type}:{uid}:{dedupe_id}" if dedupe_id else f"{type}:{uuid.uuid4().hex}"
     payload = {**(data or {}), **({"sensitive": True} if sensitive else {})}
@@ -110,16 +111,16 @@ async def create(user_id: str, type: str, title: str, message: str, data: Option
         async with erase_gate.writing(uid, gen) as live:
             if not live:
                 logger.info("NOTIFY event=dropped reason=erased_since_scheduled type=%s", type)
-                return None
+                return None, "erased"
             if await _names_forgotten(uid, f"{title} {message}"):
                 logger.info("NOTIFY event=dropped reason=forgotten type=%s", type)
-                return None
+                return None, "forgotten"
             async with _db() as db:
                 ucur = await db.execute("SELECT role FROM users WHERE id = ?", (uid,))
                 urow = await ucur.fetchone()
                 if urow is None or str(urow[0] or "") in ("guest",):
                     logger.info("NOTIFY event=dropped reason=no_member type=%s", type)
-                    return None
+                    return None, "no_member"
                 cur = await db.execute("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
                                        "VALUES (?,?,?,?,?,?,0,NOW()) ON CONFLICT (id) DO NOTHING",
                                        (nid, uid, type, title, message, json.dumps(payload)))
@@ -127,9 +128,19 @@ async def create(user_id: str, type: str, title: str, message: str, data: Option
                 made = (getattr(cur, "rowcount", 1) or 0) > 0
     except Exception as exc:  # noqa: BLE001
         logger.warning("NOTIFY event=failed type=%s (%s)", type, exc.__class__.__name__)
-        return None
+        return None, "failed"
     logger.info("NOTIFY event=%s type=%s sensitive=%d", "created" if made else "duplicate", type, int(sensitive))
-    return nid if made else None
+    return (nid, "created") if made else (None, "duplicate")
+
+
+async def create(user_id: str, type: str, title: str, message: str, data: Optional[dict] = None, *, dedupe_id: Optional[str] = None,
+                 sensitive: bool = False, scheduled_at: Optional[int] = None) -> Optional[str]:
+    """One notification for ``user_id``; the id when a row was inserted, else None (off, not a member, a member being erased or erased
+    since scheduled, a member with no household account, a forgotten name in the words, a duplicate ``dedupe_id``, a DB error).
+    ``scheduled_at`` = the erase generation when the creator was scheduled (default now). The member rule is ``omi_devices.assign``'s:
+    the erase gate first (an erase in progress or since scheduled refuses), then the account must still exist and not be a guest,
+    read under that gate. Never raises."""
+    return (await create_with_reason(user_id, type, title, message, data, dedupe_id=dedupe_id, sensitive=sensitive, scheduled_at=scheduled_at))[0]
 
 
 async def unread(user_id: str, limit: int = MAX_CARD) -> list[dict]:
