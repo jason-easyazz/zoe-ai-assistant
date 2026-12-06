@@ -1579,8 +1579,7 @@ def main() -> int:
                     help="evaluate an already-exported candidate GGUF (debug)")
     ap.add_argument("--recover-if-marked", action="store_true",
                     help="the night unit's ExecStopPost net: run --recover ONLY when a deploy or GPU-window marker is on disk "
-                         "(a stage was cut off mid-swap / mid-window); otherwise exit 0 at once, touching nothing. ZOE_ROUTER_SELFTRAIN off = exit 0 "
-                         "before any marker is looked at")
+                         "(a stage was cut off mid-swap / mid-window); otherwise exit 0 at once, touching nothing (self-train off = no work)")
     ap.add_argument("--armed", action="store_true",
                     help="exit 0 when ZOE_ROUTER_SELFTRAIN is on, 10 when it is off - the night window asks this BEFORE it unloads "
                          "the 12B for the router stage (the script stays the one reader of its own flag)")
@@ -1609,10 +1608,6 @@ def main() -> int:
     if args.armed:
         return 0 if scheduled_flag_on() else 10
     if args.recover_if_marked:
-        # The flag FIRST: self-training off = this net touches nothing router-related, not even a marker stat (owner rule: a feature that is off costs one flag read).
-        # A marker can only come from a run made while the flag was on; one left behind after it was switched off is healed by `--recover` by hand or the next armed night.
-        if not scheduled_flag_on():
-            return 0
         if not (DEPLOY_MARKER.exists() or GPU_MARKER.exists()):
             return 0                              # nothing was in flight: no brain check, no unit touched
         return recover()

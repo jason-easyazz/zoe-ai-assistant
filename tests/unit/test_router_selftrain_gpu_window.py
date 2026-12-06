@@ -1036,33 +1036,32 @@ def test_recover_if_marked_touches_nothing_without_a_marker(tmp_path, monkeypatc
     monkeypatch.setattr(rs, "GPU_MARKER", tmp_path / "gpu_window_open.json")
     reached: list = []
     monkeypatch.setattr(rs, "recover", lambda: reached.append(1) or 0)
-    monkeypatch.setattr(rs, "scheduled_flag_on", lambda env=None: True)
     monkeypatch.setattr(sys, "argv", ["router_selftrain.py", "--recover-if-marked"])
     assert rs.main() == 0 and reached == []
     (tmp_path / "gpu_window_open.json").write_text("{}")
     assert rs.main() == 0 and reached == [1]
 
 
-def test_recover_if_marked_with_self_training_off_looks_at_no_marker(tmp_path, monkeypatch):
-    """Owner rule (a feature that is off costs one flag read): with ZOE_ROUTER_SELFTRAIN off the unit's ExecStopPost net reads the flag
-    and exits 0 BEFORE any marker is stat'ed, even with a marker on disk. Control run: the flag check moved after the marker test ->
-    the marker paths are looked at (and the recovery runs)."""
-    gpu = tmp_path / "gpu_window_open.json"
-    gpu.write_text("{}")
-    looked: list = []
-
-    class Spy(type(gpu)):
-        def exists(self, *a, **k):
-            looked.append(str(self))
-            return super().exists(*a, **k)
-    monkeypatch.setattr(rs, "DEPLOY_MARKER", Spy(tmp_path / "deploy_in_progress.json"))
-    monkeypatch.setattr(rs, "GPU_MARKER", Spy(gpu))
+def test_recover_if_marked_heals_an_interrupted_swap_whatever_the_flag_says(tmp_path, monkeypatch):
+    """The stop net exists to heal an interrupted model swap. A marker on disk means a swap really was in flight, and an operator who switches
+    ZOE_ROUTER_SELFTRAIN off after a bad night must not leave the sidecar on an unverified candidate: flag OFF + a marker -> the recovery RUNS.
+    Flag off + no marker -> nothing runs and the flag is not even read. Control run: the flag check put before the marker test -> the recovery
+    does not run with the marker on disk."""
+    monkeypatch.setattr(rs, "DEPLOY_MARKER", tmp_path / "deploy_in_progress.json")
+    monkeypatch.setattr(rs, "GPU_MARKER", tmp_path / "gpu_window_open.json")
+    monkeypatch.delenv("ZOE_ROUTER_SELFTRAIN", raising=False)
     reads: list = []
-    monkeypatch.setattr(rs, "scheduled_flag_on", lambda env=None: reads.append(1) or False)
-    monkeypatch.setattr(rs, "recover", lambda: pytest.fail("no recovery with self-training off"))
+    real_flag = rs.scheduled_flag_on
+    monkeypatch.setattr(rs, "scheduled_flag_on", lambda env=None: reads.append(1) or real_flag({}))   # off, counted
+    reached: list = []
+    monkeypatch.setattr(rs, "recover", lambda: reached.append(1) or 0)
     monkeypatch.setattr(sys, "argv", ["router_selftrain.py", "--recover-if-marked"])
-    assert rs.main() == 0
-    assert reads == [1] and looked == []
+    marker = tmp_path / "deploy_in_progress.json"
+    marker.write_text("{}")
+    assert rs.main() == 0 and reached == [1]                         # a marker, flag off: the swap is healed
+    marker.unlink()
+    reached.clear(); reads.clear()
+    assert rs.main() == 0 and reached == [] and reads == []          # no marker: nothing runs, no flag read
 
 
 def test_armed_answers_from_the_scripts_own_flag(monkeypatch):
