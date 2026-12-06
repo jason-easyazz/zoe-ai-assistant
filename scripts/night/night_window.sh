@@ -32,15 +32,22 @@ esac
 # driver does anything, means a night that starts in that gap waits for the restart to finish (seconds) instead of having zoe-data restarted inside its first stage. Only the
 # invocations that START night work wait; the restore, the summary, a dry run and the stage stop net never do. FAIL CLOSED (review on #2778): night work never starts while the
 # lock is held. It waits up to 15 minutes (the deploy holds it for one check and one restart; a dead holder frees it, flock is released with the process), then REFUSES: nothing
-# is started and it exits 75. For the pre-sleep phase that is a skipped backup slot (ExecStartPre=-); for the night itself the timer's 03:05 / 03:15 retry slots try again.
+# is started. For the pre-sleep phase that is a skipped backup slot (exit 75, ExecStartPre=-); for the night itself the driver writes a refused report (exit 2) and the
+# timer's 03:05 / 03:15 retry slots try again.
 START_LOCK="$NIGHT/start.lock"
 case " $* " in
   *" --restore-only "*|*" --dry-run "*|*" --summary "*|*" --stop-own-stages "*) ;;
   *) mkdir -p "$NIGHT" 2>/dev/null
      if ! flock -w "${NIGHT_START_LOCK_WAIT_S:-900}" "$START_LOCK" true 2>/dev/null; then
-       echo "[night_window] REFUSED: the start lock ($START_LOCK) was not free after ${NIGHT_START_LOCK_WAIT_S:-900}s (a deploy is restarting zoe-data, or the lock file cannot be opened); nothing was started" >&2
+       why="the start lock ($START_LOCK) was not free after ${NIGHT_START_LOCK_WAIT_S:-900}s (a deploy is restarting zoe-data, or the lock file cannot be opened)"
+       echo "[night_window] REFUSED: $why; nothing was started" >&2
        trap - EXIT
-       exit 75
+       # The driver is called ONLY to write the refusal down (an ordinary refused night report, so the 03:05 / 03:15 retry slots see a refused night and try again; without
+       # it the retries would find no report and the night would be lost). --refuse-start starts nothing: no stage, no fallback, no pre-sleep unit.
+       "$PY" "$HERE/night_window.py" "$@" --refuse-start "$why"
+       rc=$?
+       [ "$rc" = 0 ] && rc=75
+       exit "$rc"
      fi ;;
 esac
 

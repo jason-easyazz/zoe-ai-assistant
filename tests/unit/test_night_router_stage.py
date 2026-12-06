@@ -105,6 +105,8 @@ def test_the_real_stage_issues_no_stop_start_or_restart_of_any_unit_and_control(
     a systemctl command or asked to touch a household unit, and the last block checks from the source that none of the real five calls ``systemctl`` at all."""
     import subprocess
     from types import SimpleNamespace
+    REPLACED = ("run_trainer", "export_gguf", "run_eval", "check_candidate", "build_training_set")
+    real = {name: getattr(rs, name) for name in REPLACED}                    # the REAL functions, taken BEFORE anything is replaced: the source check at the end reads these
     spawned: list = []
 
     def fake_run(argv, *a, **k):
@@ -150,12 +152,13 @@ def test_the_real_stage_issues_no_stop_start_or_restart_of_any_unit_and_control(
     assert not [c for c in systemd_calls if any(v in c for v in changing)], systemd_calls
     assert not [c for c in spawned if os.path.basename(c[0]) in ("sudo", "pkill", "killall", "docker")], spawned
     # the five replaced calls, read from the source: none of the real ones calls systemctl (or the module's systemctl helper) - so what they were replaced with hides no stop
-    import ast
     import inspect
-    for fn in (rs.run_trainer, rs.export_gguf, rs.run_eval, rs.check_candidate, rs.build_training_set):
+    for name, fn in real.items():
+        assert getattr(rs, name) is not fn, f"precondition: {name} is replaced in this test"
+        assert inspect.getsourcefile(fn).endswith("router_selftrain.py") and fn.__name__ == name, f"{name}: not the module's own function"
         src = inspect.getsource(fn)
-        called = {n.func.id for n in ast.walk(ast.parse(src.lstrip() if not src.startswith("def") else src)) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-        assert "systemctl" not in called and "systemctl" not in src, f"{fn.__name__} touches systemd: the claim above no longer holds"
+        assert len(src.splitlines()) > 3 and "systemctl" not in src, f"{name} touches systemd: the claim above no longer holds"
+    assert "systemctl" in inspect.getsource(rs.restart_and_verify_sidecar), "control: the same source check DOES see a function that calls systemctl"
     # control: the same watch SEES a stop when one is issued (the module's own helper, the way any code path in it would stop a unit)
     spawned.clear()
     rs.systemctl("stop", rs.BRAIN_UNIT, check=False)

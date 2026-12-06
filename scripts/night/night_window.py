@@ -438,6 +438,8 @@ def night_ran_today(report_dir: Path, today: str) -> str:
 #: ``--skip-if-done`` only SKIPS from this local time on (minutes after midnight): before it, the run is the timer's first (02:50) slot and always starts; from it on, the run is a RETRY
 #: slot (03:05, 03:15) and needs positive evidence of a refused night
 RETRY_FROM_MIN = 3 * 60
+#: the launcher's / driver's exit when the deploy's start lock was never free and NOTHING was started (EX_TEMPFAIL). The night itself exits EXIT_REFUSED with a refused report.
+EXIT_START_LOCKED = 75
 #: the timer's retry slots (03:05, 03:15; minutes after midnight, the earliest each can fire - pinned to zoe-night-window.timer by a test). A sleep refused before any stop while a
 #: slot is still ahead DEFERS the sleep-independent stages to it: running them here would keep the unit active across the slot, and systemd leaves a running unit alone (the retry is lost)
 RETRY_SLOTS_MIN = (3 * 60 + 5, 3 * 60 + 15)
@@ -1612,6 +1614,7 @@ class NightWindow(bk.Window):
         self.rec: "dict[str, Any]" = {"run_id": self.run_id, "mode": mode, "events": [], "arith": {}, "restore": {}, "notes": []}
         self.outcome = "not started"
         self.restore_ok: "Optional[bool]" = None
+        self.refuse_start = ""                               # set by main() from --refuse-start: the launcher could not get the deploy's start lock; this run starts nothing
         self.started_iso = dt.datetime.fromtimestamp(host.now()).isoformat(timespec="seconds")
         self.report_paths: "list[Path]" = []
         self.marker_owner_alive = False
@@ -3480,16 +3483,27 @@ class NightWindow(bk.Window):
             nxt += dt.timedelta(days=1)
         return nxt.timestamp() <= self.up_s.get(ZOE_DATA, self.host.now())
 
+    def retry_slot_ahead(self) -> "Optional[int]":
+        """The next retry slot of the timer still ahead TONIGHT (minutes after midnight), or None. Same night only: an evening run's report is dated the day before the slots."""
+        if self.mode != "night":
+            return None
+        now = self.minutes_now()
+        return next((m for m in RETRY_SLOTS_MIN if 0 <= now < m), None)
+
     def after_restore(self) -> None:
         """With the box awake again: the weekly index-compaction trigger (it asks zoe-data) and the 4B fallback for every job that did not finish on the 12B."""
         cfg = self.cfg
         if self.mode != "night" or self.dry:
             return
+        if self.refuse_start:
+            self.event("start refused (the deploy's start lock): no fallback and no stage runs; the next retry slot tries again")
+            return
         if not self.restore_ok:
             if self.restore_ok is None and not self.opened and not self.stopped:
                 # The sleep was REFUSED before anything was stopped (household activity through the retry slots, the lock held, ...) and no 4B fallback was cleared: nothing is down, but the
                 # restore-gated stages must not run on a box that is not known quiet. The stages that do not depend on the sleep still run - their timers are gone, so this is their only run tonight.
-                ahead = [m for m in RETRY_SLOTS_MIN if 0 <= self.minutes_now() < m]          # same night only: an evening run's report is dated the day before the slots
+                nxt = self.retry_slot_ahead()
+                ahead = [nxt] if nxt is not None else []
                 if ahead and str(self.outcome).startswith("refused"):          # a plain refusal: the report reads `refused`, so the next slot WILL run (retry_decision)
                     self.event(f"the sleep was refused before any stop: the sleep-independent stages ({', '.join(INDEPENDENT_AFTER_STAGES)}) wait for the "
                                f"{ahead[0] // 60:02d}:{ahead[0] % 60:02d} retry slot, which runs them if it is refused too or after its restore")
@@ -3539,6 +3553,8 @@ class NightWindow(bk.Window):
             return self.run_dry()
         rc = EXIT_OK
         try:
+            if self.refuse_start:                # the deploy's start lock was never free: nothing is read, asked or started; the report below reads `refused`
+                raise Refused(self.refuse_start)
             self.note_presleep()                 # BEFORE the preflight: a REFUSED window's report carries a failed backup too
             self.preflight()
             if self.cfg.trial:
@@ -3583,6 +3599,13 @@ class NightWindow(bk.Window):
             restored = True
             if self.opened or self.stopped:
                 restored = self.restore()
+            elif self.refuse_start:
+                pass                                                # start-locked: no fallback, no stage - a deploy is restarting zoe-data
+            elif self.retry_slot_ahead() is not None and str(self.outcome).startswith("refused"):
+                # A sleep refused before any stop, with a retry slot still ahead: do NOT clear the 4B fallbacks now. They, and the after-restore stages behind them, would keep
+                # this unit active across the slot, and systemd leaves a running unit alone - the refused sleep would use up its own retry (review on #2778). The slot runs the
+                # night instead; the last slot, with none ahead, takes this path's `else` and runs the fallbacks then.
+                pass
             elif self.cfg.fallback_4b and self.mode == "night" and self.fallback_allowed:
                 why = self.fallback_clearance()
                 if why:
@@ -3885,6 +3908,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--summary", action="store_true", help="print ONE line about the newest real night (outcome, exit, minutes, jobs, restore) from its report and exit; read-only (the timer unit pipes it to the journal)")
     ap.add_argument("--stop-own-stages", action="store_true", help="the unit's exit net: stop only the post-stage units THIS invocation (systemd INVOCATION_ID) started and did not see finish, then exit 0")
     ap.add_argument("--restore-only", action="store_true", help="put back whatever the marker file says a window stopped (idempotent)")
+    ap.add_argument("--refuse-start", default="", metavar="WHY",
+                    help="(the launcher passes this when the deploy's start lock was never free) start NOTHING: the night is recorded as refused with this reason - an ordinary "
+                         "refused report, so the timer's retry slots see it - and no stage, fallback or pre-sleep unit runs")
     ap.add_argument("--skip-if-done", action="store_true", help="exit 0 at once when a real night window already RAN today, whatever its outcome (the timer's retry slots only make up for a REFUSED night)")
     ap.add_argument("--anytime", action="store_true", help="allow a start outside 01:30-03:40 (manual runs)")
     ap.add_argument("--keep-zoe-data", action="store_true", help="do NOT stop zoe-data (needs ~2 GB of other headroom; refused if the window would cross 03:00 / the Sunday 04:00 loop)")
@@ -4050,6 +4076,9 @@ def main(argv: "Optional[list[str]]" = None, host_factory: "Optional[Callable[[C
         lg = bk.Logger(None)
         return stop_own_stages(cfg, os.environ.get("INVOCATION_ID", ""), (host_factory or (lambda l: NightHost(l)))(lg), lg)
     if args.presleep:
+        if args.refuse_start:
+            print(f"presleep: REFUSED, nothing started: {args.refuse_start}", file=sys.stderr)
+            return EXIT_START_LOCKED
         if cfg.night_only and not args.anytime and not args.catchup and not (60 <= (lambda n: n.hour * 60 + n.minute)(dt.datetime.now()) < cfg.end_by):
             print("presleep: outside the night hours; not started (pass --anytime to force)", file=sys.stderr)
             return EXIT_OK
@@ -4077,6 +4106,7 @@ def main(argv: "Optional[list[str]]" = None, host_factory: "Optional[Callable[[C
     make_host = host_factory or (lambda lg: NightDryHost(lg) if args.dry_run else NightHost(lg))
     host = make_host(log)
     w = NightWindow(cfg, host, log, dry=args.dry_run, run_id=stamp, mode=mode)
+    w.refuse_start = str(args.refuse_start or "")
     if args.restore_only:
         if not args.dry_run:
             try:

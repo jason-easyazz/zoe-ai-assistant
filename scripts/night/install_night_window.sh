@@ -94,8 +94,12 @@ snapshot() {
 }
 
 DISABLED_TIMERS=""      # the timers THIS run switched off: a failed install puts them back, so the box keeps its old nightly schedule until a re-run succeeds
+STOPPED_TIMERS=""       # the running-but-not-enabled timers THIS run stopped: a failed install starts them again
 rollback_failed() {
   local t
+  for t in $STOPPED_TIMERS; do
+    ctl start "$t" || say "WARNING: could not start $t again: run  systemctl --user start $t"
+  done
   for t in $DISABLED_TIMERS; do
     ctl enable --now "$t" || say "WARNING: could not re-enable $t: run  systemctl --user enable --now $t  (it is in the snapshot; --uninstall also restores it)"
   done
@@ -139,7 +143,16 @@ install() {
     if [ "$t" = zoe-dreaming.timer ] && [ "$KEEP_DREAMING" = 1 ]; then continue; fi
     was_t=$(snap_get "${t}_was")
     if [ "$DRY" = 1 ] && [ -z "$was_t" ]; then was_t=$(timer_enabled "$t"); fi
-    [ "$was_t" = enabled ] || continue
+    if [ "$was_t" != enabled ]; then
+      # Not enabled but RUNNING (started by hand, or enabled only for this boot): it would still fire beside the night flow (review on #2778). Stop it; the snapshot
+      # recorded it as active, so --uninstall starts it again. A failed install starts it again too.
+      if [ "$(timer_active "$t")" = active ]; then
+        say "stopping $t: it is running without being enabled, and the night flow runs its job itself (run --uninstall to undo)"
+        STOPPED_TIMERS="$STOPPED_TIMERS $t"
+        ctl stop "$t" || fail_install "could not stop $t (it would run beside the night flow)"
+      fi
+      continue
+    fi
     say "disabling $t: the night flow runs its job itself (run --uninstall to undo)"
     # listed (before the try: a disable can stop the timer and then fail) only when it is enabled NOW: on a re-install it is already off, this run changes nothing about
     # it, and a failure later in this run must not switch it back on beside night timers that an earlier install left running
@@ -173,7 +186,9 @@ restore_timer() {
       else ctl enable --now "$t" >/dev/null 2>&1 || { echo "enable --now failed"; return 0; }; fi ;;              # an enabled timer normally runs (active, or not recorded)
     disabled)
       now_e=$(timer_enabled "$t"); now_a=$(timer_active "$t")
-      if [ "$now_e" = enabled ] || { [ "$act" = inactive ] && [ "$now_a" = active ]; }; then ctl disable --now "$t" >/dev/null 2>&1 || { echo "disable failed"; return 0; }; fi ;;
+      if [ "$now_e" = enabled ] || { [ "$act" = inactive ] && [ "$now_a" = active ]; }; then ctl disable --now "$t" >/dev/null 2>&1 || { echo "disable failed"; return 0; }; fi
+      # recorded running without being enabled (the install stopped it): start it again
+      if [ "$act" = active ] && [ "$(timer_active "$t")" != active ]; then ctl start "$t" >/dev/null 2>&1 || { echo "start failed"; return 0; }; fi ;;
     *) return 0 ;;                                          # static / masked / not-found / unknown: this tool never changed it, nothing to restore
   esac
   [ "$DRY" = 1 ] && return 0

@@ -955,7 +955,7 @@ def test_a_requested_job_that_never_ran_for_lack_of_time_is_not_a_success(tmp_pa
 
 def test_a_refused_window_runs_no_fallback_job_without_the_lock_or_while_the_box_is_busy(tmp_path):
     """Greptile 1929: a refusal (lock held, nightly job / training running) still set restore_ok and ran dreaming on the live 4B WITHOUT owning the lock or idle checks."""
-    w, host, cfg = make(tmp_path)
+    w, host, cfg = make(tmp_path, start=at(3, 16))                       # the last slot: the fallback question is asked now (with a retry ahead it is deferred, below)
     fd = os.open(cfg.lock_path, os.O_CREAT | os.O_RDWR, 0o666)
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
@@ -964,18 +964,25 @@ def test_a_refused_window_runs_no_fallback_job_without_the_lock_or_while_the_box
         os.close(fd)
     assert host.jobs_run == [] and stopped_nothing(host) and any("lock is held" in n for n in w.rec["notes"])
     (tmp_path / "b").mkdir()
-    w2, host2, cfg2 = make(tmp_path / "b")
+    w2, host2, cfg2 = make(tmp_path / "b", start=at(3, 16))
     host2.files[cfg2.training_lock] = str(os.getpid())                                      # LoRA training holds its lock (this pid is alive)
     host2.present.add(f"/proc/{os.getpid()}")
     assert w2.run() == nw.EXIT_REFUSED and host2.jobs_run == [] and w2.lock_fd is None
     (tmp_path / "c").mkdir()
-    w3, host3, _ = make(tmp_path / "c", panel_busy=True)
+    w3, host3, _ = make(tmp_path / "c", panel_busy=True, start=at(3, 16))
     w3.cfg.max_load_failures = 0                                                            # the load-failure breaker refuses; the panel is mid-conversation: no fallback either
     assert w3.run() == nw.EXIT_REFUSED and host3.jobs_run == []
     (tmp_path / "d").mkdir()
-    w4, host4, _ = make(tmp_path / "d")
+    w4, host4, _ = make(tmp_path / "d", start=at(3, 16))                                     # the LAST slot (no retry ahead)
     w4.cfg.max_load_failures = 0                                                            # same refusal, idle box, lock free: the 4B fallback is still wanted, and it runs under the lock
     assert w4.run() == nw.EXIT_REFUSED and {j["name"] for j in host4.jobs_run} >= {"zoe-nightly-dreaming.py"} and w4.lock_fd is None
+    # ... but with a retry slot still ahead the same refusal runs NOTHING: fallbacks (and the stages behind them) would keep the unit active across the slot and the
+    # retry would be lost (review on #2778, 2026-12-07). Control: the w4 run above, identical but for the hour, does run them.
+    (tmp_path / "e").mkdir()
+    w5, host5, _ = make(tmp_path / "e", start=at(2, 0))
+    w5.cfg.max_load_failures = 0
+    assert w5.run() == nw.EXIT_REFUSED and host5.jobs_run == [] and w5.restore_ok is None
+    assert any("deferred to the next retry slot" in n for n in w5.rec["notes"])
 
 
 def test_the_speed_probe_is_watched_so_a_stuck_first_request_cannot_keep_the_brain_down(tmp_path):
@@ -1210,7 +1217,7 @@ def test_after_two_failed_loads_on_a_boot_a_timer_run_refuses_before_stopping_an
     for night in (1, 2):
         w, host, cfg = make(tmp_path, llm_dies=True)
         assert w.run() == nw.EXIT_ABORTED, night
-    w3, host3, _ = make(tmp_path)
+    w3, host3, _ = make(tmp_path, start=at(3, 16))                                           # the last slot: no retry ahead, so the fallback runs now
     assert w3.run() == nw.EXIT_REFUSED and "failed to load on the last 2 windows" in w3.outcome and stopped_nothing(host3)
     assert any(j["name"] == "zoe-nightly-dreaming.py" for j in host3.jobs_run)               # refused, but the dreaming it replaced still runs on the 4B
     w4, host4, _ = make(tmp_path, argv=["--retry-load"])
@@ -3760,3 +3767,30 @@ def test_a_brain_still_down_at_the_late_probe_gets_no_speech_and_the_status_stay
     after = host.joined()[host.idx("--user stop zoe-night-12b"):]
     assert not any("--user start kokoro-tts" in c for c in after) and sum("--user restart llama-server" in c for c in after) == 1
     assert host.brain_health_requests == 1 and host.sleeps == [], "ONE health request and no ~20 s poll (no sleeps) while the brain stays down"
+
+
+# ---- --refuse-start: the deploy's start lock was never free (review on #2778, 2026-12-07) ----------------------------
+
+@pytest.mark.parametrize("start", [at(2, 15), at(3, 16)])
+def test_a_start_refused_for_the_deploy_lock_starts_nothing_and_leaves_a_refused_report_the_retry_slots_see(tmp_path, start):
+    """The launcher could not get the start lock: the driver is run only to write the refusal down. Nothing is asked of the box, stopped, started or run - not even the 4B
+    fallbacks or the sleep-independent stages, at any hour - and the report is an ordinary refused one, so ``retry_decision`` runs the next slot.
+    Control run 2026-12-07: the `refuse_start` guards removed from the finally block and after_restore -> at 03:16 the fallbacks run and `host.jobs_run == []` fails."""
+    w, host, cfg = make(tmp_path, start=start, argv=["--after-stages", ",".join(nw.POST_STAGE_NAMES)])
+    w.refuse_start = "the start lock was not free after 900s"
+    assert w.run() == nw.EXIT_REFUSED and w.outcome.startswith("refused: the start lock")
+    assert host.jobs_run == [] and stopped_nothing(host) and not [c for c in host.joined() if "--user start" in c or "night-flow-stage" in c]
+    assert w.lock_fd is None and not w.opened
+    rep = json.loads(next(cfg.report_dir.glob("*.json")).read_text())
+    assert rep["mode"] == "night" and rep["exit"] == nw.EXIT_REFUSED and rep["stack_stopped"] is False
+    day = nw.dt.datetime.fromtimestamp(start).strftime("%Y-%m-%d")
+    assert nw.night_report_state(cfg.report_dir, day)[0] == "refused"
+    go, why = nw.retry_decision(cfg.report_dir, nw.dt.datetime.fromtimestamp(start).replace(hour=3, minute=5))
+    assert go and "refused" in why
+
+
+def test_the_refuse_start_argument_reaches_the_window_and_the_presleep_refuses_with_it(tmp_path, capsys):
+    args = nw.build_parser().parse_args(["--presleep", "--refuse-start", "the start lock was not free"])
+    assert args.refuse_start == "the start lock was not free"
+    assert nw.main(["--presleep", "--refuse-start", "the start lock was not free"], host_factory=lambda lg: pytest.fail("the pre-sleep must not even build a host")) == nw.EXIT_START_LOCKED
+    assert "nothing started" in capsys.readouterr().err

@@ -348,6 +348,8 @@ case "$*" in
   *"enable --now"*) touch "$D/$u.enabled" "$D/$u.active" ;;
   *" disable "*) rm -f "$D/$u.enabled" ;;
   *" enable "*) touch "$D/$u.enabled" ;;
+  *" stop "*) rm -f "$D/$u.active" ;;
+  *" start "*) touch "$D/$u.active" ;;
 esac
 exit 0
 """)
@@ -503,3 +505,46 @@ def test_a_failed_re_install_changes_nothing_a_working_install_had(tmp_path):
     r = box.run()
     assert r.returncode != 0 and "INCOMPLETE" in r.stdout
     assert {t: box.state(t) for t in before} == before
+
+
+# ---- a replaced timer that is RUNNING without being enabled (review on #2778, 2026-12-07) ----------------------------
+RUNNING_NOT_ENABLED = "zoe-offbox-backup.timer"
+
+
+def _running_not_enabled(tmp_path):
+    box = Box(tmp_path)
+    (box.d / f"{RUNNING_NOT_ENABLED}.enabled").unlink()                              # started by hand: active, not enabled
+    assert box.state(RUNNING_NOT_ENABLED) == ("disabled", "active")
+    return box
+
+
+def test_a_replaced_timer_running_without_being_enabled_is_stopped_and_uninstall_starts_it_again(tmp_path):
+    """Control run 2026-12-07: the stop branch removed from the install loop -> the timer is still active after the install (it would fire beside the night flow)."""
+    box = _running_not_enabled(tmp_path)
+    r = box.run()
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert box.state(RUNNING_NOT_ENABLED) == ("disabled", "inactive"), "it would still run beside the night flow"
+    snap = box.snap.read_text()
+    assert f"{RUNNING_NOT_ENABLED}_was=disabled" in snap and f"{RUNNING_NOT_ENABLED}_active=active" in snap
+    assert box.state(ORIGINALLY_DISABLED) == ("disabled", "inactive") and f"stop {ORIGINALLY_DISABLED}" not in box.log.read_text(), "a timer that was simply off is not touched"
+    r = box.run("--uninstall")
+    assert r.returncode == 0 and not box.snap.exists(), r.stdout + r.stderr
+    assert box.state(RUNNING_NOT_ENABLED) == ("disabled", "active"), "back exactly as it was: running, not enabled"
+
+
+def test_a_failed_install_starts_the_running_not_enabled_timer_again(tmp_path):
+    box = _running_not_enabled(tmp_path)
+    box.fail("enable --now zoe-night-window.timer")
+    r = box.run()
+    assert r.returncode != 0 and "INCOMPLETE" in r.stdout
+    assert box.state(RUNNING_NOT_ENABLED) == ("disabled", "active")
+    for t in NEW_TIMERS:
+        assert box.state(t) == ("disabled", "inactive"), t
+
+
+def test_an_install_that_cannot_stop_the_running_not_enabled_timer_fails_and_puts_everything_back(tmp_path):
+    box = _running_not_enabled(tmp_path)
+    box.fail(f"stop {RUNNING_NOT_ENABLED}")
+    r = box.run()
+    assert r.returncode != 0 and "INCOMPLETE" in r.stdout and "could not stop" in r.stdout
+    assert box.state("zoe-backup.timer") == ("enabled", "active") and box.state(RUNNING_NOT_ENABLED)[1] == "active"

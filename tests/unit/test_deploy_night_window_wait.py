@@ -327,7 +327,7 @@ def _launch(tmp_path: Path, *args: str, wait_s: str = "30") -> tuple[subprocess.
     night = tmp_path / "night"
     stamp = tmp_path / "driver-started"
     py = tmp_path / "fake-python"
-    py.write_text(f'#!/bin/bash\ndate +%s.%N > "{stamp}"\nexit 0\n')
+    py.write_text(f'#!/bin/bash\ndate +%s.%N > "{stamp}"\nprintf "%s\\n" "$@" > "{stamp}.args"\nexit 0\n')
     py.chmod(0o755)
     env = {**os.environ, "NIGHT_DIR": str(night), "NIGHT_PY": str(py), "NIGHT_START_LOCK_WAIT_S": wait_s}
     return subprocess.run(["bash", str(NIGHT_SH), *args], capture_output=True, text=True, env=env, timeout=60), stamp
@@ -357,15 +357,34 @@ def test_the_restore_the_summary_and_the_stop_net_never_wait_on_the_start_lock(t
 
 
 @pytest.mark.parametrize("args", [("--presleep",), ("--after-stages", "offbox_backup")])
-def test_a_start_lock_that_never_frees_refuses_the_night_and_starts_nothing(tmp_path, args):
-    """Fail closed: night work never starts while a deploy holds the lock. Control: the same call with the lock free starts the driver (the tests above)."""
+def test_a_start_lock_that_never_frees_refuses_the_night_and_only_writes_the_refusal_down(tmp_path, args):
+    """Fail closed: night work never starts while a deploy holds the lock. The driver is called ONLY with --refuse-start (it starts nothing and writes the refused
+    report the retry slots read - tests/unit/test_night_window.py); it is never called the ordinary way. Control: with the lock free the driver gets no --refuse-start."""
     (tmp_path / "night").mkdir()
     released = tmp_path / "released"
     holder = _hold(tmp_path / "night" / "start.lock", 6.0, released)
     r, stamp = _launch(tmp_path, *args, wait_s="1")
     assert released.read_text() == "held"
-    assert r.returncode == 75 and not stamp.exists(), "the driver was started although the start lock was never free"
-    assert "REFUSED" in r.stderr and "nothing was started" in r.stderr
+    assert r.returncode == 75 and "REFUSED" in r.stderr and "nothing was started" in r.stderr
+    got = Path(str(stamp) + ".args").read_text().splitlines()
+    assert got[-2] == "--refuse-start" and "start lock" in got[-1] and got[1:len(args) + 1] == list(args), got
+    holder.kill()
+    holder.wait(timeout=10)
+    r, stamp = _launch(tmp_path, *args, wait_s="5")                       # control: the lock is free now
+    assert r.returncode == 0 and "--refuse-start" not in Path(str(stamp) + ".args").read_text()
+
+
+def test_a_refused_start_hands_back_the_drivers_own_refusal_code(tmp_path):
+    """The night's refusal is the driver's exit (2 = refused, with its report); only a driver that says 0 is turned into 75 so a refusal never reads as success."""
+    (tmp_path / "night").mkdir()
+    released = tmp_path / "released"
+    holder = _hold(tmp_path / "night" / "start.lock", 6.0, released)
+    py = tmp_path / "py2"
+    py.write_text("#!/bin/bash\nexit 2\n")
+    py.chmod(0o755)
+    env = {**os.environ, "NIGHT_DIR": str(tmp_path / "night"), "NIGHT_PY": str(py), "NIGHT_START_LOCK_WAIT_S": "1"}
+    r = subprocess.run(["bash", str(NIGHT_SH), "--after-stages", "offbox_backup"], capture_output=True, text=True, env=env, timeout=60)
+    assert r.returncode == 2
     holder.kill()
     holder.wait(timeout=10)
 
