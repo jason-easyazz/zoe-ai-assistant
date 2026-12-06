@@ -178,6 +178,13 @@ class _Lang:
     # A target noun of these kinds counts only behind one of the kind's own verbs: "I've SET the heater" / "I've SENT a message"
     # are claims; "I've made a light version" and "I've created a message for you to copy" are not (review 2026-12-06).
     target_verbs: dict = None                 # kind -> frozenset of verb tokens
+    # A generic verb limited to the kinds it can claim ("started" -> a timer, a device, music; "sent" -> a message): a target
+    # noun of any other kind in its clause is what the sentence is ABOUT, not what was written
+    verb_kinds: dict = None                   # verb token -> frozenset of kinds
+    change_blockers: tuple = ()               # "changed my mind": a change verb with one of these is no change of a stored thing
+    coordinators: frozenset = frozenset()     # "and": joins two claimed objects
+    determiners: frozenset = frozenset()
+    home_request_tail: frozenset = frozenset()   # what may follow open / close / lock when the request names no thing ("close it please")
     # Phrases that hold a target word but name something this guard does not own ("your people list" is the contacts, not a
     # list): taken out of the clause before its kinds are named (live 2026-12-06: a saved contact was answered "didn't manage").
     compound_other_targets: tuple = ()
@@ -282,6 +289,10 @@ def _langs() -> tuple:
             affirmatives=words("affirmatives"),
             when_verbs=words("when_verbs"), when_words=words("when_words"),
             target_verbs={str(k): frozenset(_phrase(x) for x in (v or [])) for k, v in (lex.get("target_verbs") or {}).items()},
+            verb_kinds={_phrase(k): frozenset(str(x) for x in (v or [])) for k, v in (lex.get("verb_kinds") or {}).items()
+                        if not str(k).startswith("_")},
+            change_blockers=phrases("change_blockers"), coordinators=words("coordinators"), determiners=words("determiners"),
+            home_request_tail=words("home_request_tail"),
             compound_other_targets=phrases("compound_other_targets"),
             concrete_verbs=words("concrete_verbs"), concrete_objects=words("concrete_objects"),
             home_request_verbs=words("home_request_verbs"),
@@ -367,15 +378,18 @@ def _names_house_thing(padded: str, lang: "_Lang") -> bool:
 
 def home_turn(user_text: str) -> bool:
     """The user's own turn asks for something at home: it names a thing of the house's or a device, or opens with open / close /
-    lock / unlock / shut."""
+    lock / unlock / shut and names nothing else ("close it please")."""
     toks = tokenize(user_text or "")
     padded = " " + " ".join(toks) + " "
     for lang in _langs():
         t = list(toks)
         while t and t[0] in lang.discourse:
             t = t[1:]
-        if (_names_house_thing(padded, lang) or any(_has_phrase(padded, p) for p in lang.targets.get("device", ()))
-                or (t and t[0] in lang.home_request_verbs)):
+        if _names_house_thing(padded, lang) or any(_has_phrase(padded, p) for p in lang.targets.get("device", ())):
+            return True
+        # "close it", "lock up please": the request names no thing at all. "open that topic for discussion" names one, and
+        # it is not the house's.
+        if t and t[0] in lang.home_request_verbs and all(w in lang.home_request_tail for w in t[1:]):
             return True
     return False
 
@@ -472,6 +486,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     if (now_ or sure or standing_) and _particle_after(toks, i, p_particles) \
                             and not (p_unless and i + 1 < len(toks) and toks[i + 1] in p_unless) \
                             and not (tok in lang.when_verbs and not calendar_turn and not _names_when(toks, padded, lang)) \
+                            and not (p_action in ("change", "update") and any(_has_phrase(padded, b) for b in lang.change_blockers)) \
                             and not (tok in lang.concrete_verbs and not home_turn and not _names_house_thing(padded, lang)) \
                             and _own_object(p_kind, padded, lang) is not False:
                         # "I'll add that to your list right now": a write promised for THIS turn. Never with an "if" anywhere in
@@ -517,6 +532,8 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     continue            # "I've taken note of it" is no removal; "I've taken it OFF your calendar" is
                 if unless_next and i + 1 < len(toks) and toks[i + 1] in unless_next:
                     continue            # "I've moved on to the next bit" is no calendar move
+                if action in ("change", "update") and any(_has_phrase(padded, b) for b in lang.change_blockers):
+                    continue            # "I've changed my mind about that reminder" changes no reminder
                 if tok in lang.when_verbs and not calendar_turn and not _names_when(toks, padded, lang):
                     continue            # "I've moved to the next topic." names nothing of the calendar's
                 if tok in lang.concrete_verbs and not home_turn and not _names_house_thing(padded, lang):
@@ -625,29 +642,54 @@ def _named_kinds(padded: str, lang: "_Lang", verb: Optional[str] = None) -> tupl
     if verb is not None and lang.target_verbs:
         # ``verb``: the claim verb of the clause (None = a user's request, where any naming counts)
         named = tuple(k for k in named if k not in lang.target_verbs or verb in lang.target_verbs[k])
+    if verb is not None and lang.verb_kinds and verb in lang.verb_kinds:
+        # "started reviewing your calendar" names no write. The limit covers the verb's OWN part of the clause: what follows
+        # "and <another claim verb>" belongs to that verb ("sent the message and added milk to your shopping list").
+        toks = padded.split()
+        cut = next((i for i in range(len(toks) - 1) if toks[i] in lang.coordinators and toks[i + 1] in lang.verbs), None)
+        if cut is None:
+            named = tuple(k for k in named if k in lang.verb_kinds[verb])
+        else:
+            head, tail = " " + " ".join(toks[:cut]) + " ", " " + " ".join(toks[cut + 1:]) + " "
+            mine = {k for k in named if k in lang.verb_kinds[verb] and any(_has_phrase(head, p) for p in lang.targets[k])}
+            theirs = {k for k in named if any(_has_phrase(tail, p) for p in lang.targets[k])}
+            named = tuple(k for k in named if k in mine or k in theirs)
     primary = tuple(k for k in named if k not in lang.fallback_kinds)
     if not primary:
         return named
     # A fallback noun beside a primary kind is usually part of what the primary thing is ABOUT ("a reminder to check the
-    # heater"). It is its own claimed action only when it is a coordinated object ("set the reminder AND the heater to 21",
-    # "sent the message and added milk to your list"): then both kinds are kept and each needs its own receipt.
-    return tuple(k for k in named if k not in lang.fallback_kinds or _coordinated(padded, lang.targets[k]))
+    # heater", "... the fan and the oven"). It is its own claimed action only when it is DIRECTLY joined to a primary target
+    # ("set the reminder AND the heater to 21") or to another claim verb ("sent the message AND added milk ..."): then both
+    # kinds are kept and each needs its own receipt.
+    prim = tuple(p for k in primary for p in lang.targets[k])
+    return tuple(k for k in named if k not in lang.fallback_kinds or _coordinated(padded, lang.targets[k], prim, lang))
 
 
-_DET = r"(?:the|my|your|our|a|an)\s+"
+def _coordinated(padded: str, phrases_: tuple, primary_phrases: tuple, lang: "_Lang") -> bool:
+    """One of ``phrases_`` is joined by a coordinator ("and") straight to a primary target noun, or to a claim verb. All the
+    words are the lexicon's (``coordinators``, ``determiners``, the claim verbs)."""
+    toks = padded.split()
 
+    def spans(phrase: str):
+        w = phrase.split()
+        return [(i, i + len(w)) for i in range(len(toks) - len(w) + 1) if toks[i:i + len(w)] == w]
 
-def _coordinated(padded: str, phrases_: tuple) -> bool:
-    """One of ``phrases_`` is joined to the clause's objects by "and" / "," - and is not the object of "for" / "about"
-    ("a reminder for the fan and the oven" is about them)."""
+    prim = [sp for p in primary_phrases for sp in spans(p)]
     for p in phrases_:
-        if not _has_phrase(padded, p):
-            continue
-        q = re.escape(p)
-        if re.search(rf"\b(?:for|about|regarding)\s+(?:{_DET})?{q}\b", padded):
-            continue
-        if re.search(rf"\b{q}\s+and\b|\band\s+(?:{_DET})?{q}\b", padded):
-            return True
+        for a, b in spans(p):
+            # "<fallback> and [the] <primary>" / "<fallback> and <claim verb>"
+            if b < len(toks) and toks[b] in lang.coordinators:
+                k = b + 1
+                while k < len(toks) and toks[k] in lang.determiners:
+                    k += 1
+                if k < len(toks) and (toks[k] in lang.verbs or any(s == k for s, _e in prim)):
+                    return True
+            # "<primary> and [the] <fallback>"
+            k = a - 1
+            while k >= 0 and toks[k] in lang.determiners:
+                k -= 1
+            if k >= 1 and toks[k] in lang.coordinators and any(e == k for _s, e in prim):
+                return True
     return False
 
 
@@ -888,6 +930,7 @@ def supported(claim: Claim, user_id: Optional[str], started: float, *, user_text
     back ``RECAP_WINDOW_S``). A receipt is the ONLY evidence - not a tool's name: the ``phase=start`` sentinel arrives before the
     tool has finished, and a tool that failed leaves no receipt (review, #2004). A receipt made inside ANOTHER concurrent turn
     of the same user does not count (``write_receipts``)."""
+    kinds = _judged_kinds(claim)
     if is_recap_question(user_text):
         # "did you add milk?" asks about EARLIER turns: any of the user's recent writes, whichever turn made them.
         since = float(min(started, write_receipts.now() - RECAP_WINDOW_S))      # a plain float: no turn filter
@@ -901,10 +944,21 @@ def supported(claim: Claim, user_id: Optional[str], started: float, *, user_text
             rs = write_receipts.since(user_id, since, [kind] if kind else None, turn=turn)
             return any(r.source != "pending_capture" and (kind or r.kind not in write_receipts.NOT_A_WRITE) for r in rs)
 
-        return _has() if not claim.kinds else all(_has(kind) for kind in claim.kinds)
-    if not claim.kinds:
+        return _has() if not kinds else all(_has(kind) for kind in kinds)
+    if not kinds:
         return write_receipts.has(user_id, since, turn=turn)
-    return all(write_receipts.has(user_id, since, kind, turn=turn) for kind in claim.kinds)
+    return all(write_receipts.has(user_id, since, kind, turn=turn) for kind in kinds)
+
+
+def _judged_kinds(claim: Claim) -> tuple:
+    """The kinds a claim needs a receipt for: a log-only kind (music) beside a real one never demands its own ("I've added milk
+    to your list, and I'm playing some jazz" is backed by the list receipt). A claim of ONLY log-only kinds keeps them (it is
+    then logged, never replaced: ``_log_only``)."""
+    lang = _lang_of(claim)
+    if not lang or not lang.log_only_kinds:
+        return claim.kinds
+    real = tuple(k for k in claim.kinds if k not in lang.log_only_kinds)
+    return real or claim.kinds
 
 
 PENDING_CAPTURE_MIN_WORDS = 4      # the turn digest reads nothing shorter (memory_digest.run_turn_digest)
@@ -999,7 +1053,7 @@ def request_kind(user_text: str) -> Optional[str]:
         while t and t[0] in lang.discourse:
             t = t[1:]
         if t and t[0] in (lang.promise_verbs or {}):
-            kinds = _named_kinds(" " + " ".join(t) + " ", lang)
+            kinds = _named_kinds(" " + " ".join(t) + " ", lang, t[0])     # the same verb limits as a reply's own clause
             if len(kinds) == 1:
                 return kinds[0]
     return None

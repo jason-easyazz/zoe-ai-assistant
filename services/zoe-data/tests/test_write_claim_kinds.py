@@ -727,3 +727,79 @@ def test_a_cold_one_shot_turn_reads_only_the_file_main_reads(monkeypatch):
                 sys.modules[m] = mod
     g._load_tools()
     assert CANT_MOVE in g.guard_text("I've moved it to Friday the 11th.", UID, wr.begin(), user_text="move the vet visit to Friday")
+
+
+# ── review threads on the released head (2026-12-06): truthful replies main keeps must be kept ─────────────────────────
+
+def _kinds(sentence, **kw):
+    claim = g.find_claim(sentence, **kw)
+    return claim.kinds if claim else None
+
+
+@pytest.mark.parametrize("reply, user_text", [
+    ("I've changed my mind about that reminder.", "what do you think about the reminder"),
+    ("I've started reviewing your calendar.", "read my calendar"),
+    ("I've added an entry for Robin to your contacts.", "add Robin to my contacts"),
+    ("I've opened that topic for discussion.", "open that topic for discussion"),
+    ("I'll create it now.", "create a message for me to copy"),
+])
+def test_truthful_replies_that_main_keeps_are_kept(reply, user_text):
+    assert _run(reply, user_text=user_text) == reply
+
+
+def test_a_generic_verb_claims_only_the_kinds_it_can():
+    assert _kinds("I've started reviewing your calendar.") is None
+    assert _kinds("I've started a timer for ten minutes.") == ("timer",)
+    assert _kinds("I've emailed Robin about the appointment.") == ("message",)
+    assert _kinds("I've sent a message about your reminder.") == ("message",)
+    assert _run("I've sent a message about your reminder.", "reminder") != "I've sent a message about your reminder.", \
+        "a reminder receipt does not back a send"
+    assert _kinds("I've changed my mind about that reminder.") is None
+    assert _kinds("I've changed the reminder to 11am.") == ("reminder_changed",)
+    assert _kinds("I've added an entry for Robin to your contacts.") is None
+    assert _kinds("I've added that entry to your journal.") == ("journal",)
+
+
+def test_request_kind_applies_the_verbs_limits():
+    assert g.request_kind("create a message for me to copy") is None
+    assert g.request_kind("send a message to Robin") == "message"
+    assert g.request_kind("set the temperature to 23") == "device"
+
+
+def test_a_log_only_kind_beside_a_real_one_needs_no_receipt_of_its_own():
+    reply = "I've added milk to your shopping list, and I'm playing some jazz now."
+    assert _run(reply, "list") == reply
+    assert _run(reply) != reply, "with no list receipt the write claim is still replaced"
+
+
+def test_a_home_turn_is_a_house_thing_or_a_bare_open_close_lock():
+    assert g.home_turn("close it please") and g.home_turn("lock up") and g.home_turn("close the garage")
+    assert not g.home_turn("open that topic for discussion") and not g.home_turn("close the deal with them")
+
+
+def test_coordination_is_direct_and_its_words_are_the_lexicons():
+    assert _kinds("I've set a reminder to check the fan and the oven.") == ("reminder",)
+    assert _run("I've set a reminder to check the fan and the oven.", "reminder") == "I've set a reminder to check the fan and the oven."
+    assert _kinds("I have set the reminder and the heater to 21.") == ("reminder", "device")
+    assert set(_kinds("I have sent the message and added milk to your shopping list.")) == {"message", "list"}
+    assert set(_kinds("I've started a timer and added milk to your shopping list.")) == {"timer", "list"}
+    lang = g._langs()[0]
+    assert "and" in lang.coordinators and "the" in lang.determiners
+    import inspect
+    src = inspect.getsource(g._coordinated)
+    assert "lang.coordinators" in src and "lang.determiners" in src and "regarding" not in src and "re.search" not in src, \
+        "the coordination words come from the lexicon, not from a pattern in the code"
+
+
+def test_a_guest_list_is_a_list_again():
+    assert _kinds("I've added Robin to your guest list.") == ("list",)
+    assert _run("I've added Robin to your guest list.", "note") != "I've added Robin to your guest list.", "a note receipt does not back it"
+
+
+def test_a_continuation_request_after_a_replaced_claim_still_gets_its_failure_line():
+    """Review: after a replaced reminder claim, "and Sam too" answered with a new unbacked claim was silently dropped as a
+    repeat. A short continuation ("and ...", "also ...", "... too") is a new request: its claim is replaced, not dropped."""
+    SID_ = "sess-continue"
+    _run("I've set a reminder to call Robin at 11am.", user_text="remind me to call Robin at 11am", session_id=SID_)
+    out = _run("Okay. I've set a reminder to call Sam at 11am.", user_text="and Sam too", session_id=SID_)
+    assert out.startswith("Okay.") and HONEST in out
