@@ -115,6 +115,8 @@
     "change_kinds": {"calendar": "calendar_changed", "reminder": "reminder_changed", "timer": "timer_changed", "note": "note_changed", "list": "list", "memory": "memory", "journal": "journal", "device": "device", "message": "message"},
     "fallback_kinds": ["journal", "device", "message"],
     "log_only_kinds": ["music"],
+    "when_verbs": ["moved", "shifted", "moving", "move", "shift"],
+    "when_words": ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "today", "tomorrow", "tonight", "morning", "afternoon", "evening", "noon", "midnight", "am", "pm", "oclock", "o'clock", "week", "weekend", "month", "january", "february", "march", "april", "june", "july", "august", "september", "october", "november", "december", "earlier", "later"],
     "affirmatives": ["yes", "yeah", "yep", "yup", "sure", "please", "ok", "okay", "go", "try", "do", "alright"],
     "other_targets": ["contact", "contacts", "people", "person", "playlist", "queue", "favourites", "favorites", "favourite", "favorite", "library", "ticket", "backlog", "board", "profile", "household", "family", "device", "lights", "routine", "scene"],
     "blockers": ["not", "never", "nothing", "unable", "if", "unless", "whether", "wasn't", "weren't", "didn't", "couldn't", "haven't", "hasn't", "can't", "cannot", "won't", "wouldn't", "isn't", "aren't", "wasnt", "werent", "didnt", "couldnt", "havent", "hasnt", "cant", "wont", "wouldnt", "isnt", "arent", "wish", "would", "could", "should", "might", "maybe", "perhaps", "when", "once", "before", "until", "after", "want", "wanted", "need", "needed", "try", "tried", "trying", "going", "gonna", "will", "shall", "let"],

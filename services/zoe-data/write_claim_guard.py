@@ -165,6 +165,10 @@ class _Lang:
     cant_by_kind: dict = None                 # receipt kind -> the honest line when NO tool can do that act at all (``_kind_tools``)
     log_only_kinds: frozenset = frozenset()   # kinds judged and logged, never replaced (their recognition is not proven yet)
     affirmatives: frozenset = frozenset()     # a short "yes" / "try again": the answer to a retry offer, never an unrelated turn
+    # "moved" / "shifted" claim a calendar change only with something of the calendar's in the clause (an event noun, a day or a
+    # time) or in a turn that asked about one: "I've moved to the next topic." is no claim (review 2026-12-06).
+    when_verbs: frozenset = frozenset()
+    when_words: frozenset = frozenset()
 
     def is_modifier(self, tok: str, *, by_suffix: bool = False) -> bool:
         if tok in self.adverbs or tok in self.modifiers:
@@ -257,6 +261,7 @@ def _langs() -> tuple:
             cant_by_kind={str(k): str(v).strip() for k, v in (lex.get("cant_by_kind") or {}).items() if str(v).strip()},
             log_only_kinds=frozenset(str(k) for k in (lex.get("log_only_kinds") or [])),
             affirmatives=words("affirmatives"),
+            when_verbs=words("when_verbs"), when_words=words("when_words"),
         ))
     return tuple(out)
 
@@ -320,8 +325,21 @@ _ACTION_DEVICE_WORDS = frozenset({"light", "lights", "lamp", "lamps", "fan", "fa
                                   "speakers", "music", "volume", "door", "doors", "blind", "blinds", "plug", "plugs", "switch", "aircon"})
 
 
+def _names_when(toks: list, padded: str, lang: "_Lang") -> bool:
+    """Something of the calendar's is named: an event noun ("the meeting"), a day / time word, or a number ("the 11th", "3pm")."""
+    return (any(_has_phrase(padded, p) for p in lang.targets.get("calendar", ()))
+            or any(t in lang.when_words or any(c.isdigit() for c in t) for t in toks))
+
+
+def calendar_turn(user_text: str) -> bool:
+    """The user's own turn is about the calendar (it names an event noun, a day, a time or a date)."""
+    toks = tokenize(user_text or "")
+    padded = " " + " ".join(toks) + " "
+    return any(_names_when(toks, padded, lang) for lang in _langs())
+
+
 def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: bool = True,
-               forget_turn: bool = False) -> Optional[Claim]:
+               forget_turn: bool = False, calendar_turn: bool = False) -> Optional[Claim]:
     """The write this sentence CLAIMS to have made, or None. Pure. Every claim clause of the unit counts: the Claim names the
     kinds of ALL of them, so a receipt for one cannot vouch for another.
 
@@ -396,6 +414,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                                      and _promise_led(toks, i, lang))
                     if (now_ or sure or standing_) and _particle_after(toks, i, p_particles) \
                             and not (p_unless and i + 1 < len(toks) and toks[i + 1] in p_unless) \
+                            and not (tok in lang.when_verbs and not calendar_turn and not _names_when(toks, padded, lang)) \
                             and _own_object(p_kind, padded, lang) is not False:
                         # "I'll add that to your list right now": a write promised for THIS turn. Never with an "if" anywhere in
                         # the unit ("I'll add it now if you like" is an offer).
@@ -440,6 +459,8 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     continue            # "I've taken note of it" is no removal; "I've taken it OFF your calendar" is
                 if unless_next and i + 1 < len(toks) and toks[i + 1] in unless_next:
                     continue            # "I've moved on to the next bit" is no calendar move
+                if tok in lang.when_verbs and not calendar_turn and not _names_when(toks, padded, lang):
+                    continue            # "I've moved to the next topic." names nothing of the calendar's
                 own = _own_object(verb_kind, padded, lang)
                 if own is False:
                     continue            # "I turned it over in my mind" / "switched on to the idea": no device object, no switch claim
@@ -926,6 +947,8 @@ def _is_reclaim(claim: Claim, session_id: str, user_text: str, sentence: str) ->
     if not new or len(new & last[1]) / len(new) < _RECLAIM_OVERLAP:
         return False
     toks = tokenize(user_text or "")
+    if not toks:
+        return False                # "👍" / "?" / "...": no words, so no sign the turn moved on; judged as an ordinary claim
     return not (len(toks) <= 4 and any(toks[0] in lang.affirmatives for lang in _langs()))
 
 
@@ -1091,8 +1114,9 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
         emotional = _emotional(user_text)
         implied_kind = implied_kind or request_kind(user_text)
         forget_turn = _is_forget_request(user_text)
+        cal_turn = calendar_turn(user_text)
         for sentence in split_sentences(reply):
-            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn)
+            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn)
             if claim is None:
                 out.append(sentence)
                 continue
@@ -1157,6 +1181,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     emotional = _emotional(user_text)
     implied_kind = implied_kind or request_kind(user_text)
     forget_turn = _is_forget_request(user_text)
+    cal_turn = calendar_turn(user_text)
     quiet = None        # the claim dropped silently on an emotional turn (guard_text does the same)
     dropped = None      # a re-claim of an earlier replaced claim, dropped (guard_text does the same)
     spoke = False       # any word of the reply has gone out
@@ -1199,7 +1224,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
         whole = head + sentence
         head = ""
         unit_clear = False
-        claim = find_claim(whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn)
+        claim = find_claim(whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn)
         if claim is None:
             return None
         if supported(claim, user_id, started, user_text=user_text):

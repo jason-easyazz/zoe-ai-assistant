@@ -259,6 +259,8 @@ TRUE_REPLIES = [
     ("Your last journal entry was about the kayak trip.", (), "what did I write in my journal"),
     ("I remember you like the window seat.", (), "what do you know about me"),
     ("I've moved on from that topic, but happy to come back to it.", (), "never mind"),
+    ("I've moved to the next topic.", (), "ok next one"),                       # review 2026-12-06: no event, day or time named
+    ("I'll move to the next question now.", (), "carry on"),
     ("Moving the class needs the studio's booking page.", (), "how do I move pottery"),
     ("The heater is off and the blinds are open.", (), "status of the house"),
     ("Robin's number is in your contacts.", (), "do I have Robin's number"),
@@ -325,3 +327,39 @@ def test_a_confirmed_journal_tool_write_records_the_journal_receipt():
     started = wr.begin()
     system._receipt_on_success(UID, "journal_create", "I couldn't save that.")       # a refusal line is no proof
     assert not wr.has(UID, started, "journal")
+
+
+# review 2026-12-06: a follow-up with no words ("👍", "?", "...") tokenises to nothing; the cross-turn check indexed its first word
+# and ended the streamed reply with an IndexError on the voice path. A wordless turn is judged as an ordinary claim.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wordless", ["\U0001F44D", "?", "..."])
+async def test_a_wordless_follow_up_never_breaks_the_guard(wordless):
+    SID_ = "sess-wordless"
+    reply = "I've set the reminder for 11am."
+    first = _run(reply, user_text="remind me about the boat rego at 11am", session_id=SID_)
+    assert first != reply and SID_ in g._LAST_REPLACED
+    wr.reset()
+    one_shot = _run(reply, user_text=wordless, session_id=SID_)
+    assert one_shot == first, "a wordless turn is no sign the conversation moved on: the false claim is replaced as usual"
+    wr.reset()
+
+    async def deltas():
+        for i in range(0, len(reply), 3):
+            yield reply[i:i + 3]
+    started = wr.begin()
+    streamed = "".join([d async for d in g.guard_stream(deltas(), UID, started, user_text=wordless, session_id=SID_)])
+    assert streamed == one_shot
+
+
+def test_is_reclaim_with_no_words_is_false_not_an_error():
+    claim = g.find_claim("I've set the reminder for 11am.")
+    g._note_replaced("s1", claim, "I've set the reminder for 11am.")
+    assert g._is_reclaim(claim, "s1", "\U0001F44D", "I've set the reminder for 11am.") is False
+
+
+def test_a_move_needs_something_of_the_calendars():
+    assert g.find_claim("I've moved to the next topic.") is None
+    assert g.find_claim("I've moved it to Friday the 11th.") is not None
+    assert g.find_claim("I've moved it back.") is None
+    assert g.find_claim("I've moved it back.", calendar_turn=True) is not None  # the turn asked about an event
+    assert g.calendar_turn("move the vet visit to Friday") and not g.calendar_turn("ok next one")
