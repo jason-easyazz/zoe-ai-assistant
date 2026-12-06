@@ -534,6 +534,23 @@ def _restraint_allows(uid: str, r: tuple, shape: str, turn, mutes, stored: dict)
     return restraint.gate(uid, dec, surface)
 
 
+async def _declined(uid: str, now_dt: datetime) -> dict | None:
+    """The member's keys held by the decline ladder (``proactive/decline_ladder.py``): ``{}`` when off (no I/O), ``None`` when
+    the evidence cannot be read."""
+    from proactive import decline_ladder
+
+    if not decline_ladder.enabled():
+        return {}
+    try:
+        from db_compat import get_compat_db
+
+        async with get_compat_db() as db:
+            return await decline_ladder.held_keys(db, uid, now_dt)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("proactive-selector: decline ladder unreadable user=%s: %r", uid, exc)
+        return None
+
+
 async def _prepare(message: str, uid: str, sid: str, brief_active: bool) -> Raise | None:
     from brief_first_turn import turn_shape
     from zoe_flue_client import is_continuity_turn
@@ -566,6 +583,7 @@ async def _prepare(message: str, uid: str, sid: str, brief_active: bool) -> Rais
                 ranks = await outcome_edges.todays_ranks(_rdb, uid, now_dt)
     except Exception:  # noqa: BLE001
         ranks = {}
+    declined = await _declined(uid, now_dt)   # ZOE_DECLINE_LADDER: {} when off; None = unreadable (unknown, never all-clear)
     for r in sorted(rows, key=lambda r: (-float(r[4] or 0), ranks.get(str(r[12]), 1_000_000))):
         if str(r[7]) <= now or (r[8] and str(r[8]) > now) or int(r[9] or 0) >= MAX_SURFACED:
             continue
@@ -575,6 +593,14 @@ async def _prepare(message: str, uid: str, sid: str, brief_active: bool) -> Rais
                     rctx["mutes"], rctx["stored"] = await restraint.list_mutes(uid), await _stored_classes(uid)
                 if not _restraint_allows(uid, r, shape, rturn, rctx["mutes"], rctx["stored"]):
                     continue
+            if declined is None:      # the member's declines could not be read: nothing unsolicited this turn
+                _log(uid, r[1], shape, False, False, "declined_unknown")
+                await _held_line(r, uid, sid, shape, "declined_unknown")
+                return None
+            if (str(r[1]), str(r[12])) in declined:   # this matter was turned down and its rung has not run out
+                _log(uid, r[1], shape, False, False, "declined")
+                await _held_line(r, uid, sid, shape, "declined")
+                continue
             if brief_active:  # the [Today] brief owns this turn; the candidate waits
                 _log(uid, r[1], shape, False, False, "brief")
                 await _held_line(r, uid, sid, shape, "brief")
