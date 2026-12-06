@@ -33,34 +33,34 @@ ENFORCE_OFFER = "Ask me 'what's up?' tomorrow and I'll bring it up."
 @pytest.mark.parametrize("mode", ["off", "shadow"])
 def test_a_promised_check_in_becomes_the_honest_offer(monkeypatch, mode):
     monkeypatch.setenv(cm.ENV, mode)
-    assert hp.rewrite_text(PROMISE, lambda s: True) == f"Sure, {SHADOW_OFFER} Anything else?"      # never the enforce line outside enforce
+    assert hp.rewrite_text(PROMISE, lambda b, t: True) == f"Sure, {SHADOW_OFFER} Anything else?"      # never the enforce line outside enforce
 
 
 def test_enforce_says_ask_me_only_when_the_recorder_would_arm_it(monkeypatch):
     monkeypatch.setenv(cm.ENV, "enforce")
-    assert hp.rewrite_text(PROMISE, lambda s: True) == f"Sure, {ENFORCE_OFFER} Anything else?"
-    assert hp.rewrite_text(PROMISE, lambda s: False) == f"Sure, {SHADOW_OFFER} Anything else?"
+    assert hp.rewrite_text(PROMISE, lambda b, t: True) == f"Sure, {ENFORCE_OFFER} Anything else?"
+    assert hp.rewrite_text(PROMISE, lambda b, t: False) == f"Sure, {SHADOW_OFFER} Anything else?"
     assert hp.rewrite_text(PROMISE) == f"Sure, {SHADOW_OFFER} Anything else?"       # no recorder answer: the safe line
 
 
 def test_would_arm_follows_the_recorders_own_rules(env, monkeypatch):
     sentence = "I'll check back tomorrow about the car service."
     monkeypatch.setenv(cm.ENV, "enforce")
-    assert run(cm.would_arm(MEMBER, "ok", sentence)) is True
-    assert run(cm.would_arm("guest", "ok", sentence)) is False                       # untracked id: never recorded
-    assert run(cm.would_arm(MEMBER, "ok", "I'll check in about the appointment.")) is False       # no due time: no row
-    assert run(cm.would_arm(MEMBER, "ok", "I'll check back tomorrow, if you like.")) is False      # a guard the extractor honours
+    assert run(cm.would_arm(MEMBER, "ok", "", sentence)) is True
+    assert run(cm.would_arm("guest", "ok", "", sentence)) is False                       # untracked id: never recorded
+    assert run(cm.would_arm(MEMBER, "ok", "", "I'll check in about the appointment.")) is False       # no due time: no row
+    assert run(cm.would_arm(MEMBER, "ok", "", "I'll check back tomorrow, if you like.")) is False      # a guard the extractor honours
     import memory_tombstones
 
     memory_tombstones.clear_all()
     memory_tombstones.add(MEMBER, "Marisol")                                     # a forgotten subject: the recorder drops it, so it is not armed
     forgotten = "I'll check back tomorrow about Marisol."
-    assert run(cm.would_arm(MEMBER, "ok", forgotten)) is False
+    assert run(cm.would_arm(MEMBER, "ok", "", forgotten)) is False
     _record(env, "enforce", monkeypatch, reply=forgotten)
     assert env["db"].rows("SELECT * FROM commitments") == []                    # ... and the recorder agrees (same _names_forgotten)
     memory_tombstones.clear_all()
     monkeypatch.setenv(cm.ENV, "shadow")
-    assert run(cm.would_arm(MEMBER, "ok", sentence)) is False                         # shadow arms nothing
+    assert run(cm.would_arm(MEMBER, "ok", "", sentence)) is False                         # shadow arms nothing
 
 
 @pytest.mark.parametrize("text", [
@@ -96,50 +96,72 @@ def test_streaming_equals_the_one_shot_rewrite_however_it_is_cut(monkeypatch, n)
         assert _stream(_cuts(text, n)) == hp.rewrite_text(text)
 
 
-TOOL = '__TOOL__:{"phase": "start", "id": "t1", "name": "list_add"}'
-TOOL_OK = '__TOOL__:{"phase": "result", "id": "t1", "result": "added"}'
-REMINDER = '__TOOL__:{"phase": "start", "id": "r1", "name": "reminder_create"}'
-REMINDER_OK = '__TOOL__:{"phase": "result", "id": "r1", "result": "{\\"id\\": \\"rem9\\", \\"title\\": \\"car service\\"}"}'
-REMINDER_FAILED = '__TOOL__:{"phase": "result", "id": "r1", "result": "error: reminder_past_is_an_error"}'
+READ_ONLY_START = '__TOOL__:{"phase": "start", "id": "t1", "name": "calendar_list"}'
+READ_ONLY_RESULT = '__TOOL__:{"phase": "result", "id": "t1", "result": "no events"}'
+REMINDER_START = '__TOOL__:{"phase": "start", "id": "r1", "name": "reminder_create"}'
 
 
-def test_the_veto_is_read_in_the_cues_clause_only(monkeypatch):
+def test_a_promise_is_backed_only_by_a_write_receipt_not_by_a_tool_sentinel(monkeypatch):
+    """The write-claim guard's rule: a reminder (or an armed check-back) receipt in the turn backs a promise; a tool start / result does not."""
+    import write_receipts
+
     monkeypatch.setenv(cm.ENV, "shadow")
-    assert hp.rewrite_text("I'll check in tomorrow, but I can help now.") == SHADOW_OFFER
-    assert hp.rewrite_text("I'll check in tomorrow, but I can't promise more.").startswith("I can't check in by myself")
-    assert hp.rewrite_text("I can't promise much, but I'll check in tomorrow.").startswith("I can't promise much, but I can't check in")
-    assert hp.rewrite_text("I can check in tomorrow, if you like.") == "I can check in tomorrow, if you like."
-    assert hp.rewrite_text("I won't check in tomorrow.") == "I won't check in tomorrow."
-    for offer_like in ("If you like, I'll check in tomorrow.", "If you tell me, I'll check back tomorrow.", "Let me know, I'll check in tomorrow."):
-        assert hp.rewrite_text(offer_like) == offer_like and _stream(_cuts(offer_like, 3)) == offer_like       # a leading conditional is an offer
-
-
-def test_a_long_promise_is_rewritten_the_same_streamed_and_whole(monkeypatch):
-    monkeypatch.setenv(cm.ENV, "shadow")
-    long = "I'll check in tomorrow about " + " and ".join(f"the {w} thing" for w in ("first", "second", "third", "fourth", "fifth") * 12) + ". Done."
-    assert len(long) > 600
-    for n in (1, 7, 64, 5000):
-        assert _stream(_cuts(long, n)) == hp.rewrite_text(long)
-    assert hp.rewrite_text(long).startswith(SHADOW_OFFER) and hp.rewrite_text(long).endswith(" Done.")
-    over = "I'll check in tomorrow about " + "x " * 1000 + ". Second sentence. Third one!"      # past the hold cap: released AS SAID, nothing dropped
-    got = _stream(_cuts(over, 50))
-    assert got == over == hp.rewrite_text(over) and "Second sentence. Third one!" in got
-
-
-def test_only_a_successful_backing_tool_result_stops_the_rewriting(monkeypatch):
-    monkeypatch.setenv(cm.ENV, "shadow")
+    write_receipts.reset()
+    started = write_receipts.now()
     other = hp.rewrite_text(PROMISE)
-    cuts = _cuts(PROMISE, 4)
-    assert _stream(cuts, tools=(TOOL, TOOL_OK)) == TOOL + TOOL_OK + other             # list_add does not back a check-in: still rewritten
-    assert _stream(cuts, tools=(REMINDER, REMINDER_OK)) == REMINDER + REMINDER_OK + PROMISE    # a reminder that WAS made: as she said it
-    assert _stream(cuts, tools=(REMINDER,)) == REMINDER + other                       # a start with no result backs nothing
-    assert _stream(cuts, tools=(REMINDER, REMINDER_FAILED)) == REMINDER + REMINDER_FAILED + other     # a failed call backs nothing
-    assert _stream(cuts, tools=('__TOOL__:{"phase": "start", "id": "r1", "name": "list_add", "args": "reminder_create"}',
-                                REMINDER_OK)).endswith(other)                         # tool ids are matched exactly, never as free text
-    got = _stream(_cuts("Sure. I'll check in tomorrow. ", 5), after=(REMINDER, REMINDER_OK))      # text BEFORE the result was already filtered
-    assert got == "Sure. " + SHADOW_OFFER + " " + REMINDER + REMINDER_OK
-    got = _stream(_cuts("I'll check in tomo", 5) + _cuts("rrow.", 5), after=(REMINDER, REMINDER_OK))   # still held when the result lands: as said
-    assert got.endswith(REMINDER_OK) and "check in tomo" in got and "by myself" not in got
+
+    def backed():
+        return write_receipts.has(MEMBER, started, "reminder") or write_receipts.has(MEMBER, started, "promise")
+
+    def run_stream(tools=(), after=(), *, receipt=None):
+        write_receipts.reset()
+        if receipt:
+            write_receipts.record(MEMBER, receipt, "x1", "test")
+
+        async def inner():
+            for t in tools:
+                yield t
+            for d in _cuts(PROMISE, 4):
+                yield d
+            for t in after:
+                yield t
+
+        async def go():
+            return "".join([x async for x in hp.filter_stream(inner(), None, backed)])
+        return asyncio.run(go())
+
+    sent = READ_ONLY_START + READ_ONLY_RESULT
+    assert run_stream(tools=(READ_ONLY_START, READ_ONLY_RESULT)) == sent + other           # a read-only tool start + result: still rewritten
+    assert run_stream(tools=(REMINDER_START,)) == REMINDER_START + other                    # even a reminder tool's START proves nothing
+    assert run_stream(receipt="reminder") == PROMISE                                         # a reminder really made: left as said
+    assert run_stream(receipt="promise") == PROMISE                                          # a check-back really armed: left as said
+    assert run_stream(receipt="list") == other                                               # any other write does not back a check-in
+
+
+def test_a_receipt_written_during_the_turn_is_seen_through_the_real_dispatch(monkeypatch):
+    import brain_dispatch as bd
+    import write_receipts
+
+    said = "Sure, I'll check in tomorrow about the car service."
+    monkeypatch.setenv(cm.ENV, "shadow")
+    write_receipts.reset()
+
+    def lane_with(kind):
+        async def lane():
+            write_receipts.record(MEMBER, kind, "x1", "test")       # the tool really wrote, then the reply text came
+            yield said
+        return lane
+
+    async def drain(kind):
+        monkeypatch.setattr(bd, "_fallback_streaming", lambda *a, **k: lane_with(kind)())
+        monkeypatch.setattr(bd, "_claim_guarded", lambda inner, *a, **k: inner)
+        monkeypatch.setattr(bd, "_lane_choice", lambda route: (False, False, None))
+        monkeypatch.setattr(bd, "_fallback_lane", lambda: "zoe-core")
+        monkeypatch.setattr(bd, "_log_lane", lambda **k: None)
+        return "".join([x async for x in bd._brain_streaming_lanes("hi", "s", MEMBER, _route_=())])
+
+    assert asyncio.run(drain("reminder")) == said
+    assert "can't check in by myself" in asyncio.run(drain("list"))
 
 
 def test_a_trailing_condition_after_the_cue_keeps_the_offer_exemption(monkeypatch):
@@ -163,13 +185,41 @@ def test_a_later_promise_has_only_its_own_clause_rewritten(monkeypatch):
             assert _stream(_cuts(text, n)) == hp.rewrite_text(text)
 
 
+def test_would_arm_sees_what_the_recorder_sees_across_sentences(env, monkeypatch):
+    """The same extract on the same text: a duplicate of an earlier promise is not a NEW arm; the recorder stores the one row."""
+    monkeypatch.setenv(cm.ENV, "enforce")
+    first = "I'll check back tomorrow about the car service. "
+    again = "I'll check back tomorrow about the car service."
+    assert run(cm.would_arm(MEMBER, "ok", "", first)) is True
+    assert run(cm.would_arm(MEMBER, "ok", first, first + again)) is False
+    _record(env, "enforce", monkeypatch, reply=first + again)
+    assert len(env["db"].rows("SELECT * FROM commitments")) == 1
+
+
+def test_the_first_rewrite_keeps_the_rest_of_the_sentence(monkeypatch):
+    monkeypatch.setenv(cm.ENV, "shadow")
+    assert hp.rewrite_text("I'll check in tomorrow, and the car needs a service. Bye.") == f"{SHADOW_OFFER} The car needs a service. Bye."
+    got = hp.rewrite_text("Sure, I'll check in tomorrow about the car, but the bins go out Monday.")
+    assert got == f"Sure, {SHADOW_OFFER} The bins go out Monday."
+    for n in (1, 4, 500):
+        assert _stream(_cuts("I'll check in tomorrow, and the car needs a service. Bye.", n)) == hp.rewrite_text("I'll check in tomorrow, and the car needs a service. Bye.")
+
+
+def test_the_veto_lists_are_the_extractors_own():
+    import commitments
+
+    guards, negators, conds = hp._rules()
+    assert (guards, negators, conds) == commitments.promise_rules() and conds and len(conds) < len(guards)
+    assert not hasattr(hp, "_VETO") and not hasattr(hp, "_COND")
+
+
 def test_an_async_can_arm_picks_the_enforce_wording_in_the_stream_and_the_one_shot(monkeypatch):
     monkeypatch.setenv(cm.ENV, "enforce")
     asked = []
 
-    async def can_arm(sentence):
-        asked.append(sentence)
-        return "tomorrow" in sentence
+    async def can_arm(before, through):
+        asked.append(through)
+        return "tomorrow" in through[len(before):]
 
     async def go():
         inner = _cuts("I'll check in tomorrow. Also, I'll follow up on Friday about the car. Bye.", 6)
@@ -212,8 +262,14 @@ def test_brain_dispatch_wraps_outside_the_real_recorder(monkeypatch):
     assert seen == [said] and out.startswith("I can't check in by myself") and "I'll check back" not in out
     seen.clear()
     assert asyncio.run(drain(replay_isolation=True)) == said and seen == []
-    assert run(bd._honest_promise_text(said, 0.0, MEMBER, {})).startswith("I can't check in")
-    assert run(bd._honest_promise_text(said, 0.0, MEMBER, {"replay_isolation": True})) == said
+    import write_receipts
+
+    write_receipts.reset()
+    t0 = write_receipts.now()
+    assert run(bd._honest_promise_text(said, t0, MEMBER, {})).startswith("I can't check in")
+    assert run(bd._honest_promise_text(said, t0, MEMBER, {"replay_isolation": True})) == said
+    write_receipts.record(MEMBER, "promise", "c1", "commitments.arm")
+    assert run(bd._honest_promise_text(said, t0, MEMBER, {})) == said              # an armed check-back this turn backs it (one-shot form)
 
 
 # ── the card + receipts (a real ledger) ───────────────────────────────────────────

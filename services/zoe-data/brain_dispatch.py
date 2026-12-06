@@ -1187,12 +1187,31 @@ async def _child_floor_stream(floor: Any, message: str, session_id: str, user_id
             await aclose()
 
 
+def _receipts_now() -> float:
+    try:
+        import write_receipts
+
+        return float(write_receipts.now())
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _backed(user_id: str, started: float):
+    """A promise is backed when a reminder was made or a check-back armed since the turn began (write receipts, as the write-claim guard reads them)."""
+    def backed() -> bool:
+        import write_receipts
+
+        return write_receipts.has(user_id, started, "reminder") or write_receipts.has(user_id, started, "promise")
+
+    return backed
+
+
 def _can_arm(user_id: str, message: str):
     """``honest_promise``'s enforce test: would the recorder arm a check-back for this sentence (``commitments.would_arm``, async)?"""
     import commitments
 
-    async def can_arm(sentence: str) -> bool:
-        return await commitments.would_arm(user_id, message, sentence)
+    async def can_arm(before: str, through: str) -> bool:
+        return await commitments.would_arm(user_id, message, before, through)
 
     return can_arm
 
@@ -1206,7 +1225,7 @@ async def _honest_promise_text(reply: str, started: float, user_id: str, kwargs:
         import honest_promise
         import write_receipts
 
-        if write_receipts.has(user_id, started, "reminder"):
+        if write_receipts.has(user_id, started, "reminder") or write_receipts.has(user_id, started, "promise"):
             return reply
         return await honest_promise.rewrite_text_async(reply, _can_arm(user_id, message))
     except Exception:  # noqa: BLE001
@@ -1215,13 +1234,14 @@ async def _honest_promise_text(reply: str, started: float, user_id: str, kwargs:
 
 def _brain_streaming_lanes(message: str, session_id: str, user_id: str = "", *, _route_: tuple, **kwargs: Any) -> AsyncIterator[str]:
     """The lanes, then the honest-promise filter OUTSIDE the commitments recorder (so the ledger still sees what she said)."""
+    started = _receipts_now()
     out = _brain_streaming_lanes_tracked(message, session_id, user_id, _route_=_route_, **kwargs)
     if kwargs.get("replay_isolation"):
         return out
     try:
         import honest_promise
 
-        return honest_promise.wrap(out, _can_arm(user_id, message))
+        return honest_promise.wrap(out, _can_arm(user_id, message), _backed(user_id, started))
     except Exception:  # noqa: BLE001 - a filter must never stop a turn
         return out
 

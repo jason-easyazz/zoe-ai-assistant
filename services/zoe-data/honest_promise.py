@@ -10,7 +10,7 @@ A sentence of her reply that promises a check-in / follow-up / circling back is 
                  any other sentence gets the reminder offer, so the new line never repeats an unbacked promise
 
 Offers, conditions, questions and negations ("if you like I can check in", "I won't follow up") are left alone - read in the CLAUSE
-that holds the cue only. Once a turn makes any tool call nothing more is rewritten (see ``filter_stream``). Only the sentence is replaced (once per reply); everything else
+that holds the cue only. A turn that really made a reminder or armed a check-back (a write receipt, as the write-claim guard reads them) is left alone. Only the sentence is replaced (once per reply); everything else
 is byte-identical. Unflagged on purpose: an honesty fix the owner asked for. Stdlib only, never raises into a turn. Nothing is created.
 
 Wiring: ``brain_dispatch`` wraps the stream OUTSIDE the commitments recorder, so the ledger still sees what she actually said.
@@ -20,9 +20,9 @@ phrase is held to the sentence end (<= 1500 chars), so ordinary sentences add no
 from __future__ import annotations
 
 import inspect
-import json
 import logging
 import re
+from functools import lru_cache
 from typing import AsyncIterator
 
 logger = logging.getLogger(__name__)
@@ -33,9 +33,6 @@ _CHECKIN = re.compile(
     r"\bI(?:['’]ll|\s+will|['’]m\s+going\s+to|\s+am\s+going\s+to)\s+(?:also\s+|just\s+|definitely\s+|gladly\s+|happily\s+)?"
     r"(?:check\s+(?:back|in|on\s+you|with\s+you|up\s+on\s+you)|follow\s+up|circle\s+back|touch\s+base|get\s+back\s+to\s+you|"
     r"come\s+back\s+to\s+(?:you|this|that|it)|ask\s+(?:you\s+)?(?:again|how)|bring\s+(?:it|this|that)\s+up\s+with\s+you)\b", re.I)
-_VETO = re.compile(
-    r"\bif\s+(?:you|i)\b|\bwhen\s+you\b|\bonce\s+you\b|\bunless\b|\blet\s+me\s+know\b|\btell\s+me\b|\bwant\s+me\s+to\b|"
-    r"\bwould\s+you\s+(?:like|want)\b|\bshall\s+I\b|\bshould\s+I\b|\bI\s+(?:can|could|might|may)\b|\bhappy\s+to\b|\bnot\b|n['’]t\b|\bnever\b|\bno\s+longer\b", re.I)
 _WHEN = re.compile(
     r"\b(tomorrow(?:\s+(?:morning|afternoon|evening|night))?|tonight|this\s+(?:morning|afternoon|evening)|"
     r"(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|next\s+week|in\s+(?:an?|\d+|a\s+couple\s+of|two|three)\s+"
@@ -62,8 +59,18 @@ def offer(sentence: str, mode: str) -> str:
     return f"I can't check in by myself, but I can set a reminder{' for ' + when if when else ''}. Want me to?"
 
 
-_COND = re.compile(r"\bif\s+(?:you|i)\b|\bwhen\s+you\b|\bonce\s+you\b|\bunless\b|\blet\s+me\s+know\b|\btell\s+me\b|\bwant\s+me\s+to\b|"
-                   r"\bwould\s+you\s+(?:like|want)\b|\bshall\s+I\b|\bshould\s+I\b", re.I)
+@lru_cache(maxsize=1)
+def _rules() -> tuple:
+    """``(guards, negators, conditions)`` - the commitments extractor's OWN veto lists (``commitments.promise_rules``): one list, so a
+    word the recorder treats as an offer / condition / negation is one here too."""
+    try:
+        import commitments
+
+        return commitments.promise_rules()
+    except Exception:  # noqa: BLE001
+        return (), (), ()
+
+
 _CLAUSE = re.compile(r"[,;:\u2014\u2013]|\s-\s")
 
 
@@ -85,7 +92,9 @@ def _verdict(sent: str, p: int) -> int:
     if dm is not None:
         n = _CLAUSE.search(sent, dm.end())
         nxt = sent[dm.end():n.start() if n else len(sent)]
-    bad = (not clause or clause.endswith("?") or _VETO.search(clause) or (lead and _COND.search(lead)) or (nxt and _COND.search(nxt)))
+    guards, negators, conds = _rules()
+    bad = (not clause or clause.endswith("?") or any(g.search(clause) for g in guards) or any(n.search(clause) for n in negators)
+           or (lead and any(c.search(lead) for c in conds)) or (nxt and any(c.search(nxt) for c in conds)))
     return -1 if bad else e
 
 
@@ -175,57 +184,74 @@ class PromiseStream:
     stream == one-shot (``rewrite`` IS feed + finish). ``can_arm(sentence_from_cue) -> bool`` picks the enforce wording: only a promise the
     recorder will really arm gets "ask me what's up"; anything else gets the reminder offer."""
 
-    def __init__(self, mode: str, can_arm=None) -> None:
-        self.mode, self.can_arm = mode, can_arm
+    def __init__(self, mode: str, can_arm=None, backed=None) -> None:
+        self.mode, self.can_arm, self.backed = mode, can_arm, backed
         self._defer, self._pending = inspect.iscoroutinefunction(can_arm), []
-        self._held, self._prefix, self._done = "", "", False
+        self._held, self._prefix, self._done, self._orig = "", "", False, ""
 
     def _release(self, seg: str) -> str:
         self._prefix += seg
         return seg
 
-    def _wording(self, kind: str, sentence: str) -> str:
+    def _is_backed(self) -> bool:
+        try:
+            return bool(self.backed())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _wording(self, kind: str, sentence: str, before: str, through: str) -> str:
         """The honest words for ``sentence`` (from its cue). With an async ``can_arm`` the choice is a placeholder resolved by ``resolve``."""
         if self._defer:
-            self._pending.append((kind, sentence))
+            self._pending.append((kind, sentence, before, through))
             return f"\x00{len(self._pending) - 1}\x00"
-        return _phrase(kind, sentence, self.mode == "enforce" and self.can_arm is not None and bool(self.can_arm(sentence)))
+        return _phrase(kind, sentence, self.mode == "enforce" and self.can_arm is not None and bool(self.can_arm(before, through)))
 
     async def resolve(self, text: str) -> str:
         """Fill the placeholders of an async ``can_arm`` (enforce only asks it; every other mode never does)."""
         pending, self._pending = self._pending, []
-        for n, (kind, sentence) in enumerate(pending):
+        for n, (kind, sentence, before, through) in enumerate(pending):
             armed = False
             if self.mode == "enforce":
                 try:
-                    armed = bool(await self.can_arm(sentence))
+                    armed = bool(await self.can_arm(before, through))
                 except Exception:  # noqa: BLE001
                     armed = False
             text = text.replace(f"\x00{n}\x00", _phrase(kind, sentence, armed))
         return text
 
-    def _decide(self, text: str, boundary: str) -> "tuple[str, str]":
-        """``text`` = the sentence's unreleased part (no trailing whitespace); ``boundary`` its terminator whitespace.
-        -> (output, "" kept | "first" rewritten | "later" a later promise's clause rewritten | "drop" a later pure promise removed)."""
+    def _decide(self, text: str, boundary: str, abs0: int) -> "tuple[str, str]":
+        """``text`` = the sentence's unreleased part (no trailing whitespace) that starts at ``abs0`` in the reply so far; ``boundary`` its
+        terminator whitespace. Only the cue's CLAUSE is rewritten; the rest of the sentence stays as said.
+        -> (output, "" kept | "first" | "later" | "drop" a later sentence that was ONLY a duplicate promise)."""
         sent = self._prefix + text
         m = _CHECKIN.search(sent)
+        if m is not None and self.backed is not None and self._is_backed():
+            return text + boundary, ""                      # a reminder / armed check-back exists in this turn: the promise is true
         end = _verdict(sent, m.start()) if m is not None and m.start() >= len(self._prefix) else -1
         if end < 0:
             return text + boundary, ""
         first, self._done = not self._done, True
         pre = sent[len(self._prefix):m.start()]
-        if first:
-            return pre + self._wording("first", sent[m.start():]) + boundary, "first"
+        start = abs0 - len(self._prefix)                    # where this sentence begins in the reply: what the recorder will have seen
+        before, through = self._orig[:start], self._orig[:start + len(sent)]
         if end == len(sent):                                # the clause runs to the sentence end: keep its closing punctuation
             end = len(sent) - len(re.search(r"[.!?\"')\]]*$", sent).group())
-        if not re.search(r"\w", sent[:m.start()]) and not re.search(r"\w", sent[end:]):
+        rest = sent[end:]
+        tail_words = bool(re.search(r"\w", rest))
+        if first:
+            if not tail_words:
+                return pre + self._wording("first", sent[m.start():], before, through) + boundary, "first"
+            # the offer is its own sentence; what else the sentence said follows it as a sentence of its own
+            more = re.sub(r"^(?:and|but|so|then)\s+", "", re.sub(r"^[\s,;:\u2014\u2013-]+", "", rest), flags=re.I)
+            return pre + self._wording("first", sent[m.start():end], before, through) + " " + more[:1].upper() + more[1:] + boundary, "first"
+        if not re.search(r"\w", sent[:m.start()]) and not tail_words:
             return pre, "drop"                              # ONLY a duplicate promise: the offer was already made once
-        # a later promise with other content: only its own clause is rewritten, the rest of the sentence stays as said
-        return pre + self._wording("later", sent[m.start():end]) + sent[end:] + boundary, "later"
+        return pre + self._wording("later", sent[m.start():end], before, through) + rest + boundary, "later"
 
     def feed(self, delta: str) -> str:
         out: list = []
         text = delta
+        self._orig += delta
         while True:
             text = self._held + text
             self._held = ""
@@ -255,7 +281,7 @@ class PromiseStream:
                 self._prefix, text = "", text[end:]
                 continue
             if m:                                           # the sentence is complete: decide it
-                o, _ = self._decide(text[:m.start() + len(m.group().rstrip())], _trail(m.group()))
+                o, _ = self._decide(text[:m.start() + len(m.group().rstrip())], _trail(m.group()), len(self._orig) - len(text))
                 out.append(o)
                 self._prefix, text = "", text[m.end():]
                 continue
@@ -271,68 +297,20 @@ class PromiseStream:
 
     def finish(self) -> str:
         text, self._held = self._held, ""
-        out = self._decide(text, "")[0] if text else ""
+        out = self._decide(text, "", len(self._orig) - len(text))[0] if text else ""
         self._prefix = ""
         return out
 
 
-def _backing_tools() -> frozenset:
-    """The registered tool ids that can really back a check-in: reminder create / snooze and the commitments scheduler."""
-    try:
-        import commitments
-
-        return frozenset(commitments.REMINDER_TOOLS) | {"reminder_snooze", "snooze_reminder"}
-    except Exception:  # noqa: BLE001
-        return frozenset({"reminder_create", "add_reminder", "proactive_schedule", "reminder_snooze", "snooze_reminder"})
-
-
-_FAILED = re.compile(r"\berror\b|\bfailed\b|\bfailure\b|\binvalid\b|not[_ ]valid|needs[_ ]time|past[_ ]is[_ ]an[_ ]error|\"ok\"\s*:\s*false|"
-                     r"\"success\"\s*:\s*false|\bcould(?:n't| not)\b|\bunable\b", re.I)
-
-
-def _tool_event(sentinel: str) -> "tuple[str, str, str]":
-    """``(phase, id, name)`` of a ``__TOOL__:`` sentinel (``("", "", "")`` when it is not one / cannot be read), plus nothing else."""
-    if not sentinel.startswith("__TOOL__:"):
-        return "", "", ""
-    try:
-        tc = json.loads(sentinel[len("__TOOL__:"):])
-        if not isinstance(tc, dict):
-            return "", "", ""
-        return str(tc.get("phase") or ""), str(tc.get("id") or ""), str(tc.get("name") or "").strip()
-    except Exception:  # noqa: BLE001
-        return "", "", ""
-
-
-def _result_text(sentinel: str) -> str:
-    try:
-        return str(json.loads(sentinel[len("__TOOL__:"):]).get("result") or "")
-    except Exception:  # noqa: BLE001
-        return ""
-
-
-async def filter_stream(inner: AsyncIterator[str], can_arm=None) -> AsyncIterator[str]:
-    """Rewrite check-in promises in a reply stream. THE CHOICE (review on #2831): a turn stops being rewritten once a tool that can BACK a
-    check-in (a reminder create / snooze or the commitments scheduler, matched by its registered id, never by free text) returns a
-    SUCCESSFUL result: the start sentinel only registers the call's id, the result sentinel (same id, no failure wording) is what counts.
-    A start with no result, or a failed result, never backs anything. Any other tool (a list add ...) does not back a promise. Text sent
-    BEFORE the successful result is filtered (the reply text normally follows its tools), text after is not; what is held is released as
-    said. ``can_arm`` may be a coroutine function (the wording is then resolved once the sentence is complete). Fail-open."""
-    ps = PromiseStream(_mode(), can_arm)
-    backing, tooled = _backing_tools(), False
-    ids: set = set()
+async def filter_stream(inner: AsyncIterator[str], can_arm=None, backed=None) -> AsyncIterator[str]:
+    """Rewrite check-in promises in a reply stream. What BACKS a promise is a write receipt, read the way the write-claim guard reads it
+    (``backed()`` -> ``write_receipts.has(user, turn_start, "reminder" | "promise")``, asked when the sentence is decided): a reminder
+    really made, or a check-back really armed, in this turn. A tool's start or result sentinel proves nothing (a read-only tool, a failed
+    call), so sentinels just pass through. ``can_arm`` may be a coroutine function (the wording is then resolved once the sentence is
+    complete). Fail-open."""
+    ps = PromiseStream(_mode(), can_arm, backed)
     async for delta in inner:
         if delta.startswith(_SENT):
-            phase, tid, name = _tool_event(delta)
-            if phase in ("start", "args") and name in backing and tid:
-                ids.add(tid)
-            elif phase == "result" and tid in ids and not tooled and not _FAILED.search(_result_text(delta)):
-                tooled = True
-                tail = ps.finish_raw()
-                if tail:
-                    yield tail
-            yield delta
-            continue
-        if tooled:
             yield delta
             continue
         try:
@@ -349,8 +327,8 @@ async def filter_stream(inner: AsyncIterator[str], can_arm=None) -> AsyncIterato
         yield tail
 
 
-def wrap(inner: AsyncIterator[str], can_arm=None) -> AsyncIterator[str]:
+def wrap(inner: AsyncIterator[str], can_arm=None, backed=None) -> AsyncIterator[str]:
     try:
-        return filter_stream(inner, can_arm)
+        return filter_stream(inner, can_arm, backed)
     except Exception:  # noqa: BLE001
         return inner

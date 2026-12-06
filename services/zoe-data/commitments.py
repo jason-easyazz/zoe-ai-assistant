@@ -107,6 +107,7 @@ class _Lex:
     clause: "re.Pattern[str]"
     promise: tuple                     # ((kind, (compiled, ...)), ...)
     guards: tuple
+    conditions: tuple                  # the guards that are CONDITIONS ("if you ...", "let me know"), by lexicon index; the rest are offers
     negators: tuple
     rel: "re.Pattern[str]"
     numbers: dict
@@ -156,7 +157,8 @@ def _lex(lang: str) -> Optional[_Lex]:
         return _Lex(
             lang=lang, split=_rx(sec["sentence_split"]), clause=_rx(sec["clause_split"]),
             promise=tuple((k, tuple(_rx(f) for f in frags)) for k, frags in sec["promise"].items() if k in KINDS and frags),
-            guards=tuple(_rx(f) for f in sec.get("guards") or []), negators=tuple(_rx(f) for f in sec.get("negators") or []),
+            guards=(g := tuple(_rx(f) for f in sec.get("guards") or [])),
+            conditions=tuple(g[i] for i in sec.get("condition_guards") or [] if 0 <= i < len(g)), negators=tuple(_rx(f) for f in sec.get("negators") or []),
             rel=_rx(t["relative"]), numbers={k.lower(): float(v) for k, v in (t.get("numbers") or {}).items()},
             units={k.lower(): int(v) for k, v in (t.get("units") or {}).items()}, clock=_rx(t["clock"]),
             ap={k.lower(): v for k, v in (t.get("ap") or {}).items()}, named=named, named_re=named_re,
@@ -171,6 +173,23 @@ def _lex(lang: str) -> Optional[_Lex]:
     except Exception as exc:  # noqa: BLE001 - a lexicon that does not compile contributes nothing
         logger.warning("commitments: lexicon %s unusable (%s)", lang, type(exc).__name__)
         return None
+
+
+def promise_rules() -> tuple:
+    """``(guards, negators, conditions)``: the extractor's own veto lists, compiled, for every language that has a "commitments" section.
+    ``honest_promise`` reads these (one list) instead of keeping a second copy."""
+    import lexicons
+
+    g: list = []
+    n: list = []
+    c: list = []
+    for code in lexicons.LANGS:
+        lx = _lex(code)
+        if lx is not None:
+            g += lx.guards
+            n += lx.negators
+            c += lx.conditions
+    return tuple(g), tuple(n), tuple(c)
 
 
 # ── the time of a promise (pure) ────────────────────────────────────────────────────────────────────────
@@ -412,16 +431,18 @@ def _walled(user_id: str, message: str) -> str:
     return ""
 
 
-async def would_arm(user_id: str, message: str, text: str) -> bool:
-    """True when ``text`` (one sentence of Zoe's reply) would be recorded AND armed as a check-back right now: enforce, a tracked
-    member, no off-record / distress wall, a check-back with a due time that ``extract`` resolves, and a subject that is not a forgotten
-    entity - the SAME ``_names_forgotten`` call ``record`` makes (one function, so the two cannot drift). The recorder runs after the
-    reply, so this is the same decision made ahead of it; a database failure at record time is the one case it cannot see."""
+async def would_arm(user_id: str, message: str, before: str, through: str) -> bool:
+    """True when the promise that ``through`` adds to ``before`` (the reply up to a sentence's start / its end) would be recorded AND
+    armed as a check-back right now: enforce, a tracked member, no off-record / distress wall, a NEW check-back that ``extract`` finds in
+    the reply the recorder will see (the same ``extract`` on the same text, one ``now``), and a subject that is not a forgotten entity -
+    the SAME ``_names_forgotten`` call ``record`` makes. A later sentence or a database failure at record time are the cases it cannot see."""
     try:
         if mode() != "enforce" or _walled(user_id, message):
             return False
-        for p in extract(text):
-            if p.kind == "check_back" and not await _names_forgotten(user_id, p.about):
+        now = datetime.now(timezone.utc)
+        seen = {(p.kind, p.due, p.about) for p in extract(before, now=now)}
+        for p in extract(through, now=now):
+            if p.kind == "check_back" and (p.kind, p.due, p.about) not in seen and not await _names_forgotten(user_id, p.about):
                 return True
         return False
     except Exception:  # noqa: BLE001
