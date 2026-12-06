@@ -241,17 +241,16 @@ async def test_date_only_today_marked_row_gets_the_late_note_or_the_notice(world
 
 @pytest.mark.asyncio
 async def test_a_transient_store_failure_is_retried_on_the_next_scan(world, monkeypatch):
-    import notifications_store as ns
     _seed(world, minutes_ago=60 * 24, pending=1)
-    real = ns._db
-    calls = {"n": 0}
+    real, calls = world.db.execute, {"n": 0}
 
-    def flaky():
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise RuntimeError("db down")
-        return real()
-    monkeypatch.setattr(ns, "_db", flaky)
+    def flaky(sql, params=()):
+        if "INSERT INTO notifications" in sql:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("db down")
+        return real(sql, params)
+    monkeypatch.setattr(world.db, "execute", flaky)
     await _scan(world)
     assert _missed(world) == []
     assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = 'r1'").fetchone()[0] == 1    # still owed
@@ -336,3 +335,47 @@ async def test_quiet_hours_keep_the_late_wording_through_the_deferral(world, mon
     rows = world.db.conn.execute("SELECT message, fired FROM proactive_scheduled WHERE item_id = 'r1' ORDER BY fired DESC").fetchall()
     assert [r[1] for r in rows] == [1, 0]                                # the old row is spent; ONE follow-up is waiting
     assert rows[1][0].startswith(scan.LATE_NOTE) and "take the bread out" in rows[1][0]
+
+
+@pytest.mark.asyncio
+async def test_a_renamed_reminder_keeps_none_of_the_old_late_text(world):
+    """The late wording is rebuilt from the CURRENT title and must equal it exactly: 'Call Dana' renamed to 'Dana' does not bring back 'Call'."""
+    _seed(world, rid="r1", title="Dana", minutes_ago=5)
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    await scan.schedule_reminder_at(world.db, "r1", "user-a", later, message=f"{scan.LATE_NOTE}09:00: Call Dana")
+    await scan.schedule_reminder_at(world.db, "r1", "user-a", later, message=f"{scan.LATE_NOTE}09:00: Dana")
+    msgs = [r[0] for r in world.db.conn.execute("SELECT message FROM proactive_scheduled WHERE item_id = 'r1' ORDER BY rowid").fetchall()]
+    assert msgs[0] == "Dana"                                      # old text refused, the current title used
+    assert msgs[-1] == f"{scan.LATE_NOTE}09:00: Dana"             # an exact match is kept
+
+
+@pytest.mark.asyncio
+async def test_the_missed_notice_is_made_on_the_connection_the_recovery_holds(world, monkeypatch):
+    """A one-connection pool: borrowing a second connection while the recovery holds the first would deadlock. The notice runs on the held one."""
+    import notifications_store as ns
+
+    def no_second_borrow():
+        raise AssertionError("the notice borrowed a second connection")
+    monkeypatch.setattr(ns, "_db", no_second_borrow)
+    _seed(world, minutes_ago=60 * 24, pending=1)
+    await _scan(world)
+    assert len(_missed(world)) == 1
+    assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = 'r1'").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_unmarked_rows_behave_exactly_as_main(world, monkeypatch):
+    """No marker = main: a past-due unmarked row is never fired or noticed, and an unmarked date-only row due today keeps main's
+    two-minute fallback with the plain title (no late note, no notice), however late the default time is."""
+    monkeypatch.setattr(scan, "_default_due_hm", lambda: (0, 5))
+    now = scan.zoe_now()
+    if now.hour == 0 and now.minute < 10:
+        pytest.skip("too close to local midnight")
+    _seed(world, rid="timed", title="timed old", minutes_ago=45, pending=0)
+    world.db.conn.execute("INSERT INTO reminders (id, user_id, title, due_date, due_time, is_active, acknowledged, deleted, schedule_pending) "
+                          "VALUES ('dateonly', 'user-a', 'date only old', ?, NULL, 1, 0, 0, 0)", (now.date().isoformat(),))
+    world.db.conn.commit()
+    await _scan(world)
+    await world.due()
+    msgs = [m for _u, m in world.delivered]
+    assert msgs == ["date only old"] and _missed(world) == []

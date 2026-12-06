@@ -15,6 +15,7 @@ Logs carry counts and types, never a title or message.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -91,15 +92,26 @@ def is_sensitive(n: dict) -> bool:
     return bool((n.get("data") or {}).get("sensitive"))
 
 
+@contextlib.asynccontextmanager
+async def _held(conn):
+    """The caller's own connection when it passed one, else a borrowed one."""
+    if conn is not None:
+        yield conn
+    else:
+        async with _db() as db:
+            yield db
+
+
 # -- the store ---------------------------------------------------------------------------------------------------------------------
 async def create_with_reason(user_id: str, type: str, title: str, message: str, data: Optional[dict] = None, *, dedupe_id: Optional[str] = None,
-                 sensitive: bool = False, scheduled_at: Optional[int] = None) -> tuple[Optional[str], str]:
+                 sensitive: bool = False, scheduled_at: Optional[int] = None, conn: Any = None) -> tuple[Optional[str], str]:
     """Same as ``create`` but returns ``(id, reason)``: reason is ``created``, ``duplicate``, ``failed`` (a DB error: worth retrying) or a
     deliberate decline (``off``, ``not_member``, ``erased``, ``forgotten``, ``no_member``). One notification for ``user_id``; the id when a row was inserted, else None (off, not a member, a member being erased or erased
     since scheduled, a member with no household account, a forgotten name in the words, a duplicate ``dedupe_id``, a DB error).
     ``scheduled_at`` = the erase generation when the creator was scheduled (default now). The member rule is ``omi_devices.assign``'s:
     the erase gate first (an erase in progress or since scheduled refuses), then the account must still exist and not be a guest,
-    read under that gate. Never raises."""
+    read under that gate. ``conn``: a connection the caller already holds (inside its own transaction): everything runs on it and it is
+    NOT committed here (the caller's commit carries it), so no second connection is borrowed. Never raises."""
     if not enabled():
         return None, "off"
     uid = _account(user_id)
@@ -116,7 +128,7 @@ async def create_with_reason(user_id: str, type: str, title: str, message: str, 
             if await _names_forgotten(uid, f"{title} {message}"):
                 logger.info("NOTIFY event=dropped reason=forgotten type=%s", type)
                 return None, "forgotten"
-            async with _db() as db:
+            async with _held(conn) as db:
                 ucur = await db.execute("SELECT role FROM users WHERE id = ?", (uid,))
                 urow = await ucur.fetchone()
                 if urow is None or str(urow[0] or "") in ("guest",):
@@ -125,7 +137,8 @@ async def create_with_reason(user_id: str, type: str, title: str, message: str, 
                 cur = await db.execute("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
                                        "VALUES (?,?,?,?,?,?,0,NOW()) ON CONFLICT (id) DO NOTHING",
                                        (nid, uid, type, title, message, json.dumps(payload)))
-                await db.commit()
+                if conn is None:
+                    await db.commit()
                 made = (getattr(cur, "rowcount", 1) or 0) > 0
     except Exception as exc:  # noqa: BLE001
         logger.warning("NOTIFY event=failed type=%s (%s)", type, exc.__class__.__name__)

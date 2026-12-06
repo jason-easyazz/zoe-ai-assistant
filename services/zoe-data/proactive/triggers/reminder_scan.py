@@ -419,7 +419,8 @@ async def _recover_past_due(db, row, run_at: datetime, now_utc: datetime) -> str
         # ("failed") leaves the marker, and the next scan tries again.
         _id, why = await notifications_store.create_with_reason(
             owner, "reminder_missed", "Missed reminder", f"I missed this reminder at {at}: {row['title']}",
-            {"reminder_id": rid, "due_date": row["due_date"], "due_time": row["due_time"]}, dedupe_id=rid)
+            {"reminder_id": rid, "due_date": row["due_date"], "due_time": row["due_time"]}, dedupe_id=rid,
+            conn=db)               # on the connection this recovery already holds, in its transaction: no second borrow
         if why == "failed":
             log.warning("reminder_scan: reminder %s: the missed notice could not be stored; will retry on the next scan", rid)
             return None
@@ -578,8 +579,8 @@ async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: date
     test-only unlocked shim (a handle with no ``transaction``: nothing to re-read; its ``write`` is committed at once).
     ``report``: a dict that gets ``scheduling_pending = True`` when the schedule COMMITTED but its job did not register (the row stays
     unfired and the scan re-arms it): the caller's change happened, only the job is late.
-    ``message``: a late reminder's own words (``LATE_NOTE`` + time + the title) kept through a deferral; used only while it still ends with
-    the reminder's CURRENT title (an edited or redacted title is never resurrected from the old copy), else the row's title is used.
+    ``message``: a late reminder's own words (``LATE_NOTE`` + time + the title) kept through a deferral; used only when it EQUALS the late note rebuilt from the reminder's CURRENT title
+    (an edited, renamed or redacted title is never resurrected from the old copy), else the row's title is used.
     Returns the reminder id when scheduled, else None."""
     from proactive.triggers import reminders as _rem
     from proactive.triggers.reminders import NOT_SCHEDULED, replace_unfired_rows, schedule_reminder  # deferred
@@ -610,7 +611,11 @@ async def schedule_reminder_at(db, reminder_id: str, user_id: str, send_at: date
         if replace and locked:                  # (the unlocked shim has no table to replace in)
             await replace_unfired_rows(reminder_id, row["user_id"])
         title = row["title"] or "Reminder"
-        text = message if (message and message.startswith(LATE_NOTE) and message.endswith(title)) else title
+        text = title
+        if message and message.startswith(LATE_NOTE):
+            at = message[len(LATE_NOTE):len(LATE_NOTE) + 5]
+            if message == f"{LATE_NOTE}{at}: {title}":        # rebuilt from the CURRENT title, never carried: a renamed reminder keeps no old text
+                text = message
         if await schedule_reminder(user_id=row["user_id"], message=text, send_at=send_at,
                                    item_id=reminder_id) == NOT_SCHEDULED:
             return None
