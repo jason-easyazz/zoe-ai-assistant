@@ -616,14 +616,14 @@ const run = (box, code) => vm.runInContext(code, box);
     const noGuard = plant("        if(!sessLive(s0))return;\n        if(d&&d.card_token", "        if(d&&d.card_token");
     const a = await orbRace.signOut(noGuard), b = await orbRace.otherMember(noGuard);
     check('control: an orb list answer drawn without the session check is seen (sign-out and other member)', () => assert(a.length > 0 && b.length > 0));
-    const noClose = plant("if(typeof _touchEl!=='undefined'&&_touchEl&&document.getElementById('zvs-card')===_touchEl&&vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications'){_touchEl=null;vs.closeCard();}}", '}');
+    const noClose = plant("if(document.getElementById('zvs-card')===_touchEl&&vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications'){_touchEl=null;vs.closeCard();}}}", '}}');
     const c = await orbRace.clearOnChange(noClose);
     check('control: a session change that leaves the notifications list open is seen', () => assert(c.length > 0));
     // negative control for the voice-pushed card: drop the "the press drew it" gate and the voice card is closed too
-    const anyCard = plant("if(typeof _touchEl!=='undefined'&&_touchEl&&document.getElementById('zvs-card')===_touchEl&&vs&&", "if(vs&&");
+    const anyCard = plant("if(typeof _touchEl!=='undefined'&&_touchEl){var vs=typeof window!=='undefined'?window.ZoeVoiceSession:null;\n      if(document.getElementById('zvs-card')===_touchEl&&vs&&", "{var vs=typeof window!=='undefined'?window.ZoeVoiceSession:null;\n      if(vs&&");
     const d = await orbRace.voicePushedCardStays(anyCard);
     // negative control for the rejected card: the old blanket reset (any voice-card event forgets the press's card) fails the new case
-    const blanket = plant("if(typeof _touchEl!=='undefined'&&_touchEl&&document.getElementById('zvs-card')===_touchEl&&", "if(false&&");
+    const blanket = plant("if(typeof _touchEl!=='undefined'&&_touchEl){", "if(false){");
     const e = await orbRace.rejectedCardStillClosesTheList(blanket);
     check('control: forgetting the press card on any incoming card is seen', () => assert(e.length > 0));
     check('control: closing every notifications card (not just the press\'s) is seen', () => assert(d.length > 0));

@@ -71,7 +71,14 @@ with no round trip first. **Off is also everything else as it was before the fla
 (`unread`, `unread_count`, the kiosk dot - so the spoken tail's number is unchanged), a member's card is the old one (every row,
 nothing folded, "Done", no "Not now", no tap targets, no "Clear all" - `_card_flag_off`), a cleared voice ask is asked again when
 its batch changes, `clear_all` is not an action, and a card action triggers no extra inbox poll. Pinned against rows captured
-from an export of main 75046b677 (`test_touch_flag_off_answers_what_main_answers_...`).
+from an export of main 75046b677, and the COMPLETE inbox answers from one of main f3ece98a0
+(`test_touch_flag_off_answers_what_main_answers_...`).
+Off means main's code path, bar the flag read itself: a card tap is main's `authorize()` alone (no `peek()`; the card routes read
+the flag ONCE per request through the cached `_touch_on` dependency and hand it to `notifications_store.act(touch=)`); `/open`
+answers 404 before any caller lookup or body read (`_touch_gate`); on the page, `js/touch-review-cards.js` makes no
+`zoe:card-acted` / `zoe:card-more` event object unless the page says the flag is on (`window.ZoeNotifyTouch`, the poll's
+`notify_touch` - no request of its own), and the orb press, the dot's painter and the session hooks run main's lines after one
+`_listOn` read (`orbPressList` holds the list's part).
 
 **What the panel may show or clear (privacy).** Only a PLAIN row: no payload, or a JSON object with no truthy `sensitive`. It is
 decided twice and fails closed both times: `_PLAIN` (text SQL that reads the same on Postgres and SQLite - an object that does

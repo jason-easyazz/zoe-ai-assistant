@@ -66,6 +66,7 @@ function boot(responses, src) {
     localStorage: { getItem: () => JSON.stringify({ session_id: 'sess-guest' }) },
     CustomEvent: function (type, init) { this.type = type; this.detail = init && init.detail; },
     dispatchEvent: (ev) => { emitted.push(ev); (listeners[ev.type] || []).forEach((fn) => fn(ev)); },
+    ZoeNotifyTouch: () => true,             // the estate's word that ZOE_NOTIFICATIONS_PANEL_TOUCH is on; the flag-off test says no
   };
   function Audio(u) { this.src = u; } Audio.prototype.play = function () { played.push(this.src); };
   const ctx = { window, document, fetch, AbortController, setTimeout: () => 1, clearTimeout() {}, String, Array, JSON, Date, Promise, Audio,
@@ -367,12 +368,48 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   await red(listDraws, { vs: plant(vsSrc, '!d.private && d.touch && d.card_token', 'false && d.card_token') }, 'a list that needs a voice session');
   await red(listTaps, { rc: plant(rcSrc, "if (it.open) { emit('zoe:card-open'", "if (false) { emit('zoe:card-open'") }, 'a row tap that does nothing');
   await red(listClears, { rc: plant(rcSrc, "rows.filter(clearable).forEach(function (row) { if (row.parentNode) row.parentNode.removeChild(row); });", '') }, 'clear all that leaves the rows');
-  await red(listClears, { rc: plant(rcSrc, "if (j && j.note) say(j.note);\n                        emit('zoe:card-acted'", "if (j && j.note) say(j.note);\n                        (function () {})('zoe:card-acted'") }, 'a cleared row that leaves the dot lit');
+  await red(listClears, { rc: plant(rcSrc, "if (touchOn()) emit('zoe:card-acted'", "if (touchOn()) (function () {})('zoe:card-acted'") }, 'a cleared row that leaves the dot lit');
   await red(listRefusal, { rc: plant(rcSrc, 'if (!r.ok) return refused(r);\n                    rows.filter(clearable)', 'rows.filter(clearable)') }, 'rows removed before the yes');
   await red(listClears, { rc: plant(rcSrc, "if (hadMore) emit('zoe:card-more'", "if (false) emit('zoe:card-more'") }, 'a Clear all that never reloads the rows it left');
   await red(lastRowAsksForMore, { rc: plant(rcSrc, "if (moreEl && !rows.some(clearable)) emit('zoe:card-more'", "if (false) emit('zoe:card-more'") }, 'an exhausted list that never asks for more');
   await red(aVoiceCardSaysItIsOne, { rc: plant(rcSrc, "if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || ''), touch: !!d.touch });", "if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || ''), touch: true });") }, 'a voice card that says the page opened it');
   await red(aVoiceCardSaysItIsOne, { rc: plant(rcSrc, "voice: !d.touch }", "voice: false }") }, 'a voice card whose row tap does not say so');
+  // ZOE_NOTIFICATIONS_PANEL_TOUCH OFF (the page's `ZoeNotifyTouch` says no, or is absent): an act the server accepted makes NO event
+  // object at all - not for another kind of card, not for a member's notifications card - and an exhausted card with more waiting
+  // asks for nothing. Spies on the CustomEvent constructor and on dispatchEvent. Flag on: the same acts dispatch, as before.
+  async function flagOffMakesNoCardEvents(src) {
+    const MINE = Object.assign({}, LIST, { touch: false, private: true, member_id: 'casey', clear_all: '' });
+    const spy = (s, say) => {
+      const C = s.window.CustomEvent, D = s.window.dispatchEvent, seen = { built: 0, sent: 0 };
+      s.window.CustomEvent = function (type, init) { seen.built += 1; C.call(this, type, init); };
+      s.window.dispatchEvent = (ev) => { seen.sent += 1; return D(ev); };
+      if (say === undefined) delete s.window.ZoeNotifyTouch; else s.window.ZoeNotifyTouch = () => say;
+      return seen;
+    };
+    const tapAll = async (s, card, ids) => {
+      s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'casey', display_name: 'Casey' });
+      s.fire('zoe:voice-card', card);
+      for (const id of ids) { s.btn('done', id).click(); await flush(); await flush(); }
+    };
+    for (const say of [false, undefined]) {             // off, and a page that never says
+      for (const [card, ids] of [[LOOPS, ['1']], [MINE, ['n1', 'n2']]]) {
+        const s = boot(() => ({ status: 200, json: { ok: true } }), src);
+        const seen = spy(s, say);
+        await tapAll(s, card, ids);
+        assert.strictEqual(s.calls.length, ids.length, 'the acts themselves went to the server and were accepted');
+        assert.deepStrictEqual(seen, { built: 0, sent: 0 }, 'flag off: no event object made or sent (' + card.kind + ', ' + say + ')');
+      }
+    }
+    const on = boot(() => ({ status: 200, json: { ok: true } }), src);    // control in-test: flag on, the same acts dispatch as now
+    const seenOn = spy(on, true);
+    await tapAll(on, MINE, ['n1', 'n2']);
+    assert.deepStrictEqual(on.emitted.map((e) => e.type), ['zoe:card-acted', 'zoe:card-more', 'zoe:card-acted'], 'flag on: dispatched as now');
+    assert.strictEqual(seenOn.built, 3);
+  }
+  await flagOffMakesNoCardEvents();
+  await red(flagOffMakesNoCardEvents, { rc: plant(rcSrc, "if (touchOn()) emit('zoe:card-acted'", "emit('zoe:card-acted'") }, 'a flag-off act that still makes zoe:card-acted');
+  await red(flagOffMakesNoCardEvents, { rc: plant(rcSrc, "            if (touchOn()) {\n                if (moreEl && !rows.some(clearable))", "            if (true) {\n                if (moreEl && !rows.some(clearable))") }, 'a flag-off card that still makes zoe:card-more');
+  await red(flagOffMakesNoCardEvents, { rc: plant(rcSrc, "try { return !!(window.ZoeNotifyTouch && window.ZoeNotifyTouch()); }", "try { return true; }") }, 'a card script that never asks the page');
   await fullWordsOnlyForTheCardsOwnMember();
   await red(fullWordsOnlyForTheCardsOwnMember, { rc: plant(rcSrc, "if (!mayExpand(d)) { note.textContent = NOT_YOURS; return; }", "") }, 'full words opened out on a card that is not the reader\'s');
   await red(fullWordsOnlyForTheCardsOwnMember, { rc: plant(rcSrc, "String(s.member_id || '').toLowerCase() === own) return true;", "true) return true;") }, 'any open voice session opens the row out');
@@ -615,7 +652,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   for (const fn of [pressShowsTheList, pressFallsBack, listEventsReachTheEstate, flagOffIsTheOldPress, selectorItemAndNotesPullsAloud, checksNeedAMemberSession]) await fn(homeHtml);
   // negative control: take the member-session guard out and the kiosk is navigated into the screen
   await anotherMembersCardGoesWhenASessionOpens(homeHtml);
-  await red(anotherMembersCardGoesWhenASessionOpens, plant(homeHtml, "if(_listOn&&(d.state==='open'||d.state==='renewed')&&own", "if((d.state==='open'||d.state==='renewed')&&own"), 'a flag-off page that drops the card');
+  await red(anotherMembersCardGoesWhenASessionOpens, plant(homeHtml, "function(e){if(!_listOn)return;var d=(e&&e.detail)||{},v=window.ZoeVoiceSession,", "function(e){var d=(e&&e.detail)||{},v=window.ZoeVoiceSession,"), 'a flag-off page that drops the card');
   await red(anotherMembersCardGoesWhenASessionOpens, plant(homeHtml, "&&own!==String(d.member_id||'')&&v.closeCard)v.closeCard();});", "&&false)v.closeCard();});"), 'another member\'s card left under a new session');
   await red(checksNeedAMemberSession, plant(homeHtml, "if(t==='checks'&&!sessionMember())", "if(false)"));
   await red(checksNeedAMemberSession, plant(homeHtml, "if(e.detail.voice===true&&!voiceCardIsMine())", "if(false)"), 'a voice card row walked into the guest view');
@@ -627,13 +664,13 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   await red(moreRowsAreFetched, plant(homeHtml, "if(!(e&&e.detail&&e.detail.touch===true))return;", ""), 'a voice card swapped for the page list');
   // negative control: revert the fix (the list wins over a selector item) and the combined case is seen
   await red(selectorItemAndNotesPullsAloud, plant(homeHtml, "(ready&&_dotNotes&&!_dotPull)", "(ready&&_dotNotes)")); 
-  await red(flagOffIsTheOldPress, plant(homeHtml, "else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);",
-    "else if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);"), 'a flag-off press that still asks the server');
+  await red(flagOffIsTheOldPress, plant(homeHtml, "if(_listOn&&orbPressList(idlePrompt))return;",
+    "if(orbPressList(idlePrompt))return;"), 'a flag-off press that still asks the server');
   await red(flagOffIsTheOldPress, plant(homeHtml, "_listOn=!!(d&&d.notify_touch===true);", "_listOn=true;"), 'a page that does not read the flag');
   await red(pressShowsTheList, plant(homeHtml, "_listOn=!!(d&&d.notify_touch===true);", "_listOn=false;"), 'control: flag on but the page never learns it');
-  await red(pressShowsTheList, plant(homeHtml, "else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);", ''),
+  await red(pressShowsTheList, plant(homeHtml, "if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull))){orbList(idlePrompt);return true;}", ''),
     'the old press (a dot lit by notifications opens the mic)');
-  await red(pressShowsTheList, plant(homeHtml, "if(_listOn&&(downOpen()||listOpen()))panelVoice();\n    else if(_listOn&&free", "if(_listOn&&free"),
+  await red(pressShowsTheList, plant(homeHtml, "if(downOpen()||listOpen()){panelVoice();return true;}\n    if(free", "if(free"),
     'a list that swallows the mic for good');
   await red(listEventsReachTheEstate, plant(homeHtml, "window.addEventListener('zoe:card-acted',function(){if(_listOn)_orbPoll();});", ''), 'a dot that stays lit after a clear');
   await red(flagOffIsTheOldPress, plant(homeHtml, "function(){if(_listOn)_orbPoll();}", "function(){_orbPoll();}"), 'a flag-off card action that polls the inbox');
@@ -746,7 +783,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   for (const fn of [secondTapIsTheMic, outsideTapStillCloses, flagOffTapIsMains]) await fn(homeHtml);
   // planted controls: each mutation must turn its test red
   const TAP_MUTANTS = [
-    [secondTapIsTheMic, "if(_listOn&&(downOpen()||listOpen()))panelVoice();", "if(_listOn&&listOpen())panelVoice();", 'the click reads the list after the outside tap closed it'],
+    [secondTapIsTheMic, "if(downOpen()||listOpen()){panelVoice();return true;}", "if(listOpen()){panelVoice();return true;}", 'the click reads the list after the outside tap closed it'],
     [secondTapIsTheMic, "&&listOpen());},true);", "&&listOpen());},false);", 'the press state read after the document capture ran'],
     [outsideTapStillCloses, "(t===orb||(orb.contains&&orb.contains(t)))&&", "", 'a press that began anywhere taken for the orb\'s'],
   ];

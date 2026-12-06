@@ -845,22 +845,29 @@ class ActError(Exception):
         self.status, self.code = status, code
 
 
-async def act(member: str, item: dict, action: str) -> dict:
+async def act(member: str, item: dict, action: str, *, touch: Optional[bool] = None) -> dict:
     """A tap on one row of a card (``member`` = the card's member, or ``PANEL_MEMBER`` for the panel's own card, whose rows carry
-    their owner). Raises ``ActError`` (400 unknown action, 409 already decided)."""
+    their owner). Raises ``ActError`` (400 unknown action, 409 already decided). ``touch`` = ``ZOE_NOTIFICATIONS_PANEL_TOUCH`` as the
+    caller already read it (the card route reads it once per request); None = read it here. Off = main's lines, nothing else."""
+    if touch is None:
+        touch = touch_enabled()
     if item.get("type") == "note":
         if action != "done":
             raise ActError(400, "unknown action")
+        if not touch:
+            if not await mark_read(member, item["ref"], "done"):
+                raise ActError(409, "already decided")
+            return {"ok": True}
         owner = str(item.get("user") or member)
         how = "done_panel" if member == PANEL_MEMBER else "done"
-        if item.get("kind") in COLLAPSE_TYPES and touch_enabled():   # a folded row: the whole kind, not the rows one card happened to read
+        if item.get("kind") in COLLAPSE_TYPES:         # a folded row: the whole kind, not the rows one card happened to read
             cleared = await clear_kind(owner, item["kind"], how, plain_only=member == PANEL_MEMBER)
         else:
             cleared = int(await mark_read(owner, item["ref"], how))
         if not cleared:
             raise ActError(409, "already decided")
         return {"ok": True}
-    if item.get("type") == "wearer" and action == "clear" and touch_enabled():      # "Not now": the ask is cleared, the proposals stay undecided
+    if touch and item.get("type") == "wearer" and action == "clear":      # "Not now": the ask is cleared, the proposals stay undecided
         if not await mark_read(member, item["nid"], "later"):
             raise ActError(409, "already decided")
         return {"ok": True}

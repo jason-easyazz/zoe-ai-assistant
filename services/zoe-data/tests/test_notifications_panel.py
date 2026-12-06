@@ -221,14 +221,18 @@ def test_a_notifications_dot_press_opens_the_list_never_the_voiceless_pull_and_c
     paint = html[html.index("function paint(on,review"):]
     paint = paint[:paint.index("}")]
     assert "_dotVoiceOnly=!!(on&&voiceOnly)" in paint and "_dotNotes=!!(on&&notes)" in paint   # set on every paint, cleared with the dot
-    assert "var pullable=!!(d&&!d.quiet&&d.enabled&&d.count>0);" in html and ",!pullable,any||" in html
+    assert "if(_listOn){_dotNotes=" in paint                                           # ... with touch on; flag off it is not worked out at all
+    assert "var pullable=!!(d&&!d.quiet&&d.enabled&&d.count>0);" in html and ",!pullable,_listOn&&(any||" in html
     # ONE press path (orbPress): the orb and Settings > Notifications "Show the card" both run it
     assert "orb.addEventListener('click',function(){orbPress();});" in html
     click = html[html.index("function orbPress(idlePrompt){"):]
     click = click[:click.index("\n  }")]
-    lst, pull = click.index("else if(_listOn&&free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull)))orbList(idlePrompt);"), click.index("else if(ready)orbPull();")
+    lst, pull = click.index("if(_listOn&&orbPressList(idlePrompt))return;"), click.index("else if(ready)orbPull();")
     assert lst < pull                                                                  # the list comes before the pull; a selector item (_dotPull) skips it and pulls aloud
-    old = click.index("else if(ready&&_dotVoiceOnly)panelVoice(")                      # flag off: the old press, branch for branch
+    listing = html[html.index("function orbPressList(idlePrompt){"):]
+    listing = listing[:listing.index("\n  }")]
+    assert "if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull))){orbList(idlePrompt);return true;}" in listing and "orbPull" not in listing
+    old = click.index("if(ready&&_dotVoiceOnly)panelVoice(")                           # flag off: the old press, branch for branch
     assert lst < old < pull and "_listOn=!!(d&&d.notify_touch===true);" in html
     assert click.count("orbPull()") == 1                                               # control: a selector item still pulls
     assert "'/api/panel/notifications/open'" in html
@@ -934,6 +938,11 @@ MAIN_75046B677 = {
              "items": [{"id": f"n{i + 1}", "text": t, "meta": m, "actions": [{"key": "done", "label": "Done"}]}
                        for i, (t, m) in enumerate(_MAIN_ROWS)]},
     "reg": {f"n{i + 1}": {"type": "note", "ref": nid} for i, (nid, _) in enumerate(_MAIN_ORDER)},
+    # The COMPLETE inbox answers (every key, every value - the page's poll reads all of them), captured 2026-12-06 the same way from
+    # a ``git archive`` export of main f3ece98a0 (which has no ZOE_NOTIFICATIONS_PANEL_TOUCH at all); the keys above matched too.
+    "inbox_guest_receipts_only": {"count": 0, "enabled": False, "notify_any": True, "quiet": False, "top": None},
+    "inbox_guest_end": {"count": 0, "enabled": False, "notify_any": True, "quiet": False, "top": None},
+    "inbox_member_end": {"count": 0, "enabled": False, "notify": 7, "quiet": False, "top": None},
 }
 
 
@@ -948,13 +957,16 @@ def _main_rows(env):
     out = {}
     for i, t in enumerate(("reminder_created", "reminder_snoozed", "reminder_acknowledged")):
         raw(f"rc{i}", t, "Reminder Created", "Reminder added: water the womble", "{}", i)
-    out["kiosk_dot_receipts_only"] = run(r.pending_inbox(GUEST)).get("notify_any")
+    out["inbox_guest_receipts_only"] = run(r.pending_inbox(GUEST))                 # the whole answer, not one key of it
+    out["kiosk_dot_receipts_only"] = out["inbox_guest_receipts_only"].get("notify_any")
     for i in range(3):
         raw(f"sy{i}", "omi_sync", "Pendant synced", f"{i + 1} new recordings", json.dumps({"count": i + 1}), 10 + i)
     raw("nt0", "note", "A note", "the demo bar is open", "{}", 20)
     out["unread"] = [[n["id"], n["type"]] for n in run(ns.unread(MEMBER, limit=50))]
     out["unread_count"] = run(ns.unread_count(MEMBER))
     out["inbox_notify"] = run(r.pending_inbox({"user_id": MEMBER, "role": "user"})).get("notify")
+    out["inbox_guest_end"] = run(r.pending_inbox(GUEST))
+    out["inbox_member_end"] = run(r.pending_inbox({"user_id": MEMBER, "role": "user"}))
     frame = run(ns.card(PANEL, MEMBER))
     out["reg"] = prc._CARDS[frame.pop("card_token")].items
     out["card"] = frame
@@ -967,7 +979,10 @@ def test_touch_flag_off_answers_what_main_answers_for_receipts_and_repeated_sync
     ``card`` without its ``_card_flag_off`` branch (one folded "Clear" row); ``act`` taking "clear" / a folded kind with the flag
     off; the router's ``clear_all`` without ``touch_enabled()``. In-test control: the same rows with the flag on differ."""
     monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "off")
-    assert _main_rows(env) == MAIN_75046B677
+    got = _main_rows(env)
+    for key in ("inbox_guest_receipts_only", "inbox_guest_end", "inbox_member_end"):   # named first, so a failure says which answer
+        assert got[key] == MAIN_75046B677[key], key
+    assert got == MAIN_75046B677
     # a card minted while the flag was on does not keep the new acts once it is off: main knew no "Not now", no whole-kind clear
     with pytest.raises(ns.ActError) as exc:
         run(ns.act(MEMBER, {"type": "wearer", "ref": "p1", "nid": "x", "batch": []}, "clear"))
@@ -985,6 +1000,64 @@ def test_touch_flag_off_answers_what_main_answers_for_receipts_and_repeated_sync
     on = _main_rows(env)
     assert on["unread_count"] == 4 and on["kiosk_dot_receipts_only"] is False and len(on["card"]["items"]) == 2
     assert on["card"]["clear_all"] == "Clear all" and on != MAIN_75046B677
+    assert on["inbox_member_end"] != MAIN_75046B677["inbox_member_end"]                 # the whole-answer comparison can fail too
+
+
+def test_touch_flag_off_a_card_tap_is_mains_authorize_alone_and_control(env, monkeypatch):
+    """ZOE_NOTIFICATIONS_PANEL_TOUCH off: a tap on a card runs main's ``authorize()`` and nothing before it - no ``peek()`` (a second
+    registry lookup and a clock check main never made) - and the flag is read ONCE for the whole request (the card check, the tap
+    and ``act`` share it). NEGATIVE CONTROL run 2026-12-06: ``_prc.peek(token)`` ungated in ``_require_card`` -> red here (the
+    sequence is peek, authorize). In-test control: the same tap with the flag on does peek first."""
+    seed(2)
+    calls: list = []
+    reads: list = []
+    real_peek, real_authorize, real_touch = prc.peek, prc.authorize, ns.touch_enabled
+
+    def peek(*a, **k):
+        calls.append("peek")
+        return real_peek(*a, **k)
+
+    def authorize(*a, **k):
+        calls.append("authorize")
+        return real_authorize(*a, **k)
+
+    def touch_enabled():
+        reads.append(1)
+        return real_touch()
+    monkeypatch.setattr(prc, "peek", peek)
+    monkeypatch.setattr(prc, "authorize", authorize)
+    monkeypatch.setattr(ns, "touch_enabled", touch_enabled)
+    c = _client(monkeypatch, {"user_id": MEMBER, "role": "user"}, at_panel=False)
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "off")
+    tok = run(ns.card(PANEL, MEMBER))["card_token"]
+    calls.clear()
+    reads.clear()
+    assert c.post("/api/panel/notifications/act", json={"item": "n1", "action": "done"}, headers={"X-Panel-Card": tok}).json() == {"ok": True}
+    assert calls == ["authorize"]                                                      # main's sequence, exactly
+    assert len(reads) == 1                                                             # one flag read for the whole tap
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "on")                          # control: flag on, unchanged behaviour
+    tok = run(ns.card(PANEL, MEMBER))["card_token"]
+    calls.clear()
+    assert c.post("/api/panel/notifications/act", json={"item": "n1", "action": "done"}, headers={"X-Panel-Card": tok}).json() == {"ok": True}
+    assert calls == ["peek", "authorize"]
+    assert run(ns.unread_count(MEMBER)) == 0
+
+
+def test_touch_flag_off_the_press_route_looks_up_no_caller_and_reads_no_body_and_control(env, monkeypatch):
+    """Off, POST /open answers 404 before anything of the route runs: no caller lookup and no body read (main has no such route).
+    In-test controls: flag on, a malformed body is still a 422 and a good one is used."""
+    from routers import notifications as rn
+    looked: list = []
+    c = _client(monkeypatch, GUEST, at_panel=True)
+    c.app.dependency_overrides[rn._caller] = lambda: (looked.append(1), GUEST)[1]
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "off")
+    r = c.post("/api/panel/notifications/open", content=b"{not json", headers={"Content-Type": "application/json"})
+    assert (r.status_code, r.json()) == (404, {"detail": "Not Found"}) and looked == []
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "on")
+    assert c.post("/api/panel/notifications/open", content=b"{not json", headers={"Content-Type": "application/json"}).status_code == 422
+    assert c.post("/api/panel/notifications/open", json={"panel_id": 5}).status_code == 422
+    assert c.post("/api/panel/notifications/open", json={"panel_id": PANEL}).status_code == 200 and looked
+    assert c.post("/api/panel/notifications/open").status_code == 200                 # no body at all, as before
 
 
 def test_touch_flag_off_a_cleared_voice_ask_is_asked_again_as_on_main_and_control(env, monkeypatch):

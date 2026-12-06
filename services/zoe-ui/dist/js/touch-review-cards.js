@@ -19,8 +19,9 @@
  *
  * The notifications card (the orb press, ZOE_NOTIFICATIONS): a row with `open` is a button - a tap on its words fires
  * `zoe:card-open` {target} and the estate opens that screen (or the mic for "voice"); a row with `detail` opens out to its full
- * words; `clear_all` adds one button that clears every row the card may clear. Every act the server accepted fires
- * `zoe:card-acted`, so the orb's dot is re-read at once. A `touch` card was opened by a press, so a refusal says to press again.
+ * words; `clear_all` adds one button that clears every row the card may clear. With the touch flag on (the page's
+ * `ZoeNotifyTouch`), every act the server accepted fires `zoe:card-acted`, so the orb's dot is re-read at once; off, no event.
+ * A `touch` card was opened by a press, so a refusal says to press again.
  */
 (function () {
     'use strict';
@@ -50,6 +51,12 @@
                 window.dispatchEvent(new window.CustomEvent(name, { detail: detail }));
             }
         } catch (_) { /* a card never breaks on a missing listener */ }
+    }
+    // Does the page KNOW touch notifications are on (ZOE_NOTIFICATIONS_PANEL_TOUCH)? touch/home.html learns it from the inbox poll
+    // it already makes (`_listOn`, the answer's `notify_touch`) and says so through `ZoeNotifyTouch`. `zoe:card-acted` and
+    // `zoe:card-more` exist only for that feature, so with it off - or on a page that never says - no event object is made at all.
+    function touchOn() {
+        try { return !!(window.ZoeNotifyTouch && window.ZoeNotifyTouch()); } catch (_) { return false; }
     }
 
     function el(tag, cls, text) {
@@ -172,7 +179,9 @@
             // is never a dead end (the page that drew the card re-fetches; a page that does not listen changes nothing).
             // `touch` says who opened this card: only a card the PAGE opened is re-fetched by the page. A card a verified voice
             // opened is that member's; the page's own session may be a guest's, and its list must never replace this one.
-            if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || ''), touch: !!d.touch });
+            if (touchOn()) {
+                if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || ''), touch: !!d.touch });
+            }
         }
         function clearable(row) {
             var bar = row.children[1];
@@ -199,8 +208,10 @@
                     if (moreEl && moreEl.parentNode) { moreEl.parentNode.removeChild(moreEl); moreEl = null; }
                     if (allBtn && allBtn.parentNode) { allBtn.parentNode.removeChild(allBtn); allBtn = null; }
                     say(rows.length ? 'Cleared.' : 'All cleared.');
-                    emit('zoe:card-acted', { kind: String(d.kind || '') });
-                    if (hadMore) emit('zoe:card-more', { kind: String(d.kind || ''), touch: !!d.touch });
+                    if (touchOn()) {
+                        emit('zoe:card-acted', { kind: String(d.kind || '') });
+                        if (hadMore) emit('zoe:card-more', { kind: String(d.kind || ''), touch: !!d.touch });
+                    }
                 })
                 .catch(function () { clearTimeout(timer); if (allBtn) allBtn.removeAttribute('disabled'); say(FAILED); });
         }
@@ -233,7 +244,7 @@
                             }
                         }
                         if (j && j.note) say(j.note);
-                        emit('zoe:card-acted', { kind: String(d.kind || '') });
+                        if (touchOn()) emit('zoe:card-acted', { kind: String(d.kind || '') });
                     });
                 })
                 .catch(function () { row.removeAttribute('data-busy'); say(FAILED); });
