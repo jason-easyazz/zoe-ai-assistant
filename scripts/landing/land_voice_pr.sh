@@ -9,17 +9,17 @@
 # voice-relevant update, or the CI wait ended) - the voice loop re-queues it at the FRONT for a fresh probe.
 # Batched voice check (ZOE_LANDING_BATCH_PROBE, landing_batch.sh; docs/knowledge/landing-tooling.md "Batched voice check"): land_queue.sh may probe
 # SEVERAL PRs once, on one combined tree, and then runs this script per PR in one of two extra modes (both env-driven, both unset = today's path):
-#   ZOE_LANDING_PROBE_COMMIT=<sha>  PROBE-ONLY: probe that combined commit (not this PR's head) with every safety below (night gate, panel-quiet,
-#                                   brain lock, test lane, household-quiet, Kokoro order), copy the artifact to ZOE_LANDING_PROBE_OUT, exit 0 (pass) or 4,
-#                                   and NEVER update a branch or arm anything. ZOE_LANDING_PROBE_LEAD_HEAD = the lead PR's head (push guard).
-#   ZOE_LANDING_BATCH_EVIDENCE=<json> this PR was probed in a batch: no probe here; the batch evidence is bound to THIS PR's current head
+#   LANDING_PROBE_COMMIT=<sha>  PROBE-ONLY: probe that combined commit (not this PR's head) with every safety below (night gate, panel-quiet,
+#                                   brain lock, test lane, household-quiet, Kokoro order), copy the artifact to LANDING_PROBE_OUT, exit 0 (pass) or 4,
+#                                   and NEVER update a branch or arm anything. LANDING_PROBE_LEAD_HEAD = the lead PR's head (push guard).
+#   LANDING_BATCH_EVIDENCE=<json> this PR was probed in a batch: no probe here; the batch evidence is bound to THIS PR's current head
 #                                   (batch_evidence.py bind: own-history + voice-free tree diff vs the probed prefix tree) and everything after the probe
 #                                   (gate rerun, CI wait, rebind, `--match-head-commit` arm, wait MERGED) is the same code as a solo landing.
 . "$(dirname "${BASH_SOURCE[0]}")/landing_lib.sh"
 set -u; PR=$1; WT=$2; BR=$3; TITLE=$4; cd "$LANDING_REPO" || exit 1
-BATCH_EVID=${ZOE_LANDING_BATCH_EVIDENCE:-}; PROBE_COMMIT=${ZOE_LANDING_PROBE_COMMIT:-}; PROBE_OUT=${ZOE_LANDING_PROBE_OUT:-}; LEAD_HEAD=${ZOE_LANDING_PROBE_LEAD_HEAD:-}
+BATCH_EVID=${LANDING_BATCH_EVIDENCE:-}; PROBE_COMMIT=${LANDING_PROBE_COMMIT:-}; PROBE_OUT=${LANDING_PROBE_OUT:-}; LEAD_HEAD=${LANDING_PROBE_LEAD_HEAD:-}
 [ -n "$PROBE_COMMIT" ] && BATCH_EVID=   # probe-only wins; the two modes never mix
-unset ZOE_LANDING_BATCH_EVIDENCE ZOE_LANDING_PROBE_COMMIT ZOE_LANDING_PROBE_OUT ZOE_LANDING_PROBE_LEAD_HEAD
+unset LANDING_BATCH_EVIDENCE LANDING_PROBE_COMMIT LANDING_PROBE_OUT LANDING_PROBE_LEAD_HEAD
 # 2026-10-27 night contract (the 2026-10-26 window REFUSED "a voice-PR landing is running" and lost the night): this process must be GONE - lock
 # released, no live land_voice_pr.sh - by DEADLINE (night_busy.sh deadline = the next 02:40, ten minutes before the window's 02:50 start).
 # 1) the night gate is the FIRST thing, before any gh/ssh call (a paused invocation used to live ~5 s - long enough for the window to see it);
@@ -61,6 +61,8 @@ while IFS= read -r line; do case "$line" in ''|'#'*) continue;; esac; export "$l
 export ZOE_VOICE_REPLAY_STT=remote ZOE_REPLAY_BASE_URL=http://127.0.0.1:8000; unset ZOE_BASE_URL
 # P-2 (2026-10-19): this probe is THE landing gate - exempt from harness quiet hours (scripts/maintenance/harness_quiet.py), still yields to the panel
 export ZOE_HARNESS_LANDING=1
+# PROBE-ONLY never touches a branch: a lead that turned CONFLICTING since the batch pre-check is NOT auto-resolved (that pushes to the PR) - re-queue
+[ -n "$PROBE_COMMIT" ] && [ "$(gh pr view "$PR" --json mergeable --jq .mergeable)" = CONFLICTING ] && { log "PROBE-ONLY: lead is CONFLICTING - not resolving, not probing (exit 5, re-queued)"; exit 5; }
 [ "$(gh pr view "$PR" --json mergeable --jq .mergeable)" = CONFLICTING ] && { if "$LANDING_RESOLVE_SCRIPT" "$PR"; then log "conflict auto-resolved before the probe"; sleep 20; else log "CONFLICTING and not auto-resolvable - exit 5"; exit 5; fi; }
 # wait out any running docs chain BEFORE updating the branch (2026-10-13: #2013 merged after #2004 updated -> BEHIND after its probe, a wasted cycle)
 for i in $(seq 1 90); do landing_running docs_merge_chain.sh || break; need_probe_time "waiting for the docs chain"; log "docs chain running - waiting"; sleep 60; done

@@ -25,8 +25,8 @@ GENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.inv
 
 STUB = r'''#!/bin/bash
 # stub land_voice_pr.sh. probe-only: the combined commit fails iff its tree holds a bad_* file; per-PR: log the evidence it was handed.
-if [ -n "${ZOE_LANDING_PROBE_COMMIT:-}" ]; then
-  c=$ZOE_LANDING_PROBE_COMMIT
+if [ -n "${LANDING_PROBE_COMMIT:-}" ]; then
+  c=$LANDING_PROBE_COMMIT
   files=$(git -C "$ZOE_LANDING_REPO" ls-tree -r --name-only "$c" | grep -v '^base' | sort | tr '\n' ',')
   echo "probe $files" >> "$CALLS"
   [ -n "${PUSH_DURING_PROBE:-}" ] && python3 - "$FAKE_GH_STATE" "$PUSH_DURING_PROBE" <<'PY'
@@ -35,11 +35,11 @@ s = json.load(open(sys.argv[1])); s["prs"][sys.argv[2]]["headRefOid"] = "f" * 40
 PY
   st=pass; case "$files" in *bad_*) st=fail;; esac
   tree=$(git -C "$ZOE_LANDING_REPO" rev-parse "$c^{tree}")
-  printf '{"status":"%s","timestamp":"2026-10-29T00:00:00Z","revision":{"commit":"%s","tree":"%s","dirty":false,"clean_verified":true}}' "$st" "$c" "$tree" > "$ZOE_LANDING_PROBE_OUT"
+  printf '{"status":"%s","timestamp":"2026-10-29T00:00:00Z","revision":{"commit":"%s","tree":"%s","dirty":false,"clean_verified":true}}' "$st" "$c" "$tree" > "$LANDING_PROBE_OUT"
   [ "$st" = pass ] && exit 0; exit 4
 fi
-echo "land $1 evidence=${ZOE_LANDING_BATCH_EVIDENCE:-none}" >> "$CALLS"
-[ -n "${ZOE_LANDING_BATCH_EVIDENCE:-}" ] && cp "$ZOE_LANDING_BATCH_EVIDENCE" "$CALLS.ev.$1"   # the queue deletes its evidence dir when done
+echo "land $1 evidence=${LANDING_BATCH_EVIDENCE:-none}" >> "$CALLS"
+[ -n "${LANDING_BATCH_EVIDENCE:-}" ] && cp "$LANDING_BATCH_EVIDENCE" "$CALLS.ev.$1"   # the queue deletes its evidence dir when done
 exit 0
 '''
 
@@ -250,10 +250,34 @@ def test_the_lander_wires_probe_only_and_batch_modes_without_touching_the_solo_p
     # probe-only exits BEFORE any arm; batch mode binds evidence instead of probing; both are env-gated and unset by default
     assert code.index("PROBE-ONLY (batched voice check)") < code.index("gh pr merge \"$PR\" --squash --auto")
     assert 'if [ -n "$BATCH_EVID" ]; then' in code and "batch_evidence.py\" bind" in code
-    assert "unset ZOE_LANDING_BATCH_EVIDENCE ZOE_LANDING_PROBE_COMMIT" in code, "the modes must not leak into child processes"
+    assert "unset LANDING_BATCH_EVIDENCE LANDING_PROBE_COMMIT" in code, "the modes must not leak into child processes"
     # the arm is still bound to HEAD_SHA, which a batch bind only ever sets to a head it just verified
     assert '--match-head-commit "$HEAD_SHA"' in code
     lib = (LANDING / "landing_lib.sh").read_text()
     assert "landing_batch.sh" in lib
     q = (LANDING / "land_queue.sh").read_text()
     assert "landing_batch_prepare" in q and "ZOE_LANDING_BATCH_PROBE" in q
+
+
+def test_probe_only_never_resolves_or_updates_a_branch_when_the_lead_turned_conflicting(world):
+    """The REAL land_voice_pr.sh in probe-only mode: a lead that went CONFLICTING after the batch pre-check is re-queued (exit 5) - the conflict
+    resolver (which pushes to the PR branch) and update-branch are never run, and nothing is armed."""
+    world.branch("1", {"f1.txt": "1"})
+    world.rig.set_state({"prs": {"1": {"headRefOid": world.heads["1"], "mergeable": "CONFLICTING"}}, "threads": {"1": {"total": 0, "unresolved": []}}})
+    marker = world.tmp / "resolver-ran"
+    resolver = world.tmp / "resolve.sh"
+    resolver.write_text(f"#!/bin/bash\ntouch {marker}\nexit 0\n")
+    resolver.chmod(0o755)
+    (world.tmp / "env").write_text("")
+    env = world.rig.env(**{"ZOE_LANDING_NOW_EPOCH": NOON, "LANDING_PROBE_COMMIT": world.base, "LANDING_PROBE_OUT": str(world.tmp / "out.json"),
+                           "LANDING_PROBE_LEAD_HEAD": world.heads["1"], "ZOE_LANDING_RESOLVE_SCRIPT": str(resolver),
+                           "ZOE_LANDING_ENV_FILE": str(world.tmp / "env"), "ZOE_LANDING_PANEL_HOST": "",
+                           "ZOE_LANDING_WORKTREES": str(world.tmp / "wts"), "ZOE_LANDING_VOICE_HOLD_SWEEP": "0", **GENV_KEYS})
+    (world.tmp / "wts").mkdir(exist_ok=True)
+    r = subprocess.run(["bash", str(LANDING / "land_voice_pr.sh"), "1", "", "b1", "t"], env=env, cwd=world.repo, capture_output=True,
+                       text=True, timeout=120, stdin=subprocess.DEVNULL)
+    assert r.returncode == 5, r.stdout + r.stderr
+    assert "PROBE-ONLY: lead is CONFLICTING" in r.stdout
+    assert not marker.exists(), "the resolver must not run in probe-only mode"
+    calls = world.rig.gh_calls()
+    assert not any(c.startswith("pr update-branch") or "--auto" in c and "--disable-auto" not in c for c in calls), calls

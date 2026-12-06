@@ -31,65 +31,33 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
     outputs:
       docs_only: ${{ steps.scope.outputs.docs_only }}
     steps:
+      # The file list is read from THIS checkout (the event's own merge commit), never from the API: the API reports the PR's CURRENT state,
+      # so a force-push between the event and this job could pair a code head's checkout with a docs head's list (or the reverse).
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
 
       - name: Classify the change (docs-only fast path; fails closed)
         id: scope
         env:
-          GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          REPO: ${{ github.repository }}
         run: |
-          if [ "$EVENT" != "pull_request" ] || [ -z "$PR_NUMBER" ]; then
+          if [ "$EVENT" != "pull_request" ]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"; echo "not a pull_request event - every lane runs"; exit 0
           fi
-          # renames contribute BOTH names; the API lists at most 3000 files, a list that long is never docs-only
-          if ! gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" \
-                 --jq '.[] | .filename, (.previous_filename // empty)' > changed.txt; then
-            echo "docs_only=false" >> "$GITHUB_OUTPUT"; echo "::notice::could not read the PR file list - every lane runs"; exit 0
+          # a pull_request checkout is the merge commit: HEAD^1 = the base tip, HEAD^2 = the PR head. Anything else (no second parent, a shallow
+          # history that cannot diff) is doubt. --no-renames lists BOTH names of a rename; a very long list is never docs-only.
+          if ! git rev-parse --verify -q HEAD^2 >/dev/null || ! git -c core.quotepath=off diff --name-only --no-renames HEAD^1 HEAD > changed.txt; then
+            echo "docs_only=false" >> "$GITHUB_OUTPUT"; echo "::notice::could not diff the checkout against its base - every lane runs"; exit 0
           fi
           if [ "$(wc -l < changed.txt)" -ge 2900 ]; then
             echo "docs_only=false" >> "$GITHUB_OUTPUT"; echo "very large change - every lane runs"; exit 0
           fi
           python3 tools/ci/changed_scope.py --repo . < changed.txt
 
-  # ── THE REQUIRED `validate` GATE, SHARDED (2026-11-10) ──────────────────────────────────────────────────────
-  #
-  # `validate` used to be ONE job that ran every lane serially: ~41 min, of which ~26 were the zoe-data
-  # ci_safe lane and ~13 the tests/unit ci_safe lane. Branch protection is `strict`, so every merge sends every
-  # other open PR back through it — that 41 min was the throughput ceiling of the whole repo.
-  #
-  # Now the work runs as parallel jobs, and `validate` is an AGGREGATOR at the bottom of this file:
-  #   checks           validators, Alembic on CI PostgreSQL, actionlint, py_compile, and the small lanes
-  #   zoe-auth         the zoe-auth suite on Python 3.11, its container's interpreter (not the shared 3.10 install)
-  #   zoe-data-shard   services/zoe-data/tests -m ci_safe, split ZOE_DATA_SHARDS ways (matrix)
-  #   unit-shard       tests/unit -m ci_safe, split UNIT_SHARDS ways (matrix)
-  #   collect          each split lane's FULL --collect-only selection, for the completeness proof
-  #   validate         needs all of the above, `if: always()`, red unless every one SUCCEEDED and the shard
-  #                    ledgers partition the full selection exactly (tools/ci/shard_ledger.py)
-  #
-  # Why process-isolated matrix shards and not pytest-xdist: each shard is ONE serial pytest process running a
-  # contiguous slice of the same ordered collection the old single lane ran, so test order and per-file module
-  # state are what they always were. xdist would interleave files across workers inside one runner, which these
-  # suites (module-level sys.modules swaps, process env, fixed state paths) were never proven safe for.
-  #
-  # Why tools/ci/pytest_shard_ledger.py cuts the slices and not pytest-split: measured on this suite, equal-COUNT
-  # slices ran 4-12 min (one file, test_memory_authority_matrix.py, is ~20% of the zoe-data lane), and
-  # pytest-split's per-TEST durations file is ~4 MB for these 30k tests — a generated file to commit and refresh,
-  # the very thing this workflow stopped doing — or a cache that can hand two shards of one run different
-  # durations. The plugin cuts by a ~60 KB per-FILE weights file (tools/ci/shard_weights.json, refreshed by hand
-  # from shard ledgers with `tools/ci/shard_ledger.py weights`); stale weights only unbalance the slices, and the
-  # ledger check below proves the partition every run regardless.
-  #
-  # The REQUIRED context name `validate` must keep reporting: see tests/unit/test_required_gate_workflows.py and
-  # tests/unit/test_ci_instrument_honesty.py, which pin the aggregator, its `needs`, `if: always()` and the
-  # every-result-must-be-success rule. A shard count is changed in ONE place — the matrix list AND the
-  # `--shard-count` value AND the aggregator's `--expect-shards` move together (the tests pin that they agree).
   checks:
     needs: [changes]
     runs-on: ubuntu-latest

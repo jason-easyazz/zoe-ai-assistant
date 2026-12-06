@@ -18,7 +18,7 @@ while read -r pr wt br title; do
   if bash "$LANDING_DIR/night_busy.sh" voice; then log "#$pr night pause - not spawning a lander"; echo "$pr 9" >> "$RESULTS"; continue; fi
   if [ -n "${BATCH_RC[$pr]:-}" ]; then log "#$pr batch verdict rc=${BATCH_RC[$pr]} (no lander run)"; echo "$pr ${BATCH_RC[$pr]}" >> "$RESULTS"; continue; fi
   log "=== #$pr"
-  out=$(ZOE_LANDING_BATCH_EVIDENCE="${BATCH_EVID[$pr]:-}" bash "$LANDING_DIR/land_voice_pr.sh" "$pr" "$wt" "$br" "$title" </dev/null 2>&1); rc=$?
+  out=$(LANDING_BATCH_EVIDENCE="${BATCH_EVID[$pr]:-}" bash "$LANDING_DIR/land_voice_pr.sh" "$pr" "$wt" "$br" "$title" </dev/null 2>&1); rc=$?
   printf '%s\n' "$out" | tail -6 | cut -c1-170
   echo "$pr $rc" >> "$RESULTS"
   log "#$pr rc=$rc -> $(gh pr view "$pr" --json state --jq .state)"

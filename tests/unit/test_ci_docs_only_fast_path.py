@@ -115,3 +115,13 @@ def test_changes_job_fails_closed_on_every_non_pr_event():
     step = next(s for s in _spec()["jobs"]["changes"]["steps"] if s.get("id") == "scope")
     assert 'EVENT" != "pull_request"' in step["run"] and "docs_only=false" in step["run"]
     assert "continue-on-error" not in step and not _spec()["jobs"]["changes"].get("continue-on-error")
+
+
+def test_changes_classifies_from_the_checkout_not_the_api():
+    """A force-push between the event and the job must not pair one revision's checkout with another's file list."""
+    job = _spec()["jobs"]["changes"]
+    run = next(s for s in job["steps"] if s.get("id") == "scope")["run"]
+    assert "gh api" not in run and "GH_TOKEN" not in str(job)
+    assert "HEAD^2" in run and "diff --name-only --no-renames HEAD^1 HEAD" in run
+    assert job["steps"][0]["with"]["fetch-depth"] == 2
+    assert "pull-requests" not in str(job.get("permissions"))

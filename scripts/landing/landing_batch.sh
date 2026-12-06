@@ -12,9 +12,9 @@
 #      cannot merge unprobed. FAIL: bisect - halves are re-probed on their own combined trees, down to single PRs; a single PR that fails is filed under its OWN
 #      head as rc 4 (the voice loop then retries a speed-only fail once, or parks it, exactly as for a solo probe).
 # A queue of one, ZOE_LANDING_BATCH_PROBE=0, or a lander override that cannot batch = today's path unchanged.
-#   ZOE_LANDING_BATCH_PROBE   1 (default) / 0 = off          ZOE_LANDING_BATCH_MAX  members per combined probe (default 6; the rest probe in later sets)
-#   ZOE_LANDING_BATCH_LANDER  TEST ONLY: the script run in probe-only mode (default land_voice_pr.sh)
-LANDING_BATCH_DIR=${ZOE_LANDING_BATCH_DIR:-$LANDING_HOME/batch-evidence}
+#   ZOE_LANDING_BATCH_PROBE   1 (default) / 0 = off          LANDING_BATCH_MAX  members per combined probe (default 6; the rest probe in later sets)
+#   LANDING_BATCH_LANDER  TEST ONLY: the script run in probe-only mode (default land_voice_pr.sh)
+LANDING_BATCH_DIR=$LANDING_HOME/batch-evidence
 declare -gA BATCH_RC=() BATCH_EVID=()   # per PR: the exit code to record without running a lander / the batch evidence file to hand the lander
 
 landing_batch_enabled(){ [ "${ZOE_LANDING_BATCH_PROBE:-1}" != 0 ]; }
@@ -76,8 +76,8 @@ _batch_probe_set(){
   names=""; for m in "${kept[@]}"; do names+="${m%%|*},"; done; names=${names%,}
   mkdir -p "$LANDING_BATCH_DIR/$id"; out="$LANDING_BATCH_DIR/$id/probe-artifact.json"; rm -f "$out"
   _blog "probing ONE combined tree ${combined:0:8} for $n PR(s): $names (lead #$lpr)"
-  ZOE_LANDING_PROBE_COMMIT=$combined ZOE_LANDING_PROBE_LEAD_HEAD=$lhead ZOE_LANDING_PROBE_OUT=$out \
-    bash "${ZOE_LANDING_BATCH_LANDER:-$LANDING_DIR/land_voice_pr.sh}" "$lpr" "" "$lbr" "batch of $n" </dev/null 2>&1 | tail -4 | cut -c1-170; rc=${PIPESTATUS[0]}
+  LANDING_PROBE_COMMIT=$combined LANDING_PROBE_LEAD_HEAD=$lhead LANDING_PROBE_OUT=$out \
+    bash "${LANDING_BATCH_LANDER:-$LANDING_DIR/land_voice_pr.sh}" "$lpr" "" "$lbr" "batch of $n" </dev/null 2>&1 | tail -4 | cut -c1-170; rc=${PIPESTATUS[0]}
   case "$rc" in
     0)
       [ -s "$out" ] || { _blog "probe passed but wrote no artifact - nothing recorded; re-queued"; for m in "${kept[@]}"; do BATCH_RC[${m%%|*}]=9; done; return 0; }
@@ -99,7 +99,7 @@ _batch_probe_set(){
         half=$(( n / 2 )); _blog "combined probe NOT PASS for $n PRs - bisecting ($half + $((n-half)))"
         _batch_probe_set "${kept[@]:0:half}"; _batch_probe_set "${kept[@]:half}"
       fi;;
-    6|7|8|10)
+    5|6|7|8|10)
       # the LEAD itself is not landable right now (draft / threads / validate red / needs a hand merge / held): it takes that code, the rest are probed again without it
       _blog "lead #$lpr cannot land (rc $rc) - probing the others without it"; BATCH_RC[$lpr]=$rc
       _batch_probe_set "${kept[@]:1}";;
@@ -113,7 +113,7 @@ _batch_probe_set(){
 # landing_batch_prepare <queue-file>: 0 = a batch was probed (BATCH_RC / BATCH_EVID say what happens to each PR), 1 = not batching (the caller runs the
 # ordinary per-PR loop over the whole file).
 landing_batch_prepare(){
-  local pr wt br title head ms=() max=${ZOE_LANDING_BATCH_MAX:-6}
+  local pr wt br title head ms=() max=${LANDING_BATCH_MAX:-6}
   landing_batch_enabled || return 1
   case "$max" in ''|*[!0-9]*) max=6;; esac; [ "$max" -ge 2 ] || return 1
   bash "$LANDING_DIR/night_busy.sh" voice && return 1
