@@ -314,15 +314,27 @@ def test_a_stale_card_whose_row_changed_since_writes_nothing(world):
     assert snapshot(world) == before
 
 
-def test_a_stale_card_whose_owner_changed_since_writes_nothing(world):
+def test_a_card_event_whose_owner_changed_since_is_asked_about_before_any_write(world, monkeypatch):
+    """The card lists the event on ANOTHER day than the one the store is read for, so the card's copy is the candidate; its owner (Ann) is
+    no longer the stored owner (Bob, household-visible). The owner re-check must answer with the ask, never reach the writer: without
+    it the writer's own ``user_id`` guard would still write nothing but say "cannot move it from this account"."""
     ev(world, "e", "dentist", WED, "09:00", "10:00")
     card = dict(row(world, "e"))
-    ctx = {"intent": {"domain": "calendar"}, "cards": [{"content": {"source": "calendar_show", "start_date": WED, "events": [card]}}]}
+    ctx = {"intent": {"domain": "calendar"}, "cards": [{"content": {"source": "calendar_show", "start_date": THU, "events": [card]}}]}
     world.con.execute("UPDATE events SET user_id=? WHERE id='e'", (sc.BOB,))
     world.con.commit()
+    reached = []
+    real = world.cal.spoken_move_event_record
+
+    async def spy(*a, **k):
+        reached.append(1)
+        return await real(*a, **k)
+
+    monkeypatch.setattr(world.cal, "spoken_move_event_record", spy)
     before = snapshot(world)
-    say(world, "move the dentist to 3 pm", ctx)
-    assert snapshot(world) == before
+    _, out = say(world, "move the dentist to 3 pm", ctx)
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert not reached and snapshot(world) == before
 
 
 @pytest.mark.parametrize("text", ["move the dentist appointment to next Friday at 3 pm", "move the dentist appointment to next Friday"])
@@ -358,12 +370,26 @@ def test_a_one_letter_title_word_excludes_the_other_events(world):
     assert snapshot(world) == before
 
 
-@pytest.mark.parametrize("said", ["on 40 June", "on the 40th", "on 2099-13-45", "this week", "on Friday and Saturday"])
-def test_a_source_date_that_cannot_be_read_asks(world, said):
-    ev(world, "e", "dentist", WED, "09:00", "10:00")
+@pytest.mark.parametrize("said, title, day", [
+    ("on 40 June", "dentist", WED),
+    ("on the 40th", "dentist 40th", WED),                  # without the unclear handling the leftover word would match this title
+    ("on 2099-13-45", "dentist", WED),
+    ("this week", "dentist this week", WED),
+    ("on Friday and Saturday", "dentist and saturday", FRI),
+])
+def test_a_source_date_that_cannot_be_read_asks(world, said, title, day):
+    ev(world, "e", title, day, "09:00", "10:00")
     before = snapshot(world)
     _, out = say(world, f"move the dentist {said} to 3 pm")
-    assert out["spoken_summary"] in ("I need to know which event to move.", "I could not find a calendar event to move.")
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert snapshot(world) == before
+
+
+def test_an_unreadable_source_time_cannot_match_a_title_that_holds_the_leftover_word(world):
+    ev(world, "e", "dentist ish", WED, "12:00", "13:00")
+    before = snapshot(world)
+    _, out = say(world, "move the dentist at noonish to 4 pm")
+    assert out["spoken_summary"] == "I need to know which event to move."
     assert snapshot(world) == before
 
 
