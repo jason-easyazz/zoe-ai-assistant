@@ -50,6 +50,9 @@ class _Sqlite:
         return self.conn.execute(sql, params).fetchall()
 
 
+QUIET_NOW = {"quiet": False}   # what the pinned quiet-hours clock answers; a test sets it to try the other half of the day
+
+
 @pytest.fixture
 def env(monkeypatch, tmp_path):
     db = _Sqlite(str(tmp_path / "zoe.db"))
@@ -64,6 +67,12 @@ def env(monkeypatch, tmp_path):
         yield db
 
     monkeypatch.setattr(db_compat, "get_compat_db", fake_db)
+    # The inbox answer carries ``quiet`` (the household's quiet hours, read from the wall clock). The captured answers below were
+    # taken by day, so the clock is pinned to "not quiet" here: unpinned, every comparison with them went red in any run that
+    # started in the evening (first seen 2026-12-06, on every branch brought up to date after dark).
+    from proactive import pull as _pull
+    monkeypatch.setattr(_pull, "_quiet", lambda now: QUIET_NOW["quiet"])
+    monkeypatch.setitem(QUIET_NOW, "quiet", False)
     monkeypatch.delenv("ZOE_NOTIFICATIONS", raising=False)            # default ON
     monkeypatch.delenv("ZOE_OMI_SYNC_ENABLED", raising=False)
     pushed: list = []
@@ -948,6 +957,11 @@ MAIN_75046B677 = {
 }
 
 
+def r_inbox(who):
+    from routers import proactive as r
+    return r.pending_inbox(who)
+
+
 def _main_rows(env):
     """The capture scenario, line for line: three receipts, three pendant-sync rows, one note; what the stores answer for them."""
     from routers import proactive as r
@@ -1003,6 +1017,9 @@ def test_touch_flag_off_answers_what_main_answers_for_receipts_and_repeated_sync
     assert on["unread_count"] == 4 and on["kiosk_dot_receipts_only"] is False and len(on["card"]["items"]) == 2
     assert on["card"]["clear_all"] == "Clear all" and on != MAIN_75046B677
     assert on["inbox_member_end"] != MAIN_75046B677["inbox_member_end"]                 # the whole-answer comparison can fail too
+    # control for the pinned clock: the same poll in quiet hours answers ``quiet: true``, so the pin is what the comparison rests on
+    monkeypatch.setitem(QUIET_NOW, "quiet", True)
+    assert run(r_inbox(GUEST))["quiet"] is True
 
 
 def test_touch_flag_off_a_card_tap_is_mains_authorize_alone_and_control(env, monkeypatch):
