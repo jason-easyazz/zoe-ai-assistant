@@ -235,12 +235,15 @@ def note_reply(user_id: str, reply: str) -> None:
         # no longer vetoes an explicit climate ask made after it. While another turn is still in flight NOTHING is removed
         # (a reply does not say which turn it ends): every noted turn stays and every one must back a command, so a pending
         # set-point turn is never left to be backed by a later turn's "turn it on" alone.
-        left = _climate_open.get(uid, 0) - 1
-        if left <= 0:
+        now_ = time.monotonic()
+        still = [at for at in _climate_open.get(uid, []) if now_ - at <= CLIMATE_OPEN_TTL_S]
+        if still:
+            still.pop(0)                 # a reply ends ONE open turn (the oldest is assumed; which one does not matter to the count)
+        if still:
+            _climate_open[uid] = still
+        else:
             _climate_open.pop(uid, None)
             _climate.pop(uid, None)
-        else:
-            _climate_open[uid] = left
         _offered.pop(uid, None)
         text = str(reply or "")
         ctx = _turns.get(uid)
@@ -258,12 +261,16 @@ def note_reply(user_id: str, reply: str) -> None:
 # A tool call carries no turn id, so a caller that must not act on the wrong turn's ask reads EVERY turn the member noted
 # inside the window. Entries older than the window are dropped when the next turn is noted and are never returned.
 _climate: dict = {}
-#: user id -> how many noted turns have not replied yet. A reply does not say WHICH turn it ends (there is no turn id here), so
+#: user id -> when each noted turn that has not replied yet was noted (so: how many are open). A reply does not say WHICH turn it ends (there is no turn id here), so
 #: the window is cleared only when the LAST open turn replies; while any turn is still in flight every noted turn is kept and
 #: every one of them must back a command (a pending turn is never spoken for by a later one alone).
 _climate_open: dict = {}
 _climate_evicted_at = 0.0
 CLIMATE_WINDOW_S = 30.0
+#: How long a noted turn can stay "open" with no reply before it is taken for dead (interrupted, failed): the brain call's own
+#: outer timeout. It is deliberately NOT the 30 s window: a turn older than the window can still reply (review on #2829), and its
+#: late reply must end ITSELF, never a newer turn's registration.
+CLIMATE_OPEN_TTL_S = 180.0
 _CLIMATE_KEPT = 16
 
 
@@ -287,9 +294,7 @@ def _note_climate(uid: str, text: str, now: float) -> None:
 
     kept, overflowed_at = _climate.pop(uid, ([], 0.0))
     kept = [(a, at) for a, at in kept if now - at <= CLIMATE_WINDOW_S]
-    if not kept:
-        _climate_open.pop(uid, None)                 # nothing left in the window: no turn of theirs is counted as in flight
-    _climate_open[uid] = _climate_open.get(uid, 0) + 1
+    _climate_open[uid] = [at for at in _climate_open.get(uid, []) if now - at <= CLIMATE_OPEN_TTL_S][-_CLIMATE_KEPT:] + [now]
     if len(kept) >= _CLIMATE_KEPT:
         kept, overflowed_at = kept[1:], now          # a turn still inside the window was dropped: readers are told (None)
     _climate[uid] = (kept + [(climate_ask.asks(text), now)], overflowed_at)

@@ -544,7 +544,9 @@ def test_an_answered_turn_does_not_veto_the_next_request(monkeypatch):
     # two turns truly in flight, one replies: NOTHING is removed, so the pending set-point turn still has to back the command
     for first, second, sent, on in [
         ("set the den to 22", "turn the den aircon on", [_temp(22.0)], False),               # the pending turn asked for no mode
-        ("put the den aircon on cool at 22", "what time is it", [_temp(22.0)], False),       # the other turn asked for none
+        # the other open turn is about something else: it can produce no climate call, so it has no say (2026-12-07)
+        ("put the den aircon on cool at 22", "what time is it", [_mode("cool"), _temp(22.0)], True),
+        ("put the den aircon on cool at 22", "make it a bit warmer", [_temp(22.0)], False),  # the other open turn IS about the climate and asked for no mode
         ("put the den aircon on cool at 22", "yes turn it on", [_mode("cool"), _temp(22.0)], True),   # both asked
     ]:
         write_intent_gate.reset_state()
@@ -574,6 +576,100 @@ def test_an_answered_turn_does_not_veto_the_next_request(monkeypatch):
                                                                                  "temperature": 22}), "member-x"))
     write_intent_gate.reset_state()
     assert h.sent == [_temp(22.0)] and unit["on"] is False
+
+
+@pytest.mark.parametrize("said, want", [
+    # about the climate, asks for no command: the marker alone (it vetoes)
+    ("set it to 22", {"about"}), ("make it warmer", {"about"}), ("turn the heating up", {"about"}), ("set the den to 22", {"about"}),
+    ("turn it on at the weekend", {"about"}), ("do not, under any circumstances, turn it on; set it to 22", {"about"}),
+    ("no, turn it on", {"about"}), ("the fan is noisy", {"about"}),
+    # about something else: nothing at all (no say)
+    ("what time is it", set()), ("play some jazz", set()), ("add milk to my list", set()), ("stop", set()), ("no thanks", set()),
+    ("not now", set()), ("turn on the lights", set()), ("", set()),
+    # an ask carries its tokens and no marker
+    ("put the den aircon on cool at 22", {"cool"}), ("turn it on", {"power_on"}),
+    # review on #2829: a set point after an explicit power-on is still a power-on
+    ("turn the aircon on at 22 degrees", {"power_on"}), ("turn it on at 22", {"power_on"}), ("switch the den aircon on to 21", {"power_on"}),
+])
+def test_which_turns_have_a_say(said, want):
+    import climate_ask
+
+    assert set(climate_ask.asks(said)) == want, said
+
+
+def _send(monkeypatch, slots):
+    import intent_router
+
+    unit = _unit(DEN, "Den Unit", target=23.0, on=False, state="off")
+    h = _House(monkeypatch, [unit], ROOMS)
+    monkeypatch.setattr(smart_home_service, "_ha_post", _stateful(h, unit))
+    asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", "room": "den", **slots}), "member-x"))
+    return h.sent, unit["on"]
+
+
+def test_turn_it_on_at_22_turns_an_off_unit_on(monkeypatch):
+    """Review on #2829: "turn the aircon on at 22 degrees" sent only the temperature and an off unit stayed off (main turns it
+    on). Control: "set the aircon to 22", the same slots, still sends the temperature alone."""
+    import write_intent_gate
+
+    monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
+    for said, sent, on in [("turn the den aircon on at 22 degrees", [_mode("cool"), _temp(22.0)], True),
+                           ("set the den aircon to 22", [_temp(22.0)], False)]:
+        write_intent_gate.reset_state()
+        write_intent_gate.note_turn("member-x", said)
+        assert _send(monkeypatch, {"mode": "cool", "temperature": 22}) == (sent, on), said
+    write_intent_gate.reset_state()
+
+
+def test_an_interrupted_turn_about_something_else_does_not_veto_the_next_request(monkeypatch):
+    """Review on #2829: a barge-in or a dropped connection ends a stream without ``note_reply``, so the interrupted turn stayed
+    counted as open and - whatever it was about - vetoed the next explicit ask for the rest of the window. A turn about
+    something else can produce no climate call, so it has no say, replied or not.
+    Control (the protection that must stay): an interrupted turn that IS about the climate still vetoes - its own set-point
+    call may yet arrive and must not be spoken for by the next turn's "turn it on"."""
+    import write_intent_gate
+
+    monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
+    for interrupted in ("what's on my calendar tomorrow", "stop", "play some jazz"):
+        write_intent_gate.reset_state()
+        write_intent_gate.note_turn("member-x", interrupted)                   # ... and it never replies
+        write_intent_gate.note_turn("member-x", "put the den aircon on cool at 22")
+        assert _send(monkeypatch, {"mode": "cool", "temperature": 22}) == ([_mode("cool"), _temp(22.0)], True), interrupted
+    for interrupted in ("set the den to 22", "make it a bit warmer", "don't put it on cool"):
+        write_intent_gate.reset_state()
+        write_intent_gate.note_turn("member-x", interrupted)
+        write_intent_gate.note_turn("member-x", "turn the den aircon on")
+        assert _send(monkeypatch, {"mode": "cool", "temperature": 22}) == ([_temp(22.0)], False), interrupted
+    write_intent_gate.reset_state()
+
+
+def test_a_late_reply_from_an_older_turn_never_retires_a_newer_turns_ask(monkeypatch):
+    """Review on #2829: turn A is noted and takes longer than the 30 s window; turn B is noted with an explicit ask; A's reply
+    then arrives. The open count used to restart at B (A had left the window), so A's reply took it to zero and wiped B's ask:
+    B's own call sent only the temperature. Open turns are now kept by their own age (the brain call's timeout), not the window.
+    Control run 2026-12-07: CLIMATE_OPEN_TTL_S set to the 30 s window -> B's ask is wiped and the unit stays off."""
+    import write_intent_gate
+
+    monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
+    clock = [1000.0]
+    monkeypatch.setattr(write_intent_gate.time, "monotonic", lambda: clock[0])
+    write_intent_gate.reset_state()
+    write_intent_gate.note_turn("member-x", "tell me a long story")                    # A
+    clock[0] += 31.0
+    write_intent_gate.note_turn("member-x", "put the den aircon on cool at 22")        # B
+    write_intent_gate.note_reply("member-x", "Once upon a time...")                    # A's reply, late
+    assert write_intent_gate.climate_asks("member-x") == [frozenset({"cool"})]
+    assert _send(monkeypatch, {"mode": "cool", "temperature": 22}) == ([_mode("cool"), _temp(22.0)], True)
+    write_intent_gate.note_reply("member-x", "Done.")                                  # B's reply: now the window is cleared
+    assert write_intent_gate.climate_asks("member-x") == []
+    # a turn that never replies is taken for dead after the brain call's timeout, not kept open for ever
+    write_intent_gate.reset_state()
+    write_intent_gate.note_turn("member-x", "set the den to 22")                       # never replies
+    clock[0] += write_intent_gate.CLIMATE_OPEN_TTL_S + 1.0
+    write_intent_gate.note_turn("member-x", "turn the den aircon on")
+    write_intent_gate.note_reply("member-x", "Done.")
+    assert write_intent_gate.climate_asks("member-x") == []
+    write_intent_gate.reset_state()
 
 
 def test_the_window_is_thirty_seconds():
@@ -610,7 +706,7 @@ def test_the_window_is_thirty_seconds():
 def test_what_counts_as_an_ask(said, tokens):
     import climate_ask
 
-    assert set(climate_ask.asks(said)) == tokens, said
+    assert set(climate_ask.asks(said)) - {climate_ask.ABOUT} == tokens, said       # the commands it backs (the "about" marker is tested below)
 
 
 # ── 4. WHO: the one sender, the REAL kernel, and each device's setting ───────────────────────────────────────────────────────
