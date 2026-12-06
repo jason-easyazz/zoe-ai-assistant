@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import base64
 import copy
+import datetime
+import random
 import hashlib
 import io
 import itertools
@@ -568,6 +570,30 @@ BARGE_RESUME_SILENCE_MS = _count_env("BARGE_RESUME_SILENCE_MS", 400, minimum=1)
 BARGE_DECIDE_MAX_MS = _count_env("BARGE_DECIDE_MAX_MS", 2000, minimum=1)
 BARGE_PLAYOUT_LATENCY_MS = _count_env("BARGE_PLAYOUT_LATENCY_MS", 100, minimum=0)
 BARGE_SEED_NEXT_TURN = os.environ.get("BARGE_SEED_NEXT_TURN", "true").lower() in ("1", "true", "yes")
+# ── Talking-to-a-human pack (2026-12-05, all flag-dark, default OFF) ──────
+# Switch-on + ear tests: docs/knowledge/voice-feel-switch-on.md ("2026-12-05 pack"). Each flag is independent; off = today.
+#  * BARGE_SEED_HARD_STOP: on the HARD-STOP barge path (duck off), keep recording the words the user interrupted
+#    with and run the next turn on them (the duck path already does this with BARGE_SEED_NEXT_TURN). Live: 2 of 4
+#    hard-stop barges ended with the person not answered, because the follow-up window waited for NEW speech.
+#  * VOICE_PLAYED_REPORT: after a barge-in, tell zoe-data which reply chunks were actually PLAYED (POST
+#    /api/voice/turn_stream/played), so history keeps only what was heard (server flag ZOE_VOICE_SAVE_HEARD).
+#  * FOLLOW_UP_HANDOFF: the barge monitor's mic stream is handed straight to the follow-up window when the reply
+#    ends (the Jabra holds one input stream), instead of closing it, beeping, re-opening and draining 150 ms: a
+#    person who answers the moment Zoe stops keeps their first word.
+#  * SPEAKER_ID_ASYNC: score the speaker on a thread and POST the turn without waiting for it; the claim follows on
+#    POST /api/voice/turn_stream/speaker (server flag ZOE_SPEAKER_LATE_CLAIM, which waits for it before any identity,
+#    window-gate or permission decision and fails closed to "unverified" on a timeout). SERVER FIRST.
+#  * VAD_TAIL_AB: off | day | turn - the patient-tail A/B. Arm B uses the configured ZOE_VAD_CLEAN_TAIL_MS /
+#    ZOE_VAD_HESITATION_TAIL_MS, arm A switches both off (today's 640/800). ``day`` alternates by local date, ``turn``
+#    flips a coin per recording. Every streamed turn logs one TAIL_AB line (arm + the cut-off metric).
+BARGE_SEED_HARD_STOP = os.environ.get("BARGE_SEED_HARD_STOP", "false").strip().lower() in ("1", "true", "yes", "on")
+VOICE_PLAYED_REPORT = os.environ.get("VOICE_PLAYED_REPORT", "false").strip().lower() in ("1", "true", "yes", "on")
+FOLLOW_UP_HANDOFF = os.environ.get("FOLLOW_UP_HANDOFF", "false").strip().lower() in ("1", "true", "yes", "on")
+SPEAKER_ID_ASYNC = os.environ.get("SPEAKER_ID_ASYNC", "false").strip().lower() in ("1", "true", "yes", "on")
+VAD_TAIL_AB = os.environ.get("VAD_TAIL_AB", "off").strip().lower()
+if VAD_TAIL_AB not in ("off", "day", "turn"):
+    log.warning("Env VAD_TAIL_AB=%r is not off|day|turn; using off", VAD_TAIL_AB)
+    VAD_TAIL_AB = "off"
 # ── Ambient memory: always-on VAD captures room speech ────────────────────
 AMBIENT_CAPTURE_ENABLED = os.environ.get("AMBIENT_CAPTURE_ENABLED", "false").lower() in ("1", "true", "yes")
 AMBIENT_VAD_THRESHOLD = float(os.environ.get("AMBIENT_VAD_THRESHOLD", "0.4"))
@@ -1425,6 +1451,19 @@ def _listen_after_wake_only(pa: "pyaudio.PyAudio", turn_fn) -> "tuple[bool, byte
     return _turn_with_monitor(pa, follow, turn_fn)
 
 
+def _tail_ab_arm(now: "float | None" = None, rng=None) -> str:
+    """The patient-tail A/B arm for ONE recording (VAD_TAIL_AB): "" when the A/B is off, else "A" (control:
+    clean + hesitation tails off) or "B" (the configured ZOE_VAD_CLEAN_TAIL_MS / ZOE_VAD_HESITATION_TAIL_MS).
+    ``day`` alternates on the local date's ordinal (one arm per day, so a person's whole day is one experience);
+    ``turn`` flips a coin per recording (balanced arms faster, but a mixed feel inside one conversation)."""
+    if VAD_TAIL_AB == "day":
+        day = datetime.date.fromtimestamp(time.time() if now is None else now).toordinal()
+        return "B" if day % 2 == 0 else "A"
+    if VAD_TAIL_AB == "turn":
+        return "B" if (rng or random).random() < 0.5 else "A"
+    return ""
+
+
 class _Endpointer:
     """Decides when a command recording is finished.
 
@@ -1500,16 +1539,20 @@ class _Endpointer:
         # None = off. ceil like the fast tail — never earlier than configured.
         def _ms_to_chunks(ms: int) -> int:
             return max(1, -(-ms * SAMPLE_RATE // (1000 * CHUNK_SIZE)))
+        # Patient-tail A/B (VAD_TAIL_AB): arm A runs this recording with both adaptive tails off (the control),
+        # arm B with the configured values; "" (A/B off) = the configured values, exactly as before.
+        self.ab_arm = _tail_ab_arm()
+        _adaptive = self.ab_arm != "A"
         self._clean_max_silent = (
             _ms_to_chunks(max(ZOE_VAD_CLEAN_TAIL_MS, _CLEAN_TAIL_FLOOR_MS))
-            if self.mode == "vad" and ZOE_VAD_CLEAN_TAIL_MS > 0 else None
+            if self.mode == "vad" and ZOE_VAD_CLEAN_TAIL_MS > 0 and _adaptive else None
         )
         self._clean_min_speech = (
             -(-ZOE_VAD_CLEAN_MIN_SPEECH_MS * SAMPLE_RATE // (1000 * CHUNK_SIZE))
         )
         self._hes_max_silent = (
             _ms_to_chunks(min(ZOE_VAD_HESITATION_TAIL_MS, _HESITATION_TAIL_CAP_MS))
-            if self.mode == "vad" and ZOE_VAD_HESITATION_TAIL_MS > 0 else None
+            if self.mode == "vad" and ZOE_VAD_HESITATION_TAIL_MS > 0 and _adaptive else None
         )
         self._speech_chunks = 0   # speech chunks heard so far this recording
         self._fall = 0            # ambiguous decay chunks leading the current quiet run
@@ -1903,6 +1946,18 @@ class _BargeDetector:
         self._anchor: float | None = None
         self._fired = False
         self.reason = ""
+        # Evidence for a shorter grace (log-only, never read by a decision): the highest Silero probability seen in the
+        # first and the second half of the grace window. If echo of Zoe's own onset never crosses the threshold in the
+        # second half over a week of turns, a shorter grace is echo-safe on this hardware (BARGE_GRACE line).
+        self.grace_max = [-1.0, -1.0]
+
+    def grace_line(self) -> str:
+        """``BARGE_GRACE`` row for the playback just scored, or "" when nothing landed inside its grace."""
+        if max(self.grace_max) < 0.0:
+            return ""
+        half = int(self.grace_s * 500)
+        return "BARGE_GRACE max_prob_0_%d=%.2f max_prob_%d_%d=%.2f th=%.2f" % (
+            half, self.grace_max[0], half, int(self.grace_s * 1000), self.grace_max[1], self.threshold)
 
     def new_playback(self, started_at: float) -> bool:
         """Anchor to the playback that began at ``started_at``. True when it is a
@@ -1928,6 +1983,9 @@ class _BargeDetector:
         if self._anchor is None or self._fired:
             return False
         if captured_at < self._anchor + self.grace_s:
+            if captured_at >= self._anchor and self.grace_s > 0:
+                i = 0 if captured_at < self._anchor + self.grace_s / 2.0 else 1
+                self.grace_max[i] = max(self.grace_max[i], float(prob))
             return False  # stale (pre-playback) or inside the onset grace
         self._probs.append(prob)
         self._run = self._run + 1 if prob >= self.fast_prob else 0
@@ -1973,6 +2031,7 @@ def _log_barge_detected(source: str, prob: float, det: _BargeDetector, suffix: s
 def _fire_barge_in(source: str, prob: float, det: _BargeDetector, proc: "subprocess.Popen") -> None:
     """Log the decision (diagnosable next time), raise the flag, kill the player."""
     _log_barge_detected(source, prob, det)
+    _note_barge_at(time.monotonic())
     _barge_in_requested.set()
     # Kill the TTS subprocess DIRECTLY — the stream loop only polls the flag at
     # network-chunk boundaries, which can be seconds away while the brain
@@ -2111,26 +2170,61 @@ class _BargeDecider:
 class _PlayoutLedger:
     """Sentence writes to the player (time + duration) → the played prefix at a
     COMMIT: sentence k starts at max(write_k, end_{k-1}), heard when
-    end_k + playout latency <= now."""
+    end_k + playout latency <= now. ``tag`` is the server's chunk index for the
+    write (the played report, VOICE_PLAYED_REPORT, names chunks, not ms)."""
 
     def __init__(self):
         self.ends: list[float] = []
         self.durs: list[float] = []
+        self.tags: list = []
 
     def reset(self) -> None:
-        self.ends, self.durs = [], []
+        self.ends, self.durs, self.tags = [], [], []
 
-    def note(self, at: float, seconds: float) -> None:
+    def note(self, at: float, seconds: float, tag: object = None) -> None:
         start = max(at, self.ends[-1]) if self.ends else at
         self.ends.append(start + seconds)
         self.durs.append(seconds)
+        self.tags.append(tag)
 
     def heard(self, at: float, latency_s: float) -> tuple[int, int]:
         n = sum(1 for e in self.ends if e + latency_s <= at)
         return n, int(round(sum(self.durs[:n]) * 1000))
 
+    def played_tags(self, at: float, latency_s: float) -> list:
+        """The chunk tags whose audio had FULLY played by ``at`` (a chunk cut mid-way is not heard)."""
+        return [t for e, t in zip(self.ends, self.tags) if e + latency_s <= at and isinstance(t, int)]
+
 
 _PLAYOUT = _PlayoutLedger()
+# monotonic time of the last barge-in decision (hard stop or COMMIT): the played report's "heard up to" instant.
+_last_barge_at: "float | None" = None
+
+
+def _note_barge_at(at: "float | None") -> None:
+    global _last_barge_at
+    _last_barge_at = at
+
+
+def _report_played(utt_id: str, played_any: bool) -> None:
+    """VOICE_PLAYED_REPORT: after a barge-in, tell zoe-data which chunks of this reply were fully PLAYED, so the
+    history row holds only what the person heard (server flag ZOE_VOICE_SAVE_HEARD). Fire-and-forget on a thread: the
+    next turn never waits for it. Nothing is sent without a barge (a reply that played to the end was all heard)."""
+    if not (VOICE_PLAYED_REPORT and played_any and utt_id and _barge_in_requested.is_set()):
+        return
+    at = _last_barge_at if _last_barge_at is not None else time.monotonic()
+    tags = _PLAYOUT.played_tags(at, BARGE_PLAYOUT_LATENCY_MS / 1000.0)
+    n, ms = _PLAYOUT.heard(at, BARGE_PLAYOUT_LATENCY_MS / 1000.0)
+    body = {"utt_id": utt_id, "panel_id": PANEL_ID, "played_chunks": tags, "played_ms": ms,
+            "written_chunks": len(_PLAYOUT.tags)}
+    log.info("PLAYED_REPORT utt=%s played_chunks=%d of %d played_ms=%d", utt_id[:12], len(tags), len(_PLAYOUT.tags), ms)
+
+    def _send() -> None:
+        _api_post("/api/voice/turn_stream/played", body, timeout=5, retries=1)
+    try:
+        threading.Thread(target=_send, daemon=True, name="played-report").start()
+    except Exception as exc:  # noqa: BLE001 - the report is best-effort: a thread that cannot start must never end the turn
+        log.warning("PLAYED_REPORT skipped: could not start the report thread (%s)", type(exc).__name__)
 # PulseAudio's module-stream-restore persists a stream's volume per application:
 # a player that exits while ducked would leave EVERY later aplay stream (replies,
 # beeps, announcements) at -15 dB. The leaked baseline is healed on the next player.
@@ -2196,6 +2290,7 @@ class _BargeEpisode:
             _duck_leak = self.ducker.baseline  # exited ducked: no sink-input left to restore
         heard = (-1, -1)
         if outcome == "commit":
+            _note_barge_at(now)
             _barge_in_requested.set()
             try:
                 self.proc.terminate()
@@ -2226,6 +2321,53 @@ def _drain_stream_backlog(stream) -> int:
     return n
 
 
+# ── Follow-up mic hand-off (FOLLOW_UP_HANDOFF, default OFF) ──
+# The Jabra holds ONE input stream, so the follow-up window used to: close the barge monitor's stream, beep, open a
+# fresh stream and drain 150 ms. Every word said in that gap was lost - a person answering the moment Zoe stops (the
+# normal 0-200 ms human overlap) lost their first syllable. With the flag on the monitor hands its open stream (and the
+# chunks it heard after playback ended) to the next follow-up listen. Whatever opens the mic next and is NOT that listen
+# releases a stale hand-off first, so the device is never held twice.
+_HANDOFF_ECHO_GUARD_S = 0.15   # chunks captured this soon after the last playing chunk may hold Zoe's own tail
+_mic_handoff_lock = threading.Lock()
+_mic_handoff: "_MicHandoff | None" = None
+
+
+class _MicHandoff:
+    def __init__(self, stream, ring: list):
+        self.stream = stream
+        self.ring = list(ring)
+
+
+def _stash_mic_handoff(h: "_MicHandoff") -> None:
+    global _mic_handoff
+    with _mic_handoff_lock:
+        old, _mic_handoff = _mic_handoff, h
+    if old is not None and old.stream is not h.stream:
+        _close_stream_quietly(old.stream)
+
+
+def _take_mic_handoff() -> "_MicHandoff | None":
+    global _mic_handoff
+    with _mic_handoff_lock:
+        h, _mic_handoff = _mic_handoff, None
+    return h
+
+
+def _release_mic_handoff() -> None:
+    """Close a hand-off nobody took (the next mic open is not a follow-up listen)."""
+    h = _take_mic_handoff()
+    if h is not None:
+        _close_stream_quietly(h.stream)
+
+
+def _close_stream_quietly(stream) -> None:
+    try:
+        stream.stop_stream()
+        stream.close()
+    except Exception:
+        pass
+
+
 class _BargeMonitor:
     """Dedicated mic reader for barge-in DURING TTS playback.
 
@@ -2244,6 +2386,25 @@ class _BargeMonitor:
         self._thread: threading.Thread | None = None
         self._capturing = False
         self.seed: bytes | None = None  # a COMMIT's interrupting utterance (WAV)
+        # FOLLOW_UP_HANDOFF: chunks heard AFTER the reply stopped playing (bounded ring, with their capture times),
+        # handed to the follow-up window with the open stream so an immediate answer keeps its first word.
+        self._post_ring: "deque | None" = (   # allocated and filled ONLY with the flag on (off = the old monitor, untouched)
+            deque(maxlen=max(1, int(os.environ.get("FOLLOWUP_LOOKBACK_CHUNKS", "4")))) if FOLLOW_UP_HANDOFF else None)
+        self._saw_playback = False
+        self._last_play_seen: "float | None" = None
+        self._read_failed = False
+
+    def _hand_off(self, stream, vad) -> bool:  # noqa: ARG002 - the follow-up scores with a FRESH VAD state
+        """At monitor end: give the still-open stream to the follow-up window instead of closing it
+        (FOLLOW_UP_HANDOFF). Never after a seed capture (the next turn runs on the seed), a read error, at
+        shutdown, or when no reply played. True = handed off (the caller must NOT close it)."""
+        if not (FOLLOW_UP_HANDOFF and self._saw_playback) or self._capturing or self._read_failed \
+                or _shutdown.is_set():
+            return False
+        quiet_after = (self._last_play_seen or 0.0) + _HANDOFF_ECHO_GUARD_S
+        ring = [c for (cap, c) in (self._post_ring or ()) if cap >= quiet_after]
+        _stash_mic_handoff(_MicHandoff(stream, ring))
+        return True
 
     def start(self) -> None:
         if not BARGE_IN_ENABLED or self._thread is not None:
@@ -2306,6 +2467,7 @@ class _BargeMonitor:
         )
         if _INPUT_DEVICE_INDEX is not None:
             kw["input_device_index"] = _INPUT_DEVICE_INDEX
+        _release_mic_handoff()   # the Jabra holds one input stream: a hand-off nobody took must not block this open
         try:
             stream = self._pa.open(**kw)
         except OSError as exc:
@@ -2323,7 +2485,8 @@ class _BargeMonitor:
         ring: deque | None = None  # FOLLOWUP_LOOKBACK_CHUNKS before onset ...
         seed_frames: list | None = None  # ... then everything in the decide window
         seed_cap = 0
-        if BARGE_DUCK_ENABLED and BARGE_SEED_NEXT_TURN:
+        hard_seed = BARGE_SEED_HARD_STOP and not BARGE_DUCK_ENABLED
+        if (BARGE_DUCK_ENABLED and BARGE_SEED_NEXT_TURN) or hard_seed:
             lookback = int(os.environ.get("FOLLOWUP_LOOKBACK_CHUNKS", "4"))
             ring = deque(maxlen=lookback)
             # Bounded by construction: lookback + the longest decide window
@@ -2334,6 +2497,7 @@ class _BargeMonitor:
                 try:
                     chunk = stream.read(CHUNK_SIZE, exception_on_overflow=False)
                 except Exception:
+                    self._read_failed = True
                     break
                 read_at = time.monotonic()
                 # Every chunk goes through Silero so its streaming state stays
@@ -2363,8 +2527,14 @@ class _BargeMonitor:
                         _TALK.feed(prob, read_at - _CHUNK_S)  # count only (first-sound instrument)
                     except Exception:
                         pass
+                    if self._saw_playback and self._post_ring is not None:
+                        self._post_ring.append((read_at - _CHUNK_S, chunk))
                     det.idle()
                     continue
+                self._saw_playback = True
+                self._last_play_seen = read_at
+                if self._post_ring is not None:
+                    self._post_ring.clear()
                 proc, started_at = playing
                 _heal_duck_leak(proc)
                 if det.new_playback(started_at):
@@ -2392,16 +2562,30 @@ class _BargeMonitor:
                             if ring is not None:
                                 seed_frames = list(ring)  # the onset the detector needed to see
                             continue
+                    if hard_seed and ring is not None:
+                        self._capturing = True   # BEFORE the stop: stop() picks its join timeout from this flag
                     _fire_barge_in("monitor", prob, det, proc)
+                    if hard_seed and ring is not None:
+                        # BARGE_SEED_HARD_STOP: the player is stopped; keep the words the user is saying (the onset the
+                        # detector needed to see is in the ring) and record them to the normal endpoint - the next
+                        # turn runs on them, no beep, instead of a fresh follow-up window waiting for NEW speech.
+                        self._capture_seed(stream, list(ring), vad)
                     break
         finally:
             if episode is not None:
                 episode.finish("ended", time.monotonic())  # monitor stopped mid-decide
             try:
-                stream.stop_stream()
-                stream.close()
+                _gl = det.grace_line()
+                if _gl:
+                    log.info("%s", _gl)
             except Exception:
                 pass
+            if not self._hand_off(stream, vad):
+                try:
+                    stream.stop_stream()
+                    stream.close()
+                except Exception:
+                    pass
 
 
 def _drain_barge_queue() -> list:
@@ -2836,6 +3020,8 @@ def _turn_with_monitor(pa: "pyaudio.PyAudio", wav: bytes, turn_fn, *, window: st
         # (re-scoring would append a second shadow row for one spoken turn).
         if "voice_claim" not in kw and "voice_claim" in _last_turn_flags:
             kw["voice_claim"] = _last_turn_flags["voice_claim"]
+        elif "voice_claim" not in kw and _last_turn_flags.get("speaker_job") is not None:
+            kw["voice_claim"] = _last_turn_flags["speaker_job"].wait()   # the late claim (SPEAKER_ID_ASYNC)
         log.info("Turn held: transcript ends mid-clause - listening %.1fs for the rest",
                  ZOE_CONTINUE_WINDOW_S)
         _recording_active.set()
@@ -2878,6 +3064,7 @@ def record_command(pa: pyaudio.PyAudio, stream=None, speculation: "_SpeculativeT
         )
         if _INPUT_DEVICE_INDEX is not None:
             kw["input_device_index"] = _INPUT_DEVICE_INDEX
+        _release_mic_handoff()
         for attempt in range(1, 6):
             try:
                 stream = pa.open(**kw)
@@ -3730,6 +3917,82 @@ def _speaker_claim_to_attach(wav_bytes: bytes) -> tuple[str, float] | None:
     return _speaker_claim_for_turn(wav_bytes)
 
 
+def _claim_payload_fields(claim: object) -> dict:
+    """The payload keys one scored claim adds to a turn (the legacy flat pair + the ``speaker`` block): shared by the
+    turn POST and the late claim POST (SPEAKER_ID_ASYNC), so the two can never describe a claim differently."""
+    out: dict = {}
+    scored = None if claim is _CLAIM_UNSET else claim
+    if scored:
+        out["voice_user_id"], out["voice_score"] = scored
+    block = _speaker_field(scored)
+    if block is not None:
+        out["speaker"] = block
+    return out
+
+
+def _speaker_async_ok(speculation: "object | None") -> bool:
+    """SPEAKER_ID_ASYNC applies to a turn whose claim is ACTED on (gate on, shadow off - in shadow mode nothing is
+    attached and the POST never waited) and that is not speculative (B1.1 keeps its own claim hand-over)."""
+    return bool(SPEAKER_ID_ASYNC and SPEAKER_ID_ENABLED and not SPEAKER_ID_SHADOW and speculation is None)
+
+
+class _SpeakerJob:
+    """Speaker ID off the critical path (SPEAKER_ID_ASYNC). Scores one turn's claim on its own thread while the turn
+    is POSTed. ``attach_or_defer(utt_id)`` is the one decision point, under a lock: a claim that is ALREADY scored rides
+    inline in the turn payload exactly as today; otherwise the turn says ``speaker_pending`` and the scorer POSTs the
+    claim to /api/voice/turn_stream/speaker the moment it is ready. The server waits for it (bounded) before any
+    identity, window-gate or permission decision and treats a claim that never comes as unverified (fail closed).
+    ``wait()`` gives the claim to the callers that need it locally (the held-turn retry, the blocking fallback)."""
+
+    def __init__(self, wav: bytes):
+        self._lock = threading.Lock()
+        self._done = threading.Event()
+        self.claim: object = _CLAIM_UNSET
+        self.deferred_utt: "str | None" = None
+        self.posted = False
+        self._t0 = time.monotonic()
+        self._thread = threading.Thread(target=self._run, args=(wav,), daemon=True, name="speaker-async")
+        self._thread.start()
+
+    def _run(self, wav: bytes) -> None:
+        claim: object = _CLAIM_UNSET
+        try:
+            claim = _speaker_claim_to_attach(wav)
+        except Exception as exc:  # a failed score is "no claim", never a crash; the server's timeout fails closed anyway
+            log.debug("speaker-async: scoring failed (%s)", type(exc).__name__)
+            claim = None
+        with self._lock:
+            self.claim = claim
+            self._done.set()
+            utt = self.deferred_utt
+        if utt:
+            self._post(utt, claim)
+
+    def _post(self, utt: str, claim: object) -> None:
+        body = {"utt_id": utt, "panel_id": PANEL_ID}
+        body.update(_claim_payload_fields(claim))
+        body["scored"] = claim is not _CLAIM_UNSET and claim is not None
+        resp = _api_post("/api/voice/turn_stream/speaker", body, timeout=5, retries=1)
+        self.posted = bool(resp.get("ok", False))
+        log.info("speaker-async: claim posted utt=%s ok=%s", utt[:12], self.posted)
+
+    def age_ms(self) -> int:
+        """Milliseconds since scoring started (timing only: no member, no score, ever goes in a log line)."""
+        return int((time.monotonic() - self._t0) * 1000)
+
+    def attach_or_defer(self, utt_id: str) -> object:
+        """The claim when it is already scored (attach inline), else ``_CLAIM_UNSET`` after arranging the late POST."""
+        with self._lock:
+            if self._done.is_set():
+                return self.claim
+            self.deferred_utt = utt_id
+            return _CLAIM_UNSET
+
+    def wait(self, timeout: float = 10.0) -> object:
+        self._done.wait(timeout)
+        return self.claim
+
+
 def _speaker_field(claim: object) -> dict | None:
     """The turn payload's ``speaker`` block: what the speaker gate said about THIS turn,
     for memory provenance on the server (memory_authority: a self-fact spoken by a voice
@@ -4145,6 +4408,7 @@ def _media_at_close(now: float) -> "tuple[bool | None, int]":
 # The reflex fields are constants until a reflex exists, so a parser written now never changes. -1 = unknown.
 _turn_close: dict = {}
 _CLOSE_RULES = ("deep", "quiet", "clean", "hesitation", "no_speech")
+_SPEECH_CLOSE_RULES = ("deep", "quiet", "clean", "hesitation")  # the recording closed after real speech
 _SERVER_KINDS = ("content", "filler", "tool_ack", "greeting", "canned")
 _OBS_MS = 1500               # the FIXED post-close observation window for the talk count (ms from the close)
 _STILL_TALKING_CHUNKS = 3    # this many speech chunks inside it make still_talking=1
@@ -4171,7 +4435,7 @@ def _stamp_close(t_close: "float | None", endpointer: "_Endpointer", stop_reason
                        ms=int(endpointer.close_ms) if closed else 0,
                        quiet_ms=int(round(int(endpointer._quiet) * CHUNK_SIZE * 1000.0 / SAMPLE_RATE)) if closed else -1,
                        fall=("hesitating" if endpointer._hesitating else "clean") if closed else "none",
-                       frames=frames, skip=int(skip),
+                       frames=frames, skip=int(skip), ab=str(getattr(endpointer, "ab_arm", "") or ""),
                        seq=int(_turn_close.get("seq", 0)) + 1)
 
 
@@ -4367,6 +4631,27 @@ class _FirstSound:
             self._muted(c), self.rel_ms(self.first_end), self._media(c),
             int(c.get("media_age_ms", -1)) if c is not None else -1)
 
+    def ab_line(self, talk: "tuple[int, int, int]") -> str:
+        """The patient-tail A/B row (VAD_TAIL_AB), or "" when the recording behind this turn had no arm.
+
+        ``still_talking`` is the deep dive's cut-off metric: 3+ speech chunks inside the 1.5 s after the panel stopped
+        listening (before Zoe's first sound). ``obs_ms`` is how much of that window was actually observed (a fast first
+        sound - an acknowledgement - shortens it), so a judge can keep only rows with obs_ms >= 1000; the arms are
+        affected alike. Numbers only."""
+        c = self._close
+        if c is None and self._speculative:
+            self._take_close()
+            c = self._close
+        arm = (c or {}).get("ab") or ""
+        if arm not in ("A", "B"):
+            return ""
+        rule = c["rule"] if c.get("rule") in _CLOSE_RULES + ("cap", "other") else "none"
+        return ("TAIL_AB arm=%s close=%s=%dms quiet_ms=%d fall=%s still_talking=%d talk_chunks=%d obs_ms=%d win=%s "
+                "server_first_ms=%d") % (
+            arm, rule, int(c.get("ms", 0)) if rule != "none" else 0, int(c.get("quiet_ms", -1)),
+            c["fall"] if c.get("fall") in ("clean", "hesitating") else "none",
+            int(talk[1]), int(talk[0]), int(talk[2]), self.win, self.rel_ms(self.first_at))
+
     @staticmethod
     def _media(c: "dict | None") -> int:
         """1 / 0 for a stated media snapshot at the close, -1 for unknown (no watcher, stale, dead, or no close)."""
@@ -4385,7 +4670,7 @@ def _fs_note_write(t_start: float, t_end: float, dur_s: float) -> None:
         pass
 
 
-def _feed_pcm_chunk(aplay, wav_bytes: bytes):
+def _feed_pcm_chunk(aplay, wav_bytes: bytes, tag: object = None):
     """Strip the WAV header and stream raw PCM into a single persistent aplay so
     sentence chunks play gaplessly. Starts aplay on the first chunk (format taken
     from that chunk's header) and registers it as the active TTS process so the
@@ -4396,13 +4681,15 @@ def _feed_pcm_chunk(aplay, wav_bytes: bytes):
         log.debug("bad wav chunk: %s", exc)
         return aplay
     pcm = _trim_chunk_silence(pcm, rate, ch, width)
+    if tag is None:
+        tag = getattr(_fs_local, "chunk_tag", None)   # set by the streamed turn from the chunk header
     if aplay is None:
         # A player that cannot start raises (Popen: FileNotFoundError; Mac: OSError /
         # NotImplementedError). _do_single_turn_stream treats that as "nothing played"
         # and falls back to the blocking turn, instead of counting the reply as heard.
         aplay = _PLATFORM.start_pcm_stream(rate, ch, width)
         _register_tts_process(aplay)
-        if BARGE_DUCK_ENABLED:
+        if BARGE_DUCK_ENABLED or VOICE_PLAYED_REPORT:
             _PLAYOUT.reset()
     t_start = t_end = None
     try:
@@ -4411,8 +4698,8 @@ def _feed_pcm_chunk(aplay, wav_bytes: bytes):
             aplay.stdin.write(pcm)
             aplay.stdin.flush()
             t_end = _fs_now()    # the whole chunk is accepted (a chunk over the pipe size blocks until then)
-            if BARGE_DUCK_ENABLED and rate and ch and width:
-                _PLAYOUT.note(time.monotonic(), len(pcm) / float(rate * ch * width))
+            if (BARGE_DUCK_ENABLED or VOICE_PLAYED_REPORT) and rate and ch and width:
+                _PLAYOUT.note(time.monotonic(), len(pcm) / float(rate * ch * width), tag)
     except (BrokenPipeError, ValueError, OSError):
         pass
     if t_end is not None and rate and ch and width:
@@ -4569,9 +4856,17 @@ def _do_single_turn_stream(pa: pyaudio.PyAudio, wav: bytes, *, prompt_on_empty: 
                             can_continue=can_continue, continued=continued, wake_turn=wake_turn)
     finally:
         _fs_local.turn = prev
-        for make in (fs.pcm_line, lambda: fs.line(_TALK.take())):
+        _talk_box: list = []
+
+        def _talk() -> "tuple[int, int, int]":
+            if not _talk_box:
+                _talk_box.append(_TALK.take())   # take() consumes: FIRST_SOUND and TAIL_AB read the same window
+            return _talk_box[0]
+        for make in (fs.pcm_line, lambda: fs.line(_talk()), lambda: fs.ab_line(_talk())):
             try:
-                log.info("%s", make())
+                _row = make()
+                if _row:
+                    log.info("%s", _row)
             except Exception as exc:  # the instrument must never change the turn's outcome
                 log.debug("first-sound instrument: %s", type(exc).__name__)
 
@@ -4584,12 +4879,29 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
     import time as _time
 
     audio_b64_wav = base64.b64encode(wav).decode()
+    # One id per streamed turn: keys the late speaker claim (SPEAKER_ID_ASYNC) and the played report
+    # (VOICE_PLAYED_REPORT). Additive payload key; an older server ignores it.
+    utt_id = uuid.uuid4().hex
+    speaker_job: "_SpeakerJob | None" = None
+    speaker_pending = False
     # Sentinel, not None: if scoring RAISES, the fallback must re-score rather
     # than inherit a None that looks like a completed no-match. Only a scoring
     # call that actually returned replaces it. In shadow mode the call returns
     # None at once and the background scorer it started owns this turn's one
     # row, so that None is final too — the fallback must not score again.
-    if voice_claim is _CLAIM_UNSET:
+    if voice_claim is _CLAIM_UNSET and _speaker_async_ok(speculation):
+        # SPEAKER_ID_ASYNC: the embedding (~115-230 ms on the Pi) no longer holds the POST.
+        try:
+            speaker_job = _SpeakerJob(wav)
+        except Exception as exc:  # noqa: BLE001 - a thread that cannot start (RuntimeError) must not end the turn: score inline
+            log.warning("speaker-async: could not start the scorer thread (%s) - scoring inline", type(exc).__name__)
+            speaker_job = None
+        if speaker_job is not None:
+            voice_claim = speaker_job.attach_or_defer(utt_id)
+            speaker_pending = voice_claim is _CLAIM_UNSET
+            if not speaker_pending and voice_claim:   # the sentinel is a truthy object(): test it first
+                log.info("speaker-async: claim ready before the POST (%d ms after scoring started)", speaker_job.age_ms())
+    if voice_claim is _CLAIM_UNSET and speaker_job is None:
         try:
             voice_claim = _speaker_claim_to_attach(wav)
             if voice_claim:
@@ -4601,7 +4913,15 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
     _last_turn_flags.clear()
     if voice_claim is not _CLAIM_UNSET:
         _last_turn_flags["voice_claim"] = voice_claim  # a held turn's retry reuses it
-    payload: dict = {"audio_base64": audio_b64_wav, "panel_id": PANEL_ID}
+    elif speaker_job is not None:
+        _last_turn_flags["speaker_job"] = speaker_job  # ... or waits for the late one (SPEAKER_ID_ASYNC)
+    payload: dict = {"audio_base64": audio_b64_wav, "panel_id": PANEL_ID, "utt_id": utt_id}
+    if speaker_pending:
+        payload["speaker_pending"] = True
+    if prompt_on_empty and speculation is None and _turn_close.get("rule") in _SPEECH_CLOSE_RULES:
+        # The recording closed on real SPEECH (not a no-speech wake) and this turn would chime on an empty transcript:
+        # the server may answer an empty STT with a short spoken "Sorry?" instead (ZOE_STT_EMPTY_REPAIR, server side).
+        payload["empty_repair_ok"] = True
     if speculation is not None:
         payload["speculative"] = True
         payload["turn_id"] = speculation.turn_id
@@ -4623,18 +4943,15 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
     # The sentinel is a plain object() and therefore TRUTHY — it must never
     # reach the unpack below, so collapse "never scored" to "no claim" here.
     # The sentinel keeps its meaning for the fallback hand-off only.
-    _scored_claim = None if voice_claim is _CLAIM_UNSET else voice_claim
-    if _scored_claim:
-        # A claim + raw score; the server applies its own threshold.
-        payload["voice_user_id"], payload["voice_score"] = _scored_claim
-    _speaker = _speaker_field(_scored_claim)
-    if _speaker is not None:
-        payload["speaker"] = _speaker
+    # A claim + raw score; the server applies its own threshold.
+    payload.update(_claim_payload_fields(voice_claim))
     payload["speaker_model_state"] = _speaker_model_state()
 
     url = f"{ZOE_URL}/api/voice/turn_stream"
     _barge_in_requested.clear()
     _barge_stream_closed.clear()
+    _note_barge_at(None)
+    _fs_local.chunk_tag = None   # the server's chunk index of the audio line being fed (the played report names chunks)
     t0 = _time.monotonic()
     fs.post_at = _fs_now()
     aplay = None
@@ -4747,6 +5064,7 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
                 continue
             if "chunk" in obj:
                 expect_audio = True
+                _fs_local.chunk_tag = obj.get("chunk")
                 fs.header(obj)
                 continue
         _set_turn_response(None)
@@ -4785,6 +5103,7 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
                     time.sleep(0.05)
                 with _tts_process_lock:
                     _tts_process = None
+            _report_played(utt_id, played_any)
             return True
         if aplay is not None:
             try:
@@ -4808,6 +5127,8 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
             log.warning("turn_stream (speculative) failed with no server response (%s) — cancelled", exc)
             return False
         log.warning("turn_stream failed with no server response (%s) — falling back to blocking turn", exc)
+        if speaker_job is not None and voice_claim is _CLAIM_UNSET:
+            voice_claim = speaker_job.wait()   # the blocking turn carries its claim inline
         # Pass the claim we already scored: re-scoring here would append a
         # second shadow row + journal line for this one spoken turn.
         return _do_single_turn(pa, wav, prompt_on_empty=prompt_on_empty,
@@ -4847,6 +5168,7 @@ def _stream_turn(pa: pyaudio.PyAudio, wav: bytes, fs: "_FirstSound", *, prompt_o
             _time.sleep(0.05)
         with _tts_process_lock:
             _tts_process = None
+    _report_played(utt_id, played_any)
 
     if speculation is not None and speculation.ungated:
         return False
@@ -5086,7 +5408,7 @@ def _do_single_turn(pa: pyaudio.PyAudio, wav: bytes, *, prompt_on_empty: bool = 
 
 def _follow_up_listen(pa: pyaudio.PyAudio, window_s: float | None = None,
                       hard_cap_s: float | None = None, stream_upload: bool = False,
-                      speculation: "_SpeculativeTurn | None" = None) -> bytes | None:
+                      speculation: "_SpeculativeTurn | None" = None, handoff_beep: bool = False) -> bytes | None:
     """Listen for speech without wake word for `window_s` (default
     FOLLOW_UP_LISTEN_S) seconds.
 
@@ -5118,31 +5440,70 @@ def _follow_up_listen(pa: pyaudio.PyAudio, window_s: float | None = None,
     if _INPUT_DEVICE_INDEX is not None:
         kw["input_device_index"] = _INPUT_DEVICE_INDEX
 
-    try:
-        stream = pa.open(**kw)
-    except OSError as exc:
-        log.debug("Follow-up mic open failed: %s", exc)
-        return None
-
-    # Drain a few chunks to skip any residual beep/echo from the follow-up chime.
-    drain_chunks = max(1, int(0.15 * SAMPLE_RATE / CHUNK_SIZE))
-    for _ in range(drain_chunks):
-        try:
-            stream.read(CHUNK_SIZE, exception_on_overflow=False)
-        except Exception:
-            break
-
-    deadline = time.monotonic() + (window_s if window_s is not None else FOLLOW_UP_LISTEN_S)
-    speech_detected = False
     # Keep a short ring of the chunks scanned BEFORE VAD fires. Silero VAD only
     # crosses threshold a chunk or two into speech, so without this lookback the
     # first syllable of a follow-up ("That's" → "My") is discarded — the onset
     # clip that makes even Moonshine v2 Medium mishear. ~320ms by default.
     lookback: deque = deque(maxlen=int(os.environ.get("FOLLOWUP_LOOKBACK_CHUNKS", "4")))
+    speech_detected = False
     max_prob_seen = 0.0
     chunk_count = 0
+    handoff = _take_mic_handoff() if FOLLOW_UP_HANDOFF else None
+    if handoff is not None:
+        # FOLLOW_UP_HANDOFF: the barge monitor's stream, still open - no re-open, no 150 ms drain. Its ring (audio
+        # heard after Zoe stopped, minus the echo guard) is scored first: a person who started answering already is
+        # recording NOW, with their first word in the clip.
+        try:
+            stream = handoff.stream
+            for data in handoff.ring:   # every ring chunk: the VAD state and the recording stay one contiguous stream
+                lookback.append(data)
+                prob = _vad_prob(vad, np.frombuffer(data, dtype=np.int16))
+                chunk_count += 1
+                max_prob_seen = max(max_prob_seen, prob)
+                speech_detected = speech_detected or prob >= FOLLOW_UP_VAD_THRESHOLD
+            if speech_detected:
+                log.info("Follow-up speech already under way at hand-off (VAD max=%.2f), recording - no beep",
+                         max_prob_seen)
+            elif handoff_beep:
+                # Nobody is talking yet: the cue as before, then drop what the open stream buffered DURING it (the beep
+                # and its echo) plus one chunk of tail - the gap the old close/open/drain cost is gone either way.
+                play_follow_up_beep()
+                _drain_stream_backlog(stream)
+                try:
+                    stream.read(CHUNK_SIZE, exception_on_overflow=False)
+                except Exception:
+                    pass
+                lookback.clear()
+                vad = _new_vad_stream() or vad   # the beep was a gap in what we score: start fresh after it
+        except Exception as exc:  # noqa: BLE001 - a VAD / cue error must not escape with the hand-off stream open
+            log.warning("Follow-up hand-off scoring failed (%s) - closing the stream, normal listen", type(exc).__name__)
+            try:
+                handoff.stream.close()
+            except Exception:
+                pass
+            handoff = None
+            lookback.clear()
+            speech_detected, max_prob_seen, chunk_count = False, 0.0, 0
+            vad = _new_vad_stream() or vad
+    if handoff is None:
+        _release_mic_handoff()
+        try:
+            stream = pa.open(**kw)
+        except OSError as exc:
+            log.debug("Follow-up mic open failed: %s", exc)
+            return None
+
+        # Drain a few chunks to skip any residual beep/echo from the follow-up chime.
+        drain_chunks = max(1, int(0.15 * SAMPLE_RATE / CHUNK_SIZE))
+        for _ in range(drain_chunks):
+            try:
+                stream.read(CHUNK_SIZE, exception_on_overflow=False)
+            except Exception:
+                break
+
+    deadline = time.monotonic() + (window_s if window_s is not None else FOLLOW_UP_LISTEN_S)
     try:
-        while time.monotonic() < deadline:
+        while not speech_detected and time.monotonic() < deadline:
             data = stream.read(CHUNK_SIZE, exception_on_overflow=False)
             lookback.append(data)  # retain pre-trigger audio so VAD latency can't clip the onset
             prob = _vad_prob(vad, np.frombuffer(data, dtype=np.int16))
@@ -5242,11 +5603,15 @@ def _follow_up_source(pa: pyaudio.PyAudio, seed: "bytes | None", *, beep: bool =
         _recording_active.set()
         return seed
     threading.Thread(target=_notify_wake_background, daemon=True, name="followup-notify").start()
-    if beep:
+    kw: dict = {}
+    if FOLLOW_UP_HANDOFF and _mic_handoff is not None:
+        # The open monitor stream is waiting (FOLLOW_UP_HANDOFF): the listen decides about the cue - none when the
+        # person is already answering, else the cue on the open stream.
+        kw["handoff_beep"] = beep
+    elif beep:
         play_follow_up_beep()
     _recording_active.set()
     # This recording is a turn of its own (follow-up / conversation window): it streams to the STT lane like a wake turn.
-    kw: dict = {}
     if hard_cap_s is not None:
         kw["hard_cap_s"] = hard_cap_s
     if speculation is not None:
@@ -5415,6 +5780,7 @@ def voice_command(pa: pyaudio.PyAudio, oww, wake_stream=None) -> None:
         if POST_PLAY_TAIL_S > 0:
             time.sleep(POST_PLAY_TAIL_S)
     finally:
+        _release_mic_handoff()   # the wake loop re-opens the mic next: never leave a follow-up hand-off holding it
         _recording_active.clear()
         # NEVER SHORTEN an active wake guard (Greptile, PR #1423): an orb-tap
         # voice_command that completes while _speak_announcement's playback is
