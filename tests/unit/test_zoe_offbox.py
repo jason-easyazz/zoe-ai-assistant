@@ -365,6 +365,28 @@ def test_unconfigured_is_exit_2_not_a_crash(tmp_path, monkeypatch):
     assert ob.main(["check"]) == 2
 
 
+def test_configured_answers_6_when_not_set_up_and_0_when_it_is(tmp_path, monkeypatch, configured, capsys):
+    """The night flow's read-only question (night_window.py POST_STAGE_PRECHECKS): 6 = not configured (the flow SKIPS the off-box stage, no unit start), 0 = configured
+    (the unit starts and its own exit decides). A config that exists but is half-filled or UNSAFE is "configured": the run itself fails / refuses loudly, as before. Control run while writing:
+    the `configured` branch returning 2 -> the first assertion fails (2 is ambiguous with argparse's bad invocation)."""
+    monkeypatch.setenv("ZOE_OFFBOX_NO_ALERT", "1")
+    monkeypatch.setenv("ZOE_OFFBOX_HOME", str(tmp_path / "nobody"))
+    monkeypatch.delenv("ZOE_OFFBOX_CONFIG_DIR", raising=False)
+    assert ob.main(["configured"]) == ob.EXIT_NOT_CONFIGURED == 6
+    assert capsys.readouterr().out.startswith("not configured:")
+    monkeypatch.setenv("ZOE_OFFBOX_HOME", str(configured.home))
+    monkeypatch.setenv("ZOE_OFFBOX_CONFIG_DIR", str(configured.config_dir))
+    assert ob.main(["configured"]) == 0
+    (configured.config_dir / "restic.pass").chmod(0o640)              # unsafe: the backup run refuses (exit 3, alerted); the question still says "configured"
+    assert ob.main(["configured"]) == 0
+    (configured.config_dir / "offbox.env").write_text("RESTIC_REPOSITORY=rest:https://backup.example/hx/\n")
+    (configured.config_dir / "offbox.env").chmod(0o600)
+    (configured.config_dir / "restic.pass").chmod(0o600)
+    assert ob.main(["configured"]) == 0                                # half set up (keys missing) is a real misconfiguration: the unit starts and fails loudly
+    (configured.config_dir / "offbox.env").unlink()
+    assert ob.main(["configured"]) == ob.EXIT_NOT_CONFIGURED          # never set up
+
+
 # ── the411 artefacts + units ─────────────────────────────────────────────────────────────────────────────────────
 
 

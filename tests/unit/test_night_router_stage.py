@@ -178,7 +178,7 @@ def test_the_dry_run_names_the_post_job(tmp_path):
     w.log = lines.append
     w.dry_plan()
     assert any("post-job router_train" in ln and "INSIDE the sleep" in ln and "BEFORE the restore" in ln for ln in lines)
-    assert any("after-restore stage 8 router_finish" in ln and "needs brain" in ln for ln in lines)
+    assert any("after-restore stage 7 router_finish" in ln and "needs brain" in ln for ln in lines)
 
 
 def test_an_unknown_post_job_is_refused_at_configuration(tmp_path):

@@ -37,11 +37,14 @@ age-encrypted (``index.json.age``). The stage holds ciphertext only.
 Commands (all print no secret; read-only towards the box's data):
 
     zoe_offbox.py check            # config + tools + guards, no network
+    zoe_offbox.py configured       # read-only yes/no for the night flow: exit 0 configured, 6 not configured (no network, no alert)
     zoe_offbox.py backup           # nightly: a post-restore stage of the night flow (zoe-offbox-backup.service; no timer since 2026-12-01)
     zoe_offbox.py drill [--force]  # monthly restore + checksum + retention check (zoe-backup-verify)
     zoe_offbox.py restore --identity FILE --tier T --target DIR [--snapshot ID]   # OWNER, disaster recovery
 
-Exit: 0 ok, 1 failure (alerted), 2 bad invocation / not configured, 3 refused (quiet hours, low memory).
+Exit: 0 ok, 1 failure (alerted), 2 bad invocation / not configured, 3 refused (quiet hours, low memory);
+``configured`` alone answers 6 (EXIT_NOT_CONFIGURED) for not configured, so the night flow can SKIP its off-box stage on a box
+without it instead of starting a unit that fails every night (2 stays ambiguous with argparse's bad invocation).
 """
 from __future__ import annotations
 
@@ -492,6 +495,10 @@ def _atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
 
 class NotConfigured(Exception):
     pass
+
+
+#: ``configured``'s answer for "off-box backup is not set up on this box" (night_window.py OFFBOX_NOT_CONFIGURED_RC; a test pins the two together)
+EXIT_NOT_CONFIGURED = 6
 
 
 class Refused(Exception):
@@ -963,6 +970,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("check")
+    sub.add_parser("configured", help="read-only: exit 0 configured, 6 not configured (the night flow asks before starting its off-box stage)")
     nt = sub.add_parser("notify", help="send one alert line (used by zoe-backup-verify.sh)")
     nt.add_argument("text")
     b = sub.add_parser("backup")
@@ -982,6 +990,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         alert(ns.text)
         return 0
     p = Paths.from_env()
+    if ns.cmd == "configured":
+        # "Not configured" = the owner never set it up: no offbox.env at all (the same test zoe-backup-verify.sh uses for the off-box drill). A config that EXISTS but is
+        # half-filled or unsafe answers "configured", so the run starts and fails or refuses LOUDLY, exactly as it always has. No network, no alert, nothing read but a stat.
+        if not (p.config_dir / "offbox.env").is_file():
+            print("not configured: no offbox.env (runbook: offbox-backup.md)")
+            return EXIT_NOT_CONFIGURED
+        print("configured")
+        return 0
     now = datetime.now().astimezone()
     try:
         cfg = load_config(p)

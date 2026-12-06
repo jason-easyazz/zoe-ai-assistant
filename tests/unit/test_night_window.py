@@ -671,7 +671,7 @@ def test_the_report_is_written_private_with_counts_and_no_job_output(tmp_path):
     assert {r["name"] for r in js["jobs"]} >= {"digest", "dreaming", "night_mind"} and any(r["status"] == "skipped" for r in js["jobs"] if r["name"] == "night_mind")
     assert all(r["tokens_predicted"] == 1000 for r in js["jobs"] if r["status"] == "ok" and r["backend"] == "12B")
     assert oct(md.stat().st_mode & 0o777) == "0o600" and oct(cfg.report_dir.stat().st_mode & 0o777) == "0o700"
-    assert "Night window 2026-10-09" in text and "qat ctx 32768 KV q8_0" in text and "| digest | 12B | ok |" in text
+    assert "Night window 2026-10-09" in text and "qat ctx 32768 KV q8_0" in text and "| digest | 12B | ran | ok |" in text
 
 
 def test_only_the_units_that_were_active_before_are_stopped_and_woken(tmp_path):
@@ -2361,7 +2361,7 @@ def test_a_refused_night_still_gives_up_on_a_busy_box_at_once(tmp_path):
     """A refused night (already a degraded night) keeps its immediate answer: the 4B fallback runs only on a clear box."""
     w, host, cfg = make(tmp_path)
     w.cfg.max_load_failures = 0
-    host.busy.add("zoe-training.service")
+    host.busy.add("zoe-backup.service")
     polls = {"n": 0}
     real_sleep = host.sleep
     host.sleep = lambda s: (polls.__setitem__("n", polls["n"] + 1), real_sleep(s))[1]

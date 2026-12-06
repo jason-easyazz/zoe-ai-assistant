@@ -66,7 +66,7 @@ def test_the_window_report_carries_the_presleep_result(tmp_path):
 
 def test_the_unit_runs_presleep_before_the_window_and_ignores_its_failure():
     body = "\n".join(ln for ln in (SYSTEMD / "zoe-night-window.service").read_text().splitlines() if not ln.lstrip().startswith("#"))
-    pre = re.search(r"^ExecStartPre=(-?)(\S+) --presleep --presleep-extra zoe-training\.service$", body, re.M)
+    pre = re.search(r"^ExecStartPre=(-?)(\S+) --presleep$", body, re.M)
     assert pre and pre.group(1) == "-", "the leading '-' keeps the backup independent of the window: it never blocks, and a window that refuses still leaves the backup taken"
     assert body.index("ExecStartPre=") < body.index("ExecStart=")
 

@@ -4,6 +4,7 @@ Uses the Host-seam doubles of test_night_window.py / test_night_presleep.py; not
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -86,27 +87,55 @@ def test_the_12b_keeps_priority_inside_the_sleep():
 
 def test_the_off_box_copy_of_the_store_happens_before_the_digest_mutates_it():
     order = {s.name: s.order for s in nw.FLOW_STAGES}
-    assert order["training_prep"] < order["backup"] < order["memory_export"] < order["twelve_b_jobs"] < order["restore"]
+    assert order["backup"] < order["memory_export"] < order["twelve_b_jobs"] < order["restore"]
     assert next(s for s in nw.FLOW_STAGES if s.name == "memory_export").phase == "pre"
     assert order["backup"] < order["offbox_backup"], "the post-restore off-box upload ships tonight's backup"
     assert "digest" in nw.NightCfg().jobs and nw.NightCfg().presleep_units == ("zoe-backup.service", "zoe-memory-export.service")
 
 
-def test_the_presleep_runs_training_then_backup_then_export_before_any_stop(tmp_path):
-    w, host, cfg = make(tmp_path, argv=["--presleep-extra", "zoe-training.service"])
+def test_the_presleep_runs_backup_then_export_before_any_stop(tmp_path):
+    w, host, cfg = make(tmp_path)
     nw.run_presleep(cfg, host, host.log)
-    assert [c.split()[-1] for c in started(host)] == ["zoe-training.service", "zoe-backup.service", "zoe-memory-export.service"]
+    assert [c.split()[-1] for c in started(host)] == ["zoe-backup.service", "zoe-memory-export.service"]
     assert not [c for c in host.joined() if "--user stop" in c], "nothing is stopped by the pre-sleep phase"
-    (tmp_path / "catchup").mkdir()
-    w2, host2, cfg2 = make(tmp_path / "catchup", argv=["--presleep-extra", "zoe-training.service"], start=at(9, 0))
-    nw.run_presleep(cfg2, host2, host2.log, catchup=True)
-    assert [c.split()[-1] for c in started(host2)] == ["zoe-backup.service", "zoe-memory-export.service"], "the boot catch-up never runs the extras"
 
 
-def test_a_failed_training_prep_does_not_block_the_backup_or_the_export(tmp_path):
-    w, host, cfg = make(tmp_path, argv=["--presleep-extra", "zoe-training.service"], fail_run=("zoe-training.service",))
-    st = nw.run_presleep(cfg, host, host.log)
-    assert st["zoe-training.service"]["rc"] != 0 and st["zoe-backup.service"]["rc"] == 0 and st["zoe-memory-export.service"]["rc"] == 0
+# ── no ghost units: every unit the flow names exists as a template in the repo ─────────────────────────────────────
+# 2026-12-06: the flow's first stage started zoe-training.service, a unit that had been removed from the box weeks earlier and never had a template here - it would have
+# been a failed start every night. Control run while writing: the old training_prep stage re-added -> the first assertion fails naming zoe-training.service.
+
+TEMPLATE_DIRS = (SETUP_SYSTEMD, SYSTEMD)
+UNIT_NAME = re.compile(r"[\w@.-]+\.service")
+
+
+def flow_units(stages=None, unit_text=None) -> "set[str]":
+    """Every systemd unit the night flow starts: each stage's body, the pre-sleep units, the post-stage units, and every unit named on the night unit's Exec lines."""
+    stages = nw.FLOW_STAGES if stages is None else stages
+    names = set(nw.NightCfg().presleep_units) | set(nw.POST_STAGE_UNITS.values())
+    for s in stages:
+        names |= set(UNIT_NAME.findall(s.body))
+    text = (SYSTEMD / "zoe-night-window.service").read_text() if unit_text is None else unit_text
+    for ln in text.splitlines():
+        if ln.startswith("Exec"):
+            names |= set(UNIT_NAME.findall(ln))
+    return names
+
+
+def missing_templates(units) -> "list[str]":
+    return sorted(u for u in units if not any((d / u).exists() for d in TEMPLATE_DIRS))
+
+
+def test_every_unit_a_flow_stage_names_has_a_template_in_the_repo():
+    units = flow_units()
+    assert {"zoe-backup.service", "zoe-memory-export.service", "zoe-offbox-backup.service", "zoe-backup-verify.service"} <= units
+    assert missing_templates(units) == [], "a flow stage names a unit with no template in scripts/setup/systemd or scripts/night/systemd (a ghost stage)"
+
+
+def test_the_ghost_check_catches_a_re_added_ghost_unit_negative_control():
+    ghost = nw.FlowStage("ghost_prep", "pre", 0, ("nothing",), 60.0, 60.0, False, 0, "zoe-ghost-prep.service (presleep)")
+    assert missing_templates(flow_units(stages=(ghost, *nw.FLOW_STAGES))) == ["zoe-ghost-prep.service"]
+    unit = (SYSTEMD / "zoe-night-window.service").read_text().replace("--presleep\n", "--presleep --presleep-extra zoe-training.service\n")
+    assert missing_templates(flow_units(unit_text=unit)) == ["zoe-training.service"]
 
 
 # ── the post-restore stages ──────────────────────────────────────────────────────────────────────────────────────
@@ -248,12 +277,14 @@ def test_unknown_after_stage_is_refused_at_configuration(tmp_path):
         make(tmp_path, argv=["--after-stages", "voice_regression,nonsense"])
 
 
-def test_the_unit_carries_every_post_stage_in_flow_order_and_the_training_prep():
+def test_the_unit_carries_every_post_stage_in_flow_order_and_a_plain_presleep():
     body = "\n".join(ln for ln in (REPO / "scripts/night/systemd/zoe-night-window.service").read_text().splitlines() if not ln.lstrip().startswith("#"))
     line = next(ln for ln in body.splitlines() if ln.startswith("ExecStart="))
     stages = re.search(r"--after-stages (\S+)", line).group(1).split(",")
     assert stages == list(nw.POST_STAGE_NAMES)
-    assert "--presleep --presleep-extra zoe-training.service" in body
+    assert re.search(r"^ExecStartPre=-\S+ --presleep$", body, re.M) and "presleep-extra" not in body and "zoe-training" not in body
+    with pytest.raises(SystemExit):
+        nw.build_parser().parse_args(["--presleep-extra", "x.service"])          # retired by removal: the mechanism had no other user
     parsed = nw.configure(nw.build_parser().parse_args(line.split("night_window.sh", 1)[1].split()))
     assert parsed.after_stages == tuple(nw.POST_STAGE_NAMES) and parsed.flow_end == 5 * 60 + 50
 
@@ -475,3 +506,181 @@ def test_a_failed_restore_keeps_the_rule_that_no_awake_stage_runs_even_the_indep
     w, host, cfg = run_flow(tmp_path, unhealthy=(nw.BRAIN,))
     w.run()
     assert not after_runs(host), "a failed restore keeps the existing rule: no awake stage"
+
+
+# ── off-box backup not configured = SKIPPED, not a failed unit (2026-12-06) ─────────────────────────────────────────────
+# zoe_offbox.py exits 2 when it is not configured and its unit only accepts 3, so on a box without off-box backup the stage was a failed unit every night. The flow now asks
+# `zoe_offbox.py configured` (read-only) first. Control run while writing: the precheck branch removed from run_after_jobs -> the not-configured test fails (the unit is started).
+
+def _offbox_answers(host, rc):
+    orig = host.run
+
+    def run(argv, timeout=60.0, mutating=True, env=None):
+        if argv[-1] == "configured" and str(argv[-2]).endswith("zoe_offbox.py"):
+            host.cmds.append((list(argv), mutating))
+            if isinstance(rc, BaseException):
+                raise rc
+            return nw.bk.Result(rc, "not configured: offbox.env missing" if rc == nw.OFFBOX_NOT_CONFIGURED_RC else "configured")
+        return orig(argv, timeout, mutating, env)
+    host.run = run
+
+
+def test_offbox_not_configured_is_a_skipped_stage_with_a_plain_reason_and_no_unit_start(tmp_path):
+    w, host, _ = run_flow(tmp_path)
+    _offbox_answers(host, nw.OFFBOX_NOT_CONFIGURED_RC)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    by = {j["name"]: j for j in w.jobs if j["backend"] == "after"}
+    assert by["offbox_backup"]["status"] == "skipped" and by["offbox_backup"]["notes"] == ["off-box backup is not configured on this box"]
+    assert nw.job_outcome(by["offbox_backup"]) == ("skipped", "off-box backup is not configured on this box")
+    ran = [c.split()[-1] for c in after_runs(host)]
+    assert "zoe-offbox-backup.service" not in ran, "the unit is never started, so it can never be a failed unit"
+    assert ran == ["zoe-voice-regression.service", "zoe-serena-pregate-restart.service", "zoe-backup-verify.service"], "the other stages are unaffected"
+    assert w.outcome == "ok", w.outcome                                          # a skipped optional stage does not degrade the night
+    precheck = next(a for a, m in host.cmds if a[-1] == "configured")
+    assert precheck[-2].endswith("scripts/maintenance/zoe_offbox.py") and not [m for a, m in host.cmds if a[-1] == "configured" and m], "the question is read-only"
+
+
+def test_offbox_configured_but_failing_is_still_a_loud_failure(tmp_path):
+    w, host, _ = run_flow(tmp_path)
+    _offbox_answers(host, 0)
+    orig = host.run_watched
+
+    def fail_offbox(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
+        res = orig(argv, timeout, env, tick, log_path, interval)
+        return nw.bk.Result(1, "") if "zoe-offbox-backup.service" in argv else res
+    host.run_watched = fail_offbox
+    w.run()
+    rec = next(j for j in w.jobs if j["name"] == "offbox_backup")
+    assert rec["status"] == "failed(rc 1)" and nw.job_outcome(rec)[0] == "failed"
+    assert "zoe-offbox-backup.service" in [c.split()[-1] for c in after_runs(host)]
+    assert w.outcome.startswith("degraded:") and "offbox_backup@after" in w.outcome, w.outcome
+
+
+def test_a_precheck_that_cannot_be_answered_starts_the_unit(tmp_path):
+    w, host, _ = run_flow(tmp_path)
+    _offbox_answers(host, OSError("no python"))
+    w.run()
+    assert "zoe-offbox-backup.service" in [c.split()[-1] for c in after_runs(host)], "an unanswerable question never skips the stage: the unit decides"
+
+
+def test_the_flow_and_the_tool_agree_on_the_not_configured_exit_code():
+    import importlib.util
+    ob = sys.modules.get("zoe_offbox")
+    if ob is None:
+        spec = importlib.util.spec_from_file_location("zoe_offbox", REPO / "scripts/maintenance/zoe_offbox.py")
+        ob = importlib.util.module_from_spec(spec)
+        sys.modules["zoe_offbox"] = ob                                       # a dataclass module must be registered before it executes
+        spec.loader.exec_module(ob)
+    assert ob.EXIT_NOT_CONFIGURED == nw.OFFBOX_NOT_CONFIGURED_RC
+    assert ob.EXIT_NOT_CONFIGURED not in (0, 1, 2, 3), "distinct from ok, failure, argparse's bad invocation and the refusal the unit accepts"
+    script, args, rc, _why = nw.POST_STAGE_PRECHECKS["offbox_backup"]
+    assert script.exists() and args == ("configured",) and rc == ob.EXIT_NOT_CONFIGURED
+
+
+# ── a switched-off or input-less job never reads as work done (2026-12-06) ───────────────────────────────────────────
+# Control run while writing: the `off` branch of job_outcome removed -> the flag-off rows read `ran` / `idle` and the table and the counts fail.
+
+OUTCOME_TABLE = [
+    ({"name": "omi_cleanread", "status": "ok", "notes": ["NIGHT_JOB omi_cleanread status=flag_off turns=0 llm=0"]}, "off", "ZOE_OMI_CLEAN_READ"),
+    ({"name": "extract_prepass", "status": "ok", "notes": ["NIGHT_JOB extract_prepass status=flag_off members=0 turns=0 facts=0"]}, "off", "ZOE_NIGHT_EXTRACT"),
+    ({"name": "struggle_proposals", "status": "ok", "notes": ["NIGHT_JOB struggle_proposals rc=0 status=off mode=off events=0"]}, "off", "ZOE_STRUGGLE_PROPOSALS"),
+    ({"name": "omi_day_review", "status": "idle", "notes": ["NIGHT_JOB omi_day_review status=flag_off days=0 calls=0", "no input: flag_off: the day review is switched off"]}, "off", "ZOE_OMI_DAY_REVIEW"),
+    ({"name": "self_review", "status": "idle", "notes": ["NIGHT_JOB self_review status=flag_off household=0", "no input: flag_off: the self-review is switched off"]}, "off", "ZOE_SELF_REVIEW"),
+    ({"name": "omi_repass", "status": "ok", "notes": ["NIGHT_JOB omi_repass status=flag_off mode=off"]}, "off", "ZOE_OMI_NIGHT_REPASS"),
+    ({"name": "router_train", "status": "skipped", "notes": [None]}, "off", "ZOE_ROUTER_SELFTRAIN"),
+    ({"name": "router_finish", "status": "skipped", "notes": [None]}, "off", "ZOE_ROUTER_SELFTRAIN"),
+    ({"name": "omi_cleanread", "status": "ok", "notes": ["NIGHT_JOB omi_cleanread status=nothing_to_do turns=0"]}, "idle", "nothing_to_do"),
+    ({"name": "digest", "status": "idle", "notes": ['NIGHT_JOB digest {"verdict": "idle"}', "no input: digest verdict idle"]}, "idle", "digest verdict idle"),
+    ({"name": "omi_day_review", "status": "idle", "notes": ["no input: lane_day_only: the review runs on the day lane"]}, "idle", "day lane"),
+    ({"name": "router_finish", "status": "idle", "notes": ["no candidate is pending (a candidate exists only if ...)"]}, "idle", "no candidate"),
+    ({"name": "digest", "status": "ok", "notes": ['NIGHT_JOB digest {"verdict": "ok", "stored": 4}']}, "ran", ""),
+    ({"name": "voice_regression", "status": "ok", "notes": []}, "ran", ""),
+    ({"name": "offbox_backup", "status": "skipped", "notes": ["off-box backup is not configured on this box"]}, "skipped", "not configured"),
+    ({"name": "backup_verify", "status": "skipped", "notes": ["dropped for time (priority 5): 10 min left"]}, "skipped", "dropped for time"),
+    ({"name": "omi_day_review", "status": "no time", "notes": ["no time left (90s before the restore reserve)"]}, "skipped", "no time"),
+    ({"name": "dreaming", "status": "degraded", "notes": ["SILENT NO-OP: exit 0 but zero generated tokens"]}, "failed", "degraded"),
+    ({"name": "voice_regression", "status": "timeout", "notes": []}, "failed", "timeout"),
+    ({"name": "offbox_backup", "status": "failed(rc 1)", "notes": []}, "failed", "failed(rc 1)"),
+    ({"name": "self_review", "status": "degraded", "notes": ["NIGHT_JOB self_review status=flag_off"]}, "failed", "degraded"),     # a non-clean exit is never folded into "off"
+]
+
+
+def _rec(r):
+    r = dict(r)
+    r["notes"] = [nw.ROUTER_OFF_WHY + ("; any pending candidate is kept" if r["name"] == "router_finish" else "") if n is None else n for n in r["notes"]]
+    return r
+
+
+@pytest.mark.parametrize("rec,want,why_has", OUTCOME_TABLE)
+def test_each_job_record_reads_as_exactly_one_outcome(rec, want, why_has):
+    out, why = nw.job_outcome(_rec(rec))
+    assert out == want and out in nw.JOB_OUTCOMES, (rec, out, why)
+    assert why_has in why, (rec, why)
+
+
+def test_the_summary_line_counts_by_outcome_and_never_calls_an_off_job_ok():
+    jobs = [{**_rec(r), "backend": "12B"} for r, _w, _y in OUTCOME_TABLE]
+    want = {k: sum(1 for _r, w, _y in OUTCOME_TABLE if w == k) for k in nw.JOB_OUTCOMES}
+    line = nw.summary_line({"run_id": "t1", "outcome": "ok", "exit": 0, "jobs": jobs})
+    assert f"ran={want['ran']} idle={want['idle']} off={want['off']} skipped={want['skipped']} failed={want['failed']}" in line, line
+    assert "omi_cleanread:off@12B" in line and "extract_prepass:off@12B" in line and "omi_cleanread:ok@12B" not in line
+    assert "digest:ok@12B" in line and "voice_regression:timeout@12B" in line                     # a job that did work, or failed, keeps its own status word
+
+
+def test_the_json_and_markdown_reports_carry_the_same_outcomes(tmp_path):
+    w, host, cfg = make(tmp_path)
+    w.jobs = [{**_rec(r), "backend": "12B", "wall_s": 1.0, "tokens_prompt": 0, "tokens_predicted": 0, "mem_low_mib": 0, "rc": 0} for r, _w, _y in OUTCOME_TABLE]
+    w.outcome = "ok"
+    w.write_report(0)
+    js = json.loads(next(cfg.report_dir.glob("*.json")).read_text())
+    assert [j["outcome"] for j in js["jobs"]] == [w_ for _r, w_, _y in OUTCOME_TABLE]
+    assert js["outcome_counts"] == nw.outcome_counts(w.jobs) and sum(js["outcome_counts"].values()) == len(OUTCOME_TABLE)
+    assert [j["status"] for j in js["jobs"]] == [r["status"] for r, _w, _y in OUTCOME_TABLE], "the window's own status is untouched"
+    md = next(cfg.report_dir.glob("*.md")).read_text()
+    assert "| omi_cleanread | 12B | off: its flag ZOE_OMI_CLEAN_READ is off | ok |" in md
+    assert "Outcome counts: ran 2, idle 4, off 8, skipped 3, failed 4" in md
+
+
+# ── one summary line per night: a retry slot that skipped says so, distinctly (2026-12-06) ────────────────────────────
+# Control run while writing: the note_retry_skip call removed from main -> the retry slots print the night's NIGHT_WINDOW_SUMMARY again and the count is 3.
+
+def test_a_retry_slot_that_skipped_prints_a_distinct_line_never_a_second_copy_of_the_summary(tmp_path, monkeypatch, capsys):
+    rd, nd = tmp_path / "reports", tmp_path / "night"
+    rd.mkdir()
+    (rd / "2026-12-06.json").write_text(json.dumps({"mode": "night", "run_id": "r1", "outcome": "ok", "exit": 0, "jobs": []}))
+    monkeypatch.setattr(nw, "retry_decision", lambda report_dir, now: (False, "tonight's window already ran (2026-12-06.json)"))
+    dirs = ["--report-dir", str(rd), "--night-dir", str(nd)]
+    lines = []
+    for inv, ran_window in (("inv-0200", True), ("inv-0305", False), ("inv-0315", False)):       # the timer's three slots; the first is the night itself
+        monkeypatch.setenv("INVOCATION_ID", inv)
+        if not ran_window:
+            assert nw.main(["--skip-if-done", *dirs]) == nw.EXIT_OK
+        capsys.readouterr()
+        assert nw.main(["--summary", *dirs]) == nw.EXIT_OK                                    # the unit's ExecStopPost, same invocation
+        lines.append(capsys.readouterr().out.strip())
+    assert sum(1 for ln in lines if ln.startswith("NIGHT_WINDOW_SUMMARY ")) == 1, lines
+    assert lines[0].startswith("NIGHT_WINDOW_SUMMARY run=r1 ")
+    assert all(ln.startswith("NIGHT_WINDOW_RETRY_SKIPPED reason=already-ran ") for ln in lines[1:]), lines
+    monkeypatch.delenv("INVOCATION_ID")
+    nw.main(["--summary", *dirs])                                                               # by hand (no systemd invocation): always the newest night's summary
+    assert capsys.readouterr().out.startswith("NIGHT_WINDOW_SUMMARY run=r1 ")
+
+
+# ── the catch-up between the restore and the post stages (2026-12-06) ─────────────────────────────────────────────────
+# The 4B fallbacks and the weekly index compaction run after the restore and BEFORE plan_after. They are not stages of their own: each is a backend-"4B" job clipped to the start of the
+# voice gate, and plan_after measures the clock after them. Control run while writing: blackouts moved to 05:30 -> the worst-case test drops backup_verify.
+
+def test_a_4b_catch_up_job_is_clipped_to_the_voice_gate_start(tmp_path):
+    w, host, cfg = run_flow(tmp_path)
+    host.t = at(4, 0)                                                                           # ten minutes before the 04:10 gate
+    w.exec_job(nw.JobSpec("dreaming", [cfg.py, "/x/zoe-nightly-dreaming.py"], 1200.0), "4B", cfg.live_health_port, "", 1)
+    assert host.jobs_run[-1]["timeout"] <= 10 * 60.0
+
+
+def test_the_worst_case_catch_up_still_leaves_every_post_stage_its_plan():
+    cfg = nw.NightCfg()
+    latest_start = cfg.blackouts[0][0]                                                          # the catch-up cannot run past the voice gate's start
+    left_s = (cfg.flow_end - latest_start) * 60.0 - 60.0                                       # what run_after_jobs computes then
+    jobs = nw.build_after_jobs(nw.NightCfg(after_stages=nw.POST_STAGE_NAMES))
+    kept, dropped = nw.plan_after(jobs, left_s)
+    assert dropped == [] and left_s >= sum(j.plan_s for j in jobs), (left_s, sum(j.plan_s for j in jobs))

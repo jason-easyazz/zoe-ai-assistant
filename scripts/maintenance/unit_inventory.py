@@ -43,7 +43,6 @@ RETIRED: dict[str, str] = {
     "zoe-serena-pregate-restart.timer": "the night flow starts zoe-serena-pregate-restart.service itself right after the voice regression (2026-12-01)",
     "zoe-offbox-backup.timer": "the night flow starts zoe-offbox-backup.service itself in its post-restore stages (2026-12-01)",
     "zoe-backup-verify.timer": "the night flow starts zoe-backup-verify.service itself as its last post-restore stage (2026-12-01)",
-    "zoe-training.timer": "the night flow starts zoe-training.service itself in its pre-sleep phase (2026-12-01)",
     "zoe-keepwarm.service": "warmed the retired Hermes agent pool",
     "zoe-keepwarm.timer": "warmed the retired Hermes agent pool",
     "bonsai-server.service": "Bonsai side model, retired",
