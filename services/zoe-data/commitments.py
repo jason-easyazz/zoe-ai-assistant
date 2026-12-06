@@ -412,14 +412,18 @@ def _walled(user_id: str, message: str) -> str:
     return ""
 
 
-def would_arm(user_id: str, message: str, text: str) -> bool:
+async def would_arm(user_id: str, message: str, text: str) -> bool:
     """True when ``text`` (one sentence of Zoe's reply) would be recorded AND armed as a check-back right now: enforce, a tracked
-    member, no off-record / distress wall, and a check-back with a due time that ``extract`` resolves. Pure + sync (the recorder
-    runs after the reply, so this is the same decision made ahead of it). A database failure at record time is the one case it cannot see."""
+    member, no off-record / distress wall, a check-back with a due time that ``extract`` resolves, and a subject that is not a forgotten
+    entity - the SAME ``_names_forgotten`` call ``record`` makes (one function, so the two cannot drift). The recorder runs after the
+    reply, so this is the same decision made ahead of it; a database failure at record time is the one case it cannot see."""
     try:
         if mode() != "enforce" or _walled(user_id, message):
             return False
-        return any(p.kind == "check_back" for p in extract(text))
+        for p in extract(text):
+            if p.kind == "check_back" and not await _names_forgotten(user_id, p.about):
+                return True
+        return False
     except Exception:  # noqa: BLE001
         return False
 
