@@ -169,6 +169,11 @@ class _Lang:
     # time) or in a turn that asked about one: "I've moved to the next topic." is no claim (review 2026-12-06).
     when_verbs: frozenset = frozenset()
     when_words: frozenset = frozenset()
+    # "opened" / "closed" / "locked" are everyday words ("I've closed that chapter"): a device claim only with a thing of the
+    # house's in the clause (door, gate, blind ...), or a pronoun in a turn that asked for something at home (review 2026-12-06).
+    concrete_verbs: frozenset = frozenset()
+    concrete_objects: frozenset = frozenset()
+    home_request_verbs: frozenset = frozenset()
 
     def is_modifier(self, tok: str, *, by_suffix: bool = False) -> bool:
         if tok in self.adverbs or tok in self.modifiers:
@@ -262,6 +267,8 @@ def _langs() -> tuple:
             log_only_kinds=frozenset(str(k) for k in (lex.get("log_only_kinds") or [])),
             affirmatives=words("affirmatives"),
             when_verbs=words("when_verbs"), when_words=words("when_words"),
+            concrete_verbs=words("concrete_verbs"), concrete_objects=words("concrete_objects"),
+            home_request_verbs=words("home_request_verbs"),
         ))
     return tuple(out)
 
@@ -338,8 +345,27 @@ def calendar_turn(user_text: str) -> bool:
     return any(_names_when(toks, padded, lang) for lang in _langs())
 
 
+def _names_house_thing(padded: str, lang: "_Lang") -> bool:
+    return any(_has_phrase(padded, o) for o in lang.concrete_objects)
+
+
+def home_turn(user_text: str) -> bool:
+    """The user's own turn asks for something at home: it names a thing of the house's or a device, or opens with open / close /
+    lock / unlock / shut."""
+    toks = tokenize(user_text or "")
+    padded = " " + " ".join(toks) + " "
+    for lang in _langs():
+        t = list(toks)
+        while t and t[0] in lang.discourse:
+            t = t[1:]
+        if (_names_house_thing(padded, lang) or any(_has_phrase(padded, p) for p in lang.targets.get("device", ()))
+                or (t and t[0] in lang.home_request_verbs)):
+            return True
+    return False
+
+
 def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: bool = True,
-               forget_turn: bool = False, calendar_turn: bool = False) -> Optional[Claim]:
+               forget_turn: bool = False, calendar_turn: bool = False, home_turn: bool = False) -> Optional[Claim]:
     """The write this sentence CLAIMS to have made, or None. Pure. Every claim clause of the unit counts: the Claim names the
     kinds of ALL of them, so a receipt for one cannot vouch for another.
 
@@ -415,6 +441,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     if (now_ or sure or standing_) and _particle_after(toks, i, p_particles) \
                             and not (p_unless and i + 1 < len(toks) and toks[i + 1] in p_unless) \
                             and not (tok in lang.when_verbs and not calendar_turn and not _names_when(toks, padded, lang)) \
+                            and not (tok in lang.concrete_verbs and not home_turn and not _names_house_thing(padded, lang)) \
                             and _own_object(p_kind, padded, lang) is not False:
                         # "I'll add that to your list right now": a write promised for THIS turn. Never with an "if" anywhere in
                         # the unit ("I'll add it now if you like" is an offer).
@@ -461,6 +488,8 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     continue            # "I've moved on to the next bit" is no calendar move
                 if tok in lang.when_verbs and not calendar_turn and not _names_when(toks, padded, lang):
                     continue            # "I've moved to the next topic." names nothing of the calendar's
+                if tok in lang.concrete_verbs and not home_turn and not _names_house_thing(padded, lang):
+                    continue            # "I've closed that chapter." names nothing of the house's
                 own = _own_object(verb_kind, padded, lang)
                 if own is False:
                     continue            # "I turned it over in my mind" / "switched on to the idea": no device object, no switch claim
@@ -1115,8 +1144,9 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
         implied_kind = implied_kind or request_kind(user_text)
         forget_turn = _is_forget_request(user_text)
         cal_turn = calendar_turn(user_text)
+        hm_turn = home_turn(user_text)
         for sentence in split_sentences(reply):
-            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn)
+            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn)
             if claim is None:
                 out.append(sentence)
                 continue
@@ -1182,6 +1212,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     implied_kind = implied_kind or request_kind(user_text)
     forget_turn = _is_forget_request(user_text)
     cal_turn = calendar_turn(user_text)
+    hm_turn = home_turn(user_text)
     quiet = None        # the claim dropped silently on an emotional turn (guard_text does the same)
     dropped = None      # a re-claim of an earlier replaced claim, dropped (guard_text does the same)
     spoke = False       # any word of the reply has gone out
@@ -1224,7 +1255,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
         whole = head + sentence
         head = ""
         unit_clear = False
-        claim = find_claim(whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn)
+        claim = find_claim(whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn)
         if claim is None:
             return None
         if supported(claim, user_id, started, user_text=user_text):

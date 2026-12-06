@@ -261,6 +261,12 @@ TRUE_REPLIES = [
     ("I've moved on from that topic, but happy to come back to it.", (), "never mind"),
     ("I've moved to the next topic.", (), "ok next one"),                       # review 2026-12-06: no event, day or time named
     ("I'll move to the next question now.", (), "carry on"),
+    ("I've opened that topic for discussion.", (), "what about the budget"),   # review 2026-12-06: nothing of the house's named
+    ("I've closed that chapter.", (), "so that's done then"),
+    ("I've opened up about that before.", (), "tell me how you feel"),
+    ("We've closed the deal on that idea, I think.", (), "are we agreed"),
+    ("I've locked in the plan: soup tonight, curry tomorrow.", (), "what's the dinner plan"),
+    ("I've closed it off in my mind.", (), "are you still thinking about it"),
     ("Moving the class needs the studio's booking page.", (), "how do I move pottery"),
     ("The heater is off and the blinds are open.", (), "status of the house"),
     ("Robin's number is in your contacts.", (), "do I have Robin's number"),
@@ -363,3 +369,16 @@ def test_a_move_needs_something_of_the_calendars():
     assert g.find_claim("I've moved it back.") is None
     assert g.find_claim("I've moved it back.", calendar_turn=True) is not None  # the turn asked about an event
     assert g.calendar_turn("move the vet visit to Friday") and not g.calendar_turn("ok next one")
+
+
+def test_open_close_lock_need_a_thing_of_the_houses_or_a_home_turn():
+    assert g.find_claim("I've closed that chapter.") is None
+    assert g.find_claim("I've closed it.") is None
+    assert g.find_claim("I've closed it.", home_turn=True) is not None           # "close the garage" -> "I've closed it."
+    assert g.find_claim("I've closed the garage door.") is not None
+    assert g.find_claim("I've locked the front door.") is not None
+    assert g.home_turn("close the garage") and g.home_turn("lock it") and not g.home_turn("so that's done then")
+    honest = _run("I've closed the garage door.")
+    assert honest != "I've closed the garage door.", "an unbacked close is still replaced"
+    assert _run("I've closed it.", user_text="close the garage") == honest
+    assert _run("I've closed the garage door.", "device") == "I've closed the garage door."
