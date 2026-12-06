@@ -414,7 +414,7 @@ def judge_prompt(quote: str, rows: list) -> str:
         f"Sentence: \"{quote}\"\n"
         f"Notes:\n{notes}\n"
         "Answer 0 when the sentence only mentions the topic, is about something else, is a plan, a wish, a question, "
-        "a joke, says it almost happened, or is about another person's life.\n"
+        "a joke, says it almost happened, is a one-off exception (\"just this week\"), or is about another person's life.\n"
         "Answer with JSON only: {\"pick\": N} where N is 1-" + str(len(rows)) + ", or 0 for none.")
 
 

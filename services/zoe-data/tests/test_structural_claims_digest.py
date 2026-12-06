@@ -267,7 +267,8 @@ def test_the_extraction_prompt_and_budget_do_not_depend_on_shadow_but_enforce_ch
         assert tokens == want_tokens
         digest = hashlib.sha256(prompt.encode()).hexdigest()
         if mode == "enforce":
-            assert digest[:16] == "cd0909aa4c6f61c3"                  # the enforce prompt is exactly the one #1943 shipped
+            # the enforce prompt is exactly the one #1943 shipped plus the shared reading rules (memory_extraction_rules, 2026-11-28)
+            assert digest[:16] == "1347bbc9d5d19879"
             assert '"quote"' in prompt and "TWO items" in prompt
         else:
             assert digest == hashlib.sha256(memory_digest._TURN_EXTRACTION_PROMPT.encode()).hexdigest()

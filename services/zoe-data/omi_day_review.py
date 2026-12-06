@@ -570,6 +570,8 @@ def pack(lines: Sequence[Line], chunk_tokens: int, calls: int, *, names: Iterabl
 
 
 # --- the prompt ---------------------------------------------------------------------------------------------------
+from memory_extraction_rules import FACT_RULES as _FACT_RULES  # noqa: E402 - the shared reading rules (questions, plans, moods...)
+
 SYSTEM = ("You read transcripts recorded by a small pendant one person (the WEARER) has on all day. They also catch other people, TV, "
           "radio and videos. You point at things the WEARER may want to keep. You never invent; you copy exact words. Return ONLY JSON.")
 
@@ -593,6 +595,7 @@ Rules:
 - Vague wishes ("we should catch up sometime") are follow_up, never calendar_event.
 - Skip small talk, jokes, songs, anything already done, and commands spoken to the assistant Zoe (she handled those already).
 - Fewer, better items: an empty list is a good answer for a chunk of chatter or TV.
+- """ + _FACT_RULES + """
 
 Return ONE line of compact JSON, no code fence: {{"items": [{{"kind": "...", "ids": ["r1.2"], "quote": "...", "heard_from": "...", "about": "...", "fields": {{...}}}}]}}
 If nothing qualifies return {{"items": []}}.
