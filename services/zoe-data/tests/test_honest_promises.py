@@ -69,7 +69,7 @@ def test_streaming_equals_the_one_shot_rewrite_however_it_is_cut(monkeypatch, n)
 def test_a_turn_that_made_a_reminder_is_untouched(monkeypatch):
     monkeypatch.setenv(cm.ENV, "shadow")
     tool = '__TOOL__:{"phase": "start", "name": "reminder_create"}'
-    assert _stream(_cuts(PROMISE, 4), tools=(tool,)) == PROMISE
+    assert _stream(_cuts(PROMISE, 4), tools=(tool,)) == tool + PROMISE         # the sentinel passes through; the text is untouched
 
 
 def test_control_without_the_filter_the_promise_stands(monkeypatch):
