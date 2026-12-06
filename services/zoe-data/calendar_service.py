@@ -94,6 +94,54 @@ class EventRefused(kernel_door.Refused):
     fallback = "I'm not allowed to change that event."
 
 
+class BareTitle(EventRefused):
+    """The title is empty or only a day, a date, a time or filler ("Friday", "no, on Friday", "next Friday at 3"): a day alone
+    is never an event, so nothing was written. ``line()`` is the question every caller can say as it is."""
+
+    lines = {"bare_title": "What should I call it?"}
+    fallback = "What should I call it?"
+
+    def __init__(self) -> None:
+        super().__init__("bare_title")
+
+
+#: Words that carry no event on their own, beside the day/month/daypart words the lexicon already holds.
+_TITLE_FILLER = frozenset({
+    "no", "nope", "yes", "yeah", "yep", "ok", "okay", "um", "uh", "er", "erm", "oh", "so", "well", "actually", "sorry", "i", "mean",
+    "on", "for", "this", "next", "last", "at", "the", "a", "an", "in", "of", "to", "by", "around", "about", "every", "each", "and",
+    "or", "then", "from", "until", "till", "please", "it", "its", "same", "day", "week", "weekend", "weekends", "month", "year",
+    "oclock", "o'clock", "o\u2019clock", "am", "pm", "a.m.", "p.m.", "noon", "midnight", "midday", "tonight", "today", "tomorrow",
+    "yesterday", "morning", "afternoon", "evening", "night",
+})
+_TITLE_NUMBER_RE = re.compile(r"^\d{1,4}(?:[:.]\d{2})?(?:st|nd|rd|th)?(?:[ap]\.?m\.?)?$", re.IGNORECASE)
+
+
+def _calendar_words() -> frozenset:
+    """Day, month, day-part and plan words of every lexicon (lexicons_data/*.json: the same words the rest of the calendar reads)."""
+    import lexicons
+
+    words: set = set()
+    for lang in lexicons.available():
+        lex = lexicons.load(lang)
+        gate = lex.get("recall_gate") or {}
+        for key in ("weekdays", "months", "dayparts", "plan_cues"):
+            words.update(str(w).lower() for w in gate.get(key) or ())
+        when = lex.get("time") or {}
+        for key in ("days", "weekdays", "parts"):
+            words.update(str(w).lower() for w in (when.get(key) or {}))
+    return frozenset(w for entry in words for w in entry.split())
+
+
+def is_bare_title(title: object) -> bool:
+    """True when ``title`` is empty or made only of day / date / time words and filler: not what an event is called.
+    "dentist Friday" and "Friday dinner with Sam" carry a real word, so they are NOT bare."""
+    tokens = re.findall(r"[^\W_]+(?:['\u2019.:][^\W_]+)*", str(title or "").lower())
+    if not tokens:
+        return True
+    known = _calendar_words()
+    return all(t in _TITLE_FILLER or t in known or _TITLE_NUMBER_RE.match(t) for t in tokens)
+
+
 def stamps_now() -> Optional[dict]:
     """A caller's first statement, before anything it awaits; handed back as ``stamps_at``. None unless the CALENDAR door is on."""
     return kernel_door.stamps_now("calendar")
@@ -146,8 +194,12 @@ async def create_event_record(
     extra: Optional[dict] = None,
     actor: Optional[str] = None,
     stamps_at: Optional[dict] = None,
+    check_title: bool = True,
 ) -> dict:
     """Insert one row into ``events`` and return a record dict.
+
+    A title that is empty or only a day/date/time or filler raises ``BareTitle`` (an ``EventRefused``: nothing written, ``line()``
+    asks "What should I call it?"). ``check_title=False`` is for an outside calendar's own events (the .ics import).
 
     Takes an already-open ``db`` handle (AsyncpgCompat / aiosqlite style) and
     issues the single canonical INSERT with ``?`` placeholders. Does NOT parse
@@ -164,6 +216,8 @@ async def create_event_record(
     appended to the INSERT only when given, so the 15-column statement every
     existing caller issues is byte-for-byte unchanged.
     """
+    if check_title and is_bare_title(title):
+        raise BareTitle()
     event_id = str(uuid.uuid4())
     all_day_int = 1 if all_day else 0
     extra_cols, extra_vals = _extra_columns(extra)
@@ -263,6 +317,8 @@ async def tool_delete_event_record(db, *, event_id: str, user_id: str, deleted_a
 async def spoken_create_event_record(db, *, event_id: str, user_id: str, title: str, start_date: str, start_time, end_date: str,
                                      end_time, all_day: int, stamps_at: Optional[dict] = None):
     """The spoken "add ... to my calendar" (Skybridge, a raw asyncpg handle): a family event of the speaker's."""
+    if is_bare_title(title):
+        raise BareTitle()
     asked = await _gate("event.create", actor=user_id, event_id=event_id, owner=user_id, visibility="family", stamps_at=stamps_at)
     return await kernel_door.write(asked, db.execute(
         """
@@ -331,6 +387,8 @@ async def suggested_create_event_record(conn, *, event_id: str, user_id: str, ti
                                         stamps_at: Optional[dict] = None):
     """An accepted calendar suggestion (inside the suggestion's own transaction, so the kernel hears ``done`` only once THAT has
     committed: ``kernel_door.reports_after``): a family all-day-less event on that day, the accepting member's."""
+    if is_bare_title(title):
+        raise BareTitle()
     asked = await _gate("event.create", actor=user_id, event_id=event_id, owner=user_id, visibility="family", stamps_at=stamps_at)
     return await kernel_door.write(asked, conn.execute(
         """INSERT INTO events (id, user_id, title, start_date, category, all_day, visibility, deleted)

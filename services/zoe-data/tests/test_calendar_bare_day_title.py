@@ -1,0 +1,147 @@
+"""A day alone is never an event (issue #2819, live on main 2026-12-05).
+
+A bystander's bare "Friday" reached the calendar expert, whose slot fill made ``calendar_create {title: "Friday"}`` and
+``_execute_calendar_create_direct`` wrote an event called "Friday" ("Added Friday to your calendar on Friday."). The guard sits in
+the writer every create path passes through (``calendar_service``): a title that is empty or only a day, date, time or filler
+writes nothing and answers "What should I call it?". Titled events are unchanged.
+
+Control run (reported in the PR): ``is_bare_title`` made to return False -> every refusal test below fails (an INSERT is seen).
+Synthetic names only.
+"""
+import contextlib
+
+import pytest
+
+import calendar_service as cal
+from intent_router import Intent, execute_intent
+
+pytestmark = pytest.mark.ci_safe
+
+ASK = "What should I call it?"
+BARE = ["Friday", "No, Friday", "on Friday", "next Friday", "Friday at 3", "this Friday", "Friday 3pm", "", "   ", "the 5th of March"]
+REAL = ["dentist Friday", "Friday dinner with Sam", "School assembly", "Day off", "Piano lesson"]
+
+
+class _Cursor:
+    async def fetchone(self):
+        return None
+
+
+class _Store:
+    """A synthetic event store: every statement kept, so a test counts the event rows that were written."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def execute(self, sql, params=()):
+        self.calls.append((sql, tuple(params)))
+        return _Cursor()
+
+    def rows(self):
+        return [c for c in self.calls if "INSERT INTO events" in c[0]]
+
+
+@pytest.fixture
+def store(monkeypatch):
+    db = _Store()
+
+    @contextlib.asynccontextmanager
+    async def ctx():
+        yield db
+
+    async def noop(*_a, **_k):
+        return None
+
+    monkeypatch.setattr("database.get_db_ctx", ctx)
+    monkeypatch.setattr("intent_router._notify_ui_channel", noop)
+    monkeypatch.delenv("ZOE_OS_CALENDAR", raising=False)
+    return db
+
+
+@pytest.mark.parametrize("title", BARE)
+def test_bare_titles_are_bare(title):
+    assert cal.is_bare_title(title)
+
+
+@pytest.mark.parametrize("title", REAL)
+def test_real_titles_are_not_bare(title):
+    assert not cal.is_bare_title(title)
+
+
+# 1. The expert's slot fill (the path that wrote "Friday"): a first turn, and the same long after a calendar answer (the guard
+#    reads only the title, so the 90 s window the re-ask uses changes nothing: both arms assert zero rows).
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", BARE)
+@pytest.mark.parametrize("arm", ["first_turn", "after_window"])
+async def test_a_bare_day_writes_nothing_and_asks_for_a_name(store, title, arm):
+    reply = await execute_intent(Intent("calendar_create", {"title": title, "date": "friday"}), "member-ova")
+    assert reply == ASK
+    assert store.rows() == []
+
+
+# 2. Titled events still create exactly one row.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("title", REAL)
+async def test_a_titled_event_still_creates_one_row(store, title):
+    reply = await execute_intent(Intent("calendar_create", {"title": title, "date": "2099-07-10", "time": "14:30"}), "member-ova")
+    assert reply.startswith(f"Added {title} to your calendar")
+    assert len(store.rows()) == 1
+
+
+# 3. The brain tool (add_calendar_event) dispatches calendar_create with {title, date?, time?}: an empty or day-only title is refused.
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slots", [{"title": ""}, {"title": "Friday"}, {"title": "friday", "date": "friday", "time": "3pm"}, {"date": "friday"}])
+async def test_the_brain_tool_path_refuses_an_empty_or_day_only_title(store, slots):
+    reply = await execute_intent(Intent("calendar_create", dict(slots)), "member-ova")
+    assert reply == ASK
+    assert store.rows() == []
+
+
+# The writers every other path uses refuse it too (the narrowest shared point).
+@pytest.mark.asyncio
+async def test_create_event_record_refuses_a_bare_title_and_writes_nothing():
+    db = _Store()
+    with pytest.raises(cal.BareTitle) as exc:
+        await cal.create_event_record(db, user_id="member-ova", title="No, Friday", start_date="2099-07-10")
+    assert exc.value.line() == ASK
+    assert db.calls == []
+
+
+@pytest.mark.asyncio
+async def test_create_event_record_still_writes_a_titled_event():
+    db = _Store()
+    rec = await cal.create_event_record(db, user_id="member-ova", title="Friday dinner with Sam", start_date="2099-07-10")
+    assert rec["title"] == "Friday dinner with Sam" and len(db.rows()) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_ics_import_keeps_an_outside_calendars_own_titles():
+    db = _Store()
+    await cal.create_event_record(db, user_id="member-ova", title="Friday", start_date="2099-07-10", check_title=False)
+    assert len(db.rows()) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_spoken_and_suggested_writers_refuse_a_bare_title():
+    db = _Store()
+    with pytest.raises(cal.BareTitle):
+        await cal.spoken_create_event_record(db, event_id="e1", user_id="member-ova", title="on Friday", start_date="2099-07-10",
+                                             start_time=None, end_date="2099-07-10", end_time=None, all_day=1)
+    with pytest.raises(cal.BareTitle):
+        await cal.suggested_create_event_record(db, event_id="e2", user_id="member-ova", title="Friday", start_date="2099-07-10")
+    assert db.calls == []
+
+
+@pytest.mark.asyncio
+async def test_the_mcp_tool_refuses_a_bare_title(monkeypatch):
+    import mcp_server
+
+    async def noop(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(mcp_server, "_notify_ui", noop)
+    db = _Store()
+    out = await mcp_server._execute_tool(db, "calendar_create_event", {"title": "Friday", "start_date": "2099-07-10"},
+                                         actor_context={"user_id": "member-ova"})
+    assert out.get("status") == "refused" and ASK in out["error"]
+    assert db.rows() == []
