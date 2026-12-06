@@ -231,6 +231,10 @@ def note_reply(user_id: str, reply: str) -> None:
         uid = (user_id or "").strip()
         if not uid or mode() == "off":
             return
+        # The turn is over: its words no longer speak for a later tool call. Without this, any answered turn ("what time is
+        # it") vetoed an explicit climate ask made within the window after it. With two turns truly overlapping, the first
+        # to finish clears both, and the other's pending call is then backed by nothing (temperature only): fail closed.
+        _climate.pop(uid, None)
         _offered.pop(uid, None)
         text = str(reply or "")
         ctx = _turns.get(uid)

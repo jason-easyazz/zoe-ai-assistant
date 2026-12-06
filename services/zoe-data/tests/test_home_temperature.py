@@ -520,6 +520,39 @@ def test_shadow_mode_observes_and_sends_as_main(monkeypatch, caplog):
     assert "CLIMATE_SLOT_WOULD_DROP slot=mode reason=not_asked" in caplog.text and "CLIMATE_SLOT_DROPPED" not in caplog.text
 
 
+def test_an_answered_turn_does_not_veto_the_next_request(monkeypatch):
+    """Review: any completed, unrelated turn in the window vetoed the next explicit ask ("what time is it" answered, then "put
+    the den aircon on cool at 22" sent only the temperature and an off unit stayed off; main turns it on). When a turn's reply
+    is noted the member's window is cleared, so only turns still in flight are in it.
+    Control: the clear removed from ``note_reply`` -> only the temperature is sent."""
+    import intent_router
+    import write_intent_gate
+
+    write_intent_gate.reset_state()
+    monkeypatch.setattr(write_intent_gate, "mode", lambda: "on")
+    write_intent_gate.note_turn("member-x", "what time is it")
+    write_intent_gate.note_reply("member-x", "It's a quarter past four.")              # that turn is over
+    write_intent_gate.note_turn("member-x", "put the den aircon on cool at 22")
+    unit = _unit(DEN, "Den Unit", target=23.0, on=False, state="off")
+    h = _House(monkeypatch, [unit], ROOMS)
+    monkeypatch.setattr(smart_home_service, "_ha_post", _stateful(h, unit))
+    asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", "room": "den", "mode": "cool",
+                                                                                 "temperature": 22}), "member-x"))
+    assert h.sent == [_mode("cool"), _temp(22.0)] and unit["on"] is True
+    # two turns truly in flight: the first to finish clears both, and the other's call is backed by nothing (fail closed)
+    write_intent_gate.reset_state()
+    write_intent_gate.note_turn("member-x", "put the den aircon on cool at 22")
+    write_intent_gate.note_turn("member-x", "what time is it")
+    write_intent_gate.note_reply("member-x", "It's a quarter past four.")
+    unit = _unit(DEN, "Den Unit", target=23.0, on=False, state="off")
+    h = _House(monkeypatch, [unit], ROOMS)
+    monkeypatch.setattr(smart_home_service, "_ha_post", _stateful(h, unit))
+    asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", "room": "den", "mode": "cool",
+                                                                                 "temperature": 22}), "member-x"))
+    write_intent_gate.reset_state()
+    assert h.sent == [_temp(22.0)] and unit["on"] is False
+
+
 def test_the_window_is_thirty_seconds():
     import write_intent_gate
 
@@ -535,6 +568,7 @@ def test_the_window_is_thirty_seconds():
     ("set it to 22 because the fan on low is noisy", set()),
     ("turn on the lights and set the aircon to 22", set()), ("turn off the lights", set()),
     ("set the lights to cool and set the aircon to 22", set()), ("set the tv to auto", set()),
+    ("enable the lights and set the aircon to 22", set()),
     ("put the den on cool at 22", set()), ("cool mode please", set()), ("put the fan on low", set()),
     ("set the ceiling fan to high", set()),
     ("do not, under any circumstances, turn it on; set it to 22", set()), ("never mind, don't put it on cool", set()),
@@ -543,6 +577,7 @@ def test_the_window_is_thirty_seconds():
     # asked of the unit
     ("turn it on", {"power_on"}), ("switch on the den aircon", {"power_on"}), ("start the aircon", {"power_on"}),
     ("turn my heater on", {"power_on"}), ("turn the den aircon off", {"off"}),
+    ("enable the air conditioner at 22 degrees", {"power_on"}), ("activate it", {"power_on"}),
     ("put it on heat", {"heat"}), ("set it to heat mode", {"heat"}), ("put the den aircon on cool at 22", {"cool"}),
     ("turn it on to cool", {"cool"}), ("set it to 22 and put it on cool", {"cool"}), ("switch it to auto", {"auto"}),
     ("put the den aircon on fan only please", {"fan_only"}),

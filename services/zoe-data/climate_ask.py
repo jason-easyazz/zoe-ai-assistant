@@ -30,6 +30,7 @@ _THING = rf"(?:it|that|(?:the|my|our)\s+(?:[a-z']+\s+){{0,3}}?{_CLIMATE_NOUN})"
 _POWER_ON_RX = re.compile(
     rf"\b(?:turn|switch|power|pop)\s+{_THING}\s+on\b(?!\s+(?:the|my|our|a|an|in|at|to|cool|heat|dry|fan|auto|low|medium|high)\b)"
     rf"|\b(?:turn|switch|power)\s+on\s+{_THING}\b"
+    rf"|\b(?:enable|activate)\s+{_THING}\b"
     rf"|\b(?:start|run|fire up)\s+(?:the |my |our )?(?:[a-z']+ )?{_CLIMATE_NOUN}\b",
     re.IGNORECASE)
 _OFF_RX = re.compile(rf"\b(?:turn|switch|power|shut)\s+{_THING}\s+off\b|\b(?:turn|switch|power)\s+off\s+{_THING}\b", re.IGNORECASE)
