@@ -88,6 +88,7 @@ def test_streaming_equals_the_one_shot_rewrite_however_it_is_cut(monkeypatch, n)
 
 
 TOOL = '__TOOL__:{"phase": "start", "name": "list_add"}'
+REMINDER = '__TOOL__:{"phase": "start", "name": "reminder_create"}'
 
 
 def test_the_veto_is_read_in_the_cues_clause_only(monkeypatch):
@@ -107,16 +108,21 @@ def test_a_long_promise_is_rewritten_the_same_streamed_and_whole(monkeypatch):
         assert _stream(_cuts(long, n)) == hp.rewrite_text(long)
     assert hp.rewrite_text(long).startswith(SHADOW_OFFER) and hp.rewrite_text(long).endswith(" Done.")
     over = "I'll check in tomorrow about " + "x " * 1000 + ". Done."          # past the hold cap: decided on what there is, the rest dropped
-    assert _stream(_cuts(over, 50)).startswith("I can't check in by myself") and "xx" not in _stream(_cuts(over, 50))
+    got = _stream(_cuts(over, 50))
+    assert got.startswith("I can't check in by myself") and "x" not in got               # the real remainder (a thousand "x ") is absent
+    assert got.endswith("Done.")
 
 
-def test_a_tool_call_in_the_turn_stops_the_rewriting_in_either_order(monkeypatch):
+def test_only_a_backing_tool_stops_the_rewriting_in_either_order(monkeypatch):
     monkeypatch.setenv(cm.ENV, "shadow")
-    assert _stream(_cuts(PROMISE, 4), tools=(TOOL,)) == TOOL + PROMISE               # tool first: the whole reply is as she said it
-    got = _stream(_cuts("Sure. " + "I'll check in tomorrow. ", 5), after=(TOOL,))     # text first: that text was already filtered (documented)
-    assert got == "Sure. " + SHADOW_OFFER + " " + TOOL
-    got = _stream(_cuts("I'll check in tomo", 5) + _cuts("rrow.", 5), after=(TOOL,))    # a promise still held when the tool starts: released as said
-    assert got.endswith(TOOL) and "check in tomo" in got and "by myself" not in got
+    other = hp.rewrite_text(PROMISE)
+    assert _stream(_cuts(PROMISE, 4), tools=(TOOL,)) == TOOL + other                  # list_add does not back a check-in: still rewritten
+    assert _stream(_cuts(PROMISE, 4), tools=(REMINDER,)) == REMINDER + PROMISE         # reminder_create does: the reply is as she said it
+    assert _stream(_cuts(PROMISE, 4), tools=('__TOOL__:{"phase": "start", "name": "list_add", "args": "reminder_create"}',)).endswith(other)  # no free-text match
+    got = _stream(_cuts("Sure. " + "I'll check in tomorrow. ", 5), after=(REMINDER,))     # text first: that text was already filtered (documented)
+    assert got == "Sure. " + SHADOW_OFFER + " " + REMINDER
+    got = _stream(_cuts("I'll check in tomo", 5) + _cuts("rrow.", 5), after=(REMINDER,))    # a promise still held when the tool starts: released as said
+    assert got.endswith(REMINDER) and "check in tomo" in got and "by myself" not in got
 
 
 def test_brain_dispatch_wraps_outside_the_recorder_and_never_the_replay_lane(monkeypatch):

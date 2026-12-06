@@ -227,16 +227,38 @@ class PromiseStream:
         return out
 
 
+def _backing_tools() -> frozenset:
+    """The registered tool ids that can really back a check-in: reminder create / snooze and the commitments scheduler."""
+    try:
+        import commitments
+
+        return frozenset(commitments.REMINDER_TOOLS) | {"reminder_snooze", "snooze_reminder"}
+    except Exception:  # noqa: BLE001
+        return frozenset({"reminder_create", "add_reminder", "proactive_schedule", "reminder_snooze", "snooze_reminder"})
+
+
+def _backs_a_check_in(sentinel: str) -> bool:
+    """A ``__TOOL__:`` sentinel whose tool id (exact match on the parsed ``name``, never free text) is a backing tool."""
+    if not sentinel.startswith("__TOOL__:"):
+        return False
+    try:
+        tc = json.loads(sentinel[len("__TOOL__:"):])
+        return isinstance(tc, dict) and str(tc.get("name") or "").strip() in _backing_tools()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 async def filter_stream(inner: AsyncIterator[str], can_arm=None) -> AsyncIterator[str]:
-    """Rewrite check-in promises in a reply stream. THE CHOICE (review on #2831): once ANY tool call appears in the turn, nothing more is
-    rewritten and what is held is released as she said it - whether a tool made a reminder (or failed to) cannot be known from the
-    stream, and a sentence rewritten before a later reminder would be untrue, so the rule does not depend on sentinel names or
-    order: text BEFORE the first tool call is filtered (the reply text normally follows its tools), text AFTER is not. Fail-open."""
+    """Rewrite check-in promises in a reply stream. THE CHOICE (review on #2831): once a tool that can BACK a check-in is called (a reminder
+    create / snooze or the commitments scheduler, matched by its registered id, never by free text) nothing more is rewritten and what
+    is held is released as she said it; whether that call succeeded cannot be known from the stream, so a start counts. Any other
+    tool (a list add ...) does not back a promise, so the promise after it is still rewritten. Text BEFORE the first backing call is
+    filtered (the reply text normally follows its tools), text AFTER is not. Fail-open."""
     ps = PromiseStream(_mode(), can_arm)
     tooled = False
     async for delta in inner:
         if delta.startswith(_SENT):
-            if delta.startswith("__TOOL__:") and not tooled:
+            if _backs_a_check_in(delta) and not tooled:
                 tooled = True
                 tail = ps.finish_raw()
                 if tail:
