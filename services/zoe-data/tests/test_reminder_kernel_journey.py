@@ -456,7 +456,11 @@ async def test_control_a_fake_kernel_leaves_no_receipts_in_the_real_state_folder
         os_shadow._reset_for_tests()
         made = await make_reminder(world)
         assert made["id"] and count(world, "reminders", "deleted = 0") == 1
-        assert world.kernel.receipts("reminder.create") == []        # so the happy path's receipt assertions fail on a fake
+        # the door DID contact the fake: exactly one reminder.create ask, for this new row, from this member
+        (ask,) = fake.ops("door_ask")
+        assert (ask["area"], ask["verb"], ask["target"], ask["person"]) == ("reminders", "reminder.create", made["id"], ADULT), ask
+        assert world.kernel.receipts("reminder.create") == []        # while the real state folder holds NO receipt: the happy path's
+        assert world.kernel.receipt_rows() == []                      # receipt assertions tell the real kernel from the fake
     finally:
         os_shadow._reset_for_tests()
         fake.close()
