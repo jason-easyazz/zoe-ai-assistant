@@ -116,12 +116,12 @@
         (document.head || document.documentElement).appendChild(s);
     }
 
-    // FLAG OFF = MAIN'S LINES. ZOE_NOTIFICATIONS_PANEL_TOUCH is read ONCE per drawing (`touch`: handed over by
-    // js/touch-voice-session.js, which already read it for this card, or read here) and ONCE per accepted action (`on`, at the top
-    // of the accept handler). Every touch-only line lives in a `touch*` function below, entered only when that read said yes.
+    // FLAG OFF = MAIN'S LINES, chosen ONCE. js/touch-voice-session.js reads ZOE_NOTIFICATIONS_PANEL_TOUCH once per card and calls
+    // `render(card, d)` (main's call: the main drawing) or `render(card, d, true)`; that picks the drawing's functions in ONE
+    // place below, and the rows, the footer and a refusal then run with no further test. An accepted action reads the flag once at
+    // the top of its handler, which picks `mainAccept` or `touchAccept`. Every main* function is main's own text.
     function render(card, d, on) {
         ensureStyle();
-        var touch = on === undefined ? touchOn() : !!on;
         var items = Array.isArray(d.items) ? d.items : [];
         var groups = d.groups || {};
         var base = (typeof d.endpoint === 'string' && /^\/api\/panel\/[a-z]+$/.test(d.endpoint)) ? d.endpoint : '/api/panel/cards';
@@ -129,9 +129,15 @@
         note.setAttribute('role', 'status');
         var rows = [];
         var lastGroup = null;
-        var moreEl, allBtn;                            // set only by touchFoot (a drawing that knows touch is on)
+        var moreEl, allBtn;                            // set only by touchFoot
+        var rowFn = mainRow, footFn = mainFoot, refused = mainRefused;
+        if (on) { rowFn = touchRow; footFn = touchFoot; refused = touchRefused; }   // the ONE selection for this drawing
         if (!items.length && d.empty) card.appendChild(el('div', 'zvs-b', d.empty));
-        items.forEach(function (it) {
+        items.forEach(rowFn);
+        footFn();
+        card.appendChild(note);
+
+        function mainRow(it) {
             if (!it || !it.id) return;
             if (it.group && it.group !== lastGroup) {
                 lastGroup = it.group;
@@ -142,7 +148,6 @@
             var main = el('div', '', null);
             main.appendChild(el('span', 'zvs-rt', it.text || ''));
             if (it.meta) main.appendChild(el('span', 'zrc-m', it.meta));
-            if (touch) touchRow(it, main);
             row.appendChild(main);
             var bar = el('div', 'zrc-acts', null);
             var sub = el('div', 'zrc-sub', null);
@@ -157,10 +162,10 @@
             row.appendChild(sub);
             card.appendChild(row);
             rows.push(row);
-        });
-        if (touch) touchFoot();
-        else if (d.more > 0 && d.more_label) card.appendChild(el('div', 'zvs-s', d.more_label));
-        card.appendChild(note);
+        }
+        function mainFoot() {
+            if (d.more > 0 && d.more_label) card.appendChild(el('div', 'zvs-s', d.more_label));
+        }
 
         function gone(row) {
             if (row.parentNode) row.parentNode.removeChild(row);
@@ -169,12 +174,42 @@
         }
         function say(text) { note.textContent = text || ''; }
 
+        function mainRefused(r) {
+            return r.json().then(function (j) { return (j && j.detail) || ''; }, function () { return ''; }).then(function (detail) {
+                if (r.status === 403 && detail === 'pin_needed') say(PIN_FIRST);
+                else if (r.status === 409 && detail === 'curated') say(CURATED);
+                else say(r.status === 403 || r.status === 404 ? AGAIN : FAILED);
+            });
+        }
+        function send(it, action, choice, row, sub) {
+            var body = { item: String(it.id), action: action };
+            if (choice) body.choice = choice;
+            row.setAttribute('data-busy', '1');
+            return fetch(base + '/act', { method: 'POST', headers: headers(d.card_token, true), body: JSON.stringify(body) })
+                .then(function (r) {
+                    row.removeAttribute('data-busy');
+                    if (!r.ok) return refused(r);
+                    return r.json().then(function (j) { return (touchOn() ? touchAccept : mainAccept)(j, row, sub); });   // the one read
+                })
+                .catch(function () { row.removeAttribute('data-busy'); say(FAILED); });
+        }
+        function mainAccept(j, row, sub) {
+            if (j && j.keep) {
+                if (sub) { clear(sub); if (j.detail) sub.appendChild(el('span', 'zrc-d', j.detail)); }
+            } else {
+                gone(row);
+            }
+            if (j && j.note) say(j.note);
+        }
+
         // -- touch only (ZOE_NOTIFICATIONS_PANEL_TOUCH on) -------------------------------------------------------------------
         // A row with `open` is a button (its screen, or the mic for "voice"); a row with `detail` opens out to its full words.
-        function touchRow(it, main) {
-            if (!it.open && !it.detail) return;
+        function touchRow(it) {
+            var n = rows.length;
+            mainRow(it);
+            if (rows.length === n || (!it.open && !it.detail)) return;
             ensureTouchStyle();
-            var metaEl = it.meta ? main.children[1] : null;
+            var main = rows[n].children[0], metaEl = it.meta ? main.children[1] : null;
             main.className = 'zrc-tap';
             main.setAttribute('role', 'button');
             main.setAttribute('data-open', String(it.open || 'detail'));
@@ -199,11 +234,29 @@
                 card.appendChild(allBtn);
             }
         }
-        // After an accepted action took its row away (`gone`), touch on: every other row of the same ask goes too (one shared
-        // notification, cleared once: the server names them in `gone`); Clear all stays while rows beyond the drawn ones wait
-        // (`more`); and when the shown batch is used up with more waiting, the page is asked for the next rows, so "And N more" is
-        // never a dead end. `touch` on the event says who opened the card: only a card the PAGE opened is re-fetched by the page -
-        // a card a verified voice opened is that member's, and the page's own (maybe guest) list must never replace it.
+        // A refusal on a card the page opened by a press says to press again.
+        function touchRefused(r) {
+            return r.json().then(function (j) { return (j && j.detail) || ''; }, function () { return ''; }).then(function (detail) {
+                if (r.status === 403 && detail === 'pin_needed') say(PIN_FIRST);
+                else if (r.status === 409 && detail === 'curated') say(CURATED);
+                else say(r.status === 403 || r.status === 404 ? (d.touch ? PRESS_AGAIN : AGAIN) : FAILED);
+            });
+        }
+        function touchAccept(j, row, sub) {
+            if (j && j.keep) {
+                if (sub) { clear(sub); if (j.detail) sub.appendChild(el('span', 'zrc-d', j.detail)); }
+            } else {
+                gone(row);
+                touchAfterGone(j);
+            }
+            if (j && j.note) say(j.note);
+            emit('zoe:card-acted', { kind: String(d.kind || '') });
+        }
+        // After an accepted action took its row away: every other row of the same ask goes too (one shared notification, cleared
+        // once: the server names them in `gone`); Clear all stays while rows beyond the drawn ones wait (`more`); and when the shown
+        // batch is used up with more waiting, the page is asked for the next rows, so "And N more" is never a dead end. `touch` on
+        // the event says who opened the card: only a card the PAGE opened is re-fetched by the page - a card a verified voice opened
+        // is that member's, and the page's own (maybe guest) list must never replace it.
         function touchAfterGone(j) {
             if (j && Array.isArray(j.gone)) {
                 rows.filter(function (r) { return j.gone.indexOf(r.getAttribute('data-item')) >= 0; }).forEach(gone);
@@ -242,36 +295,6 @@
                     }
                 })
                 .catch(function () { clearTimeout(timer); if (allBtn) allBtn.removeAttribute('disabled'); say(FAILED); });
-        }
-
-        function refused(r) {
-            return r.json().then(function (j) { return (j && j.detail) || ''; }, function () { return ''; }).then(function (detail) {
-                if (r.status === 403 && detail === 'pin_needed') say(PIN_FIRST);
-                else if (r.status === 409 && detail === 'curated') say(CURATED);
-                else say(r.status === 403 || r.status === 404 ? (touch && d.touch ? PRESS_AGAIN : AGAIN) : FAILED);
-            });
-        }
-        function send(it, action, choice, row, sub) {
-            var body = { item: String(it.id), action: action };
-            if (choice) body.choice = choice;
-            row.setAttribute('data-busy', '1');
-            return fetch(base + '/act', { method: 'POST', headers: headers(d.card_token, true), body: JSON.stringify(body) })
-                .then(function (r) {
-                    row.removeAttribute('data-busy');
-                    if (!r.ok) return refused(r);
-                    return r.json().then(function (j) {
-                        var on = touchOn();            // the one read for this accepted action
-                        if (j && j.keep) {
-                            if (sub) { clear(sub); if (j.detail) sub.appendChild(el('span', 'zrc-d', j.detail)); }
-                        } else {
-                            gone(row);
-                            if (on) touchAfterGone(j);
-                        }
-                        if (j && j.note) say(j.note);
-                        if (on) emit('zoe:card-acted', { kind: String(d.kind || '') });
-                    });
-                })
-                .catch(function () { row.removeAttribute('data-busy'); say(FAILED); });
         }
         function blob(path) {
             return fetch(path, { headers: headers(d.card_token) }).then(function (r) {

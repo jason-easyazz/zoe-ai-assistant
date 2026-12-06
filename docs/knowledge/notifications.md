@@ -78,13 +78,16 @@ the boolean down (`touch_on=` on every store function; None = read it there, onc
 reads it at the top of `pending_inbox`; the card routes through the cached `_touch_on` dependency; the voice pull, the spoken tail
 and "read them" at their own top. Pinned per path by `test_touch_flag_off_one_flag_read_per_request`. A card tap is main's
 `authorize()` alone (no `peek()`); `/open`
-answers 404 before any caller lookup or body read (`_touch_gate`). The page scripts follow the same rule per user action or
-event: ONE read of what the page knows (`window.ZoeNotifyTouch`, i.e. the poll's `notify_touch` as `_listOn` - no request of its
-own), then main's lines; every touch-only line sits in its own function entered only when that read said yes.
-`js/touch-voice-session.js` reads it once per card and hands it to `js/touch-review-cards.js` `render(card, d, on)`; an accepted
-act reads it once at the top of its handler (`gone()` is main's text; `touchAfterGone`, `touchRow`, `touchFoot`,
-`ensureTouchStyle` are the touch parts); in `touch/home.html` the orb press (`orbPressList`), the poll (`paintTouch`), Settings
-(`wireSetNotes`, whose `known` copy of `_listOn` is null before the first poll) and the session hooks each read `_listOn` once.
+answers 404 before any caller lookup or body read (`_touch_gate`). The page scripts follow the same rule, strictly: per drawing,
+user action or event ONE read of what the page knows (`window.ZoeNotifyTouch`, i.e. the poll's `notify_touch` as `_listOn` - no
+request of its own), which picks the functions to run; after it, no code tests the flag again. `js/touch-voice-session.js`
+picks `mainShowCard` (main's own text) or `touchShowCard` once per card; `js/touch-review-cards.js` `render(card, d, on)` picks
+`mainRow`/`mainFoot`/`mainRefused` or their `touch*` twins once per drawing, and an accepted act picks `mainAccept` or
+`touchAccept` once; every `main*` function and `gone()` is main's text (the harness compares them). In `touch/home.html` the orb
+press (`orbPressList`), the poll (`paintTouch`), Settings (`wireSetNotes`: known off = main's lines; not known yet or on =
+`wireSetNotesUnsure`) and the session hooks each read `_listOn` once.
+The spoken "what's up?" count with touch on is the card's count: `card_rows` is the one place a member's rows are folded
+(receipts out, a run of pendant-sync notices = one), used by the card and by the pull (`_touch_pull`); off, the count is main's.
 
 **What the panel may show or clear (privacy).** Only a PLAIN row: no payload, or a JSON object with no truthy `sensitive`. It is
 decided twice and fails closed both times: `_PLAIN` (text SQL that reads the same on Postgres and SQLite - an object that does

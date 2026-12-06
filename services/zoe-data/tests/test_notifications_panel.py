@@ -224,7 +224,7 @@ def test_a_notifications_dot_press_opens_the_list_never_the_voiceless_pull_and_c
     touch = html[html.index("function paintTouch(d,on,pullable){"):]
     touch = touch[:touch.index("}")]
     assert "_dotNotes=!!(on&&" in touch and "_dotPull=!!(on&&pullable)" in touch       # the touch press's two inputs, worked out apart
-    assert "var pullable=!!(d&&!d.quiet&&d.enabled&&d.count>0);" in html and "if(touch)paintTouch(d,mine||" in html
+    assert "var pullable=!!(d&&!d.quiet&&d.enabled&&d.count>0);" in html and "paintTouch(d,mine||" in html
     # ONE press path (orbPress): the orb and Settings > Notifications "Show the card" both run it
     assert "orb.addEventListener('click',function(){orbPress();});" in html
     click = html[html.index("function orbPress(idlePrompt){"):]
@@ -235,7 +235,7 @@ def test_a_notifications_dot_press_opens_the_list_never_the_voiceless_pull_and_c
     listing = listing[:listing.index("\n  }")]
     assert "if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull))){orbList(idlePrompt&&'Nothing new — say “what’s up?” to hear the rest');return true;}" in listing and "orbPull" not in listing
     old = click.index("if(ready&&_dotVoiceOnly)panelVoice(")                           # flag off: the old press, branch for branch
-    assert lst < old < pull and "_listOn=!!(d&&d.notify_touch===true);" in html
+    assert lst < old < pull and "if(_listOn=!!(d&&d.notify_touch===true))paintTouch(" in html
     assert click.count("orbPull()") == 1                                               # control: a selector item still pulls
     assert "'/api/panel/notifications/open'" in html
 
@@ -1062,6 +1062,32 @@ def test_touch_flag_off_a_card_tap_is_mains_authorize_alone_and_control(env, mon
         reads.clear()
         assert run(r.pending_inbox(who)) == {**MAIN_75046B677[key], **want}, key
         assert len(reads) == 1, (key, len(reads))
+
+
+def test_the_spoken_pull_counts_what_the_card_shows_and_flag_off_is_mains_and_control(env, monkeypatch):
+    """Touch ON: "what's up?" says the number the card SHOWS - three pendant-sync notices are ONE folded row, so three syncs and one
+    note are "two" (``card_rows``, the one folding the card itself uses). Touch OFF: main's count (every unread row: "four") and the
+    folding helper is never called. NEGATIVE CONTROL run 2026-12-06: ``_touch_pull`` counting the raw rows -> "four" with touch on,
+    red here."""
+    for i in range(3):
+        _raw(env, f"sy{i}", MEMBER, "omi_sync", "Pendant synced", f"{i + 1} new recordings")
+    seed(1)
+    ctx = {"scope_user": MEMBER, "panel_id": PANEL}
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "on")
+    assert run(ns.pull_addendum(MEMBER, "voice", ctx, alone=True)) == "You have two notifications on the screen."
+    assert len(env.pushed[-1][2]["items"]) == 2                                       # the card shows the same two
+    folded: list = []
+    real = ns.card_rows
+
+    async def spy(uid):
+        folded.append(uid)
+        return await real(uid)
+    monkeypatch.setattr(ns, "card_rows", spy)
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "off")
+    assert run(ns.pull_addendum(MEMBER, "voice", ctx, alone=True)) == "You have four notifications on the screen."   # main's count
+    assert len(env.pushed[-1][2]["items"]) == 4 and folded == []                      # main's card; the folding never ran
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "on")                          # control: the spy sees the folding when on
+    assert run(ns.pull_addendum(MEMBER, "voice", ctx, alone=False)) == "And two notifications on the screen." and folded
 
 
 def _flag_reads(monkeypatch) -> list:

@@ -81,10 +81,13 @@ def test_about_me_negative_controls(tmp_path, old, new):
 
 
 @pytest.mark.parametrize("old,new", [
-    ("                        if (j && j.keep) {", "                        if (false) {"),                 # a kept row vanishes
+    ("        function mainAccept(j, row, sub) {\n            if (j && j.keep) {",
+     "        function mainAccept(j, row, sub) {\n            if (false) {"),                                    # a kept row vanishes
     ("var base = (typeof d.endpoint === 'string' && /^\\/api\\/panel\\/[a-z]+$/.test(d.endpoint)) ? d.endpoint : '/api/panel/cards';",
      "var base = d.endpoint || '/api/panel/cards';"),                                                       # taps leave the panel routes
-    ("                if (r.status === 403 && detail === 'pin_needed') say(PIN_FIRST);", ""),               # PIN-first is not said
+    ("        function mainRefused(r) {\n            return r.json().then(function (j) { return (j && j.detail) || ''; }, function () { return ''; }).then(function (detail) {\n"
+     "                if (r.status === 403 && detail === 'pin_needed') say(PIN_FIRST);",
+     "        function mainRefused(r) {\n            return r.json().then(function (j) { return (j && j.detail) || ''; }, function () { return ''; }).then(function (detail) {"),   # PIN-first is not said
 ])
 def test_review_cards_negative_controls(tmp_path, old, new):
     src = CARDS.read_text(encoding="utf-8")
@@ -129,4 +132,4 @@ def test_nothing_new_is_precached():
     for name in ("memories", "about-me", "touch-review-cards", "touch/home"):
         assert name not in block, f"{name} is precached now: bump SW_VERSION and the precache digest"
     home = (DIST / "touch" / "home.html").read_text(encoding="utf-8")
-    assert "/js/touch-review-cards.js?v=rc-5" in home, "the renderer changed: its ?v= must change with it"
+    assert "/js/touch-review-cards.js?v=rc-6" in home, "the renderer changed: its ?v= must change with it"

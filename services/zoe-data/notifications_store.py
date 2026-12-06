@@ -607,11 +607,8 @@ async def card(panel_id: str, member: str, *, touch: bool = False, touch_on: Opt
         return None
     if not _touch(touch_on):
         return await _card_flag_off(panel_id, uid)
-    try:
-        async with _db() as db:
-            rows = await _folded(db, "user_id = ?", (uid,), 50)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("notifications: card unavailable (%s)", exc.__class__.__name__)
+    rows = await card_rows(uid)
+    if rows is None:
         return None
     reg: dict = {}
     items: list = []
@@ -634,6 +631,18 @@ async def card(panel_id: str, member: str, *, touch: bool = False, touch_on: Opt
             reg[key] = _reg_note(n, False)
             items.append(_note_item(key, n, False))
     return _frame(panel_id, uid, items, reg, private=True, touch=touch)
+
+
+async def card_rows(uid: str) -> Optional[list[dict]]:
+    """The member's unread rows AS THE TOUCH CARD SHOWS THEM: receipts left out and every ``COLLAPSE_TYPES`` kind folded to ONE row
+    (``_folded``). The ONE place that folding is applied for a member: the card draws these, and the spoken pull counts them, so
+    the voice never says "three" for what the screen shows as one. None = unreadable."""
+    try:
+        async with _db() as db:
+            return await _folded(db, "user_id = ?", (uid,), 50)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("notifications: card unavailable (%s)", exc.__class__.__name__)
+        return None
 
 
 async def _card_flag_off(panel_id: str, uid: str) -> Optional[dict]:
@@ -840,16 +849,30 @@ async def pull_addendum(user_id: str, channel: str, extra_ctx: Optional[dict], *
         member = prc._member(user_id, channel, ctx)
         if not member:
             return ""
-        touch_on = touch_enabled()                     # once for the turn: the refresh, the rows and the card share it
-        await refresh(member, touch_on=touch_on)
-        rows = await unread(member, limit=50, touch_on=touch_on)
-        if not rows or not await push_card(panel_id, member, touch_on=touch_on):
+        if touch_enabled():                            # the turn's ONE read of ZOE_NOTIFICATIONS_PANEL_TOUCH, which picks the path
+            return await _touch_pull(panel_id, member, alone)
+        await refresh(member, touch_on=False)          # off: main's lines (``touch_on=False``: the callees do not read it again)
+        rows = await unread(member, limit=50, touch_on=False)
+        if not rows or not await push_card(panel_id, member, touch_on=False):
             return ""
         ANNOUNCED.setdefault(member, set()).update(r["id"] for r in rows)
         return f"You have {count_words(len(rows))} on the screen." if alone else f"And {count_words(len(rows))} on the screen."
     except Exception as exc:  # noqa: BLE001
         logger.debug("notifications: pull addendum skipped (%s)", exc.__class__.__name__)
         return ""
+
+
+async def _touch_pull(panel_id: str, member: str, alone: bool) -> str:
+    """``pull_addendum`` with touch on: the card goes, and the spoken count is the card's count - ``card_rows``, the same folding the
+    card applied (a run of pendant-sync notices is ONE row, so ONE notification). Unreadable folding = the raw count."""
+    await refresh(member, touch_on=True)
+    rows = await unread(member, limit=50, touch_on=True)
+    if not rows or not await push_card(panel_id, member, touch_on=True):
+        return ""
+    ANNOUNCED.setdefault(member, set()).update(r["id"] for r in rows)
+    shown = await card_rows(_account(member) or member)
+    n = len(shown) if shown else len(rows)
+    return f"You have {count_words(n)} on the screen." if alone else f"And {count_words(n)} on the screen."
 
 
 class ActError(Exception):
