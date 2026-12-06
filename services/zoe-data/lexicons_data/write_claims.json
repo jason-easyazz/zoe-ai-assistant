@@ -115,6 +115,7 @@
     "change_kinds": {"calendar": "calendar_changed", "reminder": "reminder_changed", "timer": "timer_changed", "note": "note_changed", "list": "list", "memory": "memory", "journal": "journal", "device": "device", "message": "message"},
     "fallback_kinds": ["journal", "device", "message"],
     "log_only_kinds": ["music"],
+    "compound_other_targets": ["people list", "contacts list", "contact list", "guest list", "list of people", "list of contacts"],
     "target_verbs": {"device": ["set", "setting", "changed", "changing", "change", "started", "starting", "start", "updated", "cancelled", "canceled", "cancel"], "message": ["sent", "sending", "send"]},
     "concrete_verbs": ["opened", "closed", "locked", "unlocked", "opening", "closing", "locking", "unlocking", "open", "close", "lock", "unlock"],
     "concrete_objects": ["door", "doors", "gate", "gates", "garage", "blind", "blinds", "curtain", "curtains", "window", "windows", "shutter", "shutters", "deadbolt", "valve", "roller door", "front door", "back door"],
@@ -130,7 +131,7 @@
     "temporal_clause_starts": ["i", "i've", "ive", "i'm", "im", "i'd", "i'll", "you", "you've", "youve", "you're", "youre", "you'd", "we", "we've", "weve", "we're", "he", "she", "they", "it", "it's", "that", "that's", "there", "everyone", "someone"],
     "discourse_openers": ["okay", "ok", "so", "well", "right", "alright", "hmm", "hm", "oh", "um", "uh", "now", "then", "and", "but", "sure", "wait", "hey", "actually", "ah"],
     "clause_starts": ["it", "it's", "that", "that's", "this", "they", "there", "he", "she", "i'm", "i'll", "you'll", "let's", "please", "don't", "won't", "no"],
-    "recap_cues": ["did you", "have you", "has it", "was it", "is it on", "is it in", "did it", "are they on", "are they in", "you added", "you said you", "did that", "is that on", "did we"],
+    "recap_cues": ["what did i", "what did you", "what have i", "what have you", "what was it i", "did i", "have i", "did you", "have you", "has it", "was it", "is it on", "is it in", "did it", "are they on", "are they in", "you added", "you said you", "did that", "is that on", "did we"],
     "promise_verbs": {
       "add": {"kind": "any", "needs_target": true},
       "put": {"kind": "any", "needs_target": true},

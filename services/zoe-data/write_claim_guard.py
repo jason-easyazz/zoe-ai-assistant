@@ -174,6 +174,9 @@ class _Lang:
     # A target noun of these kinds counts only behind one of the kind's own verbs: "I've SET the heater" / "I've SENT a message"
     # are claims; "I've made a light version" and "I've created a message for you to copy" are not (review 2026-12-06).
     target_verbs: dict = None                 # kind -> frozenset of verb tokens
+    # Phrases that hold a target word but name something this guard does not own ("your people list" is the contacts, not a
+    # list): taken out of the clause before its kinds are named (live 2026-12-06: a saved contact was answered "didn't manage").
+    compound_other_targets: tuple = ()
     concrete_verbs: frozenset = frozenset()
     concrete_objects: frozenset = frozenset()
     home_request_verbs: frozenset = frozenset()
@@ -271,6 +274,7 @@ def _langs() -> tuple:
             affirmatives=words("affirmatives"),
             when_verbs=words("when_verbs"), when_words=words("when_words"),
             target_verbs={str(k): frozenset(_phrase(x) for x in (v or [])) for k, v in (lex.get("target_verbs") or {}).items()},
+            compound_other_targets=phrases("compound_other_targets"),
             concrete_verbs=words("concrete_verbs"), concrete_objects=words("concrete_objects"),
             home_request_verbs=words("home_request_verbs"),
         ))
@@ -589,6 +593,9 @@ def standing_allowed(user_text: str) -> bool:
 def _named_kinds(padded: str, lang: "_Lang", verb: Optional[str] = None) -> tuple:
     """The known target kinds a clause names ("… to your shopping list" -> ("list",)). A ``fallback_kinds`` noun ("the heater")
     counts only when no other kind is named ("I've set a reminder to check the heater" is a reminder claim)."""
+    for other in lang.compound_other_targets:
+        if _has_phrase(padded, other):
+            padded = padded.replace(" " + other + " ", " ")
     named = tuple(kind for kind, phrases_ in lang.targets.items() if any(_has_phrase(padded, p) for p in phrases_))
     if verb is not None and lang.target_verbs:
         # ``verb``: the claim verb of the clause (None = a user's request, where any naming counts)
@@ -1066,6 +1073,14 @@ def has_claim_token(text: str) -> bool:
                for lang in _langs() for t in toks)
 
 
+def _is_fragment(unit: str) -> bool:
+    """A unit that starts in lower case: the rest of the sentence before it, cut off by an early full stop or a list break.
+    Spoken straight after a replaced claim it reads as nonsense ("I didn't manage to add that. sourdough bread, and oat milk."
+    - live 2026-12-06), so it goes with the claim it belonged to."""
+    first = unit.lstrip()[:1]
+    return bool(first) and first.islower()
+
+
 def _first_clause_head(unit: str) -> str:
     """The reply's first clause, when ``ZOE_FIRST_CLAUSE_RELEASE`` lets it go out ahead of the rest of its unit; else ''. The
     caller passes the reply's FIRST unit only. Shared by ``guard_text`` and ``guard_stream`` so both cut the same head."""
@@ -1174,7 +1189,12 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
         forget_turn = _is_forget_request(user_text)
         cal_turn = calendar_turn(user_text)
         hm_turn = home_turn(user_text)
+        frag = False        # the unit before this one was replaced: a lower-case continuation is its tail, never spoken alone
         for i, sentence in enumerate(split_sentences(reply)):
+            if frag:
+                if _is_fragment(sentence):
+                    continue
+                frag = False
             claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn)
             if claim is None:
                 out.append(sentence)
@@ -1202,6 +1222,7 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
             head = _first_clause_head(sentence) if i == 0 else ""
             if head:
                 out.append(head)
+            frag = True
             if not replaced and claim.honest:
                 replaced = True
                 _note_replaced(session_id, claim, sentence)
@@ -1251,12 +1272,13 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     quiet = None        # the claim dropped silently on an emotional turn (guard_text does the same)
     dropped = None      # a re-claim of an earlier replaced claim, dropped (guard_text does the same)
     spoke = False       # any word of the reply has gone out
+    frag = False        # the unit before this one was replaced: a lower-case continuation is its tail (guard_text does the same)
     first_unit = True   # no unit of the reply has been judged yet (ZOE_FIRST_CLAUSE_RELEASE applies to this one only)
     pending_head = ""   # the first clause kept in front of a pending in-progress claim's honest line (guard_text does the same)
 
     def block(sentence: str, claim: Claim) -> Optional[str]:
         """An unsupported claim: None = release the sentence untouched (shadow); else the text to release instead."""
-        nonlocal replaced, quiet, dropped
+        nonlocal replaced, quiet, dropped, frag
         claim = _as_forget_claim(claim, user_text)
         if _log_only(claim):
             _log_decision(claim, False, "logged")
@@ -1269,6 +1291,7 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
         _log_decision(claim, False, "logged" if m == "shadow" else "replaced")
         if m == "shadow":
             return None
+        frag = True
         if replaced or not claim.honest:
             return ""                      # a second claim in the same reply is dropped (guard_text does the same)
         replaced = True
@@ -1288,8 +1311,13 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     def judge(sentence: str):
         """None = release the sentence untouched; a string = release that instead (may be empty); a Claim = an in-progress
         claim to hold until a receipt or the end of the turn."""
-        nonlocal head, unit_clear, first_unit, pending_head
+        nonlocal head, unit_clear, first_unit, pending_head, frag
         whole = head + sentence
+        if frag:
+            if _is_fragment(whole):
+                head, unit_clear, first_unit = "", False, False
+                return ""                   # the tail of a unit that was just replaced (guard_text does the same)
+            frag = False
         # The reply's first clause stays in front of an honest line (ZOE_FIRST_CLAUSE_RELEASE), whether or not it already left.
         h = _first_clause_head(sentence) if (first_unit and not head) else ""
         head = ""
