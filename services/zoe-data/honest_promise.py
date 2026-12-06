@@ -4,7 +4,8 @@ Zoe never speaks unprompted (VISION Principle 10), so "I'll check in with you to
 ``ZOE_COMMITMENTS`` off|shadow no check-back is armed at all, and in ``enforce`` it is only brought up when the member asks "what's up?".
 A sentence of her reply that promises a check-in / follow-up / circling back is therefore replaced, deterministically, by what she CAN do:
 
-  off | shadow   "I can't check in by myself, but I can set a reminder for tomorrow. Want me to?"
+  off            nothing at all: the reply passes through untouched, byte for byte (ZOE_COMMITMENTS=off is main exactly)
+  shadow         "I can't check in by myself, but I can set a reminder for tomorrow. Want me to?"
   enforce        "Ask me 'what's up?' tomorrow and I'll bring it up." - ONLY when the recorder would really arm that sentence
                  (``commitments.would_arm``: tracked member, no off-record/distress wall, a check-back with a resolved due time);
                  any other sentence gets the reminder offer, so the new line never repeats an unbacked promise
@@ -201,6 +202,8 @@ def rewrite(text: str, mode: str = "shadow", can_arm=None) -> str:
 def rewrite_text(text: str, can_arm=None) -> str:
     """The one-shot form for a finished reply (a turn that made a reminder is the caller's to skip). Never raises."""
     try:
+        if _mode() == "off":
+            return text
         out = rewrite(text, _mode(), can_arm)
         if out != text:
             logger.info("HONEST_PROMISE rewritten mode=%s", _mode())
@@ -218,6 +221,8 @@ def _phrase(kind: str, sentence: str, armed: bool) -> str:
 async def rewrite_text_async(text: str, can_arm=None) -> str:
     """``rewrite_text`` for an async ``can_arm`` (the recorder's forgotten-subject check is a ledger read). Never raises."""
     try:
+        if _mode() == "off":
+            return text
         ps = PromiseStream(_mode(), can_arm)
         await _ensure_warm(text)
         out = await ps.resolve(ps.feed(text) + ps.finish())
@@ -369,6 +374,10 @@ async def filter_stream(inner: AsyncIterator[str], can_arm=None, backed=None) ->
     really made, or a check-back really armed, in this turn. A tool's start or result sentinel proves nothing (a read-only tool, a failed
     call), so sentinels just pass through. ``can_arm`` may be a coroutine function (the wording is then resolved once the sentence is
     complete). Fail-open."""
+    if _mode() == "off":                    # (also when called directly) zero hold, byte-identical
+        async for delta in inner:
+            yield delta
+        return
     ps = PromiseStream(_mode(), can_arm, backed)
     async for delta in inner:
         if delta.startswith(_SENT):
@@ -398,6 +407,8 @@ async def filter_stream(inner: AsyncIterator[str], can_arm=None, backed=None) ->
 
 def wrap(inner: AsyncIterator[str], can_arm=None, backed=None) -> AsyncIterator[str]:
     try:
+        if _mode() == "off":            # ZOE_COMMITMENTS=off is main exactly: the stream object itself, nothing held, nothing read
+            return inner
         return filter_stream(inner, can_arm, backed)
     except Exception:  # noqa: BLE001
         return inner

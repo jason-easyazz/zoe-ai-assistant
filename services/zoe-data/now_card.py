@@ -447,12 +447,17 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
         # A rebuild that started before a member erase / a forget must not write after it (it would bring deleted content back): the write
         # runs under the member's erase gate (held through the commit), is dropped when the erase generation moved since it was scheduled,
         # and is dropped when the finished card now names something forgotten (the forget ledger is read at WRITE time, strict).
-        async with erase_gate.writing(uid, gen) as live:
-            if not live:
-                return {"user_id": uid, "status": "erased_since_scheduled"}
-            if await _forgotten(uid, text):
-                return {"user_id": uid, "status": "forgotten_since_gather"}
+        import commitments
+
+        if commitments.mode() == "off":      # ZOE_COMMITMENTS=off is main exactly: no erase gate, no extra forgotten read, today's write
             written = await erase_watermark.guarded_write(uid, "now_card", write, undo)
+        else:
+            async with erase_gate.writing(uid, gen) as live:
+                if not live:
+                    return {"user_id": uid, "status": "erased_since_scheduled"}
+                if await _forgotten(uid, text):
+                    return {"user_id": uid, "status": "forgotten_since_gather"}
+                written = await erase_watermark.guarded_write(uid, "now_card", write, undo)
         if written is None:
             return {"user_id": uid, "status": "erased_since_cycle"}
         # a promise gathered before an entity forget erased it must not stay stored (review on #2796): re-check the written

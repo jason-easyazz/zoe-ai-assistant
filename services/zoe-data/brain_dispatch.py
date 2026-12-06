@@ -1225,6 +1225,9 @@ async def _honest_promise_text(reply: str, started: float, user_id: str, kwargs:
         import honest_promise
         import write_receipts
 
+        if honest_promise._mode() == "off":
+            return reply
+
         if write_receipts.has(user_id, started, "reminder") or write_receipts.has(user_id, started, "promise"):
             return reply
         return await honest_promise.rewrite_text_async(reply, _can_arm(user_id, message))

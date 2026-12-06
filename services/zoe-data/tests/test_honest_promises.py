@@ -30,10 +30,58 @@ ENFORCE_OFFER = "Ask me 'what's up?' tomorrow and I'll bring it up."
 
 # ── wording ────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("mode", ["off", "shadow"])
-def test_a_promised_check_in_becomes_the_honest_offer(monkeypatch, mode):
-    monkeypatch.setenv(cm.ENV, mode)
+def test_a_promised_check_in_becomes_the_honest_offer(monkeypatch):
+    monkeypatch.setenv(cm.ENV, "shadow")
     assert hp.rewrite_text(PROMISE, lambda b, t: True) == f"Sure, {SHADOW_OFFER} Anything else?"      # never the enforce line outside enforce
+
+
+def test_commitments_off_is_main_exactly_no_hold_no_rewrite_no_extra_read(monkeypatch):
+    """ZOE_COMMITMENTS=off: the stream object itself comes back (nothing wraps it), a direct filter yields the very same deltas one for one,
+    the one-shot is untouched, and a card rebuild makes no extra forgotten read and takes no erase gate."""
+    monkeypatch.setenv(cm.ENV, "off")
+    deltas = _cuts("Sure, I'll check in tomorrow about the car service. I'", 3)
+
+    async def src():
+        for d in deltas:
+            yield d
+    inner = src()
+    assert hp.wrap(inner) is inner
+
+    async def collect():
+        return [x async for x in hp.filter_stream(src())]
+    assert asyncio.run(collect()) == deltas                                                         # byte-identical, chunk for chunk
+    assert hp.rewrite_text(PROMISE) == PROMISE and asyncio.run(hp.rewrite_text_async(PROMISE)) == PROMISE
+    import brain_dispatch as bd
+    assert asyncio.run(bd._honest_promise_text(PROMISE, 0.0, MEMBER, {})) == PROMISE
+
+
+def test_commitments_off_a_card_rebuild_makes_no_extra_forgotten_read_or_gate(env, card, monkeypatch):
+    import user_erase_gate as erase_gate
+
+    monkeypatch.setenv(cm.ENV, "off")
+    calls = []
+
+    async def forgotten(uid, text):
+        calls.append("forgotten")
+        return False
+
+    class Spy:
+        def __init__(self, real):
+            self.real = real
+
+        def __getattr__(self, k):
+            return getattr(self.real, k)
+
+        def writing(self, *a, **k):
+            calls.append("gate")
+            return self.real.writing(*a, **k)
+    monkeypatch.setattr(nc, "_forgotten", forgotten)
+    monkeypatch.setitem(__import__("sys").modules, "user_erase_gate", Spy(erase_gate))
+    assert asyncio.run(nc.rebuild(MEMBER))["status"] in ("ok", "empty")
+    assert calls == [] and MEMBER in card.rows                                                     # written as before, nothing extra
+    monkeypatch.setenv(cm.ENV, "shadow")
+    asyncio.run(nc.rebuild(MEMBER))
+    assert calls == ["gate", "forgotten"]                                                          # shadow / enforce keep the write-time guards
 
 
 def test_enforce_says_ask_me_only_when_the_recorder_would_arm_it(monkeypatch):
