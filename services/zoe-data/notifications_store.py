@@ -84,7 +84,8 @@ def enabled() -> bool:
 def touch_enabled() -> bool:
     """``ZOE_NOTIFICATIONS_PANEL_TOUCH`` = on | off (default ON, read per call): may the PANEL ITSELF (the kiosk, nobody identified)
     list and clear the household's touch-safe notifications on an orb press? Off = that press asks for a voice, as before."""
-    return enabled() and env_str("ZOE_NOTIFICATIONS_PANEL_TOUCH", "on").strip().lower() != "off"
+    # the touch flag FIRST: with it off this is exactly one flag read; the master is read only when touch is on
+    return env_str("ZOE_NOTIFICATIONS_PANEL_TOUCH", "on").strip().lower() != "off" and enabled()
 
 
 def _touch(touch_on: Optional[bool]) -> bool:

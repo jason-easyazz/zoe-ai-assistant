@@ -1366,3 +1366,31 @@ def test_a_device_notice_is_not_hidden_by_500_newer_rows_of_other_kinds_and_cont
     env.conn.commit()
     card = run(ns.panel_card(PANEL))
     assert card is None or all(it["id"] == "locked" for it in card["items"])           # control
+
+
+def test_touch_flag_off_costs_one_env_read_and_the_master_is_not_read(monkeypatch):
+    """Review 6 December: ``touch_enabled()`` reads the TOUCH flag first and short-circuits, so with it off the answer costs exactly
+    one environment read - the master ``ZOE_NOTIFICATIONS`` is read only when touch is on. Control run: the old order
+    (``enabled() and ...``) -> the master is read too (2 reads)."""
+    import notifications_store as ns
+
+    reads: list = []
+    real = ns.env_str
+    monkeypatch.setattr(ns, "env_str", lambda name, default="": (reads.append(name), real(name, default))[1])
+
+    monkeypatch.setenv("ZOE_NOTIFICATIONS", "on")
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "off")
+    assert ns.touch_enabled() is False
+    assert reads == ["ZOE_NOTIFICATIONS_PANEL_TOUCH"], reads
+
+    reads.clear()
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "on")
+    assert ns.touch_enabled() is True
+    assert reads == ["ZOE_NOTIFICATIONS_PANEL_TOUCH", "ZOE_NOTIFICATIONS"], reads
+
+    reads.clear()
+    monkeypatch.setenv("ZOE_NOTIFICATIONS", "off")                      # the master off still turns touch off (same truth table as before)
+    assert ns.touch_enabled() is False
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "off")
+    assert ns.touch_enabled() is False
+
