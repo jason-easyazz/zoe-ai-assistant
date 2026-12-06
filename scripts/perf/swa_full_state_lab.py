@@ -25,10 +25,12 @@ import argparse
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
 import urllib.request
+import uuid
 
 WORDS = ("amber basil cedar dune ember fjord grove harbor iris juniper kelp lumen maple nectar "
          "onyx pebble quartz river sable tundra umber velvet willow xenon yarrow zephyr").split()
@@ -66,22 +68,52 @@ def complete(port: int, prompt, n_predict: int = 12, cache_prompt: bool = True) 
             "prompt_ms": round(t.get("prompt_ms", 0), 1), "tokens_cached": r.get("tokens_cached")}
 
 
+UP_WAIT_S = 240
+
+
+def port_free(port: int) -> bool:
+    """True when nothing is listening on (or has bound) 127.0.0.1:port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sk:
+        try:
+            sk.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def serves_nonce(port: int, nonce: str) -> bool:
+    """True when the server answering on the port reports THIS run's alias (so it is the process we spawned, not another
+    server that already held the port)."""
+    try:
+        body = urllib.request.urlopen(f"http://127.0.0.1:{port}/props", timeout=2).read().decode("utf-8", "replace")
+    except Exception:
+        return False
+    return nonce in body
+
+
 class Server:
     def __init__(self, a, cache_ram: int, log: str):
         self.port = a.port
+        if not port_free(self.port):
+            raise SystemExit(f"refusing: port {self.port} is already in use (another server, maybe the live brain); pick a free scratch port")
+        nonce = "swa-lab-" + uuid.uuid4().hex
         cmd = ["nice", "-n", "19", a.server, "-m", a.model, "--host", "127.0.0.1", "--port", str(a.port),
+               "--alias", nonce,
                "--swa-full", "--parallel", "1", "--cache-ram", str(cache_ram), "--ctx-size", str(a.ctx),
                "-t", str(a.threads), "-lv", "4", "--no-warmup"]
         self.logf = open(log, "w")
         self.p = subprocess.Popen(cmd, stdout=self.logf, stderr=subprocess.STDOUT)
-        for _ in range(240):
+        for _ in range(UP_WAIT_S):
             time.sleep(1)
+            if self.p.poll() is not None:
+                raise SystemExit("server died; see " + log)
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{self.port}/health", timeout=2).read()
-                return
             except Exception:
-                if self.p.poll() is not None:
-                    raise SystemExit("server died; see " + log)
+                continue
+            if serves_nonce(self.port, nonce):     # up AND ours: the child is alive and the server on the port carries our alias
+                return
+        self.stop()
         raise SystemExit("server did not come up")
 
     def stop(self):

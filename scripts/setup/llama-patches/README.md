@@ -154,9 +154,16 @@ grep MemAvailable /proc/meminfo
 #   e) journal: 'prompt eval' token counts right after 'selected slot by LRU' (should be small, not the full prompt)
 journalctl --user -u llama-server --since -24h | grep -A3 'selected slot by LRU' | grep 'prompt eval'
 
-# 4. release the window (close fd 9), or on any failure roll back:
+# 4. success: release the window (close fd 9) and keep the drop-in.
+exec 9>&-
+```
+
+Rollback (instead of step 4, only on a failed step; never after a pass):
+
+```bash
 rm ~/.config/systemd/user/llama-server.service.d/swa-full-state.conf
 systemctl --user daemon-reload && systemctl --user restart llama-server
+exec 9>&-
 ```
 
 Pass bar: replay PASS, outputs byte-identical to stock, `MemAvailable` stays healthy over 24 h, and the

@@ -28,10 +28,17 @@ def test_patch_is_small_and_gated_on_swa_full():
 
 def _run_recipe(home: Path, dest) -> "subprocess.CompletedProcess":
     """The recipe under a fake HOME. A recipe that fails to refuse would only ever touch ``home`` (a temp dir), never the real tree;
-    a timeout (it passed the guard and sits in its wait/build steps) is reported as a failed refusal."""
+    a timeout (it passed the guard and sits in its wait/build steps) is reported as a failed refusal. The host-load gate
+    (a running voice landing via ``pgrep``, MemAvailable via ``awk``) is stubbed CLEAR so the result never depends on the box."""
+    fake = home / "fakebin"
+    fake.mkdir(exist_ok=True)
+    (fake / "pgrep").write_text("#!/bin/sh\nexit 1\n")
+    (fake / "awk").write_text("#!/bin/sh\necho 99999999\n")
+    for f in fake.iterdir():
+        f.chmod(0o755)
     try:
         return subprocess.run(["bash", str(PK / "apply_and_build.sh"), "--dest", str(dest)],
-                              env={"HOME": str(home), "PATH": "/usr/bin:/bin"}, capture_output=True, text=True, timeout=20)
+                              env={"HOME": str(home), "PATH": f"{fake}:/usr/bin:/bin"}, capture_output=True, text=True, timeout=20)
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess([], 99, "", "did not refuse (still running past the guard)")
 
@@ -71,8 +78,11 @@ def test_control_a_sibling_destination_passes_the_guard(tmp_path):
     """A name that merely shares the live tree's prefix is not inside it: the recipe gets past the guard (and, with no source to copy
     here, fails or waits later, never with the guard's message)."""
     _live(tmp_path)
-    r = _run_recipe(tmp_path, tmp_path / "llama.cpp-b13004-swafix")
+    dest = tmp_path / "llama.cpp-b13004-swafix"
+    r = _run_recipe(tmp_path, dest)
     assert "refusing" not in r.stderr
+    # ... and it really reached the NEXT step: the destination was created, and the (absent) source made the patch step fail there
+    assert dest.is_dir() and r.returncode == 1 and "patch does not apply" in r.stderr
 
 
 def test_lab_script_refuses_the_live_port_and_filler_is_stable():
@@ -130,3 +140,108 @@ def test_readme_lab_command_runs_under_the_night_guard_and_both_locks():
     assert "flock -w 3600 /tmp/zoe-voice-harness.lock" in cmd and "/tmp/zoe-brain-window.lock" in cmd
     assert "scripts/landing/night_busy.sh test" in cmd
     assert cmd.index("night_busy.sh") < cmd.index("swa_full_state_lab.py --server")
+
+
+def _fake_popen(monkeypatch, mod, alive=True):
+    calls: list = []
+
+    class P:
+        def poll(self):
+            return None if alive else 1
+
+        def terminate(self):
+            pass
+
+        def wait(self, t=None):
+            pass
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(mod.subprocess, "Popen", lambda cmd, **k: calls.append(cmd) or P())
+    monkeypatch.setattr(mod.time, "sleep", lambda s: None)
+    return calls
+
+
+def _args(mod, tmp_path, port):
+    import types
+
+    return types.SimpleNamespace(port=port, server="/bin/true", model="m", ctx=8192, threads=1)
+
+
+def test_server_refuses_a_port_that_is_already_in_use_before_spawning(monkeypatch, tmp_path):
+    import socket
+
+    mod = _lab()
+    calls = _fake_popen(monkeypatch, mod)
+    with socket.socket() as busy:
+        busy.bind(("127.0.0.1", 0))
+        busy.listen(1)
+        with pytest.raises(SystemExit, match="already in use"):
+            mod.Server(_args(mod, tmp_path, busy.getsockname()[1]), 256, str(tmp_path / "l.log"))
+    assert calls == [], "nothing was spawned"
+
+
+def _decoy(body: str):
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(body.encode() if self.path != "/props" or body != "NONCE" else self.server.nonce.encode())
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    srv.nonce = ""
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_health_from_a_server_that_is_not_ours_is_not_accepted(monkeypatch, tmp_path):
+    mod = _lab()
+    monkeypatch.setattr(mod, "UP_WAIT_S", 3)
+    calls = _fake_popen(monkeypatch, mod)
+    other = _decoy("{}")                       # answers /health and /props, but never with this run's alias
+    port = other.server_address[1]
+    monkeypatch.setattr(mod, "port_free", lambda p: True)    # the decoy appears AFTER the pre-check, as a race would
+    try:
+        with pytest.raises(SystemExit, match="did not come up"):
+            mod.Server(_args(mod, tmp_path, port), 256, str(tmp_path / "l.log"))
+    finally:
+        other.shutdown()
+    assert len(calls) == 1 and "--alias" in calls[0]
+
+
+def test_control_a_server_carrying_our_alias_is_accepted(monkeypatch, tmp_path):
+    mod = _lab()
+    calls = _fake_popen(monkeypatch, mod)
+    other = _decoy("NONCE")
+    monkeypatch.setattr(mod, "port_free", lambda p: True)
+    real_popen = mod.subprocess.Popen
+
+    def spawn(cmd, **k):                        # the "child" announces the alias it was given
+        other.nonce = cmd[cmd.index("--alias") + 1]
+        return real_popen(cmd, **k)
+
+    monkeypatch.setattr(mod.subprocess, "Popen", spawn)
+    try:
+        srv = mod.Server(_args(mod, tmp_path, other.server_address[1]), 256, str(tmp_path / "l.log"))
+    finally:
+        other.shutdown()
+    assert srv.port == other.server_address[1]
+
+
+def test_a_dead_child_is_never_accepted_even_if_something_answers(monkeypatch, tmp_path):
+    mod = _lab()
+    _fake_popen(monkeypatch, mod, alive=False)
+    other = _decoy("NONCE")
+    monkeypatch.setattr(mod, "port_free", lambda p: True)
+    try:
+        with pytest.raises(SystemExit, match="server died"):
+            mod.Server(_args(mod, tmp_path, other.server_address[1]), 256, str(tmp_path / "l.log"))
+    finally:
+        other.shutdown()
