@@ -236,12 +236,15 @@ class PolishStream:
         self._out: list = []           # everything released (the caller reads the tail for the next turn's cap)
         self.scrubbed = 0
         self.dropped = 0
+        self.dropped_at_end = False
+        self._stock_last = False
 
     def _release(self, text: str) -> str:
         if not self._out:
             text = text.lstrip()      # a dropped first sentence must not leave the next one's leading space
         if text:
             self._out.append(text)
+            self._stock_last = False     # something was said after any held stock line: that line is not the reply's end
         return text
 
     def _sentence(self, sent: str) -> str:
@@ -263,6 +266,7 @@ class PolishStream:
             return ""
         if self.stock and is_stock_line(text):
             self._stock_held = True          # never released: dropped when anything else is said, else replaced at finish
+            self._stock_last = True
             return ""                        # ... and it is not "text that follows": a held question stays held, so the reply still ends on a statement
         out = ""
         if self._held:                  # a question that is not the last sentence after all: a sentence that SURVIVES follows it
@@ -284,6 +288,12 @@ class PolishStream:
             end = _next_end(self._buf)
             if end < 0:
                 return out
+            # The splitter only finds an end once the whitespace after it has arrived (its lookahead), so that whitespace is
+            # already here: release it WITH the sentence. Left in the buffer it rode out with the NEXT sentence, and the claim
+            # guard downstream holds any text that ends in punctuation until its whitespace arrives - so sentence 1 waited for
+            # sentence 2 to finish (~0.5 s on most voice turns, deepdive 2026-12-05). Same bytes overall; only the cut moves.
+            ws = len(self._buf) - end - len(self._buf[end:].lstrip())
+            end += ws
             sent, self._buf = self._buf[:end], self._buf[end:]
             try:
                 out += self._sentence(sent)
@@ -300,9 +310,11 @@ class PolishStream:
         if self._held:
             self.dropped += 1
             self._held = ""
+            self.dropped_at_end = True
         if self._stock_held:
             self.dropped += 1
             self._stock_held = False
+            self.dropped_at_end = self.dropped_at_end or self._stock_last   # only a stock line that ENDED the reply
             if not self._out and not out:
                 out += self._release(STOCK_REPLACEMENT)     # the stock line was ALL there was: say one true thing instead
         return out
@@ -314,7 +326,10 @@ class PolishStream:
 def polish(text: str, message: str = "", previous_ended_on_question: bool = False, *, strict_cap: bool = False, stock: bool = False) -> str:
     """The whole reply, polished. Pure; the batch form of :class:`PolishStream`."""
     p = PolishStream(closer_lexicon_for(message), previous_ended_on_question, strict_cap=strict_cap, stock=stock)
-    return p.feed(text) + p.finish()
+    out = p.feed(text) + p.finish()
+    # A sentence's trailing whitespace is released WITH it (streaming); when the reply's last sentence is then dropped, the
+    # whole-text form drops that whitespace too, as it always did. (A live stream keeps it: harmless at the end of speech.)
+    return out.rstrip() if getattr(p, "dropped_at_end", False) else out
 
 
 async def filter_stream(deltas: AsyncIterator[str], message: str, user_id: str = "", session_id: str = "") -> AsyncIterator[str]:

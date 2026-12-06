@@ -39,6 +39,8 @@ claim left stale by a crash is re-taken after ``STALE_CLAIM_S`` with an existenc
 """
 from __future__ import annotations
 
+import memory_actor
+import kernel_door
 import json
 import logging
 from datetime import datetime, timedelta, timezone
@@ -46,6 +48,7 @@ from typing import Any, Optional
 
 import omi_day_review as dr
 import user_erase_gate as erase_gate
+import people_service
 
 logger = logging.getLogger(__name__)
 
@@ -114,20 +117,23 @@ async def _role(db, user_id: str) -> str:
         return "user"
 
 
+@kernel_door.scoped      # each approved item is a unit of work (the writers are dispatched by name, WRITERS): one request scope
 async def write_calendar_event(user_id: str, c: dict, via: str) -> str:
     p = c["payload"]
     if not p.get("date"):
         raise ApplyError("needs_date", 422)
-    from calendar_service import create_event_record
+    from calendar_service import create_event_record, stamps_now
     from db_compat import get_compat_db
 
+    stamps_at = stamps_now()      # the Zoe OS calendar door: stamped before anything is awaited
     async with get_compat_db() as db:
         cur = await db.execute("SELECT id FROM events WHERE user_id = ? AND deleted = 0 AND metadata LIKE ?", (user_id, f'%"{c["id"]}"%'))
         row = await cur.fetchone()
         if row:                                   # a retried approval after a crash: the event is already there
             return f"events:{row['id']}"
         rec = await create_event_record(db, user_id=user_id, title=p["title"], start_date=p["date"], start_time=p.get("time") or None,
-                                        all_day=not p.get("time"), visibility="personal", metadata=json.dumps(_prov(c, via)))
+                                        all_day=not p.get("time"), visibility="personal", metadata=json.dumps(_prov(c, via)),
+                                        actor=user_id, stamps_at=stamps_at)
         await db.commit()
     return f"events:{rec['id']}"
 
@@ -151,6 +157,7 @@ async def _list_add(user_id: str, list_type: str, text: str) -> str:
     return f"list_items:{out['item_id']}"
 
 
+@kernel_door.scoped
 async def write_list_item(user_id: str, c: dict, via: str) -> str:
     return await _list_add(user_id, c["payload"].get("list") or "shopping", c["payload"]["item"])
 
@@ -173,11 +180,13 @@ async def write_follow_up(user_id: str, c: dict, via: str) -> str:
     raise ApplyError("not_stored")
 
 
+@kernel_door.scoped
 async def write_reminder(user_id: str, c: dict, via: str) -> str:
     from db_compat import get_compat_db
     from models import ReminderCreate
-    from reminder_service import create_reminder_record
+    from reminder_service import create_reminder_record, stamps_now
 
+    stamps_at = stamps_now()      # the Zoe OS reminders door is told who the reminder is for: stamped before anything is awaited
     p = c["payload"]
     async with get_compat_db() as db:
         cur = await db.execute("SELECT id FROM reminders WHERE user_id = ? AND deleted = 0 AND title = ? AND description LIKE ?",
@@ -188,7 +197,7 @@ async def write_reminder(user_id: str, c: dict, via: str) -> str:
         made = await create_reminder_record(
             ReminderCreate(title=p["title"], description=f"From your pendant on {c['day_local']} (you approved it; ref {c['id'][:8]}).",
                            due_date=p.get("date") or None, due_time=p.get("time") or None),
-            user={"user_id": user_id, "role": await _role(db, user_id)}, db=db)
+            user={"user_id": user_id, "role": await _role(db, user_id)}, db=db, stamps_at=stamps_at)
         await db.commit()
     rid = str(made.get("id") or "")
     if not rid:
@@ -196,18 +205,23 @@ async def write_reminder(user_id: str, c: dict, via: str) -> str:
     return f"reminders:{rid}"
 
 
+@kernel_door.scoped
 async def write_person(user_id: str, c: dict, via: str) -> str:
     import contacts_store
     from db_compat import get_compat_db
 
+    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before anything is awaited
     p = c["payload"]
     async with get_compat_db() as db:
-        pid, _created = await contacts_store.ensure_person(db, user_id, p["name"], relationship=p.get("relation") or None)
+        pid, _created = await contacts_store.ensure_person(db, user_id, p["name"], relationship=p.get("relation") or None,
+                                                           actor=user_id, stamps_at=stamps_at)
         await db.commit()
     return f"people:{pid}"
 
 
+@kernel_door.scoped
 async def write_owner_fact(user_id: str, c: dict, via: str) -> str:
+    acting = memory_actor.member(user_id)
     import memory_authority as auth
     from memory_service import get_memory_service
 
@@ -224,7 +238,7 @@ async def write_owner_fact(user_id: str, c: dict, via: str) -> str:
         c["payload"]["fact"], user_id=user_id, source=dr.WRITER, origin=dr.WRITER, memory_type="fact",
         confidence=0.9, source_excerpt=ev.get("quote") or None, anchor_text=ev.get("quote") or None,
         turn_ref=f"omi_recording:{ev.get('recording_id', '')}", authority="user_confirmed",
-        metadata={"provenance": dr.PROVENANCE, **_prov(c, via)})
+        metadata={"provenance": dr.PROVENANCE, **_prov(c, via)}, acting=acting)
     if ref is None:                                # the forget shield, an opt-out, a dedup: NOT written, and the owner is told
         raise ApplyError("not_stored")
     return f"memory:{ref.id}"
@@ -243,11 +257,13 @@ async def _own_person(user_id: str, pid: str) -> dict:
     return {k: row[k] for k in ("id", "name", "birthday", "relationship", "visibility")}
 
 
+@kernel_door.scoped
 async def write_person_fact(user_id: str, c: dict, via: str) -> str:
     """A fact about one of the owner's people, into the owner's memory linked to that person. Trust order (owner 2026-10-18):
     the owner's own words > confirmed > inferred, and a fact the person said about themself (``stated_by_subject``) and one the owner
     said about them (``owner_stated``) never silently overwrite each other: this is ADD only, and a contradiction with ANY approved
     row about the person - whoever said it, whatever wrote it - is held for the owner (``held_conflict``)."""
+    acting = memory_actor.member(user_id)
     from memory_service import get_memory_service
 
     p = c["payload"]
@@ -276,18 +292,20 @@ async def write_person_fact(user_id: str, c: dict, via: str) -> str:
         turn_ref=dr.turn_ref_for(segs, str(ev.get("recording_id") or "")), authority="user_confirmed",
         entity_type="person", entity_id=person["id"], tags=["person", "pendant"],
         metadata={"provenance": dr.PROVENANCE, **_prov(c, via), "stated_by": p.get("stated_by") or dr.OWNER_STATED,
-                  "person_id": person["id"], "segment_ids": segs, "edited_by_owner": bool(p.get("edited_by_owner"))})
+                  "person_id": person["id"], "segment_ids": segs, "edited_by_owner": bool(p.get("edited_by_owner"))}, acting=acting)
     if ref is None:                            # the forget shield, an opt-out, a dedup: NOT written, and the owner is told
         raise ApplyError("not_stored")
     return f"memory:{ref.id}"
 
 
+@kernel_door.scoped
 async def write_person_relation(user_id: str, c: dict, via: str) -> str:
     """The person's relationship to the owner, on the owner's PERSONAL people row, only where none is set. A family-visible row is
     refused (``shared_person``): writing there would tell every member what the owner's pendant heard. A different relationship
     already set is held for the owner (``held_conflict``), never overwritten."""
     from db_compat import get_compat_db
 
+    stamps_at = people_service.stamps_now()      # the Zoe OS contacts door: stamped before the contact is read
     p = c["payload"]
     person = await _own_person(user_id, str(p.get("person_id") or ""))
     if str(person.get("visibility") or "") != "personal":
@@ -302,12 +320,17 @@ async def write_person_relation(user_id: str, c: dict, via: str) -> str:
             # THIS approval's own write when a crash left its intent recorded (below); otherwise someone else's, only linked
             return ref if c.get("written_ref") == ref else "known:" + ref
         raise ApplyError("held_conflict")
-    async with get_compat_db() as db:
+    import kernel_door
+
+    # ``done`` FOLLOWS THE COMMIT: the contacts door's report is held until this block has ended. A commit that raises (the
+    # update is rolled back) is reported ``failed``, never ``done`` for a relationship that was not stored.
+    async with kernel_door.reports_after(), get_compat_db() as db:
         # the intent FIRST: a crash between the people update and the final ``written_ref`` must leave a pointer a forget can follow
         await db.execute("UPDATE omi_day_candidates SET written_ref = ? WHERE id = ? AND user_id = ? AND status = 'approving'",
                          (ref, c["id"], user_id))
-        cur = await db.execute("UPDATE people SET relationship = ? WHERE id = ? AND user_id = ? AND relationship IS NULL "
-                               "AND (deleted = 0 OR deleted IS NULL)", (rel, person["id"], user_id))
+        cur = await people_service.write_contact(db, "reviewed_relation", (rel, person["id"], user_id), actor=user_id,
+                                                 person_id=person["id"], owner=user_id, visibility="personal", stamps_at=stamps_at,
+                                                 guarded=True)      # 0 rows (set meanwhile) is reported failed, not done
         await db.commit()
     if not getattr(cur, "rowcount", 0):
         raise ApplyError("held_conflict")      # set (or removed) between the read and the write: the owner looks again
@@ -377,7 +400,7 @@ async def write_conversation_note(user_id: str, c: dict, via: str) -> str:
                                                    at_epoch=at)
 
 
-async def unwrite(user_id: str, rows: list) -> int:
+async def unwrite(user_id: str, rows: list, *, gate_held: bool = False) -> int:
     """Erase what ``person_fact`` / ``person_relation`` candidates wrote (forget: the person, the name, the recording). A memory row
     is HARD-erased (``MemoryService.erase_rows``: drawers, audit trail, the physical residue); a relationship goes back to empty only
     while it still holds the value this approval set. An ``approving`` candidate a crash left without ``written_ref`` is covered too:
@@ -398,6 +421,11 @@ async def unwrite(user_id: str, rows: list) -> int:
         elif r.get("kind") == "conversation_note":
             notes.append(ref if ref.startswith("conversation_notes:") else
                          (f"conversation_notes_by_candidate:{r['id']}" if not ref and r.get("status") == "approving" and r.get("id") else ""))
+    if any(notes) or mem or orphans or rels:
+        # the Zoe OS shadow first (os_shadow.py), before the notes below go (the row eraser repeats it): confirmed, or this RAISES and
+        # nothing is deleted. A no-op with no shadow state at all.
+        import os_shadow
+        await os_shadow.forget_for_erase(user_id)
     n = 0
     if any(notes):
         import conversation_notes
@@ -415,14 +443,15 @@ async def unwrite(user_id: str, rows: list) -> int:
                 mem += [m.id for m in await svc._run_sync(svc._entity_rows_sync, [pid], user_id)
                         if any(_written_by(m, cid) for cid in cids)]
         if mem:
-            out = await svc.erase_rows(user_id, mem, actor=user_id, reason="forgotten by request (pendant review)")
+            # ``gate_held``: the forgets that reach here from the day review already hold the member's erase gate (not reentrant)
+            out = await svc.erase_rows(user_id, mem, actor=user_id, reason="forgotten by request (pendant review)", acting=memory_actor.AUTOMATIC, gate_held=gate_held)
             n += int(out.get("rows_removed") or 0)
     if rels:
         from db_compat import get_compat_db
         async with get_compat_db() as db:
             for pid, rel in rels:
-                cur = await db.execute("UPDATE people SET relationship = NULL WHERE id = ? AND user_id = ? AND relationship = ?",
-                                       (pid, user_id, dr.clean(rel, 60)))
+                # a forget's undo of what an approval wrote: an ERASER's work, never asked (it must not be refused)
+                cur = await people_service.write_contact(db, "reviewed_relation_undo", (pid, user_id, dr.clean(rel, 60)), under=True)
                 n += int(getattr(cur, "rowcount", 0) or 0)
             await db.commit()
     if mem or rels or any(notes):
@@ -435,6 +464,18 @@ WRITERS = {"calendar_event": "write_calendar_event", "list_item": "write_list_it
            "follow_up": "write_follow_up", "person": "write_person", "owner_fact": "write_owner_fact",
            "person_fact": "write_person_fact", "person_relation": "write_person_relation",
            "conversation_note": "write_conversation_note"}
+
+
+async def _write(user_id: str, c: dict, via: str) -> str:
+    """Run the candidate's writer. THE ONE PLACE A WRITER IS CALLED FROM, so one rule holds for every kind: a Zoe OS door's
+    report waits until the writer has returned. Every writer here writes and THEN commits; without this a calendar event, a
+    list item, a reminder or a contact was reported ``done`` when its statement returned, and a commit that then failed left
+    the kernel with a ``done`` for a change that was rolled back. A writer that raises is reported ``failed``. With every door
+    off: a flag read per area, nothing else."""
+    import kernel_door
+
+    async with kernel_door.reports_after():
+        return await globals()[WRITERS[c["kind"]]](user_id, c, via)
 
 
 # --- the floors re-checked at write time (gap audit P0-3) ------------------------------------------------------------------
@@ -513,7 +554,7 @@ async def approve(user_id: str, cid: str, *, fields: Optional[dict] = None, via:
             if not ok:
                 raise ApplyError("erased", 410)
             await _floors(user_id, c)
-            ref = await globals()[WRITERS[c["kind"]]](user_id, c, via)
+            ref = await _write(user_id, c, via)
     except Exception as exc:  # noqa: BLE001 - every failure leaves the candidate pending and says why
         code = exc.code if isinstance(exc, ApplyError) else f"write_failed:{type(exc).__name__}"
         if code in ("forgotten", "erased"):        # already deleted: nothing to put back

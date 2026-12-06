@@ -183,7 +183,7 @@ async def _check_tts_ready(timeout_s: float = 2.0) -> dict:
         "mode": mode,
         "sidecar_url": sidecar_url,
     }
-    if mode in {"edge", "cloud", "offline"}:
+    if mode == "offline":
         detail["ok"] = True
         detail["provider"] = mode
         return detail
@@ -220,11 +220,6 @@ async def _check_tts_ready(timeout_s: float = 2.0) -> dict:
     if mode in {"hybrid", "local", "offline"} and detail["espeak_available"]:
         detail["ok"] = True
         detail["provider"] = "espeak-ng"
-        return detail
-    detail["edge_tts_available"] = bool(voice_tts.edge_tts_available())
-    if mode in {"hybrid"} and detail["edge_tts_available"]:
-        detail["ok"] = True
-        detail["provider"] = "edge-tts"
         return detail
     if mode in {"hybrid", "local"}:
         detail["error"] = "no_tts_provider_available"
@@ -302,6 +297,11 @@ async def _build_readiness_report(*, use_cache: bool = True) -> dict:
 async def _wait_for_brain_startup() -> None:
     deadline = time.monotonic() + max(0.0, _env_float("ZOE_BRAIN_STARTUP_WAIT_S", 30.0))
     last: dict = {}
+    try:  # A6: the HTTP stack's first-use cost off the loop, before this probe makes the first real request (bounded, best-effort)
+        import startup_warmups
+        await asyncio.wait_for(asyncio.to_thread(startup_warmups.warm_http_stack_sync), startup_warmups.WARM_TIMEOUT_S + 0.5)
+    except Exception:  # noqa: BLE001 - never delays readiness beyond the bound, never raises into lifespan
+        pass
     while time.monotonic() < deadline:
         last = await _check_brain_ready(timeout_s=2.0)
         if last.get("ok"):
@@ -913,6 +913,22 @@ async def _runtime_health_refresh_loop() -> None:
 _MEMPALACE_MIG_FLAG_KEY = "mempalace_wing_migration_done"
 
 
+def _schedule_unclear_turn_warm() -> bool:
+    """Load the unclear-turn check's lexicons and modules in a thread at start-up, so the first wake turn never reads them on the
+    loop. Flag off (``ZOE_UNCLEAR_TURN_NOTE=0``): one flag read and nothing else, no import, no thread. Never raises."""
+    try:
+        from typed_env import flag
+
+        if not flag("ZOE_UNCLEAR_TURN_NOTE"):
+            return False
+        import unclear_turn
+
+        asyncio.create_task(asyncio.to_thread(unclear_turn.warm), name="unclear_turn_warm")
+        return True
+    except Exception:  # noqa: BLE001 - never raises into lifespan
+        return False
+
+
 async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path=None) -> bool:
     """Run the one-time MemPalace wing migration, gated by a DB flag.
 
@@ -1165,7 +1181,22 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing zoe-data database...")
     await init_db()
     logger.info("Database initialized. zoe-data is ready.")
+    try:  # Zoe OS door: its worker starts HERE (in a thread, bounded), so silencing an alarm never starts a thread on a turn.
+        import os_shadow  # With every door flag off nothing is started and no thread is used: flag reads only.
+
+        if os_shadow.doors_on():        # never awaited: start-up does not wait for the roster read (start-up time is main's)
+            asyncio.create_task(asyncio.to_thread(os_shadow.start_doors), name="zoe_os_door_start").add_done_callback(
+                os_shadow.door_start_done)   # nothing awaits it: a failed start is logged, never lost
+    except Exception:  # noqa: BLE001 - never raises into lifespan; the next asked change starts the door off the loop
+        logger.warning("ZOE_OS door worker not started at start-up (non-fatal)")
     asyncio.create_task(_wait_for_brain_startup(), name="brain_startup_readiness_probe")
+    try:  # A6: FastAPI builds included routers' route tables (pydantic) on the first request; build them now, off the loop
+        import startup_warmups
+        asyncio.create_task(asyncio.to_thread(startup_warmups.prebuild_route_tables, app), name="route_table_prebuild")
+        asyncio.create_task(asyncio.to_thread(startup_warmups.warm_safety_patterns), name="safety_pattern_warm")   # first-sound 12-05
+    except Exception:  # noqa: BLE001 - never raises into lifespan
+        pass
+    _schedule_unclear_turn_warm()
     # One-time MemPalace migration: re-tag legacy records from wing="zoe" to wing="family-admin".
     # Gated behind a DB flag so the expensive ChromaDB scan only runs on first startup.
     try:
@@ -1256,6 +1287,11 @@ async def lifespan(app: FastAPI):
                 logger.info("Semantic router (Tier-1) warmup scheduled — mode=%s", _sr.mode())
         except Exception as _sr_exc:
             logger.warning("Semantic router warmup scheduling failed (non-fatal): %s", _sr_exc)
+        try:  # A6: the deterministic tiers' lazy imports, off the loop, before the first turn needs them
+            import fast_tiers as _ft
+            asyncio.create_task(asyncio.to_thread(_ft.warm), name="fast_tiers_warmup")
+        except Exception as _ft_exc:  # noqa: BLE001
+            logger.warning("fast_tiers warmup scheduling failed (non-fatal): %s", type(_ft_exc).__name__)
     except Exception as _voice_warmup_exc:
         logger.warning("Voice STT worker warmup scheduling failed (non-fatal): %s", _voice_warmup_exc)
 
@@ -2294,9 +2330,18 @@ app.add_middleware(
 # Relay ingress gate (flag-dark, ZOE_RELAY_INGRESS - a no-op while it is off). Added LAST so it is the OUTERMOST middleware: a
 # relayed request without a bound client certificate AND a matching device credential is refused before CORS or any route runs.
 app.add_middleware(relay_ingress.RelayIngressMiddleware)
+# The Zoe OS request scope (middleware/request_scope.py): the ONE erase-stamp snapshot of an HTTP request, taken before anything
+# else runs (the relay gate included; it only takes a small copy, and only while a door is on). Added last = outermost.
+from middleware.request_scope import RequestScopeMiddleware  # noqa: E402
+
+app.add_middleware(RequestScopeMiddleware)
 
 app.include_router(calendar_router)
 app.include_router(lists_router)
+# a change the Zoe OS kernel refused at any area's door (kernel_door.Refused: list_service.ListRefused, ...) is a 403 with that
+# area's plain sentence. ONE handler for every area: Starlette finds it for a subclass through the exception's class chain.
+from kernel_door import Refused as _DoorRefused, refused_response as _door_refused_response  # noqa: E402
+app.add_exception_handler(_DoorRefused, _door_refused_response)
 app.include_router(people_router)
 app.include_router(memories_router)
 app.include_router(reminders_router)
@@ -2355,6 +2400,10 @@ from routers.music_ma_ui import router as music_ma_ui_router
 app.include_router(music_ma_ui_router)
 from routers.handoff import router as handoff_router
 app.include_router(handoff_router)
+from routers.routines import router as routines_router      # flag-dark (ZOE_ROUTINES): every route 404 while off
+app.include_router(routines_router)
+from routers.routines import follow_flag_in_openapi
+follow_flag_in_openapi(app)          # the cached /openapi.json follows ZOE_ROUTINES when it flips
 from routers.smart_home_setup import router as smart_home_setup_router
 app.include_router(smart_home_setup_router)
 app.include_router(skybridge_router)

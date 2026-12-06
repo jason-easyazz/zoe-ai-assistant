@@ -23,7 +23,7 @@ Changing one means editing this file **and** the lock-in test, in a PR, on purpo
 |---|---|---|
 | **Brain (LLM)** | **Gemma 4 E4B-QAT + MTP drafter** | host-native `llama-server` on `:11434` → `~/models/gemma4-e4b-qat/gemma-4-E4B-it-qat-UD-Q4_K_XL.gguf` (+ `mtp-gemma-4-E4B-it.gguf`) |
 | **STT** | **Moonshine v2 Medium** | `services/zoe-data` (`warm_moonshine` warmup on startup) |
-| **TTS** | **Kokoro** (PyTorch on CUDA, out-of-process sidecar) | **Kokoro is the ONLY voice** (owner decision 2026-10-21, `ZOE_TTS_MODE` default `kokoro`): no fallback voice and no off-box TTS — Edge TTS sends reply text to Microsoft, so it never runs by default. Kokoro down = `/api/voice/synthesize` 503 (silence, not another voice). The legacy Kokoro → Edge TTS → espeak-ng waterfall runs only under an explicitly set non-default mode. Kokoro runs in the `kokoro-tts.service` PyTorch sidecar (port 10201); zoe-data holds no in-process TTS model. CUDA is load-bearing, not a nicety: on CPU the sidecar synthesizes **slower than real time** (RTF ~1.0–1.8x), which starves the sentence-streamed voice pipe and makes replies play back in pieces. CUDA runs at RTF ~0.08x. Costs ~2.3 GB unified memory; the sidecar falls back to CPU on its own if CUDA cannot load and `/health` reports `degraded=true` when it does. |
+| **TTS** | **Kokoro** (PyTorch on CUDA, out-of-process sidecar) | **Kokoro is the ONLY voice** (owner decision 2026-10-21, `ZOE_TTS_MODE` default `kokoro`): no fallback voice and **no off-box TTS at all**: the Microsoft Edge TTS cloud voice was retired 2026-11-16 (owner: "retire it") — code, modes, flags and the `edge-tts` pin removed, and `test_canonical_invariants.py` pins its absence (no `edge_tts` import, no manifest line, no off-box URL in the TTS path). Kokoro down = `/api/voice/synthesize` 503 (silence, not another voice). A LOCAL legacy waterfall (Kokoro → local sidecar → espeak-ng) runs only under an explicitly set `hybrid`/`local`/`offline` mode; the retired `cloud`/`edge` values read as `kokoro`. Kokoro runs in the `kokoro-tts.service` PyTorch sidecar (port 10201); zoe-data holds no in-process TTS model. CUDA is load-bearing, not a nicety: on CPU the sidecar synthesizes **slower than real time** (RTF ~1.0–1.8x), which starves the sentence-streamed voice pipe and makes replies play back in pieces. CUDA runs at RTF ~0.08x. Costs ~2.3 GB unified memory; the sidecar falls back to CPU on its own if CUDA cannot load and `/health` reports `degraded=true` when it does. |
 
 <!-- LOCKED-ROCKS: machine-readable; the CI test parses this block. Do not edit casually. -->
 ```yaml
@@ -106,10 +106,11 @@ The Pi-as-brain path and the services it depends on. These are real and load-bea
 - **`zoe-database`** — PostgreSQL (asyncpg, `$1` placeholders). Relational + temporal memory.
 - **Chroma / MemPalace** — vector store for memory (raw-first).
 - **`llama-server`** (host-native, `:11434`) — serves the brain rock above. Tracked unit
-  `scripts/setup/systemd/llama-server.service` targets **llama.cpp b11982** (`8a199ad31`, moved from b11194 on 2026-10-30) with
+  `scripts/setup/systemd/llama-server.service` targets **llama.cpp b13004** (`a105b19`, moved from b11982 on 2026-12-05; b11194 -> b11982 on 2026-10-30) with
   `--flash-attn on` + q8_0 K/V cache beside the MTP drafter (B0.4, replay-gated 2026-09-27).
-  A/B 2026-10-29: +6% prompt processing, otherwise equal; b11194 kept on disk for rollback
-  ([record](knowledge/llama-cpp-bump-b11982-ab.md), [switch runbook](knowledge/llama-cpp-b11982-switch-runbook.md)).
+  A/B 2026-12-05 (control / candidate / control): first token ~12% sooner, decode ~8% faster, long-input prefill ~29% faster,
+  same memory, identical chat template, tool use no worse; b11982 kept on disk for rollback
+  ([record](knowledge/llama-cpp-bump-b13004-ab.md); switch runbook [b11982](knowledge/llama-cpp-b11982-switch-runbook.md), same steps).
   Flags **applied and live** (measured 2026-10-03/04 from the running process, then on `~/llama.cpp-b11194`,
   `--spec-type draft-mtp --ctx-size 8192 --cache-type-k/v q8_0 --cache-ram 512 --swa-full --flash-attn on`; the last two since 2026-10-04;
   `--cache-ram` 1024 -> 512 on 2026-11-08, [ram-audit-voice-2026-11.md](knowledge/ram-audit-voice-2026-11.md); re-read from the running process 2026-11-13);

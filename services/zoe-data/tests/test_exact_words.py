@@ -524,6 +524,24 @@ def test_control_an_opted_in_user_is_caught_up(monkeypatch, index):
     assert wrote == 2 and len(index.rows) == 2
 
 
+def test_the_catch_up_never_recopies_a_turn_said_at_or_before_the_members_erase(monkeypatch, index):
+    """A member erase removes ``exact_turns`` but not ``chat_messages``: the night's catch-up must not copy the old turns back
+    (``erase_watermark``). ``test_control_an_opted_in_user_is_caught_up`` is the control: both turns copied without an erase."""
+    import datetime as dt
+
+    import erase_watermark
+    import user_prefs
+
+    async def opted_in(_uid, **_kw):
+        return False
+    monkeypatch.setattr(user_prefs, "is_memory_opted_out", opted_in)
+    monkeypatch.setattr(erase_watermark, "_now", lambda: dt.datetime.fromtimestamp(NOW - 3600 - 1050, tz=dt.timezone.utc))
+    run(erase_watermark.record(USER))                                     # between turn 2 (older) and turn 1 (newer)
+    rows = [(*_turn(i)[:4], dt.datetime.fromtimestamp(_turn(i)[2], tz=dt.timezone.utc).isoformat()) for i in (1, 2)]
+    wrote, _ = _catch_up(monkeypatch, index, rows)
+    assert wrote == 1 and len(index.rows) == 1
+
+
 def test_the_catch_up_never_indexes_a_turn_the_speaker_gate_rejected(monkeypatch, index):
     import user_prefs
 
@@ -623,8 +641,11 @@ async def test_a_voice_save_of_a_rejected_speaker_carries_the_verdict_to_the_row
     await voice_tts._schedule_voice_chat_save("s1", "I told Dana the gate is blue", "ok", USER)
     for t in tasks:
         await t
-    assert calls == [("user", {"count_turn": False, "speaker_verified": False}), ("assistant", {}),
-                     ("user", {"count_turn": False}), ("assistant", {})]
+    mids = [kw.pop("message_id", None) for role, kw in calls if role == "user"]
+    assert len(mids) == 2 and all(isinstance(m, str) and len(m) == 32 for m in mids) and mids[0] != mids[1]
+    # no arrival row for these words: each save is its user row's only writer, so it counts the turn (one-user-row PR)
+    assert calls == [("user", {"count_turn": True, "speaker_verified": False}), ("assistant", {}),
+                     ("user", {"count_turn": True}), ("assistant", {})]
 
 
 # ── the audited delete fails closed ──────────────────────────────────────────

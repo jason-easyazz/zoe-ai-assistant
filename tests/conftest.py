@@ -27,6 +27,11 @@ import os
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.insert(0, os.path.join(PROJECT_ROOT, 'services/zoe-data'))
 
+# Never the live Home Assistant bridge, for every test under tests/ (unit, integration, e2e): a test whose fake misses the
+# sender must hit a dead port, not post a real device command to the house. UNCONDITIONAL (never setdefault), before any
+# zoe-data import: several modules read the address at import. The zoe-data suite has the same line in its own conftest.
+os.environ["ZOE_HA_BRIDGE_URL"] = "http://127.0.0.1:9"
+
 # Pin the household palace off the live directory for every test under tests/ too (the
 # zoe-data suite has its own pin in services/zoe-data/tests/conftest.py). Without it a tests/
 # module that imports memory_service opens ~/.mempalace; live_store_guard now refuses that
@@ -60,6 +65,25 @@ if "ZOE_TEST_STORES_DIR" not in os.environ:
 os.environ["ZOE_ROUTER_HEAD_LOG"] = os.path.join(_text_dir, "router_head_shadow.jsonl")
 os.environ["ZOE_INTENT_MISS_LOG"] = os.path.join(_text_dir, "intent-misses.jsonl")
 os.environ["ZOE_ADHOC_BACKUP_DIR"] = os.path.join(_text_dir, "adhoc-backups")
+
+_ERASE_PATHS = {
+    "ZOE_ROUTER_HEAD_LOG": "router_head_shadow.jsonl",
+    "ZOE_INTENT_MISS_LOG": "intent-misses.jsonl",
+    "ZOE_VOICE_STT_LOG": "voice_stt.jsonl",
+    "ZOE_TELEGRAM_STT_CAPTURE_DIR": "telegram-capture",
+    "ZOE_RECALL_GATE_TRACE_DIR": "recall-gate-trace",
+    "ZOE_ADHOC_BACKUP_DIR": "adhoc-backups",
+}
+_erase_dir = tempfile.mkdtemp(prefix="zoe-test-stores-erase-")
+atexit.register(shutil.rmtree, _erase_dir, ignore_errors=True)
+for _var, _leaf in _ERASE_PATHS.items():
+    os.environ[_var] = os.path.join(_erase_dir, _leaf)
+
+
+@pytest.fixture(autouse=True)
+def _local_erase_paths_are_per_test(monkeypatch, tmp_path):
+    for name, leaf in _ERASE_PATHS.items():
+        monkeypatch.setenv(name, str(tmp_path / "zoe-test-stores-local" / leaf))
 
 
 @pytest.fixture(scope="session")
@@ -140,3 +164,20 @@ def mock_household():
             {"user_id": "test_user_456", "role": "member"}
         ]
     }
+
+
+@pytest.fixture(autouse=True)
+def _forget_session_epochs_are_per_test(tmp_path, monkeypatch):
+    """``forget_session`` keeps member -> forget-epoch in a file under the home directory that the live service reads. Any
+    test reaching a real forget path used to write that REAL file (found 2026-11-14: five entries, one for a real member id),
+    and a later test then saw ``sess~f<epoch>`` instead of ``sess`` depending on run order. Every test gets its own empty
+    store; the module itself also refuses the real path under pytest."""
+    try:
+        import forget_session
+    except Exception:  # noqa: BLE001 - not importable in this lane: nothing to isolate
+        yield
+        return
+    monkeypatch.setattr(forget_session, "_PATH", tmp_path / "forget_session_epochs.json")
+    monkeypatch.setattr(forget_session, "_EPOCH", {})
+    monkeypatch.setattr(forget_session, "_LOADED", False)
+    yield

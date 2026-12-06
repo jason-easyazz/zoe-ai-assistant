@@ -536,7 +536,7 @@ def test_the_commitment_candidate_is_left_alone_by_the_nightly_selector_and_the_
     promise(env, "I'll check back tomorrow about the dentist.")
     env["db"].conn.execute("CREATE TABLE open_loops (id INTEGER PRIMARY KEY, user_id TEXT, loop_text TEXT, context TEXT, follow_up_hint TEXT, "
                            "emotional_weight INTEGER, created_at TEXT, follow_up_after TEXT, resolved BOOLEAN DEFAULT FALSE, resolved_at TEXT)")
-    env["db"].conn.execute("CREATE TABLE events (id TEXT, user_id TEXT, title TEXT, start_date TEXT, start_time TEXT, deleted INTEGER DEFAULT 0)")
+    env["db"].conn.execute("CREATE TABLE events (id TEXT, user_id TEXT, title TEXT, start_date TEXT, start_time TEXT, deleted INTEGER DEFAULT 0, end_date TEXT, recurring TEXT, rrule TEXT, rdates TEXT, recurrence_id TEXT)")
     import memory_service
 
     class _Mem:
@@ -975,3 +975,48 @@ def test_a_role_that_may_not_create_reminders_gets_none_and_the_promise_is_owned
     promise(env)
     assert sweep(DUE_5 + timedelta(minutes=3)) == {"owned": 1}
     assert rows(env, "SELECT * FROM reminders") == [] and env["scheduled"] == []
+
+
+def test_open_promises_and_still_open_read_only_this_members_open_rows(env, monkeypatch):
+    """The now card's readers (roadmap Next 1): open or owned-up promises only, this member only, soonest first; a subject naming
+    something forgotten is left out; ``still_open`` answers the ids that are still open."""
+    db = env["db"]
+    rows = [("p1", MEMBER, "open", "2026-11-05T17:00:00Z", "the plumber"), ("p2", MEMBER, "kept", "2026-11-04T09:00:00Z", "the bins"),
+            ("p3", "other-member", "open", "2026-11-04T08:00:00Z", "not theirs"), ("p4", MEMBER, "owned", "2026-11-06T08:00:00Z", "the car"),
+            ("p5", MEMBER, "open", "2026-11-04T07:00:00Z", "Forgotten Person")]
+    for pid, uid, status, due, about in rows:
+        db.conn.execute("INSERT INTO commitments (id, user_id, session_id, reply_id, kind, due_at, about, lang, status, created_at) "
+                        "VALUES (?, ?, 's', 'r', 'remind', ?, ?, 'en', ?, ?)", (pid, uid, due, about, status, due))
+    db.conn.commit()
+
+    async def forgotten(_uid, about, **_k):
+        return about == "Forgotten Person"
+
+    monkeypatch.setattr(cm, "_names_forgotten", forgotten)
+    got = run(cm.open_promises(MEMBER, 2))
+    assert [r[0] for r in got] == ["p1", "p4"] and got[0][3] == "the plumber"
+    assert run(cm.still_open(MEMBER, ["p1", "p2", "p3", "p4"])) == {"p1": "the plumber", "p4": "the car"}
+
+
+def test_the_promise_readers_fail_closed_on_a_forget_ledger_outage(env, monkeypatch):
+    """Review 5 December (#2796): ``open_promises`` / ``still_open`` use the STRICT ledger read; when the ledger cannot be read the
+    promise is treated as forgotten (left out), while the record / sweep default stays fail-open."""
+    import memory_forgotten
+
+    db = env["db"]
+    db.conn.execute("INSERT INTO commitments (id, user_id, session_id, reply_id, kind, due_at, about, lang, status, created_at) "
+                    "VALUES ('p1', ?, 's', 'r', 'remind', '2026-11-05T17:00:00Z', 'the plumber', 'en', 'open', '2026-11-05T17:00:00Z')",
+                    (MEMBER,))
+    db.conn.commit()
+    seen = []
+
+    async def ledger(_uid, _text, near=False, strict=False):
+        seen.append(strict)
+        if strict:
+            raise RuntimeError("ledger unreadable")
+        return False
+
+    monkeypatch.setattr(memory_forgotten, "matches", ledger)
+    assert run(cm.open_promises(MEMBER, 2)) == [] and run(cm.still_open(MEMBER, ["p1"])) == {}
+    assert seen and all(seen), "the reader asks the strict ledger"
+    assert run(cm._names_forgotten(MEMBER, "the plumber")) is False, "record / sweep keep their fail-open default"

@@ -264,3 +264,53 @@ def test_pool_exhausted_maps_to_503_not_500():
     body = resp.json()
     assert body["error"] == "db_pool_exhausted"
     assert "db pool exhausted" in body["detail"]
+
+
+# --- bounded borrows outside get_db: bounded_conn, pending_suggestions' brief statement, system_stats' probe ----------------------
+class _NeverPool:
+    """A pool whose acquire never completes (a drained pool)."""
+
+    def get_size(self):
+        return 10
+
+    def get_idle_size(self):
+        return 0
+
+    async def acquire(self):
+        await asyncio.Event().wait()
+
+
+@pytest.mark.asyncio
+async def test_bounded_conn_raises_pool_exhausted_within_the_timeout(monkeypatch):
+    monkeypatch.setenv("ZOE_DB_ACQUIRE_TIMEOUT_S", "0.05")
+    with pytest.raises(db_pool.PoolExhaustedError):
+        async with db_pool.bounded_conn(_NeverPool()):
+            pytest.fail("must not enter")
+
+
+@pytest.mark.asyncio
+async def test_bounded_conn_control_yields_the_raw_connection_and_releases(monkeypatch):
+    monkeypatch.setenv("ZOE_DB_ACQUIRE_TIMEOUT_S", "0.5")
+    fp = _FakePool()
+    async with db_pool.bounded_conn(fp) as conn:
+        assert conn is fp.conn
+    assert fp.released_count == 1
+
+
+@pytest.mark.asyncio
+async def test_system_stats_database_probe_degrades_to_down_on_a_drained_pool(monkeypatch):
+    import system_stats
+
+    monkeypatch.setenv("ZOE_DB_ACQUIRE_TIMEOUT_S", "0.05")
+    monkeypatch.setattr(db_pool, "get_pool", lambda: _NeverPool())
+    assert await asyncio.wait_for(system_stats._database_status(), 2) == "down"
+
+
+@pytest.mark.asyncio
+async def test_brief_statement_raises_pool_exhausted_not_a_hang(monkeypatch):
+    import pending_suggestions
+
+    monkeypatch.setenv("ZOE_DB_ACQUIRE_TIMEOUT_S", "0.05")
+    monkeypatch.setattr(pending_suggestions, "get_pool", lambda: _NeverPool())
+    with pytest.raises(db_pool.PoolExhaustedError):
+        await asyncio.wait_for(pending_suggestions._BriefDb().execute("SELECT 1"), 2)

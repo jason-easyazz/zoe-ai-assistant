@@ -45,6 +45,7 @@ set-but-empty = the tier does nothing and every turn is exactly what it was).
 """
 from __future__ import annotations
 
+import memory_actor
 import asyncio
 import hashlib
 import logging
@@ -259,11 +260,19 @@ def _is_guest(user_id: Optional[str]) -> bool:
 
 
 async def remember(clause: str, user_id: str, *, utterance: str = "", session_id: str = "",
-                   speaker_verified: Optional[bool] = None, cue: str = "remember", svc: Any = None) -> Optional[str]:
+                   speaker_verified: Optional[bool] = None, cue: str = "remember", svc: Any = None,
+                   acting: "Optional[memory_actor.Acting]" = None, stamps_at: Optional[dict] = None) -> Optional[str]:
     """Store ``clause`` as the owner's own words and return the ONE sentence to say, or None when this is not a
     memory ask after all (an instruction to the assistant): the caller then proceeds as it always did.
 
-    The reply is decided by the write's OUTCOME, never before it."""
+    The reply is decided by the write's OUTCOME, never before it. ``acting`` / ``stamps_at``: the snapshot of the request when
+    its entry point took one (``execute_intent``); a direct call (the fast tier) gets one taken HERE, before anything is awaited."""
+    if acting is None:
+        acting = memory_actor.member(user_id)
+    if stamps_at is None:
+        import kernel_door
+
+        stamps_at = kernel_door.stamps_now("notes")      # the note mirror's door ("note that ..."), taken with the member
     clause = (clause or "").strip()
     utterance = (utterance or clause).strip()
     if not clause or _is_guest(user_id):
@@ -297,9 +306,9 @@ async def remember(clause: str, user_id: str, *, utterance: str = "", session_id
     except Exception as exc:  # noqa: BLE001
         logger.debug("ask_to_remember identity check skipped: %s", type(exc).__name__)
     try:
-        from memory_service import get_memory_service, scrub_pii
+        from memory_service import get_memory_service, scrub_pii_async
 
-        scrubbed, reject = scrub_pii(clause)
+        scrubbed, reject = await scrub_pii_async(clause, contact=False)   # what ingest stores: a phone / address is a fact to keep
         if reject or scrubbed != clause:
             # a card / SSN is REJECTED by the store; a password / PIN / key is REDACTED in place - either way the
             # words the owner wants kept are not what would be stored, so nothing is, and Zoe says so
@@ -310,7 +319,7 @@ async def remember(clause: str, user_id: str, *, utterance: str = "", session_id
         from expert_dispatch import _ingest_or_supersede
 
         write = asyncio.ensure_future(_ingest_or_supersede(
-            svc, clause, user_id=user_id, source=WRITER, session_id=session_id or None,
+            svc, clause, acting=acting, user_id=user_id, source=WRITER, session_id=session_id or None,
             user_turn_id=turn_id(user_id, clause), memory_type="fact", confidence=0.9,
             tags=["explicit", TAG], source_excerpt=utterance,
             **({} if speaker_verified is None else {"speaker_verified": speaker_verified}),
@@ -336,7 +345,7 @@ async def remember(clause: str, user_id: str, *, utterance: str = "", session_id
     except Exception:  # noqa: BLE001
         pass
     if cue == "note":
-        await _also_note(clause, user_id)
+        await _also_note(clause, user_id, stamps_at=stamps_at)
     if outcome == "skip" and not await _live_equivalent(svc, user_id, clause):
         # "I've already got that one" is said only over a LIVE approved row: a skip with nothing behind it (a
         # rejected / retired row, a stale idempotency key) saved nothing, and Zoe must not claim it did
@@ -362,13 +371,14 @@ async def _live_equivalent(svc: Any, user_id: str, clause: str) -> bool:
         return True
 
 
-async def _also_note(clause: str, user_id: str) -> None:
+async def _also_note(clause: str, user_id: str, *, stamps_at: Optional[dict] = None) -> None:
     """"note that ..." was a NOTE before this module existed (``intent_router`` note_create, with its own memory
     mirror): keep the note so the Notes page still has it. Best-effort - the memory row is already stored."""
     try:
         from intent_router import Intent, _execute_note_create_direct
 
-        await _execute_note_create_direct(Intent("note_create", {"title": clause[:60], "content": clause}), user_id)
+        await _execute_note_create_direct(Intent("note_create", {"title": clause[:60], "content": clause}), user_id,
+                                          stamps_at=stamps_at)
     except Exception as exc:  # noqa: BLE001
         logger.debug("ask_to_remember: note mirror skipped (%s)", type(exc).__name__)
 
@@ -410,7 +420,8 @@ async def recall_reply(user_id: str, *, svc: Any = None) -> str:
 # ── the entry point ──────────────────────────────────────────────────────────────────────────
 
 async def handle(text: str, user_id: str, session_id: str = "", *, speaker_verified: Optional[bool] = None,
-                 svc: Any = None, allow_writes: bool = True) -> Optional[str]:
+                 svc: Any = None, allow_writes: bool = True, acting: "Optional[memory_actor.Acting]" = None,
+                 stamps_at: Optional[dict] = None) -> Optional[str]:
     """The reply for an explicit memory ask in ``text``, or None (flag off, a guest, not an ask). NEVER raises
     (``SpeculativeTurnCancelled`` is a ``CancelledError``, so a cancelled prefix still propagates and writes nothing)."""
     try:
@@ -428,7 +439,7 @@ async def handle(text: str, user_id: str, session_id: str = "", *, speaker_verif
         if not allow_writes:      # a dry replay (explicit allow_writes=False) reads, it never saves / replaces / retracts
             return None
         return await remember(p.clause, user_id, utterance=p.utterance, session_id=session_id,
-                              speaker_verified=speaker_verified, cue=p.cue, svc=svc)
+                              speaker_verified=speaker_verified, cue=p.cue, svc=svc, acting=acting, stamps_at=stamps_at)
     except Exception as exc:  # noqa: BLE001 - a turn is never broken by this tier
         logger.warning("ask_to_remember failed (non-fatal): %s", type(exc).__name__)
         return None

@@ -22,10 +22,15 @@ from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Request, Depends
 from fastapi.responses import StreamingResponse
+import kernel_door
+import local_text_logs
+import lookup_door
 import panel_principal
 import untrusted_content
+import user_erase_gate as _erase_gate
 import voice_phrases
 from intent_router import detect_intent, detect_and_extract_intent, execute_intent, Intent
+from intent_router import in_conversation as _in_conversation
 from browser_broker import create_default_browser_broker
 from conversation_context import ConversationContext as _CC
 
@@ -360,6 +365,7 @@ from research_evidence import (
     fetch_web_fallback,
     missing_brief_fields,
     package_needs_web_fallback,
+    refused_outcome,
 )
 from risk_policy import is_whatsapp_connect_request
 from chat_session_title import derive_session_title, title_is_weak
@@ -904,6 +910,9 @@ def _extract_memory_candidates(user_message: str, assistant_response: str):
     ]
 
 
+# The member's erase generation is read HERE, when the turn queues this task (``ensure_future(_persist_memory_candidates(...))``):
+# every memory write the passes below make is dropped if the member is erased after that (``user_erase_gate.scheduled``).
+@_erase_gate.scheduled_at_call("user_id")
 async def _persist_memory_candidates(user_id: str, session_id: str, user_message: str, assistant_response: str):
     """Single post-turn memory hook.
 
@@ -1167,7 +1176,9 @@ async def _save_chat_message(
 
     Returns True only when the row was actually committed (False for empty
     content or a swallowed DB failure), so callers can decide whether the
-    reply still needs a recovery save.
+    reply still needs a recovery save. The insert is idempotent on ``message_id``
+    (primary key, ``ON CONFLICT DO NOTHING``): a second writer of the same id
+    gets True for the row the first one committed, and writes nothing.
 
     Mirrors the OpenClaw gateway pattern: the caller sends only the new message;
     the server owns the transcript. Zoe Agent reads this table for conversation
@@ -1201,7 +1212,7 @@ async def _save_chat_message(
         import memory_provenance as _mp
 
         if user_id and role == "user":
-            if count_turn:   # the voice lane saves the same user turn twice (at its start and with the reply): count it once
+            if count_turn:   # the voice lane has two writers of one user row (arrival + recovery, ONE id): only the first counts
                 _mp.note_user_turn(user_id, clean_content, session_id)
                 try:   # what "forget that" points at: the owner's previous TURN, never the newest memory write (turn_forget)
                     import turn_forget as _tf
@@ -1211,6 +1222,14 @@ async def _save_chat_message(
                     pass
             if _mp.claim_turn(user_id, clean_content):
                 meta["off_record"] = True
+            else:
+                # A FORGET COMMAND is an instruction, never a fact: the transcript readers (idle consolidation, the nightly digest,
+                # the fast-path context, exact words) must never mine it or hand it back - a topic forget writes no ledger entry,
+                # so "forget that I told you about my brother" itself was re-mined into a row about the brother (QA round 10a).
+                import turn_forget as _tf_cmd
+
+                if _tf_cmd.is_forget_instruction(_capture_words(clean_content)):
+                    meta["off_record"] = True
         elif user_id and role == "assistant" and _mp.reply_is_off_record(user_id):
             meta["off_record"] = True
     except Exception:  # noqa: BLE001 - bookkeeping must never lose a saved turn
@@ -1352,11 +1371,17 @@ async def _build_research_package(
     """Build research package and attach screenshot evidence when possible."""
     fallback_rows: list[dict] = []
     web_lookup: dict = {}
+    refused = False
     pkg = build_package(query=query, response_text=response_text, backend=backend)
     if package_needs_web_fallback(pkg):
         # B10.0: the outcome says WHY rows may be empty (blocked / error / off /
         # nothing found) so the package is honest instead of placeholder-shaped.
-        outcome = await asyncio.to_thread(fetch_web_fallback, query)
+        lookup_door.begin()      # ZOE_OS_LOOKUPS=kernel: this request's one record per class is made before the thread hop
+        try:
+            outcome = await asyncio.to_thread(fetch_web_fallback, query)
+        except kernel_door.Refused as exc:      # the Zoe OS lookups door said no (a caller the roster does not name): nothing
+            outcome = refused_outcome(exc)      # was sent; the package says so and the turn goes on, as for any failed lookup
+            refused = True
         fallback_rows = outcome.results
         web_lookup = outcome.as_dict()
         pkg = build_package(
@@ -1367,6 +1392,8 @@ async def _build_research_package(
             web_lookup=web_lookup,
         )
     source = (pkg.get("sources") or [""])[0]
+    if refused:      # FINAL for this turn's research: no screenshot either (the browser is another way out of the box)
+        return pkg
     if not source:
         # Nothing to photograph: the lookup was off / blocked / errored / empty
         # AND the reply cited no source of its own. `_capture_research_screenshot`
@@ -1747,7 +1774,9 @@ async def chat_stream_generator(
                 )
                 _classified = await _classify(message_for_processing, context=_chat_ctx, timeout=2.0)
                 if _classified and _classified.confidence >= CONFIDENCE_EXECUTE_THRESHOLD:
-                    intent = _classified
+                    # the detector's own rule for an intent found in a conversation (intent_router.in_conversation): it carries
+                    # this chat's id, so a reminder it makes is filed under THIS chat, and any other intent ends "cancel that"
+                    intent = _in_conversation(_classified, user_id, session_id)
                     _chat_ctx.activate(intent.name, getattr(intent, "slots", {}), message_for_processing)
                     _bounded_lru_set(_CHAT_CONTEXTS, session_id, _chat_ctx, max_size=_MAX_CHAT_CONTEXT_SESSIONS)
                     logger.info("Tier 0.5 hit: %s confidence=%.2f", intent.name, intent.confidence)
@@ -2365,6 +2394,10 @@ def _resolve_channel(body: dict) -> str:
 @router.post("/")
 async def chat(request: Request, user: dict = Depends(resolve_acting_user), stream: bool = True):
     body = await request.json()
+    # The turn's erase epoch, read where typed words enter this process - or the one a messaging bridge carries back from the
+    # transcription of a voice note (``erase_token``; any other value only makes the turn's writes refuse). Every erasable write
+    # of the turn checks its append against it. In memory only.
+    local_text_logs.begin_turn(body.get("erase_token") if isinstance(body, dict) else None)
     message = body.get("message", "")
     user_id = user["user_id"]
     req_panel_id: str | None = body.get("panel_id") or None

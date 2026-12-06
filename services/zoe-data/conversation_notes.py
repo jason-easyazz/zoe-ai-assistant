@@ -394,20 +394,29 @@ async def save(owner: str, people_id: str, convo: Convo, note: Note, *, source: 
         async with (_gate_already_held() if gate_held else erase_gate.writing(owner, gen)) as live, _db() as db:
             if not live:
                 return None             # forgotten means forever: a note made from a pre-erase transcript is never written
+            import erase_watermark
             if partial_epoch(owner) != part:
                 return None             # a partial erase ran while the model was reading: its words may be the forgotten ones
             async with db.execute("SELECT id FROM conversation_notes WHERE user_id = ? AND people_id = ? AND episode_key = ?",
                                   (owner, people_id, convo.key)) as cur:
                 if await cur.fetchone():
                     return None
-            await db.execute(
-                "INSERT INTO conversation_notes (id, user_id, people_id, episode_key, source, status, with_name, started_at, ended_at, "
-                "turn_count, turn_ids, summary, topics, mood, open_threads, follow_up, sensitive, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (nid, owner, people_id, convo.key, source, status, clean(convo.with_name, 60), _iso(convo.started), _iso(convo.ended),
-                 int(convo.turns), json.dumps([str(i) for i in convo.turn_ids]), note.summary, json.dumps(note.topics), note.mood, json.dumps(note.open_threads), note.follow_up,
-                 1 if note.sensitive else 0, _iso(_now())))
-            await db.commit()
+            async def write():
+                await db.execute(
+                    "INSERT INTO conversation_notes (id, user_id, people_id, episode_key, source, status, with_name, started_at, ended_at, "
+                    "turn_count, turn_ids, summary, topics, mood, open_threads, follow_up, sensitive, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (nid, owner, people_id, convo.key, source, status, clean(convo.with_name, 60), _iso(convo.started), _iso(convo.ended),
+                     int(convo.turns), json.dumps([str(i) for i in convo.turn_ids]), note.summary, json.dumps(note.topics), note.mood, json.dumps(note.open_threads), note.follow_up,
+                     1 if note.sensitive else 0, _iso(_now())))
+                await db.commit()
+                return [nid]                # CREATED (the existence check above found no note for this episode)
+
+            async def undo(_created):
+                await erase_watermark.run_sql(db, "DELETE FROM conversation_notes WHERE id = ?", (nid,))
+            # the night process's view of the erase rule (its erase gate never moves): checked right before and right after the insert
+            if await erase_watermark.guarded_write(owner, "conversation_notes", write, undo) is None:
+                return None
             if partial_epoch(owner) != part:       # a partial erase started between the check and the insert: its sweep may have missed this row
                 await db.execute("DELETE FROM conversation_notes WHERE id = ?", (nid,))
                 await db.commit()
@@ -868,22 +877,34 @@ async def block_for(user_id: str, session_id: str, *, now: Optional[float] = Non
     """The member's notes for this brain turn, or ''. Never raises. '' before any work when the flag is off.
 
     A CONFIRMED speaker only on voice (voice is a password; typed chat is the authenticated account); the first ``_YOUNG_TURNS`` brain turns of a session; the member's own layer
-    (``people_id = ''``) only. ``shadow`` logs what ``on`` would inject and returns ''."""
+    (``people_id = ''``) only. ``shadow`` logs what ``on`` would inject and returns ''. = ``prepare_block`` + its commit at once."""
+    draft = await prepare_block(user_id, session_id, now=now)
+    await draft.commit()
+    return draft.block
+
+
+async def prepare_block(user_id: str, session_id: str, *, now: Optional[float] = None):
+    """``block_for`` as a ``turn_draft.TurnDraft``: ``.block`` is computed with NO state change; the session turn count
+    (``_YOUNG``), the 6 h cooldown clock (``_SERVED_AT``) and the persisted ``served_count`` (``_bump``) move only on
+    ``commit()`` - which the brain turn calls when it reaches the POST, so a turn that never sends burns nothing."""
+    from turn_draft import TurnDraft
+
+    draft = TurnDraft()
     m = mode()
     if m == "off":
-        return ""
+        return draft
     try:
         from user_filters import is_unidentified
 
         uid = (user_id or "").strip()
         if not uid or not session_id or is_unidentified(uid) or uid in _GUESTS:
-            return ""
+            return draft
         seen, chosen, quiet = _YOUNG.get(session_id, (0, (), frozenset()))
         if seen >= _YOUNG_TURNS:
-            return ""
-        _bounded(_YOUNG, session_id, (seen + 1, chosen, quiet))
+            return draft
+        draft.on_commit(lambda v=(seen + 1, chosen, quiet): _bounded(_YOUNG, session_id, v))
         if not _speaker_ok(session_id):
-            return ""
+            return draft
         t = _now() if now is None else now
         if seen == 0:
             pool = [n for n in await load_active(uid, "", now=t, include_shadow=m == "shadow") if n.served_count < MAX_SERVED]
@@ -893,26 +914,33 @@ async def block_for(user_id: str, session_id: str, *, now: Optional[float] = Non
             notes = await _defer_to_facts(uid, picked)
             chosen = tuple(n.id for n in notes)
             quiet = frozenset(n.id for n, was in zip(notes, picked) if (was.open_threads or was.follow_up) and not (n.open_threads or n.follow_up))
-            _bounded(_YOUNG, session_id, (1, chosen, quiet))
+            draft.on_commit(lambda v=(1, chosen, quiet): _bounded(_YOUNG, session_id, v))
             if m == "on" and notes:
-                for n in notes:
-                    _bounded(_SERVED_AT, f"{uid}|{n.id}", mono)
-                await _bump([n.id for n in notes])
+                ids = [n.id for n in notes]
+
+                def _served(ids=ids, mono=mono):
+                    for i in ids:
+                        _bounded(_SERVED_AT, f"{uid}|{i}", mono)
+
+                draft.on_commit(_served)
+                draft.on_commit(lambda ids=ids: _bump(ids))
         else:
             if not chosen:
-                return ""
+                return draft
             notes = [n for n in await load_active(uid, "", limit=12, now=t, include_shadow=m == "shadow") if n.id in chosen]
             notes = await _unmuted(uid, await _unforgotten(uid, notes))
             notes = [replace(n, open_threads=[], follow_up="") if n.id in quiet else n for n in notes]   # the first turn's precedence decision stands
         if not notes:
-            return ""
+            return draft
         block = render(notes, now=t)
         logger.info("CONVERSATION_NOTES_INJECT user=%s mode=%s session=%s notes=%d ids=%s chars=%d", uid, m, session_id[:40], len(notes),
                     ",".join(n.id[:8] for n in notes), len(block))
-        return block if m == "on" else ""
+        draft.block = block if m == "on" else ""
+        return draft
     except Exception as exc:  # noqa: BLE001 - fail closed
         logger.debug("conversation notes withheld (%s)", type(exc).__name__)
-        return ""
+        draft.block = ""
+        return draft
 
 
 _VISIT_GAP_S = 30 * 60
@@ -1083,10 +1111,11 @@ async def _source_text(db, owner: str, s: "Stored") -> Optional[str]:
 
 
 async def _delete_where(user_id: str, doomed: Callable[["Stored", str], bool], *, people_id: Optional[str] = None,
-                        strict: bool = True) -> int:
+                        strict: bool = True, plan_only: bool = False) -> int | list[str]:
     """Delete the layer's notes for which ``doomed(note, text)`` is true; ``text`` = the note's words plus its source turns' words (a
     note that paraphrases a forgotten name still rests on the turn that said it). Reads the layer's rows (a handful)."""
-    _partial_bump(user_id)         # a note being written right now (model call in flight) sees this and is dropped, not saved
+    if not plan_only:
+        _partial_bump(user_id)         # a note being written right now (model call in flight) sees this and is dropped, not saved
     try:
         async with _db() as db:
             sql = f"SELECT {_COLS} FROM conversation_notes WHERE user_id = ?"
@@ -1096,14 +1125,17 @@ async def _delete_where(user_id: str, doomed: Callable[["Stored", str], bool], *
                 params += (people_id,)
             async with db.execute(sql, params) as cur:
                 rows = [_stored(r) for r in await cur.fetchall()]
-            n = 0
+            ids = []
             for s in rows:
                 src = await _source_text(db, user_id, s)
                 if src is None or doomed(s, f"{s.text} {src}"):          # None: a backfilled note whose source cannot be read back goes
-                    await db.execute("DELETE FROM conversation_notes WHERE id = ?", (s.id,))
-                    n += 1
+                    ids.append(s.id)
+            if plan_only:
+                return ids
+            for rid in ids:
+                await db.execute("DELETE FROM conversation_notes WHERE id = ?", (rid,))
             await db.commit()
-            return n
+            return len(ids)
     except Exception as exc:  # noqa: BLE001
         if _no_store(exc):
             return 0
@@ -1111,6 +1143,19 @@ async def _delete_where(user_id: str, doomed: Callable[["Stored", str], bool], *
             raise
         logger.warning("CONVERSATION_NOTES erase failed (%s)", type(exc).__name__)
         return 0
+    finally:
+        if not plan_only:
+            _partial_bump(user_id)
+
+
+async def erase_ids(user_id: str, ids) -> int:
+    _partial_bump(user_id)
+    try:
+        async with _db() as db:
+            for rid in ids:
+                await db.execute("DELETE FROM conversation_notes WHERE user_id = ? AND id = ?", (user_id, rid))
+            await db.commit()
+        return len(ids)
     finally:
         _partial_bump(user_id)
 
@@ -1134,12 +1179,12 @@ async def erase_entity(user_id: str, rx: "re.Pattern[str]", *, strict: bool = Fa
     return await _delete_where(user_id, lambda _s, text: bool(rx.search(text)), strict=strict)
 
 
-async def erase_topic(user_id: str, matches: Callable[[str], bool]) -> int:
+async def erase_topic(user_id: str, matches: Callable[[str], bool], *, plan_only: bool = False) -> int | list[str]:
     """"Forget what I told you about <topic>": the member's OWN notes (not their guests') about the topic, by their words or their sources'."""
-    return await _delete_where(user_id, lambda _s, text: bool(matches(text)), people_id="", strict=True)
+    return await _delete_where(user_id, lambda _s, text: bool(matches(text)), people_id="", strict=True, **({"plan_only": True} if plan_only else {}))
 
 
-async def erase_for_text(user_id: str, text: str, *, at: Optional[float] = None) -> int:
+async def erase_for_text(user_id: str, text: str, *, at: Optional[float] = None, plan_only: bool = False) -> int | list[str]:
     """"Forget that": the member's own notes made from the turn being forgotten. A note rests on that turn when it lists it as a source
     (by word), when its conversation's time span covers ``at`` (the turn's time, with the episode gap either side - this catches a
     PARAPHRASED note, e.g. "dismissed" -> "lost their job"), or when it shares >= 2 content words with it. Over-forgetting is the safe error."""
@@ -1153,7 +1198,7 @@ async def erase_for_text(user_id: str, text: str, *, at: Optional[float] = None)
                 return True
         return len(mine) >= 2 and len(_tokens(all_text) & mine) >= 2
 
-    return await _delete_where(user_id, doomed, people_id="", strict=True)
+    return await _delete_where(user_id, doomed, people_id="", strict=True, **({"plan_only": True} if plan_only else {}))
 
 
 async def erase_people(db, owner: str, person_ids: Iterable[str]) -> int:

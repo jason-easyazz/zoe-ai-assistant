@@ -29,6 +29,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
+import kernel_door
 import speaker_models
 
 logger = logging.getLogger(__name__)
@@ -124,6 +125,7 @@ async def member_profiles(model_id: str) -> list[np.ndarray]:
     return [np.frombuffer(bytes(r[0]), dtype="<f4").astype(np.float32) for r in rows if r[0]]
 
 
+@kernel_door.scoped      # the owner's backfill (a script's entry): one request scope per run
 async def run(owner: str, name: str, paths: Sequence[str], *, embedder, dry_run: bool = True,
               min_kept: int = DEFAULT_MIN_KEPT) -> dict:
     """The whole backfill. Returns the report (``stored`` true only when a print was written). Raises ``GuestError`` for a refusal

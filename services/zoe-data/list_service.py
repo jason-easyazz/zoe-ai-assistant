@@ -13,8 +13,8 @@ superset of the trio's columns; voice-path callers that only supply a subset
 get the same NULLs / defaults their narrower INSERTs produced (``priority``
 defaults to the DB's own ``'normal'``).
 
-Follow-up (out of scope here): skybridge_service.py and pending_suggestions.py
-still carry their own list INSERTs.
+Skybridge and accepted suggestions also use create_item_record for item rows;
+their list creation, access checks and side effects remain caller-owned.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ from contextlib import asynccontextmanager
 import uuid
 from typing import Optional
 
+import kernel_door
+import os_shadow
 import panel_principal
 import write_receipts
 
@@ -38,6 +40,97 @@ PERSONAL_LIST_TYPES = frozenset({"personal", "tasks"})
 HOUSEHOLD_LIST_TYPES = frozenset({"shopping", "work", "bucket"})
 # The only list a panel guest may bring into existence; every other household list must already exist.
 GUEST_CREATABLE_LIST_TYPES = frozenset({"shopping"})
+
+
+# ── The Zoe OS lists door (ZOE_OS_LISTS=kernel; docs/architecture/zoe-os-cutover-plan.md, "Changed 2026-11-18") ──────────────────
+# Every function below that writes ``lists`` / ``list_items`` ASKS the kernel first (``_gate``) and REPORTS after its write. The
+# kernel decides and records (ids only); the rows stay here. With the flag at any other value ``_gate`` is one flag read and
+# returns None: no kernel call, no extra query, and every write is exactly what it was. The mechanism every area's door shares
+# (the decision, the refusal, when a report goes out) is ``kernel_door``; what is here is what is the lists' own.
+class ListRefused(kernel_door.Refused):
+    """The kernel refused this list change. FINAL: nothing was written. ``reason`` is a closed code (``os_shadow.DOOR_REFUSALS``);
+    each caller turns it into its own refusal (``refusal_line`` is the plain sentence they share)."""
+
+    area = "lists"
+    lines = {
+        "not_owner": "That list is private to someone else, so I can't change it.",
+        "adults_only": "Only the list's owner or a grown-up can rename, share or delete a household list.",
+        "unknown_person": "I don't know who is asking, so I can't change that list.",
+    }
+    fallback = "I'm not allowed to change that list."
+
+
+def refusal_line(reason: str) -> str:
+    """One plain sentence for a refused list change: no names, no list name, no item."""
+    return ListRefused(reason).line()
+
+
+Decision = kernel_door.Decision
+_OFF = kernel_door.OFF
+_HELD = kernel_door._HELD
+_is_panel = kernel_door.is_panel
+report_kernel = kernel_door.report
+_wrote = kernel_door.wrote
+_write = kernel_door.write
+kernel_reports_after = kernel_door.reports_after
+
+
+async def ask_kernel(verb: str, *, user_id: Optional[str], list_id: Optional[str] = None, item_id: Optional[str] = None,
+                     list_owner: Optional[str] = None, visibility: Optional[str] = None, turn_id: Optional[str] = None,
+                     stamps_at: Optional[dict] = None) -> Decision:
+    """May ``user_id`` do ``verb`` to this list? Never raises. Flag off: ``off``, with no kernel call."""
+    if not os_shadow.lists_on():
+        return _OFF
+    decision, reason, ask, stamps = await os_shadow.ask_list(
+        verb, "" if _is_panel(user_id) else str(user_id), panel=_is_panel(user_id), list_id=list_id,
+        item_ids=(item_id,) if item_id else (), owner=list_owner, household=str(visibility or "") == "family", turn_id=turn_id,
+        stamps_at=stamps_at)
+    return Decision(decision, reason, ask, stamps=stamps, area="lists")
+
+
+def stamps_now() -> Optional[dict]:
+    """The erase stamps as they are NOW, or None with every door off (``kernel_door.stamps_now``: the same snapshot serves every
+    area). A caller that TELLS a door who a list's owner is (the only one: starting a list, ``create_list_record``) takes this as
+    the first thing it does, before anything it awaits, and hands it to the door as ``stamps_at``: an owner whose forget is
+    confirmed while the caller is still on its way to the door keeps the stamp from before it. None unless the LISTS door is on."""
+    return kernel_door.stamps_now("lists")
+
+
+async def _gate(db, verb: str, *, user_id: Optional[str], list_id: Optional[str] = None, item_id: Optional[str] = None,
+                owner: Optional[str] = None, visibility: Optional[str] = None,
+                stamps_at: Optional[dict] = None) -> Optional[Decision]:
+    """The ask at a door. None with the flag off (ONE flag read, nothing else). Raises ``ListRefused`` on a kernel refusal.
+    The list's owner and visibility are read here, after the door's own stamp snapshot, for every list that exists (one small
+    read, flag on only); a list row that is not there is ``not_checked`` (the write then does what it always did). Only a list
+    that does not exist yet has a TOLD owner (``list.create``), and then the caller's own snapshot comes with it (``stamps_at``,
+    ``stamps_now``): the door never stamps a told owner later than the caller learned of them. The ask budget
+    (``ZOE_OS_LISTS_ASK_MS``) covers the kernel only: this read is on the same database connection as the write that follows it,
+    so a database that stalls here would stall that write too."""
+    if not os_shadow.lists_on():
+        return None
+    if user_id is None:
+        os_shadow.door_unchecked(verb, "no_actor")
+        return None
+    if stamps_at is None:
+        stamps_at = kernel_door.held_or_now()     # the request's (scope); BEFORE the lookup below: an owner forgotten while it is awaited keeps their old stamp
+    if owner is None or visibility is None:
+        # a read that FAILS raises: the write that follows is on the same connection, and a database fault is never a reason
+        # to skip the kernel's answer (only the kernel being down or slow is)
+        if list_id is not None:
+            rows = await db.fetch("SELECT id, user_id, visibility FROM lists WHERE id = $1", list_id)
+        else:
+            rows = await db.fetch("SELECT l.id, l.user_id, l.visibility FROM list_items li JOIN lists l ON l.id = li.list_id "
+                                  "WHERE li.id = $1", item_id)
+        if not rows:
+            os_shadow.door_unchecked(verb, "no_list")
+            return None
+        row = dict(rows[0])
+        list_id, owner, visibility = str(row.get("id") or ""), str(row.get("user_id") or ""), str(row.get("visibility") or "")
+    decision = await ask_kernel(verb, user_id=user_id, list_id=list_id, item_id=item_id, list_owner=owner, visibility=visibility,
+                                stamps_at=stamps_at)
+    if decision.decision == "refuse":
+        raise ListRefused(decision.reason)
+    return decision
 
 
 class HouseholdListUnavailable(Exception):
@@ -350,8 +443,17 @@ async def create_list_record(
     list_type: str,
     visibility: str,
     description: Optional[str] = None,
+    list_id: Optional[str] = None,
+    raw_asyncpg: bool = False,
+    on_conflict: bool = False,
+    defaults_only: bool = False,
+    actor: Optional[str] = None,
+    stamps_at: dict,
 ) -> dict:
     """Insert one row into ``lists`` and return a record dict.
+
+    ``stamps_at`` (REQUIRED): the caller's ``stamps_now()``, taken as the first thing the caller did. This is the one door
+    whose list has no row to read the owner from, so the caller tells it the owner, and with it when it learned of them.
 
     Takes an already-open ``db`` handle (AsyncpgCompat / aiosqlite style) and
     issues the single canonical INSERT with ``?`` placeholders. Does NOT gate
@@ -359,20 +461,99 @@ async def create_list_record(
     a no-op) — those are the caller's job. Callers that re-read the row for
     their response may ignore the returned dict.
     """
-    list_id = str(uuid.uuid4())
-    await db.execute(
-        """INSERT INTO lists (id, user_id, name, list_type, description, visibility)
-           VALUES (?, ?, ?, ?, ?, ?)""",
-        (list_id, user_id, name, list_type, description, visibility),
-    )
+    list_id = list_id or str(uuid.uuid4())
+    # ``actor``: who is making it, when that is not the owner (a panel guest's list is owned by the household)
+    asked = await _gate(db, "list.create", user_id=actor or user_id, list_id=list_id, owner=user_id, visibility=visibility,
+                        stamps_at=stamps_at)
+    columns = "id, user_id, name, list_type"
+    values = (list_id, user_id, name, list_type)
+    if not defaults_only:
+        columns += ", description"
+        values += (description,)
+    columns += ", visibility"
+    values += (visibility,)
+    placeholders = ", ".join(f"${i + 1}" if raw_asyncpg else "?" for i in range(len(values)))
+    sql = f"INSERT INTO lists ({columns}) VALUES ({placeholders})"
+    if on_conflict:
+        sql += " ON CONFLICT (user_id, lower(name)) WHERE deleted = 0 DO NOTHING"
+    status = await _write(asked, db.execute(sql, *values) if raw_asyncpg else db.execute(sql, values))
     return {
         "id": list_id,
+        **({"status": status} if on_conflict else {}),
         "user_id": user_id,
         "name": name,
         "list_type": list_type,
         "description": description,
         "visibility": visibility,
     }
+
+
+async def remove_item_record(db, *, user_id, item_id, list_id, raw_asyncpg=False):
+    asked = await _gate(db, "item.remove", user_id=user_id, list_id=list_id, item_id=item_id)
+    if raw_asyncpg:
+        return await _write(asked, db.execute("UPDATE list_items SET deleted = 1, updated_at = NOW() WHERE id = $1 AND list_id = $2 AND deleted = 0", item_id, list_id))
+    return await _write(asked, db.execute("UPDATE list_items SET deleted = 1, updated_at = NOW() WHERE id = ? AND list_id = ?", (item_id, list_id)))
+
+
+async def note_item_left(db, user_id, *, source: str, list_id, item_id, item: Optional[str] = None,
+                         list_type: Optional[str] = None, list_name: Optional[str] = None) -> None:
+    """Observe a committed removal, without affecting the caller on failure."""
+    try:
+        if not os_shadow.wants("list_remove"):
+            return
+        if item is None or list_type is None or list_name is None:
+            cursor = await db.execute(
+                "SELECT li.text, l.list_type, l.name FROM list_items li JOIN lists l ON li.list_id = l.id "
+                "WHERE li.id = ? AND li.list_id = ?", (item_id, list_id),
+            )
+            row = await cursor.fetchone()
+            if not row:
+                return
+            item = row["text"] if item is None else item
+            list_type = row["list_type"] if list_type is None else list_type
+            list_name = row["name"] if list_name is None else list_name
+        os_shadow.note_list_remove(user_id, source=source, list_type=list_type, list_name=list_name, item=item)
+    except Exception:
+        pass  # Shadow observation must never break a committed action.
+
+
+async def set_item_checked(db, *, user_id, item_id, completed, list_id=None, raw_asyncpg=False):
+    asked = await _gate(db, "item.tick", user_id=user_id, list_id=list_id, item_id=item_id)
+    if list_id is not None:
+        if raw_asyncpg:
+            return await _write(asked, db.execute("UPDATE list_items SET completed = $1, updated_at = NOW() WHERE id = $2 AND list_id = $3 AND deleted = 0", completed, item_id, list_id))
+        return await _write(asked, db.execute("UPDATE list_items SET completed = ?, updated_at = NOW() WHERE id = ? AND list_id = ? AND deleted = 0", (completed, item_id, list_id)))
+    if raw_asyncpg:
+        return await _write(asked, db.execute("UPDATE list_items SET completed = $1, updated_at = NOW() WHERE id = $2", completed, item_id))
+    if completed:
+        return await _write(asked, db.execute("UPDATE list_items SET completed=1, updated_at=NOW() WHERE id=?", (item_id,)))
+    return await _write(asked, db.execute("UPDATE list_items SET completed=0, updated_at=NOW() WHERE id=?", (item_id,)))
+
+
+async def update_item_record(db, *, user_id, item_id, list_id, updates, params):
+    asked = await _gate(db, "item.edit", user_id=user_id, list_id=list_id, item_id=item_id)
+    return await _write(asked, db.execute(f"UPDATE list_items SET {', '.join(updates)} WHERE id = ? AND list_id = ?", params))
+
+
+async def update_list_record(db, *, user_id, list_id, updates, params):
+    # a change of visibility is a share (or an un-share); anything else is a rename / edit of the list itself
+    verb = "list.share" if any(str(u).strip().lower().startswith("visibility") for u in updates) else "list.rename"
+    asked = await _gate(db, verb, user_id=user_id, list_id=list_id)
+    return await _write(asked, db.execute(f"UPDATE lists SET {', '.join(updates)} WHERE id = ?", params))
+
+
+async def delete_list_record(db, *, user_id, list_id):
+    asked = await _gate(db, "list.delete", user_id=user_id, list_id=list_id)
+    return await _write(asked, db.execute("UPDATE lists SET deleted = 1, updated_at = NOW() WHERE id = ?", (list_id,)))
+
+
+async def set_list_visibility_record(db, *, user_id, list_id, share):
+    asked = await _gate(db, "list.share", user_id=user_id, list_id=list_id)
+    if share:
+        return await _write(asked, db.execute("UPDATE lists SET visibility = 'family', updated_at = NOW() "
+                                              "WHERE id = $1 AND user_id = $2 AND deleted = 0 AND visibility <> 'family'", list_id, user_id))
+    return await _write(asked, db.execute("UPDATE lists SET visibility = 'personal', updated_at = NOW() "
+                                          "WHERE id = $1 AND user_id = $2 AND deleted = 0 AND visibility = 'family'", list_id, user_id))
 
 
 async def create_item_record(
@@ -385,20 +566,36 @@ async def create_item_record(
     quantity: Optional[str] = None,
     parent_id: Optional[str] = None,
     assigned_to: Optional[str] = None,
+    item_id: Optional[str] = None,
+    raw_asyncpg: bool = False,
+    normalize_text: bool = True,
+    defaults_only: bool = False,
+    user_id: Optional[str] = None,
 ) -> dict:
     """Insert one row into ``list_items`` and return a record dict.
 
     Same contract as :func:`create_list_record`: row write only, no access
     checks, no notify, no commit. ``priority`` defaults to ``'normal'`` — the
     DB default the narrower voice/MCP INSERTs relied on by omitting the column.
+    ``raw_asyncpg`` selects the native $n/varargs driver contract. ``item_id``
+    preserves caller-owned id generation. Suggestions pass ``normalize_text=False``
+    and ``defaults_only=True`` to retain verbatim text and database defaults for
+    omitted columns. These options do not change transaction ownership.
+    ``user_id`` is WHO is adding (the kernel is asked about them when ``ZOE_OS_LISTS=kernel``); every caller passes it.
     """
-    item_id = str(uuid.uuid4())
-    text = normalize_item_text(text) or text
-    await db.execute(
-        """INSERT INTO list_items (id, list_id, text, priority, category, quantity, parent_id, assigned_to)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-        (item_id, list_id, text, priority, category, quantity, parent_id, assigned_to),
-    )
+    item_id = item_id if item_id is not None else str(uuid.uuid4())
+    asked = await _gate(db, "item.add", user_id=user_id, list_id=list_id, item_id=item_id)
+    if normalize_text:
+        text = normalize_item_text(text) or text
+    columns = "id, list_id, text"
+    values = (item_id, list_id, text)
+    if not defaults_only:
+        columns += ", priority, category, quantity, parent_id, assigned_to"
+        values += (priority, category, quantity, parent_id, assigned_to)
+    placeholders = ", ".join(f"${i + 1}" if raw_asyncpg else "?" for i in range(len(values)))
+    # WP-22 seam: every list-item row write passes here, inside the caller's transaction.
+    sql = f"INSERT INTO list_items ({columns}) VALUES ({placeholders})"
+    await _write(asked, db.execute(sql, *values) if raw_asyncpg else db.execute(sql, values))
     return {
         "id": item_id,
         "list_id": list_id,
@@ -483,23 +680,35 @@ async def find_list_id(db, *, user_id: str, list_type: str, name: str) -> Option
     A PERSONAL type (to-do / tasks) is the member's OWN list - never another member's family-visible one: their list of that exact
     name, else their oldest list of the type, else None (the caller creates theirs). "my to-do" must not land on someone else's
     list because it happens to be shared (QA 2026-11-06)."""
+    found = await find_list(db, user_id=user_id, list_type=list_type, name=name)
+    return found[0] if found else None
+
+
+async def find_list(db, *, user_id: str, list_type: str, name: str) -> Optional[tuple]:
+    """:func:`find_list_id` with the resolved row's NAME: ``(id, name)`` or None. The same queries, the name read from the rows they
+    already return (no second query): what the Zoe OS shadow is told is the list the row really lands on."""
+    def found(row) -> Optional[tuple]:
+        if not row:
+            return None
+        r = dict(row)
+        return r["id"], str(r.get("name") or name or "")
+
     if list_type in PERSONAL_LIST_TYPES and not panel_principal.is_guest_id(user_id):
         cursor = await db.execute(
-            "SELECT id FROM lists WHERE list_type=? AND deleted=0 AND user_id=?"
+            "SELECT id, name FROM lists WHERE list_type=? AND deleted=0 AND user_id=?"
             " ORDER BY CASE WHEN name=? THEN 0 ELSE 1 END, created_at ASC, id ASC LIMIT 1",
             (list_type, user_id, name),
         )
-        row = await cursor.fetchone()
-        return row["id"] if row else None
-    household = await find_household_list_id(db, list_type=list_type, name=name)
+        return found(await cursor.fetchone())
+    cursor = await db.execute(household_lists_sql("?"), (list_type,))
+    household = pick_household_list(await cursor.fetchall(), name)
     if household is not None or panel_principal.is_guest_id(user_id):
-        return household
+        return found(household)
     cursor = await db.execute(
-        "SELECT id FROM lists WHERE list_type=? AND name=? AND deleted=0 AND user_id=? LIMIT 1",
+        "SELECT id, name FROM lists WHERE list_type=? AND name=? AND deleted=0 AND user_id=? LIMIT 1",
         (list_type, name, user_id),
     )
-    row = await cursor.fetchone()
-    return row["id"] if row else None
+    return found(await cursor.fetchone())
 
 
 async def _find_recent_duplicate(db, *, list_id: str, text: str, window_s: int) -> Optional[str]:
@@ -525,7 +734,7 @@ async def list_write_txn(db, list_id):
     if not callable(txn):
         yield
         return
-    async with txn():
+    async with kernel_reports_after(), txn():      # the Zoe OS door's reports go out once this transaction has committed
         await db.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (f"list_add|{list_id}",))
         yield
 
@@ -543,6 +752,7 @@ async def add_item_to_list(
     dedup_window_s: int = 0,
     receipts: Optional[list] = None,
     list_id: Optional[str] = None,
+    stamps_at: Optional[dict] = None,
 ) -> dict:
     """Resolve-or-create a list and add one item — the shared voice/MCP add.
 
@@ -564,10 +774,18 @@ async def add_item_to_list(
     was already open on the list - nothing is written then); on a dedup
     hit ``item_id`` is the existing duplicate row's id and nothing is written.
     """
+    if stamps_at is None:             # a caller that took its own snapshot earlier hands it in; otherwise take it HERE,
+        stamps_at = stamps_now()      # before anything is awaited: a list started below is told its owner
     text = normalize_item_text(text) or text
     guest = panel_principal.is_guest_id(user_id)
+    # the name of the list the row REALLY lands on (the shadow is told that one, not the words): from the row the resolve already
+    # read; a list the caller resolved itself (``list_id`` given: a list the user NAMED) is called what they named it, give or take
+    # case and a trailing " list"; a list created here is named ``list_name`` exactly
+    landed_name = list_name
     if list_id is None:
-        list_id = await find_list_id(db, user_id=user_id, list_type=list_type, name=list_name)
+        found = await find_list(db, user_id=user_id, list_type=list_type, name=list_name)
+        if found:
+            list_id, landed_name = found
     if list_id is None and guest and list_type not in GUEST_CREATABLE_LIST_TYPES:
         # A guest adds to a household list that exists; it never conjures a new list of another type.
         raise HouseholdListUnavailable(list_type)
@@ -581,7 +799,8 @@ async def add_item_to_list(
                 if dup_id is not None:
                     # the item IS on the list (a replayed add), so a reply that says so is true
                     pending.append((dup_id, "add_item_to_list:dedup"))
-                    outcome = {"list_id": list_id, "item_id": dup_id, "created_list": False, "deduped": True}
+                    outcome = {"list_id": list_id, "item_id": dup_id, "created_list": False, "deduped": True,
+                               "list_name": landed_name}
             if not pending:
                 # The item is already OPEN on the list (case-, plural- and punctuation-insensitive): no duplicate row; the caller says so.
                 cursor = await db.execute(
@@ -590,13 +809,15 @@ async def add_item_to_list(
                 if have is not None:
                     pending.append((have["id"], "add_item_to_list:already"))
                     outcome = {"list_id": list_id, "item_id": have["id"], "created_list": False, "deduped": True, "already": True,
+                               "list_name": landed_name,
                                "text": normalize_item_text(have["text"])}
                 else:
                     item = await create_item_record(
-                        db, list_id=list_id, text=text, quantity=quantity, category=category
+                        db, list_id=list_id, text=text, quantity=quantity, category=category, user_id=user_id
                     )
                     pending.append((item["id"], "add_item_to_list"))
-                    outcome = {"list_id": list_id, "item_id": item["id"], "created_list": False, "deduped": False}
+                    outcome = {"list_id": list_id, "item_id": item["id"], "created_list": False, "deduped": False,
+                               "list_name": landed_name}
         # Receipts land only once the write has committed (a rolled-back add must not read as done).
         for rid, why in pending:
             if receipts is not None:
@@ -605,6 +826,8 @@ async def add_item_to_list(
                 write_receipts.record(user_id, "list", rid, why)
                 if why == "add_item_to_list":
                     note_recent_add(user_id, list_id, rid)
+                os_shadow.note_add(user_id, source="single", list_type=list_type, list_name=landed_name, item=text,
+                                   landed=why == "add_item_to_list")
         return outcome
 
     async def _write_new_list_and_item() -> dict:
@@ -622,20 +845,23 @@ async def add_item_to_list(
             name=list_name,
             list_type=list_type,
             visibility="family" if guest else new_list_visibility,
+            actor=user_id,
+            stamps_at=stamps_at,
         )
         item = await create_item_record(
-            db, list_id=new_list["id"], text=text, quantity=quantity, category=category
+            db, list_id=new_list["id"], text=text, quantity=quantity, category=category, user_id=user_id
         )
         return {
             "list_id": new_list["id"],
             "item_id": item["id"],
             "created_list": True,
             "deduped": False,
+            "list_name": list_name,
         }
 
     txn = getattr(db, "transaction", None)
     if callable(txn):
-        async with txn():
+        async with kernel_reports_after(), txn():
             outcome = await _write_new_list_and_item()
     else:
         # Fallback (e.g. a DB shim without transaction support).
@@ -643,12 +869,14 @@ async def add_item_to_list(
     if outcome.get("_raced"):
         return await add_item_to_list(
             db, user_id=user_id, list_type=list_type, list_name=list_name, text=text, quantity=quantity,
-            category=category, new_list_visibility=new_list_visibility, dedup_window_s=dedup_window_s, receipts=receipts)
+            category=category, new_list_visibility=new_list_visibility, dedup_window_s=dedup_window_s, receipts=receipts,
+            stamps_at=stamps_at)
     if receipts is not None:
         receipts.append((user_id, outcome["item_id"], "add_item_to_list:new_list"))
     else:
         write_receipts.record(user_id, "list", outcome["item_id"], "add_item_to_list:new_list")
         note_recent_add(user_id, outcome["list_id"], outcome["item_id"])
+        os_shadow.note_add(user_id, source="single", list_type=list_type, list_name=outcome.get("list_name") or list_name, item=text)
     return outcome
 
 
@@ -662,18 +890,23 @@ async def _outer_add_txn(db):
         yield
 
 
-async def add_items_to_list(db, *, text: str, **kwargs) -> dict:
+async def add_items_to_list(db, *, text: str, stamps_at: Optional[dict] = None, **kwargs) -> dict:
     """:func:`add_item_to_list` for a spoken add that may name several items: each item is added unless it is already open on
-    the list. Returns the LAST outcome's ``list_id`` plus ``added`` / ``already`` (item texts), ``item_ids`` and ``outcomes``."""
+    the list. Returns the LAST outcome's ``list_id`` plus ``added`` / ``already`` (item texts), ``item_ids`` and ``outcomes``.
+
+    ``stamps_at``: the request's snapshot when its entry point took one; otherwise taken HERE, once, and every item carries it
+    (the items are added one after another: a later item never gets a later stamp than the first)."""
+    if stamps_at is None:
+        stamps_at = stamps_now()
     added, already, ids, outcomes = [], [], [], []
     # A list of separate THINGS splits ("tent, sleeping bags and bug spray"); a to-do list does not ("call mum and dad" is one task).
     parts = (split_items(text) if splits_items(kwargs.get("list_type") or "", kwargs.get("list_name") or "")
              else [normalize_item_text(text)]) or [text]
     receipts: list[tuple] = []
     # ONE transaction for the whole spoken add: all items land or none do, and receipts are recorded after it commits.
-    async with _outer_add_txn(db):
+    async with kernel_reports_after(), _outer_add_txn(db):
         for part in parts:
-            out = await add_item_to_list(db, text=part, receipts=receipts, **kwargs)
+            out = await add_item_to_list(db, text=part, receipts=receipts, stamps_at=stamps_at, **kwargs)
             outcomes.append(out)
             ids.append(out["item_id"])
             shown = out.get("text") or normalize_item_text(part)
@@ -681,6 +914,10 @@ async def add_items_to_list(db, *, text: str, **kwargs) -> dict:
             (already if out.get("already") else added).append(shown)
     for uid, rid, why in receipts:
         write_receipts.record(uid, "list", rid, why)
+    for out in outcomes:      # the Zoe OS shadow (os_shadow.py): after the commit, never raises, a no-op with the flag off
+        os_shadow.note_add(kwargs.get("user_id"), source="spoken", list_type=kwargs.get("list_type"),
+                           list_name=out.get("list_name") or kwargs.get("list_name"),
+                           item=out.get("_text"), landed=not out.get("deduped"))
     fresh = [o for o in outcomes if not o.get("deduped")]
     if fresh:     # the last NEW row of this spoken add is what "no, X" / "spell it X" corrects
         note_recent_add(kwargs.get("user_id"), fresh[-1]["list_id"], fresh[-1]["item_id"])
@@ -863,9 +1100,13 @@ async def rename_item_on_list(
         out.update(item_id=str(target["id"]), old=before)
         clash = next((r for r in rows if str(r["id"]) != str(target["id"]) and not r.get("completed")
                       and item_key(str(r.get("text") or "")) == item_key(new)), None)
+        if clash is not None or before != new:
+            # the kernel is asked once the row is known and before either write (a refusal rolls this transaction back)
+            asked = await _gate(db, "item.edit", user_id=user_id, list_id=list_id, item_id=str(target["id"]))
         if clash is not None:
-            gone = await db.execute("UPDATE list_items SET deleted = 1, updated_at = NOW() WHERE id = $1 AND list_id = $2 AND deleted = 0",
-                                    str(target["id"]), list_id)
+            gone = await _write(asked, db.execute(
+                "UPDATE list_items SET deleted = 1, updated_at = NOW() WHERE id = $1 AND list_id = $2 AND deleted = 0",
+                str(target["id"]), list_id))
             if _rows_changed(gone) == 0:      # deleted under us (the REST delete takes no list lock): nothing was merged
                 return {**out, "status": "not_found"}
             out.update(status="merged", text=normalize_item_text(str(clash.get("text") or new)), item_id=str(clash["id"]), removed_id=str(target["id"]))
@@ -873,8 +1114,9 @@ async def rename_item_on_list(
         elif before == new:
             out["status"] = "unchanged"
         else:
-            done = await db.execute("UPDATE list_items SET text = $1, updated_at = NOW() WHERE id = $2 AND list_id = $3 AND deleted = 0",
-                                    new, str(target["id"]), list_id)
+            done = await _write(asked, db.execute(
+                "UPDATE list_items SET text = $1, updated_at = NOW() WHERE id = $2 AND list_id = $3 AND deleted = 0",
+                new, str(target["id"]), list_id))
             if _rows_changed(done) == 0:      # deleted under us (the REST delete takes no list lock): never claim a rename
                 return {**out, "status": "not_found"}
             out["status"] = "renamed"

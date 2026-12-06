@@ -28,6 +28,14 @@ from pathlib import Path
 
 import pytest
 
+# A unit test that imports zoe-data modules (memory_service, the forget paths) reaches the Zoe OS shadow client; its state directory
+# defaults to the LIVE ~/.zoe/os-shadow. Pin it to an empty per-session directory and the switch off before anything is imported.
+# UNCONDITIONAL (never setdefault): an inherited value - the live dir, or an empty one that falls back to it - must not survive.
+# shadow-pin-start
+os.environ["ZOE_OS_SHADOW_DIR"] = tempfile.mkdtemp(prefix="zoe-unit-os-shadow-")
+os.environ["ZOE_OS_LIST_SHADOW"] = "off"
+# shadow-pin-end
+
 _ZOE_DATA = Path(__file__).resolve().parents[2] / "services" / "zoe-data"
 
 # No test may inherit the CALLER's git config. A `git commit` in a test's temp repo otherwise runs whatever the caller configured:
@@ -126,11 +134,12 @@ def _no_sys_modules_stub_leaks(request):
 @pytest.fixture(autouse=True)
 def _verbatim_and_night_stores_in_process():
     """``MemoryService.delete_user`` erases the owner's verbatim turns (``exact_words``) AND the night mind's rows
-    (``night_store``) and FAILS CLOSED when either erase fails. Both are Postgres tables in production and no unit test has
+    (``night_store``) and FAILS CLOSED when either erase fails (or when its erase watermark, ``erase_watermark``, cannot be recorded). Both are Postgres tables in production and no unit test has
     that pool, so every unit test gets the in-process stores (the same rule as ``services/zoe-data/tests/conftest.py``);
     a test that wants the SQL backend sets it itself. A real erase failure is NOT hidden by this: it only supplies a
     working store where the test has no pool (pinned by the two test_delete_user_*night* tests in test_memory_service_fixes.py)."""
     try:
+        import erase_watermark
         import exact_words
         import night_store
         import struggle_detector
@@ -141,7 +150,7 @@ def _verbatim_and_night_stores_in_process():
     # long as it is open (module-scoped), and a per-test swap here would pull them out from under it.
     installed = []
     for mod, make in ((exact_words, exact_words.MemoryBackend), (night_store, night_store.MemoryBackend),
-                      (struggle_detector, struggle_detector.MemoryBackend)):
+                      (struggle_detector, struggle_detector.MemoryBackend), (erase_watermark, erase_watermark.MemoryBackend)):
         if getattr(mod, "_backend", None) is None:
             be = make()
             mod.set_backend(be)
@@ -215,3 +224,36 @@ def _no_live_cold_first_turn(monkeypatch):
     that drives a probe ``main()`` must never reach the brain: switch the stage off by its own env default (the stage's
     own tests call ``judge_cold_start`` / ``run_cold_start_stage`` directly)."""
     monkeypatch.setenv("ZOE_VOICE_PROBE_COLD_CHECK", "0")
+
+
+# Every mutating ``MemoryService`` method REQUIRES ``acting=`` (``services/zoe-data/memory_actor.py``; production has no default).
+# A unit test that calls the service directly is nobody asking: for test callers only, a call that does not say is AUTOMATIC
+# (the same rule, and the same list of methods, as ``services/zoe-data/tests/conftest.py``).
+@pytest.fixture(autouse=True)
+def _memory_service_calls_from_tests_are_automatic(monkeypatch):
+    import functools
+    import importlib.util
+
+    mod = sys.modules.get("memory_service")
+    cls = getattr(mod, "MemoryService", None)
+    if isinstance(cls, type) and "ingest" in cls.__dict__ and "memory_actor" in sys.modules:
+        spec = importlib.util.spec_from_file_location("_zoe_memory_writers", _ZOE_DATA / "tests" / "memory_writers.py")
+        writers = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(writers)
+        automatic = sys.modules["memory_actor"].AUTOMATIC
+        for name in writers.MUTATING:
+            real = cls.__dict__.get(name)
+            if real is None or hasattr(real, "unwrapped"):
+                continue
+
+            def make(real):
+                @functools.wraps(real)
+                async def as_nobody(self, *args, **kw):
+                    kw.setdefault("acting", automatic)
+                    return await real(self, *args, **kw)
+
+                as_nobody.unwrapped = real
+                return as_nobody
+
+            monkeypatch.setattr(cls, name, make(real))      # restored at teardown: the shared class never keeps the default
+    yield

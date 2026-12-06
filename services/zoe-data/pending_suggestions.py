@@ -10,8 +10,12 @@ import re
 import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
+from typing import Optional
 
-from db_pool import get_db_ctx, get_pool
+import memory_actor
+from fastapi import HTTPException
+
+from db_pool import bounded_conn, get_db_ctx, get_pool
 import own_name
 from people_utils import name_covered_by_contacts
 
@@ -211,11 +215,11 @@ async def _drop_offer(db, offer_id) -> None:
         logger.warning("pending_suggestions: forgotten offer delete failed - still withheld at read time (%s)", type(exc).__name__)
 
 
-async def withdraw_matching(user_id: str, matches) -> int:
+async def withdraw_matching(user_id: str, matches, *, plan_only: bool = False) -> int | list[str]:
     """Delete the member's un-resolved offers whose words satisfy ``matches(text) -> bool`` (a TOPIC forget: "forget that I told
     you about my sister" left "add Bea (your sister) as a contact?" pending, QA round 9). The topic is not a name, so the
     forgotten-entity filter above never saw it. RAISES on a store failure (the forget is then not confirmed)."""
-    gone = 0
+    gone = []
     try:
         async with get_db_ctx() as db:
             rows = await db.fetch(
@@ -225,15 +229,22 @@ async def withdraw_matching(user_id: str, matches) -> int:
                 if str(r["action_type"] or "") in _FORGET_EXEMPT:
                     continue
                 if matches("\n".join(str(r[k] or "") for k in ("description", "offer_phrase", "pre_filled_slots"))):
-                    await db.execute("DELETE FROM pending_suggestions WHERE id = $1", r["id"])
-                    gone += 1
+                    gone.append(str(r["id"]))
+                    if not plan_only:
+                        await db.execute("DELETE FROM pending_suggestions WHERE id = $1", r["id"])
     except RuntimeError as exc:
         from db_pool import pool_ever_initialised
 
         if "not initialised" in str(exc) and not pool_ever_initialised():
             return 0            # a process that never had a database (a lab / bare unit run) holds no offers; a LOST pool raises
         raise
-    return gone
+    return gone if plan_only else len(gone)
+
+
+async def erase_ids(user_id: str, ids) -> None:
+    async with get_db_ctx() as db:
+        for rid in ids:
+            await db.execute("DELETE FROM pending_suggestions WHERE user_id = $1 AND id = $2", user_id, rid)
 
 
 def person_suggestions_enabled() -> bool:
@@ -770,10 +781,15 @@ async def _scrub_forget_alias(suggestion_id: str, conn=None) -> None:
         logger.warning("pending_suggestions: could not scrub an answered forget_alias question (%s)", type(exc).__name__)
 
 
-async def mark_resolved(suggestion_id: str, user_id: str) -> bool:
+async def mark_resolved(suggestion_id: str, user_id: str, *, acting: "Optional[memory_actor.Acting]" = None) -> bool:
     """True only when a row was actually flipped — a missing/foreign suggestion
     or a DB failure returns False so callers don't report a dismissal that
-    never happened."""
+    never happened.
+
+    ``acting``: the member's snapshot when an entry point of the SAME request took one (a spoken no); a dismissed memory dispute
+    carries it to its review. A caller with none gets one taken here, before the offer row is touched."""
+    if acting is None:
+        acting = memory_actor.member(user_id)
     try:
         async with get_db_ctx() as db:
             rows = await db.fetch(
@@ -810,7 +826,7 @@ async def mark_resolved(suggestion_id: str, user_id: str) -> bool:
                 except json.JSONDecodeError:
                     cid = ""
                 if cid:
-                    await memory_disputes.resolve(user_id, cid, accept=False)
+                    await memory_disputes.resolve(user_id, cid, accept=False, acting=acting)
         return bool(rows)
     except Exception as exc:
         logger.debug("pending_suggestions.mark_resolved failed: %s", exc)
@@ -856,7 +872,162 @@ async def resolve_person_offers_by_name(user_id: str, name: str) -> int:
         return 0
 
 
-async def _execute_action(conn, action: str, slots: dict, user_id: str) -> dict:
+class _BriefDb:
+    """A db handle for work AFTER a transaction, once its connection is back in the pool: each statement borrows a connection for
+    that statement alone and gives it back before the caller goes on (the rows are already read), so nothing done through it holds
+    a connection while something else (the scheduler) borrows its own."""
+
+    def execute(self, sql, params=()):
+        return _BriefStatement(sql, params)
+
+    async def commit(self) -> None:
+        return None
+
+
+class _BriefStatement:
+    def __init__(self, sql, params) -> None:
+        self.sql, self.params = sql, params
+
+    async def _run(self):
+        from db_pool import AsyncpgCompat
+
+        async with bounded_conn(get_pool()) as conn:
+            return await AsyncpgCompat(conn).execute(self.sql, self.params)
+
+    def __await__(self):
+        return self._run().__await__()
+
+    async def __aenter__(self):
+        return await self._run()
+
+    async def __aexit__(self, *_exc) -> bool:
+        return False
+
+
+def _suggested_when(title: str, slots: dict) -> tuple[str | None, str | None]:
+    """(due_date, due_time) of a reminder offer. The offer's own day and time slots and its ``when_hint`` are MERGED (the producer
+    keeps the model's slots and adds the hint beside them): a slot wins for its own field, and the hint fills whichever field has
+    no slot ("date: friday" with the hint "3pm" is Friday at 3 pm, never Friday at the default time).
+
+    A hint counts only when it was read ENTIRELY: by the spoken-reminder grammar with nothing of it left over, or as a readable
+    day with a trailing clock time. "next week at 3pm" is not "3 pm today": a hint read in part, or not at all, leaves the offer
+    open (None, None), whatever the slots say."""
+    due_date = slots.get("due_date") or slots.get("date") or None
+    due_time = slots.get("due_time") or slots.get("time") or None
+    hint = str(slots.get("when_hint") or "").strip()
+    if hint and not (due_date and due_time):
+        hint_date, hint_time = _read_hint(title, hint)
+        if not (hint_date or hint_time):
+            return None, None       # the offer says WHEN in words nobody could read in full: it stays open, never "the slot alone"
+        due_date, due_time = due_date or hint_date, due_time or hint_time
+    return due_date, due_time
+
+
+_HINT_JOINERS = re.compile(r"(?:\s+(?:at|on|by|for))+\s*$", re.IGNORECASE)
+
+
+def _read_hint(title: str, hint: str) -> tuple[str | None, str | None]:
+    """(day, time) a ``when_hint`` says, or (None, None) unless ALL of it was understood."""
+    from fastapi import HTTPException as _HTTPException
+    from intent_router import _extract_simple_reminder_slots
+    from reminder_service import ReminderPastError, normalize_due_date
+
+    parsed = _extract_simple_reminder_slots(f"remind me to {title} {hint}") or {}
+    left = _HINT_JOINERS.sub("", str(parsed.get("title") or "")).strip().lower()
+    if parsed and left == title.strip().lower():
+        return parsed.get("date") or None, parsed.get("time") or None      # the grammar consumed the whole hint
+    # the grammar read none of it, or only a part (its date would then be a default, not what was said): the other reading
+    day, due_time = _day_and_time_of_hint(hint)
+    if day:
+        try:
+            normalize_due_date(day)
+        except ReminderPastError:
+            pass                                    # a real day that has gone: read, and refused later with its own sentence
+        except _HTTPException:
+            return None, None                       # "next week", "sometime soonish": not a day anyone can schedule
+    return day, due_time
+
+
+_HINT_TIME_TAIL = re.compile(r"\s*(?:\bat\s+)?(\d{1,2}(?::\d{2})?\s*(?:am|pm))\s*$", re.IGNORECASE)
+_HINT_TIME_WORDS = re.compile(r"\b(?:at\s+\d|\d{1,2}(?::\d{2})?\s*(?:am|pm)|noon|midnight|morning|afternoon|evening|tonight)\b", re.IGNORECASE)
+
+
+def _day_and_time_of_hint(hint: str) -> tuple[str | None, str | None]:
+    """A ``when_hint`` the spoken-reminder grammar declined ("friday at 3pm"): its trailing clock time is read here and the rest is
+    the day. A hint carrying any other clock wording ("friday morning", "friday at 3") is NOT fully understood and is refused
+    (None, None: the offer stays open) rather than accepted as a day with the time silently dropped."""
+    from intent_router import _parse_time
+
+    day, due_time = hint, None
+    m = _HINT_TIME_TAIL.search(hint)
+    if m:
+        due_time = _parse_time(m.group(1))
+        if due_time is None:
+            return None, None
+        day = hint[:m.start()].strip()
+    if _HINT_TIME_WORDS.search(day):
+        return None, None
+    return (day or None), due_time
+
+
+async def _create_suggested_reminder(conn, slots: dict, user_id: str, after_commit: list | None = None, *,
+                                     stamps_at: "Optional[dict]" = None) -> dict:
+    """An accepted reminder offer goes through the one writer (it was a raw INSERT with no date or time, which never fires).
+    An offer with no day or time is refused and stays open, never stored as a reminder that cannot fire.
+
+    It runs on the SAME connection, inside the SAME transaction, as the update that resolves the suggestion (``conn`` is the
+    transaction's own connection; ``AsyncpgCompat.commit`` is a no-op, so a second connection or a bare commit is not atomic):
+    both land or neither does, and a retry after a failure finds the offer still open and the reminder not made. The job, receipt
+    and broadcast are handed back in ``after_commit`` for the caller to run once the transaction has committed."""
+    from db_pool import AsyncpgCompat
+    from intent_router import _load_direct_execution_user
+    from models import ReminderCreate
+    from reminder_service import create_reminder_record, stamps_now
+
+    if stamps_at is None:         # the accept's own snapshot when it took one (``execute_suggestion``); only a direct call takes one HERE
+        stamps_at = stamps_now()      # the Zoe OS reminders door is told who the reminder is for: stamped before anything is awaited
+    title = str(slots.get("title") or slots.get("description") or "Reminder").strip()
+    due_date, due_time = _suggested_when(title, slots)
+    if not (due_date or due_time):
+        raise ValueError("reminder_needs_time")
+    # What a person said is read HERE, once: a day or time that cannot be read leaves the offer open under a fixed code, and only a
+    # real ISO date / clock time ever reaches the store, a column or a log. (``_suggested_when`` may hand over an unreadable
+    # ``when_hint`` as the day; the store's refusals quote the text they were given.)
+    from reminder_service import ReminderPastError, normalize_due_date, normalize_due_time
+
+    try:
+        due_date, due_time = normalize_due_date(due_date), normalize_due_time(due_time)
+    except ReminderPastError as exc:
+        raise ValueError(exc.spoken) from None
+    except HTTPException:
+        raise ValueError("reminder_needs_time") from None
+    if not (due_date or due_time):
+        raise ValueError("reminder_needs_time")
+    db = conn if hasattr(conn, "commit") else AsyncpgCompat(conn)
+    user = await _load_direct_execution_user(db, user_id)
+    if not user:
+        raise ValueError("unknown_user")
+    try:
+        reminder = await create_reminder_record(
+            ReminderCreate(title=title, due_date=due_date, due_time=due_time, visibility="personal"), user=user, db=db,
+            after_commit=after_commit if after_commit is not None else [], shadow_source="suggestion", stamps_at=stamps_at)
+    except HTTPException as exc:      # the door refused (a time already gone, a role): the offer stays open, said by a fixed code
+        raise ValueError(getattr(exc, "spoken", None) or "reminder_not_valid") from None
+    return {"reminder_id": reminder.get("id"), "title": title,
+            "due_date": reminder.get("due_date"), "due_time": reminder.get("due_time")}
+
+
+async def _execute_action(conn, action: str, slots: dict, user_id: str, after_commit: list | None = None, *,
+                          stamps_at=..., acting: "Optional[memory_actor.Acting]" = None) -> dict:
+    """``stamps_at``: the erase-stamp snapshot the CALLER took before its own first await (``execute_suggestion`` reads the
+    offer first: a forget confirmed during that read must not be stamped as if the accept came after it). A caller that awaits
+    nothing before this call may leave it out. ``acting``: the member of the same request, built with it (a dispute answered
+    yes is a memory approval); a caller with none gets one built where it is needed."""
+    import kernel_door
+    import list_service
+
+    if stamps_at is ...:           # "the caller took no snapshot" (``...``, not None: None means every door is off)
+        stamps_at = kernel_door.stamps_now("lists", "calendar", "notes", "people", "reminders")  # one snapshot for the doors an accepted suggestion can reach here
     if action == "list_add":
         lt = slots.get("list_type", "shopping")
         text = slots.get("item") or slots.get("description", "")
@@ -874,63 +1045,38 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str) -> dict:
         else:
             list_id = str(uuid.uuid4())
             visibility = "personal" if lt in ("personal", "tasks") else "family"
-            await conn.execute(
-                "INSERT INTO lists (id, user_id, name, list_type, visibility) VALUES ($1,$2,$3,$4,$5)",
-                list_id,
-                user_id,
-                ln,
-                lt,
-                visibility,
-            )
+            from list_service import create_list_record
+            await create_list_record(conn, user_id=user_id, list_id=list_id, name=ln, list_type=lt,
+                                     visibility=visibility, raw_asyncpg=True, defaults_only=True, stamps_at=stamps_at)
         item_id = str(uuid.uuid4())
-        await conn.execute(
-            "INSERT INTO list_items (id, list_id, text) VALUES ($1,$2,$3)",
-            item_id,
-            list_id,
-            text,
+        from list_service import create_item_record
+
+        await create_item_record(
+            conn, item_id=item_id, list_id=list_id, text=text,
+            raw_asyncpg=True, normalize_text=False, defaults_only=True, user_id=user_id,
         )
         return {"item_id": item_id, "list_id": list_id, "text": text}
 
     if action == "reminder_create":
-        rid = str(uuid.uuid4())
-        title = slots.get("title") or slots.get("description", "Reminder")
-        await conn.execute(
-            """INSERT INTO reminders (id, user_id, title, description, reminder_type,
-               category, priority, due_date, due_time, is_active, acknowledged, visibility, deleted)
-               VALUES ($1, $2, $3, '', 'general', 'general', 'medium', NULL, NULL, 1, 0, 'personal', 0)""",
-            rid,
-            user_id,
-            title,
-        )
-        return {"reminder_id": rid, "title": title}
+        return await _create_suggested_reminder(conn, slots, user_id, after_commit, stamps_at=stamps_at)
 
     if action == "calendar_create":
         eid = str(uuid.uuid4())
         title = slots.get("title") or slots.get("description", "Event")
         start_date = slots.get("start_date") or date.today().isoformat()
-        await conn.execute(
-            """INSERT INTO events (id, user_id, title, start_date, category, all_day, visibility, deleted)
-               VALUES ($1, $2, $3, $4, 'general', 0, 'family', 0)""",
-            eid,
-            user_id,
-            title,
-            start_date,
-        )
+        from calendar_service import suggested_create_event_record
+
+        await suggested_create_event_record(conn, event_id=eid, user_id=user_id, title=title, start_date=start_date,
+                                            stamps_at=stamps_at)
         return {"event_id": eid, "title": title, "start_date": start_date}
 
     if action == "note_create":
         nid = str(uuid.uuid4())
         title = slots.get("title") or "Note"
         content = slots.get("content") or slots.get("description", "")
-        await conn.execute(
-            "INSERT INTO notes (id, user_id, title, content, category, visibility, deleted) VALUES ($1,$2,$3,$4,$5,$6,0)",
-            nid,
-            user_id,
-            title,
-            content,
-            "general",
-            "personal",
-        )
+        from note_service import suggested_note_record
+
+        await suggested_note_record(conn, note_id=nid, user_id=user_id, title=title, content=content, stamps_at=stamps_at)
         return {"note_id": nid, "title": title}
 
     if action == "person_create":
@@ -939,6 +1085,7 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str) -> dict:
         if not person_suggestions_enabled():
             raise ValueError("unsupported_action:person_create")
         name = (slots.get("name") or "").strip()
+        import people_service
         from person_extractor import _looks_like_person_name  # tiny pure guard; lazy import
         if not name or not _looks_like_person_name(name):
             raise ValueError("invalid_person_name")
@@ -961,16 +1108,11 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str) -> dict:
                 # lacks it — never overwrite a relationship already on the row.
                 fill_rel = slot_rel if (slot_rel and not existing["relationship"]) else None
                 if fill_rel is not None:
-                    await conn.execute(
-                        "UPDATE people SET is_partial=0, relationship=$1 WHERE id=$2",
-                        fill_rel,
-                        existing["id"],
-                    )
+                    await people_service.write_contact(conn, "offer_promote_with_relation", (fill_rel, existing["id"]), raw=True,
+                                                       actor=user_id, person_id=existing["id"], owner=user_id, stamps_at=stamps_at)
                 else:
-                    await conn.execute(
-                        "UPDATE people SET is_partial=0 WHERE id=$1",
-                        existing["id"],
-                    )
+                    await people_service.write_contact(conn, "offer_promote", (existing["id"],), raw=True, actor=user_id,
+                                                       person_id=existing["id"], owner=user_id, stamps_at=stamps_at)
                 return {
                     "person_id": existing["id"],
                     "name": name,
@@ -1004,10 +1146,10 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str) -> dict:
                 return {"name": name, "created": False, "relationship": relationship,
                         "ask_same_person": {"id": hits[0]["id"], "name": hits[0]["name"]}}
             if verdict == "upgrade":
-                await conn.execute(
-                    "UPDATE people SET name=$1, relationship=COALESCE($2, relationship), is_partial=0,"
-                    " updated_at=$3 WHERE id=$4 AND user_id=$5",
-                    name, relationship, datetime.now(timezone.utc).isoformat(), hits[0]["id"], user_id)
+                await people_service.write_contact(
+                    conn, "offer_upgrade",
+                    (name, relationship, datetime.now(timezone.utc).isoformat(), hits[0]["id"], user_id), raw=True,
+                    actor=user_id, person_id=hits[0]["id"], owner=user_id, stamps_at=stamps_at)
                 await _cc.refresh_person_mirror(user_id, hits[0]["id"], name, relationship)
                 return {"person_id": hits[0]["id"], "name": name, "created": False,
                         "upgraded_from": hits[0]["name"], "relationship": relationship}
@@ -1022,17 +1164,8 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str) -> dict:
         # may be personal (a therapist, a work colleague); don't auto-share it
         # with the whole family. Owner still sees it (people query is OR user_id).
         visibility = (slots.get("visibility") or "").strip() or "personal"
-        await conn.execute(
-            "INSERT INTO people (id, user_id, name, relationship, circle, context, visibility, is_partial)"
-            " VALUES ($1,$2,$3,$4,$5,$6,$7,0)",
-            pid,
-            user_id,
-            name,
-            relationship,
-            circle,
-            "suggested",
-            visibility,
-        )
+        await people_service.write_contact(conn, "offer_create", (pid, user_id, name, relationship, circle, "suggested", visibility), raw=True,
+                                           actor=user_id, person_id=pid, owner=user_id, visibility=visibility, stamps_at=stamps_at)
         return {"person_id": pid, "name": name, "relationship": relationship, "created": True}
 
     if action == "memory_dispute":
@@ -1040,7 +1173,7 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str) -> dict:
         # approving the held-back candidate is the correction (memory_disputes.resolve).
         import memory_disputes
 
-        ok = await memory_disputes.resolve(user_id, str(slots.get("candidate_id") or ""), accept=True)
+        ok = await memory_disputes.resolve(user_id, str(slots.get("candidate_id") or ""), accept=True, acting=acting)
         if not ok:
             raise ValueError("dispute_not_applied")
         return {"candidate_id": slots.get("candidate_id"), "applied": True}
@@ -1050,24 +1183,46 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str) -> dict:
         # original forget (memory_forget_alias.forget_confirmed). A forget that did not land leaves the question open.
         import memory_forget_alias
 
-        if not await memory_forget_alias.forget_confirmed(user_id, str(slots.get("alias") or "")):
+        if not await memory_forget_alias.forget_confirmed(user_id, str(slots.get("alias") or ""), acting=acting, stamps_at=stamps_at):
             raise ValueError("forget_alias_not_applied")
         return {"forgotten": True}
 
     raise ValueError(f"unsupported_action:{action}")
 
 
-async def execute_suggestion(suggestion_id: str, user_id: str) -> dict:
+async def execute_suggestion(suggestion_id: str, user_id: str, *, acting: "Optional[memory_actor.Acting]" = None,
+                             stamps_at: "Optional[dict]" = None) -> dict:
+    """``acting`` / ``stamps_at``: the member's snapshot when an entry point of the SAME request (a spoken yes) already took one;
+    carried unchanged to everything below. A caller that took none (the panel card's route) gets one taken here, as the first
+    statements, before the offer is read."""
     import anticipation
+    import kernel_door
 
+    # BEFORE THE FIRST AWAIT. Accepting an offer reads the offer and only then writes; a member's forget confirmed while that
+    # read waits would otherwise be behind the snapshot, and the accept would recreate a record that names them. (None with
+    # every door this can reach off: a flag read per area, nothing copied.)
+    if stamps_at is None:          # a caller of the SAME request hands its own in; None from a caller whose doors were all off re-reads the same None
+        stamps_at = kernel_door.stamps_now("lists", "calendar", "notes", "people", "reminders", "memory", "alarms", "timers")
+    if acting is None:
+        acting = memory_actor.Member(str(user_id or ""), stamps_at)      # the member this accept is for, with that same snapshot
     if anticipation.mode() != "off":  # an anticipation offer runs its own tool (alarm / reminder / private list); off = no I/O
-        mine = await anticipation.execute_if_ours(suggestion_id, user_id)
+        mine = await anticipation.execute_if_ours(suggestion_id, user_id, stamps_at=stamps_at)
         if mine is not None:
             return mine
     try:
+        import contextlib
+
+        import kernel_door
+        import os_shadow
+
+        after_commit: list = []  # a reminder's job / receipt / broadcast: run only once the transaction below has committed
         pool = get_pool()
-        async with pool.acquire() as conn:
-            async with conn.transaction():
+        # A Zoe OS door on only (ZOE_OS_LISTS=kernel, ...): a write in here asks the kernel, and its outcome is reported once THIS
+        # transaction has committed (``done``) or rolled back (``failed``), never while the row could still be undone. With every
+        # door off (a flag read per area) nothing of the door is entered.
+        reports = kernel_door.reports_after() if os_shadow.doors_on() else contextlib.nullcontext()
+        async with bounded_conn(pool) as conn:
+            async with reports, conn.transaction():
                 row = await conn.fetchrow(
                     """SELECT action_type, pre_filled_slots FROM pending_suggestions
                        WHERE id = $1 AND user_id = $2 AND resolved = 0""",
@@ -1078,7 +1233,7 @@ async def execute_suggestion(suggestion_id: str, user_id: str) -> dict:
                     return {"ok": False, "error": "not_found"}
                 action = row["action_type"]
                 slots = json.loads(row["pre_filled_slots"] or "{}")
-                result = await _execute_action(conn, action, slots, user_id)
+                result = await _execute_action(conn, action, slots, user_id, after_commit, stamps_at=stamps_at, acting=acting)
                 await conn.execute(
                     "UPDATE pending_suggestions SET resolved = 1 WHERE id = $1 AND user_id = $2",
                     suggestion_id,
@@ -1086,6 +1241,21 @@ async def execute_suggestion(suggestion_id: str, user_id: str) -> dict:
                 )
                 if action == "forget_alias":
                     await _scrub_forget_alias(suggestion_id, conn)
+        # Committed, and the transaction's connection is BACK IN THE POOL: only now the reminder's receipt, shadow note, job and
+        # broadcast. Scheduling borrows a connection of its own; run while this one was still held, enough accepts at once would
+        # each hold a connection and wait for another (a full pool, nobody able to finish).
+        for later in after_commit:
+            try:
+                await later(_BriefDb())
+            except Exception as exc:  # noqa: BLE001 - best-effort: the row is committed and the scan retries a job
+                logger.warning("pending_suggestions: a reminder's after-commit step failed (%s)", type(exc).__name__)
+        if action == "list_add" and isinstance(result, dict):
+            # The member said yes: a real list add, so the Zoe OS shadow (os_shadow.py) hears it, AFTER the transaction committed (the row
+            # is written inside it, by _execute_action). Never raises; a flag read with the shadow off.
+            import os_shadow
+
+            os_shadow.note_add(user_id, source="suggestion", list_type=slots.get("list_type", "shopping"),
+                               list_name=str(slots.get("list_type", "shopping")).capitalize(), item=result.get("text"))
         return {"ok": True, "action": action, "result": result}
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
