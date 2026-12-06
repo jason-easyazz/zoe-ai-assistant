@@ -948,6 +948,7 @@ def classify_against_existing(
     best_dup: tuple[float, Optional[str], str] = (0.0, None, "")
     best_attr: tuple[float, Optional[str], str] = (0.0, None, "")
     best_pref: tuple[float, Optional[str], str] = (0.0, None, "")
+    best_pref_rank: Optional[tuple[int, float]] = None
 
     for mem_id, mem_text in existing:
         if not mem_text:
@@ -964,8 +965,12 @@ def classify_against_existing(
         # older whatever the phrasing (the words barely overlap, so the similarity gate is skipped).
         cp, mp = _preference(text), _preference(mem_text)
         if cp and mp:
-            if cp[0] == mp[0] and cp[2] == mp[2] and (cp[1] or mp[1]) and best_pref[1] is None:
-                best_pref = (sim, mem_id, mem_text)
+            if cp[0] == mp[0] and cp[2] == mp[2] and (cp[1] or mp[1]):
+                # priority: a stored singular favourite with a DIFFERENT value (the contradicted one), then any
+                # other singular row, then a plain likes row; the closest text breaks a tie
+                rank = (0 if mp[1] and not _pref_same_value(text, mem_text, cp[0]) else 1 if mp[1] else 2, -sim)
+                if best_pref_rank is None or rank < best_pref_rank:
+                    best_pref_rank, best_pref = rank, (sim, mem_id, mem_text)
             continue  # two "likes" rows are not one attribute: leave them to the near-dup rule
         mem_attr = _attribute_key(mem_text)
         if cand_attr and mem_attr and sim > best_attr[0] and _attrs_match(cand_attr, mem_attr):

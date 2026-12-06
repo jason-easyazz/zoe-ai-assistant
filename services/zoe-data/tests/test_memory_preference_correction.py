@@ -103,3 +103,11 @@ def test_a_past_preference_never_retires_a_current_one():
 def test_negated_or_qualified_preferences_never_retire_a_current_one(new, old):
     assert mq.classify_against_existing(new, [("m1", old)])[0] == "add"
     assert mq.classify_against_existing(NEW, [("m1", OLD)]) == ("update", "m1")
+
+
+@pytest.mark.parametrize("order", ["likes_first", "fav_first"])
+def test_the_conflicting_favourite_is_replaced_not_the_likes_row(order):
+    rows = [("like", "User likes Earl Grey tea"), ("fav", "User's favourite tea is jasmine")]
+    if order == "fav_first":
+        rows.reverse()
+    assert mq.classify_against_existing(NEW, rows) == ("update", "fav")
