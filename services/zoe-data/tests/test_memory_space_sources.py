@@ -986,7 +986,7 @@ def test_a_crash_before_a_versions_words_is_finished_by_the_replay(svc, words, m
     monkeypatch.setattr(pa, "_erase_history_words", crash)
     with pytest.raises(RuntimeError):
         run(forget(svc, head))
-    assert _status(svc, "demo-crash-ver") is None, "the row erase ran before the crash"
+    assert _status(svc, "demo-crash-ver") is not None, "the version's row is erased only after every version's words"
     assert run(xw.get_backend().get(ME, ["demo-turn-crash"])), "the crash left the version's turn behind"
     monkeypatch.setattr(os_shadow, "plan_erase", real_plan)
     monkeypatch.setattr(pa, "_erase_history_words", real_words)
@@ -1008,45 +1008,55 @@ def _erasing_store(svc, monkeypatch):
 
 
 @pytest.mark.parametrize("forget", _forgetters())
-@pytest.mark.parametrize("stop_at", ["first_erase", "words", "target_erase"])
-def test_an_interruption_after_each_step_leaves_the_target_so_the_retry_finishes(svc, monkeypatch, forget, stop_at):
-    """No shadow state. The forget stops at each step; until the LAST erase the requested row is still in the store (so the repeat
-    request does not answer "gone"), and the repeat takes everything. Control: erasing the target first -> the 'first_erase' case
-    shows the target deleted while the history is not (red)."""
+@pytest.mark.parametrize("stop_at", ["words_1", "words_2", "words_3", "words_4", "first_erase", "target_erase"])
+def test_an_interruption_after_each_step_leaves_the_target_so_the_retry_finishes(svc, words, monkeypatch, forget, stop_at):
+    """No shadow state. Every version has its OWN indexed turn and transcript line. The forget stops at each step (the k-th words
+    erase, the history rows' erase, the target's erase); until the LAST erase the requested row is still in the store (the repeat
+    does not answer "gone"), and the repeat leaves no version's words, row or turn behind. Control: rows erased BEFORE the words
+    (the previous order) -> the words_* and first_erase cases lose the leads to earlier versions' words (red)."""
+    import exact_words as xw
     import provenance_answers as pa
+    from memory_provenance import OFF_RECORD_JSON_MARK
 
     _erasing_store(svc, monkeypatch)
     head, ids = _versions(svc, 3)
     everyone = [head, *ids]
+    for n, rid in enumerate(everyone, 1):
+        _said(svc, words, rid, f"Tea version number {n} is rooibos", n)
     real_erase, real_words = svc.erase_rows, pa._erase_history_words
-    calls = {"erase": 0}
+    calls = {"erase": 0, "words": 0}
 
     async def erase(user_id, rows, **kw):
         calls["erase"] += 1
-        want_stop = (stop_at == "first_erase" and calls["erase"] == 1) or (stop_at == "target_erase" and calls["erase"] == 2)
         if stop_at == "target_erase" and calls["erase"] == 2:
             assert list(rows) == [head]          # the target goes alone, last
-        if want_stop and stop_at == "first_erase":
+        if stop_at == "first_erase" and calls["erase"] == 1:
             assert head not in list(rows), "the target was in the first erase"
-            raise RuntimeError("stopped before the first erase")
+            raise RuntimeError("stopped before the history rows were erased")
         out = await real_erase(user_id, rows, **kw)
-        if want_stop:
+        if stop_at == "target_erase" and calls["erase"] == 2:
             raise RuntimeError("stopped after the target erase")
         return out
 
-    async def words(*a, **k):
-        if stop_at == "words" and not calls.get("w"):
-            calls["w"] = 1
+    async def words_step(*a, **k):
+        calls["words"] += 1
+        if stop_at == f"words_{calls['words']}":
             raise RuntimeError("stopped in the words step")
         return await real_words(*a, **k)
     monkeypatch.setattr(svc, "erase_rows", erase)
-    monkeypatch.setattr(pa, "_erase_history_words", words)
+    monkeypatch.setattr(pa, "_erase_history_words", words_step)
     with pytest.raises(RuntimeError):
         run(forget(svc, head))
     if stop_at != "target_erase":
         assert _status(svc, head) is not None, "the requested row was erased before the rest: a repeat would say gone"
-    assert run(forget(svc, head)) == "forgotten" if stop_at != "target_erase" else True
+        assert all(_status(svc, v) is not None for v in everyone), "a history row was erased before every version's words"
+    monkeypatch.setattr(pa, "_erase_history_words", real_words)
+    monkeypatch.setattr(svc, "erase_rows", real_erase)
+    run(forget(svc, head))
     assert [_status(svc, v) for v in everyone] == [None] * 4
+    for n in range(1, 5):
+        assert run(xw.get_backend().get(ME, [f"demo-turn-{n}"])) == [], f"version {n}'s indexed turn is still readable"
+        assert OFF_RECORD_JSON_MARK in str(words.rows[f"demo-msg-{n}"][1] or ""), f"version {n}'s saved transcript line is still readable"
 
 
 @pytest.mark.parametrize("forget", _forgetters())
