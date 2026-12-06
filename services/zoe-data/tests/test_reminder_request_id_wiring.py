@@ -190,6 +190,7 @@ def test_control_without_an_id_the_split_retry_duplicates_part_one(monkeypatch, 
 def test_voice_command_binds_the_utt_id_before_the_split(monkeypatch):
     import routers.voice_tts as vt
 
+    monkeypatch.setenv("ZOE_REMINDER_REQUEST_ID", "1")       # the bind only names a turn while the flag is on
     seen = []
 
     async def spy(*_a, **_k):
