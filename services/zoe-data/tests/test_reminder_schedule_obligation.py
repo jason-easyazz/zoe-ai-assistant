@@ -7,8 +7,13 @@ due time it was saved and never fired. The fix: the scan (and the startup reconc
 the same claim path; older -> not fired, a visible ``reminder_missed`` notification. A replayed create (request id) ensures the
 schedule too. Synthetic members only.
 
+Only a reminder that carries the create-time ``schedule_pending`` marker (alembic 0087) is recovered; a pre-upgrade row (no marker) is
+never woken (``test_only_the_marked_reminder_is_recovered``). The missed notice goes through ``notifications_store.create``.
+
 Negative controls (run by hand when written; the code was restored by checksum):
   * ``_recover_past_due`` made to return None at once: the restart test shows ZERO deliveries and goes red.
+  * the marker check removed (``_has_pending_marker`` always true): the mixed-fixture test goes red (old rows fire / get a notice).
+  * the notice written by a direct INSERT again: the notifications-off test goes red.
   * the replay's ``_ensure_scheduled`` made a no-op: the replay test goes red.
 """
 from __future__ import annotations
@@ -27,21 +32,25 @@ from test_reminder_one_job_per_reminder import _ACTOR, world  # noqa: F401  (the
 pytestmark = pytest.mark.ci_safe
 
 
-def _seed(w, title="take the bread out", minutes_ago=30.0, pattern=None, rid="r1", **cols):
-    """A reminder COMMITTED but never scheduled (the process died after the commit): the row, and no proactive_scheduled row."""
+def _seed(w, title="take the bread out", minutes_ago=30.0, pattern=None, rid="r1", pending=1, **cols):
+    """A reminder COMMITTED but never scheduled (the process died after the commit): the row, and no proactive_scheduled row.
+    ``pending=1`` is the create-time marker (new code); ``pending=0`` is a pre-upgrade row."""
     when = scan.zoe_now() - timedelta(minutes=minutes_ago)
     w.db.conn.execute("INSERT OR IGNORE INTO users (id, name, role) VALUES ('user-a', 'A', 'admin')")
     w.db.conn.execute(
-        "INSERT INTO reminders (id, user_id, title, due_date, due_time, recurring_pattern, is_active, acknowledged, deleted) "
-        "VALUES (?, 'user-a', ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO reminders (id, user_id, title, due_date, due_time, recurring_pattern, is_active, acknowledged, deleted, "
+        "schedule_pending) VALUES (?, 'user-a', ?, ?, ?, ?, ?, ?, ?, ?)",
         [rid, title, when.date().isoformat(), when.strftime("%H:%M"), pattern,
-         cols.get("is_active", 1), cols.get("acknowledged", 0), cols.get("deleted", 0)])
+         cols.get("is_active", 1), cols.get("acknowledged", 0), cols.get("deleted", 0), pending])
     w.db.conn.commit()
     return rid
 
 
 @pytest.fixture(autouse=True)
-def _notifications(world):
+def _notifications(world, monkeypatch):
+    monkeypatch.delenv("ZOE_NOTIFICATIONS", raising=False)             # default ON
+    world.db.conn.create_function("NOW", 0, lambda: datetime.now(timezone.utc).isoformat())
+    world.db.conn.execute("INSERT OR IGNORE INTO users (id, name, role) VALUES ('user-a', 'A', 'admin')")
     world.db.conn.executescript(
         "CREATE TABLE notifications (id TEXT PRIMARY KEY, user_id TEXT, type TEXT, title TEXT, message TEXT, data TEXT,"
         " delivered INT, created_at TEXT);"
@@ -63,7 +72,8 @@ async def test_restart_after_the_due_time_fires_once_late_and_never_again(world)
     await _scan(world)                                            # the restart's reconcile / first scan
     await world.due()
     assert len(world.deliveries) == 1
-    assert world.delivered[0][1].startswith(scan.LATE_NOTE) and "take the bread out" in world.delivered[0][1]
+    msg = world.delivered[0][1]
+    assert msg.startswith(scan.LATE_NOTE) and "take the bread out" in msg and "restart" not in msg.lower()
     await _scan(world)                                            # a second reconcile
     await world.due()
     assert len(world.deliveries) == 1
@@ -74,6 +84,7 @@ async def test_restart_after_the_due_time_fires_once_late_and_never_again(world)
 
 @pytest.mark.asyncio
 async def test_beyond_the_window_nothing_is_delivered_and_a_missed_notice_is_left_once(world):
+    # (the notice is created through notifications_store; its message is neutral: it does not claim to know why it was missed)
     _seed(world, minutes_ago=scan.CATCH_UP_WINDOW_MIN + 30)
     for _ in range(3):
         await _scan(world)
@@ -82,6 +93,11 @@ async def test_beyond_the_window_nothing_is_delivered_and_a_missed_notice_is_lef
     notes = _missed(world)
     assert len(notes) == 1 and "take the bread out" in notes[0]["message"]
     assert json.loads(notes[0]["data"])["reminder_id"] == "r1"
+    assert "restart" not in notes[0]["message"].lower() and notes[0]["message"].startswith("I missed this reminder at ")
+    world.db.conn.execute("DELETE FROM notifications")                # the member deletes the notice: it is not made again
+    world.db.conn.commit()
+    await _scan(world)
+    assert _missed(world) == []
 
 
 @pytest.mark.asyncio
@@ -131,7 +147,7 @@ async def test_recurring_reconciles_only_the_next_occurrence(world):
 
 @pytest.mark.asyncio
 async def test_delivered_acknowledged_deleted_and_inactive_are_untouched(world):
-    _seed(world, rid="fired")                                     # scheduled once, delivered, still active
+    _seed(world, rid="fired", pending=0)                                   # scheduled once, delivered, still active
     world.db.conn.execute("INSERT INTO proactive_scheduled (id, user_id, message, trigger_type, send_at, fired, item_id) "
                           "VALUES ('p1', 'user-a', 'x', 'reminder', '2020-01-01T00:00:00Z', 1, 'fired')")
     _seed(world, rid="acked", acknowledged=1)
@@ -141,3 +157,49 @@ async def test_delivered_acknowledged_deleted_and_inactive_are_untouched(world):
     await _scan(world)
     await world.due()
     assert world.deliveries == [] and world.jobs == {} and _missed(world) == []
+
+
+@pytest.mark.asyncio
+async def test_only_the_marked_reminder_is_recovered(world):
+    """One newly interrupted create (marker, no schedule row) beside two PRE-UPGRADE reminders (no marker), one under two hours late
+    and one 2h-7d late: the new one recovers exactly once; neither old one fires or gets a notice."""
+    _seed(world, rid="new", title="new one", minutes_ago=30, pending=1)
+    _seed(world, rid="old-recent", title="old recent", minutes_ago=45, pending=0)
+    _seed(world, rid="old-late", title="old late", minutes_ago=60 * 24, pending=0)
+    for _ in range(3):                                            # the scan re-run: still once
+        await _scan(world)
+        await world.due()
+    assert [m for _u, m in world.delivered if "new one" in m] != [] and len(world.deliveries) == 1
+    assert "old" not in world.delivered[0][1]
+    assert _missed(world) == []
+    assert world.db.conn.execute("SELECT COUNT(*) FROM proactive_scheduled WHERE item_id IN ('old-recent', 'old-late')").fetchone()[0] == 0
+    assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = 'new'").fetchone()[0] == 0    # cleared with the row
+
+
+@pytest.mark.asyncio
+async def test_a_marked_reminder_two_hours_late_gets_one_notice_and_no_second(world):
+    _seed(world, rid="new", minutes_ago=60 * 24, pending=1)
+    _seed(world, rid="old", minutes_ago=60 * 24, pending=0)
+    for _ in range(3):
+        await _scan(world)
+    notes = _missed(world)
+    assert len(notes) == 1 and json.loads(notes[0]["data"])["reminder_id"] == "new" and world.deliveries == []
+
+
+@pytest.mark.asyncio
+async def test_with_notifications_off_no_notice_row_is_written(world, monkeypatch):
+    monkeypatch.setenv("ZOE_NOTIFICATIONS", "off")
+    _seed(world, minutes_ago=60 * 24, pending=1)
+    await _scan(world)
+    await _scan(world)
+    assert world.db.conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] == 0 and world.deliveries == []
+
+
+@pytest.mark.asyncio
+async def test_a_create_carries_the_marker_and_the_schedule_clears_it(world):
+    d, t = (scan.zoe_now() + timedelta(hours=1)).strftime("%Y-%m-%d"), (scan.zoe_now() + timedelta(hours=1)).strftime("%H:%M")
+    r = await svc.create_reminder_record(ReminderCreate(title="check the oven", due_date=d, due_time=t), user=_ACTOR, db=world.db)
+    assert "schedule_pending" not in r
+    assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = ?", (r["id"],)).fetchone()[0] == 0   # scheduled -> cleared
+    r2 = await svc.create_reminder_record(ReminderCreate(title="water plants", due_date=d, due_time=t), user=_ACTOR, db=world.db, schedule=False)
+    assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = ?", (r2["id"],)).fetchone()[0] == 1   # owed until its own caller schedules it

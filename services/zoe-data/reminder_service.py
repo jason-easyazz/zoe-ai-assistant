@@ -382,6 +382,7 @@ def row_to_dict(row) -> dict | None:
         return None
     data = dict(row)
     data.pop("request_id", None)
+    data.pop("schedule_pending", None)  # alembic 0087's marker is internal too
     data.pop("request_fp", None)      # alembic 0086's column is internal: every payload, broadcast and list stays what main sent
     for key in ("is_active", "acknowledged", "deleted"):
         if key in data and data[key] is not None:
@@ -402,6 +403,13 @@ async def _create_notification(db, *, user_id: str, notif_type: str, title: str,
             json.dumps(data or {}),
         ),
     )
+
+
+async def clear_schedule_pending(db, reminder_id: str, owner: str) -> None:
+    """The create-time schedule obligation (alembic 0087's ``schedule_pending``, set by the column's DEFAULT in the create's own INSERT)
+    is met or withdrawn: called in the SAME transaction as the first ``proactive_scheduled`` row (``schedule_reminder``), or after the
+    recovery pass has decided (``reminder_scan._recover_past_due``). The one place outside the create that writes it (the one door)."""
+    await db.execute("UPDATE reminders SET schedule_pending = 0 WHERE id = ? AND user_id = ?", (reminder_id, owner))
 
 
 async def _ensure_scheduled(db, reminder: dict, *, schedule: bool, now_utc: datetime | None) -> None:

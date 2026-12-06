@@ -46,7 +46,6 @@ Rules:
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import os
 import re
@@ -77,14 +76,17 @@ _SAME_DAY_FALLBACK_LOGGED: set[str] = set()
 # its default time has already passed.
 _SAME_DAY_GRACE_MIN = 2
 
-# CATCH-UP WINDOW. A saved, live, one-off reminder that has NO ``proactive_scheduled`` row at all (fired or unfired) is one the
-# process died on between the commit and the schedule. Once it is past due: within this many minutes it is fired ONCE, late, with a
-# "missed while I was restarting" note; older than that it is NOT fired (a three-hour-old "take the bread out" is noise, not help)
-# and a "missed reminder" notification is left instead, so the person can see it. Past ``_MISSED_NOTICE_HORIZON_DAYS`` the row is
-# left alone and silent (legacy rows; the notice would be a flood, not information).
+# CATCH-UP WINDOW. A reminder carries a durable ``schedule_pending`` marker (alembic 0087), set in the SAME transaction as its create
+# and cleared in the same transaction as its first ``proactive_scheduled`` row. A live one-off that is past due and STILL carries
+# the marker is one the process died on between the commit and the schedule. Only such a row is recovered; a row without the marker
+# (created before 0087, or deliberately unscheduled) is never woken. Within this many minutes of its due time it is fired ONCE, late,
+# with a plain "I missed this reminder at HH:MM" note; older than that it is NOT fired (a three-hour-old "take the bread out" is
+# noise, not help) and a "missed reminder" notification is left through ``notifications_store`` (so its off switch, erase gate and
+# forget checks apply), once: the marker is cleared afterwards, so a deleted notice is never recreated. Past
+# ``_MISSED_NOTICE_HORIZON_DAYS`` the row is left alone and silent. The code does not know WHY it was missed, so it never says so.
 CATCH_UP_WINDOW_MIN = 120
 _MISSED_NOTICE_HORIZON_DAYS = 7
-LATE_NOTE = "Missed while I was restarting: "
+LATE_NOTE = "I missed this reminder at "
 
 
 def zoe_now(now_utc: datetime | None = None) -> datetime:
@@ -382,37 +384,43 @@ async def _current_row(db, stale, now_utc: datetime, *, snoozed: bool = False) -
     return {k: _row_get(fresh, k) for k in ("id", "user_id", "title", "due_date", "due_time", "snoozed_until", "recurring_pattern")}
 
 
-async def _ever_scheduled(db, rid: str, owner: str) -> bool:
-    async with db.execute("SELECT 1 FROM proactive_scheduled WHERE item_id = ? AND user_id = ?", (rid, owner)) as cur:
-        return await cur.fetchone() is not None
+async def _has_pending_marker(db, rid: str, owner: str) -> bool:
+    async with db.execute("SELECT schedule_pending FROM reminders WHERE id = ? AND user_id = ?", (rid, owner)) as cur:
+        r = await cur.fetchone()
+    if r is None:
+        return False
+    v = _row_get(r, "schedule_pending")
+    return bool(r[0] if v is None and isinstance(r, (tuple, list)) else v)
 
 
 async def _recover_past_due(db, row, run_at: datetime, now_utc: datetime) -> str | None:
-    """The scheduling OBLIGATION: a live one-off whose due time has passed and which was never scheduled (the process died after the
-    create committed, before its job existed). Runs inside the per-reminder lock, through ``schedule_reminder`` and so the same claim
-    path as every delivery. A reminder that has any scheduled row (fired or not) is not touched: it was scheduled, and what happened
-    to it is that row's business. See ``CATCH_UP_WINDOW_MIN``."""
+    """The scheduling OBLIGATION: a live one-off whose due time has passed and which still carries the create-time
+    ``schedule_pending`` marker (the process died after the create committed, before its job existed). Runs inside the per-reminder
+    lock, through ``schedule_reminder`` and so the same claim path as every delivery. No marker = nothing here is owed. See
+    ``CATCH_UP_WINDOW_MIN``."""
     from proactive.triggers.reminders import NOT_SCHEDULED, schedule_reminder  # deferred
 
     rid, owner = row["id"], row["user_id"]
-    if await _ever_scheduled(db, rid, owner):
-        log.debug("reminder_scan: reminder %s is past-due but was scheduled once; leaving it", rid)
+    if not await _has_pending_marker(db, rid, owner):
+        log.debug("reminder_scan: reminder %s is past-due with no schedule obligation; leaving it", rid)
         return None
     late = now_utc - run_at
+    at = row["due_time"] or run_at.strftime("%H:%M")
     if late <= timedelta(minutes=CATCH_UP_WINDOW_MIN):
-        if await schedule_reminder(user_id=owner, message=LATE_NOTE + row["title"], send_at=now_utc, item_id=rid) == NOT_SCHEDULED:
+        if await schedule_reminder(user_id=owner, message=f"{LATE_NOTE}{at}: {row['title']}", send_at=now_utc, item_id=rid) == NOT_SCHEDULED:
             return None
         log.info("reminder_scan: reminder %s was never scheduled and is %d min late; firing once now", rid, int(late.total_seconds() // 60))
         return rid
     if late <= timedelta(days=_MISSED_NOTICE_HORIZON_DAYS):
-        # ONE notice per reminder: a fixed id, so every later scan's insert is a no-op.
-        await db.execute(
-            "INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
-            "VALUES (?, ?, 'reminder_missed', 'Missed reminder', ?, ?, 0, ?) ON CONFLICT (id) DO NOTHING",
-            (f"reminder-missed-{rid}", owner, f"I missed a reminder while I was restarting: {row['title']}",
-             json.dumps({"reminder_id": rid, "due_date": row["due_date"], "due_time": row["due_time"]}),
-             now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")),
-        )
+        import notifications_store  # deferred
+
+        # ONE notice per reminder: a deterministic dedupe id, and the marker is cleared so a deleted notice is not made again.
+        await notifications_store.create(
+            owner, "reminder_missed", "Missed reminder", f"I missed this reminder at {at}: {row['title']}",
+            {"reminder_id": rid, "due_date": row["due_date"], "due_time": row["due_time"]}, dedupe_id=rid)
+        import reminder_service  # deferred
+
+        await reminder_service.clear_schedule_pending(db, rid, owner)
         log.info("reminder_scan: reminder %s was never scheduled and is past the catch-up window; marked missed, not fired", rid)
     return None
 

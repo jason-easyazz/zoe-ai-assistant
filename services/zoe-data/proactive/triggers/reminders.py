@@ -314,6 +314,9 @@ async def schedule_reminder(
                    VALUES (?, ?, ?, 'reminder', ?, ?, 0, ?, ?)""",
                 (row_id, user_id, message, send_str, job_id, item_id, generation),
             )
+        if item_id:      # the create-time schedule obligation is met in the SAME transaction as the row (alembic 0087)
+            import reminder_service  # deferred: the reminders one door owns every write of that table
+            await reminder_service.clear_schedule_pending(db, item_id, user_id)
         await db.commit()
 
     # Register the scheduler job AFTER the row exists. Inside ``defer_registration`` (the locked, transactional schedule of
