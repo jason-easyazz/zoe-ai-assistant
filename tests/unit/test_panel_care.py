@@ -1283,3 +1283,18 @@ def test_a_mode_only_restore_that_fails_verification_reverts_the_mode(w, setting
     time.sleep(1.1)                                                      # backup stamps have one-second resolution
     assert w.run("restore", str(dest), "--only", ".config/systemd/user/zoe-voice.service") == 0
     assert unit.stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize("text, want", [
+    ("null", {"sha": "unreadable"}), ("[]", {"sha": "unreadable"}), ("7", {"sha": "unreadable"}), ('"abc"', {"sha": "unreadable"}),
+    ("{not json", {"sha": "unreadable"}), ("", {}), (None, {}), ('{"sha": "abc123"}', {"sha": "abc123"}),
+])
+def test_build_metadata_that_is_not_a_json_object_is_unreadable_never_a_crash(text, want):
+    """Review: BUILD.json holding valid JSON that is not an object ("null", "[]") came back as a non-dict, and check / deploy /
+    settings restore crashed on ``.get()``. It reads as an unreadable build, as the daemon's own reader treats it."""
+    panel = pc.Panel.__new__(pc.Panel)
+    panel.dir = "/demo/dir"
+    panel.read_text = lambda path: text
+    got = panel.build()
+    assert got == want and isinstance(got, dict)
+    got.get("sha")                                     # what every caller does

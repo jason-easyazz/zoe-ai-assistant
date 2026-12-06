@@ -216,9 +216,12 @@ class Panel:
     def build(self) -> dict:
         text = self.read_text(self.p(BUILD_FILE))
         try:
-            return json.loads(text) if text else {}
+            data = json.loads(text) if text else {}
         except ValueError:
             return {"sha": "unreadable"}
+        # valid JSON that is not an object ("null", "[]", a number): unreadable build metadata, as the daemon's own
+        # ``_read_build_info`` treats it - never a crash on ``.get()`` in check / deploy / settings restore
+        return data if isinstance(data, dict) else {"sha": "unreadable"}
 
     def active(self) -> str:
         return self.out(f"systemctl --user is-active {q(self.unit)}").strip() or "unknown"
