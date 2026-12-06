@@ -2098,6 +2098,7 @@ _MOVE_DAY_PHRASE_RE = re.compile(
     r"\b(?:(?:next|this|coming|on)\s+)*(?:" + "|".join(_WEEKDAYS) + r"|tomorrow|today|tonight)\b"
     r"|\b(?:on\s+)?(?:the\s+)?\d{1,2}(?:st|nd|rd|th)?(?:\s+of)?\s+(?:" + MONTH_PATTERN + r")(?:\s+\d{4})?\b"
     r"|\b\d{4}-\d{1,2}-\d{1,2}\b", re.IGNORECASE)
+_NEXT_WEEKDAY_RE = re.compile(r"\bnext\s+(?:" + "|".join(_WEEKDAYS) + r")\b", re.IGNORECASE)
 _MOVE_CLOCK_ONLY_RE = re.compile(r"^(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)?$", re.IGNORECASE)
 
 
@@ -2110,6 +2111,8 @@ def _move_destination(dest: str, target: str, context: dict[str, Any] | None) ->
     names_a_day = bool(_MOVE_DAY_WORD_RE.search(text))
     phrase = _MOVE_DAY_PHRASE_RE.search(text)
     if phrase:
+        if _NEXT_WEEKDAY_RE.search(phrase.group(0)):
+            return MOVE_DESTINATION_UNCLEAR      # "next Friday" is this coming Friday or the one after: ask, never pick
         found = _calendar_date_from_text(" " + phrase.group(0).lower() + " ", _today())
         if found and found[1] == found[2]:
             day = found[1]
@@ -4323,6 +4326,7 @@ def _named_in_target(target: str) -> "tuple[date | None, set[str], list[str], bo
     unclear = False
     phrase = _MOVE_DAY_PHRASE_RE.search(text)
     if phrase:
+        unclear = bool(_NEXT_WEEKDAY_RE.search(phrase.group(0)))      # "next Friday": which one? ask
         found = _calendar_date_from_text(" " + phrase.group(0).lower() + " ", _today())
         if found and found[1] == found[2]:
             day = found[1]
@@ -4371,7 +4375,7 @@ def _agreeing_events(events: list[dict[str, Any]], target: str) -> list[dict[str
         if all_day and not event.get("all_day"):
             continue
         title = str(event.get("title") or "").lower()
-        if any(not re.search(r"\b" + re.escape(word), title) for word in words):
+        if any(not re.search(r"\b" + re.escape(word) + r"(?:s|['\u2019]s)?\b", title) for word in words):
             continue
         out.append(event)
     return out
@@ -4450,6 +4454,17 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
     stored, refused = await _calendar_refusal(db, user_id, event_id, intent, "move")
     if refused:
         return refused
+    # The card may be stale: the row as it is stored NOW must still be the event that was chosen (same id and owner) and still agree
+    # with everything the person named, or nothing is written.
+    if stored.get("id") != event_id or (event.get("user_id") and stored.get("user_id") != event.get("user_id")) \
+            or not _agreeing_events([stored], intent.target_text):
+        return {
+            "handled": True,
+            "intent": _intent_dict(intent),
+            "spoken_summary": "I need to know which event to move.",
+            "cards": [_status_card("Which event should move?", "There is more than one possible calendar event. Say the event title and the new time.")],
+            "actions": [],
+        }
     update_result = await calendar_service.spoken_move_event_record(
         db, event_id=event_id, user_id=user_id, start_time=intent.target_time or None, row=stored,
         start_date=intent.start_date.isoformat() if intent.start_date else None, owner=stored.get("user_id"),

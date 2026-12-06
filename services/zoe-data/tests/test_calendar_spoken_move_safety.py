@@ -209,3 +209,57 @@ def test_a_title_word_in_the_location_is_not_the_title(world):
     _, out = say(world, "move the dentist to 3 pm")
     assert out["spoken_summary"] == "I need to know which event to move."
     assert snapshot(world) == before
+
+
+@pytest.mark.parametrize("title, moves", [("dentist", True), ("Dentists", True), ("dentist's check", True),
+                                          ("dentistry open day", False), ("antidentist club", False)])
+def test_a_title_word_matches_whole_words_with_a_plural_or_possessive(world, title, moves):
+    ev(world, "e", title, WED, "09:00", "10:00")
+    before = snapshot(world)
+    _, out = say(world, "move the dentist to 3 pm")
+    if moves:
+        assert row(world, "e")["start_time"] == "15:00"
+    else:
+        assert out["spoken_summary"] == "I need to know which event to move."
+        assert snapshot(world) == before
+
+
+def test_a_stale_card_whose_row_changed_since_writes_nothing(world):
+    ev(world, "e", "dentist", WED, "09:00", "10:00")
+    card = dict(row(world, "e"))
+    ctx = {"intent": {"domain": "calendar"}, "cards": [{"content": {"source": "calendar_show", "start_date": WED, "events": [card]}}]}
+    world.con.execute("UPDATE events SET title='gym' WHERE id='e'")      # renamed after the card was built
+    world.con.commit()
+    before = snapshot(world)
+    _, out = say(world, "move the dentist to 3 pm", ctx)
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert snapshot(world) == before
+
+
+def test_a_stale_card_whose_owner_changed_since_writes_nothing(world):
+    ev(world, "e", "dentist", WED, "09:00", "10:00")
+    card = dict(row(world, "e"))
+    ctx = {"intent": {"domain": "calendar"}, "cards": [{"content": {"source": "calendar_show", "start_date": WED, "events": [card]}}]}
+    world.con.execute("UPDATE events SET user_id=? WHERE id='e'", (sc.BOB,))
+    world.con.commit()
+    before = snapshot(world)
+    say(world, "move the dentist to 3 pm", ctx)
+    assert snapshot(world) == before
+
+
+@pytest.mark.parametrize("text", ["move the dentist appointment to next Friday at 3 pm", "move the dentist appointment to next Friday"])
+def test_next_weekday_destination_asks_instead_of_picking(world, text):
+    ev(world, "e", "dentist", WED, "09:00", "10:00")
+    before = snapshot(world)
+    intent, out = say(world, text)
+    assert intent.query == world.sky.MOVE_DESTINATION_UNCLEAR
+    assert out["spoken_summary"] == "Which day and time should I move it to?"
+    assert snapshot(world) == before
+
+
+def test_next_weekday_in_the_target_asks(world):
+    ev(world, "e", "dentist", FRI, "09:00", "10:00")
+    before = snapshot(world)
+    _, out = say(world, "move the dentist next Friday to 3 pm")
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert snapshot(world) == before
