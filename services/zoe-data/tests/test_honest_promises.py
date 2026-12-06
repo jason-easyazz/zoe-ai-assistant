@@ -276,6 +276,27 @@ def test_a_tool_event_never_overtakes_held_text(monkeypatch):
     assert joined.index("I can't check in by myself") < joined.index(tool)          # a held promise is decided, then the event follows it
 
 
+def test_a_non_promise_cue_sentence_is_released_before_the_sentence_ends(monkeypatch):
+    """Latency: no future anchor in the cue's clause means the text goes out once the clause ends or 12 words pass - not at the full stop."""
+    monkeypatch.setenv(cm.ENV, "shadow")
+    ps = hp.PromiseStream("shadow")
+    assert ps.feed("Sure. ") == "Sure. "
+    assert ps.feed("I'll ask you how it went,") == "I'll ask you how it went,"                  # the clause ended with no anchor: released
+    ps = hp.PromiseStream("shadow")
+    assert ps.feed("I'll ask you how you") == ""                                              # still possible: an anchor may follow
+    first = ps.feed(" would like the whole list sorted when we are all done")
+    assert first.startswith("I'll ask you how you would like")                                # 12 words without an anchor: released, sentence not over
+    ps = hp.PromiseStream("shadow")
+    assert ps.feed("I'll ask you how it should look and") == "I'll ask you how it should look and"       # "and" ends the clause
+    # a clause that HAS its anchor is still held to the sentence end (the veto reads the clauses around it) and still rewritten
+    ps = hp.PromiseStream("shadow")
+    assert ps.feed("I'll check in tomorrow") == "" and ps.feed(", but I can help now.") == ""
+    assert "I can't check in by myself" in ps.finish()
+    for text in ("I'll ask you how you would like the whole list sorted when we are all done here.", "I'll ask you how it went, and then we can move on."):
+        for n in (1, 5, 500):
+            assert _stream(_cuts(text, n)) == text
+
+
 def test_the_veto_lists_are_the_extractors_own():
     import commitments
 

@@ -160,6 +160,27 @@ def _could_be_checkin(from_cue: str) -> bool:
     return any(ph.startswith(r) for ph in _PHRASES) or any(r.startswith(ph) for ph in _PHRASES)
 
 
+_CLAUSE_WORD = re.compile(r"\b(?:and|but|so)\b", re.I)
+_NO_ANCHOR_WORDS = 12
+
+
+def _cannot_be_promise(sent: str, pos: int) -> bool:
+    """The sentence so far (``sent``, cue at ``pos``) can no longer become a promise, so what is held may go out NOW: the cue's clause
+    (and the one before it) has no future anchor and either ended (a comma-like break, "and", "but", "so") or ran ``_NO_ANCHOR_WORDS``
+    words without one. A held clause that already HAS an anchor is kept to the sentence end (the veto reads the clauses around it)."""
+    s, ps = 0, 0
+    for m in _CLAUSE.finditer(sent):
+        if m.end() <= pos:
+            ps, s = s, m.end()
+    nxt = _CLAUSE.search(sent, pos)
+    clause = sent[s:nxt.start() if nxt else len(sent)]
+    if _FUTURE.search(clause + " " + (sent[ps:s] if s else "")):
+        return False
+    cue = _CUE.match(sent, pos)
+    after = sent[cue.end():] if cue else sent[pos:]
+    return bool(nxt or _CLAUSE_WORD.search(after) or len(after.split()) > _NO_ANCHOR_WORDS)
+
+
 def _cue_tail(seg: str) -> int:
     """Index where a still-unfinished cue ("I", "I'", "I will", "I'm going") starts at the END of ``seg``, or -1."""
     for m in re.finditer(r"(?<!\w)I(?![A-Za-z])", seg):
@@ -214,7 +235,7 @@ def _trail(boundary: str) -> str:
 class PromiseStream:
     """Incremental ``rewrite``: ``feed(delta)`` returns the text safe to release, ``finish()`` the rest. Text is released at once unless
     it could still start a check-in promise (a trailing partial cue, or from a cue whose verb could still become a check-in phrase);
-    such a sentence is held to its end (<= ``_MAX_HOLD`` chars; past that it is released exactly as said, logged, nothing dropped), so
+    such a sentence is held to its end (a clause with NO future anchor is let go as soon as it ends or after ``_NO_ANCHOR_WORDS`` words, so an anchor later than that is not seen while streaming; <= ``_MAX_HOLD`` chars; past that it is released exactly as said, logged, nothing dropped), so
     stream == one-shot (``rewrite`` IS feed + finish). ``can_arm(sentence_from_cue) -> bool`` picks the enforce wording: only a promise the
     recorder will really arm gets "ask me what's up"; anything else gets the reminder offer."""
 
@@ -319,6 +340,9 @@ class PromiseStream:
                 out.append(o)
                 self._prefix, text = "", text[m.end():]
                 continue
+            if _cannot_be_promise(self._prefix + text, len(self._prefix) + cue):    # clear it is no promise: out at once, no waiting for the full stop
+                out.append(self._release(text))
+                break
             out.append(self._release(text[:cue]))
             self._held = text[cue:]
             break
