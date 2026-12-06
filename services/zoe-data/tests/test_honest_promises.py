@@ -205,6 +205,45 @@ def test_the_first_rewrite_keeps_the_rest_of_the_sentence(monkeypatch):
         assert _stream(_cuts("I'll check in tomorrow, and the car needs a service. Bye.", n)) == hp.rewrite_text("I'll check in tomorrow, and the car needs a service. Bye.")
 
 
+def test_a_cold_promise_turn_reads_no_lexicon_file_on_the_event_loop(env, monkeypatch):
+    """A turn that beats the start-up warm-up loads the rules in a worker thread, never on the loop thread."""
+    import threading
+
+    import lexicons
+
+    monkeypatch.setenv(cm.ENV, "enforce")
+    reads = []
+    real_load = lexicons.load
+
+    def spy(lang):
+        misses = real_load.cache_info().misses
+        out = real_load(lang)
+        if real_load.cache_info().misses > misses:             # a cache MISS is the file read
+            reads.append(threading.get_ident())
+        return out
+
+    async def go():
+        loop_thread = threading.get_ident()
+        real_load.cache_clear()
+        cm._lex.cache_clear()
+        hp._rules.cache_clear()
+        monkeypatch.setattr(hp, "_WARM", False)
+        monkeypatch.setattr(lexicons, "load", spy)
+        reads.clear()
+
+        async def src():
+            for d in _cuts("Sure, I'll check back tomorrow about the car service. Bye.", 6):
+                yield d
+
+        async def can_arm(before, through):
+            return await cm.would_arm(MEMBER, "ok", before, through)
+        got = "".join([x async for x in hp.filter_stream(src(), can_arm)])
+        return loop_thread, got
+    loop_thread, got = run(go())
+    assert "Ask me 'what's up?'" in got                         # the whole path ran (rules, extractor, forgotten check) ...
+    assert reads and loop_thread not in reads                    # ... and every lexicon file read was off the loop thread
+
+
 def test_the_veto_lists_are_the_extractors_own():
     import commitments
 

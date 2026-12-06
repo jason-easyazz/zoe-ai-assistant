@@ -19,6 +19,7 @@ phrase is held to the sentence end (<= 1500 chars), so ordinary sentences add no
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 import re
@@ -57,6 +58,30 @@ def offer(sentence: str, mode: str) -> str:
     if mode == "enforce":
         return f"Ask me 'what's up?' {when} and I'll bring it up." if when else "Ask me 'what's up?' and I'll bring it up."
     return f"I can't check in by myself, but I can set a reminder{' for ' + when if when else ''}. Want me to?"
+
+
+_WARM = False
+
+
+def warm() -> bool:
+    """Blocking (run it in a thread - ``main.py`` start-up, or ``asyncio.to_thread`` on a turn that beats it): load the commitments
+    lexicons and the extractor's caches, so the first promise a turn decides does no file read on the event loop. Never raises."""
+    global _WARM
+    try:
+        _rules()
+        import commitments
+
+        commitments.extract("I'll check in tomorrow.")
+        _WARM = True
+    except Exception as exc:  # noqa: BLE001
+        logger.info("honest_promise warm-up skipped (%s)", type(exc).__name__)
+    return _WARM
+
+
+async def _ensure_warm(text: str) -> None:
+    """Before a sentence that may be a promise is decided on the event loop: load the rules off-loop if start-up has not."""
+    if not _WARM and _CUE.search(text):
+        await asyncio.to_thread(warm)
 
 
 @lru_cache(maxsize=1)
@@ -165,6 +190,7 @@ async def rewrite_text_async(text: str, can_arm=None) -> str:
     """``rewrite_text`` for an async ``can_arm`` (the recorder's forgotten-subject check is a ledger read). Never raises."""
     try:
         ps = PromiseStream(_mode(), can_arm)
+        await _ensure_warm(text)
         out = await ps.resolve(ps.feed(text) + ps.finish())
         if out != text:
             logger.info("HONEST_PROMISE rewritten mode=%s", _mode())
@@ -314,6 +340,7 @@ async def filter_stream(inner: AsyncIterator[str], can_arm=None, backed=None) ->
             yield delta
             continue
         try:
+            await _ensure_warm(ps._held + delta)
             out = await ps.resolve(ps.feed(delta))
         except Exception:  # noqa: BLE001
             out = delta
