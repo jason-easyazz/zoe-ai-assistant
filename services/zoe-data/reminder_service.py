@@ -360,6 +360,7 @@ def row_to_dict(row) -> dict | None:
     if row is None:
         return None
     data = dict(row)
+    data.pop("request_id", None)      # alembic 0086's column is internal: every payload, broadcast and list stays what main sent
     for key in ("is_active", "acknowledged", "deleted"):
         if key in data and data[key] is not None:
             data[key] = bool(data[key])

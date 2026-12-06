@@ -108,12 +108,62 @@ async def test_flag_off_ignores_the_request_id_exactly_as_main(rid_world, monkey
     assert w.db.conn.execute("SELECT COUNT(*) FROM reminders WHERE request_id IS NOT NULL").fetchone()[0] == 0
 
 
+def _both_miss_the_early_lookup(monkeypatch):
+    """Hold BOTH callers at the early lookup until each has arrived, and make both miss: the only way either gets a row now is the
+    insert itself, so one of them must lose ON CONFLICT. Returns the list of lookups that were forced to miss."""
+    real = svc._existing_for_request
+    arrived, forced = [], []
+    gate = asyncio.Event()
+
+    async def lookup(db, user_id, request_id):
+        if len(forced) < 2:
+            forced.append(request_id)
+            arrived.append(1)
+            if len(arrived) == 2:
+                gate.set()
+            await gate.wait()
+            return None                                   # both callers see "no such request yet"
+        return await real(db, user_id, request_id)        # the loser's re-read after its insert conflicted
+    monkeypatch.setattr(svc, "_existing_for_request", lookup)
+    return forced
+
+
 @pytest.mark.asyncio
-async def test_two_concurrent_creates_with_the_same_id_make_one_row(rid_world):
+async def test_two_concurrent_creates_with_the_same_id_make_one_row(rid_world, monkeypatch):
     w = rid_world
+    forced = _both_miss_the_early_lookup(monkeypatch)
     a, b = await asyncio.gather(_make(w, "req-5"), _make(w, "req-5"))
+    assert forced == ["req-5", "req-5"]                    # both really got past the early lookup before either inserted
     assert a["id"] == b["id"] and _n(w) == 1
-    assert _n(w, "proactive_scheduled") == 1 and len(w.receipts) == 1       # only the winner scheduled and vouched
+    assert _n(w, "proactive_scheduled") == 1 and len(w.receipts) == 1 and len(w.asks) == 2   # only the winner scheduled and vouched
+
+
+@pytest.mark.asyncio
+async def test_control_without_the_unique_index_the_raced_insert_cannot_hold_one_row(rid_world, monkeypatch):
+    """Control: the same race with the partial unique index dropped does not end in one row (sqlite refuses the conflict target), so
+    the test above is resting on the index, not on the early lookup."""
+    import sqlite3
+    w = rid_world
+    w.db.conn.execute("DROP INDEX uq_reminders_user_request")
+    _both_miss_the_early_lookup(monkeypatch)
+    with pytest.raises(sqlite3.OperationalError):
+        await asyncio.gather(_make(w, "req-5"), _make(w, "req-5"))
+    assert _n(w) == 0
+
+
+@pytest.mark.asyncio
+async def test_the_internal_column_never_reaches_a_payload(rid_world, monkeypatch):
+    """Flag off or on, with or without an id: the dict a create, a replay and a list build has no ``request_id`` key (main's payload)."""
+    w = rid_world
+    plain = await _make(w)
+    keyed = await _make(w, "req-7")
+    replay = await _make(w, "req-7")
+    for r in (plain, keyed, replay):
+        assert "request_id" not in r
+    row = w.db.conn.execute("SELECT * FROM reminders WHERE id = ?", [keyed["id"]]).fetchone()
+    assert "request_id" in row.keys() and "request_id" not in svc.row_to_dict(row)
+    monkeypatch.setenv("ZOE_REMINDER_REQUEST_ID", "0")
+    assert "request_id" not in await _make(w, "req-8")
 
 
 @pytest.mark.asyncio
