@@ -105,51 +105,64 @@ class BareTitle(EventRefused):
         super().__init__("bare_title")
 
 
-#: Words that carry no event on their own, beside the day/month/daypart words the lexicon already holds.
+#: Words that only frame a day or time ("no, on Friday", "for next Friday at 3"): they never name an event.
 _TITLE_FILLER = frozenset({
     "no", "nope", "yes", "yeah", "yep", "ok", "okay", "um", "uh", "er", "erm", "oh", "so", "well", "actually", "sorry", "i", "mean",
     "on", "for", "this", "next", "last", "at", "the", "a", "an", "in", "of", "to", "by", "around", "about", "every", "each", "and",
-    "or", "then", "from", "until", "till", "please", "it", "its", "same", "day", "week", "weekend", "weekends", "month", "year",
-    "oclock", "o'clock", "o\u2019clock", "am", "pm", "a.m", "p.m", "noon", "midnight", "midday", "tonight", "today", "tomorrow",
-    "yesterday", "morning", "afternoon", "evening", "night",
-    "half", "past", "quarter", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
-    "fifteen", "twenty", "thirty", "forty", "fortyfive",
+    "or", "then", "from", "until", "till", "please", "it", "its", "same",
 })
+#: Day-shaped and time-shaped words besides the lexicon's weekdays / day-parts: relative days, the clock's own words.
+_TITLE_RELATIVE = frozenset({"today", "tomorrow", "tonight", "yesterday", "weekend", "weekends", "week", "month",
+                             "oclock", "o'clock", "o\u2019clock", "o", "clock", "am", "pm", "a.m", "p.m", "noon", "midnight",
+                             "half", "past", "quarter", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+                             "ten", "eleven", "twelve", "fifteen", "twenty", "thirty", "forty"})
 _TITLE_NUMBER_RE = re.compile(r"^\d{1,4}(?:[:.]\d{2})?(?:st|nd|rd|th)?(?:[ap]\.?m\.?)?$", re.IGNORECASE)
+_TITLE_DATE_NUMBER_RE = re.compile(r"^\d{1,2}(?:st|nd|rd|th)?$|^(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)$",
+                                   re.IGNORECASE)
 
 
-def _calendar_words() -> frozenset:
-    """Day, month, day-part and plan words of every lexicon (lexicons_data/*.json: the same words the rest of the calendar reads).
-    Read ONCE, when this module is imported (``routers.calendar`` imports it at start-up), never inside a write on the event loop."""
+def _calendar_words() -> "tuple[frozenset, frozenset]":
+    """(day words, month words) of every lexicon (lexicons_data/*.json: the same words the rest of the calendar reads): weekdays, day
+    parts, single-word plan cues; and the months. Read ONCE, when this module is imported (``routers.calendar`` imports it at
+    start-up), never inside a write on the event loop."""
     import lexicons
 
-    words: set = set()
+    days: set = set()
+    months: set = set()
     for lang in lexicons.available():
         lex = lexicons.load(lang)
         gate = lex.get("recall_gate") or {}
-        for key in ("weekdays", "months", "dayparts", "plan_cues"):
-            words.update(str(w).lower() for w in gate.get(key) or ())
+        for key in ("weekdays", "dayparts", "plan_cues"):
+            days.update(str(w).lower() for w in gate.get(key) or () if " " not in str(w))
+        months.update(str(w).lower() for w in gate.get("months") or ())
         when = lex.get("time") or {}
         for key in ("days", "weekdays", "parts"):
-            words.update(str(w).lower() for w in (when.get(key) or {}))
-    return frozenset(w for entry in words for w in entry.split())
+            days.update(str(w).lower() for w in (when.get(key) or {}) if " " not in str(w))
+    return frozenset(days), frozenset(months)
 
 
 try:
-    _CALENDAR_WORDS: frozenset = _calendar_words()
-except Exception:  # noqa: BLE001 - a lexicon that will not load leaves the filler and number words (fail open: more titles pass)
-    _CALENDAR_WORDS = frozenset()
+    _CALENDAR_DAY_WORDS, _CALENDAR_MONTH_WORDS = _calendar_words()
+except Exception:  # noqa: BLE001 - a lexicon that will not load leaves the relative / clock words (fail open: more titles pass)
+    _CALENDAR_DAY_WORDS, _CALENDAR_MONTH_WORDS = frozenset(), frozenset()
 
 
 def is_bare_title(title: object) -> bool:
-    """True when ``title`` is empty or made only of day / date / time words and filler: not what an event is called.
-    "dentist Friday" and "Friday dinner with Sam" carry a real word, so they are NOT bare."""
+    """True when ``title`` is empty or is only a day / date / time EXPRESSION with its framing words ("no, on Friday", "next Friday
+    at 3 o'clock", "3 p.m.", "half past three", "the 5th of March"): not what an event is called. Any other word makes it a title:
+    "dentist Friday", "Friday dinner with Sam", "May Day", "Good Friday", "Christmas Day", "New Year", "Easter Sunday", "Half term".
+    A month counts only in a date shape (next to a day number), never as a bare word ("May", "May Day")."""
     tokens = re.findall(r"[^\W_]+(?:['\u2019.:][^\W_]+)*", str(title or "").lower())
-    if not tokens:
-        return True
-    known = _CALENDAR_WORDS
-    tokens = [t.rstrip(".") for t in tokens]      # "p.m." tokenises as "p.m": dots off both sides of the match (the filler set has none)
-    return all(t in _TITLE_FILLER or t in known or _TITLE_NUMBER_RE.match(t) for t in tokens)
+    tokens = [t.rstrip(".") for t in tokens]      # "p.m." tokenises as "p.m": the dot off
+    core = [t for t in tokens if t not in _TITLE_FILLER]
+    for i, t in enumerate(core):
+        if t in _CALENDAR_MONTH_WORDS:
+            near = core[max(0, i - 1):i] + core[i + 1:i + 2]
+            if not any(_TITLE_DATE_NUMBER_RE.match(n) for n in near):
+                return False      # a month on its own, or beside a word that is not a day number: a name ("May", "May Day")
+        elif not (t in _CALENDAR_DAY_WORDS or t in _TITLE_RELATIVE or _TITLE_NUMBER_RE.match(t)):
+            return False
+    return True
 
 
 def stamps_now() -> Optional[dict]:

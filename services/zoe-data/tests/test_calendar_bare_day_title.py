@@ -18,8 +18,8 @@ from intent_router import Intent, execute_intent
 pytestmark = pytest.mark.ci_safe
 
 ASK = "What should I call it?"
-BARE = ["Friday", "No, Friday", "on Friday", "next Friday", "Friday at 3", "this Friday", "Friday 3pm", "Friday at 3 p.m.", "Friday 3 P.M.", "Friday at 3 a.m.", "half past three", "noon", "Midnight", "Friday at noon", "Friday at half past three", "3 p.m.", "3pm", "", "   ", "the 5th of March"]
-REAL = ["dentist Friday", "Friday dinner with Sam", "School assembly", "Day off", "Piano lesson"]
+BARE = ["Friday", "No, Friday", "on Friday", "next Friday", "Friday at 3", "this Friday", "Friday 3pm", "Friday at 3 p.m.", "Friday at 3 o clock", "3 o'clock", "March 5", "quarter to four", "tomorrow", "tonight at 8", "Friday 3 P.M.", "Friday at 3 a.m.", "half past three", "noon", "Midnight", "Friday at noon", "Friday at half past three", "3 p.m.", "3pm", "", "   ", "the 5th of March"]
+REAL = ["May Day", "Good Friday", "Christmas Day", "New Year", "Easter Sunday", "Labour Day", "Half term", "Midday meeting", "May", "Friday dinner", "dentist Friday", "Friday dinner with Sam", "School assembly", "Day off", "Piano lesson"]
 
 
 class _Cursor:
