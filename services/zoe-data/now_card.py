@@ -378,7 +378,9 @@ def mark_dirty(uid: str) -> bool:
         if not uid or mode() == "off" or build_eligible(uid):
             return False
         invalidate(uid)
-        _spawn(rebuild(uid))
+        import user_erase_gate as erase_gate
+
+        _spawn(rebuild(uid, scheduled_at=erase_gate.generation(uid)))       # the generation at SCHEDULING: an erase after it drops the write
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -409,7 +411,8 @@ def build_eligible(uid: str, allow_synthetic: bool = False) -> str:
     return ""
 
 
-async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None, allow_synthetic: bool = False) -> dict:
+async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None, allow_synthetic: bool = False,
+                  scheduled_at: Optional[int] = None) -> dict:
     """Build and store one member's card (the night pass); a no-op while off. Never raises."""
     uid = (uid or "").strip()
     if mode() == "off":
@@ -418,6 +421,9 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
     if why:
         return {"status": "skipped", "reason": why}
     try:
+        import user_erase_gate as erase_gate
+
+        gen = erase_gate.generation(uid) if scheduled_at is None else scheduled_at
         now = _local_today()
         today = today or now.date()
         inp, errors = await gather(uid, today, svc)
@@ -438,7 +444,16 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
             await _store.remove(uid)
             invalidate(uid)
         # lines gathered before the member's erase (a night pass): checked right before and right after the write
-        if await erase_watermark.guarded_write(uid, "now_card", write, undo) is None:
+        # A rebuild that started before a member erase / a forget must not write after it (it would bring deleted content back): the write
+        # runs under the member's erase gate (held through the commit), is dropped when the erase generation moved since it was scheduled,
+        # and is dropped when the finished card now names something forgotten (the forget ledger is read at WRITE time, strict).
+        async with erase_gate.writing(uid, gen) as live:
+            if not live:
+                return {"user_id": uid, "status": "erased_since_scheduled"}
+            if await _forgotten(uid, text):
+                return {"user_id": uid, "status": "forgotten_since_gather"}
+            written = await erase_watermark.guarded_write(uid, "now_card", write, undo)
+        if written is None:
             return {"user_id": uid, "status": "erased_since_cycle"}
         # a promise gathered before an entity forget erased it must not stay stored (review on #2796): re-check the written
         # promises; any no longer open (or an unreadable check) removes the card. A forget after this check is caught by

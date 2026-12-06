@@ -452,6 +452,52 @@ def test_a_shadow_era_row_is_never_listed_after_switching_to_enforce(env, card, 
     assert asyncio.run(cm.open_promises(MEMBER)) == []
 
 
+def _rebuild_with_landing(env, card, monkeypatch, landing):
+    """An enforce promise recorded and its card rebuild scheduled; ``landing`` runs AFTER the rebuild gathered its lines and BEFORE it writes."""
+    real_render = nc.render
+
+    def render(*a, **k):
+        landing()
+        return real_render(*a, **k)
+
+    monkeypatch.setattr(nc, "render", render)
+    return _record(env, "enforce", monkeypatch)
+
+
+def test_an_erase_landing_mid_rebuild_drops_the_card_write(env, card, monkeypatch):
+    import user_erase_gate as erase_gate
+
+    def landing():
+        erase_gate._generation[MEMBER] = erase_gate.generation(MEMBER) + 1       # the member's erase bumped the generation
+
+    assert _rebuild_with_landing(env, card, monkeypatch, landing) is True
+    assert card.rows == {}                                                       # nothing written after the erase
+    erase_gate.reset()
+
+
+def test_a_forget_landing_mid_rebuild_drops_the_card_write(env, card, monkeypatch):
+    import memory_tombstones
+
+    memory_tombstones.clear_all()
+    monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)                    # no automatic rebuild: this test runs the one under test
+    _record(env, "enforce", monkeypatch)
+    real_render = nc.render
+
+    def render(*a, **k):
+        memory_tombstones.add(MEMBER, "car service")                              # the forget lands after the lines were gathered
+        return real_render(*a, **k)
+
+    monkeypatch.setattr(nc, "render", render)
+    out = asyncio.run(nc.rebuild(MEMBER))
+    assert out["status"] == "forgotten_since_gather" and card.rows == {}          # refused at WRITE time, by the forget ledger
+    memory_tombstones.clear_all()
+
+
+def test_control_the_same_rebuild_with_no_landing_writes_the_card(env, card, monkeypatch):
+    assert _rebuild_with_landing(env, card, monkeypatch, lambda: None) is True
+    assert MEMBER in card.rows
+
+
 def test_a_stored_enforce_card_is_not_served_promises_once_back_in_shadow(env, card, monkeypatch):
     _record(env, "enforce", monkeypatch)
     monkeypatch.setenv(cm.ENV, "shadow")
