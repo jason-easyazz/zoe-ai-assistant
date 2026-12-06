@@ -111,14 +111,16 @@ _TITLE_FILLER = frozenset({
     "on", "for", "this", "next", "last", "at", "the", "a", "an", "in", "of", "to", "by", "around", "about", "every", "each", "and",
     "or", "then", "from", "until", "till", "please", "it", "its", "same",
 })
-#: Day-shaped and time-shaped words besides the lexicon's weekdays / day-parts: relative days, the clock's own words.
-_TITLE_RELATIVE = frozenset({"today", "tomorrow", "tonight", "yesterday", "weekend", "weekends", "week", "month",
-                             "oclock", "o'clock", "o\u2019clock", "o", "clock", "am", "pm", "a.m", "p.m", "noon", "midnight",
-                             "half", "past", "quarter", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-                             "ten", "eleven", "twelve", "fifteen", "twenty", "thirty", "forty"})
+#: Day-shaped words besides the lexicon's weekdays / day parts. Clock words are NOT here: a number counts as a time only in a clock shape.
+_TITLE_RELATIVE = frozenset({"today", "tomorrow", "tonight", "yesterday", "weekend", "weekends", "week", "month", "noon", "midnight"})
+_TITLE_NUMBER_WORDS = frozenset({"one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve",
+                                 "fifteen", "twenty", "thirty", "forty"})
 _TITLE_NUMBER_RE = re.compile(r"^\d{1,4}(?:[:.]\d{2})?(?:st|nd|rd|th)?(?:[ap]\.?m\.?)?$", re.IGNORECASE)
+_TITLE_CLOCK_NUMBER_RE = re.compile(r"^\d{1,2}[:.]\d{2}$|^\d{1,2}[ap]\.?m\.?$", re.IGNORECASE)      # "10:30", "3pm": a clock by itself
 _TITLE_DATE_NUMBER_RE = re.compile(r"^\d{1,2}(?:st|nd|rd|th)?$|^(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)$",
                                    re.IGNORECASE)
+_TITLE_MERIDIEM = frozenset({"am", "pm", "a.m", "p.m", "oclock", "o'clock", "o\u2019clock"})
+_TITLE_AT = frozenset({"at", "by", "around"})
 
 
 def _calendar_words() -> "tuple[frozenset, frozenset]":
@@ -143,26 +145,88 @@ def _calendar_words() -> "tuple[frozenset, frozenset]":
 
 try:
     _CALENDAR_DAY_WORDS, _CALENDAR_MONTH_WORDS = _calendar_words()
-except Exception:  # noqa: BLE001 - a lexicon that will not load leaves the relative / clock words (fail open: more titles pass)
+except Exception:  # noqa: BLE001 - a lexicon that will not load leaves the relative words (fail open: more titles pass)
     _CALENDAR_DAY_WORDS, _CALENDAR_MONTH_WORDS = frozenset(), frozenset()
+
+
+def _is_number(t: str) -> bool:
+    return t in _TITLE_NUMBER_WORDS or bool(_TITLE_NUMBER_RE.match(t))
 
 
 def is_bare_title(title: object) -> bool:
     """True when ``title`` is empty or is only a day / date / time EXPRESSION with its framing words ("no, on Friday", "next Friday
     at 3 o'clock", "3 p.m.", "half past three", "the 5th of March"): not what an event is called. Any other word makes it a title:
-    "dentist Friday", "Friday dinner with Sam", "May Day", "Good Friday", "Christmas Day", "New Year", "Easter Sunday", "Half term".
-    A month counts only in a date shape (next to a day number), never as a bare word ("May", "May Day")."""
-    tokens = re.findall(r"[^\W_]+(?:['\u2019.:][^\W_]+)*", str(title or "").lower())
-    tokens = [t.rstrip(".") for t in tokens]      # "p.m." tokenises as "p.m": the dot off
-    core = [t for t in tokens if t not in _TITLE_FILLER]
-    for i, t in enumerate(core):
+    "dentist Friday", "Friday dinner with Sam", "May Day", "Good Friday", "Christmas Day", "New Year", "Half term".
+    A month counts only in a date shape (next to a day number), never as a bare word ("May", "May Day"). A number is a time ONLY in
+    a clock shape (digits with am/pm or hh:mm, after "at"/"by"/"around", before am/pm/o'clock, or in "half past / quarter to
+    <number>"), so "One on One", "Two by two", "Ten pin bowling", "Three Kings" and "Twelve days" are titles."""
+    toks = re.findall(r"[^\W_]+(?:['\u2019.:][^\W_]+)*", str(title or "").lower())
+    toks = [t.rstrip(".") for t in toks]      # "p.m." tokenises as "p.m": the dot off
+    n = len(toks)
+
+    def at(i: int) -> str:
+        return toks[i] if 0 <= i < n else ""
+
+    def near_month(i: int) -> bool:      # the nearest non-filler word either side is a month
+        for step in (-1, 1):
+            j = i + step
+            while 0 <= j < n and toks[j] in _TITLE_FILLER:
+                j += step
+            if 0 <= j < n and toks[j] in _CALENDAR_MONTH_WORDS:
+                return True
+        return False
+
+    def clock_number(i: int) -> bool:
+        t = toks[i]
+        if _TITLE_CLOCK_NUMBER_RE.match(t) or at(i - 1) in _TITLE_AT or at(i + 1) in _TITLE_MERIDIEM:
+            return True
+        if at(i + 1) == "o" and at(i + 2) == "clock":
+            return True
+        if at(i - 1) in ("past", "to") and (at(i - 2) in ("half", "quarter") or _is_number(at(i - 2))):
+            return True
+        if at(i + 1) in ("past", "to") and _is_number(at(i + 2)):
+            return True
+        return bool(_TITLE_DATE_NUMBER_RE.match(t)) and near_month(i)
+
+    for i, t in enumerate(toks):
+        if t in _TITLE_FILLER or t in _CALENDAR_DAY_WORDS or t in _TITLE_RELATIVE:
+            continue
         if t in _CALENDAR_MONTH_WORDS:
-            near = core[max(0, i - 1):i] + core[i + 1:i + 2]
-            if not any(_TITLE_DATE_NUMBER_RE.match(n) for n in near):
+            if not any(_TITLE_DATE_NUMBER_RE.match(toks[j]) for j in _near_non_filler(toks, i)):
                 return False      # a month on its own, or beside a word that is not a day number: a name ("May", "May Day")
-        elif not (t in _CALENDAR_DAY_WORDS or t in _TITLE_RELATIVE or _TITLE_NUMBER_RE.match(t)):
+        elif _is_number(t):
+            if not clock_number(i):
+                return False
+        elif t in _TITLE_MERIDIEM:
+            if not _is_number(at(i - 1)):
+                return False
+        elif t == "o":
+            if not (_is_number(at(i - 1)) and at(i + 1) == "clock"):
+                return False
+        elif t == "clock":
+            if at(i - 1) != "o":
+                return False
+        elif t in ("half", "quarter"):
+            if not (at(i + 1) in ("past", "to") and _is_number(at(i + 2))):
+                return False
+        elif t == "past":
+            if not (at(i - 1) in ("half", "quarter") or _is_number(at(i - 1))):
+                return False
+        else:
             return False
     return True
+
+
+def _near_non_filler(toks: list, i: int) -> list:
+    """Indexes of the nearest non-filler word before and after ``toks[i]``."""
+    out = []
+    for step in (-1, 1):
+        j = i + step
+        while 0 <= j < len(toks) and toks[j] in _TITLE_FILLER:
+            j += step
+        if 0 <= j < len(toks):
+            out.append(j)
+    return out
 
 
 def stamps_now() -> Optional[dict]:

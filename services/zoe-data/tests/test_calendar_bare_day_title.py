@@ -18,8 +18,8 @@ from intent_router import Intent, execute_intent
 pytestmark = pytest.mark.ci_safe
 
 ASK = "What should I call it?"
-BARE = ["Friday", "No, Friday", "on Friday", "next Friday", "Friday at 3", "this Friday", "Friday 3pm", "Friday at 3 p.m.", "Friday at 3 o clock", "3 o'clock", "March 5", "quarter to four", "tomorrow", "tonight at 8", "Friday 3 P.M.", "Friday at 3 a.m.", "half past three", "noon", "Midnight", "Friday at noon", "Friday at half past three", "3 p.m.", "3pm", "", "   ", "the 5th of March"]
-REAL = ["May Day", "Good Friday", "Christmas Day", "New Year", "Easter Sunday", "Labour Day", "Half term", "Midday meeting", "May", "Friday dinner", "dentist Friday", "Friday dinner with Sam", "School assembly", "Day off", "Piano lesson"]
+BARE = ["Friday at three", "at three", "Friday at ten to six", "Friday at 10:30", "One o'clock", "Friday", "No, Friday", "on Friday", "next Friday", "Friday at 3", "this Friday", "Friday 3pm", "Friday at 3 p.m.", "Friday at 3 o clock", "3 o'clock", "March 5", "quarter to four", "tomorrow", "tonight at 8", "Friday 3 P.M.", "Friday at 3 a.m.", "half past three", "noon", "Midnight", "Friday at noon", "Friday at half past three", "3 p.m.", "3pm", "", "   ", "the 5th of March"]
+REAL = ["One on One", "Two by two", "Ten pin bowling", "Three Kings", "Twelve days", "3", "Three", "May Day", "Good Friday", "Christmas Day", "New Year", "Easter Sunday", "Labour Day", "Half term", "Midday meeting", "May", "Friday dinner", "dentist Friday", "Friday dinner with Sam", "School assembly", "Day off", "Piano lesson"]
 
 
 class _Cursor:
@@ -36,6 +36,9 @@ class _Store:
     async def execute(self, sql, params=()):
         self.calls.append((sql, tuple(params)))
         return _Cursor()
+
+    async def commit(self):
+        return None
 
     def rows(self):
         return [c for c in self.calls if "INSERT INTO events" in c[0]]
@@ -116,10 +119,61 @@ async def test_create_event_record_still_writes_a_titled_event():
     assert rec["title"] == "Friday dinner with Sam" and len(db.rows()) == 1
 
 
+ICS = """BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//synthetic//EN
+BEGIN:VEVENT
+UID:synthetic-friday-1
+DTSTAMP:20991201T000000Z
+DTSTART;VALUE=DATE:20991210
+SUMMARY:Friday
+END:VEVENT
+END:VCALENDAR
+"""
+
+
 @pytest.mark.asyncio
-async def test_the_ics_import_keeps_an_outside_calendars_own_titles():
+async def test_the_real_ics_import_keeps_an_outside_calendars_own_titles():
+    pytest.importorskip("icalendar")      # the parser's own dependency (not on every box); the store test below needs none
+    import calendar_ical
+
     db = _Store()
-    await cal.create_event_record(db, user_id="member-ova", title="Friday", start_date="2099-07-10", check_title=False)
+    parsed = calendar_ical.parse_ics(ICS)
+    assert parsed[0]["event"]["title"] == "Friday"
+    ids = await calendar_ical.store_parsed(db, parsed, user_id="member-ova")
+    assert len(ids) == 1 and len(db.rows()) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_import_store_keeps_a_parsed_event_titled_with_a_day():
+    import calendar_ical
+
+    db = _Store()
+    parsed = [{"event": {"title": "Friday", "start_date": "2099-12-10", "all_day": 1, "visibility": "family",
+                         "external_uid": "synthetic-friday-1"}, "attendees": [], "alarms": []}]
+    ids = await calendar_ical.store_parsed(db, parsed, user_id="member-ova")
+    assert len(ids) == 1 and len(db.rows()) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_day_review_says_the_ask_and_writes_nothing(monkeypatch):
+    import db_compat
+    import omi_review_apply as apply
+
+    db = _Store()
+
+    @contextlib.asynccontextmanager
+    async def compat():
+        yield db
+
+    monkeypatch.setattr(db_compat, "get_compat_db", compat)
+    cand = {"id": "c1", "day_local": "2099-07-10", "recording_ids": [], "payload": {"title": "Friday", "date": "2099-07-10"}}
+    with pytest.raises(apply.ApplyError) as exc:
+        await apply.write_calendar_event("member-ova", cand, "test")
+    assert exc.value.code == ASK and exc.value.status == 422
+    assert db.rows() == []
+    cand["payload"]["title"] = "Team standup"
+    assert (await apply.write_calendar_event("member-ova", cand, "test")).startswith("events:")
     assert len(db.rows()) == 1
 
 
