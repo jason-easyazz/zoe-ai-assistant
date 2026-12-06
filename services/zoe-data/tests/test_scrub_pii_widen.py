@@ -20,7 +20,7 @@ from memory_service import scrub_pii
 # runner (2026-12-06: 0.81 s and 0.91 s on CI for work that is linear) and says nothing about growth. A quadratic scan takes
 # about 4x as long for twice the input; linear work about 2x. Best of three runs each, so one noisy run cannot decide it.
 _LINEAR_RATIO = 3.2          # 2N must cost less than this many times N (4x = quadratic)
-_NOISE_FLOOR_S = 0.02        # two tiny timings are not compared more finely than this
+_TIMER_FLOOR_S = 0.002       # a timing under this is treated as this: two near-zero timings are not a ratio
 _CEILING_S = 5.0             # a generous absolute stop that still catches a blow-up
 
 
@@ -33,24 +33,25 @@ def _best(fn, runs: int = 3) -> float:
     return best
 
 
-def _assert_linear(make, n: int) -> None:
-    """``scrub_pii(make(2n))`` costs under ``_LINEAR_RATIO`` times ``scrub_pii(make(n))`` and under the absolute ceiling."""
-    scrub_pii(make(8))                                   # build the lazy patterns outside the timing
-    small, big = _best(lambda: scrub_pii(make(n))), _best(lambda: scrub_pii(make(2 * n)))
+def _assert_linear(make, n: int, work=None) -> None:
+    """``work(make(2n))`` costs under ``_LINEAR_RATIO`` times ``work(make(n))`` and under the absolute ceiling. ``work`` is
+    ``scrub_pii`` unless a test hands in its own (the control below)."""
+    work = work or scrub_pii
+    work(make(8))                                        # build any lazy patterns outside the timing
+    small, big = _best(lambda: work(make(n))), _best(lambda: work(make(2 * n)))
     assert big < _CEILING_S, (n, big)
-    assert big <= _LINEAR_RATIO * small + _NOISE_FLOOR_S, f"not linear: n={n} took {small:.4f}s, 2n took {big:.4f}s"
+    assert big <= _LINEAR_RATIO * max(small, _TIMER_FLOOR_S), f"not linear: n={n} took {small:.4f}s, 2n took {big:.4f}s"
 
 
 def test_the_linear_check_itself_catches_a_quadratic():
-    """The control for ``_assert_linear``: quadratic work fails it, linear work passes."""
+    """The control for ``_assert_linear``, through ``_assert_linear`` itself: it raises on quadratic work and passes linear
+    work. If the helper stopped checking, the quadratic case would no longer raise and this test would fail."""
     def quadratic(text):
         return sum(1 for i in range(len(text)) for _ in range(len(text) // 40))
 
-    def check(work, n):
-        small, big = _best(lambda: work("x" * n)), _best(lambda: work("x" * (2 * n)))
-        return big <= _LINEAR_RATIO * small + _NOISE_FLOOR_S
-    assert check(lambda t: sum(1 for _ in t), 200_000)
-    assert not check(quadratic, 12_000)
+    _assert_linear(lambda n: "x" * n, 200_000, work=lambda t: sum(1 for _ in t))
+    with pytest.raises(AssertionError, match="not linear"):
+        _assert_linear(lambda n: "x" * n, 12_000, work=quadratic)
 
 pytestmark = pytest.mark.ci_safe
 
@@ -1176,7 +1177,7 @@ def test_a_huge_excerpt_and_a_huge_turn_do_not_hold_the_loop(monkeypatch):
     out = ms.scrub_source_excerpt(big)
     assert out is None                                            # over-length: no excerpt, and nothing was scrubbed
     # "nothing was scrubbed" as a comparison, not a wall-clock budget: far cheaper than scrubbing the same text
-    assert _best(lambda: ms.scrub_source_excerpt(big)) <= 0.25 * _best(lambda: scrub_pii(big)) + _NOISE_FLOOR_S
+    assert _best(lambda: ms.scrub_source_excerpt(big)) <= 0.25 * _best(lambda: scrub_pii(big)) + _TIMER_FLOOR_S
 
     async def run():
         ticks, done = [], asyncio.Event()
@@ -1225,7 +1226,7 @@ def test_struggle_detector_scrubs_only_what_a_summary_keeps():
     sd._scrub("warm the import and the patterns")
     out = sd._scrub(big)
     assert out is None, "an over-length turn gives no words, and is not scrubbed"
-    assert _best(lambda: sd._scrub(big)) <= 0.25 * _best(lambda: scrub_pii(big)) + _NOISE_FLOOR_S, "not scrubbed: far cheaper than a scrub"
+    assert _best(lambda: sd._scrub(big)) <= 0.25 * _best(lambda: scrub_pii(big)) + _TIMER_FLOOR_S, "not scrubbed: far cheaper than a scrub"
     assert sd._scrub("my password is zebrafiddle") == "my password is [REDACTED]"
 
 
