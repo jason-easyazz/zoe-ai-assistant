@@ -14,7 +14,7 @@ and what does not hold. Where this page and those docs disagree, this page is th
 - **Zoe knows herself and you, on every turn** (roadmap Next 1; work pack item 3): the self-model's existing block now goes to
   the brain behind `ZOE_CAPABILITY_BLOCK` (#2795); open promises and an adults-only mood line join the nightly now card (#2796).
 - **She learns from "that's wrong"** (Next 2; item 11) and **the repeat-call breaker, wired in** (Next 3; item 4).
-- **Land what is built** (Now 3): the addendum's main finding holds. Sixteen drafts of 2026-11-28 (#2743 to #2759) sit on a
+- **Land what is built** (Now 3): the addendum's main finding holds. Seventeen drafts of 2026-11-28 (#2743 to #2759 inclusive) sit on a
   week-old base and are real, flag-off work; its landing order (instruments and fencing, then voice honesty, then memory with
   #2766 before #2757, then home / panel / night) is the order to land them in.
 - **Design input kept for later items:** a one-time approval bound to the exact words asked and checked by code, never a model
@@ -67,7 +67,8 @@ against the live settings and Zoe's own earlier measurements. Nothing below has 
 - **For routines and the panel** (scan item 5, the-burrow, MIT; read at source): a reward ledger for children's routine steps
   where a parent approves rewards (it pairs with the routines child card), and an "on this day" photo page as the panel's idle
   screen. Both are owner product calls.
-- **A per-request lower temperature for tool-calling rounds** (optimisation 9.12): the brain runs one temperature (0.7) for
+- **A per-request lower temperature for tool-calling rounds** (optimisation 9.12): the brain runs one temperature (0.5 by default,
+  `DEFAULT_TEMPERATURE` in `capped-completions.ts`, overridable via `ZOE_BRAIN_TEMPERATURE`) for
   chat and tools. A lab comparison on the router and tool suites, not a change.
 - **A check that the paths named in the AGENTS.md files exist** (scan item 16, ratchet's idea, written as an in-repo test; no
   new tool installed).
@@ -80,7 +81,7 @@ against the live settings and Zoe's own earlier measurements. Nothing below has 
 | Never set `--swa-full` | set on purpose since 2026-10-04 and probe-measured: it keeps the whole prompt reusable, at 238 MiB for the 8,192-token slot |
 | Add `--cache-reuse 256` | rejected in the 2026-10-29 brain research: shifted KV is not equivalent to a re-prefill and breaks the byte-identical replay gate |
 | MTP draft length 2 to 3; check MTP is really on | MTP is on (draft-mtp, up to 4, p-min 0.6); lengths 2, 3 and 4 are already among the update test's five checks |
-| Use Google's sampling (temperature 1.0) | 0.7 is the chosen live value; only the tool-round split above is open |
+| Use Google's sampling (temperature 1.0) | 0.5 is the checked-in default (0.7 is llama-server's own fallback, tied to the measured token glitch); only the tool-round split above is open |
 | Build llama.cpp with CUDA graphs off on Jetson | the live build has graphs on and has been stable for weeks; kept as a check in the update test, not a change |
 | Freeze JetPack 7.2.1 | the box runs JetPack 6.2 (L4T R36.4.3) in MAXN_SUPER; no reflash is planned |
 | Adopt Smart Turn v3 now | measured offline on 979 of the household's own clips (2026-11-04): it cuts speakers off more often than today; a retuned fixed tail does better |
