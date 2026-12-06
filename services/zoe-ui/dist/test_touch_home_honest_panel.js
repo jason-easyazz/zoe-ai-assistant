@@ -379,7 +379,7 @@ const run = (box, code) => vm.runInContext(code, box);
     ['the downgrade repaint', 'downgradeClears', 'if(PRIVATE_BOXES[_cur])show(_cur);}', '}'],
     ['the display-row drop', 'lateAnswer', "if(_cur!=='settings'||!sessLive(s0))return;var pr=", "if(_cur!=='settings')return;var pr="],
     ['the voice-row drop', 'lateAnswer', "        if(_cur!=='settings'||!sessLive(s0))return;\n        var voices=", "        if(_cur!=='settings')return;\n        var voices="],
-    ['the inbox-answer follow-up (the poll-only _listOn choice)', 'beforeFirstPoll', "if(r[1]&&r[1].notify_touch===true){if(sessKey()===s0)wireSetNotesTouch(s0,r[1]);return;}", ""],
+    ['the inbox-answer follow-up (the poll-only _listOn choice)', 'beforeFirstPoll', "if(known==null&&r[1]&&r[1].notify_touch===true){if(sessKey()===s0)wireSetNotesTouch(s0,r[1]);return;}", ""],
     ['the flag-off main URL (an always-?panel=1 read)', 'flagOffIsMain', "Promise.all([apiGet('/api/notifications/pending'),", "Promise.all([apiGet('/api/notifications/pending?panel=1'),"],
     ['the flag-off raw render (an always-filter pass over the notifications)', 'flagOffIsMain', "      var ns=(r[0]&&r[0].notifications)||[],card=", "      var ns=((r[0]&&r[0].notifications)||[]).filter(function(n){return true;}),card="],
     ['the idle-logout-row drop', 'lateAnswer', "if(_cur!=='settings'||!sessLive(s0))return;var cur=", "if(_cur!=='settings')return;var cur="],

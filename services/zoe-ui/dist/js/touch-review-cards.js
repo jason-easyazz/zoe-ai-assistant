@@ -97,19 +97,31 @@
             '#zvs-card .zrc-b[data-act=done],#zvs-card .zrc-b[data-act=keep],#zvs-card .zrc-b[data-act=me]{' +
             'background:var(--accent,#7b96ff);border-color:transparent;color:#fff}' +
             '#zvs-card .zrc-r[data-busy] .zrc-b{opacity:.5;pointer-events:none}' +
-            '#zvs-card .zrc-tap{cursor:pointer;min-height:48px}' +
-            '#zvs-card .zrc-tap .zvs-rt::after{content:" \\203A";color:var(--ink-faint,rgba(244,246,250,.48))}' +
-            '#zvs-card .zrc-all{margin-top:12px}' +
-            '#zvs-card .zrc-m.zrc-full{font-size:17px;color:var(--ink,#F4F6FA)}' +
             '#zvs-card .zrc-r.zrc-soft .zvs-rt{opacity:.72;font-style:italic}' +
             '#zvs-card .zrc-d{display:block;font-size:16px;color:var(--ink,#F4F6FA);margin-top:4px}' +
             '#zvs-card .zrc-qr{width:176px;height:176px;border-radius:12px;background:#fff;padding:6px}' +
             '#zvs-card .zrc-note{min-height:22px;margin-top:10px;font-size:16px;color:var(--ink-soft,rgba(244,246,250,.74))}';
         (document.head || document.documentElement).appendChild(s);
     }
+    // The touch list's own rules, added only by a drawing that knows touch is on.
+    function ensureTouchStyle() {
+        if (document.getElementById('zrc-style-touch')) return;
+        var s = document.createElement('style');
+        s.id = 'zrc-style-touch';
+        s.textContent =
+            '#zvs-card .zrc-tap{cursor:pointer;min-height:48px}' +
+            '#zvs-card .zrc-tap .zvs-rt::after{content:" \\203A";color:var(--ink-faint,rgba(244,246,250,.48))}' +
+            '#zvs-card .zrc-all{margin-top:12px}' +
+            '#zvs-card .zrc-m.zrc-full{font-size:17px;color:var(--ink,#F4F6FA)}';
+        (document.head || document.documentElement).appendChild(s);
+    }
 
-    function render(card, d) {
+    // FLAG OFF = MAIN'S LINES. ZOE_NOTIFICATIONS_PANEL_TOUCH is read ONCE per drawing (`touch`: handed over by
+    // js/touch-voice-session.js, which already read it for this card, or read here) and ONCE per accepted action (`on`, at the top
+    // of the accept handler). Every touch-only line lives in a `touch*` function below, entered only when that read said yes.
+    function render(card, d, on) {
         ensureStyle();
+        var touch = on === undefined ? touchOn() : !!on;
         var items = Array.isArray(d.items) ? d.items : [];
         var groups = d.groups || {};
         var base = (typeof d.endpoint === 'string' && /^\/api\/panel\/[a-z]+$/.test(d.endpoint)) ? d.endpoint : '/api/panel/cards';
@@ -117,6 +129,7 @@
         note.setAttribute('role', 'status');
         var rows = [];
         var lastGroup = null;
+        var moreEl, allBtn;                            // set only by touchFoot (a drawing that knows touch is on)
         if (!items.length && d.empty) card.appendChild(el('div', 'zvs-b', d.empty));
         items.forEach(function (it) {
             if (!it || !it.id) return;
@@ -128,21 +141,8 @@
             row.setAttribute('data-item', String(it.id));
             var main = el('div', '', null);
             main.appendChild(el('span', 'zvs-rt', it.text || ''));
-            var metaEl = it.meta ? el('span', 'zrc-m', it.meta) : null;
-            if (metaEl) main.appendChild(metaEl);
-            if (it.open || it.detail) {
-                // touch second: the row's words are a button - open the matching screen, or open the row out to its full words
-                main.className = 'zrc-tap';
-                main.setAttribute('role', 'button');
-                main.setAttribute('data-open', String(it.open || 'detail'));
-                main.addEventListener('click', function () {
-                    if (it.open) { emit('zoe:card-open', { target: String(it.open), kind: String(d.kind || ''), voice: !d.touch }); return; }
-                    if (!mayExpand(d)) { note.textContent = NOT_YOURS; return; }
-                    if (!metaEl) { metaEl = el('span', 'zrc-m', ''); main.appendChild(metaEl); }
-                    metaEl.textContent = String(it.detail);
-                    metaEl.className = 'zrc-m zrc-full';
-                });
-            }
+            if (it.meta) main.appendChild(el('span', 'zrc-m', it.meta));
+            if (touch) touchRow(it, main);
             row.appendChild(main);
             var bar = el('div', 'zrc-acts', null);
             var sub = el('div', 'zrc-sub', null);
@@ -158,30 +158,58 @@
             card.appendChild(row);
             rows.push(row);
         });
-        var moreEl = (d.more > 0 && d.more_label) ? el('div', 'zvs-s', d.more_label) : null;
-        if (moreEl) card.appendChild(moreEl);
-        var allBtn = null;
-        if (d.clear_all && rows.length) {
-            allBtn = el('button', 'zrc-b zrc-all', d.clear_all);
-            allBtn.setAttribute('data-act', 'clear_all');
-            allBtn.addEventListener('click', clearAll);
-            card.appendChild(allBtn);
-        }
+        if (touch) touchFoot();
+        else if (d.more > 0 && d.more_label) card.appendChild(el('div', 'zvs-s', d.more_label));
         card.appendChild(note);
 
         function gone(row) {
             if (row.parentNode) row.parentNode.removeChild(row);
             rows = rows.filter(function (r) { return r !== row; });
             if (!rows.length) note.textContent = 'All done.';
-            // Clear all stays while rows beyond the ones drawn are still waiting (`more`): it clears those too.
-            if (allBtn && allBtn.parentNode && !rows.some(clearable) && !moreEl) { allBtn.parentNode.removeChild(allBtn); allBtn = null; }
-            // The shown batch is used up but the server said there are more: ask the page for the next rows, so "And N more"
-            // is never a dead end (the page that drew the card re-fetches; a page that does not listen changes nothing).
-            // `touch` says who opened this card: only a card the PAGE opened is re-fetched by the page. A card a verified voice
-            // opened is that member's; the page's own session may be a guest's, and its list must never replace this one.
-            if (touchOn()) {
-                if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || ''), touch: !!d.touch });
+        }
+        function say(text) { note.textContent = text || ''; }
+
+        // -- touch only (ZOE_NOTIFICATIONS_PANEL_TOUCH on) -------------------------------------------------------------------
+        // A row with `open` is a button (its screen, or the mic for "voice"); a row with `detail` opens out to its full words.
+        function touchRow(it, main) {
+            if (!it.open && !it.detail) return;
+            ensureTouchStyle();
+            var metaEl = it.meta ? main.children[1] : null;
+            main.className = 'zrc-tap';
+            main.setAttribute('role', 'button');
+            main.setAttribute('data-open', String(it.open || 'detail'));
+            main.addEventListener('click', function () {
+                if (it.open) { emit('zoe:card-open', { target: String(it.open), kind: String(d.kind || ''), voice: !d.touch }); return; }
+                if (!mayExpand(d)) { note.textContent = NOT_YOURS; return; }
+                if (!metaEl) { metaEl = el('span', 'zrc-m', ''); main.appendChild(metaEl); }
+                metaEl.textContent = String(it.detail);
+                metaEl.className = 'zrc-m zrc-full';
+            });
+        }
+        // "And N more" (kept, so the card can ask for the next rows) and the one "Clear all" button.
+        function touchFoot() {
+            moreEl = (d.more > 0 && d.more_label) ? el('div', 'zvs-s', d.more_label) : null;
+            if (moreEl) card.appendChild(moreEl);
+            allBtn = null;
+            if (d.clear_all && rows.length) {
+                ensureTouchStyle();
+                allBtn = el('button', 'zrc-b zrc-all', d.clear_all);
+                allBtn.setAttribute('data-act', 'clear_all');
+                allBtn.addEventListener('click', clearAll);
+                card.appendChild(allBtn);
             }
+        }
+        // After an accepted action took its row away (`gone`), touch on: every other row of the same ask goes too (one shared
+        // notification, cleared once: the server names them in `gone`); Clear all stays while rows beyond the drawn ones wait
+        // (`more`); and when the shown batch is used up with more waiting, the page is asked for the next rows, so "And N more" is
+        // never a dead end. `touch` on the event says who opened the card: only a card the PAGE opened is re-fetched by the page -
+        // a card a verified voice opened is that member's, and the page's own (maybe guest) list must never replace it.
+        function touchAfterGone(j) {
+            if (j && Array.isArray(j.gone)) {
+                rows.filter(function (r) { return j.gone.indexOf(r.getAttribute('data-item')) >= 0; }).forEach(gone);
+            }
+            if (allBtn && allBtn.parentNode && !rows.some(clearable) && !moreEl) { allBtn.parentNode.removeChild(allBtn); allBtn = null; }
+            if (moreEl && !rows.some(clearable)) emit('zoe:card-more', { kind: String(d.kind || ''), touch: !!d.touch });
         }
         function clearable(row) {
             var bar = row.children[1];
@@ -215,14 +243,12 @@
                 })
                 .catch(function () { clearTimeout(timer); if (allBtn) allBtn.removeAttribute('disabled'); say(FAILED); });
         }
-        function say(text) { note.textContent = text || ''; }
 
         function refused(r) {
             return r.json().then(function (j) { return (j && j.detail) || ''; }, function () { return ''; }).then(function (detail) {
                 if (r.status === 403 && detail === 'pin_needed') say(PIN_FIRST);
                 else if (r.status === 409 && detail === 'curated') say(CURATED);
-                else if (r.status === 403 || r.status === 404) say(d.touch ? PRESS_AGAIN : AGAIN);
-                else say(FAILED);
+                else say(r.status === 403 || r.status === 404 ? (touch && d.touch ? PRESS_AGAIN : AGAIN) : FAILED);
             });
         }
         function send(it, action, choice, row, sub) {
@@ -234,17 +260,15 @@
                     row.removeAttribute('data-busy');
                     if (!r.ok) return refused(r);
                     return r.json().then(function (j) {
+                        var on = touchOn();            // the one read for this accepted action
                         if (j && j.keep) {
                             if (sub) { clear(sub); if (j.detail) sub.appendChild(el('span', 'zrc-d', j.detail)); }
                         } else {
                             gone(row);
-                            // every other row of the same ask (one shared notification, cleared once) goes with it
-                            if (j && Array.isArray(j.gone)) {
-                                rows.filter(function (r) { return j.gone.indexOf(r.getAttribute('data-item')) >= 0; }).forEach(gone);
-                            }
+                            if (on) touchAfterGone(j);
                         }
                         if (j && j.note) say(j.note);
-                        if (touchOn()) emit('zoe:card-acted', { kind: String(d.kind || '') });
+                        if (on) emit('zoe:card-acted', { kind: String(d.kind || '') });
                     });
                 })
                 .catch(function () { row.removeAttribute('data-busy'); say(FAILED); });

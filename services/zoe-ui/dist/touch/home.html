@@ -4646,14 +4646,15 @@
   }
   // Notifications: the member's unread rows (GET /api/notifications/pending), words only. Their Done / That's me buttons live on the
   // ONE notifications card (js/touch-review-cards.js), which the orb press / "what's up?" pushes to this panel - opened from here the same way.
-  // Flag off, `wireSetNotes` is MAIN'S OWN LINES (same URL, same two parallel requests, the same single callback) plus two flag
-  // reads: `_listOn` before the chain and the inbox answer's `notify_touch` inside it. Only when the page KNOWS touch notifications
-  // are on does `wireSetNotesTouch` run: the `?panel=1` read, the receipt filter and the "Clear" wording. Settings opened before the
-  // first poll landed with the flag on: the inbox answer says so, and the panel read is asked once (the inbox answer is reused).
-  function wireSetNotes(){var s0=sessKey();
-    if(typeof _listOn!=='undefined'&&_listOn===true)return wireSetNotesTouch(s0);
+  // Flag off, `wireSetNotes` is MAIN'S OWN LINES (same URL, same two parallel requests, the same single callback) after ONE flag
+  // read: `_listOn` (`known`: true / false once the orb poll answered, null before). Only when the page KNOWS touch notifications
+  // are on does `wireSetNotesTouch` run: the `?panel=1` read, the receipt filter and the "Clear" wording. Settings opened BEFORE
+  // the first poll (known null): the flag is not known yet, so the inbox answer this chain already asks is where it is read - on,
+  // the panel read is asked once (the inbox answer is reused).
+  function wireSetNotes(){var s0=sessKey(),known=typeof _listOn!=='undefined'?_listOn:null;
+    if(known===true)return wireSetNotesTouch(s0);
     Promise.all([apiGet('/api/notifications/pending'),apiGet('/api/proactive/inbox').catch(function(){return null;})]).then(function(r){
-      if(r[1]&&r[1].notify_touch===true){if(sessKey()===s0)wireSetNotesTouch(s0,r[1]);return;}
+      if(known==null&&r[1]&&r[1].notify_touch===true){if(sessKey()===s0)wireSetNotesTouch(s0,r[1]);return;}
       var ns=(r[0]&&r[0].notifications)||[],card=!!(r[1]&&('notify' in r[1]));
       if(!ns.length){_setLine('setNote','<div class="srow2"><span>No new notifications</span></div>',s0);return;}
       _setLine('setNote',ns.map(function(n){return '<div class="srow2"><span>'+esc(n.title||'Notification')
@@ -4816,7 +4817,7 @@
       var act=e.target.closest('[data-act]');
       if(act){var a=act.getAttribute('data-act');if(a==='contacts')show('person');if(a==='rooms')show('rooms');if(a==='switch'&&window.__showAuthCard)window.__showAuthCard();
         if(a==='pendlink')panelVoice('Say “Zoe, link my pendant” with it in your hand');
-        if(a==='notecard')orbPress(_listOn?'Nothing new — say “what’s up?” to hear the rest':'Say “what’s up?” and I’ll show them here');
+        if(a==='notecard')orbPress('Say “what’s up?” and I’ll show them here');
         return;}
       if(e.target.closest('#setOut')){var out=e.target.closest('#setOut');out.disabled=true;
         function clearLocal(){try{localStorage.removeItem('zoe_session');localStorage.removeItem('zoe_guest_mode');}catch(e2){}try{sessionStorage.removeItem('zoe_gb');}catch(e2){}}
@@ -5652,8 +5653,8 @@
   // same js/touch-review-cards.js. Nothing is spoken and no mic opens. The mic stays one press away: with the list open, or with no
   // dot, the press listens as ever. Nothing to list (or a refusal) falls back to the listen.
   // `_listOn` is the inbox poll's `notify_touch` (ZOE_NOTIFICATIONS_PANEL_TOUCH): absent = the press is EXACTLY the old one and
-  // /open is never asked - no round trip before the mic.
-  var _pullT=null,_dotVoiceOnly=false,_dotNotes=false,_dotPull=false,_listOn=false,_orbPoll=function(){};
+  // /open is never asked - no round trip before the mic. null = not polled yet (unknown), so Settings knows to read the answer.
+  var _pullT=null,_dotVoiceOnly=false,_dotNotes=false,_dotPull=false,_listOn=null,_orbPoll=function(){};
   // `_touchEl`: the card ELEMENT the orb press drew. A session change closes the notifications card only while that same node is still
   // the one on screen: a card another source rendered replaces the node (showCard builds a new one), a card the session rejects does not.
   var _touchEl=null;
@@ -5740,8 +5741,9 @@
   // old press decides. A selector-reported item (`_dotPull`) skips the list and pulls aloud.
   function orbPressList(idlePrompt){
     var free=!orb.classList.contains('busy')&&!orb.classList.contains('listening'),ready=free&&orb.classList.contains('has');
+    // Settings "Show the card" is the only press with a prompt; with the list, its fallback words say the list was empty
     if(downOpen()||listOpen()){panelVoice();return true;}
-    if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull))){orbList(idlePrompt);return true;}
+    if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull))){orbList(idlePrompt&&'Nothing new — say “what’s up?” to hear the rest');return true;}
     return false;
   }
   // ONE press path: the orb, and Settings › Notifications "Show the card" (with its own prompt when there is no dot to collect).
@@ -5760,17 +5762,18 @@
   // `notify` (ZOE_NOTIFICATIONS) is the member's unread household notifications: the same dot; the press shows them as a card.
   // `notify_any` (the kiosk poll) is a bare boolean: someone in the house has a non-private one waiting - never a count or whose.
   (function(){
-    // `notes` / `pull` feed only the touch press: flag off they are not worked out and not kept (one flag read)
-    function paint(on,review,voiceOnly,notes,pull){_dotVoiceOnly=!!(on&&voiceOnly);if(_listOn){_dotNotes=!!(on&&notes);_dotPull=!!(on&&pull);}orb.classList.toggle('has',!!on);orb.classList.toggle('review',!!review);}
+    function paint(on,review,voiceOnly){_dotVoiceOnly=!!(on&&voiceOnly);orb.classList.toggle('has',!!on);orb.classList.toggle('review',!!review);}
+    // What only the touch press reads (`_dotNotes`: the dot is lit by notifications; `_dotPull`: a selector item is waiting).
+    function paintTouch(d,on,pullable){_dotNotes=!!(on&&(!!(d&&!d.quiet&&d.notify_any===true)||!!(d&&!d.quiet&&d.notify>0)));_dotPull=!!(on&&pullable);}
     function poll(){
       var s=sid();if(!s){paint(false,false);return;}
       zfetch('/api/proactive/inbox',{headers:{'X-Session-ID':s},credentials:'include',signal:reqSig(8000)})
         .then(function(r){return r.ok?r.json():null;})
         .then(function(d){var mine=!!(d&&!d.quiet&&((d.enabled&&d.count>0)||d.notify>0));
           var pullable=!!(d&&!d.quiet&&d.enabled&&d.count>0);
-          var any=!!(d&&!d.quiet&&d.notify_any===true);
-          _listOn=!!(d&&d.notify_touch===true);
-          paint(mine||any,!!(d&&d.review===true&&!d.quiet),!pullable,_listOn&&(any||!!(d&&!d.quiet&&d.notify>0)),pullable);})
+          var touch=_listOn=!!(d&&d.notify_touch===true);   // the one read for this poll; off, the rest is main's line
+          paint(mine||!!(d&&!d.quiet&&d.notify_any===true),!!(d&&d.review===true&&!d.quiet),!pullable);
+          if(touch)paintTouch(d,mine||!!(d&&!d.quiet&&d.notify_any===true),pullable);})
         .catch(function(){});
     }
     _orbPoll=poll;
@@ -5959,8 +5962,8 @@
 })();
 </script>
 <script src="/js/touch-event-detail.js?v=ed-3"></script>
-<script src="/js/touch-voice-session.js?v=vs-5"></script>
-<script src="/js/touch-review-cards.js?v=rc-4"></script>
+<script src="/js/touch-voice-session.js?v=vs-6"></script>
+<script src="/js/touch-review-cards.js?v=rc-5"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
 <script src="/js/touch-ui-executor.js?v=estate-13-voice-screen"></script>
 <script src="/js/touch-voice-grant.js?v=vg-1"></script>

@@ -80,15 +80,21 @@
         cardEl = null;
     }
 
+    // Does the page KNOW touch notifications are on (ZOE_NOTIFICATIONS_PANEL_TOUCH; touch/home.html's `ZoeNotifyTouch`, the inbox
+    // poll's `notify_touch`)? Read ONCE per card; off, every line below is main's.
+    function touchOn() {
+        try { return !!(window.ZoeNotifyTouch && window.ZoeNotifyTouch()); } catch (_) { return false; }
+    }
+
     function showCard(d) {
         clearCard();
         ensureStyle();
+        var on = touchOn(), touch = on && !!d.touch;   // the one read; the frame's `touch` counts only when the page says on
         cardEl = el('section', '', null);
         cardEl.id = 'zvs-card';
         cardEl.setAttribute('data-kind', String(d.kind || ''));
         cardEl.setAttribute('data-private', d.private ? '1' : '0');
         if (d.private) cardEl.setAttribute('data-member', String(d.member_id || ''));
-        if (d.touch) cardEl.setAttribute('data-touch', '1');
         var head = el('div', 'zvs-h', null);
         head.appendChild(el('div', 'zvs-t', d.title || ''));
         var close = el('button', 'zvs-x', '×');
@@ -97,9 +103,9 @@
         head.appendChild(close);
         cardEl.appendChild(head);
         if (d.subtitle) cardEl.appendChild(el('div', 'zvs-s', d.subtitle));
-        if (!d.private && d.touch && d.card_token && window.ZoeReviewCards) {
+        if (touch && !d.private && d.card_token && window.ZoeReviewCards) {
             // The panel's own notifications list (the orb press): no member, rows the server judged safe for the wall.
-            window.ZoeReviewCards.render(cardEl, d);
+            window.ZoeReviewCards.render(cardEl, d, on);
         } else if (!d.private) {
             cardEl.appendChild(el('div', 'zvs-b', d.body || ''));
         } else if (d.kind === 'routine' && window.ZoeRoutineCard) {
@@ -108,7 +114,8 @@
         } else if (d.card_token && window.ZoeReviewCards) {
             // A review card (open loops, the day review): rows with Done / Remind / Keep / "That's me" buttons, drawn by
             // js/touch-review-cards.js inside THIS card, so it lives and dies with the session exactly like every other row.
-            window.ZoeReviewCards.render(cardEl, d);
+            // `on` = the read above, handed over so the card does not read the flag a second time.
+            window.ZoeReviewCards.render(cardEl, d, on);
         } else {
             var items = Array.isArray(d.items) ? d.items : [];
             if (!items.length && d.empty) cardEl.appendChild(el('div', 'zvs-b', d.empty));
@@ -123,7 +130,7 @@
         document.body.appendChild(cardEl);
         // EVERY card has a lifetime (a card can never stick). The session closing / member change / a new turn / navigation /
         // a tap outside also clear it, whichever comes first. The panel's own list (an orb press) lives a little longer.
-        cardTimer = setTimeout(clearCard, !d.private ? (d.touch ? TOUCH_CARD_MS : LOCKED_CARD_MS) : (state.open ? SESSION_CARD_MS : PIN_CARD_MS));
+        cardTimer = setTimeout(clearCard, (touch && !d.private) ? TOUCH_CARD_MS : (!d.private ? LOCKED_CARD_MS : (state.open ? SESSION_CARD_MS : PIN_CARD_MS)));
     }
 
     function onSession(d) {

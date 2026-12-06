@@ -365,10 +365,10 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     assert(failed, 'negative control did not go red: ' + what);
   };
   const plant = (text, a, b) => { assert(text.includes(a), 'control anchor missing: ' + a); return text.replace(a, b); };
-  await red(listDraws, { vs: plant(vsSrc, '!d.private && d.touch && d.card_token', 'false && d.card_token') }, 'a list that needs a voice session');
+  await red(listDraws, { vs: plant(vsSrc, 'touch && !d.private && d.card_token', 'false && d.card_token') }, 'a list that needs a voice session');
   await red(listTaps, { rc: plant(rcSrc, "if (it.open) { emit('zoe:card-open'", "if (false) { emit('zoe:card-open'") }, 'a row tap that does nothing');
   await red(listClears, { rc: plant(rcSrc, "rows.filter(clearable).forEach(function (row) { if (row.parentNode) row.parentNode.removeChild(row); });", '') }, 'clear all that leaves the rows');
-  await red(listClears, { rc: plant(rcSrc, "if (touchOn()) emit('zoe:card-acted'", "if (touchOn()) (function () {})('zoe:card-acted'") }, 'a cleared row that leaves the dot lit');
+  await red(listClears, { rc: plant(rcSrc, "if (on) emit('zoe:card-acted'", "if (on) (function () {})('zoe:card-acted'") }, 'a cleared row that leaves the dot lit');
   await red(listRefusal, { rc: plant(rcSrc, 'if (!r.ok) return refused(r);\n                    rows.filter(clearable)', 'rows.filter(clearable)') }, 'rows removed before the yes');
   await red(listClears, { rc: plant(rcSrc, "if (hadMore) emit('zoe:card-more'", "if (false) emit('zoe:card-more'") }, 'a Clear all that never reloads the rows it left');
   await red(lastRowAsksForMore, { rc: plant(rcSrc, "if (moreEl && !rows.some(clearable)) emit('zoe:card-more'", "if (false) emit('zoe:card-more'") }, 'an exhausted list that never asks for more');
@@ -377,38 +377,58 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
   // ZOE_NOTIFICATIONS_PANEL_TOUCH OFF (the page's `ZoeNotifyTouch` says no, or is absent): an act the server accepted makes NO event
   // object at all - not for another kind of card, not for a member's notifications card - and an exhausted card with more waiting
   // asks for nothing. Spies on the CustomEvent constructor and on dispatchEvent. Flag on: the same acts dispatch, as before.
+  // ZOE_NOTIFICATIONS_PANEL_TOUCH OFF (the page's `ZoeNotifyTouch` says no, or is absent): main's lines after ONE read. An act the
+  // server accepted reads the flag exactly once, enters no touch-only function and makes NO event object - not for another kind of
+  // card, not for a member's notifications card - and drawing a card reads it once (the voice script's read, handed over).
+  // `gone` is main's text, byte for byte. Spies: ZoeNotifyTouch (each touchOn() asks it once), the CustomEvent constructor,
+  // dispatchEvent, and a counter planted at the top of each touch-only function. Flag on: the same acts dispatch, as before.
+  const MAIN_GONE = "        function gone(row) {\n            if (row.parentNode) row.parentNode.removeChild(row);\n" +
+    "            rows = rows.filter(function (r) { return r !== row; });\n            if (!rows.length) note.textContent = 'All done.';\n        }\n";
+  const instrument = (text) => ['touchAfterGone(j)', 'touchRow(it, main)', 'touchFoot()'].reduce((t, f) =>
+    plant(t, 'function ' + f + ' {', 'function ' + f + ' { window.__touchOnly = (window.__touchOnly || 0) + 1;'), text);
   async function flagOffMakesNoCardEvents(src) {
+    const rc = (src && src.rc) || rcSrc;
+    assert(rc.includes(MAIN_GONE), 'gone() is not main\'s text');
     const MINE = Object.assign({}, LIST, { touch: false, private: true, member_id: 'casey', clear_all: '' });
     const spy = (s, say) => {
-      const C = s.window.CustomEvent, D = s.window.dispatchEvent, seen = { built: 0, sent: 0 };
+      const C = s.window.CustomEvent, D = s.window.dispatchEvent, seen = { built: 0, sent: 0, reads: 0 };
       s.window.CustomEvent = function (type, init) { seen.built += 1; C.call(this, type, init); };
       s.window.dispatchEvent = (ev) => { seen.sent += 1; return D(ev); };
-      if (say === undefined) delete s.window.ZoeNotifyTouch; else s.window.ZoeNotifyTouch = () => say;
+      if (say === undefined) delete s.window.ZoeNotifyTouch; else s.window.ZoeNotifyTouch = () => { seen.reads += 1; return say; };
       return seen;
-    };
-    const tapAll = async (s, card, ids) => {
-      s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'casey', display_name: 'Casey' });
-      s.fire('zoe:voice-card', card);
-      for (const id of ids) { s.btn('done', id).click(); await flush(); await flush(); }
     };
     for (const say of [false, undefined]) {             // off, and a page that never says
       for (const [card, ids] of [[LOOPS, ['1']], [MINE, ['n1', 'n2']]]) {
-        const s = boot(() => ({ status: 200, json: { ok: true } }), src);
+        const s = boot(() => ({ status: 200, json: { ok: true } }), { vs: src && src.vs, rc: instrument(rc) });
         const seen = spy(s, say);
-        await tapAll(s, card, ids);
+        s.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'casey', display_name: 'Casey' });
+        s.fire('zoe:voice-card', card);
+        if (say === false) assert.strictEqual(seen.reads, 1, 'drawing the card read the flag ' + seen.reads + ' times (' + card.kind + ')');
+        for (const id of ids) {
+          seen.reads = 0;
+          s.btn('done', id).click(); await flush(); await flush();
+          if (say === false) assert.strictEqual(seen.reads, 1, 'an accepted act read the flag ' + seen.reads + ' times (' + card.kind + ')');
+        }
         assert.strictEqual(s.calls.length, ids.length, 'the acts themselves went to the server and were accepted');
-        assert.deepStrictEqual(seen, { built: 0, sent: 0 }, 'flag off: no event object made or sent (' + card.kind + ', ' + say + ')');
+        assert.strictEqual(s.window.__touchOnly || 0, 0, 'flag off: a touch-only function was entered (' + card.kind + ', ' + say + ')');
+        assert.deepStrictEqual([seen.built, seen.sent], [0, 0], 'flag off: no event object made or sent (' + card.kind + ', ' + say + ')');
       }
     }
-    const on = boot(() => ({ status: 200, json: { ok: true } }), src);    // control in-test: flag on, the same acts dispatch as now
+    const on = boot(() => ({ status: 200, json: { ok: true } }), { vs: src && src.vs, rc: instrument(rc) });   // control in-test: flag on
     const seenOn = spy(on, true);
-    await tapAll(on, MINE, ['n1', 'n2']);
+    on.fire('zoe:voice-session', { panel_id: P, state: 'open', member_id: 'casey', display_name: 'Casey' });
+    on.fire('zoe:voice-card', MINE);
+    for (const id of ['n1', 'n2']) { on.btn('done', id).click(); await flush(); await flush(); }
     assert.deepStrictEqual(on.emitted.map((e) => e.type), ['zoe:card-acted', 'zoe:card-more', 'zoe:card-acted'], 'flag on: dispatched as now');
     assert.strictEqual(seenOn.built, 3);
+    assert(on.window.__touchOnly > 0, 'flag on: the touch-only functions run');
   }
   await flagOffMakesNoCardEvents();
-  await red(flagOffMakesNoCardEvents, { rc: plant(rcSrc, "if (touchOn()) emit('zoe:card-acted'", "emit('zoe:card-acted'") }, 'a flag-off act that still makes zoe:card-acted');
-  await red(flagOffMakesNoCardEvents, { rc: plant(rcSrc, "            if (touchOn()) {\n                if (moreEl && !rows.some(clearable))", "            if (true) {\n                if (moreEl && !rows.some(clearable))") }, 'a flag-off card that still makes zoe:card-more');
+  await red(flagOffMakesNoCardEvents, { rc: plant(rcSrc, "if (on) emit('zoe:card-acted'", "emit('zoe:card-acted'") }, 'a flag-off act that still makes zoe:card-acted');
+  await red(flagOffMakesNoCardEvents, { rc: plant(rcSrc, "if (on) touchAfterGone(j);", "touchAfterGone(j);") }, 'the touch-only follow-up called unconditionally');
+  await red(flagOffMakesNoCardEvents, { rc: plant(rcSrc, "            if (!rows.length) note.textContent = 'All done.';\n        }\n",
+    "            if (!rows.length) note.textContent = 'All done.';\n            touchOn();\n        }\n") }, 'the flag consulted inside gone() again');
+  await red(flagOffMakesNoCardEvents, { rc: plant(rcSrc, "var touch = on === undefined ? touchOn() : !!on;", "var touch = touchOn();") }, 'a drawing that reads the flag a second time');
   await red(flagOffMakesNoCardEvents, { rc: plant(rcSrc, "try { return !!(window.ZoeNotifyTouch && window.ZoeNotifyTouch()); }", "try { return true; }") }, 'a card script that never asks the page');
   await fullWordsOnlyForTheCardsOwnMember();
   await red(fullWordsOnlyForTheCardsOwnMember, { rc: plant(rcSrc, "if (!mayExpand(d)) { note.textContent = NOT_YOURS; return; }", "") }, 'full words opened out on a card that is not the reader\'s');
@@ -668,7 +688,7 @@ const LOOPS = { panel_id: P, member_id: 'casey', kind: 'open_loops', private: tr
     "if(orbPressList(idlePrompt))return;"), 'a flag-off press that still asks the server');
   await red(flagOffIsTheOldPress, plant(homeHtml, "_listOn=!!(d&&d.notify_touch===true);", "_listOn=true;"), 'a page that does not read the flag');
   await red(pressShowsTheList, plant(homeHtml, "_listOn=!!(d&&d.notify_touch===true);", "_listOn=false;"), 'control: flag on but the page never learns it');
-  await red(pressShowsTheList, plant(homeHtml, "if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull))){orbList(idlePrompt);return true;}", ''),
+  await red(pressShowsTheList, plant(homeHtml, "if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull))){orbList(idlePrompt&&'Nothing new — say “what’s up?” to hear the rest');return true;}", ''),
     'the old press (a dot lit by notifications opens the mic)');
   await red(pressShowsTheList, plant(homeHtml, "if(downOpen()||listOpen()){panelVoice();return true;}\n    if(free", "if(free"),
     'a list that swallows the mic for good');

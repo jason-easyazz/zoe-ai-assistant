@@ -209,7 +209,7 @@ def test_flag_off_the_inbox_is_unchanged(env, monkeypatch):
 def test_home_paints_the_existing_dot_for_notify():
     html = (SVC.parents[1] / "services/zoe-ui/dist/touch/home.html").read_text()
     assert "var mine=!!(d&&!d.quiet&&((d.enabled&&d.count>0)||d.notify>0));" in html
-    assert "var any=!!(d&&!d.quiet&&d.notify_any===true);" in html and "paint(mine||any," in html
+    assert "paint(mine||!!(d&&!d.quiet&&d.notify_any===true)," in html                # main's own line, as main pins it
     assert "notifications-panel.js" not in html                                       # desktop's bell never loads on the estate
 
 
@@ -220,9 +220,11 @@ def test_a_notifications_dot_press_opens_the_list_never_the_voiceless_pull_and_c
     html = (SVC.parents[1] / "services/zoe-ui/dist/touch/home.html").read_text()
     paint = html[html.index("function paint(on,review"):]
     paint = paint[:paint.index("}")]
-    assert "_dotVoiceOnly=!!(on&&voiceOnly)" in paint and "_dotNotes=!!(on&&notes)" in paint   # set on every paint, cleared with the dot
-    assert "if(_listOn){_dotNotes=" in paint                                           # ... with touch on; flag off it is not worked out at all
-    assert "var pullable=!!(d&&!d.quiet&&d.enabled&&d.count>0);" in html and ",!pullable,_listOn&&(any||" in html
+    assert "_dotVoiceOnly=!!(on&&voiceOnly)" in paint and "_dotNotes" not in paint     # the painter is main's; flag off nothing else runs
+    touch = html[html.index("function paintTouch(d,on,pullable){"):]
+    touch = touch[:touch.index("}")]
+    assert "_dotNotes=!!(on&&" in touch and "_dotPull=!!(on&&pullable)" in touch       # the touch press's two inputs, worked out apart
+    assert "var pullable=!!(d&&!d.quiet&&d.enabled&&d.count>0);" in html and "if(touch)paintTouch(d,mine||" in html
     # ONE press path (orbPress): the orb and Settings > Notifications "Show the card" both run it
     assert "orb.addEventListener('click',function(){orbPress();});" in html
     click = html[html.index("function orbPress(idlePrompt){"):]
@@ -231,7 +233,7 @@ def test_a_notifications_dot_press_opens_the_list_never_the_voiceless_pull_and_c
     assert lst < pull                                                                  # the list comes before the pull; a selector item (_dotPull) skips it and pulls aloud
     listing = html[html.index("function orbPressList(idlePrompt){"):]
     listing = listing[:listing.index("\n  }")]
-    assert "if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull))){orbList(idlePrompt);return true;}" in listing and "orbPull" not in listing
+    assert "if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull))){orbList(idlePrompt&&'Nothing new — say “what’s up?” to hear the rest');return true;}" in listing and "orbPull" not in listing
     old = click.index("if(ready&&_dotVoiceOnly)panelVoice(")                           # flag off: the old press, branch for branch
     assert lst < old < pull and "_listOn=!!(d&&d.notify_touch===true);" in html
     assert click.count("orbPull()") == 1                                               # control: a selector item still pulls
