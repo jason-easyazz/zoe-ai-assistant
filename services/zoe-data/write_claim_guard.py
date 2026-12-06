@@ -1441,6 +1441,16 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
                 pass
 
 
-# Loaded when the module is (start-up / the first import), never on a turn: the first judged claim of a voice reply must not
-# read or parse a file inside the streaming guard (review 2026-12-06). ``_kind_tools.cache_clear()`` re-reads (tests).
-_kind_tools()
+def warm() -> bool:
+    """Blocking (run it in a thread at start-up): read and parse the lexicon and the tool table now, so the first judged claim of
+    a voice reply reads no file inside the streaming guard. With the guard off nothing is read. Never raises."""
+    try:
+        if mode() == "off":
+            return False
+        _langs()
+        _kind_tools()
+        _emotional("warm-up line with nothing in it")     # memory_gate's cue file, read lazily by the first judged turn
+        standing_allowed("warm-up line with nothing in it")
+        return True
+    except Exception:  # noqa: BLE001 - a warm-up must never break start-up; the first turn then pays the lazy read
+        return False

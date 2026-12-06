@@ -403,13 +403,13 @@ def test_promise_forms_of_open_close_lock_are_claims_with_a_house_thing():
 
 @pytest.mark.asyncio
 async def test_judging_a_claim_reads_no_file(monkeypatch):
-    """The tool table behind "can't yet" is loaded when the module is, never inside a turn: with every file read made to raise,
-    the streamed guard still judges a move claim and says the capability line. Control: the import-time ``_kind_tools()`` call
-    removed and the cache cleared -> the reply falls back to the "didn't manage" line (the read raised) and this fails."""
+    """The lexicon and the tool table behind "can't yet" are read at start-up (``warm``), never inside a turn: after the warm-up,
+    with every file read made to raise, the streamed guard still judges a move claim and says the capability line. Control:
+    ``warm`` not reading the tool table and its cache cleared -> the reply falls back to the "didn't manage" line."""
     import builtins
     import pathlib
 
-    g._kind_tools()                                                     # as after import
+    assert g.warm() is True                                             # as at start-up (startup_warmups.warm_write_claim_guard)
 
     def no_read(*a, **k):
         raise AssertionError("a file was read while judging a claim")
@@ -494,3 +494,32 @@ def test_a_recap_of_what_was_just_added_stands_on_the_earlier_receipt():
 def test_a_people_list_is_not_a_list():
     assert g.find_claim("I've added Robin Example to your people list.") is None
     assert g.find_claim("I've added Robin Example to your shopping list.").kinds == ("list",)
+
+
+def test_importing_the_guard_and_the_flag_off_path_read_no_file(monkeypatch):
+    """Review: a module-level load made a cold voice turn read two JSON files on the event loop, even with the guard off
+    (``brain_dispatch`` imports the module on the turn path before it reads the flag). Importing the module reads nothing; with
+    ZOE_WRITE_CLAIM_GUARD=off neither ``warm`` nor ``guard_text`` reads anything. Control: a module-level ``_kind_tools()`` call
+    -> the reload below reads the lexicon."""
+    import importlib
+    import pathlib
+
+    reads: list = []
+    real = pathlib.Path.read_text
+
+    def spy(self, *a, **k):
+        reads.append(self.name)
+        return real(self, *a, **k)
+    monkeypatch.setattr(pathlib.Path, "read_text", spy)
+    try:
+        importlib.reload(g)
+        assert reads == [], "importing write_claim_guard read a file"
+        monkeypatch.setenv("ZOE_WRITE_CLAIM_GUARD", "off")
+        assert g.warm() is False
+        assert g.guard_text("I've added milk to your shopping list.", UID, wr.begin()) == "I've added milk to your shopping list."
+        assert reads == [], "the guard read a file while off"
+        monkeypatch.delenv("ZOE_WRITE_CLAIM_GUARD")
+        assert g.warm() is True and "write_claims.json" in reads
+    finally:
+        monkeypatch.undo()
+        importlib.reload(g)                                             # leave a clean module for the tests that follow

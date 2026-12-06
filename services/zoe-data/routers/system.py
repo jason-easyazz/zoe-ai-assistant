@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 import kernel_door
+import typed_env
 import lookup_door
 from agent_safety import SSRFBlocked, assert_panel_host, is_allowed_panel_host
 from auth import (
@@ -2359,11 +2360,9 @@ _GUARD_OFF = frozenset({"0", "false", "off", "no", "disabled"})      # write_cla
 
 
 def _receipt_on_success(user_id: str, intent_name: str, result: object) -> None:
+    if typed_env.env_str("ZOE_WRITE_CLAIM_GUARD", "enforce").strip().lower() in _GUARD_OFF:
+        return                          # the guard is off: one flag read, nothing else (no receipt is kept, none is read)
     try:
-        import typed_env
-
-        if typed_env.env_str("ZOE_WRITE_CLAIM_GUARD", "enforce").strip().lower() in _GUARD_OFF:
-            return                      # the guard is off: nothing reads a receipt, so none is kept (main's dispatch exactly)
         kind, ok_line = _RECEIPT_ON_SUCCESS[intent_name]
         if str(result).strip() == ok_line:
             import write_receipts
