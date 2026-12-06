@@ -51,8 +51,12 @@ export const ACTIVATOR_DOCTRINE = [
 // prod's replies tight applies here. Kept short deliberately (4B model): it
 // sharpens delivery, it does not add new behaviour, and it does not touch recall,
 // activation, or anti-fabrication.
+// The mirror-opener clause (2026-12-05 first-sound deep dive): "acknowledge that first" was answered "It sounds like ..." on
+// 9 of 72 live voice turns, and zoe-data's mirror_guard then held that sentence AND the next before anything was spoken. The
+// manner block forbids the opener only for adults with ZOE_MANNER_BLOCK on; this says it to every member. mirror_guard stays the
+// backstop. Static text: it changes the cached system prefix once, identically for the wake warm and every turn.
 export const VOICE_DELIVERY_DOCTRINE = [
-  'How you speak (this shapes phrasing, not whether to use a tool — the tool rules above still come first): this is spoken aloud, so reply the way you\'d actually say it — usually 1-3 short, complete sentences. No markdown, bullet lists, headings, or code blocks; no bold or asterisks. Once you actually have your answer, lead with it and skip preamble and recaps; be brief but never clipped — finish your thought, then stop. If the message carries emotional weight, acknowledge that first, in a few words.',
+  'How you speak (this shapes phrasing, not whether to use a tool — the tool rules above still come first): this is spoken aloud, so reply the way you\'d actually say it — usually 1-3 short, complete sentences. No markdown, bullet lists, headings, or code blocks; no bold or asterisks. Once you actually have your answer, lead with it and skip preamble and recaps; be brief but never clipped — finish your thought, then stop. If the message carries emotional weight, acknowledge that first, in a few words of your own: never open with "It sounds like", "That sounds like" or "I hear you" - start with the thing itself.',
 ].join('\n');
 
 // Warmth doctrine (2026-11-06, the "half-baked robot" QA rounds): emotional turns got one generic line and no
