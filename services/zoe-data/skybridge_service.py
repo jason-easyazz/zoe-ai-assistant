@@ -2133,7 +2133,7 @@ def _move_destination(dest: str, target: str, context: dict[str, Any] | None) ->
         return MOVE_DESTINATION_UNCLEAR if day else None
     clock = _parse_contextual_time(rest, target, context)
     if not clock:
-        return MOVE_DESTINATION_UNCLEAR if day else None
+        return MOVE_DESTINATION_UNCLEAR      # "to 25": it looks like a time and cannot be read - ask, never fall through
     return clock, day
 
 
@@ -4439,8 +4439,10 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
         start.isoformat(),
     )
     stored_events = [row_to_event(row) for row in rows]
-    by_id = {str(e.get("id")): e for e in ([] if named_day else _context_events(context))}
-    by_id.update({str(e.get("id")): e for e in stored_events})
+    card_events = [] if named_day else _context_events(context)
+    in_store = {str(e.get("id")): e for e in stored_events}
+    by_id = {str(e.get("id")): e for e in card_events}
+    by_id.update(in_store)
     candidates = list(by_id.values())
     if not candidates:
         return {
@@ -4469,12 +4471,23 @@ async def _resolve_calendar_update_time(intent: SkybridgeIntent, user_id: str, d
     # The card may be stale: the row as it is stored NOW must still be the event that was chosen (same id and owner) and still agree
     # with everything the person named, or nothing is written.
     if stored.get("id") != event_id or (event.get("user_id") and stored.get("user_id") != event.get("user_id")) \
+            or str(stored.get("start_date") or "")[:10] != str(event.get("start_date") or "")[:10] \
             or not _agreeing_events([stored], intent.target_text):
         return {
             "handled": True,
             "intent": _intent_dict(intent),
             "spoken_summary": "I need to know which event to move.",
             "cards": [_status_card("Which event should move?", "There is more than one possible calendar event. Say the event title and the new time.")],
+            "actions": [],
+        }
+    if stored.get("all_day") and intent.target_time:
+        # an all-day event has no clock time or length to keep: giving it a time needs a length, so ask (nothing is written)
+        return {
+            "handled": True,
+            "intent": _intent_dict(intent),
+            "spoken_summary": "Do you want it at a set time? For how long?",
+            "cards": [_status_card("Set a time?", "That is an all-day event. Tell me the time and how long it should run, or just give it a new day.",
+                                   status="Not moved")],
             "actions": [],
         }
     update_result = await calendar_service.spoken_move_event_record(

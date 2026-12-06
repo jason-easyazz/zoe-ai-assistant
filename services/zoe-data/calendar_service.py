@@ -414,11 +414,26 @@ def reschedule_fields(row: dict, *, start_date: Optional[str] = None, start_time
         out["end_date"] = new_d.isoformat() if (all_day and new_d) else ((end_d + shift).isoformat() if end_d else row.get("end_date"))
         out["end_time"] = None
     else:
-        old_start = _dt.combine(old_d, old_t)
-        old_end = _dt.combine(parse_date(row.get("end_date")) or old_d, end_t)
-        if parse_date(row.get("end_date")) is None and old_end < old_start:
-            old_end += timedelta(days=1)
-        new_end = _dt.combine(new_d, new_t) + (old_end - old_start)
+        old_end_d = parse_date(row.get("end_date"))
+        tz = row.get("timezone")
+        if tz:
+            # a zoned event keeps its ELAPSED length: both ends are real instants (the end in ``end_timezone``), so a move across a
+            # daylight-saving change does not stretch or shrink it
+            from datetime import timezone as _tz
+            from zoneinfo import ZoneInfo
+
+            zone, end_zone = ZoneInfo(tz), ZoneInfo(row.get("end_timezone") or tz)
+            old_start = _dt.combine(old_d, old_t).replace(tzinfo=zone).astimezone(_tz.utc)
+            old_end = _dt.combine(old_end_d or old_d, end_t).replace(tzinfo=end_zone).astimezone(_tz.utc)
+            if old_end_d is None and old_end < old_start:
+                old_end += timedelta(days=1)
+            new_end = (_dt.combine(new_d, new_t).replace(tzinfo=zone).astimezone(_tz.utc) + (old_end - old_start)).astimezone(end_zone)
+        else:      # a floating event has no zone: its wall clock is all there is
+            old_start = _dt.combine(old_d, old_t)
+            old_end = _dt.combine(old_end_d or old_d, end_t)
+            if old_end_d is None and old_end < old_start:
+                old_end += timedelta(days=1)
+            new_end = _dt.combine(new_d, new_t) + (old_end - old_start)
         out["end_date"], out["end_time"] = new_end.date().isoformat(), new_end.strftime("%H:%M")
     out["start_at"], out["end_at"] = derive_instants({**row, **out})
     return out

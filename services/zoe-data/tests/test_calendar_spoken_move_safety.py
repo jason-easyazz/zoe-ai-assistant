@@ -388,3 +388,50 @@ def test_a_title_with_a_number_word_prefix_is_not_read_as_a_time(world):
     ev(world, "e", "lunch at Tennessee grill", WED, "12:00", "13:00")
     say(world, "move lunch at Tennessee grill to 3 pm")
     assert row(world, "e")["start_time"] == "15:00"
+
+
+def _last_sunday_of_march(year=2099):
+    from datetime import timedelta
+    d = date(year, 3, 31)
+    return d - timedelta(days=(d.weekday() + 1) % 7)
+
+
+def test_a_zoned_event_keeps_its_elapsed_length_across_a_dst_change(world):
+    sun = _last_sunday_of_march()          # Europe/London springs forward at 01:00 UTC that day
+    mon = date.fromordinal(sun.toordinal() + 1)
+    ev(world, "m", "movie", sun.isoformat(), "00:30", "03:00", tz="Europe/London")      # 00:30 GMT -> 03:00 BST = 1.5 h elapsed
+    assert row(world, "m")["end_at"] == f"{sun.isoformat()}T02:00:00Z"
+    intent = world.sky.SkybridgeIntent("calendar", "update_time", target_text=f"movie on {sun.isoformat()}", start_date=mon)
+    asyncio.run(world.sky._resolve_calendar_update_time(intent, ANN, world.pg, {"domain": "calendar"}))
+    r = row(world, "m")
+    assert (r["start_date"], r["start_time"], r["end_date"], r["end_time"]) == (mon.isoformat(), "00:30", mon.isoformat(), "02:00")
+    assert (r["start_at"], r["end_at"]) == (f"{sun.isoformat()}T23:30:00Z", f"{mon.isoformat()}T01:00:00Z")      # still 1.5 h
+
+
+def test_an_all_day_event_given_a_clock_time_asks(world):
+    ev(world, "fair", "fair", WED, None, None, all_day=1)
+    before = snapshot(world)
+    _, out = say(world, "move the fair to 3 pm")
+    assert out["spoken_summary"] == "Do you want it at a set time? For how long?"
+    assert snapshot(world) == before and not [e for e in world.log if e[0] == "receipt"]
+
+
+@pytest.mark.parametrize("text", ["move the dentist appointment to 25", "move the dentist appointment to 99:99"])
+def test_an_unreadable_time_only_destination_asks(world, text):
+    ev(world, "e", "dentist", WED, "09:00", "10:00")
+    before = snapshot(world)
+    intent, out = say(world, text)
+    assert out["spoken_summary"] == "Which day and time should I move it to?"
+    assert snapshot(world) == before
+
+
+def test_an_event_that_moved_to_another_day_since_the_card_asks(world):
+    ev(world, "e", "dentist", WED, "09:00", "10:00")
+    card = dict(row(world, "e"))
+    ctx = {"intent": {"domain": "calendar"}, "cards": [{"content": {"source": "calendar_show", "start_date": WED, "events": [card]}}]}
+    world.con.execute("UPDATE events SET start_date=?, end_date=? WHERE id='e'", (FRI, FRI))      # moved to Friday after the card was built
+    world.con.commit()
+    before = snapshot(world)
+    _, out = say(world, "move the dentist to 3 pm", ctx)
+    assert out["spoken_summary"] == "I need to know which event to move."
+    assert snapshot(world) == before
