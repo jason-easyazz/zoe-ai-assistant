@@ -499,6 +499,12 @@ async def finish_parked(user_id: str, entry: dict) -> dict:
     if not left:
         with _LOCK:
             _unerased.pop(user_id, None)
+        try:    # the rows an unfinished topic forget withheld from recall are gone now: its recall shield lifts (memory_tombstones)
+            import memory_tombstones
+
+            memory_tombstones.unshield_rows(user_id, row_ids)
+        except Exception:  # noqa: BLE001 - never raises; a shield left up only withholds rows that no longer exist
+            pass
     return {"rows": left} if left else {}
 
 

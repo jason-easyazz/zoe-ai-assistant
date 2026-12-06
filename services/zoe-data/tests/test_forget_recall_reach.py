@@ -390,3 +390,105 @@ def test_the_forget_lane_wins_over_a_router_head_that_names_another_area(monkeyp
     monkeypatch.setattr(semantic_router, "head_verdict", lambda _t: {"domain": "music", "conf": 0.99})
     for text in ("please forget that I play the bassoon", "forget about the bassoon", "stop remembering my favourite tea"):
         assert fast_tiers.intent_gate("memory_forget_entity", text, lane="chat") is True
+
+
+# ── reviewer conditions on the recall shield (2026-12-06) ─────────────────────────────────────────────────────────────────────────
+# (a) a shielded row is still reached by the eventual erase, and the shield lifts only when that forget completes;
+# (b) the shield only changes what the FORGETTING member's recall serves.
+class _NoAudit:
+    def get(self, **_kw):
+        return {"ids": [], "documents": [], "metadatas": []}
+
+    def upsert(self, **_kw):
+        pass
+
+    def delete(self, **_kw):
+        pass
+
+
+def _erase_on(svc, monkeypatch):
+    """Physical erase ON over the in-memory store: the real ``erase_rows`` (owned-rows check, delete by id, audit), the disk scrub
+    stubbed clean, the registry step a no-op (it needs Postgres)."""
+    import memory_value_registry
+
+    async def scrub(_needles):
+        return {"ok": True}
+
+    async def no_registry(*_a, **_k):
+        return 0
+
+    monkeypatch.setenv("ZOE_MEMORY_PHYSICAL_ERASE", "1")
+    monkeypatch.setattr(svc, "_physical_erase", scrub, raising=False)
+    monkeypatch.setattr(svc, "_audit_collection", lambda: _NoAudit(), raising=False)
+    monkeypatch.setattr(memory_value_registry, "erase_for_rows", no_registry)
+    monkeypatch.setattr(memory_service, "_invalidate_agent_user_facts_cache", lambda _u: None)
+
+
+@pytest.mark.parametrize("erase", ["physical_on", "physical_off"])
+def test_a_shielded_row_is_erased_when_the_member_retries_and_only_then_does_the_shield_lift(svc, monkeypatch, erase):
+    _seed(svc, "r-verbatim", SAID)
+    _seed(svc, "r-us", "User's favorite tea is Earl Grey.", authority="user_stated_derived")
+    _seed(svc, "r-control", CONTROL)
+    with monkeypatch.context() as down:
+        _shadow_down(down)
+        assert asyncio.run(forget_topic.forget(svc, A, TOPIC)).store_down
+    shielded = memory_tombstones._shields.get(A)
+    assert shielded and {"r-verbatim", "r-us"} <= set().union(*(e["ids"] for e in shielded))
+    # an UNRELATED forget that completes does not lift it
+    _seed(svc, "r-bike", "User's bike is a red roadster.")
+    assert asyncio.run(forget_topic.forget(svc, A, "my bike")).forgotten == 1
+    assert memory_tombstones._shields.get(A) and not _tea(_served(svc)["load_for_prompt"])
+    if erase == "physical_on":
+        _erase_on(svc, monkeypatch)
+    # the shield must never make the erase skip a row: with EVERY row reading as shielded, the retry still reaches both
+    with monkeypatch.context() as every_row_shielded:
+        every_row_shielded.setattr(memory_tombstones, "recall_hidden", lambda *_a, **_k: True)
+        res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.forgotten == 2 and not res.store_down, res
+    if erase == "physical_on":
+        assert "r-verbatim" not in svc._col.rows and "r-us" not in svc._col.rows      # GONE from the store
+    else:
+        assert {svc._col.rows[r][1]["status"] for r in ("r-verbatim", "r-us")} == {"archived"}   # hidden by status, as main
+    assert not memory_tombstones._shields.get(A)                                          # lifted only now
+    assert CONTROL in _served(svc)["load_for_prompt"]
+
+
+def test_the_parked_replay_that_erases_the_shielded_rows_lifts_the_shield(svc, monkeypatch):
+    """A forget whose erase was parked (the shadow did not confirm it) is finished by the replay, with no member retry: the rows go
+    and the shield lifts with them - not before."""
+    _seed(svc, "r-verbatim", SAID)
+    _erase_on(svc, monkeypatch)
+    memory_tombstones.shield(A, ids=["r-verbatim"], groups=[forget_topic.topic_groups(TOPIC)])
+    real_erase = svc.erase_rows
+
+    async def refused(*_a, **_k):
+        raise memory_service.MemoryServiceError("erase_rows failed: Zoe OS shadow erasure failed (ShadowForgetUnavailable)")
+
+    monkeypatch.setattr(svc, "erase_rows", refused, raising=False)
+    with pytest.raises(memory_service.MemoryServiceError):
+        asyncio.run(turn_forget.finish_parked(A, {"rows": ["r-verbatim"]}))
+    assert memory_tombstones._shields.get(A)                                              # not lifted by a failed replay
+    monkeypatch.setattr(svc, "erase_rows", real_erase, raising=False)
+    assert asyncio.run(turn_forget.finish_parked(A, {"rows": ["r-verbatim"]})) == {}
+    assert "r-verbatim" not in svc._col.rows and not memory_tombstones._shields.get(A)
+
+
+def test_the_shield_changes_only_the_forgetting_members_recall(svc, monkeypatch):
+    """Two invented members. A's parked forget of "my favourite tea" withholds the topic from A only: B's own row and the family row
+    B authored are served to B exactly as before, and neither is changed in the store."""
+    _seed(svc, "r-a", SAID)
+    _seed(svc, "r-b-own", "my favourite tea is jasmine", owner=B)
+    _seed(svc, "r-b-family", "Our favourite tea at home is Earl Grey.", owner=B, visibility="family")
+    before_b = {k: sorted(v) for k, v in _served(svc, B).items()}
+    with monkeypatch.context() as down:
+        _shadow_down(down)
+        assert asyncio.run(forget_topic.forget(svc, A, TOPIC)).store_down
+    assert not _tea(_served(svc, A)["load_for_prompt"])                        # A: nothing about it, B's family row included
+    assert {k: sorted(v) for k, v in _served(svc, B).items()} == before_b       # B: unchanged, own row and authored family row
+    assert {svc._col.rows[r][1]["status"] for r in ("r-b-own", "r-b-family")} == {"approved"}
+    # A's completed forget: A's row goes, B's family row is withheld from A (held) and never erased; B still recalls both
+    res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
+    assert res.forgotten == 1 and res.held == 1
+    assert svc._col.rows["r-b-family"][1]["status"] == "approved" and "r-b-own" in svc._col.rows
+    assert {k: sorted(v) for k, v in _served(svc, B).items()} == before_b
+    assert not _tea(_served(svc, A)["load_for_prompt"])

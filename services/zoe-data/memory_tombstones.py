@@ -241,6 +241,22 @@ def unshield(user_id: str, groups=()) -> None:
         pass
 
 
+def unshield_rows(user_id: str, ids) -> None:
+    """The shadow's replay ERASED ``ids`` (``turn_forget.finish_parked``): a FORGET entry whose rows are all among them lifts (its topic
+    words with it - the forget it stood for is complete). A HELD entry, or one with a row not erased yet, stays. Never raises."""
+    try:
+        gone = {str(i) for i in ids or ()}
+        live = _shields_live(user_id)
+        keep = [e for e in live if e["held"] or not e["ids"] or not e["ids"] <= gone]
+        if len(keep) != len(live):
+            if keep:
+                _shields[user_id] = keep
+            else:
+                _shields.pop(user_id, None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def recall_hidden(user_id: str, row_id: str, text: str) -> bool:
     """Must this row stay out of ``user_id``'s recall? Never raises: a shield that cannot be checked hides the row (fail closed)."""
     if not user_id or not _shields.get(user_id):
