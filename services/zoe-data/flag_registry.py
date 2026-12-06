@@ -1037,6 +1037,7 @@ _ENTRIES = (
     _f('ZOE_TTS_MODE', 'str', 'kokoro', allowed=('kokoro', 'hybrid', 'local', 'offline'), doc='docs/knowledge/voice-pipeline.md', note='live: kokoro (default); cloud/edge retired with Edge TTS 2026-11-16, tts_mode() reads an unknown value as kokoro'),
     _f('ZOE_TTS_TRIM_SILENCE', 'bool', True),
     _f('ZOE_TURN_CONTINUATION_TTL_S', 'float', 60.0, doc='services/zoe-data/AGENTS.md'),
+    _f('ZOE_TURN_HONEST_FALLBACK', 'bool', False, doc='docs/knowledge/write-claim-guard.md', note='flag-dark, replay-gated: a brain turn that ends empty or as brain_unreachable after a write receipt says what was done (honest_fallback.py), never "try again"'),
     _f('ZOE_UNAUTHENTICATED_ROLE', 'str', 'guest', doc='docs/architecture/panel-anywhere.md'),
     _f('ZOE_UNCLEAR_TURN_NOTE', 'bool', True, doc='docs/knowledge/voice-pipeline.md', note='2026-11-28: a short first turn after a wake that nothing claimed carries a hearing note to the brain (say you did not catch it; never read feelings into a garble); kill switch'),
     _f('ZOE_UPDATE_CHECK_ENABLED', 'bool', True),

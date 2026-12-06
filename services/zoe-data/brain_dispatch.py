@@ -990,14 +990,46 @@ def _claim_guarded(inner: AsyncIterator[str], message: str, user_id: str, kwargs
         import write_receipts
 
         if write_claim_guard.mode() == "off":
-            return inner
+            return _honest_guarded(inner, user_id, None, session_id)
         started = write_receipts.begin()
         write_claim_guard.note_pending_capture(user_id, message)     # post-turn capture is queued for this turn: a memory claim is honest
-        return write_claim_guard.guard_stream(inner, user_id, started, user_text=message, implied_kind=implied,
-                                             session_id=session_id)
+        return _honest_guarded(write_claim_guard.guard_stream(inner, user_id, started, user_text=message, implied_kind=implied,
+                                                              session_id=session_id), user_id, started, session_id)
     except Exception:  # noqa: BLE001 - bookkeeping must never stop a turn
         logger.warning("write-claim guard unavailable - reply not checked", exc_info=True)
         return inner
+
+
+def _honest_guarded(inner: AsyncIterator[str], user_id: str, started: Optional[float], session_id: str) -> AsyncIterator[str]:
+    """``honest_fallback.guard_stream`` (``ZOE_TURN_HONEST_FALLBACK``, default off: ``inner`` itself is returned): a reply that
+    ends empty or as the brain-unreachable sentinel, after this turn wrote, says what was done instead of "try again"."""
+    try:
+        import honest_fallback
+
+        if not honest_fallback.enabled():
+            return inner
+        if started is None:
+            import write_receipts
+
+            started = write_receipts.begin()
+        return honest_fallback.guard_stream(inner, user_id, started, session_id)
+    except Exception:  # noqa: BLE001 - never stop a turn
+        logger.warning("honest fallback unavailable - reply not checked", exc_info=True)
+        return inner
+
+
+async def _honest_text(reply: str, user_id: str, started: float, kwargs: dict[str, Any], session_id: str) -> str:
+    """The one-shot form of ``_honest_guarded`` (same flag, same replay exemption)."""
+    if kwargs.get("replay_isolation"):
+        return reply
+    try:
+        import honest_fallback
+
+        if not honest_fallback.enabled():
+            return reply
+        return await honest_fallback.guard_reply(reply, user_id, started, session_id)
+    except Exception:  # noqa: BLE001
+        return reply
 
 
 def _contraction_repaired(inner: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -1228,11 +1260,13 @@ async def brain_oneshot(message: str, session_id: str, user_id: str = "", **kwar
             else:
                 reply = await _flue_oneshot_labeled(message, session_id, user_id, **kwargs)
             reply = _claim_guarded_text(reply, message, user_id, started, kwargs, implied, session_id)
+            reply = await _honest_text(reply, user_id, started, kwargs, session_id)
             return reply
         lane = _fallback_lane()
         _log_lane(attempted=lane, served=lane, outcome="dispatched", session_id=session_id)
         reply = await _fallback_oneshot(message, session_id, user_id, **kwargs)
         reply = _claim_guarded_text(reply, message, user_id, started, kwargs, implied, session_id)
+        reply = await _honest_text(reply, user_id, started, kwargs, session_id)
         return reply
     finally:
         _provenance_commit(user_id, reply, message, session_id, token, replay=bool(kwargs.get("replay_isolation")))

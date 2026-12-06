@@ -6165,8 +6165,15 @@ async def voice_command(
     degraded_reason: Optional[str] = None
     if not reply_text:
         degraded_reason = "llm_timeout" if _llm_timed_out else "llm_empty"
-        reply_text = _FALLBACK_PHRASE
-        audio_b64, content_type = await _make_fallback_audio()
+        # ZOE_TURN_HONEST_FALLBACK (default off -> None): a write that landed this turn is said, never "try again".
+        import honest_fallback as _honest_fb
+
+        reply_text = await _honest_fb.voice_line(
+            effective_user, session_id, _t_brain_dispatch_nc,
+            replay=_suppress_ui_broadcast(panel_id) or bool(_v_brain_kwargs_nc.get("replay_isolation")),
+        ) or _FALLBACK_PHRASE
+        if reply_text == _FALLBACK_PHRASE:      # an honest line is synthesized by _run_tts below like any reply
+            audio_b64, content_type = await _make_fallback_audio()
         logger.warning("voice/command degraded fallback reason=%s panel=%s", degraded_reason, panel_id)
 
     # Fire broadcasts and TTS concurrently — TTS is the slow path (~1-2s).
