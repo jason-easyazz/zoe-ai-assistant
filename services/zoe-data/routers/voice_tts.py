@@ -32,6 +32,8 @@ from log_redaction import utterance_tag as _utt_tag
 from typed_env import env_bool, env_float, env_int, env_list, env_str
 from user_filters import is_unidentified as _is_unidentified
 import voice_first_sound as _first_sound
+import first_text_trace as _first_text_trace
+import voice_reply_shape as _reply_shape
 import voice_speculation as _speculation
 import voice_phrases as _vp
 import voice_stt_stream as _stt_stream
@@ -1213,6 +1215,12 @@ _FIRST_UNIT_SOFT_CAP = 90    # word-boundary flush by here even without punctuat
 
 def _fast_first_audio_enabled() -> bool:
     return env_bool("ZOE_VOICE_FAST_FIRST_AUDIO", default=True)
+
+
+def _responding_nowait() -> bool:
+    """ZOE_VOICE_RESPONDING_NOWAIT (default off): do not await the per-sentence voice:responding broadcast before synthesis
+    (deep dive 2026-12-05, cause 7: it sat on the critical path of every spoken unit, unbounded if a panel socket stalls)."""
+    return env_bool("ZOE_VOICE_RESPONDING_NOWAIT", default=False)
 
 
 # ── Inter-sentence delivery pacing (ZOE_VOICE_TTS_MIN_SENTENCE_CADENCE_MS) ────
@@ -3898,6 +3906,8 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
                 continue
             sub = {**(payload or {}), "text": part}
             part_token = _SPLIT_PART_N.set(n + 1)
+            from reminder_turn_id import bind_part as _bind_part, reset_part as _reset_part
+            _rt_part = _bind_part(n + 1)      # part 1 and part 2 of one utterance get different reminder request ids
             try:
                 res = await voice_command(sub, caller=caller, stream=False, db=db)
                 if hasattr(res, "body_iterator"):
@@ -3909,6 +3919,7 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
                 res = {}
             finally:
                 _SPLIT_PART_N.reset(part_token)
+                _reset_part(_rt_part)
             res = res if isinstance(res, dict) else {}
             if not str(res.get("reply") or "").strip():
                 # never a silent half: a part that produced nothing is named, so the person knows to ask again
@@ -3993,6 +4004,11 @@ async def voice_command(
         _ws_forget_epoch = None
     # AFTER the two epoch reads (no await may come before them): the parts run in this task's context, so they keep the
     # utterance's erase epoch, and its forget epoch is handed to them
+    try:    # which utterance this is, for a retry-stable reminder request id (reminder_turn_id: the daemon's one utt_id per utterance)
+        from reminder_turn_id import bind_turn as _bind_rt
+        _bind_rt("voice", (payload or {}).get("panel_id") or "", (payload or {}).get("utt_id") or "")
+    except Exception:  # noqa: BLE001 - without an identity a reminder create is main's
+        pass
     _two_out = await _two_requests_turn(payload, caller, stream, db, forget_epoch=_ws_forget_epoch)
     if _two_out is not None:      # two requests in one utterance: each ran as its own turn, one reply (two_requests.py)
         return _two_out
@@ -5864,6 +5880,46 @@ async def voice_command(
                 # panel on "thinking" (PR #1999 review).
                 _card_sent = False
                 _screen_finished = False
+                # ZOE_VOICE_RESPONDING_NOWAIT (default off): the per-sentence voice:responding text is sent in the background,
+                # in order (each send waits for the one before it), so a slow panel socket never sits in front of synthesis.
+                # The card / voice:done wait (bounded) for the last one, so the panel never gets text after "done".
+                _responding_tail: list = [None]
+                _responding_live: set = set()
+                # FIRST_TEXT (first_text_trace, ZOE_FIRST_TEXT_LOG): the brain chain's wrappers mark when the first
+                # speakable text left each of them; the loop adds its own marks and logs one line per turn.
+                _ft_trace: Optional[dict] = None
+                # ZOE_SPOKEN_MAX_SENTENCES (default off): speak about N sentences; the rest still goes to the card,
+                # the done line and the transcript (voice_reply_shape.py). Never mid-sentence.
+                _spoken_limit = _reply_shape.spoken_limit(text)
+                _spoken_sentences = 0
+                _spoken_capped = False
+                _spoken_parts: list[str] = []
+
+                def _send_responding(payload: dict):
+                    """voice:responding: awaited inline (default), or queued in order behind the previous send."""
+                    if not _responding_nowait():
+                        return _bc_stream.broadcast(_panel_channel(panel_id), "voice:responding", payload)
+                    prev = _responding_tail[0]
+
+                    async def _send() -> None:
+                        if prev is not None:
+                            # STRICT order: wait for the earlier send to END (done, or cancelled by the finish below), however long
+                            # it takes. ``asyncio.wait`` neither raises its result nor cancels it. It cannot hang: every send's
+                            # own broadcast is capped just below.
+                            await asyncio.wait([prev])
+                        try:
+                            await asyncio.wait_for(
+                                _bc_stream.broadcast(_panel_channel(panel_id), "voice:responding", payload), 5.0)
+                        except Exception:  # noqa: BLE001 - a slow/hung socket drops THIS (stale) text; never reorders the next
+                            pass
+
+                    task = asyncio.ensure_future(_send())
+                    _BG_TASKS.add(task)
+                    task.add_done_callback(_BG_TASKS.discard)
+                    _responding_live.add(task)
+                    task.add_done_callback(_responding_live.discard)
+                    _responding_tail[0] = task
+                    return None
 
                 async def _finish_panel_screen(reply: str) -> None:
                     """The answer card (FULL text — the estate scrolls, and a card REPLACES the
@@ -5872,6 +5928,15 @@ async def voice_command(
                     nonlocal _card_sent, _screen_finished
                     if _screen_finished:
                         return
+                    _pending = [t for t in _responding_live if not t.done()]
+                    if _pending:
+                        # Wait (bounded) for the queued texts; any still unsent after that are STALE (the card below carries the
+                        # full reply) and are cancelled, so no responding text can reach the panel after the card / voice:done.
+                        _, _late = await asyncio.wait(_pending, timeout=2.0)
+                        if _late:
+                            for _t in _late:
+                                _t.cancel()
+                            await asyncio.wait(_late)
                     if reply and not _card_sent:
                         try:
                             await _bc_stream.broadcast(_panel_channel(panel_id), "ui_action", {
@@ -5911,7 +5976,7 @@ async def voice_command(
 
                 try:
                     async def _emit_sentence(sentence: str, *, record: bool = True):
-                        nonlocal chunk_index, _t_first_audio
+                        nonlocal chunk_index, _t_first_audio, _spoken_sentences, _spoken_capped
                         s = sentence.strip()
                         if not s:
                             return
@@ -5920,10 +5985,21 @@ async def voice_command(
                         # acknowledgement, not part of what Zoe actually answered).
                         if record:
                             full_reply_parts.append(s)
-                        await _bc_stream.broadcast(_panel_channel(panel_id), "voice:responding", {
+                        _responding = _send_responding({
                             "panel_id": panel_id,
                             "text": s,
                         })
+                        if _responding is not None:
+                            await _responding
+                        if record and _spoken_limit and _spoken_sentences >= _spoken_limit:
+                            # Spoken length limit: this sentence is on the card and in the transcript, not spoken.
+                            _spoken_capped = True
+                            return
+                        if record:
+                            _spoken_parts.append(s)
+                            if _reply_shape.ends_sentence(s):
+                                _spoken_sentences += 1
+                            _first_text_trace.mark(_ft_trace, "unit")
 
                         # Prefer kokoro-sidecar (natural GPU voice); fall back to the
                         # /synthesize path (Kokoro-only by default) if it's down.
@@ -5932,6 +6008,7 @@ async def voice_command(
                         if wav_bytes:
                             await _pace_delivery()
                             if _t_first_audio is None:
+                                _first_text_trace.mark(_ft_trace, "audio")
                                 _t_first_audio = time.monotonic() - t_chat_start
                                 try:
                                     from voice_metrics import voice_stage_seconds
@@ -6006,6 +6083,7 @@ async def voice_command(
                     ) = await _voice_brain_kwargs(session_id, effective_user, text, _router_decision)
                     _observe_pre_brain_stages(t_chat_start - _t_cmd_start)
                     _t_brain_dispatch = time.monotonic()
+                    _ft_trace = _first_text_trace.begin()
                     _brain_stream = brain_streaming(
                         text, session_id, user_id=effective_user,
                         voice_mode=True, **_v_brain_kwargs, **_hearing_note_kwargs(text, payload, caller),
@@ -6057,11 +6135,15 @@ async def voice_command(
                             continue
                         if _t_first_token is None:
                             _t_first_token = time.monotonic() - t_chat_start
+                            if any(c.isalnum() for c in delta):
+                                _first_text_trace.mark(_ft_trace, "loop")
                             try:
                                 from voice_metrics import voice_stage_seconds
                                 voice_stage_seconds.labels(stage="llm_first_token").observe(_t_first_token)
                             except Exception:
                                 pass
+                        elif any(c.isalnum() for c in delta):
+                            _first_text_trace.mark(_ft_trace, "loop")
                         token_buf += delta
                         # Snap the FIRST audio out on a short clause so the reply
                         # starts almost immediately instead of after a full sentence.
@@ -6081,6 +6163,9 @@ async def voice_command(
                         token_buf = ""
 
                     final_reply = " ".join(part.strip() for part in full_reply_parts if part.strip()).strip()
+                    # REPLY_SHAPE (ZOE_REPLY_SHAPE_LOG): numbers only - sentences, questions, list/markdown, spoken vs card length
+                    _reply_shape.log_shape(final_reply, " ".join(_spoken_parts), _spoken_sentences, _spoken_capped,
+                                           lane="voice", turn=_turn_key)
                     await _finish_panel_screen(final_reply)
                     try:
                         from voice_metrics import voice_stage_seconds, voice_turn_count
@@ -6112,6 +6197,7 @@ async def voice_command(
                             logger.debug("voice stream: could not schedule voice:done: %s", _done_exc)
                     if _prefetched is not None:
                         _prefetched.close_nowait()  # no-op once the stream ran to its end
+                    _first_text_trace.log(_ft_trace, _turn_key)   # FIRST_TEXT: one line per voice brain turn, ids and ms only
                     if _v_packet is not None and _t_brain_dispatch is not None:
                         _log_voice_timing(
                             turn=_turn_key, session_id=session_id, path="stream",
@@ -6635,6 +6721,8 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
     # Which kind of no-wake-word window this turn came from: voice_command's claim gate applies the stricter window bar to it.
     if (payload or {}).get("window") in ("followup", "conversation"):
         command_payload["window"] = payload["window"]
+    if isinstance((payload or {}).get("utt_id"), str):      # the daemon's one id per utterance: a retried reminder create is the same request
+        command_payload["utt_id"] = payload["utt_id"]
 
     result = await voice_command(command_payload, caller=caller, stream=False, db=db)
     result["text"] = transcript
@@ -7018,6 +7106,8 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     # Which kind of no-wake-word window this turn came from: voice_command's claim gate applies the stricter window bar to it.
     if (payload or {}).get("window") in ("followup", "conversation"):
         command_payload["window"] = payload["window"]
+    if isinstance((payload or {}).get("utt_id"), str):      # the daemon's one id per utterance: a retried reminder create is the same request
+        command_payload["utt_id"] = payload["utt_id"]
 
     # Delegate LLM + per-sentence TTS to the existing streaming pipeline.
     # (voice_command's stream generator records the downstream llm_first_token /

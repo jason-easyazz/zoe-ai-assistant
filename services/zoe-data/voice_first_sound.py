@@ -23,7 +23,9 @@ if TYPE_CHECKING:  # pragma: no cover
 
 
 def clause_enabled() -> bool:
-    return env_bool("ZOE_FIRST_SOUND_CLAUSE", default=False)
+    """The voice loop's clause cut. ``ZOE_FIRST_CLAUSE_RELEASE`` (first_clause.py) switches it too: the filters upstream then hand
+    the loop the reply's first clause before its sentence ends, and without the cut the loop would wait for the sentence anyway."""
+    return env_bool("ZOE_FIRST_SOUND_CLAUSE", default=False) or env_bool("ZOE_FIRST_CLAUSE_RELEASE", default=False)
 
 
 def tool_ack_enabled() -> bool:

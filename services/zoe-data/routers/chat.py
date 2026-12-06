@@ -1481,6 +1481,15 @@ async def _record_run_state(run_id: str, session_id: str, user_id: str, mode: st
         await db.commit()
 
 
+def _bind_reminder_turn(user_id: str, session_id: str, client_msg_id: str | None) -> None:
+    """Name this chat turn for a retry-stable reminder request id (reminder_turn_id); no client_msg_id = no id (main's create)."""
+    try:
+        from reminder_turn_id import bind_turn
+        bind_turn("chat", user_id, session_id, client_msg_id or "")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def chat_stream_generator(
     message: str,
     session_id: str,
@@ -1488,8 +1497,10 @@ async def chat_stream_generator(
     *,
     req_panel_id: str | None = None,
     channel: str = "chat",
+    client_msg_id: str | None = None,
 ):
     user_id = user["user_id"]
+    _bind_reminder_turn(user_id, session_id, client_msg_id)
     await _ensure_user_and_chat_session(session_id, user_id)
     # Persist user turn immediately — enables history for Zoe Agent on the NEXT request
     await _save_chat_message(session_id, "user", message, user_id=user_id)
@@ -2425,6 +2436,8 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
     traffic_class.refine_for_session(session_id)   # a QA/demo-minted session is not household traffic (only ever demotes)
     await _ensure_user_and_chat_session(session_id, user_id)
 
+    # an id the client minted ONCE for this message and resends on a retry: a retried reminder create is then the same request
+    _client_msg_id = body.get("client_msg_id") if isinstance(body.get("client_msg_id"), str) else None
     if stream:
         # Wrap the generator with a per-session lock so parallel SSE connections
         # for the same session don't interleave long-running agent calls — and so
@@ -2436,6 +2449,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
                 user,
                 req_panel_id=req_panel_id,
                 channel=req_channel,
+                client_msg_id=_client_msg_id,
             ),
             media_type="text/event-stream",
             headers={
@@ -2467,6 +2481,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
             }
         try:
             approval_token, message_for_processing = _extract_approval_token(message)
+            _bind_reminder_turn(user_id, session_id, _client_msg_id)
             # Persist the user turn on the non-stream path as well. The stream
             # path does this inside chat_stream_generator; without this the
             # nightly digest would see an empty chat_messages table for any

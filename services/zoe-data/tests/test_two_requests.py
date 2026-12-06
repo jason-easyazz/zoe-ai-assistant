@@ -91,6 +91,7 @@ def test_the_repos_own_command_phrases_are_untouched():
         "add floss to the shopping list and remind me about the dentist",
         "add milk to the shopping list and how do i use the gas stove",
         "add milk to the shopping list and remind me about the dentist",
+        "remind me at 5 about mum and remind me at 6 about the cat",   # test_reminder_request_id_wiring: two reminders, two ids
     }
     here = pathlib.Path(__file__).resolve().parent
     cut = set()
