@@ -232,7 +232,8 @@
         deps.apiJson('POST', MINE_URL + '/' + encodeURIComponent(it.id) + '/forget').then(function () {
           if (!live()) return;
           if (deps.toast) deps.toast('Forgotten');
-          removeRow(it, row, grp);
+          if (view !== 'data') return;   // hidden / signed out meanwhile: never repaint rows
+          load();      // re-read the server: an earlier version or a twin the forget took too must leave the screen as well
         }).catch(function (e) {
           if (!live()) return;
           var m = e && e.message;
@@ -243,26 +244,6 @@
           if (deps.toast) deps.toast('Couldn’t forget that — try again');
         });
       });
-    }
-    function removeRow(it, row, grp) {
-      if (view !== 'data' || !lastData) return;   // hidden / signed out meanwhile: never repaint rows
-      if (row.parentNode) row.parentNode.removeChild(row);
-      // keep the data the screen was built from in step, so a re-render never resurrects a forgotten row
-      (lastData.groups || []).forEach(function (g) {
-        if (g.key === grp.key && g.items) g.items = g.items.filter(function (x) { return x.id !== it.id; });
-      });
-      lastData.total = Math.max(0, (lastData.total || 0) - 1);
-      grp.left--;
-      if (grp.left <= 0 && grp.more > 0) { load(); return; }   // more rows exist beyond the cap: fetch them
-      if (grp.left <= 0) {
-        if (grp.sec.parentNode) grp.sec.parentNode.removeChild(grp.sec);
-        lastData.groups = (lastData.groups || []).filter(function (g) { return g.key !== grp.key; });
-        delete groupState[grp.key];
-        if (!lastData.groups.length) { renderView(lastData); return; }   // nothing left: the empty state (private line kept)
-      } else {
-        grp.countEl.textContent = String(grp.left + grp.more);
-      }
-      meta(plural(lastData.total, 'thing', 'things'));
     }
 
     // ---- load -----------------------------------------------------------------------------------------------------

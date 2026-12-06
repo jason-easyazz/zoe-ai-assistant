@@ -459,3 +459,59 @@ if __name__ == "__main__":
     # one line per scenario: a change to one shows as one line in a diff
     text = "{\n" + ",\n".join(f" {json.dumps(k)}: {json.dumps(record[k], sort_keys=True)}" for k in sorted(record)) + "\n}\n"
     Path(sys.argv[2]).write_text(text, "utf-8") if len(sys.argv) > 2 else print(text)
+
+
+#: Deliberate behaviour changes since the captured record of main (``fixtures/calendar_as_on_main.json`` stays main's, untouched; it is
+#: regenerated from the new main after the change lands, never from the branch). Each entry names the one result that differs.
+#: A day or a time with no name ("Friday") is not an event: the quick add with no title now asks what to call it instead of ``None``
+#: (``calendar_service.is_bare_title``; nothing is written in either case).
+INTENDED_SINCE_MAIN = {"spoken_quick_add_no_title": ("returned", None, "What should I call it?")}
+
+
+#: The spoken move now goes through the shared reschedule rule (``calendar_service.reschedule_fields``): its UPDATE also writes the
+#: day, the end (the event keeps its length) and the absolute instants, and a move that landed records the ``calendar_changed``
+#: receipt the write-claim guard reads. Main's statement was ``SET start_time = $1, all_day = 0, ...`` with ``[time, id, user]``.
+MOVE_WAS = "UPDATE events SET start_time = $1, all_day = 0, updated_at = NOW() WHERE id = $2 AND user_id = $3 AND deleted = 0"
+_GUARD_COLS = (("title", "''"), ("start_date", "''"), ("start_time", "''"), ("end_date", "''"), ("end_time", "''"), ("all_day", "0"),
+               ("timezone", "''"), ("end_timezone", "''"), ("duration", "0"), ("rrule", "''"), ("rdates", "''"), ("recurring", "''"),
+               ("recurrence_id", "''"), ("series_id", "''"), ("source", "''"), ("read_only", "0"), ("visibility", "''"),
+               ("calendar_id", "''"))
+MOVE_NOW = ("UPDATE events SET start_date = $1, start_time = $2, all_day = $3, end_date = $4, end_time = $5, start_at = $6, "
+            "end_at = $7, updated_at = NOW() WHERE id = $8 AND user_id = $9 AND deleted = 0 AND "
+            + " AND ".join(f"COALESCE({c}, {d}) = ${10 + i}" for i, (c, d) in enumerate(_GUARD_COLS))
+            + " AND NOT EXISTS (SELECT 1 FROM calendars c WHERE c.id = events.calendar_id AND COALESCE(c.writable, 1) = 0)")
+#: the stored values the conditional UPDATE is guarded on (``_GUARD_COLS`` in order): the seed rows
+MOVE_GUARD = {"ev-ann-private": ["snark", DAY, "11:00", "", "", 0, "", "", 0, "", "", "", "", "", "local", 0, "personal", ""],
+              "ev-bob-family": ["quango", DAY, "12:00", "", "", 0, "", "", 0, "", "", "", "", "", "local", 0, "family", ""]}
+#: the card-driven move now also reads the card's day from the store (a stale card must not hide a second event): the same SELECT the
+#: card-less move records, first
+SPOKEN_MOVES = {"spoken_move_own": True, "spoken_move_own_from_the_card": True, "spoken_move_another_members_household_event": False}
+
+
+def _intended_spoken_move(rec: list, receipted: bool, lead: "list | None" = None) -> list:
+    out = [lead] if lead else []
+    hits = 0
+    for e in rec:
+        if e[0] == "pg" and e[1] == MOVE_WAS:
+            hits += 1
+            time, event_id, user = e[2]
+            out.append(["pg", MOVE_NOW, [DAY, time, 0, None, None, None, None, event_id, user, *MOVE_GUARD[event_id]]])
+            if receipted:
+                out.append(["receipt", user, "calendar_changed", event_id, "skybridge:move_event"])
+        else:
+            out.append(e)
+    assert hits == 1, "main's record no longer holds the spoken move's UPDATE; drop the entry"
+    return out
+
+
+def expected_now(on_main: dict) -> dict:
+    """The record of main with the named intended differences applied (the fixture itself is not changed)."""
+    out = {name: [list(e) for e in rec] for name, rec in on_main.items()}
+    select = next(e for e in out["spoken_move_own"] if e[0] == "pg" and e[1].startswith("SELECT * FROM events WHERE (visibility"))
+    for name, receipted in SPOKEN_MOVES.items():
+        out[name] = _intended_spoken_move(out[name], receipted, select if name == "spoken_move_own_from_the_card" else None)
+    for name, (kind, was, now) in INTENDED_SINCE_MAIN.items():
+        hits = [e for e in out[name] if e[0] == kind and e[1] == was]
+        assert len(hits) == 1, f"{name}: main's record no longer holds {kind}={was!r}; drop the entry"
+        hits[0][1] = now
+    return out

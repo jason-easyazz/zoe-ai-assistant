@@ -55,7 +55,7 @@ Only the first turn of a conversation is a wake turn, so only it paid.
   reads `muted=0ms`. Anything above ~100 ms means something played under the mic again.
 - The post-wake gate (`_PostWakeGate`) needed no change: with no chime `_wake_chime_done` stays set.
 
-Daemon-only. Needs a Pi deploy (`scripts/setup/deploy-pi-voice.sh`, then `systemctl --user restart zoe-voice`).
+Daemon-only. Needs a Pi deploy (`python3 scripts/setup/panel_care.py deploy`, then `systemctl --user restart zoe-voice`).
 Verify after: say "Hey Zoe, turn on the lights" in one breath five times with a long gap between; each `Recorded command`
 line shows `muted=0ms` and the transcript keeps the verb.
 

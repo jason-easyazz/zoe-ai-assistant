@@ -812,7 +812,8 @@ def detect_intent(
     except Exception:  # noqa: BLE001
         _topic = None
     if _topic and not _is_entity_forget_shape(text or ""):
-        return Intent("memory_forget_entity", {"topic": _topic})
+        # "forget the note about X" NAMES a note: the member's own matching notes are deleted too (forget_topic.names_note)
+        return Intent("memory_forget_entity", {"topic": _topic, **({"note": True} if _ft.names_note(text or "") else {})})
 
     if _FORGET_LAST_RE.match(t) or _is_forget_command(t):
         return Intent("memory_forget_last", {})
@@ -3049,6 +3050,8 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
                 due_time=slots.get("time") or None,
                 category=slots.get("category") or "general",
                 recurring_pattern=slots.get("recurrence") or None,
+                # a retrying brain tool call sends one; a voice/chat turn gets its turn's (reminder_turn_id; None = flag off or no turn identity)
+                request_id=slots.get("request_id") or _turn_request_id(),
             )
             reminder = await create_reminder_record(payload, user=user, db=db, stamps_at=stamps_at)
         reply = _format_response(intent, json.dumps(reminder, default=str))
@@ -3618,8 +3621,14 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamp
     failure (so ok:false still means real failure)."""
     slots = intent.slots or {}
     title = str(slots.get("title") or "").strip()
-    if not title:
-        return None
+    try:
+        from calendar_service import BareTitle, is_bare_title
+        if is_bare_title(title):      # a day alone is never an event: nothing is written, she asks what to call it
+            return BareTitle().line()
+    except Exception as exc:      # noqa: BLE001 - the door cannot load: the next block answers as main did
+        logger.debug("calendar title check unavailable: %s", exc)
+        if not title:
+            return None
     raw_date = slots.get("date")
     now = _zoe_now()
     if raw_date:
@@ -4521,6 +4530,14 @@ def _note_forget_session(user_id: str) -> None:
         pass
 
 
+def _turn_request_id():
+    try:
+        from reminder_turn_id import turn_request_id
+        return turn_request_id()
+    except Exception:  # noqa: BLE001 - the id is a safety net; without it a create is main's
+        return None
+
+
 async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Optional[memory_actor.Acting]" = None,
                          stamps_at: Optional[dict] = None) -> Optional[str]:
     # ^ shared write funnel: fail-open to least-privilege guest, not admin, when a
@@ -4691,7 +4708,8 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         # "forget what I told you about my mum's heart": rows holding the whole topic, never a fuzzy sweep (forget_topic)
         import forget_topic
         _note_forget_session(user_id)
-        return await forget_topic.execute(user_id, str(intent.slots.get("topic") or ""), acting=acting)
+        return await forget_topic.execute(user_id, str(intent.slots.get("topic") or ""), acting=acting,
+                                          note=bool(intent.slots.get("note")))
 
     if intent.name == "memory_forget_entity" and intent.slots.get("undo"):
         # "keep the contact": put back the contact(s) + edges the last forget cascade removed.
@@ -6988,6 +7006,26 @@ _CLIMATE_MODE_SLOT = {"cool": "cool", "heat": "heat", "dry": "dry", "fan": "fan_
                       "heat_cool": "heat_cool", "off": "off"}
 
 
+CLIMATE_NOT_ASKED = "I haven't switched anything on or off. Tell me the temperature or the mode you'd like."
+
+
+def _climate_turns(user_id: str) -> tuple:
+    """``(turns, how)``: what the member's own recent turns asked of a climate unit (``climate_ask`` tokens,
+    ``write_intent_gate.climate_asks``) and how to use it, from ``ZOE_WRITE_INTENT_GATE``:
+    ``"on"`` - a slot no turn backs is dropped (``[]`` when no turn is noted in the window, the set is incomplete, or it cannot
+    be read: then nothing is backed);  ``"shadow"`` - the same is worked out and LOGGED, and the slots are sent as on main;
+    ``"off"`` - turns are not noted at all, so there is nothing to check against and the slots run exactly as on main."""
+    try:
+        import write_intent_gate
+
+        how = write_intent_gate.mode()
+        if how == "off":
+            return [], "off"
+        return (write_intent_gate.climate_asks(user_id) or []), ("shadow" if how == "shadow" else "on")
+    except Exception:  # noqa: BLE001 - no evidence = nothing backed
+        return [], "on"
+
+
 async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
     """``smart_home`` with climate slots, through ``smart_home_service.resolve_smart_home`` (the one resolver, the one sender,
     the kernel's door): a mode, then a fan speed, then a temperature or a change, each its own command, said in order. The
@@ -7016,9 +7054,27 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
 
     steps: list = []
     mode = str(slots.get("mode") or "").strip().lower().replace(" ", "_")
+    fan = str(slots.get("fan") or "").strip().lower()
+    wants_degrees = slots.get("temperature") not in (None, "") or slots.get("delta") not in (None, "")
+    if mode or fan:
+        # A mode sent to a unit that is off turns it on, and "off" turns it off. The model adds these slots to plain set-point
+        # requests (live 2026-12-06), so each is sent only when every one of the person's own recent turns asked for it.
+        import climate_ask
+
+        turns, how = _climate_turns(user_id)
+        if how != "off":                        # off = turns are not noted: main's behaviour, nothing checked
+            verdict = "CLIMATE_SLOT_DROPPED" if how == "on" else "CLIMATE_SLOT_WOULD_DROP"    # shadow observes, never drops
+            why = "not_asked" if turns else "no_turn"
+            if mode and not climate_ask.backs_mode(mode, turns):
+                logger.info("%s slot=mode reason=%s", verdict, why)                             # codes only
+                mode = mode if how == "shadow" else ""
+            if fan and not climate_ask.backs_fan(fan, turns):
+                logger.info("%s slot=fan reason=%s", verdict, why)
+                fan = fan if how == "shadow" else ""
+            if not (mode or fan or wants_degrees):
+                return CLIMATE_NOT_ASKED        # only a slot the person never asked for: nothing is sent, said plainly
     if mode:
         steps.append(("set_hvac_mode", {"setting": _CLIMATE_MODE_SLOT.get(mode, mode)}))
-    fan = str(slots.get("fan") or "").strip().lower()
     if fan:
         steps.append(("set_fan_mode", {"setting": fan}))
     if slots.get("temperature") not in (None, ""):
