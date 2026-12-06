@@ -22,14 +22,16 @@ WHO IS ASKING, and what the device's setting opens to them:
     an adult on the roster (FULL)                     everything
     a child on the roster (level ``household``)       ``restricted_may``: the device is for ``household`` or ``everyone``
     a guest member, the shared panel (``guest``)      ``restricted_may``: the device is for ``everyone``
+    a child, a guest member, the shared panel         closing a lock or a cover (``CLOSE_FREE``), whoever it is for: securing
+                                                      the house is open to everyone who may control it (as main, flag off)
     not on the roster                                 refuse unknown_person (a member TAKEN OFF it too: never a guest;
                                                       the door hands this table only THAT kernel's current roster)
 
 ``RESTRICTED_MAY`` IS THE ONE TABLE of ``<kind>.<act>`` someone who is not a full adult may ever do (every everyday act that
-cannot open the house), and ``restricted_may`` the one rule: the verb's ``<kind>.<act>`` is in the table, the target can BE
-that kind (``fits``), AND the device is open to the actor (``open_to``: its setting, or a speaker's quiet stops, ``QUIET_FREE``,
-which are open whoever it is for). A per-person grant or denial plugs in at ``open_to`` and nowhere else. Production keeps the
-same lines (``services/zoe-data/action_doors.py``; a contract test fails if the two disagree on any verb) for one purpose: what
+cannot open the house, closing a lock or a cover included), and ``restricted_may`` the one rule: the verb's ``<kind>.<act>`` is
+in the table, the target can BE that kind (``fits``), AND the device is open to the actor (``open_to``: its setting, or a
+speaker's quiet stops, ``QUIET_FREE``, and closing a lock or a cover, ``CLOSE_FREE``, which are open whoever it is for). A
+per-person grant or denial plugs in at ``open_to`` and nowhere else. Production keeps the same lines (``services/zoe-data/action_doors.py``; a contract test fails if the two disagree on any verb) for one purpose: what
 someone who is not a full adult may still do while this kernel cannot be reached (production then holds everyone to the
 strictest level, ``guest``).
 
@@ -79,16 +81,21 @@ DEVICE_VERBS = tuple(f"{k}.{a}.{w}" for k in KINDS for a in (*ACTS, *(("quieter"
 OTHER_VERBS = (*(f"scene.{a}" for a in ACTS), *(f"scene.lights.{w}" for w in WHOS), "unseen.open", "mixed.set")
 SET_VERBS = tuple(f"{SET_DEVICE}.{k}.{w}" for k in KINDS for w in WHOS if _settable(k, w))
 VERBS = (*DEVICE_VERBS, *OTHER_VERBS, *SET_VERBS)
-#: THE ONE TABLE: the ``<kind>.<act>`` someone who is not a full adult may EVER do, when the device's setting lets them
-#: (``open_to``). Every everyday act of every kind that cannot open the house: on, off and set (a light's brightness, the
-#: heating's temperature or mode, a speaker's volume), a speaker turned down, and a scene PROVED to touch lights only. Never a
-#: lock or a cover, never ``open``, never a scene that was not proved, never a command whose reach is unknown. The same line as
-#: ``services/zoe-data/action_doors.py`` ``RESTRICTED_MAY``.
-RESTRICTED_MAY = frozenset({*(f"{k}.{a}" for k in ("light", "fan", "plug", "heating", "media", "other")
-                              for a in ("on", "off", "set")), "media.quieter", "scene.lights"})
 #: acts open to anyone who may control the house at all, whoever the device is for: stopping or turning down a speaker
 #: (stop and silence always work). The same line as production's ``QUIET_FREE``.
 QUIET_FREE = frozenset({"media.off", "media.quieter"})
+#: SECURING the house, open to anyone who may control it at all, whoever the device is for (a lock or a cover is always
+#: ``adults``, so its setting can never open it): locking, closing a cover or a valve, arming an alarm, stopping a cover. The
+#: CLOSING direction only (production maps exactly ``home_opening.CLOSING`` to ``close``); unlocking, opening and disarming stay
+#: an adult's, whatever is set. The same line as production's ``CLOSE_FREE``; flag off, main lets the same callers do it.
+CLOSE_FREE = frozenset({"lock.close", "cover.close"})
+#: THE ONE TABLE: the ``<kind>.<act>`` someone who is not a full adult may EVER do, when the device's setting lets them
+#: (``open_to``). Every everyday act of every kind that cannot open the house: on, off and set (a light's brightness, the
+#: heating's temperature or mode, a speaker's volume), a speaker turned down, a scene PROVED to touch lights only, and closing
+#: a lock or a cover (``CLOSE_FREE``). Never any other act on a lock or a cover, never ``open``, never a scene that was not
+#: proved, never a command whose reach is unknown. The same line as ``services/zoe-data/action_doors.py`` ``RESTRICTED_MAY``.
+RESTRICTED_MAY = frozenset({*(f"{k}.{a}" for k in ("light", "fan", "plug", "heating", "media", "other")
+                              for a in ("on", "off", "set")), "media.quieter", "scene.lights", *CLOSE_FREE})
 #: an entity id's own domain -> the kind it IS whatever anyone says (the same table as production's
 #: ``action_doors.DOMAIN_KIND``, pinned equal by ``services/zoe-data/tests/test_os_shadow_contract.py``)
 DOMAIN_KIND = {"light": "light", "fan": "fan", "climate": "heating", "water_heater": "heating", "humidifier": "heating",
@@ -103,9 +110,10 @@ HOUSEHOLD, GUEST_LEVEL = "household", "guest"
 def open_to(actor: str | None, level: str, kind: str, act: str, who: str) -> bool:
     """Is a device of this ``kind``, which the household says is for ``who``, open for ``act`` to this actor (someone who is
     not a full adult, at ``level``: ``household`` for a child on the roster, ``guest`` for a guest or the bare panel)? THE ONE
-    PLACE that answers it. ``everyone`` opens it to both levels, ``household`` to a child only; a speaker's quiet stops are
-    open whoever it is for (``QUIET_FREE``). A per-person grant or denial belongs HERE, and nowhere else."""
-    if f"{kind}.{act}" in QUIET_FREE or who == "everyone":
+    PLACE that answers it. ``everyone`` opens it to both levels, ``household`` to a child only; a speaker's quiet stops and
+    closing a lock or a cover are open whoever it is for (``QUIET_FREE``, ``CLOSE_FREE``). A per-person grant or denial
+    belongs HERE, and nowhere else."""
+    if f"{kind}.{act}" in QUIET_FREE or f"{kind}.{act}" in CLOSE_FREE or who == "everyone":
         return True
     return who == HOUSEHOLD and level == HOUSEHOLD
 
