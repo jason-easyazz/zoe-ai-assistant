@@ -1910,6 +1910,39 @@ def test_the_installer_adds_two_units_absorbs_dreaming_and_the_uninstaller_undoe
     assert "enable --now zoe-dreaming.timer" in (tmp_path / "calls").read_text().split("disable --now zoe-night-window.timer")[1]
 
 
+def test_the_router_stop_net_is_installed_only_at_the_self_training_switch_on(tmp_path):
+    """The plain install leaves the router drop-in ABSENT; --with-router-recover --dry-run prints it and changes nothing; --with-router-recover installs exactly
+    that drop-in (and daemon-reloads); a later plain reinstall (or a flag-off, which runs nothing here) does not remove it; --uninstall removes it with its unit.
+    Control run: the copy line taken out of router_recover() -> the drop-in is missing after --with-router-recover."""
+    shim = tmp_path / "systemctl"
+    shim.write_text(textwrap.dedent(f"""\
+        #!/bin/bash
+        echo "systemctl $*" >> {tmp_path}/calls
+        case "$*" in *"is-enabled"*) echo disabled; exit 1;; esac
+        exit 0
+        """))
+    shim.chmod(0o755)
+    env = {**os.environ, "NIGHT_SYSTEMCTL": str(shim), "NIGHT_UNIT_DIR": str(tmp_path / "units"), "NIGHT_DIR": str(tmp_path / "nd"), "HOME": str(tmp_path)}
+    script = str(REPO / "scripts/night/install_night_window.sh")
+    run = lambda *a: subprocess.run(["bash", script, *a], capture_output=True, text=True, env=env, timeout=60)
+    dropin = tmp_path / "units" / "zoe-night-window.service.d" / "50-router-recover.conf"
+    refused = run("--with-router-recover")                                                  # the night unit is not installed yet: refused, nothing written
+    assert refused.returncode != 0 and not dropin.exists()
+    assert run().returncode == 0
+    assert not dropin.exists() and not dropin.parent.exists()                                # a plain install: no router net
+    dry = run("--with-router-recover", "--dry-run")
+    assert dry.returncode == 0 and f"DRY-RUN: cp {REPO}/scripts/night/systemd/zoe-night-window.service.d/50-router-recover.conf {dropin}" in dry.stdout and not dropin.exists()
+    (tmp_path / "calls").write_text("")
+    on = run("--with-router-recover")
+    assert on.returncode == 0, on.stderr
+    assert dropin.read_text() == (REPO / "scripts/night/systemd/zoe-night-window.service.d/50-router-recover.conf").read_text()
+    assert "daemon-reload" in (tmp_path / "calls").read_text()
+    assert run().returncode == 0 and dropin.exists()                                        # a reinstall keeps it
+    assert "installed  zoe-night-window.service.d/50-router-recover.conf" in run("--check").stdout
+    un = run("--uninstall")
+    assert un.returncode == 0 and not dropin.exists() and list((tmp_path / "units").iterdir()) == []
+
+
 def _stateful_systemctl(tmp_path, fail_enable_window=False):
     """A systemctl double that remembers zoe-dreaming.timer's state in a file (enable/disable change it), so a sequence of installs can be played."""
     state = tmp_path / "dreaming.state"

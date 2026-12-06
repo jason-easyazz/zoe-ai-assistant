@@ -5,6 +5,12 @@
 #   scripts/night/install_night_window.sh               copy the two units, daemon-reload, disable zoe-dreaming.timer (the window absorbs dreaming), enable the window timer
 #   scripts/night/install_night_window.sh --check       what is installed / enabled right now (read-only)
 #   scripts/night/install_night_window.sh --uninstall   disable + remove the two units, re-enable zoe-dreaming.timer if install disabled it
+#   scripts/night/install_night_window.sh --with-router-recover [--dry-run]   the ROUTER SELF-TRAINING SWITCH-ON step: add the drop-in
+#                                                       zoe-night-window.service.d/50-router-recover.conf (the router stop net) to the installed night unit, daemon-reload
+#
+# The router stop net is NOT part of a plain install: the base unit carries nothing router-related. --with-router-recover adds it when self-training is switched on, and
+# NOTHING removes it when the flag is later switched off (an operator turns the flag off after a bad night, and an interrupted swap must still heal); --uninstall of the whole
+# night window removes it with the unit it belongs to.
 #
 # It also switches OFF zoe-backup.timer and zoe-memory-export.timer (the window starts those two services itself, in its pre-sleep phase - one orchestrator for the night);
 # their .service units stay. --uninstall re-enables whichever it switched off.
@@ -25,10 +31,13 @@ for a in "$@"; do
     --uninstall) MODE=uninstall ;;
     --check) MODE=check ;;
     --keep-dreaming-timer) KEEP_DREAMING=1 ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    --with-router-recover) MODE=router-recover ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
     *) echo "unknown argument: $a" >&2; exit 2 ;;
   esac
 done
+ROUTER_DROPIN_DIR=zoe-night-window.service.d
+ROUTER_DROPIN=50-router-recover.conf
 UNITS=(zoe-night-window.service zoe-night-window.timer zoe-night-window-restore-retry.service zoe-night-window-restore-retry.timer zoe-night-presleep-catchup.service zoe-night-presleep-catchup.timer)
 
 do_it() { if [ "$DRY" = 1 ]; then echo "DRY-RUN: $*"; else "$@"; fi; }
@@ -39,6 +48,7 @@ check() {
   local f u
   say "units in $DST:"
   for u in "${UNITS[@]}"; do [ -e "$DST/$u" ] && echo "  installed  $u" || echo "  missing    $u"; done
+  [ -e "$DST/$ROUTER_DROPIN_DIR/$ROUTER_DROPIN" ] && echo "  installed  $ROUTER_DROPIN_DIR/$ROUTER_DROPIN (router stop net)" || echo "  absent     $ROUTER_DROPIN_DIR/$ROUTER_DROPIN (router stop net: added by --with-router-recover at self-training switch-on)"
   for u in zoe-night-window.timer zoe-night-presleep-catchup.timer zoe-dreaming.timer zoe-backup.timer zoe-memory-export.timer; do
     printf '  %-28s enabled=%s active=%s\n' "$u" "$("$SYSTEMCTL" --user is-enabled "$u" 2>/dev/null || true)" "$("$SYSTEMCTL" --user is-active "$u" 2>/dev/null || true)"
   done
@@ -108,6 +118,17 @@ install() {
   say "done. Next: $HERE/night_window.sh --dry-run   (the arithmetic for tonight), then  systemctl --user list-timers | grep night"
 }
 
+# The self-training switch-on step: the router stop net, as a drop-in on the INSTALLED night unit. Never removed by a flag-off (see the header); only --uninstall removes it.
+router_recover() {
+  [ -e "$SRC/$ROUTER_DROPIN_DIR/$ROUTER_DROPIN" ] || { echo "MISSING $SRC/$ROUTER_DROPIN_DIR/$ROUTER_DROPIN" >&2; exit 1; }
+  [ -e "$DST/zoe-night-window.service" ] || { echo "zoe-night-window.service is not installed in $DST: install the night window first ($0)" >&2; exit 1; }
+  say "adding the router stop net $ROUTER_DROPIN_DIR/$ROUTER_DROPIN (it stays when ZOE_ROUTER_SELFTRAIN is later switched off: an interrupted swap must still heal)"
+  do_it mkdir -p "$DST/$ROUTER_DROPIN_DIR"
+  do_it cp "$SRC/$ROUTER_DROPIN_DIR/$ROUTER_DROPIN" "$DST/$ROUTER_DROPIN_DIR/$ROUTER_DROPIN"
+  ctl daemon-reload
+  say "done. Check:  systemctl --user cat zoe-night-window.service | grep recover-if-marked"
+}
+
 uninstall() {
   local was=""
   [ -e "$STATE" ] && was=$(sed -n 's/^dreaming_timer_was=//p' "$STATE")
@@ -119,6 +140,9 @@ uninstall() {
     if [ -e "$STATE" ] && [ "$(sed -n "s/^${t}_was=//p" "$STATE" | head -1)" = enabled ]; then say "re-enabling $t (install had disabled it)"; ctl enable --now "$t" || say "WARNING: could not re-enable $t"; fi
   done
   for u in "${UNITS[@]}"; do do_it rm -f "$DST/$u"; done
+  # the router stop net goes with the unit it belongs to (a flag-off never removes it; removing the whole night window does)
+  do_it rm -f "$DST/$ROUTER_DROPIN_DIR/$ROUTER_DROPIN"
+  if [ "$DRY" = 1 ]; then echo "DRY-RUN: rmdir $DST/$ROUTER_DROPIN_DIR (if empty)"; else rmdir "$DST/$ROUTER_DROPIN_DIR" 2>/dev/null || true; fi
   ctl daemon-reload
   if [ "$was" = enabled ]; then
     say "re-enabling zoe-dreaming.timer (install had disabled it)"
@@ -130,4 +154,4 @@ uninstall() {
   say "done. If a window was running, '$HERE/night_window.sh --restore-only' wakes whatever it stopped."
 }
 
-case "$MODE" in check) check ;; install) install ;; uninstall) uninstall ;; esac
+case "$MODE" in check) check ;; install) install ;; uninstall) uninstall ;; router-recover) router_recover ;; esac

@@ -398,12 +398,30 @@ def test_a_killed_job_gets_the_grace_to_unwind_before_sigkill(grace, graceful):
     assert (proc.returncode == 0) is graceful, proc.returncode          # 0 = its own handler finished; -9 = SIGKILLed mid-unwind
 
 
-def test_the_unit_runs_the_router_recovery_on_every_way_out_after_the_restore():
+ROUTER_DROPIN = REPO / "scripts" / "night" / "systemd" / "zoe-night-window.service.d" / "50-router-recover.conf"
+
+
+def test_the_base_unit_carries_no_router_command_at_all():
+    """Owner decision 6 December: the base night unit carries nothing router-related - a box that never switched self-training on has no router stop net and makes
+    no marker stats. No directive line (comments aside) may run the self-train script; the restore stays the first ExecStopPost. Control run: the recover-if-marked
+    ExecStopPost put back into the base unit -> the router line is found."""
     body = (REPO / "scripts" / "night" / "systemd" / "zoe-night-window.service").read_text()
-    stops = [ln for ln in body.splitlines() if ln.startswith("ExecStopPost=")]
+    directives = [ln for ln in body.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    assert not [ln for ln in directives if "router_selftrain" in ln], [ln for ln in directives if "router_selftrain" in ln]
+    stops = [ln for ln in directives if ln.startswith("ExecStopPost=")]
     assert stops[0].endswith("night_window.sh --restore-only")
-    assert any(ln.startswith("ExecStopPost=-") and ln.endswith("router_selftrain.py --recover-if-marked") for ln in stops[1:]), \
-        "the safety net behind a hard-killed router stage (a no-op that touches nothing without a marker)"
+
+
+def test_the_router_stop_net_is_a_drop_in_that_survives_a_flag_off():
+    """The router stop net lives in its own drop-in, installed only at the self-training switch-on: exactly the recover-if-marked ExecStopPost (marker-first, never
+    reads the flag; '-' so it never fails the unit) and nothing else, with a comment saying why it outlives a flag-off and that it runs after the base unit's lines."""
+    text = ROUTER_DROPIN.read_text()
+    directives = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    assert directives == ["[Service]", "ExecStopPost=-/usr/bin/python3 %h/assistant/scripts/maintenance/router_selftrain.py --recover-if-marked"], directives
+    comments = " ".join(ln for ln in text.splitlines() if ln.lstrip().startswith("#"))
+    assert "--with-router-recover" in comments                                          # who installs it
+    assert "NOT removed" in comments and "switched off" in comments and "interrupted swap must still heal" in comments   # why it survives a flag-off
+    assert "AFTER the base unit" in comments                                            # ordering: the restore first, always
 
 
 def test_the_unit_stops_every_post_stage_unit_and_unsets_the_flow_variable_on_every_way_out():
