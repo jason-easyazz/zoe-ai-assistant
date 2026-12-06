@@ -414,6 +414,16 @@ def _apply_shield(user_id: str, res: Result) -> None:
         logger.warning("forget_topic: recall shield not applied (%s)", type(exc).__name__)
 
 
+def _same_utterance(a: Any, b: Any) -> bool:
+    """Do rows ``a`` and ``b`` come from ONE saved turn (the same ``user_turn_id``, or one ``source_excerpt`` inside the other)? Pure."""
+    ma, mb = getattr(a, "metadata", {}) or {}, getattr(b, "metadata", {}) or {}
+    ta, tb = str(ma.get("user_turn_id") or ""), str(mb.get("user_turn_id") or "")
+    if ta and tb:
+        return ta == tb
+    ea, eb = str(ma.get("source_excerpt") or "").strip().lower(), str(mb.get("source_excerpt") or "").strip().lower()
+    return bool(ea and eb and (ea in eb or eb in ea))
+
+
 async def _held_rows(svc: Any, user_id: str, groups: list, values: list) -> list:
     """The FAMILY-VISIBLE rows recall serves this member that ANOTHER member stated and that are the topic's: not theirs to erase
     (``MemoryService.erase_rows`` touches owned rows only), so they are withheld from this member instead and the reply says so.
@@ -480,17 +490,23 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     if len(rows) > MAX_ROWS:
         res.too_many = True            # nothing is touched - rows AND words: ask which part
         return res
-    # Each found row's HISTORY and TWINS (``memory_space.history_of``, the same walk the screen / guardian / "forget it" forgets take):
+    # Each found row's HISTORY (``memory_space.chain_of``, #2766's walk) and its same-utterance TWINS (``provenance_answers.twins_of``):
     # the digest's paraphrase one utterance left beside the member's own words, and the earlier value a correction superseded, are the
     # same fact even when their wording holds no topic word. A walk that cannot complete is "could not look": not confirmed.
     hidden_history: list = []          # rows of that history already archived / rejected: not hidden again, erased with the rest
-    if rows and hasattr(svc, "list_all_by_status_strict"):
+    if rows and hasattr(svc, "list_all_rows_strict"):
         try:
             import memory_space
 
+            import provenance_answers
+
             have = {r.id for r in rows}
             for r in list(rows):
-                twins, chain = await memory_space.history_of(user_id, r, svc=svc)
+                chain = await memory_space.chain_of(user_id, r, svc=svc)
+                # a twin from the SAME utterance only (its saved turn id, or one excerpt inside the other): the clock-window twin
+                # rule ("captured within five minutes, words inside the other's") would take "Asha is 5" with "Asha dislikes
+                # mushrooms" - another fact, which a topic forget must never sweep (test_qa7_memory)
+                twins = [t for t in await provenance_answers.twins_of(user_id, r, svc=svc, strict=True) if _same_utterance(r, t)]
                 for h in [*twins, *chain]:
                     if h.id in have:
                         continue

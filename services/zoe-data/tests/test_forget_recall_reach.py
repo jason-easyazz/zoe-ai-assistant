@@ -162,7 +162,7 @@ def test_the_corrected_pair_both_values_go_when_the_topic_is_forgotten(svc):
 def test_a_corrected_earlier_value_with_no_topic_word_goes_through_the_history_walk(svc):
     """The lapsang / Earl Grey flap: "I drink lapsang souchong" was corrected by "actually my favourite tea is earl grey". The old
     row names no topic word and no value of the new one; only the supersession chain links it. Stacked on #2766: the topic forget
-    takes each found row's history and twins through ``memory_space.history_of`` (the screen / guardian / "forget it" walk)."""
+    takes each found row's history through ``memory_space.chain_of`` and its same-utterance twins (the screen / guardian / "forget it" walk)."""
     _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new")
     _seed(svc, "r-new", SAID, supersedes_id="r-old")
     _seed(svc, "r-control", CONTROL)
@@ -177,9 +177,9 @@ def test_the_history_walk_is_what_takes_the_earlier_value(svc, monkeypatch):
     import memory_space
 
     async def no_history(*_a, **_k):
-        return [], []
+        return []
 
-    monkeypatch.setattr(memory_space, "history_of", no_history)
+    monkeypatch.setattr(memory_space, "chain_of", no_history)
     _seed(svc, "r-old", "User drinks lapsang souchong every morning.", status="superseded", superseded_by_id="r-new")
     _seed(svc, "r-new", SAID, supersedes_id="r-old")
     asyncio.run(forget_topic.forget(svc, A, TOPIC))
@@ -192,7 +192,7 @@ def test_a_history_walk_that_cannot_complete_changes_nothing(svc, monkeypatch):
     async def broken(*_a, **_k):
         raise memory_space.ChainIncomplete("could not read")
 
-    monkeypatch.setattr(memory_space, "history_of", broken)
+    monkeypatch.setattr(memory_space, "chain_of", broken)
     _seed(svc, "r-new", SAID)
     res = asyncio.run(forget_topic.forget(svc, A, TOPIC))
     assert res.store_down and svc._col.rows["r-new"][1]["status"] == "approved"
