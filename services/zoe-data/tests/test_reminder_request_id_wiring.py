@@ -158,16 +158,12 @@ def test_the_whole_split_retried_still_makes_exactly_two(monkeypatch, door):
 
 def test_lost_reply_after_part_one_then_a_retry_makes_part_two_once(monkeypatch, door):
     """Part 1 committed, the reply was lost (part 2 never ran), the utterance is retried: part 1 is not made twice, part 2 once."""
-    import routers.voice_tts as vt
-
-    real = dict(vt.__dict__)
     _split_turn(monkeypatch, door, SAID)                       # run both, then wipe part 2's row = "it never ran"
     door.db.conn.execute("DELETE FROM reminders WHERE title = 'the cat'")
     door.jobs.clear()
     door.db.conn.commit()
     _split_turn(monkeypatch, door, SAID)
     assert _titles(door) == ["mum", "the cat"], _titles(door)
-    assert real  # (module untouched)
 
 
 def test_control_without_an_id_the_split_retry_duplicates_part_one(monkeypatch, door):
