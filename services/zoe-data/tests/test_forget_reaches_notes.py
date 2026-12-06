@@ -151,6 +151,16 @@ def test_the_brain_s_own_note_delete_still_only_soft_deletes(world):
     assert out["status"] == "deleted" and _raw(world, "n-shed")["content"] == "wifi password is plover-42"
 
 
+def test_a_tool_call_cannot_ask_for_the_erase(world):
+    """The erase is the forget's alone: ``_erase`` must be the in-process token, which no JSON argument can be. A model or MCP
+    client that sends ``"_erase": true`` gets the ordinary soft delete."""
+    import mcp_server
+
+    _note(world, "n-shed", A, "the shed router", "wifi password is plover-42")
+    out = run(mcp_server._execute_tool(world.db, "note_delete", {"note_id": "n-shed", "_erase": True}, {"user_id": A}))
+    assert out["status"] == "deleted" and _raw(world, "n-shed")["content"] == "wifi password is plover-42"
+
+
 def test_control_a_skipped_delete_is_read_back(world, memory, monkeypatch):
     """The control: a delete that says yes and does nothing. The live case's read-back sees the note, so that test is not
     vacuous."""

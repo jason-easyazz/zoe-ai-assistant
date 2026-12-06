@@ -572,7 +572,7 @@ async def _delete_note(user_id: str, note_id: str) -> bool:
         import json
         import mcp_server
 
-        out = json.loads(await mcp_server.handle_tool("note_delete", {"note_id": note_id, "_erase": True},
+        out = json.loads(await mcp_server.handle_tool("note_delete", {"note_id": note_id, "_erase": mcp_server.FORGET_ERASE},
                                                       actor_context={"user_id": user_id, "source": "forget_topic"}))
         return isinstance(out, dict) and out.get("status") == "deleted"
     except Exception as exc:  # noqa: BLE001

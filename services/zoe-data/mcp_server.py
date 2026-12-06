@@ -1453,6 +1453,10 @@ def _actor_for_this_call_only(run):
     return call
 
 
+#: the in-process token ``forget_topic._delete_note`` passes as ``note_delete``'s ``_erase`` (never reachable from a tool call's JSON)
+FORGET_ERASE = object()
+
+
 @_actor_for_this_call_only
 async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = None, stamps_at: dict | None = None):
     if stamps_at is None:      # ``handle_tool`` hands in the snapshot it took before it awaited the connection; only a direct call takes one HERE
@@ -2539,7 +2543,9 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
 
     elif name == "note_delete":
         nid = args["note_id"]
-        erase = args.pop("_erase", False) is True      # only an in-process forget sets it (forget_topic._delete_note); not in the schema
+        # Only an in-process forget can ask for the erase: it hands over THIS object, which no JSON tool argument can be (a model
+        # or MCP client sending "_erase": true gets today's soft delete).
+        erase = args.pop("_erase", None) is FORGET_ERASE
         cursor = await db.execute("SELECT id FROM notes WHERE id=? AND user_id=? AND deleted=0", (nid, user_id))
         if not await cursor.fetchone():
             return {"error": f"Note {nid} not found"}
