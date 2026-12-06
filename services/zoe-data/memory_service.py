@@ -3151,6 +3151,12 @@ class MemoryService:
                     await asyncio.to_thread(warm_speaker.forget_user, user_id)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("memory_service: warm-speaker memo not erased for a deleted user (%s)", type(exc).__name__)
+                # ... and the persisted wake-warm memo (member -> prompt size + card version + a digest of two envelope lines). No words.
+                try:
+                    import warm_memo
+                    await asyncio.to_thread(warm_memo.forget_user, user_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("memory_service: warm memo not erased for a deleted user (%s)", type(exc).__name__)
                 # The carried verified speaker (in memory, seconds-long ttl): dropped too, so no window turn starts on its row.
                 try:
                     import carried_speaker

@@ -45,6 +45,8 @@ from datetime import datetime
 from typing import Iterator, Optional
 from zoneinfo import ZoneInfo
 
+import httpx
+
 from typed_env import env_float, env_str, flag
 
 logger = logging.getLogger(__name__)
@@ -68,6 +70,7 @@ DECLARED: dict[str, tuple[str, str]] = {
     "quote_retire_judge": (POST_TURN, "post-turn retirement judge for the turn"),
     "wake_prewarm": (EXCEPTION, "loads the household prefix when a person wakes the panel"),
     "prefix_keeper": (EXCEPTION, "re-loads the household prefix a helper batch displaced, so the next wake is warm"),
+    "brain_prefix_keeper._spill": (EXCEPTION, "the member roster's one-token spill: makes llama-server save each member's warmed prefix"),
     "contact_backfill._llm_extract_people": (REQUEST, "explicit person-triggered contact backfill"),
     "conversation_notes": (REQUEST, "the nightly conversation-note pass and the owner-run guest backfill (never a daytime idle call)"),
 }
@@ -78,14 +81,19 @@ _GENERATION_PATHS = ("/v1/chat/completions", "/chat/completions", "/completion",
 _SKIP_FRAME_PREFIXES = ("httpx", "httpcore", "anyio", "asyncio", "contextlib", "brain_scheduler")
 
 STATS: dict = {"idle_4b_calls": 0, "turn": 0, "post_turn": 0, "exception": 0, "request": 0, "night_idle": 0,
-               "deferred": 0, "would_defer": 0, "by_caller": {}}
+               "deferred": 0, "would_defer": 0, "idle_runs": 0, "by_caller": {}}
 _stats_lock = threading.Lock()
 _ctx: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("brain_scheduler_label", default=None)
 _orig_send = None
 
 
-class BrainSchedulerDeferred(Exception):
-    """``enforce`` mode refused a daytime idle 4B call. An ``Exception``: every caller already treats a failed call as 'no result'."""
+class BrainSchedulerDeferred(httpx.ConnectError):
+    """``enforce`` mode refused a daytime idle 4B call.
+
+    An ``httpx.ConnectError`` (so also ``TransportError`` / ``RequestError`` / ``HTTPError`` / ``Exception``): the slot was not
+    available, which is exactly what a refused call is. That makes ``enforce`` safe for the idle callers that catch only the transport
+    errors they map to "model unreachable, try again later" (``night_mind._complete``, ``omi_day_review``) - as a bare ``Exception``
+    a daytime refusal escaped them as an unknown failure instead of their deferral path."""
 
 
 @dataclass(frozen=True)
@@ -182,6 +190,8 @@ def decide(label: str, *, now: Optional[datetime] = None) -> Decision:
 
 def _record(d: Decision) -> None:
     with _stats_lock:
+        if d.cls == IDLE and d.decision != "deferred":
+            STATS["idle_runs"] += 1   # an idle job that reaches the slot (any hour): the prefix keeper re-warms the member roster after it
         if d.cls == IDLE and d.reason == "night":
             STATS["night_idle"] += 1
         elif d.cls == IDLE:
