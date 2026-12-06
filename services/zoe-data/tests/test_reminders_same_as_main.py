@@ -146,6 +146,11 @@ ENSURE_USER = "INSERT INTO users (id, name, role) VALUES (?, ?, ?) ON CONFLICT D
 
 
 def _without_the_user_row(record):
+    """Filters the ensure statement out. It must be present EXACTLY once per ``INSERT INTO reminders`` (so none in a scenario that
+    creates nothing), so a missing or doubled statement fails here instead of being silently filtered."""
+    inserts = sum(1 for e in record if e[0] == "sql" and str(e[1]).startswith("INSERT INTO reminders"))
+    ensures = sum(1 for e in record if e[0] == "sql" and e[1] == ENSURE_USER)
+    assert ensures == inserts, f"the user-row insert is present {ensures} times for {inserts} reminder insert(s)"
     out = []
     for i, e in enumerate(record):
         if e[0] == "sql" and e[1] == ENSURE_USER:

@@ -269,6 +269,21 @@ def count(house, table: str, where: str = "1=1", params=()) -> int:
     return len(house.store.rows(table, where, params))
 
 
+class KnownGap(AssertionError):
+    """Raised ONLY by the last line of a known-gap test, after its setup and preconditions passed. Each strict xfail below is
+    ``xfail(strict=True, raises=KnownGap)``: a setup crash or a broken precondition is some other exception, so the test is RED, not
+    an "expected failure"; and a fixed gap is an unexpected pass, which strict also turns red."""
+
+
+def _the_gap_is_still_there(present: bool, what: str) -> None:
+    if present:
+        raise KnownGap(what)
+
+
+def _marker(test, name: str):
+    return next(m for m in test.pytestmark if m.name == name)
+
+
 # ── the four stages, one at a time ─────────────────────────────────────────────────────────────────────────────────────────────
 async def test_happy_path_decision_commit_schedule_delivery(world):
     house, k = world, world.kernel
@@ -382,15 +397,26 @@ async def test_zoe_data_restart_between_create_and_due_time_still_one_delivery(w
     assert not house.violations(), house.violations()
 
 
-@pytest.mark.xfail(strict=True, reason="no idempotency key yet: a retry creates a second reminder")
+@pytest.mark.xfail(strict=True, raises=KnownGap, reason="no idempotency key yet: a retry creates a second reminder")
 async def test_retry_after_a_lost_reply_after_the_commit_makes_one_reminder(world):
     """The commit LANDED but the caller never got the response, so the client asks again with the same words. The route takes no
     request id (``ReminderCreate`` has none), so today the second call is a second reminder, and so a second delivery. When a
     key lands this flips to a pass and the mark must come off; the companion case, the SAME key with DIFFERENT arguments must not
     write a second row, cannot be written until then."""
-    await make_reminder(world)
-    await make_reminder(world)                                        # the retry
-    assert count(world, "reminders", "deleted = 0") == 1
+    first = await make_reminder(world)
+    assert first["id"] and count(world, "reminders", "deleted = 0") == 1       # setup: the first create committed one row
+    await make_reminder(world)                                                  # the retry
+    _the_gap_is_still_there(count(world, "reminders", "deleted = 0") != 1, "the retry made a second reminder")
+
+
+async def test_control_a_setup_crash_in_the_retry_gap_test_is_red_not_xfail(world, monkeypatch):
+    async def crash(*_a, **_k):
+        raise RuntimeError("setup crashed")
+
+    monkeypatch.setattr(sys.modules[__name__], "make_reminder", crash)
+    assert _marker(test_retry_after_a_lost_reply_after_the_commit_makes_one_reminder, "xfail").kwargs["raises"] is KnownGap
+    with pytest.raises(RuntimeError):                                           # not KnownGap: pytest would report a failure
+        await test_retry_after_a_lost_reply_after_the_commit_makes_one_reminder(world)
 
 
 # ── control: the fake kernel cannot pass the real-receipt assertions ─────────────────────────────────────────────────────────
@@ -543,24 +569,26 @@ def _break_engine_writes(monkeypatch, needle: str) -> None:
     monkeypatch.setattr(engine, "_get_compat_db", ctx)
 
 
-@pytest.mark.xfail(strict=True, reason="nothing accepted and the in-app fallback fails too: the row is still marked fired=1 "
-                                       "(engine logs 'marked fired without push/in-app delivery'), so the reminder is lost")
+@pytest.mark.xfail(strict=True, raises=KnownGap,
+                   reason="nothing accepted and the in-app fallback fails too: the row is still marked fired=1 "
+                          "(engine logs 'marked fired without push/in-app delivery'), so the reminder is lost")
 async def test_delivery_nothing_accepted_anywhere_is_not_marked_fired(delivery, monkeypatch):
     house = delivery
     _break_engine_writes(monkeypatch, "INSERT INTO notifications")
     sender = await _due(house, "nothing")
-    assert sender.accepted == 0 and _in_app(house) == []
-    assert house.store.rows("proactive_scheduled")[0]["fired"] == 0               # expected: still owed, a retry can deliver it
+    assert (sender.attempts, sender.accepted) == (1, 0) and _in_app(house) == []          # setup: tried once, nothing took it
+    (row,) = house.store.rows("proactive_scheduled")
+    _the_gap_is_still_there(row["fired"] == 1, "marked fired with nothing delivered anywhere (expected: still owed)")
 
 
-@pytest.mark.xfail(strict=True, reason="the fired=1 write fails AFTER an accepted send: the claim is released and a retry delivers "
-                                       "again (the documented at-least-once residual of _fire_reminder)")
+@pytest.mark.xfail(strict=True, raises=KnownGap,
+                   reason="the fired=1 write fails AFTER an accepted send: the claim is released and a retry delivers "
+                          "again (the documented at-least-once residual of _fire_reminder)")
 async def test_delivery_retry_after_a_failed_fired_mark_does_not_deliver_twice(delivery, monkeypatch):
     house = delivery
     sender = house.use_sender("accept")
     await make_reminder(house)
     sched = _scheduled_id(house)
-    import proactive.engine as engine
     from proactive.triggers.reminders import _fire_reminder
 
     house.clock.advance(minutes=4)
@@ -568,10 +596,23 @@ async def test_delivery_retry_after_a_failed_fired_mark_does_not_deliver_twice(d
         _break_engine_writes(m, "SET fired = 1")
         with pytest.raises(RuntimeError):
             await _fire_reminder(sched)                                            # accepted by the phone, then the mark fails
-    assert sender.accepted == 1
+    assert sender.accepted == 1                                                    # setup: the phone took it once
     await _fire_reminder(sched)                                                    # the retry (reconcile / listener)
-    assert sender.accepted == 1, f"the phone got it {sender.accepted} times"
-    assert engine and len([d for d in house.delivered if d["via"] == "panel"]) == 1
+    _the_gap_is_still_there(sender.accepted != 1 or len([d for d in house.delivered if d["via"] == "panel"]) != 1,
+                            f"the phone got it {sender.accepted} times")
+
+
+async def test_control_a_setup_crash_in_a_delivery_gap_test_is_red_not_xfail(delivery, monkeypatch):
+    assert _marker(test_delivery_nothing_accepted_anywhere_is_not_marked_fired, "xfail").kwargs["raises"] is KnownGap
+    assert _marker(test_delivery_retry_after_a_failed_fired_mark_does_not_deliver_twice, "xfail").kwargs["raises"] is KnownGap
+
+    async def crash(*_a, **_k):
+        raise RuntimeError("setup crashed")
+
+    monkeypatch.setattr(sys.modules[__name__], "_due", crash)
+    with pytest.raises(RuntimeError):
+        await test_delivery_nothing_accepted_anywhere_is_not_marked_fired(delivery, monkeypatch)
+    assert not issubclass(RuntimeError, KnownGap)
 
 
 # the phone LEDGER (reminder_delivery, ZOE_REMINDER_PHONE_DELIVERY=on): at most once per (reminder, channel)
