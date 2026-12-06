@@ -230,35 +230,55 @@ async def test_a_non_string_request_id_flag_off_is_ignored_as_main_and_flag_on_r
 
 
 @pytest.mark.asyncio
-async def test_a_retry_after_the_reminder_was_deleted_makes_a_fresh_one(rid_world):
+async def test_a_retry_after_the_reminder_was_deleted_is_refused_and_writes_nothing(rid_world):
     w = rid_world
     first = await _make(w, "req-del")
     await svc.delete_reminder_record(w.db, _ACTOR, first["id"])
-    again = await _make(w, "req-del")
-    assert again["id"] != first["id"] and _n(w) == 2
-    rows = {r["id"]: r for r in w.db.conn.execute("SELECT id, deleted, request_id FROM reminders")}
-    assert rows[first["id"]]["deleted"] == 1 and rows[first["id"]]["request_id"] is None      # the deleted row stays deleted
-    assert rows[again["id"]]["deleted"] == 0 and rows[again["id"]]["request_id"] == "req-del"
-    assert (await _make(w, "req-del"))["id"] == again["id"]                                    # and the new one is replayed as usual
+    jobs, receipts, asks = len(w.jobs), len(w.receipts), len(w.asks)
+    with pytest.raises(svc.ReminderRequestIdRefused) as exc:
+        await _make(w, "req-del")
+    assert "deleted" in exc.value.spoken and exc.value.status_code == 422
+    assert _n(w) == 1 and w.db.conn.execute("SELECT deleted, request_id FROM reminders").fetchone()[:] == (1, "req-del")  # not freed
+    assert (len(w.jobs), len(w.receipts), len(w.asks)) == (jobs, receipts, asks)       # nothing scheduled, vouched or asked
+    fresh = await _make(w, "req-del-new")                                                # a different NEW id after the delete is normal
+    assert fresh["id"] != first["id"] and _n(w) == 2
 
 
 @pytest.mark.asyncio
-async def test_control_without_freeing_the_id_a_deleted_reminders_id_blocks_the_retry(rid_world, monkeypatch):
-    """Control: if the deleted row kept its id, the retry would find nothing to replay (deleted rows are skipped) and the insert
-    would conflict: no fresh reminder. The freeing UPDATE is what makes the test above pass."""
+async def test_control_a_deleted_row_is_seen_by_the_lookup(rid_world, monkeypatch):
+    """Control: if the lookup skipped deleted rows the retry would conflict on the held id and could not be replayed or refused as
+    'deleted' (it ends in the generic could-not-replay refusal)."""
     w = rid_world
     first = await _make(w, "req-del2")
     await svc.delete_reminder_record(w.db, _ACTOR, first["id"])
-    real = w.db.execute
+    real = svc._existing_for_request
 
-    def no_free(sql, params=()):
-        if sql.startswith("UPDATE reminders SET request_id = NULL"):
-            return real("SELECT 1", ())
-        return real(sql, params)
-    monkeypatch.setattr(w.db, "execute", no_free)
-    with pytest.raises(svc.ReminderRequestIdRefused):
-        await _make(w, "req-del2")                       # an honest refusal, never a "created" answer for a row that was not written
-    assert _n(w) == 1
+    async def skip_deleted(db, user_id, request_id):
+        row = await real(db, user_id, request_id)
+        return None if row and row.get("deleted") else row
+    monkeypatch.setattr(svc, "_existing_for_request", skip_deleted)
+    with pytest.raises(svc.ReminderRequestIdRefused) as exc:
+        await _make(w, "req-del2")
+    assert "deleted" not in exc.value.spoken and _n(w) == 1
+
+
+@pytest.mark.asyncio
+async def test_the_loser_of_a_race_tells_the_kernel_it_wrote_nothing(rid_world, monkeypatch):
+    """The winner's reminder is reported ``done``; the loser's ask is reported ``failed`` (it wrote nothing), then it returns the replay."""
+    import kernel_door
+    w = rid_world
+    heard = []
+    monkeypatch.setattr(kernel_door, "wrote", lambda decision, status="done": heard.append((decision, status)))
+    n = iter(range(100))
+
+    async def gate(*a, **k):
+        return f"ask-{next(n)}"
+    monkeypatch.setattr(svc, "_gate", gate)
+    _both_miss_the_early_lookup(monkeypatch)
+    a, b = await asyncio.gather(_make(w, "req-rep"), _make(w, "req-rep"))
+    assert a["id"] == b["id"] and _n(w) == 1
+    assert sorted(st for _d, st in heard) == ["done", "failed"], heard
+    assert len({d for d, _s in heard}) == 2
 
 
 def test_the_migration_upgrades_and_downgrades_a_real_sqlite_table(tmp_path):

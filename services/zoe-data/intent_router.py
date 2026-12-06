@@ -3049,7 +3049,7 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
                 due_time=slots.get("time") or None,
                 category=slots.get("category") or "general",
                 recurring_pattern=slots.get("recurrence") or None,
-                request_id=str(slots.get("request_id") or "").strip() or None,     # a retrying brain tool call sends one (ZOE_REMINDER_REQUEST_ID)
+                request_id=slots.get("request_id"),     # a retrying brain tool call sends one (ZOE_REMINDER_REQUEST_ID)
             )
             reminder = await create_reminder_record(payload, user=user, db=db, stamps_at=stamps_at)
         reply = _format_response(intent, json.dumps(reminder, default=str))
