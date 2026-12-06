@@ -3906,6 +3906,8 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
                 continue
             sub = {**(payload or {}), "text": part}
             part_token = _SPLIT_PART_N.set(n + 1)
+            from reminder_turn_id import bind_part as _bind_part, reset_part as _reset_part
+            _rt_part = _bind_part(n + 1)      # part 1 and part 2 of one utterance get different reminder request ids
             try:
                 res = await voice_command(sub, caller=caller, stream=False, db=db)
                 if hasattr(res, "body_iterator"):
@@ -3917,6 +3919,7 @@ async def _two_requests_turn(payload: dict, caller: dict, stream, db, *, forget_
                 res = {}
             finally:
                 _SPLIT_PART_N.reset(part_token)
+                _reset_part(_rt_part)
             res = res if isinstance(res, dict) else {}
             if not str(res.get("reply") or "").strip():
                 # never a silent half: a part that produced nothing is named, so the person knows to ask again
@@ -4001,6 +4004,11 @@ async def voice_command(
         _ws_forget_epoch = None
     # AFTER the two epoch reads (no await may come before them): the parts run in this task's context, so they keep the
     # utterance's erase epoch, and its forget epoch is handed to them
+    try:    # which utterance this is, for a retry-stable reminder request id (reminder_turn_id: the daemon's one utt_id per utterance)
+        from reminder_turn_id import bind_turn as _bind_rt
+        _bind_rt("voice", (payload or {}).get("panel_id") or "", (payload or {}).get("utt_id") or "")
+    except Exception:  # noqa: BLE001 - without an identity a reminder create is main's
+        pass
     _two_out = await _two_requests_turn(payload, caller, stream, db, forget_epoch=_ws_forget_epoch)
     if _two_out is not None:      # two requests in one utterance: each ran as its own turn, one reply (two_requests.py)
         return _two_out
@@ -6713,6 +6721,8 @@ async def voice_turn(payload: dict, caller: dict = Depends(_require_voice_auth),
     # Which kind of no-wake-word window this turn came from: voice_command's claim gate applies the stricter window bar to it.
     if (payload or {}).get("window") in ("followup", "conversation"):
         command_payload["window"] = payload["window"]
+    if isinstance((payload or {}).get("utt_id"), str):      # the daemon's one id per utterance: a retried reminder create is the same request
+        command_payload["utt_id"] = payload["utt_id"]
 
     result = await voice_command(command_payload, caller=caller, stream=False, db=db)
     result["text"] = transcript
@@ -7096,6 +7106,8 @@ async def voice_turn_stream(payload: dict, caller: dict = Depends(_require_voice
     # Which kind of no-wake-word window this turn came from: voice_command's claim gate applies the stricter window bar to it.
     if (payload or {}).get("window") in ("followup", "conversation"):
         command_payload["window"] = payload["window"]
+    if isinstance((payload or {}).get("utt_id"), str):      # the daemon's one id per utterance: a retried reminder create is the same request
+        command_payload["utt_id"] = payload["utt_id"]
 
     # Delegate LLM + per-sentence TTS to the existing streaming pipeline.
     # (voice_command's stream generator records the downstream llm_first_token /
