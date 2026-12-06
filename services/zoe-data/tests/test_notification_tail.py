@@ -158,6 +158,22 @@ def test_the_voice_lane_passes_the_replay_guard():
     assert calls and all(any(k.arg == "replay" for k in c.keywords) for c in calls)
 
 
+def test_touch_flag_off_the_tail_and_read_them_read_the_flag_once_and_control(tenv, monkeypatch):
+    """ZOE_NOTIFICATIONS_PANEL_TOUCH off: the spoken tail (its refresh, with a wearer ask waiting, and its rows) and "read them" (its
+    rows and the card it pushes) each read the flag ONCE per turn and pass it down. In-test control: the same turns say the same."""
+    from test_notifications_panel import _fake_repass, _flag_reads
+    _fake_repass(monkeypatch)
+    seed(2)
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "off")
+    verified()
+    reads = _flag_reads(monkeypatch)
+    out = run(nt.append_to_reply("Done.", "lights on", MEMBER, "s1"))
+    assert out.startswith("Done. You also have three notifications.") and len(reads) == 1      # receipts-and-all count, as on main
+    reads.clear()
+    res = run(nt.tier("read them to me", MEMBER, "s1", channel="voice"))
+    assert res.tier == nt.TIER and len(reads) == 1 and len(tenv.pushed) == 1
+
+
 def test_unreadable_caps_mean_no_tail_and_control(tenv, monkeypatch):
     seed(1)
     real = tenv.execute

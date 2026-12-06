@@ -188,10 +188,11 @@ async def _caller(request: Request):
         return None
 
 
-async def _is_panel(request: Request, caller) -> bool:
+async def _is_panel(request: Request, caller, *, touch_on: bool | None = None) -> bool:
     """Is this request the panel itself (the kiosk: a guest principal that is demonstrably the registered panel - the household
-    lists' "anyone at the panel" rule, ``panel_principal.is_panel_guest``)? Off with ``ZOE_NOTIFICATIONS_PANEL_TOUCH``. Fail closed."""
-    if not _store.touch_enabled():
+    lists' "anyone at the panel" rule, ``panel_principal.is_panel_guest``)? Off with ``ZOE_NOTIFICATIONS_PANEL_TOUCH`` (``touch_on``
+    = the request's one read, ``_touch_on``). Fail closed."""
+    if not _store._touch(touch_on):
         return False
     try:
         import panel_principal
@@ -222,7 +223,7 @@ async def _require_card(request: Request, caller=Depends(_caller), touch: bool =
         # the panel's own card (an orb press, nobody identified): honoured for the panel itself, and for nobody else
         if held.kind != _store.CARD_KIND:
             raise HTTPException(status_code=404, detail="card_gone")
-        if not await _is_panel(request, caller):
+        if not await _is_panel(request, caller, touch_on=touch):
             raise HTTPException(status_code=403, detail="not_your_card")
         return held
     try:
@@ -251,7 +252,7 @@ async def panel_act(body: _Act, card: _prc.Card = Depends(_require_card), touch:
     if it is None:
         raise HTTPException(status_code=404, detail="not on this card")
     try:
-        out = await _store.act(card.member_id, it, body.action, touch=touch)
+        out = await _store.act(card.member_id, it, body.action, touch_on=touch)
     except _store.ActError as exc:
         raise HTTPException(status_code=exc.status, detail=exc.code) from exc
     card.items.pop(body.item, None)                  # one decision per row
@@ -269,14 +270,15 @@ class _Open(BaseModel):
     panel_id: str | None = None
 
 
-async def _require_press(request: Request, _on: None = Depends(_touch_gate), caller=Depends(_caller)) -> tuple[str, str]:
+async def _require_press(request: Request, _on: None = Depends(_touch_gate), caller=Depends(_caller),
+                         touch: bool = Depends(_touch_on)) -> tuple[str, str]:
     """WHO pressed the orb: ``("member", <their id>)`` for a member's own session, ``("panel", <panel id or "">)`` for the panel
     itself (``_is_panel``). Anyone else - a guest session that is not the registered panel, a device token, an auth outage - is 403.
     ``ZOE_NOTIFICATIONS_PANEL_TOUCH`` off = 404 for EVERY caller, a member's session included: the route is as if unmounted
     (``_touch_gate`` is solved first, so the caller is never looked up)."""
     if _store._member_session(caller):
         return "member", str(caller["user_id"])
-    if await _is_panel(request, caller):
+    if await _is_panel(request, caller, touch_on=touch):
         import panel_principal
 
         return "panel", str(await panel_principal.panel_of(request, caller) or "")
@@ -305,13 +307,13 @@ async def panel_open(request: Request, press: tuple[str, str] = Depends(_require
     said = str((body.panel_id if body else "") or "").strip()[:64]
     who, ident = press
     if who == "member":
-        await _store.refresh(ident)
-        frame = await _store.card(said or f"touch:{ident}", ident, touch=True)
+        await _store.refresh(ident, touch_on=True)      # past ``_touch_gate``: the request's one read said on
+        frame = await _store.card(said or f"touch:{ident}", ident, touch=True, touch_on=True)
         if frame:                                    # the press counts as telling them the rows it SHOWED, and only those:
             _store.ANNOUNCED.setdefault(ident, set()).update(await _store.shown_ids(ident, frame))    # the rest are still spoken
     else:
-        await _store._refresh_household()
-        frame = await _store.panel_card(ident or said or "kiosk")
+        await _store._refresh_household(touch_on=True)
+        frame = await _store.panel_card(ident or said or "kiosk", touch_on=True)
     return frame or {"empty": True, "text": "No new notifications."}
 
 

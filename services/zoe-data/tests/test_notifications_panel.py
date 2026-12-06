@@ -1041,6 +1041,111 @@ def test_touch_flag_off_a_card_tap_is_mains_authorize_alone_and_control(env, mon
     assert c.post("/api/panel/notifications/act", json={"item": "n1", "action": "done"}, headers={"X-Panel-Card": tok}).json() == {"ok": True}
     assert calls == ["peek", "authorize"]
     assert run(ns.unread_count(MEMBER)) == 0
+    # The inbox poll, as a member and as the kiosk: ONE flag read per poll (the handler reads it and passes it down to the count, the
+    # kiosk boolean and ``notify_touch``), and the answer is still main's captured one. NEGATIVE CONTROL run 2026-12-06:
+    # ``unread_count`` without the pass-down (``_receipts_out()``) -> the member poll reads it twice, red here.
+    from routers import proactive as r
+    env.conn.execute("DELETE FROM notifications")
+    env.conn.commit()
+    prc.reset()
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "off")
+    _main_rows(env)
+    member = {"user_id": MEMBER, "role": "user"}
+    for who, key in ((member, "inbox_member_end"), (GUEST, "inbox_guest_end")):
+        reads.clear()
+        assert run(r.pending_inbox(who)) == MAIN_75046B677[key], key
+        assert len(reads) == 1, (key, len(reads))
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "on")                          # control: flag on, the behaviour as before
+    for who, key, want in ((member, "inbox_member_end", {"notify": 4, "notify_touch": True}), (GUEST, "inbox_guest_end", {"notify_touch": True})):
+        reads.clear()
+        assert run(r.pending_inbox(who)) == {**MAIN_75046B677[key], **want}, key
+        assert len(reads) == 1, (key, len(reads))
+
+
+def _flag_reads(monkeypatch) -> list:
+    """A spy on THE flag reader (``notifications_store.touch_enabled``): every read of ZOE_NOTIFICATIONS_PANEL_TOUCH appends one."""
+    reads: list = []
+    real = ns.touch_enabled
+
+    def spy():
+        reads.append(1)
+        return real()
+    monkeypatch.setattr(ns, "touch_enabled", spy)
+    return reads
+
+
+# Every request path the touch flag reaches. Each entry sets its scene up (outside the count) and returns the request itself plus how
+# many flag reads it may make with the flag OFF: one, or none where main's path never needs the flag (/pending without ``panel``,
+# which the flag-off page never sends). The wearer creator runs inside the inbox and pull paths (proposals waiting).
+def _scene_inbox_member(env, monkeypatch):
+    from routers import proactive as r
+    _fake_repass(monkeypatch)
+    seed(1)
+    return (lambda: run(r.pending_inbox({"user_id": MEMBER, "role": "user"}))), 1
+
+
+def _scene_inbox_kiosk(env, monkeypatch):
+    from routers import proactive as r
+    _fake_repass(monkeypatch)                                                          # the household refresh runs (pendant on)
+    env.conn.execute("CREATE TABLE omi_wearer_samples (user_id TEXT, status TEXT)")
+    env.conn.execute("INSERT INTO omi_wearer_samples VALUES (?, 'proposed')", (MEMBER,))
+    seed(1, member=OTHER)
+    return (lambda: run(r.pending_inbox(GUEST))), 1
+
+
+def _scene_pending(panel):
+    def scene(env, monkeypatch):
+        from routers import notifications as rn
+
+        async def allowed(*a, **k):
+            return None
+        monkeypatch.setattr(rn, "require_feature_access", allowed)
+        return (lambda: run(rn.get_pending_notifications(panel=panel, user={"user_id": MEMBER, "role": "user"}, db=env))), int(panel)
+    return scene
+
+
+def _scene_open(env, monkeypatch):
+    c = _client(monkeypatch, {"user_id": MEMBER, "role": "user"}, at_panel=False)
+    return (lambda: c.post("/api/panel/notifications/open", json={"panel_id": PANEL})), 1
+
+
+def _scene_act(action, item):
+    def scene(env, monkeypatch):
+        seed(2)
+        c = _client(monkeypatch, {"user_id": MEMBER, "role": "user"}, at_panel=False)
+        tok = run(ns.card(PANEL, MEMBER))["card_token"]
+        return (lambda: c.post("/api/panel/notifications/act", json={"item": item, "action": action}, headers={"X-Panel-Card": tok})), 1
+    return scene
+
+
+def _scene_pull(env, monkeypatch):
+    _fake_repass(monkeypatch)
+    seed(1)
+    return (lambda: run(ns.pull_addendum(MEMBER, "voice", {"scope_user": MEMBER, "panel_id": PANEL}, alone=True))), 1
+
+
+def _scene_push_card(env, monkeypatch):
+    seed(2)
+    return (lambda: run(ns.push_card(PANEL, MEMBER))), 1
+
+
+ONE_READ_SCENES = {
+    "inbox poll, member": _scene_inbox_member, "inbox poll, kiosk": _scene_inbox_kiosk,
+    "GET /pending": _scene_pending(False), "GET /pending?panel=1": _scene_pending(True),
+    "POST /open": _scene_open, "card act (Done)": _scene_act("done", "n1"), "card act (clear_all)": _scene_act("clear_all", "*"),
+    "voice pull (what's up)": _scene_pull, "card push (voice)": _scene_push_card,
+}
+
+
+@pytest.mark.parametrize("scene", sorted(ONE_READ_SCENES))
+def test_touch_flag_off_one_flag_read_per_request(env, monkeypatch, scene):
+    """ZOE_NOTIFICATIONS_PANEL_TOUCH off: each request path reads the flag at most ONCE (the handler reads it and hands the boolean
+    down). Control: the same spy counts 2+ when a pass-down is removed (run 2026-12-06 on ``unread_count``, see the test above)."""
+    monkeypatch.setenv("ZOE_NOTIFICATIONS_PANEL_TOUCH", "off")
+    go, expected = ONE_READ_SCENES[scene](env, monkeypatch)
+    reads = _flag_reads(monkeypatch)
+    go()
+    assert len(reads) == expected, (scene, len(reads))
 
 
 def test_touch_flag_off_the_press_route_looks_up_no_caller_and_reads_no_body_and_control(env, monkeypatch):

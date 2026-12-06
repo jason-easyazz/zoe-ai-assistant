@@ -73,8 +73,11 @@ nothing folded, "Done", no "Not now", no tap targets, no "Clear all" - `_card_fl
 its batch changes, `clear_all` is not an action, and a card action triggers no extra inbox poll. Pinned against rows captured
 from an export of main 75046b677, and the COMPLETE inbox answers from one of main f3ece98a0
 (`test_touch_flag_off_answers_what_main_answers_...`).
-Off means main's code path, bar the flag read itself: a card tap is main's `authorize()` alone (no `peek()`; the card routes read
-the flag ONCE per request through the cached `_touch_on` dependency and hand it to `notifications_store.act(touch=)`); `/open`
+Off means main's code path, bar the flag read itself, and that read happens ONCE per request: the entry point reads it and passes
+the boolean down (`touch_on=` on every store function; None = read it there, once - `notifications_store._touch`). The inbox poll
+reads it at the top of `pending_inbox`; the card routes through the cached `_touch_on` dependency; the voice pull, the spoken tail
+and "read them" at their own top. Pinned per path by `test_touch_flag_off_one_flag_read_per_request`. A card tap is main's
+`authorize()` alone (no `peek()`); `/open`
 answers 404 before any caller lookup or body read (`_touch_gate`); on the page, `js/touch-review-cards.js` makes no
 `zoe:card-acted` / `zoe:card-more` event object unless the page says the flag is on (`window.ZoeNotifyTouch`, the poll's
 `notify_touch` - no request of its own), and the orb press, the dot's painter and the session hooks run main's lines after one

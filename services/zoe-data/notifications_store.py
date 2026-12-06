@@ -87,10 +87,16 @@ def touch_enabled() -> bool:
     return enabled() and env_str("ZOE_NOTIFICATIONS_PANEL_TOUCH", "on").strip().lower() != "off"
 
 
-def orb_touch() -> Optional[bool]:
+def _touch(touch_on: Optional[bool]) -> bool:
+    """ONE read per request: every entry point below takes ``touch_on`` - the flag as its caller already read it - and hands it on.
+    None = nobody read it yet, so read it here (once) and pass THAT down."""
+    return touch_enabled() if touch_on is None else bool(touch_on)
+
+
+def orb_touch(touch_on: Optional[bool] = None) -> Optional[bool]:
     """The inbox's ``notify_touch``: True when a press may open the list with no voice. None = the key is left out (the flag off),
     and the page's press is then exactly the old one - it never asks ``/open``."""
-    return True if touch_enabled() else None
+    return True if _touch(touch_on) else None
 
 
 def _db():
@@ -151,10 +157,10 @@ def _sealed(raw: Any) -> bool:
     return not isinstance(d, dict) or bool(d.get("sensitive"))
 
 
-def _receipts_out() -> str:
+def _receipts_out(touch_on: Optional[bool] = None) -> str:
     """The SQL that leaves the reminder receipts out of a member's unread rows. ``ZOE_NOTIFICATIONS_PANEL_TOUCH`` off = "" (every
     unread row counts and is listed, as before the flag existed - the spoken tail's count included)."""
-    return f" AND {_NO_RECEIPTS}" if touch_enabled() else ""
+    return f" AND {_NO_RECEIPTS}" if _touch(touch_on) else ""
 
 
 # -- the store ---------------------------------------------------------------------------------------------------------------------
@@ -199,7 +205,7 @@ async def create(user_id: str, type: str, title: str, message: str, data: Option
     return nid if made else None
 
 
-async def unread(user_id: str, limit: int = MAX_CARD) -> list[dict]:
+async def unread(user_id: str, limit: int = MAX_CARD, *, touch_on: Optional[bool] = None) -> list[dict]:
     """The member's unread notifications, newest first; [] off, not a member, or unreadable."""
     uid = _account(user_id)
     if not enabled() or uid is None:
@@ -207,7 +213,7 @@ async def unread(user_id: str, limit: int = MAX_CARD) -> list[dict]:
     try:
         async with _db() as db:
             cur = await db.execute("SELECT id, type, title, message, data, created_at FROM notifications WHERE user_id = ? AND delivered = 0"
-                                   f"{_receipts_out()} ORDER BY created_at DESC LIMIT ?", (uid, int(limit)))
+                                   f"{_receipts_out(touch_on)} ORDER BY created_at DESC LIMIT ?", (uid, int(limit)))
             rows = await cur.fetchall()
     except Exception as exc:  # noqa: BLE001
         logger.debug("notifications: unread failed (%s)", exc.__class__.__name__)
@@ -215,13 +221,13 @@ async def unread(user_id: str, limit: int = MAX_CARD) -> list[dict]:
     return [{"id": r[0], "type": r[1], "title": r[2] or "", "message": r[3] or "", "data": _parse(r[4]), "created_at": r[5]} for r in rows]
 
 
-async def unread_count(user_id: str) -> int:
+async def unread_count(user_id: str, *, touch_on: Optional[bool] = None) -> int:
     uid = _account(user_id)
     if not enabled() or uid is None:
         return 0
     try:
         async with _db() as db:
-            cur = await db.execute(f"SELECT COUNT(*) FROM notifications WHERE user_id = ? AND delivered = 0{_receipts_out()}", (uid,))
+            cur = await db.execute(f"SELECT COUNT(*) FROM notifications WHERE user_id = ? AND delivered = 0{_receipts_out(touch_on)}", (uid,))
             row = await cur.fetchone()
         return int(row[0] or 0) if row else 0
     except Exception:  # noqa: BLE001
@@ -243,7 +249,7 @@ async def mark_read(user_id: str, nid: str, action: str = "done") -> bool:
 _REFRESHED: dict[str, float] = {}
 
 
-async def refresh(user_id: str) -> None:
+async def refresh(user_id: str, *, touch_on: Optional[bool] = None) -> None:
     """Run the creators that read other stores, at most once per ``REFRESH_EVERY_S`` per member. Never raises."""
     uid = _account(user_id)
     if not enabled() or uid is None:
@@ -252,7 +258,7 @@ async def refresh(user_id: str) -> None:
     if now - _REFRESHED.get(uid, -REFRESH_EVERY_S) < REFRESH_EVERY_S:
         return
     _REFRESHED[uid] = now
-    await notify_wearer_proposals(uid)
+    await notify_wearer_proposals(uid, touch_on=touch_on)
 
 
 ALERTING_TYPE = "ops_alerting_broken"
@@ -376,7 +382,7 @@ async def _asked_proposals(uid: str, ids) -> set:
     return found
 
 
-async def notify_wearer_proposals(user_id: str) -> Optional[str]:
+async def notify_wearer_proposals(user_id: str, *, touch_on: Optional[bool] = None) -> Optional[str]:
     """The pendant keeps hearing a regular voice and the member has no confirmed wearer print: ONE notification per batch of open
     proposals ("Please confirm this voice"). The row holds proposal ids only, never what was said. Never raises."""
     uid = _account(user_id)
@@ -403,14 +409,14 @@ async def notify_wearer_proposals(user_id: str) -> Optional[str]:
         return None
     # cleared stays cleared: an ask the member already cleared or answered covered these proposals. A batch that only SHRANK since
     # (one expired, one decided) hashes differently but asks nothing new, so it is not asked again; a proposal never asked about is.
-    if touch_enabled() and set(ids) <= await _asked_proposals(uid, ids):
+    if _touch(touch_on) and set(ids) <= await _asked_proposals(uid, ids):
         return None
     batch = hashlib.sha256("|".join(ids).encode()).hexdigest()[:16]
     return await create(uid, WEARER_TYPE, WEARER_TITLE, WEARER_MESSAGE, {"proposals": ids}, dedupe_id=batch, scheduled_at=gen)
 
 
 # -- the orb -----------------------------------------------------------------------------------------------------------------------
-async def orb_count(caller: Optional[dict]) -> Optional[int]:
+async def orb_count(caller: Optional[dict], *, touch_on: Optional[bool] = None) -> Optional[int]:
     """The inbox's ``notify`` field: the request's OWN member's unread count. None = the key is left out: the flag is off, or the caller is
     not a member session (a guest, a device token, a degraded session - they get only ``orb_any``'s boolean)."""
     if not enabled() or not _member_session(caller):
@@ -423,14 +429,15 @@ async def orb_count(caller: Optional[dict]) -> Optional[int]:
             return 0
     except Exception:  # noqa: BLE001
         return 0
-    await refresh(uid)
-    return await unread_count(uid)
+    touch_on = _touch(touch_on)                        # once, for the refresh and the count alike
+    await refresh(uid, touch_on=touch_on)
+    return await unread_count(uid, touch_on=touch_on)
 
 
 _HOUSEHOLD_REFRESHED = [-REFRESH_EVERY_S]
 
 
-async def _refresh_household() -> None:
+async def _refresh_household(*, touch_on: Optional[bool] = None) -> None:
     """The creators for every member the pendant has proposals for, at most once per ``REFRESH_EVERY_S`` (the kiosk poll has no member
     to refresh for). Never raises."""
     from typed_env import env_bool
@@ -445,8 +452,10 @@ async def _refresh_household() -> None:
             uids = [str(r[0]) for r in await cur.fetchall()]
     except Exception:  # noqa: BLE001 - no pendant tables: nothing to create
         return
+    if uids:
+        touch_on = _touch(touch_on)                    # once for every member, not once per member
     for uid in uids:
-        await refresh(uid)
+        await refresh(uid, touch_on=touch_on)
 
 
 def _member_session(caller: Optional[dict]) -> bool:
@@ -454,18 +463,19 @@ def _member_session(caller: Optional[dict]) -> bool:
     return _account(str(c.get("user_id") or "")) is not None and "device_token_role" not in c and not c.get("auth_degraded")
 
 
-async def orb_any(caller: Optional[dict]) -> Optional[bool]:
+async def orb_any(caller: Optional[dict], *, touch_on: Optional[bool] = None) -> Optional[bool]:
     """The inbox's ``notify_any`` for a caller that is NOT a member session (the kiosk guest panel): True when ANY household member
     (never a guest) has an unread NON-sensitive notification. A bare boolean - never a count, never whose. None = the key is left out:
     the flag is off, or the caller is a member (they get their own ``notify`` count instead)."""
     if not enabled() or _member_session(caller):
         return None
-    await _refresh_household()
+    touch_on = _touch(touch_on)
+    await _refresh_household(touch_on=touch_on)
     try:
         from proactive.pull import _member
 
         async with _db() as db:
-            cur = await db.execute(f"SELECT user_id, data FROM notifications WHERE delivered = 0{_receipts_out()} "
+            cur = await db.execute(f"SELECT user_id, data FROM notifications WHERE delivered = 0{_receipts_out(touch_on)} "
                                    "ORDER BY created_at DESC LIMIT 500")
             rows = await cur.fetchall()
         return any(_account(str(r[0])) and _member(str(r[0])) and not _parse(r[1]).get("sensitive") for r in rows)
@@ -588,12 +598,13 @@ def _frame(panel_id: str, member: str, items: list, reg: dict, *, private: bool,
     return frame
 
 
-async def card(panel_id: str, member: str, *, touch: bool = False) -> Optional[dict]:
-    """The member's notifications card for ``panel_id`` (a ``voice_card`` frame), or None when there is nothing to show."""
+async def card(panel_id: str, member: str, *, touch: bool = False, touch_on: Optional[bool] = None) -> Optional[dict]:
+    """The member's notifications card for ``panel_id`` (a ``voice_card`` frame), or None when there is nothing to show. ``touch`` =
+    opened by a press; ``touch_on`` = the flag as the caller read it (``_touch``)."""
     uid = _account(member)
     if not enabled() or uid is None or not panel_id:
         return None
-    if not touch_enabled():
+    if not _touch(touch_on):
         return await _card_flag_off(panel_id, uid)
     try:
         async with _db() as db:
@@ -629,7 +640,7 @@ async def _card_flag_off(panel_id: str, uid: str) -> Optional[dict]:
     (receipts too), nothing folded, "Done" on a note, no "Not now", no tap target, no "Clear all". Goes when the flag goes."""
     reg: dict = {}
     items: list = []
-    for n in await unread(uid, limit=50):
+    for n in await unread(uid, limit=50, touch_on=False):     # already known off: no second read
         if n["type"] == WEARER_TYPE:
             props = await _open_proposals(uid, n)
             if not props:
@@ -660,12 +671,12 @@ async def _card_flag_off(panel_id: str, uid: str) -> Optional[dict]:
             "card_token": tok, "endpoint": ENDPOINT}
 
 
-async def panel_card(panel_id: str) -> Optional[dict]:
+async def panel_card(panel_id: str, *, touch_on: Optional[bool] = None) -> Optional[dict]:
     """The PANEL's own card: what an orb press shows when nobody has been identified (the kiosk). See the kinds above
     ``PANEL_DEVICE_TYPES``: device notices in words with Clear, and every other kind (a member's ask and the owner alert too)
     inside ONE locked row - no title, no words, no count - whose tap opens the mic; never whose. None = nothing to show, the touch flag off, or
     unreadable."""
-    if not touch_enabled() or not panel_id:
+    if not _touch(touch_on) or not panel_id:
         return None
     try:
         async with _db() as db:
@@ -770,10 +781,10 @@ async def clear_kind(owner: str, kind: str, how: str, *, plain_only: bool) -> in
     return n
 
 
-async def push_card(panel_id: str, member: str) -> int:
+async def push_card(panel_id: str, member: str, *, touch_on: Optional[bool] = None) -> int:
     """Send the card to THAT panel's own channel only. 0 = nothing sent. Never raises."""
     try:
-        frame = await card(panel_id, member)
+        frame = await card(panel_id, member, touch_on=touch_on)
         if not frame:
             return 0
         import voice_session
@@ -828,9 +839,10 @@ async def pull_addendum(user_id: str, channel: str, extra_ctx: Optional[dict], *
         member = prc._member(user_id, channel, ctx)
         if not member:
             return ""
-        await refresh(member)
-        rows = await unread(member, limit=50)
-        if not rows or not await push_card(panel_id, member):
+        touch_on = touch_enabled()                     # once for the turn: the refresh, the rows and the card share it
+        await refresh(member, touch_on=touch_on)
+        rows = await unread(member, limit=50, touch_on=touch_on)
+        if not rows or not await push_card(panel_id, member, touch_on=touch_on):
             return ""
         ANNOUNCED.setdefault(member, set()).update(r["id"] for r in rows)
         return f"You have {count_words(len(rows))} on the screen." if alone else f"And {count_words(len(rows))} on the screen."
@@ -845,12 +857,11 @@ class ActError(Exception):
         self.status, self.code = status, code
 
 
-async def act(member: str, item: dict, action: str, *, touch: Optional[bool] = None) -> dict:
+async def act(member: str, item: dict, action: str, *, touch_on: Optional[bool] = None) -> dict:
     """A tap on one row of a card (``member`` = the card's member, or ``PANEL_MEMBER`` for the panel's own card, whose rows carry
-    their owner). Raises ``ActError`` (400 unknown action, 409 already decided). ``touch`` = ``ZOE_NOTIFICATIONS_PANEL_TOUCH`` as the
+    their owner). Raises ``ActError`` (400 unknown action, 409 already decided). ``touch_on`` = ``ZOE_NOTIFICATIONS_PANEL_TOUCH`` as the
     caller already read it (the card route reads it once per request); None = read it here. Off = main's lines, nothing else."""
-    if touch is None:
-        touch = touch_enabled()
+    touch = _touch(touch_on)
     if item.get("type") == "note":
         if action != "done":
             raise ActError(400, "unknown action")
