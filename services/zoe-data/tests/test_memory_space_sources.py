@@ -1327,6 +1327,72 @@ def test_a_listing_past_the_inline_allowance_is_never_scanned_on_the_loop(svc, m
     assert pa.TWIN_INLINE_WORK < 100
 
 
+def _walk_yield_spy(monkeypatch):
+    """Count the ``asyncio.sleep(0)`` hand-backs the history walk makes (memory_space's own asyncio reference)."""
+    import asyncio
+
+    seen = {"yields": 0}
+    real = asyncio.sleep
+
+    async def sleep(delay, *a, **k):
+        if delay == 0:
+            seen["yields"] += 1
+        return await real(delay, *a, **k)
+    monkeypatch.setattr(memory_space.asyncio, "sleep", sleep)
+    return seen
+
+
+def _wide(svc, n):
+    """A head and ``n`` rows that each name it as their duplicate (reverse edges only: the walk makes no read for them)."""
+    put(svc, TEA_1)
+    head = row_id(svc, ME, "milky")
+    for i in range(n):
+        _clone(svc, head, f"demo-dup-{i:04d}", status="archived", duplicate_of=head)
+    return head
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_a_wide_history_walk_gives_the_loop_back_every_so_often(svc, monkeypatch, forget):
+    """The reverse-only walk has no read to await: it must hand the loop back every ``WALK_YIELD_EVERY`` rows. Control: with the
+    yield removed (``WALK_YIELD_EVERY`` huge) the count is zero and this assertion fails."""
+    head = _wide(svc, 400)
+    seen = _walk_yield_spy(monkeypatch)
+    assert run(forget(svc, head)) == "forgotten"
+    assert seen["yields"] >= 400 // memory_space.WALK_YIELD_EVERY, seen
+
+
+def test_control_without_the_walk_yield_nothing_is_handed_back(svc, monkeypatch):
+    head = _wide(svc, 400)
+    monkeypatch.setattr(memory_space, "WALK_YIELD_EVERY", 10 ** 9)
+    seen = _walk_yield_spy(monkeypatch)
+    assert run(memory_space.forget_row(ME, head, svc=svc)) == "forgotten"
+    assert seen["yields"] == 0, seen
+
+
+@pytest.mark.parametrize("forget", _forgetters())
+def test_one_row_named_by_more_rows_than_the_bound_is_refused_before_the_walk_visits_any(svc, monkeypatch, forget):
+    """The bound is checked on the reverse-edge list BEFORE it is copied or visited: refused, nothing changed, no yield made."""
+    head = _wide(svc, 30)
+    monkeypatch.setattr(memory_space, "CHAIN_WALK_LIMIT", 10)
+    seen = _walk_yield_spy(monkeypatch)
+    before = {rid: _status(svc, rid) for rid in svc._col.rows}
+    with pytest.raises(memory_space.ChainIncomplete):
+        run(forget(svc, head))
+    assert {rid: _status(svc, rid) for rid in svc._col.rows} == before
+    assert seen["yields"] == 0
+
+
+@pytest.mark.parametrize("old_status", ["superseded", "archived"])
+def test_a_guardian_forget_by_a_retired_id_takes_the_whole_history(svc, old_status):
+    """An admin reject of a superseded / archived row of a member is that member's forget of the WHOLE history (was: ordinary
+    review of that one row, history intact). Control: ``guardian_forget_open`` without the retired statuses -> 'gone'."""
+    head, ids = _versions(svc, 3)
+    _set_meta(svc, ids[0], status=old_status)
+    assert memory_space.guardian_forget_open(svc._col.rows[ids[0]][1])
+    assert run(memory_space.guardian_forget(ME, ids[0], actor="demo_bar_admin0001", svc=svc)) == "forgotten"
+    assert [_status(svc, v) for v in [head, *ids]] == ["rejected"] * 4
+
+
 def test_the_inline_allowance_is_low_milliseconds_of_worst_case_work():
     """The arithmetic behind ``pa.TWIN_INLINE_WORK``, measured: ``TWIN_INLINE_WORK`` worst-case rows (the same saved turn and quote
     and nearly the same words, so every row runs the whole comparison, content words included), scanned on the loop. Best of five

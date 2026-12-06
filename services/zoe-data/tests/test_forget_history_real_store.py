@@ -467,14 +467,7 @@ def test_a_crash_part_way_with_no_shadow_and_the_members_retry_takes_the_whole_h
     code, out = ENTRIES[entry](svc, rows[-1].id)          # the same request again (the crash fires once)
     assert _done(code, out), f"the retry did not finish: {(code, out)}"
     _assert_untouched(svc, other, mine)
-    if erase:
-        # FINDING at head (30117b631): the crash deleted v1's ROW before its audit trail; the retry's walk can no longer reach
-        # v1 (not in the store's listing) and ``erase_rows`` cleans the audit of rows it still owns only, so v1's ingest/reject
-        # audit rows - its full text - stay in chroma.sqlite3. With shadow state the park keeps v1 and the replay
-        # (finish_missing=True) cleans it (the test above); with none, nothing does.
-        return _known_gap(_gone_problems(svc, rows, [V1, V2, V3], erase_on=erase),
-                          "after a crash between the row delete and its audit delete, the member's retry leaves the "
-                          "already-deleted version's audit text on disk (no shadow state to park it)")
+    # erase_rows deletes a row's audit trail BEFORE the row, so a crash between them leaves nothing the retry cannot find
     _assert_gone(svc, rows, [V1, V2, V3], erase_on=erase)
 
 

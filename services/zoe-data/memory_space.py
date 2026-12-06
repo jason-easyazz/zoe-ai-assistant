@@ -511,6 +511,8 @@ CHAIN_WALK_LIMIT = 10_000
 #: a forget's twin search compares each row of the history with each approved row of the owner; more comparisons than this
 #: is REFUSED the same way (nothing changed), so no forget can hold a worker thread without end
 TWIN_WORK_LIMIT = 20_000_000
+#: the history walk gives the event loop back after this many rows visited, so a wide or deep history cannot monopolise it
+WALK_YIELD_EVERY = 64
 
 
 class ChainIncomplete(RuntimeError):
@@ -587,11 +589,15 @@ async def _walk(user_id: str, start: list, by_successor: dict, seen: dict, svc: 
     ``get``: a failed read RAISES :class:`ChainIncomplete` (a read failure is never "that version is absent"); None from a
     strict read means only that the store holds no such row."""
     frontier = list(start)
+    work = 0
     while frontier:
         nxt = []
         for r in frontier:
             meta = r.metadata or {}
-            near = list(by_successor.get(r.id, ()))
+            rev = by_successor.get(r.id) or ()
+            if len(rev) > CHAIN_WALK_LIMIT:     # BEFORE any copy or visit: one row named by more rows than the bound is refused outright
+                raise ChainIncomplete("this fact has more versions than a forget can check, so the forget did not start")
+            near = []
             for key in HISTORY_LINKS:
                 other = str(meta.get(key) or "").strip()
                 if other and other not in seen and other in own_ids:      # not the owner's id: never read, never followed
@@ -602,7 +608,10 @@ async def _walk(user_id: str, start: list, by_successor: dict, seen: dict, svc: 
                             f"a version could not be read ({type(exc).__name__}), so the forget did not start") from exc
                     if got is not None:
                         near.append(got)
-            for o in near:
+            for o in (*rev, *near):
+                work += 1
+                if work % WALK_YIELD_EVERY == 0:
+                    await asyncio.sleep(0)      # a deep or wide history never holds the loop for more than this many rows
                 if o.id not in seen and pa._owns(o.metadata or {}, user_id):
                     _admit(seen, o)
                     nxt.append(o)
@@ -781,7 +790,9 @@ def guardian_forget_open(meta: dict) -> bool:
     finish (its twins / physical erase / verbatim words may remain), so the retry resumes every remaining step instead of the review
     route treating the already-rejected row as an ordinary reject and reporting success."""
     status = str((meta or {}).get("status") or "approved").lower()
-    return status == "approved" or (status == "rejected" and (meta or {}).get("review_note") == "guardian_forget")
+    # a retired version (superseded / archived) is the member's words too: a forget by its id takes the whole history
+    return (status == "approved" or status in RETIRED_STATUSES
+            or (status == "rejected" and (meta or {}).get("review_note") == "guardian_forget"))
 
 
 async def guardian_forget(owner: str, row_id: str, *, actor: str, svc: Any = None,
