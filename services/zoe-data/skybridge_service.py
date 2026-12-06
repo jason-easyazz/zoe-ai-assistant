@@ -2917,7 +2917,20 @@ async def _room_eids_for_context(
         return set()
 
 
-async def resolve_skybridge_request(
+async def resolve_skybridge_request(message: str, user_id: str, **kw: Any) -> dict[str, Any]:
+    """Resolve a typed or spoken Skybridge request (see ``_resolve_skybridge_request``), with the turn's surface (its panel id)
+    bound for the list adds it makes: a later "No, Friday" at THIS panel is not pre-empted by an add made elsewhere."""
+    import list_service
+
+    panel = str((kw.get("context") or {}).get("panel_id") or "").strip() if isinstance(kw.get("context"), dict) else ""
+    token = list_service.current_surface.set(panel)
+    try:
+        return await _resolve_skybridge_request(message, user_id, **kw)
+    finally:
+        list_service.current_surface.reset(token)
+
+
+async def _resolve_skybridge_request(
     message: str,
     user_id: str,
     *,
@@ -3364,7 +3377,8 @@ def _calendar_reask_is_newer_than_list_add(raw_message: str, context: dict[str, 
     from list_service import recent_add_age_s
 
     known = speaker is not None
-    list_age = recent_add_age_s(speaker, scoped=known)
+    surface = str((context or {}).get("panel_id") or "").strip() if isinstance(context, dict) else ""
+    list_age = recent_add_age_s(speaker, scoped=known, surface=surface)
     if (list_age is None and not (known and recent_add_age_s() is not None)) or _calendar_reask_intent(raw_message, context) is None:
         return False
     return list_age is None or time.time() - float(context[_CALENDAR_READ_KEY].get("ts") or 0.0) < list_age

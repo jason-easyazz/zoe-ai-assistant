@@ -19,6 +19,7 @@ their list creation, access checks and side effects remain caller-owned.
 
 from __future__ import annotations
 
+import contextvars
 import re
 from contextlib import asynccontextmanager
 import uuid
@@ -932,6 +933,10 @@ async def add_items_to_list(db, *, text: str, stamps_at: Optional[dict] = None, 
 RECENT_ADD_WINDOW_S = 120.0
 _RECENT_ADDS: dict[str, tuple[str, str, float]] = {}      # who -> (list_id, item_id, monotonic at the add)
 _MAX_RECENT = 64
+#: The surface (the panel id a Skybridge turn carries; "" = no panel, e.g. a phone) of the turn that is making an add RIGHT NOW,
+#: or None when the add does not come through a Skybridge turn (unknown). Bound by ``skybridge_service.resolve_skybridge_request``.
+current_surface: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar("list_current_surface", default=None)
+_RECENT_SURFACE: dict[str, Optional[str]] = {}      # who -> the surface of their newest add
 
 
 def _recent_key(user_id: Optional[str]) -> str:
@@ -949,7 +954,9 @@ def note_recent_add(user_id: Optional[str], list_id: str, item_id: str) -> None:
         if len(_RECENT_ADDS) >= _MAX_RECENT:
             oldest = min(_RECENT_ADDS, key=lambda k: _RECENT_ADDS[k][2])
             _RECENT_ADDS.pop(oldest, None)
+            _RECENT_SURFACE.pop(oldest, None)
         _RECENT_ADDS[_recent_key(user_id)] = (str(list_id), str(item_id), time.monotonic())
+        _RECENT_SURFACE[_recent_key(user_id)] = current_surface.get()
     except Exception:  # noqa: BLE001
         pass
 
@@ -973,11 +980,13 @@ def any_recent_add() -> bool:
     return any(now - v[2] <= RECENT_ADD_WINDOW_S for v in _RECENT_ADDS.values())
 
 
-def recent_add_age_s(user_id: Optional[str] = None, *, scoped: bool = False) -> Optional[float]:
+def recent_add_age_s(user_id: Optional[str] = None, *, scoped: bool = False, surface: Optional[str] = None) -> Optional[float]:
     """Seconds since the newest add inside the correction window, else None (lets the classifier decide which of two short
     follow-up windows - this one or the calendar read's - is the more recent). ``scoped=True`` looks only at THIS speaker's own
     add (the same key ``recent_add`` uses): the resolver only ever corrects the speaker's own row, so another member's add is
-    not a competing window. Unscoped = anyone's add."""
+    not a competing window. Unscoped = anyone's add. ``surface`` (a panel id, "" for none): an add made on a DIFFERENT known
+    surface (a phone add between a panel's calendar answer and the panel's "No, Friday") is not a competing window either; an
+    add of unknown surface still counts."""
     import time
 
     now = time.monotonic()
@@ -986,12 +995,16 @@ def recent_add_age_s(user_id: Optional[str] = None, *, scoped: bool = False) -> 
         hits = [hit] if hit is not None else []
     else:
         hits = list(_RECENT_ADDS.values())
+    if surface is not None:
+        keys = [_recent_key(user_id)] if scoped else list(_RECENT_ADDS)
+        hits = [_RECENT_ADDS[k] for k in keys if k in _RECENT_ADDS and _RECENT_SURFACE.get(k) in (None, surface)]
     ages = [now - v[2] for v in hits if now - v[2] <= RECENT_ADD_WINDOW_S]
     return min(ages) if ages else None
 
 
 def clear_recent_adds() -> None:
     _RECENT_ADDS.clear()
+    _RECENT_SURFACE.clear()
     _FOCUS_LISTS.clear()
 
 

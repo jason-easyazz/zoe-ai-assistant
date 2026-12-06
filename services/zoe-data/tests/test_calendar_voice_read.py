@@ -298,6 +298,42 @@ async def test_a_speaker_with_no_add_of_their_own_gets_the_calendar_not_a_declin
     assert (got.domain, got.action) == ("calendar", "show")
 
 
+@pytest.mark.parametrize("add_surface, expected", [
+    ("phone", ("calendar", "show")),            # the speaker's newer add was made ELSEWHERE: the panel's re-ask answers the calendar
+    ("panel-a", ("lists", "correct_last_item")),  # control: the same add made at THIS panel keeps the list correction
+    (None, ("lists", "correct_last_item")),       # control: an add of unknown surface still counts (the old behaviour)
+])
+async def test_an_add_on_another_surface_does_not_pre_empt_this_panels_re_ask(add_surface, expected):
+    import list_service
+
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = dict(first["skybridge_context"], panel_id="panel-a")
+    ctx[sky._CALENDAR_READ_KEY] = dict(ctx[sky._CALENDAR_READ_KEY], ts=time.time() - 60)
+    list_service.clear_recent_adds()
+    token = list_service.current_surface.set(add_surface)
+    try:
+        list_service.note_recent_add("casey", "list-1", "item-1")        # newer than the calendar answer
+    finally:
+        list_service.current_surface.reset(token)
+    got = sky.classify_skybridge_intent("No, Friday.", ctx, speaker="casey")
+    assert (got.domain, got.action) == expected
+
+
+async def test_the_resolver_binds_the_turns_panel_as_the_surface_and_unbinds_it():
+    import list_service
+
+    await _read("what's on my calendar?", context={"panel_id": "panel-a"})
+    assert list_service.current_surface.get() is None            # nothing leaks out of the request
+    seen = []
+    orig = sky.classify_skybridge_intent
+    sky.classify_skybridge_intent = lambda *a, **k: (seen.append(list_service.current_surface.get()), orig(*a, **k))[1]
+    try:
+        await _read("what's on my calendar?", context={"panel_id": "panel-a"})
+    finally:
+        sky.classify_skybridge_intent = orig
+    assert seen and seen[0] == "panel-a"
+
+
 # -- 3. the router veto does not eat a create it fully understood -----------------------------------------------------
 
 CREATE = "schedule a meeting for 10 o'clock tonight"
