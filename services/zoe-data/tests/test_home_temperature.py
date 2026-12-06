@@ -523,8 +523,10 @@ def test_shadow_mode_observes_and_sends_as_main(monkeypatch, caplog):
 def test_an_answered_turn_does_not_veto_the_next_request(monkeypatch):
     """Review: any completed, unrelated turn in the window vetoed the next explicit ask ("what time is it" answered, then "put
     the den aircon on cool at 22" sent only the temperature and an off unit stayed off; main turns it on). When a turn's reply
-    is noted the member's window is cleared, so only turns still in flight are in it.
-    Control: the clear removed from ``note_reply`` -> only the temperature is sent."""
+    replies and it was the member's last open turn, the window is cleared. While another turn is still in flight nothing is
+    removed, because a reply does not say which turn it ends.
+    Controls: the clear removed from ``note_reply`` -> the first case sends only the temperature; clearing on EVERY reply ->
+    the last case (a pending set-point turn, then "turn it on" from a third turn) sends the mode."""
     import intent_router
     import write_intent_gate
 
@@ -539,11 +541,32 @@ def test_an_answered_turn_does_not_veto_the_next_request(monkeypatch):
     asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", "room": "den", "mode": "cool",
                                                                                  "temperature": 22}), "member-x"))
     assert h.sent == [_mode("cool"), _temp(22.0)] and unit["on"] is True
-    # two turns truly in flight: the first to finish clears both, and the other's call is backed by nothing (fail closed)
+    # two turns truly in flight, one replies: NOTHING is removed, so the pending set-point turn still has to back the command
+    for first, second, sent, on in [
+        ("set the den to 22", "turn the den aircon on", [_temp(22.0)], False),               # the pending turn asked for no mode
+        ("put the den aircon on cool at 22", "what time is it", [_temp(22.0)], False),       # the other turn asked for none
+        ("put the den aircon on cool at 22", "yes turn it on", [_mode("cool"), _temp(22.0)], True),   # both asked
+    ]:
+        write_intent_gate.reset_state()
+        write_intent_gate.note_turn("member-x", first)
+        write_intent_gate.note_turn("member-x", second)
+        write_intent_gate.note_reply("member-x", "Done.")                              # ONE of the two has replied
+        assert len(write_intent_gate.climate_asks("member-x")) == 2, "a reply while another turn is in flight removes nothing"
+        unit = _unit(DEN, "Den Unit", target=23.0, on=False, state="off")
+        h = _House(monkeypatch, [unit], ROOMS)
+        monkeypatch.setattr(smart_home_service, "_ha_post", _stateful(h, unit))
+        asyncio.run(intent_router.execute_intent(intent_router.Intent("smart_home", {"action": "set", "room": "den", "mode": "cool",
+                                                                                     "temperature": 22}), "member-x"))
+        assert h.sent == sent and unit["on"] is on, (first, second)
+        write_intent_gate.note_reply("member-x", "Done.")                              # the last open turn replies
+        assert write_intent_gate.climate_asks("member-x") == []
+    # the reviewer's hole: a pending set-point turn, another turn replies, then a THIRD turn says "turn it on" - the first
+    # turn's call must not be backed by the third alone
     write_intent_gate.reset_state()
-    write_intent_gate.note_turn("member-x", "put the den aircon on cool at 22")
+    write_intent_gate.note_turn("member-x", "set the den to 22")
     write_intent_gate.note_turn("member-x", "what time is it")
     write_intent_gate.note_reply("member-x", "It's a quarter past four.")
+    write_intent_gate.note_turn("member-x", "turn the den aircon on")
     unit = _unit(DEN, "Den Unit", target=23.0, on=False, state="off")
     h = _House(monkeypatch, [unit], ROOMS)
     monkeypatch.setattr(smart_home_service, "_ha_post", _stateful(h, unit))

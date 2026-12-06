@@ -231,10 +231,16 @@ def note_reply(user_id: str, reply: str) -> None:
         uid = (user_id or "").strip()
         if not uid or mode() == "off":
             return
-        # The turn is over: its words no longer speak for a later tool call. Without this, any answered turn ("what time is
-        # it") vetoed an explicit climate ask made within the window after it. With two turns truly overlapping, the first
-        # to finish clears both, and the other's pending call is then backed by nothing (temperature only): fail closed.
-        _climate.pop(uid, None)
+        # A turn is over. When it was the member's LAST open turn, the window is cleared: an answered turn ("what time is it")
+        # no longer vetoes an explicit climate ask made after it. While another turn is still in flight NOTHING is removed
+        # (a reply does not say which turn it ends): every noted turn stays and every one must back a command, so a pending
+        # set-point turn is never left to be backed by a later turn's "turn it on" alone.
+        left = _climate_open.get(uid, 0) - 1
+        if left <= 0:
+            _climate_open.pop(uid, None)
+            _climate.pop(uid, None)
+        else:
+            _climate_open[uid] = left
         _offered.pop(uid, None)
         text = str(reply or "")
         ctx = _turns.get(uid)
@@ -252,6 +258,10 @@ def note_reply(user_id: str, reply: str) -> None:
 # A tool call carries no turn id, so a caller that must not act on the wrong turn's ask reads EVERY turn the member noted
 # inside the window. Entries older than the window are dropped when the next turn is noted and are never returned.
 _climate: dict = {}
+#: user id -> how many noted turns have not replied yet. A reply does not say WHICH turn it ends (there is no turn id here), so
+#: the window is cleared only when the LAST open turn replies; while any turn is still in flight every noted turn is kept and
+#: every one of them must back a command (a pending turn is never spoken for by a later one alone).
+_climate_open: dict = {}
 _climate_evicted_at = 0.0
 CLIMATE_WINDOW_S = 30.0
 _CLIMATE_KEPT = 16
@@ -277,11 +287,15 @@ def _note_climate(uid: str, text: str, now: float) -> None:
 
     kept, overflowed_at = _climate.pop(uid, ([], 0.0))
     kept = [(a, at) for a, at in kept if now - at <= CLIMATE_WINDOW_S]
+    if not kept:
+        _climate_open.pop(uid, None)                 # nothing left in the window: no turn of theirs is counted as in flight
+    _climate_open[uid] = _climate_open.get(uid, 0) + 1
     if len(kept) >= _CLIMATE_KEPT:
         kept, overflowed_at = kept[1:], now          # a turn still inside the window was dropped: readers are told (None)
     _climate[uid] = (kept + [(climate_ask.asks(text), now)], overflowed_at)
     global _climate_evicted_at
     while len(_climate) > _MAX:
+        _climate_open.pop(next(iter(_climate)), None)
         _climate.pop(next(iter(_climate)))
         _climate_evicted_at = now       # some member's window was lost: nobody's set is known complete until it has passed
 
@@ -296,6 +310,7 @@ def _noted(user_id: str) -> Optional[str]:
 def reset_state() -> None:
     global _climate_evicted_at
     _climate.clear()
+    _climate_open.clear()
     _climate_evicted_at = 0.0
     _turns.clear()
     _asked.clear()
