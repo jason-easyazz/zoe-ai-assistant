@@ -275,3 +275,92 @@ def test_the_household_wait_step_passes_the_whole_flow_as_its_night_bound_and_le
     assert 'num 90 "${ZOE_DEPLOY_NIGHT_WAIT_MAX_MIN:-90}"' in text, "the script's own default stays 90: a doc helper once changed it and was reverted"
     others = [int(m) for m in re.findall(r'num \d+ "\$\{ZOE_DEPLOY_(?:QUIET_MAX_WAIT_MIN|PROBE_WAIT_MAX_MIN):-(\d+)\}"', text)]
     assert step["timeout-minutes"] >= night + sum(others), "the runner must not kill the step before the script's own fail-loud path"
+
+
+# --- ONE lock across "is the night idle?" and the restart (review on #2778) -------------------------------------------
+# Without it the night timer could fire in the instant between the deploy's check and its restart. The deploy holds the lock for
+# the check + the restart; the night launcher takes it for an instant before it does anything. Negative controls run 2026-12-07,
+# each red here and then restored: the launcher's flock line removed (the launcher test: the driver started while the lock was
+# held); the deploy's `flock -w 60 8` replaced by `true` (the deploy test: the restart happened while the lock was held).
+import sys  # noqa: E402
+import time  # noqa: E402
+
+NIGHT_SH = REPO / "scripts" / "night" / "night_window.sh"
+LOCK_REL = ".zoe/night-window/start.lock"
+
+
+def _hold(lock: Path, seconds: float, released: Path) -> subprocess.Popen:
+    """Another process holding the lock for `seconds`, writing the time it let go."""
+    code = ("import fcntl,sys,time\nf=open(sys.argv[1],'w'); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[3],'w').write('held')\n"
+            "time.sleep(float(sys.argv[2])); open(sys.argv[3],'w').write(repr(time.time())); fcntl.flock(f, fcntl.LOCK_UN)\n")
+    p = subprocess.Popen([sys.executable, "-c", code, str(lock), str(seconds), str(released)])
+    for _ in range(200):
+        if released.exists():
+            return p
+        time.sleep(0.02)
+    p.kill()
+    raise AssertionError("the lock holder never started")
+
+
+def test_the_deploy_and_the_night_launcher_name_the_same_lock_file():
+    run = next(s for s in _steps() if s.get("name") == "Restart zoe-data (user service)")["run"]
+    assert f'NIGHT_START_LOCK="$HOME/{LOCK_REL}"' in run
+    sh = NIGHT_SH.read_text()
+    assert 'NIGHT=${NIGHT_DIR:-$HOME/.zoe/night-window}' in sh and 'START_LOCK="$NIGHT/start.lock"' in sh
+    # in the deploy the look at the night and the restart both sit between taking the lock and letting it go
+    take, look, restart, free = (run.index(x) for x in ("flock -w 60 8", "! night_unit_running; then", "systemctl --user restart zoe-data.service", "flock -u 8"))
+    assert take < look < restart < free
+
+
+def test_the_deploy_restart_waits_for_a_held_start_lock(world, tmp_path):
+    lock = world["home"] / LOCK_REL
+    released = tmp_path / "released"
+    holder = _hold(lock, 1.5, released)
+    r, restarted = _run_restart(world, tmp_path)
+    done = time.time()
+    holder.wait(timeout=10)
+    assert r.returncode == 0 and restarted, r.stdout + r.stderr
+    assert done >= float(released.read_text()), "zoe-data was restarted while someone else held the start lock"
+
+
+def _launch(tmp_path: Path, *args: str, wait_s: str = "30") -> tuple[subprocess.CompletedProcess, Path]:
+    night = tmp_path / "night"
+    stamp = tmp_path / "driver-started"
+    py = tmp_path / "fake-python"
+    py.write_text(f'#!/bin/bash\ndate +%s.%N > "{stamp}"\nexit 0\n')
+    py.chmod(0o755)
+    env = {**os.environ, "NIGHT_DIR": str(night), "NIGHT_PY": str(py), "NIGHT_START_LOCK_WAIT_S": wait_s}
+    return subprocess.run(["bash", str(NIGHT_SH), *args], capture_output=True, text=True, env=env, timeout=60), stamp
+
+
+@pytest.mark.parametrize("args", [("--presleep",), ("--after-stages", "offbox_backup")])
+def test_a_night_that_starts_during_the_deploys_restart_waits_for_it(tmp_path, args):
+    (tmp_path / "night").mkdir()
+    released = tmp_path / "released"
+    holder = _hold(tmp_path / "night" / "start.lock", 1.5, released)
+    r, stamp = _launch(tmp_path, *args)
+    holder.wait(timeout=10)
+    assert r.returncode == 0, r.stderr
+    assert float(stamp.read_text()) >= float(released.read_text()), "the night driver started while the deploy still held the start lock"
+
+
+@pytest.mark.parametrize("flag", ["--restore-only", "--summary", "--stop-own-stages", "--dry-run"])
+def test_the_restore_the_summary_and_the_stop_net_never_wait_on_the_start_lock(tmp_path, flag):
+    (tmp_path / "night").mkdir()
+    released = tmp_path / "released"
+    holder = _hold(tmp_path / "night" / "start.lock", 3.0, released)
+    r, stamp = _launch(tmp_path, flag)
+    assert r.returncode == 0 and released.read_text() == "held", "it ran while the lock was still held: it did not wait"
+    assert stamp.exists()
+    holder.kill()
+    holder.wait(timeout=10)
+
+
+def test_a_start_lock_that_never_frees_is_said_and_the_night_goes_on(tmp_path):
+    (tmp_path / "night").mkdir()
+    released = tmp_path / "released"
+    holder = _hold(tmp_path / "night" / "start.lock", 6.0, released)
+    r, stamp = _launch(tmp_path, "--presleep", wait_s="1")
+    assert r.returncode == 0 and stamp.exists() and "start lock" in r.stderr and released.read_text() == "held"
+    holder.kill()
+    holder.wait(timeout=10)

@@ -190,7 +190,60 @@ def test_a_failing_post_stage_never_stops_the_next_one_nor_the_restore(tmp_path)
     w.run()
     assert wake_order(host) == list(nw.RESTORE_ORDER)
     statuses = {j["name"]: j["status"] for j in w.jobs if j["backend"] == "after"}
-    assert len(statuses) == len(nw.POST_STAGE_NAMES) and "backup_verify" in statuses and statuses["backup_verify"] != "not run"
+    unit_stages = [n for n in nw.POST_STAGE_NAMES if n in nw.POST_STAGE_UNITS]
+    # every unit stage was STARTED (its wrapper ran, in flow order) and is recorded as failed with the wrapper's exit code - not skipped, not "not run", not ok
+    assert [r.split()[-1] for r in after_runs(host)] == [nw.POST_STAGE_UNITS[n] for n in unit_stages]
+    assert {n: statuses[n] for n in unit_stages} == {n: "failed(rc 1)" for n in unit_stages}, statuses
+    assert {j["name"]: j["rc"] for j in w.jobs if j["backend"] == "after" and j["name"] in unit_stages} == {n: 1 for n in unit_stages}
+    assert set(statuses) == set(nw.POST_STAGE_NAMES)
+    # control: the same night with nothing failing records those stages ok (so "failed" above is the failure's doing)
+    w2, host2, _ = run_flow(tmp_path / "ok")
+    w2.run()
+    assert {j["name"]: j["status"] for j in w2.jobs if j["backend"] == "after" and j["name"] in unit_stages} == {n: "ok" for n in unit_stages}
+
+
+def _stage_wrapper(tmp_path, state, start_rc=0):
+    """Run the REAL stage wrapper (FLOW_STAGE_SCRIPT) under bash with a recording `systemctl` on PATH that answers ``is-active`` with ``state``."""
+    import subprocess
+    bindir = tmp_path / "bin"
+    bindir.mkdir(parents=True, exist_ok=True)
+    log = tmp_path / "systemctl.log"
+    log.write_text("")
+    shim = bindir / "systemctl"
+    shim.write_text(f'#!/bin/bash\necho "$*" >> "{log}"\ncase "$*" in *is-active*) echo {state};; *"start --wait"*) exit {start_rc};; esac\nexit 0\n')
+    shim.chmod(0o755)
+    r = subprocess.run(["bash", "-c", nw.FLOW_STAGE_SCRIPT, "night-flow-stage", "zoe-offbox-backup.service"], capture_output=True, text=True,
+                       env={**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"}, timeout=30)
+    return r.returncode, log.read_text().splitlines()
+
+
+@pytest.mark.parametrize("state", nw.UNIT_RUNNING_STATES)
+def test_the_stage_wrapper_never_starts_a_unit_it_finds_running_at_its_last_look(tmp_path, state):
+    """A start someone else made after the driver's check: the wrapper's own look, its last act before the start, sees it - no start, no wait, the variable unset, exit 75."""
+    rc, calls = _stage_wrapper(tmp_path, state)
+    assert rc == nw.FLOW_STAGE_FOREIGN_RC
+    assert not [c for c in calls if " start " in f" {c} "], calls
+    assert calls[-1] == "--user unset-environment NIGHT_FLOW_STAGE"
+
+
+@pytest.mark.parametrize("state, start_rc", [("inactive", 0), ("failed", 0), ("inactive", 3)])
+def test_the_stage_wrapper_starts_an_idle_unit_and_hands_back_its_exit_and_control(tmp_path, state, start_rc):
+    rc, calls = _stage_wrapper(tmp_path, state, start_rc)
+    assert rc == start_rc
+    look, start = calls.index("--user is-active zoe-offbox-backup.service"), calls.index("--user start --wait zoe-offbox-backup.service")
+    assert calls.index("--user set-environment NIGHT_FLOW_STAGE=1") < look < start and start == look + 1, "the look is the last thing before the start"
+    assert calls[-1] == "--user unset-environment NIGHT_FLOW_STAGE"
+
+
+def test_a_unit_started_by_someone_else_just_before_the_stage_is_skipped_never_claimed_never_stopped(tmp_path):
+    w, host, cfg = run_flow(tmp_path, job_rc={"-c": nw.FLOW_STAGE_FOREIGN_RC})     # every wrapper's last look finds its unit running
+    w.run()
+    assert wake_order(host) == list(nw.RESTORE_ORDER)
+    recs = {j["name"]: j for j in w.jobs if j["backend"] == "after" and j["name"] in nw.POST_STAGE_UNITS}
+    assert recs and all(r["status"] == "skipped" and "started outside the flow" in r["notes"][0] for r in recs.values()), recs
+    for unit in nw.POST_STAGE_UNITS.values():
+        assert host.count(f"--user stop {unit}") == 0, unit                    # their run is never stopped by the flow
+    assert not list(cfg.night_dir.glob(nw.OWN_STAGES_PREFIX + "*.json")), "no claim is left for the exit net"
 
 
 def test_a_post_stage_that_raises_is_isolated(tmp_path):
@@ -301,11 +354,39 @@ def test_the_flow_ends_before_the_household_wakes_and_voice_is_back_at_the_exist
 
 # ── the planned sleep is not an outage ───────────────────────────────────────────────────────────────────────────
 
-def test_the_telegram_watchdog_stands_down_while_the_window_marker_exists():
+def _watchdog(tmp_path, *, marker: bool, healthy: bool):
+    """Run the watchdog unit's REAL ExecStart line (systemd's %h expanded to a throwaway home) with a recording `systemctl` and a `curl` that is healthy or not."""
+    import shlex
+    import subprocess
     body = "\n".join(ln for ln in (SETUP_SYSTEMD / "flue-zoe-telegram-watchdog.service").read_text().splitlines() if not ln.lstrip().startswith("#"))
     exec_line = next(ln for ln in body.splitlines() if ln.startswith("ExecStart="))
-    assert exec_line.index("WINDOW_OPEN") < exec_line.index("systemctl --user restart"), "the marker check comes before any restart"
-    assert "exit 0" in exec_line
+    home = tmp_path / "home"
+    (home / ".zoe" / "night-window").mkdir(parents=True, exist_ok=True)
+    marker_path = home / ".zoe" / "night-window" / "WINDOW_OPEN"
+    marker_path.touch() if marker else marker_path.unlink(missing_ok=True)
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    log = tmp_path / "calls.log"
+    log.write_text("")
+    for name, body_ in (("systemctl", f'echo "systemctl $*" >> "{log}"\nexit 0'), ("curl", f'echo "curl" >> "{log}"\nexit {0 if healthy else 22}')):
+        (bindir / name).write_text("#!/bin/bash\n" + body_ + "\n")
+        (bindir / name).chmod(0o755)
+    argv = shlex.split(exec_line[len("ExecStart="):].replace("%h", str(home)))
+    assert argv[:2] == ["/bin/bash", "-c"]
+    r = subprocess.run(argv, capture_output=True, text=True, env={**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "HOME": str(home)}, timeout=30)
+    return r, log.read_text().splitlines()
+
+
+def test_the_telegram_watchdog_stands_down_while_the_window_marker_exists(tmp_path):
+    """The real line, run: with the marker present it asks nothing and restarts nothing, even though the service is down (the planned sleep)."""
+    r, calls = _watchdog(tmp_path, marker=True, healthy=False)
+    assert r.returncode == 0 and calls == [] and "planned sleep" in r.stdout
+    # control: the same unhealthy service WITHOUT the marker is restarted (so the silence above is the marker's doing) ...
+    r, calls = _watchdog(tmp_path, marker=False, healthy=False)
+    assert calls == ["curl", "systemctl --user restart flue-zoe-telegram.service"], calls
+    # ... and a healthy one without the marker is left alone
+    r, calls = _watchdog(tmp_path, marker=False, healthy=True)
+    assert r.returncode == 0 and calls == ["curl"]
 
 
 def test_the_health_check_already_skips_the_spine_while_the_marker_exists():

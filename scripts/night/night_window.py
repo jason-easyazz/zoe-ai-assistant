@@ -1196,7 +1196,15 @@ INDEPENDENT_AFTER_STAGES = tuple(s.name for s in FLOW_STAGES if s.phase == "post
 UNIT_RUNNING_STATES = ("active", "activating", "deactivating", "reloading", "refreshing")
 #: How a post stage starts its unit. NIGHT_FLOW_STAGE=1 (set in the user manager for the length of the stage, always unset after) tells the off-box backup and the restore drill that the
 #: caller is the flow AFTER the sleep, so their "the night window owns the box" guards (clock band, night unit active) stand down; an OPEN sleep (the marker) still refuses them.
-FLOW_STAGE_SCRIPT = ('systemctl --user set-environment NIGHT_FLOW_STAGE=1; systemctl --user start --wait "$1"; rc=$?; '
+#: The wrapper asks ONCE MORE whether the unit is already running, as its last act before the start (review on #2778): the driver's own check and its t0 are a process
+#: spawn and a set-environment call earlier, and a start someone else made in that gap would have left "inactive" after t0 and so looked like ours. Seen running here = it
+#: is NOT started, NOT waited on, and the wrapper exits FLOW_STAGE_FOREIGN_RC (the driver then records the stage as skipped and drops its claim). What is left is the instant
+#: between this check and the next command; a unit name shared with hand runs cannot close it from outside systemd (a second start merges into the first one's job).
+FLOW_STAGE_FOREIGN_RC = 75
+FLOW_STAGE_SCRIPT = ('systemctl --user set-environment NIGHT_FLOW_STAGE=1; '
+                     'case "$(systemctl --user is-active "$1" 2>/dev/null)" in ' + "|".join(UNIT_RUNNING_STATES) + ') '
+                     f'systemctl --user unset-environment NIGHT_FLOW_STAGE; exit {FLOW_STAGE_FOREIGN_RC};; esac; '
+                     'systemctl --user start --wait "$1"; rc=$?; '
                      'systemctl --user unset-environment NIGHT_FLOW_STAGE; exit $rc')
 #: the unit a post stage starts (``systemctl --user start --wait``): the unit files stay, their TIMERS are gone (one flow, 2026-12-01)
 POST_STAGE_UNITS = {"voice_regression": "zoe-voice-regression.service", "serena_restart": "zoe-serena-pregate-restart.service",
@@ -2683,6 +2691,11 @@ class NightWindow(bk.Window):
             except Exception as exc:  # noqa: BLE001 - one stage never stops the next
                 self.event(f"job {job.name}: raised {type(exc).__name__}: {exc}; the next stage goes on")
                 rec = {"status": "killed"}
+            if job.unit and rec.get("rc") == FLOW_STAGE_FOREIGN_RC:
+                # the wrapper's last look found the unit already running: someone else started it after the driver's own check. Nothing was started or waited on by the flow.
+                rec.update(status="skipped", notes=[f"{job.unit} was started outside the flow between the driver's check and its start: not started, not claimed, never stopped by the flow"])
+                self.event(f"job {job.name}: skipped - {job.unit} was started outside the flow just before this stage's start")
+                confirmed[0] = ""                                 # whatever a tick saw in between was THEIR run: the claim is dropped below, and nothing is stopped
             if job.name == "router_finish" and str(rec.get("status")) not in ("ok", "idle", "degraded", "skipped", "no time", "not run"):
                 self.recover_router(job, rec)                  # every timeout / kill / failure path: the deploy may have been cut off mid-swap
             if job.unit and rec.get("status") in ("timeout", "killed"):

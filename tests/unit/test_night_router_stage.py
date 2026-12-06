@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -92,6 +93,56 @@ def test_the_stage_stops_and_starts_no_service_itself(tmp_path):
     units = (nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA)
     assert not [c for c in between if any(f"--user {verb} {u}" in c for verb in ("stop", "start", "restart") for u in units)], between
     assert not [c for c in between if "--user disable" in c or "--user mask" in c], between
+
+
+def test_the_real_stage_issues_no_stop_start_or_restart_of_any_unit_and_control(tmp_path, monkeypatch):
+    """The test above runs the WINDOW around a stand-in script, so it proves what the window does. This one runs the REAL stage (``router_selftrain.night_train``) with
+    only its heavy work replaced (trainer, export, scoring, the candidate read) and watches every process it spawns: it may ASK systemd (is-active), never change it."""
+    import subprocess
+    from types import SimpleNamespace
+    spawned: list = []
+
+    def fake_run(argv, *a, **k):
+        spawned.append([str(x) for x in argv])
+        return subprocess.CompletedProcess(argv, 3 if "is-active" in argv else 0, "", "")       # is-active: 3 = not running (the window stopped everything)
+
+    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "on")
+    monkeypatch.setattr(rs.subprocess, "run", fake_run)
+    monkeypatch.setattr(rs.subprocess, "Popen", lambda *a, **k: pytest.fail("the stage must not launch a process outside the watched seam"))
+    for name, value in (("PENDING", tmp_path / "pending.json"), ("SELFTRAIN_DIR", tmp_path / "st"), ("RUNS_DIR", tmp_path / "runs")):
+        monkeypatch.setattr(rs, name, value)
+    served = tmp_path / "served.gguf"
+    served.write_bytes(b"GGUF-incumbent")
+    monkeypatch.setattr(rs, "SERVED_GGUF", served)
+    monkeypatch.setattr(rs, "take_run_lock", lambda *a, **k: -1)
+    monkeypatch.setattr(rs, "mem_available_mb", lambda: 9000)
+    monkeypatch.setattr(rs, "free_disk_mb", lambda p: 99999)
+    monkeypatch.setattr(rs, "cuda_visible", lambda *a, **k: (True, "CUDA visible"))
+    monkeypatch.setattr(rs, "check_candidate", lambda args: (tmp_path / "candidate_X.jsonl", [{"text": "a"}, {"text": "b"}], {}))
+    monkeypatch.setattr(rs, "require_warm_start", lambda will_train=True: None)
+    monkeypatch.setattr(rs, "build_training_set", lambda c, s: tmp_path / "merged.jsonl")
+    ran: list = []
+
+    def fake_trainer(cmd, timeout_s=None):
+        ran.append("train")
+        (Path(cmd[cmd.index("--out") + 1]) / "merged").mkdir(parents=True, exist_ok=True)
+        return 31.0
+    monkeypatch.setattr(rs, "run_trainer", fake_trainer)
+    monkeypatch.setattr(rs, "export_gguf", lambda ck, stamp, journal, out=None: ran.append("export") or (tmp_path / "cand.gguf"))
+    scores = iter([rs.EvalScore(86.0, 0.0, 400.0, 81, "inc"), rs.EvalScore(90.0, 0.0, 420.0, 81, "cand")])
+    monkeypatch.setattr(rs, "run_eval", lambda gguf, port, out, launch, label, corpus=None: ran.append("eval") or next(scores))
+
+    assert rs.night_train(SimpleNamespace(budget_s=3000.0, candidate=None)) == 0
+    assert ran == ["train", "export", "eval", "eval"] and rs.PENDING.exists(), "the stage really ran, end to end"
+    changing = ("stop", "start", "restart", "kill", "disable", "enable", "mask", "reload", "set-environment", "unset-environment", "daemon-reload", "isolate")
+    systemd_calls = [c for c in spawned if c and os.path.basename(c[0]) == "systemctl"]
+    assert systemd_calls, "precondition: the stage asked systemd whether the household services are down"
+    assert not [c for c in systemd_calls if any(v in c for v in changing)], systemd_calls
+    assert not [c for c in spawned if os.path.basename(c[0]) in ("sudo", "pkill", "killall", "docker")], spawned
+    # control: the same watch SEES a stop when one is issued (the module's own helper, the way any code path in it would stop a unit)
+    spawned.clear()
+    rs.systemctl("stop", rs.BRAIN_UNIT, check=False)
+    assert [c for c in spawned if os.path.basename(c[0]) == "systemctl" and "stop" in c]
 
 
 def test_the_stage_is_budgeted_by_what_is_left_before_the_restore_reserve(tmp_path):

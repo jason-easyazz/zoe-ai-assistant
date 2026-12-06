@@ -611,16 +611,34 @@ jobs:
               *) return 0 ;;   # active, activating, or unreadable: treat as running (fail safe)
             esac
           }
-          for attempt in $(seq 1 500); do
-            [ -e "${NIGHT_MARKER}" ] || night_unit_running || break
+          # ONE LOCK across "is the night idle?" and the restart (review on #2778): without it the night timer could fire in the
+          # instant between the check and the restart, and zoe-data would be restarted inside the night's first stage. The night
+          # launcher (scripts/night/night_window.sh) takes the same lock for an instant before it does anything, so a night that
+          # starts while this step holds the lock WAITS for the restart to finish (seconds), and a night that started first is seen
+          # by the check below. The lock is held only for one check (+ the restart), never across a 30 s wait, and it is NOT the
+          # brain-window lock (see above). Lock-file path pinned to the launcher's by tests/unit/test_deploy_night_window_wait.py.
+          NIGHT_START_LOCK="$HOME/.zoe/night-window/start.lock"
+          mkdir -p "$(dirname "${NIGHT_START_LOCK}")"
+          exec 8>"${NIGHT_START_LOCK}"
+          restarted=0
+          for attempt in $(seq 1 501); do            # 500 waits of 30 s, and one last look after the last of them
+            if flock -w 60 8; then
+              if ! [ -e "${NIGHT_MARKER}" ] && ! night_unit_running; then
+                systemctl --user restart zoe-data.service
+                restarted=1
+              fi
+              flock -u 8
+            fi
+            [ "${restarted}" = 1 ] && break
+            [ "${attempt}" = 501 ] && break
             echo "Night window opened or its unit is running during this deploy (${NIGHT_MARKER}, zoe-night-window.service); NOT restarting zoe-data beside the 12B or inside an awake stage. Waiting 30s (${attempt}/500)."
             sleep 30
           done
-          if [ -e "${NIGHT_MARKER}" ] || night_unit_running; then
+          exec 8>&-
+          if [ "${restarted}" != 1 ]; then
             echo "::error::night window still open or its unit still active after 250 min: zoe-data was NOT restarted (the new code is pulled but not running). ${NIGHT_MARKER} / zoe-night-window.service; check ~/.zoe/night-reports/ALARM and run scripts/night/night_window.sh --restore-only if the window is over, then re-run this deploy."
             exit 1
           fi
-          systemctl --user restart zoe-data.service
           # Record which interpreter actually came up (B0.7: venv 3.12 vs system
           # 3.10) — what RUNS, read from the process, not the unit. Informational.
           PID="$(systemctl --user show -p MainPID --value zoe-data.service)"

@@ -28,5 +28,17 @@ case " $* " in
   *) trap restore EXIT; trap 'exit 130' INT; trap 'exit 143' TERM ;;
 esac
 
+# A deploy holds this lock across "is the night idle?" and its zoe-data restart (.github/workflows/deploy.yml, "Restart zoe-data"). Taking it here for an instant, before the
+# driver does anything, means a night that starts in that gap waits for the restart to finish (seconds) instead of having zoe-data restarted inside its first stage. Only the
+# invocations that START night work wait; the restore, the summary, a dry run and the stage stop net never do. A lock that cannot be had in 3 minutes is said and the night goes on:
+# a stuck deploy must never cost the household its night.
+START_LOCK="$NIGHT/start.lock"
+case " $* " in
+  *" --restore-only "*|*" --dry-run "*|*" --summary "*|*" --stop-own-stages "*) ;;
+  *) mkdir -p "$NIGHT" 2>/dev/null
+     flock -w "${NIGHT_START_LOCK_WAIT_S:-180}" "$START_LOCK" true 2>/dev/null \
+       || echo "[night_window] the start lock ($START_LOCK) was not free after ${NIGHT_START_LOCK_WAIT_S:-180}s (a deploy restarting zoe-data?); going on" >&2 ;;
+esac
+
 "$PY" "$HERE/night_window.py" "$@"
 exit $?
