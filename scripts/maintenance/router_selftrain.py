@@ -17,9 +17,14 @@ Stages (each recorded in the run journal, data/router_selftrain/runs/<stamp>.jso
                  re-measurement of the incumbent (never a stale results file —
                  the incumbent is whatever the sidecar is actually serving).
   2. TRAIN       warm-start from the production checkpoint lineage on
-                 (existing training sets + the candidate), CPU-only, nice'd,
-                 oom_score_adj=1000. Stops llama-server for the window if the
-                 box is too tight, and ALWAYS restores it.
+                 (existing training sets + the candidate), nice'd,
+                 oom_score_adj=1000. DEVICE: the graphics processor when it is
+                 usable (~20x faster than CPU), else CPU. The GPU path runs the
+                 guards, then stop brain+speech -> compact -> train -> restore
+                 (scripts/maintenance/gpu_train_window.py); the restore is in
+                 a `finally` and the run exits non-zero if the brain is not
+                 healthy at the end. The CPU path stops llama-server only if
+                 the box is too tight, and ALWAYS restores it.
   3. EXPORT      merged checkpoint → GGUF, via the pristine-tokenizer recipe
                  (transformers' re-serialized tokenizer breaks the converter).
   4. EVAL        the frozen 81-case corpus through the real production router,
@@ -44,8 +49,15 @@ Usage (repo root):
     # mine + train + eval, never promote — safe to run any time
     python3 scripts/maintenance/router_selftrain.py --dry-run
 
-Flag: ZOE_ROUTER_SELFTRAIN (default off) gates the weekly scheduled job in
-zoe-data. See docs/knowledge/router-selftrain-loop.md.
+    # rehearse the GPU stop/compact/short-train/restore path; promotes nothing
+    python3 scripts/maintenance/router_selftrain.py --rehearse
+
+    # the night window's two halves (run by scripts/night/night_window.py, never by hand; both no-ops unless the flag is on)
+    #   --night-train     INSIDE the sleep: GPU train + export + offline scoring -> pending.json. Stops/starts nothing, promotes nothing.
+    #   --finish-pending  AFTER the restore: live incumbent re-measure + replay gate + the unchanged ratchet + deploy.
+
+Flag: ZOE_ROUTER_SELFTRAIN (default off) arms the night window's router stage (and zoe-data's
+weekly in-process job, which the stage replaces). See docs/knowledge/router-selftrain-loop.md.
 """
 from __future__ import annotations
 
@@ -60,7 +72,12 @@ import sys
 import time
 import urllib.request
 from dataclasses import dataclass, field, asdict
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gpu_train_window as gw  # noqa: E402 - stdlib-only: the one stop/compact/restore sequence
 
 REPO = Path(__file__).resolve().parents[2]
 LABS = REPO / "labs"
@@ -78,6 +95,11 @@ SCOREBOARD = SELFTRAIN_DIR / "scoreboard.jsonl"
 # scheduler's timeout kills the child with SIGKILL, which no in-process handler
 # can catch, so the only thing that survives is what is on disk.
 DEPLOY_MARKER = SELFTRAIN_DIR / "deploy_in_progress.json"
+# Same idea for the GPU window: written before the brain/speech are stopped, removed
+# only once both are healthy again; --recover heals a SIGKILLed run from it.
+GPU_MARKER = SELFTRAIN_DIR / "gpu_window_open.json"
+# One run at a time (the weekly in-process job and the nightly unit are the same script).
+RUN_LOCK = Path(os.environ.get("ROUTER_SELFTRAIN_LOCK", "/tmp/zoe-router-selftrain.lock"))
 
 # --- the frozen eval corpus (NEVER a training input) ------------------------
 FROZEN_CORPUS = LABS / "needle-benchmark" / "corpus.jsonl"
@@ -127,6 +149,28 @@ MAX_RIG_DRIFT_PCT = 10.0
 # running a trainer; allow a small measurement band before calling it a
 # regression, but never allow a hard gate (chat-FP / p50) to fail.
 POST_DEPLOY_TOLERANCE_PCT = 2.0
+
+# --- training device ---------------------------------------------------------
+# Measured 2026-12-01: GPU ~2.7 s/optimizer step vs ~53 s on CPU (batch 8, accum 2).
+# 8 x 2 = 16 keeps the effective batch of the CPU defaults (4 x 4).
+GPU_BATCH = 8
+GPU_ACCUM = 2
+GPU_PLANNED_MIN = 120      # a manual GPU run's budget: ~30 min training + export + 4 evals + replay
+REHEARSE_PLANNED_MIN = 45
+REHEARSE_VOICE_MARGIN_MIN = 5
+REHEARSE_STEPS = 8         # optimizer steps in a rehearsal
+CPU_UNATTENDED_HOURS = 10  # a CPU round at ~53 s/step: what an unattended CPU run is assumed to need (the night-band check)
+VOICE_MARGIN_MIN = 20      # a manual GPU run: voice (brain + speech) must be back this long before its planned end
+DEVICES = ("auto", "gpu", "cpu")
+
+# --- the night window's two halves (docs/knowledge/router-selftrain-loop.md "Inside the night window") ---
+# INSIDE the sleep (--night-train): train + export + offline scoring -> PENDING. AFTER the restore (--finish-pending): live
+# incumbent re-measure + replay gate + the unchanged ratchet + deploy. PENDING is the hand-off between them.
+PENDING = SELFTRAIN_DIR / "pending.json"
+PENDING_MAX_AGE_H = 48         # a candidate whose replay gate could not run for two nights is stale: dropped, a fresh round may start
+PENDING_MAX_ATTEMPTS = 3       # finish attempts (inconclusive rig / replay did not run) before the candidate is dropped
+NIGHT_AFTER_TRAIN_RESERVE_S = 15 * 60   # of the stage's budget: the GGUF export + two scratch scorings + the pending record
+NIGHT_MIN_TRAIN_S = 33 * 60             # under this much training time the stage does not start: a round is a FIXED ~680 steps (~31 min at ~2.7 s + load), a killed one yields nothing
 
 MIN_FREE_DISK_MB = 4096
 MIN_TRAIN_MEM_MB = 2048  # train_lora.py refuses to start below this
@@ -415,6 +459,312 @@ def wait_for(fn, timeout: int = 90, interval: float = 2.0) -> bool:
 
 
 # ===========================================================================
+# Training device + run-level guards
+# ===========================================================================
+def cuda_visible(python: str | None = None) -> tuple:
+    """(ok, why): does the trainer's interpreter see a CUDA device? Read-only; needs neither sudo nor any service change."""
+    py = python or TRAIN_PYTHON
+    try:
+        p = subprocess.run([py, "-c", "import torch,sys; sys.exit(0 if torch.cuda.is_available() else 3)"],
+                           capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"could not ask {py} about CUDA ({type(exc).__name__})"
+    if p.returncode != 0:
+        return False, f"{py} reports no usable CUDA device (rc={p.returncode})"
+    return True, "CUDA visible"
+
+
+def gpu_usable(python: str | None = None) -> tuple:
+    """(ok, why) for a MANUAL GPU run (which opens its own stop/compact window): CUDA visible AND passwordless sudo for the
+    compaction. Read-only; stops nothing. (The night window's stage needs only cuda_visible: the window already compacted.)"""
+    ok, why = cuda_visible(python)
+    if not ok:
+        return ok, why
+    if not gw.can_compact():
+        return False, "the compaction privilege (zoe-mem-compact, or passwordless sudo before the helper is installed) is not available, so memory cannot be compacted (the GPU run needs it)"
+    try:
+        gw.compact_script()
+    except Exception as exc:  # noqa: BLE001 - an unimportable compaction helper must read as "GPU unavailable", never crash a night
+        return False, f"the shared compaction command could not be loaded ({type(exc).__name__})"
+    return True, "CUDA visible, compaction privilege available"
+
+
+def choose_device(requested: str, *, probe=None) -> tuple:
+    """-> (device, why) for a manual run. 'auto' = GPU when usable else CPU; 'gpu' = GPU or abort; 'cpu' = CPU."""
+    if requested not in DEVICES:
+        raise SystemExit(f"ABORT: unknown --device {requested!r} (use one of {', '.join(DEVICES)})")
+    if requested == "cpu":
+        return "cpu", "--device cpu"
+    ok, why = (probe or gpu_usable)()
+    if ok:
+        return "gpu", why
+    if requested == "gpu":
+        raise SystemExit(f"ABORT: GPU training unavailable: {why}")
+    return "cpu", f"GPU unavailable ({why}); CPU fallback"
+
+
+def scheduled_flag_on(env=None) -> bool:
+    """ZOE_ROUTER_SELFTRAIN (default off): arms zoe-data's weekly in-process job (if still installed) and the night window's router stage.
+    The ONE reader lives in scripts/lib/router_selftrain_flag.py, shared with the night window (which reads it in-process, never via --armed)."""
+    if str(REPO / "scripts" / "lib") not in sys.path:
+        sys.path.insert(0, str(REPO / "scripts" / "lib"))  # the sibling-import convention (scripts/AGENTS.md lib/)
+    import router_selftrain_flag  # noqa: PLC0415 - stdlib-only, side-effect free at import
+    return router_selftrain_flag.selftrain_armed(env)
+
+
+def require_before_end_by(clock, stage: str, now: datetime | None = None) -> None:
+    """Past the wall-clock cap: stop here, loudly. Nothing is promoted by a run that overran (the incumbent keeps serving).
+    `clock` is None for a manual CPU run, which has no cap."""
+    if clock is not None and clock.expired(now or datetime.now()):
+        raise SystemExit(f"ABORT: past the end-by {clock.end_by:%H:%M} before the {stage} stage — stopping; "
+                         "nothing is promoted, the incumbent keeps serving")
+
+
+def rehearse(args, journal: dict, stamp: str, clock) -> int:
+    """Daytime rehearsal of the GPU path: candidate + held-out guard -> merged set -> guards -> stop/compact -> REHEARSE_STEPS
+    optimizer steps -> restore. No incumbent eval, no export, no ratchet, no deploy, no scoreboard row. Promotes nothing."""
+    log("=== REHEARSAL (GPU stop -> compact -> a few steps -> restore; promotes nothing) ===")
+    try:
+        _candidate_path, rows, _meta = check_candidate(args)
+        require_warm_start(True)
+        merged = build_training_set(_candidate_path, stamp)
+        merged_ckpt = train(merged, stamp, journal, device="gpu", clock=clock,
+                            max_steps=REHEARSE_STEPS, run_name=f"rehearse_{stamp}")
+        journal["outcome"] = "rehearsed"
+        log(f"REHEARSAL OK: {REHEARSE_STEPS} steps on the GPU, brain and speech restored; checkpoint at {merged_ckpt} "
+            "(discarded, never exported)")
+        shutil.rmtree(merged_ckpt.parent, ignore_errors=True)
+        merged.unlink(missing_ok=True)
+        return 0
+    except SystemExit as e:
+        journal["outcome"] = "rehearsal_failed"
+        journal["error"] = str(e)
+        raise
+    finally:
+        journal["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        log(f"journal: {write_journal(journal)}")
+
+
+def load_pending() -> dict | None:
+    """The candidate the night stage left for the post-restore step, or None. Unreadable = None (never raises)."""
+    try:
+        return json.loads(PENDING.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def write_pending(rec: dict) -> None:
+    PENDING.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PENDING.with_suffix(".tmp")
+    tmp.write_text(json.dumps(rec, indent=1, default=str))
+    os.replace(tmp, PENDING)
+
+
+def night_train(args) -> int:
+    """INSIDE the night window's sleep: GPU train -> export -> offline scoring (candidate and incumbent on ONE scratch rig, back to back)
+    -> PENDING. Exit 0 = a candidate is pending; 3 = nothing to do tonight (degraded, visible in the report); anything else = failed.
+
+    The window already stopped the brain, speech, router sidecar and zoe-data, unloaded the 12B and compacted memory. So this stage
+    stops and starts NOTHING (the window's own restore brings everything back) and never touches the live sidecar. It also never
+    promotes: the ratchet needs the live sidecar and the replay gate needs the brain, so that half is `--finish-pending`, after the restore.
+    `--budget-s` is the wall clock the window hands it; the trainer is capped so the export and the scoring still fit."""
+    if not scheduled_flag_on():
+        print("NIGHT_JOB router_train SKIPPED ZOE_ROUTER_SELFTRAIN is off - no router training tonight", flush=True)   # the window's report picks up NIGHT_JOB lines
+        return 0
+    up = [u for u in (BRAIN_UNIT, gw.KOKORO_UNIT, SIDECAR_UNIT) if unit_active(u)]
+    if up:
+        raise SystemExit(f"ABORT: {', '.join(up)} is running - --night-train runs only inside the night window's sleep "
+                         "(it never stops a service itself; use --rehearse or a plain run by hand)")
+    _lock = take_run_lock()  # noqa: F841 - held until exit
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    journal = {"stamp": stamp, "stage": "night_train", "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    try:
+        pend = load_pending()
+        if pend:
+            age_h = (time.time() - float(pend.get("created", 0))) / 3600.0
+            if age_h < PENDING_MAX_AGE_H:
+                log(f"a candidate from {pend.get('stamp')} is still waiting for its replay gate + ratchet ({age_h:.1f} h) - not training another")
+                journal["outcome"] = "pending_unfinished"
+                return 3
+            log(f"the pending candidate {pend.get('stamp')} is {age_h:.0f} h old and never got through the replay gate: dropped")
+            PENDING.unlink(missing_ok=True)
+        try:
+            candidate_path, rows, _meta = check_candidate(args)
+            require_warm_start(True)
+        except SystemExit as exc:               # no mined candidate / no warm-start lineage: not a failure of the night
+            log(str(exc))
+            journal["outcome"] = "nothing_to_train"
+            return 3
+        ok, why = cuda_visible()
+        if not ok:
+            log(f"no GPU training tonight: {why}")
+            journal["outcome"] = "no_cuda"
+            return 3
+        avail = mem_available_mb()
+        if avail < MIN_TRAIN_MEM_MB:
+            log(f"MemAvailable {avail} MB < {MIN_TRAIN_MEM_MB} MB even inside the sleep - not training")
+            journal["outcome"] = "no_memory"
+            return 3
+        # The same free-disk floor the manual preflight() holds, checked on the filesystem the trainer's checkpoints and the GGUF export
+        # are written to (SELFTRAIN_DIR/work), BEFORE any of those large writes: a low-disk night is degraded, never a full filesystem.
+        disk_at = next((p for p in (SELFTRAIN_DIR / "work", *(SELFTRAIN_DIR / "work").parents) if p.exists()), REPO)
+        disk = free_disk_mb(disk_at)
+        if disk < MIN_FREE_DISK_MB:
+            log(f"only {disk} MB free disk at {disk_at} (< {MIN_FREE_DISK_MB} MB) - not training")
+            journal["outcome"] = "no_disk"
+            return 3
+        budget = args.budget_s if args.budget_s else 40 * 60.0
+        train_s = budget - NIGHT_AFTER_TRAIN_RESERVE_S
+        if train_s < NIGHT_MIN_TRAIN_S:
+            log(f"only {budget / 60:.0f} min handed to the stage; training needs {NIGHT_MIN_TRAIN_S / 60:.0f} + {NIGHT_AFTER_TRAIN_RESERVE_S / 60:.0f} min for export and scoring - not starting")
+            journal["outcome"] = "no_time"
+            return 3
+        merged = build_training_set(candidate_path, stamp)
+        run_dir = SELFTRAIN_DIR / "work" / f"run_{stamp}"
+        log("=== NIGHT TRAIN (GPU, inside the sleep; nothing is stopped or started here) ===")
+        mins = run_trainer(trainer_command("gpu", merged, run_dir), train_s)
+        journal["train"] = {"device": "gpu", "run_dir": str(run_dir), "minutes": round(mins, 1), "in_window": True}
+        merged_ckpt = run_dir / "merged"
+        if not merged_ckpt.exists():
+            raise SystemExit(f"ABORT: no merged checkpoint at {merged_ckpt}")
+        candidate_gguf = export_gguf(merged_ckpt, stamp, journal)
+        log("=== NIGHT SCORE (scratch sidecar; candidate and incumbent back to back on the same rig) ===")
+        incumbent_scratch = run_eval(SERVED_GGUF, SCRATCH_PORT, RUNS_DIR / f"{stamp}-incumbent-scratch.json",
+                                     launch=True, label="incumbent-scratch")
+        candidate = run_eval(candidate_gguf, SCRATCH_PORT, RUNS_DIR / f"{stamp}-candidate.json",
+                             launch=True, label="candidate")
+        write_pending({"stamp": stamp, "created": time.time(), "attempts": 0,
+                       "candidate_gguf": str(candidate_gguf), "candidate_dataset": candidate_path.name, "examples": len(rows),
+                       "incumbent_sha256": sha256(SERVED_GGUF),
+                       "incumbent_scratch": asdict(incumbent_scratch), "candidate": asdict(candidate)})
+        journal["outcome"] = "pending"
+        log(f"candidate {stamp} scored inside the sleep ({(time.time() - t0) / 60:.1f} min); the replay gate + ratchet run after the restore")
+        return 0
+    except SystemExit as exc:
+        journal["outcome"] = "aborted"
+        journal["error"] = str(exc)
+        raise
+    finally:
+        journal["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        log(f"journal: {write_journal(journal)}")
+
+
+def finish_pending(args) -> int:
+    """AFTER the restore (brain + live router sidecar healthy): re-measure the incumbent LIVE, check the rig, run the voice replay gate on
+    the CANDIDATE, apply the UNCHANGED ratchet (`decide_promotion`) and deploy on promote. Exit 0 = decided (promoted or rejected) or
+    nothing pending; 3 = could not decide tonight (kept pending, or dropped as stale/inconclusive)."""
+    if not scheduled_flag_on():
+        return 0
+    pend = load_pending()
+    if not pend:
+        log("no candidate is pending - nothing to finish")
+        return 0
+    _lock = take_run_lock()  # noqa: F841 - held until exit
+    if DEPLOY_MARKER.exists():
+        log("stale deploy marker found - a previous run was interrupted mid-deploy")
+        if recover() != 0:
+            raise SystemExit("ABORT: could not recover the sidecar from an interrupted deploy; refusing to promote on top of it")
+    stamp = pend["stamp"]
+    journal = {"stamp": stamp, "stage": "finish_pending", "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    candidate_gguf = Path(pend["candidate_gguf"])
+    try:
+        ok, why = validate_gguf(candidate_gguf)
+        if not ok:
+            log(f"the pending candidate is not a usable GGUF ({why}): dropped")
+            PENDING.unlink(missing_ok=True)
+            journal["outcome"] = "dropped_invalid"
+            return 3
+        if not SERVED_GGUF.exists() or sha256(SERVED_GGUF) != pend.get("incumbent_sha256"):
+            log("the served model changed since the candidate was scored (a promotion or rollback happened): the scoring is stale, dropped")
+            PENDING.unlink(missing_ok=True)
+            journal["outcome"] = "dropped_stale"
+            return 3
+        if not (unit_active(SIDECAR_UNIT) and http_ok(BRAIN_HEALTH)):
+            log("the router sidecar or the brain is not healthy: cannot measure or replay - the candidate stays pending")
+            journal["outcome"] = "kept_pending_unhealthy"
+            return 3
+        pend["attempts"] = int(pend.get("attempts", 0)) + 1
+        write_pending(pend)
+        incumbent = run_eval(SERVED_GGUF, LIVE_PORT, RUNS_DIR / f"{stamp}-incumbent.json", launch=False, label="incumbent")
+        incumbent_scratch = EvalScore(**pend["incumbent_scratch"])
+        candidate = EvalScore(**pend["candidate"])
+        ok, why = check_measurement_validity(incumbent, incumbent_scratch)
+        journal["measurement_validity"] = {"ok": ok, "reason": why, "incumbent_live": asdict(incumbent),
+                                           "incumbent_scratch": asdict(incumbent_scratch)}
+        if not ok:
+            log(f"INCONCLUSIVE: {why}")
+            journal["outcome"] = "inconclusive"
+            if pend["attempts"] >= PENDING_MAX_ATTEMPTS:
+                PENDING.unlink(missing_ok=True)
+            return 3
+        replay = replay_gate(journal, candidate_gguf=candidate_gguf)
+        if not replay.ran:
+            log(f"the replay gate did not run ({replay.detail}): the candidate stays pending (a skip is not a pass)")
+            journal["outcome"] = "replay_did_not_run"
+            if pend["attempts"] >= PENDING_MAX_ATTEMPTS:
+                PENDING.unlink(missing_ok=True)
+            return 3
+        log("=== 5. RATCHET (candidate vs incumbent, same rig) ===")
+        decision = decide_promotion(incumbent_scratch, candidate, replay)
+        journal["ratchet"] = {"checks": decision.checks, "reasons": decision.reasons, "incumbent_live": asdict(incumbent),
+                              "incumbent_scratch": asdict(incumbent_scratch), "candidate": asdict(candidate), "replay": asdict(replay)}
+        for name, ok in decision.checks.items():
+            log(f"  [{'PASS' if ok else 'FAIL'}] {name}")
+        for r in decision.reasons:
+            log(f"  reason: {r}")
+        rc = 0
+        if not decision.promote:
+            log("REJECTED - incumbent keeps serving. Candidate discarded.")
+            journal["outcome"] = "rejected"
+        else:
+            try:
+                rc = deploy(candidate_gguf, stamp, incumbent, journal)
+                journal["outcome"] = "promoted" if rc == 0 else "rolled_back"
+            except SystemExit as exc:
+                # deploy() refuses BEFORE touching any file ("ABORT: refusing to deploy - ..."; e.g. the swap guard: policy not legacy, or the
+                # served file is not the r2 lineage). That is "skipped: swap refused", not a failure of the night: the candidate is dropped
+                # (it can never swap while the guard refuses) and the stage ends exit 3 (degraded, no --recover). Any other abort stays fatal.
+                if not str(exc).startswith("ABORT: refusing to deploy"):
+                    raise
+                log(f"skipped: swap refused ({exc})")
+                journal["outcome"] = "skipped_swap_refused"
+                journal["swap_refused"] = str(exc)
+                PENDING.unlink(missing_ok=True)
+                return 3
+        scoreboard_append({
+            "stamp": stamp, "outcome": journal["outcome"], "examples": pend.get("examples"),
+            "candidate_dataset": pend.get("candidate_dataset"),
+            "incumbent_live_overall": incumbent.overall_pct, "incumbent_scratch_overall": incumbent_scratch.overall_pct,
+            "candidate_overall": candidate.overall_pct, "delta_overall": round(candidate.overall_pct - incumbent_scratch.overall_pct, 1),
+            "candidate_chat_fp": candidate.chat_fp_pct, "candidate_p50_ms": candidate.p50_ms,
+            "replay_ran": replay.ran, "replay_passed": replay.passed, "checks": decision.checks, "in_night_window": True})
+        PENDING.unlink(missing_ok=True)
+        return rc
+    except SystemExit as exc:
+        journal["outcome"] = "aborted"
+        journal["error"] = str(exc)
+        raise
+    finally:
+        journal["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        log(f"journal: {write_journal(journal)}")
+
+
+def take_run_lock(path: Path = RUN_LOCK):
+    """One self-train run at a time (the weekly in-process job, a manual run and the night window's two halves are the same script). Returns the open fd."""
+    import fcntl
+    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise SystemExit(f"ABORT: another router self-train run holds {path}")
+    return fd
+
+
+# ===========================================================================
 # Stages
 # ===========================================================================
 def latest_candidate(explicit: str | None) -> Path:
@@ -452,11 +802,14 @@ def run_eval(gguf: Path, port: int, out: Path, launch: bool,
     if launch:
         cmd.append("--launch-sidecar")
     log(f"EVAL[{label}]: {gguf.name} on :{port}")
+    # A result file from an EARLIER attempt (a candidate that stays pending is re-measured under the same `<stamp>-incumbent.json`) must never stand in for this
+    # run: remove it first, then require a clean exit AND a file this run wrote. An evaluation that aborted (e.g. exit 2 at its memory floor) is an ABORT, not a score.
+    out.unlink(missing_ok=True)
     proc = subprocess.run(cmd, cwd=str(REPO), env=env,
                           capture_output=True, text=True)
-    if not out.exists():
+    if proc.returncode != 0 or not out.exists():
         raise SystemExit(
-            f"ABORT: eval [{label}] produced no results.\n"
+            f"ABORT: eval [{label}] produced no results (exit {proc.returncode}).\n"
             f"stdout:\n{proc.stdout[-3000:]}\nstderr:\n{proc.stderr[-3000:]}")
     summary = json.loads(out.read_text())["summary"]
     score = EvalScore.from_summary(summary, source=label)
@@ -465,8 +818,8 @@ def run_eval(gguf: Path, port: int, out: Path, launch: bool,
     return score
 
 
-def preflight(args, journal: dict, will_train: bool = True) -> tuple:
-    log("=== 1. PRE-FLIGHT ===")
+def check_candidate(args) -> tuple:
+    """The candidate dataset + its held-out guard (recomputed against the frozen corpus). -> (path, rows, meta)."""
     candidate_path = latest_candidate(args.candidate)
     meta_path = candidate_path.with_suffix(".meta.json")
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
@@ -485,7 +838,10 @@ def preflight(args, journal: dict, will_train: bool = True) -> tuple:
         raise SystemExit("ABORT: held-out guard failed:\n  - " + "\n  - ".join(reasons))
     log(f"candidate: {candidate_path.name} ({len(rows)} examples) — "
         "held-out guard OK, no frozen-corpus leakage")
+    return candidate_path, rows, meta
 
+
+def require_warm_start(will_train: bool = True) -> None:
     if will_train and not WARM_START.exists():
         raise SystemExit(
             f"ABORT: warm-start checkpoint {WARM_START} is missing.\n"
@@ -498,6 +854,12 @@ def preflight(args, journal: dict, will_train: bool = True) -> tuple:
             f"{BASE_HF} on the committed datasets, KEEP runs/<gen>/merged — then "
             "point ZOE_ROUTER_WARM_START at it. See "
             "docs/knowledge/router-selftrain-loop.md.")
+
+
+def preflight(args, journal: dict, will_train: bool = True) -> tuple:
+    log("=== 1. PRE-FLIGHT ===")
+    candidate_path, rows, meta = check_candidate(args)
+    require_warm_start(will_train)
 
     disk = free_disk_mb(SERVED_DIR if SERVED_DIR.exists() else REPO)
     if disk < MIN_FREE_DISK_MB:
@@ -560,55 +922,124 @@ def build_training_set(candidate_path: Path, stamp: str) -> Path:
     return merged
 
 
-def train(merged: Path, stamp: str, journal: dict) -> Path:
-    log("=== 2. TRAIN ===")
-    run_dir = SELFTRAIN_DIR / "work" / f"run_{stamp}"
-    brain_was_up = unit_active(BRAIN_UNIT)
-    stopped_brain = False
+def _deprioritize() -> None:
+    # first OOM-killed if the box gets tight — the live services matter
+    # more than this training run, which can simply be re-run.
+    with open("/proc/self/oom_score_adj", "w") as f:
+        f.write("1000")
+
+
+def trainer_command(device: str, merged: Path, run_dir: Path, max_steps: int | None = None) -> list:
+    """The train_lora.py command line. GPU: batch 8 x accum 2 and --require-gpu (a silent CPU fallback with the brain
+    stopped would be an hours-long outage). CPU: --cpu, the trainer's own defaults."""
+    cmd = ["nice", "-n", "10", TRAIN_PYTHON, str(FINETUNE / "train_lora.py"), "--variant", "functok"]
+    if device == "gpu":
+        cmd += ["--require-gpu", "--batch", str(GPU_BATCH), "--accum", str(GPU_ACCUM)]
+    else:
+        cmd += ["--cpu"]
+    cmd += ["--model-dir", str(WARM_START), "--data", str(merged), "--out", str(run_dir),
+            "--epochs", str(args_epochs())]
+    if max_steps:
+        cmd += ["--max-steps", str(int(max_steps))]
+    return cmd
+
+
+def run_trainer(cmd: list, timeout_s: float | None = None) -> float:
+    """Run the trainer; return minutes. A timeout kills it and aborts (the GPU window's `finally` then restores the brain)."""
+    log("train: " + " ".join(cmd))
+    t0 = time.time()
     try:
-        if mem_available_mb() < MIN_TRAIN_MEM_MB and brain_was_up:
-            log(f"MemAvailable {mem_available_mb()} MB < {MIN_TRAIN_MEM_MB} MB — "
-                f"stopping {BRAIN_UNIT} for the training window")
-            systemctl("stop", BRAIN_UNIT)
-            stopped_brain = True
-            time.sleep(3)
-        avail = mem_available_mb()
-        if avail < MIN_TRAIN_MEM_MB:
-            raise SystemExit(
-                f"ABORT: MemAvailable {avail} MB < {MIN_TRAIN_MEM_MB} MB even "
-                "after freeing the brain — not starting a doomed training run")
+        proc = subprocess.run(cmd, cwd=str(REPO), preexec_fn=_deprioritize, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        raise SystemExit("ABORT: training hit the voice-back deadline and was killed — the brain and speech are being "
+                         "restored; nothing was exported or promoted")
+    mins = (time.time() - t0) / 60
+    if proc.returncode != 0:
+        raise SystemExit(f"ABORT: training failed rc={proc.returncode}")
+    log(f"training done in {mins:.1f} min")
+    return mins
 
-        cmd = ["nice", "-n", "10", TRAIN_PYTHON, str(FINETUNE / "train_lora.py"),
-               "--variant", "functok", "--cpu",
-               "--model-dir", str(WARM_START),
-               "--data", str(merged),
-               "--out", str(run_dir),
-               "--epochs", str(args_epochs())]
-        log("train: " + " ".join(cmd))
 
-        def _deprioritize() -> None:
-            # first OOM-killed if the box gets tight — the live services matter
-            # more than this training run, which can simply be re-run.
-            with open("/proc/self/oom_score_adj", "w") as f:
-                f.write("1000")
+def cpu_fallback_refusal(clock: "gw.RunClock | None", now: datetime | None = None) -> str:
+    """Why a CPU round must NOT start now, or ''. With a clock (a GPU run's deadline): it must finish, brain restored, before the clock's voice-back time. Without one, unattended
+    (no terminal): it must not run into the night band (the same check main() makes for a plain CPU run). A run by hand with a terminal and no clock is the operator's call."""
+    now = now or datetime.now()
+    need = timedelta(hours=CPU_UNATTENDED_HOURS)
+    if clock is not None:
+        if now + need > clock.voice_back_by:
+            return (f"a CPU round needs ~{CPU_UNATTENDED_HOURS} h and voice must be back by {clock.voice_back_by:%H:%M} "
+                    f"({(clock.voice_back_by - now).total_seconds() / 3600:.1f} h left)")
+        return ""
+    if not sys.stdout.isatty():
+        clash = gw.band_conflict(now, now + need)
+        if clash:
+            return f"unattended, {clash}"
+    return ""
 
-        t0 = time.time()
-        proc = subprocess.run(cmd, cwd=str(REPO), preexec_fn=_deprioritize)
-        mins = (time.time() - t0) / 60
-        if proc.returncode != 0:
-            raise SystemExit(f"ABORT: training failed rc={proc.returncode}")
-        log(f"training done in {mins:.1f} min")
-        journal["train"] = {"run_dir": str(run_dir), "minutes": round(mins, 1),
-                            "stopped_brain": stopped_brain}
-    finally:
-        # NEVER leave the brain stopped.
-        if stopped_brain:
-            log(f"restoring {BRAIN_UNIT}")
-            systemctl("start", BRAIN_UNIT, check=False)
-            if wait_for(lambda: http_ok(BRAIN_HEALTH), timeout=180):
-                log("brain healthy again")
-            else:
-                log(f"WARNING: {BRAIN_UNIT} did not report healthy — CHECK THE BOX")
+
+def train(merged: Path, stamp: str, journal: dict, *, device: str = "cpu",
+          clock: "gw.RunClock | None" = None, max_steps: int | None = None,
+          run_name: str | None = None, allow_cpu_fallback: bool = False) -> Path:
+    log(f"=== 2. TRAIN ({device.upper()}) ===")
+    run_dir = SELFTRAIN_DIR / "work" / (run_name or f"run_{stamp}")
+    if device == "gpu":
+        if clock is None:
+            raise SystemExit("ABORT: internal error — a GPU run needs a clock (end-by / voice-back-by)")
+        # Guards FIRST: they raise with nothing stopped. Locks next (a held lock refuses, nothing stopped).
+        gw.check_guards(clock, log=log)
+        try:
+            with gw.HeldLocks():
+                with gw.GpuWindow(marker=GPU_MARKER, log=log):
+                    # the brain, speech and compaction are in place; whatever happens in here, __exit__ restores them
+                    avail = mem_available_mb()
+                    if avail < MIN_TRAIN_MEM_MB:
+                        raise SystemExit(f"ABORT: MemAvailable {avail} MB < {MIN_TRAIN_MEM_MB} MB even with the brain and "
+                                         "speech stopped — not starting a doomed training run")
+                    budget = clock.train_budget_s(datetime.now())
+                    if budget < 10 * 60:
+                        raise SystemExit(f"ABORT: only {budget / 60:.0f} min left before voice must be back — not training")
+                    mins = run_trainer(trainer_command("gpu", merged, run_dir, max_steps), budget)
+            journal["train"] = {"device": "gpu", "run_dir": str(run_dir), "minutes": round(mins, 1),
+                                "steps_cap": max_steps, "stopped_brain": True, "stopped_speech": True}
+        except gw.WindowUnavailable as exc:
+            # raised by __enter__ AFTER it restored everything it had stopped
+            if not allow_cpu_fallback:
+                raise SystemExit(f"ABORT: could not open the GPU window ({exc}); everything was restored")
+            # The CPU round (CPU_UNATTENDED_HOURS) is checked AGAIN here against the SAME clock: the check in main() was made for a GPU job's two hours, not for ten of CPU.
+            # A fallback that cannot finish before end-by (or, unattended, that runs into the night band) is refused: skipping a night's training beats a long CPU run.
+            why = cpu_fallback_refusal(clock)
+            if why:
+                raise SystemExit(f"ABORT: could not open the GPU window ({exc}); everything was restored; the CPU fallback is refused: {why}")
+            log(f"GPU window could not open ({exc}); everything restored — falling back to CPU")
+            return train(merged, stamp, journal, device="cpu", clock=clock, max_steps=max_steps, run_name=run_name)
+    else:
+        brain_was_up = unit_active(BRAIN_UNIT)
+        stopped_brain = False
+        try:
+            if mem_available_mb() < MIN_TRAIN_MEM_MB and brain_was_up:
+                log(f"MemAvailable {mem_available_mb()} MB < {MIN_TRAIN_MEM_MB} MB — "
+                    f"stopping {BRAIN_UNIT} for the training window")
+                systemctl("stop", BRAIN_UNIT)
+                stopped_brain = True
+                time.sleep(3)
+            avail = mem_available_mb()
+            if avail < MIN_TRAIN_MEM_MB:
+                raise SystemExit(
+                    f"ABORT: MemAvailable {avail} MB < {MIN_TRAIN_MEM_MB} MB even "
+                    "after freeing the brain — not starting a doomed training run")
+            mins = run_trainer(trainer_command("cpu", merged, run_dir, max_steps),
+                               clock.train_budget_s(datetime.now()) if clock is not None else None)       # a clock = a hard deadline (killed, brain restored by the finally below)
+            journal["train"] = {"device": "cpu", "run_dir": str(run_dir), "minutes": round(mins, 1),
+                                "stopped_brain": stopped_brain}
+        finally:
+            # NEVER leave the brain stopped.
+            if stopped_brain:
+                log(f"restoring {BRAIN_UNIT}")
+                systemctl("start", BRAIN_UNIT, check=False)
+                if wait_for(lambda: http_ok(BRAIN_HEALTH), timeout=180):
+                    log("brain healthy again")
+                else:
+                    raise gw.RestoreFailed(f"ALARM: {BRAIN_UNIT} did not report healthy after the CPU training window — CHECK THE BOX")
 
     merged_ckpt = run_dir / "merged"
     if not merged_ckpt.exists():
@@ -855,6 +1286,21 @@ def recover() -> int:
     """
     log("=== RECOVER ===")
     rc = 0
+    # A GPU window left open by a killed run: brain AND speech were stopped. Restore in the measured order
+    # (stop speech, compact, brain, THEN speech) - but never under a run that is still alive and holding the lock.
+    if GPU_MARKER.exists():
+        try:
+            fd = take_run_lock()
+        except SystemExit:
+            log("a GPU window marker exists but another run holds the run lock - leaving the window to that run")
+            return 1
+        try:
+            log("a GPU training window was left open - restoring the brain and speech from its marker")
+            if not gw.recover_from_marker(GPU_MARKER, log=log):
+                log("OPERATOR ACTION REQUIRED: the brain/speech restore from the GPU window marker did not verify")
+                rc = 1
+        finally:
+            os.close(fd)
     if not http_ok(BRAIN_HEALTH):
         log(f"brain not healthy — starting {BRAIN_UNIT}")
         systemctl("start", BRAIN_UNIT, check=False)
@@ -1131,12 +1577,40 @@ def main() -> int:
     ap.add_argument("--epochs", type=float, default=2.0)
     ap.add_argument("--skip-train", metavar="GGUF",
                     help="evaluate an already-exported candidate GGUF (debug)")
+    ap.add_argument("--recover-if-marked", action="store_true",
+                    help="the night unit's ExecStopPost net: run --recover ONLY when a deploy or GPU-window marker is on disk "
+                         "(a stage was cut off mid-swap / mid-window); otherwise exit 0 at once, touching nothing (self-train off = no work)")
+    ap.add_argument("--armed", action="store_true",
+                    help="exit 0 when ZOE_ROUTER_SELFTRAIN is on, 10 when it is off - the night window asks this BEFORE it unloads "
+                         "the 12B for the router stage (the script stays the one reader of its own flag)")
     ap.add_argument("--recover", action="store_true",
                     help="idempotent crash recovery: ensure the brain is up and, if a "
                          "deploy was interrupted, restore the last-known-good GGUF")
+    ap.add_argument("--device", choices=DEVICES,
+                    default=os.environ.get("ROUTER_TRAIN_DEVICE", "auto"),
+                    help="training device: auto = the graphics processor when usable (CUDA visible, passwordless sudo "
+                         "for compaction) else CPU; gpu = GPU or abort; cpu = CPU only")
+    ap.add_argument("--night-train", action="store_true",
+                    help="the night window's INSIDE-THE-SLEEP stage (run by night_window.py, never by hand): GPU train + export + "
+                         "offline scoring of candidate and incumbent on one scratch rig -> pending.json. Stops/starts nothing "
+                         "(the window owns the box), promotes nothing. A no-op unless ZOE_ROUTER_SELFTRAIN is on")
+    ap.add_argument("--finish-pending", action="store_true",
+                    help="the night window's AFTER-THE-RESTORE step: live incumbent re-measure, replay gate on the candidate, "
+                         "the unchanged ratchet, deploy on promote. A no-op unless ZOE_ROUTER_SELFTRAIN is on and a candidate is pending")
+    ap.add_argument("--budget-s", type=float, default=None,
+                    help="with --night-train: the wall-clock seconds this stage may use (the window passes what is left before the restore)")
+    ap.add_argument("--rehearse", action="store_true",
+                    help="daytime rehearsal: guards -> stop -> compact -> a few training steps on the GPU -> restore. "
+                         "No export, no eval, no promotion, no scoreboard row")
     args = ap.parse_args()
     _EPOCHS = args.epochs
 
+    if args.armed:
+        return 0 if scheduled_flag_on() else 10
+    if args.recover_if_marked:
+        if not (DEPLOY_MARKER.exists() or GPU_MARKER.exists()):
+            return 0                              # nothing was in flight: no brain check, no unit touched
+        return recover()
     if args.recover:
         return recover()
 
@@ -1147,11 +1621,50 @@ def main() -> int:
             "There is no force/override flag. A candidate that cannot pass the "
             "ratchet is not safe to serve — fix the model, not the gate.")
 
+    if args.night_train or args.finish_pending:
+        if args.skip_train or args.rehearse or args.dry_run or (args.night_train and args.finish_pending):
+            raise SystemExit("ABORT: --night-train / --finish-pending are the night window's stages; they combine with nothing else")
+        return night_train(args) if args.night_train else finish_pending(args)
+    if args.skip_train and args.rehearse:
+        raise SystemExit("ABORT: --skip-train is a manual debug mode; it cannot be combined with --rehearse")
+
+    # one run at a time, held for the whole process (released when it exits)
+    _run_lock_fd = take_run_lock()  # noqa: F841 - kept open on purpose
+
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    journal = {"stamp": stamp, "dry_run": args.dry_run,
+    journal = {"stamp": stamp, "dry_run": args.dry_run or args.rehearse, "rehearse": args.rehearse,
                "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
-    log(f"router self-train run {stamp}{' (DRY RUN — will not promote)' if args.dry_run else ''}")
+    log(f"router self-train run {stamp}{' (DRY RUN — will not promote)' if args.dry_run else ''}"
+        f"{' (REHEARSAL — trains a few steps, promotes nothing)' if args.rehearse else ''}")
+
+    # A GPU window left open by a killed run means the brain / speech may still be down:
+    # restore them before anything else (this process holds the run lock, so no run is alive).
+    if GPU_MARKER.exists():
+        log("stale GPU window marker found — a previous run was killed while the brain/speech were stopped")
+        if not gw.recover_from_marker(GPU_MARKER, log=log):
+            raise gw.RestoreFailed("ALARM: could not restore the brain/speech left stopped by a previous run — "
+                                   "OPERATOR ACTION REQUIRED (see the restore command in the log above)")
+
+    device, device_why = choose_device("gpu" if args.rehearse else args.device)
+    log(f"training device: {device} ({device_why})")
+    clock = None
+    if device == "gpu":
+        planned = REHEARSE_PLANNED_MIN if args.rehearse else GPU_PLANNED_MIN
+        margin = REHEARSE_VOICE_MARGIN_MIN if args.rehearse else VOICE_MARGIN_MIN
+        clock = gw.plan_clock(datetime.now(), end_by=None, planned_min=planned, voice_margin_min=margin)
+        log(f"clock: end-by {clock.end_by:%H:%M}, brain+speech back by {clock.voice_back_by:%H:%M}")
+        gw.check_guards(clock, log=log)      # refuse NOW, before the incumbent re-measure - nothing is stopped by this
+    elif not args.skip_train and not sys.stdout.isatty():
+        # An UNATTENDED CPU run (zoe-data's weekly in-process job, whose Sat 01:00 slot now sits beside the night window) is ~10 h of
+        # CPU: it must not start where it would run into the 01:50-05:00 night band. A run by hand (a terminal) is unaffected.
+        clash = gw.band_conflict(datetime.now(), datetime.now() + timedelta(hours=CPU_UNATTENDED_HOURS))
+        if clash:
+            raise SystemExit(f"ABORT: an unattended CPU training run ({CPU_UNATTENDED_HOURS} h) is refused: {clash}. "
+                             "The night window trains the router on the GPU (--post-jobs router_train); run this by hand to override the hour")
+
+    if args.rehearse:
+        return rehearse(args, journal, stamp, clock)
 
     # A marker left behind means a previous run was killed mid-deploy and the
     # sidecar may be serving an unverified model. Heal that before measuring
@@ -1174,9 +1687,12 @@ def main() -> int:
             log(f"=== 2-3. TRAIN/EXPORT skipped — using {candidate_gguf}")
         else:
             merged = build_training_set(candidate_path, stamp)
-            merged_ckpt = train(merged, stamp, journal)
+            merged_ckpt = train(merged, stamp, journal, device=device, clock=clock,
+                                allow_cpu_fallback=(args.device == "auto"))
+            require_before_end_by(clock, "export")
             candidate_gguf = export_gguf(merged_ckpt, stamp, journal)
 
+        require_before_end_by(clock, "eval")
         log("=== 4. EVAL (scratch sidecar — live :11436 untouched) ===")
         # Both models are measured on the SAME scratch rig, back to back, one
         # sidecar at a time. Comparing a candidate measured on scratch against an
@@ -1197,6 +1713,7 @@ def main() -> int:
                              RUNS_DIR / f"{stamp}-candidate.json",
                              launch=True, label="candidate")
 
+        require_before_end_by(clock, "replay")
         replay = replay_gate(journal, candidate_gguf=candidate_gguf)
 
         log("=== 5. RATCHET (candidate vs incumbent, same rig) ===")
@@ -1222,6 +1739,7 @@ def main() -> int:
         else:
             # post-deploy is judged against the incumbent's own LIVE score — the
             # model this one replaced, measured on the same (live) rig.
+            require_before_end_by(clock, "deploy")   # never START a deploy past the cap (a started one is never interrupted)
             rc = deploy(candidate_gguf, stamp, incumbent, journal)
             journal["outcome"] = "promoted" if rc == 0 else "rolled_back"
 

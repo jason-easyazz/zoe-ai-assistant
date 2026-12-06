@@ -990,9 +990,9 @@ async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path
 # The surrounding try/except swallowed that as a logger.warning, so
 # music_discovery_weekly NEVER registered while its flag was on (2026-07-19
 # onward) and the Zoe Discovery playlist was never refreshed.
-# router_selftrain_weekly carried the identical latent defect — correctly
-# unregistered while its flag was off, and guaranteed to fail the same silent
-# way the moment self-training was enabled.
+# The (since removed) weekly router self-train job carried the identical latent
+# defect — correctly unregistered while its flag was off, and guaranteed to fail
+# the same silent way the moment self-training was enabled.
 #
 # Keep these at module level. Both are self-contained (they capture nothing from
 # lifespan), and the jobs that always worked — music_history.observe_once,
@@ -1056,80 +1056,9 @@ async def _run_music_discovery_batch() -> None:
         logger.error("music discovery batch rc=%s:\n%s", proc.returncode, tail)
 
 
-async def _run_router_selftrain() -> None:
-    import subprocess as _sp
-    import sys as _sys
-
-    from async_subprocess import run_to_completion as _run_off_loop
-
-    _script = os.path.normpath(os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "..", "..", "scripts", "maintenance", "router_selftrain.py"))
-    _timeout = int(os.environ.get(
-        "ZOE_ROUTER_SELFTRAIN_TIMEOUT_S", "28800"))  # 8h: CPU train is slow
-    _brain = os.environ.get("ZOE_BRAIN_UNIT", "llama-server.service")
-    _env = dict(os.environ)
-    # no login session in a scheduled job — point systemctl at the user bus
-    _env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-
-    # NOTE: every spawn here goes through async_subprocess.run_to_completion
-    # (fork+exec inside a thread pool). asyncio.create_subprocess_exec forks
-    # ON the loop thread, which in this large multi-threaded process can
-    # deadlock pre-exec and freeze the whole API — that is the 2026-06-29
-    # outage. See services/zoe-data/AGENTS.md.
-    from async_subprocess import QueueTimeout as _QT
-    from async_subprocess import env_float_failsafe
-    _qwait = env_float_failsafe("ZOE_SCHEDULED_QUEUE_WAIT_S", 1200.0)
-    try:
-        proc = await _run_off_loop(
-            [_sys.executable, _script], env=_env, timeout=_timeout,
-            queue_timeout=_qwait)
-    except _QT:
-        # NO child ever started — pool saturated. --recover exists to undo a
-        # KILLED training run (brain stopped / GGUF mid-swap); firing it here
-        # would restart the live brain over a run that never began.
-        logger.error("router self-train never started: subprocess pool saturated "
-                     "— skipping --recover (nothing to recover)")
-        return
-    except _sp.TimeoutExpired:
-        # The helper KILLs the child on timeout (SIGKILL — no in-process
-        # handler survives it). So a timeout can land (a) inside a training
-        # window with llama-server stopped, or (b) mid-deploy, after the
-        # served GGUF was swapped but before the new model passed its live
-        # checks — leaving the sidecar on an UNVERIFIED model.
-        # `--recover` is the idempotent cleanup for both: it ensures the
-        # brain is up and, if the on-disk deploy marker says a swap was in
-        # flight, restores the last-known-good GGUF and restarts onto it.
-        # Safe to run when nothing is broken.
-        logger.error("router self-train timed out after %ss (child killed) "
-                     "— running --recover", _timeout)
-        try:
-            _rec = await _run_off_loop(
-                [_sys.executable, _script, "--recover"],
-                env=_env, timeout=900, queue_timeout=_qwait)
-            _rtail = (_rec.stdout or b"").decode(errors="replace")[-1500:]
-            if _rec.returncode == 0:
-                logger.info("router self-train recovery ok:\n%s", _rtail)
-            else:
-                logger.error(
-                    "router self-train RECOVERY FAILED (rc=%s) — OPERATOR "
-                    "ACTION REQUIRED (brain may be down and/or the sidecar "
-                    "may be serving an unverified model):\n%s",
-                    _rec.returncode, _rtail)
-        except Exception as _rexc:
-            logger.error(
-                "router self-train RECOVERY FAILED (%s) — OPERATOR ACTION "
-                "REQUIRED: brain (%s) may be down and the sidecar may be "
-                "serving an unverified model", _rexc, _brain)
-        return
-
-    tail = (proc.stdout or b"").decode(errors="replace")[-3000:]
-    if proc.returncode == 0:
-        logger.info("router self-train ok:\n%s", tail)
-    else:
-        # rc!=0 includes an auto-rollback — loud on purpose.
-        logger.error("router self-train rc=%s:\n%s\n%s", proc.returncode, tail,
-                     (proc.stderr or b"").decode(errors="replace")[-1000:])
+# (The weekly in-process router self-train job was removed 2026-12-01: the router trains as a stage of
+# the night window - scripts/night/night_window.py --post-jobs router_train, docs/knowledge/night-window.md
+# section 21. Crash recovery for a killed run is the window unit's own ExecStopPost + router_selftrain.py --recover.)
 
 
 @asynccontextmanager
@@ -1537,37 +1466,8 @@ async def lifespan(app: FastAPI):
         except Exception as _md_exc:
             logger.warning("Music discovery not scheduled (non-fatal): %s", _md_exc)
 
-    # Weekly router self-training — retrain the two-stage router's stage-2
-    # decoder on mined real-traffic mistakes and PROMOTE ONLY IF PROVABLY BETTER
-    # (scripts/maintenance/router_selftrain.py owns the ratchet: no accuracy
-    # regression, zero chat-FP, p50 under budget, voice replay gate passed —
-    # otherwise the incumbent keeps serving). The script's only production
-    # mutation is swapping the sidecar model file + restarting that one unit,
-    # and it auto-rolls-back to last-known-good on any post-deploy failure.
-    # DISABLED by default (ZOE_ROUTER_SELFTRAIN=off) — the operator flips it on
-    # only after verifying a manual --dry-run. Cadence via
-    # ZOE_ROUTER_SELFTRAIN_DOW (default sat) + _HOUR (default 1, a quiet window
-    # that does not collide with the sun@3 music batch: training may stop the
-    # brain for hours). See docs/knowledge/router-selftrain-loop.md.
-    if os.environ.get("ZOE_ROUTER_SELFTRAIN", "off").lower() in ("on", "true", "1"):
-        try:
-            from proactive.scheduler import get_scheduler as _get_aps
-
-            _get_aps().add_job(
-                _run_router_selftrain,
-                trigger="cron",
-                day_of_week=os.environ.get("ZOE_ROUTER_SELFTRAIN_DOW", "sat"),
-                hour=int(os.environ.get("ZOE_ROUTER_SELFTRAIN_HOUR", "1")),
-                id="router_selftrain_weekly",
-                replace_existing=True,
-                coalesce=True,
-                max_instances=1,
-            )
-            logger.info("Weekly router self-train scheduled (%s @ %sh)",
-                        os.environ.get("ZOE_ROUTER_SELFTRAIN_DOW", "sat"),
-                        os.environ.get("ZOE_ROUTER_SELFTRAIN_HOUR", "1"))
-        except Exception as _rst_exc:
-            logger.warning("Router self-train not scheduled (non-fatal): %s", _rst_exc)
+    # (The weekly router self-train job is no longer scheduled here: it is a stage of the night
+    # window now - docs/knowledge/night-window.md section 21. ZOE_ROUTER_SELFTRAIN still arms it, in the script.)
 
     # Multica board polling loop (30s interval, no-op if ZOE_MULTICA=false)
     async def _multica_poll_loop():

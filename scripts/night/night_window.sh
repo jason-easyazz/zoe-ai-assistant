@@ -2,7 +2,7 @@
 # night_window.sh - the 12B night window, and its last safety net.
 #
 #   scripts/night/night_window.sh --dry-run        the arithmetic for every lever combination, which fits TODAY, the plan; changes nothing
-#   scripts/night/night_window.sh                  the window (the timer runs this at 02:50; hard cap 65 min; over by 03:55)
+#   scripts/night/night_window.sh                  the window (the timer runs it at 02:00, the pre-sleep phase first, Zoe sleeps ~02:20; hard cap 95 min; over by 03:55)
 #   scripts/night/night_window.sh --trial          12B-only measurement: K1-K5 on the 12B and on the 4B at 32k, then restore
 #   scripts/night/night_window.sh --restore-only   put everything back (idempotent)
 #
@@ -24,8 +24,24 @@ restore() {
   fi
 }
 case " $* " in
-  *" --restore-only "*|*" --dry-run "*|*" --summary "*) ;;          # these never need the net (a dry run and a summary change nothing; restore-only IS the net)
+  *" --restore-only "*|*" --dry-run "*|*" --summary "*|*" --stop-own-stages "*) ;;          # these never need the net (a dry run, a summary and the stage stop net stop/start no household service; restore-only IS the net)
   *) trap restore EXIT; trap 'exit 130' INT; trap 'exit 143' TERM ;;
+esac
+
+# A deploy holds this lock across "is the night idle?" and its zoe-data restart (.github/workflows/deploy.yml, "Restart zoe-data"). Taking it here for an instant, before the
+# driver does anything, means a night that starts in that gap waits for the restart to finish (seconds) instead of having zoe-data restarted inside its first stage. Only the
+# invocations that START night work wait; the restore, the summary, a dry run and the stage stop net never do. FAIL CLOSED (review on #2778): night work never starts while the
+# lock is held. It waits up to 15 minutes (the deploy holds it for one check and one restart; a dead holder frees it, flock is released with the process), then REFUSES: nothing
+# is started and it exits 75. For the pre-sleep phase that is a skipped backup slot (ExecStartPre=-); for the night itself the timer's 03:05 / 03:15 retry slots try again.
+START_LOCK="$NIGHT/start.lock"
+case " $* " in
+  *" --restore-only "*|*" --dry-run "*|*" --summary "*|*" --stop-own-stages "*) ;;
+  *) mkdir -p "$NIGHT" 2>/dev/null
+     if ! flock -w "${NIGHT_START_LOCK_WAIT_S:-900}" "$START_LOCK" true 2>/dev/null; then
+       echo "[night_window] REFUSED: the start lock ($START_LOCK) was not free after ${NIGHT_START_LOCK_WAIT_S:-900}s (a deploy is restarting zoe-data, or the lock file cannot be opened); nothing was started" >&2
+       trap - EXIT
+       exit 75
+     fi ;;
 esac
 
 "$PY" "$HERE/night_window.py" "$@"

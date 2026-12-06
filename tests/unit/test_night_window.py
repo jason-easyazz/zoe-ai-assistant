@@ -127,6 +127,19 @@ class FakeHost(nw.NightHost):
         self.start_refused_from = start_refused_from                 # N >= 1: the Nth and later `systemd-run` of the 12B are refused outright (rc 1), not a load failure
         self.trial_no_output, self.probe_hang_drop = trial_no_output, probe_hang_drop
         self.free_gap, self.gap_heal = free_gap, gap_heal          # MemFree = MemAvailable - gap (page cache that is 'available' but not FREE); each compaction heals gap_heal of it
+        self.invocations: "dict[str, str]" = {}                    # a unit's systemd InvocationID (show -p InvocationID); a new one per start
+        self.inactive_exit: "dict[str, int]" = {}                  # InactiveExitTimestampMonotonic (us) per unit
+        self.stage_running: "set[str]" = set()                     # post-stage units whose `start --wait` is running (or was cut off by a timeout and is still running)
+        self._inv_n = 0
+
+    def start_stage_unit(self, unit):
+        """What `systemctl --user start` does to a post-stage unit: a NEW InvocationID, and the unit runs."""
+        if unit in self.stage_running:
+            return                                                  # `start` on a running unit is a no-op: same invocation, same timestamps
+        self._inv_n += 1
+        self.invocations[unit] = f"inv-{unit.split('.')[0]}-{self._inv_n}"
+        self.inactive_exit[unit] = int(self.t * 1_000_000)        # InactiveExitTimestampMonotonic: the fake's monotonic clock (mono() == t) in microseconds
+        self.stage_running.add(unit)
 
     def mem_field_mb(self, path, name):
         return self.mem_available_mb(path) - (self.free_gap if name == "MemFree" else 0.0)
@@ -193,18 +206,25 @@ class FakeHost(nw.NightHost):
         if prog == "systemctl":
             sub, unit = argv[2], (argv[-1] if len(argv) > 3 else "")
             if sub == "is-active":
+                if unit in self.stage_running:
+                    return bk.Result(0, "activating\n")
                 if unit in self.busy:
                     return bk.Result(0, "active\n")
                 if unit == nw.NIGHT_UNITS["llm"]:
                     return bk.Result(0, "active\n" if self.llm_up else "failed\n")
                 return bk.Result(0, "active\n" if self.active.get(unit, False) else "inactive\n")
             if sub == "show":
+                if "InactiveExitTimestampMonotonic" in line:
+                    return bk.Result(0, f"{self.inactive_exit.get(unit, 0)}\n")
+                if "InvocationID" in line:
+                    return bk.Result(0, self.invocations.get(unit, "") + "\n")
                 return bk.Result(0, f"/cg/{unit}\n" if "ControlGroup" in line else "MainPID=0\n")
             if sub == "cat":
                 return bk.Result(0, LIVE_UNIT)
             if sub in ("start", "restart") and unit in nw.HEALTH:
                 self.active[unit] = True
             if sub == "stop":
+                self.stage_running.discard(unit)
                 if unit in nw.HEALTH:
                     self.active[unit] = False
                 if unit == nw.NIGHT_UNITS["llm"]:
@@ -262,7 +282,7 @@ class FakeHost(nw.NightHost):
                 return a[a.index("--ctx-size") + 1]
         return 32768
 
-    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0):
+    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if argv[0] == "curl":                                       # the speed probe: a watched curl whose reply lands in the log file
             self.cmds.append((list(argv), False))
             self.watched_timeouts.append(timeout)
@@ -275,6 +295,9 @@ class FakeHost(nw.NightHost):
             return bk.Result(res.rc, "")
         name = os.path.basename(argv[1]) if len(argv) > 1 else argv[0]
         self.cmds.append((list(argv), True))
+        stage_unit = argv[-1] if "night-flow-stage" in argv else ""
+        if stage_unit:
+            self.start_stage_unit(stage_unit)
         self.in_job = True
         try:
             tick()
@@ -286,6 +309,8 @@ class FakeHost(nw.NightHost):
         rc = self.job_rc.get(name, self.job_rc.get("*", 0))
         if isinstance(rc, list):                                    # successive answers (the 12B run, then the 4B fallback); the last repeats
             rc = rc.pop(0) if len(rc) > 1 else rc[0]
+        if stage_unit and rc != 124:
+            self.stage_running.discard(stage_unit)                  # `start --wait` returned: the unit finished (a timeout leaves it running, as systemd would)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text(f"NIGHT_JOB {name} ok\nsecret household text that must stay out of the report\n")
         if "--out" in argv and not self.trial_no_output:            # the trial driver
@@ -297,7 +322,12 @@ class FakeHost(nw.NightHost):
 
 
 def make(tmp_path, *, cfg_kw=None, argv=(), host_cls=None, **host_kw):
-    args = nw.build_parser().parse_args(list(argv))
+    argv = list(argv)
+    if not any(a.startswith("--router-selftrain") for a in argv):
+        # what the unit does: systemd expands ZOE_ROUTER_SELFTRAIN from its env file into --router-selftrain=... (the window itself never reads the variable).
+        # The autouse fixture below sets it on (as before); a test of the OFF path sets it off itself.
+        argv.append(f"--router-selftrain={os.environ.get('ZOE_ROUTER_SELFTRAIN', 'off')}")
+    args = nw.build_parser().parse_args(argv)
     cfg_kw = {"night_mind_script": tmp_path / "absent" / "zoe-night-mind.py", "omi_day_review_script": tmp_path / "absent" / "zoe-omi-day-review.py",
               "struggle_proposals_script": tmp_path / "absent" / "zoe-struggle-proposals.py",
               "self_review_script": tmp_path / "absent" / "zoe-self-review.py",
@@ -323,6 +353,9 @@ def make(tmp_path, *, cfg_kw=None, argv=(), host_cls=None, **host_kw):
 @pytest.fixture(autouse=True)
 def _private_locks(tmp_path, monkeypatch):
     monkeypatch.setattr(bk.Window, "HARNESS_LOCK", str(tmp_path / "harness.lock"))
+    # make() hands ZOE_ROUTER_SELFTRAIN to the window as --router-selftrain (as the unit does): armed by default here, as before; a test of the OFF path sets it off
+    # itself. Never the box's own value.
+    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "on")
 
 
 _FOUR = ("llama-server.service", "kokoro-tts.service", "functiongemma-router.service", "zoe-data.service")
@@ -498,7 +531,7 @@ def test_the_cap_with_no_wait_is_unchanged_and_the_deadline_is_the_next_end_by_a
     w, _, _ = make(tmp_path, start=at(2, 50))
     assert w.compute_cap() == 65.0 and w.end_by_deadline() == at(3, 55)
     late, _, _ = make(tmp_path, argv=["--anytime", "--end-by", "03:00"], start=at(23, 30))
-    assert late.end_by_deadline() == at(3, 0, day=10) and late.compute_cap() == 65.0      # tomorrow's 03:00 is right when it has not passed yet
+    assert late.end_by_deadline() == at(3, 0, day=10) and late.compute_cap() == 95.0     # tomorrow's 03:00 is right when it has not passed yet
 
 
 def test_the_end_cannot_be_configured_into_the_voice_gate():
@@ -668,7 +701,7 @@ def test_the_report_is_written_private_with_counts_and_no_job_output(tmp_path):
     assert {r["name"] for r in js["jobs"]} >= {"digest", "dreaming", "night_mind"} and any(r["status"] == "skipped" for r in js["jobs"] if r["name"] == "night_mind")
     assert all(r["tokens_predicted"] == 1000 for r in js["jobs"] if r["status"] == "ok" and r["backend"] == "12B")
     assert oct(md.stat().st_mode & 0o777) == "0o600" and oct(cfg.report_dir.stat().st_mode & 0o777) == "0o700"
-    assert "Night window 2026-10-09" in text and "qat ctx 32768 KV q8_0" in text and "| digest | 12B | ok |" in text
+    assert "Night window 2026-10-09" in text and "qat ctx 32768 KV q8_0" in text and "| digest | 12B | ran | ok |" in text
 
 
 def test_only_the_units_that_were_active_before_are_stopped_and_woken(tmp_path):
@@ -785,7 +818,7 @@ def _lane_probe(host, lane_path, seen):
     """Record, at every job start, whether a second process could take the test lane (False = the window holds it)."""
     real = host.run_watched
 
-    def run_watched(argv, timeout, env, tick, log_path, interval=5.0):
+    def run_watched(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         fd = os.open(lane_path, os.O_CREAT | os.O_RDWR, 0o666)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1382,7 +1415,7 @@ def _trial_cells(tmp_path, *, pretty):
     real = host.run_watched
     cells_argv: list = []
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--cells" in argv:
             cells_argv.append(list(argv))
             host.cmds.append((list(argv), True))
@@ -1459,7 +1492,7 @@ def _cells_host(tmp_path, *, kill=False, verdicts=None, argv=("--cells-only",), 
     calls: list = []
     verdicts = verdicts or {"K1": "PASS", "K2": "PASS", "K6": "FAIL", "K7": "ERROR"}
 
-    def rw(argv_, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv_, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--cells" in argv_:
             calls.append({"argv": list(argv_), "timeout": timeout})
             host.cmds.append((list(argv_), True))
@@ -1754,7 +1787,7 @@ def test_a_trial_phase_without_a_result_is_not_an_ok_outcome_and_the_12b_timeout
     w, host, cfg = make(tmp_path, argv=["--trial"], start=at(3, 5))
     real = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--out" in argv and argv[argv.index("--model-name") + 1] == "12B":
             host.cmds.append((list(argv), True))
             host.t += 720
@@ -1803,7 +1836,7 @@ SYSTEMD = REPO / "scripts" / "night" / "systemd"
 def test_the_service_template_survives_a_long_night_and_always_restores():
     text = (SYSTEMD / "zoe-night-window.service").read_text()
     body = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-    assert "Type=oneshot" in body and re.search(r"TimeoutStartSec=(\d+)", body) and int(re.search(r"TimeoutStartSec=(\d+)", body).group(1)) >= 65 * 60 + 600
+    assert "Type=oneshot" in body and re.search(r"TimeoutStartSec=(\d+)", body) and int(re.search(r"TimeoutStartSec=(\d+)", body).group(1)) >= 95 * 60 + 600
     assert "ExecStopPost=%h/assistant/scripts/night/night_window.sh --restore-only" in body and re.search(r"^ExecStart=%h/assistant/scripts/night/night_window\.sh( .*)?$", body, re.M)
     assert "EnvironmentFile=%h/assistant/services/zoe-data/.env" in body and "[Install]" not in body              # never enabled by itself: the timer is the entry
     assert not re.search(r"^(After|Requires|Wants|BindsTo)=.*(zoe-data|llama-server)", body, re.M)               # it STOPS those units: it must not depend on them
@@ -1812,9 +1845,9 @@ def test_the_service_template_survives_a_long_night_and_always_restores():
 def test_the_timer_template_never_fires_in_the_daytime_and_starts_after_the_other_nightly_jobs():
     text = (SYSTEMD / "zoe-night-window.timer").read_text()
     body = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-    assert "OnCalendar=*-*-* 02:30:00" in body and "Persistent=false" in body and "Persistent=true" not in body
+    assert "OnCalendar=*-*-* 02:00:00" in body and "Persistent=false" in body and "Persistent=true" not in body
     h, m = re.search(r"OnCalendar=\*-\*-\* (\d+):(\d+)", body).groups()
-    assert (int(h) * 60 + int(m)) >= 2 * 60 + 30                          # the window starts at 02:30: it runs the backup and the memory export itself (--presleep), no longer after their timers
+    assert (int(h) * 60 + int(m)) >= 2 * 60                               # the window starts at 02:00 (02:30 before the router-train stage): it runs the backup and the memory export itself (--presleep), no longer after their timers
     latest = int(h) * 60 + int(m) + 2                                      # RandomizedDelaySec=120
     assert nw.NightCfg().end_by - latest >= 35 + nw.NightCfg().reserve_min   # even the latest start leaves a usable window before 03:55 (the cap shrinks to fit)
 
@@ -1860,12 +1893,12 @@ def test_the_timer_slot_is_the_documented_slot_and_the_window_fits_inside_it():
     assert end_by == _exec_start_args()[_exec_start_args().index("--end-by") + 1]
     h, m = (int(x) for x in on_calendar.split()[1].split(":")[:2])
     start, latest = h * 60 + m, h * 60 + m + delay // 60
-    assert start >= 2 * 60 + 30                                                    # the window's own clock now: --presleep runs the backup, then the export (a copy before the digest), BEFORE it sleeps Zoe
+    assert start >= 2 * 60                                                         # the window's own clock now: --presleep runs the backup, then the export (a copy before the digest), BEFORE it sleeps Zoe
     cfg = nw.NightCfg()
     assert cfg.night_hours[0] <= start <= cfg.night_hours[1]                       # inside the hours the script itself accepts without --anytime
     assert cfg.end_by - latest >= 35 + cfg.reserve_min                              # even the latest start leaves a usable window
     presleep_allowance = 20                                                        # backup (measured up to ~10 min) + export (~5) + margin, before the window proper starts
-    assert cfg.end_by - (start + presleep_allowance) >= cfg.cap_min                # the window proper (ExecStart) still gets the whole default 65-minute cap: nothing shrinks it
+    assert cfg.end_by - (start + presleep_allowance) >= cfg.cap_min                # the window proper (ExecStart) still gets the whole default 95-minute cap (12B jobs + the router-train stage): nothing shrinks it
 
 
 def test_the_service_guards_memory_restores_on_every_exit_and_writes_one_journal_line():
@@ -1875,7 +1908,7 @@ def test_the_service_guards_memory_restores_on_every_exit_and_writes_one_journal
     assert stops[0] == "ExecStopPost=%h/assistant/scripts/night/night_window.sh --restore-only"          # the restore first, always
     assert "night_window.sh --summary" in stops[1] and "systemd-cat -t zoe-night-window" in stops[1] and stops[1].startswith("ExecStopPost=-")      # then ONE journal line, whose failure never fails the unit
     assert "SERVICE_RESULT" in stops[1]                                              # priority err when the unit failed
-    assert "Type=oneshot" in body and int(re.search(r"TimeoutStartSec=(\d+)", body).group(1)) >= 65 * 60 + 600
+    assert "Type=oneshot" in body and int(re.search(r"TimeoutStartSec=(\d+)", body).group(1)) >= 95 * 60 + 600
 
 
 def test_the_shell_wrapper_needs_no_restore_net_for_a_summary():
@@ -1905,6 +1938,39 @@ def test_the_installer_adds_two_units_absorbs_dreaming_and_the_uninstaller_undoe
     un = subprocess.run(["bash", script, "--uninstall"], capture_output=True, text=True, env=env, timeout=60)
     assert un.returncode == 0 and list((tmp_path / "units").iterdir()) == [] and not (tmp_path / "nd" / "INSTALLED").exists()
     assert "enable --now zoe-dreaming.timer" in (tmp_path / "calls").read_text().split("disable --now zoe-night-window.timer")[1]
+
+
+def test_the_router_stop_net_is_installed_only_at_the_self_training_switch_on(tmp_path):
+    """The plain install leaves the router drop-in ABSENT; --with-router-recover --dry-run prints it and changes nothing; --with-router-recover installs exactly
+    that drop-in (and daemon-reloads); a later plain reinstall (or a flag-off, which runs nothing here) does not remove it; --uninstall removes it with its unit.
+    Control run: the copy line taken out of router_recover() -> the drop-in is missing after --with-router-recover."""
+    shim = tmp_path / "systemctl"
+    shim.write_text(textwrap.dedent(f"""\
+        #!/bin/bash
+        echo "systemctl $*" >> {tmp_path}/calls
+        case "$*" in *"is-enabled"*) echo disabled; exit 1;; esac
+        exit 0
+        """))
+    shim.chmod(0o755)
+    env = {**os.environ, "NIGHT_SYSTEMCTL": str(shim), "NIGHT_UNIT_DIR": str(tmp_path / "units"), "NIGHT_DIR": str(tmp_path / "nd"), "HOME": str(tmp_path)}
+    script = str(REPO / "scripts/night/install_night_window.sh")
+    run = lambda *a: subprocess.run(["bash", script, *a], capture_output=True, text=True, env=env, timeout=60)
+    dropin = tmp_path / "units" / "zoe-night-window.service.d" / "50-router-recover.conf"
+    refused = run("--with-router-recover")                                                  # the night unit is not installed yet: refused, nothing written
+    assert refused.returncode != 0 and not dropin.exists()
+    assert run().returncode == 0
+    assert not dropin.exists() and not dropin.parent.exists()                                # a plain install: no router net
+    dry = run("--with-router-recover", "--dry-run")
+    assert dry.returncode == 0 and f"DRY-RUN: cp {REPO}/scripts/night/systemd/zoe-night-window.service.d/50-router-recover.conf {dropin}" in dry.stdout and not dropin.exists()
+    (tmp_path / "calls").write_text("")
+    on = run("--with-router-recover")
+    assert on.returncode == 0, on.stderr
+    assert dropin.read_text() == (REPO / "scripts/night/systemd/zoe-night-window.service.d/50-router-recover.conf").read_text()
+    assert "daemon-reload" in (tmp_path / "calls").read_text()
+    assert run().returncode == 0 and dropin.exists()                                        # a reinstall keeps it
+    assert "installed  zoe-night-window.service.d/50-router-recover.conf" in run("--check").stdout
+    un = run("--uninstall")
+    assert un.returncode == 0 and not dropin.exists() and list((tmp_path / "units").iterdir()) == []
 
 
 def _stateful_systemctl(tmp_path, fail_enable_window=False):
@@ -2325,7 +2391,7 @@ def test_a_refused_night_still_gives_up_on_a_busy_box_at_once(tmp_path):
     """A refused night (already a degraded night) keeps its immediate answer: the 4B fallback runs only on a clear box."""
     w, host, cfg = make(tmp_path)
     w.cfg.max_load_failures = 0
-    host.busy.add("zoe-training.service")
+    host.busy.add("zoe-backup.service")
     polls = {"n": 0}
     real_sleep = host.sleep
     host.sleep = lambda s: (polls.__setitem__("n", polls["n"] + 1), real_sleep(s))[1]
@@ -2492,7 +2558,7 @@ def _zero_token_night(tmp_path, logs):
     w, host, cfg = make(tmp_path, cfg_kw={"night_mind_script": script, "omi_day_review_script": omi}, argv=["--jobs", "digest,dreaming,night_mind,omi_day_review"])
     real = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         res = real(argv, timeout, env, tick, log_path, interval)
         name = os.path.basename(argv[1]) if len(argv) > 1 else ""
         if name in logs:
@@ -2575,8 +2641,8 @@ def delay_of(body):
 def test_the_timer_retries_after_the_first_attempt_inside_the_window_that_can_still_fit():
     body = _unit_body("zoe-night-window.timer")
     slots = sorted(int(h) * 60 + int(m) for h, m in re.findall(r"OnCalendar=\*-\*-\* (\d+):(\d+)", body))
-    assert slots == [2 * 60 + 30, 3 * 60 + 5, 3 * 60 + 15], "02:30 plus the 03:05 and 03:15 retries"
-    assert slots[0] == 2 * 60 + 30 and len(slots) >= 3, "the 02:30 start plus at least two retries"
+    assert slots == [2 * 60, 3 * 60 + 5, 3 * 60 + 15], "02:00 plus the 03:05 and 03:15 retries"
+    assert slots[0] == 2 * 60 and len(slots) >= 3, "the 02:00 start plus at least two retries"
     cfg, delay = nw.NightCfg(), delay_of(body)
     assert cfg.end_by - (slots[0] + delay) >= 35 + cfg.reserve_min, "the first start keeps the full usable window (35 min + the restore reserve)"
     for slot in slots:
@@ -2615,7 +2681,7 @@ def test_a_covered_silent_no_op_is_still_reported_as_degraded(tmp_path):
     w, host, cfg = make(tmp_path, argv=["--jobs", "dreaming"])
     real = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         res = real(argv, timeout, env, tick, log_path, interval)
         if "11500" in (env or {}).get("GEMMA_SERVER_URL", "") and os.path.basename(argv[1]) == "zoe-nightly-dreaming.py":
             log_path.write_text("all done\n")

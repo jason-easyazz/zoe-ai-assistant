@@ -125,6 +125,46 @@ def test_voice_paused_while_the_nightly_regression_owns_the_artifact_slot(rig, h
     assert busy(rig, "voice", hhmm) == PAUSE
 
 
+# ---- the pause follows the night FLOW, not the clock (2026-12-01: the replay is a stage inside the unit) ---------------
+# Negative controls run while writing these (each failed, then the code was restored): the `active zoe-night-window.service`
+# check removed (the active-at-05:20 and the replay-stage tests fail); the finished-tonight release removed from the
+# 04:00-04:55 slot (the released-at-04:20 test fails).
+
+@pytest.mark.parametrize("kind", ["voice", "deploy", "test"])
+def test_a_lander_or_deploy_is_paused_while_the_unit_runs_to_its_last_stage_at_0520(rig, kind):
+    assert busy(rig, kind, "05:20", FAKE_ACTIVE="zoe-night-window.service") == PAUSE
+
+
+@pytest.mark.parametrize("kind", ["voice", "deploy"])
+def test_unit_inactive_after_a_finished_flow_releases_at_once_not_at_a_clock_time(rig, kind):
+    kw = dict(FAKE_NW_EXIT_TS=f"Thu {DAY} 04:10:00 UTC", FAKE_NW_STATUS="0")
+    assert busy(rig, kind, "04:20", **kw) == RUN
+    assert busy(rig, kind, "04:20", FAKE_ACTIVE="zoe-night-window.service", **kw) == PAUSE
+
+
+def test_the_slot_is_still_held_when_the_unit_did_not_finish_tonight(rig):
+    # the old regression-service path: no flow ran the replay, so the clock keeps the slot
+    assert busy(rig, "voice", "04:20") == PAUSE
+    assert busy(rig, "voice", "04:20", FAKE_NW_EXIT_TS=f"Thu {DAY} 03:00:00 UTC", FAKE_NW_STATUS="1") == PAUSE
+    assert busy(rig, "voice", "04:20", FAKE_NW_EXIT_TS="Wed 2026-10-28 04:10:00 UTC", FAKE_NW_STATUS="0") == PAUSE
+
+
+@pytest.mark.parametrize("kind", ["voice", "deploy"])
+def test_a_lander_asking_during_the_replay_stage_is_refused(rig, kind):
+    # the replay stage runs INSIDE the unit: only the unit-active check stands between it and a lander (the deploy kind
+    # has no regression-service check at all), and the stage's own service is active beside it
+    assert busy(rig, kind, "04:20", FAKE_ACTIVE="zoe-night-window.service") == PAUSE
+    assert busy(rig, kind, "04:20", FAKE_ACTIVE="zoe-night-window.service zoe-voice-regression.service") == PAUSE
+
+
+def test_night_skip_lifts_nothing_of_the_flow_pauses(rig):
+    night_skip(rig, NIGHT)
+    for kind in ("voice", "deploy"):
+        assert busy(rig, kind, "05:20", day=NIGHT, FAKE_ACTIVE="zoe-night-window.service") == PAUSE
+    assert busy(rig, "voice", "04:20", day=NIGHT, FAKE_ACTIVE="zoe-voice-regression.service") == PAUSE
+    assert busy(rig, "voice", "04:20", day=NIGHT) == PAUSE            # no finished unit: the slot, as before
+
+
 def test_voice_resumes_after_0455(rig):
     assert busy(rig, "voice", "04:56") == RUN
 
@@ -136,8 +176,8 @@ def test_voice_paused_while_the_regression_service_is_active(rig):
 # ---- deploy / test ----------------------------------------------------------------------------------------------
 
 def test_deploy_windows(rig):
-    assert busy(rig, "deploy", "02:24") == RUN
-    assert busy(rig, "deploy", "02:25") == PAUSE
+    assert busy(rig, "deploy", "01:54") == RUN
+    assert busy(rig, "deploy", "01:55") == PAUSE
     assert busy(rig, "deploy", "03:29") == PAUSE
     assert busy(rig, "deploy", "03:30") == RUN
     assert busy(rig, "deploy", "12:00") == RUN
@@ -163,27 +203,36 @@ def deadline(rig, hhmm, day=DAY):
     return int(r.stdout.strip())
 
 
-def test_deadline_is_the_next_0220(rig):
-    assert deadline(rig, "12:00") == epoch("2026-10-30", "02:20")
-    assert deadline(rig, "23:59") == epoch("2026-10-30", "02:20")
-    assert deadline(rig, "00:05") == epoch(DAY, "02:20")
-    assert deadline(rig, "01:50") == epoch(DAY, "02:20")
+def test_deadline_is_the_next_0150(rig):
+    # ten minutes before the window's 02:00 start (it was 02:20 while the window started at 02:30)
+    assert deadline(rig, "12:00") == epoch("2026-10-30", "01:50")
+    assert deadline(rig, "23:59") == epoch("2026-10-30", "01:50")
+    assert deadline(rig, "00:05") == epoch(DAY, "01:50")
+    assert deadline(rig, "01:20") == epoch(DAY, "01:50")
 
 
-def test_deadline_rolls_to_tomorrow_at_exactly_0220(rig):
-    assert deadline(rig, "02:19") == epoch(DAY, "02:20")
-    assert deadline(rig, "02:20") == epoch("2026-10-30", "02:20")
+def test_deadline_rolls_to_tomorrow_only_when_the_voice_pause_begins_at_0155(rig):
+    assert deadline(rig, "01:49") == epoch(DAY, "01:50")
+    assert deadline(rig, "01:54") == epoch(DAY, "01:50")
+    assert deadline(rig, "01:55") == epoch("2026-10-30", "01:50")
+
+
+def test_a_lander_asking_between_0150_and_0155_gets_no_budget_not_24_hours(rig):
+    # `voice` still says "may run" until 01:55, so the deadline must not already be tomorrow's: it stays today's 01:50 (already past)
+    assert busy(rig, "voice", "01:52") == RUN
+    now = epoch(DAY, "01:52")
+    assert deadline(rig, "01:52") - now < 0
 
 
 def test_deadline_crosses_month_end(rig):
-    assert deadline(rig, "12:00", day="2026-10-31") == epoch("2026-11-01", "02:20")
+    assert deadline(rig, "12:00", day="2026-10-31") == epoch("2026-11-01", "01:50")
 
 
 def test_deadline_ignores_an_active_night_window(rig):
     # `deadline` answers before the busy checks - a lander computing its deadline must always get a number
     r = rig.run("night_busy.sh", "deadline", ZOE_LANDING_NOW_EPOCH=str(epoch(DAY, "02:55")),
                 FAKE_ACTIVE="zoe-night-window.service")
-    assert r.returncode == 0 and r.stdout.strip() == str(epoch("2026-10-30", "02:20"))
+    assert r.returncode == 0 and r.stdout.strip() == str(epoch("2026-10-30", "01:50"))
 
 
 # ---- night-skip: the owner's one-night lift of the "never ran tonight" fall-backs (2026-11-28) -------------------
@@ -204,7 +253,7 @@ def night_skip(rig, value):
 
 @pytest.mark.parametrize("value", [NIGHT, NIGHT + "\n", f"  {NIGHT} \t\n"])
 @pytest.mark.parametrize("kind,hhmm", [("voice", "02:00"), ("voice", "02:30"), ("voice", "03:00"),
-                                       ("deploy", "02:25"), ("deploy", "02:30"), ("deploy", "03:00")])
+                                       ("deploy", "01:55"), ("deploy", "02:30"), ("deploy", "03:00")])
 def test_night_skip_for_today_lifts_the_fallback_pause(rig, kind, hhmm, value):
     night_skip(rig, value)
     assert busy(rig, kind, hhmm, day=NIGHT) == RUN
@@ -251,18 +300,36 @@ def test_night_skip_never_lifts_the_replay_slot(rig, hhmm):
 
 def test_night_skip_for_today_hops_the_deadline_once(rig):
     night_skip(rig, NIGHT)
-    assert deadline(rig, "01:00", day=NIGHT) == epoch("2026-10-30", "02:20")
-    assert deadline(rig, "12:00", day=NIGHT) == epoch("2026-10-30", "02:20")   # already tomorrow's: no second hop
+    assert deadline(rig, "01:00", day=NIGHT) == epoch("2026-10-30", "01:50")
+    assert deadline(rig, "12:00", day=NIGHT) == epoch("2026-10-30", "01:50")   # already tomorrow's: no second hop
 
 
 def test_night_skip_deadline_unchanged_when_timer_armed(rig):
     night_skip(rig, NIGHT)
     r = rig.run("night_busy.sh", "deadline", ZOE_LANDING_NOW_EPOCH=str(epoch(NIGHT, "01:00")), **ARMED)
-    assert int(r.stdout.strip()) == epoch(NIGHT, "02:20")
+    assert int(r.stdout.strip()) == epoch(NIGHT, "01:50")
 
 
 @pytest.mark.parametrize("value", ["2026-10-28", "2026-10-30"])
 def test_night_skip_yesterday_or_future_leaves_the_deadline_alone(rig, value):
     night_skip(rig, value)
-    assert deadline(rig, "01:00", day=NIGHT) == epoch(NIGHT, "02:20")
-    assert deadline(rig, "22:00", day="2026-10-28") == epoch(NIGHT, "02:20")   # a file for tomorrow skips nothing tonight
+    assert deadline(rig, "01:00", day=NIGHT) == epoch(NIGHT, "01:50")
+    assert deadline(rig, "22:00", day="2026-10-28") == epoch(NIGHT, "01:50")   # a file for tomorrow skips nothing tonight
+
+
+# ---- fail closed: an unreadable night unit is BUSY (2026-12-01 review) ------------------------------------------
+# Negative control run while writing: `active()` made fail-open again (idle unless active/activating/deactivating) - the
+# unreadable-state tests fail; restored.
+
+@pytest.mark.parametrize("kind,hhmm", [("voice", "12:00"), ("deploy", "12:00"), ("test", "12:00"), ("voice", "04:20"), ("deploy", "05:20")])
+@pytest.mark.parametrize("text", ["", "reloading", "garbage"])
+def test_an_unreadable_or_odd_night_unit_state_is_busy_never_idle(rig, kind, hhmm, text):
+    day_ok(rig, "always")
+    kw = dict(FAKE_STATE_UNIT="zoe-night-window.service", FAKE_STATE_TEXT=text)
+    assert busy(rig, kind, hhmm, **kw) == PAUSE
+
+
+@pytest.mark.parametrize("text", ["inactive", "failed"])
+def test_only_inactive_or_failed_counts_as_idle(rig, text):
+    day_ok(rig, "always")
+    assert busy(rig, "deploy", "12:00", FAKE_STATE_UNIT="zoe-night-window.service", FAKE_STATE_TEXT=text) == RUN

@@ -161,6 +161,8 @@ All as root over SSH. Placeholders as in `labs/relay/RUNBOOK-R1.md` (this repo i
    `~/.config/zoe-backup/offbox.env` and fill `<hid>` + the rest-server password; put the BOX key in `restic.pass` and the
    recipient in `age-recipients.txt`; `chmod 600 ~/.config/zoe-backup/*`.
 4. `python3 scripts/maintenance/zoe_offbox.py check` (no network) -> sources and tools listed.
+   `python3 scripts/maintenance/zoe_offbox.py configured` now exits 0; before step 3 it exits 6, and the night flow then
+   records its `offbox_backup` stage as skipped ("off-box backup is not configured on this box") without starting the unit.
 5. First run by hand, outside 01:35-04:55: `python3 scripts/maintenance/zoe_offbox.py backup` (the first upload is the
    whole corpus at the 2 MiB/s default cap; later nights send only changes), then `... drill --force`.
 6. Install the units: `cp scripts/setup/systemd/zoe-{backup,backup-verify,offbox-backup}.{service,timer} ~/.config/systemd/user/`,

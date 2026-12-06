@@ -29,10 +29,13 @@ out-of-budget. The off-box packet (below) is the path to the full-strength
 A/B (3 epochs, full set, both variants).
 
 On-box engineering record (why things are the way they are):
-- **GPU training is not usable on this box**: even with the brain stopped
-  (~5.9 GB free) both bs2 and bs16 runs died in backward with Jetson NvMap
-  ENOMEM → torch `CUDACachingAllocator.cpp:1131` NVML assert (torch 2.8.0
-  aarch64). Not batch-size-dependent; likely Jetson-specific allocator issue.
+- **GPU training works (~20x the CPU: ~2.7 s/step vs ~53 s, batch 8, accum 2)
+  once the brain AND Kokoro are stopped and memory is compacted first**
+  (`sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory`).
+  The earlier NvMap ENOMEM deaths in backward were memory fragmentation, not the
+  GPU. The self-train loop owns that sequence
+  (`scripts/maintenance/gpu_train_window.py`); pass `--require-gpu` so a missing
+  CUDA is an abort, never a silent CPU run.
 - **bf16 on aarch64 CPU is emulated** and pathologically slow (no step in
   10 min); fp32 + `TRAIN_THREADS=8` runs ~45–55 s/step (functok, bs8).
 - The first plain attempt (no checkpointing, full logits) swap-thrashed the

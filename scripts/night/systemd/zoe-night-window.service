@@ -5,19 +5,24 @@
 # context (the nightly digest, zoe-nightly-dreaming, the night-mind pass), and everything is woken again, brain first, each one's /health polled.
 # Unavailable while it runs: voice, the panel's replies, the app, the Flue sidecar's brain (so Telegram replies), anything that calls zoe-data.
 #
-# Ordering: after the other nightly timer jobs (training 02:00, backup 02:30, memory export 02:40) so it never contends with them (the script also refuses
-# while any of them runs). NOT After=/Requires= zoe-data.service or llama-server.service: this unit STOPS them and starts them again.
+# Ordering: the backup and the memory export are folded into this unit's pre-sleep phase (docs section 19; the script also refuses while either runs).
+# NOT After=/Requires= zoe-data.service or llama-server.service: this unit STOPS them and starts them again.
 #
 # Type=oneshot with a long TimeoutStartSec: the default user-manager start timeout (90 s) would kill the window in the middle of the night.
 # ExecStopPost runs the restore on EVERY way out (success, failure, timeout, kill): the last safety net behind the script's own restore-on-every-exit path.
 # A refusal (exit 2: lock held, panel busy, RAM does not fit) and a restore failure (exit 4) show up as a failed unit on purpose.
 [Unit]
 Description=Zoe night window (the 12B dreams; Zoe sleeps for about an hour)
-After=zoe-training.service zoe-backup.service zoe-memory-export.service
+After=zoe-backup.service zoe-memory-export.service
 
 [Service]
 Type=oneshot
 WorkingDirectory=%h/assistant
+# The router self-train flag reaches the driver ONLY as an argument (ExecStart's --router-selftrain=${ZOE_ROUTER_SELFTRAIN}, expanded by systemd); the driver never reads it from its
+# environment. This default only keeps systemd from warning about an unset variable when the env file has no such line (= off). systemd's rule (systemd.exec, EnvironmentFile=):
+# settings from EnvironmentFile= OVERRIDE settings made with Environment=, whatever the order of the lines. So setting ZOE_ROUTER_SELFTRAIN in the env file this unit loads
+# (services/zoe-data/.env, below) is what reaches --router-selftrain.
+Environment=ZOE_ROUTER_SELFTRAIN=off
 # the same environment zoe-dreaming.service gives the nightly passes (the unit's own EnvironmentFile; never printed by the tool)
 EnvironmentFile=%h/assistant/services/zoe-data/.env
 Environment=ZOE_DATA_DB=%h/assistant/services/zoe-data/data/zoe.db
@@ -26,24 +31,39 @@ Environment=MALLOC_ARENA_MAX=2
 Environment=PYTHONDONTWRITEBYTECODE=1
 #   --pre-jobs omi_repass               the pendant night re-pass (docs/knowledge/omi-night-repass.md): runs AFTER the stops and BEFORE the 12B loads; a no-op (flag_off, ~3 s) while ZOE_OMI_NIGHT_REPASS is off
 # The REAL night, every lever written out (these equal the code's defaults; a test pins the two together, so a changed default cannot silently change the night):
+#   --post-jobs router_train            the router self-train, INSIDE the sleep after the last 12B job (12B unloaded, memory compacted, brain/Kokoro/router/zoe-data still stopped) and BEFORE the restore, on the graphics
+#                                       processor, on whatever is left before end-by (skipped, with a line in the report, under 49 min); it promotes nothing - the replay gate + ratchet run AFTER the restore. While ZOE_ROUTER_SELFTRAIN is off neither router stage runs: the window reads the flag in-process once
+#                                       (the typed registry reader the night already has loaded) and launches, looks up and opens nothing of the router's
 #   --jobs digest,extract_prepass,dreaming,night_mind,struggle_proposals,self_review,omi_cleanread,omi_day_review   the window's own order (docs/knowledge/night-window.md section 5); dreaming runs here, the installer disables zoe-dreaming.timer
 #   --ngl 34 --ctx 8192 --kv q8_0       the layer count that LOADS on a fragmented Tegra (38 was refused twice on 2026-10-09), the context the jobs' 3-8k prompts need, the KV that fits
+#   --router-selftrain=${ZOE_ROUTER_SELFTRAIN}   the router self-train flag, expanded by systemd from the EnvironmentFile (Environment= default off above): the ONLY way it enters the driver
 #   --skip-if-done                      the 03:05 / 03:15 retry slots of the timer exit 0 at once on a night whose window already RAN (only a REFUSED one is retried)
 #   --end-by 03:55                      zoe-data and the voice stack are back before the Sunday 04:00 consolidation loop and the 04:10 voice-gate blackout; the household wakes after
-# The hard cap (65 min), the batch sizes (512 / 128), UMA and mlock are the code's measured defaults.
+# The hard cap (95 min), the batch sizes (512 / 128), UMA and mlock are the code's measured defaults.
 # ONE ORCHESTRATOR for the night (docs/knowledge/night-window.md section 19): the backup and the memory export run FIRST, sequenced by the same program, before the window's own preflight.
 # The leading "-" makes them independent of the window: a refused or failed window still leaves tonight's backup taken, and a failed backup never blocks the sleep (it is in the report).
+# THE WHOLE NIGHT IS THIS ONE UNIT (docs/knowledge/night-flow-plan-2026-12-01.md): the backup runs first, then the memory export (the copy BEFORE the digest
+# mutates the store); the sleep; then, after the single restore, --after-stages in flow order until 05:50: the router ratchet (only with a candidate pending), the voice regression probe, the Serena restart behind it, the
+# off-box backup and the restore drill. Each stage is isolated; none can touch the restore. The units behind those stages have NO timers any more.
 ExecStartPre=-%h/assistant/scripts/night/night_window.sh --presleep
-ExecStart=%h/assistant/scripts/night/night_window.sh --pre-jobs omi_repass --jobs digest,extract_prepass,dreaming,night_mind,struggle_proposals,self_review,omi_cleanread,omi_day_review --ngl 34 --ctx 8192 --kv q8_0 --end-by 03:55 --skip-if-done
+ExecStart=%h/assistant/scripts/night/night_window.sh --pre-jobs omi_repass --post-jobs router_train --after-stages router_finish,voice_regression,serena_restart,offbox_backup,backup_verify --jobs digest,extract_prepass,dreaming,night_mind,struggle_proposals,self_review,omi_cleanread,omi_day_review --ngl 34 --ctx 8192 --kv q8_0 --end-by 03:55 --skip-if-done --router-selftrain=${ZOE_ROUTER_SELFTRAIN}
 # Restore on EVERY way out first (success, failure, timeout, kill), then ONE journal line about the night (`journalctl --user -t zoe-night-window`; priority err when the unit failed).
+# A retry slot (03:05 / 03:15) that skipped because tonight already ran prints NIGHT_WINDOW_RETRY_SKIPPED instead, never a second copy of the night's summary.
+# NOTHING router-related here: the router stop net (router_selftrain.py --recover-if-marked) is the drop-in zoe-night-window.service.d/50-router-recover.conf, which only the
+# self-training switch-on step installs (install_night_window.sh --with-router-recover). A box that never switched self-training on has no net and makes no marker stats.
 ExecStopPost=%h/assistant/scripts/night/night_window.sh --restore-only
 ExecStopPost=-/bin/sh -c 'p=info; [ "$$SERVICE_RESULT" = success ] || p=err; %h/assistant/scripts/night/night_window.sh --summary | /usr/bin/systemd-cat -t zoe-night-window -p $$p'
+# Behind the restore: a post stage's unit outlives a killed or stopped night unit (`start --wait` only ends the client), and so would NIGHT_FLOW_STAGE=1 in the user manager (it stands the off-box backup's
+# and the restore drill's night guards down). --stop-own-stages stops ONLY the post-stage units THIS invocation started and did not see finish (the driver records each one, keyed by
+# INVOCATION_ID, before it starts it) and unsets the variable only if one was still open - so a backup, drill or replay started by hand, a landing or a rehearsal is never touched, and a
+# retry slot that skipped stops nothing. Logic and tests: night_window.py stop_own_stages, tests/unit/test_night_flow_stages.py.
+ExecStopPost=-%h/assistant/scripts/night/night_window.sh --stop-own-stages
 # The voice stack's memory rule (scripts/setup/systemd/llama-server.service: MemorySwapMax=0, "a swapped brain is a broken brain"): nothing here may ever be swapped. The 12B itself is a transient unit the script starts
 # with MemorySwapMax=0 and LimitMEMLOCK=infinity; this covers the job processes (the digest, dreaming and night-mind runners). No MemoryMax: a hard ceiling plus no swap would
 # turn a RAM spike into a kill of a job that the script's own 1,200 MiB MemAvailable floor handles more gracefully.
 MemorySwapMax=0
-# ExecStartPre (the pre-sleep phase, clipped so the window proper can begin by end-by minus 47 min) counts against this too: 02:30 to end-by 03:55 is 85 min, plus slack
-TimeoutStartSec=7200
+# ExecStartPre (the pre-sleep phase, clipped so the window proper can begin by end-by minus 47 min) counts against this too, and so do the post-restore stages (they end by 05:50): 02:00 to 05:50 is 230 min, plus 15 min of slack
+TimeoutStartSec=14700
 TimeoutStopSec=900
 StandardOutput=append:%h/.zoe-logs/night-window.log
 StandardError=append:%h/.zoe-logs/night-window.log

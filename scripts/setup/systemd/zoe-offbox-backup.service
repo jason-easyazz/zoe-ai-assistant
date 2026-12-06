@@ -1,8 +1,10 @@
 # Nightly OFF-BOX encrypted backup to the household's append-only restic repo on the411 (architecture deep dive A5).
 # scripts/maintenance/zoe_offbox.py: age-encrypts household words and secrets to a recipient whose identity
 # is OFF the box, then restic-uploads three tagged snapshots. Runbook + owner steps:
-# docs/knowledge/offbox-backup.md. Install ONLY after ~/.config/zoe-backup/offbox.env exists (without it the
-# run exits 2 and the unit shows failed, on purpose: a backup that silently does nothing is the failure mode).
+# docs/knowledge/offbox-backup.md. Started by hand without ~/.config/zoe-backup/offbox.env the run exits 2 and the
+# unit shows failed, on purpose (a backup that silently does nothing is the failure mode). The night flow asks
+# `zoe_offbox.py configured` first (read-only; exit 6 = not configured) and on a box without off-box backup records
+# the stage as SKIPPED ("off-box backup is not configured on this box") without starting this unit.
 [Unit]
 Description=Zoe off-box encrypted backup (restic append-only on the411 + age)
 Wants=network-online.target
