@@ -45,10 +45,10 @@ def _is_doc_candidate(path: str) -> bool:
 
 
 def _named_in_code(repo: str, basename: str) -> bool | None:
-    """True/False = the basename does / does not appear in a tracked non-markdown file outside docs/; None = could not tell."""
+    """True/False = the basename does / does not appear in a tracked non-markdown file (docs/ included); None = could not tell."""
     try:
         r = subprocess.run(
-            ["git", "-C", repo, "grep", "-l", "-F", "-q", "-e", basename, "--", ".", ":(exclude)docs", ":(exclude)*.md"],
+            ["git", "-C", repo, "grep", "-l", "-F", "-q", "-e", basename, "--", ".", ":(exclude)*.md"],
             capture_output=True, timeout=120)
     except (OSError, subprocess.SubprocessError):
         return None

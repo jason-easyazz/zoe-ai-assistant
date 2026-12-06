@@ -116,6 +116,8 @@ landing_batch_prepare(){
   local pr wt br title head ms=() max=${LANDING_BATCH_MAX:-6}
   landing_batch_enabled || return 1
   case "$max" in ''|*[!0-9]*) max=6;; esac; [ "$max" -ge 2 ] || return 1
+  # a queue of fewer than two PRs cannot form a batch: return BEFORE the night check and before any GitHub / thread call (the solo path is untouched)
+  [ "$(grep -c '[^[:space:]]' "$1" 2>/dev/null || echo 0)" -ge 2 ] || return 1
   bash "$LANDING_DIR/night_busy.sh" voice && return 1
   while read -r pr wt br title; do
     [ -z "$pr" ] && continue

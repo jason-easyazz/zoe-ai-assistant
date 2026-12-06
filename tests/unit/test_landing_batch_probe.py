@@ -34,6 +34,7 @@ import json, sys
 s = json.load(open(sys.argv[1])); s["prs"][sys.argv[2]]["headRefOid"] = "f" * 40; json.dump(s, open(sys.argv[1], "w"))
 PY
   st=pass; case "$files" in *bad_*) st=fail;; esac
+  case "$files" in *pair_a*pair_b*) st=fail;; esac   # two PRs that pass apart and fail together
   tree=$(git -C "$ZOE_LANDING_REPO" rev-parse "$c^{tree}")
   printf '{"status":"%s","timestamp":"2026-10-29T00:00:00Z","revision":{"commit":"%s","tree":"%s","dirty":false,"clean_verified":true}}' "$st" "$c" "$tree" > "$LANDING_PROBE_OUT"
   [ "$st" = pass ] && exit 0; exit 4
@@ -180,6 +181,24 @@ def test_the_switch_off_and_a_queue_of_one_run_the_solo_path_only(world):
     assert world.log() == ["land 1 evidence=none"], "a batch of one behaves exactly as today"
 
 
+def test_a_queue_of_one_returns_before_the_night_check_and_before_any_github_call(world):
+    """landing_batch_prepare counts the queue file FIRST: with fewer than two PRs it runs no night check and makes no gh call of its own, so the
+    queue-of-one path costs exactly what it costs with the switch off. Control: the count removed -> the night check and the pre-check's `gh pr view`
+    run (red)."""
+    world.branch("1", {"f1.txt": "1"})
+    nb = world.copy / "night_busy.sh"
+    shutil.copy(nb, world.copy / "night_busy_real.sh")
+    nb.write_text('#!/bin/bash\necho "$*" >> "$CALLS.nb"\nexec bash "$(dirname "$0")/night_busy_real.sh" "$@"\n')
+    world.run_queue("1", ZOE_LANDING_BATCH_PROBE="0")
+    off_gh, off_nb = world.rig.gh_calls(), (Path(f"{world.calls}.nb").read_text() if Path(f"{world.calls}.nb").exists() else "")
+    world.rig.gh_log.write_text("")
+    Path(f"{world.calls}.nb").write_text("")
+    world.run_queue("1")
+    on_nb = Path(f"{world.calls}.nb").read_text()
+    assert world.rig.gh_calls() == off_gh, "a queue of one made GitHub calls the switch-off path does not"
+    assert on_nb == off_nb, "a queue of one ran a night check the switch-off path does not"
+
+
 def test_held_drafts_and_unresolved_threads_stay_out_of_the_batch(world):
     for n in "1234":
         world.branch(n, {f"f{n}.txt": n})
@@ -247,6 +266,103 @@ def test_evidence_binds_to_the_head_main_plus_earlier_members_produces_and_only_
     assert rec["probed_head"] == w.heads["2"]
 
 
+def _commit(repo: Path, rel: str, text: str, msg: str) -> str:
+    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+    (repo / rel).write_text(text)
+    git(repo, "add", "-A")
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", msg], check=True, capture_output=True, env=GENV)
+    return git(repo, "rev-parse", "HEAD")
+
+
+def _write_evidence(w, pr: str, probed_head: str, prefix: str, combined: str, out: Path) -> None:
+    art = tmp_art = out.parent / f"art-{pr}.json"
+    tree = git(w.repo, "rev-parse", f"{combined}^{{tree}}")
+    art.write_text(json.dumps({"status": "pass", "revision": {"commit": combined, "tree": tree}}))
+    r = subprocess.run(["python3", str(LANDING / "batch_evidence.py"), "write", "--repo", str(w.repo), "--artifact", str(tmp_art), "--pr", pr,
+                        "--probed-head", probed_head, "--prefix-commit", prefix, "--combined-commit", combined, "--members", "1,2", "--out", str(out)],
+                       capture_output=True, text=True, env=GENV)
+    assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_a_later_pr_editing_an_earlier_prs_voice_file_leaves_the_earlier_pr_unbound(tmp_path):
+    """The probe ran on the FINAL combined tree. PR1 adds a voice file; PR2 (later) MODIFIES it. PR1's head equals its prefix exactly, but the PR1
+    version of that file was never in the probed tree - bind must refuse (PR1 lands alone). Controls: a later PR that only ADDS another voice file,
+    or edits docs, still binds; and with the new check removed the first case would bind (red)."""
+    w = World(tmp_path)
+    git(w.repo, "checkout", "-q", "-B", "m", w.base)
+    p1 = _commit(w.repo, "services/zoe-data/fast_tiers.py", "T = 1\n", "pr1 adds a voice file")
+    p2_edit = _commit(w.repo, "services/zoe-data/fast_tiers.py", "T = 2\n", "pr2 edits it")
+    out = tmp_path / "ev-edit.json"
+    _write_evidence(w, "1", p1, p1, p2_edit, out)
+    r = _bind(w, out, p1, tmp_path / "slot-edit.json")
+    assert r.returncode == 1 and "fast_tiers.py" in r.stdout and "never probed" in r.stdout, r.stdout + r.stderr
+    assert not (tmp_path / "slot-edit.json").exists()
+    git(w.repo, "checkout", "-q", "-B", "m2", p1)
+    p2_add = _commit(w.repo, "services/zoe-data/voice_tts.py", "V = 1\n", "pr2 adds another voice file")
+    out2 = tmp_path / "ev-add.json"
+    _write_evidence(w, "1", p1, p1, p2_add, out2)
+    assert _bind(w, out2, p1, tmp_path / "slot-add.json").returncode == 0
+    git(w.repo, "checkout", "-q", "-B", "m3", p1)
+    p2_doc = _commit(w.repo, "docs/note.md", "n\n", "pr2 edits docs")
+    out3 = tmp_path / "ev-doc.json"
+    _write_evidence(w, "1", p1, p1, p2_doc, out3)
+    assert _bind(w, out3, p1, tmp_path / "slot-doc.json").returncode == 0
+
+
+def test_a_later_pr_masking_an_earlier_prs_failure_leaves_the_earlier_pr_unbound(tmp_path):
+    """RED CONTROL (i). PR1's own tree holds a voice file that would FAIL a replay; PR2 (later) modifies / deletes it, so the COMBINED tree replays green.
+    PR1's head equals its prefix exactly, yet the version of that file PR1 ships was never replayed: PR1 must NOT bind (it lands through the serial
+    voice gate on its own), while PR2 - the last member, whose prefix IS the combined tree - may. Both the edit and the delete are covered."""
+    w = World(tmp_path)
+    git(w.repo, "checkout", "-q", "-B", "m", w.base)
+    p1 = _commit(w.repo, "services/zoe-data/fast_tiers.py", "BROKEN = 1\n", "pr1 ships a voice file that would fail")
+    masked = {"edit": _commit(w.repo, "services/zoe-data/fast_tiers.py", "BROKEN = 0\n", "pr2 fixes it, masking pr1")}
+    git(w.repo, "checkout", "-q", "-B", "m2", p1)
+    git(w.repo, "rm", "-q", "services/zoe-data/fast_tiers.py")
+    subprocess.run(["git", "-C", str(w.repo), "commit", "-q", "-m", "pr2 deletes it"], check=True, capture_output=True, env=GENV)
+    masked["delete"] = git(w.repo, "rev-parse", "HEAD")
+    for kind, combined in masked.items():
+        out = tmp_path / f"ev-{kind}.json"
+        _write_evidence(w, "1", p1, p1, combined, out)
+        r = _bind(w, out, p1, tmp_path / f"slot-{kind}.json")
+        assert r.returncode == 1 and "never probed" in r.stdout, (kind, r.stdout, r.stderr)
+        assert not (tmp_path / f"slot-{kind}.json").exists(), "an unbound member must have no evidence in the slot"
+        out2 = tmp_path / f"ev2-{kind}.json"
+        _write_evidence(w, "2", combined, combined, combined, out2)          # the last member: prefix == combined
+        assert _bind(w, out2, combined, tmp_path / f"slot2-{kind}.json").returncode == 0
+
+
+def test_two_prs_that_pass_apart_and_fail_together_bind_to_nothing_from_the_combined_probe(world):
+    """RED CONTROL (ii). pair_a.txt (PR1) and pair_b.txt (PR2) each replay green alone but the combined tree fails. The failing combined probe must
+    bind neither PR: each is probed alone (the serial gate's own probe, one member) and its evidence names only itself, never the failed combined commit."""
+    world.branch("1", {"pair_a.txt": "a"})
+    world.branch("2", {"pair_b.txt": "b"})
+    r = world.run_queue("1", "2")
+    probes = [c for c in world.log() if c.startswith("probe")]
+    assert len(probes) == 3, probes                                   # combined (fails), then 1 alone, then 2 alone
+    assert "pair_a" in probes[0] and "pair_b" in probes[0] and "pair_a" in probes[1] and "pair_b" not in probes[1] and "pair_b" in probes[2]
+    for n in ("1", "2"):
+        rec = json.loads(Path(f"{world.calls}.ev.{n}").read_text())
+        assert rec["members"] == [n], f"PR{n} was bound by a probe that included the other: {rec['members']}"
+        assert rec["artifact"]["status"] == "pass"
+    assert "bisecting" in r.stdout
+
+
+def test_bound_evidence_keeps_the_replays_original_commit_and_tree_ids(tmp_path):
+    w = World(tmp_path)
+    git(w.repo, "checkout", "-q", "-B", "m", w.base)
+    p1 = _commit(w.repo, "services/zoe-data/fast_tiers.py", "T = 1\n", "pr1")
+    out = tmp_path / "ev.json"
+    _write_evidence(w, "1", p1, p1, p1, out)
+    head = _commit(w.repo, "docs/note.md", "n\n", "docs only")
+    assert _bind(w, out, head, tmp_path / "slot.json").returncode == 0
+    art = json.loads((tmp_path / "slot.json").read_text())
+    orig_tree = git(w.repo, "rev-parse", f"{p1}^{{tree}}")
+    assert art["probed_revision"] == {"commit": p1, "tree": orig_tree}
+    assert art["batch"]["replay_commit"] == p1 and art["batch"]["replay_tree"] == orig_tree
+    assert art["revision"]["commit"] == head, "the gates still match a head against revision"
+
+
 def test_the_lander_wires_probe_only_and_batch_modes_without_touching_the_solo_path():
     code = (LANDING / "land_voice_pr.sh").read_text()
     # probe-only exits BEFORE any arm; batch mode binds evidence instead of probing; both are env-gated and unset by default
@@ -261,11 +377,11 @@ def test_the_lander_wires_probe_only_and_batch_modes_without_touching_the_solo_p
     assert "landing_batch_prepare" in q and "ZOE_LANDING_BATCH_PROBE" in q
 
 
-def _probe_only_prefix(world, *, conflicting: bool, extra_state: dict | None = None):
+def _probe_only_prefix(world, *, conflicting: bool, extra_state: dict | None = None, lead_armed: bool = False):
     """Run the REAL top of land_voice_pr.sh (everything before the probe/bind block: night gate, checks, conflict step, docs-chain wait,
     voice-hold step, update-branch step) in probe-only mode against fakes, then stop. Returns (CompletedProcess, marker path)."""
     world.branch("1", {"f1.txt": "1"})
-    prs = {"1": {"headRefOid": world.heads["1"], "mergeable": "CONFLICTING" if conflicting else "MERGEABLE"}}
+    prs = {"1": {"headRefOid": world.heads["1"], "mergeable": "CONFLICTING" if conflicting else "MERGEABLE", "armed": lead_armed}}
     prs.update((extra_state or {}).get("prs", {}))
     world.rig.set_state({"prs": prs, "threads": {"1": {"total": 0, "unresolved": []}}})
     marker = world.tmp / "resolver-ran"
@@ -289,24 +405,24 @@ def _probe_only_prefix(world, *, conflicting: bool, extra_state: dict | None = N
 
 
 @pytest.mark.parametrize("conflicting", [True, False])
-def test_probe_only_never_resolves_updates_arms_or_touches_the_voice_hold(world, conflicting):
-    """Probe-only skips the resolver / update-branch / hold BY MODE (no second state read to race): even for a CONFLICTING lead, and with another PR's
-    auto-merge recorded as disarmed by a hold, nothing is resolved, updated, armed or re-armed, and the hold file is neither written nor released."""
+def test_probe_only_never_resolves_or_updates_but_disarms_and_holds(world, conflicting):
+    """Probe-only skips the resolver and update-branch BY MODE (they push; no second state read to race), even for a CONFLICTING lead - but it still
+    DISARMS the lead's own earlier auto-merge and TAKES the voice hold, whose sweep drops every other armed PR's auto-merge (batch members included)
+    so nothing merges mid-probe; the release (EXIT trap) re-arms them bound to their heads. Control: the disable-auto / hold take put back under
+    `[ -z "$PROBE_COMMIT" ]` -> the lead's arm and the other PR's arm are left standing (red)."""
     other = "9"
-    disarmed = world.rig.home / "coord" / "voice-hold-disarmed.txt"
-    disarmed.write_text(f"{other} {'c' * 40}\n")
-    r, marker = _probe_only_prefix(world, conflicting=conflicting, extra_state={"prs": {other: {"headRefOid": "c" * 40}}})
+    r, marker = _probe_only_prefix(world, conflicting=conflicting, extra_state={"prs": {other: {"headRefOid": "c" * 40, "armed": True}}},
+                                   lead_armed=True)
     assert r.returncode == 0 and "SLICE_END_REACHED" in r.stdout, r.stdout + r.stderr
     assert f"HEAD_SHA={world.base}" in r.stdout, "probe-only probes the combined commit, not the PR head"
     assert not marker.exists(), "the conflict resolver must not run in probe-only mode"
     calls = world.rig.gh_calls()
     assert not any(c.startswith("pr update-branch") for c in calls), calls
-    assert not any(c.startswith("pr merge") and "--auto" in c and "--disable-auto" not in c for c in calls), calls
-    assert "voice hold taken" not in r.stdout
-    assert not (world.rig.home / "coord" / "voice-hold").exists(), "the hold must not be taken"
-    assert disarmed.read_text() == f"{other} {'c' * 40}\n", "release/re-arm must not run (it would re-arm other PRs' auto-merge)"
-    assert not any(c.startswith(f"pr merge {other}") for c in calls), calls
-    assert not any("pr list" in c for c in calls), "the hold sweep (which disarms others) must not run"
+    assert "pr merge 1 --disable-auto" in calls, f"the lead's earlier arm must be dropped before the probe: {calls}"
+    assert f"pr merge {other} --disable-auto" in calls, f"another armed PR (a batch member) must be swept off by the hold: {calls}"
+    assert "voice hold taken" in r.stdout
+    assert not any(c.startswith("pr merge 1") and "--squash" in c and "--auto" in c for c in calls), f"probe-only never ARMS the lead: {calls}"
+    assert not (world.rig.home / "coord" / "voice-hold").exists(), "the hold is released on exit"
 
 
 def test_a_solo_lander_still_takes_the_hold_and_updates_the_branch(world):
@@ -348,9 +464,9 @@ echo "probe - ok"
 
 
 @pytest.mark.skipif(not os.path.exists("/usr/bin/awk") or not os.path.exists("/usr/bin/curl"), reason="needs /usr/bin/awk and curl")
-def test_probe_only_runs_the_whole_probe_with_a_passing_stub_and_still_never_arms_or_touches_auto_merge(world):
+def test_probe_only_runs_the_whole_probe_with_a_passing_stub_and_never_arms_but_disarms_and_holds(world):
     """The REAL land_voice_pr.sh, start to finish, in probe-only mode: night gate, lock + lane + household-quiet + Kokoro order, a STUBBED passing
-    probe, the artifact copied out, exit 0 - and across all of it not one `gh pr merge` (no arm, no disable-auto), no update-branch, no gate rerun."""
+    probe, the artifact copied out, exit 0 - and across all of it the lead's earlier arm is dropped, the voice hold is taken then released, and nothing is ARMED; no update-branch, no gate rerun."""
     world.branch("1", {"f1.txt": "1"})
     world.rig.set_state({"prs": {"1": {"headRefOid": world.heads["1"], "armed": True}}, "threads": {"1": {"total": 0, "unresolved": []}}})
     for name, body in (("awk", FAKE_AWK), ("curl", FAKE_CURL)):
@@ -372,6 +488,8 @@ def test_probe_only_runs_the_whole_probe_with_a_passing_stub_and_still_never_arm
     art = json.loads(out.read_text())
     assert art["status"] == "pass" and art["revision"]["commit"] == world.base
     calls = world.rig.gh_calls()
-    assert not any(c.startswith("pr merge") for c in calls), f"probe-only must not touch auto-merge at all: {calls}"
+    assert "pr merge 1 --disable-auto" in calls, f"the lead's earlier arm must be dropped: {calls}"
+    assert not any(c.startswith("pr merge") and "--auto" in c and "--disable-auto" not in c for c in calls), f"probe-only must never ARM: {calls}"
     assert not any(c.startswith("pr update-branch") or c.startswith("run rerun") for c in calls), calls
-    assert not (world.rig.home / "coord" / "voice-hold").exists()
+    assert "voice hold taken" in r.stdout
+    assert not (world.rig.home / "coord" / "voice-hold").exists(), "released on exit"

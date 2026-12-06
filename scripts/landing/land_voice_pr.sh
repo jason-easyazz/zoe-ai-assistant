@@ -11,7 +11,8 @@
 # SEVERAL PRs once, on one combined tree, and then runs this script per PR in one of two extra modes (both env-driven, both unset = today's path):
 #   LANDING_PROBE_COMMIT=<sha>  PROBE-ONLY: probe that combined commit (not this PR's head) with every safety below (night gate, panel-quiet,
 #                                   brain lock, test lane, household-quiet, Kokoro order), copy the artifact to LANDING_PROBE_OUT, exit 0 (pass) or 4,
-#                                   and NEVER update a branch or arm anything. LANDING_PROBE_LEAD_HEAD = the lead PR's head (push guard).
+#                                   and NEVER update a branch or arm anything - but it DOES disarm the lead's own earlier auto-merge and take the voice hold (so
+#                                   nothing merges mid-probe; released on exit). LANDING_PROBE_LEAD_HEAD = the lead PR's head (push guard).
 #   LANDING_BATCH_EVIDENCE=<json> this PR was probed in a batch: no probe here; the batch evidence is bound to THIS PR's current head
 #                                   (batch_evidence.py bind: own-history + voice-free tree diff vs the probed prefix tree) and everything after the probe
 #                                   (gate rerun, CI wait, rebind, `--match-head-commit` arm, wait MERGED) is the same code as a solo landing.
@@ -34,8 +35,8 @@ DEADLINE=$(bash "$LANDING_DIR/night_busy.sh" deadline); PROBE_NEED=1500
 left(){ echo $(( DEADLINE - $(landing_now) )); }
 # need_probe_time <what>: not enough time before the window for the probe -> leave NOTHING behind (callers have not taken the lock / stopped Kokoro yet)
 need_probe_time(){ [ "$(left)" -ge "$PROBE_NEED" ] || { echo "[$(date +%T)] #$PR only $(left)s before the night window guard ($PROBE_NEED needed for the probe) while $1 - exit 9, re-queued"; exit 9; }; }
-# PROBE-ONLY never touches auto-merge (no disable, no arm): the lead's own landing disarms/arms it later, bound to its head
-[ -z "$PROBE_COMMIT" ] && gh pr merge "$PR" --disable-auto >/dev/null 2>&1   # never let an earlier arm fire before this probe
+# EVERY mode (probe-only included) drops an earlier arm of THIS PR first: it must not fire while the probe runs (PROBE-ONLY never ARMS anything)
+gh pr merge "$PR" --disable-auto >/dev/null 2>&1   # never let an earlier arm fire before this probe
 ST0=$(gh pr view "$PR" --json state --jq .state); [ "$ST0" = MERGED ] && { log "already merged"; exit 0; }; [ "$ST0" = CLOSED ] && { log "PR is CLOSED - nothing to land"; exit 0; }
 # 2026-10-28: a DRAFT is never landed (#2200 was merged as a draft before its cross-review finished). This lander also no longer
 # runs `gh pr ready` - un-drafting is the owner's act, never the lander's.
@@ -70,14 +71,12 @@ fi
 for i in $(seq 1 90); do landing_running docs_merge_chain.sh || break; need_probe_time "waiting for the docs chain"; log "docs chain running - waiting"; sleep 60; done
 # 2026-11-10 voice hold (landing_lib.sh): nothing else lands from here to the merge; ONE EXIT trap releases it on every way out.
 KOKORO_TRAP=0; ARMED=0
-lander_exit(){ [ "$KOKORO_TRAP" = 1 ] && systemctl --user start kokoro-tts.service >/dev/null 2>&1; [ "$ARMED" = 1 ] && landing_disarm_unless_merged "$PR"; [ -z "$PROBE_COMMIT" ] && landing_voice_hold_release; return 0; }
+lander_exit(){ [ "$KOKORO_TRAP" = 1 ] && systemctl --user start kokoro-tts.service >/dev/null 2>&1; [ "$ARMED" = 1 ] && landing_disarm_unless_merged "$PR"; landing_voice_hold_release; return 0; }
 trap lander_exit EXIT
-# PROBE-ONLY neither takes nor releases the voice hold: taking it would sweep other PRs' auto-merge off (and its release would re-arm them), and a hold
-# held across the batch would block each member lander's own take. Main moving during the combined probe is reconciled at bind time (tree diff check).
-if [ -z "$PROBE_COMMIT" ]; then
+# PROBE-ONLY takes the voice hold like any landing: nothing else merges while the combined tree is probed (the sweep drops every other armed PR's
+# auto-merge, batch members included, and the release re-arms them bound to their heads). Only the pushes are skipped by mode (resolver, update-branch).
 landing_voice_hold_take "$PR" || { log "voice hold not taken (hold lock busy, unwritable, or the open-PR list unreadable) - nothing updated; re-queue (exit 9)"; exit 9; }
 log "voice hold taken (the chain holds its merges until this lander exits)"
-fi
 if [ -n "$PROBE_COMMIT" ]; then HEAD_SHA=$PROBE_COMMIT; log "PROBE-ONLY of the combined commit ${HEAD_SHA:0:8} (lead head ${LEAD_HEAD:0:8}); no branch is touched"
 else
 gh pr update-branch "$PR" >/dev/null 2>&1 && log "branch updated" || log "update-branch: $(gh pr view "$PR" --json mergeStateStatus --jq .mergeStateStatus)"

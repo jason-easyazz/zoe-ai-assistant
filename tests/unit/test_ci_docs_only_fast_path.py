@@ -49,6 +49,16 @@ def fake_repo(tmp_path):
     return tmp_path
 
 
+def test_a_non_markdown_tool_under_docs_that_names_the_file_spoils_docs_only(fake_repo):
+    """The reference search covers docs/ too (non-Markdown files only): a script under docs/ that names a Markdown file makes a change to it code-relevant."""
+    (fake_repo / "docs" / "tools").mkdir()
+    (fake_repo / "docs" / "tools" / "check.py").write_text('NAME = "tool-named.md"\n')
+    (fake_repo / "docs" / "knowledge" / "tool-named.md").write_text("x\n")
+    subprocess.run(["git", "-C", str(fake_repo), "add", "-A"], check=True, capture_output=True)      # git grep reads TRACKED files
+    assert _run(["docs/knowledge/tool-named.md"], fake_repo) == "docs_only=false"
+    assert _run(["docs/knowledge/free-note.md"], fake_repo) == "docs_only=true"
+
+
 def test_plain_docs_markdown_is_docs_only(fake_repo):
     assert _run(["docs/knowledge/free-note.md", "docs/knowledge/brand-new.md", "NOTES.md"], fake_repo) == "docs_only=true"
 

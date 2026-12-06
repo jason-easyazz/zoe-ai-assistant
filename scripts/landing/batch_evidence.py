@@ -8,11 +8,12 @@ shape) whose `revision.commit` / `revision.tree` name the commit about to be mer
   write   record, per member PR, what was probed: the artifact, the PR head that was merged into the combined tree, and the
           PREFIX commit (main + every member up to and including this one) with its tree. <out>.json
   bind    install the evidence for a PR head <head> into the artifact slot - ONLY if <head> is that PR's own history (the
-          probed PR head is an ancestor of it) AND the tree diff prefix-tree -> <head>-tree touches nothing voice-relevant,
+          probed PR head is an ancestor of it) AND the tree diff prefix-tree -> <head>-tree touches nothing voice-relevant
+          AND no voice-relevant file of the prefix tree was modified / deleted in the PROBED final tree (prefix -> combined: only additions),
           decided by voice_gate_check.reusable_evidence (the same checker the gates and `rebind` use; the LIVE checkout's copy).
           The common case is exact: after the earlier members squash-merged, `gh pr update-branch` gives a head whose tree IS
-          the probed prefix tree. The written artifact is the probe's, with revision.commit/tree rewritten to <head> and a
-          `batch` provenance block - never a pass for code that was not in the probed tree.
+          the probed prefix tree. The written artifact is the probe's, with revision.commit/tree rewritten to <head> (the replay's ORIGINAL commit / tree stay in
+          `probed_revision` and `batch.replay_commit` / `replay_tree`) and a `batch` provenance block - never a pass for code that was not in the probed tree.
   retag   the same rewrite WITHOUT the reuse check, used only to file a FAILED single-PR probe under the PR's own head (so the
           voice loop's retry / park decision reads it like any per-PR failure).
 
@@ -45,6 +46,10 @@ def _checker(path: str):
 def _rewrite(artifact: dict, commit: str, tree: str, batch: dict) -> dict:
     out = json.loads(json.dumps(artifact))
     rev = dict(out.get("revision") or {})
+    # the replay's OWN commit / tree ids are never lost: kept whole under ``probed_revision`` and named in the batch block, so a reader can always see
+    # which tree the replay really ran on (``revision`` is only what the gates match a head against)
+    out["probed_revision"] = json.loads(json.dumps(rev))
+    batch = {**batch, "replay_commit": rev.get("commit", ""), "replay_tree": rev.get("tree", "")}
     rev["commit"], rev["tree"] = commit, tree
     out["revision"] = rev
     out["batch"] = batch
@@ -89,6 +94,27 @@ def cmd_bind(a: argparse.Namespace) -> int:
                                                recorded_tree=rec["prefix_tree"])
     if not ok:
         print(why)
+        return 1
+    # The probe ran on the FINAL combined tree, not on this member's prefix. The prefix-vs-head check above says nothing about code a LATER member
+    # changed: if the combined tree differs from the prefix tree in a voice-relevant file that already exists in the prefix (modified, deleted, retyped),
+    # that version of the file was never probed - refuse, and the member lands alone. (A later member ADDING a new voice file is fine: nothing of this
+    # member's was replaced.)
+    combined = str(rec.get("combined_commit") or "")
+    try:
+        later = mod.tree_changes(Path(a.repo), rec["prefix_commit"], combined)
+        patterns = mod.voice_path_patterns()
+    except Exception as exc:  # noqa: BLE001 - uncertain refuses
+        print(f"cannot compare the probed combined tree with the prefix tree ({type(exc).__name__}) - not bound, re-probe alone")
+        return 1
+    unprobed = []
+    for status, old_mode, new_mode, path in later:
+        if status == "A":
+            continue
+        if path.startswith("\0undecodable:") or status not in ("M", "D") or mod.reuse_relevance(path, patterns):
+            unprobed.append(path.replace("\0undecodable:", ""))
+    if unprobed:
+        print(f"the probed combined tree changed voice-relevant file(s) this member's prefix already had ({', '.join(unprobed[:8])}): "
+              "that version was never probed - not bound; this PR lands alone")
         return 1
     tree = _git(a.repo, "rev-parse", f"{head}^{{tree}}")
     if not tree:
