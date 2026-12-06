@@ -281,6 +281,8 @@ async def _promises(uid: str, mutes: list) -> tuple:
     one or a forgotten one is left out, as for every other line."""
     import commitments
 
+    if commitments.mode() != "enforce":      # a promise that cannot fire (shadow arms nothing) must not be listed
+        return ()
     rows = await commitments.open_promises(uid, PROMISES_MAX * 2)
     return tuple((cid, due, about, kind) for cid, kind, due, about in rows
                  if _speakable(about, None, f"commitments:{cid}", mutes))[:PROMISES_MAX]
@@ -368,6 +370,22 @@ def invalidate(uid: Optional[str] = None) -> None:
         _ROWS.pop(uid, None)
 
 
+def mark_dirty(uid: str) -> bool:
+    """The commitments ledger gained a row for ``uid``: drop the cached row and rebuild the card in the background. A no-op (False)
+    while the card is off or the id is ineligible; never raises, never waits."""
+    try:
+        uid = (uid or "").strip()
+        if not uid or mode() == "off" or build_eligible(uid):
+            return False
+        invalidate(uid)
+        import user_erase_gate as erase_gate
+
+        _spawn(rebuild(uid, scheduled_at=erase_gate.generation(uid)))       # the generation at SCHEDULING: an erase after it drops the write
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _no_table(exc: BaseException) -> bool:
     """No 0067 table, or a process that NEVER had a database (a lab, a bare test). One that had a pool and lost it is a fault."""
     text = f"{type(exc).__name__} {exc}".lower()
@@ -393,7 +411,8 @@ def build_eligible(uid: str, allow_synthetic: bool = False) -> str:
     return ""
 
 
-async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None, allow_synthetic: bool = False) -> dict:
+async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None, allow_synthetic: bool = False,
+                  scheduled_at: Optional[int] = None) -> dict:
     """Build and store one member's card (the night pass); a no-op while off. Never raises."""
     uid = (uid or "").strip()
     if mode() == "off":
@@ -402,6 +421,9 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
     if why:
         return {"status": "skipped", "reason": why}
     try:
+        import user_erase_gate as erase_gate
+
+        gen = erase_gate.generation(uid) if scheduled_at is None else scheduled_at
         now = _local_today()
         today = today or now.date()
         inp, errors = await gather(uid, today, svc)
@@ -422,7 +444,21 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
             await _store.remove(uid)
             invalidate(uid)
         # lines gathered before the member's erase (a night pass): checked right before and right after the write
-        if await erase_watermark.guarded_write(uid, "now_card", write, undo) is None:
+        # A rebuild that started before a member erase / a forget must not write after it (it would bring deleted content back): the write
+        # runs under the member's erase gate (held through the commit), is dropped when the erase generation moved since it was scheduled,
+        # and is dropped when the finished card now names something forgotten (the forget ledger is read at WRITE time, strict).
+        import commitments
+
+        if commitments.mode() == "off":      # ZOE_COMMITMENTS=off is main exactly: no erase gate, no extra forgotten read, today's write
+            written = await erase_watermark.guarded_write(uid, "now_card", write, undo)
+        else:
+            async with erase_gate.writing(uid, gen) as live:
+                if not live:
+                    return {"user_id": uid, "status": "erased_since_scheduled"}
+                if await _forgotten(uid, text):
+                    return {"user_id": uid, "status": "forgotten_since_gather"}
+                written = await erase_watermark.guarded_write(uid, "now_card", write, undo)
+        if written is None:
             return {"user_id": uid, "status": "erased_since_cycle"}
         # a promise gathered before an entity forget erased it must not stay stored (review on #2796): re-check the written
         # promises; any no longer open (or an unreadable check) removes the card. A forget after this check is caught by
@@ -432,7 +468,7 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
             try:
                 import commitments
 
-                still = await commitments.still_open(uid, pids)
+                still = await commitments.still_open(uid, pids, armed=True)
             except Exception:  # noqa: BLE001 - cannot check: fail closed
                 still = {}
             if any(p not in still for p in pids):
@@ -538,7 +574,9 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
         try:
             import commitments
 
-            promised = {f"commitments:{i}": a for i, a in (await commitments.still_open(uid, pids)).items()}
+            if commitments.mode() != "enforce":     # a card stored while enforcing: a promise that cannot fire is not served
+                raise RuntimeError("promises are listed only in enforce")
+            promised = {f"commitments:{i}": a for i, a in (await commitments.still_open(uid, pids, armed=True)).items()}
             whole.update(promised)         # the WHOLE subject: a mute or forget named past the 90-char display cut still matches
         except Exception:  # noqa: BLE001 - an unknown status is not "still open": the line is dropped
             promised = None

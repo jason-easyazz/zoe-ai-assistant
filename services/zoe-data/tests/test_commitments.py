@@ -986,7 +986,10 @@ def test_open_promises_and_still_open_read_only_this_members_open_rows(env, monk
             ("p5", MEMBER, "open", "2026-11-04T07:00:00Z", "Forgotten Person")]
     for pid, uid, status, due, about in rows:
         db.conn.execute("INSERT INTO commitments (id, user_id, session_id, reply_id, kind, due_at, about, lang, status, created_at) "
-                        "VALUES (?, ?, 's', 'r', 'remind', ?, ?, 'en', ?, ?)", (pid, uid, due, about, status, due))
+                        "VALUES (?, ?, 's', 'r', 'check_back', ?, ?, 'en', ?, ?)", (pid, uid, due, about, status, due))
+        db.conn.execute("INSERT INTO proactive_candidates (id, user_id, kind, source_ref, text, hint, salience, on_open, cue_words, "
+                        "expires_at, surfaced_count, created_at, updated_at) VALUES (?, ?, 'commitment', ?, 't', '', 0.9, 0, '', ?, 0, ?, ?)",
+                        ("c" + pid, uid, f"commitments:{pid}", due, due, due))        # ARMED: only a check-back with a queued candidate is listed
     db.conn.commit()
 
     async def forgotten(_uid, about, **_k):
@@ -996,6 +999,9 @@ def test_open_promises_and_still_open_read_only_this_members_open_rows(env, monk
     got = run(cm.open_promises(MEMBER, 2))
     assert [r[0] for r in got] == ["p1", "p4"] and got[0][3] == "the plumber"
     assert run(cm.still_open(MEMBER, ["p1", "p2", "p3", "p4"])) == {"p1": "the plumber", "p4": "the car"}
+    db.conn.execute("DELETE FROM proactive_candidates WHERE source_ref = 'commitments:p1'")        # unarmed: ``armed=True`` no longer lists it
+    db.conn.commit()
+    assert run(cm.still_open(MEMBER, ["p1", "p4"], armed=True)) == {"p4": "the car"} and [r[0] for r in run(cm.open_promises(MEMBER, 2))] == ["p4"]
 
 
 def test_the_promise_readers_fail_closed_on_a_forget_ledger_outage(env, monkeypatch):

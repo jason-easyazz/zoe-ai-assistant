@@ -107,6 +107,7 @@ class _Lex:
     clause: "re.Pattern[str]"
     promise: tuple                     # ((kind, (compiled, ...)), ...)
     guards: tuple
+    conditions: tuple                  # the guards that are CONDITIONS ("if you ...", "let me know"), by lexicon index; the rest are offers
     negators: tuple
     rel: "re.Pattern[str]"
     numbers: dict
@@ -156,7 +157,8 @@ def _lex(lang: str) -> Optional[_Lex]:
         return _Lex(
             lang=lang, split=_rx(sec["sentence_split"]), clause=_rx(sec["clause_split"]),
             promise=tuple((k, tuple(_rx(f) for f in frags)) for k, frags in sec["promise"].items() if k in KINDS and frags),
-            guards=tuple(_rx(f) for f in sec.get("guards") or []), negators=tuple(_rx(f) for f in sec.get("negators") or []),
+            guards=(g := tuple(_rx(f) for f in sec.get("guards") or [])),
+            conditions=tuple(g[i] for i in sec.get("condition_guards") or [] if 0 <= i < len(g)), negators=tuple(_rx(f) for f in sec.get("negators") or []),
             rel=_rx(t["relative"]), numbers={k.lower(): float(v) for k, v in (t.get("numbers") or {}).items()},
             units={k.lower(): int(v) for k, v in (t.get("units") or {}).items()}, clock=_rx(t["clock"]),
             ap={k.lower(): v for k, v in (t.get("ap") or {}).items()}, named=named, named_re=named_re,
@@ -171,6 +173,23 @@ def _lex(lang: str) -> Optional[_Lex]:
     except Exception as exc:  # noqa: BLE001 - a lexicon that does not compile contributes nothing
         logger.warning("commitments: lexicon %s unusable (%s)", lang, type(exc).__name__)
         return None
+
+
+def promise_rules() -> tuple:
+    """``(guards, negators, conditions)``: the extractor's own veto lists, compiled, for every language that has a "commitments" section.
+    ``honest_promise`` reads these (one list) instead of keeping a second copy."""
+    import lexicons
+
+    g: list = []
+    n: list = []
+    c: list = []
+    for code in lexicons.LANGS:
+        lx = _lex(code)
+        if lx is not None:
+            g += lx.guards
+            n += lx.negators
+            c += lx.conditions
+    return tuple(g), tuple(n), tuple(c)
 
 
 # ── the time of a promise (pure) ────────────────────────────────────────────────────────────────────────
@@ -412,6 +431,24 @@ def _walled(user_id: str, message: str) -> str:
     return ""
 
 
+async def would_arm(user_id: str, message: str, before: str, through: str) -> bool:
+    """True when the promise that ``through`` adds to ``before`` (the reply up to a sentence's start / its end) would be recorded AND
+    armed as a check-back right now: enforce, a tracked member, no off-record / distress wall, a NEW check-back that ``extract`` finds in
+    the reply the recorder will see (the same ``extract`` on the same text, one ``now``), and a subject that is not a forgotten entity -
+    the SAME ``_names_forgotten`` call ``record`` makes. A later sentence or a database failure at record time are the cases it cannot see."""
+    try:
+        if mode() != "enforce" or _walled(user_id, message):
+            return False
+        now = datetime.now(timezone.utc)
+        seen = {(p.kind, p.due, p.about) for p in extract(before, now=now)}
+        for p in extract(through, now=now):
+            if p.kind == "check_back" and (p.kind, p.due, p.about) not in seen and not await _names_forgotten(user_id, p.about):
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def schedule_record(user_id: str, session_id: str, reply_id: str, reply: str, message: str = "",
                     tools: Sequence[str] = (), *, now: Optional[datetime] = None) -> bool:
     """A brain reply ended: record its timed promises in the background. True when a task was scheduled. Never raises, never waits.
@@ -485,6 +522,7 @@ async def record(user_id: str, session_id: str, reply_id: str, promises: Sequenc
         return 0
     gen = erase_gate.generation(user_id) if scheduled_at is None else scheduled_at
     made = 0
+    armed: list = []
     try:
         from db_compat import get_compat_db
 
@@ -517,10 +555,24 @@ async def record(user_id: str, session_id: str, reply_id: str, promises: Sequenc
                     logger.info("COMMITMENT mode=%s event=recorded kind=%s lang=%s due_in_s=%d tool=%d about=%d", md, p.kind, p.lang,
                                 int((p.due - when).total_seconds()), has_tool, int(bool(p.about)))
                     if md == "enforce" and p.kind == "check_back":
-                        await _arm_candidate(db, user_id, cid, "checkback", p, due_hold=True, now=when)
+                        if await _arm_candidate(db, user_id, cid, "checkback", p, due_hold=True, now=when):
+                            armed.append(cid)
                 await db.commit()
+            try:        # a check-back really armed in the pull queue (enforce only) is a receipt the write-claim guard can see; a shadow row never is
+                import write_receipts
+                for cid in armed:
+                    write_receipts.record(user_id, "promise", cid, "commitments.arm")
+            except Exception:  # noqa: BLE001
+                pass
     except Exception as exc:  # noqa: BLE001 - a missing table (0044 not applied) or a DB blip costs only the record
         logger.warning("commitments: record failed (%s) - the promise is not tracked", type(exc).__name__)
+    if made:        # the ledger changed: the member's now card is rebuilt in the background so a new promise shows today, not tomorrow
+        try:
+            import now_card
+
+            now_card.mark_dirty(user_id)
+        except Exception:  # noqa: BLE001
+            pass
     return made
 
 
@@ -881,7 +933,8 @@ async def erase_entity(user_id: str, rx: "re.Pattern[str]", *, strict: bool = Fa
 # ── readers for the now card (open promises: what Zoe said she would do and has not yet done) ───────────────────────────────
 
 async def open_promises(user_id: str, limit: int = 2) -> list:
-    """``[(id, kind, due_at, about)]`` of the member's OPEN or owned-up promises, soonest due first, at most ``limit``; a promise
+    """``[(id, kind, due_at, about)]`` of the member's OPEN or owned-up ARMED check-backs (a candidate sits in the pull queue: only those
+    can fire, so a shadow-era row or a reminder promise is never listed), soonest due first, at most ``limit``; a promise
     whose subject names something the member has forgotten is left out. Raises on a failed read (the caller fails closed)."""
     from db_compat import get_compat_db
 
@@ -891,6 +944,8 @@ async def open_promises(user_id: str, limit: int = 2) -> list:
     async with get_compat_db() as db:
         cur = await db.execute(
             "SELECT id, kind, due_at, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') "
+            "AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
+            "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id) "
             "ORDER BY due_at, id LIMIT ?", (uid, max(1, int(limit)) * 3))
         rows = [(str(r["id"]), str(r["kind"] or ""), str(r["due_at"] or ""), str(r["about"] or "")) for r in await cur.fetchall()]
     out = []
@@ -902,7 +957,7 @@ async def open_promises(user_id: str, limit: int = 2) -> list:
     return out
 
 
-async def still_open(user_id: str, ids: Sequence[str]) -> dict:
+async def still_open(user_id: str, ids: Sequence[str], *, armed: bool = False) -> dict:
     """``{id: full subject}`` of the ids among ``ids`` that are still open or owned-up for this member (the WHOLE ``about``, so a mute
     or forget named past the card's 90-char cut still matches - Review 5 December (#2796)); a subject naming something forgotten
     is left out (strict, fail closed). Raises on a failed read (the caller fails closed)."""
@@ -913,7 +968,9 @@ async def still_open(user_id: str, ids: Sequence[str]) -> dict:
         return {}
     marks = ",".join("?" for _ in want)
     async with get_compat_db() as db:
-        cur = await db.execute(f"SELECT id, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') AND id IN ({marks})",
+        gate = (" AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
+                "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id)") if armed else ""
+        cur = await db.execute(f"SELECT id, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') AND id IN ({marks}){gate}",
                                (user_id, *want))
         rows = [(str(r["id"]), str(r["about"] or "")) for r in await cur.fetchall()]
     return {i: a for i, a in rows if not (a.strip() and await _names_forgotten(user_id, a, strict=True))}
