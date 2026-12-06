@@ -83,13 +83,13 @@
 | Item | Version/date | Licence | Verdict |
 |---|---|---|---|
 | systemd `--user` timers + pi-cron pattern | skill updated 28 May 2026 | (pattern, MIT-ish) | **Adopt now** — `loginctl enable-linger`, one timer+service per job, `Persistent=true` catch-up, no-overlap lock |
-| Hermes cron `[SILENT]` pattern | 20 May 2026 | (NousResearch) | **Adopt now** — the guard: output `[SILENT]` when nothing noteworthy; only speak on a hit |
+| Hermes cron `[SILENT]` pattern | 20 May 2026 | (NousResearch) | **Adopt now (silent delivery only)** — the guard: output `[SILENT]` when nothing noteworthy; a hit becomes a silent card or notification, never an unprompted spoken line (VISION Principle 10: findings wait to be asked for) |
 | OpenCode Jobs / Scheduler plugins | 2026 | — | **Watch** — same pattern in another harness; do not adopt OpenCode |
 | Home Assistant Automations | 2026.10.3 Oct 2026 | Apache-2.0 | **Watch** — only if Zoe later integrates HA; HA itself is a good deterministic trigger source |
 
-**Build from scratch:** a `jobs` table (name, cron/OnCalendar, prompt, delivery target, last run, next run), a Flue background entrypoint that runs a job in a *fresh* session with a self-contained prompt, a "speak only if" gate (deterministic check first — e.g. calendar event in next 2 h — then a short Gemma turn only to phrase it), morning-brief generator (calendar + reminders + overnight research digest → static HTML page + spoken summary), reminder store with snooze/complete, promise tracker (commitments with due dates, follow-up when overdue). **Where:** systemd timers on Jetson → Flue sidecar; panel/phone as delivery.
+**Build from scratch:** a `jobs` table (name, cron/OnCalendar, prompt, delivery target, last run, next run), a Flue background entrypoint that runs a job in a *fresh* session with a self-contained prompt, a "surface only if" gate (deterministic check first — e.g. calendar event in next 2 h — then a short Gemma turn only to phrase it; the result is a silent card or notification, and Zoe speaks it only when asked), morning-brief generator (calendar + reminders + overnight research digest → static HTML page / silent card; any spoken version is read out only on request — a spoken unprompted brief needs the owner's written reversal of VISION Principle 10), reminder store with snooze/complete, promise tracker (commitments with due dates, follow-up when overdue). **Where:** systemd timers on Jetson → Flue sidecar; panel/phone as delivery.
 **Not feasible:** ambient listening for "something to say" (banned by mission: no ambient capture without consent); LLM-driven heartbeat polling every N minutes (wastes the single slot + power). **Alternative:** deterministic triggers only; the LLM runs only when a trigger fires.
-**Test:** missed-timer catch-up after reboot, silent-day test (no triggers → zero utterances logged), reminder fires within ±60 s, brief generated before 07:00 with correct dates.
+**Test:** missed-timer catch-up after reboot, silent-day test (no triggers → zero utterances logged; a hit logs a card/notification and still zero unprompted utterances), reminder fires within ±60 s, brief generated before 07:00 with correct dates.
 **Risks:** timer storms after downtime (Persistent catch-up firing everything at once — stagger); a job that speaks at 03:00 (quiet-hours gate, hard-coded).
 
 ### 4. Tool use and doing things
@@ -105,9 +105,9 @@
 | CalDAV MCP (dominik1001), IMAP MCP | 2025 | — | **Adopt now pattern** — CalDAV+IMAP are the offline-native protocols |
 | Radicale / Baïkal / Nextcloud Calendar | Radicale v3.9.0 25 Oct 2026 GPL-3.0 ~20–30 MB; Baïkal ~40 MB; Nextcloud v33.0.10 Oct 2026 AGPL 512 MB–2 GB+ | GPL-3.0 / AGPL-3.0 | **Adopt Radicale now** (or Baïkal); **Ignore Nextcloud** on the Jetson (too heavy — run it on another home host if wanted) |
 
-**Build from scratch:** tool registry with per-tool risk class (read / draft / consequential), approval gate (§8), calendar/email tools that are *read + draft only* (send/create-event only after quote-verified approval), reminder/goal/commitment tools backed by the SQLite store, multi-step task runner in Flue with a step cap and a "stop and ask" rule, tool-result truncation (cap each result, e.g. 2,000 chars / 50 KB in pi's terms) so one tool cannot blow the 8192 slot.
+**Build from scratch:** tool registry with per-tool risk class (read / draft / consequential), approval gate (§8), calendar/email tools that are *read + draft only* (Zoe drafts, the person sends; Zoe never sends email, and event creation is the person's own confirmed action), reminder/goal/commitment tools backed by the SQLite store, multi-step task runner in Flue with a step cap and a "stop and ask" rule, tool-result truncation (cap each result, e.g. 2,000 chars / 50 KB in pi's terms) so one tool cannot blow the 8192 slot.
 **Not feasible:** auto-send email, auto-pay/post/delete (banned by mission and by design); reliable multi-turn tool use from *base* FunctionGemma (9.9–38.8% — see §11). **Alternative:** fine-tuned router + Gemma verification turn for consequential calls.
-**Test:** tool-call accuracy suite (see §11), approval-gate test (every consequential call pauses), draft-only test (no SMTP send without approval in 100 runs), truncation test (10 KB tool result → prompt stays under budget).
+**Test:** tool-call accuracy suite (see §11), approval-gate test (every consequential call pauses), draft-only test (no SMTP send at all in 100 runs: Zoe drafts, the person sends), truncation test (10 KB tool result → prompt stays under budget).
 
 ### 5. Web research and browsing
 | Item | Version/date | Licence | RAM | Verdict |
