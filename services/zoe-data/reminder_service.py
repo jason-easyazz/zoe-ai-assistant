@@ -22,6 +22,7 @@ import write_receipts
 from guest_policy import require_feature_access
 from models import ReminderCreate
 from push import broadcaster
+from user_rows import ensure_user_row
 
 logger = logging.getLogger(__name__)
 
@@ -353,6 +354,9 @@ async def create_reminder_record(payload: ReminderCreate, *, user: Mapping[str, 
     asked = await _gate("reminder.create", actor=user, reminder_id=reminder_id, owner=user_id, visibility=payload.visibility,
                         stamps_at=stamps_at)
     async with _reported(asked):
+        # A member who has not chatted yet has no ``users`` row, and ``reminders.user_id`` is a foreign key to it: ensure it
+        # first, as the chat path does (a refused change above never gets here, so a refusal creates no row).
+        await ensure_user_row(db, user_id)
         await db.execute(
             """INSERT INTO reminders (
                 id, user_id, title, description, reminder_type, category, priority,
