@@ -53,6 +53,27 @@ BLOCK = (
     "[END MEMORY CONTEXT]"
 )
 
+#: the follow-up variant (ZOE_UNCLEAR_TURN_NOTE_FOLLOWUP): the same rule, said for words heard in a no-wake-word window
+BLOCK_FOLLOWUP = (
+    "[MEMORY CONTEXT — hearing note; do not mention this block]\n"
+    "The words above came from speech recognition in the listening window after your last reply (no wake word) and matched "
+    "no command, so they may be misheard - or not meant for you. If they plainly continue the conversation or make sense as "
+    "something a person would say to you, answer as you normally would. If they do not, say you didn't catch that and ask "
+    "them to say it again. When the words are unclear, do not guess at a feeling behind them, do not ask what is on their "
+    "mind, and do not bring up anything you remember about them.\n"
+    "[END MEMORY CONTEXT]"
+)
+
+
+def followup_enabled() -> bool:
+    try:
+        from typed_env import flag
+
+        return bool(flag("ZOE_UNCLEAR_TURN_NOTE_FOLLOWUP"))
+    except Exception:  # noqa: BLE001 - unreadable = the declared default (off)
+        return False
+
+
 def enabled() -> bool:
     try:
         from typed_env import flag      # (already imported by the service: a cached lookup, no file read)
@@ -124,12 +145,18 @@ def warm() -> bool:
         return False
 
 
-def noted(text: str, *, wake: bool, panel: bool) -> bool:
+def noted(text: str, *, wake: bool, panel: bool, followup: bool = False) -> bool:
     """Should the brain call for ``text`` carry the hearing note? True only for the first turn after a WAKE at the PANEL whose
-    words have the ``shape``, with the flag on. Logs one text-free line when it does. Never raises."""
+    words have the ``shape``, with the flag on - or, with ``followup`` (a no-wake-word window turn) and
+    ZOE_UNCLEAR_TURN_NOTE_FOLLOWUP on, the same shape at the panel. Logs one text-free line when it does. Never raises."""
     if not _READY:
         return False         # before the start-up warm-up has finished: not even the flag read (a cold import) runs on the loop
     try:
+        if followup:
+            if not (panel and enabled() and followup_enabled() and shape(text)):
+                return False
+            logger.info("UNCLEAR_TURN noted window=followup %s", _utag(text))
+            return True
         if not (wake and panel and enabled() and shape(text)):
             return False
         logger.info("UNCLEAR_TURN noted %s", _utag(text))
@@ -142,6 +169,10 @@ def noted(text: str, *, wake: bool, panel: bool) -> bool:
 def block(hearing_note: object) -> str:
     """The hearing note for a brain call the voice lane flagged (``hearing_note=True``), or "" (not flagged, flag off)."""
     try:
-        return BLOCK if hearing_note is True and enabled() else ""
+        if hearing_note is True:
+            return BLOCK if enabled() else ""
+        if hearing_note == "followup":
+            return BLOCK_FOLLOWUP if enabled() and followup_enabled() else ""
+        return ""
     except Exception:  # noqa: BLE001
         return ""
