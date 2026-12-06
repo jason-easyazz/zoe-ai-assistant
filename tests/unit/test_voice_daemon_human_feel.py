@@ -694,3 +694,21 @@ def test_control_the_inline_path_still_logs_what_the_capture_would_catch(daemon,
     """Control: the same capture on main's own inline line DOES see the member and score, so the test above can fail."""
     text = _claim_logs(daemon, monkeypatch, caplog, async_on=False)
     assert "casey" in text and "0.912" in text
+
+
+# ── a stream that died with no server response falls back with the SAME utt_id ──────────────────────
+
+def test_stream_fallback_reuses_the_stream_utt_id(daemon, monkeypatch):
+    """The fallback blocking turn is the same utterance: it must carry the stream's utt_id (one reminder request id)."""
+    posted: list[dict] = []
+
+    def dead_post(url, json=None, **k):
+        posted.append(json)
+        raise ConnectionError("connection reset before any reply")
+    monkeypatch.setattr(daemon, "_zoe_http", lambda: types.SimpleNamespace(post=dead_post))
+    seen: dict = {}
+    monkeypatch.setattr(daemon, "_do_single_turn", lambda *a, **k: seen.update(k) or True)
+    monkeypatch.setattr(daemon, "play_follow_up_beep", lambda: None)
+    daemon._do_single_turn_stream(_FakePA(), b"RIFFwav")
+    assert posted and posted[0].get("utt_id")
+    assert seen.get("utt_id") == posted[0]["utt_id"]
