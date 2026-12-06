@@ -412,6 +412,18 @@ def _walled(user_id: str, message: str) -> str:
     return ""
 
 
+def would_arm(user_id: str, message: str, text: str) -> bool:
+    """True when ``text`` (one sentence of Zoe's reply) would be recorded AND armed as a check-back right now: enforce, a tracked
+    member, no off-record / distress wall, and a check-back with a due time that ``extract`` resolves. Pure + sync (the recorder
+    runs after the reply, so this is the same decision made ahead of it). A database failure at record time is the one case it cannot see."""
+    try:
+        if mode() != "enforce" or _walled(user_id, message):
+            return False
+        return any(p.kind == "check_back" for p in extract(text))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def schedule_record(user_id: str, session_id: str, reply_id: str, reply: str, message: str = "",
                     tools: Sequence[str] = (), *, now: Optional[datetime] = None) -> bool:
     """A brain reply ended: record its timed promises in the background. True when a task was scheduled. Never raises, never waits.
@@ -896,7 +908,8 @@ async def erase_entity(user_id: str, rx: "re.Pattern[str]", *, strict: bool = Fa
 # ── readers for the now card (open promises: what Zoe said she would do and has not yet done) ───────────────────────────────
 
 async def open_promises(user_id: str, limit: int = 2) -> list:
-    """``[(id, kind, due_at, about)]`` of the member's OPEN or owned-up promises, soonest due first, at most ``limit``; a promise
+    """``[(id, kind, due_at, about)]`` of the member's OPEN or owned-up ARMED check-backs (a candidate sits in the pull queue: only those
+    can fire, so a shadow-era row or a reminder promise is never listed), soonest due first, at most ``limit``; a promise
     whose subject names something the member has forgotten is left out. Raises on a failed read (the caller fails closed)."""
     from db_compat import get_compat_db
 
@@ -906,6 +919,8 @@ async def open_promises(user_id: str, limit: int = 2) -> list:
     async with get_compat_db() as db:
         cur = await db.execute(
             "SELECT id, kind, due_at, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') "
+            "AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
+            "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id) "
             "ORDER BY due_at, id LIMIT ?", (uid, max(1, int(limit)) * 3))
         rows = [(str(r["id"]), str(r["kind"] or ""), str(r["due_at"] or ""), str(r["about"] or "")) for r in await cur.fetchall()]
     out = []
@@ -917,7 +932,7 @@ async def open_promises(user_id: str, limit: int = 2) -> list:
     return out
 
 
-async def still_open(user_id: str, ids: Sequence[str]) -> dict:
+async def still_open(user_id: str, ids: Sequence[str], *, armed: bool = False) -> dict:
     """``{id: full subject}`` of the ids among ``ids`` that are still open or owned-up for this member (the WHOLE ``about``, so a mute
     or forget named past the card's 90-char cut still matches - Review 5 December (#2796)); a subject naming something forgotten
     is left out (strict, fail closed). Raises on a failed read (the caller fails closed)."""
@@ -928,7 +943,9 @@ async def still_open(user_id: str, ids: Sequence[str]) -> dict:
         return {}
     marks = ",".join("?" for _ in want)
     async with get_compat_db() as db:
-        cur = await db.execute(f"SELECT id, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') AND id IN ({marks})",
+        gate = (" AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
+                "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id)") if armed else ""
+        cur = await db.execute(f"SELECT id, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') AND id IN ({marks}){gate}",
                                (user_id, *want))
         rows = [(str(r["id"]), str(r["about"] or "")) for r in await cur.fetchall()]
     return {i: a for i, a in rows if not (a.strip() and await _names_forgotten(user_id, a, strict=True))}

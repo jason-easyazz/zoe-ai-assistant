@@ -5,15 +5,17 @@ Zoe never speaks unprompted (VISION Principle 10), so "I'll check in with you to
 A sentence of her reply that promises a check-in / follow-up / circling back is therefore replaced, deterministically, by what she CAN do:
 
   off | shadow   "I can't check in by myself, but I can set a reminder for tomorrow. Want me to?"
-  enforce        "Ask me 'what's up?' tomorrow and I'll bring it up."
+  enforce        "Ask me 'what's up?' tomorrow and I'll bring it up." - ONLY when the recorder would really arm that sentence
+                 (``commitments.would_arm``: tracked member, no off-record/distress wall, a check-back with a resolved due time);
+                 any other sentence gets the reminder offer, so the new line never repeats an unbacked promise
 
-Offers, conditions, questions and negations ("if you like I can check in", "I won't follow up") are left alone, as is the whole reply of
-a turn that made a reminder (a reminder tool ran: the promise is backed). Only the sentence is replaced (once per reply); everything else
+Offers, conditions, questions and negations ("if you like I can check in", "I won't follow up") are left alone - read in the CLAUSE
+that holds the cue only. Once a turn makes any tool call nothing more is rewritten (see ``filter_stream``). Only the sentence is replaced (once per reply); everything else
 is byte-identical. Unflagged on purpose: an honesty fix the owner asked for. Stdlib only, never raises into a turn. Nothing is created.
 
 Wiring: ``brain_dispatch`` wraps the stream OUTSIDE the commitments recorder, so the ledger still sees what she actually said.
 Streaming: text passes at once; only a trailing partial cue ("I", "I'l") or text from a cue while it could still become a check-in verb
-phrase is held (<= 300 chars), so ordinary sentences add no latency. The rewrite replaces the sentence FROM its cue ("Sure, " stays).
+phrase is held to the sentence end (<= 1500 chars), so ordinary sentences add no latency. The rewrite replaces the sentence FROM its cue ("Sure, " stays).
 """
 from __future__ import annotations
 
@@ -25,7 +27,6 @@ from typing import AsyncIterator
 logger = logging.getLogger(__name__)
 
 _SENT = ("__TOOL__:", "__THINKING__:")
-_REMINDER_TOOLS = ("reminder_create", "add_reminder", "proactive_schedule")
 _CUE = re.compile(r"\bI(?:['’]ll|\s+will|['’]m\s+going\s+to|\s+am\s+going\s+to)\b", re.I)
 _CHECKIN = re.compile(
     r"\bI(?:['’]ll|\s+will|['’]m\s+going\s+to|\s+am\s+going\s+to)\s+(?:also\s+|just\s+|definitely\s+|gladly\s+|happily\s+)?"
@@ -39,7 +40,7 @@ _WHEN = re.compile(
     r"(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|next\s+week|in\s+(?:an?|\d+|a\s+couple\s+of|two|three)\s+"
     r"(?:minutes?|hours?|days?))\b", re.I)
 _BOUNDARY = re.compile(r"[.!?]+[\"')\]]*\s|\n")
-_MAX_HOLD = 300
+_MAX_HOLD = 1500
 
 
 def _mode() -> str:
@@ -60,9 +61,21 @@ def offer(sentence: str, mode: str) -> str:
     return f"I can't check in by myself, but I can set a reminder{' for ' + when if when else ''}. Want me to?"
 
 
-def promises_checkin(sentence: str) -> bool:
-    s = (sentence or "").strip()
-    return bool(s) and not s.rstrip().endswith("?") and bool(_CHECKIN.search(s)) and not _VETO.search(s)
+_CLAUSE = re.compile(r"[,;:\u2014\u2013]|\s-\s")
+
+
+def _verdict(sent: str, p: int) -> bool:
+    """Is the check-in cue at ``p`` in ``sent`` an unconditional promise? The veto (offers, conditions, negations, "I can ...") is
+    read in the CLAUSE that holds the cue only, so "I'll check in tomorrow, but I can help now" is still a promise."""
+    s, e = 0, len(sent)
+    for m in _CLAUSE.finditer(sent):
+        if m.end() <= p:
+            s = m.end()
+        elif m.start() >= p:
+            e = m.start()
+            break
+    clause = sent[s:e].strip()
+    return bool(clause) and not clause.endswith("?") and not _VETO.search(clause)
 
 
 _CUES = ("i'll", "i will", "i'm going to", "i am going to")
@@ -105,35 +118,16 @@ def _cue_tail(seg: str) -> int:
     return -1
 
 
-def _emit(prefix: str, seg: str, mode: str, st: dict) -> str:
-    """One finished sentence (``prefix`` was released already, ``seg`` is the rest): ``seg`` or its honest rewrite from the cue on."""
-    full = prefix + seg
-    body = full.rstrip()
-    if not promises_checkin(body):
-        return seg
-    m = _CHECKIN.search(full)
-    if m is None or m.start() < len(prefix):
-        return seg
-    first = not st.get("done")
-    st["done"] = True
-    return full[len(prefix):m.start()] + ((offer(body, mode) + full[len(body):]) if first else "")
+def rewrite(text: str, mode: str = "shadow", can_arm=None) -> str:
+    """``text`` with the first check-in-promising sentence replaced (from its cue to its end) by the honest line, later ones dropped."""
+    ps = PromiseStream(mode, can_arm)
+    return ps.feed(text) + ps.finish()
 
 
-def rewrite(text: str, mode: str = "shadow") -> str:
-    """``text`` with the first check-in-promising sentence replaced (from its cue) by the honest line (later ones dropped). Pure."""
-    if not text or not _CUE.search(text):
-        return text
-    out, last, st = [], 0, {}
-    for m in list(_BOUNDARY.finditer(text)) + [re.compile(r"$").search(text)]:
-        out.append(_emit("", text[last:m.end()], mode, st))
-        last = m.end()
-    return "".join(out)
-
-
-def rewrite_text(text: str) -> str:
+def rewrite_text(text: str, can_arm=None) -> str:
     """The one-shot form for a finished reply (a turn that made a reminder is the caller's to skip). Never raises."""
     try:
-        out = rewrite(text, _mode())
+        out = rewrite(text, _mode(), can_arm)
         if out != text:
             logger.info("HONEST_PROMISE rewritten mode=%s", _mode())
         return out
@@ -141,62 +135,115 @@ def rewrite_text(text: str) -> str:
         return text
 
 
+def _trail(boundary: str) -> str:
+    return boundary[len(boundary.rstrip()):]
+
+
 class PromiseStream:
     """Incremental ``rewrite``: ``feed(delta)`` returns the text safe to release, ``finish()`` the rest. Text is released at once unless
-    it could still start / become a check-in promise (a trailing partial cue, or from a cue until the verb phrase is decided)."""
+    it could still start a check-in promise (a trailing partial cue, or from a cue whose verb could still become a check-in phrase);
+    such a sentence is held to its end (<= ``_MAX_HOLD`` chars, then decided on what it has and the rest of it dropped), so stream ==
+    one-shot (``rewrite`` IS feed + finish). ``can_arm(sentence_from_cue) -> bool`` picks the enforce wording: only a promise the
+    recorder will really arm gets "ask me what's up"; anything else gets the reminder offer."""
 
-    def __init__(self, mode: str) -> None:
-        self.mode, self._held, self._prefix, self._st = mode, "", "", {}
+    def __init__(self, mode: str, can_arm=None) -> None:
+        self.mode, self.can_arm = mode, can_arm
+        self._held, self._prefix, self._sup, self._done = "", "", None, False
 
     def _release(self, seg: str) -> str:
         self._prefix += seg
         return seg
 
+    def _decide(self, text: str, boundary: str) -> "tuple[str, str]":
+        """``text`` = the sentence's unreleased part (no trailing whitespace); ``boundary`` its terminator whitespace.
+        -> (output, "" kept | "first" rewritten | "drop" a later promise removed)."""
+        sent = self._prefix + text
+        m = _CHECKIN.search(sent)
+        if m is None or m.start() < len(self._prefix) or not _verdict(sent, m.start()):
+            return text + boundary, ""
+        first, self._done = not self._done, True
+        pre = sent[len(self._prefix):m.start()]
+        if not first:
+            return pre, "drop"
+        mode = "enforce" if self.mode == "enforce" and self.can_arm is not None and self.can_arm(sent[m.start():]) else "shadow"
+        return pre + offer(sent[m.start():], mode) + boundary, "first"
+
     def feed(self, delta: str) -> str:
         out: list = []
-        text = self._held + delta
-        self._held = ""
-        while text:
+        text = delta
+        while True:
+            if self._sup is not None:                       # the rest of a rewritten sentence is dropped, up to its end
+                m = _BOUNDARY.search(text)
+                if m is None:
+                    break
+                out.append(_trail(m.group()) if self._sup else "")
+                self._sup, self._prefix, text = None, "", text[m.end():]
+            text = self._held + text
+            self._held = ""
+            if not text:
+                break
             m = _BOUNDARY.search(text)
-            if m:
-                out.append(_emit(self._prefix, text[:m.end()], self.mode, self._st))
+            lim = m.start() if m else len(text)
+            cue = next((c.start() for c in _CUE.finditer(text, 0, lim) if _could_be_checkin(text[c.start():lim])), -1)
+            if cue < 0:
+                if m:
+                    out.append(self._release(text[:m.end()]))
+                    self._prefix, text = "", text[m.end():]
+                    continue
+                t = _cue_tail(text)
+                if t < 0:
+                    out.append(self._release(text))
+                else:
+                    out.append(self._release(text[:t]))
+                    self._held = text[t:]
+                break
+            if m:                                           # the sentence is complete: decide it
+                o, _ = self._decide(text[:m.start() + len(m.group().rstrip())], _trail(m.group()))
+                out.append(o)
                 self._prefix, text = "", text[m.end():]
                 continue
-            cut = next((c.start() for c in _CUE.finditer(text) if _could_be_checkin(text[c.start():])), -1)
-            if cut < 0:
-                cut = _cue_tail(text)
-            if cut < 0 or len(text) - cut > _MAX_HOLD:
-                out.append(self._release(text))
-            else:
-                out.append(self._release(text[:cut]))
-                self._held = text[cut:]
+            if len(text) - cue > _MAX_HOLD:                 # held long enough: decide on what there is
+                o, state = self._decide(text, "")
+                out.append(o)
+                if state:
+                    self._sup = state == "first"
+                else:
+                    self._prefix += text
+                break
+            out.append(self._release(text[:cue]))
+            self._held = text[cue:]
             break
         return "".join(out)
 
+    def finish_raw(self) -> str:
+        """Release what is held exactly as it was said (a tool call began: the turn is no longer rewritten)."""
+        text, self._held, self._prefix, self._sup = self._held, "", "", None
+        return text
+
     def finish(self) -> str:
         text, self._held = self._held, ""
-        out = _emit(self._prefix, text, self.mode, self._st) if text else ""
-        self._prefix = ""
+        out = self._decide(text, "")[0] if text else ""
+        self._prefix, self._sup = "", None
         return out
 
 
-async def filter_stream(inner: AsyncIterator[str]) -> AsyncIterator[str]:
-    """Rewrite check-in promises in a reply stream. A turn that ran a reminder tool passes untouched. Fail-open."""
-    ps = PromiseStream(_mode())
-    backed = False
+async def filter_stream(inner: AsyncIterator[str], can_arm=None) -> AsyncIterator[str]:
+    """Rewrite check-in promises in a reply stream. THE CHOICE (review on #2831): once ANY tool call appears in the turn, nothing more is
+    rewritten and what is held is released as she said it - whether a tool made a reminder (or failed to) cannot be known from the
+    stream, and a sentence rewritten before a later reminder would be untrue, so the rule does not depend on sentinel names or
+    order: text BEFORE the first tool call is filtered (the reply text normally follows its tools), text AFTER is not. Fail-open."""
+    ps = PromiseStream(_mode(), can_arm)
+    tooled = False
     async for delta in inner:
         if delta.startswith(_SENT):
-            tail = ps.finish()
-            if tail:
-                yield tail
-            if delta.startswith("__TOOL__:"):
-                try:
-                    backed = backed or any(t in delta for t in _REMINDER_TOOLS)
-                except Exception:  # noqa: BLE001
-                    pass
+            if delta.startswith("__TOOL__:") and not tooled:
+                tooled = True
+                tail = ps.finish_raw()
+                if tail:
+                    yield tail
             yield delta
             continue
-        if backed:
+        if tooled:
             yield delta
             continue
         try:
@@ -210,8 +257,8 @@ async def filter_stream(inner: AsyncIterator[str]) -> AsyncIterator[str]:
         yield tail
 
 
-def wrap(inner: AsyncIterator[str]) -> AsyncIterator[str]:
+def wrap(inner: AsyncIterator[str], can_arm=None) -> AsyncIterator[str]:
     try:
-        return filter_stream(inner)
+        return filter_stream(inner, can_arm)
     except Exception:  # noqa: BLE001
         return inner

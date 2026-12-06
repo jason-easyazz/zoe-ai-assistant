@@ -30,26 +30,46 @@ ENFORCE_OFFER = "Ask me 'what's up?' tomorrow and I'll bring it up."
 
 # ── wording ────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("mode,offer", [("off", SHADOW_OFFER), ("shadow", SHADOW_OFFER), ("enforce", ENFORCE_OFFER)])
-def test_a_promised_check_in_becomes_the_honest_offer(monkeypatch, mode, offer):
+@pytest.mark.parametrize("mode", ["off", "shadow"])
+def test_a_promised_check_in_becomes_the_honest_offer(monkeypatch, mode):
     monkeypatch.setenv(cm.ENV, mode)
-    assert hp.rewrite_text(PROMISE) == f"Sure, {offer} Anything else?"
+    assert hp.rewrite_text(PROMISE, lambda s: True) == f"Sure, {SHADOW_OFFER} Anything else?"      # never the enforce line outside enforce
+
+
+def test_enforce_says_ask_me_only_when_the_recorder_would_arm_it(monkeypatch):
+    monkeypatch.setenv(cm.ENV, "enforce")
+    assert hp.rewrite_text(PROMISE, lambda s: True) == f"Sure, {ENFORCE_OFFER} Anything else?"
+    assert hp.rewrite_text(PROMISE, lambda s: False) == f"Sure, {SHADOW_OFFER} Anything else?"
+    assert hp.rewrite_text(PROMISE) == f"Sure, {SHADOW_OFFER} Anything else?"       # no recorder answer: the safe line
+
+
+def test_would_arm_follows_the_recorders_own_rules(env, monkeypatch):
+    sentence = "I'll check back tomorrow about the car service."
+    monkeypatch.setenv(cm.ENV, "enforce")
+    assert cm.would_arm(MEMBER, "ok", sentence) is True
+    assert cm.would_arm("guest", "ok", sentence) is False                       # untracked id: never recorded
+    assert cm.would_arm(MEMBER, "ok", "I'll check in about the appointment.") is False       # no due time: no row
+    assert cm.would_arm(MEMBER, "ok", "I'll check back tomorrow, if you like.") is False      # a guard the extractor honours
+    monkeypatch.setenv(cm.ENV, "shadow")
+    assert cm.would_arm(MEMBER, "ok", sentence) is False                         # shadow arms nothing
 
 
 @pytest.mark.parametrize("text", [
     "I can check in tomorrow if you like.", "Want me to check in tomorrow?", "I won't follow up on that.",
-    "If you tell me, I'll check back tomorrow.", "I'll remind you at 5 about the car service.", "Good luck with the dentist tomorrow!",
+    "If you like I'll check back tomorrow.", "I'll remind you at 5 about the car service.", "Good luck with the dentist tomorrow!",
     "I'll check the weather tomorrow.", ""])
 def test_offers_conditions_questions_and_other_sentences_are_untouched(text):
     assert hp.rewrite_text(text) == text
 
 
-def _stream(deltas, tools=()):
+def _stream(deltas, tools=(), after=()):
     async def inner():
         for t in tools:
             yield t
         for d in deltas:
             yield d
+        for t in after:
+            yield t
 
     async def go():
         return "".join([x async for x in hp.filter_stream(inner())])
@@ -67,10 +87,36 @@ def test_streaming_equals_the_one_shot_rewrite_however_it_is_cut(monkeypatch, n)
         assert _stream(_cuts(text, n)) == hp.rewrite_text(text)
 
 
-def test_a_turn_that_made_a_reminder_is_untouched(monkeypatch):
+TOOL = '__TOOL__:{"phase": "start", "name": "list_add"}'
+
+
+def test_the_veto_is_read_in_the_cues_clause_only(monkeypatch):
     monkeypatch.setenv(cm.ENV, "shadow")
-    tool = '__TOOL__:{"phase": "start", "name": "reminder_create"}'
-    assert _stream(_cuts(PROMISE, 4), tools=(tool,)) == tool + PROMISE         # the sentinel passes through; the text is untouched
+    assert hp.rewrite_text("I'll check in tomorrow, but I can help now.") == SHADOW_OFFER
+    assert hp.rewrite_text("I'll check in tomorrow, but I can't promise more.").startswith("I can't check in by myself")
+    assert hp.rewrite_text("I can't promise much, but I'll check in tomorrow.").startswith("I can't promise much, but I can't check in")
+    assert hp.rewrite_text("I can check in tomorrow, if you like.") == "I can check in tomorrow, if you like."
+    assert hp.rewrite_text("I won't check in tomorrow.") == "I won't check in tomorrow."
+
+
+def test_a_long_promise_is_rewritten_the_same_streamed_and_whole(monkeypatch):
+    monkeypatch.setenv(cm.ENV, "shadow")
+    long = "I'll check in tomorrow about " + " and ".join(f"the {w} thing" for w in ("first", "second", "third", "fourth", "fifth") * 12) + ". Done."
+    assert len(long) > 600
+    for n in (1, 7, 64, 5000):
+        assert _stream(_cuts(long, n)) == hp.rewrite_text(long)
+    assert hp.rewrite_text(long).startswith(SHADOW_OFFER) and hp.rewrite_text(long).endswith(" Done.")
+    over = "I'll check in tomorrow about " + "x " * 1000 + ". Done."          # past the hold cap: decided on what there is, the rest dropped
+    assert _stream(_cuts(over, 50)).startswith("I can't check in by myself") and "xx" not in _stream(_cuts(over, 50))
+
+
+def test_a_tool_call_in_the_turn_stops_the_rewriting_in_either_order(monkeypatch):
+    monkeypatch.setenv(cm.ENV, "shadow")
+    assert _stream(_cuts(PROMISE, 4), tools=(TOOL,)) == TOOL + PROMISE               # tool first: the whole reply is as she said it
+    got = _stream(_cuts("Sure. " + "I'll check in tomorrow. ", 5), after=(TOOL,))     # text first: that text was already filtered (documented)
+    assert got == "Sure. " + SHADOW_OFFER + " " + TOOL
+    got = _stream(_cuts("I'll check in tomo", 5) + _cuts("rrow.", 5), after=(TOOL,))    # a promise still held when the tool starts: released as said
+    assert got.endswith(TOOL) and "check in tomo" in got and "by myself" not in got
 
 
 def test_brain_dispatch_wraps_outside_the_recorder_and_never_the_replay_lane(monkeypatch):
@@ -185,6 +231,18 @@ def test_shadow_the_card_is_rebuilt_but_lists_no_promise(env, card, monkeypatch)
     assert MEMBER in card.rows                                            # ... the card was rebuilt ...
     text, refs, _ = _serve()
     assert "You said you would" not in text and not any(r.startswith("commitments:") for r in refs)    # ... with no promise on it
+
+
+def test_a_shadow_era_row_is_never_listed_after_switching_to_enforce(env, card, monkeypatch):
+    _record(env, "shadow", monkeypatch)                                  # an open ledger row with NO armed check-back behind it
+    assert len(env["db"].rows("SELECT * FROM commitments WHERE status = 'open'")) == 1
+    assert env["db"].rows("SELECT * FROM proactive_candidates") == []
+    monkeypatch.setenv(cm.ENV, "enforce")
+    asyncio.run(nc.rebuild(MEMBER))
+    nc.invalidate()
+    text, refs, _ = _serve()
+    assert "You said you would" not in text and not any(r.startswith("commitments:") for r in refs)
+    assert asyncio.run(cm.open_promises(MEMBER)) == []
 
 
 def test_a_stored_enforce_card_is_not_served_promises_once_back_in_shadow(env, card, monkeypatch):

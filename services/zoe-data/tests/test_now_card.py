@@ -808,7 +808,7 @@ def test_a_kept_promise_drops_its_line_at_serve(lab, monkeypatch):
     _seed_promises(monkeypatch)
     open_ids = {"c1"}
 
-    async def still_open(_uid, ids):
+    async def still_open(_uid, ids, **_k):
         return {i: "check back about the car service" for i in ids if i in open_ids}
 
     monkeypatch.setattr(commitments, "still_open", still_open)
@@ -826,10 +826,10 @@ def test_an_unreadable_promise_status_drops_the_promise_line(lab, monkeypatch):
 
     _seed_promises(monkeypatch)
 
-    async def broken(_uid, _ids):
+    async def broken(_uid, _ids, **_k):
         raise RuntimeError("db down")
 
-    async def fine(_uid, ids):
+    async def fine(_uid, ids, **_k):
         return {i: "check back about the car service" for i in ids}
 
     monkeypatch.setattr(commitments, "still_open", fine)        # readable while the card is BUILT
@@ -864,7 +864,7 @@ def test_serve_checks_a_promise_mute_and_forget_against_the_whole_subject_not_th
     long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar parcel"
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
 
-    async def still_open(_uid, ids):
+    async def still_open(_uid, ids, **_k):
         return {i: long_about for i in ids}
 
     monkeypatch.setattr(commitments, "still_open", still_open)
@@ -887,7 +887,7 @@ def test_a_promise_muted_by_its_commitments_source_is_not_served_again(lab, monk
 
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", "remind you about the plumber"),))
 
-    async def still_open(_uid, ids):
+    async def still_open(_uid, ids, **_k):
         return {i: "remind you about the plumber" for i in ids}
 
     monkeypatch.setattr(commitments, "still_open", still_open)
@@ -910,7 +910,7 @@ def test_forgetting_a_name_past_the_promise_cut_still_erases_the_card(lab, monke
     long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar parcel"
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
 
-    async def still_open(_uid, ids):
+    async def still_open(_uid, ids, **_k):
         return {i: long_about for i in ids}
 
     monkeypatch.setattr(commitments, "still_open", still_open)
@@ -940,7 +940,7 @@ def test_a_promise_whose_full_subject_is_now_unspeakable_is_not_served(lab, monk
     long_about = "check back about the car service and also " + "x " * 30 + "the PRIVATEWORD parcel"
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
 
-    async def still_open(_uid, ids):
+    async def still_open(_uid, ids, **_k):
         return {i: long_about for i in ids}
 
     monkeypatch.setattr(commitments, "still_open", still_open)
@@ -961,7 +961,7 @@ def test_with_the_card_off_a_forget_drops_a_card_with_promises_without_reading_t
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
     calls = []
 
-    async def still_open(_uid, ids):
+    async def still_open(_uid, ids, **_k):
         calls.append(ids)
         return {i: long_about for i in ids}
 
@@ -982,7 +982,7 @@ def test_a_rebuild_that_gathered_a_promise_before_its_forget_does_not_keep_it_st
 
     _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", "call the plumber"),))
 
-    async def gone(_uid, ids):
+    async def gone(_uid, ids, **_k):
         return {}
 
     monkeypatch.setattr(commitments, "still_open", gone)

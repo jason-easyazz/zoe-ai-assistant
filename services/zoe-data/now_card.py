@@ -448,7 +448,7 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
             try:
                 import commitments
 
-                still = await commitments.still_open(uid, pids)
+                still = await commitments.still_open(uid, pids, armed=True)
             except Exception:  # noqa: BLE001 - cannot check: fail closed
                 still = {}
             if any(p not in still for p in pids):
@@ -556,7 +556,7 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
 
             if commitments.mode() != "enforce":     # a card stored while enforcing: a promise that cannot fire is not served
                 raise RuntimeError("promises are listed only in enforce")
-            promised = {f"commitments:{i}": a for i, a in (await commitments.still_open(uid, pids)).items()}
+            promised = {f"commitments:{i}": a for i, a in (await commitments.still_open(uid, pids, armed=True)).items()}
             whole.update(promised)         # the WHOLE subject: a mute or forget named past the 90-char display cut still matches
         except Exception:  # noqa: BLE001 - an unknown status is not "still open": the line is dropped
             promised = None
