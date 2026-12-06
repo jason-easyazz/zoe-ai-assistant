@@ -35,6 +35,8 @@ def test_other_wordings_share_the_key(new, old):
     ("Dana's favourite tea is Earl Grey", OLD),                      # a different person
     ("User's favourite tea is Earl Grey", "Dana likes smoked tea"),  # ... either way round
     ("User likes jazz music", "User likes rock music"),              # two "likes" rows can both be true
+    ("User's favourite tea is Earl Grey", "User's mother's tea of choice is jasmine"),   # a relative's preference
+    ("User's favourite breakfast is toast", "User likes a flat white with breakfast"),   # trailing qualifier
 ])
 def test_no_wrong_supersede(new, old):
     assert mq.classify_against_existing(new, [("m1", old)])[0] == "add"
@@ -56,3 +58,8 @@ def test_end_to_end_unrelated_likes_survive(quiet):
     store = _Store(OLD)
     _idle(store, "User likes tea and coffee")
     assert OLD in _texts(store, "tea")
+
+
+def test_restating_the_same_value_in_other_words_keeps_the_richer_row():
+    old = "User's favourite tea is Earl Grey, which they drink with milk"
+    assert mq.classify_against_existing("User likes Earl Grey tea", [("m1", old)]) == ("skip", "m1")
