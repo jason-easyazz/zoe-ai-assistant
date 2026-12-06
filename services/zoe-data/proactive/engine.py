@@ -809,6 +809,15 @@ async def reconcile_scheduled_jobs() -> int:
         except Exception as exc:
             log.warning("reconcile: failed to recover %s: %s", row["id"], exc)
 
+    # The other half of the obligation: a reminder that was SAVED but never got a scheduled row (the process died between the two).
+    # The scan finds it (upcoming: scheduled; just past due: fired once, late; long past: marked missed).
+    try:
+        from proactive.triggers.reminder_scan import ReminderScanTrigger
+        async with _get_compat_db() as db:
+            await ReminderScanTrigger().check(db)
+    except Exception as exc:
+        log.warning("reconcile_scheduled_jobs: unscheduled-reminder pass failed: %s", exc)
+
     if recovered:
         log.info("reconcile_scheduled_jobs: recovered %d missed reminder job(s)", recovered)
     return recovered

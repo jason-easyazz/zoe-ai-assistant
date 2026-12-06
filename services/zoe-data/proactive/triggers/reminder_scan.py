@@ -46,6 +46,7 @@ Rules:
 from __future__ import annotations
 
 import contextlib
+import json
 import logging
 import os
 import re
@@ -75,6 +76,15 @@ _SAME_DAY_FALLBACK_LOGGED: set[str] = set()
 # Same-day fallback: minutes from now a date-only reminder for today fires when
 # its default time has already passed.
 _SAME_DAY_GRACE_MIN = 2
+
+# CATCH-UP WINDOW. A saved, live, one-off reminder that has NO ``proactive_scheduled`` row at all (fired or unfired) is one the
+# process died on between the commit and the schedule. Once it is past due: within this many minutes it is fired ONCE, late, with a
+# "missed while I was restarting" note; older than that it is NOT fired (a three-hour-old "take the bread out" is noise, not help)
+# and a "missed reminder" notification is left instead, so the person can see it. Past ``_MISSED_NOTICE_HORIZON_DAYS`` the row is
+# left alone and silent (legacy rows; the notice would be a flood, not information).
+CATCH_UP_WINDOW_MIN = 120
+_MISSED_NOTICE_HORIZON_DAYS = 7
+LATE_NOTE = "Missed while I was restarting: "
 
 
 def zoe_now(now_utc: datetime | None = None) -> datetime:
@@ -372,6 +382,41 @@ async def _current_row(db, stale, now_utc: datetime, *, snoozed: bool = False) -
     return {k: _row_get(fresh, k) for k in ("id", "user_id", "title", "due_date", "due_time", "snoozed_until", "recurring_pattern")}
 
 
+async def _ever_scheduled(db, rid: str, owner: str) -> bool:
+    async with db.execute("SELECT 1 FROM proactive_scheduled WHERE item_id = ? AND user_id = ?", (rid, owner)) as cur:
+        return await cur.fetchone() is not None
+
+
+async def _recover_past_due(db, row, run_at: datetime, now_utc: datetime) -> str | None:
+    """The scheduling OBLIGATION: a live one-off whose due time has passed and which was never scheduled (the process died after the
+    create committed, before its job existed). Runs inside the per-reminder lock, through ``schedule_reminder`` and so the same claim
+    path as every delivery. A reminder that has any scheduled row (fired or not) is not touched: it was scheduled, and what happened
+    to it is that row's business. See ``CATCH_UP_WINDOW_MIN``."""
+    from proactive.triggers.reminders import NOT_SCHEDULED, schedule_reminder  # deferred
+
+    rid, owner = row["id"], row["user_id"]
+    if await _ever_scheduled(db, rid, owner):
+        log.debug("reminder_scan: reminder %s is past-due but was scheduled once; leaving it", rid)
+        return None
+    late = now_utc - run_at
+    if late <= timedelta(minutes=CATCH_UP_WINDOW_MIN):
+        if await schedule_reminder(user_id=owner, message=LATE_NOTE + row["title"], send_at=now_utc, item_id=rid) == NOT_SCHEDULED:
+            return None
+        log.info("reminder_scan: reminder %s was never scheduled and is %d min late; firing once now", rid, int(late.total_seconds() // 60))
+        return rid
+    if late <= timedelta(days=_MISSED_NOTICE_HORIZON_DAYS):
+        # ONE notice per reminder: a fixed id, so every later scan's insert is a no-op.
+        await db.execute(
+            "INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
+            "VALUES (?, ?, 'reminder_missed', 'Missed reminder', ?, ?, 0, ?) ON CONFLICT (id) DO NOTHING",
+            (f"reminder-missed-{rid}", owner, f"I missed a reminder while I was restarting: {row['title']}",
+             json.dumps({"reminder_id": rid, "due_date": row["due_date"], "due_time": row["due_time"]}),
+             now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")),
+        )
+        log.info("reminder_scan: reminder %s was never scheduled and is past the catch-up window; marked missed, not fired", rid)
+    return None
+
+
 async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = None) -> str | None:
     """Schedule ONE reminder row into APScheduler (Tier 1) if it has a parseable,
     in-window, future due time and isn't already scheduled.
@@ -468,6 +513,8 @@ async def _schedule_due_reminder_locked(db, row, *, now_utc: datetime | None = N
                     "has passed — firing in %d min (same-day fallback)",
                     rid, _SAME_DAY_GRACE_MIN,
                 )
+        elif due_date:                    # a recurring row returned above; a dateless one rolls to tomorrow, never past
+            return await _recover_past_due(db, row, run_at, now_utc)
         else:
             log.debug("reminder_scan: reminder %s is past-due (%s), skipping", rid, run_at)
             return None
