@@ -166,7 +166,9 @@ class PromiseStream:
             return text + boundary, ""
         first, self._done = not self._done, True
         pre = sent[len(self._prefix):m.start()]
-        if not first:
+        if not first:               # the offer was already made once: a later sentence that is ONLY a promise is dropped as a duplicate;
+            if re.search(r"\w", sent[:m.start()]):      # a sentence with any other content keeps it, as said
+                return text + boundary, ""
             return pre, "drop"
         mode = "enforce" if self.mode == "enforce" and self.can_arm is not None and self.can_arm(sent[m.start():]) else "shadow"
         return pre + offer(sent[m.start():], mode) + boundary, "first"

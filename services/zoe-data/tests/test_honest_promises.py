@@ -126,21 +126,46 @@ def test_only_a_backing_tool_stops_the_rewriting_in_either_order(monkeypatch):
     assert got.endswith(REMINDER) and "check in tomo" in got and "by myself" not in got
 
 
-def test_brain_dispatch_wraps_outside_the_recorder_and_never_the_replay_lane(monkeypatch):
+def test_a_second_promise_never_drops_other_content(monkeypatch):
+    monkeypatch.setenv(cm.ENV, "shadow")
+    # a sentence that is ONLY a second promise is a duplicate of the offer already made: dropped
+    assert hp.rewrite_text("I'll check in tomorrow. I'll follow up on Friday. Take care.") == f"{SHADOW_OFFER} Take care."
+    # a second promise sentence with other content keeps it, as said
+    mixed = "I'll check in tomorrow. Also, I'll follow up on Friday about the car. Take care."
+    assert hp.rewrite_text(mixed) == f"{SHADOW_OFFER} Also, I'll follow up on Friday about the car. Take care."
+    for n in (1, 3, 11, 500):
+        assert _stream(_cuts(mixed, n)) == hp.rewrite_text(mixed)
+
+
+def test_brain_dispatch_wraps_outside_the_real_recorder(monkeypatch):
+    """The real ``_provenance_tracked_stream`` + ``commitments.schedule_record`` (a spy) sit inside the filter: the recorder sees what
+    she said, the member gets the rewrite; the replay lane gets neither the rewrite nor a record."""
     import brain_dispatch as bd
 
-    async def inner():
-        yield "I'll check back tomorrow."
+    said = "I'll check back tomorrow about the car service."
+    seen = []
+
+    async def lane(*a, **k):
+        for d in (said[:20], said[20:]):
+            yield d
 
     monkeypatch.setenv(cm.ENV, "shadow")
-    monkeypatch.setattr(bd, "_brain_streaming_lanes_tracked", lambda *a, **k: inner())
+    monkeypatch.setattr(bd, "_fallback_streaming", lambda *a, **k: lane())
+    monkeypatch.setattr(bd, "_claim_guarded", lambda inner, *a, **k: inner)
+    monkeypatch.setattr(bd, "_lane_choice", lambda route: (False, False, None))
+    monkeypatch.setattr(bd, "_fallback_lane", lambda: "zoe-core")
+    monkeypatch.setattr(bd, "_log_lane", lambda **k: None)
+    monkeypatch.setattr(cm, "schedule_record", lambda uid, sid, rid, reply, msg, tools=(), **k: seen.append(reply) or True)
 
     async def drain(**kw):
-        return "".join([x async for x in bd._brain_streaming_lanes("hi", "s", "u", _route_=(), **kw)])
-    assert asyncio.run(drain()).startswith("I can't check in by myself")
-    assert asyncio.run(drain(replay_isolation=True)) == "I'll check back tomorrow."
-    assert bd._honest_promise_text("I'll check back tomorrow.", 0.0, "u", {}).startswith("I can't check in")
-    assert bd._honest_promise_text("I'll check back tomorrow.", 0.0, "u", {"replay_isolation": True}) == "I'll check back tomorrow."
+        return "".join([x async for x in bd._brain_streaming_lanes("hi", "s", MEMBER, _route_=(), **kw)])
+
+    out = asyncio.run(drain())
+    assert seen == [said] and out.startswith("I can't check in by myself") and "I'll check back" not in out
+    seen.clear()
+    assert asyncio.run(drain(replay_isolation=True)) == said and seen == []
+    assert bd._honest_promise_text(said, 0.0, MEMBER, {}).startswith("I can't check in")
+    assert bd._honest_promise_text(said, 0.0, MEMBER, {"replay_isolation": True}) == said
 
 
 # ── the card + receipts (a real ledger) ───────────────────────────────────────────
