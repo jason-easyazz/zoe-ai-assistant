@@ -6,7 +6,9 @@ form to confirm), so the spoken panel turn is where a reminder is set in one go.
 Negative controls (each run once by hand when written; the scenario went red, the code was restored):
   * fires once: with ``reminder_scan.schedule_due_reminder`` scheduling a job whether or not one is already waiting (its
     "already scheduled" check removed), a second job fires and the once-only check fails;
-  * cancel that: with ``intent_router._reminder_just_set`` returning the FIRST reminder's id, the wrong row is deleted.
+  * cancel that: with ``intent_router._reminder_just_set`` returning the FIRST reminder's id, the wrong row is deleted;
+  * reminder + question: with ``two_requests.split`` returning [] (today's behaviour) the question becomes part of the
+    reminder's title ("call the plumber and what's on tomorrow") and is never answered.
 """
 from __future__ import annotations
 
@@ -43,4 +45,20 @@ async def test_cancel_that_cancels_only_the_last_reminder(house):
     await house.advance(minutes=45)
     pushed = [d["message"] for d in house.delivered if d["via"] == "push"]
     assert len(pushed) == 1 and "plumber" in pushed[0], house.delivered                     # only the kept one fires
+    assert not house.violations(), house.violations()
+
+
+async def test_a_reminder_with_a_question_sets_the_reminder_and_answers_the_question(house):
+    house.store.insert("events", id="e-1", user_id="m-avery", title="Swimming lesson", start_date="2026-06-11", start_time="16:00",
+                       visibility="family")
+    house.store.insert("reminders", id="r-decoy", user_id="m-avery", title="feed the cat", reminder_type="once",
+                       due_date="2026-06-10", due_time="18:00")
+    before = house.snapshot()
+    turn = await house.say_as("avery", "remind me in 20 minutes to call the plumber and what's on tomorrow", PANEL)
+    titles = sorted(r["title"] for r in house.store.rows("reminders", "deleted = 0"))
+    assert titles == ["call the plumber", "feed the cat"], (titles, turn.reply)          # the question is not in the title
+    low = turn.reply.lower()
+    assert "plumber" in low and "swimming" in low and low.index("plumber") < low.index("swimming"), turn.reply
+    changed = house.changed(before)
+    assert set(changed) <= {"db.reminders", "db.proactive_scheduled", "db.notifications"}, sorted(changed)   # a new reminder notes itself
     assert not house.violations(), house.violations()

@@ -145,8 +145,9 @@ async def prepare_tail(user_id: str, session_id: str, user_text: str, reply_text
         d, said = _DAY.get(member, (day, 0))
         if d == day and said >= TAIL_MAX_PER_DAY:
             return None
-        await store.refresh(member)
-        rows = await store.unread(member, limit=50)
+        touch_on = store.touch_enabled()               # ZOE_NOTIFICATIONS_PANEL_TOUCH, once for this reply
+        await store.refresh(member, touch_on=touch_on)
+        rows = await store.unread(member, limit=50, touch_on=touch_on)
         ids = [r["id"] for r in rows]
         if not rows or not (set(ids) - store.ANNOUNCED.get(member, set())):
             return None
@@ -313,10 +314,11 @@ async def tier(text: str, user_id: str, session_id: str = "", *, channel: Option
             return _xd.DispatchResult(domain="notifications", reply=PRIVATE_REPLY, intent="notifications", tier=TIER)
         if kind == "later":
             return _xd.DispatchResult(domain="notifications", reply=LATER_REPLY, intent="notifications", tier=TIER)
-        rows = await store.unread(member, limit=50)
+        touch_on = store.touch_enabled()               # ZOE_NOTIFICATIONS_PANEL_TOUCH, once for this turn
+        rows = await store.unread(member, limit=50, touch_on=touch_on)
         t = _TURNS.get(sid)
         if t is not None and t.panel_id:
-            await store.push_card(t.panel_id, member)
+            await store.push_card(t.panel_id, member, touch_on=touch_on)
         return _xd.DispatchResult(domain="notifications", reply=read_out(rows), intent="notifications", tier=TIER)
     except Exception as exc:  # noqa: BLE001
         logger.warning("notification_tail: tier failed (non-fatal): %s", exc.__class__.__name__)

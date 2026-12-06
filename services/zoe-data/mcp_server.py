@@ -21,6 +21,7 @@ from runtime_env import bootstrap_runtime_env
 from list_service import ListRefused, note_item_left, refusal_line, set_item_checked
 from agent_safety import SSRFBlocked, assert_panel_url, assert_public_url, guard_browser_page
 from time_utils import today_for_zoe_tz
+import typed_env
 from typed_env import env_str  # reads env at CALL time — importing it reads nothing
 
 # Load .env secrets ONLY when running as the spawned stdio worker (`python
@@ -1396,6 +1397,10 @@ async def _resolve_mcp_actor(db, name: str, args: dict, actor_context: dict | No
 
 
 def _is_admin_actor(actor: dict) -> bool:
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity  # permissions P0 (D36): the one admin set, not {"admin"}
+
+        return permissions_identity.is_admin_account(actor.get("role"))
     return str(actor.get("role") or "").strip().lower() in _ADMIN_ROLES
 
 
