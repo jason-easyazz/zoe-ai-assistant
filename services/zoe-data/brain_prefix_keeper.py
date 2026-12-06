@@ -262,7 +262,7 @@ SPILL_TIMEOUT_S = 5.0
 
 def _roster_fresh() -> dict:
     return {"members": [], "listed_at": None, "id_task": None, "due_all": "", "due": set(), "keys": {}, "sessions": {},
-            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False}
+            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "gen": {}}
 
 
 _roster: dict = _roster_fresh()
@@ -338,6 +338,7 @@ def request_purge(uid: str) -> None:
         for k in ("keys", "sessions", "warmed_at"):
             r[k].pop(u, None)
         r["due"].discard(u)
+        r["gen"][u] = r["gen"].get(u, 0) + 1   # a pass already running sees this change before it renders and after its warm returns
         r["purge"] = True
     except Exception:  # noqa: BLE001
         pass
@@ -464,15 +465,25 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
         return ""
     warmed, outcomes = 0, []
     todo = list(todo)
+    gen0 = dict(r["gen"])   # purge generations when this pass began: any change for a member means a forget landed during the pass
+
+    def purged(u: str) -> bool:
+        return r["gen"].get(u, 0) != gen0.get(u, 0)
+
     for m in list(todo):
         if _person_waiting():
             break
-        if not await _eligible(m):   # consent / adult status re-read at the point of use, not from the cached list
+        if purged(m) or not await _eligible(m) or purged(m):   # consent / adult status re-read at the point of use, and a forget re-checked after it
             todo.remove(m)
             r["members"] = [x for x in r["members"] if x != m]
             r["due"].discard(m)
             continue
         outcome = await zoe_flue_client.warm_kv_prefix(m, yield_to_helpers=True, max_s=ROSTER_WARM_MAX_S)
+        if purged(m):   # forgotten while the warm ran: the slot holds their prompt. Erase it, record nothing, warm no one else this pass.
+            await _erase_slot()
+            todo.remove(m)
+            outcomes.append("purged")
+            break
         outcomes.append(outcome)
         if outcome.startswith("skipped:"):
             break
@@ -487,9 +498,16 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
         await _spill()   # even after a failed warm: the slot must not keep a half state another member's warm overwrites
     complete = len(outcomes) == len(todo) and all(o == "warmed" for o in outcomes)
     if complete and not _person_waiting():
-        # the final occupant stays in the slot without a spill: the likely speaker if one is known, else the guest
-        outcomes.append("final:" + await zoe_flue_client.warm_kv_prefix(likely or "", yield_to_helpers=True,
-                                                                       max_s=ROSTER_WARM_MAX_S))
+        # the final occupant stays in the slot without a spill: the likely speaker if one is known, else the guest.
+        # The likely speaker is re-checked like any member: a revoked consent or a forget since the guess means the guest is warmed.
+        who = likely or ""
+        if who and (purged(who) or not await _eligible(who) or purged(who)):
+            who = ""
+        final = await zoe_flue_client.warm_kv_prefix(who, yield_to_helpers=True, max_s=ROSTER_WARM_MAX_S)
+        if who and purged(who):
+            await _erase_slot()
+            final = "purged"
+        outcomes.append("final:" + final)
         if r["due_all"] == "after_job":
             r["job_pass_at"] = _clock()
         r["due_all"] = ""

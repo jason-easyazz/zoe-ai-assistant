@@ -296,3 +296,73 @@ def test_clear_turn_caches_reaches_the_roster(env):
 
     forget_redact.clear_turn_caches("adult_a")
     assert k._roster["purge"] is True
+
+
+def test_the_likely_speakers_final_warm_is_eligibility_checked_and_falls_back_to_the_guest(env):
+    st, _clk = env
+    st["speaker"] = "adult_a"
+    st["ineligible"].add("adult_a")      # consent revoked since the speaker was noted
+    _tick()
+    assert _warms(st)[-1] == ""          # the guest, never the revoked speaker's card
+    assert _warms(st).count("adult_a") == 0
+
+
+def test_control_an_eligible_likely_speaker_is_still_the_final_occupant(env):
+    st, _clk = env
+    st["speaker"] = "adult_a"
+    _tick()
+    assert _warms(st)[-1] == "adult_a"
+
+
+def test_a_forget_before_the_render_skips_that_member(env, monkeypatch):
+    """Window 1: the member is forgotten after the pass copied its list but before their warm is rendered."""
+    st, _clk = env
+    orig = k._eligible
+
+    async def _forget_during_check(member):
+        if member == "adult_a":
+            k.request_purge("adult_a")   # lands while the eligibility read is awaited
+        return await orig(member)
+
+    monkeypatch.setattr(k, "_eligible", _forget_during_check)
+    _tick()
+    assert "adult_a" not in _warms(st)
+    assert "adult_b" in _warms(st)
+
+
+def test_a_forget_while_the_warm_runs_erases_the_slot_and_records_nothing(env, monkeypatch):
+    """Window 2: the forget lands while adult_a's warm is in flight. The slot is erased, no key/warmed_at is kept, no spill follows."""
+    import zoe_flue_client as zfc
+
+    st, _clk = env
+    real = zfc.warm_kv_prefix
+
+    async def _warm_then_forget(member="", **kw):
+        out = await real(member, **kw)
+        if member == "adult_a":
+            k.request_purge("adult_a")
+        return out
+
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm_then_forget)
+    _tick()
+    assert ("erase",) in st["calls"]
+    assert "adult_a" not in k._roster["keys"] and "adult_a" not in k._roster["warmed_at"]
+    assert ("spill",) not in st["calls"]
+    assert _warms(st) == ["adult_a"]      # the pass stopped: nobody else rendered on top of the forgotten prompt
+
+
+def test_control_a_forget_of_somebody_else_does_not_disturb_the_pass(env, monkeypatch):
+    import zoe_flue_client as zfc
+
+    st, _clk = env
+    real = zfc.warm_kv_prefix
+
+    async def _warm_then_forget_other(member="", **kw):
+        out = await real(member, **kw)
+        if member == "adult_a":
+            k.request_purge("someone_else")
+        return out
+
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm_then_forget_other)
+    _tick()
+    assert "adult_a" in k._roster["keys"] and _warms(st)[:2] == ["adult_a", "adult_b"]
