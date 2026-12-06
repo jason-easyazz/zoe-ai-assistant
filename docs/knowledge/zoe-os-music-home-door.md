@@ -144,14 +144,21 @@ as the kind's default) and an interrupted one lost the row; a failed read of the
 
 **The one table and the one rule.** `RESTRICTED_MAY` is one line of `<kind>.<act>` anyone but a full adult may EVER do: on,
 off and set of a light, fan, plug, the heating, a media player and an `other` device (set = a brightness, a temperature, a
-mode, a fan speed, a volume), `media.quieter`, and `scene.lights`. Never a lock or a cover, never `open`, never a scene Zoe has
-not proved lights-only, never anything that names no target. A lights-only scene or script is asked as
+mode, a fan speed, a volume), `media.quieter`, `scene.lights`, and CLOSING a lock or a cover (`lock.close`, `cover.close`).
+Of a lock or a cover only closing, never `open`, never a scene Zoe has not proved lights-only, never anything that names no
+target. **Securing the house is everyone's** (`CLOSE_FREE`, switch-on rehearsal 2026-12-06): a secure command is `close`
+exactly when its service is in `home_opening.CLOSING` (lock, close a cover / garage / valve, arm an alarm, stop a cover), and
+that is open to a child, a guest member, the bare panel and an unidentified voice whoever the device is for (a lock or a cover
+is always `adults`, so its setting can never open it to them) -- the same callers main lets lock, close and arm with the door
+off. Unlocking, opening and disarming stay an identified adult's whatever is set; someone not on the roster is refused
+`unknown_person` for a lock as for a lamp. Pinned by `tests/test_home_closing.py` against the real kernel. A lights-only scene or script is asked as
 `scene.lights.<who>`: `<who>` is the STRICTEST setting among the lights it turns on (`home_runnables.light_members`; a member
 it cannot list makes it `adults`), so a scene is never a way round a lamp kept for adults. Several devices in one spoken
 command are all asked before any is sent (`home_control.ask_all`): one refusal and none is switched; an area or a group is
 `unseen.open`, an adult's only. A command is allowed when its `<kind>.<act>` is in that line AND
 the device's setting opens it to the asker (`open_to(actor, level, kind, act, who)`: `everyone` to both levels, `household`
-to a child); a speaker's quiet stops (`QUIET_FREE`: pause, stop, off, turn down, mute) are open whoever it is for. The same
+to a child); a speaker's quiet stops (`QUIET_FREE`: pause, stop, off, turn down, mute) and closing a lock or a cover
+(`CLOSE_FREE`) are open whoever it is for. The same
 lines are in `labs/zoe-os/zoe_os/home_door.py` (the kernel decides with them) and `services/zoe-data/action_doors.py` (used
 only while the kernel cannot be asked, and then at the STRICTEST level, `guest`); `tests/test_os_shadow_contract.py` compares
 the two verb by verb, at both levels.
@@ -187,7 +194,7 @@ kernel could not be asked).
 
 **A per-person grant would plug in at ONE place**, `open_to` (in `home_door.py` and, the same lines, `action_doors.py`), which
 the rule calls with the acting person and their level. `everyone` includes people nobody has identified, which is why a lock or
-a cover can never be set to it.
+a cover can never be set to it (closing one needs no setting: `CLOSE_FREE`).
 
 **Flag off, none of this restricts anyone**: the table is stored and shown, the page says "Not switched on yet", and who may
 switch what is main plus #2716 exactly (only opening the house is adults-only).
@@ -227,8 +234,9 @@ record says who ran a scene, not which. One log line:
 4. `ZOE_OS_MUSIC=kernel` and / or `ZOE_OS_HOME=kernel` in zoe-data's environment, then a zoe-data restart.
 5. Live check with a demo adult and a demo child: the child turns a light on (allowed) and tries a plug and the heating
    (refused, "an adult can allow it in the device settings"); an adult sets the heating to The family and the child's
-   "a bit warmer" now works; an adult unlocks a test lock (allowed); stop the kernel unit and try the unlock again (refused,
-   nothing sent); with it still stopped, the child's light still works, the child's heating (set The family) is refused,
+   "a bit warmer" now works; the child LOCKS a test lock (allowed) and tries to unlock it (refused); an adult unlocks it
+   (allowed); stop the kernel unit and try the unlock again (refused, nothing sent) and the child's lock (still sent); with
+   it still stopped, the child's light still works, the child's heating (set The family) is refused,
    the adult's heating still works, and turning a light off and pausing the music both happen at once.
 
 6. Temperature proof on a real unit, leaving it as it was found: read the unit's current state first (mode, target, fan);

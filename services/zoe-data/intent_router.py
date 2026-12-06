@@ -3049,6 +3049,7 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
                 due_time=slots.get("time") or None,
                 category=slots.get("category") or "general",
                 recurring_pattern=slots.get("recurrence") or None,
+                request_id=slots.get("request_id"),     # a retrying brain tool call sends one (ZOE_REMINDER_REQUEST_ID)
             )
             reminder = await create_reminder_record(payload, user=user, db=db, stamps_at=stamps_at)
         reply = _format_response(intent, json.dumps(reminder, default=str))
@@ -3618,8 +3619,14 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamp
     failure (so ok:false still means real failure)."""
     slots = intent.slots or {}
     title = str(slots.get("title") or "").strip()
-    if not title:
-        return None
+    try:
+        from calendar_service import BareTitle, is_bare_title
+        if is_bare_title(title):      # a day alone is never an event: nothing is written, she asks what to call it
+            return BareTitle().line()
+    except Exception as exc:      # noqa: BLE001 - the door cannot load: the next block answers as main did
+        logger.debug("calendar title check unavailable: %s", exc)
+        if not title:
+            return None
     raw_date = slots.get("date")
     now = _zoe_now()
     if raw_date:

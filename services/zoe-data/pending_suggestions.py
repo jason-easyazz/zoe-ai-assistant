@@ -15,7 +15,7 @@ from typing import Optional
 import memory_actor
 from fastapi import HTTPException
 
-from db_pool import get_db_ctx, get_pool
+from db_pool import bounded_conn, get_db_ctx, get_pool
 import own_name
 from people_utils import name_covered_by_contacts
 
@@ -891,7 +891,7 @@ class _BriefStatement:
     async def _run(self):
         from db_pool import AsyncpgCompat
 
-        async with get_pool().acquire() as conn:
+        async with bounded_conn(get_pool()) as conn:
             return await AsyncpgCompat(conn).execute(self.sql, self.params)
 
     def __await__(self):
@@ -1062,7 +1062,7 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str, after_co
 
     if action == "calendar_create":
         eid = str(uuid.uuid4())
-        title = slots.get("title") or slots.get("description", "Event")
+        title = slots.get("title") or slots.get("description") or ""      # no default name: an empty one is refused (calendar_service.BareTitle)
         start_date = slots.get("start_date") or date.today().isoformat()
         from calendar_service import suggested_create_event_record
 
@@ -1221,7 +1221,7 @@ async def execute_suggestion(suggestion_id: str, user_id: str, *, acting: "Optio
         # transaction has committed (``done``) or rolled back (``failed``), never while the row could still be undone. With every
         # door off (a flag read per area) nothing of the door is entered.
         reports = kernel_door.reports_after() if os_shadow.doors_on() else contextlib.nullcontext()
-        async with pool.acquire() as conn:
+        async with bounded_conn(pool) as conn:
             async with reports, conn.transaction():
                 row = await conn.fetchrow(
                     """SELECT action_type, pre_filled_slots FROM pending_suggestions
@@ -1260,5 +1260,9 @@ async def execute_suggestion(suggestion_id: str, user_id: str, *, acting: "Optio
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:
+        from calendar_service import BareTitle
+
+        if isinstance(exc, BareTitle):      # a calendar title that is empty or only a day: "What should I call it?" (every other refusal answers as before)
+            return {"ok": False, "error": exc.line()}
         logger.warning("pending_suggestions.execute failed: %s", exc)
         return {"ok": False, "error": str(exc)}
