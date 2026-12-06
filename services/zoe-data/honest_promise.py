@@ -38,6 +38,14 @@ _WHEN = re.compile(
     r"\b(tomorrow(?:\s+(?:morning|afternoon|evening|night))?|tonight|this\s+(?:morning|afternoon|evening)|"
     r"(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|next\s+week|in\s+(?:an?|\d+|a\s+couple\s+of|two|three)\s+"
     r"(?:minutes?|hours?|days?))\b", re.I)
+#: a promise points to a LATER time: without one of these in the cue's clause ("I'll ask you how you'd like it done", "I'll check in
+#: with you about the format") it is an ordinary reply, never a check-in promise
+_FUTURE = re.compile(
+    r"\b(?:tomorrow|tonight|later|next\s+(?:week|month|weekend|time)|this\s+(?:morning|afternoon|evening|weekend|week)|"
+    r"(?:on\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)|"
+    r"in\s+(?:an?|\d+|a\s+couple\s+of|a\s+few|two|three|four|five|ten|half\s+an?)\s+(?:minutes?|hours?|days?|weeks?|months?|bit|while)|"
+    r"in\s+a\s+(?:bit|while)|when\s+you(?:['\u2019]re|\s+are)?\s+(?:back|home)|when\s+you\s+get\s+(?:back|home)|"
+    r"end\s+of\s+the\s+(?:day|week)|the\s+(?:day|week)\s+after)\b", re.I)
 _BOUNDARY = re.compile(r"[.!?]+[\"')\]]*\s|\n")
 _MAX_HOLD = 1500
 
@@ -118,7 +126,7 @@ def _verdict(sent: str, p: int) -> int:
         n = _CLAUSE.search(sent, dm.end())
         nxt = sent[dm.end():n.start() if n else len(sent)]
     guards, negators, conds = _rules()
-    bad = (not clause or clause.endswith("?") or any(g.search(clause) for g in guards) or any(n.search(clause) for n in negators)
+    bad = (not clause or not _FUTURE.search(clause + " " + lead) or clause.endswith("?") or any(g.search(clause) for g in guards) or any(n.search(clause) for n in negators)
            or (lead and any(c.search(lead) for c in conds)) or (nxt and any(c.search(nxt) for c in conds)))
     return -1 if bad else e
 
@@ -316,6 +324,9 @@ class PromiseStream:
             break
         return "".join(out)
 
+    def has_held(self) -> bool:
+        return bool(self._held)
+
     def finish_raw(self) -> str:
         """Release what is held exactly as it was said (a tool call began: the turn is no longer rewritten)."""
         text, self._held, self._prefix = self._held, "", ""
@@ -337,6 +348,13 @@ async def filter_stream(inner: AsyncIterator[str], can_arm=None, backed=None) ->
     ps = PromiseStream(_mode(), can_arm, backed)
     async for delta in inner:
         if delta.startswith(_SENT):
+            if ps.has_held():                       # a tool event never overtakes text she already said: decide what is held first
+                try:
+                    tail = await ps.resolve(ps.finish())
+                except Exception:  # noqa: BLE001
+                    tail = ps.finish_raw()
+                if tail:
+                    yield tail
             yield delta
             continue
         try:

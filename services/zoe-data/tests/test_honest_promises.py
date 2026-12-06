@@ -244,6 +244,38 @@ def test_a_cold_promise_turn_reads_no_lexicon_file_on_the_event_loop(env, monkey
     assert reads and loop_thread not in reads                    # ... and every lexicon file read was off the loop thread
 
 
+@pytest.mark.parametrize("text", [
+    "I'll ask you how you'd like it done.", "I'll ask you how many you need.", "I'll ask you what size you want and then order it.",
+    "Sure, I'll ask you how it should look.", "I'll ask how you want the list sorted.", "I'll check in with you about the format first.",
+    "I'll follow up on that question in this reply.", "I'll come back to that point in a moment.", "I'll circle back to the first step."])
+def test_ordinary_replies_without_a_future_time_are_never_promises(monkeypatch, text):
+    monkeypatch.setenv(cm.ENV, "shadow")
+    assert hp.rewrite_text(text) == text and _stream(_cuts(text, 3)) == text
+
+
+@pytest.mark.parametrize("text", ["I'll ask you how it went tomorrow.", "I'll check in with you later.", "I'll follow up next week.",
+                                  "Tomorrow, I'll check in with you.", "I'll circle back on Friday.", "I'll ask how it went in two days."])
+def test_a_check_in_with_a_future_time_is_still_a_promise(monkeypatch, text):
+    monkeypatch.setenv(cm.ENV, "shadow")
+    assert "I can't check in by myself" in hp.rewrite_text(text) and _stream(_cuts(text, 3)) == hp.rewrite_text(text)
+
+
+def test_a_tool_event_never_overtakes_held_text(monkeypatch):
+    monkeypatch.setenv(cm.ENV, "shadow")
+    tool = '__TOOL__:{"phase": "start", "id": "t1", "name": "calendar_list"}'
+
+    async def run_it(parts):
+        async def src():
+            for x in parts:
+                yield x
+        return [x async for x in hp.filter_stream(src())]
+    out = asyncio.run(run_it(["Sure, I'", tool, "ll check in tomorrow."]))
+    assert "".join(out) == "Sure, I'" + tool + "ll check in tomorrow." and out.index(tool) == out.index("I'") + 1      # the held "I'" came out first
+    out = asyncio.run(run_it(["Sure. I'll check in tomorrow", tool, ". Bye."]))
+    joined = "".join(out)
+    assert joined.index("I can't check in by myself") < joined.index(tool)          # a held promise is decided, then the event follows it
+
+
 def test_the_veto_lists_are_the_extractors_own():
     import commitments
 
