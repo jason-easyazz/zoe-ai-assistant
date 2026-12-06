@@ -252,10 +252,11 @@ class Result:
     words_erased: int = 0
     notes: list = field(default_factory=list)
     finished_earlier: int = 0      # rows an earlier, unconfirmed forget had already hidden, erased by this one (turn_forget.unerased)
-    held: int = 0                  # rows recall would serve this member that another member shared: not theirs to erase, withheld
-    left: int = 0                  # rows recall would STILL serve after the forget (read back): never "forgotten" while > 0
-    residue: bool = False          # rows gone; only the on-disk scrub did not verify clean (parked for the shadow's replay)
-    unverified: bool = False       # the read-back of what recall serves could not be made: never "forgotten"
+    held: int = field(default=0, repr=False)                  # rows recall would serve this member that another member shared: not theirs to erase, withheld
+    left: int = field(default=0, repr=False)                  # rows recall would STILL serve after the forget (read back): never "forgotten" while > 0
+    residue: bool = field(default=False, repr=False)          # rows gone; only the on-disk scrub did not verify clean (parked for the shadow's replay)
+    unverified: bool = field(default=False, repr=False)       # the read-back of what recall serves could not be made: never "forgotten"
+    # (the four fields above are left out of the repr: the recorded entry results of test_memory_same_as_main stay byte-identical)
     # what the recall shield withholds while the forget is not complete (memory_tombstones.shield); never compared
     shield_ids: list = field(default_factory=list, compare=False, repr=False)
     shield_groups: list = field(default_factory=list, compare=False, repr=False)
@@ -675,6 +676,7 @@ async def _forget(svc: Any, user_id: str, topic: str, *, acting: "memory_actor.A
     try:
         left = await _still_served(svc, user_id, groups, values, {r.id for r in held})
     except Exception as exc:  # noqa: BLE001
+        plan.failed()          # not confirmed: the plan stays parked (its replay is idempotent)
         logger.warning("forget_topic: read-back failed (%s) - not confirmed", type(exc).__name__)
         res.unverified, left = True, []
     if left:
