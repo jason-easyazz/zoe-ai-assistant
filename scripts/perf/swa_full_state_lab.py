@@ -58,9 +58,9 @@ def detok(port: int, toks: list[int]) -> str:
     return post(port, "/detokenize", {"tokens": toks})["content"]
 
 
-def complete(port: int, prompt, n_predict: int = 12) -> dict:
+def complete(port: int, prompt, n_predict: int = 12, cache_prompt: bool = True) -> dict:
     r = post(port, "/completion", {"prompt": prompt, "n_predict": n_predict, "temperature": 0,
-                                   "seed": 1, "cache_prompt": True, "samplers": ["temperature"]})
+                                   "seed": 1, "cache_prompt": cache_prompt, "samplers": ["temperature"]})
     t = r.get("timings", {})
     return {"text": r["content"], "prompt_n": t.get("prompt_n"), "cache_n": t.get("cache_n"),
             "prompt_ms": round(t.get("prompt_ms", 0), 1), "tokens_cached": r.get("tokens_cached")}
@@ -144,16 +144,17 @@ def main() -> int:
     results["saving_prompt_lines"] = re.findall(r".*saving prompt with length.*", txt)[:6]
     results["restore_lines"] = re.findall(r".*(?:selected slot by LRU|restoring|restored|get_reuse|similarity).*", txt)[:12]
 
-    # cold server: same completion for the deep case, no host cache involved
-    cold = Server(a, a.cache_ram, log + ".cold")
-    try:
-        for name in ("deep", "shallow"):
-            c = complete(cold.port, cases[name]["prompt"])
-            results[name]["cold_text"] = c["text"]
-            results[name]["cold_prompt_n"] = c["prompt_n"]
-            results[name]["byte_identical_to_cold"] = c["text"] == cases[name]["text"]
-    finally:
-        cold.stop()
+    # cold reference: a FRESH server per control (a shared one would carry the deep run's KV state into the shallow one, so the
+    # second "cold" answer would not be cold) and cache_prompt=false, so no prompt cache of any kind is involved
+    for name in ("deep", "shallow"):
+        cold = Server(a, a.cache_ram, f"{log}.cold-{name}")
+        try:
+            c = complete(cold.port, cases[name]["prompt"], cache_prompt=False)
+        finally:
+            cold.stop()
+        results[name]["cold_text"] = c["text"]
+        results[name]["cold_prompt_n"] = c["prompt_n"]
+        results[name]["byte_identical_to_cold"] = c["text"] == cases[name]["text"]
 
     print(json.dumps(results, indent=2))
     if a.json:

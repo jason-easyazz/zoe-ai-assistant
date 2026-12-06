@@ -99,9 +99,15 @@ model, parks prompt A in the host cache, then sends a deep-divergence B (1000 to
 window) and a shallow control. It prints `prompt_n` / `cache_n`, the logged state sizes, and checks B's text is byte
 identical to a cold server's. Results for this change are in the PR description.
 
+Run it through the night-window guard and the harness / brain-window locks (`scripts/AGENTS.md`: nothing that loads a model
+runs during the night window or a landing; `night_busy.sh test` exits 0 when work must pause). Each correctness control
+starts a fresh server, so the "cold" reference is cold.
+
 ```bash
-python3 scripts/perf/swa_full_state_lab.py --server ~/llama.cpp-b13004-swafix/build-cpu/bin/llama-server \
-  --model ~/models/functiongemma-router/functiongemma-270m-zoe-functok-gen3r5-Q8_0.gguf --label patched
+ZOE_PERF=1 flock -w 3600 /tmp/zoe-voice-harness.lock flock -s -w 3600 /tmp/zoe-brain-window.lock \
+  bash -c 'scripts/landing/night_busy.sh test && { echo "night window or backup running: pause"; exit 1; }
+    exec python3 scripts/perf/swa_full_state_lab.py --server ~/llama.cpp-b13004-swafix/build-cpu/bin/llama-server \
+      --model ~/models/functiongemma-router/functiongemma-270m-zoe-functok-gen3r5-Q8_0.gguf --label patched'
 ```
 
 ## Brain-window gate (operator)
