@@ -28,7 +28,7 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 # The REAL night, every lever written out (these equal the code's defaults; a test pins the two together, so a changed default cannot silently change the night):
 #   --post-jobs router_train            the router self-train, INSIDE the sleep after the last 12B job (12B unloaded, memory compacted, brain/Kokoro/router/zoe-data still stopped) and BEFORE the restore, on the graphics
 #                                       processor, on whatever is left before end-by (skipped, with a line in the report, under 49 min); it promotes nothing - the replay gate + ratchet run AFTER the restore. While ZOE_ROUTER_SELFTRAIN is off neither router stage runs: the window reads the flag in-process once
-#                                       (the script's own reader) and launches, looks up and opens nothing of the router's
+#                                       (the typed registry reader the night already has loaded) and launches, looks up and opens nothing of the router's
 #   --jobs digest,extract_prepass,dreaming,night_mind,struggle_proposals,self_review,omi_cleanread,omi_day_review   the window's own order (docs/knowledge/night-window.md section 5); dreaming runs here, the installer disables zoe-dreaming.timer
 #   --ngl 34 --ctx 8192 --kv q8_0       the layer count that LOADS on a fragmented Tegra (38 was refused twice on 2026-10-09), the context the jobs' 3-8k prompts need, the KV that fits
 #   --skip-if-done                      the 03:05 / 03:15 retry slots of the timer exit 0 at once on a night whose window already RAN (only a REFUSED one is retried)

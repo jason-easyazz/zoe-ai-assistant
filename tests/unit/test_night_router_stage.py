@@ -325,6 +325,23 @@ def test_with_self_training_off_nothing_is_done_for_the_stage(tmp_path, monkeypa
     assert (tmp_path / "pending.json").exists()                                        # the candidate is kept as it was
 
 
+def test_on_a_real_night_the_flag_read_is_one_call_on_a_loaded_module(monkeypatch):
+    """Review 6 December (3): with the flag off the read must not import anything or touch ``sys.path``. On a real night ``typed_env`` is already loaded - the
+    pendant re-pass preflight read its own flag through it before anything was stopped, as on main - so the router read is one call on that module.
+    Control run: the reader made to go through ``scripts/lib/router_selftrain_flag`` again -> a new module appears in ``sys.modules``."""
+    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "off")
+    [w_cls] = [c for c in vars(nw).values() if isinstance(c, type) and hasattr(c, "repass_flag")]
+    w_cls.repass_flag()                                   # what a real night has done before any router question (main's own flag read)
+    assert "typed_env" in sys.modules
+    monkeypatch.delitem(sys.modules, "router_selftrain_flag", raising=False)
+    path_before, modules_before = list(sys.path), set(sys.modules)
+    assert nw.read_router_selftrain_flag() is False
+    assert sys.path == path_before, "the flag read changed sys.path"
+    assert set(sys.modules) == modules_before, sorted(set(sys.modules) - modules_before)
+    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "on")
+    assert nw.read_router_selftrain_flag() is True and sys.path == path_before and set(sys.modules) == modules_before
+
+
 def test_a_pending_candidate_with_self_training_off_is_never_finished(tmp_path, monkeypatch):
     """Review 5 December (2): a candidate left from an earlier armed night still entered the planner and launched
     ``--finish-pending`` with the flag now off. The window asks ``--armed`` first: off = skipped, nothing planned or launched,

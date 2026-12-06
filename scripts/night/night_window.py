@@ -1116,16 +1116,22 @@ def build_pre_jobs(cfg: NightCfg) -> "list[JobSpec]":
 ROUTER_TRAIN_MIN_S = 49 * 60.0
 
 
-#: The window has no flag read of its own (a new literal read here would breach docs/knowledge/flag-ratchet.json): it calls the self-train script's ONE reader in-process, once per run.
+#: ZOE_ROUTER_SELFTRAIN is read through the typed registry reader, like every other flag read (a raw read here would breach docs/knowledge/flag-ratchet.json), once per run.
 #: With the flag off neither router stage is built to run: nothing router-related is launched, looked up or opened.
 def read_router_selftrain_flag() -> bool:
-    """ZOE_ROUTER_SELFTRAIN, in-process, through the ONE reader the self-train script itself uses (``scripts/lib/router_selftrain_flag.py``; ``--armed`` calls the same
-    function), so the answer is exactly ``--armed``'s and no process is launched. Imported at read time: the window's import touches nothing of the router's."""
-    lib = str(REPO / "scripts" / "lib")
-    if lib not in sys.path:
-        sys.path.insert(0, lib)                     # the sibling-import convention (scripts/AGENTS.md lib/)
-    import router_selftrain_flag  # noqa: PLC0415 - stdlib-only, side-effect free at import
-    return router_selftrain_flag.selftrain_armed()
+    """ZOE_ROUTER_SELFTRAIN (default off) as ``typed_env.env_bool`` reads it - the same call ``router_selftrain.py --armed`` makes (through ``scripts/lib/router_selftrain_flag.py``), so
+    the two cannot disagree. On a real night ``typed_env`` is ALREADY loaded: the pendant re-pass preflight read its own flag through it before anything was stopped (``repass_flag``, as on
+    main). The read is then one call on a loaded module - no import, no ``sys.path`` change. Only where nothing loaded it yet (a rehearsal, a test) is it loaded here, the way
+    ``repass_flag`` does it (path added, module imported, path removed)."""
+    typed_env = sys.modules.get("typed_env")
+    if typed_env is None:
+        zoe_data = str(REPO / "services" / "zoe-data")
+        sys.path.insert(0, zoe_data)
+        try:
+            import typed_env  # noqa: PLC0415 - the registry's reader; loaded once, on first use
+        finally:
+            sys.path.remove(zoe_data)
+    return typed_env.env_bool("ZOE_ROUTER_SELFTRAIN", False)
 
 
 #: the report line for a router stage while ZOE_ROUTER_SELFTRAIN is off (the window read it in-process once, before anything router-related was touched)
@@ -2478,7 +2484,7 @@ class NightWindow(bk.Window):
             self.rec["notes"].append(f"post-jobs failed: {type(exc).__name__}: {exc}")
 
     def router_armed(self) -> bool:
-        """Is the router stage armed tonight? ZOE_ROUTER_SELFTRAIN read IN-PROCESS through the self-train script's own reader (``read_router_selftrain_flag``: the
+        """Is the router stage armed tonight? ZOE_ROUTER_SELFTRAIN read IN-PROCESS through the typed registry reader (``read_router_selftrain_flag``: the
         answer ``router_selftrain.py --armed`` gives), so nothing router-related is launched, looked up or opened to learn it. A read that fails counts as NOT armed: the stage
         is skipped, nothing touched. Read AT MOST ONCE per run: the post-job (inside the sleep) and the after-restore stage reuse the same answer, so a flag that is off costs
         the whole night exactly one read and nothing else."""
