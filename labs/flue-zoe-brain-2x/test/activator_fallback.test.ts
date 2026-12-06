@@ -133,6 +133,8 @@ test('voice-delivery doctrine: spoken-length + no-markdown discipline, present i
   assert.match(VOICE_DELIVERY_DOCTRINE, /No markdown/);
   assert.match(VOICE_DELIVERY_DOCTRINE, /lead with it/);
   assert.match(VOICE_DELIVERY_DOCTRINE, /brief but never clipped/);
+  // 2026-12-05: the mirror opener is forbidden at the source for every member (mirror_guard in zoe-data is the backstop)
+  assert.match(VOICE_DELIVERY_DOCTRINE, /never open with "It sounds like", "That sounds like" or "I hear you"/);
   // Must NOT weaken the behavioural doctrine: delivery guidance only, no new
   // recall/activation/fabrication rules that could conflict with the above.
   assert.doesNotMatch(VOICE_DELIVERY_DOCTRINE, /recall_memory/);
