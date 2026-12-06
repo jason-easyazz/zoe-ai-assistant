@@ -747,9 +747,9 @@ def _normalize(text: str) -> str:
 # miss means the old pairwise rules apply, never a wrong merge). The shared key is "favourite <thing>".
 _PREF_VERBS = r"(?:likes?|loves?|prefers?|enjoys?)"
 _PREF_FAV_RE = re.compile(
-    r"\b(?:favou?rite)\s+([a-z]+)\s+(?:is|are|was|=|:)\s+\S", re.IGNORECASE)
+    r"\b(?:favou?rite)\s+([a-z]+)\s+(?:is|are|=|:)\s+\S", re.IGNORECASE)
 _PREF_CHOICE_RE = re.compile(
-    r"\b([a-z]+)\s+of\s+choice\s+(?:is|are|was|=|:)\s+\S", re.IGNORECASE)
+    r"\b([a-z]+)\s+of\s+choice\s+(?:is|are|=|:)\s+\S", re.IGNORECASE)
 _PREF_LIKES_RE = re.compile(
     r"^\W*(?:(?:the\s+)?user|i|he|she|they|[a-z]+)\s+" + _PREF_VERBS + r"\s+(.+?)\W*$",
     re.IGNORECASE)

@@ -85,3 +85,9 @@ def test_preference_key_is_separate():
 
 def test_same_relative_in_other_words_is_the_same_owner():
     assert mq.classify_against_existing("User's mum's favourite tea is Earl Grey", [("m1", "User's mother's tea of choice is jasmine")]) == ("update", "m1")
+
+
+def test_a_past_preference_never_retires_a_current_one():
+    assert mq.classify_against_existing("User's favourite tea was jasmine", [("m1", OLD)])[0] == "add"
+    assert mq.classify_against_existing("User's tea of choice was jasmine", [("m1", OLD)])[0] == "add"
+    assert mq.classify_against_existing(NEW, [("m1", OLD)]) == ("update", "m1")
