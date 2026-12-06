@@ -101,9 +101,9 @@ async def test_beyond_the_window_nothing_is_delivered_and_a_missed_notice_is_lef
     await world.due()
     assert world.deliveries == [] and world.jobs == {}
     notes = _missed(world)
-    assert len(notes) == 1 and "take the bread out" in notes[0]["message"]
+    assert len(notes) == 1 and "take the bread out" not in notes[0]["message"]
     assert json.loads(notes[0]["data"])["reminder_id"] == "r1"
-    assert "restart" not in notes[0]["message"].lower() and notes[0]["message"].startswith("I missed this reminder at ")
+    assert "restart" not in notes[0]["message"].lower() and notes[0]["message"].startswith("I missed a reminder at ")
     world.db.conn.execute("DELETE FROM notifications")                # the member deletes the notice: it is not made again
     world.db.conn.commit()
     await _scan(world)
@@ -293,34 +293,6 @@ async def test_migration_marks_only_future_due_unscheduled_old_rows(world, monke
     assert [m for _u, m in world.delivered] == ["fut"] and _missed(world) == []   # on time (no late note); the past-due old row stays silent
 
 
-@pytest.mark.asyncio
-async def test_forgetting_a_name_removes_the_missed_notice_that_names_it(world):
-    """The notice carries the reminder's title, so the entity forget must reach it (forget_reach: notifications has an entity eraser)."""
-    import memory_forget_cascade as cascade
-    import notifications_store as ns
-    _seed(world, rid="n1", title="ring Dana about the lift", minutes_ago=60 * 24, pending=1)
-    _seed(world, rid="n2", title="buy bread", minutes_ago=60 * 24, pending=1)
-    await _scan(world)
-    assert len(_missed(world)) == 2
-    assert "notifications" in cascade.ALL_LABELS
-    gone = await ns.erase_entity("user-a", cascade._name_re("Dana"))
-    assert gone == 1
-    left = _missed(world)
-    assert len(left) == 1 and "Dana" not in left[0]["message"] and "bread" in left[0]["message"]
-    assert world.db.conn.execute("SELECT COUNT(*) FROM notifications WHERE message LIKE '%Dana%' OR title LIKE '%Dana%'").fetchone()[0] == 0
-    await _scan(world)                                            # the marker was cleared with the notice: it does not come back
-    assert len(_missed(world)) == 1
-
-
-@pytest.mark.asyncio
-async def test_erase_entity_can_name_the_reminder_by_id(world):
-    import memory_forget_cascade as cascade
-    import notifications_store as ns
-    _seed(world, rid="n1", title="the usual", minutes_ago=60 * 24, pending=1)
-    await _scan(world)
-    assert await ns.erase_entity("user-a", cascade._name_re("nobody-here"), reminder_ids=["n1"]) == 1
-    assert _missed(world) == []
-
 
 @pytest.mark.asyncio
 async def test_quiet_hours_keep_the_late_wording_through_the_deferral(world, monkeypatch):
@@ -381,26 +353,6 @@ async def test_unmarked_rows_behave_exactly_as_main(world, monkeypatch):
     assert msgs == ["date only old"] and _missed(world) == []
 
 
-@pytest.mark.asyncio
-async def test_a_name_forgotten_before_the_commit_takes_the_notice_back(world, monkeypatch):
-    """Order A: the forget lands while the recovery's transaction is open (its row is invisible to the erase). After the commit the
-    recovery looks again under the erase lock and deletes the notice."""
-    import notifications_store as ns
-    real, state = ns._names_forgotten, {"held": 0}
-
-    async def forgotten_later(uid, text, conn=None):
-        if conn is not None and state["held"] == 0:
-            state["held"] = 1                                    # the check inside the transaction: not forgotten yet
-            return False
-        return True                                              # ... by the time the transaction has committed it is
-    monkeypatch.setattr(ns, "_names_forgotten", forgotten_later)
-    _seed(world, minutes_ago=60 * 24, pending=1)
-    await _scan(world)
-    assert _missed(world) == []
-    assert world.db.conn.execute("SELECT schedule_pending FROM reminders WHERE id = 'r1'").fetchone()[0] == 0
-    await _scan(world)
-    assert _missed(world) == []
-
 
 @pytest.mark.asyncio
 async def test_a_name_forgotten_before_the_recovery_means_no_notice(world, monkeypatch):
@@ -451,16 +403,6 @@ async def test_the_late_wording_uses_the_household_clock_not_utc(world, monkeypa
     assert [m for _u, m in world.delivered] == [f"{scan.LATE_NOTE}09:05: take the bread out"]
 
 
-@pytest.mark.asyncio
-async def test_forgetting_a_name_also_matches_the_notice_data(world):
-    import memory_forget_cascade as cascade
-    import notifications_store as ns
-    world.db.conn.execute("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
-                          "VALUES ('x1', 'user-a', 'note', 'A note', 'plain words', '{\"who\": \"Dana\"}', 0, 'now')")
-    world.db.conn.commit()
-    assert await ns.erase_entity("user-a", cascade._name_re("Dana")) == 1
-    assert world.db.conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] == 0
-
 
 @pytest.mark.asyncio
 async def test_the_forgotten_ledger_is_read_on_the_held_connection(world, monkeypatch):
@@ -482,57 +424,6 @@ async def test_the_forgotten_ledger_is_read_on_the_held_connection(world, monkey
     assert len(_missed(world)) == 1 and asked and all(d is world.db for d in asked[:1])
 
 
-@pytest.mark.asyncio
-async def test_a_failed_recheck_deletes_the_notice_anyway(world, monkeypatch):
-    """Fail closed: if the privacy re-check itself errors, the notice is removed (a lost notice beats forgotten text left readable)."""
-    import notifications_store as ns
-    real, state = ns._names_forgotten, {"n": 0}
-
-    async def breaks_after(uid, text, conn=None):
-        state["n"] += 1
-        if state["n"] > 1:
-            raise RuntimeError("ledger down")
-        return False
-    monkeypatch.setattr(ns, "_names_forgotten", breaks_after)
-    _seed(world, minutes_ago=60 * 24, pending=1)
-    await _scan(world)
-    assert state["n"] >= 2 and _missed(world) == []
-
-
-@pytest.mark.asyncio
-async def test_forgetting_an_accented_or_quoted_name_matches_the_notice_data(world):
-    import memory_forget_cascade as cascade
-    import notifications_store as ns
-    payload = json.dumps({"who": "Zoë", "also": 'the "Dana-Lee" one'})            # json.dumps escapes both: ë and \"
-    assert "\\u00eb" in payload
-    for i, name in enumerate(("Zoë", "Dana-Lee")):
-        world.db.conn.execute("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
-                              "VALUES (?, 'user-a', 'note', 'A note', 'plain words', ?, 0, 'now')", (f"x{i}", payload))
-    world.db.conn.commit()
-    assert await ns.erase_entity("user-a", cascade._name_re("Zoë")) == 2
-    world.db.conn.execute("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
-                          "VALUES ('y', 'user-a', 'note', 'A note', 'plain words', ?, 0, 'now')", (payload,))
-    world.db.conn.commit()
-    assert await ns.erase_entity("user-a", cascade._name_re("Dana-Lee")) == 1
-
-
-@pytest.mark.asyncio
-async def test_a_member_erase_before_the_commit_takes_the_notice_back(world, monkeypatch):
-    """A WHOLE-MEMBER erase that runs while the recovery's transaction is open (generation bumped): after the commit the notice is gone."""
-    import notifications_store as ns
-    import user_erase_gate as gate
-    real = ns.create_with_reason
-
-    async def erase_meanwhile(*a, **k):
-        out = await real(*a, **k)
-        async with gate.erasing("user-a"):                       # the erase starts and finishes before our commit
-            pass
-        return out
-    monkeypatch.setattr(ns, "create_with_reason", erase_meanwhile)
-    _seed(world, minutes_ago=60 * 24, pending=1)
-    await _scan(world)
-    assert _missed(world) == []
-
 
 @pytest.mark.asyncio
 async def test_a_non_reminder_deferral_leaves_the_reminders_table_alone(world):
@@ -550,3 +441,17 @@ async def test_a_non_reminder_deferral_leaves_the_reminders_table_alone(world):
     finally:
         world.db.execute = real
     assert not [q for q in seen if q.lstrip().upper().startswith(("UPDATE REMINDERS", "INSERT INTO REMINDERS", "DELETE FROM REMINDERS"))]
+
+
+@pytest.mark.asyncio
+async def test_the_missed_notice_carries_none_of_the_reminders_words(world):
+    """Nothing of the reminder's words is stored in the notice (a time and a pointer; only the id in data), so forgetting a name
+    leaves nothing in it to find or erase."""
+    _seed(world, rid="n1", title="ring Dana about the lift", minutes_ago=60 * 24, pending=1)
+    await _scan(world)
+    (note,) = _missed(world)
+    blob = " ".join(str(note[k]) for k in note.keys()).lower()
+    for word in ("dana", "lift", "ring"):
+        assert word not in blob
+    assert note["message"].startswith("I missed a reminder at ") and "Open reminders" in note["message"]
+    assert json.loads(note["data"]) == {"reminder_id": "n1"}

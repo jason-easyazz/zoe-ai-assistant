@@ -217,7 +217,7 @@ Generated from `forget_reach.py`; do not edit by hand.
 | `member_identities` | pg_table | metadata | reached | member: `member_identities.forget_user` | - |
 | `event_alarms` | pg_table | metadata | out_of_scope | - | No words and no biometrics: ids, flags, times or counters only. |
 | `ambient_memory` | pg_table | words | gap | - | Ambient captured memory text; neither path reaches it. |
-| `notifications` | pg_table | words | reached | member: `notifications_store.forget_user` / entity: `notifications_store.erase_entity` | - |
+| `notifications` | pg_table | words | reached | member: `notifications_store.forget_user` | - |
 | `music_listening_events` | pg_table | metadata | out_of_scope | - | Listening history: titles/artists, no household words; the music journal has its own controls. |
 | `proactive_deliveries` | pg_table | derived | reached | member: `member_derived_forget.forget_user` | - |
 | `proactive_outcome_edges` | pg_table | derived | reached | member: `outcome_edges.erase_user` | - |

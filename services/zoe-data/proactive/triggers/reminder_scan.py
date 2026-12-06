@@ -417,26 +417,11 @@ async def _recover_past_due(db, row, run_at: datetime, now_utc: datetime) -> str
         # ONE notice per reminder: a deterministic dedupe id, and the marker is cleared once the store has ANSWERED (made it, already
         # has it, or declined on purpose: off, erase gate, forgotten name) so a deleted notice is not made again. A transient failure
         # ("failed") leaves the marker, and the next scan tries again.
-        import user_erase_gate as _gate
-
-        gen = _gate.generation(owner)
-        text = f"I missed this reminder at {at}: {row['title']}"
-        nid, why = await notifications_store.create_with_reason(
-            owner, "reminder_missed", "Missed reminder", text,
-            {"reminder_id": rid, "due_date": row["due_date"], "due_time": row["due_time"]}, dedupe_id=rid, scheduled_at=gen,
+        # The notice carries NO words of the reminder (a time and a pointer only; the id is in ``data``), so no forgotten name can be in it.
+        _nid, why = await notifications_store.create_with_reason(
+            owner, "reminder_missed", "Missed reminder", f"I missed a reminder at {at}. Open reminders to see it.",
+            {"reminder_id": rid}, dedupe_id=rid,
             conn=db)               # on the connection this recovery already holds, in its transaction: no second borrow
-        if nid:
-            # The row is uncommitted until this recovery's transaction ends, so an erase that runs before then cannot see it: once it
-            # has committed, look again under the erase lock and take the notice back if the member was erased / the name forgotten.
-            from proactive.triggers import reminders as _rem
-
-            async def _recheck() -> None:
-                await notifications_store.drop_if_unwanted(owner, nid, gen, text, db)
-            pending = _rem._DEFERRED.get()
-            if pending is not None:
-                pending.append(_recheck)
-            else:
-                await _recheck()
         if why == "failed":
             log.warning("reminder_scan: reminder %s: the missed notice could not be stored; will retry on the next scan", rid)
             return None

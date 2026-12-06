@@ -21,8 +21,7 @@ import json
 import logging
 import time
 import uuid
-import re
-from typing import Any, Iterable, Optional
+from typing import Any, Optional
 
 import user_erase_gate as erase_gate
 from typed_env import env_str
@@ -85,28 +84,6 @@ async def _names_forgotten(user_id: str, text: str, conn: Any = None) -> bool:
         return bool(memory_tombstones.matching_tombstone(user_id, text) or await memory_forgotten.matches(user_id, text))
     except Exception:  # noqa: BLE001 - cannot tell = not created
         return True
-
-
-def _data_words(raw: Any) -> str:
-    """Every string (keys and values) of a notification's ``data`` JSON, DECODED: ``json.dumps`` escapes non-ASCII and quotes, so a name
-    with an accent or a quote is not found in the serialized text."""
-    out: list[str] = []
-
-    def walk(v: Any) -> None:
-        if isinstance(v, str):
-            out.append(v)
-        elif isinstance(v, dict):
-            for k, x in v.items():
-                out.append(str(k))
-                walk(x)
-        elif isinstance(v, (list, tuple)):
-            for x in v:
-                walk(x)
-    try:
-        walk(json.loads(raw) if isinstance(raw, str) and raw else raw)
-    except ValueError:
-        pass
-    return " ".join(out)
 
 
 def _parse(raw: Any) -> dict:
@@ -192,40 +169,6 @@ async def create_with_reason(user_id: str, type: str, title: str, message: str, 
         return None, "failed"
     logger.info("NOTIFY event=%s type=%s sensitive=%d", outcome[1], type, int(sensitive))
     return outcome
-
-
-async def drop_if_unwanted(user_id: str, nid: str, scheduled_at: int, text: str, conn: Any) -> bool:
-    """AFTER the transaction that wrote notice ``nid`` on a held connection has committed: under the member's erase lock, delete it if an
-    erase ran since ``scheduled_at`` (a whole-user erase) or its words now name a forgotten entity (an entity forget that landed before
-    the commit could not see the uncommitted row). Runs on ``conn`` (committed and idle). True when it was deleted. Never raises."""
-    uid = _account(user_id)
-    if uid is None:
-        return False
-    try:
-        async with erase_gate.writing(uid, scheduled_at) as live:
-            if live and not await _names_forgotten(uid, text, conn):
-                return False
-            await conn.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (nid, uid))
-            await conn.commit()
-            logger.info("NOTIFY event=dropped reason=erased_or_forgotten_before_commit")
-            return True
-    except Exception as exc:  # noqa: BLE001
-        # FAIL CLOSED: the check could not be made, so the notice (which may carry forgotten words) is removed anyway. A lost notice is
-        # better than forgotten text left readable. If the delete on the held connection fails too, a second one is tried.
-        logger.error("NOTIFY recheck failed (%s): deleting the notice instead", exc.__class__.__name__)
-        for attempt in ("held", "borrowed"):
-            try:
-                if attempt == "held":
-                    await conn.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (nid, uid))
-                    await conn.commit()
-                else:
-                    async with _db() as db:
-                        await db.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (nid, uid))
-                        await db.commit()
-                return True
-            except Exception as exc2:  # noqa: BLE001
-                logger.error("NOTIFY fail-closed delete (%s) failed (%s)", attempt, exc2.__class__.__name__)
-        return False
 
 
 async def create(user_id: str, type: str, title: str, message: str, data: Optional[dict] = None, *, dedupe_id: Optional[str] = None,
@@ -670,37 +613,6 @@ async def forget_user(user_id: str) -> int:
     _REFRESHED.pop(uid, None)
     logger.info("NOTIFY forget rows=%d", n)
     return n
-
-
-async def erase_entity(user_id: str, rx: "re.Pattern[str]", *, strict: bool = False, reminder_ids: Iterable[str] = ()) -> int:
-    """Forget a name (``memory_forget_cascade``): every notification of the member whose title, words or data name it goes, whoever wrote it
-    (a missed-reminder notice carries the reminder's title). ``reminder_ids``: the ``reminder_missed`` notices of those reminders go too
-    (their id is ``reminder_missed:<member>:<reminder id>``), named or not. Raises on a DB error (the cascade records the step as failed
-    and retries it); ``strict`` is kept for the cascade's signature, a failure always raises."""
-    uid = str(user_id or "").strip()
-    if not uid:
-        return 0
-    doomed_ids = {f"reminder_missed:{uid}:{r}" for r in reminder_ids}
-    try:
-        async with erase_gate.erasing(uid):
-            async with _db() as db:
-                cur = await db.execute("SELECT id, title, message, data FROM notifications WHERE user_id = ?", (uid,))
-                rows = await cur.fetchall()
-                # title, words AND the data JSON (a row can carry content there too)
-                gone = [r[0] for r in rows if r[0] in doomed_ids or rx.search(f"{r[1] or ''} {r[2] or ''} {r[3] or ''} {_data_words(r[3])}")]
-                for nid in gone:
-                    await db.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (nid, uid))
-                await db.commit()
-    except Exception as exc:  # noqa: BLE001
-        from conversation_notes import _no_store
-
-        if _no_store(exc):
-            return 0
-        logger.error("NOTIFY entity forget failed (%s): rows NOT erased", exc.__class__.__name__)
-        raise
-    _REFRESHED.pop(uid, None)
-    logger.info("NOTIFY entity forget rows=%d", len(gone))
-    return len(gone)
 
 
 def reset() -> None:
