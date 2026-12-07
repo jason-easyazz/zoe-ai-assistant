@@ -203,15 +203,14 @@ def _row(record, row_id):
 #: the call sites of a mutating ``MemoryService`` method (``tests/memory_writers.py`` ``SITES``, itself checked against the code
 #: by ``test_memory_one_writer.py``) that NO scenario runs through its real function: (module, function, method). Exact, so
 #: the list cannot grow unseen: a new call site must be run by an entry scenario or be added here.
-#: What is left is the ten sites that cannot create, edit, relink, archive, supersede or delete a row a MEMBER authored
+#: What is left is the nine sites that cannot create, edit, relink, archive, supersede or delete a row a MEMBER authored
 #: (re-derived from the code, 2026-11-23): each only ``ingest``s a NEW row under an inferred writer label that the service
 #: never ranks as the member's words (``ingest`` never retires or rewrites another row: only a same-source row still pending
-#: under the same id is overwritten) - the hindsight candidate (pending), the synthesis insight, the music-taste digest, the
+#: under the same id is overwritten) - the synthesis insight, the music-taste digest, the
 #: profile analysis, the baseline and prompt-packet seeders; or erases only ids its own night write just CREATED (the
 #: synthesis undo, ``_undo_night_write``); or records a held candidate under the model's label (``_edge_may_change``); or
 #: deletes a harness-shaped id that is refused when it is a registered account (``forget_synthetic_user``).
 NOT_RUN = {
-    ("hindsight_retain_candidates.py", "create_hindsight_retain_candidate", "ingest"),
     ("memory_digest.py", "_synthesis_pass", "erase_rows"), ("memory_digest.py", "_synthesis_pass", "ingest"),
     ("memory_digest.py", "run_music_taste_digest", "ingest"), ("mempalace_baseline.py", "run_mempalace_baseline", "ingest"),
     ("person_extractor.py", "_edge_may_change", "record_candidate"),
