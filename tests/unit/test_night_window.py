@@ -1719,6 +1719,25 @@ def test_a_restore_only_takes_the_brain_lock_first_so_two_recoveries_never_overl
     assert w.probe_lock()                                                                   # and it released the lock afterwards
 
 
+def test_a_retry_refused_by_a_live_windows_lock_is_not_a_failure_but_a_dead_owners_is(tmp_path):
+    """2026-12-07: the 10-minute retry timer fired during three daytime trials, was refused by the trial's own lock and left the retry unit FAILED (health check red), though
+    nothing was stuck. A live window that owns the marker = exit 0, wake nothing. A marker whose owner is dead while something else holds the lock = still a refusal."""
+    w, host, cfg = make(tmp_path, argv=["--restore-only"], active={u: False for u in nw.STOP_ORDER})
+    host.files[str(cfg.marker)] = json.dumps({"pid": 4242, "run_id": "x", "stopped": [nw.BRAIN]})
+    host.present.add("/proc/4242")
+    host.files["/proc/4242/cmdline"] = "python\0/x/night_window.py\0--cells-only"
+    fd = os.open(cfg.lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)                                           # the live window holds the brain
+    try:
+        assert nw.main(["--restore-only", "--night-dir", str(cfg.night_dir)], host_factory=lambda lg: host, cfg=cfg) == nw.EXIT_OK
+        assert wake_order(host) == []                                                       # and it woke nothing
+        host.files["/proc/4242/cmdline"] = "some other program"                              # the owner is gone; a landing holds the lock: the restore is really waiting
+        assert nw.main(["--restore-only", "--night-dir", str(cfg.night_dir)], host_factory=lambda lg: host, cfg=cfg) == nw.EXIT_REFUSED
+        assert wake_order(host) == []
+    finally:
+        os.close(fd)
+
+
 def test_a_restore_only_never_races_a_window_that_is_still_running(tmp_path):
     """2026-10-09: a second start was refused (the lock was held), its shell trap ran --restore-only on the FIRST window's marker, and the two restores raced into a false ALARM."""
     w, host, cfg = make(tmp_path, argv=["--restore-only"], active={u: False for u in nw.STOP_ORDER})

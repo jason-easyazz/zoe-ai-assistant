@@ -4113,7 +4113,14 @@ def main(argv: "Optional[list[str]]" = None, host_factory: "Optional[Callable[[C
                 w.take_lock()                  # BEFORE the marker is read, and held through the restore: two recoveries (or a recovery and a new window) must never overlap
             except Refused as exc:
                 log(f"restore-only: {exc}; a window (or another recovery) holds the brain lock and owns the wake-up, so this one does nothing")
-                return EXIT_REFUSED
+                # A LIVE window holding the lock is the normal case for the 10-minute retry timer during a daytime trial or a long night: nothing is stuck, so it is not a
+                # failure (2026-12-07: three trials left the retry unit failed and the health check exiting 1 every five minutes). Reading the marker takes no lock and
+                # changes nothing. Any other lock holder (a landing, a bake-off) with a marker whose owner is DEAD stays a refusal: that restore really is waiting.
+                try:
+                    waiting_on_live_window = w.load_marker() and w.marker_owner_alive
+                except Exception:  # noqa: BLE001 - an unreadable marker must not turn a refusal into a success
+                    waiting_on_live_window = False
+                return EXIT_OK if waiting_on_live_window else EXIT_REFUSED
         try:
             return restore_only(w, log)
         finally:
