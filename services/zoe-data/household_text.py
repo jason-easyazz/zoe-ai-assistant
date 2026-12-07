@@ -176,6 +176,9 @@ FROM_FORGET_REACH: tuple[TextStore, ...] = (
               evidence="services/zoe-data/routers/voice_tts.py:3121"),
     TextStore("omi_audio_files", "~/.zoe/omi-recordings/<user>/*", "pendant audio (audio of words)", "claim-time retention",
               "omi_recordings.py"),
+    TextStore("brain_host_prompt_cache", "llama-server --cache-ram (the brain's RAM, never on disk)",
+              "KV tensors of a member's rendered system prompt (ZOE_PREFIX_PREWARM_MEMBERS only), not text",
+              "until superseded, evicted or a brain restart", "brain_prefix_keeper.py"),
 )
 
 # -- stores forget_reach does not hold (no member key, not a *.jsonl sink) ---------------------------------------------------------

@@ -2388,6 +2388,11 @@ def _log_context_budget(session_id: str, terminal: dict) -> None:
             u = _SESSION_UID.get(session_id)
             if u and u in _LAST_TURN and _LAST_TURN[u].get("session") == session_id:
                 _LAST_TURN[u]["system"] = int(b.get("system") or 0)
+                import warm_memo   # ZOE_PREFIX_PREWARM_MEMBERS: keep the size across a zoe-data restart (no-op when off)
+
+                m = _LAST_TURN[u]
+                warm_memo.note(u, system=m["system"], card=m.get("card", ""), manner_line=m.get("manner", ""),
+                               persona_line=m.get("persona", ""), gen=m.get("memo_gen"))
     except Exception:  # noqa: BLE001 - instrumentation must never break a turn
         pass
 
@@ -2780,6 +2785,18 @@ def _remember(d: dict, k: str, v: Any, cap: int) -> None:
         d.pop(next(iter(d)))
 
 
+def forget_member(uid: str) -> None:
+    """A forget or member delete: drop the member's last-turn memo and card version, so a late terminal has no entry to write a memo from."""
+    u = (uid or "").strip()
+    _LAST_TURN.pop(u, None)
+    _CARD_SEEN.pop(u, None)
+    try:   # a wake must not name this member as the panel's likely speaker either
+        import warm_speaker
+        warm_speaker.forget_user(u)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _note_turn_envelope(uid: str, session_id: str, outbound_message: str) -> None:
     """After a real turn's envelope is built: remember its manner/persona lines for the wake warm, and log the key."""
     try:
@@ -2792,7 +2809,12 @@ def _note_turn_envelope(uid: str, session_id: str, outbound_message: str) -> Non
         prev = _LAST_TURN.get(u) or {}
         # "session" ties the later system-size write to THIS turn: a late terminal from an older, overlapping session of the
         # same member must not overwrite the size of the newer turn the warm compares against.
-        _remember(_LAST_TURN, u, {**lines, "system": 0, "card": card, "session": session_id}, _LAST_TURN_MAX)
+        try:   # the member's erase generation when THIS turn began: a late terminal after a delete must not write the memo back
+            import warm_memo
+            memo_gen = warm_memo.generation(u)
+        except Exception:  # noqa: BLE001
+            memo_gen = None
+        _remember(_LAST_TURN, u, {**lines, "system": 0, "card": card, "session": session_id, "memo_gen": memo_gen}, _LAST_TURN_MAX)
         _remember(_SESSION_UID, session_id, u, 256)
     except Exception:  # noqa: BLE001 - instrumentation must never break a turn
         pass
@@ -2827,6 +2849,23 @@ async def _kv_warm_outbound(member: str) -> "tuple[str, str]":
     msg = persona_line + manner_line + register_line + msg
     msg = _wrap_message_with_replay(msg, True)
     return msg, prefix_key(msg, await _card_version(uid))
+
+
+def _persisted_memo(uid: str, warm_msg: str) -> dict:
+    """``ZOE_PREFIX_PREWARM_MEMBERS``: the member's last real turn as remembered across a zoe-data restart (``warm_memo``), but only
+    when the warm is about to send the SAME manner + persona lines that turn carried (compared by digest). {} otherwise / flag off."""
+    try:
+        import warm_memo
+
+        ent = warm_memo.get(uid)
+        if not ent:
+            return {}
+        lines = _leading_envelope_lines(warm_msg)
+        if ent.get("lines") != warm_memo.lines_digest(lines["manner"], lines["persona"]):
+            return {}
+        return {"system": ent["system"], "card": ent.get("card", "")}
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 async def _now_card_warm_block(uid: str) -> str:
@@ -2909,7 +2948,7 @@ async def _kv_warm_turn(session_id: str, state: dict, message: str = "") -> tupl
     return "no_terminal", -1, -1
 
 
-async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False) -> str:
+async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, max_s: float = 0.0) -> str:
     """Prime the brain's llama-server slot with the shared system+tools prefix (see the block above).
 
     Fire-and-forget for the wake handler. Returns an outcome label (``warmed`` / ``skipped:...`` / ``failed:...``)
@@ -2918,8 +2957,11 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False) ->
     a cache-shaping hint only: nothing is read back to the wake, written, or attributed to that member.
     ``yield_to_helpers`` (the idle-time keeper only; the wake leaves it False) also declines when a background helper is
     queued or running (``skipped:busy``), at entry and again just before the slot is taken.
+    ``max_s`` (> 0) replaces the ``_KV_WARM_MAX_S`` wall-clock cap: the keeper's member roster (``ZOE_PREFIX_PREWARM_MEMBERS``)
+    passes a longer one, because a roster warm restored from a truncated host-cache entry is a cold ~4.6k prefill (~7 s).
     """
     global _kv_warm_inflight
+    cap_s = max_s if max_s and max_s > 0 else _KV_WARM_MAX_S
     try:   # ZOE_RECALL_EVERY_TURN: build the likely speaker's recall index now, not on their first turn (no-op when off)
         import recall_every_turn
 
@@ -2928,6 +2970,12 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False) ->
         pass
     if not kv_warm_enabled():
         return "skipped:off"
+    try:   # the ONE choke point every warm goes through (wake, keeper, roster, final occupant): a forgotten member's card is never rendered
+        import brain_prefix_keeper
+        if member and brain_prefix_keeper._tombstoned(member):
+            return "skipped:forgotten"
+    except Exception:  # noqa: BLE001
+        pass
     if _kv_warm_inflight:
         return "skipped:inflight"
     if brain_slot_guard.is_hot():
@@ -2966,7 +3014,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False) ->
             if brain_gate.must_wait():
                 return "skipped:busy", -1, -1
         # Preparation that swallowed its cancellation and returned late must not go on to take the guard and submit.
-        if asyncio.get_running_loop().time() - t0 >= _KV_WARM_MAX_S:
+        if asyncio.get_running_loop().time() - t0 >= cap_s:
             return "failed:timeout", -1, -1
         brain_scheduler.note("prefix_keeper" if yield_to_helpers else "wake_prewarm")   # declared exceptions: one log line + count
         brain_slot_guard.turn_started(keeper=yield_to_helpers)
@@ -2979,7 +3027,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False) ->
         # turn will. Repeat ONCE (after a short beat for the refresh to land) unless the card is confirmed rendered:
         # no remembered turn to compare with, a system size missing or different, or a card version that moved.
         if res[0] == "warmed" and is_member:
-            memo = _LAST_TURN.get(uid) or {}
+            memo = _LAST_TURN.get(uid) or _persisted_memo(uid, warm_msg)
             want, got = int(memo.get("system") or 0), int(state.get("system") or 0)
             moved = bool(memo) and (_CARD_SEEN.get(uid, "") != memo.get("card", ""))
             unverified = (not memo) or (not want) or (not got) or want != got
@@ -3000,7 +3048,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False) ->
 
     try:
         _kv_warm_inflight = True
-        outcome, prompt_n, cache_n = await asyncio.wait_for(_warm_all(), timeout=_KV_WARM_MAX_S)
+        outcome, prompt_n, cache_n = await asyncio.wait_for(_warm_all(), timeout=cap_s)
     except asyncio.TimeoutError:
         outcome = "failed:timeout"
     except asyncio.CancelledError:

@@ -1,0 +1,782 @@
+"""``brain_prefix_keeper`` member roster (``ZOE_PREFIX_PREWARM_MEMBERS``): one host-cache prefix per enrolled adult + the guest.
+
+2026-12-05 deep dive: 11 of 26 voice conversations began with a guest-envelope wake warm because the likely-speaker memo had expired
+(12 h cap), so the member's first turn re-prefilled 1.1-5.8k tokens. The roster warms every enrolled adult independently of that memo,
+with a spill after each member so llama-server saves it, and leaves the likely speaker (or the guest) in the slot.
+Fake clock, fake slot, fake warm: nothing talks to a real llama-server or database.
+"""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+import brain_prefix_keeper as k
+import brain_scheduler
+import brain_slot_guard as g
+import warm_speaker
+import zoe_flue_client as zfc
+
+pytestmark = pytest.mark.ci_safe
+
+_REAL_WARM = zfc.warm_kv_prefix   # the real function, before any fixture replaces it
+
+
+class Clock:
+    t = 5000.0
+
+    def __call__(self):
+        return self.t
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    clk = Clock()
+    clk.t = 5000.0
+    monkeypatch.setattr(k, "_clock", clk)
+    monkeypatch.setattr(k, "WINDOW_LOCK", str(tmp_path / "no-such.lock"))
+    monkeypatch.setenv("ZOE_BRAIN_BACKEND", "flue")
+    monkeypatch.setenv(k.ROSTER_ENV, "1")
+    monkeypatch.delenv(k.ENV, raising=False)
+    monkeypatch.delenv("ZOE_BRAIN_KV_WARM_ON_WAKE", raising=False)
+    k.reset()
+    g.reset()
+    brain_scheduler.reset()
+    st = {"slot": {"tokens": 4700, "processing": False, "id_task": 900}, "speaker": "", "calls": [], "keys": {},
+          "members": ["adult_a", "adult_b"], "outcome": "warmed", "ineligible": set(), "checked": [], "erase_ok": True}
+
+    async def _slot():
+        return dict(st["slot"])
+
+    async def _warm(member="", *, yield_to_helpers=False, max_s=0.0):
+        st["calls"].append(("warm", member, yield_to_helpers, max_s))
+        return st["outcome"]
+
+    async def _spill():
+        st["calls"].append(("spill",))
+        return True
+
+    async def _outbound(member):
+        return "msg", st["keys"].get(member, "k-" + member)
+
+    async def _members():
+        return list(st["members"])
+
+    async def _eligible(member):
+        st["checked"].append(member)
+        return member not in st["ineligible"]
+
+    async def _erase():
+        st["calls"].append(("erase",))
+        return st["erase_ok"]
+
+    monkeypatch.setattr(k, "_eligible", _eligible)
+    monkeypatch.setattr(k, "_erase_slot", _erase)
+    monkeypatch.setattr(k, "read_slot", _slot)
+    monkeypatch.setattr(k, "_spill", _spill)
+    monkeypatch.setattr(k, "roster_members", _members)
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm)
+    monkeypatch.setattr(zfc, "_kv_warm_outbound", _outbound)
+    monkeypatch.setattr(zfc, "_LAST_TURN", {})
+    monkeypatch.setattr(warm_speaker, "latest", lambda *a, **kw: st["speaker"])
+    yield st, clk
+    k.reset()
+    g.reset()
+
+
+def _tick():
+    return asyncio.run(k.tick())
+
+
+def _warms(st):
+    return [c[1] for c in st["calls"] if c[0] == "warm"]
+
+
+def test_first_pass_warms_every_adult_with_a_spill_after_each_then_leaves_the_guest_resident(env):
+    st, _clk = env
+    assert _tick().startswith("roster:")
+    assert st["calls"] == [("warm", "adult_a", True, k.ROSTER_WARM_MAX_S), ("spill",),
+                           ("warm", "adult_b", True, k.ROSTER_WARM_MAX_S), ("spill",),
+                           ("warm", "", True, k.ROSTER_WARM_MAX_S)]   # final occupant = guest: no likely speaker known
+
+
+def test_the_roster_runs_after_a_brain_restart_with_no_speaker_in_12_hours(env):
+    """No ``warm_speaker`` entry (expired memo): the old keeper returned ``no_speaker`` and did nothing; the roster still warms."""
+    st, clk = env
+    assert warm_speaker.latest() == ""
+    _tick()                                    # first pass (keys unknown)
+    st["calls"].clear()
+    clk.t += 30
+    assert _tick() in ("resident", "settling")  # nothing due: no warm
+    assert _warms(st) == []
+    st["slot"] = {"tokens": 0, "processing": False, "id_task": 3}   # task ids went backwards: llama-server restarted
+    clk.t += 30
+    assert _tick() == "roster:brain_restart"
+    assert _warms(st) == ["adult_a", "adult_b", ""]
+
+
+def test_control_without_the_flag_the_keeper_is_unchanged(env, monkeypatch):
+    st, _clk = env
+    monkeypatch.delenv(k.ROSTER_ENV)
+    assert _tick() == "no_speaker"
+    assert st["calls"] == []
+
+
+def test_the_final_occupant_is_the_likely_speaker_when_one_is_known(env):
+    st, _clk = env
+    st["speaker"] = "adult_b"
+    _tick()
+    assert _warms(st)[-1] == "adult_b"
+    assert st["calls"][-1][0] == "warm"        # no spill after the final one: it stays in the slot
+
+
+def test_a_changed_envelope_re_warms_only_that_member(env):
+    st, clk = env
+    _tick()
+    st["calls"].clear()
+    st["keys"]["adult_b"] = "k-adult_b-newcard"
+    clk.t += k.ROSTER_CHECK_S + 1
+    assert _tick() == "roster:member_changed"
+    assert _warms(st) == ["adult_b", ""]       # then the final occupant again: the spill left the slot holding nothing useful
+
+
+def test_an_idle_brain_job_triggers_one_pass_after_it_settles(env):
+    st, clk = env
+    _tick()
+    st["calls"].clear()
+    brain_scheduler.STATS["idle_runs"] += 1    # e.g. the 21:00 composer reached the slot
+    clk.t += 5
+    _tick()
+    assert _warms(st) == []                    # not yet: the job may still be running
+    clk.t += k.ROSTER_JOB_SETTLE_S + 1
+    assert _tick() == "roster:after_job"
+    assert _warms(st) == ["adult_a", "adult_b", ""]
+    st["calls"].clear()
+    brain_scheduler.STATS["idle_runs"] += 1    # a second job inside the 2 h gap: no second pass
+    clk.t += k.ROSTER_JOB_SETTLE_S + 1
+    _tick()
+    clk.t += k.ROSTER_JOB_SETTLE_S + 1
+    _tick()
+    assert _warms(st) == []
+
+
+def test_a_person_arriving_stops_the_pass_and_it_resumes_later(env):
+    st, clk = env
+
+    async def _warm(member="", *, yield_to_helpers=False, max_s=0.0):
+        st["calls"].append(("warm", member, yield_to_helpers, max_s))
+        g.turn_started()                       # a voice turn starts while the first member warms
+        return "warmed"
+
+    zfc.warm_kv_prefix = _warm
+    _tick()
+    assert _warms(st) == ["adult_a"]
+    g.turn_finished()
+    g.reset()
+    st["calls"].clear()
+
+    async def _warm2(member="", *, yield_to_helpers=False, max_s=0.0):
+        st["calls"].append(("warm", member, yield_to_helpers, max_s))
+        return "warmed"
+
+    zfc.warm_kv_prefix = _warm2
+    clk.t += 60
+    _tick()
+    assert _warms(st) == ["adult_a", "adult_b", ""]   # adult_a got no spill behind the person, so it is owed again; then the rest and the final occupant
+
+
+def test_a_members_own_conversation_marks_their_entry_consumed(env):
+    st, clk = env
+    zfc._LAST_TURN["adult_a"] = {"session": "voice-panel-x-1"}
+    _tick()
+    st["calls"].clear()
+    clk.t += k.ROSTER_MEMBER_GAP_S + 1
+    zfc._LAST_TURN["adult_a"] = {"session": "voice-panel-x-2"}   # adult_a talked: their prefix entry moved into the slot
+    assert _tick() == "roster:member_changed"
+    assert _warms(st) == ["adult_a", ""]
+
+
+class _Conn:
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def execute(self, sql, params):
+        assert "speaker_profiles" in sql and "consent_at IS NOT NULL" in sql
+        rows = self.rows
+
+        class _Cur:
+            async def fetchall(self_inner):
+                return rows
+
+        return _Cur()
+
+
+def test_roster_members_are_consented_adults_only_never_guests_or_children(monkeypatch):
+    import contextlib
+
+    import manner_block
+    import persona_layer
+
+    rows = [("adult_b",), ("child_c",), ("guest",), ("adult_a",), ("voice-guest",)]
+
+    @contextlib.asynccontextmanager
+    async def _db(db=None):
+        yield _Conn(rows)
+
+    async def _adult(uid, db=None, *, quiet=False):
+        return uid.startswith("adult")
+
+    monkeypatch.setattr(persona_layer, "_db", _db)
+    monkeypatch.setattr(manner_block, "is_adult", _adult)
+    assert asyncio.run(k.roster_members()) == ["adult_a", "adult_b"]
+    rows[:] = [(f"adult_{i}",) for i in range(9)]
+    assert len(asyncio.run(k.roster_members())) == k.ROSTER_MAX     # the cache budget: ~49 MiB per member inside --cache-ram 512
+
+
+def test_consent_is_rechecked_right_before_each_warm_not_taken_from_the_cached_list(env):
+    """The list (10 min cache) still holds adult_b, but their consent was revoked since: they are neither warmed nor spilled."""
+    st, _clk = env
+    st["ineligible"].add("adult_b")
+    assert _tick().startswith("roster:")
+    assert _warms(st) == ["adult_a", ""]
+    assert "adult_b" in st["checked"]
+    assert ("warm", "adult_b", True, k.ROSTER_WARM_MAX_S) not in st["calls"]
+    assert k._roster["due_all"] == ""   # the pass still counts as complete for the remaining members
+
+
+def test_control_an_eligible_member_is_warmed(env):
+    st, _clk = env
+    _tick()
+    assert _warms(st) == ["adult_a", "adult_b", ""]
+
+
+def test_a_forget_drops_the_member_and_the_next_pass_erases_the_slot_first(env):
+    st, clk = env
+    _tick()
+    st["calls"].clear()
+    k.request_purge("adult_a")
+    assert k._roster["purge"] is True and "adult_a" not in k._roster["keys"]
+    clk.t += 30
+    st["members"] = ["adult_b"]   # the re-read list no longer holds the member
+    assert _tick() == "roster:after_forget"
+    assert st["calls"][0] == ("erase",)
+    assert "adult_a" not in _warms(st)
+    assert k._roster["purge"] is False
+
+
+def test_a_failed_slot_erase_is_retried_and_nothing_is_warmed_meanwhile(env):
+    st, clk = env
+    _tick()
+    st["calls"].clear()
+    k.request_purge("adult_a")
+    st["erase_ok"] = False
+    clk.t += 30
+    _tick()
+    assert _warms(st) == [] and k._roster["purge"] is True
+    st["erase_ok"] = True
+    clk.t += 30
+    _tick()
+    assert k._roster["purge"] is False
+
+
+def test_control_without_a_forget_the_slot_is_never_erased(env):
+    st, clk = env
+    _tick()
+    clk.t += 30
+    _tick()
+    assert ("erase",) not in st["calls"]
+
+
+def test_request_purge_is_a_noop_with_the_flag_off(env, monkeypatch):
+    monkeypatch.delenv(k.ROSTER_ENV)
+    k.request_purge("adult_a")
+    assert k._roster["purge"] is False
+
+
+def test_clear_turn_caches_reaches_the_roster(env):
+    import forget_redact
+
+    forget_redact.clear_turn_caches("adult_a")
+    assert k._roster["purge"] is True
+
+
+def test_the_likely_speakers_final_warm_is_eligibility_checked_and_falls_back_to_the_guest(env):
+    st, _clk = env
+    st["speaker"] = "adult_a"
+    st["ineligible"].add("adult_a")      # consent revoked since the speaker was noted
+    _tick()
+    assert _warms(st)[-1] == ""          # the guest, never the revoked speaker's card
+    assert _warms(st).count("adult_a") == 0
+
+
+def test_control_an_eligible_likely_speaker_is_still_the_final_occupant(env):
+    st, _clk = env
+    st["speaker"] = "adult_a"
+    _tick()
+    assert _warms(st)[-1] == "adult_a"
+
+
+def test_a_forget_before_the_render_skips_that_member(env, monkeypatch):
+    """Window 1: the member is forgotten after the pass copied its list but before their warm is rendered."""
+    st, _clk = env
+    orig = k._eligible
+
+    async def _forget_during_check(member):
+        if member == "adult_a":
+            k.request_purge("adult_a")   # lands while the eligibility read is awaited
+        return await orig(member)
+
+    monkeypatch.setattr(k, "_eligible", _forget_during_check)
+    _tick()
+    assert "adult_a" not in _warms(st)
+    assert "adult_b" in _warms(st)
+
+
+def test_a_forget_while_the_warm_runs_erases_the_slot_and_records_nothing(env, monkeypatch):
+    """Window 2: the forget lands while adult_a's warm is in flight. The slot is erased, no key/warmed_at is kept, no spill follows."""
+    import zoe_flue_client as zfc
+
+    st, _clk = env
+    real = zfc.warm_kv_prefix
+
+    async def _warm_then_forget(member="", **kw):
+        out = await real(member, **kw)
+        if member == "adult_a":
+            k.request_purge("adult_a")
+        return out
+
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm_then_forget)
+    _tick()
+    assert ("erase",) in st["calls"]
+    assert "adult_a" not in k._roster["keys"] and "adult_a" not in k._roster["warmed_at"]
+    assert ("spill",) not in st["calls"]
+    assert _warms(st) == ["adult_a"]      # the pass stopped: nobody else rendered on top of the forgotten prompt
+
+
+def test_control_a_forget_of_somebody_else_does_not_disturb_the_pass(env, monkeypatch):
+    import zoe_flue_client as zfc
+
+    st, _clk = env
+    real = zfc.warm_kv_prefix
+
+    async def _warm_then_forget_other(member="", **kw):
+        out = await real(member, **kw)
+        if member == "adult_a":
+            k.request_purge("someone_else")
+        return out
+
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm_then_forget_other)
+    _tick()
+    assert "adult_a" in k._roster["keys"] and _warms(st)[:2] == ["adult_a", "adult_b"]
+
+
+# -- blockers on #2812 (review 4ee3980d): a purge holds, and the slot erase waits behind no idle check ------------------------------
+
+def test_a_forgotten_member_is_not_listed_or_warmed_again_until_active(env):
+    """The roster reloads every consented adult: a forget that left the voice profile in place must not bring them back."""
+    st, clk = env
+    _tick()
+    st["calls"].clear()
+    k.request_purge("adult_a")
+    clk.t += k.ROSTER_LIST_S + 1                 # the list is re-read and still holds adult_a (profile untouched)
+    st["members"] = ["adult_a", "adult_b"]
+    st["slot"] = {"tokens": 0, "processing": False, "id_task": 1}   # brain restarted: everyone is due
+    _tick()
+    assert "adult_a" not in _warms(st) and "adult_a" not in k._roster["members"]
+    assert "adult_b" in _warms(st)
+
+
+def test_a_forgotten_member_returns_once_a_new_real_turn_shows_them_active(env):
+    st, clk = env
+    _tick()
+    k.request_purge("adult_a")
+    assert k._tombstoned("adult_a") is True
+    zfc._LAST_TURN["adult_a"] = {"session": "s-new"}   # a verified turn of theirs, a new session
+    assert k._tombstoned("adult_a") is False and "adult_a" not in k._roster["tomb"]
+    st["calls"].clear()
+    clk.t += k.ROSTER_LIST_S + 1
+    st["slot"] = {"tokens": 0, "processing": False, "id_task": 1}
+    _tick()
+    assert "adult_a" in _warms(st)
+
+
+def test_the_old_session_alone_does_not_lift_the_tombstone(env):
+    zfc._LAST_TURN["adult_a"] = {"session": "s-old"}
+    k.request_purge("adult_a")
+    assert k._tombstoned("adult_a") is True        # the turn that existed at the forget is not 'active since'
+
+
+def test_a_tombstoned_likely_speaker_is_never_the_final_occupant(env):
+    st, _clk = env
+    st["speaker"] = "adult_a"
+    k.request_purge("adult_a")
+    _tick()
+    assert "adult_a" not in _warms(st)
+
+
+def test_the_erase_runs_while_the_brain_is_busy_and_the_keeper_is_off(env, monkeypatch):
+    """Not behind the hot-turn guard, the gate, the window lock or the keeper's own flag."""
+    st, _clk = env
+    monkeypatch.setenv(k.ENV, "0")                 # keeper disabled
+    g.turn_started()                               # a turn in flight: is_hot()
+    monkeypatch.setattr(k, "window_lock_held", lambda *a, **kw: True)
+    monkeypatch.setattr(k, "take_window_lock", lambda *a, **kw: None)   # the window lock is held by someone else
+    k.request_purge("adult_a")
+    assert _tick() != "purge_pending"
+    assert ("erase",) in st["calls"] and k._roster["purge"] is False
+    g.turn_finished()
+
+
+def test_request_purge_schedules_the_erase_at_once_on_a_running_loop(env):
+    st, _clk = env
+
+    async def go():
+        k.request_purge("adult_a")
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+
+    asyncio.run(go())
+    assert ("erase",) in st["calls"] and k._roster["purge"] is False
+
+
+def test_a_failing_erase_is_retried_boundedly_then_left_to_the_keeper(env, monkeypatch):
+    st, _clk = env
+    st["erase_ok"] = False
+    slept = []
+
+    async def _sleep(d):
+        slept.append(d)
+
+    monkeypatch.setattr(k.asyncio, "sleep", _sleep)
+
+    async def go():
+        k.request_purge("adult_a")
+        await asyncio.gather(*list(k._erase_tasks))
+
+    asyncio.run(go())
+    assert st["calls"].count(("erase",)) == len(k.ERASE_RETRY_S) and sum(slept) <= 20
+    assert k._roster["purge"] is True              # still pending: tick() erases before anything else
+
+
+def test_nothing_is_warmed_or_called_resident_on_a_slot_whose_erase_is_pending(env):
+    st, _clk = env
+    k.request_purge("adult_a")
+    st["erase_ok"] = False
+    st["calls"].clear()
+    assert _tick() == "purge_pending"
+    assert _warms(st) == []
+
+
+def test_a_forget_during_the_erase_call_keeps_the_flag_for_the_newer_forget(env, monkeypatch):
+    st, _clk = env
+    k.request_purge("adult_a")
+
+    async def _erase_then_new_forget():
+        k.request_purge("adult_b")
+        return True
+
+    monkeypatch.setattr(k, "_erase_slot", _erase_then_new_forget)
+    assert asyncio.run(k._erase_pending()) is False and k._roster["purge"] is True
+
+
+# -- review threads on #2812: the spill rechecks the person, and a failed spill leaves the member pending ---------------------------
+
+def test_a_person_beginning_during_the_warm_gets_no_spill_and_the_member_stays_pending(env, monkeypatch):
+    st, _clk = env
+    real = zfc.warm_kv_prefix
+
+    async def _warm_then_a_turn_starts(member="", **kw):
+        out = await real(member, **kw)
+        g.turn_started()           # a household turn begins while the warm ran (gate off)
+        return out
+
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm_then_a_turn_starts)
+    _tick()
+    assert ("spill",) not in st["calls"]
+    assert "adult_a" not in k._roster["keys"] and "adult_a" not in k._roster["warmed_at"]
+    assert _warms(st) == ["adult_a"]       # nothing else rendered on top
+    g.turn_finished()
+
+
+def test_a_failed_spill_keeps_the_member_pending_and_stops_the_pass(env, monkeypatch):
+    st, clk = env
+
+    async def _bad_spill():
+        st["calls"].append(("spill",))
+        return False
+
+    monkeypatch.setattr(k, "_spill", _bad_spill)
+    _tick()
+    assert _warms(st) == ["adult_a"]       # no later warm overwrote the unsaved prefix
+    assert "adult_a" not in k._roster["keys"] and "adult_a" in k._roster["due"]   # still owed
+
+
+# -- round 3 on #2812 (review a1daef65) ------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("redact", ["0", "1"])
+def test_an_entity_forget_purges_the_roster_whatever_zoe_forget_redact_says(env, monkeypatch, redact):
+    import forget_redact
+
+    async def _redact(user_id, name):
+        return 0, 0
+
+    monkeypatch.setattr(forget_redact, "redact_transcripts", _redact)
+    monkeypatch.setenv("ZOE_FORGET_REDACT", redact)
+    st, _clk = env
+    asyncio.run(forget_redact.on_forget("adult_a", "somebody"))   # the running loop also runs the immediate erase
+    assert k._tombstoned("adult_a") is True and ("erase",) in st["calls"]
+
+
+def test_a_tombstone_survives_a_restart_and_the_member_is_not_warmed(env, monkeypatch, tmp_path):
+    st, clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    k.request_purge("adult_a")
+    for _ in range(100):                                   # the daemon writer
+        if (tmp_path / "tomb.json").exists():
+            break
+        import time as _t
+        _t.sleep(0.02)
+    k.reset()                                              # zoe-data restarted: fresh module state, profile still consented
+    st["members"] = ["adult_a", "adult_b"]
+    st["calls"].clear()
+    _tick()
+    assert "adult_a" not in _warms(st) and "adult_b" in _warms(st)
+    zfc._LAST_TURN["adult_a"] = {"session": "s-new"}       # a real turn lifts it, durably
+    assert k._tombstoned("adult_a") is False
+
+
+def test_control_without_a_saved_tombstone_a_restart_would_warm_the_member(env, monkeypatch, tmp_path):
+    st, _clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "other.json"))
+    k.reset()
+    _tick()
+    assert "adult_a" in _warms(st)
+
+
+def test_a_failed_final_warm_leaves_the_pass_owed_and_waits_before_retrying(env, monkeypatch):
+    st, clk = env
+    real_outcome = {"v": "warmed"}
+
+    async def _warm(member="", *, yield_to_helpers=False, max_s=0.0):
+        st["calls"].append(("warm", member, yield_to_helpers, max_s))
+        return "failed: boom" if member == "" else "warmed"
+
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm)
+    k._roster["due_all"] = "brain_restart"
+    _tick()
+    assert k._roster["due_all"] == "brain_restart"
+    st["calls"].clear()
+    clk.t += 30
+    _tick()
+    assert _warms(st) == []                       # not one prefill per poll
+    clk.t += k.ROSTER_MEMBER_GAP_S
+    _tick()
+    assert _warms(st) != []
+
+
+# -- round 4 on #2812 (review a80725d9) ------------------------------------------------------------------------------------------
+
+def _file_tombs(path):
+    import json
+    return json.loads(path.read_text())
+
+
+def _hold_writers(monkeypatch):
+    started = []
+
+    class _T:
+        def __init__(self, target=None, **kw):
+            self.target = target
+
+        def start(self):
+            started.append(self.target)
+
+    monkeypatch.setattr(k.threading, "Thread", _T)
+    return started
+
+
+def test_two_forgets_whose_writers_run_in_reverse_order_leave_both_tombstones(env, monkeypatch, tmp_path):
+    f = tmp_path / "tomb.json"
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(f))
+    writers = _hold_writers(monkeypatch)
+    k.request_purge("adult_a")
+    k.request_purge("adult_b")
+    assert len(writers) == 2
+    for w in reversed(writers):      # the older forget's writer runs last
+        w()
+    assert set(_file_tombs(f)) == {"adult_a", "adult_b"}
+
+
+def test_a_forget_before_the_load_keeps_both_the_saved_and_the_new_tombstones(env, monkeypatch, tmp_path):
+    import json
+    f = tmp_path / "tomb.json"
+    f.write_text(json.dumps({"old_member": "s1"}))
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(f))
+    k.reset()
+    writers = _hold_writers(monkeypatch)
+    k.request_purge("adult_a")         # before anything loaded the file
+    writers[0]()
+    assert set(_file_tombs(f)) == {"old_member", "adult_a"}
+    assert k._tombstoned("old_member") is True
+
+
+def test_the_first_conversation_after_a_roster_pass_marks_the_member_due(env):
+    st, clk = env
+    k._roster["due_all"] = "brain_restart"           # a due_all pass returns before the session bookkeeping runs
+    _tick()                                          # warms everyone, no session known yet
+    assert k._roster["sessions"].get("adult_a") == ""
+    zfc._LAST_TURN["adult_a"] = {"session": "s1"}    # their first conversation
+    clk.t += k.ROSTER_CHECK_S + k.ROSTER_MEMBER_GAP_S
+    st["calls"].clear()
+    _tick()
+    assert "adult_a" in _warms(st)
+
+
+def test_the_tombstone_path_override_is_a_registered_flag():
+    import flag_registry as fr
+    assert "ZOE_PREFIX_TOMBSTONE_STATE" in fr.FLAGS
+
+
+# -- round 6 on #2812: a forget during a roster warm --------------------------------------------------------------------------------
+
+def _forget_during_warm(st, monkeypatch, who="adult_a"):
+    real = zfc.warm_kv_prefix
+
+    async def _warm_then_forget(member="", **kw):
+        out = await real(member, **kw)
+        if member == who:
+            k.request_purge(who)
+            await asyncio.sleep(0)       # the immediate erase task runs (and succeeds) BEFORE the warm returns to the pass
+            await asyncio.gather(*list(k._erase_tasks))
+        return out
+
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm_then_forget)
+
+
+def test_a_forget_mid_warm_erases_again_after_the_warm_ended(env, monkeypatch):
+    st, _clk = env
+    _forget_during_warm(st, monkeypatch)
+    _tick()
+    kinds = [c[0] for c in st["calls"]]
+    wi = kinds.index("warm")
+    assert kinds[wi + 1:].count("erase") >= 2 or kinds.count("erase") >= 2   # the immediate one AND one after the warm
+    assert st["calls"][-1] != ("spill",)
+    assert k._roster["purge"] is False
+
+
+def test_if_the_post_warm_erase_fails_the_purge_stays_pending_and_is_retried(env, monkeypatch):
+    st, _clk = env
+    n = {"i": 0}
+
+    async def _erase():
+        n["i"] += 1
+        st["calls"].append(("erase",))
+        return n["i"] == 1 or n.get("ok", False)   # the immediate erase works; the one after the warm fails; later ones when ok
+
+    monkeypatch.setattr(k, "_erase_slot", _erase)
+    _forget_during_warm(st, monkeypatch)
+    _tick()
+    assert k._roster["purge"] is True         # not cleared by the earlier, pre-warm success
+    n["ok"] = True
+    assert _tick() != "purge_pending" and k._roster["purge"] is False
+
+
+# -- round 7 on #2812 (review 47e54d0e): fixes at the choke points ---------------------------------------------------------------------
+
+def test_a_wake_naming_a_forgotten_member_as_likely_speaker_gets_no_warm(env, monkeypatch):
+    """The choke point is warm_kv_prefix itself: the wake (voice_tts), the keeper, the roster and the final occupant all pass through it."""
+    st, _clk = env
+    monkeypatch.setenv("ZOE_BRAIN_KV_WARM_ON_WAKE", "1")
+    rendered = []
+
+    async def _outbound(member):
+        rendered.append(member)
+        return "msg", "k"
+
+    monkeypatch.setattr(zfc, "_kv_warm_outbound", _outbound)
+    k.request_purge("adult_a")
+    assert asyncio.run(_REAL_WARM("adult_a")) == "skipped:forgotten"
+    assert rendered == []
+    zfc._LAST_TURN["adult_a"] = {"session": "s-new"}          # active again: the guard lifts
+    assert asyncio.run(_REAL_WARM("adult_a")) != "skipped:forgotten"
+
+
+def test_forget_member_clears_the_likely_speaker_memo(env, monkeypatch):
+    gone = []
+    monkeypatch.setattr(warm_speaker, "forget_user", lambda u: gone.append(u))
+    zfc.forget_member("adult_a")
+    assert gone == ["adult_a"]
+
+
+def test_a_generation_in_flight_across_a_forget_pends_one_more_erase_when_it_ends(env):
+    st, _clk = env
+
+    async def go():
+        g.turn_started()                         # an ordinary generation begins
+        k.request_purge("adult_a")               # forget lands; the immediate erase completes
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+        before = st["calls"].count(("erase",))
+        g.turn_finished()                        # the generation ends: it may have refilled slot 0
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+        return before, st["calls"].count(("erase",))
+
+    before, after = asyncio.run(go())
+    assert before == 1 and after == 2 and k._roster["purge"] is False
+
+
+def test_control_a_generation_that_began_after_the_forget_adds_no_erase(env):
+    st, _clk = env
+
+    async def go():
+        k.request_purge("adult_a")
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+        g.turn_started()
+        g.turn_finished()
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+
+    asyncio.run(go())
+    assert st["calls"].count(("erase",)) == 1
+
+
+def test_flag_off_a_forget_erases_only_when_the_roster_warmed_slot_0(env, monkeypatch, tmp_path):
+    st, _clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    monkeypatch.delenv(k.ROSTER_ENV)                           # rolled back
+    k.reset()
+
+    async def forget():
+        k.request_purge("adult_a")
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+
+    asyncio.run(forget())                                       # no marker: nothing happens, identical to main
+    assert ("erase",) not in st["calls"] and k._roster["tomb"] == {} and k._roster["purge"] is False
+    (tmp_path / "prefix-roster-warmed").touch()                 # the roster had warmed slot 0 before the rollback
+    asyncio.run(forget())
+    assert ("erase",) in st["calls"] and "adult_a" in k._roster["tomb"]
+    assert not (tmp_path / "prefix-roster-warmed").exists()     # erased: the marker is gone
+
+
+def test_a_roster_pass_writes_the_marker_before_it_warms(env, monkeypatch, tmp_path):
+    st, _clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    _tick()
+    assert (tmp_path / "prefix-roster-warmed").exists()
+
+
+def test_with_everything_off_a_forget_leaves_the_last_turn_memo_alone(env, monkeypatch, tmp_path):
+    import forget_redact
+
+    st, _clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    monkeypatch.delenv(k.ROSTER_ENV)
+    zfc._LAST_TURN["adult_a"] = {"session": "s1"}
+    forget_redact.clear_turn_caches("adult_a")
+    assert zfc._LAST_TURN.get("adult_a") == {"session": "s1"} and k._roster["purge"] is False
+    monkeypatch.setenv(k.ROSTER_ENV, "1")                       # control: the flag on does drop it
+    forget_redact.clear_turn_caches("adult_a")
+    assert "adult_a" not in zfc._LAST_TURN

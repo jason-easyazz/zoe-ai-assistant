@@ -169,7 +169,22 @@ def clear_turn_caches(user_id: str) -> int:
                     n += 1
         except Exception:  # noqa: BLE001
             continue
+    clear_roster_purge(user_id)
     return n + clear_calendar_memo(user_id)
+
+
+def clear_roster_purge(user_id: str) -> None:
+    """The brain prefix roster: drop the member, tombstone them and erase slot 0 (one flag read when ZOE_PREFIX_PREWARM_MEMBERS is off).
+    A cache purge, not a redaction, so every forget does it whatever ZOE_FORGET_REDACT says. Never raises."""
+    try:
+        import brain_prefix_keeper
+        if not brain_prefix_keeper.has_prefix_state():   # roster flag off and it never warmed slot 0: a forget is identical to main
+            return
+        brain_prefix_keeper.request_purge(user_id)
+        import zoe_flue_client
+        zoe_flue_client.forget_member(user_id)   # a late terminal of a pre-forget turn then has no entry to write a warm memo from
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def clear_calendar_memo(user_id: str) -> int:
@@ -187,6 +202,7 @@ async def on_forget(user_id: str, name: str) -> "tuple[int, int]":
     """The forget-time hook (``memory_forget_entity``): redact the transcript, drop the in-process marks, log the counts.
     Raises only what ``redact_transcripts`` raises. A no-op when ``ZOE_FORGET_REDACT`` is off."""
     if not enabled():
+        clear_roster_purge(user_id)         # the brain prefix roster + slot 0 are not a redaction: purged whatever the flag says
         clear_calendar_memo(user_id)        # ONLY this memo: with the flag off the other per-turn caches are left as on main
         return 0, 0
     rows, spans = await redact_transcripts(user_id, name)

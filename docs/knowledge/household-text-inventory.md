@@ -73,7 +73,7 @@ Generated from `household_text.py`; do not edit by hand.
 
 <!-- BEGIN GENERATED: household_text.py -->
 
-104 stores: a per-subject forget reaches 49, delete-my-data reaches 51, both 42, neither 46.
+105 stores: a per-subject forget reaches 49, delete-my-data reaches 51, both 42, neither 47.
 
 | store | class | location (pattern) | text | forget reaches | delete-my-data reaches | status | retention | owner | evidence |
 |---|---|---|---|---|---|---|---|---|---|
@@ -165,6 +165,7 @@ Generated from `household_text.py`; do not edit by hand.
 | `backup_adhoc` | copy | `~/.zoe/backups/<tool>-<ts>/` | one-off backups owner scripts make (raw text) | - | - | gap | 14 days, enforced | owner scripts (redact_router_shadow.py, ...) | scripts/maintenance/redact_router_shadow.py:20; services/zoe-data/local_text_logs.py:434 |
 | `voice_sample_corpus` | copy | `~/.zoe-voice-samples/*.wav` | recorded panel speech (audio of words) | - | - | gap | owner corpus: kept; guest clips 30 days | routers/voice_tts.py (ZOE_VOICE_SAVE_AUDIO), voice_clips.py | services/zoe-data/routers/voice_tts.py:3121 |
 | `omi_audio_files` | primary | `~/.zoe/omi-recordings/<user>/*` | pendant audio (audio of words) | `omi_recordings.erase_entity` | `omi_recordings.forget_user` | reached | claim-time retention | omi_recordings.py | - |
+| `brain_host_prompt_cache` | primary | `llama-server --cache-ram (the brain's RAM, never on disk)` | KV tensors of a member's rendered system prompt (ZOE_PREFIX_PREWARM_MEMBERS only), not text | - | - | out_of_scope | until superseded, evicted or a brain restart | brain_prefix_keeper.py | - |
 | `telegram_stt_capture` | primary | `$ZOE_TELEGRAM_STT_CAPTURE_DIR/tg-<stamp>-<pid>.{wav,txt}` | a Telegram voice note's audio and its transcript (opt-in; unset = nothing written) | - | - | gap | none (ZOE_TEXT_LOG_RETENTION_DAYS when ZOE_FORGET_REACH_EXTRA=on) | routers/telegram_media.py | - |
 | `operator_tool_outputs` | primary | `scratch dirs, ~/.zoe/voice-gate/, ~/.zoe/struggle-eval/, --out paths` | reports, labelling sheets and replays the owner's tools write (may quote transcripts and replies) | - | - | gap | none automatic; the owner's own files | scripts/perf/*, scripts/maintenance/* operator tools, scripts/train/generate_gemma_training_data.py | - |
 | `offbox_stage` | copy | `~/.cache/zoe-offbox/stage/<tier>/<hmac>.age` | age ciphertext of the household + secrets tiers (no plaintext; names are keyed HMACs) | - | - | gap | source-linked: erased sources refresh next backup; unerased corpora and unreadable sources persist | scripts/maintenance/zoe_offbox.py | scripts/maintenance/zoe_offbox.py:265; scripts/maintenance/zoe_offbox.py:401 |
