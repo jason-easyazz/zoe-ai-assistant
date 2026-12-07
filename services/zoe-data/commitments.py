@@ -956,14 +956,14 @@ async def erase_entity(user_id: str, rx: "re.Pattern[str]", *, strict: bool = Fa
 
 # ── readers for the now card (open promises: what Zoe said she would do and has not yet done) ───────────────────────────────
 
-async def open_promises(user_id: str, limit: int = 2) -> list:
+async def open_promises(user_id: str, limit: int = 2, *, cmode: Optional[str] = None) -> list:
     """``[(id, kind, due_at, about)]`` of the member's OPEN or owned-up ARMED check-backs (a candidate sits in the pull queue: only those
     can fire, so a shadow-era row or a reminder promise is never listed), soonest due first, at most ``limit``; a promise
     whose subject names something the member has forgotten is left out. Raises on a failed read (the caller fails closed)."""
     from db_compat import get_compat_db
 
     uid = (user_id or "").strip()
-    strict = mode() != "off"          # ZOE_COMMITMENTS=off reads exactly as main did (every open or owned row); only shadow / enforce are strict
+    strict = (cmode or mode()) != "off"          # (the caller's one mode read, passed down) ZOE_COMMITMENTS=off reads exactly as main did (every open or owned row); only shadow / enforce are strict
     if not uid or (strict and not _pull().pull_deliverable()):     # selector or pull-not-push off: nothing can be pulled, so no promise is listed
         return []
     gate = (" AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
@@ -983,14 +983,14 @@ async def open_promises(user_id: str, limit: int = 2) -> list:
     return out
 
 
-async def still_open(user_id: str, ids: Sequence[str], *, armed: bool = False) -> dict:
+async def still_open(user_id: str, ids: Sequence[str], *, armed: bool = False, cmode: Optional[str] = None) -> dict:
     """``{id: full subject}`` of the ids among ``ids`` that are still open or owned-up for this member (the WHOLE ``about``, so a mute
     or forget named past the card's 90-char cut still matches - Review 5 December (#2796)); a subject naming something forgotten
     is left out (strict, fail closed). Raises on a failed read (the caller fails closed)."""
     from db_compat import get_compat_db
 
     want = [str(i) for i in ids if str(i)]
-    armed = armed and mode() != "off"       # ZOE_COMMITMENTS=off: the unarmed read main had
+    armed = armed and (cmode or mode()) != "off"       # ZOE_COMMITMENTS=off: the unarmed read main had
     if not want or (armed and not _pull().pull_deliverable()):
         return {}
     marks = ",".join("?" for _ in want)

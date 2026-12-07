@@ -288,25 +288,33 @@ def test_delete_user_records_the_watermark_and_fails_closed_without_it(env):
     assert before <= asyncio.run(ew.watermark(UID)) <= _now() and list(be.rows) == [UID]
 
 
-def test_delete_user_writes_in_progress_then_done_in_the_same_row(env, monkeypatch):
-    """The real ``delete_user``: the START mark is IN PROGRESS, the END mark moves the same row to DONE."""
+@pytest.mark.parametrize("flag,rows", [("shadow", True), ("enforce", True), ("off", False)])
+def test_delete_user_writes_the_state_row_only_while_commitments_are_on_and_never_touches_the_actor(env, monkeypatch, flag, rows):
+    """The real ``delete_user``: the watermark row is exactly what it always was (time and actor intact, two writes); with commitments on a
+    SEPARATE state row goes in_progress then done; with commitments off there is no state row at all (byte-identical to main)."""
     svc, _col = env
-    seen = []
+    monkeypatch.setenv("ZOE_COMMITMENTS", flag)
+    puts, states = [], []
 
     class Spy(ew.MemoryBackend):
         async def put(self, user_id, at, actor):
-            seen.append(actor)
+            puts.append(actor)
             await super().put(user_id, at, actor)
-    be = Spy()
-    ew.set_backend(be)
+
+        async def put_state(self, user_id, at, state):
+            states.append(state)
+            await super().put_state(user_id, at, state)
+    ew.set_backend(Spy())
     asyncio.run(_erase(svc))
-    assert len(seen) == 2 and seen[0].startswith(ew.IN_PROGRESS) and not seen[1].startswith(ew.IN_PROGRESS)
-    assert list(be.rows) == [UID] and asyncio.run(ew.mark_state(UID))[1] is False
+    assert len(puts) == 2 and not any(a.startswith("in_progress") for a in puts)          # the actor is never overloaded or prefixed
+    assert states == (["in_progress", "done"] if rows else [])
+    assert asyncio.run(ew.mark_state(UID))[1] is False
 
 
 # ── durable: survives a restart, and a second, independent reader (the night process) sees it ───────────────────────────────
 
 def test_the_mark_survives_a_restart_is_seen_by_a_second_reader_and_is_invisible_to_the_forget_ledger(monkeypatch, tmp_path):
+    monkeypatch.setenv("ZOE_COMMITMENTS", "off")                      # off: exactly the one row main always wrote (the state row is written only while on)
     path = str(tmp_path / "ledger.db")
 
     def use(db):

@@ -846,7 +846,7 @@ def test_a_promise_about_a_private_subject_never_enters(lab, monkeypatch):
     """Every line obeys the card's class rule: a promise whose subject is health (or money, grief ...) is left out."""
     import commitments
 
-    async def rows(_uid, _limit=2):
+    async def rows(_uid, _limit=2, **_k):
         return [("c1", "remind", "2026-11-05T17:00:00Z", "check back about your blood pressure medication"),
                 ("c2", "remind", "2026-11-05T18:00:00Z", "remind you to call the plumber")]
 

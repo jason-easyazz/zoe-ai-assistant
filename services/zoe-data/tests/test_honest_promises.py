@@ -155,6 +155,25 @@ def test_commitments_off_a_streaming_turn_imports_no_honest_promise(monkeypatch)
     assert "honest_promise" not in sys.modules                                   # no file read, no regex compile, on the loop
 
 
+def test_commitments_off_a_build_and_a_serve_read_the_mode_at_most_once_each(env, card, monkeypatch):
+    """The owner's flag-off rule (12-01): ONE flag read per live path. The mode is read once at the top of a build / of a serve and
+    passed down; flag-off cost: one mode read per card build/serve."""
+    monkeypatch.setenv(cm.ENV, "off")
+    env["db"].conn.execute("INSERT INTO commitments (id, user_id, session_id, reply_id, kind, due_at, about, lang, status, created_at) "
+                           "VALUES ('old1', ?, 's', 'r', 'remind', '2026-10-11T09:00:00Z', 'the car service', 'en', 'open', '2026-10-10T06:00:00Z')",
+                           (MEMBER,))
+    env["db"].conn.commit()
+    calls = []
+    real = cm.mode
+    monkeypatch.setattr(cm, "mode", lambda: calls.append(1) or real())
+    assert asyncio.run(nc.rebuild(MEMBER))["status"] == "ok"
+    assert len(calls) <= 1, f"build read the mode {len(calls)} times"
+    calls.clear()
+    nc.invalidate()
+    text, _refs, _ = _serve()
+    assert "You said you would" in text and len(calls) <= 1, f"serve read the mode {len(calls)} times"
+
+
 def test_commitments_off_a_card_rebuild_makes_no_extra_forgotten_read_or_gate(env, card, monkeypatch):
     import user_erase_gate as erase_gate
 
@@ -917,7 +936,8 @@ def test_an_in_progress_mark_leaves_no_card_whatever_its_age(env, card, monkeypa
     ew, be = durable_marks
     monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
     _record(env, "enforce", monkeypatch)
-    asyncio.run(be.put(MEMBER, ew._iso(ew._now() - timedelta(hours=1)), ew.IN_PROGRESS + "other-process"))
+    asyncio.run(be.put(MEMBER, ew._iso(ew._now() - timedelta(hours=1)), "other-process"))
+    asyncio.run(be.put_state(MEMBER, ew._iso(ew._now() - timedelta(hours=1)), ew.IN_PROGRESS))
     out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=eg.generation(MEMBER), scheduled_clock=ew._now()))
     assert card.rows == {} and out["status"] == "erased_since_scheduled"
 
@@ -937,7 +957,7 @@ def test_a_done_mark_written_before_the_trigger_keeps_the_card_even_a_minute_old
 
 def test_a_mark_with_no_state_reads_as_done(durable_marks):
     ew, be = durable_marks
-    asyncio.run(be.put(MEMBER, "2000-01-01T00:00:00.000000Z", ""))                     # a row written before states existed
+    asyncio.run(be.put(MEMBER, "2000-01-01T00:00:00.000000Z", ""))                     # a row written before states existed (no state row)
     assert asyncio.run(ew.mark_state(MEMBER))[1] is False
     asyncio.run(ew.record(MEMBER, actor="x", in_progress=True))
     assert asyncio.run(ew.mark_state(MEMBER))[1] is True

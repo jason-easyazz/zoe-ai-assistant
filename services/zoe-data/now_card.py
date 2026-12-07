@@ -11,6 +11,7 @@ SYSTEM prompt after the user-model card. ``shadow`` logs ids and sizes per turn 
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import datetime as _dt
 import hashlib
 import json
@@ -276,14 +277,18 @@ async def _facts(uid: str, mutes: list, svc: Any) -> tuple:
     return tuple(out)
 
 
+_CMODE: "contextvars.ContextVar" = contextvars.ContextVar("now_card_commitments_mode", default=None)
+
+
 async def _promises(uid: str, mutes: list) -> tuple:
     """Open promises Zoe made this member (``commitments``): a private or off-the-wall subject (health, money, grief ...), a muted
     one or a forgotten one is left out, as for every other line."""
     import commitments
 
-    if commitments.mode() == "shadow":      # a promise that cannot fire (shadow arms nothing) must not be listed; off = main (the old read)
+    cmode = _CMODE.get() or commitments.mode()        # the build's one mode read (``rebuild`` sets it); a direct caller reads it itself
+    if cmode == "shadow":      # a promise that cannot fire (shadow arms nothing) must not be listed; off = main (the old read)
         return ()
-    rows = await commitments.open_promises(uid, PROMISES_MAX * 2)
+    rows = await commitments.open_promises(uid, PROMISES_MAX * 2, cmode=cmode)
     return tuple((cid, due, about, kind) for cid, kind, due, about in rows
                  if _speakable(about, None, f"commitments:{cid}", mutes))[:PROMISES_MAX]
 
@@ -425,7 +430,8 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
     try:
         import commitments
 
-        guarded = commitments.mode() != "off"        # the ONE flag read: off = main (no erase-gate import, no generation read, no extra forgotten read)
+        cmode = commitments.mode()
+        guarded = cmode != "off"        # the ONE flag read of a build (passed down to every reader): off = main (no erase-gate import, no generation read, no extra forgotten read)
         if guarded and scheduled_at is not None:      # a background rebuild (``mark_dirty``) checks the erase generation it was scheduled at; the
             import user_erase_gate as erase_gate     # night pass keeps its own ``erase_watermark`` rule alone, as before
 
@@ -440,7 +446,11 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
             trigger = min(scheduled_clock, gather_started) if scheduled_clock is not None else gather_started
         now = _local_today()
         today = today or now.date()
-        inp, errors = await gather(uid, today, svc)
+        token = _CMODE.set(cmode)
+        try:
+            inp, errors = await gather(uid, today, svc)
+        finally:
+            _CMODE.reset(token)
         lines = compose(inp, today)
         text = render(today.isoformat(), lines)
         card = json.dumps({"built_on": today.isoformat(), "lines": lines}, ensure_ascii=False, sort_keys=True)
@@ -510,7 +520,7 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
             try:
                 import commitments
 
-                still = await commitments.still_open(uid, pids, armed=True)
+                still = await commitments.still_open(uid, pids, armed=True, cmode=cmode)
             except Exception:  # noqa: BLE001 - cannot check: fail closed
                 still = {}
             if any(p not in still for p in pids):
@@ -573,7 +583,7 @@ async def _row(uid: str) -> Optional[tuple]:
     return row
 
 
-async def _live(uid: str, lines: list, svc: Any = None) -> list:
+async def _live(uid: str, lines: list, svc: Any = None, cmode: Optional[str] = None) -> list:
     """The stored lines whose sources still stand now; each check fails closed (the line is dropped)."""
     import restraint
 
@@ -616,9 +626,10 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
         try:
             import commitments
 
-            if commitments.mode() == "shadow":      # a card stored while enforcing: a promise that cannot fire is not served; off = main
+            cmode = cmode or commitments.mode()
+            if cmode == "shadow":      # a card stored while enforcing: a promise that cannot fire is not served; off = main
                 raise RuntimeError("promises are listed only in enforce")
-            promised = {f"commitments:{i}": a for i, a in (await commitments.still_open(uid, pids, armed=True)).items()}
+            promised = {f"commitments:{i}": a for i, a in (await commitments.still_open(uid, pids, armed=True, cmode=cmode)).items()}
             whole.update(promised)         # the WHOLE subject: a mute or forget named past the 90-char display cut still matches
         except Exception:  # noqa: BLE001 - an unknown status is not "still open": the line is dropped
             promised = None
@@ -667,7 +678,9 @@ async def card_for(uid: str, *, now: Optional[_dt.datetime] = None, svc: Any = N
     card_json, _text, _ver, built_on = row
     if not _fresh(built_on, _local_today(now)):
         return "", [], "stale"
-    lines = await _live(uid, list(json.loads(card_json or "{}").get("lines") or []), svc)
+    import commitments
+
+    lines = await _live(uid, list(json.loads(card_json or "{}").get("lines") or []), svc, cmode=commitments.mode())      # the ONE flag read of a serve
     if not lines:
         return "", [], "empty"
     text = render(built_on, lines)
