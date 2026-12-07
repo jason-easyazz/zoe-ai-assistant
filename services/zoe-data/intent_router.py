@@ -2090,9 +2090,14 @@ def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
         date_patterns = [
             (rf"\s+on\s+(today|tomorrow|{day_names})$", False),
             (r"\s+(today|tomorrow)$", False),
-            (rf"\s+on\s+((?:{month_names})\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s+\d{{4}})?)$", True),
-            (rf"\s+on\s+((?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{month_names})(?:,?\s+\d{{4}})?)$", True),
+            # ORDINAL days only (the suffix is REQUIRED): "December the 21st", "the 21st of December", "21st December 2027", "the 21st".
+            (rf"\s+on\s+((?:{month_names})\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)(?:,?\s+\d{{4}})?)$", True),
+            (rf"\s+on\s+((?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)\s+(?:of\s+)?(?:{month_names})(?:,?\s+\d{{4}})?)$", True),
             (r"\s+on\s+((?:the\s+)?\d{1,2}(?:st|nd|rd|th))$", True),
+            # A PLAIN month date ("December 3", "3 December") keeps main's reading exactly: this year's date, and the executor
+            # refuses a past one. The two patterns below are main's own (review 2026-12-08: the new rule must not reach them).
+            (rf"\s+on\s+((?:{month_names})\s+\d{{1,2}}(?:st|nd|rd|th)?(?:\s+\d{{4}})?)$", False),
+            (rf"\s+on\s+(\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{month_names})(?:\s+\d{{4}})?)$", False),
             (r"\s+on\s+(\d{4}-\d{2}-\d{2})$", False),
             (r"\s+on\s+(\d{1,2}[/.\-]\d{1,2}(?:[/.\-]\d{2,4})?)$", False),
         ]
@@ -3278,9 +3283,13 @@ async def _execute_reminder_cancel_named(intent: Intent, user_id: str, *, stamps
             user = await _load_direct_execution_user(db, user_id)
             if not user:
                 return SPOKEN["cancel_failed"]
+            # Every one of the member's reminders the service counts as active: no row cap (a cap could hide a second match and
+            # skip the "which one?" question), and no acknowledged one-off (done: the service no longer schedules it).
             cursor = await db.execute(
                 "SELECT id, title, due_date, due_time FROM reminders"
-                " WHERE user_id = ? AND is_active = 1 AND deleted = 0 ORDER BY due_date, due_time LIMIT 200",
+                " WHERE user_id = ? AND is_active = 1 AND deleted = 0"
+                " AND (COALESCE(acknowledged, 0) = 0 OR COALESCE(recurring_pattern, '') <> '')"
+                " ORDER BY due_date, due_time",
                 (user_id,),
             )
             rows = [dict(r) for r in await cursor.fetchall()]

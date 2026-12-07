@@ -51,6 +51,30 @@ def test_ordinal_days_are_read_and_leave_the_title(text, title, day, hhmm):
     assert not any(w in slots["title"].lower() for w in ("december", "march", "21st", "3rd"))
 
 
+@pytest.mark.parametrize("text,day", [
+    ("remind me to call the plumber on December 3", "2026-12-03"),          # already gone on the 7th: main's reading, kept
+    ("remind me to call the plumber on 3 December", "2026-12-03"),
+    ("remind me to call the plumber on December 25", "2026-12-25"),
+    ("remind me to pay the rent on 21 December 2027", "2027-12-21"),
+])
+def test_a_plain_month_date_keeps_mains_reading(text, day):
+    """Review 2026-12-08: the new rule (ask about a day just gone, roll an older one to next year) is for ORDINAL days only. A plain
+    "December 3" still reads as this year's date, exactly as on main; the executor refuses it when it is past."""
+    slots = intent_router._extract_simple_reminder_slots(text, today=TODAY)
+    assert slots is not None and slots.get("date") == day and "date_unclear" not in slots, slots
+
+
+def test_a_suggestion_hint_with_a_day_just_gone_is_not_understood(monkeypatch):
+    """Review 2026-12-08: accepting a suggestion with "on the 3rd of December" on the 7th fell through to the other reading, which
+    rolled it to next year and saved that without asking. An unclear day is now simply not understood."""
+    import pending_suggestions
+
+    def unclear(text, **_k):
+        return {"title": "post the parcel", "date_unclear": "the 3rd of December"}
+    monkeypatch.setattr(intent_router, "_extract_simple_reminder_slots", unclear)
+    assert pending_suggestions._read_hint("post the parcel", "on the 3rd of December") == (None, None)
+
+
 def test_the_31st_skips_a_month_that_has_none():
     slots = intent_router._extract_simple_reminder_slots("remind me to pay the gardener on the 31st", today=date(2027, 4, 5))
     assert slots["date"] == "2027-05-31"
@@ -174,6 +198,16 @@ async def test_one_match_is_cancelled_through_the_door(store):
     assert store["deleted"] == [(UID, "r-1", True)]
     sql, params = store["sql"][0]
     assert "user_id = ?" in sql and "deleted = 0" in sql and params == (UID,)        # the member's own rows only
+
+
+async def test_the_cancel_reads_every_active_reminder_and_no_finished_one_off(store):
+    """Review 2026-12-08: a row cap could hide a second match (and skip the "which one?" question), and an acknowledged
+    one-off is done as far as the reminder service is concerned."""
+    store["rows"] = [{"id": "r-1", "title": "Call the plumber", "due_date": None, "due_time": None}]
+    await _cancel("call the plumber")
+    sql, _params = store["sql"][0]
+    assert "LIMIT" not in sql.upper()
+    assert "acknowledged" in sql and "recurring_pattern" in sql
 
 
 async def test_two_matches_ask_and_cancel_nothing(store):
