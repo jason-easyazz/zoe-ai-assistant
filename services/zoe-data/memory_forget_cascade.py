@@ -82,7 +82,7 @@ DB_LABELS = DB_STEPS.union(("database",))
 ALL_LABELS = ("database", "portrait", "card", "open_loops", "proactive_candidates", "people", "edges", "contacts", "voiceprints",
               "calendar_attendees", "anticipation_offers", "restraint_mutes", "commitments", "omi_recordings", "omi_day_review", "text_logs",
               "self_review", "night_extract", "conversation_notes", "value_registry", "value_registry_topic", "routines",
-              "os_shadow")
+              "notifications", "os_shadow")
 #: a TOPIC forget whose registry erase failed (``forget_topic``): the retracted turns' ids cannot be stored in the ledger (hashes of
 #: fixed labels only), so the retry over-forgets the member's whole superseded-value registry (a 7-day shadow cache: the safe error)
 VALUE_REGISTRY_TOPIC = "value_registry_topic"
@@ -274,6 +274,14 @@ async def _clear(user_id: str, rx, mutes, res: CascadeResult, *, db=None, only: 
         # the member's routines (alembic 0081): a routine named for the entity, or a step / day line naming it, is deleted
         return await routines_store.erase_entity(user_id, rx, strict=True)
 
+    async def notifications_() -> int:
+        import notifications_store
+
+        # the notification centre: a row of the member (any writer, e.g. a missed-reminder notice) whose title or words name the entity
+        return await notifications_store.erase_entity(user_id, rx, strict=True)
+
+    if want("notifications"):
+        await _step("notifications", notifications_, res)
     if want("restraint_mutes"):
         await _step("restraint_mutes", mutes, res)
     if want("commitments"):

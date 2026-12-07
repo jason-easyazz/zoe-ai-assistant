@@ -9,6 +9,7 @@ scanned tier paths carry no new hard-coded seam line. Each checker has a negativ
 from __future__ import annotations
 
 import ast
+import collections
 import hashlib
 import re
 from pathlib import Path
@@ -243,4 +244,5 @@ def test_replay_verdicts_do_not_move():
     for pid in vp.ids():
         for text in vp.variants(pid):
             if text not in fallbacks:
-                assert not rs._CANT_DO_RE.search(text.format(fact="x")), (pid, text)
+                # every {field} filled (a phrase may carry {fact}, {due}, {reminder}...), so a new field cannot KeyError here
+                assert not rs._CANT_DO_RE.search(text.format_map(collections.defaultdict(lambda: "x"))), (pid, text)

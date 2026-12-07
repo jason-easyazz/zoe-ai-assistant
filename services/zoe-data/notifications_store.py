@@ -1022,6 +1022,37 @@ async def forget_user(user_id: str) -> int:
     return n
 
 
+async def erase_entity(user_id: str, rx, *, strict: bool = False) -> int:
+    """Entity forget ("forget Dana"): delete the member's notification rows whose title or words name the forgotten entity (``rx``, the
+    cascade's whole-word name pattern), whoever wrote them and whatever the flag says. Takes the member's erase gate without staling
+    their other writes (a create in flight lands first and is removed, or is refused by the forgotten ledger at its own write).
+    Returns the count; 0 on any failure (logged), or, with ``strict``, the failure RAISES (the cascade records it)."""
+    uid = str(user_id or "").strip()
+    if not uid:
+        return 0
+    try:
+        n = 0
+        async with erase_gate.erasing(uid, bump=False):
+            async with _db() as db:
+                cur = await db.execute("SELECT id, title, message FROM notifications WHERE user_id = ?", (uid,))
+                for r in await cur.fetchall():
+                    if rx.search(f"{r['title'] or ''} {r['message'] or ''}"):
+                        await db.execute("DELETE FROM notifications WHERE id = ? AND user_id = ?", (str(r["id"]), uid))
+                        n += 1
+                if n:
+                    await db.commit()
+        return n
+    except Exception as exc:  # noqa: BLE001
+        from conversation_notes import _no_store
+
+        if _no_store(exc):
+            return 0
+        if strict:
+            raise
+        logger.warning("NOTIFY entity forget failed (%s): rows NOT erased", exc.__class__.__name__)
+        return 0
+
+
 def reset() -> None:
     _REFRESHED.clear()
     _HOUSEHOLD_REFRESHED[0] = -REFRESH_EVERY_S

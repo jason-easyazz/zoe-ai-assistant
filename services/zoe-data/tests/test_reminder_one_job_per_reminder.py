@@ -1208,7 +1208,7 @@ async def test_the_recovery_pass_rearms_a_reminders_row_but_never_a_non_reminder
 @pytest.mark.asyncio
 async def test_a_reminders_row_whose_send_at_has_passed_is_armed_once_and_not_again(world):
     _live_bare_reminder(world)
-    _orphan_row(world, "late-1", "rem-bare", _iso(-3))                                    # unfired, no job, send_at already passed
+    _orphan_row(world, "late-1", "rem-bare", _iso(-0.01))                                 # unfired, no job, send_at just passed (36 s: still "on time", so the message is unprefixed)
     await _scan(world)
     assert set(world.jobs) == {"reminder-late-1"}                                         # armed (it fires at once), not skipped
     await world.due()
