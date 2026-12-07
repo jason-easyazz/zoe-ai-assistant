@@ -11,7 +11,6 @@ from zoe_memory_layers import FAST_CHAT_LAYERS, MemoryLayer
 
 class MemoryBackend(str, Enum):
     MEMPALACE = "mempalace"
-    HINDSIGHT = "hindsight"
     GRAPHITI = "graphiti"
     GRAPHIFY = "graphify"
     MULTICA = "multica"
@@ -138,7 +137,7 @@ def route_memory_query(query: str, *, purpose: str = "chat") -> MemoryRoute:
     if _contains_any(text, EVOLUTION_TERMS):
         return MemoryRoute(
             primary=MemoryBackend.MULTICA,
-            secondary=(MemoryBackend.HINDSIGHT, MemoryBackend.GRAPHITI, MemoryBackend.GRAPHIFY),
+            secondary=(MemoryBackend.GRAPHITI, MemoryBackend.GRAPHIFY),
             memory_layers=(
                 MemoryLayer.GOVERNANCE,
                 MemoryLayer.REFLECTIVE_MEMORY,
@@ -155,7 +154,7 @@ def route_memory_query(query: str, *, purpose: str = "chat") -> MemoryRoute:
     if _contains_any(text, RELATIONAL_TERMS):
         return MemoryRoute(
             primary=MemoryBackend.GRAPHITI,
-            secondary=(MemoryBackend.HINDSIGHT, MemoryBackend.MEMPALACE),
+            secondary=(MemoryBackend.MEMPALACE,),
             memory_layers=(
                 MemoryLayer.RELATIONAL_TEMPORAL_MEMORY,
                 MemoryLayer.REFLECTIVE_MEMORY,
@@ -171,8 +170,8 @@ def route_memory_query(query: str, *, purpose: str = "chat") -> MemoryRoute:
 
     if _contains_any(text, EXPERIENCE_TERMS):
         return MemoryRoute(
-            primary=MemoryBackend.HINDSIGHT,
-            secondary=(MemoryBackend.MEMPALACE,),
+            primary=MemoryBackend.MEMPALACE,
+            secondary=(),
             memory_layers=(
                 MemoryLayer.REFLECTIVE_MEMORY,
                 MemoryLayer.EPISODIC_MEMORY,
