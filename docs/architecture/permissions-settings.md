@@ -2,7 +2,7 @@
 type: architecture
 title: Permissions as settings - technical specification and build plan
 date: 2026-12-06
-status: approved design (owner, 2026-12-06 "Go forth and build it"); nothing built. Build plan P0-P5 below.
+status: approved design (owner, 2026-12-06 "Go forth and build it"); P0 (one identity vocabulary behind ZOE_PERMISSIONS) merged, unset live; P1 onward not built. Build plan P0-P5 below.
 flag: ZOE_PERMISSIONS (list, default empty = main exactly)
 related: zoe-os.md, zoe-os-cutover-plan.md, zoe-os-implementation-map.md, routines-usable-design.md, memories-space.md, panel-identity-plan.md
 ---

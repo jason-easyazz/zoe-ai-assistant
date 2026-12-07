@@ -36,10 +36,10 @@ checked on the real box and measured, not when its pull request merges.
    sitting, each rehearsed by day. State: the kernel stack is on `main` (memory #2708, lookups and messages #2710, routines #2713, the
    routines card #2714); lists, notes and journal are live; every other area is built and waiting for its switch-on. Follow-ups first:
    the stricter request-scope guard; the roster refresh gap in the ask path (it touches the three live areas); the stronger screenshot
-   test. Then reminders next and home control last (it also needs the two-level home rule, #2740, brought up to date and landed).
+   test. Home control is switched on (the two-level home rule landed as #2789; #2740 was closed). Then reminders.
    Gate: a live check and a voice replay per area. Records: [Zoe OS](architecture/zoe-os.md), [cutover plan](architecture/zoe-os-cutover-plan.md).
 2. **Router to the bar, safely.** Outcome: the small router beats the measured bar on every tool. State: the bar is measured; the
-   improvement loop runs each night from the best version until it passes (round 1 was training when this was written). By day:
+   improvement loop runs each night from the best version until it passes (self-training is off, its flag is unset, and its last data is from July; the current model was promoted from a lab run on 2026-12-05). By day:
    targeted examples from practice-set misses; label cleaning for the three tools held back too hard; a near-duplicate check between
    training and test data; a check that a win is not driven by one tool. Going live is a separate step: the voice-path change for the five
    new tool numbers, a replay and a review. Gate: voice is down while it trains, so each further night is the owner's call. Records: the
@@ -84,7 +84,7 @@ checked on the real box and measured, not when its pull request merges.
 
 **Open calls from the 2026-12-01 plan (recommendation first):**
 
-- **The GitHub Actions setting that allows `pull_request_target`:** due before 2 December.
+- **The GitHub Actions setting that allows `pull_request_target`:** OVERDUE (was due 2 December). GitHub's default block took effect, so `voice-gate.yml` and `break-glass.yml` fail at start-up on every run until the owner creates the Actions policy.
 - **Guard rails for the agents (Next 1):** yes or no to changing how every session runs.
 - **Each further night of router training (Now 2):** voice is down from about 23:00 to about 05:30.
 - **The eight early kernel-lab pull requests (#2637, #2638, #2639, #2642, #2646, #2647, #2648, #2650):** recommendation: close them (the design was replaced, the branches stay), knowing it drops that code from the open list.
@@ -169,8 +169,8 @@ official connection; a planner and critic split for the night review only. Revie
 [synthesis](research/generative-interface-review-synthesis-2026-12-01.md), [landscape](research/generative-interface-review-1-landscape-2026-12-01.md).
 
 **Permissions as settings** (owner approved 2026-12-06: "Go forth and build it"): P0 one vocabulary and the signed-in-child fix, then the
-rules store and decision function, home (the owner's three examples), each area, the settings pages; flag `ZOE_PERMISSIONS` (not yet
-registered). Not built. Record: [permissions-settings](architecture/permissions-settings.md).
+rules store and decision function, home (the owner's three examples), each area, the settings pages; flag `ZOE_PERMISSIONS` (registered, unset live).
+P0 merged (#2828); P1 onward not built. Record: [permissions-settings](architecture/permissions-settings.md).
 
 **Displaced from Next on 2026-12-05** (three work-pack items took Next 1 to 3). One line each; the full text is in git history before this change.
 
@@ -205,7 +205,7 @@ not 256 tokens) measured on this box, synthetic bench, p50: memory writes 55.6 t
 misses on household panel turns: 48 in 27 days (26 first-of-day, 22 warm); no item below may raise it.
 
 - **Make failure loud** (#2458 open and ready, #2459 draft, #2457 merged, #2462 draft): undeliverable owner alerts kept and retried, restore drill retried daily, an unconfigured forget ledger is a red check.
-- **Sound human, step 1:** first-clause streaming with a pinned voice style; built on a branch, no PR; gate: text-equivalence test, replay flag off and on, an owner listen.
+- **Sound human, step 1:** first-clause streaming with a pinned voice style; merged (#2807), switched on live 2026-12-07; gate was: text-equivalence test, replay flag off and on, an owner listen.
 - **Know you: the structural memory redesign:** the model proposes a structured claim, code validates it; golden set first; hyphenated-name guard #2461 open; gate: the flip bar below, the replay.
 - **Feeds in: an external calendar, read-only,** by QR on the panel; stage 0 #2440 and shared read path #2447 merged, #2463 draft; built but off; waits on de-privileging and the broker.
 - **Evolve herself: self-heal with a supervisor outside the process:** lab only, #2443, #2451 and #2453 merged, supervisor on a branch; no unattended run until it exists.
