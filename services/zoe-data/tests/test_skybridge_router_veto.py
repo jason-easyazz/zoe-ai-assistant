@@ -253,7 +253,7 @@ async def test_resolve_veto_router_chat_declines_before_any_side_effect(resolved
 async def test_resolve_veto_even_when_a_matcher_fires_on_the_live_utterance(resolved, monkeypatch, caplog):
     # Belt and braces: had the people matcher still claimed the live utterance
     # (the pre-fix classifier), the router's chat verdict alone must stop it.
-    monkeypatch.setattr(sky, "classify_skybridge_intent", lambda _m, _c=None: _intent())
+    monkeypatch.setattr(sky, "classify_skybridge_intent", lambda _m, _c=None, **_k: _intent())
     caplog.set_level(logging.INFO, logger="skybridge_service")
     result = await sky.resolve_skybridge_request(LIVE_UTTERANCE, "jason", router_decision=_two_stage("chat"))
     assert result["handled"] is False and result["vetoed"] is True
@@ -437,7 +437,7 @@ async def test_voice_router_chat_vetoes_skybridge_and_continues_to_brain_lanes(m
 async def test_voice_live_utterance_vetoed_not_challenged_even_if_matcher_fires(monkeypatch, resolved):
     # pre-fix classifier + a guest speaker: without the veto this turn would have
     # raised a PIN challenge or said "I found 0 contacts." — it must go on instead.
-    monkeypatch.setattr(sky, "classify_skybridge_intent", lambda _m, _c=None: _intent())
+    monkeypatch.setattr(sky, "classify_skybridge_intent", lambda _m, _c=None, **_k: _intent())
     _wire_voice(monkeypatch, _two_stage("chat"))
     with pytest.raises(_PastSkybridge):
         await _say(LIVE_UTTERANCE)

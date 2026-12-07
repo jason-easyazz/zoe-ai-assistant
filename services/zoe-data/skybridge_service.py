@@ -2970,20 +2970,28 @@ async def _room_eids_for_context(
         return set()
 
 
-async def resolve_skybridge_request(message: str, user_id: str, **kw: Any) -> dict[str, Any]:
-    """Resolve a typed or spoken Skybridge request (see ``_resolve_skybridge_request``), with the turn's surface (its panel id)
-    bound for the list adds it makes: a later "No, Friday" at THIS panel is not pre-empted by an add made elsewhere."""
-    import list_service
+def _bind_turn_surface(fn):
+    """Bind the turn's surface (its panel id) for the list adds the request makes, for the length of the call: a later "No,
+    Friday" at THIS panel is not pre-empted by an add made elsewhere. A decorator, so the entry point keeps its own name and body
+    (the door-caller and one-writer audits read ``resolve_skybridge_request`` from the source)."""
+    import functools
 
-    panel = str((kw.get("context") or {}).get("panel_id") or "").strip() if isinstance(kw.get("context"), dict) else ""
-    token = list_service.current_surface.set(panel)
-    try:
-        return await _resolve_skybridge_request(message, user_id, **kw)
-    finally:
-        list_service.current_surface.reset(token)
+    @functools.wraps(fn)
+    async def bound(message: str, user_id: str, **kw: Any) -> dict[str, Any]:
+        import list_service
+
+        ctx = kw.get("context")
+        panel = str(ctx.get("panel_id") or "").strip() if isinstance(ctx, dict) else ""
+        token = list_service.current_surface.set(panel)
+        try:
+            return await fn(message, user_id, **kw)
+        finally:
+            list_service.current_surface.reset(token)
+    return bound
 
 
-async def _resolve_skybridge_request(
+@_bind_turn_surface
+async def resolve_skybridge_request(
     message: str,
     user_id: str,
     *,
