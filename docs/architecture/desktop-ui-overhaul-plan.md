@@ -1,6 +1,6 @@
 ---
 type: architecture-plan
-status: in progress (security + hygiene waves landed 2026-10-04..09; phase 1 of just-needs-to-work 2026-10-19; Wave 4 chat, 4b dashboard, 5 PIM depth, 6 admin + music and RC2-RC4 not started)
+status: in progress (security + hygiene waves landed 2026-10-04..09; phase 1 of just-needs-to-work 2026-10-19; 4b dashboard real-data wave done 2026-10-19; Wave 4 chat, 5 PIM depth, 6 admin + music and RC2-RC4 not started)
 owner: jason
 date: 2026-07-20
 ---
@@ -29,8 +29,7 @@ sequenced plan to get it up to scratch. This is also the re-scope the
    is wired end-to-end, the per-page rewiring worklist, and the shared plumbing layer — after Jason
    reframed the goal as *"graphically it's not too bad, it just needs to work."* Produced the FUNCTION
    FIRST section below, and corrected two claims in this document (the music queue editor IS used by
-   the estate; `touch/smart-home.html` has 1 of 4 HA endpoints live, not 4 — and is now RETIRE,
-   not keep: the estate owns smart-home, corrected by Jason 2026-07-20).
+   the estate; the retired touch smart-home page was wrongly listed as keep: the estate owns smart-home).
 
 ## The verdict in three sentences
 
