@@ -5016,6 +5016,7 @@ async def voice_command(
             _skybridge_user,
             context=_skybridge_context,
             router_decision=_router_decision,
+            surface=panel_id,   # this panel: a list add made elsewhere never pre-empts its calendar re-ask (skybridge_service)
         )
         _sky_t_resolve = time.monotonic() - _sky_t0
         if _skybridge_result and _skybridge_result.get("auth_required"):

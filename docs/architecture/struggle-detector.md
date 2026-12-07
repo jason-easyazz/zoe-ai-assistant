@@ -293,7 +293,7 @@ replay-gated voice change; open-problems).
 **Where and when.** The run refuses when the night window unit is running, when it would overlap 02:45-03:15 or 04:00-04:55 (estimated from
 the last measured run, 120 min until then), when a voice turn happened in the last 30 minutes (the panel is in use), or when training would
 leave MemAvailable under 700 MB with the voice stack up and stopping the brain is not allowed. Template units
-`scripts/setup/systemd/zoe-router-retrain.{service,timer}` (Saturday 00:30; installing them is an owner step).
+`scripts/setup/systemd/zoe-router-retrain.{service,timer}` (Saturday 06:10 since 2026-12-01, after the single night flow; installing them is an owner step).
 
 **Evidence (2026-10-19).** The live store holds 4 struggle events in 30 days (the last on 2026-10-15) and 0 router_example proposals, so
 the real shadow run (`--shadow`, recorded in the ledger) stopped at COLLECT: 0 seam rows, "not enough evidence: 0 held-out < 10 (~50
