@@ -801,6 +801,8 @@ def _preference(text: str) -> Optional[tuple[str, bool, str]]:
     if _PREF_MULTI_RE.search(body):
         return None
     words = re.findall(r"[a-z']+", body.lower())
+    if words and words[0].endswith("ing"):
+        return None     # an activity ("likes making green tea") names no preferred value of the thing
     if len(words) < 2 or (_PREF_QUALIFIERS | _PREF_NEGATORS | _PREF_EXCEPTIONS) & set(words) or any(w.endswith("n't") for w in words):
         return None     # a negated or exception-bearing likes ("likes everything except green tea") asserts no replaceable value
     subj = re.match(r"^\W*((?:the\s+)?user|i|he|she|they|[a-z]+)\s+", t, re.IGNORECASE)
@@ -992,6 +994,8 @@ def classify_against_existing(
         if _pref_same_value(text, best_pref[2], _preference(text)[0]):
             if cand_single and not stored_single:
                 return "add", None          # "favourite is Earl Grey" over "likes decaf Earl Grey tea": a new assertion, keep both
+            if stored_single and not cand_single:      # a like restating a favourite never replaces it; a richer one is kept beside it
+                return ("skip", best_pref[1]) if _information(best_pref[2]) >= _information(text) else ("add", None)
             # a restatement in other words: keep the richer row, never retire it
             return ("skip", best_pref[1]) if _information(best_pref[2]) >= _information(text) else ("update", best_pref[1])
         return "update", best_pref[1]

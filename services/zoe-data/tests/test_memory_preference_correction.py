@@ -119,6 +119,13 @@ def test_the_conflicting_favourite_is_replaced_not_the_likes_row(order):
 
 @pytest.mark.parametrize("new,old", [
     ("User's favourite tea is Earl Grey", "User likes decaf Earl Grey tea"),      # same value: the favourite is new information
+    ("User's favourite tea is Earl Grey", "User likes making green tea"),         # an activity is not a preferred value
+    ("User likes making green tea", "User's favourite tea is Earl Grey"),
 ])
 def test_a_favourite_naming_a_liked_value_is_kept_beside_the_like(new, old):
     assert mq.classify_against_existing(new, [("m1", old)]) == ("add", None)
+
+
+def test_a_richer_like_never_replaces_the_favourite_it_restates():
+    """Control while writing: without the stored-singular branch -> ("update", "m1") and the favourite is lost."""
+    assert mq.classify_against_existing("User enjoys decaffeinated Earl Grey tea", [("m1", "User's favourite tea is Earl Grey")]) == ("add", None)
