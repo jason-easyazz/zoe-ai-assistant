@@ -570,3 +570,66 @@ def test_a_failed_final_warm_leaves_the_pass_owed_and_waits_before_retrying(env,
     clk.t += k.ROSTER_MEMBER_GAP_S
     _tick()
     assert _warms(st) != []
+
+
+# -- round 4 on #2812 (review a80725d9) ------------------------------------------------------------------------------------------
+
+def _file_tombs(path):
+    import json
+    return json.loads(path.read_text())
+
+
+def _hold_writers(monkeypatch):
+    started = []
+
+    class _T:
+        def __init__(self, target=None, **kw):
+            self.target = target
+
+        def start(self):
+            started.append(self.target)
+
+    monkeypatch.setattr(k.threading, "Thread", _T)
+    return started
+
+
+def test_two_forgets_whose_writers_run_in_reverse_order_leave_both_tombstones(env, monkeypatch, tmp_path):
+    f = tmp_path / "tomb.json"
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(f))
+    writers = _hold_writers(monkeypatch)
+    k.request_purge("adult_a")
+    k.request_purge("adult_b")
+    assert len(writers) == 2
+    for w in reversed(writers):      # the older forget's writer runs last
+        w()
+    assert set(_file_tombs(f)) == {"adult_a", "adult_b"}
+
+
+def test_a_forget_before_the_load_keeps_both_the_saved_and_the_new_tombstones(env, monkeypatch, tmp_path):
+    import json
+    f = tmp_path / "tomb.json"
+    f.write_text(json.dumps({"old_member": "s1"}))
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(f))
+    k.reset()
+    writers = _hold_writers(monkeypatch)
+    k.request_purge("adult_a")         # before anything loaded the file
+    writers[0]()
+    assert set(_file_tombs(f)) == {"old_member", "adult_a"}
+    assert k._tombstoned("old_member") is True
+
+
+def test_the_first_conversation_after_a_roster_pass_marks_the_member_due(env):
+    st, clk = env
+    k._roster["due_all"] = "brain_restart"           # a due_all pass returns before the session bookkeeping runs
+    _tick()                                          # warms everyone, no session known yet
+    assert k._roster["sessions"].get("adult_a") == ""
+    zfc._LAST_TURN["adult_a"] = {"session": "s1"}    # their first conversation
+    clk.t += k.ROSTER_CHECK_S + k.ROSTER_MEMBER_GAP_S
+    st["calls"].clear()
+    _tick()
+    assert "adult_a" in _warms(st)
+
+
+def test_the_tombstone_path_override_is_a_registered_flag():
+    import flag_registry as fr
+    assert "ZOE_PREFIX_TOMBSTONE_STATE" in fr.FLAGS

@@ -35,6 +35,7 @@ _MAX_MEMBERS = 64
 _lock = threading.Lock()
 _mem: "dict[str, dict]" = {}
 _loaded = False
+_loading = False   # a background load is running (or done)
 _io_lock = threading.Lock()   # held across file I/O by the writers only; never by the turn path
 _gen: "dict[str, int]" = {}   # per-member erase generation: a pending write older than the last erase must not recreate the memo
 
@@ -62,11 +63,12 @@ def _path() -> "Optional[Path]":
 
 def reset() -> None:
     """Test hook: forget the in-process view (a fresh process)."""
-    global _loaded
+    global _loaded, _loading
     with _lock:
         _mem.clear()
         _gen.clear()
         _loaded = False
+        _loading = False
 
 
 def _read_file() -> "dict":
@@ -110,6 +112,22 @@ def _ensure_loaded(blocking: bool = True) -> bool:
         return True
     finally:
         _io_lock.release()
+
+
+def preload() -> None:
+    """Load the state file now (flag on only). ``main`` runs this off the loop at startup, so the first ``get`` after a restart is a hit."""
+    if enabled():
+        _ensure_loaded()
+
+
+def _kick_load() -> None:
+    """Start the one background load of the state file (idempotent)."""
+    global _loading
+    with _lock:
+        if _loaded or _loading:
+            return
+        _loading = True
+    threading.Thread(target=_ensure_loaded, name="warm-memo-load", daemon=True).start()
 
 
 def _snapshot() -> "Optional[str]":
@@ -184,8 +202,9 @@ def get(uid: str) -> "Optional[dict]":
         u = (uid or "").strip()
         if not enabled() or not u:
             return None
-        if not _ensure_loaded(blocking=False):
-            return None   # a writer is mid-I/O on the first load: no memo yet, never a wait on the event loop
+        if not _loaded:
+            _kick_load()
+            return None   # not loaded yet is a miss: the file is read on a background thread, never on the caller's (the event loop)
         with _lock:
             ent = _mem.get(u)
         if not ent or time.time() - ent["t"] > MAX_AGE_S:

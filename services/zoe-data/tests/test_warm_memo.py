@@ -76,6 +76,7 @@ def _restart():
     zfc._LAST_TURN.clear()
     zfc._SESSION_UID.clear()
     warm_memo.reset()
+    warm_memo.preload()          # what main does at startup, long before the first warm
 
 
 def _warm():
@@ -194,3 +195,29 @@ def test_note_never_waits_on_a_writer_mid_disk_io(monkeypatch, tmp_path):
     assert _t.monotonic() - t0 < 0.5
     assert got is not None and got["system"] == 4000   # in memory already
     release.set()
+
+
+def test_get_with_an_unloaded_memo_reads_no_file_on_the_caller(monkeypatch, tmp_path):
+    """"Not loaded yet" is a miss; the file is read on a background thread, never on the thread that called get()."""
+    import threading
+
+    import warm_memo as wm
+
+    monkeypatch.setenv("ZOE_PREFIX_PREWARM_MEMBERS", "1")
+    monkeypatch.setenv("ZOE_WARM_MEMO_STATE", str(tmp_path / "m.json"))
+    wm.reset()
+    readers = []
+
+    def _read():
+        readers.append(threading.current_thread())
+        return {}
+
+    monkeypatch.setattr(wm, "_read_file", _read)
+    assert wm.get("adult_a") is None
+    assert threading.current_thread() not in readers
+    for _ in range(100):                      # the background load finishes
+        if wm._loaded:
+            break
+        import time as _t
+        _t.sleep(0.02)
+    assert wm._loaded and readers and readers[0] is not threading.current_thread()

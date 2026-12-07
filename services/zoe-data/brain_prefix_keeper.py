@@ -405,12 +405,31 @@ def _tomb_path() -> "Optional[Path]":
     return Path(override) if override else Path.home() / ".zoe" / "prefix-tombstones.json"
 
 
-def _write_tombs(data: str) -> None:
+def _load_tombs_locked(p: "Path") -> None:
+    """Merge the saved tombstones into memory (never replacing one a forget already made). ``_tomb_io`` held."""
+    global _tombs_loaded
+    _tombs_loaded = True
+    try:
+        raw = json.loads(p.read_text())
+        for u, sess in (raw or {}).items():
+            _roster["tomb"].setdefault(str(u), {"session": sess if isinstance(sess, str) else None})
+    except FileNotFoundError:
+        return
+    except Exception:  # noqa: BLE001
+        logger.warning("PREFIX_KEEPER tombstones unreadable; none loaded")
+
+
+def _persist_tombs() -> None:
+    """THE one writer: load the file first if nothing has (so a forget before the load cannot save a snapshot that lacks the saved
+    ones), then snapshot and write under the same lock, so whichever writer runs last writes the latest state."""
     p = _tomb_path()
     if p is None:
         return
     try:
         with _tomb_io:
+            if not _tombs_loaded:
+                _load_tombs_locked(p)
+            data = json.dumps({u: t["session"] for u, t in _roster["tomb"].items()})
             p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".", suffix=".tmp")
             with os.fdopen(fd, "w") as fh:
@@ -426,30 +445,19 @@ def _save_tombs() -> None:
     try:
         if _tomb_path() is None:
             return
-        data = json.dumps({u: t["session"] for u, t in _roster["tomb"].items()})
-        threading.Thread(target=_write_tombs, args=(data,), name="prefix-tomb-save", daemon=True).start()
+        threading.Thread(target=_persist_tombs, name="prefix-tomb-save", daemon=True).start()
     except Exception:  # noqa: BLE001
         pass
 
 
 def _ensure_tombs() -> None:
-    """Merge the saved tombstones in, once per process (called off the loop: ``asyncio.to_thread``). A fresh forget wins over the file."""
-    global _tombs_loaded
-    if _tombs_loaded:
-        return
-    _tombs_loaded = True
+    """Merge the saved tombstones in, once per process (called off the loop: ``asyncio.to_thread``)."""
     p = _tomb_path()
-    if p is None:
+    if p is None or _tombs_loaded:
         return
-    try:
-        with _tomb_io:
-            raw = json.loads(p.read_text())
-        for u, sess in (raw or {}).items():
-            _roster["tomb"].setdefault(str(u), {"session": sess if isinstance(sess, str) else None})
-    except FileNotFoundError:
-        return
-    except Exception:  # noqa: BLE001
-        logger.warning("PREFIX_KEEPER tombstones unreadable; none loaded")
+    with _tomb_io:
+        if not _tombs_loaded:
+            _load_tombs_locked(p)
 
 
 ERASE_RETRY_S = (0.0, 2.0, 5.0, 10.0)   # one purge's immediate erase: tries at these offsets, so it is done (or given up to the keeper) within ~17 s
@@ -582,7 +590,8 @@ async def _roster_due(slot: dict, zoe_flue_client) -> "tuple[str, list[str]]":
     # 3. a member's own conversation took their entry into the slot (their last real turn's session moved on)
     for m in members:
         sess = (zoe_flue_client._LAST_TURN.get(m) or {}).get("session", "")
-        if sess and sess != r["sessions"].get(m, sess):
+        prev = r["sessions"].get(m)   # None = never observed; "" = observed with no turn yet (a first turn then moves it on)
+        if sess and prev is not None and sess != prev:
             r["due"].add(m)
         r["sessions"][m] = sess
     # 4. a member's envelope changed (card / manner / persona / register / now card), every ROSTER_CHECK_S
@@ -653,6 +662,7 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
             except Exception:  # noqa: BLE001
                 pass
             r["warmed_at"][m] = _clock()
+            r["sessions"][m] = (zoe_flue_client._LAST_TURN.get(m) or {}).get("session", "")   # their entry is in the host cache as of now
             r["due"].discard(m)
             warmed += 1
     complete = len(outcomes) == len(todo) and all(o == "warmed" for o in outcomes)

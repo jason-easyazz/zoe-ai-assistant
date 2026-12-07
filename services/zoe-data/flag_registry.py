@@ -820,6 +820,7 @@ _ENTRIES = (
     _f('ZOE_PLAN_LOOP', 'str', 'off', allowed=('off', 'shadow', 'on'), doc='docs/knowledge/plan-loop.md'),
     _f('ZOE_POSTGRES_CONTAINER', 'str', 'zoe-database'),
     _f('ZOE_PRESENCE_WINDOW_S', 'str', '', doc='docs/architecture/samantha-evolution-packets.md'),
+    _f('ZOE_PREFIX_TOMBSTONE_STATE', 'str', '', doc='docs/knowledge/brain-prefix-cache-2026-10-12.md', note='path override for the forgotten-member tombstone file (default ~/.zoe/prefix-tombstones.json)'),
     _f('ZOE_PREFIX_PREWARM_MEMBERS', 'bool', False, doc='docs/knowledge/brain-prefix-cache-2026-10-12.md', note='prefix keeper warms one host-cache entry per enrolled adult + guest; warm memo persisted'),
     _f('ZOE_PRIVACY_CANARY_DIR', 'str', ''),
     _f('ZOE_PRIVACY_CANARY_KEY', 'str', '', doc='tests/AGENTS.md'),
