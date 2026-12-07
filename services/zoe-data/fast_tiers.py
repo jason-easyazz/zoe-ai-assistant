@@ -158,6 +158,7 @@ _INTENT_ROUTER_DOMAINS: dict[str, frozenset[str]] = {
     "memory_remember": frozenset({"memory", "people"}),
     "note_create": frozenset({"notes", "memory", "journal"}),
     "note_search": frozenset({"notes", "memory"}),
+    "note_list": frozenset({"notes"}),
     "journal_create": frozenset({"journal", "notes"}),
     "music_play": frozenset({"music"}), "music_control": frozenset({"music"}),
     "music_favorite": frozenset({"music"}),

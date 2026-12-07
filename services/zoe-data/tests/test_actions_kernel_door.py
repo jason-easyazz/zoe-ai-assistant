@@ -643,6 +643,28 @@ async def test_opening_the_house_is_never_done_unchecked(door, how, name):
 
 
 @pytest.mark.asyncio
+async def test_an_unlock_right_after_a_late_reply_is_asked_and_allowed_but_a_late_or_gone_kernel_still_means_no(door):
+    """One slow answer used to open the 5 s circuit, so every unlock behind it was refused unasked. Fail closed is unchanged:
+    the unlock whose answer came late is refused and a kernel that is gone means NO. But the very next unlock is asked on a new
+    connection and, allowed, is sent. Control run: with main's ``except (KernelUnavailable, OSError)`` block in
+    ``_Kernel.call`` the second unlock is refused ``unavailable`` (the circuit) and nothing is sent."""
+    door.stall = {("door_ask", 1): 0.5}                  # the door's first connection answers its ask after the budget
+    log: list = []
+    with pytest.raises(action_doors.HomeRefused) as exc:
+        await _run("home_screen_unlock", log)
+    assert exc.value.reason == "unavailable" and _sent(log, "house") == []
+    log = []
+    assert (await _run("home_screen_unlock", log))["ok"] is True and len(_sent(log, "house")) == 1
+    assert door.connections == 2
+    door.close()
+    Path(door.path).unlink(missing_ok=True)
+    log = []
+    with pytest.raises(action_doors.HomeRefused) as exc:
+        await _run("home_screen_unlock", log)
+    assert exc.value.reason == "unavailable" and _sent(log, "house") == []
+
+
+@pytest.mark.asyncio
 async def test_an_allowed_unlock_is_sent_and_closing_or_locking_is_an_ordinary_command(door, caplog):
     """Allowed by the kernel, the unlock goes out and is reported. LOCKING and CLOSING cannot open the house: with the kernel
     gone they proceed like any other command. An unknown service on a lock is treated as opening it. Control run: with
