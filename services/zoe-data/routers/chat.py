@@ -998,6 +998,14 @@ async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_me
             return True
     except Exception:
         pass  # never let the guard break extraction itself
+    # "No, Friday" right after a calendar answer was answered by re-reading the calendar for Friday (fast_tiers'
+    # calendar re-ask): the words name the day to look at, never a fact about the person, so nothing of the turn is mined.
+    try:
+        from fast_tiers import is_calendar_reask_reply as _ft_reask_reply
+        if _ft_reask_reply(user_id, session_id, assistant_response):
+            return True
+    except Exception:
+        pass  # never let the guard break extraction itself
     # BM5: an off-the-record turn reaches no extractor, no digest, no person extractor, no suggestion detector (the audit
     # line is written where the turn was marked; nothing here logs the words).
     try:

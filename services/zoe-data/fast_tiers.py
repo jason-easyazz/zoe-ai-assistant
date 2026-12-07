@@ -107,7 +107,8 @@ CHANNEL_PROFILES: dict[str, dict[str, Any]] = {
     # answered from the ACCOUNT (identity_facts), never recalled from memory. Voice/
     # livekit are deliberately NOT listed: their scope gate runs after resolve() and
     # personal facts must not bypass it (same reason as _VOICE_TIER0_DEFER_INTENTS).
-    "chat":     {"run_tier0": True,  "allow_writes": False, "identity_tier": True},
+    # calendar_reask: "No, Friday" right after a typed calendar answer re-reads the calendar for Friday (see _calendar_reask_tier).
+    "chat":     {"run_tier0": True,  "allow_writes": False, "identity_tier": True, "calendar_reask": True},
     "voice":    {"run_tier0": True,  "allow_writes": True,
                  "defer_domains": frozenset({"people", "memory"}),
                  "tier0_defer_intents": _VOICE_TIER0_DEFER_INTENTS},
@@ -381,12 +382,14 @@ def keyword_intent_allowed(intent_name: str, text: str, *, lane: str) -> bool:
         return True
 
 
-async def _tier0(text: str, user_id: str, defer_intents: frozenset[str] = frozenset()):
+async def _tier0(text: str, user_id: str, defer_intents: frozenset[str] = frozenset(),
+                 remember_session: Optional[str] = None):
     """Deterministic regex read shortcut. Returns a `DispatchResult` or `None`.
 
     `defer_intents` lists intent names this caller must NOT short-circuit at
     Tier-0 (e.g. voice defers user-scoped reads so its downstream scope gate stays
     authoritative); those fall through to the brain lane.
+    `remember_session` (a ``calendar_reask`` channel only): a calendar read answered here is remembered for that session.
     """
     try:
         from intent_router import detect_intent, execute_intent
@@ -409,6 +412,8 @@ async def _tier0(text: str, user_id: str, defer_intents: frozenset[str] = frozen
         reply = (reply or "").strip()
         if not reply:
             return None
+        if remember_session and intent.name == "calendar_show":
+            _remember_calendar_read(user_id, remember_session, intent)
         import expert_dispatch as _xd
 
         return _xd.DispatchResult(
@@ -420,6 +425,84 @@ async def _tier0(text: str, user_id: str, defer_intents: frozenset[str] = frozen
     except Exception as exc:  # never let the shortcut break a turn
         logger.warning("fast_tiers tier0 failed (non-fatal): %s", exc)
         return None
+
+
+# "No, Friday" right after a TYPED calendar answer: the voice lane's calendar re-ask (#2813, skybridge_service) on the typed lane.
+# Typed chat answers "What's on Thursday?" from the Tier-0 read above, so the panel's Skybridge context never holds the memo, and
+# the bare "No, Friday" that follows was claimed by the hold-the-fact tier as a dispute of a stored fact ("I've got Thursday noted,
+# and that's what you told me."). A channel whose profile says ``calendar_reask`` keeps the SAME memo, in the same shape
+# (``skybridge_service._remember_calendar_read``), per member AND session; the next turn only - ``_take_calendar_read`` pops it at
+# every turn's start - is checked by the same rule (``skybridge_service._calendar_reask_intent``: the lexicon's re-ask words, the
+# ``ZOE_CALENDAR_FOLLOWUP_TTL_S`` window) and, when it is a re-ask, gets the same Tier-0 read for the day named. A READ: nothing is
+# written and nothing of the turn is mined (``is_calendar_reask_reply``). No memo, or not a re-ask: the turn goes on untouched.
+_CALENDAR_READS: dict[tuple[str, str], dict] = {}
+_REASK_REPLIES: dict[tuple[str, str], str] = {}
+_REASK_MEMO_CAP = 512
+
+
+def _remember_calendar_read(user_id: str, session_id: str, intent: Any) -> None:
+    """Keep the range a Tier-0 calendar read covered for this member's session (skybridge_service's memo). Never raises."""
+    try:
+        import skybridge_service as _sb
+        from intent_router import _calendar_show_scope
+        from time_utils import today_for_zoe_tz
+
+        start, end, scope = _calendar_show_scope(str((intent.slots or {}).get("qualifier", "")), today_for_zoe_tz())
+        ctx: dict = {}
+        _sb._remember_calendar_read(_sb.SkybridgeIntent("calendar", "show", scope, start, end),
+                                    {"handled": True, "skybridge_context": ctx})
+        if ctx:
+            key = (str(user_id or ""), str(session_id))
+            _CALENDAR_READS.pop(key, None)
+            while len(_CALENDAR_READS) >= _REASK_MEMO_CAP:
+                _CALENDAR_READS.pop(next(iter(_CALENDAR_READS)))
+            _CALENDAR_READS[key] = ctx
+    except Exception as exc:  # noqa: BLE001 - a memo that is not kept only means no re-ask
+        logger.debug("fast_tiers calendar memo not kept (%s)", type(exc).__name__)
+
+
+def _take_calendar_read(user_id: str, session_id: str, kwargs: dict) -> Optional[dict]:
+    """This turn's start on a ``calendar_reask`` channel: the memo the previous turn left (popped - it covers ONE turn), else None.
+    Any other channel touches nothing."""
+    if not session_id or kwargs.get("phase") == "domain" or not profile_for(kwargs.get("channel")).get("calendar_reask"):
+        return None
+    key = (str(user_id or ""), str(session_id))
+    _REASK_REPLIES.pop(key, None)
+    return _CALENDAR_READS.pop(key, None)
+
+
+async def _calendar_reask_tier(text: str, user_id: str, session_id: str, memo: dict):
+    """The previous turn was a calendar read and this one re-asks for one other day: the same Tier-0 read for that day. NEVER raises."""
+    try:
+        import skybridge_service as _sb
+        from conversation_cues import calendar_reask_day
+
+        if _sb._calendar_reask_intent(text, memo) is None:
+            return None
+        from intent_router import Intent, execute_intent
+
+        intent = Intent("calendar_show", {"qualifier": calendar_reask_day(text)})
+        reply = ((await execute_intent(intent, user_id)) or "").strip()
+        if not reply:
+            return None
+        _remember_calendar_read(user_id, session_id, intent)      # "No, Saturday" after that is a re-ask too
+        _REASK_REPLIES[(str(user_id or ""), str(session_id))] = reply
+        import expert_dispatch as _xd
+
+        return _xd.DispatchResult(domain="calendar", reply=reply, intent="calendar_show", tier="calendar_reask")
+    except Exception as exc:  # never let the tier break a turn
+        logger.warning("fast_tiers calendar re-ask failed (non-fatal): %s", exc)
+        return None
+
+
+def is_calendar_reask_reply(user_id: str, session_id: str, reply: str) -> bool:
+    """Is ``reply`` the calendar re-read this member's session just got from ``_calendar_reask_tier``? (routers/chat.py skips mining
+    it: "No, Friday" names the day to look at, not a fact about the person.) Consumed on a match. Never raises."""
+    key = (str(user_id or ""), str(session_id or ""))
+    if reply and _REASK_REPLIES.get(key) == reply:
+        _REASK_REPLIES.pop(key, None)
+        return True
+    return False
 
 
 async def _person_half_tier(text: str, user_id: str, session_id: str, speaker_verified: Optional[bool] = None, *, dry: bool = False):
@@ -716,6 +799,7 @@ async def resolve(
             t0 = await _tier0(
                 text, user_id,
                 defer_intents=prof.get("tier0_defer_intents", frozenset()),
+                **({"remember_session": session_id} if prof.get("calendar_reask") and session_id else {}),
             )
             if t0 is not None:
                 return t0
@@ -1082,9 +1166,16 @@ async def _resolve_tiers(text: str, user_id: str, session_id: str, **kwargs):
     # (distress, provenance, feedback, self-model) are part of the conversation half, so they must not run - or count the turn - twice.
     if kwargs.get("phase") != "domain":
         _routines_turn_begins(session_id)
+        calendar_memo = _take_calendar_read(user_id, session_id, kwargs)
         answered = await _distress_tier(text, user_id, kwargs)
         if answered is not None:
             return answered
+        # "No, Friday" right after a typed calendar answer: the read for Friday, before the feedback / correction / hold-the-fact
+        # tiers can take it for a dispute of a stored fact. Only when the previous turn left a calendar memo.
+        if calendar_memo is not None:
+            answered = await _calendar_reask_tier(text, user_id, session_id, calendar_memo)
+            if answered is not None:
+                return answered
         if kwargs.get("phase") != "conversation" and await _offer_reply_deferred():
             return None
         # Feedback FIRST (after distress): a verdict is recorded even when a later stage answers it ("that's wrong, it's Thursday" after
