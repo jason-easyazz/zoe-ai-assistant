@@ -210,6 +210,21 @@ async def test_the_cancel_reads_every_active_reminder_and_no_finished_one_off(st
     assert "acknowledged" in sql and "recurring_pattern" in sql
 
 
+async def test_a_named_cancel_drops_the_note_of_the_reminder_just_set(store):
+    """Review 2026-12-08: set reminder A, cancel B by name, then "cancel that" deleted A, because the note of "the reminder just
+    set" still pointed at A. After a named cancel nothing is bound, so "cancel that" cannot reach A."""
+    intent_router._JUST_SET_REMINDER.clear()
+    intent_router._note_reminder_just_set(UID, "r-A", "Water the ferns", "conv-1")
+    assert intent_router._reminder_just_set(UID, "Water the ferns", "conv-1") == "r-A"
+    store["rows"] = [{"id": "r-A", "title": "Water the ferns", "due_date": None, "due_time": None},
+                     {"id": "r-B", "title": "Call the plumber", "due_date": None, "due_time": None}]
+    assert await _cancel("call the plumber") == "Reminder cancelled: Call the plumber."
+    assert store["deleted"] == [(UID, "r-B", True)]
+    assert intent_router._reminder_just_set(UID, "Water the ferns", "conv-1") is None       # A is no longer "that"
+    assert not intent_router._conversation_spoke_of_a_reminder(UID, "conv-1")
+    assert UID not in intent_router._JUST_SET_REMINDER
+
+
 async def test_two_matches_ask_and_cancel_nothing(store):
     store["rows"] = [{"id": "r-1", "title": "Call the plumber about the leak", "due_date": "2026-12-21", "due_time": "09:00"},
                      {"id": "r-2", "title": "Call the plumber back", "due_date": "2026-12-22", "due_time": None}]
@@ -322,6 +337,20 @@ async def test_flag_on_a_create_missing_its_when_says_what_is_needed(monkeypatch
     text, executed, comps = await _typed_turn(monkeypatch, _INTENTS["reminder_no_when"], ui_forms=False, flag=True)
     assert executed == [] and comps == ["reminder_create_form"]
     assert text == "Nothing's set yet: I still need when to remind you. Say it again with that included."
+
+
+async def test_the_parsers_default_date_is_not_a_time_the_member_asked_for(monkeypatch):
+    """Review 2026-12-08: the simple reminder parser fills in TODAY when no day was said, so "remind me to call the plumber" came
+    out with a date and looked complete. With the flag on it must still ask when; a real other day, or a time, is complete."""
+    import routers.chat as chat
+
+    slots = intent_router._extract_simple_reminder_slots("remind me to call the plumber")
+    assert slots and slots.get("date") and not slots.get("time")                 # the parser's own output: today's date, no time
+    assert chat._form_needs("reminder_create", slots) == "when to remind you"
+    text, executed, comps = await _typed_turn(monkeypatch, Intent("reminder_create", dict(slots)), ui_forms=False, flag=True)
+    assert executed == [] and comps == ["reminder_create_form"] and "when to remind you" in text
+    assert chat._form_needs("reminder_create", {"title": "x", "date": chat._today_iso(), "time": "09:00"}) == ""
+    assert chat._form_needs("reminder_create", {"title": "x", "date": "2099-01-02"}) == ""
 
 
 def test_only_the_desktop_chat_page_or_an_explicit_opt_in_renders_forms():

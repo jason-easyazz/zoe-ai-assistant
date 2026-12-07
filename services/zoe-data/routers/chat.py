@@ -494,7 +494,12 @@ def _form_needs(intent_name: str, slots: dict) -> str:
     if intent_name == "reminder_create":
         if not str(slots.get("title") or "").strip():
             return "what to remind you about"
-        return "" if (slots.get("date") or slots.get("time")) else "when to remind you"
+        # "When" was SAID only if there is a time, or a day other than today: the simple reminder parser fills in today's date
+        # when none was said, and that default must not make "remind me to call the plumber" look complete (review 2026-12-08).
+        if slots.get("time"):
+            return ""
+        day = str(slots.get("date") or "").strip()
+        return "" if (day and day != _today_iso()) else "when to remind you"
     if intent_name == "timer_create":
         try:
             ok = float(slots.get("minutes") or slots.get("duration") or 0) > 0
@@ -506,6 +511,13 @@ def _form_needs(intent_name: str, slots: dict) -> str:
             return "what the event is"
         return "" if str(slots.get("date") or "").strip() else "which day it's on"
     return ""
+
+
+def _today_iso() -> str:
+    """Today's date as the reminder parser writes its default (``intent_router._parse_date("today")``)."""
+    from intent_router import _parse_date
+
+    return str(_parse_date("today") or "")
 
 
 def _typed_direct_writes_on() -> bool:

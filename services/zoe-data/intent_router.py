@@ -3305,6 +3305,10 @@ async def _execute_reminder_cancel_named(intent: Intent, user_id: str, *, stamps
                         "Tell me a bit more of what it says. Nothing's cancelled yet.")
             row = hits[0]
             await delete_reminder_record(db, user, str(row["id"]), own_only=True, stamps_at=stamps_at)
+        # The reminder just talked about is now the one cancelled BY NAME. Any "the one I just set" note of this member is stale:
+        # left in place, a following "cancel that" would delete the reminder made earlier (review 2026-12-08). Dropped, "cancel
+        # that" finds nothing bound and says so.
+        _JUST_SET_REMINDER.pop(user_id, None)
         return SPOKEN["cancelled"].format(title=str(row.get("title") or "").strip())
     except ReminderRefused as exc:   # the Zoe OS kernel said no: final, nothing was cancelled
         return exc.line()
