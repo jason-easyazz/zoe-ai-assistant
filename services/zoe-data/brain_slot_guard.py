@@ -40,6 +40,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncIterator, Awaitable, Callable, Optional, TypeVar
 
 import brain_scheduler
+from typed_env import env_bool, env_float
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
@@ -49,6 +50,7 @@ ENV_QUIET_S = "ZOE_BRAIN_SLOT_QUIET_S"  # a conversation is "hot" this long afte
 ENV_MAX_DEFER_S = "ZOE_BRAIN_SLOT_MAX_DEFER_S"
 DEFAULT_QUIET_S = 180.0   # owner-approved 2026-10-29: a pause under 3 min keeps the conversation resident (was 45 s)
 DEFAULT_MAX_DEFER_S = 240.0
+DEFAULT_HOLD_MAX_S = 1800.0
 _POLL_S = 0.5
 
 _active = 0                 # brain turns in flight
@@ -93,6 +95,25 @@ def quiet_s() -> float:
 
 def max_defer_s() -> float:
     return _seconds(os.environ.get("ZOE_BRAIN_SLOT_MAX_DEFER_S", ""), DEFAULT_MAX_DEFER_S)
+
+
+def hold_while_hot() -> bool:
+    """``ZOE_BRAIN_SLOT_HOLD_WHILE_HOT`` (default off): ``max_defer_s`` no longer releases a background call while a VOICE
+    conversation is still hot. Measured 2026-11-17..12-05: 13 ``released_max`` releases, each a burst of 5-10 helper prompts 1-3 s
+    after a reply, swapping the conversation out of the slot mid-pause; through the 512-position restore window that is what turned
+    two in-conversation misses into full 7.5-9 s re-prefills. With it on the call waits for the quiet window (the keeper re-warms
+    afterwards), bounded by ``ZOE_BRAIN_SLOT_HOLD_MAX_S`` (default 1800 s) so an endless conversation cannot starve the passes."""
+    return env_bool("ZOE_BRAIN_SLOT_HOLD_WHILE_HOT", default=False)
+
+
+def hold_max_s() -> float:
+    v = env_float("ZOE_BRAIN_SLOT_HOLD_MAX_S", DEFAULT_HOLD_MAX_S)
+    return v if v >= 0 else DEFAULT_HOLD_MAX_S
+
+
+def _hold_past_max(now: float, waited_since: float) -> bool:
+    """True when ``max_defer_s`` must NOT release yet: the flag is on, the conversation is hot, and the hard ceiling is not reached."""
+    return hold_while_hot() and is_hot(now) and (now - waited_since) < hold_max_s()
 
 
 def reset() -> None:
@@ -223,8 +244,11 @@ def helpers_wait(now: Optional[float] = None) -> bool:
 
 
 @asynccontextmanager
-async def background_slot(label: str = "") -> AsyncIterator[None]:
+async def background_slot(label: str = "", hold_since: "Optional[float]" = None) -> AsyncIterator[None]:
     """Hold this around ONE background call to the brain's llama-server.
+
+    ``hold_since`` (``run_background`` passes it on every retry): when this call FIRST began waiting, so the hold ceiling
+    (``ZOE_BRAIN_SLOT_HOLD_MAX_S``) is measured from the very first wait, not from each retry.
 
     Waits while the conversation is hot (bounded by ``max_defer_s``), then runs serially with the other background
     callers, re-checking before it starts so a turn that began while it waited is not queued behind a batch. Never
@@ -237,6 +261,7 @@ async def background_slot(label: str = "") -> AsyncIterator[None]:
     if _lock is None:
         _lock = asyncio.Lock()
     waited_since = _clock()
+    hold_origin = hold_since if hold_since is not None else waited_since
     deferred = False
     released = "immediate"
     _waiters += 1
@@ -249,7 +274,11 @@ async def background_slot(label: str = "") -> AsyncIterator[None]:
                 elif _flush or not _helpers_wait(now):
                     released = "released_quiet" if deferred else "immediate"
                     break
-                elif now - max(waited_since, _preempted_at) >= max_defer_s():
+                elif hold_while_hot() and now - hold_origin >= hold_max_s():
+                    released = "released_max"   # the HARD ceiling: counted from this call's first wait, whatever preemption or max_defer_s say
+                    _flush = True
+                    break
+                elif now - max(waited_since, _preempted_at) >= max_defer_s() and not _hold_past_max(now, hold_origin):
                     released = "released_max"
                     _flush = True   # the backlog behind this call goes through too, not one call per max_defer_s
                     break
@@ -283,8 +312,9 @@ async def run_background(label: str, call: "Callable[[], Awaitable[T]]") -> "T":
         with brain_scheduler.declare(label):   # the guard being off must not change how the scheduler names this call
             return await call()
     preempts = 0
+    first_wait = _clock()   # carried across every retry: the hold ceiling counts from here
     while True:
-        async with background_slot(label):
+        async with background_slot(label, first_wait):
             # No await between the gate's release check and this registration: a turn cannot slip in between.
             preempt = asyncio.get_running_loop().create_future()
             _holders.add(preempt)

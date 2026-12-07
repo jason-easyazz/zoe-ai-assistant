@@ -158,6 +158,8 @@ _ENTRIES = (
     _f('ZOE_BRAIN_SCHEDULER_DAY', 'str', '07:00-22:00', doc='docs/knowledge/reasoning-scheduler-2026-11-05.md'),
     _f('ZOE_BRAIN_SCHEDULER_POST_TURN_S', 'float', 900.0, doc='docs/knowledge/reasoning-scheduler-2026-11-05.md'),
     _f('ZOE_BRAIN_SLOT_GUARD', 'bool', True, doc='docs/knowledge/brain-prefix-cache-2026-10-12.md'),
+    _f('ZOE_BRAIN_SLOT_HOLD_MAX_S', 'float', 1800.0, doc='docs/knowledge/brain-prefix-cache-2026-10-12.md', note='hard ceiling (s, default 1800) on ZOE_BRAIN_SLOT_HOLD_WHILE_HOT'),
+    _f('ZOE_BRAIN_SLOT_HOLD_WHILE_HOT', 'bool', False, doc='docs/knowledge/brain-prefix-cache-2026-10-12.md', note='max_defer never releases a background brain call while a conversation is hot'),
     _f('ZOE_BRAIN_SLOT_MAX_DEFER_S', 'str', '', doc='docs/knowledge/brain-prefix-cache-2026-10-12.md'),
     _f('ZOE_BRAIN_SLOT_QUIET_S', 'str', '', doc='docs/knowledge/brain-prefix-cache-2026-10-12.md'),
     _f('ZOE_BRAIN_SLOT_TOKENS', 'int', 8192, doc='docs/knowledge/brain-flags-tuning-2026-09.md'),
