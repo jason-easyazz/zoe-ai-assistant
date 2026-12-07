@@ -175,7 +175,7 @@ async def test_without_a_focus_the_named_person_is_crowded_out_of_the_block(stor
 async def test_the_focus_leads_the_block_with_the_person_her_edges_and_dates(store):
     block = await zmc.compose_relational_block(OWNER, S21_ASK, store, focus_ids=["p-dana"])
     lines = block["lines"]
-    assert lines[0].startswith("- Dana Whitfield (friend)")
+    assert lines[0].startswith("- about Dana Whitfield (friend)")
     text = _text(block)
     assert "Mika's parent is Dana Whitfield" in text and "Dana Whitfield's Birthday: March 9" in text
     assert sum("[people]" in ln for ln in lines) == 1, "about Dana, not the ten people contacted last"
@@ -196,7 +196,7 @@ async def test_a_named_person_makes_any_wording_relational_and_nobody_else_does(
     assert await zmc.compose_relational_block(OWNER, q, store) is None
     assert await zmc.compose_packet(OWNER, q) is None
     block = await zmc.compose_packet(OWNER, q, focus_ids=["p-dana"])
-    assert block["lines"][0].startswith("- Dana Whitfield (friend)")
+    assert block["lines"][0].startswith("- about Dana Whitfield (friend)")
 
 
 async def test_the_flag_still_governs_the_block(store, monkeypatch):
@@ -243,7 +243,8 @@ async def test_force_recall_and_focus_run_the_search_and_lead_the_relational_blo
     assert svc.searched == [JOB_ASK]
     assert FACT in res["packet"]
     rel = res["packet"].split("## People & important dates\n", 1)[1]
-    assert rel.startswith("- Dana Whitfield (friend)")
+    first_bullet = next(ln for ln in rel.splitlines() if ln.startswith("- "))   # the block opens with its [people] legend
+    assert first_bullet.startswith("- about Dana Whitfield (friend)")
     assert res["relational"] >= 1
 
 
@@ -298,7 +299,7 @@ async def test_the_voice_packet_gets_the_relational_lines_for_a_named_person(sto
 
     monkeypatch.setattr(memory_service, "get_memory_service", lambda: _EntitySvc())
     lines = await v._voice_relational_lines(JOB_ASK, OWNER)
-    assert lines and lines[0].startswith("Dana Whitfield (friend)")
+    assert lines and lines[0].startswith("about Dana Whitfield (friend)")
     assert await v._voice_relational_lines(JOB_ASK, STRANGER) == [], "a stranger's turn is unchanged"
     monkeypatch.setenv(mg.PERSON_FLOOR_ENV, "off")
     assert await v._voice_relational_lines(JOB_ASK, OWNER) == [], "off = the word-gated behaviour"
