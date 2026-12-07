@@ -110,7 +110,7 @@ def _rules() -> tuple:
         return (), (), ()
 
 
-_CLAUSE = re.compile(r"[,;:\u2014\u2013]|\s-\s")
+_CLAUSE = re.compile(r"[,;\u2014\u2013]|:(?!\d)|(?<!\d):|\s-\s")           # (a colon BETWEEN digits is a clock time, not a break)
 
 
 def _verdict(sent: str, p: int) -> int:
@@ -184,7 +184,7 @@ def _cannot_be_promise(sent: str, pos: int) -> bool:
 
 def _cue_tail(seg: str) -> int:
     """Index where a still-unfinished cue ("I", "I'", "I will", "I'm going") starts at the END of ``seg``, or -1."""
-    for m in re.finditer(r"(?<!\w)I(?![A-Za-z])", seg):
+    for m in re.finditer(r"(?<!\w)I(?![A-Za-z])", seg, re.I):
         tail = _norm(seg[m.start():])
         if seg[m.start():].endswith(" ") and tail:
             tail += " "

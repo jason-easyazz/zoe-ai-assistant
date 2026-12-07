@@ -528,6 +528,20 @@ def test_a_cancelled_consumer_also_closes_the_inner_stream(monkeypatch):
     assert asyncio.run(go()) == [1] and closed == [1]
 
 
+@pytest.mark.parametrize("text", [
+    "I'll check back tomorrow at 10:30 about the appointment.",
+    "Sure, I'll follow up tomorrow at 9:15 and the quote is ready.",
+    "i'll check in tomorrow.", "sure, i'll check in tomorrow about the car.", "i will follow up next week."])
+def test_a_clock_time_is_not_a_clause_break_and_a_lowercase_cue_is_caught_streaming(monkeypatch, text):
+    monkeypatch.setenv(cm.ENV, "shadow")
+    one = hp.rewrite_text(text)
+    assert "I can't check in by myself" in one and ":30 about" not in one and ":15" not in one.split("?")[0]
+    for n in (1, 2, 5, 500):
+        assert _stream(_cuts(text, n)) == one                                     # char by char included: nothing escapes, no stray ":30 about..."
+    if "10:30" in text:
+        assert one == SHADOW_OFFER
+
+
 def test_the_veto_lists_are_the_extractors_own():
     import commitments
 
