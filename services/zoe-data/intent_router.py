@@ -1163,6 +1163,11 @@ def detect_intent(
     if m:
         return Intent("note_search", {"query": m.group(1).strip()})
 
+    # --- NOTES LIST ("what notes do I have?") --- the member's OWN notes table, never the memory packet
+    # (a contact's note such as an allergy is a fact about that person, not one of the member's notes).
+    if _NOTE_LIST_RE.match(t):
+        return Intent("note_list", {})
+
     # --- BROAD PEOPLE SEARCH (after notes, to avoid collision) ---
     m = re.match(r"^(?:find|look up) (.+)$", t)
     if m:
@@ -4096,6 +4101,38 @@ async def _execute_same_person_reply(intent: Intent, user_id: str, *, stamps_at:
 
 
 
+_NOTE_LIST_RE = re.compile(
+    r"^(?:(?:hey |ok |okay )?zoe[, ]+)?(?:"
+    r"what(?:'s| is| are)?(?: all)?(?: of)?(?: the)? (?:notes|sticky notes) (?:do )?(?:i|we) have(?: (?:saved|stored|written|on file))?"
+    r"|what(?:'s| is| are) in my notes"
+    r"|(?:show|list|read|tell|give)(?: me)?(?: all)?(?: of)? (?:my|the) (?:sticky )?notes(?: (?:back|out))?(?: to me)?"
+    r"|(?:show|list|read) (?:me )?(?:all )?(?:the )?notes (?:i|we) (?:have|made|saved|wrote|wrote down)"
+    r"|do i have any notes"
+    r"|(?:list|show|read) (?:out )?(?:all )?(?:my )?notes"
+    r")(?: please)?[?.! ]*$"
+)
+
+
+async def _execute_note_list_direct(intent: Intent, user_id: str) -> Optional[str]:
+    """List the member's own notes (``notes.user_id`` = the author, not deleted: the same rows note_search can see).
+    Reading is never gated by the kernel notes door. Empty is a valid answer: "You don't have any notes." Returns None
+    only on a genuine failure (the brain then answers, but never from a contact's notes: see zoe_memory_compose)."""
+    try:
+        from database import get_db_ctx
+
+        async with get_db_ctx() as db:
+            cursor = await db.execute(
+                "SELECT id, title, content, category, created_at FROM notes"
+                " WHERE user_id = ? AND deleted = 0 ORDER BY created_at DESC LIMIT 10",
+                (user_id,),
+            )
+            rows = [dict(r) for r in await cursor.fetchall()]
+        return _format_response(intent, json.dumps({"notes": rows}, default=str))
+    except Exception as exc:
+        logger.warning("note_list direct execution unavailable: %s", type(exc).__name__)  # class only: a DB error can carry query text and note content
+        return None
+
+
 async def _execute_note_search_direct(intent: Intent, user_id: str) -> Optional[str]:
     """Search the user's notes straight from the DB (mirrors mcp_server's
     note_search query) so 'search my notes for X' surfaces the user's OWN notes.
@@ -4251,7 +4288,7 @@ _GUEST_GATED_INTENTS = (
     "people_", "person_",
     "reminder_create", "reminder_list", "reminder_cancel",
     "memory_",   # remember/store/forget/count — all personal memory
-    "note_create", "note_search",
+    "note_create", "note_search", "note_list",
     "journal_",   # create + streak/prompt reads — a guest's journal doesn't exist
     "transaction_create", "transaction_summary",
 )
@@ -5716,6 +5753,11 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         if direct_result is not None:
             return direct_result
 
+    if intent.name == "note_list":
+        direct_result = await _execute_note_list_direct(intent, user_id)
+        if direct_result is not None:
+            return direct_result
+
     if intent.name == "people_search":
         direct_result = await _execute_people_search_direct(intent, user_id)
         if direct_result is not None:
@@ -6886,6 +6928,15 @@ def _format_response(intent: Intent, raw_output: str) -> str:
         lines = ["Notes found:"]
         for n in notes:
             lines.append(f"  - {n.get('title', '?')}")
+        return "\n".join(lines)
+
+    if intent.name == "note_list":
+        notes = data.get("notes", [])
+        if not notes:
+            return "You don't have any notes."
+        lines = [f"You have {len(notes)} note{'s' if len(notes) != 1 else ''}:"]
+        for n in notes:
+            lines.append(f"  - {n.get('title') or '?'}")
         return "\n".join(lines)
 
     if intent.name == "weather":

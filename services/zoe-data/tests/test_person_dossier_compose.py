@@ -28,7 +28,7 @@ def test_off_is_thin_line(monkeypatch):
     monkeypatch.delenv("ZOE_PERSON_DOSSIER_ENABLED", raising=False)
     data = {"people": [_person(notes="met at work")], "relationships": [], "dates": [], "facts": {}}
     lines, _ = zc._build_lines(data, "")
-    assert lines == ["- Alex Example (brother) — met at work [people]"]
+    assert lines == ["- about Alex Example (brother): met at work [people]"]  # intended difference (QA3): labelled as about the contact
 
 
 def test_on_builds_dossier(monkeypatch):
@@ -40,7 +40,7 @@ def test_on_builds_dossier(monkeypatch):
     }
     lines, _ = zc._build_lines(data, "")
     line = lines[0]
-    assert line.startswith("- Alex Example (brother · family, score 82) —")
+    assert line.startswith("- about Alex Example (brother · family, score 82):")
     # same-verb likes are grouped, own-name prefix stripped, compact
     assert "likes chocolate, fruit loops" in line and "enjoys travelling" in line
     assert "likes fruit loops" not in line  # verb not repeated — grouped
@@ -72,7 +72,7 @@ def test_group_facts_merges_same_verb():
 def test_dossier_line_drops_missing_segments(monkeypatch):
     # only a name + score → no em-dash body, no crash
     line = zc._dossier_line({"id": "p1", "name": "Solo", "health_score": None}, [])
-    assert line == "Solo"
+    assert line == "about Solo"
 
 
 def test_score_formatting():

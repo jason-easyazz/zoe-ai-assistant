@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 import kernel_door
+import typed_env
 import lookup_door
 from agent_safety import SSRFBlocked, assert_panel_host, is_allowed_panel_host
 from auth import (
@@ -2297,7 +2298,7 @@ _DISPATCHABLE_INTENTS = frozenset({
     "calendar_create", "calendar_show",
     "list_add", "list_remove", "list_show",
     "reminder_create", "reminder_list", "timer_create",
-    "note_create", "note_search",
+    "note_create", "note_search", "note_list",
     "journal_create", "journal_prompt", "journal_streak",
     "people_create", "people_search",
     "music_play", "music_control", "music_volume", "music_setup", "set_volume",
@@ -2352,6 +2353,25 @@ def _authority_shadow(intent_name: str, slots: dict, user_id: str) -> None:
         _AUTHORITY_SHADOW_TASKS.add(task)
         task.add_done_callback(_AUTHORITY_SHADOW_TASKS.discard)
     except Exception:  # noqa: BLE001 - evidence gathering must never touch the dispatch
+        return
+
+
+# Brain tool writes whose executor records no write receipt of its own: a confirmed result here is the receipt the write-claim
+# guard checks "I've added that to your journal" against (write_receipts kind; the executor's success line is the proof).
+_RECEIPT_ON_SUCCESS = {"journal_create": ("journal", "Saved your journal entry.")}
+_GUARD_OFF = frozenset({"0", "false", "off", "no", "disabled"})      # write_claim_guard.mode()'s "off" values
+
+
+def _receipt_on_success(user_id: str, intent_name: str, result: object) -> None:
+    if typed_env.env_str("ZOE_WRITE_CLAIM_GUARD", "enforce").strip().lower() in _GUARD_OFF:
+        return                          # the guard is off: one flag read, nothing else (no receipt is kept, none is read)
+    try:
+        kind, ok_line = _RECEIPT_ON_SUCCESS[intent_name]
+        if str(result).strip() == ok_line:
+            import write_receipts
+
+            write_receipts.record(user_id, kind, "", f"intent_dispatch:{intent_name}")
+    except Exception:  # noqa: BLE001 - bookkeeping never touches the dispatch
         return
 
 
@@ -2472,6 +2492,8 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
         _log_dispatch(intent_name, 500, False, f"error_{type(exc).__name__}", started)
         raise HTTPException(status_code=500, detail="intent execution failed") from exc
     _log_dispatch(intent_name, 200, result is not None, "" if result is not None else "no_result", started)
+    if intent_name in _RECEIPT_ON_SUCCESS and result is not None:
+        _receipt_on_success(user_id, intent_name, result)
     return {"intent": intent_name, "ok": result is not None, "result": result or ""}
 
 
