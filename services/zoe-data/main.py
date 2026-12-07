@@ -1299,7 +1299,8 @@ async def lifespan(app: FastAPI):
 
         import warm_memo as _warm_memo
 
-        asyncio.create_task(asyncio.to_thread(_warm_memo.preload), name="warm_memo_preload")   # off the loop; a no-op with the flag off
+        if _warm_memo.enabled():   # ZOE_PREFIX_PREWARM_MEMBERS: with it off nothing is scheduled or read
+            asyncio.create_task(asyncio.to_thread(_warm_memo.preload), name="warm_memo_preload")
         if brain_prefix_keeper.enabled() or brain_prefix_keeper.roster_enabled():
             asyncio.create_task(brain_prefix_keeper.run_loop(), name="brain_prefix_keeper")
     except Exception as _pk_exc:

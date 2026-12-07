@@ -221,3 +221,19 @@ def test_get_with_an_unloaded_memo_reads_no_file_on_the_caller(monkeypatch, tmp_
         import time as _t
         _t.sleep(0.02)
     assert wm._loaded and readers and readers[0] is not threading.current_thread()
+
+
+def test_with_the_flag_off_startup_schedules_no_preload_and_preload_reads_nothing(monkeypatch, tmp_path):
+    import re
+    from pathlib import Path
+
+    import warm_memo as wm
+
+    monkeypatch.delenv("ZOE_PREFIX_PREWARM_MEMBERS", raising=False)
+    monkeypatch.setenv("ZOE_WARM_MEMO_STATE", str(tmp_path / "m.json"))
+    wm.reset()
+    monkeypatch.setattr(wm, "_read_file", lambda: (_ for _ in ()).throw(AssertionError("file read with the flag off")))
+    wm.preload()
+    assert wm.get("adult_a") is None and not wm._loaded
+    src = (Path(__file__).resolve().parents[1] / "main.py").read_text()
+    assert re.search(r"if _warm_memo\.enabled\(\):[^\n]*\n\s+asyncio\.create_task\(asyncio\.to_thread\(_warm_memo\.preload\)", src)
