@@ -424,10 +424,10 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
         import commitments
 
         guarded = commitments.mode() != "off"        # the ONE flag read: off = main (no erase-gate import, no generation read, no extra forgotten read)
-        if guarded:
-            import user_erase_gate as erase_gate
+        if guarded and scheduled_at is not None:      # a background rebuild (``mark_dirty``) checks the erase generation it was scheduled at; the
+            import user_erase_gate as erase_gate     # night pass keeps its own ``erase_watermark`` rule alone, as before
 
-            gen = erase_gate.generation(uid) if scheduled_at is None else scheduled_at
+            gen = scheduled_at
         now = _local_today()
         today = today or now.date()
         inp, errors = await gather(uid, today, svc)
@@ -454,12 +454,18 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
         if not guarded:      # ZOE_COMMITMENTS=off is main exactly: today's write
             written = await erase_watermark.guarded_write(uid, "now_card", write, undo)
         else:
-            async with erase_gate.writing(uid, gen) as live:
-                if not live:
-                    return {"user_id": uid, "status": "erased_since_scheduled"}
-                if await _forgotten(uid, text):
-                    return {"user_id": uid, "status": "forgotten_since_gather"}
-                written = await erase_watermark.guarded_write(uid, "now_card", write, undo)
+            # No lock is held here: the member erase takes the erase gate under the memory lock and runs ``forget_user`` (this module) from
+            # inside it, so a rebuild that waited on the gate could deadlock it. The same pre / post check as ``erase_watermark`` instead:
+            # drop the write when an erase moved the generation since scheduling, and undo a card this write CREATED when one lands during it.
+            if scheduled_at is not None and erase_gate.generation(uid) != gen:
+                return {"user_id": uid, "status": "erased_since_scheduled"}
+            if await _forgotten(uid, text):
+                return {"user_id": uid, "status": "forgotten_since_gather"}
+            written = await erase_watermark.guarded_write(uid, "now_card", write, undo)
+            if written is not None and scheduled_at is not None and erase_gate.generation(uid) != gen:
+                if written:
+                    await undo(uid)
+                return {"user_id": uid, "status": "erased_since_scheduled"}
         if written is None:
             return {"user_id": uid, "status": "erased_since_cycle"}
         # a promise gathered before an entity forget erased it must not stay stored (review on #2796): re-check the written

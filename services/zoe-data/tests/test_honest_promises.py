@@ -157,7 +157,7 @@ def test_commitments_off_a_card_rebuild_makes_no_extra_forgotten_read_or_gate(en
     assert calls == [] and MEMBER in card.rows                                                     # written as before, nothing extra
     monkeypatch.setenv(cm.ENV, "shadow")
     asyncio.run(nc.rebuild(MEMBER))
-    assert calls == ["gate", "forgotten"]                                                          # shadow / enforce keep the write-time guards
+    assert calls == ["forgotten"]                                                                  # shadow / enforce keep the write-time guards (no gate lock)
 
 
 def test_enforce_says_ask_me_only_when_the_recorder_would_arm_it(monkeypatch):
@@ -726,6 +726,31 @@ def test_an_erase_landing_mid_rebuild_drops_the_card_write(env, card, monkeypatc
     assert _rebuild_with_landing(env, card, monkeypatch, landing) is True
     assert card.rows == {}                                                       # nothing written after the erase
     erase_gate.reset()
+
+
+def test_an_erase_landing_during_the_write_undoes_the_card_it_created(env, card, monkeypatch):
+    import user_erase_gate as erase_gate
+
+    monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
+    _record(env, "enforce", monkeypatch)
+    real_write = card.write
+
+    async def write(*a, **k):
+        await real_write(*a, **k)
+        erase_gate._generation[MEMBER] = erase_gate.generation(MEMBER) + 1       # the member's erase lands as the card is written
+    monkeypatch.setattr(card, "write", write)
+    out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=erase_gate.generation(MEMBER)))
+    assert out["status"] == "erased_since_scheduled" and card.rows == {}          # created by this write, so undone
+    erase_gate.reset()
+
+
+def test_the_now_card_module_takes_no_erase_gate_lock():
+    """The member erase runs ``now_card.forget_user`` under the memory lock: a rebuild that waited on the gate could deadlock it."""
+    import re
+    from pathlib import Path
+
+    src = (Path(nc.__file__)).read_text(encoding="utf-8")
+    assert not re.search(r"erase_gate\.(?:erasing|writing)\(", src)
 
 
 def test_a_forget_landing_mid_rebuild_drops_the_card_write(env, card, monkeypatch):
