@@ -370,10 +370,6 @@ def invalidate(uid: Optional[str] = None) -> None:
         _ROWS.pop(uid, None)
 
 
-#: a durable erase mark younger than this may belong to a delete still in progress (``delete_user`` records no separate completion)
-_ERASE_IN_PROGRESS_S = 600.0
-
-
 def mark_dirty(uid: str) -> bool:
     """The commitments ledger gained a row for ``uid``: drop the cached row and rebuild the card in the background. A no-op (False)
     while the card is off or the id is ineligible; never raises, never waits."""
@@ -486,10 +482,12 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
                 # (``erase_watermark``, one row in the forget ledger table): one read after the write; a mark at or after the gather start,
                 # or an unreadable mark (fail closed: the card is derived and rebuilt next pass), removes the card.
                 try:
-                    mark = await _ew.watermark(uid)
-                    # at or after the trigger, OR recent enough that the delete may still be running (the mark is written at its START and
-                    # moved to its END, with no separate "done" flag): fail closed - the card is derived and is rebuilt on the next pass
-                    erased = mark is not None and (mark >= trigger or (_ew._now() - mark).total_seconds() < _ERASE_IN_PROGRESS_S)
+                    state = await _ew.mark_state(uid)
+                    # REAL state, not a clock guess: IN PROGRESS (the delete wrote its START mark and not its END mark) suppresses the card
+                    # whatever the mark's age - a long delete that already removed the card but not every source must not see a new card
+                    # written from a source it has yet to erase; a DONE mark suppresses it only when at or after the earliest trigger. If
+                    # a crashed delete_user leaves IN_PROGRESS, the member's cards stay suppressed until a delete is re-run: fail closed.
+                    erased = state is not None and (state[1] or state[0] >= trigger)
                 except Exception:  # noqa: BLE001
                     erased = True
                 if erased:

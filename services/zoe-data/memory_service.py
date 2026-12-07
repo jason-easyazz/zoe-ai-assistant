@@ -2988,7 +2988,7 @@ class MemoryService:
         # The durable erase WATERMARK before anything is erased (erase_watermark: memory_forgotten, no text): every transcript miner,
         # in this process or another, skips the member's turns at or before it. Fail closed: no mark, nothing erased (caller retries).
         try:
-            await _erase_watermark.record(user_id, actor=actor)
+            await _erase_watermark.record(user_id, actor=actor, in_progress=True)     # the START mark: IN PROGRESS until the END mark below
         except Exception as exc:
             raise MemoryServiceError(f"delete_user failed: erase watermark not recorded ({type(exc).__name__})") from exc
         # The Zoe OS list shadow's kernel record (os_shadow.py): every list item proposed to it, in its events, receipts and driver. Fail

@@ -34,6 +34,9 @@ from memory_forgotten import LedgerUnavailable
 
 logger = logging.getLogger(__name__)
 
+#: the mark's STATE rides in the same row's ``actor`` column (no schema change): a mark written at the START of ``delete_user`` carries this
+#: prefix, the one moved to the END of the erase does not. A row with no prefix (every row written before this) reads as DONE.
+IN_PROGRESS = "in_progress|"
 KEY = "erase|watermark"
 SCOPE = "erase"
 NEVER = "0000-01-01T00:00:00Z"
@@ -90,12 +93,17 @@ class MemoryBackend:
 
     def __init__(self):
         self.rows: dict = {}
+        self.actors: dict = {}
 
     async def put(self, user_id: str, at: str, actor: str) -> None:
         self.rows[user_id] = max(at, self.rows.get(user_id, ""))
+        self.actors[user_id] = actor
 
     async def get(self, user_id: str) -> Optional[str]:
         return self.rows.get(user_id)
+
+    async def get_actor(self, user_id: str) -> Optional[str]:
+        return self.actors.get(user_id)
 
 
 class SqlBackend:
@@ -129,6 +137,12 @@ class SqlBackend:
             row = await cur.fetchone()
         return str(row[0]) if row and row[0] else None
 
+    async def get_actor(self, user_id: str) -> Optional[str]:
+        async with self._db() as db:
+            cur = await db.execute("SELECT actor FROM memory_forgotten WHERE user_id = ? AND key_hash = ?", (user_id, KEY))
+            row = await cur.fetchone()
+        return str(row[0] or "") if row else None
+
 
 _backend: Optional[Any] = None
 
@@ -146,12 +160,14 @@ def set_backend(backend) -> None:
     _backend = backend
 
 
-async def record(user_id: str, *, actor: str = "") -> datetime:
-    """Mark ``user_id`` erased NOW (called by ``MemoryService.delete_user`` before it erases anything). RAISES ``Unavailable`` when
-    the mark cannot be made durable: the caller erases nothing (an erase without its mark would let the transcript re-mine it)."""
+async def record(user_id: str, *, actor: str = "", in_progress: bool = False) -> datetime:
+    """Mark ``user_id`` erased NOW (called by ``MemoryService.delete_user`` before it erases anything: ``in_progress=True``; and again at the END
+    of the erase, the same row moved forward with the default DONE state). RAISES ``Unavailable`` when the mark cannot be made durable: the
+    caller erases nothing (an erase without its mark would let the transcript re-mine it)."""
     at = _now()
+    stored = (IN_PROGRESS + str(actor or ""))[:64] if in_progress else str(actor or "")[:64]
     try:
-        await get_backend().put(str(user_id), _iso(at), str(actor or "")[:64])
+        await get_backend().put(str(user_id), _iso(at), stored)
     except Exception as exc:  # noqa: BLE001
         logger.warning("ERASE_WATERMARK_WRITE_FAILED code=%s", type(exc).__name__)
         raise Unavailable(f"erase watermark not recorded ({type(exc).__name__})") from exc
@@ -170,6 +186,22 @@ async def watermark(user_id: str, *, backend=None) -> Optional[datetime]:
     if at is None:
         raise Unavailable("erase watermark unparseable")
     return at
+
+
+async def mark_state(user_id: str) -> "Optional[tuple]":
+    """``(erased_at, in_progress)`` for ``user_id``, or None (never erased). ``in_progress`` is True while a ``delete_user`` has written its
+    START mark and not yet its END mark - whatever the mark's age. A row with no state (written before states existed) is DONE. If
+    ``delete_user`` crashes and leaves IN_PROGRESS, the member's derived cards stay suppressed until a delete is re-run: fail closed, the
+    right default for a deleted member. RAISES ``Unavailable`` when the store cannot be read."""
+    at = await watermark(user_id)
+    if at is None:
+        return None
+    be = get_backend()
+    try:
+        actor = await be.get_actor(str(user_id)) if hasattr(be, "get_actor") else ""
+    except Exception as exc:  # noqa: BLE001
+        raise Unavailable(f"erase watermark state unreadable ({type(exc).__name__})") from exc
+    return at, str(actor or "").startswith(IN_PROGRESS)
 
 
 _UNREADABLE = object()

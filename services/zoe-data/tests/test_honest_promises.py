@@ -909,19 +909,43 @@ def test_no_delete_control_the_rebuild_keeps_its_card(env, card, monkeypatch, du
     assert MEMBER in card.rows and out["status"] == "ok"
 
 
-def test_a_mark_written_BEFORE_the_rebuild_gathered_still_leaves_no_card(env, card, monkeypatch, durable_marks):
-    """The delete wrote its mark, THEN the queued rebuild started and gathered source data the delete had not yet removed."""
+def test_an_in_progress_mark_leaves_no_card_whatever_its_age(env, card, monkeypatch, durable_marks):
+    """A long delete: its START mark (IN PROGRESS) is an hour old, the source is still present, the rebuild gathers it: no card."""
     import user_erase_gate as eg
+    from datetime import timedelta
 
-    ew, _ = durable_marks
+    ew, be = durable_marks
     monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
     _record(env, "enforce", monkeypatch)
-    asyncio.run(ew.record(MEMBER, actor="other-process"))                              # the mark first ...
-    out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=eg.generation(MEMBER), scheduled_clock=ew._now()))   # ... then the rebuild, data still present
+    asyncio.run(be.put(MEMBER, ew._iso(ew._now() - timedelta(hours=1)), ew.IN_PROGRESS + "other-process"))
+    out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=eg.generation(MEMBER), scheduled_clock=ew._now()))
     assert card.rows == {} and out["status"] == "erased_since_scheduled"
 
 
-def test_a_mark_older_than_the_in_progress_window_does_not_block_a_returning_member(env, card, monkeypatch, durable_marks):
+def test_a_done_mark_written_before_the_trigger_keeps_the_card_even_a_minute_old(env, card, monkeypatch, durable_marks):
+    """The 10-minute clock guess is gone: a delete that FINISHED before the rebuild was triggered has removed its sources already."""
+    import user_erase_gate as eg
+    from datetime import timedelta
+
+    ew, be = durable_marks
+    monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
+    _record(env, "enforce", monkeypatch)
+    asyncio.run(be.put(MEMBER, ew._iso(ew._now() - timedelta(minutes=1)), "other-process"))      # DONE, 1 minute old
+    out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=eg.generation(MEMBER), scheduled_clock=ew._now()))
+    assert MEMBER in card.rows and out["status"] == "ok"
+
+
+def test_a_mark_with_no_state_reads_as_done(durable_marks):
+    ew, be = durable_marks
+    asyncio.run(be.put(MEMBER, "2000-01-01T00:00:00.000000Z", ""))                     # a row written before states existed
+    assert asyncio.run(ew.mark_state(MEMBER))[1] is False
+    asyncio.run(ew.record(MEMBER, actor="x", in_progress=True))
+    assert asyncio.run(ew.mark_state(MEMBER))[1] is True
+    asyncio.run(ew.record(MEMBER, actor="x"))                                            # the END mark: the same row, moved forward, DONE
+    assert asyncio.run(ew.mark_state(MEMBER))[1] is False
+
+
+def test_an_old_done_mark_does_not_block_a_returning_member(env, card, monkeypatch, durable_marks):
     import user_erase_gate as eg
     from datetime import timedelta
 

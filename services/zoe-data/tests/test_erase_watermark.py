@@ -288,6 +288,22 @@ def test_delete_user_records_the_watermark_and_fails_closed_without_it(env):
     assert before <= asyncio.run(ew.watermark(UID)) <= _now() and list(be.rows) == [UID]
 
 
+def test_delete_user_writes_in_progress_then_done_in_the_same_row(env, monkeypatch):
+    """The real ``delete_user``: the START mark is IN PROGRESS, the END mark moves the same row to DONE."""
+    svc, _col = env
+    seen = []
+
+    class Spy(ew.MemoryBackend):
+        async def put(self, user_id, at, actor):
+            seen.append(actor)
+            await super().put(user_id, at, actor)
+    be = Spy()
+    ew.set_backend(be)
+    asyncio.run(_erase(svc))
+    assert len(seen) == 2 and seen[0].startswith(ew.IN_PROGRESS) and not seen[1].startswith(ew.IN_PROGRESS)
+    assert list(be.rows) == [UID] and asyncio.run(ew.mark_state(UID))[1] is False
+
+
 # ── durable: survives a restart, and a second, independent reader (the night process) sees it ───────────────────────────────
 
 def test_the_mark_survives_a_restart_is_seen_by_a_second_reader_and_is_invisible_to_the_forget_ledger(monkeypatch, tmp_path):
