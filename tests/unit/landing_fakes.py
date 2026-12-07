@@ -98,6 +98,9 @@ elif argv[:2] == ["pr", "merge"] and "--auto" in argv and pr_of(argv[2]).get("me
     json.dump(state, open(os.environ["FAKE_GH_STATE"], "w"))
 elif argv[:2] == ["pr", "merge"] and "--disable-auto" in argv and str(argv[2]) in state.get("disarm_fails", []):
     sys.exit(1)
+elif argv[:2] == ["pr", "merge"] and "--disable-auto" in argv and str(argv[2]) in state.get("prs", {}):
+    state["prs"][str(argv[2])]["armed"] = False      # a disarmed PR is no longer listed as armed (so a later sweep does not record it again)
+    json.dump(state, open(os.environ["FAKE_GH_STATE"], "w"))
 # pr merge / ready / update-branch, run ..., anything else: logged, succeed silently
 '''
 
@@ -167,6 +170,9 @@ class Rig:
             # the probe-vs-chat locks (landing_quiet_chat_take / quiet_for_probe.py): never the box's real /tmp ones
             "ZOE_PROBE_GATE_LOCK": str(self.tmp / "probe-gate.lock"),
             "ZOE_CHAT_TURN_LOCK": str(self.tmp / "chat-turn.lock"),
+            # the batched voice check (landing_batch.sh) is default-on in production; these suites pin the SOLO path, so it is off unless a test asks
+            # (tests/unit/test_landing_batch_probe.py turns it on)
+            "ZOE_LANDING_BATCH_PROBE": "0",
         }
         env.update(extra)
         return env

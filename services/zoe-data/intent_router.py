@@ -813,7 +813,8 @@ def detect_intent(
         _topic = None
     if _topic and not _is_entity_forget_shape(text or ""):
         # "forget the note about X" NAMES a note: the member's own matching notes are deleted too (forget_topic.names_note)
-        return Intent("memory_forget_entity", {"topic": _topic, **({"note": True} if _ft.names_note(text or "") else {})})
+        return Intent("memory_forget_entity", {"topic": _topic, **({"note": True, **({"many": True} if _ft.names_notes_plural(text or "") else {})}
+                                              if _ft.names_note(text or "") else {})})
 
     if _FORGET_LAST_RE.match(t) or _is_forget_command(t):
         return Intent("memory_forget_last", {})
@@ -1161,6 +1162,11 @@ def detect_intent(
     m = re.match(r"^(?:search|find|look up) (?:my )?notes (?:for |about )?(.+)$", t)
     if m:
         return Intent("note_search", {"query": m.group(1).strip()})
+
+    # --- NOTES LIST ("what notes do I have?") --- the member's OWN notes table, never the memory packet
+    # (a contact's note such as an allergy is a fact about that person, not one of the member's notes).
+    if _NOTE_LIST_RE.match(t):
+        return Intent("note_list", {})
 
     # --- BROAD PEOPLE SEARCH (after notes, to avoid collision) ---
     m = re.match(r"^(?:find|look up) (.+)$", t)
@@ -4095,6 +4101,38 @@ async def _execute_same_person_reply(intent: Intent, user_id: str, *, stamps_at:
 
 
 
+_NOTE_LIST_RE = re.compile(
+    r"^(?:(?:hey |ok |okay )?zoe[, ]+)?(?:"
+    r"what(?:'s| is| are)?(?: all)?(?: of)?(?: the)? (?:notes|sticky notes) (?:do )?(?:i|we) have(?: (?:saved|stored|written|on file))?"
+    r"|what(?:'s| is| are) in my notes"
+    r"|(?:show|list|read|tell|give)(?: me)?(?: all)?(?: of)? (?:my|the) (?:sticky )?notes(?: (?:back|out))?(?: to me)?"
+    r"|(?:show|list|read) (?:me )?(?:all )?(?:the )?notes (?:i|we) (?:have|made|saved|wrote|wrote down)"
+    r"|do i have any notes"
+    r"|(?:list|show|read) (?:out )?(?:all )?(?:my )?notes"
+    r")(?: please)?[?.! ]*$"
+)
+
+
+async def _execute_note_list_direct(intent: Intent, user_id: str) -> Optional[str]:
+    """List the member's own notes (``notes.user_id`` = the author, not deleted: the same rows note_search can see).
+    Reading is never gated by the kernel notes door. Empty is a valid answer: "You don't have any notes." Returns None
+    only on a genuine failure (the brain then answers, but never from a contact's notes: see zoe_memory_compose)."""
+    try:
+        from database import get_db_ctx
+
+        async with get_db_ctx() as db:
+            cursor = await db.execute(
+                "SELECT id, title, content, category, created_at FROM notes"
+                " WHERE user_id = ? AND deleted = 0 ORDER BY created_at DESC LIMIT 10",
+                (user_id,),
+            )
+            rows = [dict(r) for r in await cursor.fetchall()]
+        return _format_response(intent, json.dumps({"notes": rows}, default=str))
+    except Exception as exc:
+        logger.warning("note_list direct execution unavailable: %s", type(exc).__name__)  # class only: a DB error can carry query text and note content
+        return None
+
+
 async def _execute_note_search_direct(intent: Intent, user_id: str) -> Optional[str]:
     """Search the user's notes straight from the DB (mirrors mcp_server's
     note_search query) so 'search my notes for X' surfaces the user's OWN notes.
@@ -4250,7 +4288,7 @@ _GUEST_GATED_INTENTS = (
     "people_", "person_",
     "reminder_create", "reminder_list", "reminder_cancel",
     "memory_",   # remember/store/forget/count — all personal memory
-    "note_create", "note_search",
+    "note_create", "note_search", "note_list",
     "journal_",   # create + streak/prompt reads — a guest's journal doesn't exist
     "transaction_create", "transaction_summary",
 )
@@ -4709,7 +4747,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         import forget_topic
         _note_forget_session(user_id)
         return await forget_topic.execute(user_id, str(intent.slots.get("topic") or ""), acting=acting,
-                                          note=bool(intent.slots.get("note")))
+                                          note=bool(intent.slots.get("note")), many=bool(intent.slots.get("many")))
 
     if intent.name == "memory_forget_entity" and intent.slots.get("undo"):
         # "keep the contact": put back the contact(s) + edges the last forget cascade removed.
@@ -5712,6 +5750,11 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
     # empty (a truthiness gate would wrongly treat it as a failure).
     if intent.name == "note_search":
         direct_result = await _execute_note_search_direct(intent, user_id)
+        if direct_result is not None:
+            return direct_result
+
+    if intent.name == "note_list":
+        direct_result = await _execute_note_list_direct(intent, user_id)
         if direct_result is not None:
             return direct_result
 
@@ -6885,6 +6928,15 @@ def _format_response(intent: Intent, raw_output: str) -> str:
         lines = ["Notes found:"]
         for n in notes:
             lines.append(f"  - {n.get('title', '?')}")
+        return "\n".join(lines)
+
+    if intent.name == "note_list":
+        notes = data.get("notes", [])
+        if not notes:
+            return "You don't have any notes."
+        lines = [f"You have {len(notes)} note{'s' if len(notes) != 1 else ''}:"]
+        for n in notes:
+            lines.append(f"  - {n.get('title') or '?'}")
         return "\n".join(lines)
 
     if intent.name == "weather":

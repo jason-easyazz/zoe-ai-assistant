@@ -3399,7 +3399,7 @@ def _remember_calendar_read(intent: "SkybridgeIntent", out: dict[str, Any]) -> N
 def _calendar_followup_intent(raw_message: str, context: dict[str, Any] | None) -> "SkybridgeIntent | None":
     """A short question about the calendar answer just given ("what is it", "what are they", "which one") -> the same read."""
     mem = context.get(_CALENDAR_READ_KEY) if isinstance(context, dict) else None
-    if not isinstance(mem, dict):
+    if not isinstance(mem, dict) or mem.get("carried"):    # "what is it?" after an unclaimed turn is about THAT turn
         return None
     from conversation_cues import calendar_followup, calendar_followup_ttl_s
 
@@ -3411,6 +3411,28 @@ def _calendar_followup_intent(raw_message: str, context: dict[str, Any] | None) 
     except ValueError:
         return None
     return SkybridgeIntent("calendar", "show", str(mem.get("label") or "today"), start, end)
+
+
+def unclaimed_turn_context(previous: dict[str, Any] | None) -> dict[str, Any]:
+    """The panel's Skybridge context after a turn the Skybridge did NOT claim. Main: ``{}`` (the context is wiped).
+
+    ``ZOE_CALENDAR_REASK_CARRY`` (default off): keep ONLY the calendar-read memo, unchanged (same ``ts``, so the same
+    ``ZOE_CALENDAR_FOLLOWUP_TTL_S`` window from the original answer), marked ``carried``. The lab scene (2026-12-07): a
+    hesitation the endpointer cut off ("No." then "Friday."), a "mm-hm" sent as its own turn, or another person's question
+    between the answer and "No, Friday" each reached the brain, wiped the memo, and the correction then went to the brain
+    with no reference. A carried memo serves only the day re-ask (a whole-utterance day, ``calendar_reask_day``), never the
+    "what is it?" follow-up, which after another turn is about that turn. The re-ask is the same read, scoped to whoever
+    speaks it, so carrying it reveals nothing to another voice."""
+    if not env_bool("ZOE_CALENDAR_REASK_CARRY", False):
+        return {}
+    mem = previous.get(_CALENDAR_READ_KEY) if isinstance(previous, dict) else None
+    if not isinstance(mem, dict):
+        return {}
+    from conversation_cues import calendar_followup_ttl_s
+
+    if time.time() - float(mem.get("ts") or 0.0) > calendar_followup_ttl_s():
+        return {}
+    return {_CALENDAR_READ_KEY: dict(mem, carried=True)}
 
 
 def _calendar_reask_intent(raw_message: str, context: dict[str, Any] | None) -> "SkybridgeIntent | None":

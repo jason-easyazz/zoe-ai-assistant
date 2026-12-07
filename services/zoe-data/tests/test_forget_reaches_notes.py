@@ -103,7 +103,8 @@ def memory(monkeypatch):
 def _say(text, user_id=A):
     intent = intent_router.detect_intent(text, log_miss=False)
     assert intent.name == "memory_forget_entity" and intent.slots.get("topic"), intent
-    return run(forget_topic.execute(user_id, intent.slots["topic"], note=bool(intent.slots.get("note"))))
+    return run(forget_topic.execute(user_id, intent.slots["topic"], note=bool(intent.slots.get("note")),
+                                     many=bool(intent.slots.get("many"))))
 
 
 # ── the live case ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -352,18 +353,21 @@ def test_earlier_deleted_notes_cost_at_most_the_cap(world, memory, monkeypatch, 
 
 # ── which words name a note ──────────────────────────────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("text,topic", [
-    (LIVE, "the shed router wifi password"),
-    ("delete my note about the shed router", "the shed router"),
-    ("forget my notes about the shed router", "the shed router"),
-    ("remove the note about the shed router", "the shed router"),
-    ("please delete all my notes about the garden hose", "the garden hose"),
-    ("ok forget that note about the shed router", "the shed router"),
+@pytest.mark.parametrize("text,topic,many", [
+    (LIVE, "the shed router wifi password", False),
+    ("delete my note about the shed router", "the shed router", False),
+    ("forget my notes about the shed router", "the shed router", True),
+    ("remove the note about the shed router", "the shed router", False),
+    ("please delete all my notes about the garden hose", "the garden hose", True),
+    ("ok forget that note about the shed router", "the shed router", False),
+    ("forget all my note about the shed router", "the shed router", False),     # a determiner alone never makes it plural
+    ("delete all the note about the shed router", "the shed router", False),
+    ("forget those notes about the shed router", "the shed router", True),
 ])
-def test_named_note_forgets(text, topic):
-    assert forget_topic.names_note(text)
+def test_named_note_forgets(text, topic, many):
+    assert forget_topic.names_note(text) and forget_topic.names_notes_plural(text) is many
     intent = intent_router.detect_intent(text, log_miss=False)
-    assert intent.name == "memory_forget_entity" and intent.slots == {"topic": topic, "note": True}
+    assert intent.name == "memory_forget_entity" and intent.slots == {"topic": topic, "note": True, **({"many": True} if many else {})}
 
 
 @pytest.mark.parametrize("text", [
@@ -579,3 +583,108 @@ def test_a_refused_forget_touches_no_note(real_memory, world):
     assert "haven't forgotten any" in reply and "deleted" not in reply.lower()
     row = _raw(world, "n-shed")
     assert row["deleted"] == 0 and row["content"] == "wifi password is plover-42" and row["title"] == "the shed router"
+
+
+# ── one intended note; the default category is never a match (follows #2834) ─────────────────────────────────────────
+# Live bug: "forget the note about general" matched every note holding only the table's default category ``general`` and erased
+# them all (a cake recipe, train times). Controls: ``_match_text`` without the default-category rule -> the red control fails
+# (both notes erased); the singular check removed -> the two-notes-one-topic test fails (both erased).
+
+def test_red_control_default_category_notes_are_never_erased_by_a_singular_forget(world, memory):
+    _note(world, "n-cake", A, "cake recipe", "two eggs and flour")          # category: the column default, 'general'
+    _note(world, "n-train", A, "train times", "7:40 from platform two")
+    assert _raw(world, "n-cake")["category"] == "general"
+    reply = _say("forget the note about general")
+    assert _live_ids(world) == {"n-cake", "n-train"}                          # no note is a match: none erased
+    assert _raw(world, "n-cake")["content"] and _raw(world, "n-train")["content"]
+    assert "I couldn't find a note of yours about general" in reply and "deleted your" not in reply
+
+
+def test_a_singular_forget_matching_several_notes_asks_which_and_changes_nothing(world, memory):
+    _note(world, "n-1", A, "shed router", "the old one blinks")
+    _note(world, "n-2", A, "spare key", "under the shed router shelf")
+    memory.calls.clear()
+    reply = _say("forget the note about the shed router")
+    assert _live_ids(world) == {"n-1", "n-2"} and not memory.calls
+    assert "2 of your notes" in reply and '"shed router"' in reply and '"spare key"' in reply and "Which one" in reply
+    assert "blinks" not in reply and "shelf" not in reply                   # titles only, never the words of the body
+    assert "haven't deleted or forgotten anything" in reply
+    assert _raw(world, "n-1")["content"] and _raw(world, "n-2")["content"]
+
+
+@pytest.mark.parametrize("said", ["forget all my note about the shed router", "delete all the note about the shed router"])
+def test_all_with_a_singular_noun_asks_which_and_erases_nothing(world, memory, said):
+    """Red control for the Codex 2026-12-07 blocker: "all my note" once set many=True and erased every match."""
+    _note(world, "n-1", A, "shed router", "the old one blinks")
+    _note(world, "n-2", A, "spare key", "under the shed router shelf")
+    memory.calls.clear()
+    reply = _say(said)
+    assert _live_ids(world) == {"n-1", "n-2"} and not memory.calls and "Which one" in reply
+    assert _raw(world, "n-1")["content"] and _raw(world, "n-2")["content"]
+
+
+def test_a_plural_request_still_erases_every_match(world, memory):
+    _note(world, "n-1", A, "shed router", "the old one blinks")
+    _note(world, "n-2", A, "spare key", "under the shed router shelf")
+    reply = _say("forget all my notes about the shed router")
+    assert _live_ids(world) == set() and "deleted your 2 notes" in reply
+
+
+def test_a_single_match_is_erased_and_the_reply_says_what_remains(world, memory):
+    _note(world, "n-1", A, "shed router", "the old one blinks")
+    _note(world, "n-2", A, "cake recipe", "two eggs and flour")
+    reply = _say("forget the note about the shed router")
+    assert _live_ids(world) == {"n-2"} and reply.startswith("Done — I deleted your note about the shed router")
+    assert _raw(world, "n-2")["content"] == "two eggs and flour"
+
+
+def test_a_meaningful_category_still_matches(world, memory):
+    _note(world, "n-cat", A, "spare key", "under the blue pot")
+    _note(world, "n-other", A, "cake recipe", "two eggs and flour")
+    world.con.execute("UPDATE notes SET category = 'garage' WHERE id = 'n-cat'")
+    world.con.commit()
+    reply = _say("forget the note about garage")
+    assert _live_ids(world) == {"n-other"} and reply.startswith("Done — I deleted your note about garage")
+
+
+def test_a_default_category_does_not_hide_a_real_title_match(world, memory):
+    _note(world, "n-g", A, "general store hours", "open nine to five")       # the word is in the TITLE: still a match
+    _note(world, "n-train", A, "train times", "7:40")
+    _say("forget the note about general")
+    assert _live_ids(world) == {"n-train"}
+
+
+def test_a_plural_erase_leaves_a_note_edited_since_the_match_and_says_changed(world, memory, monkeypatch):
+    """Two own notes match "the shed router"; between the match and the erase the member EDITS n-1 (the real note_update tool).
+    The plural erase takes n-2, leaves n-1 with its NEW words and says it changed; the memory forget does not run."""
+    import mcp_server
+
+    _note(world, "n-1", A, "shed router", "the old one blinks")
+    _note(world, "n-2", A, "spare key", "under the shed router shelf")
+    _note(world, "n-b", B, "shed router", "reboot weekly", visibility="family")
+    done = []
+
+    async def edit_n1(_w):
+        if not done:
+            done.append(1)
+            out = await mcp_server._execute_tool(world.db, "note_update", {"note_id": "n-1", "title": "cake", "content": "two eggs and flour"},
+                                                 {"user_id": A})
+            assert out["status"] == "updated"
+
+    _between(monkeypatch, world, edit_n1)
+    memory.calls.clear()
+    reply = _say("forget all my notes about the shed router")
+    row = _raw(world, "n-1")
+    assert row["deleted"] == 0 and row["title"] == "cake" and row["content"] == "two eggs and flour", row    # the edit survives
+    assert _raw(world, "n-2")["deleted"] == 1 and not _raw(world, "n-2")["content"]
+    assert _raw(world, "n-b")["content"] == "reboot weekly"                                                 # another member's: untouched
+    low = reply.lower()
+    assert "changed while i was looking" in low and "deleted one of your notes" in low and "forgot" not in low
+    assert memory.calls == []
+
+
+def test_a_singular_single_match_beside_a_shared_note_keeps_the_wording(world, memory):
+    _note(world, "n-1", A, "shed router", "the old one blinks")
+    _note(world, "n-b", B, "shed router", "reboot weekly", visibility="family")
+    reply = _say("forget the note about the shed router")
+    assert _live_ids(world) == {"n-b"} and "A shared note still mentions it" in reply and "isn't yours" in reply

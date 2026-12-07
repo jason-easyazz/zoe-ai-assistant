@@ -1308,6 +1308,7 @@ INTENT_LABELS = {
     "people_search": "Contacts",
     "note_create": "Notes",
     "note_search": "Notes",
+    "note_list": "Notes",
     "weather": "Weather",
     "journal_create": "Journal",
     "journal_streak": "Journal",

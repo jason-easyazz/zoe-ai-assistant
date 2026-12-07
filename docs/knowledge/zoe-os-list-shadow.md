@@ -42,7 +42,7 @@ against the real kernel process and asserts the wire version and the ops match; 
 - Unit `zoe-os-shadow-kernel.service` (user unit, same OS user as zoe-data; a separate process and credential boundary, not a
   separate OS user). State is `~/.zoe/os-shadow/` (mode 0700, outside the checkout): `k.sock`, `creds.json` (0600, re-issued at
   every start), `people.json` (the roster), `kernel/zoe-os.db`, `pending-forgets.json`.
-- When the kernel is down, a change proceeds and logs `not_checked`; a 5 s circuit stops zoe-data reconnecting per change.
+- When the kernel is down, a change proceeds and logs `not_checked`; a 5 s circuit stops zoe-data reconnecting per change. The circuit opens only when the kernel is not there (the connect or handshake fails, credentials unreadable, a connection made for the call dies mid-request): a reply that misses its budget fails that one call and drops its connection, and a connection the kernel closed while idle is reopened once inside the same budget.
 - Always create the state folder with `os_shadow.py --init` and restore it with `os_shadow.py --restore <backup copy>`, never by
   hand: the folder carries a settle marker, and a hand copy makes the kernel refuse to start and zoe-data treat the data as
   present (every forget then fails closed until the folder is removed or restored through the tool). `--restore` brings back only
