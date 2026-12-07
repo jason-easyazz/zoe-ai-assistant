@@ -233,10 +233,35 @@ async def test_a_named_cancel_drops_the_note_of_the_reminder_just_set(store):
     assert intent_router._reminder_just_set(UID, "Feed the cat", "conv-2") == "r-C"         # conv-2's "that" is untouched
     assert intent_router._conversation_spoke_of_a_reminder(UID, "conv-2")
 
-    intent_router._JUST_SET_REMINDER.clear()                                               # no conversation named: title-keyed
-    intent_router._note_reminder_just_set(UID, "r-A", "Water the ferns")
+    # no conversation named: NOTHING is dropped (main's behaviour). Clearing all would break "cancel that" in every conversation.
+    intent_router._JUST_SET_REMINDER.clear()
+    intent_router._note_reminder_just_set(UID, "r-A", "Water the ferns")                   # a title-keyed note
+    intent_router._note_reminder_just_set(UID, "r-C", "Feed the cat", "conv-2")
     assert await named_cancel("") == "Reminder cancelled: Call the plumber."
-    assert intent_router._reminder_just_set(UID, "Water the ferns") is None and UID not in intent_router._JUST_SET_REMINDER
+    assert intent_router._reminder_just_set(UID, "Water the ferns") == "r-A"
+    assert intent_router._reminder_just_set(UID, "Feed the cat", "conv-2") == "r-C"
+
+
+async def test_the_expert_lane_tells_the_named_cancel_which_conversation_it_is_in(monkeypatch, store):
+    """Review 2026-12-08: expert_dispatch built the Intent with no conversation, so a named cancel on the voice lane could not drop
+    its own conversation's note (and, before, wiped every other conversation's). It now passes the session through; another
+    conversation's binding survives."""
+    import expert_dispatch
+
+    monkeypatch.setattr(expert_dispatch, "is_enabled", lambda: True)
+    monkeypatch.setattr(expert_dispatch, "threshold_for", lambda _d: 0.0)
+    monkeypatch.setattr(expert_dispatch, "mode", lambda: "active")
+    monkeypatch.setattr(expert_dispatch, "_active_domains", lambda: {"reminders"})
+    monkeypatch.setattr(expert_dispatch, "_allow_writes", lambda: True)
+    intent_router._JUST_SET_REMINDER.clear()
+    intent_router._note_reminder_just_set(UID, "r-A", "Water the ferns", "conv-1")
+    intent_router._note_reminder_just_set(UID, "r-C", "Feed the cat", "conv-2")
+    store["rows"] = [{"id": "r-B", "title": "Call the plumber", "due_date": None, "due_time": None}]
+    out = await expert_dispatch.dispatch("reminders", "cancel my reminder to call the plumber",
+                                         {"user_id": UID, "session_id": "conv-1", "score": 0.99})
+    assert out is not None and store["deleted"] == [(UID, "r-B", True)]
+    assert intent_router._reminder_just_set(UID, "Water the ferns", "conv-1") is None       # this conversation's "that" is gone
+    assert intent_router._reminder_just_set(UID, "Feed the cat", "conv-2") == "r-C"         # the other conversation's is intact
 
 
 async def test_two_matches_ask_and_cancel_nothing(store):
@@ -368,6 +393,35 @@ async def test_the_stream_path_logs_slot_names_never_the_members_words(monkeypat
     assert "Intent matched: " + intent.name in caplog.text          # the line is still there, so the scan below is not vacuous
     assert "zebra" not in caplog.text.lower()
     assert all(name in caplog.text for name in intent.slots)        # ... with the names
+
+
+@pytest.mark.parametrize("intent", [
+    Intent("reminder_create", {"title": "call the zebra-plumber", "date": "2026-12-21", "time": "09:00"}),
+    Intent("note_create", {"title": "zebra-plumber gate code", "content": "the zebra-plumber gate code is new"}),
+    Intent("journal_create", {"content": "today the zebra-plumber came"}),
+    Intent("list_add", {"item": "zebra-flavoured milk", "list_type": "shopping"}),
+])
+async def test_a_failing_database_never_puts_the_members_words_in_the_log(monkeypatch, caplog, intent):
+    """Review 2026-12-08 (privacy): the executors logged the whole exception after a database failure, and a database error can
+    quote its parameters. Through the REAL execute_intent, with a database that fails quoting the member's words: the failure is
+    still logged, by its class, and the words are nowhere."""
+    import logging
+
+    import database
+
+    @contextlib.asynccontextmanager
+    async def broken(*_a, **_k):
+        raise RuntimeError('insert failed: parameters=("call the zebra-plumber", "zebra-flavoured milk", "zebra gate code")')
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(database, "get_db_ctx", broken)
+    with caplog.at_level(logging.DEBUG):
+        try:
+            await intent_router.execute_intent(intent, UID)
+        except Exception:      # an executor may also raise: what matters here is what reached the log
+            pass
+    assert "RuntimeError" in caplog.text                 # the failure was logged, so the scan below is not vacuous
+    assert "zebra" not in caplog.text.lower()
 
 
 async def test_the_parsers_default_date_is_not_a_time_the_member_asked_for(monkeypatch):

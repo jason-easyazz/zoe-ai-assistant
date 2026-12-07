@@ -281,9 +281,13 @@ async def dispatch(domain: str, text: str, ctx: dict[str, Any], *, write_ok: boo
                     # This channel never binds the next turn ("yes") to a queued
                     # question, so the same-person handler must not ask one.
                     slots["no_followup"] = True
-            reply = await execute_intent(Intent(intent_name, slots), exec_user)
+            if intent_name == "reminder_cancel" and (slots or {}).get("named"):
+                # the named cancel drops THIS conversation's "the reminder just set" note, so it must know which one it is in
+                reply = await execute_intent(Intent(intent_name, slots, conversation=session_id), exec_user)
+            else:
+                reply = await execute_intent(Intent(intent_name, slots), exec_user)
     except Exception as exc:
-        logger.warning("expert_dispatch execute domain=%s intent=%s failed: %s", domain, intent_name, exc)
+        logger.warning("expert_dispatch execute domain=%s intent=%s failed: %s", domain, intent_name, type(exc).__name__)   # class only: the error can quote what was asked
         return None
 
     reply = (reply or "").strip()

@@ -2463,7 +2463,7 @@ async def _match_pending_offer_reply(text: str, user_id: str) -> Optional["Inten
             return None
         offers = await surfaced_person_offers(user_id)
     except Exception as exc:
-        logger.debug("_match_pending_offer_reply: lookup failed: %s", exc)
+        logger.debug("_match_pending_offer_reply: lookup failed: %s", _exc_tag(exc))
         return None
     offers = [o for o in offers if o.get("id")]
     if not offers:
@@ -2651,8 +2651,7 @@ async def _detect_and_extract_intent(
                     kwargs["pi_result"] = pi_result
                 await maybe_record_pi_intent_shadow(text, **kwargs)
             except Exception as exc:
-                logger.debug("detect_and_extract_intent: Pi shadow evidence failed: %s", exc)
-
+                logger.debug("detect_and_extract_intent: Pi shadow evidence failed: %s", _exc_tag(exc))
         task = asyncio.create_task(_runner())
         task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
 
@@ -2682,7 +2681,7 @@ async def _detect_and_extract_intent(
                     pi_classified.intent,
                 )
         except Exception as exc:
-            logger.debug("detect_and_extract_intent: Pi/Gemma governor failed: %s", exc)
+            logger.debug("detect_and_extract_intent: Pi/Gemma governor failed: %s", _exc_tag(exc))
         return None, pi_classified
 
     # Off-panel contact-offer replies FIRST: a bare "yes"/"sure"/"no thanks"
@@ -2865,7 +2864,7 @@ def _extract_simple_calendar_slots(text: str) -> Optional[dict]:
             slots["date"] = ((rng[1] if rng else _sky._today()) + _td(days=day_offset)).isoformat()
         return slots
     except Exception as exc:  # noqa: BLE001 - the NLU path still follows
-        logger.debug("simple calendar slots unavailable: %s", exc)
+        logger.debug("simple calendar slots unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3058,6 +3057,15 @@ _JUST_SET_PER_MEMBER = 8               # conversations one member can have a jus
 _JUST_SET_KEY = os.urandom(32)
 
 
+def _exc_tag(exc: BaseException) -> str:
+    """What a log may say about a failure: the exception's CLASS, plus the driver's short error code when it has one (a
+    Postgres SQLSTATE, an errno). Never ``str(exc)``: a database or HTTP error can quote its parameters back, and those are
+    the member's words (a reminder's title, a note's text, a list item)."""
+    code = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None) or getattr(exc, "errno", None)
+    name = type(exc).__name__
+    return f"{name}[{code}]" if isinstance(code, (str, int)) and str(code) and len(str(code)) <= 12 else name
+
+
 def _asked_digest(title: str, conversation: str = "") -> str:
     """What a note is filed under: a keyed digest of the conversation the create happened in, or (no conversation named) of
     the title as that create was asked (trimmed, case-folded). The two kinds can never collide (a different prefix is hashed)."""
@@ -3141,7 +3149,7 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
     try:
         from reminder_service import ReminderRefused, create_reminder_record, stamps_now
     except Exception as exc:      # the door cannot load: main's answer (the generic handler below, None) - never an unbound name
-        logger.warning("reminder_create direct execution unavailable: %s", exc)
+        logger.warning("reminder_create direct execution unavailable: %s", _exc_tag(exc))
         return None
     try:
         from database import get_db_ctx
@@ -3177,7 +3185,7 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
             return exc.spoken
         raise
     except Exception as exc:
-        logger.warning("reminder_create direct execution unavailable: %s", exc)
+        logger.warning("reminder_create direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3308,12 +3316,11 @@ async def _execute_reminder_cancel_named(intent: Intent, user_id: str, *, stamps
         # The reminder just talked about HERE is now the one cancelled by name, so this conversation's "the one I just set" note is
         # stale: left in place, a following "cancel that" would delete the reminder made earlier (review 2026-12-08). Only THIS
         # conversation's note goes: a reminder set in another conversation is still "that" there. A caller that names no
-        # conversation has title-keyed notes, which cannot be told apart, so all of the member's notes go.
+        # conversation changes NOTHING (main's behaviour): its notes are title-keyed and cannot be told apart, and a stale
+        # "that" there is the lesser harm against breaking "cancel that" in every other conversation.
         conversation = str(getattr(intent, "conversation", "") or "")
         if conversation:
             _forget_reminder_just_set(user_id, "", conversation)
-        else:
-            _JUST_SET_REMINDER.pop(user_id, None)
         return SPOKEN["cancelled"].format(title=str(row.get("title") or "").strip())
     except ReminderRefused as exc:   # the Zoe OS kernel said no: final, nothing was cancelled
         return exc.line()
@@ -3341,7 +3348,7 @@ async def _execute_reminder_list_direct(intent: Intent, user_id: str) -> Optiona
             rows = [dict(r) for r in await cursor.fetchall()]
         return _format_response(intent, json.dumps({"reminders": rows}, default=str))
     except Exception as exc:
-        logger.warning("reminder_list direct execution unavailable: %s", exc)
+        logger.warning("reminder_list direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3428,7 +3435,7 @@ async def _execute_list_show_direct(intent: Intent, user_id: str) -> Optional[st
 
         return _format_response(intent, json.dumps({"lists": list(lists_map.values())}))
     except Exception as exc:
-        logger.warning("list_show direct execution unavailable: %s", exc)
+        logger.warning("list_show direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3441,9 +3448,7 @@ async def _notify_lists_ui(event_type: str, data: dict) -> None:
 
         await _notify_ui("lists", event_type, data)
     except Exception as exc:  # noqa: BLE001 — UI push is advisory only
-        logger.debug("lists UI notify skipped: %s", exc)
-
-
+        logger.debug("lists UI notify skipped: %s", _exc_tag(exc))
 async def _named_list(db, user_id: str, name: str, *, own_only: bool = False) -> Optional[tuple[str, str, str]]:
     """``(list_id, list_type, list_name)`` of the list the user NAMED - their own first, then a household one with exactly that
     name (``list_service.find_named_list_id``; a guest sees household lists only). ``own_only``: the member's own list or
@@ -3562,7 +3567,7 @@ async def _execute_list_add_direct(intent: Intent, user_id: str, *, stamps_at: O
     except ListRefused as exc:      # the Zoe OS kernel said no (ZOE_OS_LISTS=kernel): final, nothing was written, said plainly
         return refusal_line(exc.reason)
     except Exception as exc:
-        logger.warning("list_add direct execution unavailable: %s", exc)
+        logger.warning("list_add direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3655,7 +3660,7 @@ async def _execute_list_remove_direct(intent: Intent, user_id: str) -> Optional[
     except ListRefused as exc:
         return refusal_line(exc.reason)
     except Exception as exc:
-        logger.warning("list_remove direct execution unavailable: %s", exc)
+        logger.warning("list_remove direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3760,7 +3765,7 @@ async def _execute_calendar_show_direct(intent: Intent, user_id: str) -> Optiona
             rows = [{"title": o["title"], "start_date": o["date"], "start_time": o["start_time"], "all_day": o["all_day"]}
                     for o in await events_in_window(db, user_id, start, end)]
     except Exception as exc:
-        logger.warning("calendar_show direct execution unavailable: %s", exc)
+        logger.warning("calendar_show direct execution unavailable: %s", _exc_tag(exc))
         return None
 
     if not rows:
@@ -3801,9 +3806,7 @@ async def _notify_ui_channel(channel: str, event_type: str, data: dict) -> None:
 
         await _notify_ui(channel, event_type, data)
     except Exception as exc:  # noqa: BLE001 — UI push is advisory only
-        logger.debug("%s UI notify skipped: %s", channel, exc)
-
-
+        logger.debug("%s UI notify skipped: %s", channel, _exc_tag(exc))
 def _zoe_now():
     """The household wall clock (ZOE_TIMEZONE) — one seam tests can freeze."""
     from datetime import datetime
@@ -3839,7 +3842,7 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamp
         if is_bare_title(title):      # a day alone is never an event: nothing is written, she asks what to call it
             return BareTitle().line()
     except Exception as exc:      # noqa: BLE001 - the door cannot load: the next block answers as main did
-        logger.debug("calendar title check unavailable: %s", exc)
+        logger.debug("calendar title check unavailable: %s", _exc_tag(exc))
         if not title:
             return None
     raw_date = slots.get("date")
@@ -3864,7 +3867,7 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamp
     try:
         from calendar_service import EventRefused, conversational_visibility, create_event_record, stamps_now
     except Exception as exc:      # the door cannot load: main's answer (the generic handler below, None) - never an unbound name
-        logger.warning("calendar_create direct execution unavailable: %s", exc)
+        logger.warning("calendar_create direct execution unavailable: %s", _exc_tag(exc))
         return None
     try:
         from database import get_db_ctx
@@ -3899,7 +3902,7 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamp
     except EventRefused as exc:      # the Zoe OS kernel said no (ZOE_OS_CALENDAR=kernel): final, nothing was written, said plainly
         return exc.line()
     except Exception as exc:
-        logger.warning("calendar_create direct execution unavailable: %s", exc)
+        logger.warning("calendar_create direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -3954,7 +3957,7 @@ async def _execute_note_create_direct(intent: Intent, user_id: str, *, stamps_at
     except (note_service.NoteRefused if note_service is not None else ()) as exc:      # the Zoe OS kernel said no (ZOE_OS_NOTES=kernel): final, nothing was written
         return exc.line()
     except Exception as exc:
-        logger.warning("note_create direct execution unavailable: %s", exc)
+        logger.warning("note_create direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -4010,7 +4013,7 @@ async def _execute_journal_create_direct(intent: Intent, user_id: str, *, stamps
     except (journal_service.JournalRefused if journal_service is not None else ()) as exc:      # the Zoe OS kernel said no (ZOE_OS_JOURNAL=kernel): final, nothing was written
         return exc.line()
     except Exception as exc:
-        logger.warning("journal_create direct execution unavailable: %s", exc)
+        logger.warning("journal_create direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -4110,7 +4113,7 @@ async def _execute_people_create_direct(intent: Intent, user_id: str, *, stamps_
     except people_service.ContactRefused as exc:      # the Zoe OS kernel said no (ZOE_OS_PEOPLE=kernel): final, nothing was written
         return exc.line()
     except Exception as exc:
-        logger.warning("people_create direct execution unavailable: %s", exc)
+        logger.warning("people_create direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -4365,7 +4368,7 @@ async def _execute_note_search_direct(intent: Intent, user_id: str) -> Optional[
             rows = [dict(r) for r in await cursor.fetchall()]
         return _format_response(intent, json.dumps({"notes": rows}, default=str))
     except Exception as exc:
-        logger.warning("note_search direct execution unavailable: %s", exc)
+        logger.warning("note_search direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -4441,7 +4444,7 @@ async def _execute_people_search_direct(intent: Intent, user_id: str) -> Optiona
         return _format_response(
             Intent("people_search", {"query": word or query}), json.dumps({"people": rows}, default=str))
     except Exception as exc:
-        logger.warning("people_search direct execution unavailable: %s", exc)
+        logger.warning("people_search direct execution unavailable: %s", _exc_tag(exc))
         return None
 
 
@@ -4852,7 +4855,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 in_turn=True,
             )
         except (ImportError, RuntimeError, TypeError, ValueError) as _e:
-            logger.warning("good_evening composer failed: %s", _e)
+            logger.warning("good_evening composer failed: %s", _exc_tag(_e))
             return fallback
 
     if intent.name == "daily_briefing":
@@ -4992,7 +4995,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         try:
             from memory_service import get_memory_service, is_guest_memory_user
         except Exception as exc:
-            logger.info("memory_forget_entity: service unavailable: %s", exc)
+            logger.info("memory_forget_entity: service unavailable: %s", _exc_tag(exc))
             return "I couldn't reach the memory store right now, so nothing was changed."
         if is_guest_memory_user(user_id):
             # Fail closed: guests have no memory store and must not be able to
@@ -5116,7 +5119,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                         break
                     offset += len(page)
         except Exception as exc:
-            logger.info("memory_forget_entity: lookup failed: %s", exc)
+            logger.info("memory_forget_entity: lookup failed: %s", _exc_tag(exc))
             return "I couldn't reach the memory store right now, so nothing was changed."
         # Strict name anchoring: the row's text must contain the entity name as
         # a whole word/phrase (case-insensitive). No stemming, no similarity.
@@ -5385,7 +5388,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_MEMORY=kernel): nothing was stored; say why
             return exc.line()
         except Exception as exc:
-            logger.warning("memory_store ingest failed: %s", exc)
+            logger.warning("memory_store ingest failed: %s", _exc_tag(exc))
             return "I couldn't reach the memory store right now, so I haven't saved that."
         if ref is None:
             # ingest silently drops on PII reject / dedup / opt-out. Don't claim
@@ -5441,7 +5444,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 lines.append(f"- **{title}** — `{row['status']}` ({when})")
             return "\n".join(lines)
         except Exception as exc:
-            logger.warning("agent_tasks_status: %s", exc)
+            logger.warning("agent_tasks_status: %s", _exc_tag(exc))
             return "I couldn't load agent activity right now. Check the sidebar or try again."
 
     if intent.name == "board_status":
@@ -5496,7 +5499,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 )
             return "\n".join(lines)
         except Exception as exc:
-            logger.warning("board_status: %s", exc)
+            logger.warning("board_status: %s", _exc_tag(exc))
             return "I couldn't check the task board right now. Try again in a moment."
 
     # ── Engineering Workflow ──────────────────────────────────────────────────
@@ -5545,7 +5548,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 "Zoe will dispatch one bounded Hermes phase at a time and keep the ticket status in sync."
             )
         except Exception as exc:
-            logger.warning("engineering_task_create: %s", exc)
+            logger.warning("engineering_task_create: %s", _exc_tag(exc))
             return "I couldn't add that engineering task to the board right now."
 
     if intent.name == "engineering_task_status":
@@ -5576,7 +5579,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 lines.append(f"- `{ident}` — {phase} — {(issue.get('title') or '')[:80]}{pr}")
             return "\n".join(lines)
         except Exception as exc:
-            logger.warning("engineering_task_status: %s", exc)
+            logger.warning("engineering_task_status: %s", _exc_tag(exc))
             return "I couldn't check Hermes engineering status right now."
 
     if intent.name == "engineering_dispatch_pause":
@@ -5586,7 +5589,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             pause_dispatch(f"paused from chat by {user_id}")
             return "Engineering dispatch is paused. Active work can finish, but no new ticket will start."
         except Exception as exc:
-            logger.warning("engineering_dispatch_pause: %s", exc)
+            logger.warning("engineering_dispatch_pause: %s", _exc_tag(exc))
             return "I couldn't pause engineering dispatch right now."
 
     if intent.name == "engineering_dispatch_resume":
@@ -5600,7 +5603,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 else "Engineering dispatch was already running."
             )
         except Exception as exc:
-            logger.warning("engineering_dispatch_resume: %s", exc)
+            logger.warning("engineering_dispatch_resume: %s", _exc_tag(exc))
             return "I couldn't resume engineering dispatch right now."
 
     if intent.name == "engineering_ticket_move_todo":
@@ -5615,7 +5618,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 "the one-ticket engineering lane."
             )
         except Exception as exc:
-            logger.warning("engineering_ticket_move_todo: %s", exc)
+            logger.warning("engineering_ticket_move_todo: %s", _exc_tag(exc))
             return "I couldn't update that Multica ticket right now."
 
     if intent.name == "engineering_ticket_split":
@@ -5633,7 +5636,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 "until its children are complete."
             )
         except Exception as exc:
-            logger.warning("engineering_ticket_split: %s", exc)
+            logger.warning("engineering_ticket_split: %s", _exc_tag(exc))
             return "I couldn't split that Multica ticket right now."
 
     if intent.name == "engineering_ticket_list":
@@ -5652,7 +5655,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 )
             return "\n".join(lines)
         except Exception as exc:
-            logger.warning("engineering_ticket_list: %s", exc)
+            logger.warning("engineering_ticket_list: %s", _exc_tag(exc))
             return f"I couldn't list Multica tickets in `{status}` right now."
 
     # ── Evolution Proposals Review ─────────────────────────────────────────────
@@ -5690,7 +5693,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
 
             return "\n".join(lines)
         except Exception as exc:
-            logger.warning("evolution_proposals_review: %s", exc)
+            logger.warning("evolution_proposals_review: %s", _exc_tag(exc))
             return ("I couldn't load the evolution proposals right now. "
                     "They're stored at `/api/agent/evolution/proposals` if you want to check directly.")
 
@@ -5734,7 +5737,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                     lines.append(f"- {item.get('title','?')[:70]}")
             return "\n".join(lines)
         except Exception as exc:
-            logger.warning("board_heal: %s", exc)
+            logger.warning("board_heal: %s", _exc_tag(exc))
             return "I couldn't read the board right now. Try again in a moment."
 
     # ── User issue / complaint report ─────────────────────────────────────────
@@ -5790,7 +5793,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 from user_portrait import load_portrait  # type: ignore[import]
                 portrait = await load_portrait(user_id)
             except Exception as exc:
-                logger.debug("portrait_reveal: load failed: %s", exc)
+                logger.debug("portrait_reveal: load failed: %s", _exc_tag(exc))
         if portrait:
             return f"Here's how I understand you:\n\n{portrait}"
         # No portrait asked for or built yet: answer with the FACTS (the same summary as the bare "what do you know about me"),
@@ -5799,7 +5802,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             import provenance_answers as _pa  # type: ignore[import]
             facts = await _pa.handle("what do you know about me", user_id, allow_writes=False)
         except Exception as exc:
-            logger.debug("portrait_reveal: facts summary failed: %s", exc)
+            logger.debug("portrait_reveal: facts summary failed: %s", _exc_tag(exc))
             facts = None
         return facts or (
             "I don't have a deep portrait of you yet; that takes a few weeks of conversations. "
@@ -5828,7 +5831,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             else:
                 return "I tried to update my understanding but hit an issue. I'll try again tonight."
         except Exception as exc:
-            logger.warning("portrait_refresh: failed: %s", exc)
+            logger.warning("portrait_refresh: failed: %s", _exc_tag(exc))
             return "Something went wrong updating my understanding — I'll try again tonight."
 
     # === GREETING (ZOE-42, ZOE-15) ===
@@ -5869,7 +5872,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             if spoken:
                 return spoken
         except Exception as exc:
-            logger.warning("timer_create: failed to register real timer (falling back to spoken-only): %s", exc)
+            logger.warning("timer_create: failed to register real timer (falling back to spoken-only): %s", _exc_tag(exc))
         return f"Starting a {mins} minute timer{named}."
 
     # Route directly to the weather backend helpers for deterministic voice UX.
@@ -6109,7 +6112,7 @@ async def _daily_briefing_weather(user_id: str) -> Optional[dict]:
     except kernel_door.Refused:      # the Zoe OS lookups door said no: the briefing has no weather line; nothing else is tried
         return None
     except Exception as exc:
-        logger.warning("daily briefing weather direct execution unavailable: %s", exc)
+        logger.warning("daily briefing weather direct execution unavailable: %s", _exc_tag(exc))
     return None
 
 
@@ -6126,7 +6129,7 @@ async def _daily_briefing_calendar(user_id: str) -> Optional[dict]:
                                            "end_time": o["end_time"], "category": o["category"], "location": o["location"]}
                                           for o in occurrences]}
     except Exception as exc:
-        logger.warning("daily briefing calendar direct execution unavailable: %s", exc)
+        logger.warning("daily briefing calendar direct execution unavailable: %s", _exc_tag(exc))
     return None
 
 
@@ -6145,7 +6148,7 @@ async def _daily_briefing_reminders(user_id: str) -> Optional[dict]:
             rows = await cursor.fetchall()
         return {"reminders": [dict(r) for r in rows]}
     except Exception as exc:
-        logger.warning("daily briefing reminder direct execution unavailable: %s", exc)
+        logger.warning("daily briefing reminder direct execution unavailable: %s", _exc_tag(exc))
     return None
 
 
@@ -6316,7 +6319,7 @@ async def _execute_weather_direct(user_id: str, forecast: bool = False,
     except kernel_door.Refused as exc:      # the Zoe OS lookups door said no (ZOE_OS_LOOKUPS=kernel): said plainly, nothing sent
         return exc.line()
     except Exception as exc:
-        logger.warning("direct weather intent failed: %s", exc)
+        logger.warning("direct weather intent failed: %s", _exc_tag(exc))
         return None
 
 
@@ -6353,7 +6356,7 @@ async def _execute_music_setup(user_id: str) -> str:  # noqa: ARG001 — dispatc
             else:
                 offered.append(name)
     except Exception as exc:  # noqa: BLE001 — the reply must never fail on a status read
-        logger.debug("music_setup: provider catalogue unavailable: %s", exc)
+        logger.debug("music_setup: provider catalogue unavailable: %s", _exc_tag(exc))
         engine_down = True  # unknown state: never say "nothing is connected"
 
     parts = []
@@ -6460,7 +6463,7 @@ async def _list_media_players(ha_url: str) -> list[dict] | None:
             resp = await c.get(f"{ha_url}/entities?domain=media_player")
             data = resp.json() if resp.status_code < 400 else {}
     except Exception as exc:
-        logger.debug("media player resolve: HA bridge entity list unavailable (%s)", exc)
+        logger.debug("media player resolve: HA bridge entity list unavailable (%s)", _exc_tag(exc))
         return None
     entities = data.get("entities", []) if isinstance(data, dict) else (data or [])
     players = []
@@ -6686,7 +6689,7 @@ async def _post_music_ha_control(client, ha_url: str, payload: dict) -> Optional
     except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): nothing was sent
         return exc.line()
     except Exception as exc:
-        logger.warning("music HA control failed: %s", exc)
+        logger.warning("music HA control failed: %s", _exc_tag(exc))
         return "I couldn't reach the Home Assistant bridge to control the music."
     if response.status_code >= 400:
         logger.warning("music HA control returned HTTP %s", response.status_code)
@@ -7011,7 +7014,7 @@ async def _execute_music_intent_asked(intent: Intent, user_id: str) -> Optional[
     except kernel_door.Refused:      # the Zoe OS kernel said no: the wrapper says the sentence
         raise
     except Exception as exc:
-        logger.warning("music intent failed: %s", exc)
+        logger.warning("music intent failed: %s", _exc_tag(exc))
     return None
 
 
@@ -7413,7 +7416,7 @@ async def _execute_smart_home_intent(intent: Intent, user_id: str) -> Optional[s
     except kernel_door.Refused as exc:      # the Zoe OS kernel said no (ZOE_OS_HOME=kernel): its own line, never "the bridge is down"
         return exc.line()
     except Exception as exc:
-        logger.warning("smart_home intent failed: %s", exc)
+        logger.warning("smart_home intent failed: %s", _exc_tag(exc))
         # An HTTPStatusError means the bridge WAS reachable but rejected the
         # request (bad entity/room, revoked HA token, …) — the "make sure it's
         # connected" setup line would be misleading there. Duck-type via
@@ -7487,7 +7490,7 @@ async def _execute_set_volume_intent(intent: Intent) -> str:
             label = "louder" if direction == "up" else "quieter"
             return f"Got it, speaking a bit {label} now (volume at {new_vol}%)."
     except Exception as exc:
-        logger.warning("set_volume intent failed: %s", exc)
+        logger.warning("set_volume intent failed: %s", _exc_tag(exc))
         direction_word = "up" if direction != "down" else "down"
         if direction_word == "up":
             return "I'll try to speak louder. You can also adjust volume in Settings."
