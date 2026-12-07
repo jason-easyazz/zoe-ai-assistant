@@ -563,8 +563,9 @@ _NAMED_NOTE_RE = re.compile(
     r"(?:(?:little|small|whole|other)\s+)?notes?\b", re.IGNORECASE)
 
 
-_PLURAL_NOTE_RE = re.compile(r"\b(?:all\s+(?:the|that|this|those|these|my)|those|these)\s+(?:(?:little|small|whole|other)\s+)?notes?\b"
-                             r"|\bnotes\b", re.IGNORECASE)
+# Plural means the plural NOUN: "all my note about X" / "those note about X" are read as singular (erase one, or ask which), never as
+# "every match" - a determiner alone ("all", "those") never widens an erase (Codex review 2026-12-07).
+_PLURAL_NOTE_RE = re.compile(r"\bnotes\b", re.IGNORECASE)
 
 
 def names_notes_plural(text: str) -> bool:

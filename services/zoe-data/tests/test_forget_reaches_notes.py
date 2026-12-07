@@ -360,6 +360,9 @@ def test_earlier_deleted_notes_cost_at_most_the_cap(world, memory, monkeypatch, 
     ("remove the note about the shed router", "the shed router", False),
     ("please delete all my notes about the garden hose", "the garden hose", True),
     ("ok forget that note about the shed router", "the shed router", False),
+    ("forget all my note about the shed router", "the shed router", False),     # a determiner alone never makes it plural
+    ("delete all the note about the shed router", "the shed router", False),
+    ("forget those notes about the shed router", "the shed router", True),
 ])
 def test_named_note_forgets(text, topic, many):
     assert forget_topic.names_note(text) and forget_topic.names_notes_plural(text) is many
@@ -606,6 +609,17 @@ def test_a_singular_forget_matching_several_notes_asks_which_and_changes_nothing
     assert "2 of your notes" in reply and '"shed router"' in reply and '"spare key"' in reply and "Which one" in reply
     assert "blinks" not in reply and "shelf" not in reply                   # titles only, never the words of the body
     assert "haven't deleted or forgotten anything" in reply
+    assert _raw(world, "n-1")["content"] and _raw(world, "n-2")["content"]
+
+
+@pytest.mark.parametrize("said", ["forget all my note about the shed router", "delete all the note about the shed router"])
+def test_all_with_a_singular_noun_asks_which_and_erases_nothing(world, memory, said):
+    """Red control for the Codex 2026-12-07 blocker: "all my note" once set many=True and erased every match."""
+    _note(world, "n-1", A, "shed router", "the old one blinks")
+    _note(world, "n-2", A, "spare key", "under the shed router shelf")
+    memory.calls.clear()
+    reply = _say(said)
+    assert _live_ids(world) == {"n-1", "n-2"} and not memory.calls and "Which one" in reply
     assert _raw(world, "n-1")["content"] and _raw(world, "n-2")["content"]
 
 
