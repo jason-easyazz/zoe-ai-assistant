@@ -277,7 +277,12 @@ async def test_wait_or_no_friday_after_a_calendar_write_writes_nothing_more(scen
     (that would hide the Thursday event that WAS written). What the brain then SAYS is not simulated here."""
     monkeypatch.setenv("ZOE_CALENDAR_REASK_CARRY", "1")
     first = await say("add dentist to my calendar on Thursday at 3pm")
+    made = [a for a in writes(scene) if str(a[0]).lstrip().upper().startswith("INSERT") and "events" in str(a[0]).lower()]
+    # the action really completed: exactly ONE event insert, and it is the dentist one (review on #2839: without this, a first
+    # turn that wrote nothing left n == 0 and both checks below passed on nothing)
+    assert len(made) == 1 and "dentist" in str(made[0]).lower(), (first, writes(scene))
     n = len(writes(scene))
+    assert n >= 1
     for text in ("wait", "No, Friday."):
         turn = await say(text)
         assert len(writes(scene)) == n, (first, text, turn)
