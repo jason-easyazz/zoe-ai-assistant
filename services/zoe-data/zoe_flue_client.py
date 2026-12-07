@@ -3171,9 +3171,12 @@ async def run_flue_brain_streaming(
         raise_block=raised.block if raised else "", _role_guard=role_guard, _code_reply=code_reply,
         _emotional_hold=emotional_hold, **kwargs,
     )
+    import first_text_trace as _ftt   # FIRST_TEXT: when the first speakable text left each wrapper (a voice turn's trace; else a no-op)
+
+    turn = _ftt.tap(turn, "brain")
     import role_guess_guard
 
-    turn = role_guess_guard.filter_stream(turn, role_guard, user_text=message)
+    turn = _ftt.tap(role_guess_guard.filter_stream(turn, role_guard, user_text=message), "role_guess")
     if _strip_narration_enabled():
         # ZOE_STRIP_NARRATION (default OFF): drop a leading "I'll check what I've
         # got on file…" sentence when the real answer follows. Sentinels pass
@@ -3182,30 +3185,30 @@ async def run_flue_brain_streaming(
 
         # An announcement that ENDS a turn with no tool call is an unkept promise and is replaced - only where the lane
         # streams tool sentinels (Seam-A streaming); elsewhere their absence proves nothing.
-        turn = narration_filter.filter_stream(turn, tools_visible=_stream_enabled())
+        turn = _ftt.tap(narration_filter.filter_stream(turn, tools_visible=_stream_enabled()), "narration")
     # A reply that opens "It sounds like ..." / "That sounds like ..." (the 4B's one empathy move) loses that sentence when something of
     # substance follows it (mirror_guard, ZOE_MIRROR_GUARD=off|shadow|on, default shadow = byte-identical + a label-only log line).
     # off: nothing wraps the stream. After the narration strip (so it sees the real first sentence), before clean_goodbye.
     import mirror_guard
 
     if mirror_guard.mode() != "off":
-        turn = mirror_guard.filter_stream(turn, _spoken)
+        turn = _ftt.tap(mirror_guard.filter_stream(turn, _spoken), "mirror")
     # On an emotional turn, a later sentence carrying info the member did not ask for (weather, a contact offer, a "by the way"
     # aside) is dropped (emotional_turn_guard, default off). off: nothing wraps the stream; a non-emotional turn is never held.
     if emotional_turn_guard.mode() != "off":
-        turn = emotional_turn_guard.filter_stream(turn, _spoken, user_id)
+        turn = _ftt.tap(emotional_turn_guard.filter_stream(turn, _spoken, user_id), "emotional")
     # Plumbing words never reach the person ("I'd activate the home ability..."), and a generic closing question is dropped when the last
     # reply already ended on one (reply_polish, ZOE_REPLY_POLISH=off|shadow|on, default on). off: nothing wraps the stream.
     import reply_polish
 
-    turn = reply_polish.filter_stream(turn, _spoken, user_id, session_id)   # off: passes through untouched, still notes the reply for the write gate
+    turn = _ftt.tap(reply_polish.filter_stream(turn, _spoken, user_id, session_id), "polish")   # off: passes through untouched, still notes the reply for the write gate
     # A clean goodbye, a plain "are you there?", a silence never remarked on (clean_goodbye, ZOE_CLEAN_GOODBYE):
     # holds the reply ONLY on such a turn (a few anchored regexes on the user's words); every other turn streams
     # byte-identical. Outermost, so it cleans the text the owner would actually hear.
     import clean_goodbye
 
-    turn = clean_goodbye.filter_stream(turn, message, passthrough=(_FALLBACK_TEXT,),
-                                       owed=lambda: _owed_questions(user_id))
+    turn = _ftt.tap(clean_goodbye.filter_stream(turn, message, passthrough=(_FALLBACK_TEXT,),
+                                                owed=lambda: _owed_questions(user_id)), "goodbye")
     # The morning transcript check (ZOE_TRANSCRIPT_CHECK=on, default off = not even wrapped): once a day, on the owner's first VERIFIED
     # voice turn after 06:00, ONE line follows a reply that has finished with real text. Never on an emotional turn or one that ends in a question.
     import transcript_check

@@ -70,7 +70,7 @@ _MIN_RISK = {
 # password) nor ``memory_retire`` to a read. An intent with no baseline must map to a class at least as strict as ``unknown``.
 _INTENT_BASELINE = {
     "weather": "read_public", "time_query": "read_public", "date_query": "read_public", "calculate": "read_public",
-    "calendar_show": "read_private", "reminder_list": "read_private", "note_search": "read_private",
+    "calendar_show": "read_private", "reminder_list": "read_private", "note_search": "read_private", "note_list": "read_private",
     "people_search": "read_private", "journal_streak": "read_private", "journal_prompt": "read_private",
     "daily_briefing": "read_private", "alarm_list": "read_private",
     "list_show": "household_list", "list_add": "household_list", "list_remove": "household_list",

@@ -161,7 +161,7 @@ elif [ "$_gt_subs" = "0" ]; then
 else ok "${_gt_panel}: ${_gt_subs} push subscriber(s) connected"; fi
 
 # ── Panel voice daemon: WHICH build runs on the panel (deep dive 2 V-3) ──────
-# /health carries the build deploy-pi-voice.sh shipped (BUILD.json), the sha256 of
+# /health carries the build panel_care.py shipped (BUILD.json), the sha256 of
 # the daemon file it loaded, and the wake model's sha256 (models.lock pins it).
 # Compared with this checkout's daemon file: "differs" means the panel runs other
 # code than main - an unshipped merge, or a hand edit on the Pi. Bounded (-m 2),

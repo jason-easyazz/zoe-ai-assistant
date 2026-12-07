@@ -94,7 +94,8 @@ def env(monkeypatch, tmp_path):
     db.conn.execute(
         "CREATE TABLE reminders (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, description TEXT, reminder_type TEXT, category TEXT, "
         "priority TEXT, due_date TEXT, due_time TEXT, recurring_pattern TEXT, is_active INTEGER DEFAULT 1, acknowledged INTEGER DEFAULT 0, "
-        "snoozed_until TEXT, visibility TEXT, deleted INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT)")
+        "snoozed_until TEXT, visibility TEXT, deleted INTEGER DEFAULT 0, created_at TEXT, updated_at TEXT, schedule_pending INTEGER NOT NULL DEFAULT 1)")
+    db.conn.execute("CREATE TABLE users (id TEXT PRIMARY KEY, role TEXT, name TEXT)")        # create_reminder_record ensures the member's row
     db.conn.execute("CREATE TABLE proactive_pending (id TEXT, trigger_type TEXT, item_id TEXT)")
     db.conn.execute("CREATE TABLE notifications (id TEXT PRIMARY KEY, user_id TEXT, type TEXT, title TEXT, message TEXT, data TEXT, "
                     "delivered INTEGER DEFAULT 0, created_at TEXT)")
@@ -968,7 +969,6 @@ def test_the_late_reminder_is_scheduled_exactly_once(env, monkeypatch):
 
 
 def test_a_role_that_may_not_create_reminders_gets_none_and_the_promise_is_owned_up(env, monkeypatch):
-    env["db"].conn.execute("CREATE TABLE users (id TEXT, role TEXT, name TEXT)")
     env["db"].conn.execute("INSERT INTO users VALUES (?, 'guest', 'x')", (MEMBER,))
     env["db"].conn.commit()
     monkeypatch.setenv(cm.ENV, "enforce")

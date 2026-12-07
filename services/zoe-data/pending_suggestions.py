@@ -1062,7 +1062,7 @@ async def _execute_action(conn, action: str, slots: dict, user_id: str, after_co
 
     if action == "calendar_create":
         eid = str(uuid.uuid4())
-        title = slots.get("title") or slots.get("description", "Event")
+        title = slots.get("title") or slots.get("description") or ""      # no default name: an empty one is refused (calendar_service.BareTitle)
         start_date = slots.get("start_date") or date.today().isoformat()
         from calendar_service import suggested_create_event_record
 
@@ -1260,5 +1260,9 @@ async def execute_suggestion(suggestion_id: str, user_id: str, *, acting: "Optio
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:
+        from calendar_service import BareTitle
+
+        if isinstance(exc, BareTitle):      # a calendar title that is empty or only a day: "What should I call it?" (every other refusal answers as before)
+            return {"ok": False, "error": exc.line()}
         logger.warning("pending_suggestions.execute failed: %s", exc)
         return {"ok": False, "error": str(exc)}

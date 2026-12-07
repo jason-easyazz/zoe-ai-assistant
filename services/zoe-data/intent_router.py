@@ -812,7 +812,9 @@ def detect_intent(
     except Exception:  # noqa: BLE001
         _topic = None
     if _topic and not _is_entity_forget_shape(text or ""):
-        return Intent("memory_forget_entity", {"topic": _topic})
+        # "forget the note about X" NAMES a note: the member's own matching notes are deleted too (forget_topic.names_note)
+        return Intent("memory_forget_entity", {"topic": _topic, **({"note": True, **({"many": True} if _ft.names_notes_plural(text or "") else {})}
+                                              if _ft.names_note(text or "") else {})})
 
     if _FORGET_LAST_RE.match(t) or _is_forget_command(t):
         return Intent("memory_forget_last", {})
@@ -1160,6 +1162,11 @@ def detect_intent(
     m = re.match(r"^(?:search|find|look up) (?:my )?notes (?:for |about )?(.+)$", t)
     if m:
         return Intent("note_search", {"query": m.group(1).strip()})
+
+    # --- NOTES LIST ("what notes do I have?") --- the member's OWN notes table, never the memory packet
+    # (a contact's note such as an allergy is a fact about that person, not one of the member's notes).
+    if _NOTE_LIST_RE.match(t):
+        return Intent("note_list", {})
 
     # --- BROAD PEOPLE SEARCH (after notes, to avoid collision) ---
     m = re.match(r"^(?:find|look up) (.+)$", t)
@@ -3049,6 +3056,8 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
                 due_time=slots.get("time") or None,
                 category=slots.get("category") or "general",
                 recurring_pattern=slots.get("recurrence") or None,
+                # a retrying brain tool call sends one; a voice/chat turn gets its turn's (reminder_turn_id; None = flag off or no turn identity)
+                request_id=slots.get("request_id") or _turn_request_id(),
             )
             reminder = await create_reminder_record(payload, user=user, db=db, stamps_at=stamps_at)
         reply = _format_response(intent, json.dumps(reminder, default=str))
@@ -3618,8 +3627,14 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamp
     failure (so ok:false still means real failure)."""
     slots = intent.slots or {}
     title = str(slots.get("title") or "").strip()
-    if not title:
-        return None
+    try:
+        from calendar_service import BareTitle, is_bare_title
+        if is_bare_title(title):      # a day alone is never an event: nothing is written, she asks what to call it
+            return BareTitle().line()
+    except Exception as exc:      # noqa: BLE001 - the door cannot load: the next block answers as main did
+        logger.debug("calendar title check unavailable: %s", exc)
+        if not title:
+            return None
     raw_date = slots.get("date")
     now = _zoe_now()
     if raw_date:
@@ -4086,6 +4101,38 @@ async def _execute_same_person_reply(intent: Intent, user_id: str, *, stamps_at:
 
 
 
+_NOTE_LIST_RE = re.compile(
+    r"^(?:(?:hey |ok |okay )?zoe[, ]+)?(?:"
+    r"what(?:'s| is| are)?(?: all)?(?: of)?(?: the)? (?:notes|sticky notes) (?:do )?(?:i|we) have(?: (?:saved|stored|written|on file))?"
+    r"|what(?:'s| is| are) in my notes"
+    r"|(?:show|list|read|tell|give)(?: me)?(?: all)?(?: of)? (?:my|the) (?:sticky )?notes(?: (?:back|out))?(?: to me)?"
+    r"|(?:show|list|read) (?:me )?(?:all )?(?:the )?notes (?:i|we) (?:have|made|saved|wrote|wrote down)"
+    r"|do i have any notes"
+    r"|(?:list|show|read) (?:out )?(?:all )?(?:my )?notes"
+    r")(?: please)?[?.! ]*$"
+)
+
+
+async def _execute_note_list_direct(intent: Intent, user_id: str) -> Optional[str]:
+    """List the member's own notes (``notes.user_id`` = the author, not deleted: the same rows note_search can see).
+    Reading is never gated by the kernel notes door. Empty is a valid answer: "You don't have any notes." Returns None
+    only on a genuine failure (the brain then answers, but never from a contact's notes: see zoe_memory_compose)."""
+    try:
+        from database import get_db_ctx
+
+        async with get_db_ctx() as db:
+            cursor = await db.execute(
+                "SELECT id, title, content, category, created_at FROM notes"
+                " WHERE user_id = ? AND deleted = 0 ORDER BY created_at DESC LIMIT 10",
+                (user_id,),
+            )
+            rows = [dict(r) for r in await cursor.fetchall()]
+        return _format_response(intent, json.dumps({"notes": rows}, default=str))
+    except Exception as exc:
+        logger.warning("note_list direct execution unavailable: %s", type(exc).__name__)  # class only: a DB error can carry query text and note content
+        return None
+
+
 async def _execute_note_search_direct(intent: Intent, user_id: str) -> Optional[str]:
     """Search the user's notes straight from the DB (mirrors mcp_server's
     note_search query) so 'search my notes for X' surfaces the user's OWN notes.
@@ -4241,7 +4288,7 @@ _GUEST_GATED_INTENTS = (
     "people_", "person_",
     "reminder_create", "reminder_list", "reminder_cancel",
     "memory_",   # remember/store/forget/count — all personal memory
-    "note_create", "note_search",
+    "note_create", "note_search", "note_list",
     "journal_",   # create + streak/prompt reads — a guest's journal doesn't exist
     "transaction_create", "transaction_summary",
 )
@@ -4521,6 +4568,14 @@ def _note_forget_session(user_id: str) -> None:
         pass
 
 
+def _turn_request_id():
+    try:
+        from reminder_turn_id import turn_request_id
+        return turn_request_id()
+    except Exception:  # noqa: BLE001 - the id is a safety net; without it a create is main's
+        return None
+
+
 async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Optional[memory_actor.Acting]" = None,
                          stamps_at: Optional[dict] = None) -> Optional[str]:
     # ^ shared write funnel: fail-open to least-privilege guest, not admin, when a
@@ -4691,7 +4746,8 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
         # "forget what I told you about my mum's heart": rows holding the whole topic, never a fuzzy sweep (forget_topic)
         import forget_topic
         _note_forget_session(user_id)
-        return await forget_topic.execute(user_id, str(intent.slots.get("topic") or ""), acting=acting)
+        return await forget_topic.execute(user_id, str(intent.slots.get("topic") or ""), acting=acting,
+                                          note=bool(intent.slots.get("note")), many=bool(intent.slots.get("many")))
 
     if intent.name == "memory_forget_entity" and intent.slots.get("undo"):
         # "keep the contact": put back the contact(s) + edges the last forget cascade removed.
@@ -5694,6 +5750,11 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
     # empty (a truthiness gate would wrongly treat it as a failure).
     if intent.name == "note_search":
         direct_result = await _execute_note_search_direct(intent, user_id)
+        if direct_result is not None:
+            return direct_result
+
+    if intent.name == "note_list":
+        direct_result = await _execute_note_list_direct(intent, user_id)
         if direct_result is not None:
             return direct_result
 
@@ -6869,6 +6930,15 @@ def _format_response(intent: Intent, raw_output: str) -> str:
             lines.append(f"  - {n.get('title', '?')}")
         return "\n".join(lines)
 
+    if intent.name == "note_list":
+        notes = data.get("notes", [])
+        if not notes:
+            return "You don't have any notes."
+        lines = [f"You have {len(notes)} note{'s' if len(notes) != 1 else ''}:"]
+        for n in notes:
+            lines.append(f"  - {n.get('title') or '?'}")
+        return "\n".join(lines)
+
     if intent.name == "weather":
         if "forecast" in data:
             items = data.get("forecast", [])
@@ -6988,6 +7058,26 @@ _CLIMATE_MODE_SLOT = {"cool": "cool", "heat": "heat", "dry": "dry", "fan": "fan_
                       "heat_cool": "heat_cool", "off": "off"}
 
 
+CLIMATE_NOT_ASKED = "I haven't switched anything on or off. Tell me the temperature or the mode you'd like."
+
+
+def _climate_turns(user_id: str) -> tuple:
+    """``(turns, how)``: what the member's own recent turns asked of a climate unit (``climate_ask`` tokens,
+    ``write_intent_gate.climate_asks``) and how to use it, from ``ZOE_WRITE_INTENT_GATE``:
+    ``"on"`` - a slot no turn backs is dropped (``[]`` when no turn is noted in the window, the set is incomplete, or it cannot
+    be read: then nothing is backed);  ``"shadow"`` - the same is worked out and LOGGED, and the slots are sent as on main;
+    ``"off"`` - turns are not noted at all, so there is nothing to check against and the slots run exactly as on main."""
+    try:
+        import write_intent_gate
+
+        how = write_intent_gate.mode()
+        if how == "off":
+            return [], "off"
+        return (write_intent_gate.climate_asks(user_id) or []), ("shadow" if how == "shadow" else "on")
+    except Exception:  # noqa: BLE001 - no evidence = nothing backed
+        return [], "on"
+
+
 async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
     """``smart_home`` with climate slots, through ``smart_home_service.resolve_smart_home`` (the one resolver, the one sender,
     the kernel's door): a mode, then a fan speed, then a temperature or a change, each its own command, said in order. The
@@ -7016,9 +7106,27 @@ async def _execute_climate_slots(slots: dict, user_id: str) -> Optional[str]:
 
     steps: list = []
     mode = str(slots.get("mode") or "").strip().lower().replace(" ", "_")
+    fan = str(slots.get("fan") or "").strip().lower()
+    wants_degrees = slots.get("temperature") not in (None, "") or slots.get("delta") not in (None, "")
+    if mode or fan:
+        # A mode sent to a unit that is off turns it on, and "off" turns it off. The model adds these slots to plain set-point
+        # requests (live 2026-12-06), so each is sent only when every one of the person's own recent turns asked for it.
+        import climate_ask
+
+        turns, how = _climate_turns(user_id)
+        if how != "off":                        # off = turns are not noted: main's behaviour, nothing checked
+            verdict = "CLIMATE_SLOT_DROPPED" if how == "on" else "CLIMATE_SLOT_WOULD_DROP"    # shadow observes, never drops
+            why = "not_asked" if turns else "no_turn"
+            if mode and not climate_ask.backs_mode(mode, turns):
+                logger.info("%s slot=mode reason=%s", verdict, why)                             # codes only
+                mode = mode if how == "shadow" else ""
+            if fan and not climate_ask.backs_fan(fan, turns):
+                logger.info("%s slot=fan reason=%s", verdict, why)
+                fan = fan if how == "shadow" else ""
+            if not (mode or fan or wants_degrees):
+                return CLIMATE_NOT_ASKED        # only a slot the person never asked for: nothing is sent, said plainly
     if mode:
         steps.append(("set_hvac_mode", {"setting": _CLIMATE_MODE_SLOT.get(mode, mode)}))
-    fan = str(slots.get("fan") or "").strip().lower()
     if fan:
         steps.append(("set_fan_mode", {"setting": fan}))
     if slots.get("temperature") not in (None, ""):
