@@ -790,8 +790,11 @@ def _preference(text: str) -> Optional[tuple[str, bool, str]]:
     m = _PREF_FAV_RE.search(t) or _PREF_CHOICE_RE.search(t)
     if m:
         # a negated ("is not Earl Grey") or qualified ("... at work") value asserts no replaceable single value
-        vwords = set(re.findall(r"[a-z']+", t[m.end() - 1:].lower()))
-        if vwords & (_PREF_NEGATORS | _PREF_QUALIFIERS) or any(w.endswith("n't") for w in vwords):
+        # an exception ("anything except green tea") or several values ("green and jasmine") name no single value either
+        vtext = t[m.end() - 1:]
+        vwords = set(re.findall(r"[a-z']+", vtext.lower()))
+        if (vwords & (_PREF_NEGATORS | _PREF_QUALIFIERS | _PREF_EXCEPTIONS) or any(w.endswith("n't") for w in vwords)
+                or re.search(r"\b(?:and|or)\b|&", vtext, re.IGNORECASE)):   # a comma may only describe the value ("Earl Grey, a smoky blend")
             return None
         return m.group(1).lower(), True, _pref_owner(t[:m.start()])
     m = _PREF_LIKES_RE.match(t)
@@ -803,8 +806,9 @@ def _preference(text: str) -> Optional[tuple[str, bool, str]]:
     words = re.findall(r"[a-z']+", body.lower())
     if words and words[0].endswith("ing"):
         return None     # an activity ("likes making green tea") names no preferred value of the thing
-    if len(words) < 2 or (_PREF_QUALIFIERS | _PREF_NEGATORS | _PREF_EXCEPTIONS) & set(words) or any(w.endswith("n't") for w in words):
-        return None     # a negated or exception-bearing likes ("likes everything except green tea") asserts no replaceable value
+    if len(words) < 2 or (_PREF_QUALIFIERS | _PREF_NEGATORS | _PREF_EXCEPTIONS | {"of"}) & set(words) or any(w.endswith("n't") for w in words):
+        return None     # a negated, exception-bearing or aspect likes ("likes everything except green tea", "likes the smell of
+                        # green tea") asserts no replaceable value of the thing
     subj = re.match(r"^\W*((?:the\s+)?user|i|he|she|they|[a-z]+)\s+", t, re.IGNORECASE)
     return words[-1], False, _pref_owner(subj.group(1) if subj else "")
 

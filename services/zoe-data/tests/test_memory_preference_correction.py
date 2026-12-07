@@ -136,3 +136,14 @@ def test_liking_another_thing_never_replaces_a_favourite(new):
     """Control while writing: without the stored-singular guard -> ("update", "m1") and the favourite is lost."""
     assert mq.classify_against_existing(new, [("m1", "User's favourite tea is Earl Grey")]) == ("add", None)
     assert mq.classify_against_existing("User prefers oat milk latte", [("m1", "User's favourite latte is soy")]) == ("update", "m1")
+
+
+@pytest.mark.parametrize("new,old", [
+    ("User's favourite tea is Earl Grey", "User likes the smell of green tea"),                  # an aspect of a tea, not a liked tea
+    ("User's tea of choice is anything except green tea", "User likes smoked lapsang souchong tea"),  # an exclusion names no value
+    ("User's favourite tea is anything but green tea", "User likes smoked lapsang souchong tea"),
+    ("User's favourite tea is green and jasmine", "User likes Earl Grey tea"),                   # several values: not one favourite
+])
+def test_an_aspect_exception_or_several_values_never_retire_a_like(new, old):
+    """Codex review 2026-12-07: each of these returned ("update", "m1") and lost a still-true like; the parent commit added."""
+    assert mq.classify_against_existing(new, [("m1", old)]) == ("add", None)
