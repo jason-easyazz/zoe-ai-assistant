@@ -287,6 +287,39 @@ async def test_quiet_hours_keep_the_late_wording_through_the_deferral(world, mon
 
 
 @pytest.mark.asyncio
+async def test_a_late_fired_reminder_keeps_its_this_was_due_wording_through_quiet_hours(world, monkeypatch):
+    """A recovered reminder fired late is worded "This was due at ...". Deferred by quiet hours, the follow-up row must keep that wording
+    (``late_text_matches`` accepts the fired-late line, built from the phrase file) and deliver it when quiet hours end."""
+    _seed(world, minutes_ago=30)
+    await _scan(world)
+    world.db.conn.execute("UPDATE proactive_scheduled SET send_at = ? WHERE item_id = 'r1'",
+                          ((datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),))
+    world.db.conn.commit()
+    world_sender = _engine.fire_notification
+    monkeypatch.setattr(_engine, "fire_notification", _REAL_FIRE)
+    monkeypatch.setattr(_engine, "_is_in_quiet_hours", lambda *a, **k: True)
+    real_serialised = scan._serialised
+    monkeypatch.setattr(scan, "_serialised", lambda db, rid: real_serialised(db or world.db, rid))
+    await world.due()
+    assert world.deliveries == []                                        # deferred by quiet hours
+    (waiting,) = world.db.conn.execute("SELECT message FROM proactive_scheduled WHERE item_id = 'r1' AND fired = 0").fetchall()
+    assert waiting[0].startswith("This was due at ") and "take the bread out" in waiting[0]
+    monkeypatch.setattr(_engine, "fire_notification", world_sender)      # quiet hours end
+    await world.due()
+    assert len(world.deliveries) == 1 and world.delivered[0][1].startswith("This was due at ")
+
+
+def test_the_late_matcher_accepts_the_fired_late_lines_and_the_old_format_and_nothing_else():
+    import voice_phrases
+    for pid in ("reminder_late", "reminder_late_retry"):
+        for due in ("9 PM", "9:30 AM yesterday", "9 PM on Monday"):
+            assert scan.late_text_matches(voice_phrases.say(pid, "k", due=due, reminder="Call Dana"), "09:00", "Call Dana")
+            assert not scan.late_text_matches(voice_phrases.say(pid, "k", due=due, reminder="Call Dana"), "09:00", "Dana")
+    assert scan.late_text_matches(f"{scan.LATE_NOTE}09:00: Call Dana", "09:00", "Call Dana")        # a row stored by an earlier build
+    assert not scan.late_text_matches("This was due at 9 PM: something else", "09:00", "Call Dana")
+
+
+@pytest.mark.asyncio
 async def test_a_renamed_reminder_keeps_none_of_the_old_late_text(world):
     """The late wording is rebuilt from the CURRENT title and must equal it exactly: 'Call Dana' renamed to 'Dana' does not bring back 'Call'."""
     _seed(world, rid="r1", title="Dana", minutes_ago=5)
