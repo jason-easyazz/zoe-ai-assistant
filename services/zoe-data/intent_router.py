@@ -1977,14 +1977,16 @@ def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
     Recurring, modified-weekday, named-time, and other complex phrases fall back to NLU. A day named by its ordinal ("on the 21st
     of December", "on December the 21st", "on the 21st") is read here and taken out of the title; a day of this year already
     gone by only a few days comes back as ``date_unclear`` (the words said) and no ``date``, so the executor asks instead of
-    setting it. ``today`` is the household's (``today_for_zoe_tz``) unless a test passes one.
+    setting it. ``today`` is the one ``_parse_date`` has always defaulted to here (the box's date) unless a caller passes one.
     """
 
     raw = re.sub(r"\s+", " ", str(text or "")).strip()
     if not raw:
         return None
     if today is None:
-        today = today_for_zoe_tz()
+        from datetime import date as _date
+
+        today = _date.today()
     relative_slots = _extract_relative_reminder_slots(raw)
     if relative_slots:
         return relative_slots
