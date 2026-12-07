@@ -232,6 +232,23 @@ def choose_levers(rows: "list[dict[str, Any]]", pin: "Optional[Levers]" = None, 
 BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
 
 
+def write_atomic(path: Path, text: str) -> None:
+    """Replace ``path`` with ``text`` so that a reader, a kill or a failed write never sees an empty or half-written file: write a temp file in the SAME directory, fsync it,
+    then ``os.replace`` (atomic on one filesystem). On any failure the temp file is removed and the old file is left exactly as it was. The window's marker is the list of units
+    a recovery still has to wake: ``Path.write_text`` truncates first, and an empty marker reads as "no marker"."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
 def proc_starttime(stat_text: str) -> "Optional[int]":
     """Field 22 of ``/proc/<pid>/stat`` (start time in clock ticks since boot): with the pid it names ONE process for the life of a boot. The command name (field 2) may contain
     spaces and brackets, so the fields are counted from the LAST ')'. None when the text is not a stat line."""
@@ -1742,7 +1759,7 @@ class NightWindow(bk.Window):
             starttime, boot_id = None, ""
         # ``state``: "open" while this window still owes (and will do) the restore; "restore_failed" once its restore gave up (``mark_restore_failed``). A retry may treat
         # ONLY an "open" marker of a proven-live owner as "nothing to do": after a failed restore the owner is still alive for a moment (it writes its report) but owes nothing more.
-        self.cfg.marker.write_text(json.dumps({"pid": os.getpid(), "starttime": starttime, "boot_id": boot_id, "state": self.marker_state, "run_id": self.run_id, "mode": self.mode, "started": self.started_iso,
+        write_atomic(self.cfg.marker, json.dumps({"pid": os.getpid(), "starttime": starttime, "boot_id": boot_id, "state": self.marker_state, "run_id": self.run_id, "mode": self.mode, "started": self.started_iso,
                                                "stopped": list(self.stopped), "transients": sorted(NIGHT_UNITS.values())}))
 
     # ── time ──
@@ -3419,9 +3436,9 @@ class NightWindow(bk.Window):
                 failed.append(unit)
         if failed:
             self.restore_status = "NOT HEALTHY: " + ", ".join(failed) + ("; " + KOKORO + " could not be stopped" if self.speech_stop_failed else "") + (f"; {self.marker_note}" if self.marker_note else "") + self.event_note()
-            self.attempt("the restore alarm", self.alarm, failed)
-            if not self.dry:
+            if not self.dry:                              # BEFORE the alarm: while the alarm writes its files this owner is still alive, and its marker must not read "open"
                 self.attempt("marking the marker restore_failed", self.mark_restore_failed)
+            self.attempt("the restore alarm", self.alarm, failed)
             self.restore_ok = False
             return False
         if not self.dry:
@@ -3449,9 +3466,9 @@ class NightWindow(bk.Window):
         self.restore_ok = False                              # the safety net: only a bug in the restore's own code gets here
         left = list(self.stopped) or [BRAIN]
         self.restore_status = "NOT HEALTHY: " + ", ".join(left)
-        self.attempt("the restore alarm", self.alarm, left)
-        if not self.dry:
+        if not self.dry:                                  # before the alarm, as in ``restore_all``
             self.attempt("marking the marker restore_failed", self.mark_restore_failed)
+        self.attempt("the restore alarm", self.alarm, left)
         return False
 
     # ── the night reports, and a slow night ──
