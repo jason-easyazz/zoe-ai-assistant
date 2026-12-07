@@ -212,17 +212,31 @@ async def test_the_cancel_reads_every_active_reminder_and_no_finished_one_off(st
 
 async def test_a_named_cancel_drops_the_note_of_the_reminder_just_set(store):
     """Review 2026-12-08: set reminder A, cancel B by name, then "cancel that" deleted A, because the note of "the reminder just
-    set" still pointed at A. After a named cancel nothing is bound, so "cancel that" cannot reach A."""
+    set" still pointed at A. A named cancel drops THIS conversation's note only: a reminder set in another conversation is still
+    "that" there. With no conversation named the notes are title-keyed and cannot be told apart, so all of them go."""
+    def named_cancel(conversation):
+        intent = Intent("reminder_cancel", {"query": "call the plumber", "named": True})
+        if conversation:
+            intent.conversation = conversation
+        return intent_router.execute_intent(intent, UID)
+
+    rows = [{"id": "r-A", "title": "Water the ferns", "due_date": None, "due_time": None},
+            {"id": "r-B", "title": "Call the plumber", "due_date": None, "due_time": None}]
     intent_router._JUST_SET_REMINDER.clear()
-    intent_router._note_reminder_just_set(UID, "r-A", "Water the ferns", "conv-1")
-    assert intent_router._reminder_just_set(UID, "Water the ferns", "conv-1") == "r-A"
-    store["rows"] = [{"id": "r-A", "title": "Water the ferns", "due_date": None, "due_time": None},
-                     {"id": "r-B", "title": "Call the plumber", "due_date": None, "due_time": None}]
-    assert await _cancel("call the plumber") == "Reminder cancelled: Call the plumber."
+    intent_router._note_reminder_just_set(UID, "r-A", "Water the ferns", "conv-1")       # A was set in conversation 1
+    intent_router._note_reminder_just_set(UID, "r-C", "Feed the cat", "conv-2")          # C in conversation 2
+    store["rows"] = rows
+    assert await named_cancel("conv-1") == "Reminder cancelled: Call the plumber."
     assert store["deleted"] == [(UID, "r-B", True)]
-    assert intent_router._reminder_just_set(UID, "Water the ferns", "conv-1") is None       # A is no longer "that"
+    assert intent_router._reminder_just_set(UID, "Water the ferns", "conv-1") is None       # A is no longer "that" in conv-1
     assert not intent_router._conversation_spoke_of_a_reminder(UID, "conv-1")
-    assert UID not in intent_router._JUST_SET_REMINDER
+    assert intent_router._reminder_just_set(UID, "Feed the cat", "conv-2") == "r-C"         # conv-2's "that" is untouched
+    assert intent_router._conversation_spoke_of_a_reminder(UID, "conv-2")
+
+    intent_router._JUST_SET_REMINDER.clear()                                               # no conversation named: title-keyed
+    intent_router._note_reminder_just_set(UID, "r-A", "Water the ferns")
+    assert await named_cancel("") == "Reminder cancelled: Call the plumber."
+    assert intent_router._reminder_just_set(UID, "Water the ferns") is None and UID not in intent_router._JUST_SET_REMINDER
 
 
 async def test_two_matches_ask_and_cancel_nothing(store):
