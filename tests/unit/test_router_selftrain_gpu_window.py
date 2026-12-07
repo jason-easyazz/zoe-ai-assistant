@@ -159,6 +159,23 @@ def test_all_clear_passes():
     gw.check_guards(_clock(), _probes(), now=NIGHT, log=lambda m: None)
 
 
+@pytest.mark.parametrize("planned, margin", [("REHEARSE_PLANNED_MIN", "REHEARSE_VOICE_MARGIN_MIN"), ("GPU_PLANNED_MIN", "VOICE_MARGIN_MIN")])
+def test_the_rehearsal_and_manual_windows_pass_the_real_guards(planned, margin):
+    """The rehearsal test below replaces check_guards, so it could not see that the rehearsal's own clock no longer fitted:
+    once the restore reserve covered every brain try, 45 planned minutes left 19 of training and EVERY --rehearse refused.
+    Here the REAL plan_clock and the REAL check_guards run with healthy, idle probes on the constants main() uses.
+    Control in-test: the old 45-minute rehearsal plan is refused by the same guard."""
+    day = datetime(2026, 12, 3, 12, 0)
+    probes = _probes()
+    clock = gw.plan_clock(day, end_by=None, planned_min=getattr(rs, planned), voice_margin_min=getattr(rs, margin))
+    gw.check_guards(clock, probes, now=day, log=lambda m: None)                       # raises SystemExit if it does not fit
+    assert clock.train_budget_s(day) >= 20 * 60 + 5 * 60, "at least five minutes of slack over the guard's floor"
+    old = gw.plan_clock(day, end_by=None, planned_min=45, voice_margin_min=rs.REHEARSE_VOICE_MARGIN_MIN)
+    with pytest.raises(SystemExit) as ei:
+        gw.check_guards(old, probes, now=day, log=lambda m: None)
+    assert "training budget" in str(ei.value)
+
+
 @pytest.mark.parametrize("over", [
     {"unit_active": lambda u: u == gw.NIGHT_UNIT},                       # night window running
     {"marker_exists": lambda: True},                                     # night window marker present

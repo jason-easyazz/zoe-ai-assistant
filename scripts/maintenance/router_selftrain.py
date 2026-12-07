@@ -156,7 +156,11 @@ POST_DEPLOY_TOLERANCE_PCT = 2.0
 GPU_BATCH = 8
 GPU_ACCUM = 2
 GPU_PLANNED_MIN = 120      # a manual GPU run's budget: ~30 min training + export + 4 evals + replay
-REHEARSE_PLANNED_MIN = 45
+# The rehearsal's planned window. It only trains REHEARSE_STEPS steps, but its clock must still pass the SAME guards as a real
+# run: planned minutes - the voice margin - the window's restore reserve (gpu_train_window.RESTORE_BUDGET_S, ~21 min) must
+# leave the guards' 20-minute training floor. 45 left 19 min once the reserve covered every brain try (every --rehearse then
+# refused before training); 60 leaves ~34. Pinned against the real guard by test_the_rehearsal_and_manual_windows_pass_the_real_guards.
+REHEARSE_PLANNED_MIN = 60
 REHEARSE_VOICE_MARGIN_MIN = 5
 REHEARSE_STEPS = 8         # optimizer steps in a rehearsal
 CPU_UNATTENDED_HOURS = 10  # a CPU round at ~53 s/step: what an unattended CPU run is assumed to need (the night-band check)
