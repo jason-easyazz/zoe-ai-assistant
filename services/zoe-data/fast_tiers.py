@@ -469,6 +469,12 @@ def _take_calendar_read(user_id: str, session_id: str, kwargs: dict) -> Optional
 async def _calendar_reask_tier(text: str, user_id: str, session_id: str, memo: dict):
     """The previous turn was a calendar read and this one re-asks for one other day: the same Tier-0 read for that day. NEVER raises."""
     try:
+        import expert_dispatch as _xd
+
+        # The same switch the resolver's Tier-0 read sits behind (ZOE_EXPERT_ENABLED): with it off there is no fast calendar
+        # read on this lane, so a memo left from before it was switched off answers nothing and the turn goes on as before.
+        if not _xd.is_enabled():
+            return None
         import skybridge_service as _sb
         from conversation_cues import calendar_reask_day
 
@@ -481,8 +487,6 @@ async def _calendar_reask_tier(text: str, user_id: str, session_id: str, memo: d
         if not reply:
             return None
         _remember_calendar_read(user_id, session_id, intent)      # "No, Saturday" after that is a re-ask too
-        import expert_dispatch as _xd
-
         return _xd.DispatchResult(domain="calendar", reply=reply, intent="calendar_show", tier="calendar_reask")
     except Exception as exc:  # never let the tier break a turn
         logger.warning("fast_tiers calendar re-ask failed (non-fatal): %s", exc)

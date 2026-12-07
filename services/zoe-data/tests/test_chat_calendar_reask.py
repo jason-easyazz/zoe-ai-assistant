@@ -345,3 +345,24 @@ def test_both_chat_fast_path_sites_hand_the_re_ask_bit_to_the_persistence_task_t
 def test_only_the_chat_profile_turns_the_re_ask_on():
     on = [name for name, prof in fast_tiers.CHANNEL_PROFILES.items() if prof.get("calendar_reask")]
     assert on == ["chat"]
+
+
+def test_with_the_expert_switch_off_a_memo_left_from_before_answers_nothing(world, monkeypatch):
+    """Review on #2840 (round 3): the re-ask ran ahead of the resolver's own ZOE_EXPERT_ENABLED check, so a memo left from a
+    read made while the switch was on still produced a fast calendar reply after it was switched off - a live change with the
+    flag off. The re-ask sits behind the same switch: memo present, switch off = no calendar read and no re-ask reply.
+    Control in-test: the same memo with the switch on reads Friday."""
+    import expert_dispatch
+
+    first = _turn(world, "What's on Thursday?")
+    assert first is not None and first.tier == "tier0"
+    assert fast_tiers._CALENDAR_READS, "precondition: the read left a memo"
+    world.reads.clear()
+    monkeypatch.setattr(expert_dispatch, "is_enabled", lambda: False)          # switched off between the two turns
+    res = _turn(world, "No, Friday")
+    _no_reask(world, res)
+    assert world.reads == [], "no calendar read of any kind with the switch off"
+    # control: switch on again, same sequence -> Friday is read
+    monkeypatch.setattr(expert_dispatch, "is_enabled", lambda: True)
+    res = _thursday_then(world, "No, Friday")
+    _reads_friday(world, res)
