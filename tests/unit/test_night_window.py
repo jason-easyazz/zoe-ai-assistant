@@ -1725,12 +1725,22 @@ def test_a_retry_refused_by_a_live_windows_lock_is_not_a_failure_but_a_dead_owne
     w, host, cfg = make(tmp_path, argv=["--restore-only"], active={u: False for u in nw.STOP_ORDER})
     host.files[str(cfg.marker)] = json.dumps({"pid": 4242, "run_id": "x", "stopped": [nw.BRAIN]})
     host.present.add("/proc/4242")
+    host.files[str(cfg.marker)] = json.dumps({"pid": 4242, "starttime": 777001, "run_id": "x", "stopped": [nw.BRAIN]})
     host.files["/proc/4242/cmdline"] = "python\0/x/night_window.py\0--cells-only"
+    stat = "4242 (python3 (night) x) S 1 4242 4242 0 -1 4194304 100 0 0 0 5 1 0 0 20 0 3 0 {} 1000 200 18446744073709551615"
+    host.files["/proc/4242/stat"] = stat.format(777001)
+    assert nw.proc_starttime(stat.format(777001)) == 777001 and nw.proc_starttime("garbage") is None      # field 22, counted after the LAST ')'
     fd = os.open(cfg.lock_path, os.O_CREAT | os.O_RDWR, 0o666)
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)                                           # the live window holds the brain
     try:
         assert nw.main(["--restore-only", "--night-dir", str(cfg.night_dir)], host_factory=lambda lg: host, cfg=cfg) == nw.EXIT_OK
         assert wake_order(host) == []                                                       # and it woke nothing
+        host.files["/proc/4242/stat"] = stat.format(990555)                                  # the SAME pid and command line, but another process: the owner died and its pid was reused
+        assert nw.main(["--restore-only", "--night-dir", str(cfg.night_dir)], host_factory=lambda lg: host, cfg=cfg) == nw.EXIT_REFUSED
+        host.files["/proc/4242/stat"] = stat.format(777001)
+        host.files[str(cfg.marker)] = json.dumps({"pid": 4242, "run_id": "x", "stopped": [nw.BRAIN]})      # a marker from an older build (no start time) is never proven
+        assert nw.main(["--restore-only", "--night-dir", str(cfg.night_dir)], host_factory=lambda lg: host, cfg=cfg) == nw.EXIT_REFUSED
+        host.files[str(cfg.marker)] = json.dumps({"pid": 4242, "starttime": 777001, "run_id": "x", "stopped": [nw.BRAIN]})
         host.files["/proc/4242/cmdline"] = "some other program"                              # the owner is gone; a landing holds the lock: the restore is really waiting
         assert nw.main(["--restore-only", "--night-dir", str(cfg.night_dir)], host_factory=lambda lg: host, cfg=cfg) == nw.EXIT_REFUSED
         assert wake_order(host) == []
