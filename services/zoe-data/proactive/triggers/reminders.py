@@ -173,7 +173,7 @@ async def _note_gap(scheduled_id: str, note: str, *, consume: bool = False) -> N
 
 
 async def _show_missed(scheduled_id: str, user_id: str, message: str, item_id: str, due_utc: datetime,
-                       late_s: int, now_utc: datetime, erase_gen: int | None = None) -> None:
+                       late_s: int, now_utc: datetime, erase_gen: int | None = None) -> bool:
     """A stale one-shot: into the notification centre as missed, row consumed with the gap recorded. Not pushed, not spoken.
 
     The write goes through ``notifications_store.create_with_reason`` (the one door): it takes the member's erase gate and drops the
@@ -188,13 +188,14 @@ async def _show_missed(scheduled_id: str, user_id: str, message: str, item_id: s
     nid, why = await notifications_store.create_with_reason(
         user_id, "reminder_missed", "Missed reminder", text, {"reminder_id": item_id} if item_id else None,
         dedupe_id=scheduled_id, scheduled_at=erase_gen)
+    if why == "off":
+        return False
     if why == "failed":
         raise RuntimeError("missed reminder could not be shown")
     if nid:
-        try:   # the live nudge that makes an open panel reload; best-effort, the notice is already stored
+        try:   # the live nudge that makes an open panel reload (content-free, see above); best-effort, the notice is already stored
             from push import broadcaster as _broadcaster
-            await _broadcaster.broadcast("all", "notification_created", {"id": nid, "type": "reminder_missed",
-                                         "title": "Missed reminder", "message": text, "delivered": False}, user_id=user_id)
+            await _broadcaster.broadcast("all", "notification_created", {"type": "reminder_missed", "delivered": False}, user_id=user_id)
         except Exception:  # noqa: BLE001
             log.debug("reminder_gap: no live nudge for %s", scheduled_id)
     outcome = "shown_missed" if nid or why == "duplicate" else f"dropped_{why}"
@@ -202,6 +203,7 @@ async def _show_missed(scheduled_id: str, user_id: str, message: str, item_id: s
                     + ("shown as missed, not pushed" if outcome == "shown_missed" else f"not shown ({why})"), consume=True)
     log.warning("reminder_gap scheduled=%s item=%s due=%s late_s=%d outcome=%s",
                 scheduled_id, item_id or "-", _utc_iso(due_utc), late_s, outcome)
+    return True
 
 
 def _utc_iso(dt: datetime) -> str:
@@ -368,8 +370,9 @@ async def _fire_reminder(pending_id: str, user_id: str = "", message: str = "") 
         late_s = int((now - due).total_seconds()) if due else 0
         if late_s > _LATE_AFTER_S:
             if late_s > _STALE_ONE_SHOT_S and not await _is_recurring_reminder(item_id):
-                await _show_missed(pending_id, user_id, message, item_id, due, late_s, now, erase_gen)
-                return
+                if await _show_missed(pending_id, user_id, message, item_id, due, late_s, now, erase_gen):
+                    return
+                # the notification centre is off: no missed notice can be kept, so the reminder is delivered (said late) below
             import voice_phrases
             words = _due_words(due, now)
             if (_row_get(claim, "attempts") or 0) == 0:

@@ -34,6 +34,8 @@ import voice_phrases
 
 pytestmark = pytest.mark.ci_safe
 
+_REAL_CREATE = notifications_store.create_with_reason
+
 UTC = timezone.utc
 
 
@@ -380,3 +382,33 @@ async def test_missed_notice_retry_after_a_failed_consume_adds_no_second_notice(
     assert len(delivered["shown"]) == 1
     assert {k["dedupe_id"] for k in delivered["kw"]} == {"s7"}
     assert store.scheduled["s7"]["fired"] == 1
+
+
+# ── notifications switched off: delivered as before, never dropped ─────────────
+
+@pytest.mark.asyncio
+async def test_stale_one_shot_is_delivered_when_notifications_are_off(store, delivered, monkeypatch):
+    monkeypatch.setattr(notifications_store, "create_with_reason", _REAL_CREATE)      # the REAL store: it answers "off"
+    monkeypatch.setenv("ZOE_NOTIFICATIONS", "off")
+    _row(store, "s8", timedelta(hours=5))
+    await reminders._fire_reminder("s8", "u-test", "water the ferns")
+    assert [d["message"].endswith(": water the ferns") for d in delivered["pushed"]] == [True]   # pushed, not consumed silently
+    assert delivered["shown"] == [] and store.scheduled["s8"]["fired"] == 1                      # fire_notification consumed it by delivering
+
+
+# ── the live nudge carries no words ────────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_the_live_nudge_for_a_missed_notice_carries_no_reminder_words(store, delivered, monkeypatch):
+    sent = []
+
+    async def broadcast(*args, **kw):
+        sent.append((args, kw))
+
+    import sys
+    import types
+    monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=types.SimpleNamespace(broadcast=broadcast)))
+    _row(store, "s9", timedelta(hours=5))
+    await reminders._fire_reminder("s9", "u-test", "water the ferns")
+    assert len(sent) == 1 and sent[0][0][:2] == ("all", "notification_created")
+    assert "ferns" not in repr(sent) and "message" not in sent[0][0][2] and "title" not in sent[0][0][2]
