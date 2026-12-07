@@ -1249,13 +1249,17 @@ async def _honest_promise_text(reply: str, started: float, user_id: str, kwargs:
 
 def _brain_streaming_lanes(message: str, session_id: str, user_id: str = "", *, _route_: tuple, **kwargs: Any) -> AsyncIterator[str]:
     """The lanes, then the honest-promise filter OUTSIDE the commitments recorder (so the ledger still sees what she said)."""
-    started = _receipts_clock()
-    out = _brain_streaming_lanes_tracked(message, session_id, user_id, _route_=_route_, **kwargs)
-    if kwargs.get("replay_isolation"):
-        return out
     try:
         import honest_promise
 
+        filtering = not kwargs.get("replay_isolation") and honest_promise._mode() != "off"     # the ONE flag read; off / replay touch nothing else
+    except Exception:  # noqa: BLE001
+        filtering = False
+    if not filtering:
+        return _brain_streaming_lanes_tracked(message, session_id, user_id, _route_=_route_, **kwargs)
+    started = _receipts_clock()
+    out = _brain_streaming_lanes_tracked(message, session_id, user_id, _route_=_route_, **kwargs)
+    try:
         return honest_promise.wrap(out, _can_arm(user_id, message), _backed(user_id, started, _receipts_turn()))
     except Exception:  # noqa: BLE001 - a filter must never stop a turn
         return out

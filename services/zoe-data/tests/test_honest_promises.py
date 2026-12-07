@@ -55,6 +55,23 @@ def test_commitments_off_is_main_exactly_no_hold_no_rewrite_no_extra_read(monkey
     assert asyncio.run(bd._honest_promise_text(PROMISE, 0.0, MEMBER, {})) == PROMISE
 
 
+def test_commitments_off_or_replay_the_dispatch_wrapper_touches_no_receipt_state(monkeypatch):
+    """Off (and replay) is main exactly in the dispatcher too: no receipt clock read, no turn begun, the very tracked stream returned."""
+    import brain_dispatch as bd
+    import write_receipts
+
+    sentinel = object()
+    monkeypatch.setattr(bd, "_brain_streaming_lanes_tracked", lambda *a, **k: sentinel)
+    touched = []
+    monkeypatch.setattr(write_receipts, "now", lambda: touched.append("now") or 0.0)
+    monkeypatch.setattr(write_receipts, "begin", lambda: touched.append("begin") or None)
+    monkeypatch.setenv(cm.ENV, "off")
+    assert bd._brain_streaming_lanes("hi", "s", MEMBER, _route_=()) is sentinel
+    monkeypatch.setenv(cm.ENV, "shadow")
+    assert bd._brain_streaming_lanes("hi", "s", MEMBER, _route_=(), replay_isolation=True) is sentinel
+    assert touched == []
+
+
 def test_commitments_off_a_card_rebuild_makes_no_extra_forgotten_read_or_gate(env, card, monkeypatch):
     import user_erase_gate as erase_gate
 
