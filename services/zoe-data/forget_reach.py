@@ -172,7 +172,7 @@ TABLES: tuple[Store, ...] = (
     _t("member_identities", METADATA, REACHED, member="member_identities.forget_user"),     # the member's own emails / phone numbers
     _t("event_alarms", METADATA, OUT_OF_SCOPE, _NOWORDS),
     _t("ambient_memory", WORDS, GAP, "Ambient captured memory text; neither path reaches it."),
-    _t("notifications", WORDS, REACHED, member="notifications_store.forget_user"),   # every row of the member, any writer; no entity eraser
+    _t("notifications", WORDS, REACHED, member="notifications_store.forget_user", entity="notifications_store.erase_entity"),   # every row of the member, any writer; the entity forget drops rows naming the entity
     _t("music_listening_events", METADATA, OUT_OF_SCOPE, "Listening history: titles/artists, no household words; the music journal has its own controls."),
     # --- proactive / voice delivery plumbing ---
     _t("proactive_deliveries", DERIVED, REACHED, member=_DERIVED_M),   # delivery ledger rows keyed by candidate (cue words)
