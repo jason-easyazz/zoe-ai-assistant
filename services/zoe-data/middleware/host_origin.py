@@ -192,6 +192,20 @@ def route_template(scope: dict) -> str:
         return "<unknown>"
 
 
+_KNOWN_METHODS = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"})
+
+
+def _log_method(method: Any) -> str:
+    """A request method is an arbitrary client token: only a known verb is logged, anything else is ``OTHER``."""
+    m = method.upper() if isinstance(method, str) else ""
+    return m if m in _KNOWN_METHODS else "OTHER"
+
+
+def _log_text(value: Any, limit: int = 80) -> str:
+    """Bound a logged string and drop control characters (newlines, ANSI escapes) so it cannot forge log lines."""
+    return "".join(c for c in str(value) if c.isprintable())[:limit]
+
+
 def _fp(value: Optional[str]) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:8] if value else "-"
 
@@ -228,8 +242,8 @@ class HostOriginMiddleware:
             return
         cls, offending = verdict
         kind = scope["type"]
-        method = "WS" if kind == "websocket" else str(scope.get("method", "?"))
-        template = route_template(scope)
+        method = "WS" if kind == "websocket" else _log_method(scope.get("method"))
+        template = _log_text(route_template(scope))
         action = "refused" if m == "enforce" else "would_refuse"
         log_throttled(
             logger, logging.WARNING, f"host-origin:{m}:{cls}:{method}:{template}",

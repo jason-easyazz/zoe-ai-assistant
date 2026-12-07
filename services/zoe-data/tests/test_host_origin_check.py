@@ -326,3 +326,47 @@ def test_main_registers_the_middleware_between_cors_and_relay():
     relay = [m.start() for m in re.finditer(r"app\.add_middleware\(relay_ingress\.RelayIngressMiddleware\)", src)]
     assert len(cors) == len(mine) == len(relay) == 1
     assert cors[0] < mine[0] < relay[0]
+
+
+def _hostile_scope(method: str) -> dict:
+    hdrs = [
+        (b"host", b"evil\r\nFORGED line\x1b[31m.example"),
+        (b"origin", b"https://o\nrigin\x1b[2J.example"),
+    ]
+    return {"type": "http", "method": method, "path": "/api/things", "raw_path": b"/api/things", "query_string": b"",
+            "headers": hdrs, "scheme": "http", "server": ("testserver", 80), "client": ("1.2.3.4", 1), "app": _bare_app()}
+
+
+def _drive(scope: dict) -> None:
+    import asyncio
+
+    async def inner(scope, receive, send):
+        return None
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(msg):
+        return None
+
+    asyncio.run(HostOriginMiddleware(inner, allowed_origins=lambda: [BOX_ORIGIN])(scope, receive, send))
+
+
+@pytest.mark.parametrize("method", ["GET\nFAKE LOG LINE", "\x1b[31mPWN", "X" * 500, "get"])
+def test_hostile_method_host_origin_never_reach_the_log_verbatim(monkeypatch, caplog, method):
+    """A crafted method (any token) plus a foreign Host/Origin with newlines and ANSI escapes cannot inject text into the log:
+    unknown methods log as OTHER, and no control character survives. Red control: logging the raw method fails this."""
+    _mode(monkeypatch, "shadow")
+    with caplog.at_level(logging.WARNING, logger="middleware.host_origin"):
+        _drive(_hostile_scope(method))
+    lines = [rec.getMessage() for rec in caplog.records if "ZOE_HOST_ORIGIN" in rec.getMessage()]
+    assert len(lines) == 1, lines
+    line = lines[0]
+    assert not any(ord(c) < 32 or ord(c) == 127 for c in line), repr(line)
+    assert "FORGED" not in line and "FAKE" not in line and "PWN" not in line and "XXXX" not in line
+    assert ("method=GET " in line) if method == "get" else ("method=OTHER " in line)
+
+
+def test_log_text_bounds_and_strips():
+    assert host_origin._log_text("a\x1b[31mb\nc" + "z" * 200) == "a[31mbc" + "z" * 73
+    assert host_origin._log_method("TRACE") == "OTHER" and host_origin._log_method(None) == "OTHER"
