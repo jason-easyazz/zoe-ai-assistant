@@ -275,12 +275,67 @@ def test_the_voice_lane_keeps_no_typed_memo(world):
     assert fast_tiers._CALENDAR_READS == {}
 
 
+def _mining_spy(monkeypatch):
+    import memory_digest
+    import memory_extractor
+    import person_extractor
+    import person_extractor_llm
+
+    mined = []
+
+    async def fake(*a, **k):
+        mined.append(a)
+        return []
+
+    for mod, name in ((memory_extractor, "extract_and_ingest"), (memory_digest, "run_turn_digest"),
+                      (person_extractor, "process_text"), (person_extractor_llm, "process_text_llm")):
+        monkeypatch.setattr(mod, name, fake)
+    return mined
+
+
+def test_the_re_ask_turn_is_not_mined_even_when_the_next_turn_starts_before_persistence_runs(world, monkeypatch):
+    """Review on #2840: memory persistence runs as a BACKGROUND task. The mark used to be one slot per member+session, cleared
+    at the start of the next turn, so a quick next turn made the late persistence task mine the re-ask reply (event titles into
+    the extractors and the digest). The mark is keyed by the reply now. Order here is the real one: the re-ask is answered, the
+    NEXT turn reaches the fast path, and only then does the re-ask turn's persistence run.
+    On the old code (one slot per session, cleared in ``_take_calendar_read`` when the next turn starts) the last persistence
+    call below finds no mark and mines the reply."""
+    import routers.chat as chat
+
+    mined = _mining_spy(monkeypatch)
+    res = _thursday_then(world, "No, Friday")
+    _reads_friday(world, res)
+    _turn(world, "thanks, that's all")                                      # the member's next turn starts first
+    assert _run(chat._persist_memory_candidates_impl(UID, SID, "No, Friday", res.reply)) is True and mined == []
+    _run(chat._persist_memory_candidates_impl(UID, SID, "thanks, that's all", "You're welcome."))
+    assert mined, "an ordinary turn is mined as ever"
+
+
+def test_the_re_ask_mark_holds_no_words_and_expires(world, monkeypatch):
+    """Review on #2840: the mark held the whole calendar reply (event titles) with no time limit. It is a fingerprint of
+    (member, session, reply) with a short life: no title is kept anywhere, it is dropped when used, and an expired one is no match."""
+    res = _thursday_then(world, "No, Friday")
+    _reads_friday(world, res)
+    kept = fast_tiers._REASK_REPLIES
+    assert len(kept) == 1
+    (key, expiry), = kept.items()
+    assert len(key) == 64 and set(key) <= set("0123456789abcdef") and isinstance(expiry, float)
+    assert res.reply not in repr(kept) and not any(word in repr(kept) for word in res.reply.split() if len(word) > 3)
+    assert not fast_tiers.is_calendar_reask_reply(UID + "-other", SID, res.reply), "another member's turn does not match"
+    assert not fast_tiers.is_calendar_reask_reply(UID, SID + "-other", res.reply), "another session does not match"
+    assert fast_tiers.is_calendar_reask_reply(UID, SID, res.reply) and kept == {}, "used once, then gone"
+    # expiry: a mark older than its life is no match, and the next mark sweeps expired ones out
+    import time
+    fast_tiers._mark_reask_reply(UID, SID, res.reply)
+    real = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real() + fast_tiers._REASK_REPLY_TTL_S + 1.0)
+    assert not fast_tiers.is_calendar_reask_reply(UID, SID, res.reply)
+    fast_tiers._mark_reask_reply(UID, SID, "one"); fast_tiers._mark_reask_reply(UID, SID, "two")
+    monkeypatch.setattr(time, "monotonic", lambda: real() + 3 * fast_tiers._REASK_REPLY_TTL_S)
+    fast_tiers._mark_reask_reply(UID, SID, "three")
+    assert len(fast_tiers._REASK_REPLIES) == 1
+
+
 def test_only_the_chat_profile_turns_the_re_ask_on():
     on = [name for name, prof in fast_tiers.CHANNEL_PROFILES.items() if prof.get("calendar_reask")]
     assert on == ["chat"]
-
-
-def test_routers_chat_skips_mining_a_re_ask_reply():
-    src = (Path(fast_tiers.__file__).resolve().parent / "routers" / "chat.py").read_text()
-    assert "from fast_tiers import is_calendar_reask_reply as _ft_reask_reply" in src
-    assert "_ft_reask_reply(user_id, session_id, assistant_response)" in src
