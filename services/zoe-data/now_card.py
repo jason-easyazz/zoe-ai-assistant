@@ -281,7 +281,7 @@ async def _promises(uid: str, mutes: list) -> tuple:
     one or a forgotten one is left out, as for every other line."""
     import commitments
 
-    if commitments.mode() != "enforce":      # a promise that cannot fire (shadow arms nothing) must not be listed
+    if commitments.mode() == "shadow":      # a promise that cannot fire (shadow arms nothing) must not be listed; off = main (the old read)
         return ()
     rows = await commitments.open_promises(uid, PROMISES_MAX * 2)
     return tuple((cid, due, about, kind) for cid, kind, due, about in rows
@@ -574,7 +574,7 @@ async def _live(uid: str, lines: list, svc: Any = None) -> list:
         try:
             import commitments
 
-            if commitments.mode() != "enforce":     # a card stored while enforcing: a promise that cannot fire is not served
+            if commitments.mode() == "shadow":      # a card stored while enforcing: a promise that cannot fire is not served; off = main
                 raise RuntimeError("promises are listed only in enforce")
             promised = {f"commitments:{i}": a for i, a in (await commitments.still_open(uid, pids, armed=True)).items()}
             whole.update(promised)         # the WHOLE subject: a mute or forget named past the 90-char display cut still matches

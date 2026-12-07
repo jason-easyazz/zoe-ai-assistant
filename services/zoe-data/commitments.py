@@ -963,14 +963,16 @@ async def open_promises(user_id: str, limit: int = 2) -> list:
     from db_compat import get_compat_db
 
     uid = (user_id or "").strip()
-    if not uid or not _pull().pull_deliverable():       # selector or pull-not-push off: nothing can be pulled, so no promise is listed
+    strict = mode() != "off"          # ZOE_COMMITMENTS=off reads exactly as main did (every open or owned row); only shadow / enforce are strict
+    if not uid or (strict and not _pull().pull_deliverable()):     # selector or pull-not-push off: nothing can be pulled, so no promise is listed
         return []
+    gate = (" AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
+            "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id AND " + _pull().PULLABLE_SQL + ")") if strict else ""
+    extra = _pull().pullable_params(_now_utc()) if strict else ()
     async with get_compat_db() as db:
         cur = await db.execute(
-            "SELECT id, kind, due_at, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') "
-            "AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
-            "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id AND " + _pull().PULLABLE_SQL + ") "
-            "ORDER BY due_at, id LIMIT ?", (uid, *_pull().pullable_params(_now_utc()), max(1, int(limit)) * 3))
+            "SELECT id, kind, due_at, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned')" + gate +
+            " ORDER BY due_at, id LIMIT ?", (uid, *extra, max(1, int(limit)) * 3))
         rows = [(str(r["id"]), str(r["kind"] or ""), str(r["due_at"] or ""), str(r["about"] or "")) for r in await cur.fetchall()]
     out = []
     for row in rows:                      # asked AFTER the connection is returned (the forget check may borrow its own)
@@ -988,6 +990,7 @@ async def still_open(user_id: str, ids: Sequence[str], *, armed: bool = False) -
     from db_compat import get_compat_db
 
     want = [str(i) for i in ids if str(i)]
+    armed = armed and mode() != "off"       # ZOE_COMMITMENTS=off: the unarmed read main had
     if not want or (armed and not _pull().pull_deliverable()):
         return {}
     marks = ",".join("?" for _ in want)

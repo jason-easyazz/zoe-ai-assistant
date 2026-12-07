@@ -618,6 +618,46 @@ def test_a_promise_the_pull_cannot_deliver_is_neither_listed_nor_called_armed(en
     assert "You said you would" not in _serve()[0]
 
 
+def test_commitments_off_the_card_builds_and_serves_promise_lines_exactly_as_main_did(env, card, monkeypatch):
+    """ZOE_COMMITMENTS=off is main: an open promise row (no armed candidate, selector at its default OFF) is built into the card and
+    served, as before this PR. shadow lists none; enforce lists armed ones only."""
+    monkeypatch.setenv(cm.ENV, "off")
+    monkeypatch.setenv("ZOE_PROACTIVE_SELECTOR", "")                       # the default: nothing pullable, yet main listed the row
+    env["db"].conn.execute("INSERT INTO commitments (id, user_id, session_id, reply_id, kind, due_at, about, lang, status, created_at) "
+                           "VALUES ('old1', ?, 's', 'r', 'remind', '2026-10-11T09:00:00Z', 'the car service', 'en', 'open', '2026-10-10T06:00:00Z')",
+                           (MEMBER,))
+    env["db"].conn.commit()
+    assert [r[0] for r in asyncio.run(cm.open_promises(MEMBER))] == ["old1"]                      # main's read: every open row
+    assert asyncio.run(cm.still_open(MEMBER, ["old1"], armed=True)) == {"old1": "the car service"}
+    out = asyncio.run(nc.rebuild(MEMBER))
+    assert out["status"] == "ok"
+    nc.invalidate()
+    text, refs, _ = _serve()
+    assert "You said you would" in text and "commitments:old1" in refs                           # built AND served, the old way
+    monkeypatch.setenv(cm.ENV, "shadow")
+    nc.invalidate()
+    assert "You said you would" not in _serve()[0]                                                # shadow: the stored line is not served
+
+
+@pytest.mark.parametrize("text,whole", [
+    ("I will check in tomorrow and follow up on Friday.", True),
+    ("I'll check in tomorrow and bring the quote then.", True),
+])
+def test_a_joiner_followed_by_more_promise_is_not_split_off_as_a_sentence(monkeypatch, text, whole):
+    monkeypatch.setenv(cm.ENV, "shadow")
+    assert hp.rewrite_text(text) == SHADOW_OFFER                                                  # the whole clause is the promise
+    for n in (1, 5, 500):
+        assert _stream(_cuts(text, n)) == SHADOW_OFFER
+
+
+def test_a_joiner_followed_by_its_own_subject_still_splits(monkeypatch):
+    monkeypatch.setenv(cm.ENV, "shadow")
+    for text, kept in (("I will check in tomorrow and your appointment is at 3.", "Your appointment is at 3."),
+                       ("I'll check in tomorrow and I will bring the quote.", "I will bring the quote."),
+                       ("I'll check in tomorrow but it is already booked.", "It is already booked.")):
+        assert hp.rewrite_text(text).endswith(" " + kept) and _stream(_cuts(text, 3)) == hp.rewrite_text(text)
+
+
 def test_a_shadow_era_row_is_never_listed_after_switching_to_enforce(env, card, monkeypatch):
     _record(env, "shadow", monkeypatch)                                  # an open ledger row with NO armed check-back behind it
     assert len(env["db"].rows("SELECT * FROM commitments WHERE status = 'open'")) == 1
