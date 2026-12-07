@@ -41,7 +41,9 @@ def _load(mod_name: str, rel: str):
 vrp = _load("voice_regression_probe", "scripts/maintenance/voice_regression_probe.py")
 vgc = _load("voice_gate_check", "scripts/maintenance/voice_gate_check.py")
 
-LOUD, QUIET = 8000, 10   # int16 amplitudes the fake VAD reads as speech / not
+# int16 amplitudes: LOUD = the fake VAD reads speech; QUIET = audible (above the near-silent floor) but the
+# fake VAD reads no speech - a real MISS; SILENT = a false-wake capture below VAD_SILENT_PEAK (skipped, not scored)
+LOUD, QUIET, SILENT = 8000, 4000, 10
 
 
 # ── fakes ────────────────────────────────────────────────────────────────────
@@ -302,3 +304,39 @@ def test_probe_chain_still_does_not_name_the_webrtc_lane():
     edit that trips it fails next to its cause)."""
     src = (REPO / "scripts/maintenance/voice_regression_probe.py").read_text().lower()
     assert not any(tok in src for tok in ("livekit", "webrtc", "aiortc"))
+
+
+# ── near-silent false-wake captures (2026-12-07) ────────────────────────────
+# A 4.64 s near-silent panel recording (peak 352 of 32767) among the newest 24 tipped the stage to 14/24 < 60%
+# and failed an unrelated PR (the same happened 2026-11-29). Silence is not speech the model missed.
+
+def test_near_silent_clips_are_skipped_not_counted_as_misses(tmp_path, model):
+    """6 speech + 4 audible misses + 6 near-silent: scored 6/10 (pass), 6 skipped. Red control: counting the
+    silent ones gives 6/16 = 38% - the failure seen live."""
+    d = _corpus(tmp_path, [LOUD] * 6 + [QUIET] * 4 + [SILENT] * 6)
+    block = vrp.run_vad_check(str(tmp_path), str(d), 24, vad_mod=_FakeVadModule(model))
+    assert block["status"] == "pass", block
+    assert (block["clips"], block["speech_detected"], block["silent_skipped"]) == (10, 6, 6)
+    assert vgc.vad_block_ok({"vad_stage": True, "vad": block})[0]
+
+
+def test_skipping_silence_never_hides_a_dead_model(tmp_path, model):
+    """Negative control: a dead model (0.001 everywhere) still fails on the audible clips that remain."""
+    d = _corpus(tmp_path, [LOUD] * 10 + [SILENT] * 10)
+    block = vrp.run_vad_check(str(tmp_path), str(d), 24, vad_mod=_FakeVadModule(model, fixed=0.001))
+    assert block["status"] == "fail" and block["clips"] == 10 and block["silent_skipped"] == 10
+    assert not vgc.vad_block_ok({"vad_stage": True, "vad": block})[0]
+
+
+def test_a_mostly_silent_slice_skips_rather_than_passes(tmp_path, model):
+    """Too few audible clips is "no opinion" (skip with the silent count in the reason), never a pass."""
+    d = _corpus(tmp_path, [LOUD] * 3 + [SILENT] * 20)
+    block = vrp.run_vad_check(str(tmp_path), str(d), 24, vad_mod=_FakeVadModule(model))
+    assert block["status"] == "skip" and block["silent_skipped"] >= 20 and "near-silent" in block["reason"]
+
+
+def test_the_silent_floor_sits_between_false_wakes_and_quiet_speech():
+    """Pinned from the 2026-12-07 corpus: quarantined false wakes peak <= 1068, the quietest real speech 1525."""
+    assert 1068 < vrp.VAD_SILENT_PEAK < 1525
+    assert vrp._pcm_peak((-1300).to_bytes(2, "little", signed=True) * 4) == 1300
+    assert vrp._pcm_peak(b"") == 0
