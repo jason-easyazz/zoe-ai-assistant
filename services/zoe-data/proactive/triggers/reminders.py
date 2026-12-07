@@ -172,6 +172,15 @@ async def _note_gap(scheduled_id: str, note: str, *, consume: bool = False) -> N
         await db.commit()
 
 
+# What the notification store answers when it did NOT keep the missed notice, and what a reminder is owed then (never lost):
+#   _DELIVER_INSTEAD: the store has no centre to put it in (off) or no member to put it for (a panel, a guest, a non-account identity):
+#       the reminder is delivered the normal way, as on main;
+#   _RETRY: the store failed, or its forgotten-name lookup failed: nothing is known, so the row is kept for a bounded retry;
+#   anything else (created, duplicate, and the definite erased / forgotten): the row is consumed, the gap recorded.
+_DELIVER_INSTEAD = frozenset({"off", "not_member", "no_member"})
+_RETRY = frozenset({"failed", "lookup_failed"})
+
+
 async def _show_missed(scheduled_id: str, user_id: str, message: str, item_id: str, due_utc: datetime,
                        late_s: int, now_utc: datetime, erase_gen: int | None = None) -> bool:
     """A stale one-shot: into the notification centre as missed (instead of being pushed or spoken), row consumed with the gap recorded.
@@ -181,17 +190,18 @@ async def _show_missed(scheduled_id: str, user_id: str, message: str, item_id: s
     notice when an erase started or finished since ``erase_gen`` (the generation snapshotted when this fire was claimed, BEFORE the
     reminder's words were read), and it refuses words naming a forgotten entity, both checked at the write itself, so a forget that
     lands between the read and the write leaves nothing stored. The notice id is derived from the scheduled row (``dedupe_id``), so a
-    retry after a failed consume finds it already there instead of adding a second one. A deliberate decline (off, erased, forgotten,
-    not a member) still consumes the row: nothing is owed. Only a store failure raises, so the caller keeps the row for a bounded retry."""
+    retry after a failed consume finds it already there instead of adding a second one. Only a definite erased / forgotten consumes the row without
+    showing it (nothing is owed); off, or no member to show it to (a panel, a guest), returns False so it is delivered as on main; a store or
+    lookup failure raises, so the caller keeps the row for a bounded retry. A reminder is never lost because a check errored."""
     import notifications_store  # deferred
     import voice_phrases
     text = voice_phrases.say("reminder_missed", scheduled_id, due=_due_words(due_utc, now_utc), reminder=message)
     nid, why = await notifications_store.create_with_reason(
         user_id, "reminder_missed", "Missed reminder", text, {"reminder_id": item_id} if item_id else None,
         dedupe_id=scheduled_id, scheduled_at=erase_gen)
-    if why == "off":
+    if why in _DELIVER_INSTEAD:
         return False
-    if why == "failed":
+    if why in _RETRY:
         raise RuntimeError("missed reminder could not be shown")
     if nid:
         try:   # the live nudge that makes an open panel reload (content-free, see above); best-effort, the notice is already stored

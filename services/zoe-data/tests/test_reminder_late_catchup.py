@@ -433,3 +433,54 @@ async def test_a_reminder_120_9_seconds_late_is_late_not_on_time(store, delivere
     await reminders._fire_reminder("s10", "u-test", "water the ferns")
     (msg,) = [d["message"] for d in delivered["pushed"]]
     assert msg.startswith("This was due at ") and msg.endswith(": water the ferns")
+
+
+# ── a reminder is never lost because the store declined or a check errored ─────
+
+@pytest.mark.parametrize("reason", ["not_member", "no_member"])
+@pytest.mark.asyncio
+async def test_stale_one_shot_for_a_non_account_identity_is_delivered_as_on_main(store, delivered, reason):
+    delivered["reason"] = reason                 # a panel, a guest, a user without a household account: the centre cannot hold it
+    _row(store, "s11", timedelta(hours=5))
+    await reminders._fire_reminder("s11", "u-test", "water the ferns")
+    assert [d["message"].endswith(": water the ferns") for d in delivered["pushed"]] == [True] and delivered["shown"] == []
+
+
+@pytest.mark.parametrize("reason", ["failed", "lookup_failed"])
+@pytest.mark.asyncio
+async def test_stale_one_shot_is_kept_for_retry_when_the_store_or_its_forgotten_lookup_failed(store, delivered, reason):
+    delivered["reason"] = reason
+    _row(store, "s12", timedelta(hours=5))
+    with pytest.raises(RuntimeError):
+        await reminders._fire_reminder("s12", "u-test", "water the ferns")
+    row = store.scheduled["s12"]
+    assert not row.get("fired") and row["attempts"] == 1 and delivered["pushed"] == [] and delivered["shown"] == []
+
+
+@pytest.mark.parametrize("reason", ["erased", "forgotten"])
+@pytest.mark.asyncio
+async def test_a_definite_erase_or_forget_consumes_the_stale_one_shot_silently(store, delivered, reason):
+    delivered["reason"] = reason
+    _row(store, "s13", timedelta(hours=5))
+    await reminders._fire_reminder("s13", "u-test", "water the ferns")
+    assert delivered["pushed"] == [] and delivered["shown"] == [] and store.scheduled["s13"]["fired"] == 1
+
+
+@pytest.mark.asyncio
+async def test_the_real_store_tells_a_failed_forgotten_lookup_from_a_forgotten_name(monkeypatch):
+    import memory_forgotten
+    import memory_tombstones
+    from forgotten_support import USER
+
+    monkeypatch.setattr(memory_tombstones, "matching_tombstone", lambda *a, **k: False)
+
+    async def boom(*a, **k):
+        raise RuntimeError("ledger down")
+
+    async def yes(*a, **k):
+        return True
+
+    monkeypatch.setattr(memory_forgotten, "matches", boom)
+    assert await _REAL_CREATE(USER, "reminder_missed", "Missed reminder", "x") == (None, "lookup_failed")
+    monkeypatch.setattr(memory_forgotten, "matches", yes)
+    assert await _REAL_CREATE(USER, "reminder_missed", "Missed reminder", "x") == (None, "forgotten")

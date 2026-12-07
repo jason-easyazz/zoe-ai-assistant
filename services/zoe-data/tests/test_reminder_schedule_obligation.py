@@ -319,6 +319,19 @@ def test_the_late_matcher_accepts_the_fired_late_lines_and_the_old_format_and_no
     assert not scan.late_text_matches("This was due at 9 PM: something else", "09:00", "Call Dana")
 
 
+def test_a_renamed_reminders_old_title_never_survives_in_the_due_words():
+    import proactive.triggers.reminders as rem
+    import voice_phrases
+    old = voice_phrases.say("reminder_late", "k", due="9 PM", reminder="Call: Dana")     # stored when the title was "Call: Dana"
+    assert not scan.late_text_matches(old, "09:00", "Dana")                              # now renamed "Dana": the old "Call:" must not survive
+    assert scan.late_text_matches(old, "09:00", "Call: Dana")
+    now = datetime(2026, 12, 7, 9, 0, tzinfo=timezone.utc)
+    for due in (now, now - timedelta(days=1), now - timedelta(days=3), now.replace(hour=21, minute=30)):
+        words = rem._due_words(due - timedelta(hours=1), now)                            # what the fire path really says
+        for pid in ("reminder_late", "reminder_late_retry"):
+            assert scan.late_text_matches(voice_phrases.say(pid, "k", due=words, reminder="Dana"), "09:00", "Dana"), words
+
+
 @pytest.mark.asyncio
 async def test_a_renamed_reminder_keeps_none_of_the_old_late_text(world):
     """The late wording is rebuilt from the CURRENT title and must equal it exactly: 'Call Dana' renamed to 'Dana' does not bring back 'Call'."""
