@@ -758,6 +758,8 @@ _ENTRIES = (
     _f('ZOE_PANEL_SPEAKER_ALARM_MIN', 'float', 10.0, doc='services/zoe-data/AGENTS.md'),
     _f('ZOE_PANEL_SPEAKER_HEALTH_PATH', 'str', '', doc='services/zoe-data/AGENTS.md'),
     _f('ZOE_PANEL_TOKEN_VIA_CF', 'str', 'guest', doc='services/zoe-data/AGENTS.md'),
+    _f('ZOE_PEOPLE_STRICT_ATTACH', 'bool', False, doc='docs/adr/ADR-relationship-memory.md',
+       note='flag-dark: off = unchanged. on = a person fact / edge / role is attached only to a sure match (exact name, or a first name with checkable context); a prefix or bare first-name hit is held as a pending candidate; same-name unknown people are never superseded or relinked across'),
     _f('ZOE_PERF', 'str', '', doc='docs/knowledge/person-half-enforce-pack-2026-10-09.md'),
     _f('ZOE_PERMISSIONS', 'list', (), doc='docs/architecture/permissions-settings.md', note='permissions-as-settings: areas decided by the permissions table; empty = main. Closed elements: permissions_identity.PERMISSION_ELEMENTS (identity = P0 one resolver)'),
     _f('ZOE_PERSONALISATION_HOP', 'bool', True, doc='docs/knowledge/samantha-bar.md'),
