@@ -95,6 +95,8 @@ class FakeKernel:
         self.close_on = None
         self.old_kernel = False                        # a kernel from before remind.set took due_at
         self.delay = 0.0
+        self.idle = None                       # seconds a connection may sit with no request before the kernel closes it (the
+                                               # real server's ``idle_timeout``); None = never
         self.stall: dict = {}                  # (stage, connection number) -> seconds the kernel sits on that stage
         self._seq = 0
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -144,6 +146,7 @@ class FakeKernel:
             self._wait("auth", n)
             _send(conn, {"v": 1, "ok": True})
             while True:
+                conn.settimeout(self.idle)
                 req = _recv(conn)
                 self.calls.append((skill, req["op"], req["args"]))
                 if self.delay:
