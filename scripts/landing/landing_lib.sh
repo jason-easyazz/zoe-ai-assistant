@@ -287,7 +287,7 @@ _hold_locked(){ mkdir -p "$(dirname "$LANDING_VOICE_HOLD")"; ( flock -w 60 5 || 
 # landing_voice_hold_take <pr>: take the hold for THIS shell ($$), then drop every other armed PR's auto-merge (recorded for re-arming).
 landing_voice_hold_take(){ _hold_locked _hold_take "$1"; }
 _hold_take(){
-  local cur; cur=$(_hold_active 2>/dev/null) && [ "$cur" != "$1" ] && return 1   # another LIVE lander's hold is never overwritten
+  local cur; cur=$(_hold_active 2>/dev/null) && [ "$cur" != "$1" ] && ! _hold_batch_owned && return 1   # another LIVE lander's hold is never overwritten (a batch's own, handed to this queue shell, is taken over)
   echo "$1 $$ $(landing_pid_start $$) $(landing_now)" > "$LANDING_VOICE_HOLD.$$" && mv -f "$LANDING_VOICE_HOLD.$$" "$LANDING_VOICE_HOLD" || return 1
   _hold_sweep "$1"
 }
@@ -327,6 +327,24 @@ _hold_rearm(){
     else echo "[$(date '+%F %T')] voice-hold released: #$n NOT re-armed (now '$cur', was OPEN ${h:0:8})" >> "$LANDING_LOG"; fi
   done < "$f"
   if [ -s "$f.keep" ]; then mv -f "$f.keep" "$f"; else rm -f "$f" "$f.keep"; fi
+}
+
+# The batched voice check (landing_batch.sh) keeps ONE hold across its whole run: a probe-only lander, and every member lander carrying batch evidence, HAND the
+# hold to the queue shell ("batch <queue-shell-pid> ...", LANDING_BATCH_OWNER) on exit instead of releasing it - a release re-arms the PRs the sweep disarmed, and
+# one of them could then merge before its own evidence is bound to its head. The queue shell releases it once, after every member (landing_batch_cleanup);
+# a lander run by that queue shell may take it over (_hold_batch_owned). Owner gone / too old = the ordinary stale clear + re-arm.
+landing_voice_hold_handoff(){ _hold_locked _hold_handoff "$1"; }
+_hold_handoff(){
+  local pr pid _rest new=$1 st
+  read -r pr pid _rest < "$LANDING_VOICE_HOLD" 2>/dev/null || return 1
+  [ "$pid" = "$$" ] || return 1
+  st=$(landing_pid_start "$new"); [ -n "$new" ] && [ -n "$st" ] || return 1
+  echo "batch $new $st $(landing_now)" > "$LANDING_VOICE_HOLD.$$" && mv -f "$LANDING_VOICE_HOLD.$$" "$LANDING_VOICE_HOLD"
+}
+_hold_batch_owned(){
+  local p pid _rest
+  read -r p pid _rest < "$LANDING_VOICE_HOLD" 2>/dev/null || return 1
+  [ "$p" = batch ] && [ -n "${LANDING_BATCH_OWNER:-}" ] && [ "$pid" = "$LANDING_BATCH_OWNER" ]
 }
 
 # landing_voice_hold_release: drop the hold if THIS shell owns it, then re-arm what it disarmed. Safe in an EXIT trap, safe to repeat.

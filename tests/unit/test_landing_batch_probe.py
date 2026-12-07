@@ -426,6 +426,67 @@ def test_probe_only_never_resolves_or_updates_but_disarms_and_holds(world, confl
     assert not (world.rig.home / "coord" / "voice-hold").exists(), "the hold is released on exit"
 
 
+def _slice(world, name: str, pr: str, **env_extra):
+    """The REAL top of land_voice_pr.sh (up to the probe / bind block) for PR <pr>, run with the given env; the EXIT trap fires at the appended exit."""
+    code = (LANDING / "land_voice_pr.sh").read_text()
+    cut = code.index('if [ -n "$BATCH_EVID" ]; then\n  # batch mode')
+    sliced = world.copy / f"{name}.sh"
+    sliced.write_text(code[:cut] + '\necho SLICE_END_REACHED\nexit 0\n')
+    (world.tmp / "env").write_text("")
+    (world.tmp / "wts").mkdir(exist_ok=True)
+    resolver = world.tmp / "resolve.sh"
+    resolver.write_text("#!/bin/bash\nexit 0\n"); resolver.chmod(0o755)
+    env = world.rig.env(**{"ZOE_LANDING_NOW_EPOCH": NOON, "ZOE_LANDING_ENV_FILE": str(world.tmp / "env"), "ZOE_LANDING_PANEL_HOST": "",
+                           "ZOE_LANDING_WORKTREES": str(world.tmp / "wts"), "ZOE_LANDING_RESOLVE_SCRIPT": str(resolver), **GENV_KEYS, **env_extra})
+    return subprocess.run(["bash", str(sliced), pr, "", f"b{pr}", "t"], env=env, cwd=world.repo, capture_output=True, text=True, timeout=120,
+                          stdin=subprocess.DEVNULL)
+
+
+def test_the_batch_keeps_one_voice_hold_and_re_arms_nothing_until_it_is_done(world):
+    """The probe-only lander and each member lander HAND the hold to the queue shell on exit (no re-arm): the PR the sweep disarmed (#9, armed by
+    someone else, maybe a batch member) is re-armed ONLY by the queue shell's cleanup, after every member's evidence was bound. Control: the old exit
+    (release -> re-arm) puts the swept PR's auto-merge back straight after the probe (red)."""
+    for n in "12":
+        world.branch(n, {f"f{n}.txt": n})
+    owner = subprocess.Popen(["sleep", "300"])            # a live "queue shell"
+    try:
+        world.rig.set_state({"prs": {"1": {"headRefOid": world.heads["1"]}, "2": {"headRefOid": world.heads["2"]}, "9": {"headRefOid": "c" * 40, "armed": True}},
+                             "threads": {"1": {"total": 0, "unresolved": []}, "2": {"total": 0, "unresolved": []}}})
+        hold = world.rig.home / "coord" / "voice-hold"
+        disarmed = world.rig.home / "coord" / "voice-hold-disarmed.txt"
+        probe = _slice(world, "probe_slice", "1", LANDING_PROBE_COMMIT=world.base, LANDING_PROBE_OUT=str(world.tmp / "o.json"),
+                       LANDING_PROBE_LEAD_HEAD=world.heads["1"], LANDING_BATCH_OWNER=str(owner.pid))
+        assert probe.returncode == 0 and "SLICE_END_REACHED" in probe.stdout, probe.stdout + probe.stderr
+        assert hold.read_text().split()[:2] == ["batch", str(owner.pid)], f"the hold must be handed to the queue shell: {hold.read_text()!r}"
+        assert disarmed.read_text().split()[0] == "9", "the swept PR stays recorded"
+        assert not any(c.startswith("pr merge 9") and "--auto" in c and "--disable-auto" not in c for c in world.rig.gh_calls()), "re-armed after the probe"
+        member = _slice(world, "member_slice", "2", LANDING_BATCH_EVIDENCE=str(world.tmp / "ev.json"), LANDING_BATCH_OWNER=str(owner.pid))
+        assert "voice hold taken" in member.stdout, member.stdout + member.stderr      # a member lander takes the batch's hold over ...
+        assert hold.read_text().split()[:2] == ["batch", str(owner.pid)], "... and hands it back"
+        assert not any(c.startswith("pr merge 9") and "--auto" in c and "--disable-auto" not in c for c in world.rig.gh_calls()), "re-armed between members"
+        # the queue shell's cleanup is the ONE release: it re-arms the swept PR
+        script = (f'. "{world.copy}/landing_lib.sh"; echo "batch $$ $(landing_pid_start $$) $(landing_now)" > "$ZOE_LANDING_VOICE_HOLD"; '
+                  f'BATCH_ID=x-1; landing_batch_cleanup')
+        env = world.rig.env(**{"ZOE_LANDING_NOW_EPOCH": NOON, "ZOE_LANDING_VOICE_HOLD": str(hold), **GENV_KEYS})
+        c = subprocess.run(["bash", "-c", script], env=env, cwd=world.repo, capture_output=True, text=True, timeout=60)
+        assert c.returncode == 0, c.stdout + c.stderr
+        assert not hold.exists()
+        assert any(x.startswith("pr merge 9") and "--squash" in x and "--auto" in x for x in world.rig.gh_calls()), "cleanup must re-arm the swept PR"
+    finally:
+        owner.kill()
+
+
+def test_a_singleton_that_fails_after_being_pushed_is_requeued_not_parked_on_its_new_head(world):
+    """A single PR whose probe FAILED but whose head moved during that probe: the failure belongs to the old head. rc 5 (re-queue), nothing filed under
+    the artifact dir - filing it would park the new, never-probed head. Control: no head comparison -> rc 4 and a retagged artifact (red)."""
+    world.branch("1", {"bad_1.txt": "x"})
+    world.branch("2", {"f2.txt": "2"})
+    r = world.run_queue("1", "2", PUSH_DURING_PROBE="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert world.results()["1"] == "5" and "was pushed during its (failed) probe" in r.stdout, (world.results(), r.stdout)
+    assert not (world.rig.home / "probe-artifacts" / "1.json").exists(), "a failure for the old head must not be filed"
+
+
 def test_a_solo_lander_still_takes_the_hold_and_updates_the_branch(world):
     """Control: without probe-only the same real code DOES take the hold and run update-branch (so the guard above is what skipped them)."""
     world.branch("1", {"f1.txt": "1"})

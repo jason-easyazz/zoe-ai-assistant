@@ -90,7 +90,10 @@ _batch_probe_set(){
         else BATCH_RC[$pr]=9; fi
       done;;
     4)
-      if [ "$n" = 1 ]; then
+      if [ "$n" = 1 ] && [ "$(gh pr view "$lpr" --json headRefOid --jq .headRefOid 2>/dev/null)" != "$lhead" ]; then
+        # the head moved during the probe: the failure belongs to the OLD head. Filing it would park the NEW, never-probed head - re-queue instead.
+        _blog "#$lpr was pushed during its (failed) probe - the failure is for the old head; re-queued, nothing filed"; BATCH_RC[$lpr]=5
+      elif [ "$n" = 1 ]; then
         # a single PR: this IS its probe. File the failure under the PR's OWN head so the voice loop retries (speed-only, once) or parks it as for a solo probe.
         mkdir -p "$LANDING_ARTIFACT_DIR"
         python3 "$LANDING_DIR/batch_evidence.py" retag --repo "$LANDING_REPO" --artifact "$out" --head "$lhead" --pr "$lpr" --members "$names" --out "$LANDING_ARTIFACT_DIR/$lpr.json" 2>/dev/null
@@ -125,6 +128,7 @@ landing_batch_prepare(){
   done < "$1"
   [ "${#ms[@]}" -ge 2 ] || return 1
   BATCH_ID=$(date +%s)-$$; BATCH_SEQ=0
+  export LANDING_BATCH_OWNER=$$      # this queue shell owns the voice hold across the whole batch (landing_lib.sh)
   _blog "=== batched voice check: ${#ms[@]} eligible PR(s)"
   while [ "${#ms[@]}" -gt 0 ]; do
     _batch_probe_set "${ms[@]:0:max}"; ms=("${ms[@]:max}")
@@ -134,6 +138,7 @@ landing_batch_prepare(){
 
 # landing_batch_cleanup: drop this run's batch refs + evidence files (the landers are done with them).
 landing_batch_cleanup(){
+  landing_voice_hold_release        # the batch's single hold (handed to this shell by its landers): released once, re-arming what the sweep disarmed
   [ -n "${BATCH_ID:-}" ] || return 0
   local r
   for r in $(git -C "$LANDING_REPO" for-each-ref --format='%(refname)' "refs/zoe-landing/batch/${BATCH_ID}-*" 2>/dev/null); do git -C "$LANDING_REPO" update-ref -d "$r"; done

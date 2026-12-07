@@ -71,10 +71,16 @@ fi
 for i in $(seq 1 90); do landing_running docs_merge_chain.sh || break; need_probe_time "waiting for the docs chain"; log "docs chain running - waiting"; sleep 60; done
 # 2026-11-10 voice hold (landing_lib.sh): nothing else lands from here to the merge; ONE EXIT trap releases it on every way out.
 KOKORO_TRAP=0; ARMED=0
-lander_exit(){ [ "$KOKORO_TRAP" = 1 ] && systemctl --user start kokoro-tts.service >/dev/null 2>&1; [ "$ARMED" = 1 ] && landing_disarm_unless_merged "$PR"; landing_voice_hold_release; return 0; }
+lander_exit(){
+  [ "$KOKORO_TRAP" = 1 ] && systemctl --user start kokoro-tts.service >/dev/null 2>&1; [ "$ARMED" = 1 ] && landing_disarm_unless_merged "$PR"
+  # a batch run's landers (probe-only, and every member lander carrying batch evidence) hand the hold back to the queue shell: releasing it would re-arm the swept PRs
+  # before their own evidence is bound to their heads (landing_lib.sh "The batched voice check")
+  if [ -n "${LANDING_BATCH_OWNER:-}" ] && { [ -n "$PROBE_COMMIT" ] || [ -n "$BATCH_EVID" ]; } && landing_voice_hold_handoff "$LANDING_BATCH_OWNER"; then return 0; fi
+  landing_voice_hold_release; return 0
+}
 trap lander_exit EXIT
 # PROBE-ONLY takes the voice hold like any landing: nothing else merges while the combined tree is probed (the sweep drops every other armed PR's
-# auto-merge, batch members included, and the release re-arms them bound to their heads). Only the pushes are skipped by mode (resolver, update-branch).
+# auto-merge, batch members included). On exit a batch run's lander HANDS the hold to the queue shell (no re-arm until the whole batch is done). Only the pushes are skipped by mode (resolver, update-branch).
 landing_voice_hold_take "$PR" || { log "voice hold not taken (hold lock busy, unwritable, or the open-PR list unreadable) - nothing updated; re-queue (exit 9)"; exit 9; }
 log "voice hold taken (the chain holds its merges until this lander exits)"
 if [ -n "$PROBE_COMMIT" ]; then HEAD_SHA=$PROBE_COMMIT; log "PROBE-ONLY of the combined commit ${HEAD_SHA:0:8} (lead head ${LEAD_HEAD:0:8}); no branch is touched"
