@@ -237,3 +237,53 @@ def test_with_the_flag_off_startup_schedules_no_preload_and_preload_reads_nothin
     assert wm.get("adult_a") is None and not wm._loaded
     src = (Path(__file__).resolve().parents[1] / "main.py").read_text()
     assert re.search(r"if _warm_memo\.enabled\(\):[^\n]*\n\s+asyncio\.create_task\(asyncio\.to_thread\(_warm_memo\.preload\)", src)
+
+
+def _delete(uid):
+    return asyncio.run(warm_memo.forget_user_on_delete(uid))
+
+
+def test_delete_with_the_flag_off_and_no_file_loads_and_writes_nothing(monkeypatch, tmp_path):
+    monkeypatch.delenv("ZOE_PREFIX_PREWARM_MEMBERS", raising=False)
+    monkeypatch.setenv("ZOE_WARM_MEMO_STATE", str(tmp_path / "none.json"))
+    warm_memo.reset()
+    monkeypatch.setattr(warm_memo, "_read_file", lambda: (_ for _ in ()).throw(AssertionError("read")))
+    monkeypatch.setattr(warm_memo, "_write_snapshot", lambda d: (_ for _ in ()).throw(AssertionError("write")))
+    called = []
+    monkeypatch.setattr(warm_memo, "forget_user", lambda m: called.append(m) or 0)
+    assert _delete("adult_a") == 0
+    assert called == [] and not (tmp_path / "none.json").exists()
+
+
+def test_delete_with_the_flag_off_still_erases_a_memo_written_while_it_was_on(monkeypatch, tmp_path):
+    f = tmp_path / "m.json"
+    monkeypatch.setenv("ZOE_PREFIX_PREWARM_MEMBERS", "1")
+    monkeypatch.setenv("ZOE_WARM_MEMO_STATE", str(f))
+    warm_memo.reset()
+    warm_memo.note("adult_a", system=4000, card="c", manner_line="m", persona_line="p", sync=True)
+    assert "adult_a" in json.loads(f.read_text())
+    monkeypatch.delenv("ZOE_PREFIX_PREWARM_MEMBERS")     # turned off since
+    warm_memo.reset()
+    assert _delete("adult_a") == 1
+    assert "adult_a" not in json.loads(f.read_text())
+
+
+def test_a_late_terminal_from_a_pre_delete_turn_writes_no_memo(world):
+    """The turn began, the member was deleted, then the turn's terminal arrived: the memo is not written back."""
+    state, calls, blocks = world
+    out = zfc._wrap_message_with_persona(zfc._wrap_message_with_manner(" zoe-uid:adult_a\nhello", blocks["manner"]), blocks["persona"])
+    zfc._note_turn_envelope("adult_a", "voice-panel-t-9", out)      # the turn starts (records the erase generation)
+    warm_memo.forget_user("adult_a")                                  # member deleted mid-turn (gen moves)
+    zfc._log_context_budget("voice-panel-t-9", {"context_budget": {"system": 4444}})
+    for _ in range(50):
+        import time as _t
+        _t.sleep(0.02)
+    assert warm_memo.get("adult_a") is None
+    assert not state.exists() or "adult_a" not in json.loads(state.read_text())
+
+
+def test_forget_member_drops_the_last_turn_entry(world):
+    state, calls, blocks = world
+    zfc._LAST_TURN["adult_a"] = {"session": "s"}
+    zfc.forget_member("adult_a")
+    assert "adult_a" not in zfc._LAST_TURN

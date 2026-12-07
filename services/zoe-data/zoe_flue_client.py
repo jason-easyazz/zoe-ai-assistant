@@ -2392,7 +2392,7 @@ def _log_context_budget(session_id: str, terminal: dict) -> None:
 
                 m = _LAST_TURN[u]
                 warm_memo.note(u, system=m["system"], card=m.get("card", ""), manner_line=m.get("manner", ""),
-                               persona_line=m.get("persona", ""))
+                               persona_line=m.get("persona", ""), gen=m.get("memo_gen"))
     except Exception:  # noqa: BLE001 - instrumentation must never break a turn
         pass
 
@@ -2785,6 +2785,13 @@ def _remember(d: dict, k: str, v: Any, cap: int) -> None:
         d.pop(next(iter(d)))
 
 
+def forget_member(uid: str) -> None:
+    """A forget or member delete: drop the member's last-turn memo and card version, so a late terminal has no entry to write a memo from."""
+    u = (uid or "").strip()
+    _LAST_TURN.pop(u, None)
+    _CARD_SEEN.pop(u, None)
+
+
 def _note_turn_envelope(uid: str, session_id: str, outbound_message: str) -> None:
     """After a real turn's envelope is built: remember its manner/persona lines for the wake warm, and log the key."""
     try:
@@ -2797,7 +2804,12 @@ def _note_turn_envelope(uid: str, session_id: str, outbound_message: str) -> Non
         prev = _LAST_TURN.get(u) or {}
         # "session" ties the later system-size write to THIS turn: a late terminal from an older, overlapping session of the
         # same member must not overwrite the size of the newer turn the warm compares against.
-        _remember(_LAST_TURN, u, {**lines, "system": 0, "card": card, "session": session_id}, _LAST_TURN_MAX)
+        try:   # the member's erase generation when THIS turn began: a late terminal after a delete must not write the memo back
+            import warm_memo
+            memo_gen = warm_memo.generation(u)
+        except Exception:  # noqa: BLE001
+            memo_gen = None
+        _remember(_LAST_TURN, u, {**lines, "system": 0, "card": card, "session": session_id, "memo_gen": memo_gen}, _LAST_TURN_MAX)
         _remember(_SESSION_UID, session_id, u, 256)
     except Exception:  # noqa: BLE001 - instrumentation must never break a turn
         pass

@@ -642,7 +642,8 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
             continue
         outcome = await zoe_flue_client.warm_kv_prefix(m, yield_to_helpers=True, max_s=ROSTER_WARM_MAX_S)
         if purged(m):   # forgotten while the warm ran: the slot holds their prompt. Erase it, record nothing, warm no one else this pass.
-            await _erase_slot()
+            r["purge"] = True   # the immediate erase may have cleared the flag BEFORE the warm ended: it is pending again until an erase that
+            await _erase_pending()   # starts AFTER the warm succeeds (a failure stays pending; tick() retries it ahead of everything)
             todo.remove(m)
             outcomes.append("purged")
             break
@@ -674,7 +675,8 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
             who = ""
         final = await zoe_flue_client.warm_kv_prefix(who, yield_to_helpers=True, max_s=ROSTER_WARM_MAX_S)
         if who and purged(who):
-            await _erase_slot()
+            r["purge"] = True
+            await _erase_pending()
             final = "purged"
         outcomes.append("final:" + final)
         if final == "warmed":   # a failed or skipped final warm leaves the pass owed

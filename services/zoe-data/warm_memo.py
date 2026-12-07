@@ -159,7 +159,15 @@ def _write_snapshot(data: str) -> None:
         raise
 
 
-def note(uid: str, *, system: int, card: str, manner_line: str, persona_line: str, sync: bool = False) -> None:
+def generation(uid: str) -> int:
+    """The member's erase generation NOW. A turn records it when it STARTS and hands it to ``note``: a terminal that arrives after the
+    member was erased then carries the old number and writes nothing."""
+    with _lock:
+        return _gen.get((uid or "").strip(), 0)
+
+
+def note(uid: str, *, system: int, card: str, manner_line: str, persona_line: str, sync: bool = False,
+         gen: "Optional[int]" = None) -> None:
     """Record a member's last real turn (flag on only). The write runs on a short daemon thread unless ``sync``."""
     try:
         u = (uid or "").strip()
@@ -167,7 +175,10 @@ def note(uid: str, *, system: int, card: str, manner_line: str, persona_line: st
             return
         ent = {"system": int(system), "card": card or "", "lines": lines_digest(manner_line, persona_line), "t": time.time()}
         with _lock:
-            gen = _gen.get(u, 0)   # taken NOW, on the caller's thread: an erase that lands before the write runs bumps it
+            if gen is None:
+                gen = _gen.get(u, 0)   # no turn-start number given: taken NOW, on the caller's thread
+            elif _gen.get(u, 0) != gen:
+                return   # the member was erased after this turn began: no memo is (re)created
 
         def _do() -> None:
             try:
@@ -212,6 +223,25 @@ def get(uid: str) -> "Optional[dict]":
         return dict(ent)
     except Exception:  # noqa: BLE001
         return None
+
+
+def state_file_exists() -> bool:
+    """One stat of the state file (no read, no load). For ``delete_user`` with the flag OFF: memos written while it was on must still go."""
+    try:
+        p = _path()
+        return p is not None and p.exists()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def forget_user_on_delete(member_id: str) -> int:
+    """``memory_service.delete_user``'s call. Flag ON: erase. Flag OFF: only when the state file exists (memos written while the flag was
+    on must still go; one stat, off the loop). Flag off and no file: no load and no write at all."""
+    import asyncio
+
+    if not enabled() and not await asyncio.to_thread(state_file_exists):
+        return 0
+    return await asyncio.to_thread(forget_user, member_id)
 
 
 def forget_user(member_id: str) -> int:

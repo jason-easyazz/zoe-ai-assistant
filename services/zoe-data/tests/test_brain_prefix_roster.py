@@ -633,3 +633,47 @@ def test_the_first_conversation_after_a_roster_pass_marks_the_member_due(env):
 def test_the_tombstone_path_override_is_a_registered_flag():
     import flag_registry as fr
     assert "ZOE_PREFIX_TOMBSTONE_STATE" in fr.FLAGS
+
+
+# -- round 6 on #2812: a forget during a roster warm --------------------------------------------------------------------------------
+
+def _forget_during_warm(st, monkeypatch, who="adult_a"):
+    real = zfc.warm_kv_prefix
+
+    async def _warm_then_forget(member="", **kw):
+        out = await real(member, **kw)
+        if member == who:
+            k.request_purge(who)
+            await asyncio.sleep(0)       # the immediate erase task runs (and succeeds) BEFORE the warm returns to the pass
+            await asyncio.gather(*list(k._erase_tasks))
+        return out
+
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm_then_forget)
+
+
+def test_a_forget_mid_warm_erases_again_after_the_warm_ended(env, monkeypatch):
+    st, _clk = env
+    _forget_during_warm(st, monkeypatch)
+    _tick()
+    kinds = [c[0] for c in st["calls"]]
+    wi = kinds.index("warm")
+    assert kinds[wi + 1:].count("erase") >= 2 or kinds.count("erase") >= 2   # the immediate one AND one after the warm
+    assert st["calls"][-1] != ("spill",)
+    assert k._roster["purge"] is False
+
+
+def test_if_the_post_warm_erase_fails_the_purge_stays_pending_and_is_retried(env, monkeypatch):
+    st, _clk = env
+    n = {"i": 0}
+
+    async def _erase():
+        n["i"] += 1
+        st["calls"].append(("erase",))
+        return n["i"] == 1 or n.get("ok", False)   # the immediate erase works; the one after the warm fails; later ones when ok
+
+    monkeypatch.setattr(k, "_erase_slot", _erase)
+    _forget_during_warm(st, monkeypatch)
+    _tick()
+    assert k._roster["purge"] is True         # not cleared by the earlier, pre-warm success
+    n["ok"] = True
+    assert _tick() != "purge_pending" and k._roster["purge"] is False

@@ -181,6 +181,11 @@ def clear_roster_purge(user_id: str) -> None:
         brain_prefix_keeper.request_purge(user_id)
     except Exception:  # noqa: BLE001
         pass
+    try:
+        import zoe_flue_client
+        zoe_flue_client.forget_member(user_id)   # a late terminal of a pre-forget turn then has no entry to write a warm memo from
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def clear_calendar_memo(user_id: str) -> int:
