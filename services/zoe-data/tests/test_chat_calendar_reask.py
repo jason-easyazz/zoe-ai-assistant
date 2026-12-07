@@ -32,6 +32,7 @@ pytestmark = pytest.mark.ci_safe
 
 UID = "member-test"
 SID = "session-test"
+OTHER = "member-other"
 MONDAY = date(2026, 6, 8)
 THURSDAY, FRIDAY = MONDAY + timedelta(days=3), MONDAY + timedelta(days=4)
 OWNER_META = {"status": "approved", "authority_class": "user_stated", "authority": "user_stated"}
@@ -214,7 +215,9 @@ def test_another_member_in_the_same_session_gets_nothing(world):
 def test_a_memo_past_the_window_is_not_used(world):
     _turn(world, "What's on Thursday?")
     world.reads.clear()
-    fast_tiers._CALENDAR_READS[(UID, SID)]["calendar_read"]["ts"] = time.time() - 91     # the window is 90 s
+    entry = fast_tiers._CALENDAR_READS[UID][SID]
+    entry["ctx"]["calendar_read"]["ts"] = time.time() - 91        # the memo's own stamp (the recogniser's 90 s window) ...
+    # ... while this module's sweep still sees it as fresh: the recogniser's window is what refuses it here
     _no_reask(world, _turn(world, "No, Friday"))
 
 
@@ -366,3 +369,65 @@ def test_with_the_expert_switch_off_a_memo_left_from_before_answers_nothing(worl
     monkeypatch.setattr(expert_dispatch, "is_enabled", lambda: True)
     res = _thursday_then(world, "No, Friday")
     _reads_friday(world, res)
+
+
+# ---- the memo and forgetting (review on #2840, round 4) ---------------------------------------------------------------
+
+def test_forgetting_a_member_leaves_no_memo_of_theirs(world):
+    """The forget hook that clears the other per-turn caches (forget_redact.clear_turn_caches: the entity forget and the
+    whole-member delete both call it) drops the member's whole map; another member's memo stays."""
+    import forget_redact
+
+    _turn(world, "What's on Thursday?")
+    _turn(world, "What's on Thursday?", uid=OTHER, sid="session-two")
+    assert UID in fast_tiers._CALENDAR_READS and OTHER in fast_tiers._CALENDAR_READS
+    assert forget_redact.clear_turn_caches(UID) >= 1
+    assert UID not in fast_tiers._CALENDAR_READS and OTHER in fast_tiers._CALENDAR_READS
+    world.reads.clear()
+    _no_reask(world, _turn(world, "No, Friday"))                      # nothing of theirs is left to re-ask from
+
+
+def test_the_memo_is_in_the_forget_inventory():
+    import forget_reach
+
+    store = next(st for st in forget_reach.STORES if st.key == "calendar_read_memo")
+    assert store.member == "forget_redact.clear_turn_caches" and store.entity == "forget_redact.clear_turn_caches"
+    assert "_CALENDAR_READS" in store.markers
+
+
+def test_an_erase_during_the_calendar_read_means_no_memo_is_installed(world, monkeypatch):
+    """The memo carries the member's erase generation from BEFORE its read began. A whole-member erase that runs while the
+    read is in flight bumps the generation: the read still answers, but nothing is kept. Control: with no erase the memo is kept."""
+    import intent_router
+    import user_erase_gate
+
+    monkeypatch.setattr(user_erase_gate, "_generation", {})            # this test's bumps never leak into another test
+    real = intent_router.execute_intent
+
+    async def erase_mid_read(intent, user_id, *a, **k):
+        reply = await real(intent, user_id, *a, **k)
+        user_erase_gate._generation[user_id] = user_erase_gate.generation(user_id) + 1      # what ``erasing(bump=True)`` does
+        return reply
+    monkeypatch.setattr(intent_router, "execute_intent", erase_mid_read)
+    first = _turn(world, "What's on Thursday?")
+    assert first is not None and first.tier == "tier0"
+    assert UID not in fast_tiers._CALENDAR_READS, "a read that an erase overtook must leave no memo"
+    monkeypatch.setattr(intent_router, "execute_intent", real)
+    _turn(world, "What's on Thursday?")
+    assert UID in fast_tiers._CALENDAR_READS                           # control: no erase, the memo is kept
+    # and a memo from BEFORE an erase is never used afterwards
+    user_erase_gate._generation[UID] = user_erase_gate.generation(UID) + 1
+    world.reads.clear()
+    _no_reask(world, _turn(world, "No, Friday"))
+    assert UID not in fast_tiers._CALENDAR_READS
+
+
+def test_an_expired_memo_is_gone_after_the_next_unrelated_access(world, monkeypatch):
+    """An entry must not sit in memory until ITS member's next turn: every expired entry, of every member, is swept on each
+    write and each read. Here member one's memo expires and member two's unrelated turn removes it."""
+    _turn(world, "What's on Thursday?")
+    assert UID in fast_tiers._CALENDAR_READS
+    real = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real() + fast_tiers._memo_ttl_s() + 1.0)
+    _turn(world, "Tell me a joke", uid=OTHER, sid="session-two")       # somebody else's unrelated turn
+    assert UID not in fast_tiers._CALENDAR_READS and fast_tiers._CALENDAR_READS == {}

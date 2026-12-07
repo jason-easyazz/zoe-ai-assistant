@@ -161,7 +161,8 @@ def clear_turn_caches(user_id: str) -> int:
     n = 0
     for mod, attrs in (("exact_words", ("_marks",)), ("memory_retire", ("_turns", "_offers", "_decided")),
                        ("voice_session_bridge", ("_by_user",)),
-                       ("intent_router", ("_JUST_SET_REMINDER",))):      # "cancel that"'s note of the reminder just set: an id, no words
+                       ("intent_router", ("_JUST_SET_REMINDER",)),      # "cancel that"'s note of the reminder just set: an id, no words
+                       ("fast_tiers", ("_CALENDAR_READS",))):            # typed chat's "No, Friday" memo: a session id and a date range, no words
         try:
             m = __import__(mod)
             for a in attrs:
