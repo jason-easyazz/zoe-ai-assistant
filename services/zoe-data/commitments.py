@@ -415,6 +415,14 @@ def _parse_iso(text: str) -> Optional[datetime]:
         return None
 
 
+def _pull():
+    """``proactive.pull``: the pull path's own rule for "can this candidate be pulled" (flags, expiry, MAX_SURFACED), shared here so the
+    card and the "ask me what's up" wording can never say what the pull cannot deliver."""
+    import proactive.pull as pull
+
+    return pull
+
+
 def _now_utc() -> datetime:
     """The clock the armed / expiry reads use (one place, so a test can pin it)."""
     return datetime.now(timezone.utc)
@@ -443,7 +451,7 @@ async def armed_now(user_id: str, message: str, before: str, through: str, *, no
     so a promise made in THIS reply is never reported armed ahead of it: the "ask me what's up" wording is only ever said about a
     check-back that exists. Never raises."""
     try:
-        if mode() != "enforce" or _walled(user_id, message):
+        if mode() != "enforce" or _walled(user_id, message) or not _pull().pull_deliverable():
             return False
         from db_compat import get_compat_db
 
@@ -456,8 +464,8 @@ async def armed_now(user_id: str, message: str, before: str, through: str, *, no
                 cur = await db.execute(
                     "SELECT 1 FROM commitments WHERE user_id = ? AND kind = 'check_back' AND status IN ('open', 'owned') AND about = ? AND due_at = ? "
                     "AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id AND c.kind = 'commitment' "
-                    "AND c.source_ref = 'commitments:' || commitments.id AND c.expires_at > ?) LIMIT 1",
-                    (user_id, p.about, _iso(p.due), _iso(now)))
+                    "AND c.source_ref = 'commitments:' || commitments.id AND " + _pull().PULLABLE_SQL + ") LIMIT 1",
+                    (user_id, p.about, _iso(p.due), *_pull().pullable_params(now)))
                 if await cur.fetchone():
                     return True
         return False
@@ -955,14 +963,14 @@ async def open_promises(user_id: str, limit: int = 2) -> list:
     from db_compat import get_compat_db
 
     uid = (user_id or "").strip()
-    if not uid:
+    if not uid or not _pull().pull_deliverable():       # selector or pull-not-push off: nothing can be pulled, so no promise is listed
         return []
     async with get_compat_db() as db:
         cur = await db.execute(
             "SELECT id, kind, due_at, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') "
             "AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
-            "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id AND c.expires_at > ?) "
-            "ORDER BY due_at, id LIMIT ?", (uid, _iso(_now_utc()), max(1, int(limit)) * 3))
+            "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id AND " + _pull().PULLABLE_SQL + ") "
+            "ORDER BY due_at, id LIMIT ?", (uid, *_pull().pullable_params(_now_utc()), max(1, int(limit)) * 3))
         rows = [(str(r["id"]), str(r["kind"] or ""), str(r["due_at"] or ""), str(r["about"] or "")) for r in await cur.fetchall()]
     out = []
     for row in rows:                      # asked AFTER the connection is returned (the forget check may borrow its own)
@@ -980,13 +988,13 @@ async def still_open(user_id: str, ids: Sequence[str], *, armed: bool = False) -
     from db_compat import get_compat_db
 
     want = [str(i) for i in ids if str(i)]
-    if not want:
+    if not want or (armed and not _pull().pull_deliverable()):
         return {}
     marks = ",".join("?" for _ in want)
     async with get_compat_db() as db:
         gate = (" AND kind = 'check_back' AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id "
-                "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id AND c.expires_at > ?)") if armed else ""
-        extra = (_iso(_now_utc()),) if armed else ()
+                "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id AND " + _pull().PULLABLE_SQL + ")") if armed else ""
+        extra = _pull().pullable_params(_now_utc()) if armed else ()
         cur = await db.execute(f"SELECT id, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') AND id IN ({marks}){gate}",
                                (user_id, *want, *extra))
         rows = [(str(r["id"]), str(r["about"] or "")) for r in await cur.fetchall()]

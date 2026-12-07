@@ -587,6 +587,37 @@ def test_shadow_the_card_is_rebuilt_but_lists_no_promise(env, card, monkeypatch)
     assert "You said you would" not in text and not any(r.startswith("commitments:") for r in refs)    # ... with no promise on it
 
 
+def _armed_views(ids):
+    return (asyncio.run(cm.open_promises(MEMBER)), asyncio.run(cm.still_open(MEMBER, ids, armed=True)),
+            asyncio.run(cm.armed_now(MEMBER, "ok", "", "I'll check back tomorrow about the car service.", now=NOW)))
+
+
+def test_a_promise_the_pull_cannot_deliver_is_neither_listed_nor_called_armed(env, card, monkeypatch):
+    """One predicate with the pull path (``proactive.pull``): selector on, pull-not-push on, not expired, surfaced < MAX_SURFACED."""
+    _record(env, "enforce", monkeypatch)
+    ids = [r["id"] for r in env["db"].rows("SELECT id FROM commitments")]
+    listed, still, armed = _armed_views(ids)
+    assert len(listed) == 1 and still and armed is True                                  # POSITIVE control: everything on, the promise shows
+    monkeypatch.setenv("ZOE_PROACTIVE_SELECTOR", "")                                      # the selector flag at its default OFF
+    assert _armed_views(ids) == ([], {}, False)
+    asyncio.run(nc.rebuild(MEMBER))
+    nc.invalidate()
+    assert "You said you would" not in _serve()[0]                                        # ... no card promise, no "what's up" wording
+    monkeypatch.setenv("ZOE_PROACTIVE_SELECTOR", "1")
+    monkeypatch.setenv("ZOE_PULL_NOT_PUSH", "off")                                        # pull-not-push killed
+    assert _armed_views(ids) == ([], {}, False)
+    monkeypatch.delenv("ZOE_PULL_NOT_PUSH")
+    assert _armed_views(ids)[2] is True
+    from proactive.selector import MAX_SURFACED
+
+    env["db"].conn.execute("UPDATE proactive_candidates SET surfaced_count = ?", (MAX_SURFACED,))     # already raised the maximum number of times
+    env["db"].conn.commit()
+    assert _armed_views(ids) == ([], {}, False)
+    asyncio.run(nc.rebuild(MEMBER))
+    nc.invalidate()
+    assert "You said you would" not in _serve()[0]
+
+
 def test_a_shadow_era_row_is_never_listed_after_switching_to_enforce(env, card, monkeypatch):
     _record(env, "shadow", monkeypatch)                                  # an open ledger row with NO armed check-back behind it
     assert len(env["db"].rows("SELECT * FROM commitments WHERE status = 'open'")) == 1
