@@ -1267,3 +1267,207 @@ def test_a_shortened_quote_still_erases_the_indexed_turn(svc):
     assert run(xw.get_backend().count(UID)) == 0
     run(xw.get_backend().add(UID, "xw-long", NOW - 86400, long_turn, xw.tokens_column(long_turn), "chat"))
     assert run(xw.erase_text(UID, quote)) == 1                              # and the displayed prefix alone matches too
+
+
+# ── the SPOKEN "forget it" makes exactly main's calls (review blocker, #2766: the screen forget's change must not reach it) ──────
+
+SPOKEN_TURN, SPOKEN_QUOTE, SPOKEN_TEXT = "demo-turn-spoken", "i keep my kayak in the side shed", "User keeps a kayak in the side shed"
+
+
+def _spoken_recorder(monkeypatch, *, noise: int):
+    """A stand-in store and stand-in erasers that RECORD every store / index / transcript / night / shadow call the spoken forget
+    makes, in order, plus every ``asyncio.to_thread`` hand-off. The store lists ``noise`` approved rows past ``TWIN_INLINE_WORK``
+    plus one twin, so a scan handed to a worker thread is seen."""
+    from types import SimpleNamespace
+
+    import exact_words
+    import night_mind
+    import os_shadow
+
+    calls = []
+    meta = {"user_id": UID, "status": "approved", "user_turn_id": SPOKEN_TURN, "source_excerpt": SPOKEN_QUOTE,
+            "added_at": "2026-10-06T02:00:00Z"}
+    ref = SimpleNamespace(id="demo-sp-ref", text=SPOKEN_TEXT, metadata=dict(meta))
+    twin = SimpleNamespace(id="demo-sp-twin", text="User keeps their kayak in the side shed", metadata=dict(meta))
+    rows = [ref, twin, *(SimpleNamespace(id=f"demo-sp-n{i:03d}", text=f"Seashell jar number {i} sits by the back door",
+                                         metadata={**meta, "user_turn_id": f"demo-turn-n{i:03d}",
+                                                   "source_excerpt": f"seashell jar number {i}", "added_at": "2025-01-01T00:00:00Z"})
+                         for i in range(noise))]
+
+    class Svc:
+        async def get(self, rid, **kw):
+            calls.append(("svc.get", rid, tuple(sorted(kw.items()))))
+            return next((r for r in rows if r.id == rid), None)
+
+        async def list_by_status(self, **kw):
+            calls.append(("svc.list_by_status", tuple(sorted(kw.items()))))
+            return [r for r in rows if r.metadata["status"] == kw["status"]][: kw.get("limit", 1000)]
+
+        async def review(self, rid, *, decision, note=None, **_kw):
+            calls.append(("svc.review", rid, decision, note))
+            return SimpleNamespace(id=rid)
+
+    class Plan:
+        def __init__(self, tag):
+            self.tag, self.entry, self.has_failed = tag, None, False
+
+        def failed(self):
+            calls.append(("plan.failed", self.tag))
+
+        def note_erase(self, *, result):
+            calls.append(("plan.note_erase", self.tag))
+
+        async def ok(self):
+            calls.append(("plan.ok", self.tag))
+
+        async def drop(self):
+            calls.append(("plan.drop", self.tag))
+
+    async def plan_erase(user_id, *, rows=(), words=None):
+        tag = "rows" if rows else "words"
+        calls.append(("os_shadow.plan_erase", tag, tuple(rows or ())))
+        if words is not None:
+            await words()
+        return Plan(tag)
+
+    async def words_plan(user_id, texts, turn_ids=(), *, night=False):
+        calls.append(("exact_words.words_plan", tuple(texts), type(turn_ids).__name__, tuple(turn_ids), night))
+        return {}
+
+    def rec(name, ret=0):
+        async def f(*a, **kw):
+            calls.append((name, *a[1:]))
+            return ret
+        return f
+
+    monkeypatch.setattr(os_shadow, "plan_erase", plan_erase)
+    monkeypatch.setattr(os_shadow, "forget_for_erase", rec("os_shadow.forget_for_erase"))
+    monkeypatch.setattr(exact_words, "words_plan", words_plan)
+    for name in ("erase_turn", "erase_text", "forget_transcript", "finish_parked", "park_transcript"):
+        monkeypatch.setattr(exact_words, name, rec(f"exact_words.{name}", 1))
+    monkeypatch.setattr(night_mind, "erase_words", rec("night_mind.erase_words"))
+    monkeypatch.setattr(night_mind, "erase_ids", rec("night_mind.erase_ids"))
+    real_to_thread = asyncio.to_thread
+
+    async def to_thread(fn, *a, **k):
+        calls.append(("asyncio.to_thread", getattr(fn, "__name__", "")))
+        return await real_to_thread(fn, *a, **k)
+    monkeypatch.setattr(pa.asyncio, "to_thread", to_thread)
+    return Svc(), calls
+
+
+def _main_words_steps(turn, quote, text):
+    """``origin/main``'s ``provenance_answers._erase_words(user_id, exp, text)``, step by step: PARK FIRST with no rows
+    (``os_shadow.plan_erase(user_id, words=...)`` -> ``exact_words.words_plan(user_id, texts, [turn], night=True)``), the index turn
+    BY ID (``exact_words.erase_turn``), then for EACH distinct word of ``{quote, text, text}`` (a set: its order is the process's
+    string hashing, so the pairs are compared as a set) ``erase_text`` + ``forget_transcript``, then ``night_mind.erase_words(user_id,
+    turn, quote, text, text)``, then ``plan.ok()``."""
+    head = [("os_shadow.plan_erase", "words", ()),
+            ("exact_words.words_plan", tuple(dict.fromkeys((quote, text))), "list", (turn,), True),
+            ("exact_words.erase_turn", turn)]
+    pairs = {frozenset({("exact_words.erase_text", w), ("exact_words.forget_transcript", w)}) for w in {quote, text}}
+    tail = [("night_mind.erase_words", turn, quote, text, text), ("plan.ok", "words")]
+    return head, pairs, tail
+
+
+def _split_words_steps(calls, start):
+    """``calls[start:]`` as (head of 3, the erase_text / forget_transcript pairs, the rest)."""
+    head = calls[start:start + 3]
+    i, pairs = start + 3, set()
+    while i + 1 < len(calls) and calls[i][0] == "exact_words.erase_text":
+        pairs.add(frozenset({calls[i], calls[i + 1]}))
+        i += 2
+    return head, pairs, calls[i:]
+
+
+def test_the_spoken_forget_it_of_a_row_makes_exactly_mains_calls(monkeypatch):
+    """"forget it" after an answer that named a row (``forget_it``, the row path) over a store with more approved rows than
+    ``TWIN_INLINE_WORK``: every store / index / transcript / night / shadow call, in order, equals the sequence DERIVED FROM
+    ``origin/main``'s code (``git show origin/main:services/zoe-data/provenance_answers.py``, ``forget_it`` + ``twins_of`` +
+    ``_plan_forget`` + ``_erase_words``): ``svc.get(row)``; ``twins_of``'s ONE bounded listing ``list_by_status(status="approved",
+    limit=SCAN_LIMIT, strict=True)`` scanned ON the loop (no ``asyncio.to_thread``); ``_plan_forget`` = ``plan_erase(rows=[row,
+    twin])`` -> ``words_plan(texts, [turn], night=True)``; ``review(row)`` then ``review(twin)`` (reject, ``forget_explained``);
+    no ``erase_rows`` (physical erase off); ``_erase_words`` (``_main_words_steps``); the rows plan's ``ok()``.
+    Control runs: ``pa._erase_words``'s by-id step put back to the PR's ``exact_words.finish_parked`` -> red (finish_parked in
+    place of erase_turn); ``pa.twins_of`` with the PR's default per-call allowance -> red (an ``asyncio.to_thread`` hand-off)."""
+    svc, calls = _spoken_recorder(monkeypatch, noise=pa.TWIN_INLINE_WORK + 36)
+    exp = mp.Explained(seq=1, row_id="demo-sp-ref", ts=NOW, text=SPOKEN_TEXT, quote=SPOKEN_QUOTE, turn_id=SPOKEN_TURN)
+    reply = run(pa.forget_it(UID, exp, svc=svc))
+    assert reply.startswith("Done - I forgot"), reply
+    expected_before = [
+        ("svc.get", "demo-sp-ref", ()),
+        ("svc.list_by_status", (("limit", pa.SCAN_LIMIT), ("status", "approved"), ("strict", True), ("user_id", UID))),
+        ("os_shadow.plan_erase", "rows", ("demo-sp-ref", "demo-sp-twin")),
+        ("exact_words.words_plan", tuple(dict.fromkeys((SPOKEN_QUOTE, SPOKEN_TEXT))), "list", (SPOKEN_TURN,), True),
+        ("svc.review", "demo-sp-ref", "reject", "forget_explained"),
+        ("svc.review", "demo-sp-twin", "reject", "forget_explained"),
+    ]
+    assert calls[:len(expected_before)] == expected_before, calls
+    head, pairs, tail = _main_words_steps(SPOKEN_TURN, SPOKEN_QUOTE, SPOKEN_TEXT)
+    assert _split_words_steps(calls, len(expected_before)) == (head, pairs, [*tail, ("plan.ok", "rows")]), calls
+    assert not any(c[0] in ("asyncio.to_thread", "exact_words.finish_parked", "night_mind.erase_ids") for c in calls), calls
+
+
+def test_the_spoken_forget_it_of_a_quoted_turn_makes_exactly_mains_calls(monkeypatch):
+    """"forget it" after an answer that quoted a verbatim turn (``_forget_turn``): main's sequence - ``_erase_words(user_id, exp)``
+    (``_main_words_steps`` with no extra text), then ONE ``list_by_status(status="approved", limit=SCAN_LIMIT, strict=True)`` and a
+    reject (``forget_explained``) of each own row whose excerpt is that turn. Control run: as above (finish_parked -> red)."""
+    svc, calls = _spoken_recorder(monkeypatch, noise=3)
+    exp = mp.Explained(seq=1, row_id="", ts=NOW, text=SPOKEN_QUOTE, quote=SPOKEN_QUOTE, turn_id=SPOKEN_TURN)
+    assert run(pa._forget_turn(UID, exp, svc=svc, acting=None)) == "Done - I forgot what you said there."
+    head, pairs, tail = _main_words_steps(SPOKEN_TURN, SPOKEN_QUOTE, SPOKEN_QUOTE)
+    head[1] = ("exact_words.words_plan", (SPOKEN_QUOTE,), "list", (SPOKEN_TURN,), True)
+    tail[0] = ("night_mind.erase_words", SPOKEN_TURN, SPOKEN_QUOTE, SPOKEN_QUOTE)
+    tail += [("svc.list_by_status", (("limit", pa.SCAN_LIMIT), ("status", "approved"), ("strict", True), ("user_id", UID))),
+             ("svc.review", "demo-sp-ref", "reject", "forget_explained"),
+             ("svc.review", "demo-sp-twin", "reject", "forget_explained")]
+    assert _split_words_steps(calls, 0) == (head, pairs, tail), calls
+
+
+# ── review 2026-12-06 (#2766): the callers main had run main's exact work; a caller's listing is never copied on the loop ─────
+
+def _twin_ref(excerpt="i ride my bike to the shed"):
+    return memory_service.MemoryRef(id="ref", text="User rides a bike to the shed",
+                                    metadata={"user_id": UID, "status": "approved", "source_excerpt": excerpt})
+
+
+class _Listing:
+    def __init__(self, *rows):
+        self._rows = list(rows)
+
+    async def list_by_status(self, **_kw):
+        return self._rows
+
+
+def test_a_caller_main_had_does_not_tokenise_the_excerpt_unless_a_row_reaches_that_check(monkeypatch):
+    """``twins_of`` with neither ``candidates`` nor ``inline_budget`` (the spoken "forget it", a correction, the screen's fix):
+    with no row reaching the said-words check, the reference excerpt is never tokenised - main tokenises it only there. Control:
+    ``said_ref = mp.content_words(excerpt)`` hoisted above the listing again -> red (the excerpt appears in the calls)."""
+    seen, real = [], mp.content_words
+    monkeypatch.setattr(mp, "content_words", lambda text: (seen.append(text), real(text))[1])
+    ref = _twin_ref()
+    assert asyncio.run(pa.twins_of(UID, ref, svc=_Listing())) == []
+    assert seen == [ref.text], seen
+
+
+def test_a_callers_listing_is_decided_by_its_length_and_never_copied_on_the_loop():
+    """A caller-given listing longer than the allowance: nothing iterates it on the event loop's thread (the inline-or-thread
+    choice reads ``len`` only; the one pass over it is the scan, in the worker). Control: ``todo = list(candidates)`` before the
+    choice again -> red (an iteration on the loop's thread)."""
+    import threading
+
+    loop_thread, where = threading.get_ident(), []
+
+    class Watched(list):
+        def __iter__(self):
+            where.append(threading.get_ident())
+            return super().__iter__()
+
+    rows = Watched(memory_service.MemoryRef(id=f"r{i}", text=f"unrelated demo row {i}", metadata={"user_id": UID, "status": "approved"})
+                   for i in range(5))
+    got = asyncio.run(pa.twins_of(UID, _twin_ref(), svc=_Listing(), candidates=rows, inline_budget=[2]))
+    assert got == [] and where and loop_thread not in where, where
+    where.clear()
+    budget = [50]
+    asyncio.run(pa.twins_of(UID, _twin_ref(), svc=_Listing(), candidates=rows, inline_budget=budget))
+    assert where == [loop_thread] and budget == [45], "within the allowance: scanned once, on the loop, no copy"

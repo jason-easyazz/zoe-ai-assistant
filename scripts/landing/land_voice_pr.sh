@@ -33,12 +33,15 @@ unset LANDING_BATCH_EVIDENCE LANDING_PROBE_COMMIT LANDING_PROBE_OUT LANDING_PROB
 # 1) the night gate is the FIRST thing, before any gh/ssh call (a paused invocation used to live ~5 s - long enough for the window to see it);
 # 2) every wait below is bounded by DEADLINE, and the probe never STARTS unless PROBE_NEED seconds remain; 3) the brain lock is held only for the
 # probe itself and dropped the moment it ends; 4) the post-probe CI wait is bounded by DEADLINE (an armed merge stays armed, bound to its head).
-if bash "$LANDING_DIR/night_busy.sh" voice; then echo "[$(date +%T)] #$PR night pause (night_busy voice) - exit 9"; exit 9; fi
+# The gate and DEADLINE come from ONE call, one clock reading (`voice-deadline`): asked separately, "may run" at 01:54:59 could be followed by tomorrow's deadline at 01:55:00.
+# No number back = no budget known = not landing (fail closed).
+if DEADLINE=$(bash "$LANDING_DIR/night_busy.sh" voice-deadline); then echo "[$(date +%T)] #$PR night pause (night_busy voice) - exit 9"; exit 9; fi
+[[ $DEADLINE =~ ^[0-9]+$ ]] || { echo "[$(date +%T)] #$PR night gate gave no deadline - not landing (exit 9)"; exit 9; }
 log(){ echo "[$(date +%T)] #$PR $*"; }; avail(){ awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo; }
 # 2026-10-29: the operator hold lists (coord/hold.txt, chain-hold.txt) bind the voice lander too - a held PR is not touched at all
 # (no disarm, no update-branch, no probe). It used to read neither, so a held voice PR was landed anyway.
 if landing_is_held "$PR"; then log "on a hold list - not landing (exit 10)"; exit 10; fi
-DEADLINE=$(bash "$LANDING_DIR/night_busy.sh" deadline); PROBE_NEED=1500
+PROBE_NEED=1500
 left(){ echo $(( DEADLINE - $(landing_now) )); }
 # need_probe_time <what>: not enough time before the window for the probe -> leave NOTHING behind (callers have not taken the lock / stopped Kokoro yet)
 need_probe_time(){ [ "$(left)" -ge "$PROBE_NEED" ] || { echo "[$(date +%T)] #$PR only $(left)s before the night window guard ($PROBE_NEED needed for the probe) while $1 - exit 9, re-queued"; exit 9; }; }
@@ -61,10 +64,11 @@ git fetch -q --no-write-fetch-head origin "+refs/heads/$BR:$LREF" || exit 1
 [ -d "$WT" ] || git worktree add -q --detach "$WT" "$LREF" || { log "could not create lander worktree - exit 5"; exit 5; }
 panel_quiet(){ [ -z "$LANDING_PANEL_HOST" ] && return 0; last=$(timeout 8 ssh -o BatchMode=yes -o ConnectTimeout=6 "$LANDING_PANEL_HOST" "grep -a 'Wake word detected\|Follow-up speech detected' $LANDING_PANEL_LOG | tail -1 | cut -c1-19" 2>/dev/null); [ -z "$last" ] && return 0; age=$(( $(date +%s) - $(date -d "$last" +%s 2>/dev/null || echo 0) )); [ $age -ge 600 ]; }
 for i in $(seq 1 180); do panel_quiet && break; need_probe_time "waiting for the panel"; log "panel in use - waiting"; sleep 60; done
-# night quiet time (2026-10-13): the 12B night window (timer 02:50) REFUSES if the brain-window lock is held (no retry = a lost night),
-# and a deploy restart collides with its stops; a landing holds the lock up to ~45 min. So: nothing starts 01:50-04:55; sleep without the lock.
-# 2026-10-19: replaced the fixed 01:50-04:55 blackout with the measured window (night_busy.sh: no voice landing STARTS 01:55 until
-# tonight's window has finished, nor 04:00-04:55 while the nightly regression owns the artifact slot).
+# night quiet time (2026-10-13): the 12B night window (timer 02:00) REFUSES if the brain-window lock is held (no retry = a lost night),
+# and a deploy restart collides with its stops; a landing holds the lock up to ~45 min. So: sleep without the lock.
+# 2026-10-19: replaced the fixed 01:50-04:55 blackout with the measured window; 2026-12-01: the night is one flow run by one unit
+# (night_busy.sh: no voice landing STARTS from 01:55 until tonight's zoe-night-window.service has finished - released the moment it goes
+# inactive - and the fixed 04:00-04:55 slot holds only on a night the unit did not finish).
 if bash "$LANDING_DIR/night_busy.sh" voice; then log "night pause (night_busy voice) - not landing now (exit 9); the night window treats a RUNNING lander as busy and refuses after 20 min, so never sleep here"; exit 9; fi
 while IFS= read -r line; do case "$line" in ''|'#'*) continue;; esac; export "$line"; done < "${ZOE_LANDING_ENV_FILE:-$HOME/.hermes/.env}"
 export ZOE_VOICE_REPLAY_STT=remote ZOE_REPLAY_BASE_URL=http://127.0.0.1:8000; unset ZOE_BASE_URL

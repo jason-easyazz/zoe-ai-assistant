@@ -32,7 +32,7 @@ _SCHEMA = """
 CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT, role TEXT);
 CREATE TABLE reminders (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, description TEXT, reminder_type TEXT,
   category TEXT, priority TEXT, due_date TEXT, due_time TEXT, recurring_pattern TEXT, is_active INT, acknowledged INT,
-  snoozed_until TEXT, visibility TEXT, deleted INT, schedule_generation INT DEFAULT 0, updated_at TEXT);
+  snoozed_until TEXT, visibility TEXT, deleted INT, schedule_generation INT DEFAULT 0, updated_at TEXT, schedule_pending INT NOT NULL DEFAULT 1);
 CREATE TABLE proactive_scheduled (id TEXT PRIMARY KEY, user_id TEXT, message TEXT, trigger_type TEXT, send_at TEXT,
   apscheduler_job_id TEXT, fired INT DEFAULT 0, item_id TEXT DEFAULT '', schedule_generation INT DEFAULT 0,
   claimed_at TEXT, attempts INT DEFAULT 0, last_error TEXT);

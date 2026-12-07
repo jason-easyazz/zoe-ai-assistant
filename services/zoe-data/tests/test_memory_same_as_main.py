@@ -37,7 +37,8 @@ rule and as the model, a richer fact) and its held beliefs, a named-relations li
 the per-turn extractor's new row and the background save's fallback.
 
 Left out on purpose: access ticks (bookkeeping on every recall). The ten call sites in ``NOT_RUN`` below cannot write a row a
-member authored (derivation: the docstring of ``NOT_RUN``).
+member authored (derivation: the docstring of ``NOT_RUN``), plus the two rejects (the history's ``_reject_versions``, the replay's
+``finish_parked`` with physical erase OFF) that main has no behaviour for (see their entries in ``NOT_RUN``).
 
 Every scenario runs with NO model and NO database: an unscripted request to the model fails as an unreachable endpoint does
 (``memory_scenarios.Model``), so a record never depends on whether this box's brain is listening, and the stores
@@ -217,6 +218,20 @@ NOT_RUN = {
     ("routers/memories.py", "forget_synthetic_user", "delete_user"), ("routers/user_profile.py", "analyze_profile", "ingest"),
     ("zoe_memory_prompt_packet_measure.py", "seed_prompt_packet_measure_memories", "ingest"),
     ("memory_service.py", "_undo_night_write", "erase_rows"),
+    # The screen / guardian forget's whole-history walk (#2766): it rejects the OTHER versions of a row the member (or their guardian)
+    # asked to forget. ``main`` has no such step - its forget takes the row and its twins only - so there is no main record for a
+    # scenario to equal; the behaviour is pinned by ``test_memory_space_sources.py`` (history deeper than 64, wider than 1,000,
+    # a loop, a failed read, a retired target) and its writer is listed in ``tests/memory_writers.py`` (``passes_on``).
+    ("memory_space.py", "_reject_versions", "review"),
+    # The repeat of a screen / guardian forget whose target is already erased (#2766) finishes the erase it noted. ``main`` has no such
+    # step (its repeat answers "gone"), so no main record exists; pinned by ``test_memory_space_sources.py`` (the failed-scrub and
+    # exception-between-delete-and-scrub tests).
+    ("memory_space.py", "_finish_marked", "erase_rows"),
+    # The replay of a parked forget with physical erase OFF (#2766) rejects the parked rows it finds still approved: on ``main`` it
+    # returned with them untouched, so they stayed readable for ever. No main record exists for that state (the scenario above runs
+    # with erase ON, where the replay is unchanged - its record still equals main's); pinned by ``test_memory_space_sources.py``
+    # (``test_a_crash_with_physical_erase_off_is_finished_by_the_replay_every_row_rejected``).
+    ("turn_forget.py", "finish_parked", "review"),
 }
 
 #: the writer scenarios: what each must reach AS THE DIRECT CALLER, and the negative control run for it (the change made at that

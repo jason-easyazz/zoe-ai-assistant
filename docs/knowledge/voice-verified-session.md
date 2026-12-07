@@ -105,7 +105,11 @@ PIN heard only "You have 1 event today."): the read-back and the card follow the
 fresh PIN sign-in or a named speaker - and a turn with none hears only "That's private. Unlock with your PIN and I'll read it
 out." (no title, no count). A short follow-up within `ZOE_CALENDAR_FOLLOWUP_TTL_S` (90 s) of such an answer ("what is it",
 "what are they", "which one", "what's the one event") re-runs the same member-scoped read (`conversation_cues.calendar_followup`,
-lexicon `calendar_followup`; a guest's follow-up is the PIN challenge). **Crowded room:** the identity-engine rule (nothing
+lexicon `calendar_followup`; a guest's follow-up is the PIN challenge). `ZOE_CALENDAR_REASK_CARRY` (default off; lab):
+a turn the Skybridge does not claim normally wipes that memo, so "No." / "mm-hm" / another person's question between the
+answer and "No, Friday" left the correction with no reference; with the flag on the memo survives such a turn, unchanged
+(same 90 s window from the answer), and serves only the day re-ask, never "what is it" (`skybridge_service.unclaimed_turn_context`;
+pinned by `tests/test_no_friday_scene.py`). **Crowded room:** the identity-engine rule (nothing
 private is spoken or shown while a second voice is present) is NOT enforced for these reads - the server has no signal for
 "someone else is in the room" yet (open problem). A delivered card replaces the page-reloading Skybridge navigate (it would wipe
 the card); an undelivered one (no live socket) falls back to today's broadcast. A turn that is NOT authorised gets the

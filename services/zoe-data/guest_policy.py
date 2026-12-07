@@ -57,7 +57,7 @@ PUBLIC_HOUSEHOLD_INTENTS: frozenset[str] = frozenset({
 USER_SCOPED_INTENTS: frozenset[str] = frozenset({
     "calendar_create", "calendar_update", "calendar_delete",
     "reminder_create", "reminder_list", "reminder_update", "reminder_delete", "reminder_cancel",
-    "note_create", "note_search", "note_update",
+    "note_create", "note_search", "note_list", "note_update",
     "journal_create", "journal_streak", "journal_prompt", "journal_search",
     "transaction_create", "transaction_summary", "transaction_list",
     "people_create", "people_search", "people_update",
