@@ -57,12 +57,29 @@ def _row(title, start, day, user=OWNER):
 
 
 ROWS = [_row("School run", "08:00", THURSDAY), _row("Car service", "08:30", FRIDAY), _row("Book club", "19:00", FRIDAY)]
+# One PRIVATE Friday event each (visibility personal): whose calendar a reply came from is then visible in the reply itself.
+OWNER_PRIVATE, OTHER_PRIVATE = "Owner checkup", "Other physio"
+PRIVATE_ROWS = [{**_row(OWNER_PRIVATE, "11:00", FRIDAY, user=OWNER), "visibility": "personal"},
+                {**_row(OTHER_PRIVATE, "12:00", FRIDAY, user=OTHER), "visibility": "personal"}]
+
+
+class ScopedDb(FakeDb):
+    """The shared stand-in returns every event whatever the query asks. This one honours the calendar read's own rule
+    (calendar_service: ``user_id = me OR visibility = 'family'``): the member is whichever known id the query was given;
+    a query that names no member sees household events only."""
+
+    async def fetch(self, *args):
+        rows = await super().fetch(*args)
+        if "FROM events" not in str(args[0]):
+            return rows
+        me = next((a for a in args[1:] if a in (OWNER, OTHER)), None)
+        return [r for r in rows if r.get("visibility") == "family" or r.get("user_id") == me]
 
 
 @pytest.fixture
 def scene(monkeypatch):
     _freeze_today(monkeypatch, date(2026, 6, 10))
-    db = FakeDb(events=list(ROWS))
+    db = ScopedDb(events=list(ROWS) + list(PRIVATE_ROWS))
 
     async def _none(*_a, **_k):
         return None
@@ -233,6 +250,8 @@ async def test_a_carried_memo_reads_the_calendar_of_whoever_speaks(scene, monkey
     assert guest["lane"] == "auth_required" and "Book club" not in str(guest["reply"])
     other = await say("No, Friday.", claim=OTHER)
     assert other["lane"] == "skybridge" and OTHER in [a for a in scene.fetch_args if isinstance(a, str)]
+    # the reply itself: the speaker's own private event is in it, the asker's private event is not
+    assert OTHER_PRIVATE in str(other["reply"]) and OWNER_PRIVATE not in str(other["reply"]), other["reply"]
     assert no_writes(scene)
 
 
@@ -262,6 +281,14 @@ async def test_a_second_member_saying_no_friday_reads_their_own_calendar_never_t
     second = await say("No, Friday.", claim=OTHER)
     assert second["lane"] == "skybridge"
     assert OTHER in [a for a in scene.fetch_args if isinstance(a, str)], scene.fetch_args
+    # review on #2839: the stand-in used to return every row whatever the query asked, and every row was the asker's, so the
+    # checks above passed even if the reply carried the asker's calendar. The store now honours the read's own rule and each
+    # member has one private Friday event: the second speaker hears theirs and never the asker's.
+    assert OTHER_PRIVATE in str(second["reply"]) and OWNER_PRIVATE not in str(second["reply"]), second["reply"]
+    assert "Book club" in str(second["reply"]), "household events are still read"
+    # control: the asker's own "No, Friday." carries the asker's private event and not the other member's
+    mine = await say("What's on Friday?", claim=OWNER)
+    assert OWNER_PRIVATE in str(mine["reply"]) and OTHER_PRIVATE not in str(mine["reply"]), mine["reply"]
     assert no_writes(scene)
 
 
