@@ -353,6 +353,23 @@ async def test_flag_on_a_create_missing_its_when_says_what_is_needed(monkeypatch
     assert text == "Nothing's set yet: I still need when to remind you. Say it again with that included."
 
 
+@pytest.mark.parametrize("intent", [
+    Intent("reminder_cancel", {"query": "call the zebra-plumber", "named": True}),
+    Intent("note_create", {"title": "zebra-plumber gate code", "content": "the zebra-plumber gate code is new"}),
+    Intent("reminder_create", {"title": "call the zebra-plumber", "date": "2026-12-21", "time": "09:00"}),
+])
+async def test_the_stream_path_logs_slot_names_never_the_members_words(monkeypatch, caplog, intent):
+    """Review 2026-12-08 (privacy): the streaming path logged every matched intent with its slot VALUES at INFO - the reminder
+    to cancel, a note's text. It now logs the slot names only."""
+    import logging
+
+    with caplog.at_level(logging.DEBUG):
+        await _typed_turn(monkeypatch, intent, ui_forms=False, flag=True)
+    assert "Intent matched: " + intent.name in caplog.text          # the line is still there, so the scan below is not vacuous
+    assert "zebra" not in caplog.text.lower()
+    assert all(name in caplog.text for name in intent.slots)        # ... with the names
+
+
 async def test_the_parsers_default_date_is_not_a_time_the_member_asked_for(monkeypatch):
     """Review 2026-12-08: the simple reminder parser fills in TODAY when no day was said, so "remind me to call the plumber" came
     out with a date and looked complete. With the flag on it must still ask when; a real other day, or a time, is complete."""

@@ -1910,7 +1910,8 @@ async def chat_stream_generator(
                 logger.debug("Tier 0.5 classifier failed (non-fatal): %s", _e)
 
         if intent:
-            logger.info("Intent matched: %s slots=%s", intent.name, getattr(intent, "slots", None))
+            # Slot NAMES only: the values are the member's own words (a reminder's title, a note's text, what to cancel).
+            logger.info("Intent matched: %s slots=%s", intent.name, sorted(getattr(intent, "slots", None) or {}))
             logger.info("intent_outcome=matched intent=%s", intent.name)
             # Panel navigation is intentionally NOT fired from the web chat path.
             # _broadcast_intent_nav is preserved for voice and touch-panel request paths.
