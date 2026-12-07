@@ -18,7 +18,9 @@ it generates NOTHING new:
     re-raise it), and clears the queue. Spoken: at most three, the rest stay pending for the next
     ask; chat: all of them, with a one-tap "was that welcome?" row. Empty: "Nothing new for you
     right now." - unless the morning brief is about to deliver (then the brain answers, as before).
-    A pull ignores the raise gap, the daily cap and the class back-off: the person asked.
+    A pull ignores the raise gap, the daily cap and the class back-off: the person asked. It does
+    NOT bring back a matter the member declined (``ZOE_DECLINE_LADDER``, ``decline_ladder.py``)
+    while its rung runs: a general ask is not asking for that matter, the same rule as a mute.
   * **The welcome tap** - "that was welcome" / "that was fine" / "not now", right after a raise or a
     pull, is recorded on the delivery ledger (``proactive/lines.py``) and, with
     ``ZOE_DELIVERY_LEDGER=on``, tunes RAISING for that item class only. Never tone.
@@ -192,8 +194,15 @@ async def pending_items(db, uid: str, now: datetime | None = None) -> list[Item]
         rows = [tuple(r) for r in await cur.fetchall()]
     items: list[Item] = []
     commitments_live = _commitments_enforced()
+    from proactive import decline_ladder
+
+    # ZOE_DECLINE_LADDER: a matter the member turned down stays out of the queue until its rung runs out (a general "what's up?"
+    # is not asking for it). {} when off, with no I/O; an unreadable ladder RAISES here - unknown is never "nothing pending".
+    declined = await decline_ladder.held_keys(db, uid, now)
     for r in rows:
         if str(r[7]) <= stamp or (r[8] and str(r[8]) > stamp) or int(r[9] or 0) >= MAX_SURFACED:
+            continue
+        if (str(r[1]), str(r[2])) in declined:
             continue
         if str(r[1]) == "commitment" and not commitments_live:
             continue        # the kill switch (ZOE_COMMITMENTS off | shadow) reaches sentences already queued: nothing is delivered or counted
