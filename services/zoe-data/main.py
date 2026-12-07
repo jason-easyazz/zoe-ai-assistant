@@ -2387,6 +2387,10 @@ _notifications_router.register(app)
 # ZOE_TRANSCRIPT_CHECK=on - off/shadow = 404 (shadow shows nothing). The voice side is transcript_check.tier + the appended ask.
 from routers import transcript_check as _transcript_check_router  # noqa: E402
 _transcript_check_router.register(app)
+# Check Zoe (flag-dark): the panel's plain-words health page (Settings > System). Mounted ONLY when ZOE_CHECK_PAGE is on - off = 404,
+# and the panel then shows no menu entry. Read-only; checks + fixed sentences in check_zoe.py.
+from routers import check_zoe as _check_zoe_router  # noqa: E402
+_check_zoe_router.register(app)
 # Memories card (flag-dark): taps on the "what I know about you" card a voice turn pushes to its panel (That's wrong / Forget /
 # Where's this from). Mounted ONLY when ZOE_MEMORIES_VOICE is on - flag off = 404. The voice side is memories_voice.tier.
 from routers import memories_card as _memories_card_router  # noqa: E402

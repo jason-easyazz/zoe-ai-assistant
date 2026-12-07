@@ -26,6 +26,7 @@ ALLOWLIST = {
     "/api/tiles": "memories.html tile layout save; /api/collections is a stub router",
     "/api/bluetooth/config": "Settings > Bluetooth devices: routes exist only while ZOE_BLUETOOTH_SETTINGS is on (flag-dark); the UI hides itself on 404",
     "/api/bluetooth/panels": "Settings > Bluetooth devices: routes exist only while ZOE_BLUETOOTH_SETTINGS is on (flag-dark); the UI hides itself on 404",
+    "/api/check-zoe": "panel Settings > System > Check Zoe: the route exists only while ZOE_CHECK_PAGE is on (flag-dark); the row hides itself on 404",
 }
 
 ap = argparse.ArgumentParser()
