@@ -482,7 +482,7 @@ def _client_renders_forms(body: object) -> bool:
     return isinstance(ctx, dict) and ctx.get("mode") == "main_chat"
 
 
-def _form_needs(intent_name: str, slots: dict) -> str:
+def _form_needs(intent_name: str, slots: dict, said: str = "") -> str:
     """What a create still needs before it could be saved, in words; "" when the words already carry it all."""
     slots = slots or {}
     if intent_name == "note_create":
@@ -499,7 +499,10 @@ def _form_needs(intent_name: str, slots: dict) -> str:
         if slots.get("time"):
             return ""
         day = str(slots.get("date") or "").strip()
-        return "" if (day and day != _today_iso()) else "when to remind you"
+        if day and day != _today_iso():
+            return ""
+        # today's date: SAID ("remind me today to ...") or only the parser's default? The member's own word decides.
+        return "" if (day and re.search(r"\btoday\b", str(said or ""), flags=re.IGNORECASE)) else "when to remind you"
     if intent_name == "timer_create":
         try:
             ok = float(slots.get("minutes") or slots.get("duration") or 0) > 0
@@ -526,18 +529,18 @@ def _typed_direct_writes_on() -> bool:
     return env_bool("ZOE_CHAT_TYPED_DIRECT_WRITES", False)
 
 
-def _typed_create_writes_now(intent_name: str, slots: dict, *, renders_forms: bool) -> bool:
+def _typed_create_writes_now(intent_name: str, slots: dict, *, renders_forms: bool, said: str = "") -> bool:
     """True when this form-intent turn is executed instead of shown as a form (``ZOE_CHAT_TYPED_DIRECT_WRITES``): a complete
     non-calendar create from a client that cannot render the form."""
     return (intent_name in _TYPED_DIRECT_WRITE_INTENTS and not renders_forms
-            and not _form_needs(intent_name, slots) and _typed_direct_writes_on())
+            and not _form_needs(intent_name, slots, said) and _typed_direct_writes_on())
 
 
-def _form_reply(intent_name: str, slots: dict, *, renders_forms: bool) -> str:
+def _form_reply(intent_name: str, slots: dict, *, renders_forms: bool, said: str = "") -> str:
     """The reply that goes with a create shown as a form. It never says or implies the thing is done: nothing is written until
     the form is confirmed, and a client that cannot show the form is told where it can be confirmed."""
     noun, state, button = _FORM_WORDS.get(intent_name, ("request", "saved", "Save"))
-    needs = _form_needs(intent_name, slots)
+    needs = _form_needs(intent_name, slots, said)
     if needs:
         where = " Fill it in on the form, then press " + button + "." if renders_forms else " Say it again with that included."
         return f"Nothing's {state} yet: I still need {needs}.{where}"
@@ -1940,7 +1943,7 @@ async def chat_stream_generator(
             yield emit(ToolCallEndEvent(type=EventType.TOOL_CALL_END, tool_call_id=tool_call_id))
 
             # ── Form-based intents: show a generative UI tile instead of silently executing ──
-            if _shows_form(intent.name, slots) and _typed_create_writes_now(intent.name, slots, renders_forms=ui_forms):
+            if _shows_form(intent.name, slots) and _typed_create_writes_now(intent.name, slots, renders_forms=ui_forms, said=message):
                 # ZOE_CHAT_TYPED_DIRECT_WRITES: a complete create from a client with no form runs the executor below
                 # (execute_intent - the voice lane's executors and kernel doors), never a form nobody can confirm.
                 logger.info("intent_outcome=matched_direct_write intent=%s", intent.name)
@@ -1965,7 +1968,7 @@ async def chat_stream_generator(
                     )
                 )
                 # Never a promise: the text says nothing is saved yet, and what is still needed (_form_reply).
-                _blurb = _form_reply(intent.name, slots, renders_forms=ui_forms)
+                _blurb = _form_reply(intent.name, slots, renders_forms=ui_forms, said=message)
                 yield emit(TextMessageStartEvent(type=EventType.TEXT_MESSAGE_START, message_id=assistant_message_id, role="assistant"))
                 async for line in iter_text_message_chunks(enc, recorder, assistant_message_id, _blurb):
                     yield line

@@ -382,6 +382,10 @@ async def test_the_parsers_default_date_is_not_a_time_the_member_asked_for(monke
     assert executed == [] and comps == ["reminder_create_form"] and "when to remind you" in text
     assert chat._form_needs("reminder_create", {"title": "x", "date": chat._today_iso(), "time": "09:00"}) == ""
     assert chat._form_needs("reminder_create", {"title": "x", "date": "2099-01-02"}) == ""
+    # a "today" the member SAID is a when; the parser's default today is not (the same slots, told apart by their own words)
+    today = {"title": "call the plumber", "date": chat._today_iso()}
+    assert chat._form_needs("reminder_create", today, "remind me today to call the plumber") == ""
+    assert chat._form_needs("reminder_create", today, "remind me to call the plumber") == "when to remind you"
 
 
 def test_only_the_desktop_chat_page_or_an_explicit_opt_in_renders_forms():

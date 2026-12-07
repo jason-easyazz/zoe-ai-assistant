@@ -3538,7 +3538,9 @@ async def _execute_list_add_direct(intent: Intent, user_id: str, *, stamps_at: O
         for one in outcome["outcomes"]:
             if one["deduped"]:       # already there, or a 10 s replay of the same turn: nothing was inserted, nothing to report
                 if not one.get("already"):
-                    logger.info("list add: duplicate %r within 10s on list %s — replay skipped", one["_text"], list_id)
+                    # (never the item's text: it is the member's words. Its length is enough to tell replays apart in a log.)
+                    logger.info("list add: duplicate item (%d chars) within 10s on list %s — replay skipped",
+                                len(str(one.get("_text") or "")), list_id)
                 continue
             logger.info("list_item_audit op=add actor=%s list=%s item=%s", actor, one["list_id"], one["item_id"])
             await _notify_lists_ui(
@@ -3695,7 +3697,7 @@ async def _execute_list_rename_direct(intent: Intent, user_id: str) -> Optional[
     except ListRefused as exc:
         return refusal_line(exc.reason)
     except Exception as exc:
-        logger.warning("list_rename direct execution unavailable: %s", exc)
+        logger.warning("list_rename direct execution unavailable: %s", type(exc).__name__)  # class only: the error can carry the item's words
         return None
 
 
@@ -3845,7 +3847,7 @@ async def _execute_calendar_create_direct(intent: Intent, user_id: str, *, stamp
     if raw_date:
         # household clock, not the server's date (same anchor as reminders)
         start_date = _parse_date(str(raw_date), today=now.date()) or None
-        logger.info("CALENDAR_CREATE date_raw=%r resolved=%s", str(raw_date)[:40], start_date)
+        logger.info("CALENDAR_CREATE date_raw=%s resolved=%s", _utt_tag(str(raw_date or "")), start_date)     # a tag, not the words
         if not start_date:
             # A date WAS given but couldn't be parsed — fail rather than silently
             # dropping it onto today, which would land the event on a day the user
@@ -6015,7 +6017,7 @@ async def _execute_tool_in_process(intent: Intent, user_id: str, tool: str, args
 
         raw = await handle_tool(tool, {**args, "_user_id": user_id})
     except Exception as exc:  # noqa: BLE001 - handle_tool already maps tool errors; this is the pool / import failing
-        logger.warning("%s in-process execution unavailable: %s", intent.name, exc)
+        logger.warning("%s in-process execution unavailable: %s", intent.name, type(exc).__name__)   # class only: an error can carry what was asked
         raw = None
     data = None
     try:
@@ -6024,7 +6026,8 @@ async def _execute_tool_in_process(intent: Intent, user_id: str, tool: str, args
         data = None
     if not isinstance(data, dict) or data.get("error"):
         if raw:
-            logger.warning("%s in-process tool %s failed: %s", intent.name, tool, str((data or {}).get("error") or raw)[:200])
+            # (the tool's error text can quote the member's words back: its length only)
+            logger.warning("%s in-process tool %s failed (error text %d chars)", intent.name, tool, len(str((data or {}).get("error") or raw or "")))
         if intent.name in _IN_PROCESS_WRITES:
             return "I couldn't save that just now, so nothing has been recorded. Please try again in a moment."
         return None
