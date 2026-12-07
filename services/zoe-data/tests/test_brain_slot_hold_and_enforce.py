@@ -97,6 +97,29 @@ async def test_the_hold_ceiling_is_hard_even_when_max_defer_is_longer_or_preempt
     assert 1600.0 <= ran[0] < 1700.0 and g.STATS["released_max"] == 1
 
 
+async def test_the_hold_ceiling_counts_from_the_first_wait_across_a_preemption(clock, monkeypatch):
+    """A background call is released at the ceiling, runs, is PREEMPTED by a household turn, and retries: the retry must not get a fresh
+    ceiling (that would stretch the total hold to twice HOLD_MAX_S)."""
+    monkeypatch.setenv("ZOE_BRAIN_SLOT_HOLD_WHILE_HOT", "1")
+    monkeypatch.setenv("ZOE_BRAIN_SLOT_HOLD_MAX_S", "600")
+    starts = []
+
+    async def call():
+        starts.append(clock.t)
+        if len(starts) == 1:
+            g.turn_started()           # a household turn arrives while we hold the slot: it preempts this call
+            g.turn_finished()
+            await asyncio.Event().wait()   # still running when the preemption lands: it is cancelled and retried
+        return "ok"
+
+    g.turn_started()
+    g.turn_finished()                  # the conversation is hot from t=1000
+    assert await asyncio.wait_for(g.run_background("turn_digest", call), 10) == "ok"
+    assert len(starts) == 2, "the first attempt was preempted and retried"
+    assert 1600.0 <= starts[0] < 1700.0, "first release at HOLD_MAX_S from the first wait"
+    assert starts[1] < 1800.0, "the retry is not given a second full ceiling (a reset would put it past 2100)"
+
+
 def test_enforce_refusal_is_a_connect_error():
     err = bs.BrainSchedulerDeferred("proactive.composer.compose_message")
     assert isinstance(err, httpx.ConnectError) and isinstance(err, httpx.HTTPError)
