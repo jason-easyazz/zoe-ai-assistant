@@ -353,7 +353,7 @@ def test_the_request_scope_is_the_outermost_middleware_main_adds():
     middleware and any route (auth included)."""
     src = (SVC / "main.py").read_text("utf-8")
     added = [line.strip() for line in src.splitlines() if line.strip().startswith("app.add_middleware(")]
-    assert added[-1] == "app.add_middleware(RequestScopeMiddleware)" and len(added) == 4
+    assert added[-1] == "app.add_middleware(RequestScopeMiddleware)" and len(added) == 5
     mw = (SVC / "middleware" / "request_scope.py").read_text("utf-8")
     assert "BaseHTTPMiddleware" not in mw.split('"""')[2]
 

@@ -203,6 +203,7 @@ _GAP = "UNRECORDED LOOKUP (known gap, reported): a member's place search leaves 
 #: ``via ...`` (it sends through a listed lookup that records), or ``mixed`` (``_execute_tool``, pinned separately).
 #: A new sender anywhere, a new transport call in a listed function, or a moved one fails until it is placed here.
 SENDERS = {
+    ("middleware/host_origin.py", "_is_own_address"): (1, "a UDP bind to a local address: sends nothing, the answer is cached"),
     ("agent_safety.py", "_PinnedHTTPConnection.connect"): (1, "the SSRF-guarded transport itself (its callers are listed)"),
     ("agent_safety.py", "_PinnedHTTPSConnection.connect"): (1, "the SSRF-guarded transport itself (its callers are listed)"),
     ("agent_safety.py", "guarded_urlopen"): (1, "the SSRF-guarded transport itself (its callers are listed)"),

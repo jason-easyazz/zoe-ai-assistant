@@ -229,6 +229,18 @@ def choose_levers(rows: "list[dict[str, Any]]", pin: "Optional[Levers]" = None, 
     return None
 
 
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+
+
+def proc_starttime(stat_text: str) -> "Optional[int]":
+    """Field 22 of ``/proc/<pid>/stat`` (start time in clock ticks since boot): with the pid it names ONE process for the life of a boot. The command name (field 2) may contain
+    spaces and brackets, so the fields are counted from the LAST ')'. None when the text is not a stat line."""
+    try:
+        return int(stat_text.rsplit(")", 1)[1].split()[19])
+    except (IndexError, ValueError):
+        return None
+
+
 def high_order_mib(frag: "dict[int, int]", min_order: int = 9, page_kb: int = 4) -> float:
     """MiB held in FREE blocks of order >= ``min_order`` (order 9 = 2 MB) from /proc/buddyinfo. The 12B's one 6.6 GB CUDA buffer is built from big blocks on a Tegra: on 2026-10-09
     it failed three times with 12.7 GB of MemFree but only 6.1 GB in blocks of 2 MB and up (after the stops and one compaction)."""
@@ -1618,6 +1630,8 @@ class NightWindow(bk.Window):
         self.started_iso = dt.datetime.fromtimestamp(host.now()).isoformat(timespec="seconds")
         self.report_paths: "list[Path]" = []
         self.marker_owner_alive = False
+        self.marker_owner_proven = False
+        self.marker_state = "open"
         self.fallback_allowed = True                   # False after a refusal for the HOUR: a manual run in daylight must not start the night's jobs
         self.last_load_why = ""                        # the diagnosis of the most recent failed 12B start
         self.load_ok = False                           # the 12B became healthy at least once on this run
@@ -1711,12 +1725,24 @@ class NightWindow(bk.Window):
         except Exception as exc:  # noqa: BLE001 - diagnostics must never turn a dip into a crash
             return f"(holders unreadable: {type(exc).__name__})"
 
+    def mark_restore_failed(self) -> None:
+        """The restore gave up: say so IN the marker, so a retry that finds the lock held by someone else never mistakes this still-running (report-writing) owner for a window
+        that will wake the house."""
+        self.marker_state = "restore_failed"
+        self.write_marker()
+
     def write_marker(self) -> None:
         """The restore-only safety net: written BEFORE each stop, so a window killed half way can still be undone (the shell wrapper reads it)."""
         if self.dry:
             return
         self.cfg.night_dir.mkdir(parents=True, exist_ok=True)
-        self.cfg.marker.write_text(json.dumps({"pid": os.getpid(), "run_id": self.run_id, "mode": self.mode, "started": self.started_iso,
+        try:
+            starttime, boot_id = proc_starttime(Path("/proc/self/stat").read_text()), Path(BOOT_ID_PATH).read_text().strip()
+        except OSError:
+            starttime, boot_id = None, ""
+        # ``state``: "open" while this window still owes (and will do) the restore; "restore_failed" once its restore gave up (``mark_restore_failed``). A retry may treat
+        # ONLY an "open" marker of a proven-live owner as "nothing to do": after a failed restore the owner is still alive for a moment (it writes its report) but owes nothing more.
+        self.cfg.marker.write_text(json.dumps({"pid": os.getpid(), "starttime": starttime, "boot_id": boot_id, "state": self.marker_state, "run_id": self.run_id, "mode": self.mode, "started": self.started_iso,
                                                "stopped": list(self.stopped), "transients": sorted(NIGHT_UNITS.values())}))
 
     # ── time ──
@@ -3184,6 +3210,14 @@ class NightWindow(bk.Window):
         data = _json(raw)
         pid = data.get("pid")
         self.marker_owner_alive = bool(isinstance(pid, int) and pid != os.getpid() and self.host.exists(f"/proc/{pid}") and "night_window" in self.host.read(f"/proc/{pid}/cmdline"))
+        # PROVEN = the very process that wrote the marker (pid AND start time match): a pid reused by ANOTHER night_window run passes the check above but not this one. A marker
+        # without a start time (written by an older build) is never proven. Used only where "alive" must not be guessed (a refused retry reporting success).
+        # The two predicates differ ON PURPOSE; do not unify them. ``marker_owner_alive`` (pid + command line) guards "do not restore under a running window": being wrong in
+        # the alive direction only DELAYS a restore. ``marker_owner_proven`` lets a refused retry report SUCCESS, so it must not be guessable: the same boot, the same process
+        # (pid + start time; start time counts from boot, hence the boot id) and a marker still in state "open" (the owner has not given up its restore).
+        want, boot = data.get("starttime"), str(data.get("boot_id") or "")
+        self.marker_owner_proven = bool(self.marker_owner_alive and data.get("state") == "open" and isinstance(want, int) and boot
+                                        and self.host.read(BOOT_ID_PATH).strip() == boot and proc_starttime(self.host.read(f"/proc/{pid}/stat")) == want)
         self.stopped = [u for u in RESTORE_ORDER if u in (data.get("stopped") or [])]
         self.opened = True
         return True
@@ -3386,6 +3420,8 @@ class NightWindow(bk.Window):
         if failed:
             self.restore_status = "NOT HEALTHY: " + ", ".join(failed) + ("; " + KOKORO + " could not be stopped" if self.speech_stop_failed else "") + (f"; {self.marker_note}" if self.marker_note else "") + self.event_note()
             self.attempt("the restore alarm", self.alarm, failed)
+            if not self.dry:
+                self.attempt("marking the marker restore_failed", self.mark_restore_failed)
             self.restore_ok = False
             return False
         if not self.dry:
@@ -3414,6 +3450,8 @@ class NightWindow(bk.Window):
         left = list(self.stopped) or [BRAIN]
         self.restore_status = "NOT HEALTHY: " + ", ".join(left)
         self.attempt("the restore alarm", self.alarm, left)
+        if not self.dry:
+            self.attempt("marking the marker restore_failed", self.mark_restore_failed)
         return False
 
     # ── the night reports, and a slow night ──
@@ -4113,7 +4151,15 @@ def main(argv: "Optional[list[str]]" = None, host_factory: "Optional[Callable[[C
                 w.take_lock()                  # BEFORE the marker is read, and held through the restore: two recoveries (or a recovery and a new window) must never overlap
             except Refused as exc:
                 log(f"restore-only: {exc}; a window (or another recovery) holds the brain lock and owns the wake-up, so this one does nothing")
-                return EXIT_REFUSED
+                # A LIVE window holding the lock is the normal case for the 10-minute retry timer during a daytime trial or a long night: nothing is stuck, so it is not a
+                # failure (2026-12-07: three trials left the retry unit failed and the health check exiting 1 every five minutes). Reading the marker takes no lock and
+                # changes nothing. Any other lock holder (a landing, a bake-off) with a marker whose owner is DEAD stays a refusal: that restore really is waiting. The owner
+                # must be PROVEN (same boot, pid and start time) and its marker still "open": a reused pid is not the owner, and an owner whose restore FAILED owes nothing more.
+                try:
+                    waiting_on_live_window = w.load_marker() and w.marker_owner_proven
+                except Exception:  # noqa: BLE001 - an unreadable marker must not turn a refusal into a success
+                    waiting_on_live_window = False
+                return EXIT_OK if waiting_on_live_window else EXIT_REFUSED
         try:
             return restore_only(w, log)
         finally:
