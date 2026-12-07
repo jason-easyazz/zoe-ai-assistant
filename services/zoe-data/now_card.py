@@ -421,9 +421,13 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
     if why:
         return {"status": "skipped", "reason": why}
     try:
-        import user_erase_gate as erase_gate
+        import commitments
 
-        gen = erase_gate.generation(uid) if scheduled_at is None else scheduled_at
+        guarded = commitments.mode() != "off"        # the ONE flag read: off = main (no erase-gate import, no generation read, no extra forgotten read)
+        if guarded:
+            import user_erase_gate as erase_gate
+
+            gen = erase_gate.generation(uid) if scheduled_at is None else scheduled_at
         now = _local_today()
         today = today or now.date()
         inp, errors = await gather(uid, today, svc)
@@ -447,9 +451,7 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
         # A rebuild that started before a member erase / a forget must not write after it (it would bring deleted content back): the write
         # runs under the member's erase gate (held through the commit), is dropped when the erase generation moved since it was scheduled,
         # and is dropped when the finished card now names something forgotten (the forget ledger is read at WRITE time, strict).
-        import commitments
-
-        if commitments.mode() == "off":      # ZOE_COMMITMENTS=off is main exactly: no erase gate, no extra forgotten read, today's write
+        if not guarded:      # ZOE_COMMITMENTS=off is main exactly: today's write
             written = await erase_watermark.guarded_write(uid, "now_card", write, undo)
         else:
             async with erase_gate.writing(uid, gen) as live:

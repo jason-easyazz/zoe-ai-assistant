@@ -96,6 +96,41 @@ def test_every_other_spelling_schedules_the_startup_warm(monkeypatch, raw):
     assert len(spawned) == 1 and spawned[0].__name__ == "warm"
 
 
+def test_commitments_off_a_pull_and_a_rebuild_do_none_of_the_new_work(env, card, monkeypatch):
+    """Off: the pull path runs main's own checks (no is_pullable per candidate) and a rebuild never imports the erase gate or reads a
+    generation - every new function is rigged to raise."""
+    import sys
+
+    import proactive.pull as pull
+    import user_erase_gate as erase_gate
+
+    monkeypatch.setenv(cm.ENV, "off")
+
+    def boom(*a, **k):
+        raise AssertionError("new work while ZOE_COMMITMENTS=off")
+    monkeypatch.setattr(pull, "is_pullable", boom)
+    monkeypatch.setattr(pull, "pullable_params", boom)
+    monkeypatch.setattr(erase_gate, "generation", boom)
+    monkeypatch.setattr(erase_gate, "writing", boom)
+    monkeypatch.delitem(sys.modules, "user_erase_gate")                    # a rebuild must not even re-import it
+    db = env["db"]
+    db.conn.execute("INSERT INTO proactive_candidates (id, user_id, kind, source_ref, text, hint, salience, on_open, cue_words, expires_at, "
+                    "surfaced_count, created_at, updated_at) VALUES ('c1', ?, 'note', 'x', 't', '', 0.9, 0, '', '2999-01-01T00:00:00Z', 0, 'a', 'a')", (MEMBER,))
+    db.conn.commit()
+    items = asyncio.run(pull.pending_items(db, MEMBER, NOW))
+    assert [i.id for i in items] == ["c1"]                                  # the pull ran, with main's inline checks
+    assert asyncio.run(nc.rebuild(MEMBER))["status"] in ("ok", "empty")
+    assert "user_erase_gate" not in sys.modules
+
+
+def test_is_pullable_agrees_with_the_pull_paths_own_check():
+    import proactive.pull as pull
+    from proactive.selector import MAX_SURFACED
+
+    for expires, n, want in (("2999", 0, True), ("2000", 0, False), ("2999", MAX_SURFACED, False), ("2999", MAX_SURFACED - 1, True)):
+        assert pull.is_pullable(expires, n, "2026") is want
+
+
 def test_commitments_off_a_card_rebuild_makes_no_extra_forgotten_read_or_gate(env, card, monkeypatch):
     import user_erase_gate as erase_gate
 

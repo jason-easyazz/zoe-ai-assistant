@@ -218,8 +218,8 @@ async def pending_items(db, uid: str, now: datetime | None = None) -> list[Item]
     items: list[Item] = []
     commitments_live = _commitments_enforced()
     for r in rows:
-        if not is_pullable(r[7], r[9], stamp) or (r[8] and str(r[8]) > stamp):
-            continue
+        if str(r[7]) <= stamp or (r[8] and str(r[8]) > stamp) or int(r[9] or 0) >= MAX_SURFACED:
+            continue            # main's own check, inline (``is_pullable`` is this same rule for the armed reads; a test pins the two together)
         if str(r[1]) == "commitment" and not commitments_live:
             continue        # the kill switch (ZOE_COMMITMENTS off | shadow) reaches sentences already queued: nothing is delivered or counted
         try:
