@@ -261,6 +261,40 @@ def calendar_followup(text: str) -> bool:
     return False
 
 
+def calendar_reask_day(text: str) -> Optional[str]:
+    """The ONE day a short re-ask names right after a calendar answer ("No, Friday.", "what about Friday?", "I meant tomorrow"),
+    else None. Built for the correction a person speaks over a calendar answer (the panel's barge-in seed, or the next follow-up):
+    the transcript names only the new day, so nothing downstream could tell what it corrects. The WHOLE utterance must match a
+    lexicon pattern once its lead-ins and fillers are taken off the ends: "I work on Friday" or "remind me on Friday" are not
+    re-asks. The caller supplies the freshness window and runs the same member-scoped READ - never a write."""
+    try:
+        s = re.sub(r"\s+", " ", re.sub(r"[.!?,;:]+", " ", _norm(text))).strip()
+        if not s:
+            return None
+        for lang in _langs(s, "calendar_reask"):
+            sec = lexicons.load(lang)["calendar_reask"]
+            lead = sorted((str(x).lower() for x in sec.get("lead_ins") or []), key=len, reverse=True)
+            tail = sorted((str(x).lower() for x in sec.get("fillers") or []), key=len, reverse=True)
+            core, changed = s, True
+            while changed and core:
+                changed = False
+                for frag in lead:
+                    if core.startswith(frag + " "):
+                        core, changed = core[len(frag):].strip(), True
+                        break
+                for frag in tail:
+                    if core.endswith(" " + frag):
+                        core, changed = core[: -len(frag)].strip(), True
+                        break
+            for frag in sec.get("patterns") or []:
+                m = re.fullmatch(frag, core) if core else None
+                if m and m.groupdict().get("day"):
+                    return m.group("day")
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def turn_continuation_ttl_s() -> float:
     """``ZOE_TURN_CONTINUATION_TTL_S`` (default 60): how long after a turn a bare "what else?" still follows that turn's domain."""
     return max(0.0, env_float("ZOE_TURN_CONTINUATION_TTL_S", 60.0))
