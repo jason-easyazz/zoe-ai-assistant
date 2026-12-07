@@ -2980,9 +2980,14 @@ def _bind_turn_surface(fn):
     async def bound(message: str, user_id: str, **kw: Any) -> dict[str, Any]:
         import list_service
 
+        # ``surface``: the caller's panel id, said outright. The voice lane MUST pass it: its stored Skybridge context carries no
+        # panel id (adding one there would also room-scope its home commands). A caller that does not say falls back to
+        # ``context.panel_id`` (the typed panel sends one), else "" (no panel).
+        surface = kw.pop("surface", None)
         ctx = kw.get("context")
-        panel = str(ctx.get("panel_id") or "").strip() if isinstance(ctx, dict) else ""
-        token = list_service.current_surface.set(panel)
+        if surface is None:
+            surface = ctx.get("panel_id") if isinstance(ctx, dict) else ""
+        token = list_service.current_surface.set(str(surface or "").strip())
         try:
             return await fn(message, user_id, **kw)
         finally:
@@ -3437,8 +3442,14 @@ def _calendar_reask_is_newer_than_list_add(raw_message: str, context: dict[str, 
     speaker (a classify-only caller) or no list add at all, it is False and the older precedence is untouched."""
     from list_service import recent_add_age_s
 
+    import list_service
+
     known = speaker is not None
-    surface = str((context or {}).get("panel_id") or "").strip() if isinstance(context, dict) else ""
+    # The turn's surface as the resolver bound it (the voice lane passes its panel id outright); a classify-only caller falls
+    # back to ``context.panel_id``.
+    surface = list_service.current_surface.get()
+    if surface is None:
+        surface = str((context or {}).get("panel_id") or "").strip() if isinstance(context, dict) else ""
     list_age = recent_add_age_s(speaker, scoped=known, surface=surface)
     if (list_age is None and not (known and recent_add_age_s() is not None)) or _calendar_reask_intent(raw_message, context) is None:
         return False

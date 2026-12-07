@@ -484,3 +484,26 @@ async def test_the_live_create_is_handled_on_the_fast_path_with_a_receipt():
     vetoed = await sky.resolve_skybridge_request(
         CREATE, "casey", db=db2, router_decision=_two_stage("chat", conf=0.8, gated=True, head_top="chat", reason="chat_top"))
     assert vetoed["handled"] is False and vetoed["vetoed"] is True and db2.events == []
+
+
+async def test_a_guest_at_the_panel_corrects_the_household_add_newer_than_the_calendar_answer():
+    """#2813 cross-review: the precedence key for a guest at the panel is the row the list correction touches (the household
+    viewer's add). ``list_service._recent_key`` folds "guest", "voice-guest" and the household viewer into ONE panel actor, so a
+    household add newer than the calendar answer keeps the list correction for a guest speaker; an older one lets the calendar win."""
+    import list_service
+    import panel_principal
+
+    first = await _read("what's on my calendar on Saturday", events=[_event("Swim", "08:00", day="2026-06-13")])
+    ctx = first["skybridge_context"]
+    ctx[sky._CALENDAR_READ_KEY]["ts"] = time.time() - 30
+    list_service.clear_recent_adds()
+    list_service.note_recent_add(panel_principal.HOUSEHOLD_VIEWER, "list-h", "item-h")      # newer than the calendar answer
+    for guest in ("guest", "voice-guest"):
+        got = sky.classify_skybridge_intent("No, Friday.", ctx, speaker=guest)
+        assert (got.domain, got.action) == ("lists", "correct_last_item"), guest
+    key = next(iter(list_service._RECENT_ADDS))
+    lid, iid, _ = list_service._RECENT_ADDS[key]
+    list_service._RECENT_ADDS[key] = (lid, iid, time.monotonic() - 90)                       # control: now OLDER than it
+    got = sky.classify_skybridge_intent("No, Friday.", ctx, speaker="guest")
+    assert (got.domain, got.action) == ("calendar", "show")
+    list_service.clear_recent_adds()
