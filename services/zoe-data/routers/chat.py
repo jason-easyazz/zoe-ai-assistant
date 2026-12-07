@@ -961,8 +961,9 @@ async def _persist_memory_candidates(user_id: str, session_id: str, user_message
         import turn_forget as _tf
 
         with _tf.capture_scope(user_id, _capture_words(user_message)):
+            # the keyword is passed only when set: every other turn calls the implementation exactly as before
             ok = bool(await _persist_memory_candidates_impl(
-                user_id, session_id, user_message, assistant_response, calendar_reask=calendar_reask))
+                user_id, session_id, user_message, assistant_response, **({"calendar_reask": True} if calendar_reask else {})))
     finally:
         memory_capture_stats.completed(user_id, ok=ok)
 

@@ -446,9 +446,11 @@ _REASK_MEMO_CAP = 512
 
 
 def _memo_ttl_s() -> float:
+    """The re-ask window (``ZOE_CALENDAR_FOLLOWUP_TTL_S``, the registered flag #2813's recogniser uses), in seconds."""
     try:
-        return max(0.0, float(os.environ.get("ZOE_CALENDAR_FOLLOWUP_TTL_S", "90") or 90))
-    except (TypeError, ValueError):
+        from typed_env import flag
+        return max(0.0, float(flag("ZOE_CALENDAR_FOLLOWUP_TTL_S")))
+    except Exception:  # noqa: BLE001
         return 90.0
 
 
