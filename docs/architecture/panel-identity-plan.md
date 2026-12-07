@@ -2,7 +2,7 @@
 
 ## Context
 
-Jason wants the touch panel (Pi "zoe-touch" @192.168.1.61) to learn users' voice **and** visual characteristics to help prove identity. Constraint he added explicitly: **run as much of the process as possible on the Pi to ease stress on the Jetson** (Orin NX 16GB is memory-critical — few hundred MB free steady-state).
+Jason wants the touch panel (Pi "zoe-touch" @<panel-address>) to learn users' voice **and** visual characteristics to help prove identity. Constraint he added explicitly: **run as much of the process as possible on the Pi to ease stress on the Jetson** (Orin NX 16GB is memory-critical — few hundred MB free steady-state).
 
 Exploration found the voice half already built and dormant: the panel daemon (`scripts/setup/zoe_voice_daemon.py`) computes resemblyzer 256-dim voice embeddings locally and POSTs to `/api/voice/identify` (cosine match server-side, `speaker_profiles` table, `ZOE_SPEAKER_ID_THRESHOLD=0.82`), gated by `SPEAKER_ID_ENABLED=false`. Identity merge precedence lives at `services/zoe-data/routers/voice_tts.py:2671-2703`; panel auth (device-token → bound_user, fail-closed guest, PIN step-up) in `services/zoe-data/routers/panel_auth.py`. No camera/vision code exists anywhere; the live brain has no vision tower and must not get one (RAM).
 
@@ -47,7 +47,7 @@ Face model: InsightFace **buffalo_sc** pack (SCRFD-500M detector + `w600k_mbf.on
 
 **PR 1.2 — Pi daemon: local matching**
 - In `zoe_voice_daemon.py`: replace the `/api/voice/identify` POST with local cosine vs the synced cache; attach `voice_user_id`+`voice_score` to the turn payload. Still gated by `SPEAKER_ID_ENABLED`.
-- Fix or document the `deploy-pi-voice.sh` path/user discrepancy (live daemon = user `pi`, `/home/pi/.zoe-voice/`, `systemctl --user restart zoe-voice` via ssh `zoe-pi`).
+- Done (2026-12-03): `scripts/setup/panel_care.py` replaced the old deploy script; it reaches the panel through an ssh alias with home-relative paths, so no user or path is baked in (runbook `docs/knowledge/panel-care.md`).
 
 **Ops enable + verification**
 - Enroll Jason (3+ utterances) via the existing Voice Identity section in `services/zoe-ui/dist/touch/settings.html`; set `SPEAKER_ID_ENABLED=true` on the Pi; restart.
@@ -142,7 +142,7 @@ Settings "Face Identity" card beside Voice Identity: consent text → capture 3 
 
 ## Critical files
 
-- `scripts/setup/zoe_voice_daemon.py`, new `scripts/setup/zoe_face_id.py`, `scripts/setup/pi-requirements.txt`, `scripts/setup/deploy-pi-voice.sh`
+- `scripts/setup/zoe_voice_daemon.py`, new `scripts/setup/zoe_face_id.py`, `scripts/setup/pi-requirements.txt`, `scripts/setup/panel_care.py`
 - `services/zoe-data/routers/voice_tts.py` (merge :2671-2703, enroll/identify :5060-5279), new `services/zoe-data/routers/face_id.py`, `services/zoe-data/routers/panel_auth.py` (:768 step-up)
 - `services/zoe-data/alembic/versions/` (consent + face_profiles migrations)
 - new `services/zoe-data/identity_presence.py`, `services/zoe-data/routers/ha_control.py` (read-only reuse), HA config (operator: companion app, device_tracker, person entities)

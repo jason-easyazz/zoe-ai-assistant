@@ -21,6 +21,7 @@ from runtime_env import bootstrap_runtime_env
 from list_service import ListRefused, note_item_left, refusal_line, set_item_checked
 from agent_safety import SSRFBlocked, assert_panel_url, assert_public_url, guard_browser_page
 from time_utils import today_for_zoe_tz
+import typed_env
 from typed_env import env_str  # reads env at CALL time — importing it reads nothing
 
 # Load .env secrets ONLY when running as the spawned stdio worker (`python
@@ -1396,6 +1397,10 @@ async def _resolve_mcp_actor(db, name: str, args: dict, actor_context: dict | No
 
 
 def _is_admin_actor(actor: dict) -> bool:
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity  # permissions P0 (D36): the one admin set, not {"admin"}
+
+        return permissions_identity.is_admin_account(actor.get("role"))
     return str(actor.get("role") or "").strip().lower() in _ADMIN_ROLES
 
 
@@ -1446,6 +1451,10 @@ def _actor_for_this_call_only(run):
         with kernel_door.actor_scope():
             return await run(*args, **kwargs)
     return call
+
+
+#: the in-process token ``forget_topic._delete_note`` passes as ``note_delete``'s ``_erase`` (never reachable from a tool call's JSON)
+FORGET_ERASE = object()
 
 
 @_actor_for_this_call_only
@@ -2534,15 +2543,24 @@ async def _execute_tool(db, name: str, args: dict, actor_context: dict | None = 
 
     elif name == "note_delete":
         nid = args["note_id"]
-        cursor = await db.execute("SELECT id FROM notes WHERE id=? AND user_id=? AND deleted=0", (nid, user_id))
+        # Only an in-process forget can ask for the erase: it hands over THIS object, which no JSON tool argument can be (a model
+        # or MCP client sending "_erase": true gets today's soft delete).
+        erase = args.pop("_erase", None) is FORGET_ERASE
+        expect = args.pop("_expect", None) if erase else None      # the revision the forget matched: honoured only with the token
+        # the forget's erase may also reach a note the member ALREADY deleted (the soft delete kept its words); a plain delete never
+        cursor = await db.execute("SELECT id FROM notes WHERE id=? AND user_id=?" if erase else
+                                  "SELECT id FROM notes WHERE id=? AND user_id=? AND deleted=0", (nid, user_id))
         if not await cursor.fetchone():
             return {"error": f"Note {nid} not found"}
         import note_service
 
         try:
-            await note_service.tool_delete_note_record(db, note_id=nid, user_id=user_id, stamps_at=stamps_at)
+            done = await note_service.tool_delete_note_record(db, note_id=nid, user_id=user_id, stamps_at=stamps_at,
+                                                              **({"erase": True, "expect": expect} if erase else {}))
         except kernel_door.Refused as exc:
             return {"error": exc.line() + " Nothing was deleted.", "status": "refused"}
+        if erase and not done:      # compare-and-erase found another revision (edited or deleted since the match): nothing changed
+            return {"id": nid, "status": "changed"}
         await _notify_ui("notes", "note_deleted", {"id": nid})
         return {"id": nid, "status": "deleted"}
 

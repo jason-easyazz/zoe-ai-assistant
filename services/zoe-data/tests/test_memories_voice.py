@@ -650,7 +650,14 @@ def test_a_failed_twin_lookup_stops_the_write_before_it_happens(env, monkeypatch
             raise RuntimeError("store hiccup")
         return await real_list(*a, **kw)
 
+    async def list_all_rows_strict(*a, **kw):               # the screen forget reads the whole history through this one
+        if down["on"]:
+            raise RuntimeError("store hiccup")
+        return await real_all(*a, **kw)
+
+    real_all = env.svc.list_all_rows_strict
     monkeypatch.setattr(env.svc, "list_by_status", list_by_status)
+    monkeypatch.setattr(env.svc, "list_all_rows_strict", list_all_rows_strict)
     with pytest.raises(RuntimeError):
         run(memory_space.correct_row(ME, ra, "Swimming is on Saturday at 9"))
     with pytest.raises(RuntimeError):

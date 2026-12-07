@@ -101,6 +101,9 @@
   .lderr{color:var(--ink-soft);font-size:20px}
   .ldsign{font:inherit;font-size:20px;min-height:56px;padding:12px 22px;border-radius:999px;border:1px solid rgba(123,150,255,.5);background:rgba(123,150,255,.16);color:var(--ink);cursor:pointer}
   /* phone hand-off code inside an estate dialog (no keyboard on the panel) */
+  .dvchips button:disabled{opacity:.42}
+  .dvneed{color:var(--ink)}
+  .padults{display:inline-block;margin-left:8px;padding:1px 9px;border-radius:10px;font-size:14px;color:var(--ink-soft);border:1px solid var(--ink-faint);vertical-align:middle}
   .phqr{display:flex;align-items:center;gap:18px;margin:10px 0 4px}
   .phqr canvas{width:150px;height:150px;flex:none;background:#fff;border-radius:12px;padding:8px}
   .phqr .phcap{font-size:19px;line-height:1.3;color:var(--ink-soft)}
@@ -2213,7 +2216,12 @@
     Object.keys(PRIVATE_BOXES).forEach(function(s){PRIVATE_BOXES[s].forEach(function(id){var el=document.getElementById(id);if(el){el.innerHTML='';el.onclick=null;}});});
     if(typeof _evd!=='undefined')_evd=null;
     estClose();
-    if(typeof dbody!=='undefined'&&dbody)dbody.querySelectorAll('.pc.tchip').forEach(function(c){c.remove();});}
+    if(typeof dbody!=='undefined'&&dbody)dbody.querySelectorAll('.pc.tchip').forEach(function(c){c.remove();});
+    // the notifications list an orb press drew (a member's own card, js/touch-voice-session.js) belongs to the session it was asked for
+    // ONLY that card: a notifications card the voice path pushed (flag off, or a spoken turn) is not the press's, so it stays as on main
+    // `_touchEl` is only ever set by a touch press (flag on): flag off this one test is all that runs
+    if(typeof _touchEl!=='undefined'&&_touchEl){var vs=typeof window!=='undefined'?window.ZoeVoiceSession:null;
+      if(document.getElementById('zvs-card')===_touchEl&&vs&&vs.cardKind&&vs.closeCard&&vs.cardKind()==='notifications'){_touchEl=null;vs.closeCard();}}}
   // A guest page painted with a voice grant (VGRANT, below) is painted for THAT grant: a new, dropped or changed grant is a change.
   function vgGrant(){try{return (!sessionMember()&&window.ZoeVoiceGrant&&window.ZoeVoiceGrant.header())||'';}catch(e){return '';}}
   function vgKey(){var g=vgGrant();return g?'|v'+g:'';}
@@ -4141,12 +4149,133 @@
   // need a session — the same posture as panel config, so the same `apiJson`
   // 'auth' error path applies and surfaces the same "sign in" toast.
   var _rooms=null;
+  // HOMEDEV-BEGIN (run for real by dist/test_touch_home_devices.js)
+  // What each device IS and WHO may use it (/api/rooms/devices), for the small "adults" mark on a room's rows (the Devices
+  // screen below is where it is set). null = not known: no mark is drawn.
+  var _devWho=null,_devWhoAsked=false;
 
+  // The rooms load EXACTLY as before: nothing else is fetched or waited on before the screen draws.
   function _rmLoad(then){
     apiGet('/api/rooms').then(function(d){
-      _rooms=(d&&d.rooms)||[];then&&then();
+      _rooms=(d&&d.rooms)||[];_devWhoAsked=false;then&&then();
     }).catch(function(){_rooms=null;then&&then();});
   }
+  // Who each device is for, fetched only once a room's rows are ON SCREEN (never awaited by the rooms view), once per load of
+  // the rooms. If it changes a mark, ``redraw`` draws the room again; if it fails or never answers, nothing happens.
+  function _rmWhoLater(redraw){
+    if(_devWhoAsked)return;
+    _devWhoAsked=true;
+    apiGet('/api/rooms/devices').then(function(f){
+      var was=JSON.stringify(_devWho);
+      _devWho={enforced:!!(f&&f.enforced),full:!!(f&&f.viewer_full),who:{}};
+      ((f&&f.devices)||[]).forEach(function(x){_devWho.who[x.entity_id]=x.who;});
+      if(redraw&&JSON.stringify(_devWho)!==was&&_devWho.enforced&&!_devWho.full)redraw();
+    }).catch(function(){});
+  }
+  // The small "adults" mark: only where it is TRUE for whoever is looking (the two levels are on, the viewer is not a full
+  // adult, and the device is adults-only).
+  function _rmAdultsMark(eid){
+    return (_devWho&&_devWho.enforced&&!_devWho.full&&_devWho.who[eid]==='adults')?' <span class="padults">adults</span>':'';
+  }
+  // ── Devices: which room, what it is, who may use it (/api/rooms/devices) ────
+  // ALL PICKS, no typing, so it is done here on the panel (and, the second way in, on the phone page setup-home.html).
+  // WHO MAY CHANGE IT is the server's answer, asked again on EVERY write: an adult identified as strongly as for opening the
+  // house (signed in, or inside their verified voice session at this panel). Everyone else sees the same screen read-only
+  // with the server's one line (`needs_adult`). Nothing here decides who the viewer is.
+  var DV_KINDS={light:'Light',fan:'Fan',plug:'Plug or appliance',heating:'Heating or cooling',media:'Speaker or TV',
+    cover:'Door, garage or blind',lock:'Lock or alarm',other:'Something else'};
+  var DV_WHO={everyone:'Everyone, guests too',household:'The family (children too)',adults:'Adults only'};
+  var _devs=null,_dvBusy=false;
+  function _dvLoad(then){
+    apiGet('/api/rooms/devices').then(function(d){_devs=d||null;then&&then();}).catch(function(){_devs=null;then&&then();});
+  }
+  function _dvNeed(){return (_devs&&!_devs.can_edit)?'<div class="phint dvneed">'+esc(_devs.needs_adult||'Sign in to change these.')+'</div>':'';}
+  function _dvWhy(d){
+    if(d.kind==='cover'||d.kind==='lock')return 'A lock, a door or a cover is always for adults only.';
+    if(d.kind==='media')return 'Anyone can always pause it or turn it down.';
+    return '';
+  }
+  function _dvList(){
+    estOpen('<h3>Devices</h3><div class="elist"><div style="color:var(--ink-faint);font-size:18px">Loading…</div></div>'
+      +'<div class="dvnote"></div>'
+      +'<div class="btns"><button data-x="back">Back</button><button data-x="phone" style="margin-left:auto">Use my phone</button></div>');
+    var m=document.getElementById('estModal');
+    m.querySelector('[data-x="back"]').onclick=_rmList;
+    m.querySelector('[data-x="phone"]').onclick=_rmSetup;
+    _dvLoad(function(){
+      var list=m.querySelector('.elist'),note=m.querySelector('.dvnote');if(!list)return;
+      if(_devs===null){list.innerHTML='<div class="lderr">Couldn’t load devices.</div>';return;}
+      var ds=_devs.devices||[];
+      if(note)note.innerHTML=_dvNeed()+(_devs.enforced?'':'<div class="phint">Not switched on yet: today everyone the house allows can still use every device.</div>');
+      if(!ds.length){list.innerHTML='<div class="phint" style="margin:0">No devices yet.</div>';return;}
+      list.innerHTML=ds.map(function(d){
+        return '<button class="eopt" data-eid="'+esc(d.entity_id)+'">'+mdi(d.icon||'mdi:lightbulb-outline')
+          +'<span class="et">'+esc(d.name||d.entity_id)+'<small>'+esc(d.room_name||'No room yet')+' · '+esc(DV_KINDS[d.kind]||d.kind)
+          +' · '+esc(DV_WHO[d.who]||d.who)+'</small></span></button>';}).join('');
+      list.querySelectorAll('.eopt').forEach(function(b){b.onclick=function(){_dvOne(b.getAttribute('data-eid'));};});
+    });
+  }
+  function _dvChips(field,opts,cur,ok){
+    return '<div class="pchips dvchips" data-f="'+field+'">'+opts.map(function(o){
+      return '<button type="button" data-v="'+esc(o[0])+'"'+(o[0]===cur?' class="on"':'')+((ok&&o[2]!==false)?'':' disabled')+'>'+esc(o[1])+'</button>';}).join('')+'</div>';
+  }
+  function _dvOne(eid){
+    var d=((_devs&&_devs.devices)||[]).filter(function(x){return x.entity_id===eid;})[0];
+    if(!d){_dvList();return;}
+    var ok=!!_devs.can_edit;
+    var rooms=[['','No room yet']].concat((_devs.rooms||[]).map(function(r){return [r.id,r.name];}));
+    // only the kinds the home door can read THIS device as (the server's kind_choices): a lamp is a light, a switch anything
+    var kinds=(d.kind_choices||[d.kind]).map(function(k){return [k,DV_KINDS[k]||k,!d.kind_fixed];});
+    var who=['everyone','household','adults'].map(function(w){
+      return [w,DV_WHO[w]+(d.who_default===w?' (default)':''),(d.who_choices||[]).indexOf(w)>=0];});
+    var why=_dvWhy(d);
+    estOpen('<h3>'+esc(d.name||d.entity_id)+'</h3>'+_dvNeed()
+      +'<div class="phint">Room</div>'+_dvChips('room_id',rooms,d.room_id||'',ok)
+      +'<div class="phint">What it is</div>'+_dvChips('kind',kinds,d.kind,ok)
+      +'<div class="phint">Who may use it</div>'+_dvChips('who',who,d.who,ok)
+      +(why?'<div class="phint">'+esc(why)+'</div>':'')
+      +'<div class="perr"></div>'
+      +'<div class="btns"><button data-x="back">Back</button></div>');
+    var m=document.getElementById('estModal');
+    m.querySelector('[data-x="back"]').onclick=_dvList;
+    m.querySelectorAll('.dvchips').forEach(function(h){h.onclick=function(e){
+      var b=e.target.closest('button[data-v]');if(!b||b.disabled||b.classList.contains('on')||_dvBusy)return;
+      var f=h.getAttribute('data-f'),v=b.getAttribute('data-v'),change={};
+      change[f]=(f==='room_id'&&v==='')?null:v;
+      _dvSave(eid,change);};});
+  }
+  // ONE field per write; the screen is redrawn from what the SERVER answered, never from the tap. A refusal reloads what the
+  // server says NOW: if the viewer can no longer change anything (the voice session closed since the screen was drawn, say)
+  // the screen is read-only with the server's line; if they still can, it was not about who they are (Zoe could not check
+  // it just now) and the toast says nothing was changed.
+  function _dvSave(eid,change){
+    _dvBusy=true;
+    // redraw this device's screen ONLY if it is still the dialog showing (estOpen/estClose reuse #estModal: its current
+    // dialog child is the marker), so a late answer never replaces the dialog the viewer moved to
+    var m=document.getElementById('estModal'),box=m&&m.firstElementChild;
+    function still(){return !!m&&m.firstElementChild===box;}
+    apiJson('PUT','/api/rooms/devices/'+encodeURIComponent(eid),change).then(function(out){
+      _dvBusy=false;_devs=out;_rooms=null;if(still())_dvOne(eid);
+    }).catch(function(e){
+      _dvBusy=false;
+      var auth=String(e&&e.message)==='auth';
+      _dvLoad(function(){
+        var locked=!_devs||!_devs.can_edit;
+        toast(auth&&locked?((_devs&&_devs.needs_adult)||'Sign in to change these.'):'Couldn’t save that — nothing was changed.');
+        if(still())_dvOne(eid);
+      });
+    });
+  }
+  // The second way in: the same set-up on a phone (a members-only page; the code is not a secret).
+  function _rmSetup(){
+    estOpen('<h3>Set up devices on your phone</h3>'
+      +phoneQrHtml('/setup-home.html','Scan with your phone and sign in as an adult: the same rooms, kinds and who-may-use as on this screen.')
+      +'<div class="btns"><button data-x="back">Back</button></div>');
+    var m=document.getElementById('estModal');
+    m.querySelector('[data-x="back"]').onclick=_dvList;
+    phoneQrDraw(m);
+  }
+  // HOMEDEV-END
 
   function _rmSave(method,path,body,then){
     return apiJson(method,path,body)
@@ -4204,12 +4333,14 @@
   function _rmList(){
     estOpen('<h3>Rooms</h3><div class="elist"><div style="color:var(--ink-faint);font-size:18px">Loading…</div></div>'
       +'<button class="padd" data-x="add">+ Create a room</button>'
+      +'<button class="padd" data-x="setup">Set up devices</button>'
       +'<div class="phint">A room is Zoe’s own — you don’t need Home Assistant for it. Put devices in a room and Zoe can act on “the light in here”.</div>'
       +'<div class="perr"></div>'
       +'<div class="btns"><button data-x="cancel">Done</button></div>');
     var m=document.getElementById('estModal');
     m.querySelector('[data-x="cancel"]').onclick=estClose;
     m.querySelector('[data-x="add"]').onclick=_rmCreate;
+    m.querySelector('[data-x="setup"]').onclick=_dvList;
     function paint(){
       var list=m.querySelector('.elist');if(!list)return;
       if(_rooms===null){list.innerHTML='<div class="lderr">Couldn’t load rooms.</div>';return;}
@@ -4245,7 +4376,7 @@
     var r=(_rooms||[]).filter(function(x){return x.id===rid;})[0];
     if(!r){_rmList();return;}
     var devs=(r.devices||[]).map(function(d){
-      return '<div class="pinrow"><span class="pnm">'+esc(d.name||d.entity_id)+'</span>'
+      return '<div class="pinrow"><span class="pnm">'+esc(d.name||d.entity_id)+_rmAdultsMark(d.entity_id)+'</span>'
         +'<span class="pfn">'+esc(d.entity_id)+(d.available===false?' · unavailable':'')+'</span>'
         +'<button class="del" data-rm="'+esc(d.entity_id)+'">✕</button></div>';}).join('')
       ||'<div class="phint" style="margin:14px 0">No devices in this room yet.</div>';
@@ -4258,6 +4389,10 @@
     var m=document.getElementById('estModal');
     m.querySelector('[data-x="back"]').onclick=_rmList;
     m.querySelector('[data-x="add"]').onclick=function(){_rmPickDevice(rid);};
+    // after the rows are drawn; redrawn ONLY if THIS room's dialog is still the one showing (estOpen/estClose reuse #estModal,
+    // so the element itself is no marker: its current dialog child is)
+    var box=m.firstElementChild;
+    _rmWhoLater(function(){if(m.firstElementChild===box)_rmRoom(rid);});
     _rmOnce(m.querySelector('[data-x="del"]'), function(){
       // Deleting a room does NOT delete its devices — they just become
       // unassigned — so this needs no scarier confirmation than saying so.
@@ -4402,7 +4537,7 @@
   // Domains worth pinning. Sensors are read-only (they pair INTO a temp tile,
   // they are not a control); automations/scripts look like a light but mean
   // something else entirely, which is dangerous on a glance surface.
-  var _PINNABLE={light:1,input_boolean:1,switch:1,scene:1,input_number:1,number:1};
+  var _PINNABLE={light:1,input_boolean:1,switch:1,scene:1,input_number:1,number:1,climate:1};
   function _pcPickEntity(){
     estOpen('<h3>Pin a control</h3><div class="elist"><div style="color:var(--ink-faint);font-size:18px">Loading…</div></div>'
       +'<div class="perr"></div><div class="btns"><button data-x="back">Back</button></div>');
@@ -4511,13 +4646,29 @@
   }
   // Notifications: the member's unread rows (GET /api/notifications/pending), words only. Their Done / That's me buttons live on the
   // ONE notifications card (js/touch-review-cards.js), which the orb press / "what's up?" pushes to this panel - opened from here the same way.
+  // Flag off - and NOT KNOWN yet (`_listOn` null before the orb poll answers) counts as off - `wireSetNotes` is ONE read of `_listOn`
+  // and then MAIN'S OWN LINES, byte for byte (same URL, same two parallel requests, the same single callback). Only when the page
+  // KNOWS touch notifications are on does `wireSetNotesTouch` run: the `?panel=1` read, the receipt filter and the "Clear" wording.
+  // Settings opened before the first poll with the flag ON draws as main until that poll answers: `paintTouch` (the poll's touch
+  // side) then wires this list again, once.
   function wireSetNotes(){var s0=sessKey();
+    if(_listOn===true)return wireSetNotesTouch(s0);
     Promise.all([apiGet('/api/notifications/pending'),apiGet('/api/proactive/inbox').catch(function(){return null;})]).then(function(r){
       var ns=(r[0]&&r[0].notifications)||[],card=!!(r[1]&&('notify' in r[1]));
       if(!ns.length){_setLine('setNote','<div class="srow2"><span>No new notifications</span></div>',s0);return;}
       _setLine('setNote',ns.map(function(n){return '<div class="srow2"><span>'+esc(n.title||'Notification')
           +(n.message?' <small style="color:var(--ink-soft)">'+esc(String(n.message).slice(0,120))+'</small>':'')+'</span></div>';}).join('')
         +(card?'<div class="srow2"><span>Done, That’s me and the rest are on the card</span><button class="sbtn" data-act="notecard">Show the card</button></div>'
+          :'<div class="srow2"><span class="lderr">The notifications card isn’t switched on here.</span></div>'),s0);
+    }).catch(function(e){_setErr('setNote','notifications',e,s0);});
+  }
+  function wireSetNotesTouch(s0){
+    Promise.all([apiGet('/api/notifications/pending?panel=1'),apiGet('/api/proactive/inbox').catch(function(){return null;})]).then(function(r){
+      var touch=!!(r[1]&&r[1].notify_touch===true),raw=(r[0]&&r[0].notifications)||[],ns=touch?raw.filter(function(n){return !/^reminder_(created|snoozed|acknowledged)$/.test(String(n.type||''));}):raw,card=!!(r[1]&&('notify' in r[1]));
+      if(!ns.length){_setLine('setNote','<div class="srow2"><span>No new notifications</span></div>',s0);return;}
+      _setLine('setNote',ns.map(function(n){return '<div class="srow2"><span>'+esc(n.title||'Notification')
+          +(n.message?' <small style="color:var(--ink-soft)">'+esc(String(n.message).slice(0,120))+'</small>':'')+'</span></div>';}).join('')
+        +(card?'<div class="srow2"><span>'+(touch?'Clear':'Done')+', That’s me and the rest are on the card</span><button class="sbtn" data-act="notecard">Show the card</button></div>'
           :'<div class="srow2"><span class="lderr">The notifications card isn’t switched on here.</span></div>'),s0);
     }).catch(function(e){_setErr('setNote','notifications',e,s0);});
   }
@@ -5496,7 +5647,71 @@
   // guest. That press opens the mic instead - a verified voice asking "what's up?" opens the member's own short session.
   // The same holds for a member whose dot is lit by notifications alone (the proactive selector reports nothing): /pull would be
   // refused, so that press opens the verified listen too. Only a selector-reported item uses /pull.
-  var _pullT=null,_dotVoiceOnly=false;
+  // The press that needs NO voice (owner, 2026-11-24): a dot lit by notifications opens the LIST - POST /api/panel/notifications/open
+  // answers the card itself (a member session: their own; the kiosk: the household's wall-safe rows + one locked row), drawn by the
+  // same js/touch-review-cards.js. Nothing is spoken and no mic opens. The mic stays one press away: with the list open, or with no
+  // dot, the press listens as ever. Nothing to list (or a refusal) falls back to the listen.
+  // `_listOn` is the inbox poll's `notify_touch` (ZOE_NOTIFICATIONS_PANEL_TOUCH): absent = the press is EXACTLY the old one and
+  // /open is never asked - no round trip before the mic. null = not polled yet (unknown), so Settings knows to read the answer.
+  var _pullT=null,_dotVoiceOnly=false,_dotNotes=false,_dotPull=false,_listOn=null,_touchSeen=false,_orbPoll=function(){};
+  // `_touchEl`: the card ELEMENT the orb press drew. A session change closes the notifications card only while that same node is still
+  // the one on screen: a card another source rendered replaces the node (showCard builds a new one), a card the session rejects does not.
+  var _touchEl=null;
+  function orbList(idlePrompt,more){   // `more`: the list on screen ran out of rows and asks for the next ones - never opens the mic
+    if(_convLive||_orbBusy)return;
+    _orbBusy=true;orb.classList.add('busy');
+    function listen(refused){panelVoice(refused?'Say "what\'s up?" - I\'ll check it\'s you':(idlePrompt||'Nothing new — ask Zoe anything'));}
+    var s0=sessKey();   // the list is a member's: painted only for the session that asked (SESSCHECK), a late answer is dropped
+    zfetch('/api/panel/notifications/open',{method:'POST',headers:{'Content-Type':'application/json','X-Session-ID':sid()},credentials:'include',body:JSON.stringify({panel_id:_panelDevId()})},8000)
+      .then(function(r){return r.ok?r.json():null;})
+      .then(function(d){orb.classList.remove('busy');_orbBusy=false;
+        if(more&&!listOpen())return;   // the list was closed while the next rows were on their way: it stays closed
+        if(!sessLive(s0))return;
+        if(d&&d.card_token&&d.items&&d.items.length){window.dispatchEvent(new CustomEvent('zoe:voice-card',{detail:d}));
+          // DRAWN, not just sent: the card is refused when it is one member's and another member's voice session is open. Then the
+          // press must not do nothing - it opens the mic, which checks who is speaking.
+          if(listOpen()){_touchEl=document.getElementById('zvs-card');return;}
+          if(!more)listen(true);return;}
+        if(d)_orbPoll();
+        if(!more)listen(!d);})
+      .catch(function(){orb.classList.remove('busy');_orbBusy=false;if(sessLive(s0)&&!more)listen(true);});
+  }
+  function listOpen(){return !!(window.ZoeVoiceSession&&window.ZoeVoiceSession.cardKind&&window.ZoeVoiceSession.cardKind()==='notifications');}
+  // A row of a member's card opens a screen that reads with THIS page's session, so the card must be this page's member's:
+  // the card's own member (not merely whoever's voice session is open now) is this page's member, and an open voice session
+  // is that member's too. Unknown on any side = no.
+  function voiceCardIsMine(){var u=sessionMember(),v=window.ZoeVoiceSession,low=function(x){return String(x||'').toLowerCase();},
+    own=low(v&&v.cardMember&&v.cardMember()),s=(v&&v.state)?v.state():null,me=low(u&&u.user_id);
+    if(!me||!own||own!==me)return false;
+    return !(s&&s.open)||low(s.member_id)===me;}
+  window.ZoeCardMine=voiceCardIsMine;   // js/touch-review-cards.js asks it before it opens a member's row out to its full words
+  // What this page KNOWS of ZOE_NOTIFICATIONS_PANEL_TOUCH (the inbox poll's `notify_touch`, no request of its own): js/touch-review-cards.js
+  // makes its `zoe:card-acted` / `zoe:card-more` events only while this says yes. Flag off (or not yet polled) = no event object at all.
+  window.ZoeNotifyTouch=function(){return _listOn===true;};
+  // A private card is one member's: when a voice session opens for SOMEONE ELSE the card goes (it arrived with no session open,
+  // by PIN or a moment before the other member spoke). Flag off (no `notify_touch`): the card is left as it was, as before.
+  window.addEventListener('zoe:voice-session',function(e){if(!_listOn)return;var d=(e&&e.detail)||{},v=window.ZoeVoiceSession,
+    own=String((v&&v.cardMember&&v.cardMember())||'');
+    if((d.state==='open'||d.state==='renewed')&&own&&own!==String(d.member_id||'')&&v.closeCard)v.closeCard();});
+  // A tap on a row of the list: open its screen (the list closes so the screen is seen), or the mic when only a voice can open it.
+  window.addEventListener('zoe:card-open',function(e){var t=String((e&&e.detail&&e.detail.target)||'');
+    if(t==='voice'){panelVoice('Say "what\'s up?" - I\'ll check it\'s you');return;}
+    if(!FULL[t]&&!CARD[t])return;
+    // The transcript check reads with the member's own session or a transcript-check card token; this list's token is neither (the
+    // voice card that carries one does its own hand-off, zoe:voice-card above). A page with no member session must not be walked into it.
+    if(t==='checks'&&!sessionMember()){toast('Sign in to open the transcript check');return;}
+    // A card a verified VOICE opened is that member's; a screen opened from it reads with this page's own session. With no member
+    // session here that is the guest view, where the row just tapped is not shown: the card stays up and says why instead.
+    // "A member session" is not enough: the page may be signed in as ANOTHER member than the card's, and the row would open that one's screen.
+    if(e.detail.voice===true&&!voiceCardIsMine()){toast('Sign in on this panel to open that');return;}
+    if(window.ZoeVoiceSession&&window.ZoeVoiceSession.closeCard)window.ZoeVoiceSession.closeCard();
+    show(t);});
+  // A row cleared (or answered): the dot is re-read now, not at the next minute's poll. Flag off (no `notify_touch`): no extra poll.
+  window.addEventListener('zoe:card-acted',function(){if(_listOn)_orbPoll();});
+  // The list ran out of shown rows with more waiting ("And N more"): fetch the next ones into the same card. Flag off: nothing.
+  // Only for a card this page opened by a press (`touch`): a card a verified voice opened is never swapped for this page's list.
+  window.addEventListener('zoe:card-more',function(e){if(!(e&&e.detail&&e.detail.touch===true))return;
+    if(_listOn&&listOpen()&&String((e&&e.detail&&e.detail.kind)||'')==='notifications')orbList('',true);});
   function orbPull(){
     if(_convLive||_orbBusy)return;
     _orbBusy=true;
@@ -5515,8 +5730,25 @@
       })
       .then(function(){_orbBusy=false;});
   }
+  // A tap is pointerdown THEN click, and js/touch-voice-session.js closes a card on a pointerdown outside it (capture, on document) -
+  // the orb included - so by the orb's click the list is already gone. Whether the list was open is read when a press on the ORB
+  // begins: window capture runs before any document listener. Flag off: one flag read, nothing kept.
+  var _downOpen=false;
+  window.addEventListener('pointerdown',function(e){if(!_listOn)return;var t=e&&e.target;_downOpen=!!(t&&(t===orb||(orb.contains&&orb.contains(t)))&&listOpen());},true);
+  function downOpen(){var w=_downOpen;_downOpen=false;return w;}
+  // Touch notifications on: true = the press was the list's (the mic on the list's second press, or the list itself); false = the
+  // old press decides. A selector-reported item (`_dotPull`) skips the list and pulls aloud.
+  function orbPressList(idlePrompt){
+    var free=!orb.classList.contains('busy')&&!orb.classList.contains('listening'),ready=free&&orb.classList.contains('has');
+    // Settings "Show the card" is the only press with a prompt; with the list, its fallback words say the list was empty
+    if(downOpen()||listOpen()){panelVoice();return true;}
+    if(free&&(idlePrompt||(ready&&_dotNotes&&!_dotPull))){orbList(idlePrompt&&'Nothing new — say “what’s up?” to hear the rest');return true;}
+    return false;
+  }
   // ONE press path: the orb, and Settings › Notifications "Show the card" (with its own prompt when there is no dot to collect).
+  // Flag off: one flag read (`_listOn`), then MAIN'S OWN LINES. On: the list's part first (`orbPressList`), then the same lines.
   function orbPress(idlePrompt){
+    if(_listOn&&orbPressList(idlePrompt))return;
     var ready=orb.classList.contains('has')&&!orb.classList.contains('busy')&&!orb.classList.contains('listening');
     if(ready&&_dotVoiceOnly)panelVoice('Say "what\'s up?" - I\'ll check it\'s you');
     else if(ready)orbPull();
@@ -5530,15 +5762,21 @@
   // `notify_any` (the kiosk poll) is a bare boolean: someone in the house has a non-private one waiting - never a count or whose.
   (function(){
     function paint(on,review,voiceOnly){_dotVoiceOnly=!!(on&&voiceOnly);orb.classList.toggle('has',!!on);orb.classList.toggle('review',!!review);}
+    // What only the touch press reads (`_dotNotes`: the dot is lit by notifications; `_dotPull`: a selector item is waiting).
+    // ... and, the first time a poll says on, a Settings list already open (drawn as main before the page knew) is wired again.
+    function paintTouch(d,on,pullable){if(!_touchSeen){_touchSeen=true;if(typeof _cur!=='undefined'&&_cur==='settings'&&typeof wireSetNotes==='function')wireSetNotes();}_dotNotes=!!(on&&(!!(d&&!d.quiet&&d.notify_any===true)||!!(d&&!d.quiet&&d.notify>0)));_dotPull=!!(on&&pullable);}
     function poll(){
       var s=sid();if(!s){paint(false,false);return;}
       zfetch('/api/proactive/inbox',{headers:{'X-Session-ID':s},credentials:'include',signal:reqSig(8000)})
         .then(function(r){return r.ok?r.json():null;})
         .then(function(d){var mine=!!(d&&!d.quiet&&((d.enabled&&d.count>0)||d.notify>0));
           var pullable=!!(d&&!d.quiet&&d.enabled&&d.count>0);
-          paint(mine||!!(d&&!d.quiet&&d.notify_any===true),!!(d&&d.review===true&&!d.quiet),!pullable);})
+          paint(mine||!!(d&&!d.quiet&&d.notify_any===true),!!(d&&d.review===true&&!d.quiet),!pullable);
+          // the poll's ONE read of the flag, and the one choice it makes: off, nothing past main's line runs
+          if(_listOn=!!(d&&d.notify_touch===true))paintTouch(d,mine||!!(d&&!d.quiet&&d.notify_any===true),pullable);})
         .catch(function(){});
     }
+    _orbPoll=poll;
     poll();setInterval(poll,60000);
     document.addEventListener('visibilitychange',function(){if(!document.hidden)poll();});
   })();
@@ -5724,8 +5962,8 @@
 })();
 </script>
 <script src="/js/touch-event-detail.js?v=ed-3"></script>
-<script src="/js/touch-voice-session.js?v=vs-4"></script>
-<script src="/js/touch-review-cards.js?v=rc-2"></script>
+<script src="/js/touch-voice-session.js?v=vs-7"></script>
+<script src="/js/touch-review-cards.js?v=rc-6"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
 <script src="/js/touch-ui-executor.js?v=estate-13-voice-screen"></script>
 <script src="/js/touch-voice-grant.js?v=vg-1"></script>

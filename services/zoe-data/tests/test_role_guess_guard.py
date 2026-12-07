@@ -519,3 +519,65 @@ async def test_s22_a_wife_of_someone_else_is_not_answered_as_the_users_wife_end_
 async def test_s22_a_role_first_copular_guess_is_caught_end_to_end(monkeypatch):
     reply, _ = await _ask(monkeypatch, ASK, "Your mother is Anika Reyes, born on November 2, 1985.")
     assert "mother" not in reply.lower() and "November 2, 1985" in reply and reply.endswith("tell me?")
+
+
+# -- per-sentence release (ZOE_GUARD_SENTENCE_RELEASE, deep dive 2026-12-05 cause 5) -----------------------------------
+
+SENTENCE_REPLIES = [
+    "Anika Reyes was born on 2 November 1985. She is your mother, and she lives nearby.",
+    "Anika Reyes was born on 2 November 1985. Callum Reyes is her husband. Anything else?",
+    "I have Anika Reyes down with a birthday. It is on 2 November.  She is your sister.",
+    "Anika Reyes was born on 2 November 1985.\nShe is your mother.",
+    GUESSED + " She lives nearby.",
+    "Anika Reyes was born on 2 November 1985. Callum Reyes was born in March. Both are on file.",
+    " Anika Reyes was born in 1985. Your mother Anika Reyes likes tea.",
+    "Callum is Anika's husband. Anika Reyes was born in 1985 . Okay.",
+]
+
+
+def _cut_all(reply, size):
+    return [reply[i:i + size] for i in range(0, len(reply), size)] or [""]
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+@pytest.mark.parametrize("reply", SENTENCE_REPLIES)
+async def test_sentence_release_joins_to_exactly_the_whole_reply_hold(reply, mode, monkeypatch):
+    monkeypatch.setenv(rg.ENV, mode)
+    sink = {"names": NAMES, "packet": ROLELESS}
+    monkeypatch.setenv("ZOE_GUARD_SENTENCE_RELEASE", "0")
+    want = "".join(await _drain(rg.filter_stream(_turn([reply]), dict(sink), ASK)))
+    monkeypatch.setenv("ZOE_GUARD_SENTENCE_RELEASE", "1")
+    for size in (1, 2, 3, 5, 8, 13, len(reply)):
+        got = await _drain(rg.filter_stream(_turn(_cut_all(reply, size)), dict(sink), ASK))
+        assert "".join(got) == want, (reply, size, got)
+
+
+async def test_a_clean_first_sentence_leaves_before_the_reply_ends(monkeypatch):
+    """Cause 5: the whole reply was held on every guarded turn. A first sentence that guesses no role now goes out at once;
+    the guessing second sentence is still rewritten with the whole reply."""
+    monkeypatch.setenv("ZOE_GUARD_SENTENCE_RELEASE", "1")
+    produced = []
+
+    async def brain():
+        for d in ["Anika Reyes was born ", "on 2 November 1985. ", "She is your ", "mother."]:
+            produced.append(d)
+            yield d
+
+    seen = []
+    async for piece in rg.filter_stream(brain(), {"names": NAMES, "packet": ROLELESS}, ASK):
+        seen.append((piece, len(produced)))
+    assert seen[0] == ("Anika Reyes was born on 2 November 1985. ", 2), seen
+    joined = "".join(p for p, _ in seen)
+    assert "mother" not in joined and "someone you've told me about" in joined and joined.endswith("tell me?")
+
+
+async def test_sentence_release_off_holds_the_whole_reply(monkeypatch, caplog):
+    import logging
+
+    caplog.set_level(logging.INFO, logger=rg.__name__)
+    monkeypatch.setenv("ZOE_GUARD_SENTENCE_RELEASE", "0")
+    out = await _drain(rg.filter_stream(_turn(["Anika Reyes was born ", "on 2 November 1985. ", "Okay."]),
+                                        {"names": NAMES, "packet": ROLELESS}, ASK))
+    assert out == ["Anika Reyes was born on 2 November 1985. Okay."]
+    hold = [r.message for r in caplog.records if r.message.startswith("ROLE_GUESS_HOLD")]
+    assert hold and "per_sentence=0" in hold[0] and "early_sentences=0" in hold[0]

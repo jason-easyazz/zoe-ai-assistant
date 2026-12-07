@@ -893,27 +893,63 @@ class _Kernel:
         if c is not None:
             c.close()
 
+    def _down(self) -> None:
+        """The kernel is not there: drop every connection and skip connecting for ``CIRCUIT_S``."""
+        for connected in list(self.conns):
+            self.drop(connected)
+        self.down_until = time.monotonic() + CIRCUIT_S
+
     def call(self, skill: str, op: str, until: Optional[float] = None, **args: Any) -> Any:
         """``until``: the write's overall deadline (``time.monotonic()``), passed into the connect, the handshake and the call alike.
-        ANY unavailability opens the circuit: a failed connect, unreadable credentials, a missing credential, AND a connection the
-        kernel accepted then closed or timed out mid-request (else such a kernel costs a reconnect on every write). A protocol fault (a
-        reply that is not v1) drops the connection but is not unavailability; the circuit's own refusal never extends it."""
+        The circuit opens ONLY when the kernel is not there: the connect or handshake fails (refused, no socket file, a connect
+        that times out, a failed proof), the credentials are missing or unreadable, or a connection made for THIS call is closed
+        by the kernel mid-request. It does NOT open for:
+
+        * a late reply: the reply missed this call's budget. Only this call fails (``socket.timeout``: its caller's ``not_checked``;
+          a secure command refuses) and only this connection is dropped, so the late reply is never read as the next answer;
+        * a stale connection: one opened by an EARLIER call that the kernel has since closed (its idle limit, a restart). It is
+          reopened ONCE, inside the same budget, and the request sent once more; only that second attempt's failure counts.
+          Resent only when the kernel provably never READ the request: the write failed (``BrokenPipeError``: the peer was
+          already closed) or the read saw ``ConnectionResetError`` (on a Unix socket the kernel sets that on us exactly when it
+          closed with our bytes still unread in its queue). A clean EOF after the request was written means the kernel read it
+          and may have acted on it with the reply lost: never resent (an ask would be recorded twice), and treated as the
+          kernel failing mid-request, as before (the circuit opens). Either way a secure command fails closed: it is allowed
+          only on an answer that actually arrived.
+
+        A protocol fault (a reply that is not v1) drops the connection but is not unavailability; the circuit's own refusal never
+        extends it."""
         if until is not None and until <= time.monotonic():
             # The budget ran out BEFORE the socket was touched (the job waited in the queue behind another). That says nothing
             # about the kernel: this one call times out (its caller's ``not_checked``; a secure command refuses), but no
             # connection is dropped and the circuit is NOT opened, or every area would go unchecked for ``CIRCUIT_S``.
             raise socket.timeout("deadline")
-        try:
-            return self.conn(skill, until).call(op, until, **args)
-        except KernelProtocol:
-            self.drop(skill)
-            raise
-        except (KernelUnavailable, OSError) as exc:
-            if not (isinstance(exc, KernelUnavailable) and exc.args[:1] == ("circuit",)):
-                for connected in list(self.conns):
-                    self.drop(connected)
-                self.down_until = time.monotonic() + CIRCUIT_S
-            raise
+        reused = skill in self.conns
+        while True:
+            try:
+                c = self.conn(skill, until)
+            except (KernelUnavailable, OSError) as exc:
+                if not (isinstance(exc, KernelUnavailable) and exc.args[:1] == ("circuit",)):
+                    self._down()
+                raise
+            try:
+                return c.call(op, until, **args)
+            except KernelProtocol:
+                self.drop(skill)
+                raise
+            except socket.timeout:
+                self.drop(skill)              # a late reply: this call alone; the kernel answered, so it is there
+                raise
+            except (BrokenPipeError, ConnectionResetError):
+                self.drop(skill)
+                if not reused:
+                    self._down()              # a connection made for this call, closed at once: the kernel is not right
+                    raise
+                reused = False                # stale: reopen once and resend (the kernel never read it, see above)
+                if until is not None and until <= time.monotonic():
+                    raise socket.timeout("deadline") from None    # no budget left to reopen: this call alone, as above
+            except (KernelUnavailable, OSError):
+                self._down()
+                raise
 
 
 def _run() -> None:
@@ -1215,13 +1251,19 @@ ROUTINE_DOOR_VERBS = ("routine.create", "routine.edit", "routine.delete", "routi
 PEOPLE_DOOR_VERBS = ("contact.create", "contact.edit", "contact.delete")
 #: The two ACTION areas (``labs/zoe-os/zoe_os/music_door.py`` / ``home_door.py``; the service doors are ``action_doors``, called
 #: by the one sender of each: ``music_service._ma_response``, ``home_control.send``). Nothing is stored for either. Ids and closed
-#: codes only: never a track, a device, a room or a scene name. A home verb is ``<class>.<act>``, both closed.
+#: codes only: never a track, a device, a room or a scene name. A home verb is ``<kind>.<act>.<who>``, all closed.
 MUSIC_FLAG = "ZOE_OS_MUSIC"
 MUSIC_DOOR_VERBS = ("music.play", "music.stop", "music.louder", "music.quieter", "music.queue", "music.library")
 HOME_FLAG = "ZOE_OS_HOME"
-HOME_CLASSES = ("light", "switch", "climate", "cover", "lock", "scene", "media", "other")
+HOME_KINDS = ("light", "fan", "plug", "heating", "media", "cover", "lock", "other")
 HOME_ACTS = ("on", "off", "set", "open", "close")
-HOME_DOOR_VERBS = (*(f"{c}.{a}" for c in HOME_CLASSES for a in HOME_ACTS), "level.set")
+HOME_WHOS = ("everyone", "household", "adults")
+HOME_SECURE_KINDS = ("lock", "cover")       # always adults: ``<secure kind>.*.<anything but adults>`` is not a verb
+HOME_DOOR_VERBS = (
+    *(f"{k}.{a}.{w}" for k in HOME_KINDS for a in (*HOME_ACTS, *(("quieter",) if k == "media" else ()))
+      for w in HOME_WHOS if w == "adults" or k not in HOME_SECURE_KINDS),
+    *(f"scene.{a}" for a in HOME_ACTS), *(f"scene.lights.{w}" for w in HOME_WHOS), "unseen.open", "mixed.set",
+    *(f"device.set.{k}.{w}" for k in HOME_KINDS for w in HOME_WHOS if w == "adults" or k not in HOME_SECURE_KINDS))
 AREAS = {"lists": _Area(LISTS_FLAG, LISTS_ASK_MS_FLAG, DOOR_VERBS, LIST_SHADOW_VERBS, "list_ask", "list_report", "list", "items", False),
          "reminders": _Area(REMINDERS_FLAG, None, REMINDER_DOOR_VERBS, REMINDER_SHADOW_VERBS, "door_ask", "door_report", "target",
                             None, True),

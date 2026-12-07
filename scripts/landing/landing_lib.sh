@@ -65,7 +65,9 @@ PY
 }
 
 # landing_requeue_decision <pr> <rc>: what the voice loop does with a PR whose lander exited <rc> and is still open.
-# Prints one word: requeue | requeue-front | retry-once | park-probe-failed | drop.
+# Prints one word: requeue | requeue-front | retry-once | park-probe-failed | drop | drop-held.
+#   rc 10 (on a hold list): DROPPED from the queue - re-queueing it looped forever (held every cycle) and kept voice-pending.txt
+#   non-empty, which shuts the test lane; autoland re-queues it once it is off the hold list.
 #   rc 4 (probe NOT PASS): a SPEED-only fail is re-queued ONCE per (pr, head) - load spikes fail the speed bar without any
 #   code fault; anything else (said-vs-did regression, a second speed fail on the same head) is parked for a human.
 #   rc 12 (probe PASSED, then BEHIND/DIRTY or the CI wait ended unmerged): FRONT of the queue - it was ready and lost its turn to
@@ -74,6 +76,7 @@ PY
 landing_requeue_decision(){
   local pr=$1 rc=${2:-} head key marks="$LANDING_HOME/voice-probe-retried.txt"
   if [ "$rc" = 11 ]; then echo drop; return; fi   # parked head already: do not run it again
+  if [ "$rc" = 10 ]; then echo drop-held; return; fi   # held: autoland refills it after release
   if [ "$rc" = 12 ]; then echo requeue-front; return; fi
   if [ "$rc" != 4 ]; then echo requeue; return; fi
   head=$(gh pr view "$pr" --json headRefOid --jq .headRefOid 2>/dev/null); key="$pr:${head:0:12}"
@@ -284,7 +287,7 @@ _hold_locked(){ mkdir -p "$(dirname "$LANDING_VOICE_HOLD")"; ( flock -w 60 5 || 
 # landing_voice_hold_take <pr>: take the hold for THIS shell ($$), then drop every other armed PR's auto-merge (recorded for re-arming).
 landing_voice_hold_take(){ _hold_locked _hold_take "$1"; }
 _hold_take(){
-  local cur; cur=$(_hold_active 2>/dev/null) && [ "$cur" != "$1" ] && return 1   # another LIVE lander's hold is never overwritten
+  local cur; cur=$(_hold_active 2>/dev/null) && [ "$cur" != "$1" ] && ! _hold_batch_owned && return 1   # another LIVE lander's hold is never overwritten (a batch's own, handed to this queue shell, is taken over)
   echo "$1 $$ $(landing_pid_start $$) $(landing_now)" > "$LANDING_VOICE_HOLD.$$" && mv -f "$LANDING_VOICE_HOLD.$$" "$LANDING_VOICE_HOLD" || return 1
   _hold_sweep "$1"
 }
@@ -317,13 +320,45 @@ _hold_rearm(){
     [ -n "$n" ] || continue
     cur=$(timeout -k 5 30 gh pr view "$n" --json state,headRefOid --jq '"\(.state) \(.headRefOid)"' 2>/dev/null)
     if [ "$cur" = "OPEN $h" ]; then
-      if timeout -k 5 30 gh pr merge "$n" --squash --auto --match-head-commit "$h" >/dev/null 2>&1; then
+      # a batched queue (LANDING_BATCH_OWNER): a PR put on a hold list, or parked, SINCE the sweep recorded it is not re-armed - re-checked here, at release time
+      if [ -n "${LANDING_BATCH_OWNER:-}" ] && { landing_is_held "$n" || landing_head_parked "$n"; }; then
+        echo "[$(date '+%F %T')] voice-hold released: #$n NOT re-armed (on a hold list or parked since it was swept)" >> "$LANDING_LOG"
+      elif timeout -k 5 30 gh pr merge "$n" --squash --auto --match-head-commit "$h" >/dev/null 2>&1; then
         echo "[$(date '+%F %T')] voice-hold released: #$n auto-merge re-armed (bound to ${h:0:8})" >> "$LANDING_LOG"
       else echo "$n $h" >> "$f.keep"; fi
     elif [ -z "$cur" ]; then echo "$n $h" >> "$f.keep"           # unreadable: try again next time
     else echo "[$(date '+%F %T')] voice-hold released: #$n NOT re-armed (now '$cur', was OPEN ${h:0:8})" >> "$LANDING_LOG"; fi
   done < "$f"
   if [ -s "$f.keep" ]; then mv -f "$f.keep" "$f"; else rm -f "$f" "$f.keep"; fi
+}
+
+# The batched voice check (landing_batch.sh) keeps ONE hold across its whole run: a probe-only lander, and every member lander carrying batch evidence, HAND the
+# hold to the queue shell ("batch <queue-shell-pid> ...", LANDING_BATCH_OWNER) on exit instead of releasing it - a release re-arms the PRs the sweep disarmed, and
+# one of them could then merge before its own evidence is bound to its head. The queue shell releases it once, after every member (landing_batch_cleanup);
+# a lander run by that queue shell may take it over (_hold_batch_owned). Owner gone / too old = the ordinary stale clear + re-arm.
+landing_voice_hold_handoff(){ _hold_locked _hold_handoff "$1"; }
+_hold_handoff(){
+  local pr pid _rest new=$1 st
+  read -r pr pid _rest < "$LANDING_VOICE_HOLD" 2>/dev/null || return 1
+  [ "$pid" = "$$" ] || return 1
+  st=$(landing_pid_start "$new"); [ -n "$new" ] && [ -n "$st" ] || return 1
+  echo "batch $new $st $(landing_now)" > "$LANDING_VOICE_HOLD.$$" && mv -f "$LANDING_VOICE_HOLD.$$" "$LANDING_VOICE_HOLD"
+}
+_hold_batch_owned(){
+  local p pid _rest
+  read -r p pid _rest < "$LANDING_VOICE_HOLD" 2>/dev/null || return 1
+  [ "$p" = batch ] && [ -n "${LANDING_BATCH_OWNER:-}" ] && [ "$pid" = "$LANDING_BATCH_OWNER" ]
+}
+
+# landing_voice_hold_drop_rearm <pr>: forget the re-arm record of a PR the batch isolated as FAILING its probe (rc 4, parked): the sweep recorded its earlier
+# arm, and the queue's final release must not put auto-merge back on a head that failed the replay.
+landing_voice_hold_drop_rearm(){ _hold_locked _hold_drop_rearm "$1"; }
+_hold_drop_rearm(){
+  local f=$LANDING_VOICE_HOLD_DISARMED
+  [ -e "$f" ] || return 0
+  grep -vE "^$1 " "$f" > "$f.drop.$$"; mv -f "$f.drop.$$" "$f"
+  [ -s "$f" ] || rm -f "$f"
+  return 0
 }
 
 # landing_voice_hold_release: drop the hold if THIS shell owns it, then re-arm what it disarmed. Safe in an EXIT trap, safe to repeat.
@@ -378,7 +413,7 @@ landing_quiet_chat_release(){ { flock -u 7; exec 7>&-; flock -u 6; exec 6>&-; } 
 
 # landing_window_open: is the 12B night window genuinely open? A WINDOW_OPEN marker left behind by a FAILED restore (2026-11-06: the router would not start,
 # the marker stayed 2 h and paused every landing) must not pause landings forever. The marker is rewritten (mtime refreshed) after every unit the window
-# wakes, so one is STALE only when it is older than ZOE_NIGHT_MARKER_MAX_S (default 5400 s: the 65-min cap plus the restore) AND the pid that wrote it is
+# wakes, so one is STALE only when it is older than ZOE_NIGHT_MARKER_MAX_S (default 5400 s: the old 65-min cap plus the restore; the 95-min cap of the router-train stage is covered by the pid test, which a LIVE writer always passes) AND the pid that wrote it is
 # gone. A live owner, or a young marker, is always "open". Prints "STALE <age>s" on stdout (and returns 1) so the caller can log it loudly.
 landing_window_open(){
   local m="${ZOE_NIGHT_MARKER:-$HOME/.zoe/night-window/WINDOW_OPEN}" max="${ZOE_NIGHT_MARKER_MAX_S:-5400}" mt age pid
@@ -389,3 +424,6 @@ landing_window_open(){
   if [ -n "$pid" ] && [ -e "/proc/$pid" ] && grep -q night_window "/proc/$pid/cmdline" 2>/dev/null; then return 0; fi
   echo "STALE ${age}s"; return 1
 }
+
+# the batched voice check (landing_batch.sh): needs everything above
+. "$LANDING_DIR/landing_batch.sh"

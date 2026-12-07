@@ -31,8 +31,13 @@ _MAIN = pathlib.Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 #: Callables handed to APScheduler's add_job. Anything here MUST be module level.
 SCHEDULED_CALLABLES = (
     "_run_music_discovery_batch",
-    "_run_router_selftrain",
 )
+
+
+def test_the_weekly_router_selftrain_job_is_gone_it_is_a_night_window_stage():
+    """2026-12-01: the router trains inside the night window's sleep (scripts/night/night_window.py --post-jobs router_train)."""
+    src = _MAIN.read_text(encoding="utf-8")
+    assert "_run_router_selftrain" not in src and "router_selftrain_weekly" not in src and "ZOE_ROUTER_SELFTRAIN_DOW" not in src
 
 
 def _module_level_functions() -> set[str]:
