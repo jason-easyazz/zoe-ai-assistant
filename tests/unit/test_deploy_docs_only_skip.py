@@ -67,8 +67,11 @@ def world(tmp_path: Path):
     bindir.mkdir()
     log = tmp_path / "systemctl.log"
     shim = bindir / "systemctl"
+    # `is-active` must answer `inactive`: the step re-checks zoe-night-window.service before restarting and
+    # treats an unreadable (empty) state as RUNNING, so a silent shim would park the test in its 250-min wait.
     shim.write_text(f'#!/bin/sh\necho "$@" >> {log}\n'
-                    '[ "$2" = show ] && echo 0\nexit 0\n')
+                    '[ "$2" = show ] && echo 0\n'
+                    '[ "$2" = is-active ] && echo inactive\nexit 0\n')
     shim.chmod(0o755)
     return {"live": live, "decoy": decoy, "base": base, "bin": bindir, "log": log,
             "state": tmp_path / "state"}

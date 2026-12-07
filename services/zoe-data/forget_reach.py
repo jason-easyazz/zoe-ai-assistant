@@ -98,6 +98,10 @@ TABLES: tuple[Store, ...] = (
     _t("routine_steps", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),
     _t("routine_days", METADATA, REACHED, member=_ROUT_M),               # a date and open/closed times: deleted with the routine
     _t("routine_day_steps", WORDS, REACHED, member=_ROUT_M, entity=_ROUT_E),   # the day's lines (one-offs too); actor blanked on others'
+    # carer grants (0083, routines_store.py): ids and times only. Deleting a person never writes here (owner, 2026-12-01: deleting
+    # someone does not rewrite routine history); a deleted carer's leftover grant is INERT ON READ (``_carer_still_known``).
+    _t("carer_grants", METADATA, OUT_OF_SCOPE, "ids and times only, no words; a deleted person's grant is inert on read "
+       "(routines_store._carer_still_known) and no erase writes here, as main's member erase is unchanged"),
     # the superseded-value registry (0080): ids, closed labels and numbers only, but an age is household content, so WORDS-grade.
     # Also erased by the topic forget, "forget that" and MemoryService.erase_rows (pinned in tests/test_memory_value_registry.py).
     _t("memory_value_registry", WORDS, REACHED, member="memory_value_registry.forget_user", entity="memory_value_registry.erase_entity"),
@@ -146,7 +150,10 @@ TABLES: tuple[Store, ...] = (
     _t("background_tasks", WORDS, GAP, "Holds the task text and its result; neither path reaches it."),
     _t("pending_suggestions", WORDS, REACHED, member=_DERIVED_M, entity="memory_forget_cascade._run"),   # Zoe's offers; topic forget: forget_topic._withdraw_offers
     # --- member-owned product data: the member's own lists, notes, calendar, journal, money ---
-    _t("notes", WORDS, GAP, _OWN + " Holds free text."),
+    _t("notes", WORDS, GAP, _OWN + " Holds free text. A topic forget that NAMES a note (\"forget the note about X\") deletes and "
+       "erases (title, body, tags blanked, category reset; only the exact revision matched; its memory mirror forgotten by entity_id) the member's own matching notes through the note_delete tool (forget_topic._forget_notes) and never says forgotten while one is "
+       "left; both forgets also blank the member's own notes deleted EARLIER (the soft delete kept their words); a general topic forget deletes no live note but says how many still mention it (forget_topic._notes_still_saying). Another "
+       "member's note is never touched.", entity="forget_topic.execute"),
     _t("journal_entries", WORDS, GAP, _OWN + " Holds free text."),
     _t("lists", WORDS, GAP, _OWN + " List items name people and places."),
     _t("list_items", WORDS, GAP, _OWN + " The items themselves; the household shopping list etc."),
@@ -283,10 +290,17 @@ OTHER: tuple[Store, ...] = (
           "TTL 2 h, lost on restart; every forget path drops the member's markers (turn, topic, entity, delete_user).",
           member="correction_marker.forget_user", entity="correction_marker.forget_user", markers=("PENDING_CORRECTION",)),
     Store("reminder_just_set", "memory", METADATA, REACHED, "intent_router._JUST_SET_REMINDER: in process only, member id -> {a keyed "
-          "digest of the title a spoken create was asked with (HMAC under a random per-process key) -> the id of the reminder it made + "
+          "digest of the conversation a create happened in (its chat session or panel; of the title it was asked with when no "
+          "conversation is named; HMAC under a random per-process key) -> the id of the reminder it made + "
           "a monotonic time}, NO words (\"cancel that\" reads the title from the row when it cancels). 2 minutes, pruned on every "
           "access, lost on restart; delete_user and the entity forget drop the member's whole map.",
           member="forget_redact.clear_turn_caches", entity="forget_redact.clear_turn_caches", markers=("_JUST_SET_REMINDER",)),
+    Store("calendar_read_memo", "memory", METADATA, REACHED, "fast_tiers._CALENDAR_READS: in process only, member id -> {chat session id -> "
+          "the date range and label of the calendar read just answered + the member's erase generation + a monotonic time}, NO words and "
+          "no event titles (typed chat's \"No, Friday\" re-reads the calendar for the day named). 90 seconds, every expired entry swept on "
+          "every write and read, used for one turn, lost on restart; delete_user and the entity forget drop the member's whole map, and an "
+          "erase during an in-flight read stops the memo being installed.",
+          member="forget_redact.clear_turn_caches", entity="forget_redact.clear_turn_caches", markers=("_CALENDAR_READS",)),
     Store("warm_speaker_memo", "file", METADATA, REACHED, "~/.zoe/warm-speaker.json: panel id -> member id + time, the wake KV warm's likely speaker "
           "(a cache-shaping guess, never an identity, no words). Capped at 12 h; delete_user and voice-profile delete / consent revoke remove the member.",
           member="warm_speaker.forget_user", markers=("warm-speaker.json",)),
@@ -296,6 +310,11 @@ OTHER: tuple[Store, ...] = (
     Store("reminder_phone_ledger", "db", METADATA, REACHED, "app_settings rows reminder_phone:<member>:<hash>:<channel> = an outcome class: the "
           "at-most-once claim of a reminder's phone send (reminder_delivery.py). Ids only, no words; delete_user removes the member's rows.",
           member="reminder_delivery.forget_user", markers=("reminder_phone:",)),
+    Store("home_levels", "file", METADATA, REACHED, "home-levels.json beside the roster: the RETIRED per-child home-control levels (member "
+          "ids and a level name, no words). Nothing reads or writes it since who may use a device became a per-device setting "
+          "(home_devices); delete_user removes the whole file, and every orphaned temp copy of it (.home-levels-*, the old writer's "
+          "mkstemp prefix in the same directory), if an older install left them.",
+          member="home_devices.forget_retired_levels", markers=("home-levels.json", ".home-levels-")),
     Store("omi_audio_files", "file", BIOMETRIC, REACHED, "Pendant audio on disk goes with the recording (omi_recordings.forget_user removes rows and files).",
           member=_OMI_M, entity="omi_recordings.erase_entity", markers=("omi-audit.jsonl",)),
     Store("device_audit_logs", "file", METADATA, OUT_OF_SCOPE, "Audit trails of device/bluetooth/model-profile changes: ids and actions, no household words.",

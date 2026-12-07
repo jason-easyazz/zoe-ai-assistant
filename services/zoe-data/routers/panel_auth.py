@@ -27,6 +27,7 @@ from typing import Optional
 import asyncio
 import httpx
 import relay_ingress
+import typed_env
 from fastapi import APIRouter, Depends, HTTPException, Request
 from auth import get_current_user, require_admin
 from database import get_db
@@ -151,6 +152,10 @@ def parse_token_expiry(value) -> datetime:
 
 
 def is_refused_token_role(role: str) -> bool:
+    if "identity" in typed_env.flag("ZOE_PERMISSIONS"):
+        import permissions_identity  # permissions P0 (D17): no device token for ANY admin spelling
+
+        return permissions_identity.is_admin_account(role)
     return str(role or "").strip().lower() in _REFUSED_TOKEN_ROLES
 
 
@@ -1021,6 +1026,11 @@ async def submit_pin(payload: dict, request: Request = None, db=Depends(get_db))
                 if pending_transcript:
                     # Replay the held voice command under the verified identity.
                     async def _run_replay():
+                        import panel_principal as _pp
+
+                        # the action doors (music, home): who acts: the member the PIN verified. Called directly, ``voice_command``'s own
+                        # dependency (``_require_voice_auth``, which notes it) never runs, so it is noted here.
+                        _pp._note_actor({"user_id": resolved_user_id})
                         return await voice_command(
                             {
                                 "text": pending_transcript,

@@ -15,6 +15,8 @@ import asyncio
 import logging
 import os
 import zoneinfo
+
+import kernel_door
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -129,12 +131,26 @@ async def fire_notification(
             next_ok += timedelta(days=1)
         try:
             from proactive.triggers.reminders import schedule_reminder
-            await schedule_reminder(
-                user_id=user_id,
-                message=message,
-                send_at=next_ok.astimezone(timezone.utc),
-                item_id=item_id,
-            )
+            if trigger_type == "reminder" and item_id:
+                # ONLY the reminder job (``_fire_reminder`` passes ``trigger_type="reminder"`` and the claimed row's ``item_id``, a
+                # row of ``reminders``) takes the locked path: the follow-up is scheduled under the reminder's lock from the row as
+                # it is NOW, so a forgotten or deleted reminder writes nothing and its text does not come back from the claimed
+                # row's copy. ``None`` = not scheduled = the reminder is gone or no longer this member's / live: dropping the
+                # follow-up is right, and the old row is then marked fired below (nothing is left to deliver). No caller of a
+                # reminder notification holds a pooled connection here (the job's claim and supersede checks release theirs), so the
+                # ``db=None`` locked section borrows exactly ONE connection and everything in it runs on that one.
+                from proactive.triggers.reminder_scan import schedule_reminder_at
+                await schedule_reminder_at(None, item_id, user_id, next_ok.astimezone(timezone.utc),
+                                           unlocked_row={"user_id": user_id, "title": message}, message=message)
+            else:
+                # Every other notification (morning / evening / weekly, ``flag_needs_human_review``'s issue id or "board", ...):
+                # exactly main's deferral. Their ``item_id`` is not a reminders row, so no locked path and no reminder lookup.
+                await schedule_reminder(
+                    user_id=user_id,
+                    message=message,
+                    send_at=next_ok.astimezone(timezone.utc),
+                    item_id=item_id,
+                )
             # Only mark the OLD scheduled row fired once the follow-up job is
             # actually registered. If schedule_reminder fails, leave this row
             # unfired (and still claimed) rather than losing the notification:
@@ -431,6 +447,7 @@ async def _send_push(user_id: str, message: str, extra: dict | None = None) -> i
         return 0
 
 
+@kernel_door.detached       # a loop for the life of the process: each step that can reach a door opens its own scope
 async def _slow_loop() -> None:
     """Tier 2 loop: poll registered triggers every SLOW_LOOP_INTERVAL seconds.
 
@@ -520,6 +537,7 @@ async def _slow_loop() -> None:
             await asyncio.sleep(min(SLOW_LOOP_INTERVAL, 30))
 
 
+@kernel_door.fresh          # one sweep = one unit of work, with its own request scope
 async def _commitments_step() -> None:
     """The commitment tracker's due-check (commitments.py). Runs every slow tick, quiet hours included. Never raises."""
     try:
@@ -767,7 +785,7 @@ async def _ensure_reminder_job(row, *, catch_up: bool, delay: timedelta | None =
         func=_fire_reminder,
         run_at=run_at,
         job_id=job_id,
-        kwargs={"pending_id": row["id"], "user_id": row["user_id"], "message": row["message"]},
+        kwargs={"pending_id": row["id"]},   # ids only: no reminder text in the job store
     )
     log.info("reminder job %s (re)registered for %s (catch_up=%s)", job_id, run_at.isoformat(), catch_up)
     return True
@@ -830,6 +848,15 @@ async def reconcile_scheduled_jobs() -> int:
                 recovered += 1
         except Exception as exc:
             log.warning("reconcile: failed to recover %s: %s", row["id"], exc)
+
+    # The other half of the obligation: a reminder that was SAVED but never got a scheduled row (the process died between the two).
+    # The scan finds it (upcoming: scheduled; just past due: fired once, late; long past: marked missed).
+    try:
+        from proactive.triggers.reminder_scan import ReminderScanTrigger
+        async with _get_compat_db() as db:
+            await ReminderScanTrigger().check(db)
+    except Exception as exc:
+        log.warning("reconcile_scheduled_jobs: unscheduled-reminder pass failed: %s", exc)
 
     if recovered:
         log.info("reconcile_scheduled_jobs: recovered %d missed reminder job(s)", recovered)

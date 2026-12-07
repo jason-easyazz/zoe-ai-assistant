@@ -1199,6 +1199,10 @@ def callers(kernel, monkeypatch):
         async def list_by_status(self, *, user_id, status, limit=1000, offset=0, strict=False):
             return [r for r in self.rows.values() if r.metadata["status"] == status and r.metadata["user_id"] == user_id][offset:offset + limit]
 
+        async def list_all_rows_strict(self, *, user_id, include_expired=False):
+            # the screen forget's complete history read (``memory_space._retired_index``): every row of the member, any status
+            return [r for r in self.rows.values() if r.metadata["user_id"] == user_id]
+
         async def review(self, rid, *, decision, **kwargs):
             self.reviews.append(rid)
             self.rows[rid].metadata.update(status="rejected" if decision == "reject" else "archived", review_note=kwargs.get("note"))
@@ -1263,7 +1267,8 @@ def callers(kernel, monkeypatch):
                 return await memory_space.guardian_forget(MEMBER, "r1", actor="adult", svc=svc) == "forgotten", None
             if caller == "unwrite":
                 return await omi_review_apply.unwrite(MEMBER, [{"kind": "person_fact", "written_ref": "memory:r1"}]) == 1, None
-            await mc._forget_locked(None, SimpleNamespace(user_id="adult"), MEMBER, "r1", svc=svc)
+            await mc._forget_locked(None, SimpleNamespace(user_id="adult"), MEMBER, "r1", svc=svc,
+                                   acting=mc.memory_actor.member("adult"))
             return True, None
         except (os_shadow.ShadowForgetUnavailable, _StoreError) as exc:
             return False, exc
@@ -1313,7 +1318,9 @@ async def test_a_caller_never_says_forgotten_while_the_kernel_cannot_confirm_and
         assert entered[0] >= (1 if caller in PREFLIGHT else 0)             # ... after the caller's own confirmation, where it has one
     elif caller in PREFLIGHT:
         assert st.svc.reviews == [] and st.svc.rows["r1"].metadata["status"] == "approved"      # nothing at all was changed
-    if not (caller == "topic" and when == "late"):       # (a topic forget erases the words before the rows, after its confirmation)
+    # (a topic forget erases the words before the rows, after its confirmation; so now do the screen and guardian forgets, which
+    # erase the target row LAST: the kernel stops at that last erase, the words already gone, the row and its plan still there)
+    if not (caller in ("topic", "screen", "guardian") and when == "late"):
         assert (MEMBER, "t1") in st.backend.rows                           # the words were NOT erased
     if caller == "last":
         assert out == __import__("intent_router").FORGET_STORE_DOWN_REPLY
@@ -1781,6 +1788,37 @@ async def test_a_parked_erase_whose_finish_fails_stays_parked_and_is_never_run_b
 
 
 @pytest.mark.asyncio
+async def test_the_replay_cannot_reject_a_curated_row_so_it_stays_parked_and_the_guardians_own_second_forget_finishes_it(kernel, callers, monkeypatch, caplog):
+    """The accepted gap (physical erase OFF): an interrupted GUARDIAN forget of an approved curated row cannot be finished by the
+    replay, which acts as the automatic caller and is refused over a curated row (``memory_authority.may_override``). The row is
+    LEFT parked with its warning line, the replay's authority is not widened, and the guardian's second forget finishes it."""
+    import logging
+
+    import memory_actor
+    import memory_service
+    import turn_forget
+
+    st = callers
+    await st.said()
+    monkeypatch.setattr(memory_service, "physical_erase_enabled", lambda: False)
+    real_review = st.svc.review
+
+    async def review(rid, *, decision, **kwargs):
+        if kwargs.get("acting") is memory_actor.AUTOMATIC:
+            return None                                 # the store's refusal of a non-curator over a curated row
+        return await real_review(rid, decision=decision, **kwargs)
+
+    monkeypatch.setattr(st.svc, "review", review)
+    with caplog.at_level(logging.WARNING):
+        assert await turn_forget.finish_parked(MEMBER, {"rows": ["r1"]}) == {"rows": ["r1"]}      # still parked
+    assert st.svc.rows["r1"].metadata["status"] == "approved"
+    assert any("parked rows not rejected=1 (left parked)" in r.getMessage() for r in caplog.records)
+    forgotten, out = await st.run("guardian")                                   # the grown-up asks again
+    assert forgotten, out
+    assert st.svc.rows["r1"].metadata["status"] == "rejected" and (MEMBER, "t1") not in st.backend.rows
+
+
+@pytest.mark.asyncio
 async def test_a_parked_id_is_erased_whatever_its_status_and_a_missing_row_is_the_only_thing_done_without_an_erase(kernel, callers):
     import turn_forget
 
@@ -1834,9 +1872,22 @@ def test_an_unreadable_erase_park_is_never_overwritten(kernel):
     assert (kernel.state / "pending-erases.json").read_text() == "not json"
 
 
+def _refuse_at_the_words_step(kernel, monkeypatch, then=None):
+    import provenance_answers as pa
+
+    real = pa._erase_history_words
+
+    async def words(*a, **k):
+        if then is not None:
+            then()
+        kernel.forget_mode = "refuse_all"
+        return await real(*a, **k)
+    monkeypatch.setattr(pa, "_erase_history_words", words)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("caller", ["last", "last-no-rows", "explained", "screen", "guardian"])
-async def test_a_words_erase_the_shadow_refused_is_parked_by_turn_id_and_finished_by_the_replay(kernel, callers, caller):
+async def test_a_words_erase_the_shadow_refused_is_parked_by_turn_id_and_finished_by_the_replay(kernel, callers, caller, monkeypatch):
     """The kernel stops AFTER the rows went, before the member's words (or, ``last-no-rows``, a "forget that" of a turn that wrote no
     row at all): not reported, the words are still there, and the word eraser itself parked the index turn's ID (never the words).
     Restart, the kernel recovers, any job runs the replay: the words are gone with no further request."""
@@ -1845,11 +1896,13 @@ async def test_a_words_erase_the_shadow_refused_is_parked_by_turn_id_and_finishe
     if caller == "last-no-rows":
         st.svc.rows.clear()
         kernel.forget_mode = "refuse_all"
+    elif caller in ("screen", "guardian"):
+        _refuse_at_the_words_step(kernel, monkeypatch)       # these erase the target row LAST: the kernel stops at the words step
     else:
         st.svc.after_erase = lambda: setattr(kernel, "forget_mode", "refuse_all")
     forgotten, out = await st.run(caller.split("-")[0])
     assert not forgotten, out
-    assert st.svc.rows == {} and (MEMBER, "t1") in st.backend.rows
+    assert (set(st.svc.rows) == {"r1"} if caller in ("screen", "guardian") else st.svc.rows == {}) and (MEMBER, "t1") in st.backend.rows
     assert _parked_rows(kernel)[MEMBER]["turns"] == ["t1"]
     assert SAID not in (kernel.state / "pending-erases.json").read_text()
     _restart(kernel)
@@ -2091,6 +2144,12 @@ async def test_a_forget_that_dies_between_two_steps_is_finished_by_the_replay_fr
         async def boom(*args, **kwargs):
             die()
         monkeypatch.setattr(forget_topic, "_erase_words", boom)
+    elif caller in ("screen", "guardian"):      # the target row is erased LAST: these die at the words step before it
+        import provenance_answers as pa
+
+        async def dying_words(*args, **kwargs):
+            die()
+        monkeypatch.setattr(pa, "_erase_history_words", dying_words)
     else:
         st.svc.after_erase = die
     with pytest.raises(asyncio.CancelledError):
@@ -2247,6 +2306,7 @@ async def test_night_observation_survives_index_loss_only_until_its_parked_erase
 # Eraser contract: each durable source eraser maps to the actual replay entry point.
 PLANNED_ERASERS = {
     "exact_words.erase_turn": "exact_words.finish_parked",
+    "exact_words.finish_parked": "exact_words.finish_parked",      # the screen / guardian forget's by-id step (_erase_history_words)
     "exact_words.erase_text": "exact_words.finish_parked",
     "exact_words.forget_transcript": "exact_words.finish_parked",
     "exact_words.delete": "exact_words.finish_parked",
@@ -2267,7 +2327,7 @@ PLAN_PROCESS_STEPS = {"os_shadow.forget_for_erase", "os_shadow.erase_topic", "tu
                       "turn_forget.mark_forgotten", "turn_forget.clear_unerased", "value_correction.forget_turns",
                       "value_correction.forget_matching", "value_correction.forget_in_texts"}
 PLAN_SEQUENCES = {
-    "provenance_answers": ("_erase_words", "forget_it", "_forget_turn"),
+    "provenance_answers": ("_erase_words", "_erase_history_words", "forget_it", "_forget_turn"),
     "intent_router": ("_execute_forget_last",),
     "forget_topic": ("_forget", "_erase_words", "_withdraw_offers"),
     "memory_space": ("forget_row", "guardian_forget"),
@@ -2301,9 +2361,10 @@ def _sequence_erasers(source, names, owner):
                 continue
             module = aliases.get(receiver.id, receiver.id)
             # Wrappers are scanned in PLAN_SEQUENCES, not treated as terminal erasers.
-            if (module, verb) in {("provenance_answers", "_erase_words"), ("forget_topic", "_erase_words")}:
+            if (module, verb) in {("provenance_answers", "_erase_words"), ("provenance_answers", "_erase_history_words"),
+                                  ("forget_topic", "_erase_words")}:
                 continue
-            if verb.lstrip("_").startswith(("erase_", "forget_", "withdraw_", "delete_", "physical_erase")) or verb in {"delete", "retract", "mark_forgotten", "clear_unerased"}:
+            if verb.lstrip("_").startswith(("erase_", "forget_", "withdraw_", "delete_", "physical_erase")) or verb in {"delete", "retract", "mark_forgotten", "clear_unerased", "finish_parked"}:
                 found.add(f"{module}.{verb}")
     return found
 
@@ -2663,7 +2724,7 @@ def _assert_erase_results_noted(sources):
                     assert ast.unparse(note.value.func) == "plan.note_erase"
                     assert len(note.value.keywords) == 1 and note.value.keywords[0].arg == "result"
                     assert ast.unparse(note.value.keywords[0].value) == stmt.targets[0].id
-    assert count == 8
+    assert count == 10      # the history erase and the target's own, last (screen + guardian), plus the other callers
 
 
 def test_planned_erase_results_are_noted_with_negative_control():

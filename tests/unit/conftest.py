@@ -49,6 +49,14 @@ with open(_GIT_CONFIG, "w", encoding="utf-8") as _fh:
     _fh.write("[user]\n\tname = Zoe Test\n\temail = zoe-test@example.invalid\n")
 os.environ.update(GIT_CONFIG_GLOBAL=_GIT_CONFIG, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
 
+# ``forget_session`` (stdlib-only) keeps its epochs at a module-level path under ``~/.zoe`` with no env knob. Session-wide pin here, so a
+# module-scoped fixture or a thread that outlives its test still cannot reach the live file; the autouse fixture below adds per-test isolation.
+_STATE_DIR = tempfile.mkdtemp(prefix="zoe-unit-state-")
+atexit.register(shutil.rmtree, _STATE_DIR, ignore_errors=True)
+import forget_session as _forget_session  # noqa: E402
+
+_forget_session._PATH = Path(_STATE_DIR) / "forget_session_epochs.json"
+
 
 def _repo_module_names() -> frozenset[str]:
     names = {p.stem for p in _ZOE_DATA.glob("*.py") if not p.name.startswith(("test_", "__"))}
@@ -182,6 +190,27 @@ def _harness_quiet_hours_not_wall_clock(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _forget_session_epochs_off_the_live_home(monkeypatch, tmp_path):
+    """``forget_session`` persists each member's latest-forget epoch to ``~/.zoe/forget_session_epochs.json`` and has no env knob, so
+    every test whose forget changed something wrote the box's LIVE file (measured 2026-11-14 with a throwaway HOME: 22 ``ci_safe``
+    files, real member ids among the keys), and the epochs an earlier test left there changed the sidecar session id a later test saw
+    (``test_flue_client_wire`` failed on a home that had run the suite before). Each test gets its own file and an empty table."""
+    import forget_session
+
+    monkeypatch.setattr(forget_session, "_PATH", tmp_path / "forget_session_epochs.json")
+    monkeypatch.setattr(forget_session, "_EPOCH", {})
+    monkeypatch.setattr(forget_session, "_LOADED", False)
+
+
+@pytest.fixture(autouse=True)
+def _night_extract_off_the_live_home(monkeypatch, tmp_path):
+    """The shadow night pre-pass keeps its proposals and erase marks under ``~/.zoe/night-extract`` unless ``ZOE_NIGHT_EXTRACT_DIR``
+    is set; a member erase reaches it. The zoe-data lane pins it per test, this lane did not (``test_memory_service_fixes.py`` wrote
+    ``.erased.json`` and ``.lock`` there)."""
+    monkeypatch.setenv("ZOE_NIGHT_EXTRACT_DIR", str(tmp_path / "night-extract"))
+
+
+@pytest.fixture(autouse=True)
 def _no_owner_voice_clip_expectations(monkeypatch, tmp_path):
     """The voice probe's owner labels live OFF the repo (~/.zoe/voice-gate/clip_expectations.json, T-3) and are
     read by default; a unit test must never pick up the household's file. Point it at an absent temp path (a test
@@ -195,3 +224,36 @@ def _no_live_cold_first_turn(monkeypatch):
     that drives a probe ``main()`` must never reach the brain: switch the stage off by its own env default (the stage's
     own tests call ``judge_cold_start`` / ``run_cold_start_stage`` directly)."""
     monkeypatch.setenv("ZOE_VOICE_PROBE_COLD_CHECK", "0")
+
+
+# Every mutating ``MemoryService`` method REQUIRES ``acting=`` (``services/zoe-data/memory_actor.py``; production has no default).
+# A unit test that calls the service directly is nobody asking: for test callers only, a call that does not say is AUTOMATIC
+# (the same rule, and the same list of methods, as ``services/zoe-data/tests/conftest.py``).
+@pytest.fixture(autouse=True)
+def _memory_service_calls_from_tests_are_automatic(monkeypatch):
+    import functools
+    import importlib.util
+
+    mod = sys.modules.get("memory_service")
+    cls = getattr(mod, "MemoryService", None)
+    if isinstance(cls, type) and "ingest" in cls.__dict__ and "memory_actor" in sys.modules:
+        spec = importlib.util.spec_from_file_location("_zoe_memory_writers", _ZOE_DATA / "tests" / "memory_writers.py")
+        writers = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(writers)
+        automatic = sys.modules["memory_actor"].AUTOMATIC
+        for name in writers.MUTATING:
+            real = cls.__dict__.get(name)
+            if real is None or hasattr(real, "unwrapped"):
+                continue
+
+            def make(real):
+                @functools.wraps(real)
+                async def as_nobody(self, *args, **kw):
+                    kw.setdefault("acting", automatic)
+                    return await real(self, *args, **kw)
+
+                as_nobody.unwrapped = real
+                return as_nobody
+
+            monkeypatch.setattr(cls, name, make(real))      # restored at teardown: the shared class never keeps the default
+    yield

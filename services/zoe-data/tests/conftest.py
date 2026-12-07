@@ -127,6 +127,12 @@ os.environ.setdefault("ZOE_HOST_LAN_IP", "192.168.1.218")
 # The session-wide value, kept so test_live_store_isolation can prove this layer on its own (the per-test fixture overrides the variable).
 os.environ["ZOE_TEST_SESSION_WARM_SPEAKER_STATE"] = os.environ["ZOE_WARM_SPEAKER_STATE"]
 
+# ``forget_session`` (stdlib-only) keeps its epochs at a module-level path under ``~/.zoe`` with no env knob. Session-wide pin here, so a
+# module-scoped fixture or a thread that outlives its test still cannot reach the live file; the autouse fixture below adds per-test isolation.
+import forget_session as _forget_session  # noqa: E402
+
+_forget_session._PATH = type(_forget_session._PATH)(ZOE_TEST_STORE_DIR) / "forget_session_epochs.json"
+
 
 import pytest  # noqa: E402
 
@@ -199,6 +205,49 @@ def _os_shadow_private_state(monkeypatch, tmp_path):
     assert not uses, f"this test used the Zoe OS shadow client against a real state dir: {uses[0]}"
 
 
+_HERE = os.path.dirname(os.path.realpath(__file__))
+_TEST_DIRS = tuple(os.path.join(os.path.realpath(p), "") for p in (_HERE, os.path.join(_HERE, "..", "..", "..", "tests")))
+
+
+_SVC_DIR = os.path.dirname(_HERE)
+#: The thin snapshot-taking wrappers a caller is looked THROUGH, as (file, function name): a name alone would let any service
+#: function that happens to be called ``member`` or ``stamps_now`` hide the service code that called it from the strict guard.
+_TRANSPARENT = frozenset(
+    {(os.path.join(_SVC_DIR, f"{mod}.py"), "stamps_now") for mod in (
+        "calendar_service", "journal_service", "list_service", "message_door", "note_service", "people_service",
+        "reminder_service", "routine_door", "memory_door")}
+    | {(os.path.join(_SVC_DIR, "memory_actor.py"), "member")}
+)
+
+
+def _no_test_is_the_entry() -> bool:
+    """``kernel_door.STRICT_SCOPE`` for the suite: an erase-stamp snapshot taken with a door on and NO request scope open raises,
+    unless the snapshot is taken by the TEST'S OWN code: starting from the first frame above the snapshot takers (kernel_door's
+    own frames and the thin ``stamps_now`` / ``member`` wrappers listed in ``_TRANSPARENT``, matched by file AND name, are looked
+    through), every frame up to a ``test*`` function is in a test file (the test, or a lambda / closure / helper it defined and
+    called, plays the entry point). The moment a frame OUTSIDE the test files is met first (a service call, an app driven over
+    ASGI, a thread, a job) strict applies: that code must open a scope or sit behind the middleware, and a missing scope fails."""
+    import sys
+
+    kd = getattr(sys.modules.get("kernel_door"), "__file__", None)
+    f = sys._getframe(1)
+    while f is not None and (f.f_code.co_filename == kd or (f.f_code.co_filename, f.f_code.co_name) in _TRANSPARENT):
+        f = f.f_back
+    while f is not None and f.f_code.co_filename.startswith(_TEST_DIRS):
+        if f.f_code.co_name.startswith("test"):
+            return False
+        f = f.f_back
+    return True
+
+
+@pytest.fixture(autouse=True)
+def _unscoped_snapshots_fail_loudly(monkeypatch):
+    import kernel_door
+
+    monkeypatch.setattr(kernel_door, "STRICT_SCOPE", _no_test_is_the_entry)
+    yield
+
+
 @pytest.fixture(autouse=True)
 def _local_erase_paths_are_per_test(monkeypatch, tmp_path):
     for name, leaf in _ERASE_PATHS.items():
@@ -264,6 +313,19 @@ def _self_review_private_dirs(monkeypatch, tmp_path):
     monkeypatch.setenv("ZOE_SELF_REVIEW_IMPROVER_DIR", str(tmp_path / "self-improver"))
     monkeypatch.setenv("ZOE_NIGHT_EXTRACT_DIR", str(tmp_path / "night-extract"))     # the shadow night pre-pass's proposals: the cascade / member erase use a per-test dir
     yield
+
+
+@pytest.fixture(autouse=True)
+def _forget_session_epochs_off_the_live_home(monkeypatch, tmp_path):
+    """``forget_session`` persists each member's latest-forget epoch to ``~/.zoe/forget_session_epochs.json`` and has no env knob, so
+    every test whose forget changed something wrote the box's LIVE file (measured 2026-11-14 with a throwaway HOME: 22 ``ci_safe``
+    files, real member ids among the keys), and the epochs an earlier test left there changed the sidecar session id a later test saw
+    (``test_flue_client_wire`` failed on a home that had run the suite before). Each test gets its own file and an empty table."""
+    import forget_session
+
+    monkeypatch.setattr(forget_session, "_PATH", tmp_path / "forget_session_epochs.json")
+    monkeypatch.setattr(forget_session, "_EPOCH", {})
+    monkeypatch.setattr(forget_session, "_LOADED", False)
 
 
 @pytest.fixture(autouse=True)
@@ -375,6 +437,57 @@ def _forget_session_epochs_are_per_test(tmp_path, monkeypatch):
     yield
 
 
+# ---- memory: who is acting ---------------------------------------------------------------------------------------------------------
+# Every mutating ``MemoryService`` method REQUIRES ``acting=`` (``memory_actor``): production has no default, and
+# ``tests/test_memory_one_writer.py`` checks every production call site says who is acting. A TEST that calls the service directly
+# is nobody asking: for test callers only, a call that does not say is AUTOMATIC. ``unwrapped`` on each method is the real one
+# (the test that a missing ``acting`` is a TypeError uses it).
+def _memory_tests_act_as_nobody(cls, monkeypatch) -> None:
+    import functools
+
+    try:
+        # ``memory_writers`` lives in THIS tests folder. A test that copies this conftest ALONE into a scratch folder
+        # (tests/unit/test_capture_erase_isolation.py) has no memory tests to protect and no such module: nothing to wrap.
+        # Only that module being absent is tolerated; an error inside it still fails the run.
+        from memory_writers import MUTATING
+    except ModuleNotFoundError as exc:
+        if exc.name != "memory_writers":
+            raise
+        return
+    import memory_actor
+
+    for name in MUTATING:
+        real = cls.__dict__.get(name)
+        if real is None or hasattr(real, "unwrapped"):
+            continue
+
+        def make(real):
+            @functools.wraps(real)
+            async def as_nobody(self, *args, **kw):
+                kw.setdefault("acting", memory_actor.AUTOMATIC)
+                return await real(self, *args, **kw)
+
+            as_nobody.unwrapped = real
+            return as_nobody
+
+        monkeypatch.setattr(cls, name, make(real))      # restored at teardown: the shared class never keeps the default
+
+
+@pytest.fixture(autouse=True)
+def _memory_service_calls_from_tests_are_automatic(monkeypatch):
+    """Applied to whichever ``memory_service`` module is loaded now (a test may have reloaded or replaced it)."""
+    mod = sys.modules.get("memory_service")
+    if mod is None:
+        try:
+            import memory_service as mod
+        except Exception:  # noqa: BLE001 - a test that stubs the module out has no service to wrap
+            mod = None
+    cls = getattr(mod, "MemoryService", None)
+    if isinstance(cls, type) and "ingest" in cls.__dict__:
+        _memory_tests_act_as_nobody(cls, monkeypatch)
+    yield
+
+
 @pytest.fixture(autouse=True)
 def _no_test_reads_a_scene_from_the_real_bridge(monkeypatch):
     """``home_runnables`` reads what a scene or script does from the bridge on loopback, where the LIVE bridge listens on a
@@ -404,3 +517,11 @@ def scenes_anyone_may_run(monkeypatch, _no_test_reads_a_scene_from_the_real_brid
         return {"readable": True, "actions": [{"entity_id": "light.test_lamp", "service": "", "state": "on"}]}
 
     monkeypatch.setattr(home_runnables, "_read", _lights_only)
+
+
+@pytest.fixture(autouse=True)
+def reminder_scan_unlocked_shim(monkeypatch):
+    """Most reminder suites hand ``schedule_due_reminder`` a fake db with no ``transaction`` and there is no pool: let them run it
+    unlocked, LOUDLY (a CRITICAL log). The service never sets this; the suites that prove the lock turn it back off."""
+    import proactive.triggers.reminder_scan as _scan
+    monkeypatch.setattr(_scan, "UNLOCKED_SHIM_FOR_TESTS", True)

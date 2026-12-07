@@ -77,7 +77,7 @@ async def test_create_reminder_record_preserves_policy_write_notification_and_br
 async def test_execute_reminder_create_uses_direct_path(monkeypatch):
     calls = []
 
-    async def fake_direct(intent, user_id):
+    async def fake_direct(intent, user_id, **_kw):
         calls.append((intent.name, dict(intent.slots), user_id))
         return "Reminder set: check the oven."
 
@@ -111,7 +111,7 @@ async def test_execute_reminder_create_has_no_fallback_writer_when_direct_declin
 
     calls = []
 
-    async def fake_direct(intent, user_id):
+    async def fake_direct(intent, user_id, **_kw):
         calls.append(("direct", intent.name, user_id))
         return None
 
@@ -205,7 +205,7 @@ async def test_execute_reminder_list_real_failure_still_returns_none(monkeypatch
 
 @pytest.mark.asyncio
 async def test_execute_reminder_create_policy_denial_propagates(monkeypatch):
-    async def fake_direct(_intent, _user_id):
+    async def fake_direct(_intent, _user_id, **_kw):
         raise HTTPException(status_code=403, detail="Authentication required for this action.")
 
     monkeypatch.setattr("intent_router._execute_reminder_create_direct", fake_direct)
@@ -231,7 +231,7 @@ def _mcp_reminder_service_harness(monkeypatch):
     service_calls = []
     notify_calls = []
 
-    async def fake_create_reminder_record(payload, *, user, db):
+    async def fake_create_reminder_record(payload, *, user, db, stamps_at=None):
         service_calls.append((payload, user, db))
         return {
             "id": "rem-1",
@@ -314,3 +314,24 @@ async def test_mcp_reminder_create_stdio_worker_relays_exactly_one_ui_update(mon
         {"id": "rem-1", "title": "check the oven", "due_date": "2099-06-15",
          "due_time": "23:00", "priority": "normal"},
     )]
+
+
+# --- a module the spoken create needs cannot load: main's answer, None ---------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("module", ["database", "models", "reminder_service"])
+async def test_a_module_that_cannot_be_imported_gives_mains_none_with_the_flag_off(monkeypatch, module):
+    """With ``ZOE_OS_REMINDERS`` off and ``database``, ``models`` or the reminders door failing to import, the spoken create
+    answers ``None`` (main's generic handler) and raises nothing. It used to raise ``UnboundLocalError``: the refusal clause
+    named ``ReminderRefused``, which was imported AFTER ``database`` and ``models`` inside the same ``try``, so an earlier
+    failed import left the name unbound when the clause was matched. Control run: ``ReminderRefused`` imported inside the
+    write's ``try`` after the other two again (the separate guard removed) makes the ``database`` and ``models`` cases raise
+    ``UnboundLocalError``."""
+    import sys
+
+    from intent_router import _execute_reminder_create_direct
+
+    monkeypatch.delenv("ZOE_OS_REMINDERS", raising=False)
+    monkeypatch.setitem(sys.modules, module, None)          # ``from <module> import ...`` now raises ImportError
+    assert await _execute_reminder_create_direct(Intent("reminder_create", {"title": "feed the womble"}), "member-ova") is None

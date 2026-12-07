@@ -223,7 +223,7 @@ async def test_the_ordinary_spoken_skybridge_add_hands_on_the_resolved_lists_nam
     async def nothing(*a, **k):
         return {}
 
-    async def find(intent, user_id, db, context):
+    async def find(intent, user_id, db, context, **_snapshot):
         return "L1", "shopping"
 
     async def name_of(db, list_id):

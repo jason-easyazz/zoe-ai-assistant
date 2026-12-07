@@ -449,6 +449,57 @@ async def get_db_ctx():
         await _release_safely(pool, conn)
 
 
+class _EnterAsAcquire:
+    """Presents an asyncpg-style ``pool.acquire()`` context manager as an awaitable acquire, so ``_acquire`` bounds its ENTER."""
+
+    def __init__(self, pool, cm):
+        self._pool, self._cm = pool, cm
+
+    def acquire(self):
+        return self._cm.__aenter__()
+
+    def __getattr__(self, name):          # get_size / get_idle_size for the exhaustion message and gauges
+        return getattr(self._pool, name)
+
+
+@asynccontextmanager
+async def bounded_conn(pool):
+    """``async with pool.acquire()`` with a bounded wait: yields the RAW pooled connection.
+
+    For code that needs asyncpg's own API (``conn.transaction()``) rather than the ``AsyncpgCompat`` wrapper ``get_db_ctx`` yields.
+    Raises ``PoolExhaustedError`` on timeout. The connection is entered and left through the pool's own ``acquire()`` context
+    manager when it is one (what asyncpg returns), otherwise through ``_acquire`` / ``_release_safely``.
+    """
+    cm = pool.acquire()
+    if hasattr(cm, "__aenter__"):
+        conn = await _acquire(_EnterAsAcquire(pool, cm))
+        try:
+            yield conn
+        except BaseException as exc:
+            if not await cm.__aexit__(type(exc), exc, exc.__traceback__):
+                raise
+        else:
+            await cm.__aexit__(None, None, None)
+        return
+    # an awaitable-only acquire(): ``cm`` is the coroutine already created above; await it through the bound
+    conn = await _acquire(_AwaitOnly(pool, cm))
+    try:
+        yield conn
+    finally:
+        await _release_safely(pool, conn)
+
+
+class _AwaitOnly:
+    def __init__(self, pool, aw):
+        self._pool, self._aw = pool, aw
+
+    def acquire(self):
+        return self._aw
+
+    def __getattr__(self, name):
+        return getattr(self._pool, name)
+
+
 def _copy_quoted_sql(sql: str, start: int) -> tuple[str, int]:
     """Return the quoted token starting at `start`, preserving doubled escapes."""
     quote = sql[start]

@@ -350,11 +350,11 @@ def test_restore_paths_from_the_index_cannot_escape(tmp_path, rel, ok):
 def test_restore_refuses_on_a_box_that_runs_the_backup(configured, tmp_path):
     units = configured.home / ".config/systemd/user"
     units.mkdir(parents=True)
-    (units / "zoe-offbox-backup.timer").write_text("[Timer]\n")
+    (units / "zoe-offbox-backup.service").write_text("[Service]\n")        # the unit itself marks the box (it has no timer since the night flow runs it)
     cfg = ob.load_config(configured)
     with pytest.raises(ob.Refused, match="never be used on the box"):
         ob.cmd_restore(configured, cfg, tmp_path / "id.txt", "household", tmp_path / "out", "latest")
-    (units / "zoe-offbox-backup.timer").unlink()
+    (units / "zoe-offbox-backup.service").unlink()
     with pytest.raises(ob.Refused, match="inside the backup config dir"):
         ob.cmd_restore(configured, cfg, configured.config_dir / "id.txt", "household", tmp_path / "out", "latest")
 
@@ -363,6 +363,28 @@ def test_unconfigured_is_exit_2_not_a_crash(tmp_path, monkeypatch):
     monkeypatch.setenv("ZOE_OFFBOX_HOME", str(tmp_path))
     monkeypatch.setenv("ZOE_OFFBOX_NO_ALERT", "1")
     assert ob.main(["check"]) == 2
+
+
+def test_configured_answers_6_when_not_set_up_and_0_when_it_is(tmp_path, monkeypatch, configured, capsys):
+    """The night flow's read-only question (night_window.py POST_STAGE_PRECHECKS): 6 = not configured (the flow SKIPS the off-box stage, no unit start), 0 = configured
+    (the unit starts and its own exit decides). A config that exists but is half-filled or UNSAFE is "configured": the run itself fails / refuses loudly, as before. Control run while writing:
+    the `configured` branch returning 2 -> the first assertion fails (2 is ambiguous with argparse's bad invocation)."""
+    monkeypatch.setenv("ZOE_OFFBOX_NO_ALERT", "1")
+    monkeypatch.setenv("ZOE_OFFBOX_HOME", str(tmp_path / "nobody"))
+    monkeypatch.delenv("ZOE_OFFBOX_CONFIG_DIR", raising=False)
+    assert ob.main(["configured"]) == ob.EXIT_NOT_CONFIGURED == 6
+    assert capsys.readouterr().out.startswith("not configured:")
+    monkeypatch.setenv("ZOE_OFFBOX_HOME", str(configured.home))
+    monkeypatch.setenv("ZOE_OFFBOX_CONFIG_DIR", str(configured.config_dir))
+    assert ob.main(["configured"]) == 0
+    (configured.config_dir / "restic.pass").chmod(0o640)              # unsafe: the backup run refuses (exit 3, alerted); the question still says "configured"
+    assert ob.main(["configured"]) == 0
+    (configured.config_dir / "offbox.env").write_text("RESTIC_REPOSITORY=rest:https://backup.example/hx/\n")
+    (configured.config_dir / "offbox.env").chmod(0o600)
+    (configured.config_dir / "restic.pass").chmod(0o600)
+    assert ob.main(["configured"]) == 0                                # half set up (keys missing) is a real misconfiguration: the unit starts and fails loudly
+    (configured.config_dir / "offbox.env").unlink()
+    assert ob.main(["configured"]) == ob.EXIT_NOT_CONFIGURED          # never set up
 
 
 # ── the411 artefacts + units ─────────────────────────────────────────────────────────────────────────────────────
@@ -391,11 +413,20 @@ def _calendar_hm(unit: Path) -> tuple[int, int]:
 
 
 @pytest.mark.parametrize("timer", ["zoe-offbox-backup.timer", "zoe-backup-verify.timer"])
-def test_offbox_timers_are_outside_the_night_window(timer):
-    h, m = _calendar_hm(SYSTEMD / timer)
-    assert not ob.in_quiet_hours(datetime(2026, 1, 1, h, m))
-    # the randomised delay must not push it back inside: 10 min after the start is still outside
-    assert not ob.in_quiet_hours(datetime(2026, 1, 1, h, m) + timedelta(minutes=10))
+def test_offbox_timers_are_gone_the_night_flow_starts_the_units(timer):
+    assert not (SYSTEMD / timer).exists()
+    assert (SYSTEMD / timer.replace(".timer", ".service")).exists()
+
+
+def test_the_quiet_hours_guard_stands_down_only_for_the_flows_post_restore_stage(monkeypatch, tmp_path):
+    inside = datetime(2026, 1, 1, 4, 30)
+    monkeypatch.setenv("NIGHT_DIR", str(tmp_path))
+    monkeypatch.delenv("NIGHT_FLOW_STAGE", raising=False)
+    assert ob.in_quiet_hours(inside)                                       # by default the clock band still refuses
+    monkeypatch.setenv("NIGHT_FLOW_STAGE", "1")
+    assert not ob.in_quiet_hours(inside)                                   # the flow's own stage, sleep over (no marker): runs
+    (tmp_path / "WINDOW_OPEN").write_text("{}")
+    assert ob.in_quiet_hours(inside)                                       # an OPEN sleep still refuses, whatever the env says
 
 
 @pytest.mark.parametrize("unit", ["zoe-backup.service", "zoe-backup-verify.service", "zoe-offbox-backup.service",

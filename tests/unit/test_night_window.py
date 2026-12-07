@@ -127,6 +127,19 @@ class FakeHost(nw.NightHost):
         self.start_refused_from = start_refused_from                 # N >= 1: the Nth and later `systemd-run` of the 12B are refused outright (rc 1), not a load failure
         self.trial_no_output, self.probe_hang_drop = trial_no_output, probe_hang_drop
         self.free_gap, self.gap_heal = free_gap, gap_heal          # MemFree = MemAvailable - gap (page cache that is 'available' but not FREE); each compaction heals gap_heal of it
+        self.invocations: "dict[str, str]" = {}                    # a unit's systemd InvocationID (show -p InvocationID); a new one per start
+        self.inactive_exit: "dict[str, int]" = {}                  # InactiveExitTimestampMonotonic (us) per unit
+        self.stage_running: "set[str]" = set()                     # post-stage units whose `start --wait` is running (or was cut off by a timeout and is still running)
+        self._inv_n = 0
+
+    def start_stage_unit(self, unit):
+        """What `systemctl --user start` does to a post-stage unit: a NEW InvocationID, and the unit runs."""
+        if unit in self.stage_running:
+            return                                                  # `start` on a running unit is a no-op: same invocation, same timestamps
+        self._inv_n += 1
+        self.invocations[unit] = f"inv-{unit.split('.')[0]}-{self._inv_n}"
+        self.inactive_exit[unit] = int(self.t * 1_000_000)        # InactiveExitTimestampMonotonic: the fake's monotonic clock (mono() == t) in microseconds
+        self.stage_running.add(unit)
 
     def mem_field_mb(self, path, name):
         return self.mem_available_mb(path) - (self.free_gap if name == "MemFree" else 0.0)
@@ -193,18 +206,25 @@ class FakeHost(nw.NightHost):
         if prog == "systemctl":
             sub, unit = argv[2], (argv[-1] if len(argv) > 3 else "")
             if sub == "is-active":
+                if unit in self.stage_running:
+                    return bk.Result(0, "activating\n")
                 if unit in self.busy:
                     return bk.Result(0, "active\n")
                 if unit == nw.NIGHT_UNITS["llm"]:
                     return bk.Result(0, "active\n" if self.llm_up else "failed\n")
                 return bk.Result(0, "active\n" if self.active.get(unit, False) else "inactive\n")
             if sub == "show":
+                if "InactiveExitTimestampMonotonic" in line:
+                    return bk.Result(0, f"{self.inactive_exit.get(unit, 0)}\n")
+                if "InvocationID" in line:
+                    return bk.Result(0, self.invocations.get(unit, "") + "\n")
                 return bk.Result(0, f"/cg/{unit}\n" if "ControlGroup" in line else "MainPID=0\n")
             if sub == "cat":
                 return bk.Result(0, LIVE_UNIT)
             if sub in ("start", "restart") and unit in nw.HEALTH:
                 self.active[unit] = True
             if sub == "stop":
+                self.stage_running.discard(unit)
                 if unit in nw.HEALTH:
                     self.active[unit] = False
                 if unit == nw.NIGHT_UNITS["llm"]:
@@ -262,7 +282,7 @@ class FakeHost(nw.NightHost):
                 return a[a.index("--ctx-size") + 1]
         return 32768
 
-    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0):
+    def run_watched(self, argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if argv[0] == "curl":                                       # the speed probe: a watched curl whose reply lands in the log file
             self.cmds.append((list(argv), False))
             self.watched_timeouts.append(timeout)
@@ -275,6 +295,9 @@ class FakeHost(nw.NightHost):
             return bk.Result(res.rc, "")
         name = os.path.basename(argv[1]) if len(argv) > 1 else argv[0]
         self.cmds.append((list(argv), True))
+        stage_unit = argv[-1] if "night-flow-stage" in argv else ""
+        if stage_unit:
+            self.start_stage_unit(stage_unit)
         self.in_job = True
         try:
             tick()
@@ -286,6 +309,8 @@ class FakeHost(nw.NightHost):
         rc = self.job_rc.get(name, self.job_rc.get("*", 0))
         if isinstance(rc, list):                                    # successive answers (the 12B run, then the 4B fallback); the last repeats
             rc = rc.pop(0) if len(rc) > 1 else rc[0]
+        if stage_unit and rc != 124:
+            self.stage_running.discard(stage_unit)                  # `start --wait` returned: the unit finished (a timeout leaves it running, as systemd would)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text(f"NIGHT_JOB {name} ok\nsecret household text that must stay out of the report\n")
         if "--out" in argv and not self.trial_no_output:            # the trial driver
@@ -297,7 +322,12 @@ class FakeHost(nw.NightHost):
 
 
 def make(tmp_path, *, cfg_kw=None, argv=(), host_cls=None, **host_kw):
-    args = nw.build_parser().parse_args(list(argv))
+    argv = list(argv)
+    if not any(a.startswith("--router-selftrain") for a in argv):
+        # what the unit does: systemd expands ZOE_ROUTER_SELFTRAIN from its env file into --router-selftrain=... (the window itself never reads the variable).
+        # The autouse fixture below sets it on (as before); a test of the OFF path sets it off itself.
+        argv.append(f"--router-selftrain={os.environ.get('ZOE_ROUTER_SELFTRAIN', 'off')}")
+    args = nw.build_parser().parse_args(argv)
     cfg_kw = {"night_mind_script": tmp_path / "absent" / "zoe-night-mind.py", "omi_day_review_script": tmp_path / "absent" / "zoe-omi-day-review.py",
               "struggle_proposals_script": tmp_path / "absent" / "zoe-struggle-proposals.py",
               "self_review_script": tmp_path / "absent" / "zoe-self-review.py",
@@ -323,10 +353,23 @@ def make(tmp_path, *, cfg_kw=None, argv=(), host_cls=None, **host_kw):
 @pytest.fixture(autouse=True)
 def _private_locks(tmp_path, monkeypatch):
     monkeypatch.setattr(bk.Window, "HARNESS_LOCK", str(tmp_path / "harness.lock"))
+    # make() hands ZOE_ROUTER_SELFTRAIN to the window as --router-selftrain (as the unit does): armed by default here, as before; a test of the OFF path sets it off
+    # itself. Never the box's own value.
+    monkeypatch.setenv("ZOE_ROUTER_SELFTRAIN", "on")
+
+
+_FOUR = ("llama-server.service", "kokoro-tts.service", "functiongemma-router.service", "zoe-data.service")
 
 
 def wake_order(host):
-    return [u for u in nw.RESTORE_ORDER if any(f"--user start {u}" in c for c in host.joined())]
+    """The units STARTED, in the order the commands were RECORDED (first start of each). Derived from the command sequence, not from ``nw.RESTORE_ORDER``: a helper that iterates the
+    constant it is compared with can never see a reversed order (control: swap two units in RESTORE_ORDER and the wake-order assertions fail)."""
+    out = []
+    for c in host.joined():
+        m = re.search(r"--user start (\S+)", c)
+        if m and m.group(1) in _FOUR and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
 
 
 # ── the arithmetic ───────────────────────────────────────────────────────────
@@ -488,7 +531,7 @@ def test_the_cap_with_no_wait_is_unchanged_and_the_deadline_is_the_next_end_by_a
     w, _, _ = make(tmp_path, start=at(2, 50))
     assert w.compute_cap() == 65.0 and w.end_by_deadline() == at(3, 55)
     late, _, _ = make(tmp_path, argv=["--anytime", "--end-by", "03:00"], start=at(23, 30))
-    assert late.end_by_deadline() == at(3, 0, day=10) and late.compute_cap() == 65.0      # tomorrow's 03:00 is right when it has not passed yet
+    assert late.end_by_deadline() == at(3, 0, day=10) and late.compute_cap() == 95.0     # tomorrow's 03:00 is right when it has not passed yet
 
 
 def test_the_end_cannot_be_configured_into_the_voice_gate():
@@ -658,7 +701,7 @@ def test_the_report_is_written_private_with_counts_and_no_job_output(tmp_path):
     assert {r["name"] for r in js["jobs"]} >= {"digest", "dreaming", "night_mind"} and any(r["status"] == "skipped" for r in js["jobs"] if r["name"] == "night_mind")
     assert all(r["tokens_predicted"] == 1000 for r in js["jobs"] if r["status"] == "ok" and r["backend"] == "12B")
     assert oct(md.stat().st_mode & 0o777) == "0o600" and oct(cfg.report_dir.stat().st_mode & 0o777) == "0o700"
-    assert "Night window 2026-10-09" in text and "qat ctx 32768 KV q8_0" in text and "| digest | 12B | ok |" in text
+    assert "Night window 2026-10-09" in text and "qat ctx 32768 KV q8_0" in text and "| digest | 12B | ran | ok |" in text
 
 
 def test_only_the_units_that_were_active_before_are_stopped_and_woken(tmp_path):
@@ -775,7 +818,7 @@ def _lane_probe(host, lane_path, seen):
     """Record, at every job start, whether a second process could take the test lane (False = the window holds it)."""
     real = host.run_watched
 
-    def run_watched(argv, timeout, env, tick, log_path, interval=5.0):
+    def run_watched(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         fd = os.open(lane_path, os.O_CREAT | os.O_RDWR, 0o666)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -912,7 +955,7 @@ def test_a_requested_job_that_never_ran_for_lack_of_time_is_not_a_success(tmp_pa
 
 def test_a_refused_window_runs_no_fallback_job_without_the_lock_or_while_the_box_is_busy(tmp_path):
     """Greptile 1929: a refusal (lock held, nightly job / training running) still set restore_ok and ran dreaming on the live 4B WITHOUT owning the lock or idle checks."""
-    w, host, cfg = make(tmp_path)
+    w, host, cfg = make(tmp_path, start=at(3, 16))                       # the last slot: the fallback question is asked now (with a retry ahead it is deferred, below)
     fd = os.open(cfg.lock_path, os.O_CREAT | os.O_RDWR, 0o666)
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
@@ -921,18 +964,25 @@ def test_a_refused_window_runs_no_fallback_job_without_the_lock_or_while_the_box
         os.close(fd)
     assert host.jobs_run == [] and stopped_nothing(host) and any("lock is held" in n for n in w.rec["notes"])
     (tmp_path / "b").mkdir()
-    w2, host2, cfg2 = make(tmp_path / "b")
+    w2, host2, cfg2 = make(tmp_path / "b", start=at(3, 16))
     host2.files[cfg2.training_lock] = str(os.getpid())                                      # LoRA training holds its lock (this pid is alive)
     host2.present.add(f"/proc/{os.getpid()}")
     assert w2.run() == nw.EXIT_REFUSED and host2.jobs_run == [] and w2.lock_fd is None
     (tmp_path / "c").mkdir()
-    w3, host3, _ = make(tmp_path / "c", panel_busy=True)
+    w3, host3, _ = make(tmp_path / "c", panel_busy=True, start=at(3, 16))
     w3.cfg.max_load_failures = 0                                                            # the load-failure breaker refuses; the panel is mid-conversation: no fallback either
     assert w3.run() == nw.EXIT_REFUSED and host3.jobs_run == []
     (tmp_path / "d").mkdir()
-    w4, host4, _ = make(tmp_path / "d")
+    w4, host4, _ = make(tmp_path / "d", start=at(3, 16))                                     # the LAST slot (no retry ahead)
     w4.cfg.max_load_failures = 0                                                            # same refusal, idle box, lock free: the 4B fallback is still wanted, and it runs under the lock
     assert w4.run() == nw.EXIT_REFUSED and {j["name"] for j in host4.jobs_run} >= {"zoe-nightly-dreaming.py"} and w4.lock_fd is None
+    # ... but with a retry slot still ahead the same refusal runs NOTHING: fallbacks (and the stages behind them) would keep the unit active across the slot and the
+    # retry would be lost (review on #2778, 2026-12-07). Control: the w4 run above, identical but for the hour, does run them.
+    (tmp_path / "e").mkdir()
+    w5, host5, _ = make(tmp_path / "e", start=at(2, 0))
+    w5.cfg.max_load_failures = 0
+    assert w5.run() == nw.EXIT_REFUSED and host5.jobs_run == [] and w5.restore_ok is None
+    assert any("deferred to the next retry slot" in n for n in w5.rec["notes"])
 
 
 def test_the_speed_probe_is_watched_so_a_stuck_first_request_cannot_keep_the_brain_down(tmp_path):
@@ -1039,7 +1089,8 @@ def test_the_marker_lists_each_unit_before_it_is_stopped(tmp_path):
         return real(argv, timeout, mutating, env)
     host.run = spy
     w.run()
-    assert [(u, u in lst) for u, lst in seen] == [(u, True) for u in nw.STOP_ORDER]
+    assert [(u, u in lst) for u, lst in seen[:len(nw.STOP_ORDER)]] == [(u, True) for u in nw.STOP_ORDER]
+    assert [(u, u in lst) for u, lst in seen[len(nw.STOP_ORDER):]] == [(nw.KOKORO, True)], "the only later stop is the restore's explicit speech stop (2026-12-01), still listed in the marker"
 
 
 # ── the 12B that will not load ───────────────────────────────────────────────
@@ -1166,7 +1217,7 @@ def test_after_two_failed_loads_on_a_boot_a_timer_run_refuses_before_stopping_an
     for night in (1, 2):
         w, host, cfg = make(tmp_path, llm_dies=True)
         assert w.run() == nw.EXIT_ABORTED, night
-    w3, host3, _ = make(tmp_path)
+    w3, host3, _ = make(tmp_path, start=at(3, 16))                                           # the last slot: no retry ahead, so the fallback runs now
     assert w3.run() == nw.EXIT_REFUSED and "failed to load on the last 2 windows" in w3.outcome and stopped_nothing(host3)
     assert any(j["name"] == "zoe-nightly-dreaming.py" for j in host3.jobs_run)               # refused, but the dreaming it replaced still runs on the 4B
     w4, host4, _ = make(tmp_path, argv=["--retry-load"])
@@ -1371,7 +1422,7 @@ def _trial_cells(tmp_path, *, pretty):
     real = host.run_watched
     cells_argv: list = []
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--cells" in argv:
             cells_argv.append(list(argv))
             host.cmds.append((list(argv), True))
@@ -1448,7 +1499,7 @@ def _cells_host(tmp_path, *, kill=False, verdicts=None, argv=("--cells-only",), 
     calls: list = []
     verdicts = verdicts or {"K1": "PASS", "K2": "PASS", "K6": "FAIL", "K7": "ERROR"}
 
-    def rw(argv_, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv_, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--cells" in argv_:
             calls.append({"argv": list(argv_), "timeout": timeout})
             host.cmds.append((list(argv_), True))
@@ -1743,7 +1794,7 @@ def test_a_trial_phase_without_a_result_is_not_an_ok_outcome_and_the_12b_timeout
     w, host, cfg = make(tmp_path, argv=["--trial"], start=at(3, 5))
     real = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         if "--out" in argv and argv[argv.index("--model-name") + 1] == "12B":
             host.cmds.append((list(argv), True))
             host.t += 720
@@ -1792,7 +1843,7 @@ SYSTEMD = REPO / "scripts" / "night" / "systemd"
 def test_the_service_template_survives_a_long_night_and_always_restores():
     text = (SYSTEMD / "zoe-night-window.service").read_text()
     body = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-    assert "Type=oneshot" in body and re.search(r"TimeoutStartSec=(\d+)", body) and int(re.search(r"TimeoutStartSec=(\d+)", body).group(1)) >= 65 * 60 + 600
+    assert "Type=oneshot" in body and re.search(r"TimeoutStartSec=(\d+)", body) and int(re.search(r"TimeoutStartSec=(\d+)", body).group(1)) >= 95 * 60 + 600
     assert "ExecStopPost=%h/assistant/scripts/night/night_window.sh --restore-only" in body and re.search(r"^ExecStart=%h/assistant/scripts/night/night_window\.sh( .*)?$", body, re.M)
     assert "EnvironmentFile=%h/assistant/services/zoe-data/.env" in body and "[Install]" not in body              # never enabled by itself: the timer is the entry
     assert not re.search(r"^(After|Requires|Wants|BindsTo)=.*(zoe-data|llama-server)", body, re.M)               # it STOPS those units: it must not depend on them
@@ -1801,9 +1852,9 @@ def test_the_service_template_survives_a_long_night_and_always_restores():
 def test_the_timer_template_never_fires_in_the_daytime_and_starts_after_the_other_nightly_jobs():
     text = (SYSTEMD / "zoe-night-window.timer").read_text()
     body = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
-    assert "OnCalendar=*-*-* 02:30:00" in body and "Persistent=false" in body and "Persistent=true" not in body
+    assert "OnCalendar=*-*-* 02:00:00" in body and "Persistent=false" in body and "Persistent=true" not in body
     h, m = re.search(r"OnCalendar=\*-\*-\* (\d+):(\d+)", body).groups()
-    assert (int(h) * 60 + int(m)) >= 2 * 60 + 30                          # the window starts at 02:30: it runs the backup and the memory export itself (--presleep), no longer after their timers
+    assert (int(h) * 60 + int(m)) >= 2 * 60                               # the window starts at 02:00 (02:30 before the router-train stage): it runs the backup and the memory export itself (--presleep), no longer after their timers
     latest = int(h) * 60 + int(m) + 2                                      # RandomizedDelaySec=120
     assert nw.NightCfg().end_by - latest >= 35 + nw.NightCfg().reserve_min   # even the latest start leaves a usable window before 03:55 (the cap shrinks to fit)
 
@@ -1849,12 +1900,12 @@ def test_the_timer_slot_is_the_documented_slot_and_the_window_fits_inside_it():
     assert end_by == _exec_start_args()[_exec_start_args().index("--end-by") + 1]
     h, m = (int(x) for x in on_calendar.split()[1].split(":")[:2])
     start, latest = h * 60 + m, h * 60 + m + delay // 60
-    assert start >= 2 * 60 + 30                                                    # the window's own clock now: --presleep runs the backup, then the export (a copy before the digest), BEFORE it sleeps Zoe
+    assert start >= 2 * 60                                                         # the window's own clock now: --presleep runs the backup, then the export (a copy before the digest), BEFORE it sleeps Zoe
     cfg = nw.NightCfg()
     assert cfg.night_hours[0] <= start <= cfg.night_hours[1]                       # inside the hours the script itself accepts without --anytime
     assert cfg.end_by - latest >= 35 + cfg.reserve_min                              # even the latest start leaves a usable window
     presleep_allowance = 20                                                        # backup (measured up to ~10 min) + export (~5) + margin, before the window proper starts
-    assert cfg.end_by - (start + presleep_allowance) >= cfg.cap_min                # the window proper (ExecStart) still gets the whole default 65-minute cap: nothing shrinks it
+    assert cfg.end_by - (start + presleep_allowance) >= cfg.cap_min                # the window proper (ExecStart) still gets the whole default 95-minute cap (12B jobs + the router-train stage): nothing shrinks it
 
 
 def test_the_service_guards_memory_restores_on_every_exit_and_writes_one_journal_line():
@@ -1864,7 +1915,7 @@ def test_the_service_guards_memory_restores_on_every_exit_and_writes_one_journal
     assert stops[0] == "ExecStopPost=%h/assistant/scripts/night/night_window.sh --restore-only"          # the restore first, always
     assert "night_window.sh --summary" in stops[1] and "systemd-cat -t zoe-night-window" in stops[1] and stops[1].startswith("ExecStopPost=-")      # then ONE journal line, whose failure never fails the unit
     assert "SERVICE_RESULT" in stops[1]                                              # priority err when the unit failed
-    assert "Type=oneshot" in body and int(re.search(r"TimeoutStartSec=(\d+)", body).group(1)) >= 65 * 60 + 600
+    assert "Type=oneshot" in body and int(re.search(r"TimeoutStartSec=(\d+)", body).group(1)) >= 95 * 60 + 600
 
 
 def test_the_shell_wrapper_needs_no_restore_net_for_a_summary():
@@ -1894,6 +1945,39 @@ def test_the_installer_adds_two_units_absorbs_dreaming_and_the_uninstaller_undoe
     un = subprocess.run(["bash", script, "--uninstall"], capture_output=True, text=True, env=env, timeout=60)
     assert un.returncode == 0 and list((tmp_path / "units").iterdir()) == [] and not (tmp_path / "nd" / "INSTALLED").exists()
     assert "enable --now zoe-dreaming.timer" in (tmp_path / "calls").read_text().split("disable --now zoe-night-window.timer")[1]
+
+
+def test_the_router_stop_net_is_installed_only_at_the_self_training_switch_on(tmp_path):
+    """The plain install leaves the router drop-in ABSENT; --with-router-recover --dry-run prints it and changes nothing; --with-router-recover installs exactly
+    that drop-in (and daemon-reloads); a later plain reinstall (or a flag-off, which runs nothing here) does not remove it; --uninstall removes it with its unit.
+    Control run: the copy line taken out of router_recover() -> the drop-in is missing after --with-router-recover."""
+    shim = tmp_path / "systemctl"
+    shim.write_text(textwrap.dedent(f"""\
+        #!/bin/bash
+        echo "systemctl $*" >> {tmp_path}/calls
+        case "$*" in *"is-enabled"*) echo disabled; exit 1;; esac
+        exit 0
+        """))
+    shim.chmod(0o755)
+    env = {**os.environ, "NIGHT_SYSTEMCTL": str(shim), "NIGHT_UNIT_DIR": str(tmp_path / "units"), "NIGHT_DIR": str(tmp_path / "nd"), "HOME": str(tmp_path)}
+    script = str(REPO / "scripts/night/install_night_window.sh")
+    run = lambda *a: subprocess.run(["bash", script, *a], capture_output=True, text=True, env=env, timeout=60)
+    dropin = tmp_path / "units" / "zoe-night-window.service.d" / "50-router-recover.conf"
+    refused = run("--with-router-recover")                                                  # the night unit is not installed yet: refused, nothing written
+    assert refused.returncode != 0 and not dropin.exists()
+    assert run().returncode == 0
+    assert not dropin.exists() and not dropin.parent.exists()                                # a plain install: no router net
+    dry = run("--with-router-recover", "--dry-run")
+    assert dry.returncode == 0 and f"DRY-RUN: cp {REPO}/scripts/night/systemd/zoe-night-window.service.d/50-router-recover.conf {dropin}" in dry.stdout and not dropin.exists()
+    (tmp_path / "calls").write_text("")
+    on = run("--with-router-recover")
+    assert on.returncode == 0, on.stderr
+    assert dropin.read_text() == (REPO / "scripts/night/systemd/zoe-night-window.service.d/50-router-recover.conf").read_text()
+    assert "daemon-reload" in (tmp_path / "calls").read_text()
+    assert run().returncode == 0 and dropin.exists()                                        # a reinstall keeps it
+    assert "installed  zoe-night-window.service.d/50-router-recover.conf" in run("--check").stdout
+    un = run("--uninstall")
+    assert un.returncode == 0 and not dropin.exists() and list((tmp_path / "units").iterdir()) == []
 
 
 def _stateful_systemctl(tmp_path, fail_enable_window=False):
@@ -2314,7 +2398,7 @@ def test_a_refused_night_still_gives_up_on_a_busy_box_at_once(tmp_path):
     """A refused night (already a degraded night) keeps its immediate answer: the 4B fallback runs only on a clear box."""
     w, host, cfg = make(tmp_path)
     w.cfg.max_load_failures = 0
-    host.busy.add("zoe-training.service")
+    host.busy.add("zoe-backup.service")
     polls = {"n": 0}
     real_sleep = host.sleep
     host.sleep = lambda s: (polls.__setitem__("n", polls["n"] + 1), real_sleep(s))[1]
@@ -2481,7 +2565,7 @@ def _zero_token_night(tmp_path, logs):
     w, host, cfg = make(tmp_path, cfg_kw={"night_mind_script": script, "omi_day_review_script": omi}, argv=["--jobs", "digest,dreaming,night_mind,omi_day_review"])
     real = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         res = real(argv, timeout, env, tick, log_path, interval)
         name = os.path.basename(argv[1]) if len(argv) > 1 else ""
         if name in logs:
@@ -2564,8 +2648,8 @@ def delay_of(body):
 def test_the_timer_retries_after_the_first_attempt_inside_the_window_that_can_still_fit():
     body = _unit_body("zoe-night-window.timer")
     slots = sorted(int(h) * 60 + int(m) for h, m in re.findall(r"OnCalendar=\*-\*-\* (\d+):(\d+)", body))
-    assert slots == [2 * 60 + 30, 3 * 60 + 5, 3 * 60 + 15], "02:30 plus the 03:05 and 03:15 retries"
-    assert slots[0] == 2 * 60 + 30 and len(slots) >= 3, "the 02:30 start plus at least two retries"
+    assert slots == [2 * 60, 3 * 60 + 5, 3 * 60 + 15], "02:00 plus the 03:05 and 03:15 retries"
+    assert slots[0] == 2 * 60 and len(slots) >= 3, "the 02:00 start plus at least two retries"
     cfg, delay = nw.NightCfg(), delay_of(body)
     assert cfg.end_by - (slots[0] + delay) >= 35 + cfg.reserve_min, "the first start keeps the full usable window (35 min + the restore reserve)"
     for slot in slots:
@@ -2604,7 +2688,7 @@ def test_a_covered_silent_no_op_is_still_reported_as_degraded(tmp_path):
     w, host, cfg = make(tmp_path, argv=["--jobs", "dreaming"])
     real = host.run_watched
 
-    def rw(argv, timeout, env, tick, log_path, interval=5.0):
+    def rw(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
         res = real(argv, timeout, env, tick, log_path, interval)
         if "11500" in (env or {}).get("GEMMA_SERVER_URL", "") and os.path.basename(argv[1]) == "zoe-nightly-dreaming.py":
             log_path.write_text("all done\n")
@@ -2828,3 +2912,885 @@ def test_the_restore_retry_timer_is_tracked_and_installed_and_runs_only_for_a_st
     assert "OnUnitInactiveSec=" in (d / "zoe-night-window-restore-retry.timer").read_text()
     inst = (REPO / "scripts/night/install_night_window.sh").read_text()
     assert "zoe-night-window-restore-retry.timer" in inst and "zoe-night-window-restore-retry.service" in inst
+
+
+# ── the restore order, literal, stops included (2026-12-01): speech stopped, compact, the brain with retries until healthy, ONLY THEN speech, router, zoe-data ──
+
+class BrainSecondTryHost(FakeHost):
+    """The brain answers /health only after a RESTART (its first start fails, as a fragmented NvMap does)."""
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if argv[:3] == ["systemctl", "--user", "start"] and argv[-1] == nw.BRAIN:
+            self.unhealthy.add(nw.BRAIN)
+        if argv[:3] == ["systemctl", "--user", "restart"] and argv[-1] == nw.BRAIN:
+            self.unhealthy.discard(nw.BRAIN)
+        return super().run(argv, timeout, mutating, env)
+
+
+def restore_trace(host, after_idx):
+    """The restore's events after ``after_idx`` as short literal tokens: compaction, unit verbs (stops included) and the /health probes, repeated polls collapsed."""
+    out = []
+    for c in host.joined()[after_idx:]:
+        if "compact_memory" in c:
+            out.append("compact")
+        elif m := re.search(r"--user (stop|start|restart|reset-failed) (llama-server|kokoro-tts|functiongemma-router|zoe-data)\.service", c):
+            out.append(f"{m.group(1)} {m.group(2)}")
+        elif c.startswith("curl") and re.search(r":(11434|10201|11436|8000)/health", c):
+            out.append("health " + re.search(r":(\d+)/health", c).group(1))
+    return [t for i, t in enumerate(out) if not (i and t == out[i - 1] and t.startswith("health"))]
+
+
+def _restore_start(host):
+    """Index of the 12B's stop: the restore's first act (everything before it is the sleep)."""
+    return max(i for i, c in enumerate(host.joined()) if "--user stop zoe-night-12b" in c)
+
+
+def test_the_restore_stops_speech_compacts_retries_the_brain_checks_health_then_speech_router_zoe_data(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=BrainSecondTryHost)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    trace = restore_trace(host, _restore_start(host))
+    assert trace[:15] == ["stop kokoro-tts", "compact", "start llama-server", "health 11434", "reset-failed llama-server", "compact", "restart llama-server", "health 11434",
+                          "start kokoro-tts", "health 10201", "compact", "start functiongemma-router", "health 11436", "start zoe-data", "health 8000"], trace
+    assert w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.BRAIN]["attempts"] == 2 and not cfg.marker.exists()
+
+
+def test_a_brain_that_never_gets_healthy_takes_the_loud_failure_path_with_speech_not_started(tmp_path):
+    """Deliberate: speech is NEVER started on top of a brain that did not come back; the router sidecar and zoe-data still are (zoe-data serves lists and the panel without the brain);
+    everything is listed in the alarm, no 'restored' claim is made and the marker stays for --restore-only."""
+    w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    after = host.joined()[_restore_start(host):]
+    assert any("--user stop kokoro-tts" in c for c in after) and not any("--user start kokoro-tts" in c for c in after), "speech stopped, never started on a dead brain"
+    assert sum("--user restart llama-server" in c for c in after) == 1, "the brain had its retry"
+    assert any("--user start functiongemma-router" in c for c in after) and any("--user start zoe-data" in c for c in after)
+    alarm = (cfg.report_dir / "ALARM").read_text()
+    assert "llama-server.service" in alarm and "kokoro-tts.service" in alarm and "RESTORE FAILED" in alarm
+    assert w.restore_status.startswith("NOT HEALTHY") and w.restore_ok is False and "everything back and healthy" not in w.restore_status
+    assert w.outcome.startswith("failed: the restore did not complete")
+    assert cfg.marker.exists(), "the marker stays so --restore-only can finish the job"
+    assert not w.rec["restore"][nw.KOKORO]["ok"] and "brain" in w.rec["restore"][nw.KOKORO]["skipped"]
+
+
+# ── the restore's FAILURE paths: every unit's step is isolated, the status is always set, speech never starts beside a brain that is down (2026-12-01 review of #2782) ──
+
+class FaultyRestoreHost(FakeHost):
+    """Injects faults into the RESTORE's own commands only (the sleep's stops stay normal): ``faults`` maps (verb, unit) to "rc" (non-zero result) or "raise"."""
+    def __init__(self, *a, faults=None, **kw):
+        super().__init__(*a, **kw)
+        self.faults, self.restoring = dict(faults or {}), False
+
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if "--user" in argv and "stop" in argv and argv[-1] == nw.NIGHT_UNITS["llm"]:
+            self.restoring = True
+        if self.restoring and argv[:2] == ["systemctl", "--user"] and len(argv) == 4:
+            how = self.faults.get((argv[2], argv[3]))
+            if how == "raise":
+                raise OSError(f"injected: {argv[2]} {argv[3]}")
+            if how == "rc":
+                self.cmds.append((list(argv), mutating))
+                return nw.bk.Result(1, "injected")
+        return super().run(argv, timeout, mutating, env)
+
+
+def _started(host, unit):
+    return any(f"--user start {unit}" in c or f"--user restart {unit}" in c for c in host.joined())
+
+
+def _assert_failed_restore_is_honest(w, host, cfg, *, named):
+    assert w.restore_ok is False and w.restore_status.startswith("NOT HEALTHY"), w.restore_status
+    assert all(u in w.restore_status for u in named), (named, w.restore_status)
+    assert "everything back and healthy" not in w.restore_status
+    assert not any("--user start kokoro-tts" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):]), "speech never started beside a brain that is down"
+    assert _started(host, nw.ROUTER) and _started(host, nw.ZOE_DATA), "the router sidecar and zoe-data are still woken"
+    assert cfg.marker.exists() and (cfg.report_dir / "ALARM").exists()
+
+
+def test_a_partial_sleep_abort_speech_stopped_brain_never_stopped_brain_down_does_not_start_speech(tmp_path):
+    w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
+    w.stopped, w.opened = [nw.KOKORO, nw.ROUTER, nw.ZOE_DATA], True            # the abort came after the speech stop and before the brain stop: the brain is NOT in the list
+    w.write_marker()
+    assert w.restore() is False
+    assert _started(host, nw.BRAIN), "the brain was restored first, whatever the list says"
+    _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
+
+
+def test_a_restore_only_with_marker_drift_speech_listed_brain_down_does_not_start_speech(tmp_path):
+    w, host, cfg = make(tmp_path, argv=["--restore-only"], unhealthy=(nw.BRAIN,))
+    cfg.night_dir.mkdir(parents=True, exist_ok=True)
+    host.files[str(cfg.marker)] = json.dumps({"pid": 1, "run_id": "x", "stopped": [nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]})
+    assert w.load_marker() and w.restore() is False
+    assert _started(host, nw.BRAIN)
+    _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
+
+
+def test_marker_drift_with_a_healthy_brain_starts_speech_without_touching_the_brain(tmp_path):
+    w, host, cfg = make(tmp_path, argv=["--restore-only"], active={u: u == nw.BRAIN for u in nw.STOP_ORDER})
+    cfg.night_dir.mkdir(parents=True, exist_ok=True)
+    host.files[str(cfg.marker)] = json.dumps({"pid": 1, "run_id": "x", "stopped": [nw.KOKORO, nw.ZOE_DATA]})
+    assert w.load_marker() and w.restore() is True
+    assert not _started(host, nw.BRAIN) and _started(host, nw.KOKORO) and w.restore_status == "everything back and healthy"
+
+
+@pytest.mark.parametrize("how", ["rc", "raise"])
+def test_a_speech_stop_that_fails_twice_or_raises_is_retried_recorded_and_the_brain_is_still_tried(tmp_path, how):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, faults={("stop", nw.KOKORO): how}, unhealthy=(nw.BRAIN,))
+    w.run()
+    stops = [c for c in host.joined()[host.idx("--user stop zoe-night-12b"):] if "--user stop kokoro-tts" in c]
+    if how == "rc":
+        assert len(stops) == 2, "one retry after a non-zero stop"
+    else:
+        assert sum("raised OSError" in e["msg"] for e in w.rec["events"]) == 2, "a stop that raises is a failed try, retried once"
+    assert _started(host, nw.BRAIN), "the brain is tried even though speech could not be stopped"
+    assert w.rec["restore"]["speech_stop"]["ok"] is False
+    assert "could not be stopped" in w.restore_status
+    assert "FAILED" in w.rec["restore"][nw.KOKORO]["skipped"]
+    _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
+
+
+def test_a_speech_stop_that_fails_while_the_brain_comes_back_is_recorded_but_not_fatal(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, faults={("stop", nw.KOKORO): "rc"})
+    assert w.run() == nw.EXIT_OK
+    assert w.rec["restore"]["speech_stop"]["ok"] is False and _started(host, nw.KOKORO)
+
+
+def test_a_brain_start_that_raises_does_not_abandon_the_restore(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, faults={("start", nw.BRAIN): "raise", ("restart", nw.BRAIN): "raise"})
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    errs = w.rec["restore"][nw.BRAIN]["errors"]
+    assert any("try 1 start" in e for e in errs) and any("try 2 restart" in e for e in errs), "start raised, the restart was still attempted (and raised too) and both are recorded"
+    _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
+
+
+def test_a_unit_step_that_raises_never_skips_the_later_units_and_the_status_is_always_set(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, faults={("start", nw.ROUTER): "raise", ("restart", nw.ROUTER): "raise"})
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert _started(host, nw.ZOE_DATA) and nw.ROUTER in w.restore_status and w.restore_status.startswith("NOT HEALTHY")
+    assert w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.KOKORO]["ok"]
+
+
+def test_a_transient_stop_that_raises_does_not_abandon_the_restore(tmp_path):
+    w, host, cfg = make(tmp_path)
+    real, hit = w.stop_transient, []
+    w.stop_transient = lambda key: (hit.append(key), (_ for _ in ()).throw(OSError("injected")))[1] if key == "clone4" else real(key)
+    assert w.run() == nw.EXIT_OK
+    assert hit == ["clone4"], "the injected failure was actually hit"
+    assert any("clone4 transient raised" in e["msg"] for e in w.rec["events"])
+    assert w.restore_status == "everything back and healthy" and _started(host, nw.ZOE_DATA)
+
+
+def test_restore_status_is_set_even_when_the_failure_report_itself_raises(tmp_path):
+    w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
+    calls = []
+    w.alarm = lambda failed: (calls.append(list(failed)), (_ for _ in ()).throw(OSError("injected")))[1]
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert len(calls) == 1, "the alarm was attempted (and its failure was absorbed by the wrapper, recorded)"
+    assert any("the restore alarm raised OSError" in e for e in w.attempt_errors)
+    assert w.restore_status.startswith("NOT HEALTHY") and w.restore_ok is False
+
+
+def test_restore_status_is_set_when_the_restore_loop_itself_blows_up(tmp_path):
+    w, host, cfg = make(tmp_path)
+    real, n = w.event, [0]
+
+    def flaky(msg, *a, **k):
+        n[0] += 1
+        if n[0] == 1:
+            raise RuntimeError("injected: the very first event of the restore")
+        return real(msg, *a, **k)
+    w.event = flaky
+    assert w.restore() is False
+    assert n[0] >= 2, "the injected failure was actually hit (and later events still ran)"
+    assert w.restore_status.startswith("NOT HEALTHY") and w.restore_ok is False
+
+
+# ── the marker is bookkeeping: a failed write never decides whether a service starts (2026-12-01 review of #2782) ──
+# Wording: the status stays "everything back and healthy" for the units and gains "; the marker could not be updated (...)"; the report gets the same note.
+
+def _marker_that_fails(w, host, *, from_call=0):
+    n = [0]
+    real = w.write_marker
+
+    def flaky():
+        if getattr(host, "restoring", False):
+            n[0] += 1
+            if n[0] > from_call:
+                raise OSError("injected: the marker is on a full disk")
+        return real()
+    w.write_marker = flaky
+    return n
+
+
+def test_a_marker_write_that_raises_right_after_a_healthy_brain_still_starts_speech_router_and_zoe_data(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost)
+    n = _marker_that_fails(w, host)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert n[0] >= 1 and w.rec["restore"][nw.BRAIN]["ok"]
+    assert _started(host, nw.KOKORO) and _started(host, nw.ROUTER) and _started(host, nw.ZOE_DATA)
+    assert w.restore_ok is True and w.restore_status.startswith("everything back and healthy") and "the marker could not be updated" in w.restore_status
+    assert any("the marker could not be updated" in note for note in w.rec["notes"])
+
+
+def test_a_marker_write_that_raises_on_every_call_still_starts_every_unit_in_order(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost)
+    n = _marker_that_fails(w, host)
+    w.run()
+    assert n[0] >= 4, "the injected marker failure was hit on every unit"
+    assert "the marker could not be updated" in w.restore_status
+    assert wake_order(host) == [nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]
+    assert all(w.rec["restore"][u]["ok"] for u in nw.RESTORE_ORDER) and w.restore_ok is True
+
+
+def test_a_marker_write_that_raises_beside_a_dead_brain_still_ends_not_healthy_with_the_note(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, unhealthy=(nw.BRAIN,))
+    n = _marker_that_fails(w, host)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert n[0] >= 1, "the injected marker failure was actually hit (router / zoe-data came up and wrote it)"
+    assert "the marker could not be updated" in w.restore_status and any("the marker could not be updated" in note for note in w.rec["notes"])
+    assert w.restore_status.startswith("NOT HEALTHY") and not any("--user start kokoro-tts" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):])
+    assert _started(host, nw.ZOE_DATA)
+
+
+# ── events are bookkeeping too: a log write that raises never decides a unit's fate (2026-12-01 review of #2782) ──
+# Wording: the status stays "everything back and healthy" (or NOT HEALTHY) and gains "; N event(s) could not be written (stderr has them)".
+
+def _log_that_fails(w, host, when):
+    real, n = w.log, [0]
+
+    def flaky(msg, *a, **k):
+        if getattr(host, "restoring", False) and when(msg):
+            n[0] += 1
+            raise OSError("injected: the log is unwritable")
+        return real(msg, *a, **k)
+    w.log = w.safe_log(flaky)          # the same never-raises wrapper the constructor puts around the real writer
+    return n
+
+
+def test_an_event_that_raises_right_after_a_healthy_brain_still_confirms_it_and_starts_the_rest(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost)
+    n = _log_that_fails(w, host, lambda m: f"{nw.BRAIN} HEALTHY" in m)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert n[0] >= 1 and w.rec["restore"][nw.BRAIN]["ok"]
+    assert _started(host, nw.KOKORO) and _started(host, nw.ROUTER) and _started(host, nw.ZOE_DATA)
+    assert w.restore_ok is True and w.restore_status.startswith("everything back and healthy") and "event(s) could not be written" in w.restore_status
+
+
+def test_an_event_that_raises_on_every_call_still_starts_every_unit_in_order_and_sets_the_status(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost)
+    n = _log_that_fails(w, host, lambda m: True)
+    w.run()
+    assert n[0] > 4
+    assert wake_order(host) == [nw.BRAIN, nw.KOKORO, nw.ROUTER, nw.ZOE_DATA]
+    assert w.restore_ok is True and w.restore_status.startswith("everything back and healthy")
+
+
+def test_an_event_that_raises_on_every_call_beside_a_dead_brain_is_still_not_healthy(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, unhealthy=(nw.BRAIN,))
+    n = _log_that_fails(w, host, lambda m: True)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert n[0] > 4 and "event(s) could not be written" in w.restore_status, "the injected log failure was actually hit and reported"
+    assert w.restore_status.startswith("NOT HEALTHY") and not any("--user start kokoro-tts" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):])
+    assert _started(host, nw.ZOE_DATA)
+
+
+# ── an exception in a unit's step is followed by a health probe of that unit: the verdict comes from the probe ──
+
+def _raise_after_the_brain_is_up(w):
+    """Any exception thrown AFTER the brain came up (here: its bookkeeping) - the brain really is healthy."""
+    real, hit = w.book_woken, []
+
+    def boom(unit, info, failed):
+        if unit == nw.BRAIN and not hit:
+            hit.append(info)
+            raise RuntimeError("injected: something after the brain came up")
+        return real(unit, info, failed)
+    w.book_woken = boom
+    return hit
+
+
+def test_an_exception_after_the_brain_is_healthy_leaves_it_confirmed_and_speech_starts(tmp_path):
+    w, host, cfg = make(tmp_path)
+    hit = _raise_after_the_brain_is_up(w)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert hit and hit[0]["ok"], "the injection was hit with a healthy brain"
+    assert w.rec["restore"][nw.BRAIN]["ok"] and "RuntimeError" in w.rec["restore"][nw.BRAIN]["error"], "the exception is still recorded"
+    assert _started(host, nw.KOKORO) and _started(host, nw.ROUTER) and _started(host, nw.ZOE_DATA) and w.restore_ok is True
+
+
+def test_an_exception_with_the_brain_really_down_fails_it_and_speech_is_not_started(tmp_path):
+    w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
+    hit = _raise_after_the_brain_is_up(w)                    # the exception arrives, but the brain is NOT healthy
+    # (book_woken is only reached when bring_back returned; with the brain unhealthy it returns ok False and the injected raise is still the first BRAIN call)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert hit and not hit[0]["ok"]
+    assert w.rec["restore"][nw.BRAIN]["ok"] is False and nw.BRAIN in w.restore_status
+    _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
+
+
+# ── bring_back's retry loop: a RAISED command is a failed command, the retries always run to their limit (2026-12-01 review of #2782) ──
+# Control run while writing: the per-command catch removed (a raising start leaves the loop) -> the first two tests fail; restored.
+
+class RaisingStartHost(FaultyRestoreHost):
+    """The brain's start/restart commands raise for the first ``n`` calls (``n`` None = always); everything else is normal. A call that does not raise really starts the unit."""
+    def __init__(self, *a, raises=1, **kw):
+        super().__init__(*a, **kw)
+        self.raises, self.raised = raises, 0
+
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if self.restoring and argv[:2] == ["systemctl", "--user"] and argv[2:3] and argv[2] in ("start", "restart") and argv[-1] == nw.BRAIN:
+            if self.raises is None or self.raised < self.raises:
+                self.raised += 1
+                self.cmds.append((list(argv), mutating))
+                raise OSError("injected: systemctl start blew up")
+        return super().run(argv, timeout, mutating, env)
+
+
+def test_a_brain_start_that_raises_once_is_retried_with_a_restart_and_the_brain_comes_back(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=RaisingStartHost, raises=1)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert host.raised == 1, "the injected raise was actually hit"
+    after = host.joined()[host.idx("--user stop zoe-night-12b"):]
+    assert any("--user start llama-server" in c for c in after) and any("--user restart llama-server" in c for c in after), "start raised, the restart was still attempted"
+    assert w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.BRAIN]["attempts"] >= 2 and w.rec["restore"][nw.BRAIN]["errors"]
+    assert _started(host, nw.KOKORO) and w.restore_ok is True
+
+
+def test_a_brain_start_that_raises_on_every_try_gets_every_retry_then_the_failure_path(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=RaisingStartHost, raises=None)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    limit = nw.HEALTH[nw.BRAIN].attempts
+    assert host.raised == limit, f"every one of the {limit} tries ran and raised"
+    assert w.rec["restore"][nw.BRAIN]["attempts"] == limit and len(w.rec["restore"][nw.BRAIN]["errors"]) >= limit
+    _assert_failed_restore_is_honest(w, host, cfg, named=[nw.BRAIN, nw.KOKORO])
+
+
+def test_a_raising_reset_failed_or_compaction_does_not_end_the_brain_retries(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=FaultyRestoreHost, faults={("reset-failed", nw.BRAIN): "raise"}, unhealthy=(nw.BRAIN,))
+    w.compact_before_brain = lambda: (_ for _ in ()).throw(OSError("injected: compaction blew up"))
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert w.rec["restore"][nw.BRAIN]["attempts"] == nw.HEALTH[nw.BRAIN].attempts
+    kinds = " ".join(w.rec["restore"][nw.BRAIN]["errors"])
+    assert "reset-failed" in kinds and "compaction" in kinds, "both injected raises were hit and recorded"
+    assert any("compaction before the brain raised" in e["msg"] for e in w.rec["events"]), "the restore_brain compaction raise was hit too"
+
+
+# ── STRUCTURAL: the restore path makes every external call through the one wrapper (2026-12-01) ──────────────────────────────────────────────────────────
+# The scan FOLLOWS CALLS from ``NightWindow.restore`` over the OWNED functions (it does not trust a hand-kept list for what is reachable), then checks every owned function:
+# no try/except, no direct subprocess / urlopen / open / os.* / Path file call, no direct ``self.host.*`` call (clock reads ``mono`` / ``now`` excepted: no I/O), and no direct call
+# of a BOUNDARY method (a primitive that does the I/O: it may only be handed to ``self.attempt(...)`` as a callable). A second check pins the classification: every method an
+# owned function references must be OWNED, BOUNDARY or a SINK (``attempt`` / ``event`` / ``safe_log`` - the wrapper family, the only places that catch), so a new helper cannot
+# slip in unclassified.
+
+import ast as _ast
+
+_NW_SRC = (REPO / "scripts" / "night" / "night_window.py").read_text()
+_OWNED = {"restore", "restore_all", "restore_unit", "settle_after_error", "handle_unit", "start_speech", "restore_brain", "bring_back", "stop_speech", "compact_before_brain", "book_woken", "mark_marker",
+          "unit_healthy", "event_note"}
+_BOUNDARY = {"alarm", "cold_start_guard", "poll_health", "stop_transient", "write_marker", "remove_file", "record_restore", "log_frag", "sudo_ok", "wait_pid_gone", "compact_memory", "contiguous_ok", "probe_once"}
+_SINKS = {"attempt", "event", "safe_log"}
+_FORBIDDEN_NAMES = {"open", "urlopen"}
+_FORBIDDEN_ATTRS = {"write_text", "read_text", "write_bytes", "unlink", "mkdir", "touch", "rename", "replace", "open", "rmtree", "urlopen", "run", "check_output", "Popen", "system"}
+_FORBIDDEN_ROOTS = {"subprocess", "os", "urllib", "shutil", "socket", "requests"}
+_CLOCK_OK = {"mono", "now"}
+
+
+def _nightwindow_methods(src=_NW_SRC):
+    tree = _ast.parse(src)
+    cls = next(n for n in tree.body if isinstance(n, _ast.ClassDef) and n.name == "NightWindow")
+    return {f.name: f for f in cls.body if isinstance(f, _ast.FunctionDef)}
+
+
+def _self_refs(fn):
+    return {n.attr for n in _ast.walk(fn) if isinstance(n, _ast.Attribute) and isinstance(n.value, _ast.Name) and n.value.id == "self"}
+
+
+def _chain(node):
+    out = []
+    while isinstance(node, _ast.Attribute):
+        out.append(node.attr)
+        node = node.value
+    if isinstance(node, _ast.Name):
+        out.append(node.id)
+    return list(reversed(out))
+
+
+def _scan(src=_NW_SRC):
+    """-> (reachable owned set, list of violations)."""
+    methods = _nightwindow_methods(src)
+    classified = _OWNED | _BOUNDARY | _SINKS
+    reach, todo, bad = set(), ["restore"], []
+    while todo:
+        name = todo.pop()
+        if name in reach:
+            continue
+        reach.add(name)
+        fn = methods[name]
+        for ref in _self_refs(fn):
+            if ref in methods and ref not in classified:
+                bad.append(f"{name}: references the unclassified method self.{ref}")
+            if ref in _OWNED and ref not in reach:
+                todo.append(ref)
+    for name in sorted(reach):
+        fn = methods[name]
+        for node in _ast.walk(fn):
+            if isinstance(node, (_ast.Try, _ast.ExceptHandler)):
+                bad.append(f"{name}: try/except at line {node.lineno}")
+            if not isinstance(node, _ast.Call):
+                continue
+            ch = _chain(node.func)
+            tail = ch[-1] if ch else ""
+            if isinstance(node.func, _ast.Name) and node.func.id in _FORBIDDEN_NAMES:
+                bad.append(f"{name}: direct {node.func.id}() at line {node.lineno}")
+            if ch[:1] and ch[0] in _FORBIDDEN_ROOTS:
+                bad.append(f"{name}: direct {'.'.join(ch)}() at line {node.lineno}")
+            if isinstance(node.func, _ast.Attribute) and tail in _FORBIDDEN_ATTRS and ch[:2] != ["self", "attempt"]:
+                bad.append(f"{name}: direct .{tail}() at line {node.lineno}")
+            if ch[:2] == ["self", "host"] and len(ch) >= 3 and ch[2] not in _CLOCK_OK:
+                bad.append(f"{name}: direct self.host.{ch[2]}() at line {node.lineno}")
+            if ch[:1] == ["self"] and len(ch) == 2 and ch[1] in _BOUNDARY:
+                bad.append(f"{name}: direct call of the boundary method self.{ch[1]}() at line {node.lineno} (hand it to self.attempt)")
+    bad += _speech_violations(methods, reach)
+    return reach, bad
+
+
+def _bring_back_args(fn):
+    """The argument nodes passed to ``self.bring_back`` in ``fn``, called directly or handed to ``self.attempt(label, self.bring_back, ARG, ...)``."""
+    out = []
+    for node in _ast.walk(fn):
+        if not isinstance(node, _ast.Call):
+            continue
+        if _chain(node.func) == ["self", "bring_back"] and node.args:
+            out.append(node.args[0])
+        for i, a in enumerate(node.args):
+            if isinstance(a, _ast.Attribute) and _chain(a) == ["self", "bring_back"] and i + 1 < len(node.args):
+                out.append(node.args[i + 1])
+    return out
+
+
+def _speech_violations(methods, reach):
+    """Speech starts in ONE place. ``start_speech`` asks the brain's health itself and is the only caller of ``bring_back`` that can receive the speech unit: every other caller passes
+    the literal BRAIN, or a variable ONLY in a function that dispatches the speech unit to ``start_speech`` first. No list literal anywhere starts / restarts kokoro-tts."""
+    bad = []
+    ss = methods["start_speech"]
+    if not any(_chain(n.func) == ["self", "unit_healthy"] and n.args and isinstance(n.args[0], _ast.Name) and n.args[0].id == "BRAIN" for n in _ast.walk(ss) if isinstance(n, _ast.Call)):
+        bad.append("start_speech does not ask unit_healthy(BRAIN) itself")
+    if not any(isinstance(a, _ast.Name) and a.id == "KOKORO" for a in _bring_back_args(ss)):
+        bad.append("start_speech does not bring_back(KOKORO)")
+    for name in sorted(reach - {"start_speech", "bring_back"}):
+        fn = methods[name]
+        for a in _bring_back_args(fn):
+            if isinstance(a, _ast.Name) and a.id == "KOKORO":
+                bad.append(f"{name}: bring_back(KOKORO) outside start_speech")
+            elif isinstance(a, _ast.Name) and a.id != "BRAIN":                      # a variable that can BE the speech unit: needs the dispatch in the same function
+                refs = _self_refs(fn)
+                guarded = any(isinstance(n, _ast.Compare) and any(isinstance(x, _ast.Name) and x.id == "KOKORO" for x in _ast.walk(n)) for n in _ast.walk(fn))
+                if "start_speech" not in refs or not guarded:
+                    bad.append(f"{name}: bring_back({a.id}) can receive the speech unit but the function does not dispatch KOKORO to start_speech first")
+            elif not isinstance(a, _ast.Name):
+                bad.append(f"{name}: bring_back called with an unreadable argument at line {a.lineno}")
+        for node in _ast.walk(fn):
+            if isinstance(node, _ast.List) and any(isinstance(e, _ast.Constant) and e.value in ("start", "restart") for e in node.elts) \
+                    and any((isinstance(e, _ast.Name) and e.id == "KOKORO") or (isinstance(e, _ast.Constant) and e.value == "kokoro-tts.service") for e in node.elts):
+                bad.append(f"{name}: a direct start/restart of the speech unit at line {node.lineno}")
+    for name in ("restore_unit", "settle_after_error"):
+        if "start_speech" not in _self_refs(methods[name]):
+            bad.append(f"{name}: does not dispatch the speech unit to start_speech")
+    bad += _loop_and_probe_violations(methods, reach)
+    return bad
+
+
+def _loop_and_probe_violations(methods, reach):
+    """(1) The per-unit loop body of ``restore_all`` is the skip test plus ONE ``self.attempt(..., self.handle_unit, ...)`` call: nothing inside a unit's handling can break the loop.
+    (2) No single-probe verdict: an ``if`` that tests ``unit_healthy`` may ENTER a full path or return, never record a failure itself (no ``failed.append`` in its body)."""
+    bad = []
+    loop = next((n for n in _ast.walk(methods["restore_all"]) if isinstance(n, _ast.For) and _chain(n.iter) == ["RESTORE_ORDER"]), None)
+    if loop is None:
+        bad.append("restore_all: the loop over RESTORE_ORDER is missing")
+    else:
+        body = loop.body
+        okshape = (len(body) == 2 and isinstance(body[0], _ast.If) and any(isinstance(x, _ast.Continue) for x in body[0].body)
+                   and isinstance(body[1], _ast.Expr) and isinstance(body[1].value, _ast.Call) and _chain(body[1].value.func) == ["self", "attempt"]
+                   and any(isinstance(a, _ast.Attribute) and _chain(a) == ["self", "handle_unit"] for a in body[1].value.args))
+        if not okshape:
+            bad.append("restore_all: the per-unit loop body is not [skip test, one self.attempt(..., self.handle_unit, ...)]")
+    for name in sorted(reach):
+        for node in _ast.walk(methods[name]):
+            if isinstance(node, _ast.If) and any(isinstance(n, _ast.Attribute) and n.attr == "unit_healthy" for n in _ast.walk(node.test)):
+                for sub in (n for st in node.body for n in _ast.walk(st)):
+                    if isinstance(sub, _ast.Call) and _chain(sub.func) == ["failed", "append"]:
+                        bad.append(f"{name}: a single unit_healthy probe records a failure directly at line {sub.lineno} (it may only enter a full path)")
+    return bad
+
+
+def test_the_restore_path_makes_every_external_call_through_the_one_wrapper():
+    reach, bad = _scan()
+    assert not bad, bad
+    assert reach == _OWNED, f"the functions the scan reached from restore() are not exactly the owned set: {sorted(reach ^ _OWNED)}"
+    meths = _nightwindow_methods()
+    assert (_OWNED | _SINKS) <= set(meths) and {"alarm", "cold_start_guard", "poll_health", "stop_transient", "write_marker", "remove_file"} <= set(meths)
+
+
+def test_the_scan_catches_a_direct_call_a_try_and_an_unclassified_helper_negative_controls():
+    src = _NW_SRC
+    for old, new, needle in [
+        ('        for n in (1, 2):\n            r = self.attempt(f"stopping {KOKORO} (try {n}/2)", self.host.run, ["systemctl", "--user", "stop", KOKORO], timeout=90)',
+         '        for n in (1, 2):\n            r = self.host.run(["systemctl", "--user", "stop", KOKORO], timeout=90)', "direct self.host.run"),
+        ('        self.attempt("compaction before the brain", self.compact_before_brain)\n        info = self.bring_back(BRAIN)',
+         '        try:\n            self.compact_before_brain()\n        except Exception:\n            pass\n        info = self.bring_back(BRAIN)', "try/except"),
+        ('        r = self.attempt("the marker write", self.write_marker)', '        r = self.write_marker()', "boundary method self.write_marker()"),
+        ('    def remove_file(self, path: Path) -> None:', '    def sneaky_helper(self) -> None:\n        pass\n\n    def remove_file(self, path: Path) -> None:', "unchanged"),
+    ]:
+        assert old in src, old
+        mutated = src.replace(old, new, 1)
+        if needle == "unchanged":      # an unclassified helper referenced from an owned function
+            mutated = mutated.replace("        self.attempt(f\"the {unit} report entry\", self.record_restore, unit, info)\n        if info[\"ok\"]:\n            self.mark_marker()", "        self.attempt(f\"the {unit} report entry\", self.record_restore, unit, info)\n        self.sneaky_helper()\n        if info[\"ok\"]:\n            self.mark_marker()", 1)
+            needle = "unclassified method self.sneaky_helper"
+        _, bad = _scan(mutated)
+        assert any(needle in b for b in bad), (needle, bad)
+    for old, new, needle in [
+        ('        elif unit == KOKORO:\n            r = self.attempt("the speech start", self.start_speech, failed)       # the brain gate lives in start_speech: never bring_back(KOKORO) from here\n', "", "does not dispatch KOKORO to start_speech first"),
+        ('        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n        return True', '        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n        self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n        return True', None),
+        (None, None, "does not ask unit_healthy(BRAIN) itself"),
+        ('        if unit == KOKORO:\n            self.start_speech(failed)\n            return\n', '        if unit == KOKORO:\n            self.book_woken(KOKORO, self.bring_back(KOKORO), failed)\n            return\n', "bring_back(KOKORO) outside start_speech"),
+        ('    def remove_file(self, path: Path) -> None:', '    def sneaky_speech(self) -> None:\n        self.host_start = ["systemctl", "--user", "start", KOKORO]\n\n    def remove_file(self, path: Path) -> None:', None),
+    ]:
+        if old is None:      # the speech gate removed entirely: from the late-probe branch to the end of the full-path branch
+            tail = '            brain_ok = self.unit_healthy(BRAIN) or bool(self.restore_brain(failed)["ok"])\n'
+            i = src.index("        if BRAIN in failed:\n            # the brain's full path already ran")
+            old, new = src[i:src.index(tail) + len(tail)], "        brain_ok = True\n"
+        assert old in src, old
+        mutated = src.replace(old, new, 1)
+        if needle is None and "sneaky_speech" in new:
+            mutated = mutated.replace("        self.attempt(f\"the {unit} report entry\", self.record_restore, unit, info)\n        if info[\"ok\"]:\n            self.mark_marker()", "        self.attempt(f\"the {unit} report entry\", self.record_restore, unit, info)\n        x = [\"systemctl\", \"--user\", \"restart\", KOKORO]\n        if info[\"ok\"]:\n            self.mark_marker()", 1)
+            needle = "a direct start/restart of the speech unit"
+        if needle is None:
+            continue                                                           # (a duplicate call inside start_speech itself is allowed: it IS the one place)
+        _, bad = _scan(mutated)
+        assert any(needle in b for b in bad), (needle, bad)
+    for old, new, needle in [
+        ('            self.attempt(f"the {unit} handling", self.handle_unit, unit, failed)\n', '            self.event("x")\n            self.attempt(f"the {unit} handling", self.handle_unit, unit, failed)\n', "per-unit loop body is not"),
+        ('            self.attempt(f"the {unit} handling", self.handle_unit, unit, failed)\n', '            self.handle_unit(unit, failed)\n', "per-unit loop body is not"),
+        ('            if BRAIN not in self.stopped and self.unit_healthy(BRAIN):\n                return', '            if not self.unit_healthy(BRAIN):\n                failed.append(BRAIN)\n                return', "a single unit_healthy probe records a failure directly"),
+    ]:
+        assert old in src, old
+        _, bad = _scan(src.replace(old, new, 1))
+        assert any(needle in b for b in bad), (needle, bad)
+    helper = src.replace("    def event_note(self) -> str:", "    def event_note(self) -> str:\n        open('/tmp/x').read()", 1)
+    assert any("direct open()" in b for b in _scan(helper)[1]), "a direct open() inside an owned helper is flagged"
+
+
+# ── a PARTIAL restore (speech listed, brain not) whose initial brain probe RAISES: False always means restore_brain with its full retries ──
+# Controls run while writing: the probe's raise treated as "healthy" (the brain is never restored) -> the first test fails; the probe's raise treated as a dead brain that skips the
+# retries (restore_brain not called) -> both fail.
+
+class ProbeRaisesHost(FaultyRestoreHost):
+    """The first ``raises`` brain /health probes made by the restore RAISE; ``heal_on_restart``: the brain only answers after a restart."""
+    def __init__(self, *a, raises=1, heal_on_restart=False, **kw):
+        super().__init__(*a, **kw)
+        self.raises, self.raised, self.heal_on_restart = raises, 0, heal_on_restart
+
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if self.restoring and argv[:1] == ["curl"] and argv[-1].endswith(":11434/health") and self.raised < self.raises:
+            self.raised += 1
+            raise OSError("injected: the brain's health probe blew up")
+        if self.heal_on_restart and argv[:3] == ["systemctl", "--user", "start"] and argv[-1] == nw.BRAIN:
+            self.unhealthy.add(nw.BRAIN)
+        if self.heal_on_restart and argv[:3] == ["systemctl", "--user", "restart"] and argv[-1] == nw.BRAIN:
+            self.unhealthy.discard(nw.BRAIN)
+        return super().run(argv, timeout, mutating, env)
+
+
+def _partial_restore(tmp_path, **kw):
+    w, host, cfg = make(tmp_path, host_cls=ProbeRaisesHost, **kw)
+    w.stopped, w.opened = [nw.KOKORO, nw.ROUTER, nw.ZOE_DATA], True          # the marker lists speech (and the rest) but NOT the brain
+    w.write_marker()
+    host.restoring = True                                                   # the faults apply from here (no sleep ran in this test)
+    return w, host, cfg
+
+
+def test_a_partial_restore_whose_brain_probe_raises_and_the_brain_is_down_runs_the_full_retries(tmp_path):
+    w, host, cfg = _partial_restore(tmp_path, unhealthy=(nw.BRAIN,), raises=1)
+    assert w.restore() is False
+    assert host.raised == 1, "the injected probe raise was actually hit"
+    info = w.rec["restore"][nw.BRAIN]
+    assert info["attempts"] == nw.HEALTH[nw.BRAIN].attempts and not info["ok"], "restore_brain ran with every retry"
+    assert any("--user restart llama-server" in c for c in host.joined())
+    assert any("health probe raised OSError" in e for e in w.attempt_errors)
+    assert not any("--user start kokoro-tts" in c for c in host.joined()) and w.restore_status.startswith("NOT HEALTHY")
+    assert _started(host, nw.ROUTER) and _started(host, nw.ZOE_DATA)
+
+
+def test_a_partial_restore_whose_brain_probe_raises_and_the_brain_comes_back_on_the_retry_starts_speech(tmp_path):
+    w, host, cfg = _partial_restore(tmp_path, unhealthy=(nw.BRAIN,), raises=1, heal_on_restart=True)
+    assert w.restore() is True
+    assert host.raised == 1 and w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.BRAIN]["attempts"] == 2
+    assert _started(host, nw.KOKORO) and w.restore_ok is True
+
+
+def test_a_partial_restore_whose_brain_probe_raises_once_but_the_brain_is_healthy_needs_no_restart(tmp_path):
+    w, host, cfg = _partial_restore(tmp_path, raises=1)             # the brain is in fact up
+    assert w.restore() is True
+    assert host.raised == 1
+    assert w.rec["restore"][nw.BRAIN]["ok"] and w.rec["restore"][nw.BRAIN]["attempts"] == 0 and "re-probe" in w.rec["restore"][nw.BRAIN]["note"], "the full path re-probes first"
+    assert not any("--user restart llama-server" in c or "--user start llama-server" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):]), "a brain that answers is never restarted"
+    assert _started(host, nw.KOKORO) and _started(host, nw.ZOE_DATA)
+
+
+# ── the wake order, derived from the RECORDED COMMAND SEQUENCE (the constant it is compared with is not consulted) ──
+# Control run while writing: two units swapped in RESTORE_ORDER -> this test fails (``wake_order`` above cannot see it: it iterates the same constant).
+
+def recorded_wake_order(host):
+    out = []
+    for c in host.joined()[host.idx("--user stop zoe-night-12b"):]:
+        m = re.search(r"--user start (llama-server|kokoro-tts|functiongemma-router|zoe-data)\.service", c)
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
+def test_the_restore_wakes_brain_speech_router_zoe_data_in_that_literal_order_from_the_recorded_commands(tmp_path):
+    w, host, cfg = make(tmp_path)
+    assert w.run() == nw.EXIT_OK
+    assert recorded_wake_order(host) == ["llama-server", "kokoro-tts", "functiongemma-router", "zoe-data"]
+
+
+# ── speech starts in ONE place, which asks the brain itself (2026-12-01) ──
+# Control run while writing: settle_after_error routed straight to bring_back for the speech unit -> the dead-brain test fails (and the scan does).
+
+def test_a_speech_step_that_raises_beside_a_dead_brain_never_starts_speech_in_the_error_settlement(tmp_path):
+    w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
+    real, hit = w.start_speech, []
+
+    def flaky(failed):
+        if not hit:
+            hit.append(1)
+            raise RuntimeError("injected: the speech step blew up before it decided anything")     # past every attempt: only settle_after_error can answer
+        return real(failed)
+    w.start_speech = flaky
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert hit, "the injected raise was actually hit"
+    assert any("the kokoro-tts.service step raised RuntimeError" in e for e in w.attempt_errors)
+    assert not any("--user start kokoro-tts" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):]), "speech never started beside a dead brain"
+    assert w.restore_status.startswith("NOT HEALTHY") and nw.KOKORO in w.restore_status and _started(host, nw.ZOE_DATA)
+
+
+def test_a_failing_report_entry_for_the_speech_skip_is_absorbed_and_speech_stays_down(tmp_path):
+    w, host, cfg = make(tmp_path, unhealthy=(nw.BRAIN,))
+    real, hits = w.record_restore, []
+    w.record_restore = lambda unit, info: (hits.append(unit), (_ for _ in ()).throw(OSError("injected: the report entry cannot be written")))[1] if unit == nw.KOKORO else real(unit, info)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert nw.KOKORO in hits, "the injected raise was actually hit"
+    assert not any("--user start kokoro-tts" in c for c in host.joined()[host.idx("--user stop zoe-night-12b"):])
+    assert w.restore_status.startswith("NOT HEALTHY") and nw.KOKORO in w.restore_status
+
+
+def test_a_speech_step_that_raises_with_a_healthy_brain_and_speech_down_is_started_by_start_speech(tmp_path):
+    w, host, cfg = make(tmp_path)
+    real, hit = w.start_speech, []
+
+    def flaky(failed):
+        if not hit:
+            hit.append(1)
+            raise RuntimeError("injected: the speech step blew up before it started anything")
+        return real(failed)
+    w.start_speech = flaky
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert hit and _started(host, nw.KOKORO) and w.rec["restore"][nw.KOKORO]["ok"]
+    assert w.restore_ok is True and any("the speech start" in e or "the kokoro-tts.service step raised" in e for e in w.attempt_errors)
+
+
+# ── the speech gate is the brain's FULL path, never a single probe; and nothing inside one unit's handling can stop a later unit (2026-12-01) ──
+# Controls run while writing: the gate made a single probe (a failed probe skips speech) -> the first gate test fails; restore_brain without its re-probe (a healthy brain is restarted)
+# -> the no-restart test fails; the per-unit loop calling handle_unit directly (an exception ends the loop) -> the settle tests fail.
+
+class GateProbeHost(FaultyRestoreHost):
+    """From the moment ``armed`` (speech is about to start): the first brain probe RAISES; ``kill_brain``: the brain then really goes down (``heal_on_restart``: it answers again after a restart)."""
+    def __init__(self, *a, kill_brain=False, heal_on_restart=False, **kw):
+        super().__init__(*a, **kw)
+        self.armed, self.raised, self.kill_brain, self.heal_on_restart = False, 0, kill_brain, heal_on_restart
+
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if self.armed and argv[:1] == ["curl"] and argv[-1].endswith(":11434/health") and self.raised < 1:
+            self.raised += 1
+            if self.kill_brain:
+                self.unhealthy.add(nw.BRAIN)
+            raise OSError("injected: the gate's first brain probe failed")
+        if self.heal_on_restart and argv[:3] == ["systemctl", "--user", "restart"] and argv[-1] == nw.BRAIN:
+            self.unhealthy.discard(nw.BRAIN)
+        return super().run(argv, timeout, mutating, env)
+
+
+def _arm_at_the_speech_gate(w, host):
+    real = w.start_speech
+    w.start_speech = lambda failed: (setattr(host, "armed", True), real(failed))[1]
+
+
+def test_a_transient_failure_of_the_speech_gate_probe_with_a_healthy_brain_starts_speech_without_a_brain_restart(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=GateProbeHost)
+    _arm_at_the_speech_gate(w, host)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert host.raised == 1, "the injected gate-probe failure was actually hit"
+    after = host.joined()[host.idx("--user stop zoe-night-12b"):]
+    assert sum("--user start llama-server" in c for c in after) == 1 and not any("--user restart llama-server" in c for c in after), "a brain that answers is never restarted"
+    assert _started(host, nw.KOKORO) and w.restore_ok is True
+
+
+def test_the_speech_gate_probe_failing_with_the_brain_really_down_runs_the_full_retries_then_starts_speech_only_if_healthy(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=GateProbeHost, kill_brain=True, heal_on_restart=True)
+    _arm_at_the_speech_gate(w, host)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert host.raised == 1
+    info = w.rec["restore"][nw.BRAIN]
+    assert info["ok"] and info["attempts"] == nw.HEALTH[nw.BRAIN].attempts, "the gate entered restore_brain, whose retries ran (start, then restart)"
+    after = host.joined()
+    assert after.index(next(c for c in after if "--user restart llama-server" in c)) < host.idx("--user start kokoro-tts", host.idx("--user stop zoe-night-12b")), "speech only after the brain was healthy"
+    assert _started(host, nw.KOKORO)
+
+
+def test_the_speech_gate_with_a_brain_that_stays_down_runs_the_retries_and_never_starts_speech(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=GateProbeHost, kill_brain=True)
+    _arm_at_the_speech_gate(w, host)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert host.raised == 1
+    after = host.joined()[host.idx("--user stop zoe-night-12b"):]
+    assert sum("--user restart llama-server" in c for c in after) == 1, "the full path's retry ran once"
+    assert not any("--user start kokoro-tts" in c for c in after) and w.restore_status.startswith("NOT HEALTHY") and _started(host, nw.ZOE_DATA)
+
+
+@pytest.mark.parametrize("unit", [nw.BRAIN, nw.KOKORO, nw.ROUTER])
+def test_a_unit_whose_step_and_error_settlement_both_raise_never_stops_a_later_unit_and_the_status_is_not_healthy(tmp_path, unit):
+    w, host, cfg = make(tmp_path)
+    hit = []
+    real_step, real_settle, real_brain = w.restore_unit, w.settle_after_error, w.restore_brain
+
+    def step(u, failed):
+        if u == unit:
+            hit.append("step")
+            raise RuntimeError("injected: the unit's step")
+        return real_step(u, failed)
+
+    def settle(u, failed, err):
+        if u == unit:
+            hit.append("settle")
+            raise RuntimeError("injected: the unit's settlement")
+        return real_settle(u, failed, err)
+
+    def brain(failed):
+        if unit == nw.BRAIN:
+            hit.append("brain")
+            raise RuntimeError("injected: the brain's full path")
+        return real_brain(failed)
+    w.restore_unit, w.settle_after_error, w.restore_brain = step, settle, brain
+    w.run()
+    assert "step" in hit and "settle" in hit, "both injected raises were actually hit"
+    later = [u for u in nw.RESTORE_ORDER if nw.RESTORE_ORDER.index(u) > nw.RESTORE_ORDER.index(unit)]
+    assert all(_started(host, u) for u in later if u != nw.KOKORO or unit != nw.BRAIN), "every later unit is still woken"
+    assert w.restore_status and w.restore_status.startswith("NOT HEALTHY") and unit in w.restore_status and w.restore_ok is False
+
+
+# ── follow-up (2026-12-01): no duplicate method names; the speech stop is logged; the late brain probe ──
+
+def test_no_class_or_module_defines_a_function_name_twice():
+    """A second ``def`` of the same name silently replaces the first (the dead early ``compact_before_brain`` did). Scans EVERY class and the module of night_window.py."""
+    def dups(tree):
+        out = []
+        scopes = [tree] + [n for n in _ast.walk(tree) if isinstance(n, _ast.ClassDef)]
+        for sc in scopes:
+            names = [f.name for f in sc.body if isinstance(f, (_ast.FunctionDef, _ast.AsyncFunctionDef))]
+            out += [(getattr(sc, "name", "<module>"), n) for n in set(names) if names.count(n) > 1]
+        return out
+    assert dups(_ast.parse(_NW_SRC)) == []
+    mutated = _NW_SRC.replace("    def event_note(self) -> str:", "    def attempt(self, *a, **k):\n        pass\n\n    def event_note(self) -> str:", 1)
+    assert ("NightWindow", "attempt") in dups(_ast.parse(mutated)), "control: a duplicated method is found"
+
+
+def test_the_explicit_speech_stop_is_logged_with_its_result(tmp_path):
+    w, host, cfg = make(tmp_path)
+    assert w.run() == nw.EXIT_OK
+    assert any(e["msg"] == "RESTORE: kokoro-tts.service stopped before the brain (1 try)" for e in w.rec["events"])
+    (tmp_path / "rc").mkdir()
+    w2, host2, cfg2 = make(tmp_path / "rc", host_cls=FaultyRestoreHost, faults={("stop", nw.KOKORO): "rc"})
+    w2.run()
+    msgs = [e["msg"] for e in w2.rec["events"]]
+    assert "RESTORE: stopping kokoro-tts.service failed (try 1/2)" in msgs and "RESTORE: stopping kokoro-tts.service failed (try 2/2)" in msgs
+    assert not any("stopped before the brain" in m for m in msgs)
+
+
+class LateBrainHost(FakeHost):
+    """The brain never answers during its retries; from the moment ``armed`` (the speech gate's late probe) it does - unless ``stay_down``."""
+    def __init__(self, *a, stay_down=False, **kw):
+        super().__init__(*a, **kw)
+        self.armed, self.stay_down = False, stay_down
+        self.counting, self.brain_health_requests, self.sleeps = False, 0, []      # scoped to the speech gate's late check (inside start_speech)
+
+    def sleep(self, s):
+        if self.counting:
+            self.sleeps.append(s)
+        super().sleep(s)
+
+    def run(self, argv, timeout=60.0, mutating=True, env=None):
+        if self.counting and argv[:1] == ["curl"] and argv[-1].endswith(":11434/health"):
+            self.brain_health_requests += 1
+        if self.armed and not self.stay_down and argv[:1] == ["curl"] and argv[-1].endswith(":11434/health"):
+            self.unhealthy.discard(nw.BRAIN)
+        return super().run(argv, timeout, mutating, env)
+
+
+def _arm_at_the_late_probe(w, host):
+    real = w.start_speech
+
+    def gated(failed):
+        host.armed = host.counting = True            # counting is scoped to start_speech: the late check is the only brain /health request there
+        try:
+            return real(failed)
+        finally:
+            host.counting = False
+    w.start_speech = gated
+
+
+def test_a_brain_that_answers_the_late_probe_after_its_retries_failed_gets_speech_and_a_corrected_verdict(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=LateBrainHost, unhealthy=(nw.BRAIN,))
+    _arm_at_the_late_probe(w, host)
+    assert w.run() == nw.EXIT_OK, w.outcome
+    assert w.restore_status == "everything back and healthy" and w.restore_ok is True      # wording: the brain's failed verdict is replaced, the status is the normal healthy one
+    info = w.rec["restore"][nw.BRAIN]
+    assert info["ok"] and "late probe" in info["note"], "the report entry is corrected"
+    after = host.joined()[host.idx("--user stop zoe-night-12b"):]
+    assert sum("--user restart llama-server" in c for c in after) == 1, "the late probe is a probe only: no new retries"
+    assert _started(host, nw.KOKORO) and not cfg.marker.exists()
+    assert host.brain_health_requests == 1, "the late check is ONE health request, not a poll"
+
+
+def test_a_brain_still_down_at_the_late_probe_gets_no_speech_and_the_status_stays_not_healthy(tmp_path):
+    w, host, cfg = make(tmp_path, host_cls=LateBrainHost, unhealthy=(nw.BRAIN,), stay_down=True)
+    _arm_at_the_late_probe(w, host)
+    assert w.run() == nw.EXIT_RESTORE_FAILED
+    assert host.armed and w.restore_status.startswith("NOT HEALTHY") and nw.BRAIN in w.restore_status and nw.KOKORO in w.restore_status
+    after = host.joined()[host.idx("--user stop zoe-night-12b"):]
+    assert not any("--user start kokoro-tts" in c for c in after) and sum("--user restart llama-server" in c for c in after) == 1
+    assert host.brain_health_requests == 1 and host.sleeps == [], "ONE health request and no ~20 s poll (no sleeps) while the brain stays down"
+
+
+# ---- --refuse-start: the deploy's start lock was never free (review on #2778, 2026-12-07) ----------------------------
+
+@pytest.mark.parametrize("start", [at(2, 15), at(3, 16)])
+def test_a_start_refused_for_the_deploy_lock_starts_nothing_and_leaves_a_refused_report_the_retry_slots_see(tmp_path, start):
+    """The launcher could not get the start lock: the driver is run only to write the refusal down. Nothing is asked of the box, stopped, started or run - not even the 4B
+    fallbacks or the sleep-independent stages, at any hour - and the report is an ordinary refused one, so ``retry_decision`` runs the next slot.
+    Control run 2026-12-07: the `refuse_start` guards removed from the finally block and after_restore -> at 03:16 the fallbacks run and `host.jobs_run == []` fails."""
+    w, host, cfg = make(tmp_path, start=start, argv=["--after-stages", ",".join(nw.POST_STAGE_NAMES)])
+    w.refuse_start = "the start lock was not free after 900s"
+    assert w.run() == nw.EXIT_REFUSED and w.outcome.startswith("refused: the start lock")
+    assert host.jobs_run == [] and stopped_nothing(host) and not [c for c in host.joined() if "--user start" in c or "night-flow-stage" in c]
+    assert w.lock_fd is None and not w.opened
+    rep = json.loads(next(cfg.report_dir.glob("*.json")).read_text())
+    assert rep["mode"] == "night" and rep["exit"] == nw.EXIT_REFUSED and rep["stack_stopped"] is False
+    day = nw.dt.datetime.fromtimestamp(start).strftime("%Y-%m-%d")
+    assert nw.night_report_state(cfg.report_dir, day)[0] == "refused"
+    go, why = nw.retry_decision(cfg.report_dir, nw.dt.datetime.fromtimestamp(start).replace(hour=3, minute=5))
+    assert go and "refused" in why
+
+
+def test_the_refuse_start_argument_reaches_the_window_and_the_presleep_refuses_with_it(tmp_path, capsys):
+    args = nw.build_parser().parse_args(["--presleep", "--refuse-start", "the start lock was not free"])
+    assert args.refuse_start == "the start lock was not free"
+    assert nw.main(["--presleep", "--refuse-start", "the start lock was not free"], host_factory=lambda lg: pytest.fail("the pre-sleep must not even build a host")) == nw.EXIT_START_LOCKED
+    assert "nothing started" in capsys.readouterr().err

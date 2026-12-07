@@ -42,6 +42,7 @@ Stdlib only; never raises into a turn.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -99,7 +100,7 @@ class _Lang:
     second_person: frozenset
     openers: frozenset
     adverbs: frozenset
-    verbs: dict           # token -> (kind, needs_target, state_claim, progressive, removal, particles)
+    verbs: dict           # token -> (kind, needs_target, state_claim, progressive, action, particles, unless_next)
     targets: dict         # kind -> tuple of phrases
     other_targets: tuple
     blockers: tuple
@@ -124,7 +125,7 @@ class _Lang:
     # claim verb, whose extra subjects are these) and "I'll add that to your list right now" (a promise verb: counts ONLY after a
     # promise subject AND with an immediacy word in its clause - a bare "I'll add it" stays a promise, "Shall I add it?" an offer).
     progressive_subjects: frozenset = frozenset()
-    promise_verbs: dict = None                # base form -> (kind, needs_target)
+    promise_verbs: dict = None                # base form -> (kind, needs_target, action, particles, unless_next)
     promise_subjects: frozenset = frozenset()
     promise_fillers: frozenset = frozenset()  # words a promise subject may stand behind ("I'll MAKE SURE I remember")
     immediacy: tuple = ()
@@ -156,6 +157,41 @@ class _Lang:
     # Targets that only a REMOVAL verb claims ("deleted Tom from your contacts", QA round 5). A contact ADD stays an untracked
     # ``other_targets`` mention; a contact DELETE has no tool at all, so its claim can never have a receipt and is always replaced.
     removal_only_targets: dict = None         # kind -> phrases
+    # A CHANGE verb ("moved", "rescheduled", "changed") claims the change kind of its target ("calendar" -> "calendar_changed"):
+    # a create never vouches for a move (live 2026-12-06: "I've moved it to Friday" with no tool call and the event unchanged).
+    change_kinds: dict = None
+    # Kinds whose nouns name a kind only when no OTHER kind is named in the clause ("the aircon", "a text"): "I've set a reminder
+    # to check the heater" is a reminder claim, never a reminder AND a device switch.
+    fallback_kinds: frozenset = frozenset()
+    # "updated" claims a CHANGE of a thing that has a date or time ("updated the dentist appointment"); "I've updated my notes" /
+    # "updated your list" is Zoe saving to it, the plain kind
+    update_change_kinds: frozenset = frozenset()
+    cant_by_kind: dict = None                 # receipt kind -> the honest line when NO tool can do that act at all (``_kind_tools``)
+    log_only_kinds: frozenset = frozenset()   # kinds judged and logged, never replaced (their recognition is not proven yet)
+    affirmatives: frozenset = frozenset()     # a short "yes" / "try again": the answer to a retry offer, never an unrelated turn
+    # "moved" / "shifted" claim a calendar change only with something of the calendar's in the clause (an event noun, a day or a
+    # time) or in a turn that asked about one: "I've moved to the next topic." is no claim (review 2026-12-06).
+    when_verbs: frozenset = frozenset()
+    when_words: frozenset = frozenset()
+    # "opened" / "closed" / "locked" are everyday words ("I've closed that chapter"): a device claim only with a thing of the
+    # house's in the clause (door, gate, blind ...), or a pronoun in a turn that asked for something at home (review 2026-12-06).
+    # A target noun of these kinds counts only behind one of the kind's own verbs: "I've SET the heater" / "I've SENT a message"
+    # are claims; "I've made a light version" and "I've created a message for you to copy" are not (review 2026-12-06).
+    target_verbs: dict = None                 # kind -> frozenset of verb tokens
+    # A generic verb limited to the kinds it can claim ("started" -> a timer, a device, music; "sent" -> a message): a target
+    # noun of any other kind in its clause is what the sentence is ABOUT, not what was written
+    verb_kinds: dict = None                   # verb token -> frozenset of kinds
+    forget_turn_only_targets: frozenset = frozenset()   # removal-only kinds whose generic nouns count only when the user asked to forget
+    change_blockers: tuple = ()               # "changed my mind": a change verb with one of these is no change of a stored thing
+    coordinators: frozenset = frozenset()     # "and": joins two claimed objects
+    determiners: frozenset = frozenset()
+    home_request_tail: frozenset = frozenset()   # what may follow open / close / lock when the request names no thing ("close it please")
+    # Phrases that hold a target word but name something this guard does not own ("your people list" is the contacts, not a
+    # list): taken out of the clause before its kinds are named (live 2026-12-06: a saved contact was answered "didn't manage").
+    compound_other_targets: tuple = ()
+    concrete_verbs: frozenset = frozenset()
+    concrete_objects: frozenset = frozenset()
+    home_request_verbs: frozenset = frozenset()
 
     def is_modifier(self, tok: str, *, by_suffix: bool = False) -> bool:
         if tok in self.adverbs or tok in self.modifiers:
@@ -173,11 +209,14 @@ class _Lang:
 
 @lru_cache(maxsize=1)
 def _langs() -> tuple:
+    global _KIND_TABLE
     try:
         raw = json.loads(DATA_PATH.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001 - a missing / broken data file means NO claims are recognised, never a crash
         logger.warning("write_claim_guard: lexicon unreadable at %s - guard inactive", DATA_PATH)
         return ()
+    # the kind -> tools table rides on this ONE read of the lexicon (main's read): no second read of the file
+    _KIND_TABLE = {str(k): tuple(v or ()) for k, v in (raw.get("_kind_tools") or {}).items() if not str(k).startswith("_")}
     out = []
     for code, lex in raw.items():
         if code.startswith("_") or not isinstance(lex, dict) or not lex.get("enabled"):
@@ -198,13 +237,15 @@ def _langs() -> tuple:
             if tok:
                 verbs[tok] = (str(spec.get("kind") or "any"), bool(spec.get("needs_target")),
                               bool(spec.get("state_claim")), spec.get("form") == "progressive",
-                              spec.get("action") == "remove", particles(spec))
+                              str(spec.get("action") or ""), particles(spec),
+                              frozenset(_phrase(x) for x in (spec.get("unless_next") or [])))
         promise_verbs = {}
         for verb, spec in (lex.get("promise_verbs") or {}).items():
             tok, spec = _phrase(verb), spec or {}
             if tok:
                 promise_verbs[tok] = (str(spec.get("kind") or "any"), bool(spec.get("needs_target")),
-                                      spec.get("action") == "remove", particles(spec))
+                                      str(spec.get("action") or ""), particles(spec),
+                                      frozenset(_phrase(x) for x in (spec.get("unless_next") or [])))
         claim_phrases = tuple(sorted(
             ((tuple(p.split()), str((spec or {}).get("kind") or "any"))
              for p, spec in ((_phrase(k), v) for k, v in (lex.get("claim_phrases") or {}).items()) if p),
@@ -241,6 +282,22 @@ def _langs() -> tuple:
             emotional_quiet=str(lex.get("emotional_quiet") or "").strip(),
             removal_only_targets={str(k): tuple(p for p in (_phrase(x) for x in (v or [])) if p)
                                   for k, v in (lex.get("removal_only_targets") or {}).items() if not str(k).startswith("_")},
+            change_kinds={str(k): str(v) for k, v in (lex.get("change_kinds") or {}).items()},
+            fallback_kinds=frozenset(str(k) for k in (lex.get("fallback_kinds") or [])),
+            update_change_kinds=frozenset(str(k) for k in (lex.get("update_change_kinds") or [])),
+            cant_by_kind={str(k): str(v).strip() for k, v in (lex.get("cant_by_kind") or {}).items() if str(v).strip()},
+            log_only_kinds=frozenset(str(k) for k in (lex.get("log_only_kinds") or [])),
+            affirmatives=words("affirmatives"),
+            when_verbs=words("when_verbs"), when_words=words("when_words"),
+            target_verbs={str(k): frozenset(_phrase(x) for x in (v or [])) for k, v in (lex.get("target_verbs") or {}).items()},
+            verb_kinds={_phrase(k): frozenset(str(x) for x in (v or [])) for k, v in (lex.get("verb_kinds") or {}).items()
+                        if not str(k).startswith("_")},
+            forget_turn_only_targets=frozenset(str(k) for k in (lex.get("forget_turn_only_targets") or [])),
+            change_blockers=phrases("change_blockers"), coordinators=words("coordinators"), determiners=words("determiners"),
+            home_request_tail=words("home_request_tail"),
+            compound_other_targets=phrases("compound_other_targets"),
+            concrete_verbs=words("concrete_verbs"), concrete_objects=words("concrete_objects"),
+            home_request_verbs=words("home_request_verbs"),
         ))
     return tuple(out)
 
@@ -304,14 +361,68 @@ _ACTION_DEVICE_WORDS = frozenset({"light", "lights", "lamp", "lamps", "fan", "fa
                                   "speakers", "music", "volume", "door", "doors", "blind", "blinds", "plug", "plugs", "switch", "aircon"})
 
 
-def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: bool = True) -> Optional[Claim]:
+def _names_when(toks: list, padded: str, lang: "_Lang") -> bool:
+    """Something of the calendar's is named: an event noun ("the meeting"), a day / time word, or a number ("the 11th", "3pm")."""
+    return (any(_has_phrase(padded, p) for p in lang.targets.get("calendar", ()))
+            or any(t in lang.when_words or any(c.isdigit() for c in t) for t in toks))
+
+
+def calendar_turn(user_text: str) -> bool:
+    """The user's own turn is about the calendar (it names an event noun, a day, a time or a date)."""
+    toks = tokenize(user_text or "")
+    padded = " " + " ".join(toks) + " "
+    return any(_names_when(toks, padded, lang) for lang in _langs())
+
+
+def _names_house_thing(padded: str, lang: "_Lang") -> bool:
+    return any(_has_phrase(padded, o) for o in lang.concrete_objects)
+
+
+def home_turn(user_text: str) -> bool:
+    """The user's own turn asks for something at home: it names a thing of the house's or a device, or opens with open / close /
+    lock / unlock / shut and names nothing else ("close it please")."""
+    toks = tokenize(user_text or "")
+    padded = " " + " ".join(toks) + " "
+    for lang in _langs():
+        t = list(toks)
+        while t and t[0] in lang.discourse:
+            t = t[1:]
+        if _names_house_thing(padded, lang) or any(_has_phrase(padded, p) for p in lang.targets.get("device", ())):
+            return True
+        # "close it", "lock up please": the request names no thing at all. "open that topic for discussion" names one, and
+        # it is not the house's.
+        if t and t[0] in lang.home_request_verbs and all(w in lang.home_request_tail for w in t[1:]):
+            return True
+    return False
+
+
+def _lazy(fn):
+    """A memoised thunk: ``fn`` runs at most once, the first time :func:`_truth` asks."""
+    box: list = []
+
+    def get() -> bool:
+        if not box:
+            box.append(bool(fn()))
+        return box[0]
+    return get
+
+
+def _truth(value) -> bool:
+    return bool(value()) if callable(value) else bool(value)
+
+
+def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: bool = True,
+               forget_turn: bool = False, calendar_turn: bool = False, home_turn: bool = False,
+               forget_asked: bool = False) -> Optional[Claim]:
     """The write this sentence CLAIMS to have made, or None. Pure. Every claim clause of the unit counts: the Claim names the
     kinds of ALL of them, so a receipt for one cannot vouch for another.
 
     ``implied_kind``: this turn is a write the fast path DEFERRED to the brain (``write_receipts.take_deferred_write``), so the
     request already named its target - an in-progress claim with no target noun of its own ("Adding those now.") claims THAT kind.
     ``standing``: a promise with no immediacy word ("I'll remind you at 2:30") counts as an in-progress claim (``standing_allowed``
-    turns it off for a turn whose user asked a describe-question, "what reminders have I got?")."""
+    turns it off for a turn whose user asked a describe-question, "what reminders have I got?").
+    ``forget_turn``: the user asked to forget something, so a bare "I've forgotten." is a forget claim (elsewhere it is an apology:
+    "Sorry, I've forgotten")."""
     text = (sentence or "").strip()
     if not text:
         return None
@@ -368,7 +479,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     break               # streaming cannot see past here before it must release the unit (module docstring)
                 promise = (lang.promise_verbs or {}).get(tok)
                 if promise is not None and not conditional:
-                    p_kind, p_needs, p_removal, p_particles = promise
+                    p_kind, p_needs, p_action, p_particles, p_unless = promise
                     now_ = _promised_now(toks, i, padded, lang)
                     sure = bool(assured and _assured_now(toks, i, padded, lang, implied_kind))
                     # A STANDING promise ("I'll remind you to call the plumber at 2:30"): no immediacy word, but nothing that
@@ -376,6 +487,10 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     standing_ = bool(standing_unit and not now_ and not sure and not temporal_tail
                                      and _promise_led(toks, i, lang))
                     if (now_ or sure or standing_) and _particle_after(toks, i, p_particles) \
+                            and not (p_unless and i + 1 < len(toks) and toks[i + 1] in p_unless) \
+                            and not (tok in lang.when_verbs and not calendar_turn and not _names_when(toks, padded, lang)) \
+                            and not (p_action in ("change", "update") and _changes_no_stored_thing(toks, i, lang)) \
+                            and not (tok in lang.concrete_verbs and not home_turn and not _names_house_thing(padded, lang)) \
                             and _own_object(p_kind, padded, lang) is not False:
                         # "I'll add that to your list right now": a write promised for THIS turn. Never with an "if" anywhere in
                         # the unit ("I'll add it now if you like" is an offer).
@@ -383,7 +498,7 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                         # add milk to your shopping list at 3pm", "I'll remember your appointment is on Friday") do not turn the
                         # promise into a list / calendar write that needs a different receipt.
                         kinds = (p_kind,) if ((p_kind != "any" and not p_needs) or _own_object(p_kind, padded, lang)) \
-                            else _named_kinds(padded, lang)
+                            else _named_kinds(padded, lang, tok)
                         if not kinds:
                             if any(_has_phrase(padded, o) for o in lang.other_targets):
                                 continue
@@ -395,13 +510,14 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                                 continue
                             else:
                                 kinds = ()
-                        found.append((_action_kinds(kinds, p_removal, lang), True))
+                        found.append((_action_kinds(kinds, p_action, lang), True))
                         prev_claimed = True
                         break
                 spec = lang.verbs.get(tok)
                 if spec is None or promise_only:
                     continue
-                verb_kind, needs_target, state_claim, progressive, removal, parts = spec
+                verb_kind, needs_target, state_claim, progressive, action, parts, unless_next = spec
+                removal = action == "remove"
                 pre = toks[max(0, i - 4):i]
                 aux = "" if progressive else _passive_aux(pre, lang)       # "I was adding …" is no passive
                 passive = aux in lang.passive_done or aux in lang.passive_past or (state_claim and aux in lang.passive_state)
@@ -415,8 +531,16 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                           or _subject_then_modifiers(toks, i, lang, extra, aux_ok))
                 if not (active or passive):
                     continue
-                if not _particle_after(toks, i, parts):
+                if not _particle_after(toks, i, parts) and not (verb_kind == "forget" and _truth(forget_turn)):
                     continue            # "I've taken note of it" is no removal; "I've taken it OFF your calendar" is
+                if unless_next and i + 1 < len(toks) and toks[i + 1] in unless_next:
+                    continue            # "I've moved on to the next bit" is no calendar move
+                if action in ("change", "update") and _changes_no_stored_thing(toks, i, lang):
+                    continue            # "I've changed my mind about that reminder" changes no reminder
+                if tok in lang.when_verbs and not calendar_turn and not _names_when(toks, padded, lang):
+                    continue            # "I've moved to the next topic." names nothing of the calendar's
+                if tok in lang.concrete_verbs and not home_turn and not _names_house_thing(padded, lang):
+                    continue            # "I've closed that chapter." names nothing of the house's
                 own = _own_object(verb_kind, padded, lang)
                 if own is False:
                     continue            # "I turned it over in my mind" / "switched on to the idea": no device object, no switch claim
@@ -425,13 +549,16 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                     # A bare "Adding milk to your shopping list by tapping +" / "Setting a timer helps you focus" is an instruction or a
                     # description; only "now" / "for you" (or a first-person subject: "I'm adding") makes it Zoe's own write.
                     continue
-                kinds = (verb_kind,) if ((verb_kind == "forget" and not needs_target) or own) else _named_kinds(padded, lang)
+                kinds = (verb_kind,) if ((verb_kind == "forget" and not needs_target) or own) else _named_kinds(padded, lang, tok)
                 # (a completed FORGET keeps its explicit kind: "I've forgotten that memory" is a deletion claim, not a memory write)
                 implied = bool(progressive and implied_kind and cued)
                 if not pre and not _completion_ellipsis(toks[i + 1:], bool(kinds) or implied, lang):
                     continue
                 if not kinds and removal:
-                    kinds = tuple(k for k, ps in (lang.removal_only_targets or {}).items() if any(_has_phrase(padded, p) for p in ps))
+                    # A generic noun ("details", "a bit") names something of Zoe's MEMORY only when the person asked her to
+                    # forget (``forget_turn_only_targets``): "I've removed a few details from the draft" edits a draft.
+                    kinds = tuple(k for k, ps in (lang.removal_only_targets or {}).items() if any(_has_phrase(padded, p) for p in ps)
+                                  and (k not in lang.forget_turn_only_targets or _truth(forget_asked) or _truth(forget_turn)))
                 if not kinds:
                     if any(_has_phrase(padded, o) for o in lang.other_targets):
                         continue
@@ -443,27 +570,53 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                         continue        # "The restaurant was booked solid": a past passive with no target noun claims no write
                     else:
                         kinds = () if verb_kind == "any" else (verb_kind,)
-                found.append((_action_kinds(kinds, removal, lang), progressive))
+                found.append((_coordinated_action_kinds(kinds, tok, action, toks, lang), progressive))
                 prev_claimed = True
                 break                   # one claim per clause: its target nouns are already all in ``kinds``
         if found:
             specific = {k for kinds, _ in found for k in kinds}
             ordered = tuple(k for k in lang.targets if k in specific) + tuple(sorted(specific - set(lang.targets)))
-            honest = (lang.honest_by_kind or {}).get(ordered[0], lang.honest) if ordered else lang.honest
+            honest = _honest_line(ordered, lang)
             # ANY in-progress clause defers the whole unit to the end of the turn (a reminder "I'm setting now" may land after the
             # sentence); judged then, every kind still needs its own receipt.
             return Claim(kinds=ordered, lang=lang.code, honest=honest, in_progress=any(p for _, p in found))
     return None
 
 
-def _action_kinds(kinds: tuple, removal: bool, lang: "_Lang") -> tuple:
+def _coordinated_action_kinds(kinds: tuple, verb: str, action: str, toks: list, lang: "_Lang") -> tuple:
+    """The receipt kinds of a clause whose verb is a limited one (``verb_kinds``) joined to ANOTHER claim verb without a new
+    subject: "I've started a timer and removed milk from your shopping list". ``_named_kinds`` keeps the second verb's target
+    (the list) in ``kinds``; here each target takes the action of the verb it belongs to - the timer is STARTED (a timer
+    receipt), the milk is REMOVED (a list-removal receipt) - instead of both taking the first verb's. Any other clause: exactly
+    ``_action_kinds(kinds, action)``."""
+    if not (lang.verb_kinds and verb in lang.verb_kinds):
+        return _action_kinds(kinds, action, lang)
+    cut = next((i for i in range(len(toks) - 1) if toks[i] in lang.coordinators and toks[i + 1] in lang.verbs), None)
+    if cut is None:
+        return _action_kinds(kinds, action, lang)
+    head, tail = " " + " ".join(toks[:cut]) + " ", " " + " ".join(toks[cut + 1:]) + " "
+    mine = tuple(k for k in kinds if k not in lang.targets or any(_has_phrase(head, p) for p in lang.targets[k]))
+    theirs = tuple(k for k in kinds if k not in mine and any(_has_phrase(tail, p) for p in lang.targets[k]))
+    tail_action = lang.verbs[toks[cut + 1]][4]
+    out = list(_action_kinds(mine, action, lang))
+    for k in _action_kinds(theirs, tail_action, lang):
+        if k not in out:
+            out.append(k)
+    return tuple(out)
+
+
+def _action_kinds(kinds: tuple, action: str, lang: "_Lang") -> tuple:
     """The receipt kinds a claim needs: its target kinds, or - for a REMOVAL verb - their removal kinds ("list" -> "list_removed",
-    a note / memory -> "forget"; ``removal_kinds`` data)."""
-    if not removal:
+    a note / memory -> "forget"; ``removal_kinds`` data), or for a CHANGE verb their change kinds ("calendar" -> "calendar_changed";
+    ``change_kinds``)."""
+    if not action:
         return kinds
+    if action == "update":
+        return tuple((lang.change_kinds or {}).get(k, k) if k in lang.update_change_kinds else k for k in kinds)
+    table, suffix = ((lang.removal_kinds, "_removed") if action == "remove" else (lang.change_kinds, "_changed"))
     out: list = []
     for k in kinds:
-        r = (lang.removal_kinds or {}).get(k) or f"{k}_removed"
+        r = (table or {}).get(k) or f"{k}{suffix}"
         if r not in out:
             out.append(r)
     return tuple(out)
@@ -476,6 +629,14 @@ def _own_object(kind: str, padded: str, lang: "_Lang") -> Optional[bool]:
     if objects is None:
         return None
     return any(_has_phrase(padded, o) for o in objects)
+
+
+def _changes_no_stored_thing(toks: list, i: int, lang: "_Lang") -> bool:
+    """The change verb at ``i`` has one of ``change_blockers`` as its OWN object - "changed my mind (about that reminder)",
+    "changed course", "changed the subject": no stored thing is changed. Only the words straight after the verb count: a
+    blocker word later in the clause is content ("I've updated your notes about the course" is still a note-change claim)."""
+    rest = toks[i + 1:]
+    return any(rest[:len(b.split())] == b.split() for b in lang.change_blockers)
 
 
 def _particle_after(toks: list, i: int, particles: frozenset) -> bool:
@@ -507,9 +668,104 @@ def standing_allowed(user_text: str) -> bool:
     return not any(toks[:len(p)] == list(p) for lang in langs for p in lang.standing_skip_openers)
 
 
-def _named_kinds(padded: str, lang: "_Lang") -> tuple:
-    """The known target kinds a clause names ("… to your shopping list" -> ("list",))."""
-    return tuple(kind for kind, phrases_ in lang.targets.items() if any(_has_phrase(padded, p) for p in phrases_))
+def _named_kinds(padded: str, lang: "_Lang", verb: Optional[str] = None) -> tuple:
+    """The known target kinds a clause names ("… to your shopping list" -> ("list",)). A ``fallback_kinds`` noun ("the heater")
+    counts only when no other kind is named ("I've set a reminder to check the heater" is a reminder claim)."""
+    for other in lang.compound_other_targets:
+        if _has_phrase(padded, other):
+            padded = padded.replace(" " + other + " ", " ")
+    named = tuple(kind for kind, phrases_ in lang.targets.items() if any(_has_phrase(padded, p) for p in phrases_))
+    if verb is not None and lang.target_verbs:
+        # ``verb``: the claim verb of the clause (None = a user's request, where any naming counts)
+        named = tuple(k for k in named if k not in lang.target_verbs or verb in lang.target_verbs[k])
+    if verb is not None and lang.verb_kinds and verb in lang.verb_kinds:
+        # "started reviewing your calendar" names no write. The limit covers the verb's OWN part of the clause: what follows
+        # "and <another claim verb>" belongs to that verb ("sent the message and added milk to your shopping list").
+        toks = padded.split()
+        cut = next((i for i in range(len(toks) - 1) if toks[i] in lang.coordinators and toks[i + 1] in lang.verbs), None)
+        if cut is None:
+            named = tuple(k for k in named if k in lang.verb_kinds[verb])
+        else:
+            head, tail = " " + " ".join(toks[:cut]) + " ", " " + " ".join(toks[cut + 1:]) + " "
+            mine = {k for k in named if k in lang.verb_kinds[verb] and any(_has_phrase(head, p) for p in lang.targets[k])}
+            theirs = {k for k in named if any(_has_phrase(tail, p) for p in lang.targets[k])}
+            named = tuple(k for k in named if k in mine or k in theirs)
+    primary = tuple(k for k in named if k not in lang.fallback_kinds)
+    if not primary:
+        return named
+    # A fallback noun beside a primary kind is usually part of what the primary thing is ABOUT ("a reminder to check the
+    # heater", "... the fan and the oven"). It is its own claimed action only when it is DIRECTLY joined to a primary target
+    # ("set the reminder AND the heater to 21") or to another claim verb ("sent the message AND added milk ..."): then both
+    # kinds are kept and each needs its own receipt.
+    prim = tuple(p for k in primary for p in lang.targets[k])
+    return tuple(k for k in named if k not in lang.fallback_kinds or _coordinated(padded, lang.targets[k], prim, lang))
+
+
+def _coordinated(padded: str, phrases_: tuple, primary_phrases: tuple, lang: "_Lang") -> bool:
+    """One of ``phrases_`` is joined by a coordinator ("and") straight to a primary target noun, or to a claim verb. All the
+    words are the lexicon's (``coordinators``, ``determiners``, the claim verbs)."""
+    toks = padded.split()
+
+    def spans(phrase: str):
+        w = phrase.split()
+        return [(i, i + len(w)) for i in range(len(toks) - len(w) + 1) if toks[i:i + len(w)] == w]
+
+    prim = [sp for p in primary_phrases for sp in spans(p)]
+    for p in phrases_:
+        for a, b in spans(p):
+            # "<fallback> and [the] <primary>" / "<fallback> and <claim verb>"
+            if b < len(toks) and toks[b] in lang.coordinators:
+                k = b + 1
+                while k < len(toks) and toks[k] in lang.determiners:
+                    k += 1
+                if k < len(toks) and (toks[k] in lang.verbs or any(s == k for s, _e in prim)):
+                    return True
+            # "<primary> and [the] <fallback>"
+            k = a - 1
+            while k >= 0 and toks[k] in lang.determiners:
+                k -= 1
+            if k >= 1 and toks[k] in lang.coordinators and any(e == k for _s, e in prim):
+                return True
+    return False
+
+
+#: kind -> the brain tools that can make that act (from the lexicon's ``_kind_tools``, filled by :func:`_langs`)
+_KIND_TABLE: dict = {}
+#: the brain's tool names now (``self_model_registry.json``), or None until :func:`warm` has read it. It is read ONLY by the
+#: start-up warm-up: a guarded turn never opens it, so a cold turn reads exactly the one file main reads (the lexicon).
+_TOOLS: Optional[frozenset] = None
+
+
+def _load_tools() -> None:
+    """Read the registry snapshot the self-model reads (mirrored from the sidecar's tool groups). Blocking: warm-up only."""
+    global _TOOLS
+    try:
+        reg = json.loads((DATA_PATH.parent / "self_model_registry.json").read_text(encoding="utf-8"))
+        _TOOLS = frozenset(set(reg.get("core") or ()) | {t for _, names in (reg.get("groups") or ()) for t in names})
+    except Exception:  # noqa: BLE001 - unknown capability = the "didn't manage" line, never a crash
+        _TOOLS = None
+
+
+def _kind_tools() -> tuple:
+    """``(kind -> tool names, the tools that exist)``. Before the warm-up the tool set is unknown (empty): every kind then
+    counts as doable and an unbacked claim gets the "didn't manage" line, as on main."""
+    _langs()
+    return _KIND_TABLE, _TOOLS
+
+
+def can_do(kind: str) -> bool:
+    """False only when the table names the kind and none of its tools exists: the act is a capability gap ("can't yet")."""
+    table, tools = _kind_tools()
+    return tools is None or kind not in table or any(t in tools for t in table[kind])
+
+
+def _honest_line(kinds: tuple, lang: "_Lang") -> str:
+    """The honest line for a claim of ``kinds``: the first kind no tool can do says "can't yet" (``cant_by_kind``); else the
+    first kind's "didn't manage" line (``honest_by_kind``), else the generic one."""
+    for k in kinds:
+        if not can_do(k) and (lang.cant_by_kind or {}).get(k):
+            return lang.cant_by_kind[k]
+    return (lang.honest_by_kind or {}).get(kinds[0], lang.honest) if kinds else lang.honest
 
 
 def _promised_now(toks: list, i: int, padded: str, lang: "_Lang") -> bool:
@@ -710,6 +966,7 @@ def supported(claim: Claim, user_id: Optional[str], started: float, *, user_text
     back ``RECAP_WINDOW_S``). A receipt is the ONLY evidence - not a tool's name: the ``phase=start`` sentinel arrives before the
     tool has finished, and a tool that failed leaves no receipt (review, #2004). A receipt made inside ANOTHER concurrent turn
     of the same user does not count (``write_receipts``)."""
+    kinds = _judged_kinds(claim)
     if is_recap_question(user_text):
         # "did you add milk?" asks about EARLIER turns: any of the user's recent writes, whichever turn made them.
         since = float(min(started, write_receipts.now() - RECAP_WINDOW_S))      # a plain float: no turn filter
@@ -723,10 +980,21 @@ def supported(claim: Claim, user_id: Optional[str], started: float, *, user_text
             rs = write_receipts.since(user_id, since, [kind] if kind else None, turn=turn)
             return any(r.source != "pending_capture" and (kind or r.kind not in write_receipts.NOT_A_WRITE) for r in rs)
 
-        return _has() if not claim.kinds else all(_has(kind) for kind in claim.kinds)
-    if not claim.kinds:
+        return _has() if not kinds else all(_has(kind) for kind in kinds)
+    if not kinds:
         return write_receipts.has(user_id, since, turn=turn)
-    return all(write_receipts.has(user_id, since, kind, turn=turn) for kind in claim.kinds)
+    return all(write_receipts.has(user_id, since, kind, turn=turn) for kind in kinds)
+
+
+def _judged_kinds(claim: Claim) -> tuple:
+    """The kinds a claim needs a receipt for: a log-only kind (music) beside a real one never demands its own ("I've added milk
+    to your list, and I'm playing some jazz" is backed by the list receipt). A claim of ONLY log-only kinds keeps them (it is
+    then logged, never replaced: ``_log_only``)."""
+    lang = _lang_of(claim)
+    if not lang or not lang.log_only_kinds:
+        return claim.kinds
+    real = tuple(k for k in claim.kinds if k not in lang.log_only_kinds)
+    return real or claim.kinds
 
 
 PENDING_CAPTURE_MIN_WORDS = 4      # the turn digest reads nothing shorter (memory_digest.run_turn_digest)
@@ -778,6 +1046,125 @@ def _log_blocked(claim: Claim, user_id: Optional[str], lane: str, action: str) -
     # Counts and kinds only: the sentence is household conversation and stays out of the log.
     logger.warning("WRITE_CLAIM_BLOCKED action=%s lane=%s user=%s lang=%s kinds=%s reason=no_receipt",
                    action, lane, (user_id or "guest"), claim.lang, ",".join(claim.kinds) or "any")
+
+
+def _log_decision(claim: Claim, evidence: bool, action: str) -> None:
+    """One line per judged claim, no words of the turn: kind, done|promise, evidence, kept|replaced|logged|dropped."""
+    logger.info("WRITE_CLAIM_DECISION kind=%s claim=%s evidence=%s action=%s", ",".join(claim.kinds) or "any",
+                "promise" if claim.in_progress else "done", "yes" if evidence else "no", action)
+
+
+def _lang_of(claim: Claim) -> Optional[_Lang]:
+    return next((lang for lang in _langs() if lang.code == claim.lang), None)
+
+
+def _log_only(claim: Claim) -> bool:
+    """Every kind of the claim is ``log_only_kinds``: judged and logged, never replaced."""
+    lang = _lang_of(claim)
+    return bool(lang and claim.kinds and set(claim.kinds) <= lang.log_only_kinds)
+
+
+def _bases(kinds) -> frozenset:
+    """The AREA of each receipt kind ("calendar_changed" -> "calendar", "forget" -> "memory")."""
+    return frozenset("memory" if k == "forget" else k.split("_")[0] for k in kinds)
+
+
+def requested_kinds(user_text: str) -> frozenset:
+    """The areas the user's own turn names: target nouns ("the shopping list") and verbs that name their own kind ("remind",
+    "forget", "reschedule")."""
+    padded = " " + " ".join(tokenize(user_text or "")) + " "
+    out: set = set()
+    for lang in _langs():
+        out.update(kind for kind, phrases_ in lang.targets.items() if any(_has_phrase(padded, p) for p in phrases_))
+        out.update(spec[0] for verb, spec in (lang.promise_verbs or {}).items() if spec[0] != "any" and _has_phrase(padded, verb))
+    return _bases(out)
+
+
+def request_kind(user_text: str) -> Optional[str]:
+    """The one kind an IMPERATIVE write request names ("set the aircon to 23" -> "device"): its first word (after discourse) is a
+    promise verb and it names exactly one kind. Lets "I'll set it." be judged as the write it promises."""
+    toks = tokenize(user_text or "")
+    for lang in _langs():
+        t = list(toks)
+        while t and t[0] in lang.discourse:
+            t = t[1:]
+        if t and t[0] in (lang.promise_verbs or {}):
+            kinds = _named_kinds(" " + " ".join(t) + " ", lang, t[0])     # the same verb limits as a reply's own clause
+            if len(kinds) == 1:
+                return kinds[0]
+    return None
+
+
+# The claim each session last had REPLACED (its areas and a HASHED fingerprint of its content words - no words are kept): a
+# later turn that does not ask about that area and repeats the same claim is the brain re-narrating its earlier lie (live
+# 2026-12-06: "it's a bit warm in here isn't it" was answered with the previous turn's reminder claim, replaced by "I didn't
+# manage to add that"). That sentence is dropped, not answered with a failure.
+_LAST_REPLACED: dict = {}
+_RECLAIM_WINDOW_S = 1800.0
+_RECLAIM_OVERLAP = 0.6
+_MAX_SESSIONS = 256
+_FILLER = frozenset({"the", "a", "an", "to", "for", "your", "my", "on", "in", "of", "at", "it", "that", "this", "with", "and"})
+
+
+def _content(sentence: str) -> frozenset:
+    """Hashes of the words that are not claim machinery (subjects, verbs, targets, fillers): what the claim is ABOUT."""
+    lex = set(_FILLER)
+    for lang in _langs():
+        lex |= lang.hold_words | frozenset(lang.promise_verbs or ()) | lang.promise_subjects | lang.progressive_subjects
+        lex |= {w for ps in lang.targets.values() for p in ps for w in p.split()}
+    return frozenset(hash(t) for t in tokenize(sentence) if t not in lex)
+
+
+def _note_replaced(session_id: str, claim: Claim, sentence: str) -> None:
+    if not session_id:
+        return
+    _LAST_REPLACED.pop(session_id, None)
+    _LAST_REPLACED[session_id] = (_bases(claim.kinds), _content(sentence), write_receipts.now())
+    while len(_LAST_REPLACED) > _MAX_SESSIONS:
+        _LAST_REPLACED.pop(next(iter(_LAST_REPLACED)))
+
+
+def _is_reclaim(claim: Claim, session_id: str, user_text: str, sentence: str) -> bool:
+    """The claim repeats the one this session had replaced (same areas, mostly the same content words), in a turn whose words
+    name none of its areas and that is not a short "yes" (a retry answer is a real request: its false claim is replaced as usual).
+    "and bread" after a replaced milk claim is a NEW claim (different content) and is replaced."""
+    last = _LAST_REPLACED.get(session_id) if session_id else None
+    if not last or not claim.kinds or not (user_text or "").strip() or write_receipts.now() - last[2] > _RECLAIM_WINDOW_S:
+        return False
+    bases = _bases(claim.kinds)
+    if not bases <= last[0] or bases & requested_kinds(user_text):
+        return False
+    new = _content(sentence)
+    if not new or len(new & last[1]) / len(new) < _RECLAIM_OVERLAP:
+        return False
+    toks = tokenize(user_text or "")
+    if not toks:
+        return False                # "👍" / "?" / "...": no words, so no sign the turn moved on; judged as an ordinary claim
+    return not (len(toks) <= 4 and any(toks[0] in lang.affirmatives for lang in _langs()))
+
+
+def _names_forget_verb(user_text: str) -> bool:
+    """The person's own turn holds one of the lexicon's forget verbs ("forget about the ukulele"). Lexicon only: no import, so
+    it is safe on a cold turn. Used ONLY to let a generic noun ("the detail", "that bit") in a removal reply name a memory."""
+    toks = set(tokenize(user_text or ""))
+    if not toks:
+        return False
+    for lang in _langs():
+        words = {k for k, v in lang.verbs.items() if v[0] == "forget"} | {k for k, v in (lang.promise_verbs or {}).items() if v[0] == "forget"}
+        if toks & words:
+            return True
+    return False
+
+
+def _is_forget_request(user_text: str) -> bool:
+    try:
+        import forget_topic
+        import memory_quality
+
+        t = user_text or ""
+        return bool(forget_topic.parse(t) is not None or memory_quality.has_forget_wording(t) or memory_quality.is_forget_command(t))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 # ── sentence splitting ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -839,6 +1226,28 @@ def _could_become_claim(unit_so_far: str) -> bool:
                for lang in _langs() for t in head)
 
 
+def has_claim_token(text: str) -> bool:
+    """Does ``text`` hold a word that could make a claim in ANY language row (a claim verb, a promise verb, the first word of a
+    claim phrase)? Used to decide that a reply's first clause may leave early (``first_clause``): such a clause never does. Pure."""
+    toks = tokenize(text or "")
+    return any(t in lang.verbs or t in (lang.promise_verbs or {}) or t in lang.phrase_firsts
+               for lang in _langs() for t in toks)
+
+
+def _first_clause_head(unit: str) -> str:
+    """The reply's first clause, when ``ZOE_FIRST_CLAUSE_RELEASE`` lets it go out ahead of the rest of its unit; else ''. The
+    caller passes the reply's FIRST unit only. Shared by ``guard_text`` and ``guard_stream`` so both cut the same head."""
+    try:
+        import first_clause
+
+        if not first_clause.enabled():
+            return ""
+        end = first_clause.clause_end(unit)
+        return unit[:end] if end > 0 else ""
+    except Exception:  # noqa: BLE001 - no head = the unit is judged and released whole, as before
+        return ""
+
+
 # ── the guard ──────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 def _replacement(sentence: str, claim: Claim) -> str:
@@ -887,11 +1296,7 @@ def _as_forget_claim(claim: Claim, user_text: str) -> Claim:
     try:
         if not claim.kinds or not set(claim.kinds) <= _FORGET_CLAIM_KINDS or claim.kinds == ("forget",):
             return claim
-        import forget_topic
-        import memory_quality
-
-        t = user_text or ""
-        if not (forget_topic.parse(t) is not None or memory_quality.has_forget_wording(t) or memory_quality.is_forget_command(t)):
+        if not _is_forget_request(user_text):
             return claim
         for lang in _langs():
             if lang.code == claim.lang and (lang.honest_by_kind or {}).get("forget"):
@@ -901,15 +1306,22 @@ def _as_forget_claim(claim: Claim, user_text: str) -> Claim:
     return claim
 
 
-def _note_correction(session_id: str, claim: Claim) -> None:
+def _offers_retry(claim: Claim, quiet: bool) -> bool:
+    """The user HEARD a question in the claim's place: its honest line ends in one ("...; want me to try again?"). A claim dropped
+    quietly on an emotional turn asked nothing; a removal / forget line states, it does not ask."""
+    return not quiet and str(claim.honest or "").rstrip().endswith(("?", "\uff1f"))
+
+
+def _note_correction(session_id: str, claim: Claim, quiet: bool = False) -> None:
     """A claim was REPLACED: the brain's own session history still holds the claim it made, so its next turn is told the truth
-    (``claim_correction``, ``ZOE_WRITE_CLAIM_CORRECTION``). Never raises."""
+    (``claim_correction``, ``ZOE_WRITE_CLAIM_CORRECTION``), and - when the line the user heard asked to try again - that a yes
+    now means redo it (the sidecar never saw that question). Never raises."""
     if not session_id:
         return
     try:
         import claim_correction
 
-        claim_correction.note(session_id, claim.lang, claim.kinds)
+        claim_correction.note(session_id, claim.lang, claim.kinds, offered_retry=_offers_retry(claim, quiet))
     except Exception:  # noqa: BLE001 - bookkeeping must never break a turn
         logger.debug("write_claim_guard: correction note failed", exc_info=True)
 
@@ -923,28 +1335,57 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
     if m == "off" or not (reply or "").strip():
         return reply
     try:
-        out, replaced, quiet = [], False, None
+        out, replaced, quiet, dropped = [], False, None, None
         standing = standing_allowed(user_text)
         emotional = _emotional(user_text)
-        for sentence in split_sentences(reply):
-            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing)
-            if claim is None or supported(claim, user_id, started, user_text=user_text):
+        implied_kind = implied_kind or request_kind(user_text)
+        # asked only when a clause needs it, and only once warm: the check imports two modules, and before the warm-up a
+        # one-shot turn judges exactly as main does (main has no bare-"forgotten" recognition)
+        forget_turn = _lazy(lambda: _WARMED and _is_forget_request(user_text))
+        cal_turn = calendar_turn(user_text)
+        hm_turn = home_turn(user_text)
+        for i, sentence in enumerate(split_sentences(reply)):
+            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn,
+                               forget_asked=lambda: _names_forget_verb(user_text))
+            if claim is None:
+                out.append(sentence)
+                continue
+            if supported(claim, user_id, started, user_text=user_text):
+                _log_decision(claim, True, "kept")
                 out.append(sentence)
                 continue
             claim = _as_forget_claim(claim, user_text)
+            if _log_only(claim):
+                _log_decision(claim, False, "logged")
+                out.append(sentence)
+                continue
+            if m != "shadow" and _is_reclaim(claim, session_id, user_text, sentence):
+                _log_decision(claim, False, "dropped")
+                dropped = dropped or claim
+                continue
             _log_blocked(claim, user_id, lane, "shadow" if m == "shadow" else "replaced")
+            _log_decision(claim, False, "logged" if m == "shadow" else "replaced")
             if m == "shadow":
                 out.append(sentence)
-            elif not replaced and claim.honest:
+                continue
+            # ZOE_FIRST_CLAUSE_RELEASE: the stream already let the reply's first clause go (it holds no claim word); only the rest
+            # of the unit is replaced, exactly as guard_stream does.
+            head = _first_clause_head(sentence) if i == 0 else ""
+            if head:
+                out.append(head)
+            if not replaced and claim.honest:
                 replaced = True
-                _note_correction(session_id, claim)
+                _note_replaced(session_id, claim, sentence)
+                _note_correction(session_id, claim, quiet=_drops_quietly(claim, emotional))
                 if _drops_quietly(claim, emotional):
                     quiet = claim
                 else:
-                    out.append(_replacement(sentence, claim))
+                    out.append(_replacement(sentence[len(head):], claim))
         if quiet is not None:
             text = "".join(out).strip()
             return text if any(c.isalnum() for c in text) else _quiet_line(quiet)
+        if dropped is not None and not any(c.isalnum() for c in "".join(out)):
+            return dropped.honest      # the re-claim was ALL of the reply: the honest line beats silence
         return "".join(out) if out else reply
     except Exception as exc:  # noqa: BLE001 - never break a turn over bookkeeping
         logger.warning("write_claim_guard.guard_text failed (reply passed through): %s", exc)
@@ -952,7 +1393,8 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
 
 
 async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], started: float, *, user_text: str = "",
-                       lane: str = "brain", implied_kind: Optional[str] = None, session_id: str = "") -> AsyncIterator[str]:
+                       lane: str = "brain", implied_kind: Optional[str] = None, session_id: str = "",
+                       note_capture: bool = False) -> AsyncIterator[str]:
     """Pass ``inner`` through, replacing an unsupported write-claim sentence. Sentinels pass untouched; text is held back only
     while a unit could still become a claim (``_could_become_claim``). The output equals ``guard_text`` of the whole reply however
     the deltas are cut.
@@ -965,6 +1407,9 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
         async for delta in inner:
             yield delta
         return
+    await ensure_warm()     # a turn ahead of the start-up warm-up waits for it in a thread: no read or import on the loop
+    if note_capture:
+        note_pending_capture(user_id, user_text)    # (``brain_dispatch._claim_guarded``: after the warm-up, before any delta)
     held: list = []     # the deltas not yet released, as they arrived (an unchanged sentence goes out in the SAME pieces)
     head = ""           # the part of the CURRENT unit already released (it holds >= LEAD_TOKENS claim-free words)
     replaced = False
@@ -974,20 +1419,36 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     finishing = False   # the turn is over: nothing is pending any more
     standing = standing_allowed(user_text)
     emotional = _emotional(user_text)
+    implied_kind = implied_kind or request_kind(user_text)
+    forget_turn = _lazy(lambda: _WARMED and _is_forget_request(user_text))   # (the stream is always warm by here)
+    cal_turn = calendar_turn(user_text)
+    hm_turn = home_turn(user_text)
     quiet = None        # the claim dropped silently on an emotional turn (guard_text does the same)
+    dropped = None      # a re-claim of an earlier replaced claim, dropped (guard_text does the same)
     spoke = False       # any word of the reply has gone out
+    first_unit = True   # no unit of the reply has been judged yet (ZOE_FIRST_CLAUSE_RELEASE applies to this one only)
+    pending_head = ""   # the first clause kept in front of a pending in-progress claim's honest line (guard_text does the same)
 
     def block(sentence: str, claim: Claim) -> Optional[str]:
         """An unsupported claim: None = release the sentence untouched (shadow); else the text to release instead."""
-        nonlocal replaced, quiet
+        nonlocal replaced, quiet, dropped
         claim = _as_forget_claim(claim, user_text)
+        if _log_only(claim):
+            _log_decision(claim, False, "logged")
+            return None
+        if m != "shadow" and _is_reclaim(claim, session_id, user_text, sentence):
+            _log_decision(claim, False, "dropped")
+            dropped = dropped or claim
+            return ""
         _log_blocked(claim, user_id, lane, "shadow" if m == "shadow" else "replaced")
+        _log_decision(claim, False, "logged" if m == "shadow" else "replaced")
         if m == "shadow":
             return None
         if replaced or not claim.honest:
             return ""                      # a second claim in the same reply is dropped (guard_text does the same)
         replaced = True
-        _note_correction(session_id, claim)
+        _note_replaced(session_id, claim, sentence)
+        _note_correction(session_id, claim, quiet=_drops_quietly(claim, emotional))
         if _drops_quietly(claim, emotional):
             quiet = claim
             return ""
@@ -1002,16 +1463,28 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
     def judge(sentence: str):
         """None = release the sentence untouched; a string = release that instead (may be empty); a Claim = an in-progress
         claim to hold until a receipt or the end of the turn."""
-        nonlocal head, unit_clear
+        nonlocal head, unit_clear, first_unit, pending_head
         whole = head + sentence
+        # The reply's first clause stays in front of an honest line (ZOE_FIRST_CLAUSE_RELEASE), whether or not it already left.
+        h = _first_clause_head(sentence) if (first_unit and not head) else ""
         head = ""
         unit_clear = False
-        claim = find_claim(whole, implied_kind=implied_kind, standing=standing)
-        if claim is None or supported(claim, user_id, started, user_text=user_text):
+        first_unit = False
+        claim = find_claim(whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn,
+                               forget_asked=lambda: _names_forget_verb(user_text))
+        if claim is None:
+            return None
+        if supported(claim, user_id, started, user_text=user_text):
+            _log_decision(claim, True, "kept")
+            return None
+        if _log_only(claim):
+            _log_decision(claim, False, "logged")   # judged and logged only: never held for a receipt, never altered
             return None
         if claim.in_progress and not finishing:
+            pending_head = h
             return claim
-        return block(sentence, claim)
+        verdict = block(sentence[len(h):], claim)
+        return None if verdict is None else h + verdict
 
     def advance() -> list:
         """Judge every unit that is complete, and return the pieces that may go out now."""
@@ -1020,11 +1493,15 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
         if pending is not None:
             claim, end = pending
             if supported(claim, user_id, started, user_text=user_text):
+                _log_decision(claim, True, "kept")
                 pending, cleared = None, end
             elif finishing:
                 pending = None
                 buf = "".join(held)
-                verdict = block(buf[cleared:end], claim)
+                ph = pending_head if buf[cleared:end].startswith(pending_head) else ""
+                verdict = block(buf[cleared:end][len(ph):], claim)
+                if verdict is not None:
+                    verdict = ph + verdict
                 if verdict is None:
                     cleared = end
                 else:
@@ -1064,6 +1541,16 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
             out.append(piece)
         if pending is not None or finishing:
             return out
+        if first_unit and not head and not unit_clear:
+            # ZOE_FIRST_CLAUSE_RELEASE: the reply's first clause (no claim word in it) goes out now; the unit is still judged whole
+            # when it ends, and only what follows the clause is replaced if it claims.
+            tail = "".join(held)[cleared:]
+            h = _first_clause_head(tail)
+            if h:
+                out.append(tail[:len(h)])
+                held[:] = [tail[len(h):]] if tail[len(h):] else []
+                cleared = 0
+                head = h
         tail = "".join(held)[cleared:]
         if tail and not (_TAIL_PUNCT_RE.search(tail) or (not unit_clear and _could_become_claim(head + tail))):
             # Known claim-free: the unit's first LEAD_TOKENS words hold no claim verb, so nothing later in it can be a
@@ -1106,6 +1593,8 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
             line = _quiet_line(quiet)      # the dropped claim was the whole reply: never leave the person with silence
             if line:
                 yield line
+        elif dropped is not None and not spoke and dropped.honest:
+            yield dropped.honest           # (guard_text does the same)
     except Exception:
         # The lane failed mid-stream (a failover / transport error): what was held back is real, already-generated text -
         # release it (judged like the end of a stream) before the error propagates, as the unguarded stream would have.
@@ -1119,3 +1608,41 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
                 await aclose()
             except Exception:  # noqa: BLE001
                 pass
+
+
+#: True once ``warm`` has run (successfully or not): from then on the guard's lazy loads are already done, or were tried once
+_WARMED = False
+
+
+def warmed() -> bool:
+    return _WARMED
+
+
+async def ensure_warm() -> None:
+    """A turn that arrives before the start-up warm-up has finished waits for the load in a worker thread (the event loop keeps
+    running); nothing is read or imported on the loop. Once warmed, this is one boolean test."""
+    if not _WARMED:
+        await asyncio.to_thread(warm)
+
+
+def warm() -> bool:
+    """Blocking (run it in a thread at start-up): read and parse the lexicon and the tool table now, so the first judged claim of
+    a voice reply reads no file inside the streaming guard. With the guard off nothing is read. Never raises."""
+    global _WARMED
+    try:
+        if mode() == "off":
+            return False
+        _langs()
+        _load_tools()
+        _emotional("warm-up line with nothing in it")     # memory_gate's cue file, read lazily by the first judged turn
+        standing_allowed("warm-up line with nothing in it")
+        _is_forget_request("warm-up line with nothing in it")   # imports forget_topic and memory_quality: never on a turn
+        request_kind("warm-up line with nothing in it")
+        _first_clause_head("Warm-up line, with nothing in it.")   # imports first_clause (and its flag reader)
+        import claim_correction  # noqa: F401 - imported by the first REPLACED claim of a session otherwise
+        _WARMED = True
+        return True
+    except Exception as exc:  # noqa: BLE001 - a warm-up must never break start-up; the guard then loads lazily, as before
+        logger.warning("write_claim_guard.warm failed (%s): lazy loads stay inline", type(exc).__name__)
+        _WARMED = True                  # tried once: a failing load is not retried on every turn
+        return False

@@ -25,9 +25,10 @@ tier and before the router and the brain. Flag ``ZOE_SELF_MODEL``: ``off`` | ``s
 self-question costs one length check and a handful of anchored regexes; the answer is built from cached facts plus at most two
 cached probes and four small COUNT reads (never in shadow).
 
-Not here, deliberately: injecting the block into the brain's packet. ``zoe_flue_client`` is owned by the latency work; ``build_block``
-is the function that seam would call (docs/knowledge/self-model.md). Until then every self-question this module recognises is
-answered here, deterministically.
+The brain's packet: ``brain_block`` (flag ``ZOE_CAPABILITY_BLOCK``, default off) serves the static block at
+``GET /api/system/self-block``; the Flue sidecar fetches it (``labs/flue-zoe-brain-2x/src/capability-block.ts``) and puts it in the
+shared system-prompt prefix, so the brain knows what she can and cannot do on every turn. The self-questions this module
+recognises are still answered here, deterministically (docs/knowledge/self-model.md).
 """
 from __future__ import annotations
 
@@ -263,12 +264,39 @@ def _object_span(x: str, lang: str, uid: str) -> Optional[str]:
     return None
 
 
+@lru_cache(maxsize=None)
+def _dark_ask_res(lang: str) -> tuple:
+    """((key, (verbs, objects, alone)), ...): how this language asks for an OPTIONAL ability ("can you look things up online?"),
+    from the language file's ``dark_asks``. An ask is the ability's own word ("google") or a verb with one of its objects."""
+    out = []
+    declared = {d["key"] for d in neutral().get("dark_flags", ())}
+    for key, spec in (lex(lang).get("dark_asks") or {}).items():
+        if key in declared:
+            ask = tuple(_word_re(spec.get(part) or ["(?!x)x"]) for part in ("verbs", "objects", "alone"))
+            # a request that names one of the person's OWN things ("my notes", "our calendar") is about that thing, not the web: it
+            # counts as a web ask only when it also names the web as the PLACE to look ("search my notes online")
+            local = re.compile(r"(?<!\w)(?:" + "|".join(spec.get("local") or ["(?!x)x"]) + r")\s+(?:\w+\s+)?(?:"
+                               + "|".join(spec.get("local_objects") or ["(?!x)x"]) + r")(?!\w)")
+            out.append((key, ask + (local, _word_re(spec.get("place") or ["(?!x)x"]))))
+    return tuple(out)
+
+
+def dark_ability_on(key: str) -> bool:
+    """Is the optional ability ``key`` switched on NOW? Read from the process environment at call time, never from the cached
+    description (``facts()``): an "about me" that has not refreshed can never say yes to an ability that is off, or no to one
+    that is on."""
+    spec = next((d for d in neutral().get("dark_flags", ()) if d["key"] == key), None)
+    return bool(spec) and flag_state(spec["flag"], spec.get("default", "off")) == "on"
+
+
 def classify_can_you(x: str, lang: str) -> tuple:
     """``("unsupported", id)`` for a thing on the closed list, ``("supported", group)`` for one a tool group does,
     ``("unknown", "")`` otherwise. Only the first is ever answered here. The REQUESTED ACTION decides, never a word inside its
     object: a request that opens with an action a tool group does ("add", "remind me", "set a timer") is supported whatever it
     mentions ("add a fan to my shopping list", "remind me to book a flight"); a closed-list item with ``verbs`` is refused only
-    as the object of one of those verbs ("turn off the fan", "find me a flight"); the rest are the verb-initial cues."""
+    as the object of one of those verbs ("turn off the fan", "find me a flight"); the rest are the verb-initial cues.
+    ``("dark", key)`` is an OPTIONAL ability (``dark_flags``: "can you look things up online?"): answered here only while it is
+    off (an honest "not yet"); while it is on, the brain, which then holds the tool, answers."""
     for group, rx in _action_res(lang):
         if rx.match(x):
             return "supported", group
@@ -280,6 +308,11 @@ def classify_can_you(x: str, lang: str) -> tuple:
                 return "unsupported", uid
         elif rx.search(x):
             return "unsupported", uid
+    for key, (verbs, objects, alone, local, place) in _dark_ask_res(lang):
+        if alone.search(x) or (verbs.search(x) and objects.search(x)):
+            if local.search(x) and not place.search(x):
+                continue                     # "search my notes for Google" / "find my notes about the internet": a local lookup
+            return "dark", key
     words = set(re.findall(r"\w+", x))
     for group, spec in (lex(lang).get("groups") or {}).items():
         if words & set(spec.get("words") or ()):
@@ -360,7 +393,8 @@ def facts() -> Facts:
 
 def reset() -> None:
     """Drop every cache (tests; a config reload)."""
-    for fn in (registry, lex, neutral, facts, _cues, _unsupported_res, _inventory, _action_res, _verb_res, _object_end_re):
+    for fn in (registry, lex, neutral, facts, _cues, _unsupported_res, _inventory, _action_res, _verb_res, _object_end_re,
+               _dark_ask_res):
         getattr(fn, "cache_clear", lambda: None)()          # (a test may have swapped one for a plain function)
     _probe_cache.clear()
     _count_cache.clear()
@@ -377,6 +411,15 @@ def tool_count() -> int:
     if not facts().web_on:
         names -= {"web_search"}
     return len(names)
+
+
+def _enabled_ungrouped() -> list:
+    """Registered tools outside every group (ungrouped + core) that are ON in this process (web search only when its flag is on)."""
+    reg = facts().registry
+    # ungrouped tools plus the user-facing CORE tools (get_time is core, so neither a group nor ungrouped: bot review on #2795);
+    # build_block keeps only those the language file labels
+    names = list(dict.fromkeys([*(reg.get("ungrouped") or []), *(reg.get("core") or [])]))
+    return [t for t in names if t != reg.get("activator", "") and (t != "web_search" or facts().web_on)]
 
 
 def canonical_asks(lang: str = "en") -> dict:
@@ -582,7 +625,7 @@ def _egress(lx: dict) -> str:
 
 # ── the block (what a brain seam would inject) ────────────────────────────────────────────────────────────────────────
 
-def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[int] = None) -> str:
+def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[int] = None, brain: bool = False) -> str:
     """The self-model as a compact block. Static sections first, volatile (who / now) last; sections are dropped in the neutral
     file's ``drop_order`` until the block fits ``cap``. Empty when the language or the registry is unavailable."""
     lx = lex(lang)
@@ -592,8 +635,16 @@ def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[
     b = lx["block"]
     gs = lx.get("groups") or {}
     sec: dict = {"header": b["header"], "surfaces": f"{b['surfaces']}: {_surfaces(lx)}."}
-    sec["abilities"] = f"{b['abilities']}: " + "; ".join(
-        f"{gs[g]['label']} ({b['ask']}: \"{gs[g]['ask']}\")" for g in groups() if g in gs) + "."
+    ung = lx.get("ungrouped") or {}
+    # the brain's block never lists an ability that is switched off here (it is in the "not switched on" list instead):
+    # "alarms" both offered and withheld would let the brain claim it (review on #2795)
+    off = {k for k, _st in facts().dark} if brain else set()
+    abilities = [f"{gs[g]['label']} ({b['ask']}: \"{gs[g]['ask']}\")" for g in groups() if g in gs and g not in off]
+    # ungrouped tools that are ON in this process (web search is deliberately outside the groups): the block tells the brain
+    # never to claim what is not listed, so an enabled one that is missing here would be denied (review on #2795)
+    if brain:   # only the brain's block lists them: the self-model's own uses (and its block_chars log) stay as main's
+        abilities += [f"{ung[t]['label']} ({b['ask']}: \"{ung[t]['ask']}\")" for t in _enabled_ungrouped() if t in ung]
+    sec["abilities"] = f"{b['abilities']}: " + "; ".join(abilities) + "."
     sec["cannot"] = f"{b['cannot']}: {join_list(_unsupported_names(lx), lx)}."
     dark = _dark_phrases(lx)
     if dark:
@@ -614,7 +665,9 @@ def build_block(lang: str = "en", live: Optional[Live] = None, *, cap: Optional[
             break
         sec.pop(key, None)
         text = "\n".join(sec.values())
-    return text[:limit]
+    # the brain's block drops whole sections only, never cuts one mid-sentence (a cut "not switched on" list would leave an
+    # ability offered without its qualification; review on #2795); the self-model's own uses keep main's hard cap
+    return text if brain else text[:limit]
 
 
 # ── answers ───────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -666,6 +719,8 @@ async def answer(q: Question, user_id: str = "", *, channel: Optional[str] = Non
             return fill(a[q.kind], slots, limit=cap) or None
         if q.kind == "can_you":
             verdict, uid = classify_can_you(q.x, q.lang)
+            if verdict == "dark" and not dark_ability_on(uid) and a.get("can_you_dark"):
+                return fill(a["can_you_dark"], {"thing": lx["dark"][uid]}) or None
             if verdict != "unsupported":
                 return None
             spec = lx["unsupported"][uid]
@@ -725,8 +780,10 @@ async def tier(text: str, user_id: str, session_id: str = "", *, channel: Option
             return None
         verdict = "-"
         if q.kind == "can_you":
-            verdict = classify_can_you(q.x, q.lang)[0]
-            if verdict != "unsupported":
+            verdict, uid = classify_can_you(q.x, q.lang)
+            if verdict == "dark" and not dark_ability_on(uid):
+                verdict = "dark_off"                 # an optional ability that is off: the honest "not yet" (answer())
+            if verdict not in ("unsupported", "dark_off"):
                 logger.info("SELF_MODEL mode=%s kind=can_you lang=%s verdict=%s answered=0", m, q.lang, verdict)
                 return None
         if m == "shadow":
@@ -767,3 +824,23 @@ if __name__ == "__main__":  # python3 services/zoe-data/self_model.py --snapshot
         print(f"wrote {SNAPSHOT}")
     else:
         print(build_block(sys.argv[2] if len(sys.argv) > 2 else "en", asyncio.run(live_state(counts=False))))
+
+
+# ── the brain block (the seam this module's docstring names: the Flue brain's fixed "about me" section) ────────────────────
+
+#: the brain block's size: the static sections only (no ``Live``: no clock, counts or probes), so it is byte-identical turn
+#: after turn and the brain's prompt cache keeps it; sections drop in ``drop_order`` (the hardware line, then memory) to fit
+BRAIN_BLOCK_CHARS = 2000
+
+
+def brain_block() -> dict:
+    """``{"version", "text"}`` for the Flue brain's always-present self block (``ZOE_CAPABILITY_BLOCK``, default off: ``text``
+    is "" and the brain's prompt is unchanged). Built from THIS process's registry and flags, so what she says she can do is
+    what this running service can do. Household-wide: nothing in it names a person. ``version`` is a content hash, so an
+    unchanged block is the same string and the brain keeps its cached copy."""
+    import hashlib
+
+    from typed_env import flag
+
+    text = build_block("en", cap=BRAIN_BLOCK_CHARS, brain=True) if flag("ZOE_CAPABILITY_BLOCK") else ""
+    return {"version": hashlib.sha256(text.encode("utf-8")).hexdigest()[:16] if text else "", "text": text}

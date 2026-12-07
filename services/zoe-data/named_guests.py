@@ -206,6 +206,30 @@ async def _forgotten(owner_user_id: str, name: str) -> bool:
     return await mf.matches(owner_user_id, name, strict=True)
 
 
+async def kept_guests() -> list[dict]:
+    """The named guests Zoe recognises by voice, as an admin picks one (a carer): ``[{"id": people id, "name"}]``, sorted by name.
+    ``[]`` with the flag off (no guest is recognised then). The serve wall applies: a forgotten name is never listed (STRICT: a
+    ledger outage raises, and the caller lists no guest)."""
+    if mode() == "off":
+        return []
+    from db_compat import get_compat_db
+
+    async with get_compat_db() as db:
+        async with db.execute(
+            "SELECT DISTINCT v.people_id, p.name, v.owner_user_id FROM learned_voiceprints v JOIN people p ON p.id = v.people_id "
+            "WHERE v.channel = ? AND v.learning_enabled = 1 AND p.user_id = v.owner_user_id AND (p.deleted = 0 OR p.deleted IS NULL)",
+            (CHANNEL,)) as cur:
+            rows = await cur.fetchall()
+    out, seen = [], set()
+    for pid, name, owner in rows:
+        nm = _safe(name, 40)
+        if not nm or pid in seen or await _forgotten(str(owner), nm):
+            continue
+        seen.add(pid)
+        out.append({"id": str(pid), "name": nm})
+    return sorted(out, key=lambda g: g["name"].lower())
+
+
 # ── the panel feed ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 async def sync_entries(served_models: Iterable[str]) -> list[dict]:

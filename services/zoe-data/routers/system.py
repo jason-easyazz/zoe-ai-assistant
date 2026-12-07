@@ -10,9 +10,13 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
+import kernel_door
+import typed_env
+import lookup_door
 from agent_safety import SSRFBlocked, assert_panel_host, is_allowed_panel_host
 from auth import (
     GUEST_USER_ID,
+    admin_role_or,
     get_current_user,
     require_admin,
     require_signed_in,
@@ -28,6 +32,7 @@ from research_evidence import (
     WEB_SEARCH_TOOL_PROVIDER_TIMEOUT_S,
     WebFallbackOutcome,
     fetch_web_fallback,
+    refused_outcome,
     web_lookup_status,
     web_search_tool_enabled,
     web_search_tool_payload,
@@ -90,6 +95,22 @@ def _pi_hybrid_production_status() -> dict[str, Any]:
             "Only allowlisted low-risk groups can be enabled here.",
         ],
     }
+
+
+@router.get("/self-block")
+async def self_block(request: Request):
+    """The Flue brain's always-present "about me" block (``self_model.brain_block``; ``ZOE_CAPABILITY_BLOCK`` off = empty
+    text). Internal token only, as the user-model block: missing header 401, wrong or unprovisioned 403."""
+    from auth import _has_valid_internal_token
+
+    if not request.headers.get("X-Internal-Token"):
+        raise HTTPException(status_code=401, detail="self-block requires X-Internal-Token")
+    if not _has_valid_internal_token(request):
+        raise HTTPException(status_code=403, detail="self-block: invalid X-Internal-Token")
+    import self_model
+
+    # Off the event loop: a cold self-model reads lexicons, registry sources and the flag inventory from disk.
+    return await asyncio.to_thread(self_model.brain_block)
 
 
 @router.get("/platform")
@@ -620,12 +641,13 @@ async def trigger_memory_consolidation(
         run_weekly_consolidation_for_all,
     )  # type: ignore[import]
     target_user = user_id or user["user_id"]
-    if target_user != user["user_id"] and user.get("role") != "admin":
+    is_admin = admin_role_or(user.get("role"), ("admin",))
+    if target_user != user["user_id"] and not is_admin:
         raise HTTPException(
             status_code=403,
             detail="Admin role required to consolidate another user",
         )
-    if user_id == "all" and user.get("role") == "admin":
+    if user_id == "all" and is_admin:
         return {"results": await run_weekly_consolidation_for_all(db=db)}
     return await run_weekly_consolidation(target_user)
 
@@ -640,9 +662,10 @@ async def trigger_memory_digest(
     from memory_digest import run_memory_digest, run_digest_for_all_active_users  # type: ignore[import]
     target_user = user_id or user["user_id"]
     # Only admins can trigger digest for other users
-    if target_user != user["user_id"] and user.get("role") != "admin":
+    is_admin = admin_role_or(user.get("role"), ("admin",))
+    if target_user != user["user_id"] and not is_admin:
         raise HTTPException(status_code=403, detail="Admin role required to digest another user")
-    if user_id == "all" and user.get("role") == "admin":
+    if user_id == "all" and is_admin:
         results = await run_digest_for_all_active_users(db=db)
         return {"results": results}
     result = await run_memory_digest(target_user, db=db)
@@ -652,7 +675,7 @@ async def trigger_memory_digest(
 @router.post("/run-digest")
 async def trigger_run_digest(user: dict = Depends(get_current_user)):
     """Manually trigger full nightly dreaming cycle including evolution notice (admin only)."""
-    if user.get("role") != "admin":
+    if not admin_role_or(user.get("role"), ("admin",)):
         raise HTTPException(status_code=403, detail="Admin role required")
     from memory_digest import run_digest_for_all_active_users  # type: ignore[import]
     digest_results = await run_digest_for_all_active_users()
@@ -678,7 +701,7 @@ async def trigger_agent_sync(user: dict = Depends(get_current_user)):
     Admin-only. Runs the same sync as Phase 5 of the Sunday dreaming cycle.
     Also hot-reloads Multica autopilot schedules into APScheduler.
     """
-    if user.get("role") != "admin":
+    if not admin_role_or(user.get("role"), ("admin",)):
         raise HTTPException(status_code=403, detail="Admin role required")
     from agent_sync import run_agent_sync  # type: ignore[import]
     result = await run_agent_sync()
@@ -831,6 +854,9 @@ async def a2a_task_stream(body: _A2ATaskRequest, user: dict = Depends(get_a2a_ca
     session_id = body.session_id or f"a2a-{body.caller}-{__import__('uuid').uuid4().hex[:8]}"
 
     async def _stream():
+        import panel_principal as _pp
+
+        _pp._note_actor({"user_id": user_id})      # the action doors (music, home): who acts (an outside agent is no one on the roster)
         # locked_chat_stream, NOT chat_stream_generator: `session_id` here is
         # CALLER-SUPPLIED (body.session_id, above), so two A2A agents — or one
         # retrying agent — can drive the same session concurrently. The per-session
@@ -940,7 +966,7 @@ async def a2a_task_result(task_id: str, user: dict = Depends(get_a2a_caller)):
         raise HTTPException(status_code=404, detail="Task not found")
     caller_user_id = user.get("user_id", "")
     # A2A agents (role=agent) can read any task; session users only see their own
-    if user.get("role") not in ("admin", "agent") and row["user_id"] != caller_user_id:
+    if user.get("role") != "agent" and not admin_role_or(user.get("role"), ("admin",)) and row["user_id"] != caller_user_id:
         raise HTTPException(status_code=403, detail="Not your task")
 
     def _ts(val):
@@ -2272,7 +2298,7 @@ _DISPATCHABLE_INTENTS = frozenset({
     "calendar_create", "calendar_show",
     "list_add", "list_remove", "list_show",
     "reminder_create", "reminder_list", "timer_create",
-    "note_create", "note_search",
+    "note_create", "note_search", "note_list",
     "journal_create", "journal_prompt", "journal_streak",
     "people_create", "people_search",
     "music_play", "music_control", "music_volume", "music_setup", "set_volume",
@@ -2330,6 +2356,25 @@ def _authority_shadow(intent_name: str, slots: dict, user_id: str) -> None:
         return
 
 
+# Brain tool writes whose executor records no write receipt of its own: a confirmed result here is the receipt the write-claim
+# guard checks "I've added that to your journal" against (write_receipts kind; the executor's success line is the proof).
+_RECEIPT_ON_SUCCESS = {"journal_create": ("journal", "Saved your journal entry.")}
+_GUARD_OFF = frozenset({"0", "false", "off", "no", "disabled"})      # write_claim_guard.mode()'s "off" values
+
+
+def _receipt_on_success(user_id: str, intent_name: str, result: object) -> None:
+    if typed_env.env_str("ZOE_WRITE_CLAIM_GUARD", "enforce").strip().lower() in _GUARD_OFF:
+        return                          # the guard is off: one flag read, nothing else (no receipt is kept, none is read)
+    try:
+        kind, ok_line = _RECEIPT_ON_SUCCESS[intent_name]
+        if str(result).strip() == ok_line:
+            import write_receipts
+
+            write_receipts.record(user_id, kind, "", f"intent_dispatch:{intent_name}")
+    except Exception:  # noqa: BLE001 - bookkeeping never touches the dispatch
+        return
+
+
 class _IntentDispatchBody(BaseModel):
     user_id: str
     intent: str
@@ -2379,6 +2424,18 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
     import panel_principal as _pp
 
     _pp.record_home_control(not (_pp.is_guest_id(user_id) or user_id.lower() in ("anonymous", "voice-daemon")))
+    _pp._note_actor({"user_id": user_id})      # the Zoe OS action doors: this dispatch acts for the turn's member
+    try:
+        import os_shadow as _osh
+
+        if _osh.area_on("home"):
+            # the home door's ONE identity rule (home_opening.decide) reads this turn's caller: the trusted dispatch caller is the
+            # turn's member, so an adult keeps their level when the kernel is down too (flag off: one flag read, nothing noted)
+            import home_opening as _ho
+
+            _ho.note_turn({"user_id": user_id}, None)
+    except Exception:  # noqa: BLE001 - identity notes never block the dispatch
+        pass
     # Household authority table (flag-dark ZOE_PROBLEM_LOOP=shadow|on): LOG-ONLY evidence of what the table would say about
     # this call (AUTHORITY_SHADOW ... would=allow|ask|refuse). Fire-and-forget: it never delays, changes or refuses the dispatch.
     _authority_shadow(intent_name, dict(body.slots or {}), user_id)
@@ -2391,6 +2448,14 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
     if _refused:
         _log_dispatch(intent_name, 200, False, "speculative_refused", started)
         return {"intent": intent_name, "ok": False, "result": "", "reason": _refused}
+    # From here the intent RUNS: mark the acting user's turn as having dispatched a write (reads are ignored), so a
+    # brain retry / lane failover of this turn returns what happened instead of doing it again (turn_writes.py).
+    try:
+        import turn_writes as _tw
+
+        _tw.note_write(user_id, intent_name)
+    except Exception:  # noqa: BLE001 - the marker never blocks the dispatch
+        pass
     try:
         if intent_name in _ALARM_DISPATCH_INTENTS:
             import alarm_voice
@@ -2400,12 +2465,20 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
             from intent_router import Intent, execute_intent
             import reminder_service as _rs
 
+            _slots = dict(body.slots or {})
+            if intent_name == "reminder_create" and not _slots.get("request_id"):
+                # a retried tool call (same turn, same arguments) gets the same id; a different reminder in the turn another one
+                from reminder_turn_id import dispatch_request_id
+                _rid = dispatch_request_id(body.speculative_turn_id, _slots)
+                if _rid:
+                    _slots["request_id"] = _rid
+
             # a reminder for a day or time already gone: this endpoint keeps its 422 (its log and the brain's tool read the
             # status); only a spoken fast-path turn is answered with the sentence
             _tok = _rs.PAST_IS_AN_ERROR.set(True)
             try:
                 result = await execute_intent(
-                    Intent(name=intent_name, slots=dict(body.slots or {})), user_id=user_id
+                    Intent(name=intent_name, slots=_slots), user_id=user_id
                 )
             finally:
                 _rs.PAST_IS_AN_ERROR.reset(_tok)
@@ -2419,6 +2492,8 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
         _log_dispatch(intent_name, 500, False, f"error_{type(exc).__name__}", started)
         raise HTTPException(status_code=500, detail="intent execution failed") from exc
     _log_dispatch(intent_name, 200, result is not None, "" if result is not None else "no_result", started)
+    if intent_name in _RECEIPT_ON_SUCCESS and result is not None:
+        _receipt_on_success(user_id, intent_name, result)
     return {"intent": intent_name, "ok": result is not None, "result": result or ""}
 
 
@@ -2439,6 +2514,9 @@ async def intent_dispatch(body: _IntentDispatchBody, _: None = Depends(require_i
 class _WebSearchBody(BaseModel):
     query: str
     max_results: int = WEB_SEARCH_TOOL_MAX_RESULTS
+    #: the turn's member, as the brain's tool sends it (it sends none when it does not know whose turn it is: then nobody is
+    #: noted and the lookup is automatic to the Zoe OS lookups door, exactly as before this field existed)
+    user_id: Optional[str] = None
 
 
 @router.post("/web-search")
@@ -2452,6 +2530,12 @@ async def web_search(body: _WebSearchBody, _: None = Depends(require_intent_disp
     if not query:
         raise HTTPException(status_code=400, detail="query required")
     max_results = max(1, min(int(body.max_results or WEB_SEARCH_TOOL_MAX_RESULTS), WEB_SEARCH_TOOL_MAX_RESULTS))
+    if (body.user_id or "").strip():
+        # The Zoe OS lookups door: this search leaves the box for the turn's member (as intent-dispatch notes them). Noted
+        # BEFORE the thread hop: ``to_thread`` copies the context, so the door on that thread knows who is asking.
+        import panel_principal as _pp
+
+        _pp._note_actor({"user_id": body.user_id.strip()})
     # Blocking urllib/httpx under the hood — keep it off the event loop.
     # ONE end-to-end budget (Greptile + Codex #1702): the per-provider timeout
     # only bounds each socket wait, so the lookup also shares a monotonic
@@ -2461,6 +2545,7 @@ async def web_search(body: _WebSearchBody, _: None = Depends(require_intent_disp
     # fetches (the payload drops `price`). A thread cannot be killed, so an
     # in-flight provider call may still finish in the background, bounded by its
     # own (remaining-budget) socket timeout — but nothing new is started.
+    lookup_door.begin()      # ZOE_OS_LOOKUPS=kernel: this request's one record per class is made before the thread hop
     try:
         outcome = await asyncio.wait_for(
             asyncio.to_thread(
@@ -2477,6 +2562,8 @@ async def web_search(body: _WebSearchBody, _: None = Depends(require_intent_disp
         outcome = WebFallbackOutcome(
             WEB_LOOKUP_ERROR, "none", [], f"timeout: lookup exceeded {WEB_SEARCH_TOOL_DEADLINE_S:g}s deadline"
         )
+    except kernel_door.Refused as exc:      # the Zoe OS lookups door said no: nothing was sent; the tool is told so, as a
+        outcome = refused_outcome(exc)      # status of its own payload (not a 403 it would read as "search is down")
     return web_search_tool_payload(outcome)
 
 

@@ -432,14 +432,94 @@ def neutralise(reply: str, names: Iterable[str], packet: str, user_text: str = "
     return out, guessed
 
 
+def sentence_release_enabled() -> bool:
+    """``ZOE_GUARD_SENTENCE_RELEASE`` (default on): on a guarded turn, release each sentence once it is judged instead of holding
+    the whole reply. The joined text is identical either way (tests/test_role_guess_guard.py); ``off`` restores the whole-reply hold."""
+    from typed_env import env_bool
+
+    return env_bool("ZOE_GUARD_SENTENCE_RELEASE", default=True)
+
+
+_UNSTABLE_RX = re.compile(r"\s{2,}| ,| \.")
+
+
+def _stable_prefix(text: str) -> bool:
+    """``neutralise`` tidies a rewritten reply (runs of whitespace, " ," / " .", the ends stripped). A released prefix must come out
+    of that tidy-up unchanged whatever follows it: no leading whitespace, nothing the tidy-up would touch, and at most one plain
+    space at its end (a following space then collapses INTO it)."""
+    if not text or text[0].isspace() or _UNSTABLE_RX.search(text):
+        return False
+    tail = text[len(text.rstrip()):]
+    return tail in ("", " ")
+
+
 async def filter_stream(turn: AsyncIterator[str], sink: dict[str, Any],
                         user_text: str = "") -> AsyncIterator[str]:
     """Wrap one brain turn. ``sink['names']`` / ``sink['packet']`` are filled by the recall
     block BEFORE the first reply delta; empty = this turn is not guarded and every delta passes
-    through untouched. Otherwise the reply text is held (sentinels still pass at once), cleaned
-    once, and emitted as one delta. Closing this closes the inner turn."""
+    through untouched. Otherwise the reply text is judged a sentence at a time (sentinels still pass at once): a sentence goes
+    out once the reply up to it guesses no role, and from the first sentence that does, the rest is held, cleaned once with the
+    whole reply and emitted as one delta (``ZOE_GUARD_SENTENCE_RELEASE=off``: the whole reply is held, as before). Closing this
+    closes the inner turn."""
+    from narration_filter import _next_end   # the repo's one sentence splitter
+
     held: list[str] = []
     guarded: Optional[bool] = None
+    per_sentence = False
+    released = ""        # text already sent ahead of the end (judged clean up to there)
+    stopped = False      # a sentence guessed a role (or could not be judged): everything after it waits for the end
+    early = 0            # sentences released before the end
+    t_hold: Optional[float] = None
+
+    def names_packet():
+        return sink.get("names") or [], sink.get("packet") or ""
+
+    def judged_clean(text: str) -> Optional[bool]:
+        """True: the reply so far guesses no role. False: it does. None: cannot judge yet (structural triples still loading)."""
+        task = sink.get("triples_task")
+        triples = sink.get("triples")
+        if triples is None and task is not None:
+            if not task.done():
+                return None
+            try:
+                triples = task.result()
+            except Exception:  # noqa: BLE001
+                triples = None
+        names, packet = names_packet()
+        try:
+            _, guessed = neutralise(text, names, packet, user_text, triples=triples, ids=sink.get("ids"))
+        except Exception:  # noqa: BLE001 - unknown = hold
+            return None
+        return not guessed
+
+    def release_judged() -> str:
+        nonlocal released, stopped, early
+        buf = "".join(held)
+        out = ""
+        while not stopped:
+            end = _next_end(buf)
+            if end < 0:
+                break
+            end += len(buf) - end - len(buf[end:].lstrip())     # the whitespace after the end goes WITH the sentence
+            cand = released + out + buf[:end]
+            if not _stable_prefix(cand):
+                if cand[:1].isspace() or _UNSTABLE_RX.search(cand):
+                    stopped = True                              # the tidy-up could move these bytes: hold to the end
+                break                                           # (else: wait for the space after it to be settled)
+            verdict = judged_clean(cand)
+            if verdict is None:
+                break
+            if not verdict:
+                stopped = True
+                break
+            out += buf[:end]
+            buf = buf[end:]
+            early += 1
+        if out:
+            held[:] = [buf] if buf else []
+            released += out
+        return out
+
     try:
         async for delta in turn:
             if delta.startswith(("__TOOL__:", "__THINKING__:", "__UI__:")):
@@ -447,13 +527,22 @@ async def filter_stream(turn: AsyncIterator[str], sink: dict[str, Any],
                 continue
             if guarded is None:
                 guarded = bool(sink.get("names")) and mode() != "off"
+                per_sentence = bool(guarded) and sentence_release_enabled()
             if not guarded:
                 yield delta
-            else:
-                held.append(delta)
-        if held:
-            raw = "".join(held)
-            names, packet = sink.get("names") or [], sink.get("packet") or ""
+                continue
+            if t_hold is None:
+                import time as _time
+
+                t_hold = _time.monotonic()
+            held.append(delta)
+            if per_sentence:
+                out = release_judged()
+                if out:
+                    yield out
+        if held or released:
+            raw = released + "".join(held)
+            names, packet = names_packet()
             triples = sink.get("triples")
             task = sink.get("triples_task")
             if triples is None and task is not None:
@@ -469,7 +558,23 @@ async def filter_stream(turn: AsyncIterator[str], sink: dict[str, Any],
                 fixed, guessed = raw, []
             if guessed:
                 logger.info("ROLE_GUESS_GUARD mode=%s people=%d guessed=%d", mode(), len(names), len(guessed))
-            yield fixed if (guessed and mode() == "on") else raw
+            final = fixed if (guessed and mode() == "on") else raw
+            if final.startswith(released):
+                tail = final[len(released):]
+            else:   # never expected (the released prefix is tidy-up stable); keep what was said, send the rest of the rewrite
+                k = 0
+                while k < min(len(final), len(released)) and final[k] == released[k]:
+                    k += 1
+                tail = final[k:]
+                logger.warning("ROLE_GUESS_GUARD released prefix not kept by the rewrite (chars=%d)", len(released) - k)
+            import time as _time
+
+            # numbers only: how long text waited in this guard, and how much of the reply left before the end
+            logger.info("ROLE_GUESS_HOLD mode=%s per_sentence=%d early_sentences=%d early_chars=%d chars=%d held_ms=%d",
+                        mode(), int(per_sentence), early, len(released), len(final),
+                        int((_time.monotonic() - t_hold) * 1000) if t_hold is not None else 0)
+            if tail:
+                yield tail
     finally:
         task = sink.get("triples_task")
         if task is not None and not task.done():

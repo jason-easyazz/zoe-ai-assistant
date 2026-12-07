@@ -11,7 +11,7 @@ from database import init_db
 from gemma_endpoint import gemma_base
 from typed_env import env_bool, env_float, env_int, env_list, env_str
 from push import broadcaster
-from auth import require_internal_token
+from auth import admin_role_or, require_internal_token
 import relay_ingress
 from routers import (
     calendar_router,
@@ -913,6 +913,22 @@ async def _runtime_health_refresh_loop() -> None:
 _MEMPALACE_MIG_FLAG_KEY = "mempalace_wing_migration_done"
 
 
+def _schedule_unclear_turn_warm() -> bool:
+    """Load the unclear-turn check's lexicons and modules in a thread at start-up, so the first wake turn never reads them on the
+    loop. Flag off (``ZOE_UNCLEAR_TURN_NOTE=0``): one flag read and nothing else, no import, no thread. Never raises."""
+    try:
+        from typed_env import flag
+
+        if not flag("ZOE_UNCLEAR_TURN_NOTE"):
+            return False
+        import unclear_turn
+
+        asyncio.create_task(asyncio.to_thread(unclear_turn.warm), name="unclear_turn_warm")
+        return True
+    except Exception:  # noqa: BLE001 - never raises into lifespan
+        return False
+
+
 async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path=None) -> bool:
     """Run the one-time MemPalace wing migration, gated by a DB flag.
 
@@ -974,9 +990,9 @@ async def _run_mempalace_migration_gate(get_db_ctx=None, migrate=None, flag_path
 # The surrounding try/except swallowed that as a logger.warning, so
 # music_discovery_weekly NEVER registered while its flag was on (2026-07-19
 # onward) and the Zoe Discovery playlist was never refreshed.
-# router_selftrain_weekly carried the identical latent defect — correctly
-# unregistered while its flag was off, and guaranteed to fail the same silent
-# way the moment self-training was enabled.
+# The (since removed) weekly router self-train job carried the identical latent
+# defect — correctly unregistered while its flag was off, and guaranteed to fail
+# the same silent way the moment self-training was enabled.
 #
 # Keep these at module level. Both are self-contained (they capture nothing from
 # lifespan), and the jobs that always worked — music_history.observe_once,
@@ -1040,80 +1056,9 @@ async def _run_music_discovery_batch() -> None:
         logger.error("music discovery batch rc=%s:\n%s", proc.returncode, tail)
 
 
-async def _run_router_selftrain() -> None:
-    import subprocess as _sp
-    import sys as _sys
-
-    from async_subprocess import run_to_completion as _run_off_loop
-
-    _script = os.path.normpath(os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "..", "..", "scripts", "maintenance", "router_selftrain.py"))
-    _timeout = int(os.environ.get(
-        "ZOE_ROUTER_SELFTRAIN_TIMEOUT_S", "28800"))  # 8h: CPU train is slow
-    _brain = os.environ.get("ZOE_BRAIN_UNIT", "llama-server.service")
-    _env = dict(os.environ)
-    # no login session in a scheduled job — point systemctl at the user bus
-    _env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-
-    # NOTE: every spawn here goes through async_subprocess.run_to_completion
-    # (fork+exec inside a thread pool). asyncio.create_subprocess_exec forks
-    # ON the loop thread, which in this large multi-threaded process can
-    # deadlock pre-exec and freeze the whole API — that is the 2026-06-29
-    # outage. See services/zoe-data/AGENTS.md.
-    from async_subprocess import QueueTimeout as _QT
-    from async_subprocess import env_float_failsafe
-    _qwait = env_float_failsafe("ZOE_SCHEDULED_QUEUE_WAIT_S", 1200.0)
-    try:
-        proc = await _run_off_loop(
-            [_sys.executable, _script], env=_env, timeout=_timeout,
-            queue_timeout=_qwait)
-    except _QT:
-        # NO child ever started — pool saturated. --recover exists to undo a
-        # KILLED training run (brain stopped / GGUF mid-swap); firing it here
-        # would restart the live brain over a run that never began.
-        logger.error("router self-train never started: subprocess pool saturated "
-                     "— skipping --recover (nothing to recover)")
-        return
-    except _sp.TimeoutExpired:
-        # The helper KILLs the child on timeout (SIGKILL — no in-process
-        # handler survives it). So a timeout can land (a) inside a training
-        # window with llama-server stopped, or (b) mid-deploy, after the
-        # served GGUF was swapped but before the new model passed its live
-        # checks — leaving the sidecar on an UNVERIFIED model.
-        # `--recover` is the idempotent cleanup for both: it ensures the
-        # brain is up and, if the on-disk deploy marker says a swap was in
-        # flight, restores the last-known-good GGUF and restarts onto it.
-        # Safe to run when nothing is broken.
-        logger.error("router self-train timed out after %ss (child killed) "
-                     "— running --recover", _timeout)
-        try:
-            _rec = await _run_off_loop(
-                [_sys.executable, _script, "--recover"],
-                env=_env, timeout=900, queue_timeout=_qwait)
-            _rtail = (_rec.stdout or b"").decode(errors="replace")[-1500:]
-            if _rec.returncode == 0:
-                logger.info("router self-train recovery ok:\n%s", _rtail)
-            else:
-                logger.error(
-                    "router self-train RECOVERY FAILED (rc=%s) — OPERATOR "
-                    "ACTION REQUIRED (brain may be down and/or the sidecar "
-                    "may be serving an unverified model):\n%s",
-                    _rec.returncode, _rtail)
-        except Exception as _rexc:
-            logger.error(
-                "router self-train RECOVERY FAILED (%s) — OPERATOR ACTION "
-                "REQUIRED: brain (%s) may be down and the sidecar may be "
-                "serving an unverified model", _rexc, _brain)
-        return
-
-    tail = (proc.stdout or b"").decode(errors="replace")[-3000:]
-    if proc.returncode == 0:
-        logger.info("router self-train ok:\n%s", tail)
-    else:
-        # rc!=0 includes an auto-rollback — loud on purpose.
-        logger.error("router self-train rc=%s:\n%s\n%s", proc.returncode, tail,
-                     (proc.stderr or b"").decode(errors="replace")[-1000:])
+# (The weekly in-process router self-train job was removed 2026-12-01: the router trains as a stage of
+# the night window - scripts/night/night_window.py --post-jobs router_train, docs/knowledge/night-window.md
+# section 21. Crash recovery for a killed run is the window unit's own ExecStopPost + router_selftrain.py --recover.)
 
 
 @asynccontextmanager
@@ -1165,12 +1110,24 @@ async def lifespan(app: FastAPI):
     logger.info("Initializing zoe-data database...")
     await init_db()
     logger.info("Database initialized. zoe-data is ready.")
+    try:  # Zoe OS door: its worker starts HERE (in a thread, bounded), so silencing an alarm never starts a thread on a turn.
+        import os_shadow  # With every door flag off nothing is started and no thread is used: flag reads only.
+
+        if os_shadow.doors_on():        # never awaited: start-up does not wait for the roster read (start-up time is main's)
+            asyncio.create_task(asyncio.to_thread(os_shadow.start_doors), name="zoe_os_door_start").add_done_callback(
+                os_shadow.door_start_done)   # nothing awaits it: a failed start is logged, never lost
+    except Exception:  # noqa: BLE001 - never raises into lifespan; the next asked change starts the door off the loop
+        logger.warning("ZOE_OS door worker not started at start-up (non-fatal)")
     asyncio.create_task(_wait_for_brain_startup(), name="brain_startup_readiness_probe")
     try:  # A6: FastAPI builds included routers' route tables (pydantic) on the first request; build them now, off the loop
         import startup_warmups
         asyncio.create_task(asyncio.to_thread(startup_warmups.prebuild_route_tables, app), name="route_table_prebuild")
+        asyncio.create_task(asyncio.to_thread(startup_warmups.warm_safety_patterns), name="safety_pattern_warm")   # first-sound 12-05
+        if startup_warmups.write_claim_guard_wanted():       # guard off: one flag read, no task, no thread
+            asyncio.create_task(asyncio.to_thread(startup_warmups.warm_write_claim_guard), name="write_claim_guard_warm")
     except Exception:  # noqa: BLE001 - never raises into lifespan
         pass
+    _schedule_unclear_turn_warm()
     # One-time MemPalace migration: re-tag legacy records from wing="zoe" to wing="family-admin".
     # Gated behind a DB flag so the expensive ChromaDB scan only runs on first startup.
     try:
@@ -1511,37 +1468,8 @@ async def lifespan(app: FastAPI):
         except Exception as _md_exc:
             logger.warning("Music discovery not scheduled (non-fatal): %s", _md_exc)
 
-    # Weekly router self-training — retrain the two-stage router's stage-2
-    # decoder on mined real-traffic mistakes and PROMOTE ONLY IF PROVABLY BETTER
-    # (scripts/maintenance/router_selftrain.py owns the ratchet: no accuracy
-    # regression, zero chat-FP, p50 under budget, voice replay gate passed —
-    # otherwise the incumbent keeps serving). The script's only production
-    # mutation is swapping the sidecar model file + restarting that one unit,
-    # and it auto-rolls-back to last-known-good on any post-deploy failure.
-    # DISABLED by default (ZOE_ROUTER_SELFTRAIN=off) — the operator flips it on
-    # only after verifying a manual --dry-run. Cadence via
-    # ZOE_ROUTER_SELFTRAIN_DOW (default sat) + _HOUR (default 1, a quiet window
-    # that does not collide with the sun@3 music batch: training may stop the
-    # brain for hours). See docs/knowledge/router-selftrain-loop.md.
-    if os.environ.get("ZOE_ROUTER_SELFTRAIN", "off").lower() in ("on", "true", "1"):
-        try:
-            from proactive.scheduler import get_scheduler as _get_aps
-
-            _get_aps().add_job(
-                _run_router_selftrain,
-                trigger="cron",
-                day_of_week=os.environ.get("ZOE_ROUTER_SELFTRAIN_DOW", "sat"),
-                hour=int(os.environ.get("ZOE_ROUTER_SELFTRAIN_HOUR", "1")),
-                id="router_selftrain_weekly",
-                replace_existing=True,
-                coalesce=True,
-                max_instances=1,
-            )
-            logger.info("Weekly router self-train scheduled (%s @ %sh)",
-                        os.environ.get("ZOE_ROUTER_SELFTRAIN_DOW", "sat"),
-                        os.environ.get("ZOE_ROUTER_SELFTRAIN_HOUR", "1"))
-        except Exception as _rst_exc:
-            logger.warning("Router self-train not scheduled (non-fatal): %s", _rst_exc)
+    # (The weekly router self-train job is no longer scheduled here: it is a stage of the night
+    # window now - docs/knowledge/night-window.md section 21. ZOE_ROUTER_SELFTRAIN still arms it, in the script.)
 
     # Multica board polling loop (30s interval, no-op if ZOE_MULTICA=false)
     async def _multica_poll_loop():
@@ -2304,12 +2232,18 @@ app.add_middleware(
 # Relay ingress gate (flag-dark, ZOE_RELAY_INGRESS - a no-op while it is off). Added LAST so it is the OUTERMOST middleware: a
 # relayed request without a bound client certificate AND a matching device credential is refused before CORS or any route runs.
 app.add_middleware(relay_ingress.RelayIngressMiddleware)
+# The Zoe OS request scope (middleware/request_scope.py): the ONE erase-stamp snapshot of an HTTP request, taken before anything
+# else runs (the relay gate included; it only takes a small copy, and only while a door is on). Added last = outermost.
+from middleware.request_scope import RequestScopeMiddleware  # noqa: E402
+
+app.add_middleware(RequestScopeMiddleware)
 
 app.include_router(calendar_router)
 app.include_router(lists_router)
-# a list change the Zoe OS kernel refused (ZOE_OS_LISTS=kernel; list_service.ListRefused) is a 403 with a plain sentence
-from routers.lists import ListRefused as _ListRefused, list_refused_response as _list_refused_response  # noqa: E402
-app.add_exception_handler(_ListRefused, _list_refused_response)
+# a change the Zoe OS kernel refused at any area's door (kernel_door.Refused: list_service.ListRefused, ...) is a 403 with that
+# area's plain sentence. ONE handler for every area: Starlette finds it for a subclass through the exception's class chain.
+from kernel_door import Refused as _DoorRefused, refused_response as _door_refused_response  # noqa: E402
+app.add_exception_handler(_DoorRefused, _door_refused_response)
 app.include_router(people_router)
 app.include_router(memories_router)
 app.include_router(reminders_router)
@@ -2368,6 +2302,10 @@ from routers.music_ma_ui import router as music_ma_ui_router
 app.include_router(music_ma_ui_router)
 from routers.handoff import router as handoff_router
 app.include_router(handoff_router)
+from routers.routines import router as routines_router      # flag-dark (ZOE_ROUTINES): every route 404 while off
+app.include_router(routines_router)
+from routers.routines import follow_flag_in_openapi
+follow_flag_in_openapi(app)          # the cached /openapi.json follows ZOE_ROUTINES when it flips
 from routers.smart_home_setup import router as smart_home_setup_router
 app.include_router(smart_home_setup_router)
 app.include_router(skybridge_router)
@@ -2751,7 +2689,7 @@ async def _resolve_subscribable_panel(panel_id: str, session_id: str | None, web
         if await _panel_allows_guest_push(panel_id) and await _panel_push_proven(websocket, panel_id):
             return panel_id
         return None
-    if role in {"admin", "agent"}:
+    if role == "agent" or admin_role_or(role, ("admin",)):
         # Trusted roles may subscribe to an explicit panel channel as-is.
         return panel_id or None
     if not panel_id:

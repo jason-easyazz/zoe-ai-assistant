@@ -22,12 +22,15 @@ from pathlib import Path
 from typing import Optional
 from fastapi import APIRouter, Request, Depends
 from fastapi.responses import StreamingResponse
+import kernel_door
 import local_text_logs
+import lookup_door
 import panel_principal
 import untrusted_content
 import user_erase_gate as _erase_gate
 import voice_phrases
 from intent_router import detect_intent, detect_and_extract_intent, execute_intent, Intent
+from intent_router import in_conversation as _in_conversation
 from browser_broker import create_default_browser_broker
 from conversation_context import ConversationContext as _CC
 
@@ -362,6 +365,7 @@ from research_evidence import (
     fetch_web_fallback,
     missing_brief_fields,
     package_needs_web_fallback,
+    refused_outcome,
 )
 from risk_policy import is_whatsapp_connect_request
 from chat_session_title import derive_session_title, title_is_weak
@@ -909,7 +913,8 @@ def _extract_memory_candidates(user_message: str, assistant_response: str):
 # The member's erase generation is read HERE, when the turn queues this task (``ensure_future(_persist_memory_candidates(...))``):
 # every memory write the passes below make is dropped if the member is erased after that (``user_erase_gate.scheduled``).
 @_erase_gate.scheduled_at_call("user_id")
-async def _persist_memory_candidates(user_id: str, session_id: str, user_message: str, assistant_response: str):
+async def _persist_memory_candidates(user_id: str, session_id: str, user_message: str, assistant_response: str,
+                                     *, calendar_reask: bool = False):
     """Single post-turn memory hook.
 
     Runs two passes in parallel:
@@ -956,8 +961,9 @@ async def _persist_memory_candidates(user_id: str, session_id: str, user_message
         import turn_forget as _tf
 
         with _tf.capture_scope(user_id, _capture_words(user_message)):
+            # the keyword is passed only when set: every other turn calls the implementation exactly as before
             ok = bool(await _persist_memory_candidates_impl(
-                user_id, session_id, user_message, assistant_response))
+                user_id, session_id, user_message, assistant_response, **({"calendar_reask": True} if calendar_reask else {})))
     finally:
         memory_capture_stats.completed(user_id, ok=ok)
 
@@ -974,7 +980,7 @@ def _capture_words(user_message: str) -> str:
 
 
 async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_message: str,
-                                          assistant_response: str) -> bool:
+                                          assistant_response: str, *, calendar_reask: bool = False) -> bool:
     """True when every memory pass ran cleanly (or there was nothing to capture);
     False when any pass raised — logged here, counted by the wrapper."""
     # Nobody identified (the guest session or any other sentinel - "guest" only used to be checked): no durable memory pass
@@ -994,6 +1000,12 @@ async def _persist_memory_candidates_impl(user_id: str, session_id: str, user_me
             return True
     except Exception:
         pass  # never let the guard break extraction itself
+    # "No, Friday" right after a calendar answer was answered by re-reading the calendar for Friday (fast_tiers' calendar
+    # re-ask): the words name the day to look at, never a fact about the person, so nothing of the turn is mined. The turn itself
+    # says so when it SCHEDULES this task (``calendar_reask``): the answer belongs to that one turn, however late this runs and
+    # whatever the member's later turns were - nothing is looked up by reply text, session or time.
+    if calendar_reask:
+        return True
     # BM5: an off-the-record turn reaches no extractor, no digest, no person extractor, no suggestion detector (the audit
     # line is written where the turn was marked; nothing here logs the words).
     try:
@@ -1172,7 +1184,9 @@ async def _save_chat_message(
 
     Returns True only when the row was actually committed (False for empty
     content or a swallowed DB failure), so callers can decide whether the
-    reply still needs a recovery save.
+    reply still needs a recovery save. The insert is idempotent on ``message_id``
+    (primary key, ``ON CONFLICT DO NOTHING``): a second writer of the same id
+    gets True for the row the first one committed, and writes nothing.
 
     Mirrors the OpenClaw gateway pattern: the caller sends only the new message;
     the server owns the transcript. Zoe Agent reads this table for conversation
@@ -1206,7 +1220,7 @@ async def _save_chat_message(
         import memory_provenance as _mp
 
         if user_id and role == "user":
-            if count_turn:   # the voice lane saves the same user turn twice (at its start and with the reply): count it once
+            if count_turn:   # the voice lane has two writers of one user row (arrival + recovery, ONE id): only the first counts
                 _mp.note_user_turn(user_id, clean_content, session_id)
                 try:   # what "forget that" points at: the owner's previous TURN, never the newest memory write (turn_forget)
                     import turn_forget as _tf
@@ -1294,6 +1308,7 @@ INTENT_LABELS = {
     "people_search": "Contacts",
     "note_create": "Notes",
     "note_search": "Notes",
+    "note_list": "Notes",
     "weather": "Weather",
     "journal_create": "Journal",
     "journal_streak": "Journal",
@@ -1365,11 +1380,17 @@ async def _build_research_package(
     """Build research package and attach screenshot evidence when possible."""
     fallback_rows: list[dict] = []
     web_lookup: dict = {}
+    refused = False
     pkg = build_package(query=query, response_text=response_text, backend=backend)
     if package_needs_web_fallback(pkg):
         # B10.0: the outcome says WHY rows may be empty (blocked / error / off /
         # nothing found) so the package is honest instead of placeholder-shaped.
-        outcome = await asyncio.to_thread(fetch_web_fallback, query)
+        lookup_door.begin()      # ZOE_OS_LOOKUPS=kernel: this request's one record per class is made before the thread hop
+        try:
+            outcome = await asyncio.to_thread(fetch_web_fallback, query)
+        except kernel_door.Refused as exc:      # the Zoe OS lookups door said no (a caller the roster does not name): nothing
+            outcome = refused_outcome(exc)      # was sent; the package says so and the turn goes on, as for any failed lookup
+            refused = True
         fallback_rows = outcome.results
         web_lookup = outcome.as_dict()
         pkg = build_package(
@@ -1380,6 +1401,8 @@ async def _build_research_package(
             web_lookup=web_lookup,
         )
     source = (pkg.get("sources") or [""])[0]
+    if refused:      # FINAL for this turn's research: no screenshot either (the browser is another way out of the box)
+        return pkg
     if not source:
         # Nothing to photograph: the lookup was off / blocked / errored / empty
         # AND the reply cited no source of its own. `_capture_research_screenshot`
@@ -1467,6 +1490,15 @@ async def _record_run_state(run_id: str, session_id: str, user_id: str, mode: st
         await db.commit()
 
 
+def _bind_reminder_turn(user_id: str, session_id: str, client_msg_id: str | None) -> None:
+    """Name this chat turn for a retry-stable reminder request id (reminder_turn_id); no client_msg_id = no id (main's create)."""
+    try:
+        from reminder_turn_id import bind_turn
+        bind_turn("chat", user_id, session_id, client_msg_id or "")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def chat_stream_generator(
     message: str,
     session_id: str,
@@ -1474,8 +1506,10 @@ async def chat_stream_generator(
     *,
     req_panel_id: str | None = None,
     channel: str = "chat",
+    client_msg_id: str | None = None,
 ):
     user_id = user["user_id"]
+    _bind_reminder_turn(user_id, session_id, client_msg_id)
     await _ensure_user_and_chat_session(session_id, user_id)
     # Persist user turn immediately — enables history for Zoe Agent on the NEXT request
     await _save_chat_message(session_id, "user", message, user_id=user_id)
@@ -1667,7 +1701,8 @@ async def chat_stream_generator(
                 _fp_comp = (getattr(_fp_res, "ui", None) or {}).get("zoe_component")
                 if _fp_comp:
                     yield emit(CustomEvent(name="zoe.component", value=_fp_comp))
-                asyncio.ensure_future(_persist_memory_candidates(user_id, session_id, message_for_processing, _fp_reply))
+                asyncio.ensure_future(_persist_memory_candidates(user_id, session_id, message_for_processing, _fp_reply,
+                                                                 calendar_reask=getattr(_fp_res, "tier", "") == "calendar_reask"))
                 asyncio.ensure_future(_save_chat_message(session_id, "assistant", _fp_reply, user_id=user_id, message_id=_claim_mid()))
                 yield emit(RunFinishedEvent(type=EventType.RUN_FINISHED, thread_id=session_id, run_id=run_id))
                 # Close out the run row (opened status="running" at the top); every
@@ -1760,7 +1795,9 @@ async def chat_stream_generator(
                 )
                 _classified = await _classify(message_for_processing, context=_chat_ctx, timeout=2.0)
                 if _classified and _classified.confidence >= CONFIDENCE_EXECUTE_THRESHOLD:
-                    intent = _classified
+                    # the detector's own rule for an intent found in a conversation (intent_router.in_conversation): it carries
+                    # this chat's id, so a reminder it makes is filed under THIS chat, and any other intent ends "cancel that"
+                    intent = _in_conversation(_classified, user_id, session_id)
                     _chat_ctx.activate(intent.name, getattr(intent, "slots", {}), message_for_processing)
                     _bounded_lru_set(_CHAT_CONTEXTS, session_id, _chat_ctx, max_size=_MAX_CHAT_CONTEXT_SESSIONS)
                     logger.info("Tier 0.5 hit: %s confidence=%.2f", intent.name, intent.confidence)
@@ -2409,6 +2446,8 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
     traffic_class.refine_for_session(session_id)   # a QA/demo-minted session is not household traffic (only ever demotes)
     await _ensure_user_and_chat_session(session_id, user_id)
 
+    # an id the client minted ONCE for this message and resends on a retry: a retried reminder create is then the same request
+    _client_msg_id = body.get("client_msg_id") if isinstance(body.get("client_msg_id"), str) else None
     if stream:
         # Wrap the generator with a per-session lock so parallel SSE connections
         # for the same session don't interleave long-running agent calls — and so
@@ -2420,6 +2459,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
                 user,
                 req_panel_id=req_panel_id,
                 channel=req_channel,
+                client_msg_id=_client_msg_id,
             ),
             media_type="text/event-stream",
             headers={
@@ -2451,6 +2491,7 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
             }
         try:
             approval_token, message_for_processing = _extract_approval_token(message)
+            _bind_reminder_turn(user_id, session_id, _client_msg_id)
             # Persist the user turn on the non-stream path as well. The stream
             # path does this inside chat_stream_generator; without this the
             # nightly digest would see an empty chat_messages table for any
@@ -2523,7 +2564,8 @@ async def chat(request: Request, user: dict = Depends(resolve_acting_user), stre
                     _fp_reply = _fp_res.reply
                     asyncio.ensure_future(
                         _persist_memory_candidates(
-                            user_id, session_id, message_for_processing, _fp_reply
+                            user_id, session_id, message_for_processing, _fp_reply,
+                            calendar_reask=getattr(_fp_res, "tier", "") == "calendar_reask",
                         )
                     )
                     await _save_chat_message(session_id, "assistant", _fp_reply, user_id=user_id)

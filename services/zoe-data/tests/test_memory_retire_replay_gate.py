@@ -90,12 +90,17 @@ def test_both_steps_go_through_runwrite_and_only_step_one_is_the_read():
 
 
 def test_runwrite_keeps_the_replay_gate_ahead_of_the_dispatch_and_unconditional_on_the_read_flag():
+    """Negative controls run when the dispatch line changed (2026-11-29): moving the replay gate below the
+    ``dispatchIntent`` line makes this fail (order assert); writing ``isRead`` into the gate line makes it fail too."""
     src = _src()
     lo, hi = _span(src, "async function runWrite(")
     body = src[lo:hi]
     gate = "if (isReplayTurn(signal) && actingUserId(signal)) return successFallback;"
     assert gate in body, "runWrite lost its replay gate - every write AND memory_retire step 1 would dispatch on a replay turn"
     assert body.index(gate) < body.index("dispatchIntent(intent"), "the replay gate must come BEFORE the dispatch"
-    # the read flag may relax only the two gates that exist to stop a WRITE; it must never appear on the replay gate's line
+    # the read flag may relax only the two gates that exist to stop a WRITE; it must never appear on the replay gate's line.
+    # Its one other use is on the dispatch itself: `!isRead` tells dispatchIntent this is a write, so a write sent with no
+    # answer is reported as "outcome unknown, do not try again" (it decides wording only, after every gate has passed).
     uses = [ln.strip() for ln in body.splitlines() if "isRead" in ln and not ln.strip().startswith("//")]
-    assert uses == ["isRead = false,", "if (!isRead && !allowWrites()) {", "if (!isRead && isTurnUntrusted(signal)) return untrustedWriteRefusal(dryRunItem, turnUntrustedSource(signal));"], uses
+    assert uses == ["isRead = false,", "if (!isRead && !allowWrites()) {", "if (!isRead && isTurnUntrusted(signal)) return untrustedWriteRefusal(dryRunItem, turnUntrustedSource(signal));",
+                    "const out = await dispatchIntent(intent, slots, service, signal, !isRead);"], uses

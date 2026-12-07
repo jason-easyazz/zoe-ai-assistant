@@ -9,6 +9,7 @@ nothing and nothing is read, a minor gets no night-mind thread, the forget paths
 from __future__ import annotations
 
 import asyncio
+import datetime as _dt
 import datetime as dt
 import json
 import logging
@@ -126,6 +127,11 @@ def lab(monkeypatch):
     monkeypatch.setattr(manner_block, "is_adult", adult)
     monkeypatch.setattr(nc, "_name", name)
     monkeypatch.setattr(nc, "_dates", dates)
+
+    async def no_promises(_uid, _mutes=()):       # the commitments store is not in the lab: no open promise unless a test seeds one
+        return ()
+
+    monkeypatch.setattr(nc, "_promises", no_promises)
     # The suite's threads are dated 2026-11-03 and its TODAY is 2026-11-04: freeze the card's "now" there. Left on the wall clock, every
     # build/serve test went red once the real date passed THREAD_RECENT_DAYS from the seeds (2026-11-09, all PRs' validate at once).
     # A ``now`` the test passes (card_for(now=...)) is still honoured.
@@ -772,3 +778,229 @@ def test_the_strict_mute_read_raises_where_the_lenient_one_says_none(monkeypatch
         asyncio.run(restraint.list_mutes_strict("zed_strict"))
     assert "zed_strict" not in restraint._mute_cache, "a failed read is never cached"
 
+
+
+# ── open promises (roadmap Next 1, owner yes 2026-12-05) ──────────────────────────────
+def test_promises_compose_and_drop_in_order():
+    """An open promise is kept longest when the budget binds (dropped after the fact, the threads and the date)."""
+    inp = nc.Inputs(name="Zed", promises=(("c1", "2026-11-05T17:00:00Z", "remind you about the plumber"),),
+                    facts=(("m1", WALK),))
+    lines = nc.compose(inp, TODAY)
+    kinds = [k for k, _t, _r in lines]
+    assert kinds == ["speaker", "promise", "fact"]
+    assert lines[1][1].startswith("You said you would: remind you about the plumber (by ") and lines[1][2] == "commitments:c1"
+    big = nc.Inputs(name="Zed", promises=(("c1", "", "字" * 30),), facts=(("m1", "字" * 120),),
+                    threads=tuple((f"o{i}", "2026-11-03", "字" * 110) for i in range(2)))
+    small = [k for k, _t, _r in nc.compose(big, TODAY)]
+    assert "promise" in small and "fact" not in small
+
+
+def _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", "check back about the car service"),)):
+    async def promises(_uid, _mutes=()):
+        return tuple(rows)
+    monkeypatch.setattr(nc, "_promises", promises)
+
+
+def test_a_kept_promise_drops_its_line_at_serve(lab, monkeypatch):
+    import commitments
+
+    _seed_promises(monkeypatch)
+    open_ids = {"c1"}
+
+    async def still_open(_uid, ids):
+        return {i: "check back about the car service" for i in ids if i in open_ids}
+
+    monkeypatch.setattr(commitments, "still_open", still_open)
+    _built(lab, monkeypatch)
+    card = serve()
+    assert "You said you would: check back about the car service" in card
+    open_ids.clear()                                       # the promise was kept: its line goes on the next turn
+    nc.invalidate(UID)
+    card = serve()
+    assert "You said you would" not in card and "They told you:" in card
+
+
+def test_an_unreadable_promise_status_drops_the_promise_line(lab, monkeypatch):
+    import commitments
+
+    _seed_promises(monkeypatch)
+
+    async def broken(_uid, _ids):
+        raise RuntimeError("db down")
+
+    async def fine(_uid, ids):
+        return {i: "check back about the car service" for i in ids}
+
+    monkeypatch.setattr(commitments, "still_open", fine)        # readable while the card is BUILT
+    _built(lab, monkeypatch)
+    monkeypatch.setattr(commitments, "still_open", broken)      # unreadable at SERVE time
+    nc.invalidate(UID)
+    assert "You said you would" not in serve()
+
+
+_REAL_PROMISES = nc._promises        # captured at import, before the autouse lab fixture stubs it
+
+
+def test_a_promise_about_a_private_subject_never_enters(lab, monkeypatch):
+    """Every line obeys the card's class rule: a promise whose subject is health (or money, grief ...) is left out."""
+    import commitments
+
+    async def rows(_uid, _limit=2):
+        return [("c1", "remind", "2026-11-05T17:00:00Z", "check back about your blood pressure medication"),
+                ("c2", "remind", "2026-11-05T18:00:00Z", "remind you to call the plumber")]
+
+    monkeypatch.setattr(commitments, "open_promises", rows)
+    got = asyncio.run(_REAL_PROMISES(UID, []))
+    assert [p[0] for p in got] == ["c2"]
+
+
+# ── Review 5 December (#2796): the promise line is re-checked at SERVE ────────────────────────────
+def test_serve_checks_a_promise_mute_and_forget_against_the_whole_subject_not_the_display_cut(lab, monkeypatch):
+    """Review 5 December (#2796): ``still_open`` supplies the full subject, so a mute naming a word past the 90-char display cut drops
+    the promise line at serve."""
+    import commitments
+
+    long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar parcel"
+    _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
+
+    async def still_open(_uid, ids):
+        return {i: long_about for i in ids}
+
+    monkeypatch.setattr(commitments, "still_open", still_open)
+    _built(lab, monkeypatch)
+    assert "You said you would" in serve()
+    assert "Zanzibar" not in serve(), "the display line is cut before the tail"
+
+    async def mutes(_uid):
+        return [restraint.Mute(id="mu2", stems=frozenset(restraint.stems("Zanzibar")))]
+
+    monkeypatch.setattr(restraint, "list_mutes", mutes)
+    nc.invalidate(UID)
+    assert "You said you would" not in serve()
+
+
+def test_a_promise_muted_by_its_commitments_source_is_not_served_again(lab, monkeypatch):
+    """Review on #2796: commitments keys a promise ``commitments:<id>`` (restraint keeps that reference in the mute); the card used
+    ``commitment:<id>``, so a mute of the surfaced promise never matched and the promise came back."""
+    import commitments
+
+    _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", "remind you about the plumber"),))
+
+    async def still_open(_uid, ids):
+        return {i: "remind you about the plumber" for i in ids}
+
+    monkeypatch.setattr(commitments, "still_open", still_open)
+    _built(lab, monkeypatch)
+    assert "You said you would" in serve()
+
+    async def mutes(_uid):
+        return [restraint.Mute(id="mu-c", thread_ref="commitments:c1", stems=frozenset())]
+
+    monkeypatch.setattr(restraint, "list_mutes", mutes)
+    nc.invalidate(UID)
+    assert "You said you would" not in serve()
+
+
+def test_forgetting_a_name_past_the_promise_cut_still_erases_the_card(lab, monkeypatch):
+    """Review on #2796: a promise line keeps only the first PROMISE_CHARS of its subject, so a forgotten name past the cut was not
+    in the stored card and erase_entity left it readable. The full subject is checked; a name it carries drops the card."""
+    import commitments
+
+    long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar parcel"
+    _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
+
+    async def still_open(_uid, ids):
+        return {i: long_about for i in ids}
+
+    monkeypatch.setattr(commitments, "still_open", still_open)
+    st, _svc = _built(lab, monkeypatch)
+    assert asyncio.run(nc.erase_entity(UID, "Nobody")) == 0 and UID in st.rows        # control: a name nothing carries
+    assert asyncio.run(nc.erase_entity(UID, "Zanzibar")) == 1 and UID not in st.rows
+
+
+
+def test_a_promise_deadline_is_shown_as_the_household_local_day(monkeypatch):
+    """Review on #2796: commitments stores UTC; a deadline of 2026-12-06T23:00Z is Monday 7 Dec 07:00 in Perth, not Sunday."""
+    import time_utils
+
+    monkeypatch.setattr(time_utils, "zoe_timezone", lambda: dt.timezone(dt.timedelta(hours=8)))
+    assert nc._due_day("2026-12-06T23:00:00Z") == dt.date(2026, 12, 7)
+    assert nc._due_day("2026-12-06T10:00:00Z") == dt.date(2026, 12, 6)      # control: same day either way
+    assert nc._due_day("2026-12-06") == dt.date(2026, 12, 6)                # a bare date is kept
+    lines = nc.compose(nc.Inputs(promises=(("c1", "2026-12-06T23:00:00Z", "call the plumber"),)), TODAY)
+    assert "(by Mon 7 Dec)" in " ".join(t for _k, t, _r in lines)
+
+
+def test_a_promise_whose_full_subject_is_now_unspeakable_is_not_served(lab, monkeypatch):
+    """Review on #2796: promise lines were re-checked for open status, mutes and forgotten names, but not against the card's own
+    speakability rules on the FULL subject; a subject classified private after the build must not be served."""
+    import commitments
+
+    long_about = "check back about the car service and also " + "x " * 30 + "the PRIVATEWORD parcel"
+    _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
+
+    async def still_open(_uid, ids):
+        return {i: long_about for i in ids}
+
+    monkeypatch.setattr(commitments, "still_open", still_open)
+    _built(lab, monkeypatch)
+    assert "You said you would" in serve()
+    real = nc._speakable
+    monkeypatch.setattr(nc, "_speakable", lambda text, meta, ref, mutes: "PRIVATEWORD" not in text and real(text, meta, ref, mutes))
+    nc.invalidate(UID)
+    assert "You said you would" not in serve()
+
+
+def test_with_the_card_off_a_forget_drops_a_card_with_promises_without_reading_the_store(lab, monkeypatch):
+    """Reviews on #2796: with ZOE_MEMORY_NOW_CARD off the forget path reads no promise store, yet a stored card that carries a
+    promise is dropped (its full subject may name the forgotten entity past the display cut)."""
+    import commitments
+
+    long_about = "check back about the car service and also " + "x " * 30 + "the Zanzibar parcel"
+    _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", long_about),))
+    calls = []
+
+    async def still_open(_uid, ids):
+        calls.append(ids)
+        return {i: long_about for i in ids}
+
+    monkeypatch.setattr(commitments, "still_open", still_open)
+    st, _svc = _built(lab, monkeypatch)
+    monkeypatch.setenv("ZOE_MEMORY_NOW_CARD", "off")
+    calls.clear()
+    # card off (reviews on #2796): no store reads, but a stored card carrying a promise is dropped - a forget is complete
+    assert asyncio.run(nc.erase_entity(UID, "Zanzibar")) == 1 and UID not in st.rows
+    assert calls == [], "the promise store was read with the card off"
+
+
+
+def test_a_rebuild_that_gathered_a_promise_before_its_forget_does_not_keep_it_stored(lab, monkeypatch):
+    """Review on #2796: a rebuild can gather a promise, pause, and write after a forget erased the commitment; the written
+    promises are re-checked and a card carrying one that is gone is removed."""
+    import commitments
+
+    _seed_promises(monkeypatch, rows=(("c1", "2026-11-05T17:00:00Z", "call the plumber"),))
+
+    async def gone(_uid, ids):
+        return {}
+
+    monkeypatch.setattr(commitments, "still_open", gone)
+    st, _backend = lab
+    seed_thread(_backend, "th01", "the shed roof is finally going up on Saturday")
+    import memory_service
+
+    monkeypatch.setattr(memory_service, "get_memory_service", lambda: FakeSvc([row("m01", WALK)]))
+    monkeypatch.setenv("ZOE_MEMORY_NOW_CARD", "on")
+    out = asyncio.run(nc.rebuild(UID))
+    assert out["status"] == "promise_gone_since_gather" and UID not in st.rows
+
+
+
+def test_the_card_says_what_zoe_promised_to_do_not_just_the_subject():
+    """Review on #2796: 'I'll remind you about the plumber' and 'I'll check back about the plumber' both stored about='about the
+    plumber'; dropping the kind made both lines 'You said you would: about the plumber'."""
+    lines = nc.compose(nc.Inputs(promises=(("c1", "", "about the plumber", "remind"), ("c2", "", "about the plumber", "check_back"))),
+                       TODAY)
+    texts = [t for k, t, _r in lines if k == "promise"]
+    assert "You said you would: remind them about the plumber" in texts
+    assert "You said you would: check back about the plumber" in texts

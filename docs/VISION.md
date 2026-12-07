@@ -61,6 +61,9 @@ Not a chatbot. A presence that grows with you.
     speaking, so it is OUTSIDE this rule. It still obeys the call rules: everyone rings first,
     only adults drop in, guests can't call, quiet hours hold. (Owner decision, 2026-10-18;
     `docs/knowledge/lan-intercom.md`.)
+    **Owner amendment, 2026-12-06:** once Zoe has a video camera and presence detection, she may
+    speak first; until then Principle 10 holds. (Not a build instruction; no spoken-first feature is
+    built or enabled by this line.)
 
 ## 🗂️ Where things live (the hierarchy)
 | Layer | File | Holds |

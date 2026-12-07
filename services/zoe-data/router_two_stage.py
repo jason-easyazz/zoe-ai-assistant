@@ -40,6 +40,20 @@ Env (defaults = the proven config):
   ZOE_ROUTER_HEAD_MLP_PATH        services/zoe-data/models/router_head_mlp.joblib
                                   (numpy backend reads the .npz/.json beside it)
   ZOE_ROUTER_HEADS_BACKEND        numpy (default) | joblib (one-release fallback)
+  ZOE_ROUTER_POLICY               legacy (default) | agree. `legacy` is everything
+                                  above, unchanged. `agree` = the 2026-12 promotion
+                                  (docs/knowledge/router-promotion-2026-12.md):
+                                  the 17-area calibrated head
+                                  models/router_head_agree.{npz,json}, a 0.4
+                                  confidence gate, a per-area floor SHORTCUT, and
+                                  stage 2 over 25 tools + chat with a MANDATORY
+                                  routing token; it acts only when stage 2's
+                                  unrestricted choice agrees with stage 1's area.
+                                  Needs the gen3-r5 GGUF on the sidecar (indices
+                                  0-20 identical to r2, so `legacy` stays safe on
+                                  it). Unknown value → WARNING + legacy. The
+                                  legacy-only knobs (GATE, HEAD_MIN_CONF,
+                                  HEAD_MLP_PATH) do not apply to `agree`.
 """
 from __future__ import annotations
 
@@ -164,13 +178,15 @@ def gate_reason(top: str, conf: float) -> Optional[str]:
     """Why stage 1 abstains (→ chat lane), or None when it may call a tool.
 
       chat_top    the head's top class is chat
-      below_gate  conf < ZOE_ROUTER_TWO_STAGE_GATE (the 0.5 chat gate)
+      below_gate  conf < ZOE_ROUTER_TWO_STAGE_GATE (the 0.5 chat gate), or conf
+                  not a finite number (NaN compares false both ways and would
+                  otherwise slip through to a tool decode)
       low_conf    gate <= conf < ZOE_ROUTER_HEAD_MIN_CONF on a non-chat top —
                   too unsure to hand a deterministic tool the turn
     """
     if top == "chat":
         return "chat_top"
-    if conf < gate():
+    if not math.isfinite(conf) or conf < gate():
         return "below_gate"
     if conf < min_conf():
         return "low_conf"
@@ -288,19 +304,29 @@ def validate_call(name: Optional[str], args: dict[str, Any],
     return name, {k: v for k, v in args.items() if k in TOOL_ARGS[name]}
 
 
-def _post_sidecar(text: str, grammar: str) -> str:
-    payload = {
+def _sidecar_payload(text: str, grammar: str) -> dict:
+    """The routing request body. Legacy sends exactly this (pinned in tests)."""
+    return {
         "model": "functiongemma", "temperature": 0, "max_tokens": 64,
         "stop": ["<end_function_call>"], "grammar": grammar,
         "messages": [{"role": "system", "content": SYSTEM_PROMPT},
                      {"role": "user", "content": text}],
     }
+
+
+def _post_payload(payload: dict, timeout: Optional[float] = None) -> dict:
     req = urllib.request.Request(
         f"{sidecar_url()}/v1/chat/completions",
         data=json.dumps(payload).encode(),
         headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout_s()) as r:
-        resp = json.load(r)
+    with urllib.request.urlopen(req, timeout=timeout_s() if timeout is None else timeout) as r:
+        return json.load(r)
+
+
+def _post_sidecar(text: str, grammar: str, timeout: Optional[float] = None) -> str:
+    # legacy calls it without `timeout` (the full client timeout); agree passes what is
+    # left of its one budget. The request body is the same either way.
+    resp = _post_payload(_sidecar_payload(text, grammar), timeout=timeout)
     return resp["choices"][0]["message"].get("content") or ""
 
 
@@ -313,6 +339,371 @@ def sidecar_healthy(timeout: float = 2.0) -> bool:
         return False
 
 
+# ── ZOE_ROUTER_POLICY=agree (2026-12 promotion) ─────────────────────────────
+POLICY_DEFAULT = "legacy"
+POLICIES = ("legacy", "agree")
+
+
+def policy() -> str:
+    """ZOE_ROUTER_POLICY through the flag registry (typed_env.flag): call-time,
+    case-insensitive; an unknown value logs one typed_env warning and runs
+    `legacy`, so a typo can never switch the new rule on."""
+    try:
+        import typed_env
+
+        val = typed_env.flag("ZOE_ROUTER_POLICY")
+    except Exception as exc:  # registry/env trouble must never break routing
+        logger.warning("ZOE_ROUTER_POLICY unreadable (%s) — using %r", exc, POLICY_DEFAULT)
+        return POLICY_DEFAULT
+    return val if val in POLICIES else POLICY_DEFAULT
+
+
+# Stage-2 routing tokens of the gen3-r5 checkpoint
+# (labs/functiongemma-finetune/data/tool_map_gen2.json): tool -> K of <unusedK>.
+# 0-19 and chat=20 are IDENTICAL to r2 (the legacy grammar's range(21)); the
+# five tools added in gen2 take 21-25.
+AGREE_CHAT_INDEX = 20
+AGREE_TOOL_INDEX: dict[str, int] = {
+    "get_time": 0, "recall_memory": 1, "shopping_list_add": 2, "get_weather": 3,
+    "list_reminders": 4, "show_calendar": 5, "show_list": 6, "set_timer": 7,
+    "add_reminder": 8, "add_calendar_event": 9, "create_note": 10,
+    "add_to_list": 11, "list_remove": 12, "note_search": 13, "journal": 14,
+    "people": 15, "media": 16, "home": 17, "remember_fact": 18,
+    "remember_emotional_moment": 19,
+    "alarm": 21, "memory_retire": 22, "web_search": 23, "send_message": 24,
+    "routine": 25,
+}
+# Tool -> stage-1 area (labs/functiongemma-finetune/data/tool_areas_gen2.json).
+# For the 20 legacy tools this equals TOOL_DOMAIN (pinned in tests), so every
+# area a decision can ACT in is a domain the callers already know.
+AGREE_TOOL_AREA: dict[str, str] = {
+    **TOOL_DOMAIN,
+    "alarm": "alarms", "memory_retire": "memory", "web_search": "lookups",
+    "send_message": "messages", "routine": "routines",
+}
+AGREE_AREA_TOOLS: dict[str, list[str]] = {}
+for _t in sorted(AGREE_TOOL_INDEX, key=AGREE_TOOL_INDEX.get):
+    AGREE_AREA_TOOLS.setdefault(AGREE_TOOL_AREA[_t], []).append(_t)
+del _t
+# Tools stage 2 can now NAME but the two-stage route cannot EXECUTE: the route
+# dispatches by area through expert_dispatch, which has no plan for alarms /
+# lookups / messages / routines, and its memory plan is recall/store, not a
+# retire (a forget command there runs forget-LAST, the wrong row). Choosing one
+# hands the turn back to the brain (reason no_executor) — never a silent no-op,
+# never a confident "no tool". Wire one here only together with its executor.
+AGREE_NO_EXECUTOR: dict[str, str] = {
+    "alarm": "no alarms plan in expert_dispatch",
+    "memory_retire": "memory plan stores/recalls; it never retires a named fact",
+    "web_search": "no lookups plan in expert_dispatch (brain web tool is flag-gated)",
+    "send_message": "no messages plan in expert_dispatch; no brain send tool yet",
+    "routine": "no routines plan in expert_dispatch; no brain routine tool yet",
+}
+# Stage-1 confidence gate of the chosen rule ("P6, top-1, shortcut, c>=0.4",
+# labs/functiongemma-finetune/e2e_sweep2.py World.evaluate). Calibrated
+# probability, NOT comparable with the legacy 0.5/0.70 raw-probability gates.
+AGREE_MIN_CONF = 0.4
+# RETIRE GUARD. A "that has changed / forget X" utterance acted on as a STORING
+# memory tool stores the very fact being retired. When the chosen tool is one of
+# these and memory_retire's first-token logit is within AGREE_RETIRE_MARGIN of the
+# chosen tool's, hand back (reason retire_near). Margin in logit units,
+# chosen on eval_v2 SELECT + dev only, on the SERVED Q8 logprobs (the smallest
+# margin that catches select's retire-as-storing row, gap 3.52; the bf16 dumps put
+# it at 2.94) — docs/knowledge/router-promotion-2026-12.md → "Retire guard".
+# The scores cost a SECOND, one-token call made ONLY for a storing winner
+# (_first_token_logprobs): llama-server's `logprobs` (post_sampling_probs unset) are
+# the raw softmax over the whole vocabulary before any grammar, so that call sends
+# no grammar; the slot's prompt cache (cache_prompt, on by default) makes it a
+# one-token evaluation. It gets what is left of the ZOE_ROUTER_TWO_STAGE_TIMEOUT_S
+# budget; failure, timeout or an unusable answer hands back (retire_unknown).
+# EVERY tool that acts in the memory area: the route dispatches by AREA
+# (semantic_router.route → fast_tiers → expert_dispatch.dispatch("memory") →
+# kind "expert" → store_fact, expert_dispatch.py:248-253), and store_fact
+# re-reads the words itself — a statement is STORED, a forget command runs
+# forget_last (expert_dispatch.py:717-753) — whichever memory tool was picked.
+# So a recall_memory pick on a retire-ish statement is as dangerous as remember_*.
+AGREE_RETIRE_GUARDED = frozenset(
+    t for t in AGREE_AREA_TOOLS["memory"] if t not in AGREE_NO_EXECUTOR)
+AGREE_RETIRE_MARGIN = 4.0
+AGREE_TOP_LOGPROBS = 20
+# Gemma's tokenizer places <unusedK> at token id K + 6 (pinned in the manifest).
+AGREE_TOKEN_ID_BASE = 6
+# A sidecar call with this little of the budget left is not made (the decode: None;
+# the guard's call: hand back retire_unknown / no_time).
+AGREE_MIN_CALL_S = 0.05
+
+_AGREE = None
+_AGREE_FAILED = False
+
+
+def _agree_head_path() -> str:
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "models", "router_head_agree.joblib")
+
+
+def _ensure_agree():
+    """Lazy-load (head, calibration) for `agree`; a failure disables it for
+    good (decide() then returns None → the caller's fallback, as on main)."""
+    global _AGREE, _AGREE_FAILED
+    if _AGREE is not None or _AGREE_FAILED:
+        return _AGREE
+    with _LOCK:
+        if _AGREE is not None or _AGREE_FAILED:
+            return _AGREE
+        try:
+            import router_heads_numpy
+
+            path = _agree_head_path()
+            head = router_heads_numpy.load_head(path)
+            with open(router_heads_numpy.sidecar_paths(path)[1], encoding="utf-8") as fh:
+                cal = json.load(fh)["calibration"]
+            classes = [str(c) for c in head.classes_]
+            if [str(c) for c in cal["classes"]] != classes or "chat" not in classes:
+                raise ValueError("calibration classes != head classes_")
+            unknown = sorted(set(AGREE_AREA_TOOLS) - set(classes))
+            if unknown:
+                raise ValueError(f"tool areas missing from the head: {unknown}")
+            cal = {"classes": classes, "temperature": float(cal["temperature"]),
+                   "floors": {str(k): float(v) for k, v in cal["floors"].items()},
+                   "margin": float(cal["margin"])}
+            nums = [cal["temperature"], cal["margin"], *cal["floors"].values()]
+            if not all(math.isfinite(x) for x in nums) or cal["temperature"] <= 0:
+                raise ValueError("calibration holds a non-finite number or temperature <= 0")
+            _AGREE = (head, cal)
+            logger.info("two_stage agree head loaded %s (%d areas, T=%.3g, backend=%s)",
+                        path, len(classes), cal["temperature"],
+                        router_heads_numpy.backend())
+        except Exception as exc:
+            _AGREE_FAILED = True
+            logger.warning("two_stage agree head load failed (agree disabled, "
+                           "non-fatal): %s", exc)
+    return _AGREE
+
+
+def agree_proba(head, cal: dict, vec):
+    """Calibrated stage-1 probabilities in cal["classes"] order — the exact
+    computation of e2e_sweep2.stage1_probs: softmax(log(clip(p, 1e-12, 1)) / T)."""
+    import numpy as np
+
+    p = np.asarray(head.predict_proba(np.asarray(vec, dtype=np.float32).reshape(1, -1))[0],
+                   dtype=np.float64)
+    if not np.all(np.isfinite(p)):
+        # the clip below would turn inf into a confident 1.0: report it as unusable
+        return np.full(p.shape, np.nan)
+    z = np.log(np.clip(np.asarray(p, dtype=np.float64), 1e-12, 1)) / cal["temperature"]
+    z -= z.max()
+    P = np.exp(z)
+    return P / P.sum()
+
+
+def build_agree_grammar(tools: list[str], chat: bool) -> str:
+    """GBNF for `agree`: one alternative PER TOOL whose routing token is forced
+    together with its own name, so token and `call:name` cannot disagree and the
+    first sampled token is the routing token. Greedy decoding (temperature 0)
+    under this grammar is the argmax over exactly these routing tokens — the lab
+    rule's choice: `chat=True` + all 25 tools = the unrestricted choice;
+    `chat=False` + one area's tools = the shortcut's restricted choice.
+    """
+    tools = sorted(tools, key=AGREE_TOOL_INDEX.__getitem__)
+    alts = (["chat"] if chat else []) + [f"t{AGREE_TOOL_INDEX[t]}" for t in tools]
+    lines = [f"root ::= {' | '.join(alts)}"]
+    if chat:
+        lines.append(f'chat ::= "<unused{AGREE_CHAT_INDEX}>"')
+    for t in tools:
+        k = AGREE_TOOL_INDEX[t]
+        lines.append(f't{k} ::= "<unused{k}>" "<start_function_call>call:{t}" '
+                     '"{" inner "}" "<end_function_call>"')
+    # INVARIANT (same as build_grammar): inner stays brace-free — _CALL_RE's
+    # greedy `(.*)` depends on it. Change the two together.
+    lines.append("inner ::= [^{}]*")
+    return "\n".join(lines)
+
+
+_ROUTING_TOKEN_RE = re.compile(r"<unused(\d+)>")
+
+
+def _first_token_logprobs(text: str, timeout: float) -> Optional[dict]:
+    """The retire guard's second call: the same prompt, ONE token, no grammar,
+    `logprobs` on. Returns the first generated token's logprob entry or None.
+    llama.cpp b9733: `logprobs: true` sets n_probs = top_logprobs
+    (tools/server/server-common.cpp); with post_sampling_probs unset the list is the
+    raw-logit softmax over the full vocabulary (server-context.cpp
+    populate_token_probs → get_token_probabilities), the same with or without a
+    grammar, with token ids ("id") even for special tokens whose text is not rendered."""
+    payload = {"model": "functiongemma", "temperature": 0, "max_tokens": 1,
+               "messages": [{"role": "system", "content": SYSTEM_PROMPT},
+                            {"role": "user", "content": text}],
+               "logprobs": True, "top_logprobs": AGREE_TOP_LOGPROBS}
+    choice = _post_payload(payload, timeout=timeout)["choices"][0]
+    lp = (choice.get("logprobs") or {}).get("content") or []
+    return lp[0] if lp and isinstance(lp[0], dict) else None
+
+
+def _retire_gap(first, name: str) -> tuple[Optional[float], Optional[str]]:
+    """(logit gap winner − memory_retire, problem) from a first-token logprob entry.
+    Logprob differences equal logit differences (one softmax); memory_retire absent
+    from the list is bounded by the lowest listed logprob (that bound is returned).
+    Usable only when every listed entry is well formed (dict, int id, finite number)
+    and the winner is listed; json accepts NaN/Infinity, and a NaN gap would pass
+    any comparison — so anything non-finite is a problem, never a gap:
+      no_logprobs   no entry / no list / empty list / the winner is not listed
+      (bad_logprobs also covers a repeated token id)
+      short_logprobs fewer entries than requested and memory_retire not among them
+      bad_logprobs  a malformed entry, a non-int id, a non-finite score or gap"""
+    if not isinstance(first, dict):
+        return None, "no_logprobs"
+    entries = first.get("top_logprobs")
+    if not isinstance(entries, list) or not entries:
+        return None, "no_logprobs"
+    top: dict[int, float] = {}
+    for e in entries:
+        if not isinstance(e, dict):
+            return None, "bad_logprobs"
+        tid, lp = e.get("id"), e.get("logprob")
+        if (not isinstance(tid, int) or isinstance(tid, bool)
+                or not isinstance(lp, (int, float)) or isinstance(lp, bool)
+                or not math.isfinite(lp)):
+            return None, "bad_logprobs"
+        if tid in top:
+            return None, "bad_logprobs"      # a repeated id could pad the list to "complete"
+        top[tid] = float(lp)
+    cid = AGREE_TOOL_INDEX[name] + AGREE_TOKEN_ID_BASE
+    rid = AGREE_TOOL_INDEX["memory_retire"] + AGREE_TOKEN_ID_BASE
+    if cid not in top:
+        return None, "no_logprobs"
+    if rid not in top and len(entries) < AGREE_TOP_LOGPROBS:
+        # a SHORT list says nothing about retire's real score: the lowest entry is no bound
+        return None, "short_logprobs"
+    gap = top[cid] - (top[rid] if rid in top else min(top.values()))
+    if not math.isfinite(gap):
+        return None, "bad_logprobs"
+    return gap, None
+
+
+def _decide_agree(text: str, vec) -> Optional[dict]:
+    """`decide()` under ZOE_ROUTER_POLICY=agree. Same contract: never raises;
+    None = infrastructure failure; tool None + domain chat = the brain answers.
+    Every no-tool outcome carries path "handback" and a reason:
+      chat_top / below_gate (gated: stage 1 said chat / under the 0.4 gate)
+      s2_chat     stage 2's unrestricted choice was the chat token
+      disagree    stage 2 chose a tool outside stage 1's top non-chat area
+      no_executor the chosen tool has no executor on this route (AGREE_NO_EXECUTOR)
+      retire_near a memory-area tool was chosen with memory_retire within
+                  AGREE_RETIRE_MARGIN of it (gap <= margin)
+      bad_scores  stage 1 produced a non-finite probability (gated)
+      no_time     the decode answered after the one client budget ran out
+      retire_unknown  the guard's second call failed, timed out or was unusable
+      malformed / token_mismatch  output not one legal call / token != name
+    `candidate_tool` names what stage 2 chose on a disagree / no_executor /
+    retire_near / retire_unknown (+ `retire_gap`, `retire_problem`).
+    """
+    # ONE client budget for the whole decision, started at ENTRY: a first head load,
+    # or a wait on the load lock, spends it too. The decode gets what is left (none
+    # left = None, as a timed-out decode); the retire guard's call gets the rest.
+    t0 = time.perf_counter()
+    try:
+        import numpy as np
+
+        budget = timeout_s()
+        if not (math.isfinite(budget) and budget > 0):
+            raise ValueError("ZOE_ROUTER_TWO_STAGE_TIMEOUT_S is not a positive finite number")
+
+        def left() -> float:
+            return budget - (time.perf_counter() - t0)
+
+        loaded = _ensure_agree()
+        if loaded is None:
+            return None
+        head, cal = loaded
+        classes = cal["classes"]
+        P = agree_proba(head, cal, vec)
+        order = np.argsort(-P)                       # == e2e_sweep2 World.stage1
+        top, conf = classes[order[0]], float(P[order[0]])
+        margin = conf - float(P[order[1]])
+        nc_top = next(classes[i] for i in order if classes[i] != "chat")
+        base = {"policy": "agree", "shortlist": [nc_top], "head_top": top,
+                "head_conf": round(conf, 4), "head_margin": round(margin, 4)}
+
+        def done(**kw) -> dict:
+            return {**base, **kw, "ms": round((time.perf_counter() - t0) * 1000, 1)}
+
+        def handback(reason: str, gated: bool = False, **kw) -> dict:
+            return done(tool=None, domain="chat", args={}, gated=gated,
+                        reason=reason, path="handback", **kw)
+
+        if not (np.all(np.isfinite(P)) and math.isfinite(margin)):
+            # a NaN/inf probability passes no comparison below: never decide on it
+            return handback("bad_scores", gated=True)
+        if top == "chat":
+            return handback("chat_top", gated=True)
+        shortcut = (conf >= cal["floors"].get(top, 1.0) and margin >= cal["margin"])
+        if not shortcut and conf < AGREE_MIN_CONF:
+            return handback("below_gate", gated=True)
+        if shortcut:
+            legal, path = AGREE_AREA_TOOLS.get(top, []), "shortcut"
+            if not legal:
+                return handback("malformed")
+            if all(t in AGREE_NO_EXECUTOR for t in legal):
+                # the restricted choice can only be a tool the route cannot run:
+                # hand back without paying for the decode
+                return handback("no_executor", candidate_tool=legal[0])
+            grammar = build_agree_grammar(legal, chat=False)
+        else:
+            legal, path = list(AGREE_TOOL_INDEX), "agree"
+            grammar = build_agree_grammar(legal, chat=True)
+        remaining = left()
+        if remaining <= AGREE_MIN_CALL_S:
+            logger.warning("two_stage decide (agree): budget spent before the decode "
+                           "(non-fatal, → fallback)")
+            return None
+        raw = _post_sidecar(text, grammar, timeout=remaining)
+        # urlopen's timeout bounds each socket operation, not the whole call: re-check the deadline
+        if left() <= 0:
+            return handback("no_time")
+        name, args = parse_call(raw)
+        if name is None:
+            bare = (raw or "").strip()
+            if path == "agree" and bare in ("", f"<unused{AGREE_CHAT_INDEX}>"):
+                return handback("s2_chat")
+            return handback("malformed")
+        if name not in legal:
+            return handback("malformed")
+        toks = _ROUTING_TOKEN_RE.findall(raw or "")
+        if toks and int(toks[0]) != AGREE_TOOL_INDEX[name]:
+            return handback("token_mismatch")
+        # no_executor wins over disagree: the reason shows where an executor would help
+        if name in AGREE_NO_EXECUTOR:
+            return handback("no_executor", candidate_tool=name)
+        if path == "agree" and AGREE_TOOL_AREA[name] != nc_top:
+            return handback("disagree", candidate_tool=name)
+        if name in AGREE_RETIRE_GUARDED:     # a memory-area act
+            # the second call gets what is left of the one client budget; any failure
+            # hands back: never store on a maybe-forget it could not rule out
+            remaining = left()
+            if remaining <= AGREE_MIN_CALL_S:
+                return handback("retire_unknown", candidate_tool=name, retire_problem="no_time")
+            try:
+                gap, problem = _retire_gap(_first_token_logprobs(text, remaining), name)
+            except Exception as exc:  # timeout / sidecar error / bad JSON
+                return handback("retire_unknown", candidate_tool=name,
+                                retire_problem=type(exc).__name__)
+            if left() <= 0:                # answered, but past the deadline: never act late
+                return handback("retire_unknown", candidate_tool=name, retire_problem="no_time")
+            if gap is None:
+                return handback("retire_unknown", candidate_tool=name, retire_problem=problem)
+            if gap <= AGREE_RETIRE_MARGIN:     # AT the margin hands back too (the safe side)
+                return handback("retire_near", candidate_tool=name, retire_gap=round(gap, 3))
+            extra = {"retire_gap": round(gap, 3)}
+        else:
+            extra = {}
+        return done(tool=name, domain=AGREE_TOOL_AREA[name],
+                    args={k: v for k, v in args.items() if k in TOOL_ARGS[name]},
+                    gated=False, path=path, **extra)
+    except Exception as exc:  # sidecar down/timeout/anything → brain fallback
+        logger.warning("two_stage decide (agree) failed (non-fatal, → fallback): %s",
+                       exc)
+        return None
+
+
 def head_verdict(vec) -> Optional[dict]:
     """Stage 1 ONLY (no sidecar call): the head's verdict on `vec`.
 
@@ -322,6 +713,13 @@ def head_verdict(vec) -> Optional[dict]:
     keyword lanes (fast_tiers.intent_gate) so the head is the authority over a
     keyword claim without paying the ~400 ms decode. None when the head is
     unavailable. NEVER raises.
+
+    Policy-independent on purpose: under ZOE_ROUTER_POLICY=agree this is still
+    the legacy 13-class head with its 0.5 gate + 0.70 floor. Those gates were
+    measured for keyword arbitration on THAT head; the agree head's calibrated
+    probabilities have no such measurement, and its four new areas (alarms,
+    lookups, messages, routines) are names no keyword lane knows. Keeping it
+    fixed also leaves the promotion's replay attributable to decide() alone.
     """
     try:
         import numpy as np
@@ -351,8 +749,11 @@ def decide(text: str, vec) -> Optional[dict]:
     plus "reason" (chat_top | below_gate | low_conf) on a gated decision.
     tool None + domain "chat" = confident no-tool (gate abstain or the
     decoder's chat escape). None = infrastructure failure → brain fallback.
-    NEVER raises.
+    NEVER raises. ZOE_ROUTER_POLICY=agree → `_decide_agree` (same contract,
+    additive fields); legacy (the default) is the body below, unchanged.
     """
+    if policy() == "agree":
+        return _decide_agree(text, vec)
     try:
         import numpy as np
 

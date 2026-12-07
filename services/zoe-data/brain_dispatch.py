@@ -470,6 +470,8 @@ def _drop_flue_only_kwargs(kwargs: dict) -> None:
     Dropped — but LOUDLY. A caller that asked for write isolation and did not get
     it must not find that out from a dirty database.
     """
+    # ``hearing_note`` (unclear_turn.py): the Flue seam appends one line for it; another lane simply answers without it.
+    kwargs.pop("hearing_note", None)
     if kwargs.pop("replay_isolation", False):
         # FAIL CLOSED (review P1): a caller that asked for write isolation must
         # get a refused turn, never a committed write with a log line. The only
@@ -592,6 +594,35 @@ async def _fallback_oneshot(message: str, session_id: str, user_id: str, **kwarg
     return await run_zoe_agent(message, session_id, user_id, **kwargs)
 
 
+def _writes_snapshot(user_id: str) -> Optional[tuple]:
+    """turn_writes marker before a flue attempt (None = unavailable: the failover then behaves as before)."""
+    try:
+        import turn_writes
+
+        return turn_writes.snapshot(user_id)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _written_since(user_id: str, snap: Optional[tuple]) -> bool:
+    """Did the attempt dispatch a write (turn_writes)? ``FlueTransportError`` already means the sidecar never admitted
+    the turn, so this is the second, independent guard: whatever the transport says, a turn that wrote is not re-run."""
+    if snap is None:
+        return False
+    try:
+        import turn_writes
+
+        return turn_writes.written_since(user_id, snap)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _unreachable_text() -> str:
+    from zoe_flue_client import _FALLBACK_TEXT
+
+    return _FALLBACK_TEXT
+
+
 async def _flue_streaming_with_failover(
     message: str, session_id: str, user_id: str, _observed: Optional[tuple] = None, **kwargs: Any
 ) -> AsyncIterator[str]:
@@ -636,6 +667,7 @@ async def _flue_streaming_with_failover(
             return
 
         outcome_sink: dict[str, str] = {}
+        writes_before = _writes_snapshot(user_id)
         try:
             async for delta in run_flue_brain_streaming(
                 message,
@@ -661,6 +693,12 @@ async def _flue_streaming_with_failover(
                 )
                 return
             _open_circuit(generation)
+            if _written_since(user_id, writes_before):
+                # A write was dispatched for this user during the attempt: never replay the turn on another lane (it
+                # could do the write twice). Answer as the failover-OFF path does for an unreachable sidecar.
+                record.emit(attempted="flue", served="-", outcome="no_failover", reason="write_dispatched")
+                yield _unreachable_text()
+                return
             record.emit(
                 attempted="flue",
                 served=other,
@@ -734,6 +772,7 @@ async def _flue_oneshot_with_failover(
             return await _fallback_oneshot(message, session_id, user_id, **kwargs)
 
         outcome_sink: dict[str, str] = {}
+        writes_before = _writes_snapshot(user_id)
         try:
             text = await run_flue_brain(
                 message,
@@ -745,6 +784,9 @@ async def _flue_oneshot_with_failover(
             )
         except FlueTransportError as exc:
             _open_circuit(generation)
+            if _written_since(user_id, writes_before):  # as in the streaming wrapper: never replay after a write
+                record.emit(attempted="flue", served="-", outcome="no_failover", reason="write_dispatched")
+                return _unreachable_text()
             record.emit(
                 attempted="flue",
                 served=other,
@@ -941,8 +983,10 @@ def _claim_guarded(inner: AsyncIterator[str], message: str, user_id: str, kwargs
     implied = _take_deferred_write()     # taken (cleared) on EVERY turn, replay included, so it never outlives its turn
     if kwargs.get("replay_isolation"):
         return inner
-    inner = _contraction_repaired(inner)    # a spliced "I don'm" is put back to "I'm" (contraction_repair), before any other guard reads it
-    inner = _tool_text_guarded(inner)    # call SYNTAX is never shown or spoken (tool_text_guard)
+    import first_text_trace as _ftt   # FIRST_TEXT: when the first speakable text left each wrapper (a voice turn's trace; else a no-op)
+
+    inner = _ftt.tap(_contraction_repaired(inner), "contraction")    # a spliced "I don'm" is put back to "I'm" (contraction_repair), before any other guard reads it
+    inner = _ftt.tap(_tool_text_guarded(inner), "tool_text")    # call SYNTAX is never shown or spoken (tool_text_guard)
     try:
         import write_claim_guard
         import write_receipts
@@ -950,9 +994,10 @@ def _claim_guarded(inner: AsyncIterator[str], message: str, user_id: str, kwargs
         if write_claim_guard.mode() == "off":
             return inner
         started = write_receipts.begin()
-        write_claim_guard.note_pending_capture(user_id, message)     # post-turn capture is queued for this turn: a memory claim is honest
-        return write_claim_guard.guard_stream(inner, user_id, started, user_text=message, implied_kind=implied,
-                                             session_id=session_id)
+        # The post-turn capture queued for this turn (it makes a memory claim honest) is noted INSIDE the stream, after its
+        # off-loop warm-up: noting it here read the guard's lexicon on the event loop when a turn beat the start-up warm-up.
+        return _ftt.tap(write_claim_guard.guard_stream(inner, user_id, started, user_text=message, implied_kind=implied,
+                                                       session_id=session_id, note_capture=True), "claim_guard")
     except Exception:  # noqa: BLE001 - bookkeeping must never stop a turn
         logger.warning("write-claim guard unavailable - reply not checked", exc_info=True)
         return inner

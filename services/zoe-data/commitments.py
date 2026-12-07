@@ -456,19 +456,23 @@ def _say(lang: str, key: str, about: str) -> str:
     return tpl.replace("{about}", f"{about} " if about else "").strip()
 
 
-async def _names_forgotten(user_id: str, about: str) -> bool:
+async def _names_forgotten(user_id: str, about: str, *, strict: bool = False) -> bool:
     """Does a promise's subject name an entity the member has forgotten (the in-flight tombstone, then the durable ledger)? A promise
-    about a forgotten person is never stored, fulfilled or owned up to. False when nothing can be asked (fail-open: the cascade's own
-    erase is the backstop)."""
+    about a forgotten person is never stored, fulfilled or owned up to. Default (record / sweep): False when nothing can be asked
+    (fail-open: the cascade's own erase is the backstop). ``strict=True`` (the now-card reader, which SERVES the subject): the strict
+    ledger read, and an outage counts as forgotten (fail CLOSED) - Review 5 December (#2796)."""
     if not (about or "").strip():
         return False
     try:
         import memory_forgotten
         import memory_tombstones
 
-        return bool(memory_tombstones.matching_tombstone(user_id, about) or await memory_forgotten.matches(user_id, about))
+        if memory_tombstones.matching_tombstone(user_id, about):
+            return True
+        return bool(await (memory_forgotten.matches(user_id, about, strict=True) if strict
+                           else memory_forgotten.matches(user_id, about)))
     except Exception:  # noqa: BLE001
-        return False
+        return bool(strict)
 
 
 async def record(user_id: str, session_id: str, reply_id: str, promises: Sequence[Promise], tools: Sequence[str] = (), *,
@@ -622,9 +626,10 @@ async def _make_reminder(db, user_id: str, title: str, now: datetime) -> str:
     from ``users`` (a tracked member with no row is a plain ``user``); a role that may not create reminders gets none and the promise
     is owned up to instead. '' on any failure."""
     from models import ReminderCreate
-    from reminder_service import create_reminder_record
+    from reminder_service import create_reminder_record, stamps_now
     from time_utils import zoe_timezone
 
+    stamps_at = stamps_now()      # the Zoe OS reminders door is told who the reminder is for: stamped before anything is awaited
     local = (now + timedelta(minutes=1)).astimezone(zoe_timezone())
     try:
         cur = await db.execute("SELECT role FROM users WHERE id = ?", (user_id,))
@@ -636,7 +641,7 @@ async def _make_reminder(db, user_id: str, title: str, now: datetime) -> str:
     try:
         made = await create_reminder_record(
             ReminderCreate(title=title, due_date=local.strftime("%Y-%m-%d"), due_time=local.strftime("%H:%M")), user=user, db=db,
-            now_utc=now, schedule=False)       # this function owns the (+45 s) schedule below: exactly one job per reminder
+            now_utc=now, schedule=False, stamps_at=stamps_at)       # this function owns the (+45 s) schedule below: exactly one job per reminder
         rid = str(made.get("id") or "")
     except Exception as exc:  # noqa: BLE001 - HTTPException (role / date) or a DB failure: she owns it up instead
         logger.warning("commitments: late reminder not created (%s)", type(exc).__name__)
@@ -644,10 +649,12 @@ async def _make_reminder(db, user_id: str, title: str, now: datetime) -> str:
     if not rid:
         return ""
     try:
-        from proactive.triggers.reminders import on_connection, schedule_reminder
+        from proactive.triggers.reminder_scan import schedule_reminder_at
+        from proactive.triggers.reminders import on_connection
 
         with on_connection(db):     # on the connection this sweep already holds: waiting for a second one is how a full pool deadlocks
-            await schedule_reminder(user_id=user_id, message=title, send_at=now + timedelta(seconds=45), item_id=rid)
+            await schedule_reminder_at(db, rid, user_id, now + timedelta(seconds=45),
+                                       unlocked_row={"user_id": user_id, "title": title})     # re-read inside the lock (the reminder is a row)
     except Exception as exc:  # noqa: BLE001 - the scan loop picks the row up if the direct schedule failed
         logger.warning("commitments: direct schedule failed (%s) - the reminder scan will fire it", type(exc).__name__)
     return rid
@@ -869,3 +876,44 @@ async def erase_entity(user_id: str, rx: "re.Pattern[str]", *, strict: bool = Fa
             raise
         logger.warning("commitments: promises naming a forgotten entity NOT erased (%s)", type(exc).__name__)
         return 0
+
+
+# ── readers for the now card (open promises: what Zoe said she would do and has not yet done) ───────────────────────────────
+
+async def open_promises(user_id: str, limit: int = 2) -> list:
+    """``[(id, kind, due_at, about)]`` of the member's OPEN or owned-up promises, soonest due first, at most ``limit``; a promise
+    whose subject names something the member has forgotten is left out. Raises on a failed read (the caller fails closed)."""
+    from db_compat import get_compat_db
+
+    uid = (user_id or "").strip()
+    if not uid:
+        return []
+    async with get_compat_db() as db:
+        cur = await db.execute(
+            "SELECT id, kind, due_at, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') "
+            "ORDER BY due_at, id LIMIT ?", (uid, max(1, int(limit)) * 3))
+        rows = [(str(r["id"]), str(r["kind"] or ""), str(r["due_at"] or ""), str(r["about"] or "")) for r in await cur.fetchall()]
+    out = []
+    for row in rows:                      # asked AFTER the connection is returned (the forget check may borrow its own)
+        if row[3].strip() and not await _names_forgotten(uid, row[3], strict=True):
+            out.append(row)
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def still_open(user_id: str, ids: Sequence[str]) -> dict:
+    """``{id: full subject}`` of the ids among ``ids`` that are still open or owned-up for this member (the WHOLE ``about``, so a mute
+    or forget named past the card's 90-char cut still matches - Review 5 December (#2796)); a subject naming something forgotten
+    is left out (strict, fail closed). Raises on a failed read (the caller fails closed)."""
+    from db_compat import get_compat_db
+
+    want = [str(i) for i in ids if str(i)]
+    if not want:
+        return {}
+    marks = ",".join("?" for _ in want)
+    async with get_compat_db() as db:
+        cur = await db.execute(f"SELECT id, about FROM commitments WHERE user_id = ? AND status IN ('open', 'owned') AND id IN ({marks})",
+                               (user_id, *want))
+        rows = [(str(r["id"]), str(r["about"] or "")) for r in await cur.fetchall()]
+    return {i: a for i, a in rows if not (a.strip() and await _names_forgotten(user_id, a, strict=True))}
