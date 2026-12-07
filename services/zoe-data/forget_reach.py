@@ -295,6 +295,12 @@ OTHER: tuple[Store, ...] = (
           "a monotonic time}, NO words (\"cancel that\" reads the title from the row when it cancels). 2 minutes, pruned on every "
           "access, lost on restart; delete_user and the entity forget drop the member's whole map.",
           member="forget_redact.clear_turn_caches", entity="forget_redact.clear_turn_caches", markers=("_JUST_SET_REMINDER",)),
+    Store("calendar_read_memo", "memory", METADATA, REACHED, "fast_tiers._CALENDAR_READS: in process only, member id -> {chat session id -> "
+          "the date range and label of the calendar read just answered + the member's erase generation + a monotonic time}, NO words and "
+          "no event titles (typed chat's \"No, Friday\" re-reads the calendar for the day named). 90 seconds, every expired entry swept on "
+          "every write and read, used for one turn, lost on restart; delete_user and the entity forget drop the member's whole map, and an "
+          "erase during an in-flight read stops the memo being installed.",
+          member="forget_redact.clear_turn_caches", entity="forget_redact.clear_turn_caches", markers=("_CALENDAR_READS",)),
     Store("warm_speaker_memo", "file", METADATA, REACHED, "~/.zoe/warm-speaker.json: panel id -> member id + time, the wake KV warm's likely speaker "
           "(a cache-shaping guess, never an identity, no words). Capped at 12 h; delete_user and voice-profile delete / consent revoke remove the member.",
           member="warm_speaker.forget_user", markers=("warm-speaker.json",)),
