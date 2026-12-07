@@ -15,6 +15,7 @@ Logs carry counts and types, never a title or message.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -121,10 +122,17 @@ def _account(user_id: str) -> Optional[str]:
     return m
 
 
-async def _names_forgotten(user_id: str, text: str) -> bool:
-    """Does the text name an entity the member has forgotten (the in-flight tombstone, then the durable ledger)? Fail closed."""
+async def _names_forgotten(user_id: str, text: str, conn: Any = None) -> bool:
+    """Does the text name an entity the member has forgotten (the in-flight tombstone, then the durable ledger)? Fail closed.
+    ``conn``: the caller's held connection: the ledger is read on it, and a failure RAISES (the caller's savepoint rolls back and the
+    create reports ``failed``, to be retried) rather than reading as a deliberate decline."""
     if not (text or "").strip():
         return False
+    if conn is not None:
+        import memory_forgotten
+        import memory_tombstones
+
+        return bool(memory_tombstones.matching_tombstone(user_id, text) or await memory_forgotten.matches(user_id, text, conn=conn))
     try:
         import memory_forgotten
         import memory_tombstones
@@ -146,6 +154,16 @@ def is_sensitive(n: dict) -> bool:
     return bool((n.get("data") or {}).get("sensitive"))
 
 
+@contextlib.asynccontextmanager
+async def _held(conn):
+    """The caller's own connection when it passed one, else a borrowed one."""
+    if conn is not None:
+        yield conn
+    else:
+        async with _db() as db:
+            yield db
+
+
 def _sealed(raw: Any) -> bool:
     """The panel's own reading of a stored payload: ``is_sensitive``'s truthiness, and a payload that cannot be read as a JSON
     object counts as sensitive (fail closed)."""
@@ -165,6 +183,77 @@ def _receipts_out(touch_on: Optional[bool] = None) -> str:
 
 
 # -- the store ---------------------------------------------------------------------------------------------------------------------
+async def create_with_reason(user_id: str, type: str, title: str, message: str, data: Optional[dict] = None, *, dedupe_id: Optional[str] = None,
+                 sensitive: bool = False, scheduled_at: Optional[int] = None, conn: Any = None) -> tuple[Optional[str], str]:
+    """Same as ``create`` but returns ``(id, reason)``: reason is ``created``, ``duplicate``, ``failed`` (a DB error: worth retrying) or a
+    deliberate decline (``off``, ``not_member``, ``erased``, ``forgotten``, ``no_member``). One notification for ``user_id``; the id when a row was inserted, else None (off, not a member, a member being erased or erased
+    since scheduled, a member with no household account, a forgotten name in the words, a duplicate ``dedupe_id``, a DB error).
+    ``scheduled_at`` = the erase generation when the creator was scheduled (default now). The member rule is ``omi_devices.assign``'s:
+    the erase gate first (an erase in progress or since scheduled refuses), then the account must still exist and not be a guest,
+    read under that gate. ``conn``: a connection the caller already holds (inside its own transaction): everything runs on it and it is
+    NOT committed here (the caller's commit carries it), so no second connection is borrowed. Never raises."""
+    if not enabled():
+        return None, "off"
+    uid = _account(user_id)
+    if uid is None:
+        return None, "not_member"
+    gen = erase_gate.generation(uid) if scheduled_at is None else scheduled_at
+    nid = f"{type}:{uid}:{dedupe_id}" if dedupe_id else f"{type}:{uuid.uuid4().hex}"
+    payload = {**(data or {}), **({"sensitive": True} if sensitive else {})}
+    try:
+        # On the caller's HELD connection the erase lock is NOT taken (a member erase holds it while it waits for a connection; waiting
+        # for it here, with a connection and the reminder's lock already held, could deadlock). The generation is checked instead, here
+        # and again right before the insert, in the same transaction: an erase that started or finished since ``scheduled_at`` drops it.
+        def _erased() -> bool:
+            return erase_gate.generation(uid) != gen or erase_gate.in_progress(uid)
+        gate = contextlib.nullcontext(not _erased()) if conn is not None else erase_gate.writing(uid, gen)
+        async with gate as live:
+            if not live:
+                logger.info("NOTIFY event=dropped reason=erased_since_scheduled type=%s", type)
+                return None, "erased"
+            if conn is None and await _names_forgotten(uid, f"{title} {message}"):
+                logger.info("NOTIFY event=dropped reason=forgotten type=%s", type)
+                return None, "forgotten"
+
+            async def _work(db):
+                if conn is not None and _erased():
+                    logger.info("NOTIFY event=dropped reason=erased_since_scheduled type=%s", type)
+                    return None, "erased"
+                if conn is not None and await _names_forgotten(uid, f"{title} {message}", conn):
+                    logger.info("NOTIFY event=dropped reason=forgotten type=%s", type)
+                    return None, "forgotten"
+                ucur = await db.execute("SELECT role FROM users WHERE id = ?", (uid,))
+                urow = await ucur.fetchone()
+                if urow is None or str(urow[0] or "") in ("guest",):
+                    logger.info("NOTIFY event=dropped reason=no_member type=%s", type)
+                    return None, "no_member"
+                cur = await db.execute("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
+                                       "VALUES (?,?,?,?,?,?,0,NOW()) ON CONFLICT (id) DO NOTHING",
+                                       (nid, uid, type, title, message, json.dumps(payload)))
+                return ((nid, "created") if (getattr(cur, "rowcount", 1) or 0) > 0 else (None, "duplicate"))
+
+            if conn is None:
+                async with _db() as db:
+                    outcome = await _work(db)
+                    await db.commit()
+            else:
+                # On the caller's connection, inside ITS transaction: a SAVEPOINT, so one failed statement (which on PostgreSQL aborts
+                # the whole transaction) is undone alone and the caller's work, and its retry, survive. The caller commits.
+                await conn.execute("SAVEPOINT notice_create")
+                try:
+                    outcome = await _work(conn)
+                except BaseException:
+                    await conn.execute("ROLLBACK TO SAVEPOINT notice_create")
+                    await conn.execute("RELEASE SAVEPOINT notice_create")
+                    raise
+                await conn.execute("RELEASE SAVEPOINT notice_create")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("NOTIFY event=failed type=%s (%s)", type, exc.__class__.__name__)
+        return None, "failed"
+    logger.info("NOTIFY event=%s type=%s sensitive=%d", outcome[1], type, int(sensitive))
+    return outcome
+
+
 async def create(user_id: str, type: str, title: str, message: str, data: Optional[dict] = None, *, dedupe_id: Optional[str] = None,
                  sensitive: bool = False, scheduled_at: Optional[int] = None) -> Optional[str]:
     """One notification for ``user_id``; the id when a row was inserted, else None (off, not a member, a member being erased or erased
@@ -172,38 +261,7 @@ async def create(user_id: str, type: str, title: str, message: str, data: Option
     ``scheduled_at`` = the erase generation when the creator was scheduled (default now). The member rule is ``omi_devices.assign``'s:
     the erase gate first (an erase in progress or since scheduled refuses), then the account must still exist and not be a guest,
     read under that gate. Never raises."""
-    if not enabled():
-        return None
-    uid = _account(user_id)
-    if uid is None:
-        return None
-    gen = erase_gate.generation(uid) if scheduled_at is None else scheduled_at
-    nid = f"{type}:{uid}:{dedupe_id}" if dedupe_id else f"{type}:{uuid.uuid4().hex}"
-    payload = {**(data or {}), **({"sensitive": True} if sensitive else {})}
-    try:
-        async with erase_gate.writing(uid, gen) as live:
-            if not live:
-                logger.info("NOTIFY event=dropped reason=erased_since_scheduled type=%s", type)
-                return None
-            if await _names_forgotten(uid, f"{title} {message}"):
-                logger.info("NOTIFY event=dropped reason=forgotten type=%s", type)
-                return None
-            async with _db() as db:
-                ucur = await db.execute("SELECT role FROM users WHERE id = ?", (uid,))
-                urow = await ucur.fetchone()
-                if urow is None or str(urow[0] or "") in ("guest",):
-                    logger.info("NOTIFY event=dropped reason=no_member type=%s", type)
-                    return None
-                cur = await db.execute("INSERT INTO notifications (id, user_id, type, title, message, data, delivered, created_at) "
-                                       "VALUES (?,?,?,?,?,?,0,NOW()) ON CONFLICT (id) DO NOTHING",
-                                       (nid, uid, type, title, message, json.dumps(payload)))
-                await db.commit()
-                made = (getattr(cur, "rowcount", 1) or 0) > 0
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("NOTIFY event=failed type=%s (%s)", type, exc.__class__.__name__)
-        return None
-    logger.info("NOTIFY event=%s type=%s sensitive=%d", "created" if made else "duplicate", type, int(sensitive))
-    return nid if made else None
+    return (await create_with_reason(user_id, type, title, message, data, dedupe_id=dedupe_id, sensitive=sensitive, scheduled_at=scheduled_at))[0]
 
 
 async def unread(user_id: str, limit: int = MAX_CARD, *, touch_on: Optional[bool] = None) -> list[dict]:

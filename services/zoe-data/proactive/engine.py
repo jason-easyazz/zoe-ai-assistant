@@ -117,7 +117,7 @@ async def fire_notification(
                 # ``db=None`` locked section borrows exactly ONE connection and everything in it runs on that one.
                 from proactive.triggers.reminder_scan import schedule_reminder_at
                 await schedule_reminder_at(None, item_id, user_id, next_ok.astimezone(timezone.utc),
-                                           unlocked_row={"user_id": user_id, "title": message})
+                                           unlocked_row={"user_id": user_id, "title": message}, message=message)
             else:
                 # Every other notification (morning / evening / weekly, ``flag_needs_human_review``'s issue id or "board", ...):
                 # exactly main's deferral. Their ``item_id`` is not a reminders row, so no locked path and no reminder lookup.
@@ -808,6 +808,15 @@ async def reconcile_scheduled_jobs() -> int:
                 recovered += 1
         except Exception as exc:
             log.warning("reconcile: failed to recover %s: %s", row["id"], exc)
+
+    # The other half of the obligation: a reminder that was SAVED but never got a scheduled row (the process died between the two).
+    # The scan finds it (upcoming: scheduled; just past due: fired once, late; long past: marked missed).
+    try:
+        from proactive.triggers.reminder_scan import ReminderScanTrigger
+        async with _get_compat_db() as db:
+            await ReminderScanTrigger().check(db)
+    except Exception as exc:
+        log.warning("reconcile_scheduled_jobs: unscheduled-reminder pass failed: %s", exc)
 
     if recovered:
         log.info("reconcile_scheduled_jobs: recovered %d missed reminder job(s)", recovered)

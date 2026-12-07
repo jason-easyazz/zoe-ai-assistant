@@ -306,6 +306,10 @@ async def schedule_reminder(
             if inserted is None:
                 log.info("schedule_reminder: reminder %s is gone or no longer live; nothing scheduled", item_id)
                 return NOT_SCHEDULED
+            # The create-time schedule obligation is met in the SAME transaction as the row (alembic 0087). Only on this GUARDED path,
+            # which is exactly the reminder-backed one: a non-reminder item id (an issue, "board", a digest) never touches ``reminders``.
+            import reminder_service  # deferred: the reminders one door owns every write of that table
+            await reminder_service.clear_schedule_pending(db, item_id, user_id)
         else:
             await db.execute(
                 """INSERT INTO proactive_scheduled
