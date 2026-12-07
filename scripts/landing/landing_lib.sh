@@ -320,7 +320,10 @@ _hold_rearm(){
     [ -n "$n" ] || continue
     cur=$(timeout -k 5 30 gh pr view "$n" --json state,headRefOid --jq '"\(.state) \(.headRefOid)"' 2>/dev/null)
     if [ "$cur" = "OPEN $h" ]; then
-      if timeout -k 5 30 gh pr merge "$n" --squash --auto --match-head-commit "$h" >/dev/null 2>&1; then
+      # a batched queue (LANDING_BATCH_OWNER): a PR put on a hold list, or parked, SINCE the sweep recorded it is not re-armed - re-checked here, at release time
+      if [ -n "${LANDING_BATCH_OWNER:-}" ] && { landing_is_held "$n" || landing_head_parked "$n"; }; then
+        echo "[$(date '+%F %T')] voice-hold released: #$n NOT re-armed (on a hold list or parked since it was swept)" >> "$LANDING_LOG"
+      elif timeout -k 5 30 gh pr merge "$n" --squash --auto --match-head-commit "$h" >/dev/null 2>&1; then
         echo "[$(date '+%F %T')] voice-hold released: #$n auto-merge re-armed (bound to ${h:0:8})" >> "$LANDING_LOG"
       else echo "$n $h" >> "$f.keep"; fi
     elif [ -z "$cur" ]; then echo "$n $h" >> "$f.keep"           # unreadable: try again next time

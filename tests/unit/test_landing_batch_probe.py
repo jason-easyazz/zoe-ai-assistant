@@ -29,6 +29,9 @@ if [ -n "${LANDING_PROBE_COMMIT:-}" ]; then
   if [ -n "${STUB_HOLD:-}" ]; then   # behave like the real lander towards the voice hold: take it (the sweep disarms + records), hand it back on exit
     . "$(dirname "$0")/landing_lib.sh"; landing_voice_hold_take "$1" >/dev/null 2>&1
     trap 'landing_voice_hold_handoff "${LANDING_BATCH_OWNER:-}" >/dev/null 2>&1' EXIT
+    # a PR put on a hold list / parked WHILE the batch runs (after the sweep recorded it)
+    [ -n "${STUB_HOLD_PR:-}" ] && { mkdir -p "$LANDING_HOME/coord"; echo "$STUB_HOLD_PR" >> "$LANDING_HOME/coord/hold.txt"; }
+    [ -n "${STUB_PARK:-}" ] && echo "$STUB_PARK" >> "$LANDING_HOME/probe-failed-heads.txt"
   fi
   c=$LANDING_PROBE_COMMIT
   files=$(git -C "$ZOE_LANDING_REPO" ls-tree -r --name-only "$c" | grep -v '^base' | sort | tr '\n' ',')
@@ -431,12 +434,12 @@ def test_probe_only_never_resolves_or_updates_but_disarms_and_holds(world, confl
     assert not (world.rig.home / "coord" / "voice-hold").exists(), "the hold is released on exit"
 
 
-def _slice(world, name: str, pr: str, **env_extra):
+def _slice(world, name: str, pr: str, tail: str = "", **env_extra):
     """The REAL top of land_voice_pr.sh (up to the probe / bind block) for PR <pr>, run with the given env; the EXIT trap fires at the appended exit."""
     code = (LANDING / "land_voice_pr.sh").read_text()
     cut = code.index('if [ -n "$BATCH_EVID" ]; then\n  # batch mode')
     sliced = world.copy / f"{name}.sh"
-    sliced.write_text(code[:cut] + '\necho SLICE_END_REACHED\nexit 0\n')
+    sliced.write_text(code[:cut] + '\n' + tail + '\necho SLICE_END_REACHED\nexit 0\n')
     (world.tmp / "env").write_text("")
     (world.tmp / "wts").mkdir(exist_ok=True)
     resolver = world.tmp / "resolve.sh"
@@ -497,6 +500,36 @@ def test_a_pre_armed_member_isolated_as_failing_is_not_re_armed_when_the_queue_r
     assert rearm("3"), f"the cleanup must still re-arm the member that did not fail: {calls}"
     assert not rearm("2"), f"a PR isolated as failing must not be re-armed on its failed head: {rearm('2')}"
     assert not (world.rig.home / "coord" / "voice-hold").exists(), "the queue's cleanup releases the hold"
+
+
+@pytest.mark.parametrize("how", ["held", "parked"])
+def test_a_member_held_or_parked_mid_batch_is_not_re_armed_at_cleanup(world, how):
+    """PR2 and PR3 were armed before the batch and recorded by the sweep. While the batch runs PR3 is put on the hold list (or its head is parked): the
+    release re-checks at release time and re-arms PR2 but NOT PR3 - a held PR must not merge. Control: no re-check -> PR3 is re-armed (red)."""
+    world.branch("1", {"f1.txt": "1"})
+    world.branch("2", {"f2.txt": "2"})
+    world.branch("3", {"f3.txt": "3"})
+    world.armed = {"2", "3"}
+    extra = {"STUB_HOLD_PR": "3"} if how == "held" else {"STUB_PARK": f"3:{world.heads['3'][:12]}"}
+    r = world.run_queue("1", "2", "3", STUB_HOLD="1", **extra)
+    assert r.returncode == 0, r.stdout + r.stderr
+    calls = world.rig.gh_calls()
+    rearm = lambda n: [c for c in calls if c.startswith(f"pr merge {n} ") and "--squash" in c and "--auto" in c]
+    assert rearm("2"), f"a member that is neither held nor parked is re-armed at cleanup: {calls}"
+    assert not rearm("3"), f"a {how} PR must not be re-armed: {rearm('3')}"
+
+
+def test_the_solo_path_uses_the_fixed_production_locks_and_poll_unless_the_test_switch_is_on(world):
+    """Batch flag OFF and every override set: the lander still uses main's fixed values (the shared brain-window / voice-harness locks, a 60 s poll). Only
+    LANDING_TEST_MODE=1 - set by the test rig alone - reads the overrides. Main hard-coded all three (land_voice_pr.sh lines 97, 103, 88 there)."""
+    world.branch("1", {"f1.txt": "1"})
+    world.rig.set_state({"prs": {"1": {"headRefOid": world.heads["1"]}}, "threads": {"1": {"total": 0, "unresolved": []}}})
+    knobs = {"ZOE_LANDING_BATCH_PROBE": "0", "LANDING_BRAIN_WINDOW_LOCK": "/x/brain", "LANDING_VOICE_HARNESS_LOCK": "/x/harness", "LANDING_CPU_POLL_S": "7"}
+    tail = 'echo "LOCKS=$BRAIN_WINDOW_LOCK $VOICE_HARNESS_LOCK $CPU_POLL_S"'
+    off = _slice(world, "locks_off", "1", tail, **knobs)
+    assert "LOCKS=/tmp/zoe-brain-window.lock /tmp/zoe-voice-harness.lock 60" in off.stdout, off.stdout + off.stderr
+    on = _slice(world, "locks_on", "1", tail, LANDING_TEST_MODE="1", **knobs)
+    assert "LOCKS=/x/brain /x/harness 7" in on.stdout, on.stdout + on.stderr
 
 
 def test_an_ineligible_pr_run_solo_inside_a_batch_queue_also_hands_the_hold_back(world):
@@ -622,7 +655,7 @@ def test_probe_only_runs_the_whole_probe_with_a_passing_stub_and_never_arms_but_
                            "ZOE_VOICE_ARTIFACT": str(world.tmp / "slot" / "voice_regression_last.json"),
                            "ZOE_TEST_LANE_LOCK": str(world.tmp / "lane.lock"), "LANDING_BRAIN_WINDOW_LOCK": str(world.tmp / "brain.lock"),
                            "LANDING_VOICE_HARNESS_LOCK": str(world.tmp / "harness.lock"), "ZOE_LANDING_VOICE_HOLD_SWEEP": "0",
-                           "LANDING_CPU_POLL_S": "0", **GENV_KEYS})
+                           "LANDING_CPU_POLL_S": "0", "LANDING_TEST_MODE": "1", **GENV_KEYS})
     r = subprocess.run(["bash", str(LANDING / "land_voice_pr.sh"), "1", "", "b1", "t"], env=env, cwd=world.repo, capture_output=True, text=True,
                        timeout=240, stdin=subprocess.DEVNULL)
     assert r.returncode == 0, r.stdout + r.stderr

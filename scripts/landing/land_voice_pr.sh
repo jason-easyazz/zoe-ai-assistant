@@ -18,6 +18,12 @@
 #                                   of that head - the serial voice gate - because exiting 5 livelocked two members editing different voice files) and everything after the probe
 #                                   (gate rerun, CI wait, rebind, `--match-head-commit` arm, wait MERGED) is the same code as a solo landing.
 . "$(dirname "${BASH_SOURCE[0]}")/landing_lib.sh"
+# Production values are FIXED (main's own: the shared brain-window and voice-harness locks, a 60 s CPU-quiet poll). The three overrides exist for the test rig only and
+# are read ONLY behind LANDING_TEST_MODE=1, so a stray environment variable can never change the live solo (or batched) path.
+BRAIN_WINDOW_LOCK=/tmp/zoe-brain-window.lock; VOICE_HARNESS_LOCK=/tmp/zoe-voice-harness.lock; CPU_POLL_S=60
+if [ "${LANDING_TEST_MODE:-}" = 1 ]; then
+  BRAIN_WINDOW_LOCK=${LANDING_BRAIN_WINDOW_LOCK:-$BRAIN_WINDOW_LOCK}; VOICE_HARNESS_LOCK=${LANDING_VOICE_HARNESS_LOCK:-$VOICE_HARNESS_LOCK}; CPU_POLL_S=${LANDING_CPU_POLL_S:-$CPU_POLL_S}
+fi
 set -u; PR=$1; WT=$2; BR=$3; TITLE=$4; cd "$LANDING_REPO" || exit 1
 BATCH_EVID=${LANDING_BATCH_EVIDENCE:-}; PROBE_COMMIT=${LANDING_PROBE_COMMIT:-}; PROBE_OUT=${LANDING_PROBE_OUT:-}; LEAD_HEAD=${LANDING_PROBE_LEAD_HEAD:-}
 [ -n "$PROBE_COMMIT" ] && BATCH_EVID=   # probe-only wins; the two modes never mix
@@ -125,7 +131,7 @@ log "probe (avail $(avail))"; wait_deploy
 # CPU-quiet gate (2026-10-12: #1996 failed the probe on SPEED only - STT 1.85 s, e2e 3.9 s - while parallel agents ran full pytest sweeps, load 6-8).
 # The probe's speed bar assumes a quiet box: wait until the 1-min load average is < 3.0 on two readings 60 s apart (max 60 min), else log and go on.
 load1(){ awk '{print $1}' /proc/loadavg; }
-for i in $(seq 1 60); do if awk -v l="$(load1)" 'BEGIN{exit !(l<3.0)}'; then sleep "${LANDING_CPU_POLL_S:-60}"; awk -v l="$(load1)" 'BEGIN{exit !(l<3.0)}' && break; fi; need_probe_time "waiting for a quiet CPU"; log "box busy (load $(load1)) - waiting for a quiet CPU before the speed probe"; sleep "${LANDING_CPU_POLL_S:-60}"; done
+for i in $(seq 1 60); do if awk -v l="$(load1)" 'BEGIN{exit !(l<3.0)}'; then sleep "$CPU_POLL_S"; awk -v l="$(load1)" 'BEGIN{exit !(l<3.0)}' && break; fi; need_probe_time "waiting for a quiet CPU"; log "box busy (load $(load1)) - waiting for a quiet CPU before the speed probe"; sleep "$CPU_POLL_S"; done
 # re-check after wait_deploy: a merge that landed between the first check and here restarts zoe-data (sig #29/#35)
 for svc in flue-zoe-brain-2x zoe-data; do ts=$(systemctl --user show -p ExecMainStartTimestamp --value $svc); age=$(( $(date +%s) - $(date -d "$ts" +%s 2>/dev/null || echo 0) )); [ $age -lt 180 ] && { log "$svc restarted ${age}s ago (post-deploy) - waiting"; sleep $((180-age)); }; done
 # 2026-10-27: the brain-window lock is taken HERE, just before the probe (it used to be taken at the top and held through every wait above, the docs
@@ -134,13 +140,13 @@ if bash "$LANDING_DIR/night_busy.sh" voice; then log "night pause appeared while
 need_probe_time "about to take the brain lock"
 # 2026-10-29: a push during the waits above (deploy, CPU, panel) also wastes the probe - look at the head once more before Kokoro is stopped.
 CUR=$(gh pr view "$PR" --json headRefOid --jq .headRefOid 2>/dev/null); [ "$CUR" != "${LEAD_HEAD:-$HEAD_SHA}" ] && { log "head moved (or unreadable: '${CUR:0:8}') before the probe started - nothing stopped; re-queue (exit 5)"; exit 5; }
-exec 9>"${LANDING_BRAIN_WINDOW_LOCK:-/tmp/zoe-brain-window.lock}"; flock -w $(( $(left) - PROBE_NEED + 60 )) 9 || { log "brain-window lock busy (waited as long as the night deadline allows) - exit 9"; exit 9; }
+exec 9>"$BRAIN_WINDOW_LOCK"; flock -w $(( $(left) - PROBE_NEED + 60 )) 9 || { log "brain-window lock busy (waited as long as the night deadline allows) - exit 9"; exit 9; }
 need_probe_time "holding the brain lock"
 # Kokoro is paused only now - after wait_deploy - so a long deploy wait no longer costs minutes of TTS downtime (units log review 2026-10-04)
 # 2026-10-29: the TEST-LANE lock is taken BEFORE Kokoro is stopped (landing_probe_window, landing_lib.sh): flock is not FIFO, agents' test runs
 # kept winning the lane and the probe waited 60+ min with Kokoro already stopped = Zoe mute in the daytime. A lane not won in time = exit 9, Kokoro untouched.
 landing_pre_stop(){ ! bash "$LANDING_DIR/night_busy.sh" voice && [ "$(left)" -ge 900 ]; }   # re-run after the lane wait
-run_probe(){ KOKORO_TRAP=1; flock -w 120 "${LANDING_VOICE_HARNESS_LOCK:-/tmp/zoe-voice-harness.lock}" timeout -k 20 "$(landing_probe_timeout "$(left)")" nice -n 5 "$LANDING_PYTHON" scripts/maintenance/voice_regression_probe.py --samples 20 --stt remote --service-dir "$PWT/services/zoe-data" </dev/null 8>&- 2>&1 | grep -E 'probe —|medians|status=|SKIP|ERROR' | cut -c1-200; }
+run_probe(){ KOKORO_TRAP=1; flock -w 120 "$VOICE_HARNESS_LOCK" timeout -k 20 "$(landing_probe_timeout "$(left)")" nice -n 5 "$LANDING_PYTHON" scripts/maintenance/voice_regression_probe.py --samples 20 --stt remote --service-dir "$PWT/services/zoe-data" </dev/null 8>&- 2>&1 | grep -E 'probe —|medians|status=|SKIP|ERROR' | cut -c1-200; }
 # The probe always runs to completion (capped by `timeout`); a push mid-probe shows up as artifact revision != current head below -> exit 5, nothing armed.
 PROBE_T0=$(date +%s)
 landing_probe_window $(( $(left) - 900 > 60 ? $(left) - 900 : 60 )) "$PR" "${LEAD_HEAD:-$HEAD_SHA}" run_probe; PROBE_RC=$?; KOKORO_TRAP=0   # the window restarted Kokoro; the trap restarts it only if we die mid-probe
