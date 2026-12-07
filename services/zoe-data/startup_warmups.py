@@ -100,3 +100,20 @@ def warm_safety_patterns() -> bool:
     except Exception as exc:  # noqa: BLE001 - a warm-up must never break start-up
         logger.info("safety pattern warm-up skipped (%s)", type(exc).__name__)
         return False
+
+
+def schedule_honest_promise_warm(spawn) -> bool:
+    """Start-up: have ``honest_promise.warm`` (the commitments lexicon load) run off the loop via ``spawn(fn)`` - unless
+    ``ZOE_COMMITMENTS`` is off, where the filter is never built, so nothing is imported, loaded or scheduled (main exactly). True when
+    scheduled. The one flag read here uses the flag's own off spellings (``0|false|no|off``). Never raises."""
+    try:
+        import os
+
+        if os.environ.get("ZOE_COMMITMENTS", "shadow").strip().lower() in ("0", "false", "no", "off"):
+            return False
+        import honest_promise
+
+        spawn(honest_promise.warm)
+        return True
+    except Exception:  # noqa: BLE001 - a warm-up must never break start-up
+        return False

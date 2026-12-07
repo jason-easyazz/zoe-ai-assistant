@@ -1194,8 +1194,8 @@ async def lifespan(app: FastAPI):
         import startup_warmups
         asyncio.create_task(asyncio.to_thread(startup_warmups.prebuild_route_tables, app), name="route_table_prebuild")
         asyncio.create_task(asyncio.to_thread(startup_warmups.warm_safety_patterns), name="safety_pattern_warm")   # first-sound 12-05
-        import honest_promise
-        asyncio.create_task(asyncio.to_thread(honest_promise.warm), name="honest_promise_warm")   # the promise rules: no file read on the loop
+        startup_warmups.schedule_honest_promise_warm(     # the promise rules, off the loop; ZOE_COMMITMENTS=off: nothing at all
+            lambda fn: asyncio.create_task(asyncio.to_thread(fn), name="honest_promise_warm"))
     except Exception:  # noqa: BLE001 - never raises into lifespan
         pass
     _schedule_unclear_turn_warm()

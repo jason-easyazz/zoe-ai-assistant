@@ -72,6 +72,21 @@ def test_commitments_off_or_replay_the_dispatch_wrapper_touches_no_receipt_state
     assert touched == []
 
 
+def test_commitments_off_schedules_no_startup_warm_and_imports_nothing(monkeypatch):
+    import sys
+
+    import startup_warmups
+
+    spawned = []
+    monkeypatch.setenv(cm.ENV, "off")
+    monkeypatch.delitem(sys.modules, "honest_promise", raising=False)
+    assert startup_warmups.schedule_honest_promise_warm(spawned.append) is False
+    assert spawned == [] and "honest_promise" not in sys.modules                 # no worker, no import, so no lexicon load
+    monkeypatch.setenv(cm.ENV, "shadow")
+    assert startup_warmups.schedule_honest_promise_warm(spawned.append) is True
+    assert len(spawned) == 1 and spawned[0].__name__ == "warm"
+
+
 def test_commitments_off_a_card_rebuild_makes_no_extra_forgotten_read_or_gate(env, card, monkeypatch):
     import user_erase_gate as erase_gate
 
