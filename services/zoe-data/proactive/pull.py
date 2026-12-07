@@ -74,6 +74,25 @@ def pullable_params(now: datetime) -> tuple:
     return (_iso(now), MAX_SURFACED)
 
 
+async def muted_now(uid: str, text: object, source_ref: str) -> bool:
+    """Would the pull path drop this candidate as MUTED ("don't mention the dentist again")? The pull removes it only under
+    ``ZOE_RESTRAINT=enforce`` (shadow logs, off keeps) and keeps it when the mute list cannot be read - the same three rules, here."""
+    try:
+        import restraint
+
+        if restraint.mode() != "enforce":
+            return False
+        mutes = await restraint.list_mutes(uid)
+        return bool(mutes) and restraint.muted(text, source_ref, mutes)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+async def pullable_for(uid: str, expires_at: object, surfaced_count: object, stamp: str, text: object, source_ref: str) -> bool:
+    """``is_pullable`` AND not muted: the whole "can the pull raise this candidate" rule (cooldown aside) for a surface that has the row's text."""
+    return is_pullable(expires_at, surfaced_count, stamp) and not await muted_now(uid, text, source_ref)
+
+
 def is_pullable(expires_at: object, surfaced_count: object, stamp: str) -> bool:
     from proactive.selector import MAX_SURFACED
 

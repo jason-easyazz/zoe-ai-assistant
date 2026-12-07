@@ -123,22 +123,35 @@ def test_commitments_off_a_pull_and_a_rebuild_do_none_of_the_new_work(env, card,
     assert "user_erase_gate" not in sys.modules
 
 
-def test_is_pullable_agrees_with_the_pull_path_row_by_row(env):
-    """Drives ``pending_items`` itself over a fixture set: whatever the pull path raises is exactly what ``is_pullable`` accepts."""
+def test_is_pullable_agrees_with_the_pull_path_row_by_row(env, monkeypatch):
+    """Drives ``pending_items`` itself over a fixture set: whatever the pull path raises is exactly what the shared rule accepts -
+    expiry, MAX_SURFACED and a MUTED topic (restraint enforce)."""
     import proactive.pull as pull
+    import restraint
     from proactive.selector import MAX_SURFACED
 
-    rows = [("exp", "2000-01-01T00:00:00Z", 0), ("max", "2999-01-01T00:00:00Z", MAX_SURFACED), ("over", "2999-01-01T00:00:00Z", MAX_SURFACED + 3),
-            ("ok0", "2999-01-01T00:00:00Z", 0), ("ok1", "2999-01-01T00:00:00Z", MAX_SURFACED - 1), ("expmax", "2000-01-01T00:00:00Z", MAX_SURFACED)]
-    for cid, exp, n in rows:
+    rows = [("exp", "2000-01-01T00:00:00Z", 0, "t"), ("max", "2999-01-01T00:00:00Z", MAX_SURFACED, "t"),
+            ("over", "2999-01-01T00:00:00Z", MAX_SURFACED + 3, "t"), ("ok0", "2999-01-01T00:00:00Z", 0, "t"),
+            ("ok1", "2999-01-01T00:00:00Z", MAX_SURFACED - 1, "t"), ("expmax", "2000-01-01T00:00:00Z", MAX_SURFACED, "t"),
+            ("muted", "2999-01-01T00:00:00Z", 0, "your dentist appointment")]
+    for cid, exp, n, text in rows:
         env["db"].conn.execute("INSERT INTO proactive_candidates (id, user_id, kind, source_ref, text, hint, salience, on_open, cue_words, expires_at, "
-                               "surfaced_count, created_at, updated_at) VALUES (?, ?, 'note', ?, 't', '', 0.9, 0, '', ?, ?, 'a', 'a')", (cid, MEMBER, cid, exp, n))
+                               "surfaced_count, created_at, updated_at) VALUES (?, ?, 'note', ?, ?, '', 0.9, 0, '', ?, ?, 'a', 'a')", (cid, MEMBER, cid, text, exp, n))
     env["db"].conn.commit()
-    got = {i.id for i in asyncio.run(pull.pending_items(env["db"], MEMBER, NOW))}
-    stamp = pull._iso(NOW)
+    monkeypatch.setenv("ZOE_RESTRAINT", "enforce")
+
+    async def mutes(_uid):
+        return [restraint.Mute(id="m1", stems=frozenset(restraint.stems("dentist")))]
+    monkeypatch.setattr(restraint, "list_mutes", mutes)
+
+    async def go():
+        got = {i.id for i in await pull.pending_items(env["db"], MEMBER, NOW)}
+        stamp = pull._iso(NOW)
+        return got, {cid: await pull.pullable_for(MEMBER, exp, n, stamp, text, cid) for cid, exp, n, text in rows}
+    got, rule = asyncio.run(go())
     assert got == {"ok0", "ok1"}
-    for cid, exp, n in rows:
-        assert (cid in got) is pull.is_pullable(exp, n, stamp), cid
+    for cid, *_ in rows:
+        assert (cid in got) is rule[cid], cid                                          # the shared rule agrees with the pull path, row by row
 
 
 def test_commitments_off_a_streaming_turn_imports_no_honest_promise(monkeypatch):
@@ -799,6 +812,20 @@ def test_a_joiner_followed_by_its_own_subject_still_splits(monkeypatch):
         assert hp.rewrite_text(text).endswith(" " + kept) and _stream(_cuts(text, 3)) == hp.rewrite_text(text)
 
 
+def test_a_muted_armed_check_back_is_not_called_armed(env, card, monkeypatch):
+    import restraint
+
+    _record(env, "enforce", monkeypatch)
+    sentence = "I'll check back tomorrow about the car service."
+    assert asyncio.run(cm.armed_now(MEMBER, "ok", "", sentence, now=NOW)) is True
+    monkeypatch.setenv("ZOE_RESTRAINT", "enforce")
+
+    async def mutes(_uid):
+        return [restraint.Mute(id="m1", stems=frozenset(restraint.stems("service")))]
+    monkeypatch.setattr(restraint, "list_mutes", mutes)
+    assert asyncio.run(cm.armed_now(MEMBER, "ok", "", sentence, now=NOW)) is False        # "don't mention the service again": the pull would drop it
+
+
 def test_a_shadow_era_row_is_never_listed_after_switching_to_enforce(env, card, monkeypatch):
     _record(env, "shadow", monkeypatch)                                  # an open ledger row with NO armed check-back behind it
     assert len(env["db"].rows("SELECT * FROM commitments WHERE status = 'open'")) == 1
@@ -959,9 +986,9 @@ def test_a_mark_with_no_state_reads_as_done(durable_marks):
     ew, be = durable_marks
     asyncio.run(be.put(MEMBER, "2000-01-01T00:00:00.000000Z", ""))                     # a row written before states existed (no state row)
     assert asyncio.run(ew.mark_state(MEMBER))[1] is False
-    asyncio.run(ew.record(MEMBER, actor="x", in_progress=True))
+    asyncio.run(ew.record(MEMBER, actor="x", state=ew.IN_PROGRESS))
     assert asyncio.run(ew.mark_state(MEMBER))[1] is True
-    asyncio.run(ew.record(MEMBER, actor="x"))                                            # the END mark: the same row, moved forward, DONE
+    asyncio.run(ew.record(MEMBER, actor="x", state=ew.DONE))                              # the END mark: the same row, moved forward, DONE
     assert asyncio.run(ew.mark_state(MEMBER))[1] is False
 
 

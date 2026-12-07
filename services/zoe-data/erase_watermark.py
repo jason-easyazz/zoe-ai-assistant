@@ -174,25 +174,35 @@ def set_backend(backend) -> None:
     _backend = backend
 
 
-def _commitments_on() -> bool:
+_COMMITMENTS_OFF = ("0", "false", "no", "none", "off")      # the spellings ``commitments.mode()`` reads as OFF (a test pins the two together)
+
+
+def _flag_raw() -> str:
+    from typed_env import env_str
+
+    return env_str("ZOE_COMMITMENTS", "shadow").strip().lower()
+
+
+def commitments_on() -> bool:
+    """``ZOE_COMMITMENTS`` is not off - a plain flag read with NO import of ``commitments`` (``delete_user`` calls it ONCE at its start and
+    hands the answer to both its marks). Never raises: an unreadable flag is ON, the fail-closed side for a deleted member."""
     try:
-        import commitments
-
-        return commitments.mode() != "off"
+        return _flag_raw() not in _COMMITMENTS_OFF
     except Exception:  # noqa: BLE001
-        return False
+        return True
 
 
-async def record(user_id: str, *, actor: str = "", in_progress: bool = False) -> datetime:
-    """Mark ``user_id`` erased NOW (called by ``MemoryService.delete_user`` before it erases anything: ``in_progress=True``; and again at the END
-    of the erase, the same row moved forward with the default DONE state). RAISES ``Unavailable`` when the mark cannot be made durable: the
-    caller erases nothing (an erase without its mark would let the transcript re-mine it)."""
+async def record(user_id: str, *, actor: str = "", state: Optional[str] = None) -> datetime:
+    """Mark ``user_id`` erased NOW (called by ``MemoryService.delete_user`` before it erases anything, ``state=IN_PROGRESS``; and again at the END
+    of the erase, the same row moved forward, ``state=DONE``). ``state=None`` (commitments off, or any other caller) writes ONLY the watermark
+    row, exactly what it always was. RAISES ``Unavailable`` when the mark cannot be made durable: the caller erases nothing (an erase without
+    its mark would let the transcript re-mine it)."""
     at = _now()
     try:
         be = get_backend()
         await be.put(str(user_id), _iso(at), str(actor or "")[:64])         # exactly what it always was
-        if _commitments_on() and hasattr(be, "put_state"):                   # the state row only while the background card rebuild can read it
-            await be.put_state(str(user_id), _iso(at), IN_PROGRESS if in_progress else DONE)
+        if state is not None and hasattr(be, "put_state"):                   # the state row only while the background card rebuild can read it
+            await be.put_state(str(user_id), _iso(at), state)
     except Exception as exc:  # noqa: BLE001
         logger.warning("ERASE_WATERMARK_WRITE_FAILED code=%s", type(exc).__name__)
         raise Unavailable(f"erase watermark not recorded ({type(exc).__name__})") from exc

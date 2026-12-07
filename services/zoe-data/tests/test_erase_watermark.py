@@ -311,6 +311,35 @@ def test_delete_user_writes_the_state_row_only_while_commitments_are_on_and_neve
     assert asyncio.run(ew.mark_state(UID))[1] is False
 
 
+@pytest.mark.parametrize("raw", ["off", "OFF", "0", "false", "no", "none", " none ", "shadow", "enforce", "1", "on", "garbled", None])
+def test_the_delete_flag_read_has_the_same_off_spellings_as_commitments_mode(monkeypatch, raw):
+    import commitments
+
+    monkeypatch.delenv("ZOE_COMMITMENTS", raising=False) if raw is None else monkeypatch.setenv("ZOE_COMMITMENTS", raw)
+    assert ew.commitments_on() is (commitments.mode() != "off")
+
+
+def test_delete_user_with_commitments_off_reads_the_flag_once_and_imports_nothing(env, monkeypatch):
+    """Off: ONE plain flag read for the whole delete, handed to both marks; the start mark is written before ``commitments`` is even loaded."""
+    import sys
+
+    svc, _col = env
+    monkeypatch.setenv("ZOE_COMMITMENTS", "off")
+    reads = []
+    real = ew._flag_raw
+    monkeypatch.setattr(ew, "_flag_raw", lambda: reads.append(1) or real())
+    monkeypatch.delitem(sys.modules, "commitments", raising=False)
+    at_first_put = []
+
+    class Spy(ew.MemoryBackend):
+        async def put(self, user_id, at, actor):
+            at_first_put.append("commitments" in sys.modules)
+            await super().put(user_id, at, actor)
+    ew.set_backend(Spy())
+    asyncio.run(_erase(svc))
+    assert len(reads) == 1 and at_first_put[0] is False                                  # one read; nothing imported before the first mark
+
+
 # ── durable: survives a restart, and a second, independent reader (the night process) sees it ───────────────────────────────
 
 def test_the_mark_survives_a_restart_is_seen_by_a_second_reader_and_is_invisible_to_the_forget_ledger(monkeypatch, tmp_path):

@@ -462,11 +462,14 @@ async def armed_now(user_id: str, message: str, before: str, through: str, *, no
                 continue
             async with get_compat_db() as db:
                 cur = await db.execute(
-                    "SELECT 1 FROM commitments WHERE user_id = ? AND kind = 'check_back' AND status IN ('open', 'owned') AND about = ? AND due_at = ? "
-                    "AND EXISTS (SELECT 1 FROM proactive_candidates c WHERE c.user_id = commitments.user_id AND c.kind = 'commitment' "
-                    "AND c.source_ref = 'commitments:' || commitments.id AND " + _pull().PULLABLE_SQL + ") LIMIT 1",
+                    "SELECT c.text, c.source_ref FROM commitments JOIN proactive_candidates c ON c.user_id = commitments.user_id "
+                    "AND c.kind = 'commitment' AND c.source_ref = 'commitments:' || commitments.id "
+                    "WHERE commitments.user_id = ? AND commitments.kind = 'check_back' AND commitments.status IN ('open', 'owned') "
+                    "AND commitments.about = ? AND commitments.due_at = ? AND " + _pull().PULLABLE_SQL + " LIMIT 5",
                     (user_id, p.about, _iso(p.due), *_pull().pullable_params(now)))
-                if await cur.fetchone():
+                cands = [(str(r[0] or ""), str(r[1] or "")) for r in await cur.fetchall()]
+            for text, ref in cands:       # outside the connection: a MUTED candidate is one the pull would drop, so it is not "armed" either
+                if not await _pull().muted_now(user_id, text, ref):
                     return True
         return False
     except Exception:  # noqa: BLE001
