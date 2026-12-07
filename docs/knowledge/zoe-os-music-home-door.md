@@ -8,7 +8,7 @@ timestamp: 2026-11-28T00:00:00Z
 
 # Zoe OS music and home-control doors
 
-**Status 2026-11-28: built, flag-dark (`ZOE_OS_MUSIC` and `ZOE_OS_HOME` unset = `off`). Nothing on this page is live.** These
+**Status 2026-12-07: both doors are LIVE (`ZOE_OS_MUSIC=kernel` and `ZOE_OS_HOME=kernel` in the running process; the code default stays `off`).** These
 are ACTION areas: nothing is stored in Zoe for either. The kernel decides and records the action; the command goes to Music
 Assistant or Home Assistant as before. Same mechanism as the other areas
 ([zoe-os-alarms-door.md](zoe-os-alarms-door.md) for "told afterwards").

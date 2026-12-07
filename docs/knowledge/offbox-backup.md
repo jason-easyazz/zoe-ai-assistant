@@ -165,11 +165,11 @@ All as root over SSH. Placeholders as in `labs/relay/RUNBOOK-R1.md` (this repo i
    records its `offbox_backup` stage as skipped ("off-box backup is not configured on this box") without starting the unit.
 5. First run by hand, outside 01:35-04:55: `python3 scripts/maintenance/zoe_offbox.py backup` (the first upload is the
    whole corpus at the 2 MiB/s default cap; later nights send only changes), then `... drill --force`.
-6. Install the units: `cp scripts/setup/systemd/zoe-{backup,backup-verify,offbox-backup}.{service,timer} ~/.config/systemd/user/`,
-   `systemctl --user daemon-reload`, `systemctl --user enable --now zoe-offbox-backup.timer` (the two on-box timers are already
-   enabled; the copies move the MemPalace step and the verify script into the repo, add the host archive step, and turn the
+6. Install the units: `cp scripts/setup/systemd/zoe-{backup,backup-verify,offbox-backup}.service ~/.config/systemd/user/`,
+   `systemctl --user daemon-reload` (`zoe-offbox-backup` has no timer: the night window starts the service; the two on-box units are already
+   installed; the copies move the MemPalace step and the verify script into the repo, add the host archive step, and turn the
    verify into the section 7.2 restore drill at Sunday 05:30).
-7. `systemctl --user list-timers 'zoe-*backup*'`; after the first night, `~/.zoe-logs/offbox-backup.log` ends with three
+7. `systemctl --user list-timers 'zoe-night-window*'` shows the night run; after the first night, `~/.zoe-logs/offbox-backup.log` ends with three
    `snapshot` lines and `~/.local/state/zoe-offbox/last_backup.json` has `"problems": []`.
 
 **Disaster recovery** (new box): install the tools, recreate `offbox.env` + the box key (or `key add` a new one on the411), then on
