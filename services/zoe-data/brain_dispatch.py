@@ -1235,11 +1235,12 @@ async def _honest_promise_text(reply: str, started: float, user_id: str, kwargs:
     if kwargs.get("replay_isolation") or not reply:
         return reply
     try:
+        import commitments
+
+        if commitments.mode() == "off":      # off: no honest_promise import at all
+            return reply
         import honest_promise
         import write_receipts
-
-        if honest_promise._mode() == "off":
-            return reply
 
         if write_receipts.has(user_id, started, "reminder"):          # this turn's id (``started`` is the turn's TurnStart)
             return reply
@@ -1251,9 +1252,11 @@ async def _honest_promise_text(reply: str, started: float, user_id: str, kwargs:
 def _brain_streaming_lanes(message: str, session_id: str, user_id: str = "", *, _route_: tuple, **kwargs: Any) -> AsyncIterator[str]:
     """The lanes, then the honest-promise filter OUTSIDE the commitments recorder (so the ledger still sees what she said)."""
     try:
-        import honest_promise
+        import commitments                  # already loaded by the app; the ONE flag read - off / replay import and touch nothing else
 
-        filtering = not kwargs.get("replay_isolation") and honest_promise._mode() != "off"     # the ONE flag read; off / replay touch nothing else
+        filtering = not kwargs.get("replay_isolation") and commitments.mode() != "off"
+        if filtering:
+            import honest_promise
     except Exception:  # noqa: BLE001
         filtering = False
     if not filtering:

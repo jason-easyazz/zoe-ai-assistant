@@ -123,12 +123,36 @@ def test_commitments_off_a_pull_and_a_rebuild_do_none_of_the_new_work(env, card,
     assert "user_erase_gate" not in sys.modules
 
 
-def test_is_pullable_agrees_with_the_pull_paths_own_check():
+def test_is_pullable_agrees_with_the_pull_path_row_by_row(env):
+    """Drives ``pending_items`` itself over a fixture set: whatever the pull path raises is exactly what ``is_pullable`` accepts."""
     import proactive.pull as pull
     from proactive.selector import MAX_SURFACED
 
-    for expires, n, want in (("2999", 0, True), ("2000", 0, False), ("2999", MAX_SURFACED, False), ("2999", MAX_SURFACED - 1, True)):
-        assert pull.is_pullable(expires, n, "2026") is want
+    rows = [("exp", "2000-01-01T00:00:00Z", 0), ("max", "2999-01-01T00:00:00Z", MAX_SURFACED), ("over", "2999-01-01T00:00:00Z", MAX_SURFACED + 3),
+            ("ok0", "2999-01-01T00:00:00Z", 0), ("ok1", "2999-01-01T00:00:00Z", MAX_SURFACED - 1), ("expmax", "2000-01-01T00:00:00Z", MAX_SURFACED)]
+    for cid, exp, n in rows:
+        env["db"].conn.execute("INSERT INTO proactive_candidates (id, user_id, kind, source_ref, text, hint, salience, on_open, cue_words, expires_at, "
+                               "surfaced_count, created_at, updated_at) VALUES (?, ?, 'note', ?, 't', '', 0.9, 0, '', ?, ?, 'a', 'a')", (cid, MEMBER, cid, exp, n))
+    env["db"].conn.commit()
+    got = {i.id for i in asyncio.run(pull.pending_items(env["db"], MEMBER, NOW))}
+    stamp = pull._iso(NOW)
+    assert got == {"ok0", "ok1"}
+    for cid, exp, n in rows:
+        assert (cid in got) is pull.is_pullable(exp, n, stamp), cid
+
+
+def test_commitments_off_a_streaming_turn_imports_no_honest_promise(monkeypatch):
+    import sys
+
+    import brain_dispatch as bd
+
+    sentinel = object()
+    monkeypatch.setattr(bd, "_brain_streaming_lanes_tracked", lambda *a, **k: sentinel)
+    monkeypatch.setenv(cm.ENV, "off")
+    monkeypatch.delitem(sys.modules, "honest_promise", raising=False)
+    assert bd._brain_streaming_lanes("hi", "s", MEMBER, _route_=()) is sentinel
+    assert asyncio.run(bd._honest_promise_text("I'll check in tomorrow.", 0.0, MEMBER, {})) == "I'll check in tomorrow."
+    assert "honest_promise" not in sys.modules                                   # no file read, no regex compile, on the loop
 
 
 def test_commitments_off_a_card_rebuild_makes_no_extra_forgotten_read_or_gate(env, card, monkeypatch):
@@ -868,6 +892,30 @@ def test_no_delete_control_the_rebuild_keeps_its_card(env, card, monkeypatch, du
     monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
     _record(env, "enforce", monkeypatch)
     out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=__import__("user_erase_gate").generation(MEMBER)))
+    assert MEMBER in card.rows and out["status"] == "ok"
+
+
+def test_a_mark_written_BEFORE_the_rebuild_gathered_still_leaves_no_card(env, card, monkeypatch, durable_marks):
+    """The delete wrote its mark, THEN the queued rebuild started and gathered source data the delete had not yet removed."""
+    import user_erase_gate as eg
+
+    ew, _ = durable_marks
+    monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
+    _record(env, "enforce", monkeypatch)
+    asyncio.run(ew.record(MEMBER, actor="other-process"))                              # the mark first ...
+    out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=eg.generation(MEMBER), scheduled_clock=ew._now()))   # ... then the rebuild, data still present
+    assert card.rows == {} and out["status"] == "erased_since_scheduled"
+
+
+def test_a_mark_older_than_the_in_progress_window_does_not_block_a_returning_member(env, card, monkeypatch, durable_marks):
+    import user_erase_gate as eg
+    from datetime import timedelta
+
+    ew, be = durable_marks
+    asyncio.run(be.put(MEMBER, ew._iso(ew._now() - timedelta(hours=1)), "other"))     # erased an hour ago: finished, the member is back
+    monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
+    _record(env, "enforce", monkeypatch)
+    out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=eg.generation(MEMBER), scheduled_clock=ew._now()))
     assert MEMBER in card.rows and out["status"] == "ok"
 
 

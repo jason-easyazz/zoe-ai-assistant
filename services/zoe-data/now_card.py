@@ -370,6 +370,10 @@ def invalidate(uid: Optional[str] = None) -> None:
         _ROWS.pop(uid, None)
 
 
+#: a durable erase mark younger than this may belong to a delete still in progress (``delete_user`` records no separate completion)
+_ERASE_IN_PROGRESS_S = 600.0
+
+
 def mark_dirty(uid: str) -> bool:
     """The commitments ledger gained a row for ``uid``: drop the cached row and rebuild the card in the background. A no-op (False)
     while the card is off or the id is ineligible; never raises, never waits."""
@@ -380,7 +384,9 @@ def mark_dirty(uid: str) -> bool:
         invalidate(uid)
         import user_erase_gate as erase_gate
 
-        _spawn(rebuild(uid, scheduled_at=erase_gate.generation(uid)))       # the generation at SCHEDULING: an erase after it drops the write
+        import erase_watermark
+
+        _spawn(rebuild(uid, scheduled_at=erase_gate.generation(uid), scheduled_clock=erase_watermark._now()))       # the generation at SCHEDULING: an erase after it drops the write
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -412,7 +418,7 @@ def build_eligible(uid: str, allow_synthetic: bool = False) -> str:
 
 
 async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None, allow_synthetic: bool = False,
-                  scheduled_at: Optional[int] = None) -> dict:
+                  scheduled_at: Optional[int] = None, scheduled_clock: Any = None) -> dict:
     """Build and store one member's card (the night pass); a no-op while off. Never raises."""
     uid = (uid or "").strip()
     if mode() == "off":
@@ -432,7 +438,10 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
         if durable:
             import erase_watermark as _ew
 
-            gather_started = _ew._now()                    # the instant the lines were gathered from: a durable erase mark at or after it wins
+            gather_started = _ew._now()
+            # the EARLIEST moment this rebuild could have been triggered: a delete can write its mark before the queued rebuild starts to
+            # gather, and the gather then still reads source data the delete has not removed yet
+            trigger = min(scheduled_clock, gather_started) if scheduled_clock is not None else gather_started
         now = _local_today()
         today = today or now.date()
         inp, errors = await gather(uid, today, svc)
@@ -478,7 +487,9 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
                 # or an unreadable mark (fail closed: the card is derived and rebuilt next pass), removes the card.
                 try:
                     mark = await _ew.watermark(uid)
-                    erased = mark is not None and mark >= gather_started
+                    # at or after the trigger, OR recent enough that the delete may still be running (the mark is written at its START and
+                    # moved to its END, with no separate "done" flag): fail closed - the card is derived and is rebuilt on the next pass
+                    erased = mark is not None and (mark >= trigger or (_ew._now() - mark).total_seconds() < _ERASE_IN_PROGRESS_S)
                 except Exception:  # noqa: BLE001
                     erased = True
                 if erased:
