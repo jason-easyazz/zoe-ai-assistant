@@ -181,6 +181,7 @@ class _Lang:
     # A generic verb limited to the kinds it can claim ("started" -> a timer, a device, music; "sent" -> a message): a target
     # noun of any other kind in its clause is what the sentence is ABOUT, not what was written
     verb_kinds: dict = None                   # verb token -> frozenset of kinds
+    forget_turn_only_targets: frozenset = frozenset()   # removal-only kinds whose generic nouns count only when the user asked to forget
     change_blockers: tuple = ()               # "changed my mind": a change verb with one of these is no change of a stored thing
     coordinators: frozenset = frozenset()     # "and": joins two claimed objects
     determiners: frozenset = frozenset()
@@ -291,6 +292,7 @@ def _langs() -> tuple:
             target_verbs={str(k): frozenset(_phrase(x) for x in (v or [])) for k, v in (lex.get("target_verbs") or {}).items()},
             verb_kinds={_phrase(k): frozenset(str(x) for x in (v or [])) for k, v in (lex.get("verb_kinds") or {}).items()
                         if not str(k).startswith("_")},
+            forget_turn_only_targets=frozenset(str(k) for k in (lex.get("forget_turn_only_targets") or [])),
             change_blockers=phrases("change_blockers"), coordinators=words("coordinators"), determiners=words("determiners"),
             home_request_tail=words("home_request_tail"),
             compound_other_targets=phrases("compound_other_targets"),
@@ -410,7 +412,8 @@ def _truth(value) -> bool:
 
 
 def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: bool = True,
-               forget_turn: bool = False, calendar_turn: bool = False, home_turn: bool = False) -> Optional[Claim]:
+               forget_turn: bool = False, calendar_turn: bool = False, home_turn: bool = False,
+               forget_asked: bool = False) -> Optional[Claim]:
     """The write this sentence CLAIMS to have made, or None. Pure. Every claim clause of the unit counts: the Claim names the
     kinds of ALL of them, so a receipt for one cannot vouch for another.
 
@@ -552,7 +555,10 @@ def find_claim(sentence: str, *, implied_kind: Optional[str] = None, standing: b
                 if not pre and not _completion_ellipsis(toks[i + 1:], bool(kinds) or implied, lang):
                     continue
                 if not kinds and removal:
-                    kinds = tuple(k for k, ps in (lang.removal_only_targets or {}).items() if any(_has_phrase(padded, p) for p in ps))
+                    # A generic noun ("details", "a bit") names something of Zoe's MEMORY only when the person asked her to
+                    # forget (``forget_turn_only_targets``): "I've removed a few details from the draft" edits a draft.
+                    kinds = tuple(k for k, ps in (lang.removal_only_targets or {}).items() if any(_has_phrase(padded, p) for p in ps)
+                                  and (k not in lang.forget_turn_only_targets or _truth(forget_asked) or _truth(forget_turn)))
                 if not kinds:
                     if any(_has_phrase(padded, o) for o in lang.other_targets):
                         continue
@@ -1137,6 +1143,19 @@ def _is_reclaim(claim: Claim, session_id: str, user_text: str, sentence: str) ->
     return not (len(toks) <= 4 and any(toks[0] in lang.affirmatives for lang in _langs()))
 
 
+def _names_forget_verb(user_text: str) -> bool:
+    """The person's own turn holds one of the lexicon's forget verbs ("forget about the ukulele"). Lexicon only: no import, so
+    it is safe on a cold turn. Used ONLY to let a generic noun ("the detail", "that bit") in a removal reply name a memory."""
+    toks = set(tokenize(user_text or ""))
+    if not toks:
+        return False
+    for lang in _langs():
+        words = {k for k, v in lang.verbs.items() if v[0] == "forget"} | {k for k, v in (lang.promise_verbs or {}).items() if v[0] == "forget"}
+        if toks & words:
+            return True
+    return False
+
+
 def _is_forget_request(user_text: str) -> bool:
     try:
         import forget_topic
@@ -1326,7 +1345,8 @@ def guard_text(reply: str, user_id: Optional[str], started: float, *, user_text:
         cal_turn = calendar_turn(user_text)
         hm_turn = home_turn(user_text)
         for i, sentence in enumerate(split_sentences(reply)):
-            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn)
+            claim = find_claim(sentence, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn,
+                               forget_asked=lambda: _names_forget_verb(user_text))
             if claim is None:
                 out.append(sentence)
                 continue
@@ -1450,7 +1470,8 @@ async def guard_stream(inner: AsyncIterator[str], user_id: Optional[str], starte
         head = ""
         unit_clear = False
         first_unit = False
-        claim = find_claim(whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn)
+        claim = find_claim(whole, implied_kind=implied_kind, standing=standing, forget_turn=forget_turn, calendar_turn=cal_turn, home_turn=hm_turn,
+                               forget_asked=lambda: _names_forget_verb(user_text))
         if claim is None:
             return None
         if supported(claim, user_id, started, user_text=user_text):

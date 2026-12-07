@@ -855,3 +855,26 @@ def test_coordinated_verbs_each_need_the_receipt_of_their_own_action(reply, rece
 def test_a_change_blocker_counts_only_as_the_verbs_own_object(reply, kept):
     assert (_run(reply) == reply) is kept, reply
     assert (_stream_all(reply, wr.begin()) == reply) is kept, reply
+
+
+# ---- generic removal nouns name a MEMORY only in a forget turn (review on #2822, 2026-12-07) -----------------------------
+@pytest.mark.parametrize("reply, said, kept", [
+    # worse than main before the fix: ordinary editing statements became the forget-failure line
+    ("I've removed a few details from the draft.", "can you shorten the draft", True),
+    ("I've removed a bit of repetition from the draft.", "tidy up the draft", True),
+    ("I've removed a bit from the summary.", "", True),
+    # controls: when the person asked Zoe to forget, the same nouns are a forget claim and need its receipt
+    ("I've removed those details.", "forget what I said about the trip", False),
+    ("I've removed that bit.", "forget that", False),
+    ("I've removed that detail from my memory.", "forget that", False),
+])
+def test_generic_removal_nouns_are_a_memory_claim_only_when_asked_to_forget(reply, said, kept):
+    assert (_run(reply, user_text=said) == reply) is kept, (reply, said)
+
+    async def stream():
+        async def deltas():
+            for ch in reply:
+                yield ch
+        return "".join([d async for d in g.guard_stream(deltas(), UID, wr.begin(), user_text=said)])
+    import asyncio
+    assert (asyncio.run(stream()) == reply) is kept, (reply, said)

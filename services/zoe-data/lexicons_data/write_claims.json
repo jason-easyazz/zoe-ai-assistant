@@ -112,6 +112,7 @@
       "message": ["message", "messages", "text message", "text", "texts", "sms", "email", "emails"]
     },
     "removal_only_targets": {"contact": ["contact", "contacts", "address book"], "memory": ["detail", "details", "fact", "facts", "bit"]},
+    "forget_turn_only_targets": ["memory"],
     "change_kinds": {"calendar": "calendar_changed", "reminder": "reminder_changed", "timer": "timer_changed", "note": "note_changed", "list": "list", "memory": "memory", "journal": "journal", "device": "device", "message": "message"},
     "update_change_kinds": ["calendar", "reminder", "timer"],
     "fallback_kinds": ["journal", "device", "message"],
