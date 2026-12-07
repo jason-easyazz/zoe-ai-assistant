@@ -431,3 +431,36 @@ def test_an_expired_memo_is_gone_after_the_next_unrelated_access(world, monkeypa
     monkeypatch.setattr(time, "monotonic", lambda: real() + fast_tiers._memo_ttl_s() + 1.0)
     _turn(world, "Tell me a joke", uid=OTHER, sid="session-two")       # somebody else's unrelated turn
     assert UID not in fast_tiers._CALENDAR_READS and fast_tiers._CALENDAR_READS == {}
+
+
+def test_with_the_expert_switch_off_a_chat_turn_touches_nothing_of_the_memo(world, monkeypatch):
+    """Review on #2840 (round 5): with ZOE_EXPERT_ENABLED off a chat turn still read the window setting and swept the memo
+    store on the event loop. Off must cost one flag read and nothing more: the sweep, the window read, the erase-generation
+    read and the memo store are all rigged to fail if touched.
+    Control in-test: with the switch on, the same turn does sweep (so the rig can fail)."""
+    import expert_dispatch
+
+    swept = []
+    monkeypatch.setattr(fast_tiers, "_sweep_calendar_reads", lambda *a, **k: swept.append(1))
+    _turn(world, "Tell me a joke")
+    assert swept, "control: with the switch on a chat turn sweeps"
+
+    class _Untouchable(dict):
+        def _no(self, *a, **k):
+            raise AssertionError("the memo store was touched with the switch off")
+        get = pop = setdefault = __getitem__ = __setitem__ = __iter__ = __len__ = __contains__ = items = values = keys = _no
+
+    def boom(name):
+        def f(*a, **k):
+            raise AssertionError(f"{name} ran with the switch off")
+        return f
+    monkeypatch.setattr(expert_dispatch, "is_enabled", lambda: False)
+    monkeypatch.setattr(fast_tiers, "_sweep_calendar_reads", boom("the sweep"))
+    monkeypatch.setattr(fast_tiers, "_memo_ttl_s", boom("the window read"))
+    monkeypatch.setattr(fast_tiers, "_erase_gen", boom("the erase-generation read"))
+    monkeypatch.setattr(fast_tiers, "_erased_since", boom("the erase check"))
+    monkeypatch.setattr(fast_tiers, "_calendar_reask_tier", boom("the re-ask tier"))
+    monkeypatch.setattr(fast_tiers, "_CALENDAR_READS", _Untouchable())
+    assert fast_tiers._take_calendar_read(UID, SID, {"channel": "chat"}) is None
+    res = _turn(world, "No, Friday")
+    _no_reask(world, res)

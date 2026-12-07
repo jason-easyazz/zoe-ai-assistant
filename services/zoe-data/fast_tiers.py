@@ -517,6 +517,12 @@ def _take_calendar_read(user_id: str, session_id: str, kwargs: dict) -> Optional
     if not session_id or kwargs.get("phase") == "domain" or not profile_for(kwargs.get("channel")).get("calendar_reask"):
         return None
     try:
+        import expert_dispatch as _xd
+
+        # ZOE_EXPERT_ENABLED off: this ONE flag read and nothing else - no window read, no sweep, no memo touched. (No memo can
+        # be written while it is off either: only a Tier-0 read writes one, and Tier-0 sits behind the same switch.)
+        if not _xd.is_enabled():
+            return None
         _sweep_calendar_reads()
         uid = str(user_id or "")
         sessions = _CALENDAR_READS.get(uid) or {}
