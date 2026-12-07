@@ -9,7 +9,7 @@ shape) whose `revision.commit` / `revision.tree` name the commit about to be mer
           PREFIX commit (main + every member up to and including this one) with its tree. <out>.json
   bind    install the evidence for a PR head <head> into the artifact slot - ONLY if <head> is that PR's own history (the
           probed PR head is an ancestor of it) AND the tree diff prefix-tree -> <head>-tree touches nothing voice-relevant
-          AND no voice-relevant file of the prefix tree was modified / deleted in the PROBED final tree (prefix -> combined: only additions),
+          AND no voice-relevant file of the prefix tree was modified / deleted in the PROBED final tree (prefix -> combined: NO voice-relevant add, edit, delete or retype),
           decided by voice_gate_check.reusable_evidence (the same checker the gates and `rebind` use; the LIVE checkout's copy).
           The common case is exact: after the earlier members squash-merged, `gh pr update-branch` gives a head whose tree IS
           the probed prefix tree. The written artifact is the probe's, with revision.commit/tree rewritten to <head> (the replay's ORIGINAL commit / tree stay in
@@ -96,9 +96,8 @@ def cmd_bind(a: argparse.Namespace) -> int:
         print(why)
         return 1
     # The probe ran on the FINAL combined tree, not on this member's prefix. The prefix-vs-head check above says nothing about code a LATER member
-    # changed: if the combined tree differs from the prefix tree in a voice-relevant file that already exists in the prefix (modified, deleted, retyped),
-    # that version of the file was never probed - refuse, and the member lands alone. (A later member ADDING a new voice file is fine: nothing of this
-    # member's was replaced.)
+    # changed: if the combined tree differs from the prefix tree in ANY voice-relevant file (added, modified, deleted, retyped), what was probed is not
+    # what this member ships - refuse, and the member lands alone through the serial gate.
     combined = str(rec.get("combined_commit") or "")
     try:
         later = mod.tree_changes(Path(a.repo), rec["prefix_commit"], combined)
@@ -108,9 +107,9 @@ def cmd_bind(a: argparse.Namespace) -> int:
         return 1
     unprobed = []
     for status, old_mode, new_mode, path in later:
-        if status == "A":
-            continue
-        if path.startswith("\0undecodable:") or status not in ("M", "D") or mod.reuse_relevance(path, patterns):
+        # ANY voice-relevant difference refuses - an ADDED file too: a later member can repair this one by adding a module this member imports,
+        # so this member alone was never probed. The voice-relevant part of the probed tree must equal this member's prefix tree.
+        if path.startswith("\0undecodable:") or status not in ("A", "M", "D") or mod.reuse_relevance(path, patterns):
             unprobed.append(path.replace("\0undecodable:", ""))
     if unprobed:
         print(f"the probed combined tree changed voice-relevant file(s) this member's prefix already had ({', '.join(unprobed[:8])}): "

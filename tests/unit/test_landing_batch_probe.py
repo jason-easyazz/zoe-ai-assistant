@@ -286,8 +286,8 @@ def _write_evidence(w, pr: str, probed_head: str, prefix: str, combined: str, ou
 
 def test_a_later_pr_editing_an_earlier_prs_voice_file_leaves_the_earlier_pr_unbound(tmp_path):
     """The probe ran on the FINAL combined tree. PR1 adds a voice file; PR2 (later) MODIFIES it. PR1's head equals its prefix exactly, but the PR1
-    version of that file was never in the probed tree - bind must refuse (PR1 lands alone). Controls: a later PR that only ADDS another voice file,
-    or edits docs, still binds; and with the new check removed the first case would bind (red)."""
+    version of that file was never in the probed tree - bind must refuse (PR1 lands alone). A later PR that only ADDS another voice file is refused too (it could
+    be the module the earlier PR imports); a later PR that only edits docs still binds."""
     w = World(tmp_path)
     git(w.repo, "checkout", "-q", "-B", "m", w.base)
     p1 = _commit(w.repo, "services/zoe-data/fast_tiers.py", "T = 1\n", "pr1 adds a voice file")
@@ -301,7 +301,8 @@ def test_a_later_pr_editing_an_earlier_prs_voice_file_leaves_the_earlier_pr_unbo
     p2_add = _commit(w.repo, "services/zoe-data/voice_tts.py", "V = 1\n", "pr2 adds another voice file")
     out2 = tmp_path / "ev-add.json"
     _write_evidence(w, "1", p1, p1, p2_add, out2)
-    assert _bind(w, out2, p1, tmp_path / "slot-add.json").returncode == 0
+    r = _bind(w, out2, p1, tmp_path / "slot-add.json")        # an ADDED voice file can repair an earlier member that imports it: refused too
+    assert r.returncode == 1 and "voice_tts.py" in r.stdout and not (tmp_path / "slot-add.json").exists(), r.stdout
     git(w.repo, "checkout", "-q", "-B", "m3", p1)
     p2_doc = _commit(w.repo, "docs/note.md", "n\n", "pr2 edits docs")
     out3 = tmp_path / "ev-doc.json"
