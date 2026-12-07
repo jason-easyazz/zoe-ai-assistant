@@ -70,6 +70,9 @@ def reset() -> None:
     STATS.clear()
     _roster.clear()
     _roster.update(_roster_fresh())
+    global _loop
+    _loop = None
+    _erase_tasks.clear()
 
 
 def take_window_lock(path: Optional[str] = None) -> "Optional[int]":
@@ -135,6 +138,9 @@ def _reset_debounce() -> None:
 async def tick() -> str:
     """One decision. Returns a short label (tests and the loop's counters); warms at most once."""
     try:
+        if roster_enabled() and _roster["purge"]:   # a forget's slot erase waits behind NO guard below (not the keeper flag, a hot turn, the gate or the window lock)
+            if not await _erase_pending():
+                return "purge_pending"   # nothing is warmed or called 'resident' on top of a slot that may hold a forgotten prompt
         if not enabled():
             _reset_debounce()
             return "off"
@@ -147,6 +153,8 @@ async def tick() -> str:
         import warm_speaker
 
         member = await asyncio.to_thread(warm_speaker.latest)
+        if member and _tombstoned(member):   # forgotten and not active since: the guest is warmed, never their card
+            member = ""
         if not member and not roster_enabled():
             _reset_debounce()
             return "no_speaker"
@@ -262,7 +270,7 @@ SPILL_TIMEOUT_S = 5.0
 
 def _roster_fresh() -> dict:
     return {"members": [], "listed_at": None, "id_task": None, "due_all": "", "due": set(), "keys": {}, "sessions": {},
-            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "gen": {}}
+            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "gen": {}, "tomb": {}, "purge_seq": 0}
 
 
 _roster: dict = _roster_fresh()
@@ -339,7 +347,83 @@ def request_purge(uid: str) -> None:
             r[k].pop(u, None)
         r["due"].discard(u)
         r["gen"][u] = r["gen"].get(u, 0) + 1   # a pass already running sees this change before it renders and after its warm returns
+        # Tombstone: the roster reloads every consented adult, and a forget need not revoke the voice profile, so the member would be
+        # listed and warmed again on the next read. They stay out until a real turn of theirs (a new session id) shows them active.
+        if u not in r["tomb"]:
+            r["tomb"][u] = {"session": ((_last_turns().get(u) or {}).get("session") or None)}
         r["purge"] = True
+        r["purge_seq"] += 1
+        _schedule_erase()   # the slot is erased now, not at the next keeper poll that passes every idle check
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _last_turns() -> dict:
+    try:
+        import zoe_flue_client
+
+        return zoe_flue_client._LAST_TURN
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _tombstoned(uid: str) -> bool:
+    """True while a forgotten member has not been active since: no real turn of theirs under a session id newer than the one they had
+    at the forget. Clears the tombstone (re-admits them) once they have."""
+    u = (uid or "").strip()
+    t = _roster["tomb"].get(u)
+    if t is None:
+        return False
+    cur = (_last_turns().get(u) or {}).get("session") or None
+    if cur is not None and cur != t["session"]:
+        _roster["tomb"].pop(u, None)
+        return False
+    return True
+
+
+ERASE_RETRY_S = (0.0, 2.0, 5.0, 10.0)   # one purge's immediate erase: tries at these offsets, so it is done (or given up to the keeper) within ~17 s
+_loop: "Optional[asyncio.AbstractEventLoop]" = None
+_erase_tasks: set = set()
+
+
+async def _erase_pending() -> bool:
+    """Erase slot 0 for a pending forget. Clears the flag only when no newer forget landed during the call. True = nothing pending."""
+    r = _roster
+    seq = r["purge_seq"]
+    if not r["purge"]:
+        return True
+    if await _erase_slot():
+        if r["purge_seq"] == seq:
+            r["purge"] = False
+            r["due_all"] = r["due_all"] or "after_forget"
+        return not r["purge"]
+    return False
+
+
+async def _erase_now() -> None:
+    for delay in ERASE_RETRY_S:
+        if delay:
+            await asyncio.sleep(delay)
+        if not _roster["purge"] or await _erase_pending():
+            return
+    logger.warning("PREFIX_KEEPER slot erase after a forget failed %d times; the keeper retries every poll", len(ERASE_RETRY_S))
+
+
+def _schedule_erase() -> None:
+    """Start the bounded erase on the running loop (or the keeper's loop when called from a thread). With no loop at all the flag stays
+    set and the keeper's first poll erases before anything else."""
+    try:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = _loop
+            if loop is None or loop.is_closed():
+                return
+            asyncio.run_coroutine_threadsafe(_erase_now(), loop)
+            return
+        task = loop.create_task(_erase_now())
+        _erase_tasks.add(task)
+        task.add_done_callback(_erase_tasks.discard)
     except Exception:  # noqa: BLE001
         pass
 
@@ -404,9 +488,9 @@ async def _roster_due(slot: dict, zoe_flue_client) -> "tuple[str, list[str]]":
     r = _roster
     now = _clock()
     if r["listed_at"] is None or now - r["listed_at"] >= ROSTER_LIST_S:
-        r["members"] = await roster_members()
+        r["members"] = [m for m in await roster_members() if not _tombstoned(m)]
         r["listed_at"] = now
-    members = list(r["members"])
+    members = [m for m in r["members"] if not _tombstoned(m)]
     # 1. brain restart: task ids went backwards, or the slot never ran a task (an empty host cache either way)
     tid = slot.get("id_task")
     if tid is None or (r["id_task"] is not None and tid < r["id_task"]):
@@ -453,13 +537,9 @@ def _person_waiting() -> bool:
 async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
     """Run one roster pass when one is due. '' = nothing due (the caller goes on with the single-speaker keeper)."""
     r = _roster
-    if r["purge"]:   # a forget / member delete since the last pass: the slot must not keep that member's prompt
-        if await _erase_slot():
-            r["purge"] = False
-            r["due_all"] = r["due_all"] or "after_forget"   # the erased slot is empty: the pass below warms the remaining members afresh
-        else:
-            logger.warning("PREFIX_KEEPER slot erase after a forget failed; retried next poll")
-            return ""
+    if r["purge"] and not await _erase_pending():   # normally done already by tick() / the immediate erase; a failure is retried next poll
+        logger.warning("PREFIX_KEEPER slot erase after a forget failed; retried next poll")
+        return ""
     reason, todo = await _roster_due(slot, zoe_flue_client)
     if not reason:
         return ""
@@ -473,7 +553,7 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
     for m in list(todo):
         if _person_waiting():
             break
-        if purged(m) or not await _eligible(m) or purged(m):   # consent / adult status re-read at the point of use, and a forget re-checked after it
+        if purged(m) or _tombstoned(m) or not await _eligible(m) or purged(m):   # consent / adult status re-read at the point of use, and a forget re-checked after it
             todo.remove(m)
             r["members"] = [x for x in r["members"] if x != m]
             r["due"].discard(m)
@@ -487,7 +567,14 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
         outcomes.append(outcome)
         if outcome.startswith("skipped:"):
             break
+        if _person_waiting():   # a person began while the warm ran: no unrelated prompt into the slot behind them; the member stays pending
+            outcomes[-1] = "spill_skipped"
+            break
+        spilled = await _spill()   # even after a failed warm: the slot must not keep a half state another member's warm overwrites
         if outcome == "warmed":
+            if not spilled:   # never saved to the host cache: the member stays pending, and no other warm overwrites the slot meanwhile
+                outcomes[-1] = "spill_failed"
+                break
             try:
                 r["keys"][m] = (await zoe_flue_client._kv_warm_outbound(m))[1]
             except Exception:  # noqa: BLE001
@@ -495,13 +582,12 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
             r["warmed_at"][m] = _clock()
             r["due"].discard(m)
             warmed += 1
-        await _spill()   # even after a failed warm: the slot must not keep a half state another member's warm overwrites
     complete = len(outcomes) == len(todo) and all(o == "warmed" for o in outcomes)
     if complete and not _person_waiting():
         # the final occupant stays in the slot without a spill: the likely speaker if one is known, else the guest.
         # The likely speaker is re-checked like any member: a revoked consent or a forget since the guess means the guest is warmed.
         who = likely or ""
-        if who and (purged(who) or not await _eligible(who) or purged(who)):
+        if who and (purged(who) or _tombstoned(who) or not await _eligible(who) or purged(who)):
             who = ""
         final = await zoe_flue_client.warm_kv_prefix(who, yield_to_helpers=True, max_s=ROSTER_WARM_MAX_S)
         if who and purged(who):
@@ -518,6 +604,8 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
 
 async def run_loop() -> None:
     """Started once by ``main`` (lifespan). One poll every ``POLL_S``; each tick is cheap unless it warms."""
+    global _loop
+    _loop = asyncio.get_running_loop()
     await asyncio.sleep(30.0)   # let the brain, the sidecar and the startup warm settle first
     while True:
         label = await tick()

@@ -180,7 +180,7 @@ def test_a_person_arriving_stops_the_pass_and_it_resumes_later(env):
     zfc.warm_kv_prefix = _warm2
     clk.t += 60
     _tick()
-    assert _warms(st) == ["adult_b", ""]       # the rest of the pass, then the final occupant
+    assert _warms(st) == ["adult_a", "adult_b", ""]   # adult_a got no spill behind the person, so it is owed again; then the rest and the final occupant
 
 
 def test_a_members_own_conversation_marks_their_entry_consumed(env):
@@ -366,3 +366,144 @@ def test_control_a_forget_of_somebody_else_does_not_disturb_the_pass(env, monkey
     monkeypatch.setattr(zfc, "warm_kv_prefix", _warm_then_forget_other)
     _tick()
     assert "adult_a" in k._roster["keys"] and _warms(st)[:2] == ["adult_a", "adult_b"]
+
+
+# -- blockers on #2812 (review 4ee3980d): a purge holds, and the slot erase waits behind no idle check ------------------------------
+
+def test_a_forgotten_member_is_not_listed_or_warmed_again_until_active(env):
+    """The roster reloads every consented adult: a forget that left the voice profile in place must not bring them back."""
+    st, clk = env
+    _tick()
+    st["calls"].clear()
+    k.request_purge("adult_a")
+    clk.t += k.ROSTER_LIST_S + 1                 # the list is re-read and still holds adult_a (profile untouched)
+    st["members"] = ["adult_a", "adult_b"]
+    st["slot"] = {"tokens": 0, "processing": False, "id_task": 1}   # brain restarted: everyone is due
+    _tick()
+    assert "adult_a" not in _warms(st) and "adult_a" not in k._roster["members"]
+    assert "adult_b" in _warms(st)
+
+
+def test_a_forgotten_member_returns_once_a_new_real_turn_shows_them_active(env):
+    st, clk = env
+    _tick()
+    k.request_purge("adult_a")
+    assert k._tombstoned("adult_a") is True
+    zfc._LAST_TURN["adult_a"] = {"session": "s-new"}   # a verified turn of theirs, a new session
+    assert k._tombstoned("adult_a") is False and "adult_a" not in k._roster["tomb"]
+    st["calls"].clear()
+    clk.t += k.ROSTER_LIST_S + 1
+    st["slot"] = {"tokens": 0, "processing": False, "id_task": 1}
+    _tick()
+    assert "adult_a" in _warms(st)
+
+
+def test_the_old_session_alone_does_not_lift_the_tombstone(env):
+    zfc._LAST_TURN["adult_a"] = {"session": "s-old"}
+    k.request_purge("adult_a")
+    assert k._tombstoned("adult_a") is True        # the turn that existed at the forget is not 'active since'
+
+
+def test_a_tombstoned_likely_speaker_is_never_the_final_occupant(env):
+    st, _clk = env
+    st["speaker"] = "adult_a"
+    k.request_purge("adult_a")
+    _tick()
+    assert "adult_a" not in _warms(st)
+
+
+def test_the_erase_runs_while_the_brain_is_busy_and_the_keeper_is_off(env, monkeypatch):
+    """Not behind the hot-turn guard, the gate, the window lock or the keeper's own flag."""
+    st, _clk = env
+    monkeypatch.setenv(k.ENV, "0")                 # keeper disabled
+    g.turn_started()                               # a turn in flight: is_hot()
+    monkeypatch.setattr(k, "window_lock_held", lambda *a, **kw: True)
+    monkeypatch.setattr(k, "take_window_lock", lambda *a, **kw: None)   # the window lock is held by someone else
+    k.request_purge("adult_a")
+    assert _tick() != "purge_pending"
+    assert ("erase",) in st["calls"] and k._roster["purge"] is False
+    g.turn_finished()
+
+
+def test_request_purge_schedules_the_erase_at_once_on_a_running_loop(env):
+    st, _clk = env
+
+    async def go():
+        k.request_purge("adult_a")
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+
+    asyncio.run(go())
+    assert ("erase",) in st["calls"] and k._roster["purge"] is False
+
+
+def test_a_failing_erase_is_retried_boundedly_then_left_to_the_keeper(env, monkeypatch):
+    st, _clk = env
+    st["erase_ok"] = False
+    slept = []
+
+    async def _sleep(d):
+        slept.append(d)
+
+    monkeypatch.setattr(k.asyncio, "sleep", _sleep)
+
+    async def go():
+        k.request_purge("adult_a")
+        await asyncio.gather(*list(k._erase_tasks))
+
+    asyncio.run(go())
+    assert st["calls"].count(("erase",)) == len(k.ERASE_RETRY_S) and sum(slept) <= 20
+    assert k._roster["purge"] is True              # still pending: tick() erases before anything else
+
+
+def test_nothing_is_warmed_or_called_resident_on_a_slot_whose_erase_is_pending(env):
+    st, _clk = env
+    k.request_purge("adult_a")
+    st["erase_ok"] = False
+    st["calls"].clear()
+    assert _tick() == "purge_pending"
+    assert _warms(st) == []
+
+
+def test_a_forget_during_the_erase_call_keeps_the_flag_for_the_newer_forget(env, monkeypatch):
+    st, _clk = env
+    k.request_purge("adult_a")
+
+    async def _erase_then_new_forget():
+        k.request_purge("adult_b")
+        return True
+
+    monkeypatch.setattr(k, "_erase_slot", _erase_then_new_forget)
+    assert asyncio.run(k._erase_pending()) is False and k._roster["purge"] is True
+
+
+# -- review threads on #2812: the spill rechecks the person, and a failed spill leaves the member pending ---------------------------
+
+def test_a_person_beginning_during_the_warm_gets_no_spill_and_the_member_stays_pending(env, monkeypatch):
+    st, _clk = env
+    real = zfc.warm_kv_prefix
+
+    async def _warm_then_a_turn_starts(member="", **kw):
+        out = await real(member, **kw)
+        g.turn_started()           # a household turn begins while the warm ran (gate off)
+        return out
+
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm_then_a_turn_starts)
+    _tick()
+    assert ("spill",) not in st["calls"]
+    assert "adult_a" not in k._roster["keys"] and "adult_a" not in k._roster["warmed_at"]
+    assert _warms(st) == ["adult_a"]       # nothing else rendered on top
+    g.turn_finished()
+
+
+def test_a_failed_spill_keeps_the_member_pending_and_stops_the_pass(env, monkeypatch):
+    st, clk = env
+
+    async def _bad_spill():
+        st["calls"].append(("spill",))
+        return False
+
+    monkeypatch.setattr(k, "_spill", _bad_spill)
+    _tick()
+    assert _warms(st) == ["adult_a"]       # no later warm overwrote the unsaved prefix
+    assert "adult_a" not in k._roster["keys"] and "adult_a" in k._roster["due"]   # still owed

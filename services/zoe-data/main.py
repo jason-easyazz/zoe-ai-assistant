@@ -1297,7 +1297,7 @@ async def lifespan(app: FastAPI):
     try:
         import brain_prefix_keeper
 
-        if brain_prefix_keeper.enabled():
+        if brain_prefix_keeper.enabled() or brain_prefix_keeper.roster_enabled():
             asyncio.create_task(brain_prefix_keeper.run_loop(), name="brain_prefix_keeper")
     except Exception as _pk_exc:
         logger.warning("Brain prefix keeper not started (non-fatal): %s", _pk_exc)
