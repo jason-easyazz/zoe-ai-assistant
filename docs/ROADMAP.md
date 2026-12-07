@@ -39,7 +39,8 @@ checked on the real box and measured, not when its pull request merges.
    test. Home control is switched on (the two-level home rule landed as #2789; #2740 was closed). Then reminders.
    Gate: a live check and a voice replay per area. Records: [Zoe OS](architecture/zoe-os.md), [cutover plan](architecture/zoe-os-cutover-plan.md).
 2. **Router to the bar, safely.** Outcome: the small router beats the measured bar on every tool. State: the bar is measured; the
-   improvement loop runs each night from the best version until it passes (self-training is off, its flag is unset, and its last data is from July; the current model was promoted from a lab run on 2026-12-05). By day:
+   current model was promoted from a lab run on 2026-12-05. No nightly loop runs: self-training is off (flag unset) and its last data is
+   from July. By day:
    targeted examples from practice-set misses; label cleaning for the three tools held back too hard; a near-duplicate check between
    training and test data; a check that a win is not driven by one tool. Going live is a separate step: the voice-path change for the five
    new tool numbers, a replay and a review. Gate: voice is down while it trains, so each further night is the owner's call. Records: the
