@@ -377,6 +377,10 @@ async def test_the_late_wording_uses_the_household_clock_not_utc(world, monkeypa
     run_at = datetime(2026, 12, 6, 1, 5, tzinfo=timezone.utc)                         # 09:05 in Perth
     row = {"id": "r1", "user_id": "user-a", "title": "take the bread out", "due_date": "2026-12-06", "due_time": None}
     await scan._recover_past_due(world.db, row, run_at, run_at + timedelta(minutes=30))
+    # the recovery stamps its row with the pinned (past) clock, so the real clock would find it hours late: this test is about the
+    # wording of the recovered text, not about lateness (test_reminder_late_catchup.py), so lateness is switched out of the fire
+    import proactive.triggers.reminders as _rem
+    monkeypatch.setattr(_rem, "_LATE_AFTER_S", 10 ** 9)
     await world.due()
     assert [m for _u, m in world.delivered] == [f"{scan.LATE_NOTE}09:05: take the bread out"]
 

@@ -68,8 +68,8 @@
       "variants": ["Sorry, I can't reach my brain right now. Try again in a minute."]
     },
     "reminder_late": {
-      "_why": "proactive/triggers/reminders._fire_reminder: fired more than _LATE_AFTER_S after it was due on its first attempt (zoe-data was down or stalled); {due} is when, as said, {reminder} the reminder's own words",
-      "variants": ["This was due at {due}, but I wasn't running then: {reminder}"]
+      "_why": "proactive/triggers/reminders._fire_reminder: fired more than _LATE_AFTER_S after it was due; no cause is claimed, because a paced catch-up backlog or a stall delays a reminder as well as downtime does; {due} is when, as said, {reminder} the reminder's own words",
+      "variants": ["This was due at {due}: {reminder}"]
     },
     "reminder_late_retry": {
       "_why": "proactive/triggers/reminders._fire_reminder: late because earlier delivery attempts failed, so it must not claim Zoe was down",

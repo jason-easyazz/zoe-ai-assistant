@@ -173,18 +173,35 @@ async def _note_gap(scheduled_id: str, note: str, *, consume: bool = False) -> N
 
 
 async def _show_missed(scheduled_id: str, user_id: str, message: str, item_id: str, due_utc: datetime,
-                       late_s: int, now_utc: datetime) -> None:
+                       late_s: int, now_utc: datetime, erase_gen: int | None = None) -> None:
     """A stale one-shot: into the notification centre as missed, row consumed with the gap recorded. Not pushed, not spoken.
-    Raises when the notification cannot be written, so the caller's failure path keeps the row for a bounded retry."""
+
+    The write goes through ``notifications_store.create_with_reason`` (the one door): it takes the member's erase gate and drops the
+    notice when an erase started or finished since ``erase_gen`` (the generation snapshotted when this fire was claimed, BEFORE the
+    reminder's words were read), and it refuses words naming a forgotten entity, both checked at the write itself, so a forget that
+    lands between the read and the write leaves nothing stored. The notice id is derived from the scheduled row (``dedupe_id``), so a
+    retry after a failed consume finds it already there instead of adding a second one. A deliberate decline (off, erased, forgotten,
+    not a member) still consumes the row: nothing is owed. Only a store failure raises, so the caller keeps the row for a bounded retry."""
+    import notifications_store  # deferred
     import voice_phrases
-    from proactive.engine import insert_in_app_notification  # deferred import
     text = voice_phrases.say("reminder_missed", scheduled_id, due=_due_words(due_utc, now_utc), reminder=message)
-    if not await insert_in_app_notification(user_id, "Missed reminder", text):
+    nid, why = await notifications_store.create_with_reason(
+        user_id, "reminder_missed", "Missed reminder", text, {"reminder_id": item_id} if item_id else None,
+        dedupe_id=scheduled_id, scheduled_at=erase_gen)
+    if why == "failed":
         raise RuntimeError("missed reminder could not be shown")
-    await _note_gap(scheduled_id, f"missed: due {_utc_iso(due_utc)}, found {late_s}s late; shown as missed, not pushed",
-                    consume=True)
-    log.warning("reminder_gap scheduled=%s item=%s due=%s late_s=%d outcome=shown_missed",
-                scheduled_id, item_id or "-", _utc_iso(due_utc), late_s)
+    if nid:
+        try:   # the live nudge that makes an open panel reload; best-effort, the notice is already stored
+            from push import broadcaster as _broadcaster
+            await _broadcaster.broadcast("all", "notification_created", {"id": nid, "type": "reminder_missed",
+                                         "title": "Missed reminder", "message": text, "delivered": False}, user_id=user_id)
+        except Exception:  # noqa: BLE001
+            log.debug("reminder_gap: no live nudge for %s", scheduled_id)
+    outcome = "shown_missed" if nid or why == "duplicate" else f"dropped_{why}"
+    await _note_gap(scheduled_id, f"missed: due {_utc_iso(due_utc)}, found {late_s}s late; "
+                    + ("shown as missed, not pushed" if outcome == "shown_missed" else f"not shown ({why})"), consume=True)
+    log.warning("reminder_gap scheduled=%s item=%s due=%s late_s=%d outcome=%s",
+                scheduled_id, item_id or "-", _utc_iso(due_utc), late_s, outcome)
 
 
 def _utc_iso(dt: datetime) -> str:
@@ -325,6 +342,8 @@ async def _fire_reminder(pending_id: str, user_id: str = "", message: str = "") 
     """
     from proactive.engine import fire_notification  # deferred import
 
+    import user_erase_gate as _erase_gate
+    erase_gens = _erase_gate.snapshot()             # every member's erase generation, BEFORE the claim reads the reminder's text
     claim = await _claim_scheduled_for_fire(pending_id)
     if claim is None:
         log.info("reminder %s already claimed/fired elsewhere — skipping duplicate", pending_id)
@@ -335,6 +354,7 @@ async def _fire_reminder(pending_id: str, user_id: str = "", message: str = "") 
     user_id = user_id or _col(claim, "user_id")
     message = message or _col(claim, "message")
     item_id = claim["item_id"] or ""
+    erase_gen = erase_gens.get(user_id, 0)          # the generation as of BEFORE the claim read the reminder's words (see _show_missed)
     job_generation = claim["schedule_generation"] or 0
     if item_id and await _reminder_job_superseded(item_id, job_generation):
         log.info("reminder %s superseded (deleted/ack/inactive/rescheduled) — not delivering", pending_id)
@@ -348,7 +368,7 @@ async def _fire_reminder(pending_id: str, user_id: str = "", message: str = "") 
         late_s = int((now - due).total_seconds()) if due else 0
         if late_s > _LATE_AFTER_S:
             if late_s > _STALE_ONE_SHOT_S and not await _is_recurring_reminder(item_id):
-                await _show_missed(pending_id, user_id, message, item_id, due, late_s, now)
+                await _show_missed(pending_id, user_id, message, item_id, due, late_s, now, erase_gen)
                 return
             import voice_phrases
             words = _due_words(due, now)

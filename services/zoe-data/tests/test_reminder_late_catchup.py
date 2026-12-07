@@ -28,6 +28,8 @@ import proactive.engine as engine
 import proactive.scheduler as scheduler
 import proactive.triggers.reminder_scan as scan
 import proactive.triggers.reminders as reminders
+import notifications_store
+import user_erase_gate
 import voice_phrases
 
 pytestmark = pytest.mark.ci_safe
@@ -141,12 +143,22 @@ def delivered(monkeypatch, store):
         out["pushed"].append(kw)
         store.scheduled[kw["pending_id"]]["fired"] = 1
 
-    async def shown(user_id, title, message):
-        out["shown"].append((user_id, title, message))
-        return True
+    out["reason"] = "created"
+    out["kw"] = []
+    out["seen"] = {}
+
+    async def create(user_id, type_, title, message, data=None, *, dedupe_id=None, sensitive=False, scheduled_at=None, conn=None):
+        out["kw"].append({"dedupe_id": dedupe_id, "scheduled_at": scheduled_at})
+        if out["reason"] == "created" and dedupe_id in out["seen"]:
+            return None, "duplicate"
+        if out["reason"] == "created":
+            out["seen"][dedupe_id] = 1
+            out["shown"].append((user_id, title, message))
+            return f"{type_}:{dedupe_id}", "created"
+        return None, out["reason"]
 
     monkeypatch.setattr(engine, "fire_notification", fire)
-    monkeypatch.setattr(engine, "insert_in_app_notification", shown)
+    monkeypatch.setattr(notifications_store, "create_with_reason", create)
     return out
 
 
@@ -175,7 +187,7 @@ async def test_late_reminder_says_when_it_was_due_and_records_the_gap(store, del
     want = voice_phrases.say("reminder_late", "s2", due=reminders._due_words(due, datetime.now(UTC)),
                              reminder="water the ferns")
     assert [d["message"] for d in delivered["pushed"]] == [want]
-    assert "wasn't running" in want and want.endswith(": water the ferns")
+    assert "wasn't running" not in want and "down" not in want and want.endswith(": water the ferns")
     assert store.scheduled["s2"]["last_error"].startswith("late: due ")
 
 
@@ -185,6 +197,15 @@ async def test_late_after_failed_attempts_does_not_claim_zoe_was_down(store, del
     await reminders._fire_reminder("s3", "u-test", "water the ferns")
     (msg,) = [d["message"] for d in delivered["pushed"]]
     assert "wasn't running" not in msg and "didn't reach you" in msg
+
+
+@pytest.mark.asyncio
+async def test_late_first_attempt_never_claims_an_outage_even_when_paced_behind_a_backlog(store, delivered):
+    """Zero failed attempts is not evidence of downtime: a paced catch-up backlog delays a first attempt with Zoe running."""
+    _row(store, "s2b", timedelta(minutes=3), attempts=0)
+    await reminders._fire_reminder("s2b", "u-test", "water the ferns")
+    (msg,) = [d["message"] for d in delivered["pushed"]]
+    assert "running" not in msg and "down" not in msg and "water the ferns" in msg and "due at" in msg
 
 
 # ── stale one-shot: shown as missed, never pushed ─────────────────────────────
@@ -202,10 +223,7 @@ async def test_stale_one_shot_is_shown_as_missed_not_pushed(store, delivered):
 
 @pytest.mark.asyncio
 async def test_stale_one_shot_that_cannot_be_shown_is_kept_for_retry(store, delivered, monkeypatch):
-    async def broken(*_a):
-        return False
-
-    monkeypatch.setattr(engine, "insert_in_app_notification", broken)
+    delivered["reason"] = "failed"
     _row(store, "s5", timedelta(hours=5))
     with pytest.raises(RuntimeError):
         await reminders._fire_reminder("s5", "u-test", "water the ferns")
@@ -310,3 +328,55 @@ async def test_future_reminder_is_never_paced(store, fresh_burst, monkeypatch):
     await engine.reconcile_scheduled_jobs()
     assert registered[0]["run_at"] == datetime.fromisoformat(_iso(send_at).replace("Z", "+00:00"))
     assert engine._catch_up_burst["count"] == 0
+
+
+# ── the missed notice races a forget / is retried ─────────────────────────────
+
+@pytest.mark.asyncio
+async def test_missed_notice_is_written_under_the_erase_generation_taken_before_the_claim(store, delivered, monkeypatch):
+    """The erase generation is snapshotted BEFORE the claim reads the text and handed to the store, which refuses the write when an erase
+    happened since: a forget landing between the read and the write leaves nothing stored."""
+    _row(store, "s5", timedelta(hours=5))
+    before = user_erase_gate.generation("u-test")
+    real_claim = reminders._claim_scheduled_for_fire
+
+    async def claim_then_erase(sid):
+        row = await real_claim(sid)
+        user_erase_gate._generation["u-test"] = before + 1       # a forget completes right after the text was read
+        return row
+
+    monkeypatch.setattr(reminders, "_claim_scheduled_for_fire", claim_then_erase)
+    try:
+        await reminders._fire_reminder("s5", "u-test", "water the ferns")
+    finally:
+        user_erase_gate._generation.pop("u-test", None) if before == 0 else user_erase_gate._generation.__setitem__("u-test", before)
+    assert delivered["kw"][0]["scheduled_at"] == before     # the pre-claim generation, so the store sees the erase as "since"
+
+
+@pytest.mark.asyncio
+async def test_missed_notice_declined_by_the_store_stores_nothing_and_consumes_the_row(store, delivered):
+    delivered["reason"] = "forgotten"
+    _row(store, "s6", timedelta(hours=5))
+    await reminders._fire_reminder("s6", "u-test", "water the ferns")
+    assert delivered["shown"] == [] and delivered["pushed"] == []
+    assert store.scheduled["s6"]["fired"] == 1 and "not shown (forgotten)" in store.scheduled["s6"]["last_error"]
+
+
+@pytest.mark.asyncio
+async def test_missed_notice_retry_after_a_failed_consume_adds_no_second_notice(store, delivered, monkeypatch):
+    _row(store, "s7", timedelta(hours=5))
+    real_note, calls = reminders._note_gap, []
+
+    async def flaky_note(*a, **kw):
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("db blip")
+        return await real_note(*a, **kw)
+
+    monkeypatch.setattr(reminders, "_note_gap", flaky_note)
+    with pytest.raises(RuntimeError):
+        await reminders._fire_reminder("s7", "u-test", "water the ferns")
+    await reminders._fire_reminder("s7", "u-test", "water the ferns")        # the retry (claim released by the failure path)
+    assert len(delivered["shown"]) == 1
+    assert {k["dedupe_id"] for k in delivered["kw"]} == {"s7"}
+    assert store.scheduled["s7"]["fired"] == 1
