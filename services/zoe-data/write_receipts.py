@@ -37,10 +37,15 @@ from typing import Deque, Dict, Iterable, Optional
 # memory that was forgotten or retired - a write of the same target never vouches for its removal. "device" is a smart-home switch
 # the resolver really made (``smart_home_service.record_device_receipt``, 2026-11-07: "I'll turn the lights on for you." with no
 # tool call): a write receipt never vouches for it, nor it for a write.
+# A CHANGE has its own kind too ("calendar_changed", 2026-12-06: "I've moved it to Friday" with the event unchanged): a create
+# never vouches for a move (no brain tool changes an event, reminder, alarm or note yet, so nothing records these today). "journal"
+# is a journal entry the brain's tool really saved (``routers.system.intent_dispatch``); "music" and "message" are actions like
+# "device".
 KINDS = ("list", "calendar", "reminder", "note", "timer", "memory", "forget",
-         "list_removed", "calendar_removed", "reminder_removed", "timer_removed", "device")
+         "list_removed", "calendar_removed", "reminder_removed", "timer_removed", "device",
+         "journal", "calendar_changed", "reminder_changed", "timer_changed", "note_changed", "music", "message")
 #: kinds that are an ACTION, not a stored write: they back only a claim of their own kind
-NOT_A_WRITE = frozenset({"device"})
+NOT_A_WRITE = frozenset({"device", "music", "message"})
 _COMPATIBLE = {"calendar": {"calendar", "reminder"}, "reminder": {"calendar", "reminder"},
                "note": {"note", "memory"}, "memory": {"note", "memory"},
                "calendar_removed": {"calendar_removed", "reminder_removed"},
