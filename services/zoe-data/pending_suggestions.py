@@ -934,7 +934,7 @@ def _read_hint(title: str, hint: str) -> tuple[str | None, str | None]:
 
     parsed = _extract_simple_reminder_slots(f"remind me to {title} {hint}") or {}
     left = _HINT_JOINERS.sub("", str(parsed.get("title") or "")).strip().lower()
-    if parsed and left == title.strip().lower():
+    if parsed and left == title.strip().lower() and not parsed.get("date_unclear"):     # (a day just gone: the other reading)
         return parsed.get("date") or None, parsed.get("time") or None      # the grammar consumed the whole hint
     # the grammar read none of it, or only a part (its date would then be a default, not what was said): the other reading
     day, due_time = _day_and_time_of_hint(hint)

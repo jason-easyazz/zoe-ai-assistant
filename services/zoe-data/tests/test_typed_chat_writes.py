@@ -1,0 +1,313 @@
+"""Typed chat creates are honest, reminder days are read, and a named reminder can be cancelled (2026-12-07).
+
+Live 2026-12-07 (demo account, typed chat): "make a note that ..." / "add X to my list" / "remind me ..." answered as if the job
+was in hand and nothing was saved (the stream lane showed a confirm FORM only the desktop chat page renders); "cancel my
+reminder to <thing>" cancelled nothing; "on the 21st of December at 9am" was set for TODAY with the date words left in the
+title. Pinned here, each with a control:
+
+* a form reply always says nothing is saved yet (and what is missing); with ``ZOE_CHAT_TYPED_DIRECT_WRITES`` on, a complete
+  non-calendar create from a client with no form runs ``execute_intent`` (the voice executors), a calendar create never does;
+* ordinal days are read out of the reminder title; a day just gone is asked about, never guessed;
+* "cancel my reminder to <thing>" cancels the member's own match through the reminders door, asks when two match, and says
+  so when none does.
+
+Invented ids and invented text only; fakes, no DB, no network, no models.
+"""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+from datetime import date
+
+import pytest
+
+import intent_router
+from intent_router import Intent
+
+pytestmark = pytest.mark.ci_safe
+
+UID = "member-test-1"
+TODAY = date(2026, 12, 7)
+
+
+# -- reminder days ------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text,title,day,hhmm", [
+    ("remind me to call the plumber on the 21st of December at 9am", "call the plumber", "2026-12-21", "09:00"),
+    ("remind me to call the plumber at 9am on the 21st of December", "call the plumber", "2026-12-21", "09:00"),
+    ("remind me to pay the rent on December the 21st", "pay the rent", "2026-12-21", None),
+    ("remind me to pay the rent on December 21st at 5pm", "pay the rent", "2026-12-21", "17:00"),
+    ("remind me to pay the rent on 21st December 2027", "pay the rent", "2027-12-21", None),
+    ("remind me to pay the rent on December 21st, 2027", "pay the rent", "2027-12-21", None),
+    ("remind me to water the ferns on the 21st", "water the ferns", "2026-12-21", None),          # this month's 21st
+    ("remind me to water the ferns on the 3rd at 8am", "water the ferns", "2027-01-03", "08:00"),  # gone: next month's
+    ("remind me to renew the rego on the 3rd of March", "renew the rego", "2027-03-03", None),   # long gone: next year
+])
+def test_ordinal_days_are_read_and_leave_the_title(text, title, day, hhmm):
+    slots = intent_router._extract_simple_reminder_slots(text, today=TODAY)
+    assert slots is not None and slots["title"] == title and slots["date"] == day, slots
+    assert slots.get("time") == hhmm
+    assert not any(w in slots["title"].lower() for w in ("december", "march", "21st", "3rd"))
+
+
+def test_the_31st_skips_a_month_that_has_none():
+    slots = intent_router._extract_simple_reminder_slots("remind me to pay the gardener on the 31st", today=date(2027, 4, 5))
+    assert slots["date"] == "2027-05-31"
+
+
+def test_a_day_just_gone_is_asked_about_never_set():
+    slots = intent_router._extract_simple_reminder_slots("remind me to post the parcel on the 3rd of December", today=TODAY)
+    assert slots == {"title": "post the parcel", "date_unclear": "the 3rd of December"}
+    # control: said once that day is ahead again, it is simply the coming one
+    later = intent_router._extract_simple_reminder_slots("remind me to post the parcel on the 3rd of December",
+                                                          today=date(2027, 1, 20))
+    assert later["date"] == "2027-12-03"
+
+
+def test_not_a_real_day_is_left_to_the_slot_filler():
+    assert intent_router._extract_simple_reminder_slots("remind me to call on the 31st of June", today=TODAY) is None
+    # controls: words that name no ordinal day are unchanged
+    assert intent_router._extract_simple_reminder_slots("remind me to call mum on her birthday", today=TODAY) is None
+    plain = intent_router._extract_simple_reminder_slots("remind me to buy milk tomorrow at 5pm", today=TODAY)
+    assert plain == {"title": "buy milk", "date": "2026-12-08", "time": "17:00"}
+
+
+async def test_an_unclear_day_is_asked_and_nothing_is_written(monkeypatch):
+    import database
+
+    @contextlib.asynccontextmanager
+    async def no_db(*_a, **_k):
+        raise AssertionError("an unclear day must not reach the store")
+        yield
+
+    monkeypatch.setattr(database, "get_db_ctx", no_db)
+    reply = await intent_router._execute_reminder_create_direct(
+        Intent("reminder_create", {"title": "post the parcel", "date_unclear": "the 3rd of December"}), UID)
+    assert "3rd of December has already gone this year" in reply and "haven't set" in reply and "next year" in reply
+
+
+def test_an_unclear_day_skips_the_form():
+    from routers import chat
+
+    assert chat._shows_form("reminder_create", {"title": "x", "date_unclear": "the 3rd of December"}) is False
+    assert chat._shows_form("reminder_create", {"title": "x", "date": "2026-12-21"}) is True        # control
+
+
+# -- cancel a reminder by its words ------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("text,query", [
+    ("cancel my reminder to call the plumber", "call the plumber"),
+    ("Delete the reminder about the bins.", "the bins"),
+    ("cancel the dentist reminder", "dentist"),
+    ("can you remove my reminder to buy milk please", "buy milk"),
+])
+def test_named_cancel_shapes(text, query):
+    intent = intent_router.detect_intent(text, log_miss=False)
+    assert intent is not None and intent.name == "reminder_cancel" and intent.slots == {"query": query, "named": True}
+
+
+@pytest.mark.parametrize("text", ["cancel my reminder", "cancel that", "remind me to cancel the dentist",
+                                  "remove milk from my shopping list"])
+def test_other_words_are_not_a_named_cancel(text):
+    intent = intent_router.detect_intent(text, log_miss=False)
+    assert intent is None or not (intent.slots or {}).get("named")
+
+
+def test_the_expert_plans_a_named_cancel_never_a_create():
+    import expert_dispatch
+
+    assert expert_dispatch._plan("reminders", "cancel my reminder to call the plumber") == (
+        "reminder_cancel", {"query": "call the plumber", "named": True}, "direct")
+
+
+class _Cursor:
+    def __init__(self, rows):
+        self.rows = rows
+
+    async def fetchall(self):
+        return list(self.rows)
+
+
+class _Db:
+    def __init__(self, w):
+        self.w = w
+
+    async def execute(self, sql, params=()):
+        self.w["sql"].append((sql, tuple(params)))
+        return _Cursor(self.w["rows"])
+
+
+@pytest.fixture
+def store(monkeypatch):
+    import database
+    import reminder_service
+
+    w = {"rows": [], "sql": [], "deleted": []}
+
+    @contextlib.asynccontextmanager
+    async def get_db_ctx(*_a, **_k):
+        yield _Db(w)
+
+    async def load_user(db, user_id):
+        return {"user_id": user_id, "role": "user", "username": ""}
+
+    async def delete(db, actor, reminder_id, *, own_only=False, stamps_at=None):
+        w["deleted"].append((actor["user_id"], reminder_id, own_only))
+        return {"ok": True, "id": reminder_id}
+
+    monkeypatch.setattr(database, "get_db_ctx", get_db_ctx)
+    monkeypatch.setattr(intent_router, "_load_direct_execution_user", load_user)
+    monkeypatch.setattr(reminder_service, "delete_reminder_record", delete)
+    return w
+
+
+def _cancel(query):
+    return intent_router.execute_intent(Intent("reminder_cancel", {"query": query, "named": True}), UID)
+
+
+async def test_one_match_is_cancelled_through_the_door(store):
+    store["rows"] = [{"id": "r-1", "title": "Call the plumber", "due_date": "2026-12-21", "due_time": "09:00"},
+                     {"id": "r-2", "title": "Put the bins out", "due_date": None, "due_time": "19:00"}]
+    reply = await _cancel("call the plumber")
+    assert reply == "Reminder cancelled: Call the plumber."
+    assert store["deleted"] == [(UID, "r-1", True)]
+    sql, params = store["sql"][0]
+    assert "user_id = ?" in sql and "deleted = 0" in sql and params == (UID,)        # the member's own rows only
+
+
+async def test_two_matches_ask_and_cancel_nothing(store):
+    store["rows"] = [{"id": "r-1", "title": "Call the plumber about the leak", "due_date": "2026-12-21", "due_time": "09:00"},
+                     {"id": "r-2", "title": "Call the plumber back", "due_date": "2026-12-22", "due_time": None}]
+    reply = await _cancel("plumber")
+    assert store["deleted"] == []
+    assert "2 reminders about plumber" in reply and "Which one" in reply and "Nothing's cancelled" in reply
+
+
+async def test_a_whole_title_match_wins_over_longer_ones(store):
+    store["rows"] = [{"id": "r-1", "title": "Call the plumber", "due_date": None, "due_time": None},
+                     {"id": "r-2", "title": "Call the plumber about the leak", "due_date": None, "due_time": None}]
+    assert await _cancel("call the plumber") == "Reminder cancelled: Call the plumber."
+    assert store["deleted"] == [(UID, "r-1", True)]
+
+
+async def test_no_match_says_so_and_cancels_nothing(store):
+    store["rows"] = [{"id": "r-2", "title": "Put the bins out", "due_date": None, "due_time": "19:00"}]
+    reply = await _cancel("the dentist")
+    assert reply == "I couldn't find a reminder about the dentist, so nothing has changed."
+    assert store["deleted"] == []
+
+
+# -- typed chat: the form reply, and the flagged direct write ---------------------------------------------------------
+
+_INTENTS = {
+    "note": Intent("note_create", {"title": "the gate code is new", "content": "the gate code is new"}),
+    "list": Intent("list_add", {"item": "oat milk", "list_type": "shopping"}),
+    "reminder": Intent("reminder_create", {"title": "call the plumber", "date": "2026-12-21", "time": "09:00"}),
+    "reminder_no_when": Intent("reminder_create", {"title": "call the plumber"}),
+    "calendar": Intent("calendar_create", {"title": "dentist", "date": "2026-12-21", "time": "09:00"}),
+}
+
+
+async def _typed_turn(monkeypatch, intent, *, ui_forms, flag):
+    """One typed stream turn through the REAL chat_stream_generator; returns (reply text, execute_intent calls, components)."""
+    from routers import chat
+    import fast_tiers
+
+    async def _none(*_a, **_k):
+        return None
+
+    async def _not_attempted(*_a, **_k):
+        return {"attempted": False}
+
+    async def _detect(*_a, **_k):
+        return Intent(intent.name, dict(intent.slots))
+
+    executed = []
+
+    async def _execute(it, user_id, **_k):
+        executed.append((it.name, user_id))
+        return "Saved your note." if it.name == "note_create" else "Done for real."
+
+    for name in ("_ensure_user_and_chat_session", "_record_run_state", "_persist_ag_ui_run", "_persist_memory_candidates",
+                 "_save_chat_message"):
+        monkeypatch.setattr(chat, name, _none)
+    monkeypatch.setattr(chat, "_check_frustration", lambda *a, **k: None)
+    monkeypatch.setattr(chat, "classify_query", lambda *a, **k: "chat")
+    monkeypatch.setattr(chat, "_INTENT_FAST_PATH_ENABLED", True)
+    monkeypatch.setattr(chat, "_WHATSAPP_FLOW_ENABLED", False)
+    monkeypatch.setattr(fast_tiers, "resolve", _none)
+    monkeypatch.setattr(fast_tiers, "keyword_intent_allowed", lambda *a, **k: True)
+    monkeypatch.setattr(chat, "_run_chat_pi_hybrid_lane", _not_attempted)
+    monkeypatch.setattr(chat, "detect_and_extract_intent", _detect)
+    monkeypatch.setattr(chat, "execute_intent", _execute)
+    monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", "1" if flag else "0")
+
+    text, comps = "", []
+    async for line in chat.chat_stream_generator("typed words", "sess-typed-1", {"user_id": UID}, ui_forms=ui_forms):
+        for part in str(line).splitlines():
+            if not part.startswith("data:"):
+                continue
+            ev = json.loads(part[5:].strip())
+            if ev.get("type") in ("TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_CHUNK"):
+                text += ev.get("delta") or ""
+            if ev.get("type") == "CUSTOM" and ev.get("name") == "zoe.ui_component":
+                comps.append(ev["value"]["component"])
+    await asyncio.sleep(0)
+    return text, executed, comps
+
+
+@pytest.mark.parametrize("key", ["note", "list", "reminder", "calendar"])
+async def test_flag_off_a_client_with_no_form_is_told_nothing_is_saved(monkeypatch, key):
+    text, executed, comps = await _typed_turn(monkeypatch, _INTENTS[key], ui_forms=False, flag=False)
+    assert executed == [] and comps                                   # the form, as before: nothing written
+    assert "isn't" in text and "yet" in text and "form in Zoe's chat page" in text, text
+    assert not text.lower().startswith(("i'll", "i've", "here's your")), text
+
+
+@pytest.mark.parametrize("key", ["note", "list", "reminder"])
+async def test_flag_on_a_complete_create_from_a_client_with_no_form_is_written(monkeypatch, key):
+    text, executed, comps = await _typed_turn(monkeypatch, _INTENTS[key], ui_forms=False, flag=True)
+    assert executed == [(_INTENTS[key].name, UID)] and comps == []    # execute_intent: the voice lane's executors and doors
+    assert text in ("Saved your note.", "Done for real.")
+
+
+async def test_flag_on_a_calendar_create_keeps_the_form(monkeypatch):
+    text, executed, comps = await _typed_turn(monkeypatch, _INTENTS["calendar"], ui_forms=False, flag=True)
+    assert executed == [] and comps == ["calendar_event_form"]
+    assert "isn't on your calendar yet" in text
+
+
+async def test_flag_on_the_desktop_chat_page_keeps_its_form(monkeypatch):
+    text, executed, comps = await _typed_turn(monkeypatch, _INTENTS["note"], ui_forms=True, flag=True)
+    assert executed == [] and comps == ["note_create_form"]
+    assert text == "Here's your note. It isn't saved yet: check it, then press Save Note."
+
+
+async def test_flag_on_a_create_missing_its_when_says_what_is_needed(monkeypatch):
+    text, executed, comps = await _typed_turn(monkeypatch, _INTENTS["reminder_no_when"], ui_forms=False, flag=True)
+    assert executed == [] and comps == ["reminder_create_form"]
+    assert text == "Nothing's set yet: I still need when to remind you. Say it again with that included."
+
+
+def test_only_the_desktop_chat_page_or_an_explicit_opt_in_renders_forms():
+    from routers import chat
+
+    assert chat._client_renders_forms({"context": {"mode": "main_chat", "channel": "web"}}) is True
+    assert chat._client_renders_forms({"ui_forms": True}) is True
+    for body in ({}, {"context": {"mode": "ask"}}, {"ui_forms": "yes"}, {"context": "main_chat"}, None):
+        assert chat._client_renders_forms(body) is False
+
+
+@pytest.mark.parametrize("name", ["calendar_create", "note_create", "journal_create", "list_add", "reminder_create",
+                                  "timer_create"])
+@pytest.mark.parametrize("renders", [True, False])
+def test_no_form_reply_claims_or_promises_a_write(name, renders):
+    """Every form reply, complete or not, says 'yet' and never opens with a claim or a promise."""
+    from routers import chat
+
+    for slots in ({}, {"title": "x", "content": "x", "item": "x", "list_type": "shopping", "date": "2026-12-21",
+                       "minutes": 5}):
+        reply = chat._form_reply(name, slots, renders_forms=renders)
+        assert " yet" in reply, reply
+        assert not any(p in reply.lower() for p in ("i'll", "i've", "i will", "saved your", "added")), reply

@@ -204,6 +204,7 @@ _ENTRIES = (
     _f('ZOE_CHAT_CONTEXT_MAX_SESSIONS', 'int', 2000),
     _f('ZOE_CHAT_INJECT_DB_MEMORY', 'bool', False),
     _f('ZOE_CHAT_TURN_LOCK', 'str', '/tmp/zoe-chat-turn.lock', doc='docs/knowledge/landing-tooling.md'),
+    _f('ZOE_CHAT_TYPED_DIRECT_WRITES', 'bool', False, doc='services/zoe-data/AGENTS.md', note='2026-12-07: typed chat (stream) executes a COMPLETE note/journal/list/reminder/timer create through execute_intent (the voice executors and kernel doors) when the client cannot render the confirm form (anything but the desktop chat page or ui_forms=true); a calendar create always keeps the form. Off = the form, as before; its reply now says nothing is saved yet'),
     _f('ZOE_CHAT_URL', 'str', 'http://localhost:8000', doc='docs/guides/OPERATOR_RUNBOOK.md'),
     _f('ZOE_CHEAP_PR_AGENT_API_URL', 'str', 'https://openrouter.ai/api/v1/chat/completions'),
     _f('ZOE_CHEAP_PR_AGENT_CMD', 'str', '', doc='docs/architecture/zoe-flue-integration.md'),

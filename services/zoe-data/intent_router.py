@@ -325,6 +325,18 @@ _SELF_IMPROVE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# "cancel my reminder to call the plumber" / "delete the reminder about the bins" / "cancel the dentist reminder": a cancel of one
+# of the member's own reminders NAMED by its words (``reminder_cancel`` with ``named``). Whole utterance only.
+_REMINDER_CANCEL_NAMED_RE = re.compile(
+    r"^(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?"
+    r"(?:cancel|delete|remove|scrap|get\s+rid\s+of|turn\s+off|switch\s+off)\s+"
+    r"(?:"
+    r"(?:my|the|that)\s+reminder\s+(?:to|about|for|called|that\s+says)\s+(?P<what>.+?)"
+    r"|(?:my|the)\s+(?P<what2>[a-z0-9'][a-z0-9' -]{0,40}?)\s+reminder"
+    r")(?:\s+(?:please|for\s+me))?\s*[.!?]*$",
+    re.IGNORECASE,
+)
+
 # "forget that" / "never mind what I said" — retract the last memory written.
 _FORGET_LAST_RE = re.compile(
     r"^(?:please\s+)?"
@@ -998,6 +1010,16 @@ def detect_intent(
     _cal_ask = command_shapes.calendar_read_ask(text)
     if _cal_ask is not None:
         return Intent("calendar_show", {"qualifier": _cal_ask})
+
+    # --- REMINDER CANCEL BY NAME ("cancel my reminder to call the plumber", "delete the bins reminder") ---
+    # Any of the member's OWN reminders, found by the words of its title (_execute_reminder_cancel_named); "cancel that" right
+    # after a create is the other cancel (detect_and_extract_intent, by id). An allow-listed shape: a destructive command acts
+    # only on words that can mean nothing else.
+    m = _REMINDER_CANCEL_NAMED_RE.match(t)
+    if m:
+        what = (m.group("what") or m.group("what2") or "").strip()
+        if what:
+            return Intent("reminder_cancel", {"query": what, "named": True})
 
     # --- REMINDERS CREATE (keyword classifier → LLM fills slots via detect_and_extract_intent) ---
     # Pattern 1: "remind me to/at/in/on/about X", "set a reminder to/for/at/in/on X",
@@ -1898,15 +1920,71 @@ def _extract_relative_reminder_slots(text: str) -> Optional[dict]:
     return {"title": title, "date": due.date().isoformat(), "time": due.strftime("%H:%M")}
 
 
-def _extract_simple_reminder_slots(text: str) -> Optional[dict]:
+#: A past day said WITHOUT a year is next year's only when it is clearly gone (more than this many days ago: "the 3rd of March"
+#: said in December). A day gone only just now ("the 3rd of December" said on the 7th) is asked about, never guessed.
+_REMINDER_PAST_DAY_ASK_DAYS = 31
+
+
+def _reminder_day(phrase: str, today) -> tuple[str, str]:
+    """(ISO day, "") for a reminder's ordinal day phrase - "the 21st of December", "December the 21st", "21 dec 2027", or "the 21st"
+    alone (the next 21st on or after ``today``) - or ("", phrase) when it is a day already gone this year that may or may not
+    mean next year (the caller asks), or ("", "") when the words are not a real day (the 31st of June). Pure."""
+    import calendar as _calendar
+    from datetime import date as _date
+
+    p = re.sub(r"\s+", " ", str(phrase or "").strip().lower()).replace(",", "")
+    p = re.sub(r"^the\s+", "", p)
+    p = re.sub(r"^([a-z]+)\s+the\s+(?=\d)", r"\1 ", p)          # "december the 21st" -> "december 21st"
+    bare = re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)", p)
+    if bare:
+        day = int(bare.group(1))
+        if not 1 <= day <= 31:
+            return "", ""
+        year, month = today.year, today.month
+        for _ in range(13):                                         # the next month that HAS that day (the 31st skips June)
+            if day <= _calendar.monthrange(year, month)[1] and _date(year, month, day) >= today:
+                return _date(year, month, day).isoformat(), ""
+            year, month = (year + 1, 1) if month == 12 else (year, month + 1)
+        return "", ""
+    iso = _parse_explicit_date(p, today)
+    try:
+        d = _date.fromisoformat(iso) if iso else None
+    except ValueError:
+        d = None
+    if d is None:
+        return "", ""
+    if d < today and not re.search(r"\b\d{4}\b", p):
+        if (today - d).days <= _REMINDER_PAST_DAY_ASK_DAYS:
+            return "", str(phrase).strip()
+        try:
+            return d.replace(year=d.year + 1).isoformat(), ""
+        except ValueError:                                          # the 29th of February into a year that has none
+            return "", str(phrase).strip()
+    return d.isoformat(), ""
+
+
+def _spoken_day_words(phrase: str) -> str:
+    """'the 3rd of december' -> '3rd of December' for a reply: the day as the member said it, month capitalised."""
+    months = {"january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november",
+              "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "oct", "nov", "dec"}
+    words = re.sub(r"^(?:on\s+)?(?:the\s+)?", "", re.sub(r"\s+", " ", str(phrase or "").strip()), flags=re.IGNORECASE)
+    return " ".join(w.capitalize() if w.lower() in months else w for w in words.split(" "))
+
+
+def _extract_simple_reminder_slots(text: str, today=None) -> Optional[dict]:
     """Fast slots for common reminder phrases, including bounded relative durations.
 
-    Recurring, modified-weekday, named-time, and other complex phrases fall back to NLU.
+    Recurring, modified-weekday, named-time, and other complex phrases fall back to NLU. A day named by its ordinal ("on the 21st
+    of December", "on December the 21st", "on the 21st") is read here and taken out of the title; a day of this year already
+    gone by only a few days comes back as ``date_unclear`` (the words said) and no ``date``, so the executor asks instead of
+    setting it. ``today`` is the household's (``today_for_zoe_tz``) unless a test passes one.
     """
 
     raw = re.sub(r"\s+", " ", str(text or "")).strip()
     if not raw:
         return None
+    if today is None:
+        today = today_for_zoe_tz()
     relative_slots = _extract_relative_reminder_slots(raw)
     if relative_slots:
         return relative_slots
@@ -1977,7 +2055,8 @@ def _extract_simple_reminder_slots(text: str) -> Optional[dict]:
     ):
         return None
     if re.search(
-        r"\bon\s+(?:the\s+)?(?:\d{1,2}(?:st|nd|rd|th)?|(?:my|your|his|her|their)\s+birthday|new\s+year'?s?|christmas|easter|thanksgiving)$",
+        # (an ORDINAL day - "on the 15th" - is read by _pop_date below; a bare number "on 15" still goes to the NLU filler)
+        r"\bon\s+(?:the\s+)?(?:\d{1,2}|(?:my|your|his|her|their)\s+birthday|new\s+year'?s?|christmas|easter|thanksgiving)$",
         body,
         flags=re.IGNORECASE,
     ):
@@ -2005,34 +2084,47 @@ def _extract_simple_reminder_slots(text: str) -> Optional[dict]:
             "january|february|march|april|may|june|july|august|september|october|november|december|"
             "jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec"
         )
+        # (pattern, by_ordinal): an ordinal-day phrase is read by _reminder_day (the next such day; a day just gone is asked about)
         date_patterns = [
-            rf"\s+on\s+(today|tomorrow|{day_names})$",
-            r"\s+(today|tomorrow)$",
-            rf"\s+on\s+((?:{month_names})\s+\d{{1,2}}(?:st|nd|rd|th)?(?:\s+\d{{4}})?)$",
-            rf"\s+on\s+(\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{month_names})(?:\s+\d{{4}})?)$",
-            r"\s+on\s+(\d{4}-\d{2}-\d{2})$",
-            r"\s+on\s+(\d{1,2}[/.\-]\d{1,2}(?:[/.\-]\d{2,4})?)$",
+            (rf"\s+on\s+(today|tomorrow|{day_names})$", False),
+            (r"\s+(today|tomorrow)$", False),
+            (rf"\s+on\s+((?:{month_names})\s+(?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?(?:,?\s+\d{{4}})?)$", True),
+            (rf"\s+on\s+((?:the\s+)?\d{{1,2}}(?:st|nd|rd|th)?\s+(?:of\s+)?(?:{month_names})(?:,?\s+\d{{4}})?)$", True),
+            (r"\s+on\s+((?:the\s+)?\d{1,2}(?:st|nd|rd|th))$", True),
+            (r"\s+on\s+(\d{4}-\d{2}-\d{2})$", False),
+            (r"\s+on\s+(\d{1,2}[/.\-]\d{1,2}(?:[/.\-]\d{2,4})?)$", False),
         ]
-        for pattern in date_patterns:
+        for pattern, by_ordinal in date_patterns:
             m = re.search(pattern, value, flags=re.IGNORECASE)
             if not m:
                 continue
-            parsed = _parse_date(m.group(1))
+            if by_ordinal:
+                parsed, unclear = _reminder_day(m.group(1), today)
+                if parsed or unclear:
+                    return value[:m.start()].strip(), parsed or ("?" + unclear)
+                raise ValueError("not a day")       # matched words that are no real day: never left in the title, never "today"
+            parsed = _parse_date(m.group(1), today=today)
             if parsed:
                 return value[:m.start()].strip(), parsed
         return value, ""
 
-    body, date = _pop_date(body)
-    body, time_value = _pop_time(body)
-    if not date:
+    try:
         body, date = _pop_date(body)
+        body, time_value = _pop_time(body)
+        if not date:
+            body, date = _pop_date(body)
+    except ValueError:
+        return None
 
     title = re.sub(r"\s+", " ", body).strip(" ,.-")
     title = re.sub(r"^(?:to|for|about)\s+", "", title, flags=re.IGNORECASE).strip()
     if not title:
         return None
 
-    slots = {"title": title, "date": date or _parse_date("today") or ""}
+    if date.startswith("?"):          # a day this year already gone by a few days: asked about, no date set (see _reminder_day)
+        slots = {"title": title, "date_unclear": date[1:]}
+    else:
+        slots = {"title": title, "date": date or _parse_date("today", today=today) or ""}
     if time_value:
         slots["time"] = time_value
     return slots
@@ -3035,6 +3127,10 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
     title = str(slots.get("title") or "").strip()
     if not title:
         return None
+    if slots.get("date_unclear"):
+        # "the 3rd of December" said on the 7th: this year's has just gone, and next year's is a guess. Ask; write nothing.
+        return (f"The {_spoken_day_words(slots['date_unclear'])} has already gone this year, so I haven't set that reminder. "
+                "Did you mean next year? Say it again with the year and I'll set it.")
     try:
         from reminder_service import ReminderRefused, create_reminder_record, stamps_now
     except Exception as exc:      # the door cannot load: main's answer (the generic handler below, None) - never an unbound name
@@ -3116,6 +3212,95 @@ async def _execute_reminder_cancel_direct(intent: Intent, user_id: str, *, stamp
         return SPOKEN["cancel_failed"]
     except Exception as exc:  # noqa: BLE001 - the store failing: say nothing changed
         logger.warning("reminder_cancel direct execution failed: %s", type(exc).__name__)
+        return SPOKEN["cancel_failed"]
+
+
+# Words that say nothing about WHICH reminder ("my reminder to call the plumber" is found by "call", "plumber").
+_REMINDER_QUERY_FILLER = frozenset({
+    "a", "an", "the", "my", "to", "about", "for", "of", "on", "at", "in", "me", "i", "and", "that", "this", "it", "reminder",
+    "please", "says", "called",
+})
+
+
+def _reminder_words(text: str) -> set[str]:
+    """The words of a reminder title or a cancel request, case-folded, filler dropped, a plural 's' folded ("bins" = "bin")."""
+    out = set()
+    for w in re.findall(r"[a-z0-9']+", str(text or "").casefold()):
+        w = w.strip("'")
+        if not w or w in _REMINDER_QUERY_FILLER:
+            continue
+        out.add(w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w)
+    return out
+
+
+def _named_reminder_matches(query: str, rows: list[dict]) -> list[dict]:
+    """The rows whose title holds EVERY meaningful word of ``query``; one whose whole title IS the query wins alone. Pure."""
+    want = _reminder_words(query)
+    if not want:
+        return []
+    hits = [r for r in rows if want <= _reminder_words(r.get("title") or "")]
+    exact = [r for r in hits if _reminder_words(r.get("title") or "") == want]
+    return exact if len(exact) == 1 else hits
+
+
+def _reminder_when_words(row: dict) -> str:
+    """'on Mon 21 Dec at 09:00' / 'on Mon 21 Dec' / 'at 09:00' / '' for a reminder row, to tell two of the same name apart."""
+    from datetime import date as _date
+
+    parts = []
+    try:
+        if row.get("due_date"):
+            parts.append("on " + _date.fromisoformat(str(row["due_date"])[:10]).strftime("%a %-d %b"))
+    except ValueError:
+        pass
+    if row.get("due_time"):
+        parts.append("at " + str(row["due_time"])[:5])
+    return " ".join(parts)
+
+
+async def _execute_reminder_cancel_named(intent: Intent, user_id: str, *, stamps_at: Optional[dict] = None) -> str:
+    """"cancel my reminder to call the plumber": one of the member's OWN reminders (``user_id`` = theirs, not deleted, still
+    active) whose title holds every meaningful word asked, cancelled through the reminders door
+    (``reminder_service.delete_reminder_record``, ``own_only``: the kernel is asked when ``ZOE_OS_REMINDERS=kernel``). More than
+    one match: a question naming them, nothing cancelled. None: "I couldn't find one about <thing>", nothing cancelled. Always
+    answers; never falls through to the brain (it has no way to cancel either)."""
+    from reminder_service import SPOKEN, ReminderRefused, delete_reminder_record
+
+    query = str((intent.slots or {}).get("query") or "").strip()
+    if not _reminder_words(query):
+        return "Which reminder should I cancel? Tell me what it's about."
+    try:
+        from database import get_db_ctx
+
+        async with get_db_ctx() as db:
+            user = await _load_direct_execution_user(db, user_id)
+            if not user:
+                return SPOKEN["cancel_failed"]
+            cursor = await db.execute(
+                "SELECT id, title, due_date, due_time FROM reminders"
+                " WHERE user_id = ? AND is_active = 1 AND deleted = 0 ORDER BY due_date, due_time LIMIT 200",
+                (user_id,),
+            )
+            rows = [dict(r) for r in await cursor.fetchall()]
+            hits = _named_reminder_matches(query, rows)
+            if not hits:
+                return f"I couldn't find a reminder about {query}, so nothing has changed."
+            if len(hits) > 1:
+                shown = hits[:4]
+                listed = "; ".join(
+                    " ".join(p for p in (f"\"{str(r.get('title') or '').strip()}\"", _reminder_when_words(r)) if p) for r in shown)
+                more = f" and {len(hits) - len(shown)} more" if len(hits) > len(shown) else ""
+                return (f"You've got {len(hits)} reminders about {query}: {listed}{more}. Which one should I cancel? "
+                        "Tell me a bit more of what it says. Nothing's cancelled yet.")
+            row = hits[0]
+            await delete_reminder_record(db, user, str(row["id"]), own_only=True, stamps_at=stamps_at)
+        return SPOKEN["cancelled"].format(title=str(row.get("title") or "").strip())
+    except ReminderRefused as exc:   # the Zoe OS kernel said no: final, nothing was cancelled
+        return exc.line()
+    except HTTPException as exc:
+        return SPOKEN["cancel_not_found"] if exc.status_code == 404 else SPOKEN["cancel_failed"]
+    except Exception as exc:  # noqa: BLE001 - the store failing: say nothing changed
+        logger.warning("reminder_cancel named execution failed: %s", type(exc).__name__)
         return SPOKEN["cancel_failed"]
 
 
@@ -5725,6 +5910,8 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
 
     if intent.name == "reminder_cancel" and (intent.slots or {}).get("after") == "reminder_create":
         return await _execute_reminder_cancel_direct(intent, user_id, stamps_at=stamps_at)       # (after a timer: as it always was, below)
+    if intent.name == "reminder_cancel" and (intent.slots or {}).get("named"):
+        return await _execute_reminder_cancel_named(intent, user_id, stamps_at=stamps_at)        # "cancel my reminder to <thing>"
 
     if intent.name == "calendar_create":
         direct_result = await _execute_calendar_create_direct(intent, user_id, stamps_at=stamps_at)

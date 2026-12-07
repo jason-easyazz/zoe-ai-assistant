@@ -463,6 +463,10 @@ def _plan(domain: str, text: str):
     # calendar / lists / reminders / timers — disambiguate SHOW (read, safe)
     # from CREATE (write) using a regex hit first, else the create-signal cue.
     det = detect_intent(text, log_miss=False)
+    if det is not None and det.name == "reminder_cancel" and (det.slots or {}).get("named"):
+        # "cancel my reminder to call the plumber": the named cancel (intent_router._execute_reminder_cancel_named, through the
+        # reminders door). Without this the table below defaulted the turn to a reminder CREATE (no show/create cue in the words).
+        return ("reminder_cancel", dict(det.slots), "direct")
     domain_intents = {
         "lists": ("list_show", "list_add"),
         "calendar": ("calendar_show", "calendar_create"),
