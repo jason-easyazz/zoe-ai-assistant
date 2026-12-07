@@ -62,7 +62,11 @@ QUIET_MINUTES = 10          # no household voice turn this recently (the night w
 BRAIN_TRIES = 4             # brain start attempts on restore, re-compacting between them
 BRAIN_HEALTH_TIMEOUT_S = 180
 KOKORO_HEALTH_TIMEOUT_S = 150
-RESTORE_BUDGET_S = 12 * 60  # worst case of a restore (4 brain tries + Kokoro); the trainer is stopped this long before the deadline
+COMPACT_ALLOW_S = 60        # one compaction pass before a brain start
+SERVICE_SLACK_S = 120       # systemctl calls, the held timers' starts, clock jitter
+#: worst case of a restore, derived from the waits it is made of (every brain try times out but the last, then speech); the trainer
+#: is stopped this long before the deadline. Was a flat 12 min, shorter than four 180 s brain waits plus speech (Codex, #2778).
+RESTORE_BUDGET_S = BRAIN_TRIES * (COMPACT_ALLOW_S + BRAIN_HEALTH_TIMEOUT_S + 2 + 3) + KOKORO_HEALTH_TIMEOUT_S + 2 + SERVICE_SLACK_S
 #: local clock bands no run may overlap: 01:50-05:00 holds the 01:55 landing pause, 02:00 training, the 02:30 night
 #: window (retries to 03:15, over by 03:55), 04:00 self-improver, 04:30 voice regression, 04:50 Serena restart.
 FORBIDDEN_BANDS = ((1, 50, 5, 0),)

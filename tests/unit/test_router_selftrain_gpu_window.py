@@ -1189,3 +1189,9 @@ def test_a_cpu_fallback_kokoro_fails_the_restore_and_keeps_the_marker(tmp_path, 
         with w:
             pass
     assert (tmp_path / "m.json").exists(), "the marker stays, so --recover retries and the failure is loud"
+
+
+def test_the_restore_reserve_covers_every_brain_try_and_speech():
+    """Control run while writing: RESTORE_BUDGET_S back to 12 * 60 -> fails (four 180 s brain waits + 150 s speech exceed it)."""
+    waits = gw.BRAIN_TRIES * gw.BRAIN_HEALTH_TIMEOUT_S + gw.KOKORO_HEALTH_TIMEOUT_S
+    assert gw.RESTORE_BUDGET_S >= waits + gw.BRAIN_TRIES * gw.COMPACT_ALLOW_S
