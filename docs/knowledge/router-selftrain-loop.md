@@ -274,9 +274,13 @@ None of this touches a promotion gate: the ratchet, the held-out guard and the r
 Default **off**. Order: manual `--dry-run`, then `--rehearse` by day (needs `voice-day-ok`), then:
 
 ```bash
-# services/zoe-data/.env
-ZOE_ROUTER_SELFTRAIN=on        # the night window's router stage reads it each night; no timer to install
+# 1. install the router stop net FIRST (the --recover-if-marked drop-in; a plain install does not carry it)
+bash scripts/night/install_night_window.sh --with-router-recover
+# 2. then turn the stage on - services/zoe-data/.env
+ZOE_ROUTER_SELFTRAIN=on        # handed to the window by the night unit as --router-selftrain; no timer to install
 ```
+
+Without step 1 an interrupted model swap has no recovery on unit exit; never set the flag before the drop-in is installed.
 
 zoe-data's weekly in-process self-train job was **removed on 2026-12-01** (with `ZOE_ROUTER_SELFTRAIN_DOW/_HOUR/_TIMEOUT_S`): the night window's stage is the only scheduled trigger. An unattended CPU round started any other way (a cron line, a hand-run in the background) is refused inside the 01:50-05:00 night band. `zoe-router-retrain` (the struggle-fed retrain) now sits Saturday 06:10, after the flow's 05:50 end.
 

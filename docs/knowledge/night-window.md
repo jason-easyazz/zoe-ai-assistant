@@ -559,7 +559,7 @@ intent with the voice router (`apply_spoken` is ready and tested); (4) the deskt
 
 ## 21. The router self-train is a stage of the window (2026-12-01)
 
-Owner: "create a unified night window with a flow from one thing to the next without separate windows." The router's self-training (`docs/knowledge/router-selftrain-loop.md`) is therefore NOT its own timer: it is the **LEARN-TRAIN** stage of section 20's target chain, built now, behind `ZOE_ROUTER_SELFTRAIN` (default off; the unit already carries `--post-jobs router_train`, and with the flag off the script prints one `NIGHT_JOB router_train SKIPPED` line and exits 0; the window itself never reads the flag, so it still unloads the 12B a minute early on those nights).
+Owner: "create a unified night window with a flow from one thing to the next without separate windows." The router's self-training (`docs/knowledge/router-selftrain-loop.md`) is therefore NOT its own timer: it is the **LEARN-TRAIN** stage of section 20's target chain, built now, behind `ZOE_ROUTER_SELFTRAIN` (default off). Updated 2026-12-07: the night unit hands the flag to the window as `--router-selftrain=<value>`; with it off the window builds NEITHER router stage, launches no router script and does not unload the 12B early - the report carries `"router_selftrain": "off"` and one line. The window never reads the flag from its environment.
 
 **What runs where** (the brain-dependent parts cannot run while the brain is stopped):
 
