@@ -1111,7 +1111,8 @@ def run_vad_check(service_dir: str, sample_dir: str, clips: int, *,
         if vad is None:
             return _vad_block("fail", f"model present at {model_path} but create_vad() "
                               "returned None — the service would silently fall back to "
-                              "RMS energy VAD", threshold=threshold, model=model)
+                              "RMS energy VAD", threshold=threshold, silent_skipped=silent,
+                              model=model)
         peak = 0.0
         for i in range(0, len(raw), VAD_FRAME_BYTES):   # 20 ms frames, streaming state
             peak = max(peak, float(vad.process(raw[i:i + VAD_FRAME_BYTES])))

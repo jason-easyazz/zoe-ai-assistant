@@ -340,3 +340,9 @@ def test_the_silent_floor_sits_between_false_wakes_and_quiet_speech():
     assert 1068 < vrp.VAD_SILENT_PEAK < 1525
     assert vrp._pcm_peak((-1300).to_bytes(2, "little", signed=True) * 4) == 1300
     assert vrp._pcm_peak(b"") == 0
+
+
+def test_a_create_vad_none_failure_still_reports_the_silent_skips(tmp_path, model):
+    d = _corpus(tmp_path, [LOUD] * 10 + [SILENT] * 3)
+    block = vrp.run_vad_check(str(tmp_path), str(d), 24, vad_mod=_FakeVadModule(model, create_none=True))
+    assert block["status"] == "fail" and block["silent_skipped"] == 3
