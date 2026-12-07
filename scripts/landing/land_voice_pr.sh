@@ -79,6 +79,10 @@ for i in $(seq 1 90); do landing_running docs_merge_chain.sh || break; need_prob
 # 2026-11-10 voice hold (landing_lib.sh): nothing else lands from here to the merge; ONE EXIT trap releases it on every way out.
 KOKORO_TRAP=0; ARMED=0
 lander_exit(){
+  local rc=$?
+  # ANY exit 4 (probe NOT PASS: a combined probe, a solo probe, or a member's solo FALLBACK probe) in a batched queue drops this PR from the hold's re-arm record: the
+  # voice loop parks the failed head only AFTER the queue's cleanup, which would otherwise put auto-merge back on it (the sweep recorded an earlier arm)
+  [ "$rc" = 4 ] && [ -n "${LANDING_BATCH_OWNER:-}" ] && landing_voice_hold_drop_rearm "$PR"
   [ "$KOKORO_TRAP" = 1 ] && systemctl --user start kokoro-tts.service >/dev/null 2>&1; [ "$ARMED" = 1 ] && landing_disarm_unless_merged "$PR"
   # EVERY lander of a batched queue (probe-only, a member with batch evidence, or an ineligible PR run solo) hands the hold back to the queue shell: releasing it would re-arm the swept PRs
   # before their own evidence is bound to their heads (landing_lib.sh "The batched voice check")

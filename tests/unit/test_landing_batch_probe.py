@@ -668,3 +668,90 @@ def test_probe_only_runs_the_whole_probe_with_a_passing_stub_and_never_arms_but_
     assert not any(c.startswith("pr update-branch") or c.startswith("run rerun") for c in calls), calls
     assert "voice hold taken" in r.stdout
     assert not (world.rig.home / "coord" / "voice-hold").exists(), "released on exit"
+
+
+STUB_PROBE_FAIL = STUB_PROBE_PYTHON.replace('"status":"pass"', '"status":"fail"').replace('echo "probe - ok"', 'echo "probe - not ok"') \
+    .replace('mkdir -p "$(dirname "$ZOE_VOICE_ARTIFACT")"', 'touch "$PROBE_RAN_MARK"; mkdir -p "$(dirname "$ZOE_VOICE_ARTIFACT")"')
+
+
+def _real_member_with_a_refused_bind(world, lander: Path | None = None):
+    """The REAL land_voice_pr.sh run as a MEMBER lander of a batched queue, start to finish, for PR1 whose batch evidence is REFUSED at bind (a later member
+    added a voice file PR1 never had) and whose solo probe is a stubbed FAILING probe that records that it ran. Returns (completed, probe-ran marker, hold path)."""
+    world.branch("1", {"services/zoe-data/fast_tiers.py": "T = 1\n"})
+    head1 = world.heads["1"]
+    git(world.repo, "checkout", "-q", "--detach", head1)
+    combined = _commit(world.repo, "services/zoe-data/voice_tts.py", "V = 1\n", "a later member adds a voice file")
+    git(world.repo, "checkout", "-q", "--detach", world.base)
+    ev = world.tmp / "ev1.json"
+    _write_evidence(world, "1", head1, head1, combined, ev)
+    for name, body in (("awk", FAKE_AWK), ("curl", FAKE_CURL)):
+        (world.rig.bin / name).write_text(body); (world.rig.bin / name).chmod(0o755)
+    mark = world.tmp / "probe-ran"
+    py = world.tmp / "probe-python"; py.write_text(STUB_PROBE_FAIL); py.chmod(0o755)
+    (world.tmp / "env").write_text(""); (world.tmp / "wts").mkdir(exist_ok=True)
+    world.rig.set_state({"prs": {"1": {"headRefOid": head1, "armed": True}}, "threads": {"1": {"total": 0, "unresolved": []}}})
+    owner = subprocess.Popen(["sleep", "300"])
+    world._owner = owner
+    # the earlier probe-only sweep recorded PR1's pre-batch arm for re-arming (the lead of that probe was another PR)
+    (world.rig.home / "coord").mkdir(parents=True, exist_ok=True)
+    (world.rig.home / "coord" / "voice-hold-disarmed.txt").write_text(f"1 {head1}\n")
+    stat = Path(f"/proc/{owner.pid}/stat").read_text()
+    start = stat[stat.rindex(")") + 2:].split()[19]            # field 22: the owner's start time, as landing_pid_start reads it
+    (world.rig.home / "coord" / "voice-hold").write_text(f"batch {owner.pid} {start} {NOON}\n")      # the batch's own hold, as its probe-only lander left it
+    env = world.rig.env(**{"ZOE_LANDING_NOW_EPOCH": NOON, "LANDING_BATCH_EVIDENCE": str(ev), "LANDING_BATCH_OWNER": str(owner.pid),
+                           "ZOE_LANDING_ENV_FILE": str(world.tmp / "env"), "ZOE_LANDING_PANEL_HOST": "", "ZOE_LANDING_WORKTREES": str(world.tmp / "wts"),
+                           "ZOE_LANDING_PYTHON": str(py), "ZOE_LANDING_SETTLE_S": "0", "PROBE_RAN_MARK": str(mark),
+                           "ZOE_VOICE_ARTIFACT": str(world.tmp / "slot" / "voice_regression_last.json"),
+                           "ZOE_TEST_LANE_LOCK": str(world.tmp / "lane.lock"), "LANDING_BRAIN_WINDOW_LOCK": str(world.tmp / "brain.lock"),
+                           "LANDING_VOICE_HARNESS_LOCK": str(world.tmp / "harness.lock"), "ZOE_LANDING_VOICE_HOLD_SWEEP": "0",
+                           "LANDING_CPU_POLL_S": "0", "LANDING_TEST_MODE": "1", **GENV_KEYS})
+    r = subprocess.run(["bash", str(lander or (LANDING / "land_voice_pr.sh")), "1", "", "b1", "t"], env=env, cwd=world.repo, capture_output=True,
+                       text=True, timeout=240, stdin=subprocess.DEVNULL)
+    return r, mark
+
+
+_NEEDS_AWK_CURL = pytest.mark.skipif(not os.path.exists("/usr/bin/awk") or not os.path.exists("/usr/bin/curl"), reason="needs /usr/bin/awk and curl")
+
+
+@_NEEDS_AWK_CURL
+def test_the_real_lander_probes_a_refused_member_itself_and_never_exits_5(world):
+    """Livelock, through the REAL lander: PR1's batch bind is refused; the lander must run its OWN probe (the stub probe records that it was called) and
+    finish with the probe's verdict (4 here), not exit 5 for a re-queue that would refuse again. Control: the old exit-5 branch (6d475de8's script)
+    never probes and exits 5 (red)."""
+    try:
+        r, mark = _real_member_with_a_refused_bind(world)
+        assert "falling back to a solo probe" in r.stdout, r.stdout + r.stderr
+        assert mark.exists(), "the solo fallback probe never ran"
+        assert r.returncode == 4, f"expected the probe verdict (4), got {r.returncode}: {r.stdout[-600:]}"
+    finally:
+        world._owner.kill()
+
+
+@_NEEDS_AWK_CURL
+def test_a_pre_armed_member_whose_bind_is_refused_and_whose_solo_probe_fails_is_not_re_armed(world):
+    """Pre-armed member, refused bind, FAILING solo fallback probe (exit 4), through the real lander and then the queue's real cleanup: the exit-4 trap drops
+    the PR's re-arm record, so the final release does not put auto-merge back on the failed head. Control: without the drop on exit 4 the record survives
+    and cleanup re-arms it (red)."""
+    try:
+        r, _mark = _real_member_with_a_refused_bind(world)
+        assert r.returncode == 4, r.stdout + r.stderr
+        hold = world.rig.home / "coord" / "voice-hold"
+        assert hold.read_text().split()[:2] == ["batch", str(world._owner.pid)], "the failed member hands the hold back, as every lander does"
+        script = (f'. "{world.copy}/landing_lib.sh"; echo "batch $$ $(landing_pid_start $$) $(landing_now)" > "$ZOE_LANDING_VOICE_HOLD"; '
+                  f'BATCH_ID=x-1; landing_batch_cleanup')
+        env = world.rig.env(**{"ZOE_LANDING_NOW_EPOCH": NOON, "ZOE_LANDING_VOICE_HOLD": str(hold), **GENV_KEYS})
+        c = subprocess.run(["bash", "-c", script], env={**env, "LANDING_BATCH_OWNER": str(os.getpid())}, cwd=world.repo, capture_output=True,
+                           text=True, timeout=60)
+        assert c.returncode == 0, c.stdout + c.stderr
+        assert not any(x.startswith("pr merge 1 ") and "--squash" in x and "--auto" in x for x in world.rig.gh_calls()), "re-armed on the failed head"
+    finally:
+        world._owner.kill()
+
+
+def test_a_failed_retag_is_requeued_not_reported_as_parked(world):
+    """A single PR fails its probe but its artifact cannot be filed under its head: the queue says rc 5 (re-queue), never rc 4 with nothing to read."""
+    world.branch("1", {"bad_1.txt": "x"})
+    world.branch("2", {"f2.txt": "2"})
+    r = world.run_queue("1", "2", ZOE_LANDING_ARTIFACT_DIR="/dev/null/x")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert world.results()["1"] == "5" and "could not be filed" in r.stdout, (world.results(), r.stdout)

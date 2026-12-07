@@ -96,8 +96,9 @@ _batch_probe_set(){
       elif [ "$n" = 1 ]; then
         # a single PR: this IS its probe. File the failure under the PR's OWN head so the voice loop retries (speed-only, once) or parks it as for a solo probe.
         mkdir -p "$LANDING_ARTIFACT_DIR"
-        python3 "$LANDING_DIR/batch_evidence.py" retag --repo "$LANDING_REPO" --artifact "$out" --head "$lhead" --pr "$lpr" --members "$names" --out "$LANDING_ARTIFACT_DIR/$lpr.json" 2>/dev/null
-        _blog "#$lpr FAILED its probe (isolated by bisection) - rc 4, handled as a solo probe fail"; BATCH_RC[$lpr]=4
+        if python3 "$LANDING_DIR/batch_evidence.py" retag --repo "$LANDING_REPO" --artifact "$out" --head "$lhead" --pr "$lpr" --members "$names" --out "$LANDING_ARTIFACT_DIR/$lpr.json" 2>/dev/null; then
+          _blog "#$lpr FAILED its probe (isolated by bisection) - rc 4, handled as a solo probe fail"; BATCH_RC[$lpr]=4
+        else _blog "#$lpr FAILED its probe but the artifact could not be filed under its head - re-queued (rc 5), not reported as parked"; BATCH_RC[$lpr]=5; fi
         landing_voice_hold_drop_rearm "$lpr"      # an arm the sweep recorded for it must not be re-armed on this failed head when the queue releases the hold
       else
         half=$(( n / 2 )); _blog "combined probe NOT PASS for $n PRs - bisecting ($half + $((n-half)))"
