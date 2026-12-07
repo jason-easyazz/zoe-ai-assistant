@@ -1212,8 +1212,7 @@ async def test_a_reminders_row_whose_send_at_has_passed_is_armed_once_and_not_ag
     await _scan(world)
     assert set(world.jobs) == {"reminder-late-1"}                                         # armed (it fires at once), not skipped
     await world.due()
-    ((_u, said),) = world.delivered
-    assert _u == "user-a" and said.startswith("This was due at ") and said.endswith(": x") and len(world.deliveries) == 1   # delivered once, said late
+    assert world.delivered == [("user-a", "x")] and len(world.deliveries) == 1            # delivered once, late
     before = world.registrations
     await _scan(world)                                                                    # the next pass: the row is fired
     assert world.registrations == before and world.jobs == {}
