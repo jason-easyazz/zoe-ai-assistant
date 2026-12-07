@@ -116,8 +116,30 @@ def _hold_past_max(now: float, waited_since: float) -> bool:
     return hold_while_hot() and is_hot(now) and (now - waited_since) < hold_max_s()
 
 
+# A forget (``note_forget``) bumps this. A generation that STARTED before it may still be about to fill slot 0 with the forgotten prompt after
+# the slot was erased, so when such a generation ends the hooks run (the prefix keeper re-pends its erase).
+_forget_epoch = 0
+_turn_epochs: "list[int]" = []
+FORGET_HOOKS: "list[Callable[[], None]]" = []
+
+
+def note_forget() -> None:
+    global _forget_epoch
+    _forget_epoch += 1
+
+
+def _generation_ended(started_epoch: int) -> None:
+    if _forget_epoch != started_epoch:
+        for hook in list(FORGET_HOOKS):
+            try:
+                hook()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def reset() -> None:
     """Test hook."""
+    _turn_epochs.clear()
     global _active, _last_activity, _lock, _waiters, _flush, _keeper_activity, _household, _preempted_at, _post_turn_stamp
     _post_turn_stamp = 0.0
     _active = 0
@@ -144,6 +166,7 @@ def turn_started(keeper: bool = False) -> None:
     _active += 1
     _starts += 1
     if not keeper:
+        _turn_epochs.append(_forget_epoch)
         _household += 1
         _last_activity = _clock()
         _preempt_holders()
@@ -162,6 +185,8 @@ def turn_finished(keeper: bool = False) -> None:
     else:
         _household = max(0, _household - 1)
         _last_activity = _clock()
+        if _turn_epochs:
+            _generation_ended(_turn_epochs.pop(0))
 
 
 def _fire(fut: "asyncio.Future") -> None:
@@ -281,7 +306,11 @@ async def background_slot(label: str = "") -> AsyncIterator[None]:
                 STATS["deferred"] += 1
                 logger.info("BRAIN_SLOT_GUARD label=%s released=%s waited_ms=%d", label or "-", released,
                             int((_clock() - waited_since) * 1000))
-            yield
+            started_epoch = _forget_epoch
+            try:
+                yield
+            finally:
+                _generation_ended(started_epoch)
     finally:
         _waiters -= 1
         if _waiters <= 0:

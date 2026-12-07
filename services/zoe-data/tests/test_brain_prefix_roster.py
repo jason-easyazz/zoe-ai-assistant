@@ -19,6 +19,8 @@ import zoe_flue_client as zfc
 
 pytestmark = pytest.mark.ci_safe
 
+_REAL_WARM = zfc.warm_kv_prefix   # the real function, before any fixture replaces it
+
 
 class Clock:
     t = 5000.0
@@ -677,3 +679,104 @@ def test_if_the_post_warm_erase_fails_the_purge_stays_pending_and_is_retried(env
     assert k._roster["purge"] is True         # not cleared by the earlier, pre-warm success
     n["ok"] = True
     assert _tick() != "purge_pending" and k._roster["purge"] is False
+
+
+# -- round 7 on #2812 (review 47e54d0e): fixes at the choke points ---------------------------------------------------------------------
+
+def test_a_wake_naming_a_forgotten_member_as_likely_speaker_gets_no_warm(env, monkeypatch):
+    """The choke point is warm_kv_prefix itself: the wake (voice_tts), the keeper, the roster and the final occupant all pass through it."""
+    st, _clk = env
+    monkeypatch.setenv("ZOE_BRAIN_KV_WARM_ON_WAKE", "1")
+    rendered = []
+
+    async def _outbound(member):
+        rendered.append(member)
+        return "msg", "k"
+
+    monkeypatch.setattr(zfc, "_kv_warm_outbound", _outbound)
+    k.request_purge("adult_a")
+    assert asyncio.run(_REAL_WARM("adult_a")) == "skipped:forgotten"
+    assert rendered == []
+    zfc._LAST_TURN["adult_a"] = {"session": "s-new"}          # active again: the guard lifts
+    assert asyncio.run(_REAL_WARM("adult_a")) != "skipped:forgotten"
+
+
+def test_forget_member_clears_the_likely_speaker_memo(env, monkeypatch):
+    gone = []
+    monkeypatch.setattr(warm_speaker, "forget_user", lambda u: gone.append(u))
+    zfc.forget_member("adult_a")
+    assert gone == ["adult_a"]
+
+
+def test_a_generation_in_flight_across_a_forget_pends_one_more_erase_when_it_ends(env):
+    st, _clk = env
+
+    async def go():
+        g.turn_started()                         # an ordinary generation begins
+        k.request_purge("adult_a")               # forget lands; the immediate erase completes
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+        before = st["calls"].count(("erase",))
+        g.turn_finished()                        # the generation ends: it may have refilled slot 0
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+        return before, st["calls"].count(("erase",))
+
+    before, after = asyncio.run(go())
+    assert before == 1 and after == 2 and k._roster["purge"] is False
+
+
+def test_control_a_generation_that_began_after_the_forget_adds_no_erase(env):
+    st, _clk = env
+
+    async def go():
+        k.request_purge("adult_a")
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+        g.turn_started()
+        g.turn_finished()
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+
+    asyncio.run(go())
+    assert st["calls"].count(("erase",)) == 1
+
+
+def test_flag_off_a_forget_erases_only_when_the_roster_warmed_slot_0(env, monkeypatch, tmp_path):
+    st, _clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    monkeypatch.delenv(k.ROSTER_ENV)                           # rolled back
+    k.reset()
+
+    async def forget():
+        k.request_purge("adult_a")
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+
+    asyncio.run(forget())                                       # no marker: nothing happens, identical to main
+    assert ("erase",) not in st["calls"] and k._roster["tomb"] == {} and k._roster["purge"] is False
+    (tmp_path / "prefix-roster-warmed").touch()                 # the roster had warmed slot 0 before the rollback
+    asyncio.run(forget())
+    assert ("erase",) in st["calls"] and "adult_a" in k._roster["tomb"]
+    assert not (tmp_path / "prefix-roster-warmed").exists()     # erased: the marker is gone
+
+
+def test_a_roster_pass_writes_the_marker_before_it_warms(env, monkeypatch, tmp_path):
+    st, _clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    _tick()
+    assert (tmp_path / "prefix-roster-warmed").exists()
+
+
+def test_with_everything_off_a_forget_leaves_the_last_turn_memo_alone(env, monkeypatch, tmp_path):
+    import forget_redact
+
+    st, _clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    monkeypatch.delenv(k.ROSTER_ENV)
+    zfc._LAST_TURN["adult_a"] = {"session": "s1"}
+    forget_redact.clear_turn_caches("adult_a")
+    assert zfc._LAST_TURN.get("adult_a") == {"session": "s1"} and k._roster["purge"] is False
+    monkeypatch.setenv(k.ROSTER_ENV, "1")                       # control: the flag on does drop it
+    forget_redact.clear_turn_caches("adult_a")
+    assert "adult_a" not in zfc._LAST_TURN

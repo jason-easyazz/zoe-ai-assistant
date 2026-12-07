@@ -145,7 +145,7 @@ async def tick() -> str:
     try:
         if roster_enabled():
             await asyncio.to_thread(_ensure_tombs)
-        if roster_enabled() and _roster["purge"]:   # a forget's slot erase waits behind NO guard below (not the keeper flag, a hot turn, the gate or the window lock)
+        if _roster["purge"]:   # a forget's slot erase waits behind NO guard below (not the keeper flag, a hot turn, the gate or the window lock)
             if not await _erase_pending():
                 return "purge_pending"   # nothing is warmed or called 'resident' on top of a slot that may hold a forgotten prompt
         if not enabled():
@@ -277,7 +277,7 @@ SPILL_TIMEOUT_S = 5.0
 
 def _roster_fresh() -> dict:
     return {"members": [], "listed_at": None, "id_task": None, "due_all": "", "due": set(), "keys": {}, "sessions": {},
-            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "gen": {}, "tomb": {}, "purge_seq": 0, "retry_at": 0.0}
+            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "gen": {}, "tomb": {}, "purge_seq": 0, "retry_at": 0.0, "marked": False}
 
 
 _roster: dict = _roster_fresh()
@@ -344,10 +344,11 @@ def request_purge(uid: str) -> None:
     superseded or until the brain restarts. It is KV tensors, not text, and only a prompt that repeats the same bytes up to the
     forgotten text can restore it (the rebuilt card no longer does). Never raises."""
     try:
-        if not roster_enabled():
+        if not has_prefix_state():   # flag off AND the roster never warmed slot 0 since the last erase: a forget is identical to main
             return
         u = (uid or "").strip()
         r = _roster
+        brain_slot_guard.note_forget()   # a generation already in flight will re-pend the erase when it ends
         r["members"] = [m for m in r["members"] if m != u]
         r["listed_at"] = None   # the list is re-read (and every member re-checked) on the next pass
         for k in ("keys", "sessions", "warmed_at"):
@@ -364,6 +365,60 @@ def request_purge(uid: str) -> None:
         _schedule_erase()   # the slot is erased now, not at the next keeper poll that passes every idle check
     except Exception:  # noqa: BLE001
         pass
+
+
+def _marker_path() -> "Optional[Path]":
+    p = _tomb_path()
+    return None if p is None else p.with_name("prefix-roster-warmed")
+
+
+def has_prefix_state() -> bool:
+    """True when a forget has prefix-cache work to do: the roster flag is on, or the roster warmed slot 0 since the last erase (a durable
+    marker file, so a rollback that turned the flag off still erases). One stat; with neither, a forget is identical to main."""
+    if roster_enabled():
+        return True
+    try:
+        p = _marker_path()
+        return p is not None and p.exists()
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _mark_warmed() -> None:
+    r = _roster
+    if r["marked"]:
+        return
+    try:
+        p = _marker_path()
+        if p is not None:
+            p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            p.touch(mode=0o600)
+        r["marked"] = True
+    except Exception:  # noqa: BLE001
+        logger.warning("PREFIX_KEEPER warmed-marker not written")
+
+
+def _clear_marker() -> None:
+    _roster["marked"] = False
+    try:
+        p = _marker_path()
+        if p is not None:
+            p.unlink(missing_ok=True)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _on_forgotten_generation_end() -> None:
+    """``brain_slot_guard`` hook: a generation that began before a forget has ended, and may have put the forgotten prompt in slot 0
+    AFTER the erase. Pend the erase again."""
+    r = _roster
+    r["purge"] = True
+    r["purge_seq"] += 1
+    _schedule_erase()
+
+
+if _on_forgotten_generation_end not in brain_slot_guard.FORGET_HOOKS:
+    brain_slot_guard.FORGET_HOOKS.append(_on_forgotten_generation_end)
 
 
 def _last_turns() -> dict:
@@ -475,6 +530,7 @@ async def _erase_pending() -> bool:
         if r["purge_seq"] == seq:
             r["purge"] = False
             r["due_all"] = r["due_all"] or "after_forget"
+            await asyncio.to_thread(_clear_marker)   # slot 0 holds nothing the roster put there any more
         return not r["purge"]
     return False
 
@@ -625,6 +681,7 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
     reason, todo = await _roster_due(slot, zoe_flue_client)
     if not reason:
         return ""
+    await asyncio.to_thread(_mark_warmed)   # durable: from here slot 0 may hold a roster member's prompt (a forget with the flag off still erases)
     warmed, outcomes = 0, []
     todo = list(todo)
     gen0 = dict(r["gen"])   # purge generations when this pass began: any change for a member means a forget landed during the pass

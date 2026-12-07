@@ -2790,6 +2790,11 @@ def forget_member(uid: str) -> None:
     u = (uid or "").strip()
     _LAST_TURN.pop(u, None)
     _CARD_SEEN.pop(u, None)
+    try:   # a wake must not name this member as the panel's likely speaker either
+        import warm_speaker
+        warm_speaker.forget_user(u)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _note_turn_envelope(uid: str, session_id: str, outbound_message: str) -> None:
@@ -2965,6 +2970,12 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
         pass
     if not kv_warm_enabled():
         return "skipped:off"
+    try:   # the ONE choke point every warm goes through (wake, keeper, roster, final occupant): a forgotten member's card is never rendered
+        import brain_prefix_keeper
+        if member and brain_prefix_keeper._tombstoned(member):
+            return "skipped:forgotten"
+    except Exception:  # noqa: BLE001
+        pass
     if _kv_warm_inflight:
         return "skipped:inflight"
     if brain_slot_guard.is_hot():
