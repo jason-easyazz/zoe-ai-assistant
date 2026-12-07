@@ -119,7 +119,8 @@ def _hold_past_max(now: float, waited_since: float) -> bool:
 # A forget (``note_forget``) bumps this. A generation that STARTED before it may still be about to fill slot 0 with the forgotten prompt after
 # the slot was erased, so when such a generation ends the hooks run (the prefix keeper re-pends its erase).
 _forget_epoch = 0
-_turn_epochs: "list[int]" = []
+_open_turns: "dict[int, int]" = {}   # turn token -> the forget epoch THAT turn started in (never matched by order)
+_next_token = 0
 FORGET_HOOKS: "list[Callable[[], None]]" = []
 
 
@@ -139,7 +140,9 @@ def _generation_ended(started_epoch: int) -> None:
 
 def reset() -> None:
     """Test hook."""
-    _turn_epochs.clear()
+    global _forget_epoch
+    _forget_epoch = 0
+    _open_turns.clear()
     global _active, _last_activity, _lock, _waiters, _flush, _keeper_activity, _household, _preempted_at, _post_turn_stamp
     _post_turn_stamp = 0.0
     _active = 0
@@ -155,18 +158,20 @@ def reset() -> None:
         STATS[k] = 0
 
 
-def turn_started(keeper: bool = False) -> None:
+def turn_started(keeper: bool = False) -> int:
     """A brain turn is about to fill the slot. Always paired with ``turn_finished`` (try/finally).
 
     ``keeper=True`` (the idle-time prefix keeper's throwaway warm, no person speaking) is in flight like any turn but does
     not stamp the conversation's quiet timer, so another member's wake is not told the slot is 'hot'.
 
     A household turn (``keeper=False``) also preempts every background call holding the slot (``run_background``)."""
-    global _active, _last_activity, _starts, _household
+    global _active, _last_activity, _starts, _household, _next_token
     _active += 1
     _starts += 1
+    _next_token += 1
+    token = _next_token
     if not keeper:
-        _turn_epochs.append(_forget_epoch)
+        _open_turns[token] = _forget_epoch
         _household += 1
         _last_activity = _clock()
         _preempt_holders()
@@ -175,9 +180,12 @@ def turn_started(keeper: bool = False) -> None:
                 hook()
             except Exception:  # noqa: BLE001 - a hook must never break a turn
                 pass
+    return token
 
 
-def turn_finished(keeper: bool = False) -> None:
+def turn_finished(keeper: bool = False, token: "Optional[int]" = None) -> None:
+    """Pass the token ``turn_started`` returned: the turn is judged against the forget epoch IT started in, whatever order turns end in.
+    No token (or an unknown one) fails closed: the turn counts as having started before every forget."""
     global _active, _last_activity, _keeper_activity, _household
     _active = max(0, _active - 1)
     if keeper:
@@ -185,8 +193,7 @@ def turn_finished(keeper: bool = False) -> None:
     else:
         _household = max(0, _household - 1)
         _last_activity = _clock()
-        if _turn_epochs:
-            _generation_ended(_turn_epochs.pop(0))
+        _generation_ended(_open_turns.pop(token, 0) if token is not None else 0)
 
 
 def _fire(fut: "asyncio.Future") -> None:

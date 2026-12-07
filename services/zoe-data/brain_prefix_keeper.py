@@ -74,9 +74,10 @@ def reset() -> None:
     STATS.clear()
     _roster.clear()
     _roster.update(_roster_fresh())
-    global _loop, _tombs_loaded
+    global _loop, _tombs_loaded, _tombs_failed
     _loop = None
     _tombs_loaded = False
+    _tombs_failed = False
     _erase_tasks.clear()
 
 
@@ -334,7 +335,12 @@ async def roster_members() -> "list[str]":
         return []
 
 
-def request_purge(uid: str) -> None:
+def tombs_ready() -> bool:
+    """False until the saved tombstones have been read (or there is no file to read); ``warm_kv_prefix`` skips member warms until then."""
+    return _tomb_path() is None or _tombs_loaded
+
+
+def request_purge(uid: str, *, persist: bool = True) -> None:
     """Called by every forget path and the member delete (``forget_redact.clear_turn_caches``). Flag off: one flag read, nothing else.
 
     Drops the member from the roster at once (no further warm renders their card) and queues a slot erase for the keeper's next
@@ -359,7 +365,8 @@ def request_purge(uid: str) -> None:
         # listed and warmed again on the next read. They stay out until a real turn of theirs (a new session id) shows them active.
         if u not in r["tomb"]:
             r["tomb"][u] = {"session": ((_last_turns().get(u) or {}).get("session") or None)}
-            _save_tombs()
+            if persist:
+                _save_tombs()
         r["purge"] = True
         r["purge_seq"] += 1
         _schedule_erase()   # the slot is erased now, not at the next keeper poll that passes every idle check
@@ -411,6 +418,8 @@ def _clear_marker() -> None:
 def _on_forgotten_generation_end() -> None:
     """``brain_slot_guard`` hook: a generation that began before a forget has ended, and may have put the forgotten prompt in slot 0
     AFTER the erase. Pend the erase again."""
+    if not has_prefix_state():   # no roster flag and no warmed-marker: nothing of ours can be in the slot, and a forget is identical to main
+        return
     r = _roster
     r["purge"] = True
     r["purge_seq"] += 1
@@ -434,6 +443,8 @@ def _tombstoned(uid: str) -> bool:
     """True while a forgotten member has not been active since: no real turn of theirs under a session id newer than the one they had
     at the forget. Clears the tombstone (re-admits them) once they have."""
     u = (uid or "").strip()
+    if _tombs_failed:
+        return True   # unreadable tombstone file: nobody is warmed (fail closed)
     t = _roster["tomb"].get(u)
     if t is None:
         return False
@@ -448,6 +459,7 @@ def _tombstoned(uid: str) -> bool:
 # The tombstones are durable (member id + the session id they had at the forget: no words), so a zoe-data restart, which reloads every
 # still-consented voice profile, cannot bring a forgotten member back before a new real turn of theirs.
 _tombs_loaded = False
+_tombs_failed = False
 _tomb_io = threading.Lock()
 
 
@@ -462,16 +474,23 @@ def _tomb_path() -> "Optional[Path]":
 
 def _load_tombs_locked(p: "Path") -> None:
     """Merge the saved tombstones into memory (never replacing one a forget already made). ``_tomb_io`` held."""
-    global _tombs_loaded
-    _tombs_loaded = True
+    global _tombs_loaded, _tombs_failed
     try:
         raw = json.loads(p.read_text())
-        for u, sess in (raw or {}).items():
+        if not isinstance(raw, dict):
+            raise ValueError("tombstone file is not an object")
+        for u, sess in raw.items():
             _roster["tomb"].setdefault(str(u), {"session": sess if isinstance(sess, str) else None})
+        if _tombs_failed:
+            _roster["listed_at"] = None   # the roster was emptied while the file was unreadable: re-list at once
+        _tombs_loaded, _tombs_failed = True, False
     except FileNotFoundError:
-        return
-    except Exception:  # noqa: BLE001
-        logger.warning("PREFIX_KEEPER tombstones unreadable; none loaded")
+        _tombs_loaded, _tombs_failed = True, False
+    except Exception as exc:  # noqa: BLE001
+        # FAIL CLOSED: the file exists but cannot be read, so who is forgotten is unknown. Everyone counts as tombstoned (no member is warmed)
+        # until a read succeeds; every poll retries.
+        _tombs_loaded, _tombs_failed = False, True
+        logger.error("PREFIX_KEEPER tombstone file UNREADABLE (%s): no member will be warmed until it reads cleanly", type(exc).__name__)
 
 
 def _persist_tombs() -> None:
@@ -484,6 +503,9 @@ def _persist_tombs() -> None:
         with _tomb_io:
             if not _tombs_loaded:
                 _load_tombs_locked(p)
+            if _tombs_failed:
+                logger.error("PREFIX_KEEPER tombstones NOT saved: the existing file is unreadable and would be overwritten")
+                return
             data = json.dumps({u: t["session"] for u, t in _roster["tomb"].items()})
             p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".", suffix=".tmp")

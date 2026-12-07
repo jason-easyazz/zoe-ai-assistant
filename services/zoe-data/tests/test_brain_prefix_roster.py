@@ -701,13 +701,6 @@ def test_a_wake_naming_a_forgotten_member_as_likely_speaker_gets_no_warm(env, mo
     assert asyncio.run(_REAL_WARM("adult_a")) != "skipped:forgotten"
 
 
-def test_forget_member_clears_the_likely_speaker_memo(env, monkeypatch):
-    gone = []
-    monkeypatch.setattr(warm_speaker, "forget_user", lambda u: gone.append(u))
-    zfc.forget_member("adult_a")
-    assert gone == ["adult_a"]
-
-
 def test_a_generation_in_flight_across_a_forget_pends_one_more_erase_when_it_ends(env):
     st, _clk = env
 
@@ -733,8 +726,7 @@ def test_control_a_generation_that_began_after_the_forget_adds_no_erase(env):
         k.request_purge("adult_a")
         await asyncio.sleep(0)
         await asyncio.gather(*list(k._erase_tasks))
-        g.turn_started()
-        g.turn_finished()
+        g.turn_finished(token=g.turn_started())
         await asyncio.sleep(0)
         await asyncio.gather(*list(k._erase_tasks))
 
@@ -780,3 +772,100 @@ def test_with_everything_off_a_forget_leaves_the_last_turn_memo_alone(env, monke
     monkeypatch.setenv(k.ROSTER_ENV, "1")                       # control: the flag on does drop it
     forget_redact.clear_turn_caches("adult_a")
     assert "adult_a" not in zfc._LAST_TURN
+
+
+# -- round 8 on #2812 (review 6a16e979) ------------------------------------------------------------------------------------------
+
+def test_turns_ending_out_of_order_are_judged_by_their_own_start_epoch(env):
+    """Old turn starts, a forget lands, a NEW turn starts and finishes, then the old turn finishes: an erase must follow the old one."""
+    st, _clk = env
+
+    async def go():
+        old = g.turn_started()
+        k.request_purge("adult_a")
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+        new = g.turn_started()
+        g.turn_finished(token=new)               # started after the forget: no erase of its own
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+        mid = st["calls"].count(("erase",))
+        g.turn_finished(token=old)               # started before the forget: may have refilled slot 0
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+        return mid, st["calls"].count(("erase",))
+
+    assert asyncio.run(go()) == (1, 2)
+
+
+def test_a_turn_finished_without_its_token_fails_closed(env):
+    st, _clk = env
+
+    async def go():
+        g.turn_started()
+        k.request_purge("adult_a")
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+        g.turn_finished()                        # no token: counts as started before every forget
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+
+    asyncio.run(go())
+    assert st["calls"].count(("erase",)) == 2
+
+
+def test_a_wake_before_the_tombstones_are_loaded_gets_no_warm(env, monkeypatch, tmp_path):
+    monkeypatch.setenv("ZOE_BRAIN_KV_WARM_ON_WAKE", "1")
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    k.reset()                                                   # a fresh boot: nothing read yet
+    assert k.tombs_ready() is False
+    assert asyncio.run(_REAL_WARM("adult_a")) == "skipped:tombstones_loading"
+    k._ensure_tombs()
+    assert k.tombs_ready() is True
+
+
+def test_a_corrupt_tombstone_file_warms_no_one_until_it_reads_cleanly(env, monkeypatch, tmp_path):
+    st, _clk = env
+    f = tmp_path / "tomb.json"
+    f.write_text("{not json")
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(f))
+    k.reset()
+    _tick()
+    assert _warms(st) == [] and k._tombstoned("adult_a") and k._tombstoned("adult_b") and not k.tombs_ready()
+    f.write_text("{}")                                          # repaired: the next poll reads it
+    st2, clk = env
+    clk.t += k.ROSTER_CHECK_S + 1
+    _tick()
+    assert k.tombs_ready() and "adult_a" in _warms(st)
+
+
+def test_the_async_forget_returns_only_once_the_tombstone_is_on_disk(env, monkeypatch, tmp_path):
+    import forget_redact
+
+    f = tmp_path / "tomb.json"
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(f))
+    monkeypatch.setattr(k, "_save_tombs", lambda: None)         # the daemon-thread save never runs
+    k.request_purge("adult_a")
+    assert not f.exists()
+    asyncio.run(forget_redact.persist_roster_forget("adult_a"))
+    assert "adult_a" in _file_tombs(f)
+
+
+def test_a_slow_likely_speaker_clear_does_not_block_the_loop(env, monkeypatch):
+    import time as _t
+
+    import forget_redact
+
+    monkeypatch.setattr(warm_speaker, "forget_user", lambda u: _t.sleep(0.4))
+    worst = []
+
+    async def go():
+        async def ticker():
+            for _ in range(8):
+                t0 = _t.monotonic()
+                await asyncio.sleep(0.02)
+                worst.append(_t.monotonic() - t0)
+        await asyncio.gather(forget_redact.persist_roster_forget("adult_a"), ticker())
+
+    asyncio.run(go())
+    assert max(worst) < 0.2

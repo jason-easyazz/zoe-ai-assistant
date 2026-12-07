@@ -187,6 +187,22 @@ def clear_roster_purge(user_id: str) -> None:
         pass
 
 
+async def persist_roster_forget(user_id: str) -> None:
+    """The async half of a forget for the brain prefix roster, awaited by the async forget paths: the tombstone is on disk and the panel's
+    likely-speaker memo is cleared BEFORE the forget returns, both off the loop. Nothing when the roster has no state (identical to main)."""
+    try:
+        import asyncio
+
+        import brain_prefix_keeper
+        if not brain_prefix_keeper.has_prefix_state():
+            return
+        await asyncio.to_thread(brain_prefix_keeper._persist_tombs)
+        import warm_speaker
+        await asyncio.to_thread(warm_speaker.forget_user, user_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def clear_calendar_memo(user_id: str) -> int:
     """Typed chat's "No, Friday" memo (``fast_tiers._CALENDAR_READS``: a session id and a date range, no words): dropped, and
     the module is told a forget ran so a calendar read in flight cannot put one back. A cache drop, not a redaction, so every
@@ -204,9 +220,11 @@ async def on_forget(user_id: str, name: str) -> "tuple[int, int]":
     if not enabled():
         clear_roster_purge(user_id)         # the brain prefix roster + slot 0 are not a redaction: purged whatever the flag says
         clear_calendar_memo(user_id)        # ONLY this memo: with the flag off the other per-turn caches are left as on main
+        await persist_roster_forget(user_id)
         return 0, 0
     rows, spans = await redact_transcripts(user_id, name)
     clear_turn_caches(user_id)
+    await persist_roster_forget(user_id)
     logger.info("FORGET_REDACT user=%s rows=%d spans=%d", user_id, rows, spans)
     return rows, spans
 

@@ -209,7 +209,7 @@ def test_the_streaming_turn_brackets_the_slot():
     import zoe_flue_client
 
     src = inspect.getsource(zoe_flue_client.run_flue_brain_streaming)
-    assert "brain_slot_guard.turn_started()" in src and "brain_slot_guard.turn_finished()" in src
+    assert "brain_slot_guard.turn_started()" in src and "brain_slot_guard.turn_finished(token=slot_token)" in src
     assert src.index("turn_started()") < src.index("try:\n        async for delta in turn:")
 
 

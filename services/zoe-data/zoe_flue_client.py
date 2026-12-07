@@ -2790,11 +2790,7 @@ def forget_member(uid: str) -> None:
     u = (uid or "").strip()
     _LAST_TURN.pop(u, None)
     _CARD_SEEN.pop(u, None)
-    try:   # a wake must not name this member as the panel's likely speaker either
-        import warm_speaker
-        warm_speaker.forget_user(u)
-    except Exception:  # noqa: BLE001
-        pass
+
 
 
 def _note_turn_envelope(uid: str, session_id: str, outbound_message: str) -> None:
@@ -2972,8 +2968,12 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
         return "skipped:off"
     try:   # the ONE choke point every warm goes through (wake, keeper, roster, final occupant): a forgotten member's card is never rendered
         import brain_prefix_keeper
-        if member and brain_prefix_keeper._tombstoned(member):
-            return "skipped:forgotten"
+        if member:
+            if not brain_prefix_keeper.tombs_ready():   # the saved tombstones are not read yet: fail closed, load them now, the next wake warms
+                asyncio.ensure_future(asyncio.to_thread(brain_prefix_keeper._ensure_tombs))
+                return "skipped:tombstones_loading"
+            if brain_prefix_keeper._tombstoned(member):
+                return "skipped:forgotten"
     except Exception:  # noqa: BLE001
         pass
     if _kv_warm_inflight:
@@ -2988,6 +2988,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
     warm_key = "-"
     requested_card = "-"
     acquired = False
+    slot_token = None
     state: dict = {"submission": "", "settled": False}
     uid = (member or "").strip()
     is_member = bool(uid) and uid.lower() not in ("guest", "voice-guest")
@@ -2995,7 +2996,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
     async def _warm_all() -> "tuple[str, int, int]":
         # ALL preparation (the card lookup included) runs inside the warm's own wall-clock cap and BEFORE the slot
         # guard is taken, so a slow store neither outlives the cap nor holds off the post-turn helpers.
-        nonlocal acquired, session_id, warm_key, requested_card
+        nonlocal acquired, session_id, warm_key, requested_card, slot_token
         warm_msg, warm_key = await _kv_warm_outbound(member)
         requested_card = _CARD_SEEN.get(uid, "-") or "-"
         # The preparation above awaited storage: a real turn may have started meanwhile (the entry check is stale).
@@ -3017,7 +3018,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
         if asyncio.get_running_loop().time() - t0 >= cap_s:
             return "failed:timeout", -1, -1
         brain_scheduler.note("prefix_keeper" if yield_to_helpers else "wake_prewarm")   # declared exceptions: one log line + count
-        brain_slot_guard.turn_started(keeper=yield_to_helpers)
+        slot_token = brain_slot_guard.turn_started(keeper=yield_to_helpers)
         acquired = True
         starts_after_mine = brain_slot_guard.starts()   # any later start is a REAL turn, even one already finished
         session_id = _kv_warm_session_id()
@@ -3071,7 +3072,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
                 abort = f"error:{type(err).__name__}"
         _kv_warm_inflight = False
         if acquired:
-            brain_slot_guard.turn_finished(keeper=yield_to_helpers)
+            brain_slot_guard.turn_finished(keeper=yield_to_helpers, token=slot_token)
         # A dedicated line, NOT FLUE_PROMPT_CACHE: the warm is cold by design, and mixing its rows into that log would
         # corrupt the live miss-rate (share of turns with first_cache_n=0) the prefix-cache doc tells operators to read.
         logger.info(
@@ -3249,7 +3250,7 @@ async def run_flue_brain_streaming(
     emitted = False  # real reply text went out (never a sentinel or the fallback)
     # The brain's ONE llama slot now holds this conversation: post-turn 4B callers wait for it to go quiet instead of
     # evicting it (brain_slot_guard; ZOE_BRAIN_SLOT_GUARD). Nothing awaits between this call and the try.
-    brain_slot_guard.turn_started()
+    slot_token = brain_slot_guard.turn_started()
     try:
         async for delta in turn:
             if not delta.startswith(("__TOOL__:", "__THINKING__:")):
@@ -3267,7 +3268,7 @@ async def run_flue_brain_streaming(
             try:
                 await _pp.settle_tasks()   # ZOE_FLUE_PREPOST_CONCURRENT: a turn closed before its POST leaves no task behind
             finally:
-                brain_slot_guard.turn_finished()
+                brain_slot_guard.turn_finished(token=slot_token)
         # Settled HERE, not after the loop: a consumer that disconnects or barges
         # in after the first text exits through this finally (GeneratorExit or a
         # CancelledError), and the brief it heard must still take the claim.

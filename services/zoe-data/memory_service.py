@@ -3138,6 +3138,7 @@ class MemoryService:
                     correction_marker.forget_user(user_id, reason="delete_user")   # pending-correction markers: ids only, never raises
                     import forget_redact
                     forget_redact.clear_turn_caches(user_id)
+                    await forget_redact.persist_roster_forget(user_id)   # tombstone on disk before delete_user returns (off the loop)
                 except Exception:  # noqa: BLE001
                     logger.warning("memory_service: in-process turn caches not cleared for a deleted user")
                 try:   # ... and the in-process correction memory (value_correction._REMEMBERED: names + values for 6 h). Never raises.
