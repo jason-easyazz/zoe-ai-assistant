@@ -455,6 +455,55 @@ def test_a_trailing_clause_after_the_anchor_survives_word_for_word(monkeypatch, 
     assert hp.rewrite_text("I'll check in tomorrow about the dentist.") == SHADOW_OFFER
 
 
+@pytest.mark.parametrize("mode", ["shadow", "enforce", "off"])
+def test_a_consumer_that_disconnects_after_one_chunk_closes_the_inner_stream_exactly_once(monkeypatch, mode):
+    """The wrapper propagates close: the inner stream's own finally (lane log line, breaker close) runs once, never skipped."""
+    monkeypatch.setenv(cm.ENV, mode)
+    closed = []
+
+    async def inner():
+        try:
+            for d in ("Sure, here is the ", "plan. I'll check in to", "morrow about it. ", "Bye."):
+                yield d
+        finally:
+            closed.append(1)
+
+    async def go():
+        stream = hp.wrap(inner())
+        got = await stream.__anext__()                     # the consumer takes ONE chunk ...
+        await stream.aclose()                              # ... then disconnects
+        return got, list(closed)                           # read NOW: the loop's own teardown would otherwise close a leaked inner later
+    got, at_disconnect = asyncio.run(go())
+    assert got and at_disconnect == [1] and closed == [1]
+
+
+def test_a_cancelled_consumer_also_closes_the_inner_stream(monkeypatch):
+    monkeypatch.setenv(cm.ENV, "shadow")
+    closed = []
+
+    async def inner():
+        try:
+            yield "first "
+            await asyncio.sleep(30)
+            yield "never"
+        finally:
+            closed.append(1)
+
+    async def go():
+        stream = hp.filter_stream(inner())
+        await stream.__anext__()
+        task = asyncio.ensure_future(stream.__anext__())
+        await asyncio.sleep(0.05)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        await stream.aclose()
+        return list(closed)
+    assert asyncio.run(go()) == [1] and closed == [1]
+
+
 def test_the_veto_lists_are_the_extractors_own():
     import commitments
 

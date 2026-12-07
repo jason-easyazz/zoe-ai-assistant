@@ -382,35 +382,40 @@ async def filter_stream(inner: AsyncIterator[str], can_arm=None, backed=None) ->
     really made, or a check-back really armed, in this turn. A tool's start or result sentinel proves nothing (a read-only tool, a failed
     call), so sentinels just pass through. ``can_arm`` may be a coroutine function (the wording is then resolved once the sentence is
     complete). Fail-open."""
-    if _mode() == "off":                    # (also when called directly) zero hold, byte-identical
-        async for delta in inner:
-            yield delta
-        return
-    ps = PromiseStream(_mode(), can_arm, backed)
-    async for delta in inner:
-        if delta.startswith(_SENT):
-            if ps.has_held():                       # a tool event never overtakes text she already said: decide what is held first
-                try:
-                    tail = await ps.resolve(ps.finish())
-                except Exception:  # noqa: BLE001
-                    tail = ps.finish_raw()
-                if tail:
-                    yield tail
-            yield delta
-            continue
-        try:
-            await _ensure_warm(ps._held + delta)
-            out = await ps.resolve(ps.feed(delta))
-        except Exception:  # noqa: BLE001
-            out = delta
-        if out:
-            yield out
     try:
-        tail = await ps.resolve(ps.finish())
-    except Exception:  # noqa: BLE001
-        tail = ps.finish_raw()
-    if tail:
-        yield tail
+        if _mode() == "off":                    # (also when called directly) zero hold, byte-identical
+            async for delta in inner:
+                yield delta
+            return
+        ps = PromiseStream(_mode(), can_arm, backed)
+        async for delta in inner:
+            if delta.startswith(_SENT):
+                if ps.has_held():                       # a tool event never overtakes text she already said: decide what is held first
+                    try:
+                        tail = await ps.resolve(ps.finish())
+                    except Exception:  # noqa: BLE001
+                        tail = ps.finish_raw()
+                    if tail:
+                        yield tail
+                yield delta
+                continue
+            try:
+                await _ensure_warm(ps._held + delta)
+                out = await ps.resolve(ps.feed(delta))
+            except Exception:  # noqa: BLE001
+                out = delta
+            if out:
+                yield out
+        try:
+            tail = await ps.resolve(ps.finish())
+        except Exception:  # noqa: BLE001
+            tail = ps.finish_raw()
+        if tail:
+            yield tail
+    finally:                                # a closed / cancelled consumer closes the inner stream too (its own finally - lane log, breaker - must run)
+        aclose = getattr(inner, "aclose", None)
+        if aclose is not None:
+            await aclose()
 
 
 def wrap(inner: AsyncIterator[str], can_arm=None, backed=None) -> AsyncIterator[str]:
