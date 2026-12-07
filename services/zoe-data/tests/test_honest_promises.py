@@ -403,6 +403,23 @@ def test_streaming_char_by_char_equals_the_one_shot_even_when_the_anchor_comes_l
         assert hp.rewrite_text(text) == text
 
 
+@pytest.mark.parametrize("text,kept", [
+    ("I will check in tomorrow and your appointment is at 3.", "Your appointment is at 3."),
+    ("Sure, I'll check back tomorrow, and your appointment is at 3.", "Your appointment is at 3."),
+    ("I'll follow up next week but the quote is valid until Friday.", "The quote is valid until Friday."),
+    ("I'll check in tomorrow; the bins go out on Monday.", "The bins go out on Monday."),
+    ("I'll circle back tonight so the invoice number is 4471.", "The invoice number is 4471."),
+])
+def test_a_trailing_clause_after_the_anchor_survives_word_for_word(monkeypatch, text, kept):
+    monkeypatch.setenv(cm.ENV, "shadow")
+    one = hp.rewrite_text(text)
+    assert "I can't check in by myself" in one and one.endswith(kept)             # the promise is replaced, the rest is exactly as said
+    for n in (1, 2, 5, 500):
+        assert _stream(_cuts(text, n)) == one
+    # a promise with its subject AFTER the anchor still goes whole: "tomorrow about the dentist" is the promise itself
+    assert hp.rewrite_text("I'll check in tomorrow about the dentist.") == SHADOW_OFFER
+
+
 def test_the_veto_lists_are_the_extractors_own():
     import commitments
 

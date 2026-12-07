@@ -47,6 +47,7 @@ _FUTURE = re.compile(
     r"in\s+(?:an?|\d+|a\s+couple\s+of|a\s+few|two|three|four|five|ten|half\s+an?)\s+(?:minutes?|hours?|days?|weeks?|months?|bit|while)|"
     r"in\s+a\s+(?:bit|while)|when\s+you(?:['\u2019]re|\s+are)?\s+(?:back|home)|when\s+you\s+get\s+(?:back|home)|"
     r"end\s+of\s+the\s+(?:day|week)|the\s+(?:day|week)\s+after)\b", re.I)
+_JOINER = re.compile(r"\s+(?:and|but|so)\s+|;", re.I)
 _BOUNDARY = re.compile(r"[.!?]+[\"')\]]*\s|\n")
 _MAX_HOLD = 1500
 
@@ -291,6 +292,13 @@ class PromiseStream:
         before, through = self._orig[:start], self._orig[:start + len(sent)]
         if end == len(sent):                                # the clause runs to the sentence end: keep its closing punctuation
             end = len(sent) - len(re.search(r"[.!?\"')\]]*$", sent).group())
+        # the replaced span ends where the promise ends: at a clause joiner AFTER its future anchor ("... tomorrow and your appointment is
+        # at 3"), so what follows the joiner is kept word for word; with no joiner the clause is the promise ("tomorrow about the dentist")
+        anchor = _FUTURE.search(sent, m.start(), end)
+        if anchor is not None:
+            joiner = _JOINER.search(sent, anchor.end(), end)
+            if joiner is not None:
+                end = joiner.start()
         rest = sent[end:]
         tail_words = bool(re.search(r"\w", rest))
         if first:
