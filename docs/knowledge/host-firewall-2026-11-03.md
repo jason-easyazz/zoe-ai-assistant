@@ -1,7 +1,7 @@
 ---
 type: Runbook
 title: Host firewall and LAN exposure, round 2 (2026-11-03) - every listener's decision and the owner's sudo checklist
-description: The Jetson still had no host firewall on 2026-11-03. This lists every listening port measured that day with a keep/close decision and the evidence, ships one reviewed nftables table (scripts/setup/jetson/firewall/zoe-host-fw.nft, kernel-checked on the box), and gives the owner's exact sudo steps with a dead-man rollback, plus the two container steps (Multica recreate, SMB drop retired) and the zoe-data unit cleanup.
+description: The Jetson still had no host firewall on 2026-11-03. This lists every listening port measured that day with a keep/close decision and the evidence, ships one reviewed nftables table (scripts/setup/jetson/firewall/zoe-host-fw.nft, kernel-checked on the box), and gives the owner's exact sudo steps with a dead-man rollback, plus the two container steps (Multica recreate, SMB drop retired) and the zoe-data unit cleanup, plus the zoe-data Host and Origin check (ZOE_HOST_ORIGIN_CHECK) and its switch-on steps.
 tags: [security, lan, firewall, nftables, docker, runbook, owner-steps]
 timestamp: 2026-11-03T21:00:00+08:00
 ---
@@ -135,3 +135,45 @@ systemctl --user restart zoe-data      # a quiet moment; then poll http://127.0.
 ```
 
 Pinned: `tests/unit/test_host_firewall_ruleset.py` fails if a tracked zoe-data unit file ever loads `.hermes`.
+
+## 6. Host and Origin check in zoe-data (`ZOE_HOST_ORIGIN_CHECK`, added 2026-11-29)
+
+The firewall decides who can reach a port; it cannot tell a request the household meant from one a web page made a browser on
+the home network send. Two classes need the application to look: **DNS rebinding** (a page re-points its own name at the box,
+so CORS sees a same-origin page) and **cross-site simple requests** (a form or `text/plain` POST needs no preflight, and CORS
+hides the answer but never stops the request). Sessions ride a header, not a cookie, so the reach is whatever a request with no
+session may do. `services/zoe-data/middleware/host_origin.py` is the check; the rules and the reasons are in its docstring.
+
+| Value | Effect |
+|---|---|
+| `off` | one flag read per request, nothing else |
+| `shadow` (default) | no response changes; one throttled warning per class and route template saying what enforce would refuse |
+| `enforce` | 403 with one plain sentence (a socket is closed with 1008 before accept) |
+
+What enforce refuses: a `Host` that is not this box; a state change (not GET/HEAD/OPTIONS) whose `Origin` is not this box or is
+`null`; a state change or socket marked `Sec-Fetch-Site: cross-site`; a socket with a foreign `Origin`. "This box" is built from
+configuration only: loopback, `host.docker.internal`, the machine's hostname (and `<hostname>.local`), the hosts of the browser
+origins CORS already allows (`ALLOWED_ORIGINS`, the self-LAN origin, `ZOE_ALLOWED_WS_ORIGINS`, the relay origin while relay
+ingress is on), the hosts of `ZOE_BASE_URL` / `ZOE_PUBLIC_URL` when set, any IP literal bound to one of the machine's own
+interfaces, and the extra names in `ZOE_HOST_ORIGIN_ALLOWED_HOSTS` (comma list). Requests with no `Origin` and no
+`Sec-Fetch-Site` (the bot, the panel daemon, the brain, MCP bridges, Home Assistant, Multica, scripts) are not the cross-site
+class and pass.
+
+A shadow line looks like this (no header value is ever logged; `fp` is the first 8 hex of the SHA-256 of the offending host):
+
+```
+ZOE_HOST_ORIGIN shadow would_refuse class=foreign_host kind=http method=GET route=/api/things/{thing_id} host_kind=name fp=1a2b3c4d
+```
+
+`class` is one of `foreign_host`, `foreign_origin`, `null_origin`, `cross_site`. Switching on (owner steps, a quiet moment):
+
+1. Leave the default (`shadow`) for at least a week of normal use, every device included.
+2. Read what enforce would refuse: `grep 'ZOE_HOST_ORIGIN shadow' ~/.zoe-logs/*.log | sort | uniq -c` (zoe-data logs to
+   `~/.zoe-logs/`, not the journal). For a line from a legitimate device, find its name by hash,
+   `printf %s <candidate-name> | sha256sum | cut -c1-8`, and add the name to `ZOE_HOST_ORIGIN_ALLOWED_HOSTS` in
+   `services/zoe-data/.env` (or `ZOE_ALLOWED_WS_ORIGINS` if it is a browser origin that CORS should allow too).
+3. When a week passes with no line from a legitimate device, set `ZOE_HOST_ORIGIN_CHECK=enforce` in the same `.env` and restart
+   zoe-data; poll `http://127.0.0.1:8000/health`, then open the panel, a phone and the Telegram bot once each.
+4. Rollback: `ZOE_HOST_ORIGIN_CHECK=shadow` (or `off`) and restart.
+
+Pinned by `services/zoe-data/tests/test_host_origin_check.py`.
