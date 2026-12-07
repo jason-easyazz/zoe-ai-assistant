@@ -99,6 +99,10 @@ def test_a_past_preference_never_retires_a_current_one():
     ("User's favourite tea is no longer Earl Grey", OLD),
     ("User's favourite tea is Earl Grey at work", "User's tea of choice is jasmine at home"),   # separate contexts
     ("User's favourite tea is Earl Grey with milk", OLD),
+    ("User likes everything except green tea", "User's favourite tea is jasmine"),               # exception: names no liked value
+    ("User likes all teas but green tea", "User's favourite tea is jasmine"),
+    ("User likes no green tea", "User's favourite tea is jasmine"),
+    ("User doesn't like green tea", "User's favourite tea is jasmine"),
 ])
 def test_negated_or_qualified_preferences_never_retire_a_current_one(new, old):
     assert mq.classify_against_existing(new, [("m1", old)])[0] == "add"

@@ -760,6 +760,7 @@ _PREF_OWNER_SELF = {"user", "users", "i", "my", "me", "the"}
 _PREF_QUALIFIERS = {"with", "at", "in", "on", "for", "from", "after", "before", "when", "while", "during", "every",
                     "to", "by", "about", "than", "since", "if", "because", "which", "that", "where"}
 _PREF_NEGATORS = {"not", "no", "never", "longer", "cannot"}
+_PREF_EXCEPTIONS = {"except", "excluding", "besides", "but", "apart", "other", "without", "everything", "anything", "nothing"}   # "likes everything except X" names no liked value
 _PREF_CUE_WORDS = {"like", "likes", "love", "loves", "prefer", "prefers", "enjoy", "enjoys", "favourite", "favorite",
                    "choice", "of"}
 
@@ -800,8 +801,8 @@ def _preference(text: str) -> Optional[tuple[str, bool, str]]:
     if _PREF_MULTI_RE.search(body):
         return None
     words = re.findall(r"[a-z']+", body.lower())
-    if len(words) < 2 or _PREF_QUALIFIERS & set(words):
-        return None
+    if len(words) < 2 or (_PREF_QUALIFIERS | _PREF_NEGATORS | _PREF_EXCEPTIONS) & set(words) or any(w.endswith("n't") for w in words):
+        return None     # a negated or exception-bearing likes ("likes everything except green tea") asserts no replaceable value
     subj = re.match(r"^\W*((?:the\s+)?user|i|he|she|they|[a-z]+)\s+", t, re.IGNORECASE)
     return words[-1], False, _pref_owner(subj.group(1) if subj else "")
 
