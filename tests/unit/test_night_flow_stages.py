@@ -739,8 +739,10 @@ def test_a_unit_started_elsewhere_between_the_check_and_our_start_is_not_stopped
 
 
 def _foreign_start_before_ours(host, unit):
-    """A separate `systemctl start` lands between the driver's last "not running" read and its own start: the unit is running, with a new InvocationID, but it left
-    "inactive" 1 us before the driver's t0 (taken from the same clock right after that read). The driver's own start is then a no-op."""
+    """A separate `systemctl start` lands after the driver's last "not running" read but BEFORE its t0: the unit is running, with a new InvocationID, and it left
+    "inactive" 1 us before t0. The driver's own start is then a no-op. Scope: this proves only the before-t0 case. A foreign start landing AFTER t0 and
+    before our own start leaves "inactive" at or after t0 and IS claimed - the documented residual race (the post-stage look-to-start instant), accepted by
+    the owner 2026-12-07 as a logged follow-up; test_a_foreign_start_after_t0_is_the_documented_residual pins that it is still open, so a fix must update it."""
     orig = host.run_watched
 
     def run_watched(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
@@ -751,7 +753,7 @@ def _foreign_start_before_ours(host, unit):
     host.run_watched = run_watched
 
 
-def test_a_foreign_start_between_the_check_and_ours_is_never_claimed_stopped_by_the_timeout_or_by_the_exit_net(tmp_path, monkeypatch):
+def test_a_foreign_start_before_our_t0_is_never_claimed_stopped_by_the_timeout_or_by_the_exit_net(tmp_path, monkeypatch):
     """Review of e4c2377bd: our start no-oped on a unit someone else had just started, the poll saw a new InvocationID and claimed it, and the timeout / exit net could
     stop a foreign unit. A unit is ours only if it left "inactive" at or after the driver's t0. Control run while writing: the timestamp comparison dropped -> fails."""
     monkeypatch.setenv("INVOCATION_ID", "inv-night")
@@ -792,6 +794,27 @@ def test_a_foreign_start_between_the_check_and_ours_is_never_claimed_stopped_by_
     host3.job_rc["-c"] = 124
     w3.run_after_jobs()
     assert f"systemctl --user stop {off}" in host3.joined()
+
+
+def test_a_foreign_start_after_t0_is_the_documented_residual(tmp_path, monkeypatch):
+    """The residual race, pinned so it stays visible: a foreign start that leaves "inactive" AFTER the driver's t0 (but before its own start) is
+    indistinguishable from ours and IS stopped on timeout. Owner 2026-12-07 accepted it as a logged follow-up (the window is not active until installed).
+    A fix that closes it must flip this assertion."""
+    monkeypatch.setenv("INVOCATION_ID", "inv-night")
+    off = "zoe-offbox-backup.service"
+    w, host, _ = run_flow(tmp_path)
+    w.cfg.after_stages, w.restore_ok = ("offbox_backup",), True
+    host.job_rc["-c"] = 124
+    orig = host.run_watched
+
+    def run_watched(argv, timeout, env, tick, log_path, interval=5.0, grace_s=15.0):
+        if off in argv:
+            host.start_stage_unit(off)
+            host.inactive_exit[off] = int(host.t * 1_000_000) + 1                          # left "inactive" just after t0
+        return orig(argv, timeout, env, tick, log_path, interval)
+    host.run_watched = run_watched
+    w.run_after_jobs()
+    assert f"systemctl --user stop {off}" in host.joined(), "residual still open: an after-t0 foreign start is claimed"
 
 
 def test_an_unreadable_start_timestamp_is_never_proof_of_ownership(tmp_path, monkeypatch):
