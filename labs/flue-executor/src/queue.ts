@@ -212,7 +212,7 @@ export async function reportTransition(
   }
 }
 
-function requireReason(reason: string): void {
+export function requireReason(reason: string): void {
   if (!reason || !reason.trim()) {
     throw new Error(
       'Transition without a reason is forbidden — this executor exists because ' +
