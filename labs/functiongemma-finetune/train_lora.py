@@ -138,6 +138,11 @@ def main() -> None:
                     help="default 3072 for plain, 256 for functok")
     ap.add_argument("--val-frac", type=float, default=0.05)
     ap.add_argument("--cpu", action="store_true")
+    ap.add_argument("--require-gpu", action="store_true",
+                    help="abort instead of silently training on the CPU when CUDA is not usable "
+                         "(the self-train loop stops the brain for a GPU run; a CPU fallback there is an outage)")
+    ap.add_argument("--max-steps", type=int, default=-1,
+                    help="stop after this many optimizer steps (rehearsal); overrides --epochs")
     args = ap.parse_args()
     out = args.out or HERE / "runs" / args.variant
     max_len = args.max_len or (3072 if args.variant == "plain" else 256)
@@ -178,6 +183,8 @@ def main() -> None:
     print(f"train {len(ds_train)}  val {len(ds_val)}  max_len {max_len}")
 
     device_ok = torch.cuda.is_available() and not args.cpu
+    if args.require_gpu and not device_ok:
+        raise SystemExit("ABORT: --require-gpu but CUDA is not usable here (or --cpu was also given)")
     if not device_ok:
         # bf16 matmuls are emulated (pathologically slow) on aarch64 CPU
         torch.set_num_threads(int(os.environ.get("TRAIN_THREADS", "6")))
@@ -224,7 +231,7 @@ def main() -> None:
             return control
 
     targs = TrainingArguments(
-        output_dir=str(out), num_train_epochs=args.epochs,
+        output_dir=str(out), num_train_epochs=args.epochs, max_steps=args.max_steps,
         per_device_train_batch_size=args.batch,
         per_device_eval_batch_size=args.batch,
         gradient_accumulation_steps=args.accum,
