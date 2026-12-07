@@ -73,9 +73,9 @@ for i in $(seq 1 90); do landing_running docs_merge_chain.sh || break; need_prob
 KOKORO_TRAP=0; ARMED=0
 lander_exit(){
   [ "$KOKORO_TRAP" = 1 ] && systemctl --user start kokoro-tts.service >/dev/null 2>&1; [ "$ARMED" = 1 ] && landing_disarm_unless_merged "$PR"
-  # a batch run's landers (probe-only, and every member lander carrying batch evidence) hand the hold back to the queue shell: releasing it would re-arm the swept PRs
+  # EVERY lander of a batched queue (probe-only, a member with batch evidence, or an ineligible PR run solo) hands the hold back to the queue shell: releasing it would re-arm the swept PRs
   # before their own evidence is bound to their heads (landing_lib.sh "The batched voice check")
-  if [ -n "${LANDING_BATCH_OWNER:-}" ] && { [ -n "$PROBE_COMMIT" ] || [ -n "$BATCH_EVID" ]; } && landing_voice_hold_handoff "$LANDING_BATCH_OWNER"; then return 0; fi
+  if [ -n "${LANDING_BATCH_OWNER:-}" ] && landing_voice_hold_handoff "$LANDING_BATCH_OWNER"; then return 0; fi
   landing_voice_hold_release; return 0
 }
 trap lander_exit EXIT
@@ -96,15 +96,22 @@ wait_deploy(){ for i in $(seq 1 90); do git fetch -q --no-write-fetch-head origi
     inprog=$(gh run list --workflow deploy.yml --limit 3 --json status --jq '[.[]|select(.status!="completed")]|length' 2>/dev/null)
     done_for_M=$(gh run list --workflow deploy.yml --limit 8 --json status,headSha --jq "[.[]|select(.headSha==\"$M\" and .status==\"completed\")]|length" 2>/dev/null)
     if [ "${inprog:-0}" = 0 ] && { [ "${done_for_M:-0}" -ge 1 ] || [ $age -ge 480 ]; }; then return; fi; need_probe_time "waiting for the main deploy"; log "waiting for main ${M:0:8} deploy"; sleep 15; done; }
+# batch_bind: 0 = the batch evidence is bound to THIS head (nothing to probe here); 1 = it cannot be (refused, or unreadable) - the caller then probes THIS head itself
+# (a solo probe), never re-queues: a refused bind used to leave two members editing different voice files re-queued for ever (each refusing for the other's change).
+batch_bind(){
+  BOUT=$(python3 "$LANDING_DIR/batch_evidence.py" bind --repo "$LANDING_REPO" --evidence "$BATCH_EVID" --head "$HEAD_SHA" --checker "$LANDING_GATE_CHECK" --out "$LANDING_VOICE_ARTIFACT" 2>&1) \
+    || { log "batch evidence NOT usable at ${HEAD_SHA:0:8}: $BOUT - falling back to a solo probe of this head"; return 1; }
+  log "$BOUT"
+}
+BATCH_BOUND=0
 if [ -n "$BATCH_EVID" ]; then
-  # batch mode: no probe here. Wait for main's deploy first (the next PR's evidence overwrites the shared artifact slot; the deploy gate of the PR
-  # that just merged reads it), then bind the batch evidence to THIS head. Refused = nothing armed, re-queue (exit 5).
+  # batch mode: no probe here unless the bind is refused. Wait for main's deploy first (the next PR's evidence overwrites the shared artifact slot; the deploy gate of the PR
+  # that just merged reads it), then bind the batch evidence to THIS head. Refused = this head is probed on its own below (the serial voice gate), never re-queued.
   need_probe_time "waiting for the main deploy (batch)"; log "batch-probed (evidence $(basename "$BATCH_EVID")) - waiting for main's deploy, then binding it to ${HEAD_SHA:0:8}"; wait_deploy
   PROBE_T0=$(date +%s)
-  BOUT=$(python3 "$LANDING_DIR/batch_evidence.py" bind --repo "$LANDING_REPO" --evidence "$BATCH_EVID" --head "$HEAD_SHA" --checker "$LANDING_GATE_CHECK" --out "$LANDING_VOICE_ARTIFACT" 2>&1) \
-    || { log "batch evidence NOT usable at ${HEAD_SHA:0:8}: $BOUT - NOT arming; re-queue (exit 5)"; exit 5; }
-  log "$BOUT"
-else
+  if batch_bind; then BATCH_BOUND=1; else BATCH_EVID=; fi    # no batch evidence for this PR from here on (the arming loop's rebind uses the ordinary reuse rule)
+fi
+if [ "$BATCH_BOUND" != 1 ]; then
 PWT="$LANDING_WORKTREES/voice-probe-$PR"; git -C "$LANDING_REPO" worktree remove --force "$PWT" >/dev/null 2>&1; rm -rf "$PWT"
 git -C "$LANDING_REPO" worktree add -q --detach "$PWT" "$HEAD_SHA" || { log "could not create the probe worktree - exit 5"; exit 5; }
 cp -n "$LANDING_REPO/services/zoe-data/.env" "$PWT/services/zoe-data/.env" 2>/dev/null; chmod 600 "$PWT/services/zoe-data/.env" 2>/dev/null
@@ -117,7 +124,7 @@ log "probe (avail $(avail))"; wait_deploy
 # CPU-quiet gate (2026-10-12: #1996 failed the probe on SPEED only - STT 1.85 s, e2e 3.9 s - while parallel agents ran full pytest sweeps, load 6-8).
 # The probe's speed bar assumes a quiet box: wait until the 1-min load average is < 3.0 on two readings 60 s apart (max 60 min), else log and go on.
 load1(){ awk '{print $1}' /proc/loadavg; }
-for i in $(seq 1 60); do if awk -v l="$(load1)" 'BEGIN{exit !(l<3.0)}'; then sleep 60; awk -v l="$(load1)" 'BEGIN{exit !(l<3.0)}' && break; fi; need_probe_time "waiting for a quiet CPU"; log "box busy (load $(load1)) - waiting for a quiet CPU before the speed probe"; sleep 60; done
+for i in $(seq 1 60); do if awk -v l="$(load1)" 'BEGIN{exit !(l<3.0)}'; then sleep "${LANDING_CPU_POLL_S:-60}"; awk -v l="$(load1)" 'BEGIN{exit !(l<3.0)}' && break; fi; need_probe_time "waiting for a quiet CPU"; log "box busy (load $(load1)) - waiting for a quiet CPU before the speed probe"; sleep "${LANDING_CPU_POLL_S:-60}"; done
 # re-check after wait_deploy: a merge that landed between the first check and here restarts zoe-data (sig #29/#35)
 for svc in flue-zoe-brain-2x zoe-data; do ts=$(systemctl --user show -p ExecMainStartTimestamp --value $svc); age=$(( $(date +%s) - $(date -d "$ts" +%s 2>/dev/null || echo 0) )); [ $age -lt 180 ] && { log "$svc restarted ${age}s ago (post-deploy) - waiting"; sleep $((180-age)); }; done
 # 2026-10-27: the brain-window lock is taken HERE, just before the probe (it used to be taken at the top and held through every wait above, the docs
@@ -141,7 +148,7 @@ systemctl --user start kokoro-tts.service
 flock -u 9; exec 9>&-    # 2026-10-27: the probe is over - release the brain lock NOW, not after the CI / merge wait below
 git -C "$LANDING_REPO" worktree remove --force "$PWT" >/dev/null 2>&1
 for i in $(seq 1 90); do curl -sf -m 3 http://127.0.0.1:10201/health 2>/dev/null | grep -q pipeline_loaded.:true && break; sleep 2; done; log "kokoro back: $(curl -s -m 3 http://127.0.0.1:10201/health | head -c 60)"
-fi   # end of the probe block (a batch-probed PR bound its evidence above instead)
+fi   # end of the probe block (a batch-probed PR whose evidence bound skipped it)
 PROBE_STATUS=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print(d.get('status'), (d.get('revision') or {}).get('commit','')[:8])" "$LANDING_VOICE_ARTIFACT" 2>/dev/null); log "probe status/rev: $PROBE_STATUS"
 landing_artifact_fresh "$LANDING_VOICE_ARTIFACT" "$PROBE_T0" || { log "probe artifact was not written by THIS attempt (stale same-head result) - NOT arming - exit 9, re-queued"; exit 9; }
 case "$PROBE_STATUS" in *" ${HEAD_SHA:0:8}") :;; *) log "probe artifact is not for this head (${HEAD_SHA:0:8}) - the probe did not run or was cut short; NOT arming - exit 9, re-queued"; exit 9;; esac

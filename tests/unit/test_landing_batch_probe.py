@@ -476,6 +476,62 @@ def test_the_batch_keeps_one_voice_hold_and_re_arms_nothing_until_it_is_done(wor
         owner.kill()
 
 
+def test_an_ineligible_pr_run_solo_inside_a_batch_queue_also_hands_the_hold_back(world):
+    """A PR the batch left out runs its lander WITHOUT batch evidence, but in the same queue: its exit must hand the hold back to the queue shell too,
+    or its release re-arms the swept PRs before the remaining members are bound. Control: the exit keyed on carrying evidence -> released (red)."""
+    world.branch("2", {"f2.txt": "2"})
+    owner = subprocess.Popen(["sleep", "300"])
+    try:
+        world.rig.set_state({"prs": {"2": {"headRefOid": world.heads["2"]}, "9": {"headRefOid": "c" * 40, "armed": True}},
+                             "threads": {"2": {"total": 0, "unresolved": []}}})
+        r = _slice(world, "solo_in_batch", "2", LANDING_BATCH_OWNER=str(owner.pid))
+        hold = world.rig.home / "coord" / "voice-hold"
+        assert "voice hold taken" in r.stdout and hold.read_text().split()[:2] == ["batch", str(owner.pid)], (r.stdout, r.stderr)
+        assert not any(c.startswith("pr merge 9") and "--auto" in c and "--disable-auto" not in c for c in world.rig.gh_calls())
+    finally:
+        owner.kill()
+
+
+def _batch_bind_of(code: str) -> str:
+    start = code.index("batch_bind(){")
+    return code[start:code.index("\n}\n", start) + 3]
+
+
+def test_two_members_editing_different_voice_files_never_livelock_on_a_refused_bind(tmp_path):
+    """A passing combined probe over PR1 (edits fast_tiers.py) and PR2 (edits voice_tts.py): PR1's bind is refused (PR2 changed a voice file it
+    never had in its prefix), and the lander must then PROBE THAT HEAD ITSELF - never exit 5 for a re-queue that would refuse again next cycle. Once
+    PR1 is merged, PR2's head IS the probed combined tree, so its bind succeeds. Each member therefore ends solo-probed or bound. Control: the old
+    refusal path (exit 5 'NOT arming; re-queue') -> no `batch_bind` fallback, red."""
+    w = World(tmp_path)
+    code = (LANDING / "land_voice_pr.sh").read_text()
+    assert "NOT arming; re-queue (exit 5)" not in code, "a refused bind must not re-queue"
+    git(w.repo, "checkout", "-q", "-B", "m", w.base)
+    base2 = _commit(w.repo, "services/zoe-data/fast_tiers.py", "A = 0\n", "voice file a")
+    base2 = _commit(w.repo, "services/zoe-data/voice_tts.py", "B = 0\n", "voice file b")
+    p1 = _commit(w.repo, "services/zoe-data/fast_tiers.py", "A = 1\n", "pr1 edits a")
+    git(w.repo, "checkout", "-q", "-B", "m2", base2)
+    p2 = _commit(w.repo, "services/zoe-data/voice_tts.py", "B = 1\n", "pr2 edits b")
+    git(w.repo, "checkout", "-q", "--detach", p1)
+    subprocess.run(["git", "-C", str(w.repo), "merge", "-q", "--no-ff", "-m", "combined", p2], check=True, capture_output=True, env=GENV)
+    combined = git(w.repo, "rev-parse", "HEAD")
+    ev1, ev2 = tmp_path / "ev1.json", tmp_path / "ev2.json"
+    _write_evidence(w, "1", p1, p1, combined, ev1)
+    _write_evidence(w, "2", p2, combined, combined, ev2)
+    fn = _batch_bind_of(code)
+
+    def run(evidence: Path, head: str, slot: Path):
+        script = f'log(){{ echo "$*"; }}; {fn}\nBATCH_EVID="{evidence}" HEAD_SHA="{head}"; batch_bind; echo "rc=$?"'
+        env = {**os.environ, "LANDING_DIR": str(LANDING), "LANDING_REPO": str(w.repo), "LANDING_GATE_CHECK": str(CHECKER),
+               "LANDING_VOICE_ARTIFACT": str(slot)}
+        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)
+    r1 = run(ev1, p1, tmp_path / "slot1.json")
+    assert "rc=1" in r1.stdout and "falling back to a solo probe" in r1.stdout and not (tmp_path / "slot1.json").exists(), r1.stdout + r1.stderr
+    # PR1 merged (squash): PR2's head after update-branch has exactly the probed combined tree
+    git(w.repo, "checkout", "-q", "--detach", combined)
+    r2 = run(ev2, combined, tmp_path / "slot2.json")
+    assert "rc=0" in r2.stdout and (tmp_path / "slot2.json").exists(), r2.stdout + r2.stderr
+
+
 def test_a_singleton_that_fails_after_being_pushed_is_requeued_not_parked_on_its_new_head(world):
     """A single PR whose probe FAILED but whose head moved during that probe: the failure belongs to the old head. rc 5 (re-queue), nothing filed under
     the artifact dir - filing it would park the new, never-probed head. Control: no head comparison -> rc 4 and a retagged artifact (red)."""
@@ -542,7 +598,8 @@ def test_probe_only_runs_the_whole_probe_with_a_passing_stub_and_never_arms_but_
                            "ZOE_LANDING_WORKTREES": str(world.tmp / "wts"), "ZOE_LANDING_PYTHON": str(py), "ZOE_LANDING_SETTLE_S": "0",
                            "ZOE_VOICE_ARTIFACT": str(world.tmp / "slot" / "voice_regression_last.json"),
                            "ZOE_TEST_LANE_LOCK": str(world.tmp / "lane.lock"), "LANDING_BRAIN_WINDOW_LOCK": str(world.tmp / "brain.lock"),
-                           "LANDING_VOICE_HARNESS_LOCK": str(world.tmp / "harness.lock"), "ZOE_LANDING_VOICE_HOLD_SWEEP": "0", **GENV_KEYS})
+                           "LANDING_VOICE_HARNESS_LOCK": str(world.tmp / "harness.lock"), "ZOE_LANDING_VOICE_HOLD_SWEEP": "0",
+                           "LANDING_CPU_POLL_S": "0", **GENV_KEYS})
     r = subprocess.run(["bash", str(LANDING / "land_voice_pr.sh"), "1", "", "b1", "t"], env=env, cwd=world.repo, capture_output=True, text=True,
                        timeout=240, stdin=subprocess.DEVNULL)
     assert r.returncode == 0, r.stdout + r.stderr
