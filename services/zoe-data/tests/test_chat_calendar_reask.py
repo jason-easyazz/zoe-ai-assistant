@@ -118,7 +118,6 @@ def world(monkeypatch):
     monkeypatch.setattr(semantic_router, "is_enabled", lambda: False)   # past the deterministic tiers nothing answers
     monkeypatch.setattr(fast_tiers, "_WARM", True)
     monkeypatch.setattr(fast_tiers, "_CALENDAR_READS", {}, raising=False)     # raising=False: the same file runs red on main
-    monkeypatch.setattr(fast_tiers, "_REASK_REPLIES", {}, raising=False)
     monkeypatch.setenv("ZOE_INTENT_ROUTER_GATE", "0")
     monkeypatch.setenv(htf.ENV, "enforce")                               # the live value
     monkeypatch.delenv("ZOE_CALENDAR_FOLLOWUP_TTL_S", raising=False)
@@ -160,24 +159,13 @@ def test_no_friday_after_a_thursday_answer_reads_friday_and_writes_nothing(world
 
 
 def test_the_re_ask_turn_is_not_mined_for_memory(world, monkeypatch):
-    import memory_digest
-    import memory_extractor
-    import person_extractor
-    import person_extractor_llm
     import routers.chat as chat
 
-    mined = []
-
-    async def fake(*a, **k):
-        mined.append(a)
-        return []
-
-    for mod, name in ((memory_extractor, "extract_and_ingest"), (memory_digest, "run_turn_digest"),
-                      (person_extractor, "process_text"), (person_extractor_llm, "process_text_llm")):
-        monkeypatch.setattr(mod, name, fake)
+    mined = _mining_spy(monkeypatch)
     res = _thursday_then(world, "No, Friday")
     _reads_friday(world, res)
-    assert _run(chat._persist_memory_candidates_impl(UID, SID, "No, Friday", res.reply)) is True and mined == []
+    assert res.tier == "calendar_reask"
+    assert _run(chat._persist_memory_candidates_impl(UID, SID, "No, Friday", res.reply, calendar_reask=True)) is True and mined == []
     _run(chat._persist_memory_candidates_impl(UID, SID, "I'm going to Hobart on Monday.", "Nice, enjoy Hobart."))
     assert mined                                              # an ordinary turn is mined as ever
 
@@ -268,7 +256,7 @@ def test_a_day_dispute_with_no_calendar_answer_before_it_still_gets_the_hold(wor
 def test_the_voice_lane_keeps_no_typed_memo(world):
     first = _turn(world, "What's on Thursday?", channel="voice")
     assert first is not None and first.tier == "tier0"
-    assert fast_tiers._CALENDAR_READS == {} and fast_tiers._REASK_REPLIES == {}
+    assert fast_tiers._CALENDAR_READS == {}
     world.reads.clear()
     res = _turn(world, "No, Friday", channel="voice")
     assert res is None or res.tier != "calendar_reask"
@@ -293,47 +281,65 @@ def _mining_spy(monkeypatch):
     return mined
 
 
-def test_the_re_ask_turn_is_not_mined_even_when_the_next_turn_starts_before_persistence_runs(world, monkeypatch):
-    """Review on #2840: memory persistence runs as a BACKGROUND task. The mark used to be one slot per member+session, cleared
-    at the start of the next turn, so a quick next turn made the late persistence task mine the re-ask reply (event titles into
-    the extractors and the digest). The mark is keyed by the reply now. Order here is the real one: the re-ask is answered, the
-    NEXT turn reaches the fast path, and only then does the re-ask turn's persistence run.
-    On the old code (one slot per session, cleared in ``_take_calendar_read`` when the next turn starts) the last persistence
-    call below finds no mark and mines the reply."""
+def _scheduled(chat, monkeypatch):
+    """Capture what the chat route SCHEDULES for memory persistence (the real ``_persist_memory_candidates`` call at each
+    fast-path site), without running it: each entry is the (args, kwargs) a turn handed over."""
+    calls = []
+
+    def fake(*a, **k):
+        calls.append((a, k))
+
+        async def _noop():
+            return None
+        return _noop()
+    monkeypatch.setattr(chat, "_persist_memory_candidates", fake)
+    return calls
+
+
+def test_two_identical_re_ask_replies_with_persistence_pending_are_both_left_unmined_in_any_order(world, monkeypatch):
+    """Review on #2840 (round 2): the mark was looked up by (member, session, reply), so two re-asks in one session with the SAME
+    reply ("No, Friday" then "Friday then") shared one mark and the second persistence task mined its turn; a mark could also
+    expire or be evicted before a late task ran. Nothing is looked up any more: the turn itself hands ``calendar_reask=True`` to
+    its persistence task when it schedules it. Here both tasks are pending, a third turn starts, and they run in BOTH orders,
+    late: neither is mined, and an ordinary turn in between still is."""
     import routers.chat as chat
 
     mined = _mining_spy(monkeypatch)
-    res = _thursday_then(world, "No, Friday")
-    _reads_friday(world, res)
-    _turn(world, "thanks, that's all")                                      # the member's next turn starts first
-    assert _run(chat._persist_memory_candidates_impl(UID, SID, "No, Friday", res.reply)) is True and mined == []
-    _run(chat._persist_memory_candidates_impl(UID, SID, "thanks, that's all", "You're welcome."))
-    assert mined, "an ordinary turn is mined as ever"
+    first = _thursday_then(world, "No, Friday")
+    second = _turn(world, "Friday then")
+    assert first.tier == second.tier == "calendar_reask" and first.reply == second.reply, (first.reply, second.reply)
+    _turn(world, "thanks, that's all")                                      # a later turn starts before either task runs
+    for order in ((second, first), (first, second)):
+        for res, said in zip(order, ("x", "y")):
+            assert _run(chat._persist_memory_candidates_impl(UID, SID, said, res.reply, calendar_reask=True)) is True
+        assert mined == []
+    # the SAME reply text from a turn that was NOT a re-ask (a plain "What's on Friday?") is judged on its own: no shared state
+    _run(chat._persist_memory_candidates_impl(UID, SID, "I'm going to Hobart on Monday.", first.reply))
+    assert mined, "nothing remembers 'this reply text was a re-ask': only the turn that scheduled it says so"
 
 
-def test_the_re_ask_mark_holds_no_words_and_expires(world, monkeypatch):
-    """Review on #2840: the mark held the whole calendar reply (event titles) with no time limit. It is a fingerprint of
-    (member, session, reply) with a short life: no title is kept anywhere, it is dropped when used, and an expired one is no match."""
+def test_fast_tiers_keeps_no_copy_of_a_re_ask_reply(world):
+    """Review on #2840: the reply (event titles) was kept in a module-level mark. There is no mark at all now."""
     res = _thursday_then(world, "No, Friday")
     _reads_friday(world, res)
-    kept = fast_tiers._REASK_REPLIES
-    assert len(kept) == 1
-    (key, expiry), = kept.items()
-    assert len(key) == 64 and set(key) <= set("0123456789abcdef") and isinstance(expiry, float)
-    assert res.reply not in repr(kept) and not any(word in repr(kept) for word in res.reply.split() if len(word) > 3)
-    assert not fast_tiers.is_calendar_reask_reply(UID + "-other", SID, res.reply), "another member's turn does not match"
-    assert not fast_tiers.is_calendar_reask_reply(UID, SID + "-other", res.reply), "another session does not match"
-    assert fast_tiers.is_calendar_reask_reply(UID, SID, res.reply) and kept == {}, "used once, then gone"
-    # expiry: a mark older than its life is no match, and the next mark sweeps expired ones out
-    import time
-    fast_tiers._mark_reask_reply(UID, SID, res.reply)
-    real = time.monotonic
-    monkeypatch.setattr(time, "monotonic", lambda: real() + fast_tiers._REASK_REPLY_TTL_S + 1.0)
-    assert not fast_tiers.is_calendar_reask_reply(UID, SID, res.reply)
-    fast_tiers._mark_reask_reply(UID, SID, "one"); fast_tiers._mark_reask_reply(UID, SID, "two")
-    monkeypatch.setattr(time, "monotonic", lambda: real() + 3 * fast_tiers._REASK_REPLY_TTL_S)
-    fast_tiers._mark_reask_reply(UID, SID, "three")
-    assert len(fast_tiers._REASK_REPLIES) == 1
+    assert not hasattr(fast_tiers, "_REASK_REPLIES") and not hasattr(fast_tiers, "is_calendar_reask_reply")
+    held = repr({k: v for k, v in vars(fast_tiers).items() if isinstance(v, (dict, list, set, tuple)) and k.startswith("_")})
+    assert res.reply not in held
+
+
+def test_both_chat_fast_path_sites_hand_the_re_ask_bit_to_the_persistence_task_they_schedule():
+    """The bit is decided where the turn schedules its task (the streamed and the plain chat route), from the fast path's own
+    tier. Both sites must pass it, or one route would mine re-ask turns."""
+    import ast
+    import routers.chat as chat
+
+    tree = ast.parse(Path(chat.__file__).read_text())
+    sites = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "_persist_memory_candidates"
+             and any(isinstance(a, ast.Name) and a.id == "_fp_reply" for a in n.args)]
+    assert len(sites) == 2, len(sites)
+    for call in sites:
+        kw = {k.arg: ast.unparse(k.value) for k in call.keywords}
+        assert kw.get("calendar_reask") == "getattr(_fp_res, 'tier', '') == 'calendar_reask'", kw
 
 
 def test_only_the_chat_profile_turns_the_re_ask_on():

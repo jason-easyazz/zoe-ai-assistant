@@ -434,31 +434,9 @@ async def _tier0(text: str, user_id: str, defer_intents: frozenset[str] = frozen
 # (``skybridge_service._remember_calendar_read``), per member AND session; the next turn only - ``_take_calendar_read`` pops it at
 # every turn's start - is checked by the same rule (``skybridge_service._calendar_reask_intent``: the lexicon's re-ask words, the
 # ``ZOE_CALENDAR_FOLLOWUP_TTL_S`` window) and, when it is a re-ask, gets the same Tier-0 read for the day named. A READ: nothing is
-# written and nothing of the turn is mined (``is_calendar_reask_reply``). No memo, or not a re-ask: the turn goes on untouched.
+# written and nothing of the turn is mined (routers/chat.py hands ``calendar_reask=True`` to the persistence task when it schedules it). No memo, or not a re-ask: the turn goes on untouched.
 _CALENDAR_READS: dict[tuple[str, str], dict] = {}
-# A re-ask reply is recognised later by the memory-persistence task (routers/chat.py), which runs in the BACKGROUND and may run
-# after the member's NEXT turn has started. So the mark is keyed by the reply itself, never cleared by a later turn, and holds no
-# words: a fingerprint of (member, session, reply) with a short life, dropped when it is used or when it expires.
-_REASK_REPLIES: dict[str, float] = {}
-_REASK_REPLY_TTL_S = 180.0
-
-
-def _reask_fingerprint(user_id: str, session_id: str, reply: str) -> str:
-    import hashlib
-    return hashlib.sha256("\x00".join((str(user_id or ""), str(session_id or ""), str(reply or ""))).encode("utf-8", "replace")).hexdigest()
-
-
-def _mark_reask_reply(user_id: str, session_id: str, reply: str) -> None:
-    import time as _t
-    now = _t.monotonic()
-    for k in [k for k, exp in _REASK_REPLIES.items() if exp <= now]:
-        _REASK_REPLIES.pop(k, None)
-    while len(_REASK_REPLIES) >= _REASK_MEMO_CAP:
-        _REASK_REPLIES.pop(next(iter(_REASK_REPLIES)))
-    _REASK_REPLIES[_reask_fingerprint(user_id, session_id, reply)] = now + _REASK_REPLY_TTL_S
 _REASK_MEMO_CAP = 512
-
-
 def _remember_calendar_read(user_id: str, session_id: str, intent: Any) -> None:
     """Keep the range a Tier-0 calendar read covered for this member's session (skybridge_service's memo). Never raises."""
     try:
@@ -503,7 +481,6 @@ async def _calendar_reask_tier(text: str, user_id: str, session_id: str, memo: d
         if not reply:
             return None
         _remember_calendar_read(user_id, session_id, intent)      # "No, Saturday" after that is a re-ask too
-        _mark_reask_reply(user_id, session_id, reply)
         import expert_dispatch as _xd
 
         return _xd.DispatchResult(domain="calendar", reply=reply, intent="calendar_show", tier="calendar_reask")
@@ -511,19 +488,6 @@ async def _calendar_reask_tier(text: str, user_id: str, session_id: str, memo: d
         logger.warning("fast_tiers calendar re-ask failed (non-fatal): %s", exc)
         return None
 
-
-def is_calendar_reask_reply(user_id: str, session_id: str, reply: str) -> bool:
-    """Is ``reply`` the calendar re-read this member's session got from ``_calendar_reask_tier``? (routers/chat.py skips mining
-    it: "No, Friday" names the day to look at, not a fact about the person.) True even when the member's next turn has already
-    started (the mark is keyed by the reply, not by "the latest turn"). Consumed on a match; an expired mark is no match. Never raises."""
-    try:
-        import time as _t
-        if not reply:
-            return False
-        exp = _REASK_REPLIES.pop(_reask_fingerprint(user_id, session_id, reply), None)
-        return exp is not None and exp > _t.monotonic()
-    except Exception:  # noqa: BLE001
-        return False
 
 
 async def _person_half_tier(text: str, user_id: str, session_id: str, speaker_verified: Optional[bool] = None, *, dry: bool = False):
