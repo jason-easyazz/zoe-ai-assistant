@@ -830,6 +830,68 @@ def test_a_forget_landing_with_the_write_leaves_no_forgotten_promise_line_stored
     tomb.clear_all()
 
 
+@pytest.fixture
+def durable_marks():
+    import erase_watermark as ew
+
+    be = ew.MemoryBackend()
+    prev = ew._backend
+    ew.set_backend(be)
+    yield ew, be
+    ew.set_backend(prev)
+
+
+def _mark_lands(card, monkeypatch, ew, *, when):
+    """ANOTHER process deletes the member: only the durable erase mark moves (the in-process generation never does)."""
+    real_write = card.write
+
+    async def write(*a, **k):
+        if when == "before_write":
+            await ew.record(MEMBER, actor="other-process")
+        await real_write(*a, **k)
+        if when == "after_write":
+            await ew.record(MEMBER, actor="other-process")
+    monkeypatch.setattr(card, "write", write)
+
+
+@pytest.mark.parametrize("when", ["before_write", "after_write"])
+def test_a_member_deleted_by_another_process_leaves_no_card(env, card, monkeypatch, durable_marks, when):
+    ew, _ = durable_marks
+    monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
+    _record(env, "enforce", monkeypatch)
+    _mark_lands(card, monkeypatch, ew, when=when)
+    out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=__import__("user_erase_gate").generation(MEMBER)))
+    assert card.rows == {} and out["status"] == "erased_since_scheduled"          # (the in-process generation never moved)
+
+
+def test_no_delete_control_the_rebuild_keeps_its_card(env, card, monkeypatch, durable_marks):
+    monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
+    _record(env, "enforce", monkeypatch)
+    out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=__import__("user_erase_gate").generation(MEMBER)))
+    assert MEMBER in card.rows and out["status"] == "ok"
+
+
+def test_an_erase_mark_older_than_the_gather_does_not_block_a_returning_member(env, card, monkeypatch, durable_marks):
+    ew, be = durable_marks
+    asyncio.run(be.put(MEMBER, "2000-01-01T00:00:00.000000Z", "old"))              # erased long ago, then came back
+    monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
+    _record(env, "enforce", monkeypatch)
+    out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=__import__("user_erase_gate").generation(MEMBER)))
+    assert MEMBER in card.rows and out["status"] == "ok"
+
+
+def test_an_unreadable_erase_mark_fails_closed_for_the_card(env, card, monkeypatch, durable_marks):
+    ew, be = durable_marks
+
+    async def broken(uid):
+        raise RuntimeError("ledger down")
+    monkeypatch.setattr(be, "get", broken)
+    monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
+    _record(env, "enforce", monkeypatch)
+    out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=__import__("user_erase_gate").generation(MEMBER)))
+    assert card.rows == {} and out["status"] == "erased_since_scheduled"
+
+
 def test_the_now_card_module_takes_no_erase_gate_lock():
     """The member erase runs ``now_card.forget_user`` under the memory lock: a rebuild that waited on the gate could deadlock it."""
     import re

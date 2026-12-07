@@ -428,6 +428,11 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
             import user_erase_gate as erase_gate     # night pass keeps its own ``erase_watermark`` rule alone, as before
 
             gen = scheduled_at
+        durable = guarded and scheduled_at is not None
+        if durable:
+            import erase_watermark as _ew
+
+            gather_started = _ew._now()                    # the instant the lines were gathered from: a durable erase mark at or after it wins
         now = _local_today()
         today = today or now.date()
         inp, errors = await gather(uid, today, svc)
@@ -466,6 +471,19 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
                 if written:
                     await undo(uid)
                 return {"user_id": uid, "status": "erased_since_scheduled"}
+            if written is not None and durable:
+                # The erase generation is process-local, so a member deleted by ANOTHER process (a night job, an admin / CLI path, a second
+                # worker) while this rebuild gathered is invisible to it. ``delete_user`` first writes the DURABLE erase mark
+                # (``erase_watermark``, one row in the forget ledger table): one read after the write; a mark at or after the gather start,
+                # or an unreadable mark (fail closed: the card is derived and rebuilt next pass), removes the card.
+                try:
+                    mark = await _ew.watermark(uid)
+                    erased = mark is not None and mark >= gather_started
+                except Exception:  # noqa: BLE001
+                    erased = True
+                if erased:
+                    await undo(uid)
+                    return {"user_id": uid, "status": "erased_since_scheduled"}
             if written is not None and await _forgotten(uid, text):
                 # a forget completed between the pre-check and the write landing (it had already removed the old card, then this write put
                 # earlier-gathered content back): the ledger is read AGAIN after the write, over the whole rendered card (every line, not
