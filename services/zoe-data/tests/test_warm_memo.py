@@ -165,3 +165,32 @@ def test_control_a_pending_write_without_a_forget_is_kept(world, monkeypatch):
     warm_memo.note("adult_a", system=4000, card="c1", manner_line="m", persona_line="p")
     started[0]()
     assert warm_memo.get("adult_a")["system"] == 4000
+
+
+def test_note_never_waits_on_a_writer_mid_disk_io(monkeypatch, tmp_path):
+    """The turn path takes only the in-memory lock: a writer stuck in file I/O must not block note() or get()."""
+    import threading
+    import time as _t
+
+    import warm_memo as wm
+
+    monkeypatch.setenv("ZOE_PREFIX_PREWARM_MEMBERS", "1")
+    monkeypatch.setenv("ZOE_WARM_MEMO_STATE", str(tmp_path / "m.json"))
+    wm.reset()
+    started, release = threading.Event(), threading.Event()
+    real = wm._write_snapshot
+
+    def slow(data):
+        started.set()
+        release.wait(5)
+        real(data)
+
+    monkeypatch.setattr(wm, "_write_snapshot", slow)
+    wm.note("adult_a", system=4000, card="c1", manner_line="m", persona_line="p")
+    assert started.wait(3)                         # the writer thread is inside the I/O now
+    t0 = _t.monotonic()
+    wm.note("adult_b", system=4100, card="c2", manner_line="m", persona_line="p")
+    got = wm.get("adult_a")
+    assert _t.monotonic() - t0 < 0.5
+    assert got is not None and got["system"] == 4000   # in memory already
+    release.set()

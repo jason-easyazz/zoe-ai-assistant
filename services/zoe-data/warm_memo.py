@@ -35,6 +35,7 @@ _MAX_MEMBERS = 64
 _lock = threading.Lock()
 _mem: "dict[str, dict]" = {}
 _loaded = False
+_io_lock = threading.Lock()   # held across file I/O by the writers only; never by the turn path
 _gen: "dict[str, int]" = {}   # per-member erase generation: a pending write older than the last erase must not recreate the memo
 
 
@@ -68,42 +69,69 @@ def reset() -> None:
         _loaded = False
 
 
-def _load_locked() -> None:
-    global _loaded
-    if _loaded:
-        return
-    _loaded = True
+def _read_file() -> "dict":
+    """The state file's rows (no lock held: this is disk I/O). {} when absent or unreadable."""
     p = _path()
     if p is None:
-        return
+        return {}
     try:
         raw = json.loads(p.read_text())
     except FileNotFoundError:
-        return
+        return {}
     except Exception:  # noqa: BLE001 - a corrupt file is no memo
         logger.warning("warm_memo: state unreadable; starting empty")
-        return
+        return {}
+    out = {}
     for uid, ent in (raw or {}).items():
         try:
-            _mem[str(uid)] = {"system": int(ent["system"]), "card": str(ent.get("card") or ""),
-                              "lines": str(ent.get("lines") or ""), "t": float(ent["t"])}
+            out[str(uid)] = {"system": int(ent["system"]), "card": str(ent.get("card") or ""),
+                             "lines": str(ent.get("lines") or ""), "t": float(ent["t"])}
         except Exception:  # noqa: BLE001 - one bad row is skipped
             continue
+    return out
 
 
-def _write_locked() -> None:
+def _ensure_loaded(blocking: bool = True) -> bool:
+    """Load the file once. Disk I/O runs under ``_io_lock`` only; ``_lock`` is taken just for the in-memory merge, so the turn path
+    (which takes only ``_lock``) never waits on a disk. A non-blocking caller that finds the I/O lock busy gets False (no memo yet)."""
+    global _loaded
+    if _loaded:
+        return True
+    if not _io_lock.acquire(blocking):
+        return False
+    try:
+        if not _loaded:
+            rows = _read_file()
+            with _lock:
+                for k, v in rows.items():
+                    if not _gen.get(k):   # erased in this process: the file's row is stale
+                        _mem.setdefault(k, v)   # an entry noted since is newer than the file
+                _loaded = True
+        return True
+    finally:
+        _io_lock.release()
+
+
+def _snapshot() -> "Optional[str]":
+    """The JSON to write, taken under ``_lock`` (in-memory only; stale rows pruned)."""
+    with _lock:
+        now = time.time()
+        for k in [k for k, v in _mem.items() if now - v["t"] > MAX_AGE_S]:
+            _mem.pop(k, None)
+        return json.dumps(_mem)
+
+
+def _write_snapshot(data: str) -> None:
+    """Write ``data`` atomically. The caller holds ``_io_lock`` and NOT ``_lock``."""
     p = _path()
     if p is None:
         return
-    now = time.time()
-    for k in [k for k, v in _mem.items() if now - v["t"] > MAX_AGE_S]:
-        _mem.pop(k, None)
     p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".", suffix=".tmp")
     try:
         with os.fdopen(fd, "w") as fh:
             os.fchmod(fh.fileno(), 0o600)
-            fh.write(json.dumps(_mem))
+            fh.write(data)
         os.replace(tmp, p)
     except BaseException:
         try:
@@ -125,19 +153,20 @@ def note(uid: str, *, system: int, card: str, manner_line: str, persona_line: st
 
         def _do() -> None:
             try:
-                with _lock:
-                    if _gen.get(u, 0) != gen:
-                        return   # the member was erased after this turn: forgotten means forever, so no memo is (re)created
-                    _load_locked()
-                    prev = _mem.get(u)
-                    if prev and {k: prev[k] for k in ("system", "card", "lines")} == {k: ent[k] for k in ("system", "card", "lines")} \
-                            and ent["t"] - prev["t"] < 3600:
-                        return
-                    _mem.pop(u, None)
-                    _mem[u] = ent
-                    while len(_mem) > _MAX_MEMBERS:
-                        _mem.pop(next(iter(_mem)))
-                    _write_locked()
+                _ensure_loaded()
+                with _io_lock:   # serialises writers; the turn path never takes it
+                    with _lock:
+                        if _gen.get(u, 0) != gen:
+                            return   # the member was erased after this turn: forgotten means forever, so no memo is (re)created
+                        prev = _mem.get(u)
+                        if prev and {k: prev[k] for k in ("system", "card", "lines")} == {k: ent[k] for k in ("system", "card", "lines")} \
+                                and ent["t"] - prev["t"] < 3600:
+                            return
+                        _mem.pop(u, None)
+                        _mem[u] = ent
+                        while len(_mem) > _MAX_MEMBERS:
+                            _mem.pop(next(iter(_mem)))
+                    _write_snapshot(_snapshot())   # all disk I/O outside _lock
             except Exception:  # noqa: BLE001
                 logger.warning("warm_memo: state not saved")
 
@@ -155,8 +184,9 @@ def get(uid: str) -> "Optional[dict]":
         u = (uid or "").strip()
         if not enabled() or not u:
             return None
+        if not _ensure_loaded(blocking=False):
+            return None   # a writer is mid-I/O on the first load: no memo yet, never a wait on the event loop
         with _lock:
-            _load_locked()
             ent = _mem.get(u)
         if not ent or time.time() - ent["t"] > MAX_AGE_S:
             return None
@@ -171,12 +201,14 @@ def forget_user(member_id: str) -> int:
         m = (member_id or "").strip()
         if not m:
             return 0
+        _ensure_loaded()   # first, so the file's row for this member is in memory to be removed
         with _lock:
             _gen[m] = _gen.get(m, 0) + 1   # invalidates every write already queued for this member
-            _load_locked()
-            gone = 1 if _mem.pop(m, None) is not None else 0
+        with _io_lock:
+            with _lock:
+                gone = 1 if _mem.pop(m, None) is not None else 0
             if gone:
-                _write_locked()
+                _write_snapshot(_snapshot())
         return gone
     except Exception:  # noqa: BLE001
         logger.warning("warm_memo: member not erased from the state file")

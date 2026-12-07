@@ -30,12 +30,16 @@ import collections
 import fcntl
 import logging
 import os
+import json
+import tempfile
+import threading
 import time
+from pathlib import Path
 from typing import Optional
 
 import brain_gate
 import brain_slot_guard
-from typed_env import env_bool, env_int
+from typed_env import env_bool, env_int, env_str
 
 logger = logging.getLogger(__name__)
 
@@ -70,8 +74,9 @@ def reset() -> None:
     STATS.clear()
     _roster.clear()
     _roster.update(_roster_fresh())
-    global _loop
+    global _loop, _tombs_loaded
     _loop = None
+    _tombs_loaded = False
     _erase_tasks.clear()
 
 
@@ -138,6 +143,8 @@ def _reset_debounce() -> None:
 async def tick() -> str:
     """One decision. Returns a short label (tests and the loop's counters); warms at most once."""
     try:
+        if roster_enabled():
+            await asyncio.to_thread(_ensure_tombs)
         if roster_enabled() and _roster["purge"]:   # a forget's slot erase waits behind NO guard below (not the keeper flag, a hot turn, the gate or the window lock)
             if not await _erase_pending():
                 return "purge_pending"   # nothing is warmed or called 'resident' on top of a slot that may hold a forgotten prompt
@@ -270,7 +277,7 @@ SPILL_TIMEOUT_S = 5.0
 
 def _roster_fresh() -> dict:
     return {"members": [], "listed_at": None, "id_task": None, "due_all": "", "due": set(), "keys": {}, "sessions": {},
-            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "gen": {}, "tomb": {}, "purge_seq": 0}
+            "warmed_at": {}, "checked_at": None, "idle_runs": None, "idle_changed_at": None, "job_pass_at": None, "purge": False, "gen": {}, "tomb": {}, "purge_seq": 0, "retry_at": 0.0}
 
 
 _roster: dict = _roster_fresh()
@@ -351,6 +358,7 @@ def request_purge(uid: str) -> None:
         # listed and warmed again on the next read. They stay out until a real turn of theirs (a new session id) shows them active.
         if u not in r["tomb"]:
             r["tomb"][u] = {"session": ((_last_turns().get(u) or {}).get("session") or None)}
+            _save_tombs()
         r["purge"] = True
         r["purge_seq"] += 1
         _schedule_erase()   # the slot is erased now, not at the next keeper poll that passes every idle check
@@ -377,8 +385,71 @@ def _tombstoned(uid: str) -> bool:
     cur = (_last_turns().get(u) or {}).get("session") or None
     if cur is not None and cur != t["session"]:
         _roster["tomb"].pop(u, None)
+        _save_tombs()
         return False
     return True
+
+
+# The tombstones are durable (member id + the session id they had at the forget: no words), so a zoe-data restart, which reloads every
+# still-consented voice profile, cannot bring a forgotten member back before a new real turn of theirs.
+_tombs_loaded = False
+_tomb_io = threading.Lock()
+
+
+def _tomb_path() -> "Optional[Path]":
+    override = env_str("ZOE_PREFIX_TOMBSTONE_STATE")
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        live = (Path.home() / ".zoe").resolve()
+        if not override or Path(override).resolve() == live or live in Path(override).resolve().parents:
+            return None
+    return Path(override) if override else Path.home() / ".zoe" / "prefix-tombstones.json"
+
+
+def _write_tombs(data: str) -> None:
+    p = _tomb_path()
+    if p is None:
+        return
+    try:
+        with _tomb_io:
+            p.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd, tmp = tempfile.mkstemp(dir=str(p.parent), prefix=p.name + ".", suffix=".tmp")
+            with os.fdopen(fd, "w") as fh:
+                os.fchmod(fh.fileno(), 0o600)
+                fh.write(data)
+            os.replace(tmp, p)
+    except Exception:  # noqa: BLE001
+        logger.warning("PREFIX_KEEPER tombstones not saved")
+
+
+def _save_tombs() -> None:
+    """Persist the tombstones on a short daemon thread (never disk I/O on the loop or the turn path)."""
+    try:
+        if _tomb_path() is None:
+            return
+        data = json.dumps({u: t["session"] for u, t in _roster["tomb"].items()})
+        threading.Thread(target=_write_tombs, args=(data,), name="prefix-tomb-save", daemon=True).start()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _ensure_tombs() -> None:
+    """Merge the saved tombstones in, once per process (called off the loop: ``asyncio.to_thread``). A fresh forget wins over the file."""
+    global _tombs_loaded
+    if _tombs_loaded:
+        return
+    _tombs_loaded = True
+    p = _tomb_path()
+    if p is None:
+        return
+    try:
+        with _tomb_io:
+            raw = json.loads(p.read_text())
+        for u, sess in (raw or {}).items():
+            _roster["tomb"].setdefault(str(u), {"session": sess if isinstance(sess, str) else None})
+    except FileNotFoundError:
+        return
+    except Exception:  # noqa: BLE001
+        logger.warning("PREFIX_KEEPER tombstones unreadable; none loaded")
 
 
 ERASE_RETRY_S = (0.0, 2.0, 5.0, 10.0)   # one purge's immediate erase: tries at these offsets, so it is done (or given up to the keeper) within ~17 s
@@ -540,6 +611,8 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
     if r["purge"] and not await _erase_pending():   # normally done already by tick() / the immediate erase; a failure is retried next poll
         logger.warning("PREFIX_KEEPER slot erase after a forget failed; retried next poll")
         return ""
+    if _clock() < r["retry_at"]:   # a final warm failed: the owed pass waits, not one 4.6k prefill per poll
+        return ""
     reason, todo = await _roster_due(slot, zoe_flue_client)
     if not reason:
         return ""
@@ -594,9 +667,12 @@ async def _roster_tick(slot: dict, likely: str, zoe_flue_client) -> str:
             await _erase_slot()
             final = "purged"
         outcomes.append("final:" + final)
-        if r["due_all"] == "after_job":
-            r["job_pass_at"] = _clock()
-        r["due_all"] = ""
+        if final == "warmed":   # a failed or skipped final warm leaves the pass owed
+            if r["due_all"] == "after_job":
+                r["job_pass_at"] = _clock()
+            r["due_all"] = ""
+        elif not final.startswith("skipped:"):
+            r["retry_at"] = _clock() + ROSTER_MEMBER_GAP_S
     logger.info("PREFIX_KEEPER roster reason=%s members=%d warmed=%d complete=%d outcomes=%s",
                 reason, len(todo), warmed, int(complete), ",".join(o.replace(" ", "_") for o in outcomes) or "-")
     return f"roster:{reason}"

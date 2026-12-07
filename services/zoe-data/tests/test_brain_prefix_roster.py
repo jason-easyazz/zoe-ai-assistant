@@ -507,3 +507,66 @@ def test_a_failed_spill_keeps_the_member_pending_and_stops_the_pass(env, monkeyp
     _tick()
     assert _warms(st) == ["adult_a"]       # no later warm overwrote the unsaved prefix
     assert "adult_a" not in k._roster["keys"] and "adult_a" in k._roster["due"]   # still owed
+
+
+# -- round 3 on #2812 (review a1daef65) ------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("redact", ["0", "1"])
+def test_an_entity_forget_purges_the_roster_whatever_zoe_forget_redact_says(env, monkeypatch, redact):
+    import forget_redact
+
+    async def _redact(user_id, name):
+        return 0, 0
+
+    monkeypatch.setattr(forget_redact, "redact_transcripts", _redact)
+    monkeypatch.setenv("ZOE_FORGET_REDACT", redact)
+    st, _clk = env
+    asyncio.run(forget_redact.on_forget("adult_a", "somebody"))   # the running loop also runs the immediate erase
+    assert k._tombstoned("adult_a") is True and ("erase",) in st["calls"]
+
+
+def test_a_tombstone_survives_a_restart_and_the_member_is_not_warmed(env, monkeypatch, tmp_path):
+    st, clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    k.request_purge("adult_a")
+    for _ in range(100):                                   # the daemon writer
+        if (tmp_path / "tomb.json").exists():
+            break
+        import time as _t
+        _t.sleep(0.02)
+    k.reset()                                              # zoe-data restarted: fresh module state, profile still consented
+    st["members"] = ["adult_a", "adult_b"]
+    st["calls"].clear()
+    _tick()
+    assert "adult_a" not in _warms(st) and "adult_b" in _warms(st)
+    zfc._LAST_TURN["adult_a"] = {"session": "s-new"}       # a real turn lifts it, durably
+    assert k._tombstoned("adult_a") is False
+
+
+def test_control_without_a_saved_tombstone_a_restart_would_warm_the_member(env, monkeypatch, tmp_path):
+    st, _clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "other.json"))
+    k.reset()
+    _tick()
+    assert "adult_a" in _warms(st)
+
+
+def test_a_failed_final_warm_leaves_the_pass_owed_and_waits_before_retrying(env, monkeypatch):
+    st, clk = env
+    real_outcome = {"v": "warmed"}
+
+    async def _warm(member="", *, yield_to_helpers=False, max_s=0.0):
+        st["calls"].append(("warm", member, yield_to_helpers, max_s))
+        return "failed: boom" if member == "" else "warmed"
+
+    monkeypatch.setattr(zfc, "warm_kv_prefix", _warm)
+    k._roster["due_all"] = "brain_restart"
+    _tick()
+    assert k._roster["due_all"] == "brain_restart"
+    st["calls"].clear()
+    clk.t += 30
+    _tick()
+    assert _warms(st) == []                       # not one prefill per poll
+    clk.t += k.ROSTER_MEMBER_GAP_S
+    _tick()
+    assert _warms(st) != []
