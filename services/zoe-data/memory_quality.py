@@ -987,7 +987,11 @@ def classify_against_existing(
         return _merge_decision(text, best_dup[2], best_dup[1])
 
     if best_pref[1]:
+        cand_single = _preference(text)[1]
+        stored_single = bool((_preference(best_pref[2]) or ("", False, ""))[1])
         if _pref_same_value(text, best_pref[2], _preference(text)[0]):
+            if cand_single and not stored_single:
+                return "add", None          # "favourite is Earl Grey" over "likes decaf Earl Grey tea": a new assertion, keep both
             # a restatement in other words: keep the richer row, never retire it
             return ("skip", best_pref[1]) if _information(best_pref[2]) >= _information(text) else ("update", best_pref[1])
         return "update", best_pref[1]

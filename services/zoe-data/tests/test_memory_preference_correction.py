@@ -115,3 +115,10 @@ def test_the_conflicting_favourite_is_replaced_not_the_likes_row(order):
     if order == "fav_first":
         rows.reverse()
     assert mq.classify_against_existing(NEW, rows) == ("update", "fav")
+
+
+@pytest.mark.parametrize("new,old", [
+    ("User's favourite tea is Earl Grey", "User likes decaf Earl Grey tea"),      # same value: the favourite is new information
+])
+def test_a_favourite_naming_a_liked_value_is_kept_beside_the_like(new, old):
+    assert mq.classify_against_existing(new, [("m1", old)]) == ("add", None)
