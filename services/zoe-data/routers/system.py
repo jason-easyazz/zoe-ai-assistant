@@ -2298,7 +2298,7 @@ _DISPATCHABLE_INTENTS = frozenset({
     "calendar_create", "calendar_show",
     "list_add", "list_remove", "list_show",
     "reminder_create", "reminder_list", "timer_create",
-    "note_create", "note_search",
+    "note_create", "note_search", "note_list",
     "journal_create", "journal_prompt", "journal_streak",
     "people_create", "people_search",
     "music_play", "music_control", "music_volume", "music_setup", "set_volume",
