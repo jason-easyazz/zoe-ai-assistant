@@ -436,8 +436,8 @@ def test_an_expired_memo_is_gone_after_the_next_unrelated_access(world, monkeypa
 def test_with_the_expert_switch_off_a_chat_turn_touches_nothing_of_the_memo(world, monkeypatch):
     """Review on #2840 (round 5): with ZOE_EXPERT_ENABLED off a chat turn still read the window setting and swept the memo
     store on the event loop. Off must cost one flag read and nothing more: the sweep, the window read, the erase-generation
-    read and the memo store are all rigged to fail if touched.
-    Control in-test: with the switch on, the same turn does sweep (so the rig can fail)."""
+    read and the memo store are all rigged to record any touch.
+    Control in-test: with the switch on, the same turn does sweep (so the rig can see it)."""
     import expert_dispatch
 
     swept = []
@@ -445,22 +445,32 @@ def test_with_the_expert_switch_off_a_chat_turn_touches_nothing_of_the_memo(worl
     _turn(world, "Tell me a joke")
     assert swept, "control: with the switch on a chat turn sweeps"
 
-    class _Untouchable(dict):
-        def _no(self, *a, **k):
-            raise AssertionError("the memo store was touched with the switch off")
-        get = pop = setdefault = __getitem__ = __setitem__ = __iter__ = __len__ = __contains__ = items = values = keys = _no
+    # Every rig RECORDS (it does not raise: _take_calendar_read catches exceptions, so a raising rig would be swallowed and
+    # the test would pass on the old order - which is exactly what happened to this test's first version).
+    touched = []
 
-    def boom(name):
+    class _Watched(dict):
+        def _note(name):
+            def f(self, *a, **k):
+                touched.append("memo store." + name)
+                return getattr(dict, name)(self, *a, **k)
+            return f
+        get, pop, setdefault = _note("get"), _note("pop"), _note("setdefault")
+        __getitem__, __setitem__, __iter__ = _note("__getitem__"), _note("__setitem__"), _note("__iter__")
+
+    def rig(name, result=None):
         def f(*a, **k):
-            raise AssertionError(f"{name} ran with the switch off")
+            touched.append(name)
+            return result
         return f
     monkeypatch.setattr(expert_dispatch, "is_enabled", lambda: False)
-    monkeypatch.setattr(fast_tiers, "_sweep_calendar_reads", boom("the sweep"))
-    monkeypatch.setattr(fast_tiers, "_memo_ttl_s", boom("the window read"))
-    monkeypatch.setattr(fast_tiers, "_erase_gen", boom("the erase-generation read"))
-    monkeypatch.setattr(fast_tiers, "_erased_since", boom("the erase check"))
-    monkeypatch.setattr(fast_tiers, "_calendar_reask_tier", boom("the re-ask tier"))
-    monkeypatch.setattr(fast_tiers, "_CALENDAR_READS", _Untouchable())
+    monkeypatch.setattr(fast_tiers, "_sweep_calendar_reads", rig("the sweep"))
+    monkeypatch.setattr(fast_tiers, "_memo_ttl_s", rig("the window read", 90.0))
+    monkeypatch.setattr(fast_tiers, "_erase_gen", rig("the erase-generation read", 0))
+    monkeypatch.setattr(fast_tiers, "_erased_since", rig("the erase check", False))
+    monkeypatch.setattr(fast_tiers, "_CALENDAR_READS", _Watched())
     assert fast_tiers._take_calendar_read(UID, SID, {"channel": "chat"}) is None
+    assert touched == [], touched
     res = _turn(world, "No, Friday")
     _no_reask(world, res)
+    assert touched == [], touched
