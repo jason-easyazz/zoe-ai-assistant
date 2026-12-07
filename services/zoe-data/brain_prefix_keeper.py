@@ -335,6 +335,18 @@ async def roster_members() -> "list[str]":
         return []
 
 
+def tombs_relevant() -> bool:
+    """True when tombstones can exist: the roster flag is on, the warmed-marker exists, or a tombstone file exists. With none of these a
+    forget never made one and ``warm_kv_prefix`` behaves exactly as on main (no load, no skip)."""
+    if has_prefix_state():
+        return True
+    try:
+        p = _tomb_path()
+        return p is not None and p.exists()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def tombs_ready() -> bool:
     """False until the saved tombstones have been read (or there is no file to read); ``warm_kv_prefix`` skips member warms until then."""
     return _tomb_path() is None or _tombs_loaded
@@ -363,8 +375,10 @@ def request_purge(uid: str, *, persist: bool = True) -> None:
         r["gen"][u] = r["gen"].get(u, 0) + 1   # a pass already running sees this change before it renders and after its warm returns
         # Tombstone: the roster reloads every consented adult, and a forget need not revoke the voice profile, so the member would be
         # listed and warmed again on the next read. They stay out until a real turn of theirs (a new session id) shows them active.
-        if u not in r["tomb"]:
-            r["tomb"][u] = {"session": ((_last_turns().get(u) or {}).get("session") or None)}
+        # ``epoch``: the forget epoch just after THIS forget. Only a turn whose own START epoch is >= it (it began after the forget) lifts the tombstone.
+        newly = u not in r["tomb"]
+        r["tomb"][u] = {"session": None, "epoch": brain_slot_guard.forget_epoch()}
+        if newly:
             if persist:
                 _save_tombs()
         r["purge"] = True
@@ -448,8 +462,8 @@ def _tombstoned(uid: str) -> bool:
     t = _roster["tomb"].get(u)
     if t is None:
         return False
-    cur = (_last_turns().get(u) or {}).get("session") or None
-    if cur is not None and cur != t["session"]:
+    started = (_last_turns().get(u) or {}).get("start_epoch")   # the START epoch of that member's latest turn (stored when the turn began)
+    if started is not None and started >= t.get("epoch", 0):
         _roster["tomb"].pop(u, None)
         _save_tombs()
         return False
@@ -480,7 +494,7 @@ def _load_tombs_locked(p: "Path") -> None:
         if not isinstance(raw, dict):
             raise ValueError("tombstone file is not an object")
         for u, sess in raw.items():
-            _roster["tomb"].setdefault(str(u), {"session": sess if isinstance(sess, str) else None})
+            _roster["tomb"].setdefault(str(u), {"session": None, "epoch": 0})   # saved by an earlier process: every turn of this one began after the forget
         if _tombs_failed:
             _roster["listed_at"] = None   # the roster was emptied while the file was unreadable: re-list at once
         _tombs_loaded, _tombs_failed = True, False
@@ -552,7 +566,9 @@ async def _erase_pending() -> bool:
         if r["purge_seq"] == seq:
             r["purge"] = False
             r["due_all"] = r["due_all"] or "after_forget"
-            await asyncio.to_thread(_clear_marker)   # slot 0 holds nothing the roster put there any more
+            if not brain_slot_guard.open_turn_before(brain_slot_guard.forget_epoch()):
+                await asyncio.to_thread(_clear_marker)   # slot 0 holds nothing the roster put there any more
+            # else: a generation that began before the forget is still open and may refill the slot; the erase its end re-pends clears the marker
         return not r["purge"]
     return False
 

@@ -2793,7 +2793,8 @@ def forget_member(uid: str) -> None:
 
 
 
-def _note_turn_envelope(uid: str, session_id: str, outbound_message: str) -> None:
+def _note_turn_envelope(uid: str, session_id: str, outbound_message: str, start_epoch: "Optional[int]" = None,
+                        memo_gen: "Optional[int]" = None) -> None:
     """After a real turn's envelope is built: remember its manner/persona lines for the wake warm, and log the key."""
     try:
         u = (uid or "").strip()
@@ -2805,12 +2806,14 @@ def _note_turn_envelope(uid: str, session_id: str, outbound_message: str) -> Non
         prev = _LAST_TURN.get(u) or {}
         # "session" ties the later system-size write to THIS turn: a late terminal from an older, overlapping session of the
         # same member must not overwrite the size of the newer turn the warm compares against.
-        try:   # the member's erase generation when THIS turn began: a late terminal after a delete must not write the memo back
-            import warm_memo
-            memo_gen = warm_memo.generation(u)
-        except Exception:  # noqa: BLE001
-            memo_gen = None
-        _remember(_LAST_TURN, u, {**lines, "system": 0, "card": card, "session": session_id, "memo_gen": memo_gen}, _LAST_TURN_MAX)
+        if memo_gen is None:   # the member's erase generation when THIS turn began (the caller captured it at the turn's start)
+            try:
+                import warm_memo
+                memo_gen = warm_memo.generation(u)
+            except Exception:  # noqa: BLE001
+                memo_gen = None
+        _remember(_LAST_TURN, u, {**lines, "system": 0, "card": card, "session": session_id, "memo_gen": memo_gen,
+                                  "start_epoch": start_epoch}, _LAST_TURN_MAX)
         _remember(_SESSION_UID, session_id, u, 256)
     except Exception:  # noqa: BLE001 - instrumentation must never break a turn
         pass
@@ -2968,7 +2971,7 @@ async def warm_kv_prefix(member: str = "", *, yield_to_helpers: bool = False, ma
         return "skipped:off"
     try:   # the ONE choke point every warm goes through (wake, keeper, roster, final occupant): a forgotten member's card is never rendered
         import brain_prefix_keeper
-        if member:
+        if member and brain_prefix_keeper.tombs_relevant():   # flag off and no state: exactly as main
             if not brain_prefix_keeper.tombs_ready():   # the saved tombstones are not read yet: fail closed, load them now, the next wake warms
                 asyncio.ensure_future(asyncio.to_thread(brain_prefix_keeper._ensure_tombs))
                 return "skipped:tombstones_loading"
@@ -3343,6 +3346,16 @@ async def _run_flue_brain_streaming_turn(
     run_zoe_core_streaming signature compatibility; the sidecar owns its own
     persona/memory/tools, so they're intentionally ignored here.
     """
+    # The turn's START, before any await: the forget epoch and the member's warm-memo erase generation as they are NOW. The turn's envelope is
+    # noted much later; a forget or delete in between must still read as "this turn began before it" (a pre-forget turn never lifts a tombstone
+    # and a late terminal never writes a deleted member's memo back).
+    _turn_start_epoch = brain_slot_guard.forget_epoch()
+    try:
+        import warm_memo as _wm
+
+        _turn_memo_gen = _wm.generation((user_id or "").strip()) if (user_id or "").strip() else None
+    except Exception:  # noqa: BLE001
+        _turn_memo_gen = None
     # Forward the caller's identity when known so the sidecar isn't pinned to one
     # env-configured user. The id is carried as an ENVELOPE PREFIX on the message,
     # not a separate body field: the sidecar's Flue payload schema accepts only
@@ -3615,7 +3628,7 @@ async def _run_flue_brain_streaming_turn(
     # replay line and the identity line. "" (the default) = unchanged bytes.
     outbound_message = _wrap_message_with_persona(
         outbound_message, await _pre.take("persona", lambda: _persona_context_block(uid)))
-    _note_turn_envelope(uid, session_id, outbound_message)
+    _note_turn_envelope(uid, session_id, outbound_message, _turn_start_epoch, _turn_memo_gen)
     _note_prefix_structure(session_id, outbound_message, uid)
     # Replay isolation rides OUTSIDE the identity wrap so its line is first on the
     # wire. Only the replay harness ever passes this; absent → unchanged bytes.

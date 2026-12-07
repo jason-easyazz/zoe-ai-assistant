@@ -391,7 +391,7 @@ def test_a_forgotten_member_returns_once_a_new_real_turn_shows_them_active(env):
     _tick()
     k.request_purge("adult_a")
     assert k._tombstoned("adult_a") is True
-    zfc._LAST_TURN["adult_a"] = {"session": "s-new"}   # a verified turn of theirs, a new session
+    zfc._LAST_TURN["adult_a"] = {"session": "s-new", "start_epoch": g.forget_epoch()}   # a turn of theirs that began after the forget
     assert k._tombstoned("adult_a") is False and "adult_a" not in k._roster["tomb"]
     st["calls"].clear()
     clk.t += k.ROSTER_LIST_S + 1
@@ -541,7 +541,7 @@ def test_a_tombstone_survives_a_restart_and_the_member_is_not_warmed(env, monkey
     st["calls"].clear()
     _tick()
     assert "adult_a" not in _warms(st) and "adult_b" in _warms(st)
-    zfc._LAST_TURN["adult_a"] = {"session": "s-new"}       # a real turn lifts it, durably
+    zfc._LAST_TURN["adult_a"] = {"session": "s-new", "start_epoch": g.forget_epoch()}       # a real turn lifts it, durably
     assert k._tombstoned("adult_a") is False
 
 
@@ -697,7 +697,7 @@ def test_a_wake_naming_a_forgotten_member_as_likely_speaker_gets_no_warm(env, mo
     k.request_purge("adult_a")
     assert asyncio.run(_REAL_WARM("adult_a")) == "skipped:forgotten"
     assert rendered == []
-    zfc._LAST_TURN["adult_a"] = {"session": "s-new"}          # active again: the guard lifts
+    zfc._LAST_TURN["adult_a"] = {"session": "s-new", "start_epoch": g.forget_epoch()}          # active again: the guard lifts
     assert asyncio.run(_REAL_WARM("adult_a")) != "skipped:forgotten"
 
 
@@ -869,3 +869,51 @@ def test_a_slow_likely_speaker_clear_does_not_block_the_loop(env, monkeypatch):
 
     asyncio.run(go())
     assert max(worst) < 0.2
+
+
+# -- round 9 on #2812 (review 248b8539) ------------------------------------------------------------------------------------------
+
+def test_flag_off_with_no_state_a_fresh_boot_warms_on_the_first_wake(env, monkeypatch, tmp_path):
+    monkeypatch.setenv("ZOE_BRAIN_KV_WARM_ON_WAKE", "1")
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    monkeypatch.delenv(k.ROSTER_ENV)
+    k.reset()                                                   # a normal restart: nothing loaded
+    assert k.tombs_relevant() is False
+    assert asyncio.run(_REAL_WARM("adult_a")) not in ("skipped:tombstones_loading", "skipped:forgotten")
+    (tmp_path / "tomb.json").write_text("{}")                   # a tombstone file exists: now the load is required first
+    assert k.tombs_relevant() is True
+    assert asyncio.run(_REAL_WARM("adult_a")) == "skipped:tombstones_loading"
+
+
+def test_a_pre_forget_turns_late_envelope_does_not_lift_the_tombstone(env):
+    """The turn STARTED before the forget (its start epoch was captured then); its envelope is noted afterwards."""
+    start_before = g.forget_epoch()
+    k.request_purge("adult_a")
+    zfc._note_turn_envelope("adult_a", "s-late", " zoe-uid:adult_a\nhi", start_before, None)
+    assert k._tombstoned("adult_a") is True
+    zfc._note_turn_envelope("adult_a", "s-next", " zoe-uid:adult_a\nhi", g.forget_epoch(), None)   # began after the forget
+    assert k._tombstoned("adult_a") is False
+
+
+def test_after_a_rollback_the_marker_stays_until_the_pre_forget_generation_ends(env, monkeypatch, tmp_path):
+    st, _clk = env
+    monkeypatch.setenv("ZOE_PREFIX_TOMBSTONE_STATE", str(tmp_path / "tomb.json"))
+    monkeypatch.delenv(k.ROSTER_ENV)
+    k.reset()
+    marker = tmp_path / "prefix-roster-warmed"
+    marker.touch()
+
+    async def go():
+        tok = g.turn_started()                                  # a generation in flight when the forget lands
+        k.request_purge("adult_a")
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+        mid = (st["calls"].count(("erase",)), marker.exists())
+        g.turn_finished(token=tok)
+        await asyncio.sleep(0)
+        await asyncio.gather(*list(k._erase_tasks))
+        return mid, (st["calls"].count(("erase",)), marker.exists())
+
+    mid, end = asyncio.run(go())
+    assert mid == (1, True)          # erased once, the marker kept: the open turn may refill the slot
+    assert end == (2, False)         # its end erased again, and only then is the marker gone
