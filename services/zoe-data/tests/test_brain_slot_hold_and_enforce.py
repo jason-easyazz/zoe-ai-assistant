@@ -86,6 +86,17 @@ async def test_the_hard_ceiling_still_releases_an_endless_conversations_helpers(
     assert 1600.0 <= ran[0] < 2000.0 and g.STATS["released_max"] == 1
 
 
+async def test_the_hold_ceiling_is_hard_even_when_max_defer_is_longer_or_preemption_restarts_it(clock, monkeypatch):
+    monkeypatch.setenv("ZOE_BRAIN_SLOT_HOLD_WHILE_HOT", "1")
+    monkeypatch.setenv("ZOE_BRAIN_SLOT_HOLD_MAX_S", "600")
+    monkeypatch.setenv(g.ENV_MAX_DEFER_S, "5000")                # longer than the ceiling
+    ran = []
+    g.turn_started()
+    g.turn_finished()
+    await asyncio.wait_for(_helper(ran, clock), 10)
+    assert 1600.0 <= ran[0] < 1700.0 and g.STATS["released_max"] == 1
+
+
 def test_enforce_refusal_is_a_connect_error():
     err = bs.BrainSchedulerDeferred("proactive.composer.compose_message")
     assert isinstance(err, httpx.ConnectError) and isinstance(err, httpx.HTTPError)
@@ -97,6 +108,15 @@ def test_enforce_makes_night_mind_see_an_unreachable_model_not_an_unknown_failur
     monkeypatch.setenv("ZOE_BRAIN_SCHEDULER", "enforce")
     monkeypatch.setenv("ZOE_BRAIN_SCHEDULER_DAY", "00:00-24:00")      # always daytime
     monkeypatch.setattr(night_mind, "_LLM", None)
+    # Never the network: the real transport is replaced BEFORE the scheduler wraps it, so if the scheduler fails to refuse the call,
+    # the call lands here (recorded, loud) and never reaches a live llama-server whatever GEMMA_SERVER_URL says.
+    reached = []
+
+    async def _no_network(self, request, *a, **kw):
+        reached.append(str(request.url))
+        raise AssertionError("the scheduler let a brain request reach the transport: " + str(request.url))
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", _no_network)
     bs.reset()
     bs.install()
     try:
@@ -105,6 +125,7 @@ def test_enforce_makes_night_mind_see_an_unreachable_model_not_an_unknown_failur
             asyncio.run(night_mind._complete([{"role": "user", "content": "x"}], 8, cfg, {"prompt_tokens": 0, "completion_tokens": 0}))
     finally:
         bs.uninstall()
+    assert reached == [], "the refused call must never reach the transport"
     assert bs.STATS["deferred"] == 1 and bs.STATS["idle_runs"] == 0   # refused before the slot: not an idle run
 
 

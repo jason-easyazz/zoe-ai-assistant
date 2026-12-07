@@ -270,6 +270,10 @@ async def background_slot(label: str = "") -> AsyncIterator[None]:
                 elif _flush or not _helpers_wait(now):
                     released = "released_quiet" if deferred else "immediate"
                     break
+                elif hold_while_hot() and now - waited_since >= hold_max_s():
+                    released = "released_max"   # the HARD ceiling: counted from this call's first wait, whatever preemption or max_defer_s say
+                    _flush = True
+                    break
                 elif now - max(waited_since, _preempted_at) >= max_defer_s() and not _hold_past_max(now, waited_since):
                     released = "released_max"
                     _flush = True   # the backlog behind this call goes through too, not one call per max_defer_s
