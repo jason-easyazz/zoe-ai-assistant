@@ -1725,7 +1725,9 @@ def test_a_retry_refused_by_a_live_windows_lock_is_not_a_failure_but_a_dead_owne
     w, host, cfg = make(tmp_path, argv=["--restore-only"], active={u: False for u in nw.STOP_ORDER})
     host.files[str(cfg.marker)] = json.dumps({"pid": 4242, "run_id": "x", "stopped": [nw.BRAIN]})
     host.present.add("/proc/4242")
-    host.files[str(cfg.marker)] = json.dumps({"pid": 4242, "starttime": 777001, "run_id": "x", "stopped": [nw.BRAIN]})
+    live = {"pid": 4242, "starttime": 777001, "boot_id": "boot-a", "state": "open", "run_id": "x", "stopped": [nw.BRAIN]}
+    host.files[str(cfg.marker)] = json.dumps(live)
+    host.files[nw.BOOT_ID_PATH] = "boot-a\n"
     host.files["/proc/4242/cmdline"] = "python\0/x/night_window.py\0--cells-only"
     stat = "4242 (python3 (night) x) S 1 4242 4242 0 -1 4194304 100 0 0 0 5 1 0 0 20 0 3 0 {} 1000 200 18446744073709551615"
     host.files["/proc/4242/stat"] = stat.format(777001)
@@ -1740,12 +1742,29 @@ def test_a_retry_refused_by_a_live_windows_lock_is_not_a_failure_but_a_dead_owne
         host.files["/proc/4242/stat"] = stat.format(777001)
         host.files[str(cfg.marker)] = json.dumps({"pid": 4242, "run_id": "x", "stopped": [nw.BRAIN]})      # a marker from an older build (no start time) is never proven
         assert nw.main(["--restore-only", "--night-dir", str(cfg.night_dir)], host_factory=lambda lg: host, cfg=cfg) == nw.EXIT_REFUSED
-        host.files[str(cfg.marker)] = json.dumps({"pid": 4242, "starttime": 777001, "run_id": "x", "stopped": [nw.BRAIN]})
+        for state in ("restore_failed", "released", None):                                  # the owner is alive (writing its report) but its restore gave up: it owes nothing more
+            host.files[str(cfg.marker)] = json.dumps({**live, "state": state})
+            assert nw.main(["--restore-only", "--night-dir", str(cfg.night_dir)], host_factory=lambda lg: host, cfg=cfg) == nw.EXIT_REFUSED, state
+        host.files[str(cfg.marker)] = json.dumps(live)
+        host.files[nw.BOOT_ID_PATH] = "boot-b\n"                                            # after a reboot the same pid and start time can be another process
+        assert nw.main(["--restore-only", "--night-dir", str(cfg.night_dir)], host_factory=lambda lg: host, cfg=cfg) == nw.EXIT_REFUSED
+        host.files[nw.BOOT_ID_PATH] = "boot-a\n"
+        assert nw.main(["--restore-only", "--night-dir", str(cfg.night_dir)], host_factory=lambda lg: host, cfg=cfg) == nw.EXIT_OK
         host.files["/proc/4242/cmdline"] = "some other program"                              # the owner is gone; a landing holds the lock: the restore is really waiting
         assert nw.main(["--restore-only", "--night-dir", str(cfg.night_dir)], host_factory=lambda lg: host, cfg=cfg) == nw.EXIT_REFUSED
         assert wake_order(host) == []
     finally:
         os.close(fd)
+
+
+def test_a_window_whose_restore_failed_says_so_in_its_marker(tmp_path):
+    """Review round 2 on the retry fix: after a failed restore the owner lives on for a moment (the report) with the lock released; its marker must no longer read "open"."""
+    w, host, cfg = make(tmp_path)
+    w.write_marker()
+    assert json.loads(cfg.marker.read_text())["state"] == "open"
+    w.mark_restore_failed()
+    m = json.loads(cfg.marker.read_text())
+    assert m["state"] == "restore_failed" and m["pid"] == os.getpid()
 
 
 def test_a_restore_only_never_races_a_window_that_is_still_running(tmp_path):
@@ -3313,7 +3332,7 @@ import ast as _ast
 _NW_SRC = (REPO / "scripts" / "night" / "night_window.py").read_text()
 _OWNED = {"restore", "restore_all", "restore_unit", "settle_after_error", "handle_unit", "start_speech", "restore_brain", "bring_back", "stop_speech", "compact_before_brain", "book_woken", "mark_marker",
           "unit_healthy", "event_note"}
-_BOUNDARY = {"alarm", "cold_start_guard", "poll_health", "stop_transient", "write_marker", "remove_file", "record_restore", "log_frag", "sudo_ok", "wait_pid_gone", "compact_memory", "contiguous_ok", "probe_once"}
+_BOUNDARY = {"alarm", "cold_start_guard", "poll_health", "stop_transient", "write_marker", "mark_restore_failed", "remove_file", "record_restore", "log_frag", "sudo_ok", "wait_pid_gone", "compact_memory", "contiguous_ok", "probe_once"}
 _SINKS = {"attempt", "event", "safe_log"}
 _FORBIDDEN_NAMES = {"open", "urlopen"}
 _FORBIDDEN_ATTRS = {"write_text", "read_text", "write_bytes", "unlink", "mkdir", "touch", "rename", "replace", "open", "rmtree", "urlopen", "run", "check_output", "Popen", "system"}
