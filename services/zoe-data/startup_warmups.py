@@ -105,11 +105,11 @@ def warm_safety_patterns() -> bool:
 def schedule_honest_promise_warm(spawn) -> bool:
     """Start-up: have ``honest_promise.warm`` (the commitments lexicon load) run off the loop via ``spawn(fn)`` - unless
     ``ZOE_COMMITMENTS`` is off, where the filter is never built, so nothing is imported, loaded or scheduled (main exactly). True when
-    scheduled. The one flag read here uses the flag's own off spellings (``0|false|no|off``). Never raises."""
+    scheduled. The one flag read is ``commitments.mode()`` itself. Never raises."""
     try:
-        import os
+        import commitments
 
-        if os.environ.get("ZOE_COMMITMENTS", "shadow").strip().lower() in ("0", "false", "no", "off"):
+        if commitments.mode() == "off":       # the flag's own parser (0|false|no|none|off), not a private list
             return False
         import honest_promise
 
