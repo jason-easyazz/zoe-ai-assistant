@@ -1758,13 +1758,28 @@ def test_a_retry_refused_by_a_live_windows_lock_is_not_a_failure_but_a_dead_owne
 
 
 def test_a_window_whose_restore_failed_says_so_in_its_marker(tmp_path):
-    """Review round 2 on the retry fix: after a failed restore the owner lives on for a moment (the report) with the lock released; its marker must no longer read "open"."""
-    w, host, cfg = make(tmp_path)
+    """Review rounds 2 and 3 on the retry fix: after a failed restore the owner lives on for a moment (the report) with the lock released; its marker must no longer read
+    "open". Driven through BOTH failure paths: restore_all's own verdict (a unit that never comes back) and restore()'s safety net (the restore's own code blows up)."""
+    def state(cfg):
+        return json.loads(cfg.marker.read_text())["state"]
+
+    w, host, cfg = make(tmp_path / "a", unhealthy=(nw.BRAIN,))                 # path 1: the brain never answers /health
+    w.stopped, w.opened = [nw.BRAIN, nw.KOKORO], True
     w.write_marker()
-    assert json.loads(cfg.marker.read_text())["state"] == "open"
-    w.mark_restore_failed()
-    m = json.loads(cfg.marker.read_text())
-    assert m["state"] == "restore_failed" and m["pid"] == os.getpid()
+    assert state(cfg) == "open"
+    assert w.restore() is False and w.restore_status.startswith("NOT HEALTHY")
+    assert state(cfg) == "restore_failed"
+
+    w2, host2, cfg2 = make(tmp_path / "b")                                    # path 2: the safety net
+    w2.stopped, w2.opened = [nw.BRAIN], True
+    w2.write_marker()
+    assert state(cfg2) == "open"
+
+    def boom():
+        raise RuntimeError("injected: a bug in the restore's own code")
+    w2.restore_all = boom
+    assert w2.restore() is False and w2.restore_status.startswith("NOT HEALTHY")
+    assert state(cfg2) == "restore_failed"
 
 
 def test_a_restore_only_never_races_a_window_that_is_still_running(tmp_path):
