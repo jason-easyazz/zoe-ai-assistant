@@ -998,6 +998,8 @@ def classify_against_existing(
                 return ("skip", best_pref[1]) if _information(best_pref[2]) >= _information(text) else ("add", None)
             # a restatement in other words: keep the richer row, never retire it
             return ("skip", best_pref[1]) if _information(best_pref[2]) >= _information(text) else ("update", best_pref[1])
+        if stored_single and not cand_single and not re.search(r"\bprefers?\b", text, re.IGNORECASE):
+            return "add", None              # liking another thing ("likes chamomile tea") never contradicts a favourite; "prefers" does
         return "update", best_pref[1]
 
     # 2) Same attribute → it's the same fact. If they assert the same core value

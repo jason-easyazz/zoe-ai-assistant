@@ -129,3 +129,10 @@ def test_a_favourite_naming_a_liked_value_is_kept_beside_the_like(new, old):
 def test_a_richer_like_never_replaces_the_favourite_it_restates():
     """Control while writing: without the stored-singular branch -> ("update", "m1") and the favourite is lost."""
     assert mq.classify_against_existing("User enjoys decaffeinated Earl Grey tea", [("m1", "User's favourite tea is Earl Grey")]) == ("add", None)
+
+
+@pytest.mark.parametrize("new", ["User likes chamomile tea", "User loves green tea", "User enjoys mint tea"])
+def test_liking_another_thing_never_replaces_a_favourite(new):
+    """Control while writing: without the stored-singular guard -> ("update", "m1") and the favourite is lost."""
+    assert mq.classify_against_existing(new, [("m1", "User's favourite tea is Earl Grey")]) == ("add", None)
+    assert mq.classify_against_existing("User prefers oat milk latte", [("m1", "User's favourite latte is soy")]) == ("update", "m1")
