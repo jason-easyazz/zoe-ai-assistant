@@ -640,12 +640,33 @@ def test_a_default_category_does_not_hide_a_real_title_match(world, memory):
     assert _live_ids(world) == {"n-train"}
 
 
-def test_the_ask_leaves_a_concurrent_edit_and_another_members_shared_note_alone(world, memory):
+def test_a_plural_erase_leaves_a_note_edited_since_the_match_and_says_changed(world, memory, monkeypatch):
+    """Two own notes match "the shed router"; between the match and the erase the member EDITS n-1 (the real note_update tool).
+    The plural erase takes n-2, leaves n-1 with its NEW words and says it changed; the memory forget does not run."""
+    import mcp_server
+
     _note(world, "n-1", A, "shed router", "the old one blinks")
     _note(world, "n-2", A, "spare key", "under the shed router shelf")
     _note(world, "n-b", B, "shed router", "reboot weekly", visibility="family")
-    reply = _say("forget the note about the shed router")
-    assert _live_ids(world) == {"n-1", "n-2", "n-b"} and "Which one" in reply
+    done = []
+
+    async def edit_n1(_w):
+        if not done:
+            done.append(1)
+            out = await mcp_server._execute_tool(world.db, "note_update", {"note_id": "n-1", "title": "cake", "content": "two eggs and flour"},
+                                                 {"user_id": A})
+            assert out["status"] == "updated"
+
+    _between(monkeypatch, world, edit_n1)
+    memory.calls.clear()
+    reply = _say("forget all my notes about the shed router")
+    row = _raw(world, "n-1")
+    assert row["deleted"] == 0 and row["title"] == "cake" and row["content"] == "two eggs and flour", row    # the edit survives
+    assert _raw(world, "n-2")["deleted"] == 1 and not _raw(world, "n-2")["content"]
+    assert _raw(world, "n-b")["content"] == "reboot weekly"                                                 # another member's: untouched
+    low = reply.lower()
+    assert "changed while i was looking" in low and "deleted one of your notes" in low and "forgot" not in low
+    assert memory.calls == []
 
 
 def test_a_singular_single_match_beside_a_shared_note_keeps_the_wording(world, memory):
