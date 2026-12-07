@@ -161,8 +161,7 @@ def clear_turn_caches(user_id: str) -> int:
     n = 0
     for mod, attrs in (("exact_words", ("_marks",)), ("memory_retire", ("_turns", "_offers", "_decided")),
                        ("voice_session_bridge", ("_by_user",)),
-                       ("intent_router", ("_JUST_SET_REMINDER",)),      # "cancel that"'s note of the reminder just set: an id, no words
-                       ("fast_tiers", ("_CALENDAR_READS",))):            # typed chat's "No, Friday" memo: a session id and a date range, no words
+                       ("intent_router", ("_JUST_SET_REMINDER",))):      # "cancel that"'s note of the reminder just set: an id, no words
         try:
             m = __import__(mod)
             for a in attrs:
@@ -170,13 +169,25 @@ def clear_turn_caches(user_id: str) -> int:
                     n += 1
         except Exception:  # noqa: BLE001
             continue
-    return n
+    return n + clear_calendar_memo(user_id)
+
+
+def clear_calendar_memo(user_id: str) -> int:
+    """Typed chat's "No, Friday" memo (``fast_tiers._CALENDAR_READS``: a session id and a date range, no words): dropped, and
+    the module is told a forget ran so a calendar read in flight cannot put one back. A cache drop, not a redaction, so every
+    forget does it whatever ZOE_FORGET_REDACT says. Never raises."""
+    try:
+        import fast_tiers
+        return int(fast_tiers.forget_member(user_id))
+    except Exception:  # noqa: BLE001
+        return 0
 
 
 async def on_forget(user_id: str, name: str) -> "tuple[int, int]":
     """The forget-time hook (``memory_forget_entity``): redact the transcript, drop the in-process marks, log the counts.
     Raises only what ``redact_transcripts`` raises. A no-op when ``ZOE_FORGET_REDACT`` is off."""
     if not enabled():
+        clear_calendar_memo(user_id)        # ONLY this memo: with the flag off the other per-turn caches are left as on main
         return 0, 0
     rows, spans = await redact_transcripts(user_id, name)
     clear_turn_caches(user_id)

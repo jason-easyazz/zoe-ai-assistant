@@ -408,7 +408,7 @@ async def _tier0(text: str, user_id: str, defer_intents: frozenset[str] = frozen
         # The head is the authority over a keyword claim (INTENT_GATE).
         if not intent_gate(intent.name, text, lane="tier0"):
             return None
-        gen0 = _erase_gen(user_id) if (remember_session and intent.name == "calendar_show") else 0     # BEFORE the read
+        gen0 = _erase_gen(user_id) if (remember_session and intent.name == "calendar_show") else None     # BEFORE the read
         reply = await execute_intent(intent, user_id)
         reply = (reply or "").strip()
         if not reply:
@@ -454,20 +454,41 @@ def _memo_ttl_s() -> float:
         return 90.0
 
 
-def _erase_gen(user_id: str) -> int:
-    """The member's erase generation now: taken before a calendar read starts, checked when its memo is installed and used."""
+#: member -> how many times this module was told to forget them (``forget_member``). EVERY forget path reaches it - the whole-member
+#: erase and the entity forget alike, whatever ZOE_FORGET_REDACT says - which the erase gate's own generation does not (an entity
+#: forget does not advance it). A memo is installed and used only if neither counter moved since BEFORE its read began.
+_FORGETS: dict[str, int] = {}
+
+
+def forget_member(user_id: str) -> int:
+    """Forget hook (``forget_redact``): drop this member's calendar-read memos and mark that a forget ran, so a calendar read
+    that was in flight cannot put a memo back. Returns how many entries went. Never raises."""
+    try:
+        uid = str(user_id or "")
+        _FORGETS[uid] = _FORGETS.get(uid, 0) + 1
+        return len(_CALENDAR_READS.pop(uid, None) or {})
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def _erase_gen(user_id: str) -> tuple:
+    """The member's forget state now, (erase generation, this module's forget count): taken before a calendar read starts,
+    checked when its memo is installed and when it is used."""
+    uid = str(user_id or "")
     try:
         import user_erase_gate
-        return int(user_erase_gate.generation(str(user_id or "")))
+        return (int(user_erase_gate.generation(uid)), _FORGETS.get(uid, 0))
     except Exception:  # noqa: BLE001
-        return -1
+        return (-1, -1)
 
 
-def _erased_since(user_id: str, gen0: int) -> bool:
+def _erased_since(user_id: str, gen0) -> bool:
     try:
         import user_erase_gate
         uid = str(user_id or "")
-        return gen0 < 0 or user_erase_gate.generation(uid) != gen0 or user_erase_gate.in_progress(uid)
+        if not isinstance(gen0, tuple) or len(gen0) != 2 or gen0[0] < 0:
+            return True
+        return (user_erase_gate.generation(uid), _FORGETS.get(uid, 0)) != gen0 or user_erase_gate.in_progress(uid)
     except Exception:  # noqa: BLE001 - unknown is treated as erased: no memo
         return True
 
@@ -485,7 +506,7 @@ def _sweep_calendar_reads(now: Optional[float] = None) -> None:
             _CALENDAR_READS.pop(uid, None)
 
 
-def _remember_calendar_read(user_id: str, session_id: str, intent: Any, gen0: int) -> None:
+def _remember_calendar_read(user_id: str, session_id: str, intent: Any, gen0) -> None:
     """Keep the range a Tier-0 calendar read covered for this member's session (skybridge_service's memo). ``gen0``: the
     member's erase generation from BEFORE that read began; if an erase ran since, nothing is kept. Never raises."""
     try:
@@ -529,7 +550,7 @@ def _take_calendar_read(user_id: str, session_id: str, kwargs: dict) -> Optional
         entry = sessions.pop(str(session_id), None)
         if not sessions:
             _CALENDAR_READS.pop(uid, None)
-        if entry is None or _erased_since(uid, int(entry.get("gen", -1))):
+        if entry is None or _erased_since(uid, entry.get("gen")):
             return None
         return entry.get("ctx")
     except Exception:  # noqa: BLE001

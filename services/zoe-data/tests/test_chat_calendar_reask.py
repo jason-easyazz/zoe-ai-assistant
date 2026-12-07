@@ -119,6 +119,7 @@ def world(monkeypatch):
     monkeypatch.setattr(semantic_router, "is_enabled", lambda: False)   # past the deterministic tiers nothing answers
     monkeypatch.setattr(fast_tiers, "_WARM", True)
     monkeypatch.setattr(fast_tiers, "_CALENDAR_READS", {}, raising=False)     # raising=False: the same file runs red on main
+    monkeypatch.setattr(fast_tiers, "_FORGETS", {}, raising=False)
     monkeypatch.setenv("ZOE_INTENT_ROUTER_GATE", "0")
     monkeypatch.setenv(htf.ENV, "enforce")                               # the live value
     monkeypatch.delenv("ZOE_CALENDAR_FOLLOWUP_TTL_S", raising=False)
@@ -466,7 +467,7 @@ def test_with_the_expert_switch_off_a_chat_turn_touches_nothing_of_the_memo(worl
     monkeypatch.setattr(expert_dispatch, "is_enabled", lambda: False)
     monkeypatch.setattr(fast_tiers, "_sweep_calendar_reads", rig("the sweep"))
     monkeypatch.setattr(fast_tiers, "_memo_ttl_s", rig("the window read", 90.0))
-    monkeypatch.setattr(fast_tiers, "_erase_gen", rig("the erase-generation read", 0))
+    monkeypatch.setattr(fast_tiers, "_erase_gen", rig("the erase-generation read", (0, 0)))
     monkeypatch.setattr(fast_tiers, "_erased_since", rig("the erase check", False))
     monkeypatch.setattr(fast_tiers, "_CALENDAR_READS", _Watched())
     assert fast_tiers._take_calendar_read(UID, SID, {"channel": "chat"}) is None
@@ -474,3 +475,64 @@ def test_with_the_expert_switch_off_a_chat_turn_touches_nothing_of_the_memo(worl
     res = _turn(world, "No, Friday")
     _no_reask(world, res)
     assert touched == [], touched
+
+
+# ---- the ENTITY forget (review on #2840, round 7): the real entry point, redaction on and off, and the in-flight race -------
+
+async def _no_rows(user_id, name):
+    return 0, 0
+
+
+@pytest.mark.parametrize("redact", ["1", "0"])
+def test_the_entity_forget_drops_the_memo_whether_transcript_redaction_is_on_or_off(world, monkeypatch, redact):
+    """``forget_redact.on_forget`` is what the entity forget calls (intent_router). With ZOE_FORGET_REDACT off it returns before
+    the other per-turn caches are cleared (main's behaviour, unchanged) - but this memo is a cache drop, not a redaction, and
+    goes either way. Another member's memo stays."""
+    import forget_redact
+
+    monkeypatch.setenv("ZOE_FORGET_REDACT", redact)
+    monkeypatch.setattr(forget_redact, "redact_transcripts", _no_rows)
+    _turn(world, "What's on Thursday?")
+    _turn(world, "What's on Thursday?", uid=OTHER, sid="session-two")
+    assert UID in fast_tiers._CALENDAR_READS
+    _run(forget_redact.on_forget(UID, "Thursday"))
+    assert UID not in fast_tiers._CALENDAR_READS and OTHER in fast_tiers._CALENDAR_READS
+    world.reads.clear()
+    _no_reask(world, _turn(world, "No, Friday"))
+
+
+@pytest.mark.parametrize("redact", ["1", "0"])
+def test_an_entity_forget_during_the_calendar_read_means_no_memo_is_installed(world, monkeypatch, redact):
+    """The race: a calendar read starts, the ENTITY forget runs to completion while it is in flight, the read finishes. An
+    entity forget does not advance the erase gate's generation, so the memo carries this module's own forget count too
+    (bumped by the forget hook every forget path reaches): the late read installs nothing.
+    Control in-test: the same read with no forget in between leaves its memo."""
+    import forget_redact
+    import intent_router
+
+    monkeypatch.setenv("ZOE_FORGET_REDACT", redact)
+    monkeypatch.setattr(forget_redact, "redact_transcripts", _no_rows)
+    real = intent_router.execute_intent
+
+    async def forget_mid_read(intent, user_id, *a, **k):
+        reply = await real(intent, user_id, *a, **k)
+        await forget_redact.on_forget(user_id, "Thursday")            # the real entity-forget hook, start to finish
+        return reply
+    monkeypatch.setattr(intent_router, "execute_intent", forget_mid_read)
+    first = _turn(world, "What's on Thursday?")
+    assert first is not None and first.tier == "tier0"
+    assert UID not in fast_tiers._CALENDAR_READS, "a read the entity forget overtook must leave no memo"
+    monkeypatch.setattr(intent_router, "execute_intent", real)
+    _turn(world, "What's on Thursday?")
+    assert UID in fast_tiers._CALENDAR_READS                           # control: no forget in between, the memo is kept
+
+
+def test_with_redaction_off_the_entity_forget_leaves_the_other_turn_caches_as_main_does(monkeypatch):
+    """Only THIS memo is cleared on the redaction-off path: ``clear_turn_caches`` (the exact-words mark, the retirement notes,
+    the voice bridge, the reminder-just-set note) is still not called there, exactly as on main."""
+    import forget_redact
+
+    monkeypatch.setenv("ZOE_FORGET_REDACT", "0")
+    called = []
+    monkeypatch.setattr(forget_redact, "clear_turn_caches", lambda uid: called.append(uid) or 0)
+    assert _run(forget_redact.on_forget(UID, "Thursday")) == (0, 0) and called == []
