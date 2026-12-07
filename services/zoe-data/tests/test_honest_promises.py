@@ -157,7 +157,7 @@ def test_commitments_off_a_card_rebuild_makes_no_extra_forgotten_read_or_gate(en
     assert calls == [] and MEMBER in card.rows                                                     # written as before, nothing extra
     monkeypatch.setenv(cm.ENV, "shadow")
     asyncio.run(nc.rebuild(MEMBER))
-    assert calls == ["forgotten"]                                                                  # shadow / enforce keep the write-time guards (no gate lock)
+    assert calls == ["forgotten", "forgotten"]                                                     # shadow / enforce: the ledger before AND after the write (no gate lock)
 
 
 def test_enforce_says_ask_me_only_when_the_recorder_would_arm_it(monkeypatch):
@@ -742,6 +742,43 @@ def test_an_erase_landing_during_the_write_undoes_the_card_it_created(env, card,
     out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=erase_gate.generation(MEMBER)))
     assert out["status"] == "erased_since_scheduled" and card.rows == {}          # created by this write, so undone
     erase_gate.reset()
+
+
+def _forget_lands_as_the_write_lands(card, monkeypatch, name):
+    """The exact race: the pre-check has passed, then the forget completes just as the write lands (the card is already stored)."""
+    import memory_tombstones
+
+    memory_tombstones.clear_all()
+    real_write = card.write
+
+    async def write(*a, **k):
+        await real_write(*a, **k)
+        if name:
+            memory_tombstones.add(MEMBER, name)
+    monkeypatch.setattr(card, "write", write)
+    return memory_tombstones
+
+
+@pytest.mark.parametrize("forgets,stays", [("garden", False), ("", True)])
+def test_a_forget_landing_with_the_write_leaves_no_forgotten_non_promise_line_stored(env, card, monkeypatch, forgets, stays):
+    monkeypatch.setattr(nc, "compose", lambda *a: [("thread", "the garden plans", "r-1")])
+    monkeypatch.setenv(cm.ENV, "shadow")
+    tomb = _forget_lands_as_the_write_lands(card, monkeypatch, forgets)
+    out = asyncio.run(nc.rebuild(MEMBER))
+    assert (MEMBER in card.rows) is stays                                                  # no forget: the card stays (the control)
+    assert out["status"] == ("ok" if stays else "forgotten_since_gather")
+    tomb.clear_all()
+
+
+@pytest.mark.parametrize("forgets,stays", [("car service", False), ("", True)])
+def test_a_forget_landing_with_the_write_leaves_no_forgotten_promise_line_stored(env, card, monkeypatch, forgets, stays):
+    monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
+    _record(env, "enforce", monkeypatch)
+    tomb = _forget_lands_as_the_write_lands(card, monkeypatch, forgets)
+    out = asyncio.run(nc.rebuild(MEMBER))
+    assert (MEMBER in card.rows) is stays
+    assert out["status"] == ("ok" if stays else "forgotten_since_gather")
+    tomb.clear_all()
 
 
 def test_the_now_card_module_takes_no_erase_gate_lock():

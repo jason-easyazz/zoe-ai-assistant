@@ -466,6 +466,13 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
                 if written:
                     await undo(uid)
                 return {"user_id": uid, "status": "erased_since_scheduled"}
+            if written is not None and await _forgotten(uid, text):
+                # a forget completed between the pre-check and the write landing (it had already removed the old card, then this write put
+                # earlier-gathered content back): the ledger is read AGAIN after the write, over the whole rendered card (every line, not
+                # only promises), and the card is removed - it is rebuilt without the forgotten thing on the next pass. Main had only the
+                # night pass's erase watermark here and no forget check at all, so this is stronger than main; it takes no lock.
+                await undo(uid)
+                return {"user_id": uid, "status": "forgotten_since_gather"}
         if written is None:
             return {"user_id": uid, "status": "erased_since_cycle"}
         # a promise gathered before an entity forget erased it must not stay stored (review on #2796): re-check the written
