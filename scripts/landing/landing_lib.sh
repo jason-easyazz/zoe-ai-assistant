@@ -381,7 +381,7 @@ landing_quiet_chat_release(){ { flock -u 7; exec 7>&-; flock -u 6; exec 6>&-; } 
 
 # landing_window_open: is the 12B night window genuinely open? A WINDOW_OPEN marker left behind by a FAILED restore (2026-11-06: the router would not start,
 # the marker stayed 2 h and paused every landing) must not pause landings forever. The marker is rewritten (mtime refreshed) after every unit the window
-# wakes, so one is STALE only when it is older than ZOE_NIGHT_MARKER_MAX_S (default 5400 s: the 65-min cap plus the restore) AND the pid that wrote it is
+# wakes, so one is STALE only when it is older than ZOE_NIGHT_MARKER_MAX_S (default 5400 s: the old 65-min cap plus the restore; the 95-min cap of the router-train stage is covered by the pid test, which a LIVE writer always passes) AND the pid that wrote it is
 # gone. A live owner, or a young marker, is always "open". Prints "STALE <age>s" on stdout (and returns 1) so the caller can log it loudly.
 landing_window_open(){
   local m="${ZOE_NIGHT_MARKER:-$HOME/.zoe/night-window/WINDOW_OPEN}" max="${ZOE_NIGHT_MARKER_MAX_S:-5400}" mt age pid
