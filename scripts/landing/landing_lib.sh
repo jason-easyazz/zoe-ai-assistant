@@ -347,6 +347,17 @@ _hold_batch_owned(){
   [ "$p" = batch ] && [ -n "${LANDING_BATCH_OWNER:-}" ] && [ "$pid" = "$LANDING_BATCH_OWNER" ]
 }
 
+# landing_voice_hold_drop_rearm <pr>: forget the re-arm record of a PR the batch isolated as FAILING its probe (rc 4, parked): the sweep recorded its earlier
+# arm, and the queue's final release must not put auto-merge back on a head that failed the replay.
+landing_voice_hold_drop_rearm(){ _hold_locked _hold_drop_rearm "$1"; }
+_hold_drop_rearm(){
+  local f=$LANDING_VOICE_HOLD_DISARMED
+  [ -e "$f" ] || return 0
+  grep -vE "^$1 " "$f" > "$f.drop.$$"; mv -f "$f.drop.$$" "$f"
+  [ -s "$f" ] || rm -f "$f"
+  return 0
+}
+
 # landing_voice_hold_release: drop the hold if THIS shell owns it, then re-arm what it disarmed. Safe in an EXIT trap, safe to repeat.
 landing_voice_hold_release(){ _hold_locked _hold_release; }
 _hold_release(){

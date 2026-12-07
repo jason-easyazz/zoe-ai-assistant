@@ -26,6 +26,10 @@ GENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.inv
 STUB = r'''#!/bin/bash
 # stub land_voice_pr.sh. probe-only: the combined commit fails iff its tree holds a bad_* file; per-PR: log the evidence it was handed.
 if [ -n "${LANDING_PROBE_COMMIT:-}" ]; then
+  if [ -n "${STUB_HOLD:-}" ]; then   # behave like the real lander towards the voice hold: take it (the sweep disarms + records), hand it back on exit
+    . "$(dirname "$0")/landing_lib.sh"; landing_voice_hold_take "$1" >/dev/null 2>&1
+    trap 'landing_voice_hold_handoff "${LANDING_BATCH_OWNER:-}" >/dev/null 2>&1' EXIT
+  fi
   c=$LANDING_PROBE_COMMIT
   files=$(git -C "$ZOE_LANDING_REPO" ls-tree -r --name-only "$c" | grep -v '^base' | sort | tr '\n' ',')
   echo "probe $files" >> "$CALLS"
@@ -64,6 +68,7 @@ class World:
         git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/main")
         self.base = git(self.repo, "rev-parse", "HEAD")
         self.heads: dict[str, str] = {}
+        self.armed: set[str] = set()      # PRs whose auto-merge is armed before the batch starts
         self.copy = tmp / "landing-copy"
         shutil.copytree(LANDING, self.copy)
         (self.copy / "land_voice_pr.sh").write_text(STUB)
@@ -86,7 +91,7 @@ class World:
         return self.heads[pr]
 
     def state(self) -> None:
-        self.rig.set_state({"prs": {pr: {"headRefOid": h} for pr, h in self.heads.items()}, "threads": {}})
+        self.rig.set_state({"prs": {pr: {"headRefOid": h, "armed": pr in self.armed} for pr, h in self.heads.items()}, "threads": {}})
 
     def queue(self, *prs: str) -> Path:
         q = self.tmp / "queue.txt"
@@ -474,6 +479,24 @@ def test_the_batch_keeps_one_voice_hold_and_re_arms_nothing_until_it_is_done(wor
         assert any(x.startswith("pr merge 9") and "--squash" in x and "--auto" in x for x in world.rig.gh_calls()), "cleanup must re-arm the swept PR"
     finally:
         owner.kill()
+
+
+def test_a_pre_armed_member_isolated_as_failing_is_not_re_armed_when_the_queue_releases_the_hold(world):
+    """PR2 and PR3 were armed BEFORE the batch; the lander's hold sweep disarms them and records them for re-arming. PR2 then fails bisection (rc 4, parked):
+    the queue's final release (landing_batch_cleanup, the REAL hold code) must re-arm PR3 but NOT PR2 - its failed head must not get auto-merge back.
+    Control: without the record being dropped, PR2 is re-armed on its failed head (red)."""
+    world.branch("1", {"f1.txt": "1"})
+    world.branch("2", {"bad_2.txt": "x"})
+    world.branch("3", {"f3.txt": "3"})
+    world.armed = {"2", "3"}
+    r = world.run_queue("1", "2", "3", STUB_HOLD="1")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert world.results() == {"1": "0", "2": "4", "3": "0"}, (world.results(), r.stdout)
+    calls = world.rig.gh_calls()
+    rearm = lambda n: [c for c in calls if c.startswith(f"pr merge {n} ") and "--squash" in c and "--auto" in c]
+    assert rearm("3"), f"the cleanup must still re-arm the member that did not fail: {calls}"
+    assert not rearm("2"), f"a PR isolated as failing must not be re-armed on its failed head: {rearm('2')}"
+    assert not (world.rig.home / "coord" / "voice-hold").exists(), "the queue's cleanup releases the hold"
 
 
 def test_an_ineligible_pr_run_solo_inside_a_batch_queue_also_hands_the_hold_back(world):

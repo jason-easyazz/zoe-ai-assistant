@@ -98,6 +98,7 @@ _batch_probe_set(){
         mkdir -p "$LANDING_ARTIFACT_DIR"
         python3 "$LANDING_DIR/batch_evidence.py" retag --repo "$LANDING_REPO" --artifact "$out" --head "$lhead" --pr "$lpr" --members "$names" --out "$LANDING_ARTIFACT_DIR/$lpr.json" 2>/dev/null
         _blog "#$lpr FAILED its probe (isolated by bisection) - rc 4, handled as a solo probe fail"; BATCH_RC[$lpr]=4
+        landing_voice_hold_drop_rearm "$lpr"      # an arm the sweep recorded for it must not be re-armed on this failed head when the queue releases the hold
       else
         half=$(( n / 2 )); _blog "combined probe NOT PASS for $n PRs - bisecting ($half + $((n-half)))"
         _batch_probe_set "${kept[@]:0:half}"; _batch_probe_set "${kept[@]:half}"

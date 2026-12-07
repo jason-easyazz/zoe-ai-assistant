@@ -14,7 +14,8 @@
 #                                   and NEVER update a branch or arm anything - but it DOES disarm the lead's own earlier auto-merge and take the voice hold (so
 #                                   nothing merges mid-probe; released on exit). LANDING_PROBE_LEAD_HEAD = the lead PR's head (push guard).
 #   LANDING_BATCH_EVIDENCE=<json> this PR was probed in a batch: no probe here; the batch evidence is bound to THIS PR's current head
-#                                   (batch_evidence.py bind: own-history + voice-free tree diff vs the probed prefix tree) and everything after the probe
+#                                   (batch_evidence.py bind: own-history + voice-free tree diff vs the probed prefix tree; a REFUSED bind falls back to a SOLO probe
+#                                   of that head - the serial voice gate - because exiting 5 livelocked two members editing different voice files) and everything after the probe
 #                                   (gate rerun, CI wait, rebind, `--match-head-commit` arm, wait MERGED) is the same code as a solo landing.
 . "$(dirname "${BASH_SOURCE[0]}")/landing_lib.sh"
 set -u; PR=$1; WT=$2; BR=$3; TITLE=$4; cd "$LANDING_REPO" || exit 1

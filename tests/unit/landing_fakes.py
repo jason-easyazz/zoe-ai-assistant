@@ -98,6 +98,9 @@ elif argv[:2] == ["pr", "merge"] and "--auto" in argv and pr_of(argv[2]).get("me
     json.dump(state, open(os.environ["FAKE_GH_STATE"], "w"))
 elif argv[:2] == ["pr", "merge"] and "--disable-auto" in argv and str(argv[2]) in state.get("disarm_fails", []):
     sys.exit(1)
+elif argv[:2] == ["pr", "merge"] and "--disable-auto" in argv and str(argv[2]) in state.get("prs", {}):
+    state["prs"][str(argv[2])]["armed"] = False      # a disarmed PR is no longer listed as armed (so a later sweep does not record it again)
+    json.dump(state, open(os.environ["FAKE_GH_STATE"], "w"))
 # pr merge / ready / update-branch, run ..., anything else: logged, succeed silently
 '''
 
