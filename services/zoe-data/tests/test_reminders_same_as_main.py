@@ -71,6 +71,10 @@ RECORDED = {
 NOT_RECORDED = {
     (_SPOKEN, "_execute_reminder_cancel_direct", "delete_reminder_record"):
         "new with the one-door change (main had no handler for it): pinned by the cancel-that tests in test_reminders_one_door.py",
+    ("proactive/triggers/reminders.py", "schedule_reminder", "clear_schedule_pending"):
+        "new (alembic 0087): bookkeeping of the create-time schedule obligation, not a change a member makes; pinned by test_reminder_schedule_obligation.py",
+    ("proactive/triggers/reminder_scan.py", "_recover_past_due", "clear_schedule_pending"):
+        "new (alembic 0087): the recovery pass's own bookkeeping; pinned by test_reminder_schedule_obligation.py",
 }
 
 

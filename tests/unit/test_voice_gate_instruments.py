@@ -118,19 +118,16 @@ def test_vanished_pid_enoent_is_dropped(tmp_path):
     assert "rc=1" in r.stdout and r.stderr == ""
 
 
-def _calendar_minutes(path):
-    m = re.search(r"^OnCalendar=\*-\*-\* (\d\d):(\d\d):00", path.read_text(), re.M)
-    assert m, path
-    return int(m.group(1)) * 60 + int(m.group(2))
-
-
 def test_serena_restart_is_after_the_voice_gate_not_inside_its_slot():
-    gate = _calendar_minutes(SYSTEMD / "zoe-voice-regression.timer")
-    serena = _calendar_minutes(SYSTEMD / "zoe-serena-pregate-restart.timer")
-    # the replay takes ~3 min (flock queue / timeout can stretch it): a restart in the gate's slot puts the ~85 min
-    # .gitignore walk's CPU/disk load into the STT timing (STT per audio-second ~250 ms vs ~168 at every other hour, 2026-11)
-    assert serena >= gate + 15, "the Serena restart must fire after the nightly voice replay has finished"
-    assert serena - gate <= 120, "keep the restart in the same quiet night slot, not in the morning"
+    """The ~85 min .gitignore walk after a Serena restart puts CPU/disk load into the STT timing (STT per audio-second ~250 ms vs ~168 at every other hour, 2026-11),
+    so the restart must come after the replay has finished. Since 2026-12-01 both are stages of the night flow (no timers): the ORDER is the guarantee."""
+    import sys as _sys
+    _sys.path.insert(0, str(REPO / "scripts" / "night"))
+    _sys.path.insert(0, str(REPO / "scripts" / "perf"))
+    import night_window as nw
+    order = {s.name: s.order for s in nw.FLOW_STAGES}
+    assert order["serena_restart"] > order["voice_regression"], "the Serena restart must run after the nightly voice replay has finished"
+    assert not (SYSTEMD / "zoe-voice-regression.timer").exists() and not (SYSTEMD / "zoe-serena-pregate-restart.timer").exists()
 
 
 def test_serena_restart_is_ordered_after_the_replay_unit():

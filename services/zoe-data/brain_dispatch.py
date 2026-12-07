@@ -994,9 +994,10 @@ def _claim_guarded(inner: AsyncIterator[str], message: str, user_id: str, kwargs
         if write_claim_guard.mode() == "off":
             return inner
         started = write_receipts.begin()
-        write_claim_guard.note_pending_capture(user_id, message)     # post-turn capture is queued for this turn: a memory claim is honest
+        # The post-turn capture queued for this turn (it makes a memory claim honest) is noted INSIDE the stream, after its
+        # off-loop warm-up: noting it here read the guard's lexicon on the event loop when a turn beat the start-up warm-up.
         return _ftt.tap(write_claim_guard.guard_stream(inner, user_id, started, user_text=message, implied_kind=implied,
-                                                       session_id=session_id), "claim_guard")
+                                                       session_id=session_id, note_capture=True), "claim_guard")
     except Exception:  # noqa: BLE001 - bookkeeping must never stop a turn
         logger.warning("write-claim guard unavailable - reply not checked", exc_info=True)
         return inner

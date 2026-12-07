@@ -905,6 +905,99 @@ def test_a_budget_spent_before_the_socket_is_touched_times_out_that_call_alone_a
             kernel.drop(skill)
 
 
+# ---- a late reply and a stale connection are not "the kernel is down" -------------------------------------------------------------
+def _counting_conns(monkeypatch) -> list:
+    """Every connection ``_Kernel`` tries to open, counted as the attempt starts (a connect that then fails is counted too)."""
+    opened: list = []
+
+    class Counting(os_shadow._Conn):
+        def __init__(self, *a, **k):
+            opened.append(1)
+            super().__init__(*a, **k)
+
+    monkeypatch.setattr(os_shadow, "_Conn", Counting)
+    return opened
+
+
+def _ask(kernel, budget_s, verb="item.add"):
+    return kernel.call(os_shadow.SKILL_BRAIN, "list_ask", time.monotonic() + budget_s, verb=verb, person=OWNER)
+
+
+def test_a_late_reply_fails_that_ask_alone_and_never_opens_the_circuit(door):
+    """Live 2026-12-07: one calendar ask missed its 150 ms by a few ms (the kernel had answered ``allowed``) and the next ask,
+    three seconds later, met the 5 s circuit: every area unchecked and every secure command refused for a slow answer. Now the
+    late ask alone times out, its connection is dropped (the late reply can never be read as the next ask's answer) and the
+    circuit stays shut. Control run: with main's ``except (KernelUnavailable, OSError)`` block the ``down_until`` assertion fails."""
+    import socket
+
+    kernel = os_shadow._Kernel()
+    door.stall = {("list_ask", 1): 0.4}                  # the first connection sits on its ask past the budget, then answers
+    try:
+        with pytest.raises(socket.timeout):
+            _ask(kernel, os_shadow.ASK_DEADLINE_S)
+        assert kernel.down_until == 0.0 and kernel.conns == {}
+        out = _ask(kernel, 1.0, verb="item.remove")      # at once: answered on a new connection, not ``circuit``
+        assert type(out["ask"]) is int and kernel.down_until == 0.0 and door.connections == 2
+        time.sleep(0.5)                                  # ask 1's late reply has now been written, to the dropped connection
+        again = _ask(kernel, 1.0, verb="item.check")     # the live connection reads ITS answer, never that late one (crossed)
+        assert type(again["ask"]) is int and again["ask"] != out["ask"] and door.connections == 2
+        assert [a["verb"] for a in door.ops("list_ask")] == ["item.add", "item.remove", "item.check"]
+    finally:
+        for skill in list(kernel.conns):
+            kernel.drop(skill)
+
+
+def test_a_connection_the_kernel_closed_while_idle_is_reopened_once_and_the_ask_answered(door, monkeypatch):
+    """The kernel closes a connection idle past its limit (300 s live). The service still held it, so the next ask failed at once
+    as ``unavailable`` and opened the circuit. Now a connection opened by an EARLIER call that turns out closed is reopened ONCE
+    inside the same budget and the ask sent again (the kernel never read it: the write met a closed peer). Control run: with
+    main's ``except`` block the second ask raises and opens the circuit."""
+    opened = _counting_conns(monkeypatch)
+    kernel = os_shadow._Kernel()
+    door.idle = 0.2
+    try:
+        assert type(_ask(kernel, 1.0)["ask"]) is int
+        time.sleep(0.5)                                  # past the kernel's idle limit: it has closed its end
+        out = _ask(kernel, os_shadow.ASK_DEADLINE_S, verb="item.remove")
+        assert type(out["ask"]) is int and kernel.down_until == 0.0
+        assert len(opened) == 2 and door.connections == 2    # the first connection, and exactly one reconnect
+        assert [a["verb"] for a in door.ops("list_ask")] == ["item.add", "item.remove"]    # sent once to the kernel that read it
+    finally:
+        for skill in list(kernel.conns):
+            kernel.drop(skill)
+
+
+def test_a_kernel_that_is_really_gone_opens_the_circuit_and_it_recovers_after_it(door, monkeypatch):
+    """The other side of the two tests above: the kernel stopped and its socket gone. The held connection is stale, the ONE
+    reconnect fails, so the ask is unavailable and the circuit opens; inside it the next ask is ``circuit`` with no connect
+    attempt; after it a kernel that is back is asked again. (``CIRCUIT_S`` shortened for the test only.) Control run: with the
+    ``self._down()`` after a failed connect removed the ``down_until`` assertion fails."""
+    monkeypatch.setattr(os_shadow, "CIRCUIT_S", 0.3)
+    opened = _counting_conns(monkeypatch)
+    kernel = os_shadow._Kernel()
+    back = None
+    try:
+        assert type(_ask(kernel, 1.0)["ask"]) is int
+        door.close()
+        Path(door.path).unlink(missing_ok=True)
+        with pytest.raises((os_shadow.KernelUnavailable, OSError)) as exc:
+            _ask(kernel, 1.0)
+        assert not (isinstance(exc.value, os_shadow.KernelUnavailable) and exc.value.args[:1] == ("circuit",))
+        assert kernel.down_until > time.monotonic() and len(opened) == 2    # the first connection and ONE failed reconnect
+        with pytest.raises(os_shadow.KernelUnavailable) as exc:
+            _ask(kernel, 1.0)
+        assert exc.value.args[:1] == ("circuit",) and len(opened) == 2      # no connect attempt inside the circuit
+        back = DoorKernel()
+        (door.state / "creds.json").write_text(json.dumps({"socket": back.path, "creds": {s: c.hex() for s, c in back.creds.items()}}))
+        time.sleep(0.35)
+        assert type(_ask(kernel, 1.0)["ask"]) is int and len(opened) == 3
+    finally:
+        for skill in list(kernel.conns):
+            kernel.drop(skill)
+        if back is not None:
+            back.close()
+
+
 def test_the_stdio_mcp_worker_treats_every_door_as_off(door, monkeypatch):
     """ORDERING (#2693 round 5): ``python mcp_server.py`` is a second process with its own (empty) erase stamps, so an ask it
     sent could be recorded after a forget zoe-data had confirmed. In that process every door reads off: it asks nothing and

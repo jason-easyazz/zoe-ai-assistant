@@ -1401,6 +1401,38 @@
    "what is it you do"
   ]
  },
+ "calendar_reask": {
+  "_note": "conversation_cues.calendar_reask_day: a short re-ask or correction that names ONE other day right after a calendar answer ('No, Friday.', 'what about Friday?', 'I meant tomorrow'). The WHOLE utterance (after 'lead_ins' and 'fillers' are taken off both ends) must fullmatch one of 'patterns', whose named group 'day' is the day. The caller supplies the freshness window and runs the same member-scoped READ for that day; it is never a write. A language with no section contributes nothing.",
+  "reviewed": true,
+  "lead_ins": [
+   "and what about", "what about", "how about", "and on", "no no", "not that", "i meant", "i mean", "i said",
+   "no", "nope", "sorry", "actually", "and", "oh", "wait", "um", "uh", "okay", "ok", "hey", "zoe", "well"
+  ],
+  "fillers": ["please", "then", "instead", "zoe", "sorry", "i mean", "i meant"],
+  "patterns": [
+   "(?:on |for )?(?P<day>monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tonight|tomorrow)"
+  ],
+  "examples": [
+   "No, Friday.",
+   "No friday",
+   "what about Friday?",
+   "Friday then",
+   "I meant Friday",
+   "sorry, on Friday",
+   "and tomorrow?",
+   "no, I said Tuesday"
+  ],
+  "not_reasks": [
+   "no",
+   "Friday is my favourite day",
+   "I work on Friday",
+   "add Friday to my calendar",
+   "remind me on Friday",
+   "no thanks",
+   "what's on at the cinema on Friday night",
+   "no, Friday and Saturday"
+  ]
+ },
  "smart_home_followup": {
   "_note": "conversation_cues.smart_home_followup: a bare pronoun command about the device just controlled ('turn it back on again' right after 'turn the light off'). The WHOLE utterance must be made of these words: 'verbs' + 'pronouns' + on/off/back, with 'fillers' ignored; a pronoun, or 'back' beside on/off, is required; 'back' with no on/off reverses the last action. 'self_contained' lists on/off words that already carry their object (a language that fuses the pronoun into the verb).",
   "reviewed": true,
