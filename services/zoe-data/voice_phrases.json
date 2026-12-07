@@ -76,7 +76,7 @@
       "variants": ["This was due at {due}, but it didn't reach you then: {reminder}"]
     },
     "reminder_missed": {
-      "_why": "proactive/triggers/reminders._show_missed: a one-shot found more than _STALE_ONE_SHOT_S late goes to the notification centre (title 'Missed reminder'), never pushed or spoken",
+      "_why": "proactive/triggers/reminders._show_missed: a one-shot found more than _STALE_ONE_SHOT_S late goes to the notification centre (title 'Missed reminder') instead of being pushed or spoken; with ZOE_NOTIFICATIONS off there is no centre and the reminder is delivered as on main",
       "variants": ["This was due at {due} and didn't reach you in time: {reminder}"]
     }
   }

@@ -3,7 +3,7 @@
 Rules pinned here (`proactive/triggers/reminders._fire_reminder`, `proactive/engine._catch_up_slot`):
   * on time (within `_LATE_AFTER_S` of send_at): the message and the row are exactly as before;
   * late (> 120 s): the reminder says when it was due, and the gap is written to the row's `last_error`;
-  * a ONE-SHOT later than `_STALE_ONE_SHOT_S` (3 h) is not pushed: it goes to the notification centre as missed and the row
+  * a ONE-SHOT later than `_STALE_ONE_SHOT_S` (3 h) goes to the notification centre as missed instead of being pushed or spoken, and the row
     is consumed with the gap recorded; a RECURRING one is never stale (one late catch-up);
   * catch-up after a restart: at most 5 fire at once, the rest 5 s apart, oldest due first.
 
@@ -210,7 +210,7 @@ async def test_late_first_attempt_never_claims_an_outage_even_when_paced_behind_
     assert "running" not in msg and "down" not in msg and "water the ferns" in msg and "due at" in msg
 
 
-# ── stale one-shot: shown as missed, never pushed ─────────────────────────────
+# ── stale one-shot: shown as missed instead of pushed ─────────────────────────────
 
 @pytest.mark.asyncio
 async def test_stale_one_shot_is_shown_as_missed_not_pushed(store, delivered):
@@ -384,10 +384,12 @@ async def test_missed_notice_retry_after_a_failed_consume_adds_no_second_notice(
     assert store.scheduled["s7"]["fired"] == 1
 
 
-# ── notifications switched off: delivered as before, never dropped ─────────────
+# ── notifications switched off: no centre, so delivered exactly as on main (said late) ───────
 
 @pytest.mark.asyncio
-async def test_stale_one_shot_is_delivered_when_notifications_are_off(store, delivered, monkeypatch):
+async def test_stale_one_shot_is_delivered_as_on_main_when_notifications_are_off_there_being_no_centre(store, delivered, monkeypatch):
+    """A stale one-shot goes to the notification centre instead of being pushed or spoken. With ZOE_NOTIFICATIONS off there is no
+    centre, so it is delivered exactly as on main (with the late "This was due at ..." wording), never consumed silently."""
     monkeypatch.setattr(notifications_store, "create_with_reason", _REAL_CREATE)      # the REAL store: it answers "off"
     monkeypatch.setenv("ZOE_NOTIFICATIONS", "off")
     _row(store, "s8", timedelta(hours=5))
@@ -412,3 +414,22 @@ async def test_the_live_nudge_for_a_missed_notice_carries_no_reminder_words(stor
     await reminders._fire_reminder("s9", "u-test", "water the ferns")
     assert len(sent) == 1 and sent[0][0][:2] == ("all", "notification_created")
     assert "ferns" not in repr(sent) and "message" not in sent[0][0][2] and "title" not in sent[0][0][2]
+
+
+# ── thresholds compare exact seconds ───────────────────────────────────────────
+
+@pytest.mark.asyncio
+async def test_a_reminder_120_9_seconds_late_is_late_not_on_time(store, delivered, monkeypatch):
+    fixed = datetime(2026, 12, 7, 9, 0, 0, tzinfo=UTC)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fixed
+
+    monkeypatch.setattr(reminders, "datetime", _Clock)
+    store.scheduled["s10"] = {"send_at": (fixed - timedelta(seconds=120.9)).isoformat(), "item_id": "", "attempts": 0,
+                              "message": "water the ferns", "user_id": "u-test"}
+    await reminders._fire_reminder("s10", "u-test", "water the ferns")
+    (msg,) = [d["message"] for d in delivered["pushed"]]
+    assert msg.startswith("This was due at ") and msg.endswith(": water the ferns")

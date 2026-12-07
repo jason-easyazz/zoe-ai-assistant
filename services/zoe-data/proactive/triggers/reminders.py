@@ -109,7 +109,7 @@ _STUCK_CLAIM_SECONDS = int(os.environ.get("ZOE_REMINDER_STUCK_CLAIM_S", "600"))
 # It is the stale-one-shot grace Hermes uses (cron/missed_runs.py), and it sits below APScheduler's own 300 s misfire grace,
 # so a short restart that APScheduler fires through itself is still worded as late.
 #
-# _STALE_ONE_SHOT_S (3 h): past this a ONE-SHOT is not pushed at all. It goes to the notification centre as missed and the
+# _STALE_ONE_SHOT_S (3 h): past this a ONE-SHOT goes to the notification centre as missed instead of being pushed or spoken, and the
 # row is consumed. A deploy restart is minutes; hours means zoe-data was down (overnight, a crash loop), and a one-shot about
 # a time of day ("at 3 call the school") pushed 3+ hours later arrives out of the blue after its moment has passed. Alarms
 # drop a missed ring after 600 s (alarms.MISSED_GRACE_S); a reminder is kept far longer because it can still be acted on,
@@ -174,7 +174,8 @@ async def _note_gap(scheduled_id: str, note: str, *, consume: bool = False) -> N
 
 async def _show_missed(scheduled_id: str, user_id: str, message: str, item_id: str, due_utc: datetime,
                        late_s: int, now_utc: datetime, erase_gen: int | None = None) -> bool:
-    """A stale one-shot: into the notification centre as missed, row consumed with the gap recorded. Not pushed, not spoken.
+    """A stale one-shot: into the notification centre as missed (instead of being pushed or spoken), row consumed with the gap recorded.
+    When ``ZOE_NOTIFICATIONS`` is off there is no centre: this returns False and the reminder is delivered as on main (said late).
 
     The write goes through ``notifications_store.create_with_reason`` (the one door): it takes the member's erase gate and drops the
     notice when an erase started or finished since ``erase_gen`` (the generation snapshotted when this fire was claimed, BEFORE the
@@ -367,9 +368,10 @@ async def _fire_reminder(pending_id: str, user_id: str = "", message: str = "") 
         # Late or stale (see _LATE_AFTER_S / _STALE_ONE_SHOT_S). A claim without send_at (an older row shape) is on time.
         now = datetime.now(timezone.utc)
         due = _parse_utc(_row_get(claim, "send_at"))
-        late_s = int((now - due).total_seconds()) if due else 0
-        if late_s > _LATE_AFTER_S:
-            if late_s > _STALE_ONE_SHOT_S and not await _is_recurring_reminder(item_id):
+        late_exact = (now - due).total_seconds() if due else 0.0     # thresholds compare the exact seconds: 120.9 s is late
+        late_s = int(late_exact)                                      # whole seconds, for the records and the log only
+        if late_exact > _LATE_AFTER_S:
+            if late_exact > _STALE_ONE_SHOT_S and not await _is_recurring_reminder(item_id):
                 if await _show_missed(pending_id, user_id, message, item_id, due, late_s, now, erase_gen):
                     return
                 # the notification centre is off: no missed notice can be kept, so the reminder is delivered (said late) below
