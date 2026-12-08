@@ -1,0 +1,181 @@
+"""The new-event card through the REAL ``voice_command`` (SIMULATION, no panel, no store): with ``ZOE_PANEL_EVENT_CARD`` off
+a spoken calendar create pushes main's ``calendar_event`` form and NO deadline task is ever created; on, it pushes the card,
+arms the server's deadline and speaks a read-back; a spelling fix said to an open card changes the field, keeps the
+capitals and is said back; a spoken yes saves through the card's one save; "undo that" in the window takes it back.
+
+Stand-ins as in ``test_no_friday_scene`` (its ``scene`` fixture): TTS, push, the speaker claim, everything after the turn's
+intent. The intent is an invented trigger word so no other tier can claim the turn. Invented ids and words only.
+"""
+from __future__ import annotations
+
+import sys
+import types
+
+import pytest
+
+import intent_router
+import panel_event_card as pec
+import panel_form_state
+import routers.voice_tts as voice_tts
+import write_receipts
+from test_no_friday_scene import OWNER, PANEL, say, scene  # noqa: F401  (scene is a fixture)
+
+pytestmark = pytest.mark.ci_safe
+
+TRIGGER = "zzqcal booking"
+
+
+@pytest.fixture
+def card_world(scene, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(panel_form_state, "_ACTIVE_FORMS", {})
+    monkeypatch.setattr(pec, "_RECENT", {})
+    write_receipts.reset()
+    pushed: list = []
+    scheduled: list = []
+    sent: list = []
+    made: list = []
+
+    async def _broadcast_form(panel_id, panel_type, data, title="", turn_key=None, owner_user_id=None, fields=None):
+        panel_form_state.set_active_form(panel_id, panel_type, data, owner_user_id=owner_user_id)
+        pushed.append({"panel_type": panel_type, "data": data, "title": title, "fields": fields})
+
+    class _B:
+        async def broadcast(self, channel, event, data):
+            sent.append(data["action"])
+
+    monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=_B(), panel_channel=lambda p: f"panel_{p}"))
+    monkeypatch.setattr(voice_tts, "_broadcast_action_form_panel", _broadcast_form)
+    monkeypatch.setattr(voice_tts, "_panel_can_see", lambda _p: True)
+    monkeypatch.setattr(pec, "schedule", lambda p, f: scheduled.append((p, f)))
+
+    real_detect = intent_router.detect_and_extract_intent
+
+    async def _detect(text, user_id, context=None):
+        if TRIGGER in str(text):
+            return intent_router.Intent("calendar_create", {"title": "Quiz night", "date": "thursday", "time": "4pm"})
+        return await real_detect(text, user_id, context=context)
+
+    monkeypatch.setattr(intent_router, "detect_and_extract_intent", _detect)
+    import fast_tiers
+
+    monkeypatch.setattr(fast_tiers, "keyword_intent_allowed", lambda *_a, **_k: True)
+
+    async def _execute_intent(intent, user_id):
+        made.append((user_id, intent.name, dict(intent.slots)))
+        write_receipts.record(user_id, "calendar", f"ev-{len(made)}", "create_event_record")
+        return f"Added {intent.slots['title']} to your calendar."
+
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+    return types.SimpleNamespace(pushed=pushed, scheduled=scheduled, sent=sent, made=made)
+
+
+async def _turn(text):
+    try:
+        return await say(text)
+    except BaseException as exc:      # the scene's "went past" marker for anything that is not the card
+        return {"lane": "past", "reply": None, "exc": type(exc).__name__}
+
+
+def test_flag_off_pushes_mains_form_and_never_creates_a_deadline(card_world, monkeypatch):
+    import asyncio
+
+    monkeypatch.delenv(pec.ENV, raising=False)
+    out = asyncio.run(_turn(f"{TRIGGER} please"))
+    assert card_world.pushed and card_world.pushed[0]["panel_type"] == "calendar_event"
+    assert card_world.pushed[0]["title"] == "New Calendar Event" and card_world.pushed[0]["fields"] is None
+    assert out["reply"] == "Here's your calendar event — check the details and tap Confirm to save."
+    assert card_world.scheduled == []
+    assert "form_id" not in panel_form_state.get_active_form(PANEL)
+
+
+def test_flag_on_pushes_the_card_and_arms_the_deadline(card_world, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv(pec.ENV, "1")
+    out = asyncio.run(_turn(f"{TRIGGER} please"))
+    assert card_world.pushed and card_world.pushed[0]["panel_type"] == pec.PANEL_TYPE
+    card = card_world.pushed[0]["data"]["card"]
+    assert card["auto_ok"] is True and card["speak_ms"] >= int(pec.SPEECH_MARGIN_S * 1000)
+    assert card_world.pushed[0]["fields"]                      # what an old panel build draws instead
+    assert out["reply"].endswith("I'll add that unless you change it.") and "added" not in out["reply"].lower().replace("add that", "")
+    assert card_world.scheduled == [(PANEL, card["form_id"])]
+    assert panel_form_state.get_active_form(PANEL)["save_at"] is not None
+
+
+def test_spelling_fix_spoken_to_the_open_card(card_world, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    out = asyncio.run(_turn("Change the spelling of quiz to Kwiz"))
+    assert out["reply"] == "Title is now Kwiz night."
+    assert panel_form_state.get_active_form(PANEL)["slots"]["title"] == "Kwiz night"
+    upd = [a for a in card_world.sent if a["action_type"] == "panel_update_field"]
+    assert upd and upd[-1]["payload"]["field"] == "title" and upd[-1]["payload"]["value"] == "Kwiz night"
+
+
+def test_flag_off_the_same_words_to_mains_form_change_nothing(card_world, monkeypatch):
+    import asyncio
+
+    monkeypatch.delenv(pec.ENV, raising=False)
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    out = asyncio.run(_turn("Change the spelling of quiz to Kwiz"))
+    assert out["reply"] != "Title is now Kwiz night."
+    assert panel_form_state.get_active_form(PANEL)["slots"]["title"] == "Quiz night"
+
+
+def test_spoken_yes_saves_once_and_undo_takes_it_back(card_world, monkeypatch):
+    import asyncio
+
+    import calendar_service
+    from contextlib import asynccontextmanager
+
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    out = asyncio.run(_turn("That's right."))
+    assert out["reply"] == "Added Quiz night to your calendar." and len(card_world.made) == 1
+    again = asyncio.run(_turn("yes"))
+    assert len(card_world.made) == 1 and again["reply"] != out["reply"]
+
+    deleted: list = []
+
+    class _Cur:
+        async def fetchone(self):
+            return {"user_id": OWNER, "visibility": "family", "title": "Quiz night"}
+
+    class _Db:
+        async def execute(self, *_a):
+            return _Cur()
+
+    @asynccontextmanager
+    async def _ctx():
+        yield _Db()
+
+    async def _spoken_delete(db, *, event_id, user_id, deleted_at, owner=None, visibility=None, stamps_at=None):
+        deleted.append(event_id)
+
+    monkeypatch.setitem(sys.modules, "database", types.SimpleNamespace(get_db_ctx=_ctx))
+    monkeypatch.setattr(calendar_service, "spoken_delete_event_record", _spoken_delete)
+    monkeypatch.setattr(calendar_service, "stamps_now", lambda: None)
+    pec._RECENT[PANEL] = {"event_id": "ev-1", "user_id": OWNER, "title": "Quiz night", "until": 1e18}
+    undo = asyncio.run(_turn("undo that"))
+    assert undo["reply"] == pec.UNDONE_LINE and deleted == ["ev-1"]
+
+
+def test_cancel_word_discards_the_card(card_world, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    out = asyncio.run(_turn("no"))
+    assert out["reply"] == "Okay, cancelled." and panel_form_state.get_active_form(PANEL) is None and card_world.made == []
+
+
+def test_a_spoken_title_keeps_its_capitals(card_world, monkeypatch):
+    import asyncio
+
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    out = asyncio.run(_turn("Call it Piano Night at McKenzie Hall"))
+    assert panel_form_state.get_active_form(PANEL)["slots"]["title"] == "Piano Night at McKenzie Hall"
+    assert out["reply"] == "Title is now Piano Night at McKenzie Hall."

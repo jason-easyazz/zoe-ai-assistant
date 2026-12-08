@@ -1,0 +1,62 @@
+---
+type: Reference
+title: The panel's new-event card - the event sheet before it is saved, spoken spelling fixes, auto-add and undo
+description: Flag-dark ZOE_PANEL_EVENT_CARD (default OFF; off = main's calendar action form, byte for byte). A spoken calendar create shows the event sheet filled with what Zoe understood; every row changes by touch (steppers, chips) or voice ("change the spelling of X to Y", "make it Friday"); the server adds it after 5 quiet seconds when the day AND time were said, else waits for a tap or a yes; an 8 s "Added to your calendar - Undo" strip takes it back.
+tags: [calendar, touch-ui, voice-path, flag-dark, panel]
+timestamp: 2026-12-08T00:00:00+08:00
+---
+
+# The new-event card (`panel_event_card.py`, `ZOE_PANEL_EVENT_CARD`)
+
+Owner, 2026-12-08: "rather than a box where you confirm the new calendar event, you should just have a card with all the
+details and the option to edit it"; "I would want to ask Zoe to change the spelling and see it change"; and the decision
+"if no response is given or edits made, the card will disappear after 5 seconds and be automatically added".
+
+## Flow
+
+1. A spoken calendar create on a live panel (`routers/voice_tts.py`, the `calendar_create` panel branch). Flag off: main's
+   `calendar_event` action form, unchanged. Flag on: `panel_event_card.build_card` makes the card data (the event fields +
+   `card`: `form_id`, `defaulted` = the fields Zoe guessed, `auto_ok`, `wait_ms`, `undo_ms`, `speak_ms`). Zoe's line is a
+   read-back that ends with what happens next ("Quiz night, Thursday at 4 PM. I'll add that unless you change it."); it
+   never says "added" before a row exists. The audio is made FIRST, and the push carries `panel_type: "calendar_event_card"`
+   plus `fields` (what an estate without the card draws: the old generic form).
+2. The deadline is the SERVER's. `arm` binds `form_id`, `auto_ok` and `save_at` to the panel's active form
+   (`panel_form_state`) and `schedule` starts one task per card. `save_at` = now + the reply audio's own length (read from its
+   WAV header; words / 2.5 s when it is not a WAV) + `SPEECH_MARGIN_S` (1 s) + `AUTO_ADD_WAIT_S` (5 s). The voice path has no
+   "the panel finished speaking" signal (the daemon plays the returned audio and tells nobody), so the audio length is the
+   closest true measure. A panel that drops off does not stop the save.
+3. `auto_ok` only when the day AND the time were both said and the title is not a bare day word (`calendar_service.is_bare_title`).
+   Otherwise the card shows "Check this" on the guessed rows and waits for a tap or a spoken yes; it never adds itself.
+4. Any touch (`POST /api/ui/panel/form/card`, one field or a bare touch) or spoken edit restarts the wait from now; an open
+   stepper/chip row or "Say it" holds it (`paused`) until the change is heard or the row is closed.
+5. ONE save per card (`save_card`): the form is taken OUT of the active-form table before the write, so the tap, a spoken
+   yes and the deadline cannot double-save; the second is a no-op ("already"). The write is the same `calendar_create`
+   executor the Confirm button uses (create executor, kernel door, write receipt). A refused write (a bare title, the kernel
+   said no) puts the card back with the reason on its status line and never auto-adds again.
+6. After a save the panel shows "Added to your calendar" with **Undo** for `UNDO_WINDOW_S` (8 s; the server holds 4 s of
+   grace). Undo (`POST /api/ui/panel/form/undo`, or "undo that" / "no, cancel that" while no other card is open) deletes the
+   event THIS save created - identified by its write receipt (exactly one, or no undo is offered) and re-checked by owner
+   and title - through `calendar_service.spoken_delete_event_record`.
+
+## Spoken edits while the card is open
+
+Matched before anything else on the card's turn, case-insensitive, capitals kept as heard: "change / correct / fix the
+spelling of X to Y", "X is spelled Y", "it's spelled Y", "spell it Y", letter by letter ("that's S-A-O-I-R-S-E", joined, a
+capital first when the word it replaces had one). X is found as a whole word in the title, then the place, then the notes;
+absent or in two fields = a short question and nothing changes. With no X the closest word wins only when it is clearly
+the one. Field edits: "call it X", "change the time to 4" (a bare hour keeps the afternoon the card was in), "make it
+Friday", "move it to the 12th" (the card's month, then the repo's own parser), "make it an hour and a half", "it's at
+<place>", "make it a work event". Card-only yes/no words: "that's right", "add it" / "no", "nope", "don't add it". Anything
+else goes to ordinary chat; the old form's parser never sees a card turn.
+
+## Known limits
+
+- The calendar_create executor stores title, day, time and category only (main's behaviour for the old form too): the
+  length, place and notes on the card are shown and edited but not written. Not changed here ("nothing else about calendar
+  creation changes").
+- A spoken edit after a wake word (not via "Say it") is not known to the server until the words arrive; a slow utterance
+  can land after the 5 s. The undo strip is the net for that.
+- "On your phone" opens the desktop calendar to add it there; it cannot edit this unsaved draft.
+
+Pinned by `services/zoe-data/tests/test_panel_event_card.py`, `test_panel_event_card_voice.py` (the real `voice_command`)
+and `test_touch_event_card_harness.py` (`services/zoe-ui/dist/test_touch_event_card.js`).
