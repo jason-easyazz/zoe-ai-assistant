@@ -98,9 +98,10 @@ async def test_operator_commands_report_multica_failures(monkeypatch, caplog):
     assert move == "I couldn't update that Multica ticket right now."
     assert split == "I couldn't split that Multica ticket right now."
     assert listed == "I couldn't list Multica tickets in `blocked` right now."
-    assert "move unavailable" in caplog.text
-    assert "split unavailable" in caplog.text
-    assert "list unavailable" in caplog.text
+    # each failure is logged, by its class: an error's message is never written to the log (it can quote what was asked)
+    for name in ("engineering_ticket_move_todo", "engineering_ticket_split", "engineering_ticket_list"):
+        assert f"{name}: RuntimeError" in caplog.text
+    assert "unavailable" not in caplog.text
 
 
 @pytest.mark.asyncio

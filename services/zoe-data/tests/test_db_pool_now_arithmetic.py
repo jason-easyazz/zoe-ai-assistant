@@ -202,4 +202,4 @@ async def test_negative_control_pre_fix_rewrite_fails_the_add(brain_env, monkeyp
     assert out["ok"] is False
     assert brain_env.inserted == []
     assert write_receipts.since("demo-member", started, ["list"]) == []
-    assert "operator does not exist: text - interval" in caplog.text
+    assert "list_add direct execution unavailable: UndefinedFunctionError" in caplog.text      # the class: the log never carries the message
