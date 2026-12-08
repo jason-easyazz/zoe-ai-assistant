@@ -1763,12 +1763,23 @@ def test_a_window_whose_restore_failed_says_so_in_its_marker(tmp_path):
     def state(cfg):
         return json.loads(cfg.marker.read_text())["state"]
 
+    def watch_alarm(win, c, seen):
+        """The marker's state AT THE MOMENT the alarm runs: the owner is alive and busy writing the alarm, so a retry refused by the lock right then must not find "open"."""
+        real = win.alarm
+
+        def alarm(failed):
+            seen.append(state(c))
+            return real(failed)
+        win.alarm = alarm
+
     w, host, cfg = make(tmp_path / "a", unhealthy=(nw.BRAIN,))                 # path 1: the brain never answers /health
     w.stopped, w.opened = [nw.BRAIN, nw.KOKORO], True
     w.write_marker()
     assert state(cfg) == "open"
+    seen = []
+    watch_alarm(w, cfg, seen)
     assert w.restore() is False and w.restore_status.startswith("NOT HEALTHY")
-    assert state(cfg) == "restore_failed"
+    assert state(cfg) == "restore_failed" and seen == ["restore_failed"]      # marked BEFORE the alarm, not after it
 
     w2, host2, cfg2 = make(tmp_path / "b")                                    # path 2: the safety net
     w2.stopped, w2.opened = [nw.BRAIN], True
@@ -1778,8 +1789,33 @@ def test_a_window_whose_restore_failed_says_so_in_its_marker(tmp_path):
     def boom():
         raise RuntimeError("injected: a bug in the restore's own code")
     w2.restore_all = boom
+    seen2 = []
+    watch_alarm(w2, cfg2, seen2)
     assert w2.restore() is False and w2.restore_status.startswith("NOT HEALTHY")
-    assert state(cfg2) == "restore_failed"
+    assert state(cfg2) == "restore_failed" and seen2 == ["restore_failed"]
+
+
+def test_a_marker_rewrite_that_fails_half_way_leaves_the_old_marker_whole(tmp_path, monkeypatch):
+    """Review on the retry fix: the marker was rewritten with write_text, which truncates first; a kill or a failed write then left it empty, and an empty marker reads as
+    "no marker" - the list of units still to wake, lost right after a restore had failed. The rewrite is now temp file + fsync + os.replace."""
+    w, host, cfg = make(tmp_path)
+    w.stopped, w.opened = [nw.BRAIN, nw.KOKORO], True
+    w.write_marker()
+    before = cfg.marker.read_text()
+    assert json.loads(before)["stopped"] == [nw.BRAIN, nw.KOKORO] and json.loads(before)["state"] == "open"
+    real_fsync = os.fsync
+
+    def dies(fd):                                    # the text is written, the flush is done, and the process "dies" before the replace
+        raise OSError("injected: the disk went away mid-write")
+    monkeypatch.setattr(nw.os, "fsync", dies)
+    with pytest.raises(OSError):
+        w.mark_restore_failed()
+    assert cfg.marker.read_text() == before                                  # the old marker, byte for byte
+    assert [p.name for p in cfg.night_dir.iterdir() if p.name.endswith(".tmp")] == []      # and no half-written file left behind
+    monkeypatch.setattr(nw.os, "fsync", real_fsync)
+    w.mark_restore_failed()
+    after = json.loads(cfg.marker.read_text())
+    assert after["state"] == "restore_failed" and after["stopped"] == [nw.BRAIN, nw.KOKORO]
 
 
 def test_a_restore_only_never_races_a_window_that_is_still_running(tmp_path):
