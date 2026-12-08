@@ -3268,12 +3268,26 @@ def _reminder_words(text: str) -> set[str]:
     return out
 
 
+def _reminder_marks(text: str) -> set[str]:
+    """The one-letter and number words of a title or a request ("vitamin B", "bin 2"): they tell two near-twins apart, and the
+    filler list would drop some of them ("a", "i")."""
+    return {w for w in re.findall(r"[a-z0-9]+", str(text or "").casefold()) if len(w) == 1 or w.isdigit()}
+
+
+def _reminder_marks_differ(query: str, title: str) -> bool:
+    """True when the request names one mark and the title carries a DIFFERENT one: "take vitamin A" is not the "Take vitamin B"
+    reminder (review 2026-12-08: "a" is filler, so the words alone matched and the wrong reminder was deleted). A mark on one
+    side only is no conflict ("take a nap" still finds "Take nap"; "the one I set about vitamin B" still finds "Take vitamin B")."""
+    q, t = _reminder_marks(query), _reminder_marks(title)
+    return bool(q - t) and bool(t - q)
+
+
 def _named_reminder_matches(query: str, rows: list[dict]) -> list[dict]:
     """The rows whose title holds EVERY meaningful word of ``query``; one whose whole title IS the query wins alone. Pure."""
     want = _reminder_words(query)
     if not want:
         return []
-    hits = [r for r in rows if want <= _reminder_words(r.get("title") or "")]
+    hits = [r for r in rows if want <= _reminder_words(r.get("title") or "") and not _reminder_marks_differ(query, r.get("title") or "")]
     exact = [r for r in hits if _reminder_words(r.get("title") or "") == want]
     return exact if len(exact) == 1 else hits
 

@@ -604,3 +604,22 @@ def test_a_bare_set_a_timer_does_not_use_the_parsers_default_length():
     assert chat._form_needs("timer_create", {"minutes": 25}, "Set a Twenty Five minute timer") == ""
     # no words to go by (a caller with slots only): the slot decides, as before
     assert chat._form_needs("timer_create", {"minutes": 7}) == ""
+
+
+def test_a_named_cancel_never_takes_the_near_twin_with_a_different_mark():
+    """Review 2026-12-08: "cancel my reminder to take vitamin A" deleted the only reminder, "Take vitamin B": "a" is filler, so
+    {take, vitamin} matched. A title with its own one-letter or number mark that the request contradicts is not a match."""
+    b = {"id": "r-b", "title": "Take vitamin B"}
+    assert intent_router._named_reminder_matches("take vitamin A", [b]) == []
+    assert intent_router._named_reminder_matches("cancel my reminder to take vitamin A", [b]) == []
+    assert intent_router._named_reminder_matches("take vitamin B", [b]) == [b]
+    a = {"id": "r-a", "title": "Take vitamin A"}
+    assert intent_router._named_reminder_matches("take vitamin A", [a, b]) == [a]
+    two = {"id": "r-2", "title": "Put out bin 2"}
+    assert intent_router._named_reminder_matches("put out bin 3", [two]) == []
+    assert intent_router._named_reminder_matches("put out bin 2", [two]) == [two]
+    # a mark on one side only is no conflict
+    nap = {"id": "r-n", "title": "Take nap"}
+    assert intent_router._named_reminder_matches("take a nap", [nap]) == [nap]
+    assert intent_router._named_reminder_matches("the one I set about vitamin B", [b]) == []      # extra words: no subset, as before
+    assert intent_router._named_reminder_matches("vitamin", [b]) == [b]
