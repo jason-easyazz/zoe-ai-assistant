@@ -677,6 +677,8 @@ async def close_action_form(
             from panel_form_state import get_active_form
 
             active = get_active_form(panel_id)
+            # The page dismissed THIS card: final on the server, whatever the close's own outcome or a late beat.
+            _pec.mark_dismissed(panel_id, form_id, (active or {}).get("owner_user_id") if (active or {}).get("form_id") == form_id else None)
             if active is not None and active.get("form_id") != form_id:
                 raise HTTPException(status_code=409, detail="That card is not the open one")
             if active is not None and not _pec.speaker_may_act(active, user.get("user_id")):
@@ -740,6 +742,17 @@ async def confirm_action_form(
 
     import panel_event_card as _pec
 
+    if _pec.enabled():
+        # Decided by the SERVER's active form, never by what the client claims: with a card open, a Confirm that names another
+        # type or another card id changes nothing (409); a card Confirm with no card open is a no-op below.
+        from panel_form_state import get_active_form as _get_af
+
+        _af = _get_af(panel_id) if panel_id else None
+        if _af is not None and _af.get("panel_type") == _pec.PANEL_TYPE:
+            _claimed_id = str(body.get("form_id") or "").strip()
+            if panel_type != _pec.PANEL_TYPE or (_claimed_id and _claimed_id != _af.get("form_id")):
+                raise HTTPException(status_code=409, detail="That is not the open card")
+
     if panel_type == _pec.PANEL_TYPE and _pec.enabled():
         # The new-event card: saved ONCE (the tap, a spoken yes and the auto-add deadline share one save; the second is a no-op),
         # through the same calendar_create executor; what is on the card wins over what the server last heard.
@@ -747,6 +760,12 @@ async def confirm_action_form(
                                      overrides={k: data.get(k) for k in _pec.EVENT_FIELDS if k in data}, via="tap")
         if not saved.saved and not saved.already and not saved.line:
             raise HTTPException(status_code=502, detail="Could not save the event")
+        if saved.already:
+            # Already saved (this card is the panel's most recent save) or gone unsaved (dropped, cancelled): never "Saved" for that.
+            _r = _pec.recent(panel_id)
+            _was = bool(_r and _r.get("form_id") and _r.get("form_id") == str(body.get("form_id") or ""))
+            return {"status": "ok", "panel_type": panel_type, "saved": False, "already": _was, "gone": not _was,
+                    "result": "", "undo_ms": 0}
         logger.info("form/confirm event card saved=%s already=%s", saved.saved, saved.already)
         return {"status": "ok", "panel_type": panel_type, "saved": saved.saved, "already": saved.already,
                 "result": saved.line, "undo_ms": int(_pec.UNDO_WINDOW_S * 1000) if saved.event_id else 0}

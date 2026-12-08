@@ -5163,10 +5163,10 @@
   // "Still showing this card", about once a second while it is on screen: the server's auto-add needs a fresh beat for THIS
   // card's id, so a card that is no longer shown (a dismissal whose close was lost) can never be saved by the deadline.
   var EVC_BEAT_MS=1000;
-  function evcBeat(){var e=_evc;if(!e||e.beating||!e.fid)return;var now=Date.now();if(e.lastBeat&&now-e.lastBeat<EVC_BEAT_MS)return;
+  function evcBeat(){var e=_evc;if(!e||e.beating||!e.fid||e.noAuto)return;var now=Date.now();if(e.lastBeat&&now-e.lastBeat<EVC_BEAT_MS)return;
     e.lastBeat=now;e.beating=true;e.seq=(e.seq||0)+1;      // numbered: order on the wire cannot matter to the server
     apiJson('POST','/api/ui/panel/form/card',{panel_id:e.pid,form_id:e.fid,beat:true,seq:e.seq,state:'showing'}).catch(function(){}).then(function(){e.beating=false;});}
-  function evcTick(){if(!evcLive()){evcStop();return;}evcPaint();if(_evc&&_evc.st==='idle')evcBeat();}
+  function evcTick(){if(!evcLive()){evcStop();return;}evcPaint();if(_evc&&(_evc.st==='idle'||(_evc.st==='error'&&!_evc.noAuto)))evcBeat();}
   function evcIdle(){var e=_evc;if(!e)return;if(e.idle)clearTimeout(e.idle);e.idle=setTimeout(function(){if(_evc===e)evcCancel();},EVC_IDLE_MS);}
   function evcStop(){var e=_evc;if(!e)return;if(e.tick)clearInterval(e.tick);if(e.idle)clearTimeout(e.idle);_evc=null;}
   function evcArm(delayMs,waitMs){var e=_evc;if(!e)return;var now=Date.now();e.startAt=now+Math.max(0,delayMs||0);e.dueAt=e.startAt+(waitMs||e.wait);}
@@ -5187,7 +5187,12 @@
     if(f){body.field=f;body.value=e.q[f];delete e.q[f];}else delete e.q._touch;
     e.busy=true;
     e.pf=apiJson('POST','/api/ui/panel/form/card',body).then(function(r){if(_evc===e)evcServerState(r);})
-      .catch(function(err){if(_evc===e&&/409/.test(String(err&&err.message))){e.st='error';e.line='This card has closed. Ask Zoe again.';evcRender();}})
+      .catch(function(err){if(_evc!==e)return;
+        if(/409/.test(String(err&&err.message))){e.st='error';e.line='This card has closed. Ask Zoe again.';evcRender();return;}
+        // Any other failure: the server may still hold the OLD value, so this card must never add itself. It stops beating
+        // (the server then never auto-saves it), marks the row to check, and waits for a tap on Add (which sends what is shown).
+        e.noAuto=true;e.auto=false;if(f&&e.def.indexOf(f)<0)e.def.push(f);
+        e.st='error';e.line='That change didn\u2019t reach Zoe. Check it, then tap Add to calendar.';evcRender();})
       .then(function(){e.busy=false;e.pf=null;if(_evc===e&&Object.keys(e.q).length)return evcFlush();});
     return e.pf;}
   function evcSet(field,value){var e=_evc;if(!e)return;e.draft[field]=String(value);e.def=e.def.filter(function(x){return x!==field;});evcSend(field,String(value));}
@@ -5205,11 +5210,11 @@
     return apiJson('POST','/api/ui/panel/form/close',{panel_id:pid,form_id:fid}).catch(function(err){
       if(/409/.test(String(err&&err.message)))return;      // this card is no longer the open one: nothing to close
       if(n+1<EVC_CLOSE_TRIES)setTimeout(function(){evcCloseSend(pid,fid,n+1);},Math.min(16000,1000*Math.pow(2,n)));});}
-  function evcCancel(){var e=_evc;if(!e)return;evcStop();
-    // "Dismissed" first (best effort): the server stops its automatic save for THIS card even if the close below is lost.
-    e.seq=(e.seq||0)+1;   // a dismissal is final on the server, whatever "showing" beat lands after it
-    if(e.fid)apiJson('POST','/api/ui/panel/form/card',{panel_id:e.pid,form_id:e.fid,beat:true,seq:e.seq,state:'dismissed'}).catch(function(){});
+  function evcCancel(){var e=_evc;if(!e)return;evcStop();      // evcStop: no further beats for this card
+    // The close FIRST (it marks the card dismissed-final on the server), then a dismissed beat for the same id (best effort).
     evcCloseSend(e.pid,e.fid,0);
+    e.seq=(e.seq||0)+1;
+    if(e.fid)apiJson('POST','/api/ui/panel/form/card',{panel_id:e.pid,form_id:e.fid,beat:true,seq:e.seq,state:'dismissed'}).catch(function(){});
     evcFade(function(){if(!_evc)estClose();});}
   function evcAdd(){var e=_evc;if(!e||e.st==='saving'||e.st==='saved')return;
     e.st='saving';e.line='';evcRender();
@@ -5217,6 +5222,7 @@
     Promise.resolve(wait).then(function(){return apiJson('POST','/api/ui/panel/form/confirm',{panel_type:'calendar_event_card',panel_id:e.pid,
       form_id:e.fid,data:e.draft});}).then(function(r){if(_evc!==e)return;
         if(r&&(r.saved||r.already))evcSaved(r.saved?(+r.undo_ms||0):0);
+        else if(r&&r.gone){e.st='error';e.line='This card has closed. Nothing was added.';e.auto=false;evcRender();}
         else{e.st='error';e.line=(r&&r.result)||'';e.auto=false;evcRender();}})
       .catch(function(err){if(_evc!==e)return;e.st='error';e.auto=false;
         e.line=/auth/.test(String(err&&err.message))?'Sign in on the panel to save this.':'Couldn’t save it. Nothing was added.';evcRender();});}

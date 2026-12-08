@@ -339,9 +339,40 @@ def beat(panel_id: Optional[str], form_id: Optional[str], seq: int, state: str =
     e["beat_seq_max"] = max(int(e.get("beat_seq_max", -1)), seq)
     if state == "dismissed":
         e["dismissed"] = True
+        mark_dismissed(panel_id, form_id, e.get("owner_user_id"))
     elif not e.get("dismissed"):
         e["showing_seq_max"] = max(int(e.get("showing_seq_max", -1)), seq)
     return True
+
+
+# panel_id -> {card id: (owner, until)}: cards the page dismissed (a close request or a dismissed beat for that id). FINAL on the
+# server, independent of any beat: the deadline never saves such a card, whatever arrives later. A new card id is unaffected.
+# Swept by expiry (the form TTL, so it outlives any card it names) on every access; cleared by member on a forget.
+_DISMISSED: dict[str, dict] = {}
+_DISMISSED_TTL_S = 600.0
+
+
+def _sweep_dismissed(now: Optional[float] = None) -> None:
+    t = time.monotonic() if now is None else now
+    for pid in list(_DISMISSED):
+        cards = _DISMISSED[pid]
+        for fid in [f for f, (_o, until) in cards.items() if t > until]:
+            cards.pop(fid, None)
+        if not cards:
+            _DISMISSED.pop(pid, None)
+
+
+def mark_dismissed(panel_id: Optional[str], form_id: Optional[str], owner_user_id: Optional[str] = None) -> None:
+    """The page dismissed THIS card (its close request, or a dismissed beat): it can never auto-save again."""
+    if not panel_id or not form_id:
+        return
+    _sweep_dismissed()
+    _DISMISSED.setdefault(panel_id, {})[form_id] = (str(owner_user_id or ""), time.monotonic() + _DISMISSED_TTL_S)
+
+
+def is_dismissed(panel_id: Optional[str], form_id: Optional[str]) -> bool:
+    _sweep_dismissed()
+    return bool(form_id) and form_id in _DISMISSED.get(panel_id or "", {})
 
 
 def _beat_counts(e: dict) -> bool:
@@ -391,7 +422,7 @@ async def _deadline(panel_id: str, form_id: str, *, sleep: Callable = asyncio.sl
         e = _entry(panel_id, form_id)
         if not e.get("auto_ok"):
             return              # a card that must wait for a person
-        if e.get("dismissed"):
+        if e.get("dismissed") or is_dismissed(panel_id, form_id):
             e["auto_ok"], e["save_at"] = False, None       # the page dismissed it: never an automatic save
             logger.info("event card: dismissed on the page, no automatic save")
             return
@@ -407,7 +438,7 @@ async def _deadline(panel_id: str, form_id: str, *, sleep: Callable = asyncio.sl
         if due(e, now):
             if e.get("wait_from_seq") is None:
                 e["wait_from_seq"] = int(e.get("beat_seq_max", -1))      # what was seen before the deadline began waiting
-            if _beat_counts(e):
+            if _beat_counts(e) and not is_dismissed(panel_id, form_id):
                 kernel_door.note_actor(e.get("owner_user_id"))      # who is acting: the member the card was made for
                 await save_card(panel_id, form_id=form_id, user_id=e.get("owner_user_id"), via="auto")
                 return
@@ -541,13 +572,41 @@ def recent(panel_id: Optional[str], *, now: Optional[float] = None) -> Optional[
     return _RECENT.get(panel_id or "")
 
 
+_CLOSE_TASKS: set = set()
+
+
 def forget_member(user_id: Optional[str]) -> int:
-    """A forget or a member delete (``forget_redact.clear_calendar_memo``): drop every recent-save record whose owner is them."""
+    """A forget or a member delete (``forget_redact.clear_calendar_memo``): everything of theirs the card keeps in process goes -
+    their recent-save records, their dismissed-final marks, and any OPEN card they own on any panel (its owner and verbatim
+    event fields leave ``panel_form_state``; clearing it moves the panel's generation, so its deadline task can never save it;
+    the panel is told to close it). Synchronous; the close push is scheduled when a loop is running."""
     uid = str(user_id or "").strip()
-    gone = [k for k, r in _RECENT.items() if uid and r.get("user_id") == uid]
+    if not uid:
+        return 0
+    gone = [k for k, r in _RECENT.items() if r.get("user_id") == uid]
     for k in gone:
         _RECENT.pop(k, None)
-    return len(gone)
+    for pid in list(_DISMISSED):
+        for fid in [f for f, (o, _u) in _DISMISSED[pid].items() if o == uid]:
+            _DISMISSED[pid].pop(fid, None)
+    n = len(gone)
+    try:
+        from panel_form_state import _ACTIVE_FORMS, clear_active_form
+
+        owned = [(pid, e.get("form_id")) for pid, e in list(_ACTIVE_FORMS.items())
+                 if e.get("panel_type") == PANEL_TYPE and str(e.get("owner_user_id") or "") == uid]
+    except Exception:  # noqa: BLE001
+        owned = []
+    for pid, fid in owned:
+        clear_active_form(pid)
+        n += 1
+        try:
+            t = asyncio.get_running_loop().create_task(_broadcast(pid, "panel_close_action_form", {"form_id": fid}, "forgot"))
+            _CLOSE_TASKS.add(t)
+            t.add_done_callback(_CLOSE_TASKS.discard)
+        except RuntimeError:
+            pass      # no loop (a script): the panel's card closes on its next touch (409) or its own idle timer
+    return n
 
 
 def undo_owner_ok(owner_user_id: Optional[str], caller_user_id: Optional[str]) -> bool:

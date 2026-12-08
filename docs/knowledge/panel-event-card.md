@@ -71,6 +71,17 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
   after an await only while `panel_event_card.still_current(panel, card id, generation)`; no step restores or re-registers form
   state unconditionally (a failed save comes back only if nothing changed; a superseded spoken create is never armed or pushed).
 - Undo consumes its window only after the delete landed: a transient failure keeps the retry.
+- The server is final on its own, independent of beats: a close request naming a card id, or any `dismissed` beat, puts that
+  id in a per-panel dismissed set (`mark_dismissed`, swept at the form TTL); the deadline never saves a dismissed card. A new
+  card id is unaffected. The page sends the close FIRST, then the dismissed beat, then no more beats.
+- Confirm is decided by the SERVER's active form, never the client's claimed `panel_type`: with a card open, a Confirm naming
+  another type or another card id gets 409 and changes nothing. A card Confirm for a card that is gone answers `gone` (never
+  "saved") unless that card is the panel's most recent save (`already`).
+- A forget or a member delete (`forget_redact.clear_calendar_memo`) also drops any OPEN card that member owns on any panel (its
+  fields leave `panel_form_state`, the generation moves so its deadline dies, the panel is told to close it) and their
+  dismissed marks.
+- A touch edit or pause the server did not accept (anything but 409): the card stops beating (so it can never auto-add), marks
+  the row "Check this", says the change did not reach Zoe, and keeps Add (which sends what is on screen).
 - The undo record is ONE per panel, the most recent save only: its event id, owner, card id and expiry, never a title or any
   words. An Undo names the card its strip was shown for: an older strip is dead once a newer card saved (409, nothing
   deleted), and a spoken "undo that" means the most recent save, inside its window. Records are swept at expiry on every

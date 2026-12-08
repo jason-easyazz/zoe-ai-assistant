@@ -869,3 +869,77 @@ def test_speech_seconds_reads_the_wav_length():
         w.writeframes(b"\0\0" * 24000 * 3)
     assert abs(pec.speech_seconds(buf.getvalue(), "audio/wav", "x") - 3.0) < 0.01
     assert pec.speech_seconds(b"", "audio/mpeg", "one two three four five") == 2.0
+
+
+# ── round 6 ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
+def test_a_close_for_the_card_is_final_whatever_beat_arrives_later(world):
+    """P1-1: the server is final on its own. A close request for the card id (here refused, so the card stays registered)
+    marks it dismissed-final; a late showing beat (sent before Cancel) then changes nothing: no save. A NEW card after it saves
+    normally. Red control: the ``mark_dismissed`` call removed from ``close_action_form`` -> the late beat saves it."""
+    from fastapi import HTTPException
+
+    import routers.ui_actions as ui
+
+    clock = _Clock()
+    fid = _open(clock, speak_s=0.0)
+    with pytest.raises(HTTPException):
+        asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": "guest", "role": "guest"}, db=None))
+    assert panel_form_state.get_active_form(PANEL)["form_id"] == fid and pec.is_dismissed(PANEL, fid)
+    asyncio.run(_run_until(fid, clock, clock.t + 60))          # showing beats keep arriving (late, and later still)
+    assert world.made == []
+    fid2 = _open(clock, speak_s=0.0)
+    assert not pec.is_dismissed(PANEL, fid2)
+    assert asyncio.run(_run_until(fid2, clock, clock.t + 60)) is True and len(world.made) == 1
+
+
+def test_forget_and_member_delete_drop_an_open_card_and_its_fields(world, monkeypatch):
+    """P1-2, through the real hooks: ``forget_redact.on_forget`` (the entity forget) and ``forget_redact.clear_turn_caches`` (what
+    ``memory_service.delete_user`` calls). The member's open card - owner and verbatim fields - leaves ``panel_form_state``, its
+    deadline can never save it, their dismissed marks go; another member's card stays. Red control: the open-card clearing
+    removed from ``panel_event_card.forget_member`` -> the fields stay and the deadline saves the card."""
+    import forget_redact
+
+    monkeypatch.delenv("ZOE_FORGET_REDACT", raising=False)
+    for hook in (lambda: asyncio.run(forget_redact.on_forget(OWNER, "Quiz")), lambda: forget_redact.clear_turn_caches(OWNER)):
+        clock = _Clock()
+        fid = _open(clock, speak_s=0.0)
+        panel_form_state.set_active_form("panel-two", pec.PANEL_TYPE, {"title": "Other"}, owner_user_id="member-other")
+        pec.mark_dismissed("panel-three", "f-old", OWNER)
+        hook()
+        assert panel_form_state.get_active_form(PANEL) is None
+        assert not any("Quiz" in str(v) for v in panel_form_state._ACTIVE_FORMS.values())
+        assert panel_form_state.get_active_form("panel-two") is not None and not pec.is_dismissed("panel-three", "f-old")
+        assert asyncio.run(_run_until(fid, clock, clock.t + 60)) is True and world.made == []
+        panel_form_state.clear_active_form("panel-two")
+
+
+def test_the_server_decides_the_confirm_path_from_its_own_active_form(world, monkeypatch):
+    """P1-3: a card is open; a Confirm that claims the OLD type (with or without the card id), or the card type with another
+    id, gets 409 and nothing is saved; the card's own Confirm saves once. Red control: the server-side guard removed -> the
+    old handler saves it (a second path past the card's one-save rule)."""
+    from fastapi import HTTPException
+
+    import routers.ui_actions as ui
+
+    async def _noop(*_a, **_k):
+        return 0
+
+    monkeypatch.setattr(ui.broadcaster, "broadcast", _noop)
+    clock = _Clock()
+    fid = _open(clock)
+    data = {"title": "Quiz night", "date": "2026-12-10", "time": "16:00"}
+    for body in ({"panel_type": "calendar_event", "panel_id": PANEL, "data": data},
+                 {"panel_type": "calendar_event", "panel_id": PANEL, "form_id": fid, "data": data},
+                 {"panel_type": pec.PANEL_TYPE, "panel_id": PANEL, "form_id": "f-other", "data": data}):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(ui.confirm_action_form(_Req(body), user={"user_id": OWNER}, db=None))
+        assert e.value.status_code == 409 and world.made == []
+    out = asyncio.run(ui.confirm_action_form(_Req({"panel_type": pec.PANEL_TYPE, "panel_id": PANEL, "form_id": fid, "data": data}),
+                                             user={"user_id": OWNER}, db=None))
+    assert out["saved"] is True and len(world.made) == 1
+    again = asyncio.run(ui.confirm_action_form(_Req({"panel_type": pec.PANEL_TYPE, "panel_id": PANEL, "form_id": fid, "data": data}),
+                                               user={"user_id": OWNER}, db=None))
+    assert again["already"] is True and len(world.made) == 1
+    gone = asyncio.run(ui.confirm_action_form(_Req({"panel_type": pec.PANEL_TYPE, "panel_id": PANEL, "form_id": "f-dropped",
+                                                     "data": data}), user={"user_id": OWNER}, db=None))
+    assert gone["gone"] is True and gone["already"] is False       # a dropped card is never reported as saved

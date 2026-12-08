@@ -354,7 +354,7 @@ async function check(name, fn) {
         assert.strictEqual(closes[0][2].form_id, 'f1');
     });
 
-    await check('Cancel tells the server "dismissed" for THIS card before the close; a push about another card is ignored', async () => {
+    await check('Cancel sends the close FIRST, then "dismissed" for THIS card; a push about another card is ignored', async () => {
         const b = panel();
         b.card.open(PAYLOAD());
         assert.strictEqual(b.card.update({ field: 'title', value: 'Older card', form_id: 'f-older' }), false);
@@ -362,8 +362,28 @@ async function check(name, fn) {
         tapOn(b, btnX(b, 'cancel')); await settle();
         const i = b.sent.findIndex((s) => s[2] && s[2].state === 'dismissed');
         const j = b.sent.findIndex((s) => s[1] === '/api/ui/panel/form/close');
-        assert(i >= 0 && b.sent[i][2].form_id === 'f1' && b.sent[i][2].beat === true && i < j, JSON.stringify(b.sent));
+        assert(i >= 0 && j >= 0 && b.sent[i][2].form_id === 'f1' && b.sent[i][2].beat === true && j < i, JSON.stringify(b.sent));
         assert(b.sent[i][2].seq > Math.max(0, ...b.sent.filter((x) => x[2] && x[2].state === 'showing').map((x) => x[2].seq)), 'dismissed is numbered after every showing beat');
+    });
+
+    await check('a failed edit never lets the card add itself: it stops beating, says so, marks the row, and keeps Add', async () => {
+        const b = panel((m, url, body) => {
+            if (url.endsWith('/form/card') && body && body.field) throw new Error('http 502');
+            if (url.endsWith('/form/confirm')) return { status: 'ok', saved: false, already: false, gone: true };
+            return { status: 'ok' };
+        });
+        b.card.open(PAYLOAD({ card: { form_id: 'f1', defaulted: [], auto_ok: true, wait_ms: 5000, undo_ms: 8000, speak_ms: 0 } }));
+        tapOn(b, btnX(b, 'cat')); await settle();
+        tapOn(b, b.modal.querySelector('.evchip[data-cat="work"]')); await settle(); await settle();
+        const st = b.modal.querySelector('.evcstat');
+        assert(/didn.t reach Zoe/.test(st.textContent) && /st-error/.test(st.className), st.textContent);
+        assert(b.modal.querySelector('.evcrow[data-row="category"] .evchk') || b.modal.querySelector('.evced'), 'row not marked');
+        const n = b.sent.filter((x) => x[2] && x[2].state === 'showing').length;
+        for (let i = 0; i < 30; i++) { b.now += 100; vm.runInContext('evcTick()', b); await settle(); }
+        assert.strictEqual(b.sent.filter((x) => x[2] && x[2].state === 'showing').length, n, 'kept beating after a failed edit');
+        assert(!btnX(b, 'add').disabled, 'Add must stay usable');
+        tapOn(b, btnX(b, 'add')); await settle();           // the server says the card is gone: never "Saved"
+        assert(/Nothing was added/.test(b.modal.querySelector('.evcstat').textContent));
     });
 
     // ── whole-page rules ──
