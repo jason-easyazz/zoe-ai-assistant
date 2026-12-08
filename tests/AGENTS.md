@@ -6,7 +6,7 @@ Repository-level test suites: unit, integration, performance, e2e, intent-system
 
 ## Ownership
 
-- `unit/`, `integration/`, `performance/`, `e2e/` — primary suites by level.
+- `unit/`, `integration/`, `e2e/` — primary suites by level (there is no `performance/` folder; perf scripts live in `scripts/perf/`).
 - `intent_system/`, `voice/`, `production/`, `manual/` — domain suites and manual procedures.
 - Service-local tests live with their service (e.g. `services/zoe-data/tests/`), not here.
 

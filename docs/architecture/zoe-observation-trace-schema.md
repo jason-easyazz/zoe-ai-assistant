@@ -1,5 +1,7 @@
 # Zoe Observation Trace Schema
 
+> **Historical (checked against the code 2026-12-08):** `services/zoe-data/zoe_observation_trace.py` still exists, but the self-evolution outcome modules named below (`zoe_evolution_outcome_memory.py`, `zoe_evolution_outcome_admission.py`) are no longer in `services/zoe-data/`. Read those parts as history.
+
 ## Purpose
 
 Zoe needs proof that memory and self-evolution are helping before those systems are wired into the hot path. The schema in `services/zoe-data/zoe_observation_trace.py` defines small evidence records for memory route decisions, recall, retain candidates, admission, contradiction, fallback, proposal, verification, outcome eval, and hardware-budget events.

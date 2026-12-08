@@ -1,6 +1,5 @@
 # Zoe Operator Runbook
 
-**Last updated:** 2026-04-04
 **Platform:** Jetson Orin (Zoe server) + Raspberry Pi (touch panel)
 
 ---
@@ -13,18 +12,16 @@ Services must be started in dependency order:
 1. docker compose up -d zoe-database      # PostgreSQL + pgvector (port 5432)
 2. docker compose up -d zoe-auth          # Authentication (port 8002)
 3. systemctl --user start llama-server    # Local LLM (port 11434)
-4. systemctl --user start hermes-agent     # Hermes agent gateway (port 8642)
-5. systemctl --user start openclaw-gateway # OpenClaw gateway (port 18789)
-6. systemctl --user start kokoro-tts       # TTS sidecar (port 10201)
-7. systemctl --user start zoe-data         # Data backend (port 8000)
-8. docker compose up -d homeassistant homeassistant-mcp-bridge
-9. docker compose up -d zoe-ui             # Nginx + UI (port 80/443)
+4. systemctl --user start kokoro-tts       # TTS sidecar (port 10201)
+5. systemctl --user start zoe-data         # Data backend (port 8000)
+6. docker compose up -d homeassistant homeassistant-mcp-bridge
+7. docker compose up -d zoe-ui             # Nginx + UI (port 80/443)
 ```
 
 **Stop order** (reverse):
 ```
 docker compose stop zoe-ui homeassistant-mcp-bridge homeassistant
-systemctl --user stop zoe-data kokoro-tts openclaw-gateway hermes-agent llama-server
+systemctl --user stop zoe-data kokoro-tts llama-server
 docker compose stop zoe-auth zoe-database
 ```
 
@@ -32,7 +29,6 @@ docker compose stop zoe-auth zoe-database
 ```bash
 systemctl --user restart zoe-data         # After Python code changes
 docker compose restart zoe-ui             # After nginx.conf or HTML changes
-systemctl --user restart openclaw-gateway # After openclaw.json changes
 ```
 
 ---
@@ -42,7 +38,6 @@ systemctl --user restart openclaw-gateway # After openclaw.json changes
 | Variable | Service | Default | Notes |
 |---|---|---|---|
 | `ZOE_UNAUTHENTICATED_ROLE` | zoe-data | (admin) | Set to `guest` for kiosk/public endpoints |
-| `OPENCLAW_AGENT_TIMEOUT_S` | zoe-data | 120 | Seconds before OpenClaw CLI times out |
 | `HA_ACCESS_TOKEN` | .env | — | Home Assistant long-lived token (named `zoe-data`) |
 | `ZOE_WAKE_ACK_PHRASE` | zoe-data + Pi daemon | — | Instant websocket wake transcript and optional TTS phrase after wake word |
 | `ZOE_WAKE_ACK_AUDIO_PATH` | zoe-data + Pi daemon | — | Pre-generated wake ack audio file served from cache before live TTS |
@@ -66,7 +61,6 @@ Full env matrix lives in `services/zoe-data/.env.example` and `assistant/.env`.
 | Edit any `.py` file in `services/zoe-data/` | `systemctl --user restart zoe-data` |
 | Edit `nginx.conf` | `docker compose restart zoe-ui` |
 | Edit `dist/**/*.html` or `dist/**/*.js` | `docker compose restart zoe-ui` |
-| Edit `openclaw.json` or skills | `systemctl --user restart openclaw-gateway` |
 | Edit `homeassistant/configuration.yaml` | `docker restart homeassistant` |
 | Edit `assistant/.env` (HA_ACCESS_TOKEN etc.) | `docker compose restart homeassistant-mcp-bridge` and `systemctl --user restart zoe-data` |
 | Update llama-server model | `systemctl --user restart llama-server` |
@@ -113,13 +107,6 @@ Full env matrix lives in `services/zoe-data/.env.example` and `assistant/.env`.
 
 ## Troubleshooting
 
-
-### OpenClaw 401 / token error
-```bash
-systemctl --user status openclaw-gateway
-journalctl --user -u openclaw-gateway --since "10 min ago"
-# Check token in ~/.openclaw/openclaw.json → api.token
-```
 
 ### HA returns 400 from nginx `/ha/` proxy
 - Check `homeassistant/configuration.yaml` has `trusted_proxies` block.
@@ -177,8 +164,6 @@ Rollback to 3.10: `docs/knowledge/python-312-venv-migration.md` §6.
 > never the reverse.
 
 ### Chat stays on "Zoe is typing…" indefinitely
-- OpenClaw timeout: check `OPENCLAW_AGENT_TIMEOUT_S` (default 120s).
-- Check: `journalctl --user -u openclaw-gateway --since "5 min ago"`
 - Nginx timeout: check `proxy_read_timeout` in `nginx.conf` (should be ≥ 130s for `/api/` routes).
 
 ### llama-server not responding
@@ -193,7 +178,7 @@ systemctl --user restart llama-server
 
 ## Backup / Rollback
 
-### Before HA config edits (automated by OpenClaw)
+### Before HA config edits
 ```bash
 cp assistant/homeassistant/configuration.yaml \
    assistant/homeassistant/configuration.yaml.bak.$(date +%Y%m%d)
@@ -237,8 +222,6 @@ systemctl --user start zoe-data
 | HA bridge | `http://localhost:8007/entities` | `{"count": N}` (N > 0) |
 | HA | `http://localhost:8123` | HA login page |
 | llama-server | `http://localhost:11434/health` | `{"status":"ok"}` |
-| Hermes | `http://localhost:8642/health` | service-specific health response |
-| OpenClaw | `http://localhost:18789/health` | `{"ok":true}` |
 | nginx (HTTP) | `http://localhost/health` | 200 |
 | nginx (HTTPS) | `https://zoe.local/health` | 200 |
 
@@ -248,8 +231,7 @@ for url in \
   "http://localhost:8000/health" \
   "http://localhost:8002/health" \
   "http://localhost:8007/entities" \
-  "http://localhost:11434/health" \
-  "http://localhost:18789/health"; do
+  "http://localhost:11434/health"; do
   STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$url")
   echo "$STATUS  $url"
 done
@@ -263,10 +245,8 @@ done
 - [ ] `python3 tools/audit/validate_structure.py` — clean
 - [ ] `python3 tools/audit/validate_critical_files.py` — clean
 - [ ] Manual smoke: send one chat message → streaming response visible
-- [ ] Manual smoke: say "setup home assistant" → OpenClaw opens browser
 - [ ] HA proxy test: `curl -I https://zoe.local/ha/` → not 400/403
 - [ ] Panel test (if hardware present): tap orb → voice command → TTS reply
-- [ ] Check nginx timeouts ≥ `OPENCLAW_AGENT_TIMEOUT_S + 10s`
 - [ ] No secrets in git: `git diff --name-only | grep -E "\.env$|token|secret"`
 
 ---
@@ -275,14 +255,12 @@ done
 
 | Port | Service | Who connects |
 |---|---|---|
-| 8000 | zoe-data | zoe-ui nginx, OpenClaw, Pi daemon |
+| 8000 | zoe-data | zoe-ui nginx, Pi daemon |
 | 5432 | zoe-database (Postgres) — **127.0.0.1 only** | zoe-data (localhost); containers via `zoe-database:5432` |
 | 8002 | zoe-auth | zoe-data |
 | 8007 | homeassistant-mcp-bridge — **127.0.0.1 only** (no inbound auth) | zoe-data (`127.0.0.1:8007`); HA via `homeassistant-mcp-bridge:8007` |
-| 8123 | Home Assistant | nginx (proxy to /ha/), OpenClaw browser |
-| 8642 | Hermes agent | zoe-data, background agent workflows |
-| 11434 | llama-server | zoe-data, Hermes |
-| 18789 | openclaw-gateway | zoe-data explicit/manual fallback |
+| 8123 | Home Assistant | nginx (proxy to /ha/) |
+| 11434 | llama-server | zoe-data |
 | 80/443 | nginx | browser, Pi kiosk |
 
 Pi → Jetson: needs HTTPS (443) for `/api/voice/*` and wss for WebSocket.
