@@ -31,12 +31,15 @@ GENERATED = {"docs/knowledge/flag-inventory.json", "docs/knowledge/flag-inventor
 EXEMPT_TREES = ("docs/knowledge/operator-skills",)
 MISSING_BASELINE: set[tuple[str, str]] = set()  # (folder, file) - see module docstring
 
+COMMENT = re.compile(r"<!--.*?-->", re.S)
+FENCE = re.compile(r"^[ \t]*```.*?^[ \t]*```", re.S | re.M)
 LINK = re.compile(r"\]\(([^)\s]+)\)")
 
 
 def index_targets(index_text: str, folder: str) -> set[str]:
     """Repo-relative paths the index links to (anchors stripped, URLs and pure anchors skipped, ``..`` collapsed)."""
     out = set()
+    index_text = FENCE.sub("", COMMENT.sub("", index_text))
     for raw in LINK.findall(index_text):
         if raw.startswith(("http://", "https://", "mailto:", "#")):
             continue
@@ -160,3 +163,10 @@ def test_control_exemption_is_exact_path_only(tmp_path):
 
 def test_control_urls_and_anchors_are_not_files():
     assert index_targets("[w](https://example.com) [h](#top) [a](a.md#s) [u](../y.md)", "docs/x") == {"docs/x/a.md", "docs/y.md"}
+
+
+def test_control_links_in_comments_and_code_fences_do_not_count(tmp_path):
+    spec = {"docs/x/index.md": "- [a](a.md)\n<!-- [b](b.md) -->\n```\n[c](c.md)\n```\n", "docs/x/a.md": "# a", "docs/x/b.md": "# b", "docs/x/c.md": "# c"}
+    out = _w(tmp_path, spec)
+    assert "docs/x/b.md: not linked from docs/x/index.md" in out and "docs/x/c.md: not linked from docs/x/index.md" in out
+    assert not any("a.md" in o for o in out)

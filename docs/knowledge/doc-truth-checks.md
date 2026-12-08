@@ -28,13 +28,13 @@ Fenced code blocks are not prose. `tests/unit/test_roadmap_flag_claims.py` still
 **Fixing a failure.** Edit the doc (correct the name or default, or reword a plan so the flag is not claimed as existing). If the claim is
 genuinely ambiguous (a design doc naming a flag it has not built yet, a retired flag kept as history), add it to `BASELINE` in the test
 file with one of the three reasons. The baseline is a ratchet counted by OCCURRENCE (file, flag, kind, and a count where a claim is made more than
-once): a new violation fails, a second occurrence of a baselined claim fails, and so does an entry whose violation has been fixed (delete it).
+once): there is no total ceiling, so a new claim cannot take a fixed one's place: a key not in the baseline fails, a second occurrence of a baselined claim fails, and so does an entry whose violation has been fixed (delete it).
 
 ## 2. Every docs folder's index lists its files - `tests/unit/test_doc_indexes.py`
 
 The check walks `docs/knowledge`, `docs/architecture` and `docs/research` at ANY depth. Wherever a folder holds markdown it needs an
 `index.md`; that index must link every sibling `.md` and every child folder that holds markdown (a link to the child's `index.md` counts),
-and every relative link in it must resolve. Generated docs that are deliberately untracked (see root `AGENTS.md`) are exempt by name and
+and every relative link in it must resolve (links inside HTML comments and fenced code blocks do not count). Generated docs that are deliberately untracked (see root `AGENTS.md`) are exempt by name and
 must be gitignored.
 
 One exempt tree, by exact path: `docs/knowledge/operator-skills`, a frozen retirement archive of copied skill files (preservation only,
