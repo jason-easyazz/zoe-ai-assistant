@@ -722,6 +722,19 @@ async def confirm_action_form(
         logger.warning("form/confirm refused: panel=%s type=%s guest session for a member's form", panel_id, panel_type)
         raise HTTPException(status_code=403, detail="Sign in on the panel to save this")
 
+    import panel_event_card as _pec
+
+    if panel_type == _pec.PANEL_TYPE and _pec.enabled():
+        # The new-event card: saved ONCE (the tap, a spoken yes and the auto-add deadline share one save; the second is a no-op),
+        # through the same calendar_create executor; what is on the card wins over what the server last heard.
+        saved = await _pec.save_card(panel_id, form_id=str(body.get("form_id") or "") or None, user_id=user_id,
+                                     overrides={k: data.get(k) for k in _pec.EVENT_FIELDS if k in data}, source="tap")
+        if not saved.saved and not saved.already and not saved.line:
+            raise HTTPException(status_code=502, detail="Could not save the event")
+        logger.info("form/confirm event card saved=%s already=%s", saved.saved, saved.already)
+        return {"status": "ok", "panel_type": panel_type, "saved": saved.saved, "already": saved.already,
+                "result": saved.line, "undo_ms": int(_pec.UNDO_WINDOW_S * 1000) if saved.event_id else 0}
+
     result_text = ""
     try:
         if panel_type == "calendar_event":
@@ -819,3 +832,54 @@ async def confirm_action_form(
 
     logger.info("form/confirm panel_type=%s user=%s result=%s", panel_type, user_id, _utag(result_text))
     return {"status": "ok", "panel_type": panel_type, "result": result_text}
+
+
+# ── The new-event card (ZOE_PANEL_EVENT_CARD; off = 404) ─────────────────────────────────────────────────────────────────────
+
+@router.post("/panel/form/card")
+async def event_card_touch(
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """A touch on the open new-event card: optionally ONE changed field (day, time, length, category - title, place and notes
+    are said or done on the phone), and whether a stepper or chip row is open (``paused``). The server's auto-add wait starts
+    again from now, so a spoken yes or the deadline saves what is on screen. Body: {panel_id, form_id, field?, value?, paused?}."""
+    import panel_event_card as _pec
+
+    if not _pec.enabled():
+        raise HTTPException(status_code=404, detail="Not found")
+    body = await request.json()
+    panel_id = str(body.get("panel_id") or "").strip() or None
+    form_id = str(body.get("form_id") or "").strip() or None
+    field = str(body.get("field") or "").strip()
+    if field:
+        if field not in _pec.TOUCH_FIELDS:
+            raise HTTPException(status_code=400, detail="That field is not changed by touch")
+        if not _pec.set_field(panel_id, field, str(body.get("value") if body.get("value") is not None else ""), form_id):
+            raise HTTPException(status_code=409, detail="The card is no longer open")
+    paused = body.get("paused")
+    st = _pec.touch(panel_id, form_id, paused=None if paused is None else bool(paused))
+    if st is None:
+        raise HTTPException(status_code=409, detail="The card is no longer open")
+    logger.info("panel/form/card field=%s paused=%s", field or "-", st.get("paused"))
+    return {"status": "ok", **st}
+
+
+@router.post("/panel/form/undo")
+async def event_card_undo(
+    request: Request,
+    user: dict = Depends(get_current_user),
+):
+    """The "Undo" on the "Added to your calendar" strip: deletes the event the card just added on this panel, that row only,
+    inside the undo window. Body: {panel_id}."""
+    import panel_event_card as _pec
+
+    if not _pec.enabled():
+        raise HTTPException(status_code=404, detail="Not found")
+    body = await request.json()
+    panel_id = str(body.get("panel_id") or "").strip() or None
+    ok = await _pec.undo_recent(panel_id)
+    logger.info("panel/form/undo undone=%s", ok)
+    if not ok:
+        raise HTTPException(status_code=409, detail="Too late to undo")
+    return {"status": "ok", "undone": True}

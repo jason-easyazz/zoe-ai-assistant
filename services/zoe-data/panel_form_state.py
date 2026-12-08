@@ -44,13 +44,19 @@ def set_active_form(
         and now <= prev["expire_at"]
     ):
         owner_user_id = prev.get("owner_user_id")
-    _ACTIVE_FORMS[panel_id] = {
+    entry = {
         "panel_type": panel_type,
         "slots": slots or {},
         "opened_at": now,
         "expire_at": now + _FORM_TTL_S,
         "owner_user_id": owner_user_id,
     }
+    # The new-event card (panel_event_card, flag-dark) binds its id + auto-add deadline to the live form; a re-registration of
+    # the SAME live card (the panel's own /panel/form/open) keeps them. Only card entries carry these keys.
+    if prev is not None and prev.get("panel_type") == panel_type and now <= prev["expire_at"] and "form_id" in prev:
+        for k in ("form_id", "auto_ok", "save_at", "paused"):
+            entry[k] = prev.get(k)
+    _ACTIVE_FORMS[panel_id] = entry
 
 
 def get_active_form(panel_id: str) -> Optional[dict]:

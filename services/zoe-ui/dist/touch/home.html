@@ -478,6 +478,53 @@
   .evd .evqrbox{display:flex;flex-direction:column;align-items:center;gap:10px;width:244px;padding:16px 16px 14px;border-radius:20px;background:#1d2234;border:1px solid rgba(255,255,255,.22);box-shadow:0 18px 50px rgba(0,0,0,.55)}
   .evd .evqrc{width:180px;height:180px;background:#fff;border-radius:12px;padding:8px}
   .evd .evqrcap{font-size:18px;text-align:center;line-height:1.25}
+  /* ---- The NEW-EVENT CARD (server flag ZOE_PANEL_EVENT_CARD): the event sheet before it is saved. Same tokens as the sheet;
+     every control >= 48 px; one open/close motion on the design system's motion tokens (off under reduced motion). ---- */
+  .estmc.evcard{min-height:0;max-height:96%}
+  .estmc.evcard.in{animation:evcin var(--sky-dur-base,320ms) var(--sky-ease-standard,cubic-bezier(.2,0,0,1)) both}
+  .estmc.evcard.out{animation:evcout var(--sky-dur-fast,180ms) var(--sky-ease-standard,cubic-bezier(.2,0,0,1)) both}
+  @keyframes evcin{from{opacity:0;transform:translateY(18px) scale(.97)}to{opacity:1;transform:none}}
+  @keyframes evcout{from{opacity:1;transform:none}to{opacity:0;transform:translateY(12px) scale(.98)}}
+  .evcard .evh{padding:22px 110px 16px 48px}
+  .evcard .evbadges{margin-bottom:10px}
+  .evcard .evnew{border-color:var(--accent);color:var(--accent);font-weight:600}
+  .evcard .evtrow{display:flex;align-items:center;gap:18px}
+  .evcard .evtrow .evt{flex:1;min-width:0;font-size:44px;margin:0}
+  .evcard .evt.none{color:var(--ink-soft);font-weight:500}
+  .evcard .evbody{padding:16px 48px;gap:14px 48px}
+  .evcard .evl{display:flex;align-items:center;gap:12px;margin-bottom:4px;min-height:24px}
+  .evcard .evl2{margin-top:16px}
+  .evcard .evchk{min-height:30px;padding:0 12px;font-size:14px;letter-spacing:.04em;text-transform:none}
+  .evcard .evcline{display:flex;align-items:center;gap:16px}
+  .evcard .evcline .evv{flex:1;min-width:0;font-size:25px}
+  .evcard .evnone{color:var(--ink-soft)}
+  .evcard .evcacts{display:flex;gap:10px;flex:none}
+  .evcard .evcacts.end{justify-content:flex-end;margin-top:12px}
+  .evcard .evbtn.evsm{min-height:52px;padding:0 20px;font-size:19px}
+  .evcard .evcrow.chg .evv{color:var(--accent);transition:color var(--sky-dur-slow,560ms)}
+  .evcard .evced{padding:14px 18px 16px;border-radius:20px;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12)}
+  .evcard .dtp{display:flex;gap:12px;align-items:flex-start;flex-wrap:wrap}
+  .evcard .dtg{display:flex;flex-direction:column;align-items:center;gap:6px}
+  .evcard .dtg button{width:64px;height:52px;border-radius:12px;border:1px solid rgba(255,255,255,.16);background:rgba(255,255,255,.08);color:#fff;font-size:16px;cursor:pointer;padding:0}
+  .evcard .dtg .dtv{font-size:24px;font-weight:600;font-variant-numeric:tabular-nums;min-width:64px;text-align:center;line-height:1}
+  .evcard .dtg .dtl{font-size:12px;color:var(--ink-faint);text-transform:uppercase;letter-spacing:.1em}
+  .evcard .dtsep{width:1px;align-self:stretch;background:rgba(255,255,255,.14);margin:2px 4px}
+  .evcard .evlens{display:flex;flex-wrap:wrap;gap:10px}
+  .evcard .evlen{min-height:56px;padding:0 22px;border-radius:999px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.07);color:var(--ink);font:inherit;font-size:20px;cursor:pointer}
+  .evcard .evlen.on{background:var(--accent);border-color:var(--accent);color:#0b0e17;font-weight:700}
+  .evcard .evcats{display:flex;flex-wrap:wrap;gap:10px}
+  .evcard .evchip{display:inline-flex;align-items:center;gap:8px;min-height:56px;padding:0 20px;border-radius:999px;border:2px solid var(--cc);font:inherit;font-size:19px;cursor:pointer}
+  .evcard .evchip.on{box-shadow:0 0 0 3px color-mix(in srgb,var(--cc) 40%,transparent);font-weight:700}
+  .evcard .evck{font-style:normal;width:16px}
+  .evcard .evcbar{height:4px;background:rgba(255,255,255,.08);overflow:hidden}
+  .evcard .evcbar i{display:block;height:100%;background:var(--accent);transform-origin:left center;transform:scaleX(0)}
+  .evcard .evcstat{font-size:19px;color:var(--ink-soft);padding:12px 0 0}
+  .evcard .evcstat.st-saved{color:#66d6a3;font-weight:600}
+  .evcard .evcstat.st-error{color:#ff9db0}
+  .evcard .evcstat.st-wait{color:var(--amber)}
+  .evcstrip{position:absolute;left:50%;bottom:28px;transform:translateX(-50%);z-index:72;display:flex;align-items:center;gap:22px;min-height:72px;padding:10px 12px 10px 28px;border-radius:22px;background:#1d2234;border:1px solid rgba(255,255,255,.22);box-shadow:0 18px 50px rgba(0,0,0,.55);font-size:22px;color:var(--ink);animation:evcin var(--sky-dur-base,320ms) var(--sky-ease-standard,cubic-bezier(.2,0,0,1)) both}
+  .evcstrip.done{padding-right:28px}
+  .evcstrip .evbtn{min-height:56px;padding:0 26px;border-radius:16px;border:1px solid rgba(255,255,255,.2);background:rgba(255,255,255,.1);color:var(--ink);font:inherit;font-size:21px;font-weight:600;cursor:pointer}
   .evd .evcats{display:flex;flex-wrap:wrap;gap:12px}
   .evd .evchip{display:inline-flex;align-items:center;gap:10px;min-height:60px;padding:0 26px 0 14px;border-radius:999px;border:2px solid var(--cc);font:inherit;font-size:22px;font-weight:600;cursor:pointer}
   .evd .evchip .evck{width:28px;height:28px;display:grid;place-items:center;font-style:normal;font-size:20px;font-weight:800;border-radius:50%;border:2px solid currentColor;flex:none}
@@ -5083,6 +5130,127 @@
   // Spoken "close" while the sheet is up (called from ZoeEstateVoice.transcript). Returns true when it closed.
   window.__evdVoiceClose=function(t){if(!evdLive()||!EVD||!EVD.isCloseUtterance(t))return false;evdClose();return true;};
 
+  // EVCARD-BEGIN ---- The NEW-EVENT CARD (server flag ZOE_PANEL_EVENT_CARD; the executor hands it a panel_show_action_form of
+  // panel_type "calendar_event_card" through window.__zoeEventCard). The event sheet before it is saved: rows change by touch
+  // (steppers, chips) or by voice (the server pushes panel_update_field); every touch goes to the server at once
+  // (POST /api/ui/panel/form/card) so a spoken yes or the server's auto-add saves what is on screen. The SERVER owns the
+  // auto-add deadline; this card only shows it (a thin bar, the seconds in words) and pauses it while a picker is open.
+  var EVC_SAVED_MS=900,EVC_IDLE_MS=600000,EVC_FADE_MS=200;
+  var _evc=null,_evcStrip=null;
+  function evcLive(){var m=document.getElementById('estModal');return !!(_evc&&m&&m.classList.contains('on')&&m.querySelector('.evcard'));}
+  function evcDraft(d){d=d||{};return {title:String(d.title||''),date:String(d.date||''),time:String(d.time||''),duration:String(d.duration||''),
+    category:String(d.category||'general'),location:String(d.location||''),notes:String(d.notes||''),recurring:String(d.recurring||'')};}
+  function evcStatusLine(){var e=_evc;if(!e)return '';if(e.st==='saving'||e.st==='saved'||e.st==='error')return e.line||'';
+    if(!e.auto)return 'Not saved yet · check it, then tap Add or say yes';
+    if(e.editor||e.paused||e.hold)return 'Not saved yet · waiting while you change it';
+    var now=Date.now();if(!e.dueAt||now<e.startAt)return 'Not saved yet';
+    var s=Math.max(0,Math.ceil((e.dueAt-now)/1000));return s>0?'Not saved yet · adding in '+s+' s':'Adding to your calendar…';}
+  function evcPaint(){var e=_evc,m=document.getElementById('estModal');if(!e||!m)return;
+    var st=m.querySelector('.evcstat');if(st){st.textContent=EVD.newCardStatus({status:e.st,statusLine:evcStatusLine()});
+      st.className='evcstat st-'+(e.st==='idle'&&!e.auto?'wait':e.st);}
+    var bar=m.querySelector('.evcbar i');if(bar){var now=Date.now(),f=0;
+      if(!RM&&e.auto&&e.st==='idle'&&e.dueAt){f=(e.editor||e.paused||e.hold)?(e.frozen||0):now<e.startAt?1:Math.max(0,(e.dueAt-now)/e.wait);if(!(e.editor||e.paused||e.hold))e.frozen=f;}
+      bar.style.transform='scaleX('+f.toFixed(3)+')';bar.parentNode.style.visibility=RM?'hidden':'';}}
+  function evcRender(first){var e=_evc,m=document.getElementById('estModal');if(!e||!m)return;
+    m.innerHTML=EVD.renderNewCard(e.draft,{defaulted:e.def,editor:e.editor,dtHtml:e.editor==='when'?_dtHtml():'',status:e.st,
+      statusLine:evcStatusLine(),first:!!first});
+    m.classList.add('on');m.onclick=evcClick;
+    if(e.editor==='when'){_dtWire(m);m.querySelectorAll('.dtp button[data-s]').forEach(function(b){b.addEventListener('click',evcDtChanged);});}
+    if(e.flash){var r=m.querySelector('.evcrow[data-row="'+e.flash+'"]');if(r)r.classList.add('chg');e.flash='';}
+    evcPaint();}
+  function evcTick(){if(!evcLive()){evcStop();return;}evcPaint();}
+  function evcIdle(){var e=_evc;if(!e)return;if(e.idle)clearTimeout(e.idle);e.idle=setTimeout(function(){if(_evc===e)evcCancel();},EVC_IDLE_MS);}
+  function evcStop(){var e=_evc;if(!e)return;if(e.tick)clearInterval(e.tick);if(e.idle)clearTimeout(e.idle);_evc=null;}
+  function evcArm(delayMs,waitMs){var e=_evc;if(!e)return;var now=Date.now();e.startAt=now+Math.max(0,delayMs||0);e.dueAt=e.startAt+(waitMs||e.wait);}
+  function evcServerState(r){var e=_evc;if(!e||!r)return;if(typeof r.paused==='boolean')e.paused=r.paused;
+    if(r.save_in_ms!=null&&e.auto){var now=Date.now();e.dueAt=now+r.save_in_ms;e.startAt=e.dueAt-e.wait;}evcPaint();}
+  function evcOpen(p){EVD=EVD||window.ZoeEventDetail;if(!EVD||!EVD.renderNewCard)return false;
+    var d=(p&&p.data)||{},c=d.card||{};
+    if(_evc)evcStop();
+    if(evdLive())evdClose();
+    _evc={pid:p.panel_id||'',fid:String(c.form_id||''),draft:evcDraft(d),def:(c.defaulted||[]).slice(),auto:!!c.auto_ok,
+      wait:+c.wait_ms||5000,undo:+c.undo_ms||8000,editor:null,st:'idle',line:'',q:{},busy:false,pf:null,paused:false};
+    if(_evc.auto)evcArm(+c.speak_ms||0,_evc.wait);
+    evcRender(true);_evc.tick=setInterval(evcTick,100);evcIdle();return true;}
+  // One request in flight at a time, newest value wins: a field change or a bare touch (restart the server's wait / pause it).
+  function evcSend(field,value){var e=_evc;if(!e)return Promise.resolve();if(field)e.q[field]=value;else e.q._touch=1;return evcFlush();}
+  function evcFlush(){var e=_evc;if(!e)return Promise.resolve();if(e.busy)return e.pf;var k=Object.keys(e.q);if(!k.length)return Promise.resolve();
+    var f=k.filter(function(x){return x!=='_touch';})[0],body={panel_id:e.pid,form_id:e.fid,paused:!!(e.editor||e.hold)};
+    if(f){body.field=f;body.value=e.q[f];delete e.q[f];}else delete e.q._touch;
+    e.busy=true;
+    e.pf=apiJson('POST','/api/ui/panel/form/card',body).then(function(r){if(_evc===e)evcServerState(r);})
+      .catch(function(err){if(_evc===e&&/409/.test(String(err&&err.message))){e.st='error';e.line='This card has closed. Ask Zoe again.';evcRender();}})
+      .then(function(){e.busy=false;e.pf=null;if(_evc===e&&Object.keys(e.q).length)return evcFlush();});
+    return e.pf;}
+  function evcSet(field,value){var e=_evc;if(!e)return;e.draft[field]=String(value);e.def=e.def.filter(function(x){return x!==field;});evcSend(field,String(value));}
+  function evcDtChanged(){var e=_evc;if(!e)return;var dt=_dtGet();
+    if(dt.date&&dt.date!==e.draft.date)evcSet('date',dt.date);
+    if(dt.time&&dt.time!==e.draft.time)evcSet('time',dt.time);
+    evcRender();}
+  function evcFade(then){var m=document.getElementById('estModal'),c=m&&m.querySelector('.evcard');
+    if(!c||RM){then();return;}c.classList.remove('in');c.classList.add('out');setTimeout(then,EVC_FADE_MS);}
+  function evcCancel(){var e=_evc;if(!e)return;evcStop();
+    apiJson('POST','/api/ui/panel/form/close',{panel_id:e.pid}).catch(function(){});
+    evcFade(function(){if(!_evc)estClose();});}
+  function evcAdd(){var e=_evc;if(!e||e.st==='saving'||e.st==='saved')return;
+    e.st='saving';e.line='';evcRender();
+    var wait=e.busy?e.pf:evcFlush();
+    Promise.resolve(wait).then(function(){return apiJson('POST','/api/ui/panel/form/confirm',{panel_type:'calendar_event_card',panel_id:e.pid,
+      form_id:e.fid,data:e.draft});}).then(function(r){if(_evc!==e)return;
+        if(r&&(r.saved||r.already))evcSaved(r.saved?(+r.undo_ms||0):0);
+        else{e.st='error';e.line=(r&&r.result)||'';e.auto=false;evcRender();}})
+      .catch(function(err){if(_evc!==e)return;e.st='error';e.auto=false;
+        e.line=/auth/.test(String(err&&err.message))?'Sign in on the panel to save this.':'Couldn’t save it. Nothing was added.';evcRender();});}
+  function evcSaved(undoMs){var e=_evc;if(!e)return;e.st='saved';e.line='';evcRender();
+    setTimeout(function(){if(_evc!==e)return;evcStop();evcFade(function(){if(!_evc)estClose();if(undoMs>0)evcShowStrip('added',undoMs,e.pid);});},EVC_SAVED_MS);}
+  function evcHideStrip(){if(_evcStrip){if(_evcStrip.t)clearTimeout(_evcStrip.t);if(_evcStrip.el&&_evcStrip.el.parentNode)_evcStrip.el.parentNode.removeChild(_evcStrip.el);_evcStrip=null;}}
+  function evcShowStrip(state,ms,pid){pid=pid||(_evcStrip&&_evcStrip.pid)||'';evcHideStrip();var stg=document.getElementById('stage');if(!stg||!EVD)return;
+    var w=document.createElement('div');w.innerHTML=EVD.renderAddedStrip(state);var el=w.firstChild;stg.appendChild(el);
+    var s={el:el,state:state,pid:pid};_evcStrip=s;s.t=setTimeout(function(){if(_evcStrip===s)evcHideStrip();},ms||8000);
+    var u=el.querySelector('[data-x="undo"]');
+    if(u)u.onclick=function(){u.disabled=true;apiJson('POST','/api/ui/panel/form/undo',{panel_id:s.pid})
+      .then(function(){if(_evcStrip===s)evcShowStrip('undone',1800);})
+      .catch(function(){if(_evcStrip===s)evcShowStrip('late',2500);});};
+    return s;}
+  function evcClick(ev){var e=_evc,m=document.getElementById('estModal');if(!e)return;
+    if(ev.target===m){evcCancel();return;}
+    evcIdle();
+    if(e.st==='saving'||e.st==='saved')return;
+    var chip=ev.target.closest('.evchip');
+    if(chip){evcSet('category',chip.getAttribute('data-cat'));evcRender();return;}
+    var len=ev.target.closest('.evlen');
+    if(len){evcSet('duration',len.getAttribute('data-min'));evcRender();return;}
+    var b=ev.target.closest('[data-x]');
+    if(ev.target.closest('.dtp')){return;}          // a stepper: evcDtChanged sends it
+    if(!b){e.hold=false;evcSend();return;}                         // any other touch on the card restarts the wait
+    var x=b.getAttribute('data-x');
+    if(e.st==='error'&&x!=='cancel'&&x!=='add'){e.st='idle';e.line='';}
+    e.hold=(x==='say');          // listening for a spoken change: the server holds the wait until it is heard
+    if(x==='cancel')evcCancel();
+    else if(x==='add')evcAdd();
+    else if(x==='when'){e.editor='when';_dtInit(e.draft.date,e.draft.time||null);evcSend();evcRender();}
+    else if(x==='cat'){e.editor='cat';evcSend();evcRender();}
+    else if(x==='done'){e.editor=null;evcSend();evcRender();}
+    else if(x==='say'){evcSend();panelVoice(b.getAttribute('data-f')==='location'?'Listening — say “it’s at …”':'Listening — say “call it …” or “change the spelling of …”');}
+    else if(x==='phone'){evcSend();evdQr('new',EVD.phoneEditUrl(location.origin,''));}
+    else evcSend();}
+  // Server pushes for the card: one field (a spoken edit), "_status" (a save that did not happen), and the close (saved / undone).
+  function evcUpdate(p){var e=_evc;if(!e||!evcLive())return false;p=p||{};var f=String(p.field||'');
+    if(f==='_status'){e.st=p.value==='error'?'error':e.st;e.line=String(p.line||'');e.auto=false;evcRender();return true;}
+    if(!(f in e.draft))return false;
+    e.hold=false;e.paused=false;e.draft[f]=p.value!=null?String(p.value):'';e.def=e.def.filter(function(x){return x!==f;});e.flash=f==='title'?'':f;
+    if(e.st==='error'){e.st='idle';e.line='';}
+    if(p.save_in_ms!=null)evcServerState({save_in_ms:p.save_in_ms});
+    evcRender();evcIdle();return true;}
+  function evcServerClose(p){p=p||{};
+    if(p.undone){if(_evcStrip)evcShowStrip('undone',1800);return true;}
+    var e=_evc;if(!e)return false;
+    if(p.form_id&&e.fid&&p.form_id!==e.fid)return false;
+    if(p.saved){if(e.st!=='saved')evcSaved(+p.undo_ms||0);return true;}
+    evcStop();evcFade(function(){if(!_evc)estClose();});return true;}
+  window.__zoeEventCard={open:evcOpen,update:evcUpdate,close:evcServerClose,live:function(){return evcLive();}};
+  // EVCARD-END
+
   // ---- Day: full-screen — today's events + reminders (+ comms when a source exists) ----
   function wireDay(){
     var ttl=document.getElementById('dayMeta'),host=document.getElementById('dayEvents'),rems=document.getElementById('dayRems');
@@ -5961,11 +6129,11 @@
     }).catch(function(){});}catch(e){}
 })();
 </script>
-<script src="/js/touch-event-detail.js?v=ed-3"></script>
+<script src="/js/touch-event-detail.js?v=ed-4"></script>
 <script src="/js/touch-voice-session.js?v=vs-7"></script>
 <script src="/js/touch-review-cards.js?v=rc-6"></script>
 <script src="/js/touch-voice-enroll.js?v=ve-1"></script>
-<script src="/js/touch-ui-executor.js?v=estate-13-voice-screen"></script>
+<script src="/js/touch-ui-executor.js?v=estate-14-event-card"></script>
 <script src="/js/touch-voice-grant.js?v=vg-1"></script>
 </body>
 </html>

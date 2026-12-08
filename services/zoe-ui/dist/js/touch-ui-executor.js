@@ -1661,6 +1661,11 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
                 if (!panelMatches(payload.panel_id)) {
                     return { status: 'skipped', error_code: 'wrong_panel' };
                 }
+                // The new-event card (server flag ZOE_PANEL_EVENT_CARD): the estate draws it as the event sheet. A host without
+                // the card (another page, an old estate) falls through to the generic form built from payload.fields.
+                if (payload.panel_type === 'calendar_event_card' && window.__zoeEventCard && window.__zoeEventCard.open(payload)) {
+                    return { status: 'success' };
+                }
                 showActionFormOverlay(payload);
                 return { status: 'success' };
             }
@@ -1668,6 +1673,9 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
             if (actionType === 'panel_update_field') {
                 if (!panelMatches(payload.panel_id)) {
                     return { status: 'skipped', error_code: 'wrong_panel' };
+                }
+                if (window.__zoeEventCard && window.__zoeEventCard.live() && window.__zoeEventCard.update(payload)) {
+                    return { status: 'success' };
                 }
                 const ok = updateActionFormField(payload.field, payload.value != null ? String(payload.value) : '');
                 return ok
@@ -1689,6 +1697,7 @@ body.light-mode #zvo-header { border-bottom-color: rgba(0,0,0,0.07); }
                 if (!panelMatches(payload.panel_id)) {
                     return { status: 'skipped', error_code: 'wrong_panel' };
                 }
+                if (window.__zoeEventCard) window.__zoeEventCard.close(payload);
                 _closeActionForm();
                 return { status: 'success' };
             }

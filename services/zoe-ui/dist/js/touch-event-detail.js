@@ -414,7 +414,8 @@
   }
 
   function renderQr(kind, url) {
-    var cap = kind === 'meeting' ? 'Scan to join on your phone' : 'Scan to open your calendar on your phone';
+    var cap = kind === 'meeting' ? 'Scan to join on your phone' : kind === 'new' ? 'Scan to add it on your phone instead'
+      : 'Scan to open your calendar on your phone';
     return '<div class="evqrbox"><canvas class="evqrc" width="180" height="180" data-qr="' + esc(url) + '"></canvas>' +
       '<div class="evqrcap">' + cap + '</div></div>';
   }
@@ -549,7 +550,91 @@
     return CLOSE_WORDS.indexOf(s) >= 0;
   }
 
+  // ---- render: the NEW-EVENT CARD (server flag ZOE_PANEL_EVENT_CARD) ---------------------------------
+  // The event sheet itself, filled with what Zoe understood from a spoken "add ... to my calendar", BEFORE it is saved.
+  // draft = {title, date, time, duration (minutes), category, location, notes, recurring}; o = {defaulted: [field...],
+  // editor: null|'when'|'cat', dtHtml, status: 'idle'|'saving'|'saved'|'error', statusLine, first, now, locale}.
+  // Every row changes without a keyboard: day/time open the panel's steppers inline, category and length are chips, title
+  // and place are SAID ("Say it") or finished on the phone (QR). A field Zoe guessed carries the warn badge "Check this".
+  var LENGTHS = [30, 60, 90, 120, 180];
+  var NEW_HINT = 'Say “yes” to add it, or tell Zoe what to change';
+  function draftEvent(d) {
+    d = d || {};
+    return { title: str(d.title), start_date: str(d.date), start_time: str(d.time), duration: Number(d.duration) || 0,
+      category: str(d.category) || 'general', location: str(d.location), description: str(d.notes), recurring: str(d.recurring) };
+  }
+  function crow(key, label, valueHtml, acts, mark, wide) {
+    return '<div class="evrow evcrow' + (wide ? ' wide' : '') + '" data-row="' + key + '"><div class="evl">' + label +
+      (mark ? ' <span class="evbadge warn evchk">Check this</span>' : '') + '</div>' +
+      '<div class="evcline"><div class="evv">' + valueHtml + '</div><div class="evcacts">' + (acts || '') + '</div></div></div>';
+  }
+  function btn(x, label, extra) {
+    return '<button type="button" class="evbtn evsm" data-x="' + x + '"' + (extra || '') + '>' + label + '</button>';
+  }
+  function renderLengthChips(sel) {
+    return '<div class="evlens" role="radiogroup" aria-label="How long">' + LENGTHS.map(function (n) {
+      var on = n === Number(sel);
+      return '<button type="button" class="evlen' + (on ? ' on' : '') + '" role="radio" aria-checked="' + (on ? 'true' : 'false') +
+        '" data-min="' + n + '">' + esc(durText(n)) + '</button>';
+    }).join('') + '</div>';
+  }
+  function newCardStatus(o) {
+    o = o || {};
+    if (o.status === 'saving') return 'Saving…';
+    if (o.status === 'saved') return 'Saved';
+    if (o.status === 'error') return o.statusLine || 'Couldn’t save it. Nothing was added.';
+    return o.statusLine || 'Not saved yet';
+  }
+  function renderNewCard(draft, o) {
+    o = o || {};
+    var ev = draftEvent(draft), n = normalize(ev, o), def = {};
+    (o.defaulted || []).forEach(function (f) { def[f] = 1; });
+    var busy = o.status === 'saving' || o.status === 'saved';
+    var dis = busy ? ' disabled' : '';
+    var badges = '<span class="evcat" style="--cc:' + n.color + '"><i></i>' + esc(titleCase(n.category)) + '</span>' +
+      '<span class="evbadge evnew">New</span>';
+    var title = str(draft && draft.title);
+    var head = '<div class="evh"><button type="button" class="evx" data-x="cancel" aria-label="Cancel"' + dis + '>✕</button>' +
+      '<div class="evbadges">' + badges + '</div>' +
+      '<div class="evtrow"><h2 class="evt' + (title ? '' : ' none') + '">' + esc(title || 'What should it be called?') + '</h2>' +
+      '<div class="evcacts">' + btn('say', 'Say it', ' data-f="title"' + dis) + btn('phone', 'On your phone', dis) + '</div></div></div>';
+    var timeVal = n.timeLine ? esc(n.timeLine) + (n.durLine ? '<span class="evdur">' + esc(n.durLine) + '</span>' : '') : '<span class="evnone">No time yet</span>';
+    var rows = crow('date', 'Day', esc(n.dateLine || 'No day yet'), btn('when', 'Change', dis), def.date) +
+      crow('time', 'Time', timeVal, btn('when', 'Change', dis), def.time) +
+      crow('category', 'Category', esc(titleCase(n.category)), btn('cat', 'Change', dis), def.category) +
+      crow('location', 'Where', n.location ? esc(n.location) : '<span class="evnone">Not said</span>', btn('say', 'Say it', ' data-f="location"' + dis), false);
+    if (n.notes) rows += crow('notes', 'Notes', '<div class="evnotes">' + esc(n.notes) + '</div>', '', false, true);
+    if (n.recurrence) rows += crow('repeat', 'Repeat', esc(n.recurrence), '', false, true);
+    var editor = '';
+    if (o.editor === 'when') {
+      editor = '<div class="evrow wide evced" data-ed="when"><div class="evl">Day and time</div>' + (o.dtHtml || '') +
+        '<div class="evl evl2">How long</div>' + renderLengthChips(ev.duration) +
+        '<div class="evcacts end">' + btn('done', 'Done') + '</div></div>';
+    } else if (o.editor === 'cat') {
+      editor = '<div class="evrow wide evced" data-ed="cat"><div class="evl">Category</div>' + renderCategoryChips(n.category) +
+        '<div class="evcacts end">' + btn('done', 'Done') + '</div></div>';
+    }
+    var st = o.status || 'idle';
+    return '<div class="estmc evd evcard' + (o.first ? ' in' : '') + (o.editor ? ' editing' : '') + '" role="dialog" aria-modal="true" aria-label="New event: ' +
+      esc(title || 'untitled') + '" style="--c:' + n.color + '">' + head +
+      '<div class="evbody">' + (o.editor ? editor + rows : rows) + '</div>' +
+      '<div class="evstick"><div class="evqr" id="evqr" hidden></div><div class="evcbar" aria-hidden="true"><i></i></div>' +
+      '<div class="evfoot"><div class="evcstat st-' + st + '" role="status" aria-live="polite">' + esc(newCardStatus(o)) + '</div>' +
+      '<div class="evacts"><button type="button" class="evbtn" data-x="cancel"' + dis + '>Cancel</button><span class="evsp"></span>' +
+      '<button type="button" class="evbtn pri" data-x="add"' + dis + '>' + (st === 'saving' ? 'Saving…' : st === 'saved' ? 'Saved' : 'Add to calendar') + '</button></div></div>' +
+      '<div class="evhint">' + NEW_HINT + '</div></div></div>';
+  }
+  // The strip after a save: what happened, and one Undo (about 8 s; the server holds the same window).
+  function renderAddedStrip(state) {
+    if (state === 'undone') return '<div class="evcstrip done" role="status"><span>Taken off your calendar</span></div>';
+    if (state === 'late') return '<div class="evcstrip done" role="status"><span>It’s on your calendar</span></div>';
+    return '<div class="evcstrip" role="status"><span>Added to your calendar</span>' +
+      '<button type="button" class="evbtn" data-x="undo">Undo</button></div>';
+  }
+
   return {
+    LENGTHS: LENGTHS, renderNewCard: renderNewCard, renderAddedStrip: renderAddedStrip, renderLengthChips: renderLengthChips,
+    newCardStatus: newCardStatus, draftEvent: draftEvent,
     CATEGORIES: CATEGORIES, CAT_HEX: CAT_HEX, DARK_INK: DARK_INK, LIGHT_INK: LIGHT_INK,
     esc: esc, catColor: catColor, chipColors: chipColors, contrast: contrast, mix: mix,
     normalize: normalize, renderDetail: renderDetail, renderEdit: renderEdit,
