@@ -2135,7 +2135,7 @@ def scrub_pii_matchable(text: str) -> tuple[str, Optional[str]]:
 #: Cap for the verbatim evidence stored beside a fact (metadata
 #: ``source_excerpt``). The write boundary owns BOTH the scrub and the cut, so
 #: producers pass the whole utterance. Sized above the 220-char utterance cut
-#: hindsight_retain_candidates uses so its appended "\nEvidence: <refs>" survives.
+#: producers use so an appended "\nEvidence: <refs>" survives.
 _SOURCE_EXCERPT_MAX_CHARS = 400
 
 

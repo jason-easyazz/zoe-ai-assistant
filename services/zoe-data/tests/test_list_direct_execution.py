@@ -131,6 +131,22 @@ async def test_list_add_replay_within_window_skips_insert(monkeypatch):
     assert db.sql_matching("INSERT INTO lists") == []
 
 
+@pytest.mark.asyncio
+async def test_a_replayed_list_add_never_logs_the_items_words(monkeypatch, caplog):
+    """Review 2026-12-08 (privacy): the replay line logged the item's text at INFO, on main for voice replays and now reachable
+    from typed chat. Through the REAL executor: the line is still written, and the member's words are nowhere in the log."""
+    import logging
+
+    db = _FakeListDB([{"id": "list-shopping"}, {"id": "existing-item"}])  # dup check hits: a replay
+    _silence_ui(monkeypatch)
+    monkeypatch.setattr("database.get_db_ctx", _fake_db_ctx(db))
+    with caplog.at_level(logging.DEBUG):
+        result = await execute_intent(Intent("list_add", {"item": "zebra-flavoured milk", "list_type": "shopping"}), "family-admin")
+    assert result == "Added zebra-flavoured milk to your shopping list."
+    assert "replay skipped" in caplog.text                      # the line was reached, so the scan below is not vacuous
+    assert "zebra" not in caplog.text.lower()
+
+
 async def test_list_add_non_shopping_list_friendly_name(monkeypatch):
     db = _FakeListDB([{"id": "list-personal"}, None])
     _silence_ui(monkeypatch)

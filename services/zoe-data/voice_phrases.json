@@ -66,6 +66,18 @@
       "sentinel": true, "brain_fallback": true,
       "mirrors": ["scripts/setup/zoe_voice_daemon.py:_FALLBACK_UNREACHABLE"],
       "variants": ["Sorry, I can't reach my brain right now. Try again in a minute."]
+    },
+    "reminder_late": {
+      "_why": "proactive/triggers/reminders._fire_reminder: fired more than _LATE_AFTER_S after it was due; no cause is claimed, because a paced catch-up backlog or a stall delays a reminder as well as downtime does; {due} is when, as said, {reminder} the reminder's own words",
+      "variants": ["This was due at {due}: {reminder}"]
+    },
+    "reminder_late_retry": {
+      "_why": "proactive/triggers/reminders._fire_reminder: late because earlier delivery attempts failed, so it must not claim Zoe was down",
+      "variants": ["This was due at {due}, but it didn't reach you then: {reminder}"]
+    },
+    "reminder_missed": {
+      "_why": "proactive/triggers/reminders._show_missed: a one-shot found more than _STALE_ONE_SHOT_S late goes to the notification centre (title 'Missed reminder') instead of being pushed or spoken; with ZOE_NOTIFICATIONS off there is no centre and the reminder is delivered as on main",
+      "variants": ["This was due at {due} and didn't reach you in time: {reminder}"]
     }
   }
 }

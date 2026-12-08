@@ -323,7 +323,7 @@ def test_self_evolution_memory_requires_approved_proposal_context():
         admission_id="admit_self_evolution_no_proposal",
         candidate=event,
         requested_by="multica",
-        target_backends=(MemoryBackend.HINDSIGHT.value,),
+        target_backends=(MemoryBackend.MEMPALACE.value,),
         observation_traces=(_success_trace(scope="project"),),
         approval_refs=("approval:multica:ZOE-125",),
     )
@@ -349,7 +349,7 @@ def test_proposal_sourced_memory_requires_proposal_context_even_for_fact_type():
         admission_id="admit_proposal_source_no_context",
         candidate=event,
         requested_by="multica",
-        target_backends=(MemoryBackend.HINDSIGHT.value,),
+        target_backends=(MemoryBackend.MEMPALACE.value,),
         observation_traces=(_success_trace(scope="project"),),
         approval_refs=("approval:multica:ZOE-126",),
     )
@@ -373,7 +373,7 @@ def test_self_evolution_memory_can_be_admitted_with_approved_memory_proposal():
         admission_id="admit_self_evolution",
         candidate=event,
         requested_by="multica",
-        target_backends=(MemoryBackend.HINDSIGHT.value,),
+        target_backends=(MemoryBackend.MEMPALACE.value,),
         observation_traces=(_success_trace(scope="project"),),
         approval_refs=("approval:multica:ZOE-125",),
         proposal=_proposal(),
@@ -382,7 +382,7 @@ def test_self_evolution_memory_can_be_admitted_with_approved_memory_proposal():
     decision = evaluate_memory_admission(request)
 
     assert decision.allowed_to_write_durable is True
-    assert decision.allowed_backends == (MemoryBackend.HINDSIGHT.value,)
+    assert decision.allowed_backends == (MemoryBackend.MEMPALACE.value,)
     assert decision.blockers == ()
 
 
@@ -417,7 +417,7 @@ def test_self_evolution_memory_blocks_unapproved_proposal_context():
         admission_id="admit_self_evolution_draft",
         candidate=event,
         requested_by="multica",
-        target_backends=(MemoryBackend.HINDSIGHT.value,),
+        target_backends=(MemoryBackend.MEMPALACE.value,),
         observation_traces=(_success_trace(scope="project"),),
         approval_refs=("approval:multica:ZOE-125",),
         proposal=_proposal(status=ProposalStatus.PENDING_APPROVAL.value),

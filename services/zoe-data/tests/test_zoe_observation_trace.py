@@ -45,7 +45,7 @@ def test_memory_route_trace_allows_safe_metadata_without_evidence():
         metadata={
             "purpose": "chat",
             "query_length": 42,
-            "primary": "hindsight",
+            "primary": "mempalace",
             "can_inject_prompt": False,
             "can_write_memory": False,
         },
@@ -54,17 +54,17 @@ def test_memory_route_trace_allows_safe_metadata_without_evidence():
     payload = trace.to_dict()
 
     assert payload["trace_type"] == "memory_route"
-    assert payload["metadata"]["primary"] == "hindsight"
+    assert payload["metadata"]["primary"] == "mempalace"
 
 
 def test_retain_candidate_trace_requires_evidence():
     trace = ObservationTrace(
         trace_id="trace_retain_missing_evidence",
         trace_type=ObservationTraceType.RETAIN_CANDIDATE.value,
-        surface="hindsight",
+        surface="mempalace",
         scope="project",
         outcome=ObservationOutcome.PARTIAL.value,
-        summary="Hindsight proposed a candidate.",
+        summary="MemPalace proposed a candidate.",
         evidence_refs=(),
     )
 
@@ -165,10 +165,10 @@ def test_summary_counts_outcomes_types_and_latency_percentiles():
         ObservationTrace(
             trace_id="trace_2",
             trace_type=ObservationTraceType.FALLBACK.value,
-            surface="hindsight",
+            surface="mempalace",
             scope="system",
             outcome=ObservationOutcome.SKIPPED.value,
-            summary="Hindsight unavailable, fallback used.",
+            summary="MemPalace unavailable, fallback used.",
             evidence_refs=(),
             latency_ms=300,
         ),

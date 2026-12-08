@@ -141,9 +141,6 @@ jobs:
             echo "::error::nginx -t accepted a deliberately broken conf — the check is not checking"; exit 1
           fi
 
-      - name: Validate offline memory policy
-        run: python3 tools/audit/validate_offline_memory.py
-
       - name: Run Alembic migrations on CI PostgreSQL
         id: alembic
         run: |

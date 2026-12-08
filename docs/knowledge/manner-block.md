@@ -8,9 +8,9 @@ timestamp: 2026-10-10T00:00:00Z
 
 # The manner block (`ZOE_MANNER_BLOCK=off|on`, default off)
 
-**Status 2026-10-10: built, flag-dark, NOT yet shown to help.** The live verdict is queued behind the night-brain testing window (owner
-priority change 10:20). Do not flip the flag until `scripts/perf/manner_block_ab.py --phase report` prints `VERDICT ... KEEP` on the
-held-out half with the regression cells run.
+**Status 2026-10-10 (as written then): built, flag-dark, not yet shown to help.** Superseded since: the code default is `ZOE_MANNER_BLOCK=off`
+(`services/zoe-data/flag_registry.py`), and the registry notes the live setting as `on` (the registry's note, not a reading of the live box). The
+"do not flip until KEEP" gate was the original plan, not a current instruction.
 
 **Update 2026-10-12:** the text described below ("reflect before advising ... say back what you heard") was the MIRROR instruction behind the owner's
 "it feels like you just regurgitate what I'm doing". The lexicon text is now a provisional converse-not-mirror candidate and a deterministic

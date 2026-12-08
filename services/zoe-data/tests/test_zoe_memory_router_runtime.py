@@ -44,7 +44,7 @@ def test_memory_router_runtime_enabled_is_observe_only(monkeypatch):
 
     assert decision["enabled"] is True
     assert decision["mode"] == "observe_only"
-    assert decision["route"]["primary"] == MemoryBackend.HINDSIGHT.value
+    assert decision["route"]["primary"] == MemoryBackend.MEMPALACE.value
     assert decision["can_inject_prompt"] is False
     assert decision["can_write_memory"] is False
     assert "trace" not in decision
@@ -96,7 +96,7 @@ def test_cached_prompt_packet_preview_builds_compact_cited_packet(monkeypatch):
     assert packet["enabled"] is True
     assert packet["mode"] == "preview_only"
     assert packet["can_inject_prompt"] is False
-    assert packet["packet"]["route_primary"] == MemoryBackend.HINDSIGHT.value
+    assert packet["packet"]["route_primary"] == MemoryBackend.MEMPALACE.value
     assert packet["packet"]["evidence_refs"] == ["trace:new", "pytest:test_voice", "trace:old"]
     assert packet["packet"]["lines"][0].startswith("[mem-1] status=active")
     assert "evidence=trace:new,pytest:test_voice" in packet["packet"]["lines"][0]
@@ -235,7 +235,7 @@ def test_runtime_route_can_include_observation_trace(monkeypatch):
     assert trace["trace_type"] == ObservationTraceType.MEMORY_ROUTE.value
     assert trace["surface"] == "memory"
     assert trace["outcome"] == ObservationOutcome.SUCCESS.value
-    assert trace["metadata"]["primary"] == MemoryBackend.HINDSIGHT.value
+    assert trace["metadata"]["primary"] == MemoryBackend.MEMPALACE.value
     assert trace["metadata"]["query_length"] == len("What fix worked for this recurring failure?")
     assert "query" not in trace["metadata"]
     assert decision["trace_collection"]["ok"] is True

@@ -94,7 +94,7 @@ def test_mapping_supports_supersession_with_evidence():
             "scope": "personal",
             "source": "chat",
             "event_type": "fact",
-            "content": "Jason now prefers Hindsight-first bake-offs for Zoe memory.",
+            "content": "Jason now prefers MemPalace-first bake-offs for Zoe memory.",
             "evidence_refs": ["chat:2026-06-08:zoe-evolution-plan"],
             "supersedes": ["mem_evt_old_graphiti_first"],
         }
@@ -109,7 +109,7 @@ def test_experience_memory_requires_evidence():
         scope=MemoryScope.PROJECT.value,
         source=MemorySource.TRACE.value,
         event_type=MemoryEventType.EXPERIENCE.value,
-        content="Zoe tried a Hindsight recall bake-off and learned from the outcome.",
+        content="Zoe tried a MemPalace recall bake-off and learned from the outcome.",
         evidence_refs=(),
     )
 

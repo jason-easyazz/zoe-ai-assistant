@@ -54,7 +54,7 @@ Zoe AI Assistant is designed to run across multiple ARM64 platforms with adaptiv
 **Runtime Configuration:**
 The Jetson production stack is split between Docker and host-native user
 services. Docker runs PostgreSQL/auth/UI/HA bridge services from
-`docker-compose.yml`; `zoe-data`, `llama-server`, Hermes, OpenClaw, and Kokoro
+`docker-compose.yml`; `zoe-data`, `llama-server`, and Kokoro
 run as `systemctl --user` services. `docker-compose.jetson.yml` is a no-op
 compatibility overlay kept only so older compose commands validate.
 
@@ -267,7 +267,7 @@ vcgencmd measure_temp
 
 **Ports Used:**
 - 80/443: Web UI (nginx)
-- 8000: Core API (zoe-data, host-native FastAPI + OpenClaw bridge)
+- 8000: Core API (zoe-data, host-native FastAPI)
 - 8002: Auth API (zoe-auth)
 - 8003: MCP Server
 - 11434: LLM Inference (llama-server, host-native)
@@ -413,7 +413,7 @@ print('OK' if h==b'RIFF' else f'BAD header: {h}')
 
 ### If the voice sounds wrong (British accent instead of natural)
 
-The British accent means wyoming-piper is being used instead of the Kokoro sidecar.
+The wyoming-piper container is retired (replaced by the Kokoro sidecar); a different-sounding voice means the Kokoro sidecar is not serving.
 
 ```bash
 # Restart the sidecar
