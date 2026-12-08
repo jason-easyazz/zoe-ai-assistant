@@ -4512,7 +4512,7 @@ async def voice_command(
                 # Saved ONCE through the card's save (the same calendar_create executor); the deadline or a tap may have got there
                 # first, and then this is a no-op that says so.
                 _card_saved = await _pec.save_card(panel_id, form_id=_active_form.get("form_id"), user_id=effective_user,
-                                                   source="voice")
+                                                   via="voice")
                 _card_reply = _card_saved.line or ("It's already on your calendar." if _card_saved.already else _pec.NOT_SAVED_LINE)
                 _card_audio = await synthesize({"text": _card_reply}, caller=caller)
                 return {

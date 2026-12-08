@@ -728,7 +728,7 @@ async def confirm_action_form(
         # The new-event card: saved ONCE (the tap, a spoken yes and the auto-add deadline share one save; the second is a no-op),
         # through the same calendar_create executor; what is on the card wins over what the server last heard.
         saved = await _pec.save_card(panel_id, form_id=str(body.get("form_id") or "") or None, user_id=user_id,
-                                     overrides={k: data.get(k) for k in _pec.EVENT_FIELDS if k in data}, source="tap")
+                                     overrides={k: data.get(k) for k in _pec.EVENT_FIELDS if k in data}, via="tap")
         if not saved.saved and not saved.already and not saved.line:
             raise HTTPException(status_code=502, detail="Could not save the event")
         logger.info("form/confirm event card saved=%s already=%s", saved.saved, saved.already)

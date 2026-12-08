@@ -341,7 +341,7 @@ async def _deadline(panel_id: str, form_id: str, *, sleep: Callable = asyncio.sl
         lost_at = None
         if due(e, now):
             kernel_door.note_actor(e.get("owner_user_id"))      # who is acting: the member the card was made for
-            await save_card(panel_id, form_id=form_id, user_id=e.get("owner_user_id"), source="auto")
+            await save_card(panel_id, form_id=form_id, user_id=e.get("owner_user_id"), via="auto")
             return
         save_at = e.get("save_at") or now
         await sleep(min(_POLL_S, max(0.01, save_at - now)) if not e.get("paused") else _POLL_S)
@@ -391,7 +391,7 @@ async def _broadcast(panel_id: str, action_type: str, payload: dict, key: str) -
 
 
 async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, user_id: Optional[str] = None,
-                    overrides: Optional[dict] = None, source: str = "tap") -> SaveResult:
+                    overrides: Optional[dict] = None, via: str = "tap") -> SaveResult:
     """Save the open card ONCE, through the same calendar_create executor the Confirm button and the spoken yes use (the create
     executor, the kernel door, the write receipt). A card already saved or discarded is a no-op (``already``)."""
     e = _take(panel_id, form_id)
@@ -423,7 +423,7 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
             event_id = made[0].row_id
         saved = bool(made)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("event card save failed: %s source=%s", type(exc).__name__, source)
+        logger.warning("event card save failed: %s via=%s", type(exc).__name__, via)
         saved = False
     if not saved:
         # Nothing was written (a bare title, the kernel said no, the store failed): the card stays open with the reason, and it
@@ -435,7 +435,7 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
         if back is not None:
             back.update({"form_id": e.get("form_id"), "auto_ok": False, "save_at": None, "paused": False})
         await _broadcast(panel_id, "panel_update_field", {"field": "_status", "value": "error", "line": line}, "err")
-        logger.info("event card not saved: source=%s fields=%s", source, sorted(k for k, v in slots.items() if v))
+        logger.info("event card not saved: via=%s fields=%s", via, sorted(k for k, v in slots.items() if v))
         return SaveResult(saved=False, line=line)
     if event_id:
         _RECENT[panel_id] = {"event_id": event_id, "user_id": uid, "title": slots.get("title", ""),
@@ -443,7 +443,7 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
     await _broadcast(panel_id, "panel_close_action_form",
                      {"saved": True, "form_id": e.get("form_id"), "undo_ms": int(UNDO_WINDOW_S * 1000) if event_id else 0},
                      "saved")
-    logger.info("event card saved: source=%s undo=%s", source, bool(event_id))
+    logger.info("event card saved: via=%s undo=%s", via, bool(event_id))
     return SaveResult(saved=True, line=line, event_id=event_id)
 
 

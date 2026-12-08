@@ -240,7 +240,7 @@ def test_a_refused_save_keeps_the_card_and_never_retries_by_itself(world):
     fid = _open(clock, title="Friday")
     entry = panel_form_state.get_active_form(PANEL)
     entry["auto_ok"], entry["save_at"] = True, clock.t      # force the deadline to try (a bare title never auto-adds anyway)
-    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER, source="auto"))
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER, via="auto"))
     assert not out.saved and out.line == "What should I call it?"
     back = panel_form_state.get_active_form(PANEL)
     assert back is not None and back["auto_ok"] is False and back["form_id"] == fid
