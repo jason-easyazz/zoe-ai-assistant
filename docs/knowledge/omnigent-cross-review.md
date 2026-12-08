@@ -26,9 +26,7 @@ that keeps findings from becoming billed Greptile rounds.
   rounds or blocking threads.
 - **Post-open (advisory):** on an open PR while the gate runs. The report stays
   in the Omnigent session — never copied into PR threads.
-- **Not** wired into `greptile-gate.yml`, and it must stay that way: Greptile
-  remains the sole required reviewer; polly is advisory. Greptile is on
-  probation vs polly (log unique catches each way) before any change to that.
+- **Not** wired into `greptile-gate.yml`, and it must stay that way. *(Corrected 2026-12-08: this page was written when Greptile was the sole required reviewer. Since 2026-07-31 Greptile is advisory and the merge gate is `validate` + `secret-scan`; cross-review is the routine semantic pass. See the root `AGENTS.md` "Review pipeline".)*
 
 ## How
 

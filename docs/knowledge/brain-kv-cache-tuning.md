@@ -1,7 +1,7 @@
 ---
 type: runbook
-title: Brain KV-cache tuning — 2 warm slots + host prompt cache
-description: Evidence, apply steps, verification and rollback for the 2026-07-21 llama-server config change (ctx 16384 / parallel 2 / q8 K / cache-ram cap / cache-reuse removed; FA + q8 V came later with B0.4).
+title: Brain KV-cache tuning — 2 warm slots + host prompt cache (2026-07-21; superseded: the template now runs --parallel 1)
+description: Historical (2026-07-21); `scripts/setup/systemd/llama-server.service` now runs a single slot (--parallel 1) because of draft-MTP. Evidence, apply steps, verification and rollback for the 2026-07-21 llama-server config change (ctx 16384 / parallel 2 / q8 K / cache-ram cap / cache-reuse removed; FA + q8 V came later with B0.4).
 ---
 
 # Brain KV-cache tuning (2026-07-21)
