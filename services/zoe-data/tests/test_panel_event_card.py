@@ -167,9 +167,15 @@ def _open(clock, *, auto=True, title="Quiz night", speak_s=2.0):
     return data["card"]["form_id"]
 
 
-async def _run_until(fid, clock, until):
+async def _run_until(fid, clock, until, showing=True):
+    """Drive the card's deadline on a fake clock. ``showing``: the page beats for the card ("still showing") as it runs."""
+    if showing:
+        pec.beat(PANEL, fid, now=clock.t)
+
     async def _sleep(dt):
         clock.t += dt
+        if showing:
+            pec.beat(PANEL, fid, now=clock.t)
         if clock.t > until:
             raise TimeoutError
     try:
@@ -299,10 +305,10 @@ def test_undo_window_and_a_row_not_the_owners_refuse(world, monkeypatch):
 
 
 # ── blocker 1: Undo follows the Confirm owner rule ───────────────────────────────────────────────────────────────────────────
-def test_undo_follows_the_confirm_owner_rule(world, monkeypatch):
-    """A guest may not undo a member's save (by voice or tap); a signed-in member may; a guest may undo a guest's own save -
-    exactly who ``confirm_is_misattributed`` lets Confirm. Red control: ``undo_allowed`` / the check in ``undo_recent`` made to
-    allow everyone -> the guest deletes the member's event."""
+def test_undo_is_owner_only(world, monkeypatch):
+    """Owner decision 2026-12-08 ("only who added it"): member A saves; member B and a guest are refused (tap 403) and the event
+    stays undoable by A; A undoes it. A guest's own save: a guest caller undoes it. Red control: ``undo_owner_ok`` made the
+    Confirm rule (``caller_may_act``) -> member B deletes A's event."""
     from fastapi import HTTPException
 
     import routers.ui_actions as ui
@@ -311,21 +317,23 @@ def test_undo_follows_the_confirm_owner_rule(world, monkeypatch):
     fid = _open(clock)
     asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
     deleted = _undo_world(monkeypatch, {"ev-1": {"user_id": OWNER, "visibility": "family"}})
-    assert not pec.undo_applies(PANEL, "undo that", "guest")
-    assert asyncio.run(pec.undo_recent(PANEL, "guest")) is False and deleted == []
-    with pytest.raises(HTTPException) as e:
-        asyncio.run(ui.event_card_undo(_Req({"panel_id": PANEL}), user={"user_id": "guest", "role": "guest"}))
-    assert e.value.status_code == 403 and deleted == []
-    assert pec.recent(PANEL) is not None                     # still undoable by someone who may
-    assert pec.undo_applies(PANEL, "undo that", "member-other")
-    out = asyncio.run(ui.event_card_undo(_Req({"panel_id": PANEL}), user={"user_id": "member-other", "role": "user"}))
+    for who in ({"user_id": "member-other", "role": "user"}, {"user_id": "guest", "role": "guest"}):
+        assert pec.undo_decision(PANEL, "undo that", who["user_id"]) == "refuse"
+        assert asyncio.run(pec.undo_recent(PANEL, who["user_id"])) is False
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(ui.event_card_undo(_Req({"panel_id": PANEL}), user=who))
+        assert e.value.status_code == 403 and deleted == []
+    assert pec.recent(PANEL) is not None                     # still undoable by the one who added it
+    assert pec.undo_decision(PANEL, "undo that", OWNER) == "undo"
+    out = asyncio.run(ui.event_card_undo(_Req({"panel_id": PANEL}), user={"user_id": OWNER, "role": "user"}))
     assert out["undone"] is True and deleted == [("ev-1", OWNER)]
-    # a guest's own save: the guest may undo it
+    # a guest's own save: a guest caller may undo it; a member may not
     fid2 = _open(clock)
     panel_form_state.get_active_form(PANEL)["owner_user_id"] = "guest"
     asyncio.run(pec.save_card(PANEL, form_id=fid2, user_id="guest"))
     deleted2 = _undo_world(monkeypatch, {"ev-2": {"user_id": "guest", "visibility": "family"}})
-    assert asyncio.run(pec.undo_recent(PANEL, "guest")) is True and deleted2 == [("ev-2", "guest")]
+    assert asyncio.run(pec.undo_recent(PANEL, OWNER)) is False and deleted2 == []
+    assert asyncio.run(pec.undo_recent(PANEL, "voice-guest")) is True and deleted2 == [("ev-2", "guest")]
 
 
 # ── blocker 2: the card's row is the one its OWN turn wrote ─────────────────────────────────────────────────────────────────
@@ -439,6 +447,7 @@ def test_a_short_reconnect_blip_still_saves_once(world):
     async def scene():
         async def _sleep(dt):
             clock.t += dt
+            pec.beat(PANEL, fid, now=clock.t)
             if clock.t > 1001.0:
                 world.connected[PANEL] = 1          # back inside the grace
             if clock.t > 1100:
@@ -594,6 +603,84 @@ def test_touch_edits_need_the_card_id_and_the_owner_rule(world):
     out = asyncio.run(ui.event_card_touch(_Req({"panel_id": PANEL, "form_id": fid, "field": "duration", "value": "90"}),
                                           user={"user_id": "member-other", "role": "user"}))       # a member may, as for Confirm
     assert out["status"] == "ok"
+
+
+# ── round 3, blocker 2: the deadline needs the page to be showing THAT card ───────────────────────────────────────────────
+def test_no_heartbeat_no_save_and_a_card_that_stopped_beating_is_dropped(world):
+    """A dismissed card whose close was lost stops beating: never saved, then dropped. Red control: ``beating`` answering True
+    -> the deadline saves a card nobody is looking at."""
+    clock = _Clock()
+    fid = _open(clock, speak_s=0.0)
+    assert asyncio.run(_run_until(fid, clock, clock.t + 60, showing=False)) is False and world.made == []
+    pec.beat(PANEL, fid, now=clock.t - pec.BEAT_FRESH_S - 0.5)   # it was shown, then the page stopped (a lost Cancel)
+    assert asyncio.run(_run_until(fid, clock, clock.t + 60, showing=False)) is True
+    assert world.made == [] and panel_form_state.get_active_form(PANEL) is None
+    # a beat for ANOTHER card id does not count
+    fid2 = _open(clock, speak_s=0.0)
+    assert pec.beat(PANEL, "f-other", now=clock.t) is False
+    assert pec.beat(PANEL, fid2, now=clock.t) is True
+
+
+def test_beat_route_is_presence_only(world):
+    import routers.ui_actions as ui
+
+    clock = _Clock()
+    fid = _open(clock)
+    save_at = panel_form_state.get_active_form(PANEL)["save_at"]
+    out = asyncio.run(ui.event_card_touch(_Req({"panel_id": PANEL, "form_id": fid, "beat": True}),
+                                          user={"user_id": "guest", "role": "guest"}))     # a guest panel shows a member's card
+    assert out == {"status": "ok", "beat": True}
+    e = panel_form_state.get_active_form(PANEL)
+    assert e["beat_at"] is not None and e["save_at"] == save_at                  # not a touch: the wait is not restarted
+
+
+# ── round 3, blocker 3: a close names its card ──────────────────────────────────────────────────────────────────────────
+def test_a_late_close_for_an_older_card_never_clears_a_newer_one(world, monkeypatch):
+    """Red control: the id check dropped from ``close_action_form`` -> the newer card is cleared."""
+    from fastapi import HTTPException
+
+    import routers.ui_actions as ui
+
+    clock = _Clock()
+    fid_old = _open(clock)
+    fid_new = _open(clock)
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid_old}), user={"user_id": OWNER}, db=None))
+    assert e.value.status_code == 409 and panel_form_state.get_active_form(PANEL)["form_id"] == fid_new
+    asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid_new}), user={"user_id": OWNER}, db=None))
+    assert panel_form_state.get_active_form(PANEL) is None
+    # main's close (no id), and any close with the flag off, clears whatever is open, as before
+    _open(clock)
+    asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL}), user={"user_id": OWNER}, db=None))
+    assert panel_form_state.get_active_form(PANEL) is None
+    _open(clock)
+    monkeypatch.delenv(pec.ENV, raising=False)
+    asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": "f-other"}), user={"user_id": OWNER}, db=None))
+    assert panel_form_state.get_active_form(PANEL) is None
+
+
+# ── round 3, blocker 4: bound to its id before anything is awaited ───────────────────────────────────────────────────────
+def test_register_binds_the_new_card_and_an_older_card_can_never_arm_on_it(world, monkeypatch):
+    cancelled: list = []
+
+    class _T:
+        def done(self):
+            return False
+
+        def cancel(self):
+            cancelled.append(1)
+
+    clock = _Clock()
+    data_a = pec.build_card({"title": "Quiz night"}, "2026-12-10", "16:00", date_said=True, time_said=True)
+    data_b = pec.build_card({"title": "Piano night"}, "2026-12-11", "17:00", date_said=True, time_said=True)
+    pec.register(PANEL, data_a, owner_user_id=OWNER)
+    monkeypatch.setitem(pec._TASKS, PANEL, _T())
+    pec.register(PANEL, data_b, owner_user_id=OWNER)
+    e = panel_form_state.get_active_form(PANEL)
+    assert cancelled == [1] and e["form_id"] == data_b["card"]["form_id"] and e["save_at"] is None
+    assert pec.arm(PANEL, data_a, speak_s=0.0, now=clock.t) is None                # A cannot arm on B
+    assert panel_form_state.get_active_form(PANEL)["form_id"] == data_b["card"]["form_id"]
+    assert pec.arm(PANEL, data_b, speak_s=0.0, now=clock.t) is not None
 
 
 def test_the_owner_rule_is_the_confirm_rule():

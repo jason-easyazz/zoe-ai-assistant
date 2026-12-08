@@ -221,12 +221,27 @@ def owner_allows(panel_id: Optional[str], form_id: Optional[str], caller_user_id
     return caller_may_act(e.get("owner_user_id"), caller_user_id)
 
 
+def register(panel_id: str, data: dict, *, owner_user_id: Optional[str]) -> None:
+    """The card becomes this panel's active form, bound to ITS id, before anything is awaited: an earlier card's task is
+    cancelled and its id is gone, so nothing of the earlier card can act on this one. No deadline yet (``arm`` sets it)."""
+    from panel_form_state import set_active_form
+
+    card = (data or {}).get("card") or {}
+    cancel_task(panel_id)
+    set_active_form(panel_id, PANEL_TYPE, dict(data or {}), owner_user_id=owner_user_id)
+    e = _entry(panel_id)
+    if e is not None:
+        e.update({"form_id": card.get("form_id"), "auto_ok": bool(card.get("auto_ok")), "save_at": None, "paused": False,
+                  "beat_at": None})
+
+
 def arm(panel_id: str, data: dict, *, speak_s: float, now: Optional[float] = None) -> Optional[float]:
-    """Bind the card's id + deadline to the panel's active form (registered just before by the push) and start the deadline
-    task. Returns the seconds until it adds itself, or None when it may not (a guessed day/time, a bare title)."""
+    """Set the card's deadline and start its task. The active form must be THIS card (``register``), or one not yet bound to
+    any card; a form bound to another card is never armed. Returns the seconds until it may add itself, or None when it may
+    not (a guessed day/time, a bare title)."""
     e = _entry(panel_id)
     card = (data or {}).get("card") or {}
-    if e is None:
+    if e is None or (e.get("form_id") and e.get("form_id") != card.get("form_id")):
         return None
     cancel_task(panel_id)      # a new card: the previous card's deadline never runs on it
     t = time.monotonic() if now is None else now
@@ -306,6 +321,24 @@ def schedule(panel_id: str, form_id: str) -> Optional[asyncio.Task]:
 
 # A panel with no live push socket this long has its card dropped (nothing saved): a reconnect blip is shorter than this.
 DISCONNECT_GRACE_S = 3.0
+# The page says "still showing" for the card's id about once a second while the card is on screen (``beat``). The deadline
+# saves only with a beat for THAT card inside BEAT_FRESH_S; a card that stopped beating this long is dropped, unsaved.
+BEAT_FRESH_S = 2.5
+BEAT_LOST_DROP_S = 10.0
+
+
+def beat(panel_id: Optional[str], form_id: Optional[str], *, now: Optional[float] = None) -> bool:
+    """The page is showing THIS card right now. Changes nothing else (not a touch: the wait is not restarted)."""
+    e = _entry(panel_id, form_id) if form_id else None
+    if e is None:
+        return False
+    e["beat_at"] = time.monotonic() if now is None else now
+    return True
+
+
+def beating(e: Optional[dict], now: float) -> bool:
+    b = (e or {}).get("beat_at")
+    return b is not None and 0 <= now - b <= BEAT_FRESH_S
 
 
 def panel_connected(panel_id: Optional[str]) -> bool:
@@ -339,6 +372,16 @@ async def _deadline(panel_id: str, form_id: str, *, sleep: Callable = asyncio.sl
             await sleep(_POLL_S)
             continue
         lost_at = None
+        if due(e, now) and not beating(e, now):
+            beat_at = e.get("beat_at")
+            if beat_at is not None and now - beat_at >= BEAT_LOST_DROP_S:
+                from panel_form_state import clear_active_form
+
+                clear_active_form(panel_id)      # the page stopped showing it (a dismissal whose close was lost): never a save
+                logger.info("event card dropped: the page stopped showing it")
+                return
+            await sleep(_POLL_S)
+            continue
         if due(e, now):
             kernel_door.note_actor(e.get("owner_user_id"))      # who is acting: the member the card was made for
             await save_card(panel_id, form_id=form_id, user_id=e.get("owner_user_id"), via="auto")
@@ -456,24 +499,58 @@ def recent(panel_id: Optional[str], *, now: Optional[float] = None) -> Optional[
     return None
 
 
-def undo_allowed(panel_id: Optional[str], caller_user_id: Optional[str]) -> Optional[bool]:
-    """May ``caller_user_id`` take back the event the card just added on this panel? The SAME owner rule as Confirm
-    (``panel_form_state.caller_may_act`` with the save's owner): a signed-in member may, a guest only a guest's own save.
-    None when there is nothing to undo (no save, or the window has passed)."""
+def undo_owner_ok(owner_user_id: Optional[str], caller_user_id: Optional[str]) -> bool:
+    """Undo is OWNER-ONLY (owner decision 2026-12-08, "only who added it"): the caller must be the user the event was saved
+    under. A guest's save: a guest caller (no identity / a guest id) on the same panel. Stricter than ``caller_may_act``,
+    which still governs Confirm, Cancel and touch edits."""
+    owner = str(owner_user_id or "").strip()
+    caller = str(caller_user_id or "").strip()
+    if not owner:
+        return False
+    if _is_guest(owner):
+        return _is_guest(caller)
+    return caller == owner
+
+
+def _is_guest(user_id: Optional[str]) -> bool:
+    try:
+        from panel_principal import is_guest_id
+
+        return bool(is_guest_id(user_id))
+    except Exception:  # noqa: BLE001
+        return str(user_id or "").strip() in ("", "guest")
+
+
+def speaker_may_act(entry: Optional[dict], speaker_user_id: Optional[str]) -> bool:
+    """May the effective SPEAKER confirm, cancel or change this open card? ``caller_may_act`` (the Confirm rule), with any guest
+    id (``voice-guest``, ``guest-...``) read as the guest it is."""
     from panel_form_state import caller_may_act
 
+    return caller_may_act((entry or {}).get("owner_user_id"), "guest" if _is_guest(speaker_user_id) else speaker_user_id)
+
+
+def undo_allowed(panel_id: Optional[str], caller_user_id: Optional[str]) -> Optional[bool]:
+    """May ``caller_user_id`` take back the event the card just added on this panel? Owner-only (``undo_owner_ok``). None when
+    there is nothing to undo (no save, or the window has passed)."""
     r = recent(panel_id)
     if r is None:
         return None
-    return caller_may_act(r.get("user_id"), caller_user_id)
+    return undo_owner_ok(r.get("user_id"), caller_user_id)
+
+
+def undo_decision(panel_id: Optional[str], text: str, caller_user_id: Optional[str]) -> Optional[str]:
+    """What a spoken undo does: ``"undo"`` (the one who added it), ``"refuse"`` (anyone else: told, nothing deleted), or None (not
+    an undo, nothing to undo, or another card is open - then "no, cancel that" discards THAT card instead)."""
+    from panel_form_state import get_active_form
+
+    if not is_undo(text) or (panel_id and get_active_form(panel_id)):
+        return None
+    allowed = undo_allowed(panel_id, caller_user_id)
+    return None if allowed is None else ("undo" if allowed else "refuse")
 
 
 def undo_applies(panel_id: Optional[str], text: str, caller_user_id: Optional[str]) -> bool:
-    """Is ``text`` an undo of the event this panel's card just added, said by someone the owner rule lets undo it? Only inside
-    the window, and never while another card is open (then "no, cancel that" discards THAT card instead)."""
-    from panel_form_state import get_active_form
-
-    return bool(is_undo(text) and undo_allowed(panel_id, caller_user_id) and not (panel_id and get_active_form(panel_id)))
+    return undo_decision(panel_id, text, caller_user_id) == "undo"
 
 
 def _db_ctx():
@@ -487,12 +564,11 @@ async def undo_recent(panel_id: Optional[str], caller_user_id: Optional[str], *,
     only inside the undo window and only for a caller the owner rule allows (``undo_allowed``). Through the calendar door's
     spoken-delete statement: the owner's own, not-yet-deleted row, kernel-gated like every delete."""
     from calendar_service import now_text, spoken_delete_event_record, stamps_now
-    from panel_form_state import caller_may_act
 
     stamps_at = stamps_now()
     r = recent(panel_id, now=now)
-    if r is None or not caller_may_act(r.get("user_id"), caller_user_id):
-        return False      # nothing to undo, or not theirs to undo (the save stays undoable by someone who may)
+    if r is None or not undo_owner_ok(r.get("user_id"), caller_user_id):
+        return False      # nothing to undo, or not theirs (owner-only): the save stays undoable by the one who added it
     _RECENT.pop(panel_id or "", None)
     try:
         async with _db_ctx() as db:
@@ -809,3 +885,5 @@ __all__: list[Any] = [
 NOT_SAVED_LINE = "I haven't added it yet. Check the card and say yes, or tap Add to calendar."
 UNDONE_LINE = "Okay, I've taken it off your calendar."
 NOT_UNDONE_LINE = "I couldn't take that one off, so it's still on your calendar."
+CARD_NOT_YOURS_LINE = "I can't change that card for you. Sign in on the panel, or ask the person it's for."
+UNDO_NOT_YOURS_LINE = "Only the person who added it can take it off."

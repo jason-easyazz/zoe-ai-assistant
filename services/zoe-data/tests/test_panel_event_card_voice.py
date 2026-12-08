@@ -18,7 +18,7 @@ import panel_event_card as pec
 import panel_form_state
 import routers.voice_tts as voice_tts
 import write_receipts
-from test_no_friday_scene import OWNER, PANEL, say, scene  # noqa: F401  (scene is a fixture)
+from test_no_friday_scene import OTHER, OWNER, PANEL, say, scene  # noqa: F401  (scene is a fixture)
 
 pytestmark = pytest.mark.ci_safe
 
@@ -175,8 +175,58 @@ def test_a_guest_voice_cannot_undo_a_members_save(card_world, monkeypatch):
     deleted = _undo_db(monkeypatch)
     pec._RECENT[PANEL] = {"event_id": "ev-9", "user_id": OWNER, "title": "", "until": 1e18}
     out = asyncio.run(say_as_guest("undo that"))
-    assert out.get("reply") != pec.UNDONE_LINE and deleted == []
+    assert out.get("reply") == pec.UNDO_NOT_YOURS_LINE and deleted == []
     assert pec.recent(PANEL) is not None
+
+
+def test_undo_is_owner_only_by_voice(card_world, monkeypatch):
+    """Owner decision 2026-12-08: member B's spoken undo of member A's event is refused aloud and deletes nothing; A's works.
+    Red control: ``undo_owner_ok`` made the Confirm rule -> B's undo deletes A's event."""
+    import asyncio
+
+    monkeypatch.setenv(pec.ENV, "1")
+    deleted = _undo_db(monkeypatch)
+    pec._RECENT[PANEL] = {"event_id": "ev-9", "user_id": OWNER, "title": "", "until": 1e18}
+    other = asyncio.run(say("undo that", claim=OTHER))
+    assert other["reply"] == pec.UNDO_NOT_YOURS_LINE and deleted == [] and pec.recent(PANEL) is not None
+    mine = asyncio.run(say("undo that", claim=OWNER))
+    assert mine["reply"] == pec.UNDONE_LINE and deleted == ["ev-9"]
+
+
+def test_a_guest_voice_cannot_confirm_cancel_or_change_a_members_card(card_world, monkeypatch):
+    """Round 3 blocker 1: every spoken path that acts on a card passes the effective speaker through the Confirm owner rule.
+    Red control: the ``speaker_may_act`` check removed -> the guest's "make it Friday" changes the card and "yes" saves it."""
+    import asyncio
+
+    monkeypatch.setenv(pec.ENV, "1")
+    asyncio.run(_turn(f"{TRIGGER} please"))                  # the member's card
+    before = dict(panel_form_state.get_active_form(PANEL)["slots"])
+    for words in ("make it Friday", "Change the spelling of quiz to Kwiz", "yes", "no"):
+        out = asyncio.run(say_as_guest(words))
+        assert out.get("reply") == pec.CARD_NOT_YOURS_LINE, (words, out)
+    e = panel_form_state.get_active_form(PANEL)
+    assert e is not None and e["slots"] == before and card_world.made == []
+
+
+def test_the_card_is_bound_to_its_id_before_zoe_speaks(card_world, monkeypatch):
+    """Round 3 blocker 4: by the time the reply audio is being made (the first await), the panel's active form is already THIS
+    card, with its id. Red control: ``register`` moved after the audio -> the active form is still the earlier card (or none)."""
+    import asyncio
+
+    monkeypatch.setenv(pec.ENV, "1")
+    seen: list = []
+    real = voice_tts.synthesize
+
+    async def _synth(payload, caller=None):
+        e = panel_form_state.get_active_form(PANEL)
+        seen.append((payload.get("text"), (e or {}).get("form_id")))
+        return await real(payload, caller=caller)
+
+    monkeypatch.setattr(voice_tts, "synthesize", _synth)
+    asyncio.run(_turn(f"{TRIGGER} please"))
+    card_id = card_world.pushed[-1]["data"]["card"]["form_id"]
+    spoken = [fid for text, fid in seen if text and text.endswith("unless you change it.")]
+    assert spoken == [card_id]
 
 
 async def say_as_guest(text):

@@ -666,6 +666,19 @@ async def close_action_form(
     """
     body = await request.json()
     panel_id = str(body.get("panel_id") or "").strip() or None
+    form_id = str(body.get("form_id") or "").strip()
+
+    if panel_id and form_id:
+        # The new-event card names itself: a close (a Cancel, possibly a late retry) for a card that is no longer the active
+        # one must not clear a NEWER card. Only with ZOE_PANEL_EVENT_CARD on; a close with no id is main's, unchanged.
+        import panel_event_card as _pec
+
+        if _pec.enabled():
+            from panel_form_state import get_active_form
+
+            active = get_active_form(panel_id)
+            if active is not None and active.get("form_id") != form_id:
+                raise HTTPException(status_code=409, detail="That card is not the open one")
 
     if panel_id:
         try:
@@ -857,6 +870,12 @@ async def event_card_touch(
     field = str(body.get("field") or "").strip()
     if not form_id:
         raise HTTPException(status_code=400, detail="form_id is required")
+    if body.get("beat") and not field and body.get("paused") is None:
+        # "Still showing THIS card": presence, not an action on it (no owner rule, the wait is not restarted). The server's
+        # auto-add needs a fresh one, so a card the page stopped showing - a Cancel whose close was lost - is never saved.
+        if not _pec.beat(panel_id, form_id):
+            raise HTTPException(status_code=409, detail="The card is no longer open")
+        return {"status": "ok", "beat": True}
     allowed = _pec.owner_allows(panel_id, form_id, user.get("user_id"))
     if allowed is None:
         raise HTTPException(status_code=409, detail="The card is no longer open")
@@ -889,8 +908,8 @@ async def event_card_undo(
     body = await request.json()
     panel_id = str(body.get("panel_id") or "").strip() or None
     allowed = _pec.undo_allowed(panel_id, user.get("user_id"))
-    if allowed is False:      # the rule Confirm uses: whoever could have confirmed this card may undo it, nobody else
-        raise HTTPException(status_code=403, detail="Sign in on the panel to undo this")
+    if allowed is False:      # owner-only (owner decision 2026-12-08): only the person it was saved for may take it back
+        raise HTTPException(status_code=403, detail="Only the person who added it can undo it")
     ok = await _pec.undo_recent(panel_id, user.get("user_id"))
     logger.info("panel/form/undo undone=%s", ok)
     if not ok:

@@ -5160,7 +5160,13 @@
     if(e.editor==='when'){_dtWire(m);m.querySelectorAll('.dtp button[data-s]').forEach(function(b){b.addEventListener('click',evcDtChanged);});}
     if(e.flash){var r=m.querySelector('.evcrow[data-row="'+e.flash+'"]');if(r)r.classList.add('chg');e.flash='';}
     evcPaint();}
-  function evcTick(){if(!evcLive()){evcStop();return;}evcPaint();}
+  // "Still showing this card", about once a second while it is on screen: the server's auto-add needs a fresh beat for THIS
+  // card's id, so a card that is no longer shown (a dismissal whose close was lost) can never be saved by the deadline.
+  var EVC_BEAT_MS=1000;
+  function evcBeat(){var e=_evc;if(!e||e.beating||!e.fid)return;var now=Date.now();if(e.lastBeat&&now-e.lastBeat<EVC_BEAT_MS)return;
+    e.lastBeat=now;e.beating=true;
+    apiJson('POST','/api/ui/panel/form/card',{panel_id:e.pid,form_id:e.fid,beat:true}).catch(function(){}).then(function(){e.beating=false;});}
+  function evcTick(){if(!evcLive()){evcStop();return;}evcPaint();if(_evc&&_evc.st==='idle')evcBeat();}
   function evcIdle(){var e=_evc;if(!e)return;if(e.idle)clearTimeout(e.idle);e.idle=setTimeout(function(){if(_evc===e)evcCancel();},EVC_IDLE_MS);}
   function evcStop(){var e=_evc;if(!e)return;if(e.tick)clearInterval(e.tick);if(e.idle)clearTimeout(e.idle);_evc=null;}
   function evcArm(delayMs,waitMs){var e=_evc;if(!e)return;var now=Date.now();e.startAt=now+Math.max(0,delayMs||0);e.dueAt=e.startAt+(waitMs||e.wait);}
@@ -5191,13 +5197,16 @@
     evcRender();}
   function evcFade(then){var m=document.getElementById('estModal'),c=m&&m.querySelector('.evcard');
     if(!c||RM){then();return;}c.classList.remove('in');c.classList.add('out');setTimeout(then,EVC_FADE_MS);}
-  // The server must hear a Cancel, or its auto-add would still save the card: retried with backoff until it answers.
+  // A Cancel is told to the server, retried with backoff until it answers; even if it never lands, the card stops beating,
+  // so the server's auto-add cannot save it.
   var EVC_CLOSE_TRIES=8;
-  function evcCloseSend(pid,n){n=n||0;
-    return apiJson('POST','/api/ui/panel/form/close',{panel_id:pid}).catch(function(){
-      if(n+1<EVC_CLOSE_TRIES)setTimeout(function(){evcCloseSend(pid,n+1);},Math.min(16000,1000*Math.pow(2,n)));});}
+  // The close names the card (form_id): a late retry for this card can never clear a newer one (the server answers 409).
+  function evcCloseSend(pid,fid,n){n=n||0;
+    return apiJson('POST','/api/ui/panel/form/close',{panel_id:pid,form_id:fid}).catch(function(err){
+      if(/409/.test(String(err&&err.message)))return;      // this card is no longer the open one: nothing to close
+      if(n+1<EVC_CLOSE_TRIES)setTimeout(function(){evcCloseSend(pid,fid,n+1);},Math.min(16000,1000*Math.pow(2,n)));});}
   function evcCancel(){var e=_evc;if(!e)return;evcStop();
-    evcCloseSend(e.pid,0);
+    evcCloseSend(e.pid,e.fid,0);
     evcFade(function(){if(!_evc)estClose();});}
   function evcAdd(){var e=_evc;if(!e||e.st==='saving'||e.st==='saved')return;
     e.st='saving';e.line='';evcRender();

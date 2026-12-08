@@ -40,16 +40,29 @@ details and the option to edit it"; "I would want to ask Zoe to change the spell
 
 ## Who may act on a card (the owner rule)
 
-ONE rule, `panel_form_state.caller_may_act`, the same one Confirm enforces (`confirm_is_misattributed`): a signed-in member may
-act on any card or on what it saved; a guest (or a caller with no identity) only on a card whose bound owner is `guest`. It
-governs Confirm, every touch edit (`/panel/form/card`, which also requires the card's `form_id`), and Undo (the tap route and a
-spoken "undo that": the effective speaker). Both card routes also declare `panel_principal.require_member_or_panel`.
+Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existing panel rule.
+
+- Confirm, Cancel and every change to an open card (tap or voice): `panel_form_state.caller_may_act`, the rule Confirm already
+  enforced (`confirm_is_misattributed`): a signed-in member may act on any card; a guest (or no identity, or a guest id such as
+  `voice-guest`) only on a card whose bound owner is `guest`. By voice the effective speaker is judged; a refused speaker hears
+  one line and nothing changes. A touch edit also needs the card's `form_id`.
+- Undo (`panel_event_card.undo_owner_ok`): only the user the event was saved under; a guest's save only by a guest caller on
+  that panel, inside the window. Anyone else: 403 on the tap route, a spoken refusal by voice, and the event stays undoable by
+  its owner. Both card routes declare `panel_principal.require_member_or_panel`.
 
 ## Safety rails on the automatic save
 
 - The deadline task (`_deadline`, `@kernel_door.fresh`, notes the card's owner as the actor) is bound to its card's id: it saves
   only while the active form carries that id. A new card cancels the old task, and `set_active_form` carries the card keys over
   only for a re-registration of the SAME card (its id in the new slots).
+- It saves only while the page is SHOWING that card: the page beats ("still showing", `beat: true` on `/panel/form/card`,
+  presence only: no owner rule, the wait is not restarted) about once a second, and the deadline needs a beat for THAT card id
+  inside `BEAT_FRESH_S` (2.5 s). A card that stopped beating for `BEAT_LOST_DROP_S` (10 s) is dropped unsaved, so a Cancel whose
+  close was lost can never become a save. A page that never beats (an old build's generic form) never auto-adds.
+- A close names its card (`form_id`): with the flag on, a close for a card that is not the open one is refused (409) and clears
+  nothing; a close with no id is main's, unchanged.
+- The spoken create binds the panel's active form to the new card's id (`register`) BEFORE anything is awaited, then makes the
+  audio, arms the deadline for that id, then pushes the card.
 - It saves only while the panel has a live push socket (`push.broadcaster.panel_subscriber_count`); a panel with none for
   `DISCONNECT_GRACE_S` (3 s) has its card dropped, unsaved. The page retries its Cancel (`/panel/form/close`) with backoff until
   the server answers.

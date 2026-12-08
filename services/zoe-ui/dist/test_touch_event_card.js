@@ -331,6 +331,28 @@ async function check(name, fn) {
         assert.strictEqual(b.sent.filter((s) => s[1] === '/api/ui/panel/form/close').length, 3, 'kept sending after it was heard');
     });
 
+    await check('while the card is on screen it beats for ITS id about once a second; after Cancel it stops', async () => {
+        const b = panel();
+        b.card.open(PAYLOAD());
+        const beats = () => b.sent.filter((s) => s[2] && s[2].beat === true);
+        for (let i = 0; i < 30; i++) { b.now += 100; vm.runInContext('evcTick()', b); await settle(); }
+        assert(beats().length >= 3 && beats().length <= 4, 'beats in 3 s: ' + beats().length);
+        assert(beats().every((s) => s[2].form_id === 'f1' && s[1] === '/api/ui/panel/form/card' && !s[2].field && s[2].paused === undefined));
+        const n = beats().length;
+        tapOn(b, btnX(b, 'cancel')); await settle(); b.runTimers(500);
+        for (let i = 0; i < 30; i++) { b.now += 100; vm.runInContext('evcTick()', b); await settle(); }
+        assert.strictEqual(beats().length, n, 'kept beating after Cancel');
+    });
+    await check('Cancel names the card; a 409 (no longer the open card) is final, never retried', async () => {
+        const b = panel((m, url) => { if (url.endsWith('/form/close')) throw new Error('http 409'); return { status: 'ok' }; });
+        b.card.open(PAYLOAD());
+        tapOn(b, btnX(b, 'cancel')); await settle();
+        for (let i = 0; i < 6; i++) { b.runTimers(4000); await settle(); }
+        const closes = b.sent.filter((s) => s[1] === '/api/ui/panel/form/close');
+        assert.strictEqual(closes.length, 1);
+        assert.strictEqual(closes[0][2].form_id, 'f1');
+    });
+
     // ── whole-page rules ──
     await check('every card control is at least 48 px tall in the stylesheet', () => {
         const css = HOME.split('\n').filter((l) => /^\s*\.(?:evcard|evcstrip)\b[^{]*(?:button|\.evbtn|\.evlen|\.evchip|\.evsm)\s*\{/.test(l));

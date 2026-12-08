@@ -4460,9 +4460,10 @@ async def voice_command(
 
     # ── The new-event card's undo window: "undo that" right after it added an event (ZOE_PANEL_EVENT_CARD; off = no read past
     # the flag) takes back THAT event only.
-    if _pec.enabled() and _pec.undo_applies(panel_id, text, effective_user):
-        _undo_ok = await _pec.undo_recent(panel_id, effective_user)
-        _undo_reply = _pec.UNDONE_LINE if _undo_ok else _pec.NOT_UNDONE_LINE
+    _undo_says = _pec.undo_decision(panel_id, text, effective_user) if _pec.enabled() else None
+    if _undo_says:      # "undo": the one who added it; "refuse": anyone else hears so, and nothing is deleted
+        _undo_ok = _undo_says == "undo" and await _pec.undo_recent(panel_id, effective_user)
+        _undo_reply = (_pec.UNDONE_LINE if _undo_ok else _pec.NOT_UNDONE_LINE) if _undo_says == "undo" else _pec.UNDO_NOT_YOURS_LINE
         _undo_audio = await synthesize({"text": _undo_reply}, caller=caller)
         return {
             "ok": True, "panel_id": panel_id, "reply": _undo_reply,
@@ -4483,6 +4484,21 @@ async def voice_command(
         if _active_form:
             _form_panel_type = _active_form.get("panel_type", "")
             _lc_voice = text.lower().strip().rstrip(".!?")
+            if _card_form and not _pec.speaker_may_act(_active_form, effective_user):
+                # The card's owner rule (the one Confirm and the touch routes use), for the effective speaker: a guest voice
+                # neither saves, cancels nor changes a member's card. Words that are not about the card go on to chat.
+                _card_words = (_is_form_cancel_command(_lc_voice) or _pec.is_extra_cancel(text)
+                               or ("?" not in text and (_is_form_confirm_command(_lc_voice) or _pec.is_extra_confirm(text)))
+                               or _pec.parse_card_utterance(text, dict(_active_form.get("slots") or {})) is not None)
+                if not _card_words:
+                    raise _CardFallThrough()
+                _deny_reply = _pec.CARD_NOT_YOURS_LINE
+                _deny_audio = await synthesize({"text": _deny_reply}, caller=caller)
+                return {
+                    "ok": True, "panel_id": panel_id, "reply": _deny_reply,
+                    "audio_base64": base64.b64encode(_deny_audio.body).decode("ascii"),
+                    "content_type": _deny_audio.media_type,
+                }
             if _is_form_cancel_command(_lc_voice) or (_card_form and _pec.is_extra_cancel(text)):
                 # User said cancel — dismiss the panel
                 clear_active_form(panel_id)
@@ -5486,9 +5502,12 @@ async def voice_command(
                             date_said=bool(_date_raw and _parse_date(_date_raw)), time_said=bool(_parsed_time),
                         )
                         reply_text = _pec.card_reply(_card_data)
+                        # Bound to THIS card's id before anything is awaited: an earlier card's deadline can never act on it.
+                        _pec.register(panel_id, _card_data, owner_user_id=effective_user)
                         _cal_audio = await synthesize({"text": reply_text}, caller=caller)
                         _card_speak_s = _pec.speech_seconds(_cal_audio.body, _cal_audio.media_type, reply_text)
                         _card_data["card"]["speak_ms"] = int((_card_speak_s + _pec.SPEECH_MARGIN_S) * 1000)
+                        _pec.arm(panel_id, _card_data, speak_s=_card_speak_s)
                         await _broadcast_action_form_panel(
                             panel_id=panel_id,
                             panel_type=_pec.PANEL_TYPE,
@@ -5498,7 +5517,6 @@ async def voice_command(
                             owner_user_id=effective_user,
                             fields=_pec.old_panel_fields(),
                         )
-                        _pec.arm(panel_id, _card_data, speak_s=_card_speak_s)
                     else:
                         if _form_live:   # dead panel: no form queued (the reply says nothing was saved)
                             await _broadcast_action_form_panel(
