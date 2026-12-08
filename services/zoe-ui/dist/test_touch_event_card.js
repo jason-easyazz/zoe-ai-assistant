@@ -285,7 +285,7 @@ async function check(name, fn) {
         assert(strip && /Added to your calendar/.test(strip.textContent));
         strip.querySelector('[data-x="undo"]').onclick(); await settle();
         const u = b.sent.find((s) => s[1] === '/api/ui/panel/form/undo');
-        assert(u && u[2].panel_id === 'panel-test');
+        assert(u && u[2].panel_id === 'panel-test' && u[2].form_id === 'f1', 'Undo names the card its strip was shown for');
         assert(/Taken off your calendar/.test(b.stage.querySelector('.evcstrip').textContent));
     });
     await check('the server saved it (deadline or spoken yes): the strip appears; a refused undo says it stays', async () => {
@@ -334,10 +334,11 @@ async function check(name, fn) {
     await check('while the card is on screen it beats for ITS id about once a second; after Cancel it stops', async () => {
         const b = panel();
         b.card.open(PAYLOAD());
-        const beats = () => b.sent.filter((s) => s[2] && s[2].beat === true && !s[2].dismissed);
+        const beats = () => b.sent.filter((s) => s[2] && s[2].beat === true && s[2].state === 'showing');
         for (let i = 0; i < 30; i++) { b.now += 100; vm.runInContext('evcTick()', b); await settle(); }
         assert(beats().length >= 3 && beats().length <= 4, 'beats in 3 s: ' + beats().length);
         assert(beats().every((s) => s[2].form_id === 'f1' && s[1] === '/api/ui/panel/form/card' && !s[2].field && s[2].paused === undefined));
+        assert(beats().every((s, k) => s[2].seq === k + 1), 'beats are numbered 1, 2, 3...');
         const n = beats().length;
         tapOn(b, btnX(b, 'cancel')); await settle(); b.runTimers(500);
         for (let i = 0; i < 30; i++) { b.now += 100; vm.runInContext('evcTick()', b); await settle(); }
@@ -359,9 +360,10 @@ async function check(name, fn) {
         assert.strictEqual(b.card.update({ field: 'title', value: 'Older card', form_id: 'f-older' }), false);
         assert.strictEqual(b.modal.querySelector('.evt').textContent, 'Quiz night');
         tapOn(b, btnX(b, 'cancel')); await settle();
-        const i = b.sent.findIndex((s) => s[2] && s[2].dismissed === true);
+        const i = b.sent.findIndex((s) => s[2] && s[2].state === 'dismissed');
         const j = b.sent.findIndex((s) => s[1] === '/api/ui/panel/form/close');
         assert(i >= 0 && b.sent[i][2].form_id === 'f1' && b.sent[i][2].beat === true && i < j, JSON.stringify(b.sent));
+        assert(b.sent[i][2].seq > Math.max(0, ...b.sent.filter((x) => x[2] && x[2].state === 'showing').map((x) => x[2].seq)), 'dismissed is numbered after every showing beat');
     });
 
     // ── whole-page rules ──

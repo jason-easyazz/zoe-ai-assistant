@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 import re
 from typing import Any, Callable, Iterable, Optional
 
@@ -174,13 +175,21 @@ def clear_turn_caches(user_id: str) -> int:
 
 def clear_calendar_memo(user_id: str) -> int:
     """Typed chat's "No, Friday" memo (``fast_tiers._CALENDAR_READS``: a session id and a date range, no words): dropped, and
-    the module is told a forget ran so a calendar read in flight cannot put one back. A cache drop, not a redaction, so every
-    forget does it whatever ZOE_FORGET_REDACT says. Never raises."""
+    the module is told a forget ran so a calendar read in flight cannot put one back. Also the new-event card's undo records
+    (``panel_event_card.forget_member``: ids and an owner). A cache drop, not a redaction, so every forget (and a member
+    delete, via ``clear_turn_caches``) does it whatever ZOE_FORGET_REDACT says. Never raises."""
+    n = 0
+    card = sys.modules.get("panel_event_card")      # the new-event card's undo records: ids and an owner, dropped by member
+    if card is not None:
+        try:
+            n += int(card.forget_member(user_id))
+        except Exception:  # noqa: BLE001
+            pass
     try:
         import fast_tiers
-        return int(fast_tiers.forget_member(user_id))
+        return n + int(fast_tiers.forget_member(user_id))
     except Exception:  # noqa: BLE001
-        return 0
+        return n
 
 
 async def on_forget(user_id: str, name: str) -> "tuple[int, int]":

@@ -231,8 +231,7 @@ def register(panel_id: str, data: dict, *, owner_user_id: Optional[str]) -> None
     set_active_form(panel_id, PANEL_TYPE, dict(data or {}), owner_user_id=owner_user_id)
     e = _entry(panel_id)
     if e is not None:
-        e.update({"form_id": card.get("form_id"), "auto_ok": bool(card.get("auto_ok")), "save_at": None, "paused": False,
-                  "beat_at": None})
+        e.update({"form_id": card.get("form_id"), "auto_ok": bool(card.get("auto_ok")), "save_at": None, "paused": False})
 
 
 def arm(panel_id: str, data: dict, *, speak_s: float, now: Optional[float] = None) -> Optional[float]:
@@ -269,6 +268,7 @@ def touch(panel_id: Optional[str], form_id: Optional[str] = None, *, paused: Opt
         e["paused"] = bool(paused)
     if e.get("auto_ok"):
         e["save_at"] = t + AUTO_ADD_WAIT_S
+        e["wait_from_seq"] = None      # a new deadline: it takes its own "seen before" when it begins waiting
     return state_of(e, now=t)
 
 
@@ -324,20 +324,30 @@ DISCONNECT_GRACE_S = 3.0
 # The page says "still showing" for the card's id about once a second while the card is on screen (``beat``). The deadline
 # saves only on a beat that ARRIVED AFTER the deadline moment itself; none within BEAT_AFTER_DEADLINE_S of it = dropped, unsaved.
 # A dismissed card stops beating (and says so once, ``dismissed``), so a Cancel whose close was lost can never become a save.
-BEAT_AFTER_DEADLINE_S = 1.5
+BEAT_AFTER_DEADLINE_S = 1.5      # how long the deadline waits for a counting beat before it drops the card unsaved
 
 
-def beat(panel_id: Optional[str], form_id: Optional[str], *, dismissed: bool = False, now: Optional[float] = None) -> bool:
-    """The page is showing THIS card right now (or, ``dismissed``, has just stopped showing it). Presence only: the wait is not
-    restarted and nothing else about the card changes."""
+def beat(panel_id: Optional[str], form_id: Optional[str], seq: int, state: str = "showing") -> bool:
+    """One page beat for THIS card: its page-side sequence number and its state, ``showing`` or ``dismissed``. Presence only (the
+    wait is not restarted). Order on the wire cannot matter: a ``dismissed`` ever seen for the card is FINAL (it never auto-saves
+    after that, whatever arrives later), and a ``showing`` beat counts for the deadline only if its sequence is higher than
+    every sequence seen before the deadline began waiting (``_deadline`` takes ``wait_from_seq``)."""
     e = _entry(panel_id, form_id) if form_id else None
     if e is None:
         return False
-    if dismissed:
-        e["dismissed"], e["beat_at"] = True, None
+    seq = int(seq)
+    e["beat_seq_max"] = max(int(e.get("beat_seq_max", -1)), seq)
+    if state == "dismissed":
+        e["dismissed"] = True
     elif not e.get("dismissed"):
-        e["beat_at"] = time.monotonic() if now is None else now
+        e["showing_seq_max"] = max(int(e.get("showing_seq_max", -1)), seq)
     return True
+
+
+def _beat_counts(e: dict) -> bool:
+    """A showing beat newer than everything seen before the deadline began waiting, and never a dismissal."""
+    return (not e.get("dismissed") and e.get("wait_from_seq") is not None
+            and int(e.get("showing_seq_max", -1)) > int(e["wait_from_seq"]))
 
 
 def panel_connected(panel_id: Optional[str]) -> bool:
@@ -395,8 +405,9 @@ async def _deadline(panel_id: str, form_id: str, *, sleep: Callable = asyncio.sl
             continue
         lost_at = None
         if due(e, now):
-            beat_at = e.get("beat_at")
-            if beat_at is not None and beat_at >= e["save_at"]:
+            if e.get("wait_from_seq") is None:
+                e["wait_from_seq"] = int(e.get("beat_seq_max", -1))      # what was seen before the deadline began waiting
+            if _beat_counts(e):
                 kernel_door.note_actor(e.get("owner_user_id"))      # who is acting: the member the card was made for
                 await save_card(panel_id, form_id=form_id, user_id=e.get("owner_user_id"), via="auto")
                 return
@@ -410,7 +421,9 @@ async def _deadline(panel_id: str, form_id: str, *, sleep: Callable = asyncio.sl
 
 
 # ── save + undo ────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-_RECENT: dict[str, dict] = {}      # panel_id -> {event_id, user_id, title, until}
+# panel_id -> the panel's MOST RECENT save only: {event_id, user_id (the owner), form_id, until}. Ids, owner, expiry - no title, no
+# words. Swept at expiry on every access and every new save; cleared by member on a forget or a member delete (``forget_member``).
+_RECENT: dict[str, dict] = {}
 
 
 @dataclass
@@ -506,7 +519,8 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
         logger.info("event card not saved: via=%s fields=%s", via, sorted(k for k, v in slots.items() if v))
         return SaveResult(saved=False, line=line)
     if event_id:
-        _RECENT[panel_id] = {"event_id": event_id, "user_id": uid, "title": slots.get("title", ""),
+        _sweep()
+        _RECENT[panel_id] = {"event_id": event_id, "user_id": uid, "form_id": e.get("form_id"),
                              "until": time.monotonic() + UNDO_WINDOW_S + _UNDO_GRACE_S}
     await _broadcast(panel_id, "panel_close_action_form",
                      {"saved": True, "form_id": e.get("form_id"), "undo_ms": int(UNDO_WINDOW_S * 1000) if event_id else 0},
@@ -515,13 +529,25 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
     return SaveResult(saved=True, line=line, event_id=event_id)
 
 
-def recent(panel_id: Optional[str], *, now: Optional[float] = None) -> Optional[dict]:
-    r = _RECENT.get(panel_id or "")
+def _sweep(now: Optional[float] = None) -> None:
     t = time.monotonic() if now is None else now
-    if r and t <= r["until"]:
-        return r
-    _RECENT.pop(panel_id or "", None)
-    return None
+    for k in [k for k, r in _RECENT.items() if t > r["until"]]:
+        _RECENT.pop(k, None)
+
+
+def recent(panel_id: Optional[str], *, now: Optional[float] = None) -> Optional[dict]:
+    """The panel's most recent save, while its undo window is open (every expired record is dropped on the way)."""
+    _sweep(now)
+    return _RECENT.get(panel_id or "")
+
+
+def forget_member(user_id: Optional[str]) -> int:
+    """A forget or a member delete (``forget_redact.clear_calendar_memo``): drop every recent-save record whose owner is them."""
+    uid = str(user_id or "").strip()
+    gone = [k for k, r in _RECENT.items() if uid and r.get("user_id") == uid]
+    for k in gone:
+        _RECENT.pop(k, None)
+    return len(gone)
 
 
 def undo_owner_ok(owner_user_id: Optional[str], caller_user_id: Optional[str]) -> bool:
@@ -554,6 +580,12 @@ def speaker_may_act(entry: Optional[dict], speaker_user_id: Optional[str]) -> bo
     return caller_may_act((entry or {}).get("owner_user_id"), "guest" if _is_guest(speaker_user_id) else speaker_user_id)
 
 
+def undo_target_ok(panel_id: Optional[str], form_id: Optional[str]) -> bool:
+    """Is ``form_id`` the card of the panel's MOST RECENT save? A strip from an earlier card is dead once a newer one saved."""
+    r = recent(panel_id)
+    return bool(r and form_id and r.get("form_id") == form_id)
+
+
 def undo_allowed(panel_id: Optional[str], caller_user_id: Optional[str]) -> Optional[bool]:
     """May ``caller_user_id`` take back the event the card just added on this panel? Owner-only (``undo_owner_ok``). None when
     there is nothing to undo (no save, or the window has passed)."""
@@ -584,7 +616,8 @@ def _db_ctx():
     return get_db_ctx()
 
 
-async def undo_recent(panel_id: Optional[str], caller_user_id: Optional[str], *, now: Optional[float] = None) -> bool:
+async def undo_recent(panel_id: Optional[str], caller_user_id: Optional[str], *, form_id: Optional[str] = None,
+                      now: Optional[float] = None) -> bool:
     """Take back the event the card just added on this panel - BY ITS ID (the one row this save's own write receipt named),
     only inside the undo window and only for a caller the owner rule allows (``undo_allowed``). Through the calendar door's
     spoken-delete statement: the owner's own, not-yet-deleted row, kernel-gated like every delete."""
@@ -592,6 +625,8 @@ async def undo_recent(panel_id: Optional[str], caller_user_id: Optional[str], *,
 
     stamps_at = stamps_now()
     r = recent(panel_id, now=now)
+    if r is not None and form_id is not None and r.get("form_id") != form_id:
+        return False      # not the save this strip was shown for: nothing is deleted
     if r is None or not undo_owner_ok(r.get("user_id"), caller_user_id):
         return False      # nothing to undo, or not theirs (owner-only): the save stays undoable by the one who added it
     try:

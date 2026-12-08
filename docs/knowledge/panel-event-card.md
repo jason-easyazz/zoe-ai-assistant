@@ -24,7 +24,8 @@ details and the option to edit it"; "I would want to ask Zoe to change the spell
    (`panel_form_state`) and `schedule` starts one task per card. `save_at` = now + the reply audio's own length (read from its
    WAV header; words / 2.5 s when it is not a WAV) + `SPEECH_MARGIN_S` (1 s) + `AUTO_ADD_WAIT_S` (5 s). The voice path has no
    "the panel finished speaking" signal (the daemon plays the returned audio and tells nobody), so the audio length is the
-   closest true measure. A panel that drops off does not stop the save.
+   closest true measure. A panel that drops off does NOT get a save: no live push socket for 3 s drops the card unsaved, and
+   the save needs a fresh page beat (below).
 3. `auto_ok` only when the day AND the time were both said and the title is not a bare day word (`calendar_service.is_bare_title`).
    Otherwise the card shows "Check this" on the guessed rows and waits for a tap or a spoken yes; it never adds itself.
 4. Any touch (`POST /api/ui/panel/form/card`, one field or a bare touch) or spoken edit restarts the wait from now; an open
@@ -55,11 +56,13 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
 - The deadline task (`_deadline`, `@kernel_door.fresh`, notes the card's owner as the actor) is bound to its card's id: it saves
   only while the active form carries that id. A new card cancels the old task, and `set_active_form` carries the card keys over
   only for a re-registration of the SAME card (its id in the new slots).
-- It saves only while the page is SHOWING that card: the page beats ("still showing", `beat: true` on `/panel/form/card`,
-  presence only: no owner rule, the wait is not restarted) about once a second, and the deadline saves only on a beat that
-  ARRIVED AFTER the deadline moment itself; none within `BEAT_AFTER_DEADLINE_S` (1.5 s) of it = dropped unsaved. On Cancel or
-  the backdrop the page first sends a `dismissed` beat for that card (best effort): the card then never auto-adds. So a Cancel
-  whose close was lost can never become a save. A page that never beats (an old build's generic form) never auto-adds.
+- It saves only while the page is SHOWING that card, and order on the wire cannot matter: every page beat carries the card id,
+  a page-side sequence number and a state (`showing` | `dismissed`, on `/panel/form/card`; presence only: no owner rule, the
+  wait is not restarted). A `dismissed` ever seen for the card is FINAL: it never auto-saves after that, whatever arrives
+  later. When the deadline begins waiting it notes the highest sequence seen so far; only a `showing` beat with a HIGHER
+  sequence counts, and none within `BEAT_AFTER_DEADLINE_S` (1.5 s) = dropped unsaved. So a Cancel whose close and dismissal
+  are both lost, or a showing beat delayed behind its own dismissal, can never become a save. A page that never beats (an old
+  build's generic form) never auto-adds.
 - A close names its card (`form_id`): with the flag on, a close for a card that is not the open one is refused (409), a guest
   closing a member's card is refused (403, the Confirm rule), and nothing is cleared; a close with no id is main's, unchanged.
 - ONE mechanism against "an async step acting on state that changed while it awaited": the panel's form generation
@@ -68,6 +71,11 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
   after an await only while `panel_event_card.still_current(panel, card id, generation)`; no step restores or re-registers form
   state unconditionally (a failed save comes back only if nothing changed; a superseded spoken create is never armed or pushed).
 - Undo consumes its window only after the delete landed: a transient failure keeps the retry.
+- The undo record is ONE per panel, the most recent save only: its event id, owner, card id and expiry, never a title or any
+  words. An Undo names the card its strip was shown for: an older strip is dead once a newer card saved (409, nothing
+  deleted), and a spoken "undo that" means the most recent save, inside its window. Records are swept at expiry on every
+  access and every save, and dropped by member on a forget or a member delete (`forget_redact.clear_calendar_memo`, the
+  in-process calendar cache hook both run).
 - The spoken create binds the panel's active form to the new card's id (`register`) BEFORE anything is awaited, then makes the
   audio, arms the deadline for that id, then pushes the card.
 - It saves only while the panel has a live push socket (`push.broadcaster.panel_subscriber_count`); a panel with none for

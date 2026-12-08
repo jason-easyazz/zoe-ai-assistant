@@ -71,7 +71,7 @@ def set_active_form(
     new_id = new_card.get("form_id") if isinstance(new_card, dict) else None
     if (prev is not None and prev.get("panel_type") == panel_type and now <= prev["expire_at"] and prev.get("form_id")
             and new_id == prev.get("form_id")):
-        for k in ("form_id", "auto_ok", "save_at", "paused", "beat_at", "dismissed"):
+        for k in ("form_id", "auto_ok", "save_at", "paused", "dismissed", "beat_seq_max", "showing_seq_max", "wait_from_seq"):
             entry[k] = prev.get(k)
     else:
         _bump(panel_id)

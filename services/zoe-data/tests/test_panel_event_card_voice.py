@@ -173,7 +173,7 @@ def test_a_guest_voice_cannot_undo_a_members_save(card_world, monkeypatch):
 
     monkeypatch.setenv(pec.ENV, "1")
     deleted = _undo_db(monkeypatch)
-    pec._RECENT[PANEL] = {"event_id": "ev-9", "user_id": OWNER, "title": "", "until": 1e18}
+    pec._RECENT[PANEL] = {"event_id": "ev-9", "user_id": OWNER, "form_id": "f-9", "until": 1e18}
     out = asyncio.run(say_as_guest("undo that"))
     assert out.get("reply") == pec.UNDO_NOT_YOURS_LINE and deleted == []
     assert pec.recent(PANEL) is not None
@@ -186,7 +186,7 @@ def test_undo_is_owner_only_by_voice(card_world, monkeypatch):
 
     monkeypatch.setenv(pec.ENV, "1")
     deleted = _undo_db(monkeypatch)
-    pec._RECENT[PANEL] = {"event_id": "ev-9", "user_id": OWNER, "title": "", "until": 1e18}
+    pec._RECENT[PANEL] = {"event_id": "ev-9", "user_id": OWNER, "form_id": "f-9", "until": 1e18}
     other = asyncio.run(say("undo that", claim=OTHER))
     assert other["reply"] == pec.UNDO_NOT_YOURS_LINE and deleted == [] and pec.recent(PANEL) is not None
     mine = asyncio.run(say("undo that", claim=OWNER))

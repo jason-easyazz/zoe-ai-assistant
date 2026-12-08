@@ -874,9 +874,14 @@ async def event_card_touch(
     if not form_id:
         raise HTTPException(status_code=400, detail="form_id is required")
     if body.get("beat") and not field and body.get("paused") is None:
-        # "Still showing THIS card": presence, not an action on it (no owner rule, the wait is not restarted). The server's
-        # auto-add needs a fresh one, so a card the page stopped showing - a Cancel whose close was lost - is never saved.
-        if not _pec.beat(panel_id, form_id, dismissed=bool(body.get("dismissed"))):
+        # A page beat for THIS card: its sequence number and state ("showing" | "dismissed"). Presence, not an action on it (no
+        # owner rule, the wait is not restarted). A dismissal is final; the auto-add counts only a newer "showing" beat.
+        try:
+            seq = int(body.get("seq"))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="seq is required") from None
+        state = "dismissed" if str(body.get("state") or "") == "dismissed" else "showing"
+        if not _pec.beat(panel_id, form_id, seq, state):
             raise HTTPException(status_code=409, detail="The card is no longer open")
         return {"status": "ok", "beat": True}
     allowed = _pec.owner_allows(panel_id, form_id, user.get("user_id"))
@@ -910,10 +915,14 @@ async def event_card_undo(
         raise HTTPException(status_code=404, detail="Not found")
     body = await request.json()
     panel_id = str(body.get("panel_id") or "").strip() or None
+    form_id = str(body.get("form_id") or "").strip() or None
+    if not _pec.undo_target_ok(panel_id, form_id):
+        # the strip names the card it was shown for: only the panel's most recent save, inside its window, is undone
+        raise HTTPException(status_code=409, detail="Too late to undo")
     allowed = _pec.undo_allowed(panel_id, user.get("user_id"))
     if allowed is False:      # owner-only (owner decision 2026-12-08): only the person it was saved for may take it back
         raise HTTPException(status_code=403, detail="Only the person who added it can undo it")
-    ok = await _pec.undo_recent(panel_id, user.get("user_id"))
+    ok = await _pec.undo_recent(panel_id, user.get("user_id"), form_id=form_id)
     logger.info("panel/form/undo undone=%s", ok)
     if not ok:
         raise HTTPException(status_code=409, detail="Too late to undo")

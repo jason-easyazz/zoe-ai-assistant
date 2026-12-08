@@ -333,7 +333,7 @@ def scenarios() -> dict:
                 yield w.pg
 
             _set(pec, "_db_ctx", raw)
-            _set(pec, "_RECENT", {"panel-zed": {"event_id": event_id, "user_id": owner, "title": "", "until": float("inf")}})
+            _set(pec, "_RECENT", {"panel-zed": {"event_id": event_id, "user_id": owner, "form_id": "f-card", "until": float("inf")}})
             return await pec.undo_recent("panel-zed", caller)
         return run
 
