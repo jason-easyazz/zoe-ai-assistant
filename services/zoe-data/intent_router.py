@@ -1951,16 +1951,35 @@ def _reminder_day(phrase: str, today) -> tuple[str, str]:
         d = _date.fromisoformat(iso) if iso else None
     except ValueError:
         d = None
+    yearless = not re.search(r"\b\d{4}\b", p)
     if d is None:
+        # A yearless 29th of February said in a year that has none: not "no real day". Read it in the nearest leap years.
+        if yearless and re.search(r"\b29(?:st|nd|rd|th)?\b", p) and re.search(r"\bfeb(?:ruary)?\b", p):
+            before = next((_date(y, 2, 29) for y in range(today.year, today.year - 5, -1) if _calendar.isleap(y) and _date(y, 2, 29) < today), None)
+            if before is not None and (today - before).days <= _REMINDER_PAST_DAY_ASK_DAYS:
+                return "", str(phrase).strip()                       # it has only just gone: asked about
+            ahead = next((_date(y, 2, 29) for y in range(today.year, today.year + 9) if _calendar.isleap(y) and _date(y, 2, 29) >= today), None)
+            return (ahead.isoformat(), "") if ahead else ("", "")
         return "", ""
-    if d < today and not re.search(r"\b\d{4}\b", p):
-        if (today - d).days <= _REMINDER_PAST_DAY_ASK_DAYS:
-            return "", str(phrase).strip()
+    if not yearless:
+        return d.isoformat(), ""
+
+    def _same_day(year: int):
         try:
-            return d.replace(year=d.year + 1).isoformat(), ""
-        except ValueError:                                          # the 29th of February into a year that has none
-            return "", str(phrase).strip()
-    return d.isoformat(), ""
+            return d.replace(year=year)
+        except ValueError:                                          # the 29th of February in a year that has none
+            return None
+
+    # The most recent time this day came round, in this year or the last. Gone by only a few days: it may mean that one or
+    # the next, so it is asked about, never set. That holds ACROSS a year's end too: "the 31st of December" said on the 2nd of
+    # January is two days gone, not a reminder for next December (review 2026-12-08).
+    last = d if d < today else _same_day(d.year - 1)
+    if last is not None and 0 < (today - last).days <= _REMINDER_PAST_DAY_ASK_DAYS:
+        return "", str(phrase).strip()
+    if d >= today:
+        return d.isoformat(), ""
+    nxt = next((c for c in (_same_day(d.year + k) for k in range(1, 9)) if c is not None), None)     # (a leap day skips to the next leap year)
+    return (nxt.isoformat(), "") if nxt else ("", str(phrase).strip())
 
 
 def _spoken_day_words(phrase: str) -> str:
@@ -5872,7 +5891,9 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             if spoken:
                 return spoken
         except Exception as exc:
-            logger.warning("timer_create: failed to register real timer (falling back to spoken-only): %s", _exc_tag(exc))
+            # Nothing was registered: never "Starting a timer" (a promise nobody keeps). Say it did not start.
+            logger.warning("timer_create: failed to register a real timer: %s", _exc_tag(exc))
+            return f"I couldn't start that {mins} minute timer{named} just now. Nothing is running."
         return f"Starting a {mins} minute timer{named}."
 
     # Route directly to the weather backend helpers for deterministic voice UX.

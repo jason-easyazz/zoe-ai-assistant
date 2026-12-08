@@ -75,6 +75,33 @@ def test_a_suggestion_hint_with_a_day_just_gone_is_not_understood(monkeypatch):
     assert pending_suggestions._read_hint("post the parcel", "on the 3rd of December") == (None, None)
 
 
+@pytest.mark.parametrize("today,phrase,want", [
+    (date(2027, 1, 2), "the 31st of December", ("", "the 31st of December")),      # two days gone, across the year's end: asked
+    (date(2027, 1, 20), "the 3rd of December", ("2027-12-03", "")),                # long gone: simply the coming one
+    (date(2027, 3, 1), "the 29th of February", ("2028-02-29", "")),                # no such day this year: the next leap day
+    (date(2027, 6, 1), "the 29th of February", ("2028-02-29", "")),
+    (date(2028, 3, 5), "the 29th of February", ("", "the 29th of February")),      # a leap day five days gone: asked
+    (date(2026, 12, 7), "the 21st of December", ("2026-12-21", "")),               # an ordinary coming day still saves
+])
+def test_a_day_just_gone_is_asked_about_across_a_years_end_and_a_leap_day_never_crashes(today, phrase, want):
+    """Review 2026-12-08: on the 2nd of January "the 31st of December" resolved to THIS year's December and was saved almost a
+    year ahead; a yearless 29th of February in a year without one fell out as "not a real day"."""
+    assert intent_router._reminder_day(phrase, today) == want
+
+
+async def test_a_timer_that_could_not_be_registered_says_so(monkeypatch):
+    """Review 2026-12-08: with typed direct writes on, a timer create reaches the executor; when registering the real timer
+    raised, the fallback still said "Starting a ... timer". Through the REAL execute_intent: it says it did not start."""
+    import skybridge_service
+
+    def boom(*_a, **_k):
+        raise RuntimeError("timer store unavailable")
+    monkeypatch.setattr(skybridge_service, "create_timer_direct", boom)
+    reply = await intent_router.execute_intent(Intent("timer_create", {"minutes": 7, "label": "eggs"}), UID)
+    assert "couldn't start" in reply and "7 minute timer for eggs" in reply and "Nothing is running" in reply
+    assert not reply.lower().startswith("starting")
+
+
 def test_the_31st_skips_a_month_that_has_none():
     slots = intent_router._extract_simple_reminder_slots("remind me to pay the gardener on the 31st", today=date(2027, 4, 5))
     assert slots["date"] == "2027-05-31"
