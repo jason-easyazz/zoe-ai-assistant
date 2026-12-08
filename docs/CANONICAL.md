@@ -92,7 +92,7 @@ The Pi-as-brain path and the services it depends on. These are real and load-bea
     and calls back into zoe-data via `POST /api/system/intent-dispatch`
     (`services/zoe-data/zoe_flue_client.py`). See
     [`architecture/zoe-flue-integration.md`](architecture/zoe-flue-integration.md).
-  - **`core`** (shipped default, currently the dormant lane) —
+  - **`core`** (the lane selected with `ZOE_BRAIN_BACKEND=core`, not the code default) —
     **`services/zoe-core`**, the **Pi agent** (TypeScript coding-agent +
     `extensions/*`, `pi --mode rpc` via `services/zoe-data/zoe_core_client.py`).
     Wired + tested — **not retired**; extend it, don't archive it.

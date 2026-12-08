@@ -1,5 +1,7 @@
 # Zoe Capability Profiles
 
+> **Historical (checked against the code 2026-12-08):** the files this page lists under Files (`zoe_capability_profile*.py`, `zoe_capability_trust_*.py` and their tests) are no longer in `services/zoe-data/`. Read it as the original design, not a description of current code.
+
 ## Purpose
 
 Capability profiles are Zoe's first executable self-model. They describe what Zoe can do, where the capability lives, how trusted it is, what approvals it needs, which offline/runtime dependencies it has, and what evidence keeps it honest.

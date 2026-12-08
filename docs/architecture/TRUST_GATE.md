@@ -1,5 +1,7 @@
 # Trust Gate Architecture
 
+> **Historical (checked against the code 2026-12-08):** the files and tables this page names (`services/zoe-core/security/trust_gate.py`, `allowlist.py`, `routers/trust_gate.py`, `db/schema/trust_gate.sql`) are not in the repo. Read it as the original design, not a description of current code. The OpenClaw figure and framing below are from the retired OpenClaw era.
+
 ## Overview
 
 The Trust Gate separates **READ** (anyone can trigger) from **ACT** (only

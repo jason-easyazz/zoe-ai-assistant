@@ -1,6 +1,8 @@
 # Zoe OS: the implementation map
 
-**Status 2026-11-15: a reading of the code, nothing built.** This page is the engineering companion to
+**Status 2026-11-15 (a reading of the code as it was then; the build has since started).** As of 2026-12-08 the code has door files in `services/zoe-data/` (`kernel_door.py`, `action_doors.py`, `lookup_door.py`, `memory_door.py`, `message_door.py`, `routine_door.py`, plus the shadow in `os_shadow.py`) and `ZOE_OS_*` switches for lists, notes, journal, reminders, alarms, calendar, people, music, home, memory, lookups, messages and routines, every one defaulting to `off` in `flag_registry.py`; the lab kernel is `labs/zoe-os/` and the unit is `scripts/setup/systemd/zoe-os-shadow-kernel.service`. What is switched on live is not recorded here; see [the cutover plan](zoe-os-cutover-plan.md).
+
+**Original status line:** This page is the engineering companion to
 [zoe-os-cutover-plan.md](zoe-os-cutover-plan.md). The plan says *what* moves, in what order, and what each phase must prove.
 This page says *where in the code* each move lands, what is duplicated there today, what the kernel cannot yet say, and the work
 packages people will build from. It does not change a phase or an owner decision (D1 to D9). Where the code argues for a change of

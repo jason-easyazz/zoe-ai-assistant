@@ -2,7 +2,7 @@
 type: research
 title: Communication preferences and change notices - field research and Zoe survey (2026-10-15)
 date: 2026-10-15
-status: research-only; nothing built. Design is docs/architecture/communication-preferences.md.
+status: research-only when written (2026-10-15); since then code exists - services/zoe-data/change_notices.py with ZOE_CHANGE_NOTICES (code default off), see docs/knowledge/change-notices.md. Design is docs/architecture/communication-preferences.md.
 description: Research record behind the communication-preferences design. Covers how platforms let each person choose what they hear about, on which channel and how often (Apple, Android, Alexa, Home Assistant, Slack, GitHub, Linear, Duolingo); the notification-fatigue evidence (batching, interruption cost, repetition); self-hosted push transports (Apprise, ntfy, Gotify, Pushover, Matrix); which channels can send first and on what terms (Telegram, WhatsApp, Messenger, Twilio SMS, Resend email, Discord, Web Push); how self-changing software reports what it changed (Keep a Changelog, Home Assistant release notes, Copilot coding agent, Renovate, Amershi et al. guidelines, Lee and See on calibrated trust); and a read-only survey of every outbound path Zoe has today, with file:line and the live state on 2026-10-15.
 ---
 

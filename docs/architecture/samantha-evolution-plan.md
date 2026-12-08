@@ -102,7 +102,7 @@ starting anything here; remaining = step 3 (streamed TTS) + the M3/M4 measuremen
   [weights](https://huggingface.co/pipecat-ai/smart-turn-v3)), ~8M params on a Whisper-Tiny
   trunk, int8 ONNX, **12–60 ms CPU inference** ([Daily announcement](https://www.daily.co/blog/announcing-smart-turn-v3-with-cpu-inference-in-just-12ms/)) —
   RAM-cheap enough to live beside the existing agent, no Pipecat dependency.
-- **Steps (each its own PR, flag `ZOE_VOICE_BARGE_IN` / `ZOE_SMART_TURN` default OFF):**
+- **Steps (each its own PR, flag `ZOE_VOICE_BARGE_IN` / `ZOE_SMART_TURN_ENABLED` default OFF):**
   1. Stop dropping audio during PROCESSING/COOLDOWN: keep the mic path live, run VAD on
      incoming frames, and on confirmed speech cancel TTS playback + the in-flight turn
      (the Pi daemon's Silero barge-in is the in-house reference implementation).

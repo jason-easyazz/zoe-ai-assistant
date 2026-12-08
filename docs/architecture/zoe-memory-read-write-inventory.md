@@ -1,5 +1,7 @@
 # Zoe Memory Read Write Inventory
 
+> **Historical (checked against the code 2026-12-08):** this inventory was taken at a fixed commit, before Hindsight was removed and before later memory work; the path list is a snapshot, not a live map. For the current picture see `docs/knowledge/memory-authority.md`.
+
 ## Purpose
 
 This inventory maps durable and prompt-time memory paths before Zoe adds Hindsight, Graphiti-style relational memory, or self-evolution memory admission. The goal is zero unscoped durable memory writes and no trusted relational or self-evolution memory without evidence.
