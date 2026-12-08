@@ -538,6 +538,9 @@ def _said_today(said: str, title: str = "") -> bool:
     title = str(title or "").strip()
     if title:
         words = re.sub(re.escape(title), " ", words, flags=re.IGNORECASE)
+    if not _typed_direct_writes_on():
+        # Flag off: the form's wording is exactly what it was before the wider day words (only the word "today" counts).
+        return bool(re.search(r"\btoday\b(?!['\u2019]s)", words, flags=re.IGNORECASE))
     words = re.sub(r"\btoday['\u2019]s\b", " ", words, flags=re.IGNORECASE)
     return bool(re.search(r"\b(?:" + _DAY_WORDS + r")\b", words, flags=re.IGNORECASE))
 
@@ -553,6 +556,9 @@ def _said_a_length(said: str) -> bool:
 
     words = str(said or "")
     num = r"(?<![A-Za-z])" + _TIMER_MINUTES_PAT
+    if not _typed_direct_writes_on():
+        # Flag off: the form's wording is exactly what it was before the unit rule (any number counts as a length).
+        return bool(re.search(num + r"(?![A-Za-z])", words, flags=re.IGNORECASE))
     if re.search(num + r"[\s-]*" + _LENGTH_UNITS + r"\b", words, flags=re.IGNORECASE):
         return True
     return bool(re.search(r"\bfor\s+" + _TIMER_MINUTES_PAT + r"\s*[.!?]?\s*$", words, flags=re.IGNORECASE))

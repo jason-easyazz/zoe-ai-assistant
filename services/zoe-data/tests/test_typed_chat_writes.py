@@ -646,10 +646,12 @@ def test_a_named_cancel_never_takes_the_opposite_action():
     assert intent_router._named_reminder_matches("turn the tap on", [both]) == [both]
 
 
-def test_a_number_in_a_timer_name_is_not_a_length():
+def test_a_number_in_a_timer_name_is_not_a_length(monkeypatch):
     """Review 2026-12-08: "set a timer called room 2" counted the 2 as a said duration, so the parser's default 5 minutes
-    would have started. A length is a number next to a unit, or a bare number closing "for ..."."""
+    would have started. A length is a number next to a unit, or a bare number closing "for ...". Flag on only."""
     import routers.chat as chat
+
+    monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", "1")
 
     five = {"minutes": 5, "label": "Room 2"}
     assert chat._form_needs("timer_create", five, "set a timer called room 2") == "how long the timer is for"
@@ -662,9 +664,12 @@ def test_a_number_in_a_timer_name_is_not_a_length():
     assert chat._form_needs("timer_create", {"minutes": 1}, "timer for 1 hour") == ""
 
 
-def test_a_day_named_another_way_that_is_today_was_said():
-    """Review 2026-12-08: "remind me to pay rent on the 21st", said ON the 21st, parses to today's date and was asked when."""
+def test_a_day_named_another_way_that_is_today_was_said(monkeypatch):
+    """Review 2026-12-08: "remind me to pay rent on the 21st", said ON the 21st, parses to today's date and was asked when.
+    Flag on only."""
     import routers.chat as chat
+
+    monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", "1")
 
     t = chat._today_iso()
     rent = {"title": "pay rent", "date": t}
@@ -678,3 +683,43 @@ def test_a_day_named_another_way_that_is_today_was_said():
     assert chat._form_needs("reminder_create", {"title": "review today's notes", "date": t},
                             "remind me to review today's notes") == "when to remind you"
     assert chat._form_needs("reminder_create", {"title": "ring May", "date": t}, "remind me to ring May") == "when to remind you"
+
+
+def _ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def test_the_real_parser_resolves_todays_ordinal_to_today_and_it_counts_as_said(monkeypatch):
+    """Through the real reminder parser: "on the <today's day>" resolves to today's date, and with the flag on that is a said
+    day (no "when?"); a reminder with no day at all still asks."""
+    import routers.chat as chat
+
+    monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", "1")
+    said = f"remind me to pay rent on the {_ordinal(date.today().day)}"
+    slots = intent_router._extract_simple_reminder_slots(said)
+    assert slots and slots.get("date") == chat._today_iso() and not slots.get("time"), slots
+    assert chat._form_needs("reminder_create", slots, said) == ""
+    bare = intent_router._extract_simple_reminder_slots("remind me to pay rent")
+    assert chat._form_needs("reminder_create", bare, "remind me to pay rent") == "when to remind you"
+
+
+@pytest.mark.parametrize("flag", [None, "0"])
+def test_with_the_flag_off_the_form_wording_is_exactly_mains(monkeypatch, flag):
+    """Review of #2907: `_form_reply` calls `_form_needs` whenever a form is shown, flag on or off, so the wider checks must not
+    change the form's words while ZOE_CHAT_TYPED_DIRECT_WRITES is off. Both examples, pinned to main's answers."""
+    import routers.chat as chat
+
+    if flag is None:
+        monkeypatch.delenv("ZOE_CHAT_TYPED_DIRECT_WRITES", raising=False)
+    else:
+        monkeypatch.setenv("ZOE_CHAT_TYPED_DIRECT_WRITES", flag)
+    # main: any number counts as a length, so a timer named "room 2" reads as complete
+    assert chat._form_needs("timer_create", {"minutes": 5, "label": "Room 2"}, "set a timer called room 2") == ""
+    # main: only the word "today" counts as a said day, so a weekday that is today still asks when
+    t = chat._today_iso()
+    assert chat._form_needs("reminder_create", {"title": "pay rent", "date": t}, "remind me on Friday to pay rent") == "when to remind you"
+    assert chat._form_needs("reminder_create", {"title": "pay rent", "date": t}, "remind me to pay rent on the 21st") == "when to remind you"
+    assert chat._form_needs("reminder_create", {"title": "pay rent", "date": t}, "remind me today to pay rent") == ""
+    slots = {"minutes": 5, "label": "Room 2"}
+    assert chat._form_reply("timer_create", slots, renders_forms=True, said="set a timer called room 2") == \
+        chat._form_reply("timer_create", slots, renders_forms=True, said="set a timer for 5 minutes")
