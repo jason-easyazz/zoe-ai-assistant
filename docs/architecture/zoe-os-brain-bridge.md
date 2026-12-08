@@ -2,7 +2,7 @@
 type: architecture
 title: Zoe OS and the brain - the brain proposes, the kernel disposes
 date: 2026-11-15
-status: lab proof (labs/zoe-os/zoe_os/brain/). Nothing here is wired to production; no flag exists; the live sidecar is untouched.
+status: lab proof (labs/zoe-os/zoe_os/brain/), written 2026-11-15. Since then the doors and ZOE_OS_* flags exist in zoe-data (all default off in the code); see zoe-os-cutover-plan.md.
 prototype: labs/zoe-os/zoe_os/brain/ (adapter, kernel-side drivers, scripted and recorded drivers), labs/zoe-os/tests/test_brain_bridge.py, labs/zoe-os/bench_brain.py
 related: zoe-os.md, zoe-flue-integration.md, ../CANONICAL.md
 ---

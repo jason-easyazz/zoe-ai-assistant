@@ -8,9 +8,10 @@ timestamp: 2026-11-30T00:00:00Z
 
 # Zoe OS integration: zoe-data and the kernel
 
-**Status 2026-11-30:** lists (since 2026-11-19), notes and journal (since 2026-11-30) are decided by the kernel. Reminders, alarms
-and timers, calendar, people, music and home control are merged with their flags off. Memory, lookups, messages and routines
-are not merged. The area table, the order and the switch-on, check and roll-back steps are in
+**Status 2026-11-30 (as written then; superseded):** lists, notes and journal were decided by the kernel; reminders, alarms and timers,
+calendar, people, music and home control were merged with their flags off; memory, lookups, messages and routines were not merged.
+As of 2026-12-08 the code has door files in `services/zoe-data/` (`kernel_door.py`, `action_doors.py`, `lookup_door.py`, `memory_door.py`, `message_door.py`, `routine_door.py`, plus the shadow in `os_shadow.py`) and `ZOE_OS_*` switches for lists, notes, journal, reminders, alarms, calendar, people, music, home, memory, lookups, messages and routines, every one defaulting to `off` in `flag_registry.py`; the lab kernel is `labs/zoe-os/` and the unit is `scripts/setup/systemd/zoe-os-shadow-kernel.service`. What is switched on live is not recorded here; see [the cutover plan](../architecture/zoe-os-cutover-plan.md).
+ The area table, the order and the switch-on, check and roll-back steps are in
 [the cutover plan](../architecture/zoe-os-cutover-plan.md); what the kernel is is in `docs/architecture/zoe-os.md`.
 
 ## The pattern every area follows

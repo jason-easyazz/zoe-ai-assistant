@@ -8,6 +8,8 @@ timestamp: 2026-07-27T00:00:00Z
 
 # Merge-queue switch
 
+> **Update 2026-12-08:** this record was written on 2026-07-27, when `Greptile Review` was a required check. Since 2026-07-31 Greptile is advisory and only `validate` and `secret-scan` are required (root `AGENTS.md`, "Review pipeline"), so the Greptile-as-blocker reasoning in sections 4 and 5 below is historical. The merge queue is still not available to this repo.
+
 **Status: BLOCKED — the feature is not available to this repo, and no setting we control
 changes that.** GitHub's current docs (verified live 2026-07-27): *"Pull request merge queues
 are available in any public repository owned by an organization, or in private repositories
