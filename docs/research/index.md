@@ -113,6 +113,17 @@ This index gives every record one status.
 | [zoe-context-audit-2026-09-29.md](zoe-context-audit-2026-09-29.md) | 2026-09-29 | absorbed 2026-10-18 | audit PRs merged; retire by 2026-11-17 |
 | [zoe-memory-bench-design-2026-10-05.md](zoe-memory-bench-design-2026-10-05.md) | 2026-10-05 | absorbed 2026-10-18 | bench built (zmb); retire by 2026-11-17 |
 
+## Lane bundles
+
+Folders of research from one multi-lane round; each has its own `index.md` listing its files.
+
+- [architecture-deep-dive-2-2026-10-19](architecture-deep-dive-2-2026-10-19/index.md)
+- [architecture-deep-dive-2026-10-18](architecture-deep-dive-2026-10-18/index.md)
+- [completeness-and-issues-2026-11-02](completeness-and-issues-2026-11-02/index.md)
+- [samantha-frontier-2026-11-11](samantha-frontier-2026-11-11/index.md)
+- [samantha-initiative-2026-11-03](samantha-initiative-2026-11-03/index.md)
+- [stack-currency-and-field-2026-10-27](stack-currency-and-field-2026-10-27/index.md)
+
 ## Retired
 
 None yet. Every absorbed record was marked absorbed on 2026-10-18 (the first pass of this index), so none is due before 2026-11-17; the five November 2025 files (`README.md` and the four memory-hallucination studies) are the oldest and the first to go.

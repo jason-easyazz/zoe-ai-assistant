@@ -16,7 +16,7 @@ compares what it says about a `ZOE_*` flag with `services/zoe-data/flag_registry
 
 - **Unknown name.** A `ZOE_X` in backticks must be registered, or appear in some tracked non-markdown file (a script, unit, panel or lab
   flag of another component). A name found nowhere in code is a retired, renamed or never-built flag.
-- **Wrong default.** "default off", "off by default", "default on", "default `shadow`", "unset = off" next to a flag must agree with the
+- **Wrong default.** Each stated default is checked on its own ("default off, but default on" fails). "default off", "off by default", "default on", "default `shadow`", "unset = off" next to a flag must agree with the
   registry default. Only `bool` and `str` flags are compared; a `str` flag registered with an empty default is skipped (the reader
   decides what unset means), and int/float/list flags are skipped ("off" can mean 0, empty or disabled).
 - **"Not registered".** "not (yet) registered" within 60 characters after a flag that IS registered.
@@ -27,17 +27,22 @@ Fenced code blocks are not prose. `tests/unit/test_roadmap_flag_claims.py` still
 
 **Fixing a failure.** Edit the doc (correct the name or default, or reword a plan so the flag is not claimed as existing). If the claim is
 genuinely ambiguous (a design doc naming a flag it has not built yet, a retired flag kept as history), add it to `BASELINE` in the test
-file with one of the three reasons. The baseline is a ratchet: it can only shrink - a new violation fails, and so does a baseline entry
-whose violation has been fixed (delete it).
+file with one of the three reasons. The baseline is a ratchet counted by OCCURRENCE (file, flag, kind, and a count where a claim is made more than
+once): a new violation fails, a second occurrence of a baselined claim fails, and so does an entry whose violation has been fixed (delete it).
 
 ## 2. Every docs folder's index lists its files - `tests/unit/test_doc_indexes.py`
 
-For `docs/knowledge`, `docs/architecture` and `docs/research`: each `*.md` in the folder must be linked from that folder's `index.md`; each
-local link in the index must point at something that exists; a subfolder holding markdown needs its own `index.md`. Generated docs that
-are deliberately untracked (see root `AGENTS.md`) are exempt by name and must be gitignored.
+The check walks `docs/knowledge`, `docs/architecture` and `docs/research` at ANY depth. Wherever a folder holds markdown it needs an
+`index.md`; that index must link every sibling `.md` and every child folder that holds markdown (a link to the child's `index.md` counts),
+and every relative link in it must resolve. Generated docs that are deliberately untracked (see root `AGENTS.md`) are exempt by name and
+must be gitignored.
 
-**Fixing a failure.** Add one line to the index (title from the file), or remove the dead link. A backlog that cannot be cleared in one
-pass goes in `MISSING_BASELINE` with the same ratchet rule; it is empty today.
+One exempt tree, by exact path: `docs/knowledge/operator-skills`, a frozen retirement archive of copied skill files (preservation only,
+read by no runtime), where a hand index per folder would only drift from the copies. A test requires that path to exist and to be linked from
+its parent index. There is no other escape hatch.
+
+**Fixing a failure.** Add one line to the index (title from the file's first heading), create the missing `index.md`, or remove the dead
+link. A backlog that cannot be cleared in one pass goes in `MISSING_BASELINE` with the same ratchet rule; it is empty today.
 
 ## What these cannot catch
 

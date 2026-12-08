@@ -21,6 +21,7 @@ violation fails until it is removed from the list. See docs/knowledge/doc-truth-
 from __future__ import annotations
 
 import importlib.util
+from collections import Counter
 import re
 import subprocess
 import sys
@@ -135,14 +136,12 @@ def _norm_default(spec) -> str | None:
 
 
 def check_text(rel: str, text: str, flags: dict, code_names: set[str]) -> list[tuple[str, str, str]]:
-    """Problems as (file, flag, kind). kind: unknown | default | registered."""
+    """Problems as (file, flag, kind), ONE PER OCCURRENCE (a second sentence making an already-baselined claim is a new problem).
+    kind: unknown | default | registered."""
     out = []
-    seen = set()
 
     def add(flag, kind):
-        if (flag, kind) not in seen:
-            seen.add((flag, kind))
-            out.append((rel, flag, kind))
+        out.append((rel, flag, kind))
 
     in_fence = False
     for line in text.splitlines():
@@ -163,7 +162,7 @@ def check_text(rel: str, text: str, flags: dict, code_names: set[str]) -> list[t
                     if spec is None:
                         continue
                     want = _norm_default(spec)
-                    if claims and want is not None and want not in claims:
+                    if want is not None and any(c != want for c in claims):  # each claim on its own: a right one must not mask a wrong one
                         add(name, "default")
             m = NOT_REGISTERED.search(sent)
             if m:
@@ -242,8 +241,17 @@ BASELINE: dict[tuple[str, str, str], str] = {
 }
 
 
-def _load_baseline() -> dict[tuple[str, str, str], str]:
-    return BASELINE
+# Occurrences per baselined key when it is not 1 (the same claim made in more than one sentence of one file).
+BASELINE_EXTRA_COUNTS: dict[tuple[str, str, str], int] = {
+    ("docs/architecture/memories-space.md", "ZOE_OMI_TAG_WINDOW_S", "unknown"): 2,
+    ("docs/architecture/memories-space.md", "ZOE_OMI_CANDIDATE_RETENTION_DAYS", "unknown"): 2,
+    ("docs/architecture/zoe-os-implementation-map.md", "ZOE_OS_KERNEL_DB", "unknown"): 2,
+    ("docs/knowledge/moonshine-0-1-5-upgrade.md", "ZOE_MOONSHINE_OPTIONS", "unknown"): 2,
+}
+
+
+def _load_baseline_counts() -> Counter:
+    return Counter({k: BASELINE_EXTRA_COUNTS.get(k, 1) for k in BASELINE})
 
 
 def _current(repo: Path = _REPO) -> list[tuple[str, str, str]]:
@@ -271,15 +279,20 @@ def test_the_scope_is_what_the_docstring_says():
 
 def test_baseline_is_counted():
     """The size of the ratchet is itself pinned, so growing it is a visible, reviewed change (it may only go DOWN)."""
-    assert len(BASELINE) <= 55, "BASELINE grew: fix the doc instead of listing the claim"
+    assert sum(_load_baseline_counts().values()) <= 59, "BASELINE grew: fix the doc instead of listing the claim"
+    assert set(BASELINE_EXTRA_COUNTS) <= set(BASELINE) and all(v > 1 for v in BASELINE_EXTRA_COUNTS.values())
     assert all(r in (PLANNED, HISTORY, OFFREPO) for r in BASELINE.values())
 
 
+def ratchet(cur: Counter, base: Counter) -> tuple[list, list]:
+    """(new, fixed) by OCCURRENCE: a key seen more often than baselined is new; seen less often is stale."""
+    new = sorted(k for k in cur if cur[k] > base[k])
+    fixed = sorted(k for k in base if cur[k] < base[k])
+    return new, fixed
+
+
 def test_no_new_doc_flag_violations_and_no_stale_baseline(current):
-    base = _load_baseline()
-    cur = set(current)
-    new = sorted(cur - set(base))
-    fixed = sorted(set(base) - cur)
+    new, fixed = ratchet(Counter(current), _load_baseline_counts())
     msg = []
     if new:
         msg.append("NEW doc/flag problems (fix the doc, or add to BASELINE with a reason):\n  " + "\n  ".join(map(str, new)))
@@ -336,3 +349,17 @@ def test_control_c_not_registered_beside_a_registered_flag_is_caught():
 
 def test_fenced_code_is_not_prose():
     assert _p("```\n`ZOE_NOPE_XYZ` default on\n```") == []
+
+
+def test_control_a_right_claim_does_not_mask_a_wrong_one():
+    assert _p("`ZOE_OFFISH` default off, but default on elsewhere.") == [("docs/x.md", "ZOE_OFFISH", "default")]
+    assert _p("`ZOE_OFFISH` default off, also off by default.") == []
+
+
+def test_control_a_second_occurrence_of_a_baselined_claim_fails():
+    key = ("docs/x.md", "ZOE_NOPE_XYZ", "unknown")
+    two = Counter(_p("`ZOE_NOPE_XYZ` is here.\nAnd again `ZOE_NOPE_XYZ` there."))
+    assert two[key] == 2
+    assert ratchet(two, Counter({key: 1})) == ([key], [])
+    assert ratchet(two, Counter({key: 2})) == ([], [])
+    assert ratchet(Counter({key: 1}), Counter({key: 2})) == ([], [key]), "a fixed occurrence must be removed from the baseline"
