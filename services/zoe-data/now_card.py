@@ -375,6 +375,10 @@ def invalidate(uid: Optional[str] = None) -> None:
         _ROWS.pop(uid, None)
 
 
+#: the longest a rebuild waits for the durable erase mark; past it the read fails CLOSED (the card is removed, rebuilt next pass)
+_ERASE_MARK_READ_S = 5.0
+
+
 def mark_dirty(uid: str) -> bool:
     """The commitments ledger gained a row for ``uid``: drop the cached row and rebuild the card in the background. A no-op (False)
     while the card is off or the id is ineligible; never raises, never waits."""
@@ -492,7 +496,7 @@ async def rebuild(uid: str, *, today: Optional[_dt.date] = None, svc: Any = None
                 # (``erase_watermark``, one row in the forget ledger table): one read after the write; a mark at or after the gather start,
                 # or an unreadable mark (fail closed: the card is derived and rebuilt next pass), removes the card.
                 try:
-                    state = await _ew.mark_state(uid)
+                    state = await asyncio.wait_for(_ew.mark_state(uid), _ERASE_MARK_READ_S)      # bounded: a stuck store must not hang the background task
                     # REAL state, not a clock guess: IN PROGRESS (the delete wrote its START mark and not its END mark) suppresses the card
                     # whatever the mark's age - a long delete that already removed the card but not every source must not see a new card
                     # written from a source it has yet to erase; a DONE mark suppresses it only when at or after the earliest trigger. If

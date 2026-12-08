@@ -665,8 +665,12 @@ def card(monkeypatch):
     import memory_forgotten
     import manner_block
 
+    import erase_watermark as _ew
+
     store = Store()
     prev = nc.set_store(store)
+    prev_backend = _ew._backend
+    _ew.set_backend(_ew.MemoryBackend())                               # never the SQL store: a rebuild reads the erase mark (CI hung on a real pool here)
     monkeypatch.setattr(cm, "_now_utc", lambda: NOW)                  # the fixtures' clock: candidates expire relative to it
 
     async def none(*_a, **_k):
@@ -700,6 +704,7 @@ def card(monkeypatch):
     monkeypatch.setattr(nc, "_fresh", lambda *a, **k: True)
     yield store
     asyncio.run(nc.drain())
+    _ew.set_backend(prev_backend)
     nc.set_store(prev)
     nc.invalidate()
 
@@ -1011,6 +1016,19 @@ def test_an_erase_mark_older_than_the_gather_does_not_block_a_returning_member(e
     _record(env, "enforce", monkeypatch)
     out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=__import__("user_erase_gate").generation(MEMBER)))
     assert MEMBER in card.rows and out["status"] == "ok"
+
+
+def test_a_hanging_erase_mark_read_fails_closed_instead_of_hanging_the_rebuild(env, card, monkeypatch, durable_marks):
+    ew, be = durable_marks
+
+    async def never(uid):
+        await asyncio.sleep(3600)
+    monkeypatch.setattr(be, "get", never)
+    monkeypatch.setattr(nc, "_ERASE_MARK_READ_S", 0.2)
+    monkeypatch.setattr(nc, "mark_dirty", lambda uid: False)
+    _record(env, "enforce", monkeypatch)
+    out = asyncio.run(nc.rebuild(MEMBER, scheduled_at=__import__("user_erase_gate").generation(MEMBER)))
+    assert card.rows == {} and out["status"] == "erased_since_scheduled"
 
 
 def test_an_unreadable_erase_mark_fails_closed_for_the_card(env, card, monkeypatch, durable_marks):
