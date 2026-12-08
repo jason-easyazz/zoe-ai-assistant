@@ -183,5 +183,6 @@ async def test_the_panels_open_as_guest_does_not_steal_a_members_voice_form(writ
 
 def test_voice_path_binds_the_effective_user_to_both_forms():
     src = open(os.path.join(os.path.dirname(__file__), "..", "routers", "voice_tts.py")).read()
-    assert src.count("owner_user_id=effective_user,") == 2
+    # the list form, the calendar form, and the new-event card (ZOE_PANEL_EVENT_CARD): every voice-presented form binds its owner
+    assert src.count("owner_user_id=effective_user,") == 3
     assert "set_active_form(panel_id, panel_type, data, owner_user_id=owner_user_id)" in src
