@@ -117,9 +117,12 @@ Alerts if user count drops below 5
 
 ### If Users Are Lost
 
+> Historical note: the `zoe.db` SQLite steps below predate the Postgres move (see `docs/guides/OPERATOR_RUNBOOK.md` for the current backup and restore).
+
 1. **STOP ALL SERVICES**
    ```bash
-   docker stop zoe-core zoe-auth
+   systemctl --user stop zoe-data   # zoe-data is a host-native user service; there is no zoe-core container
+   docker stop zoe-auth
    ```
 
 2. **Backup Current State**
@@ -139,7 +142,8 @@ Alerts if user count drops below 5
 
 5. **Restart Services**
    ```bash
-   docker start zoe-core zoe-auth
+   docker start zoe-auth
+   systemctl --user start zoe-data
    ```
 
 ---
@@ -184,7 +188,7 @@ user list is in the database (`SELECT user_id, role FROM users`); placeholders b
 
 ### Check Database Location
 ```bash
-docker exec zoe-core env | grep DATABASE_PATH
+systemctl --user cat zoe-data | grep -i DATABASE   # zoe-data is host-native; no zoe-core container exists
 # Should show: DATABASE_PATH=/app/data/zoe.db
 ```
 

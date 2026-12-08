@@ -232,6 +232,8 @@ All four are drafts. None changes product code.
 
 ### The guard
 
+> **As of 2026-12-08 this tool is not in the repo.** `tools/ci/home_write_guard.py` does not exist (`tools/ci/` holds only `changed_scope.py`, `pytest_shard_ledger.py`, `shard_ledger.py` and `shard_weights.json`), and `tests/AGENTS.md` does not carry the contract described here. The paragraph below records what the guard was designed to do in the unmerged branch.
+
 `tools/ci/home_write_guard.py`: an audit hook that records every in-process write under the real home
 directory or the checkout, and an autouse fixture in each lane's conftest that fails the `ci_safe` test
 that made it. Contract and allowlist rules are in `tests/AGENTS.md`. Two things worth knowing:

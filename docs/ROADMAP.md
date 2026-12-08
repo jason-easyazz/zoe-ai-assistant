@@ -1,7 +1,7 @@
 ---
 type: roadmap
 audience: Jason + every agent
-updated: 2026-12-05
+updated: 2026-12-08
 ---
 # Zoe roadmap
 
@@ -52,7 +52,7 @@ checked on the real box and measured, not when its pull request merges.
 4. **Look after the panel properly.** Outcome: the panel reports its own health, updates itself with a revert on failure, and its settings
    are code with a backup. State: not built. Today every panel change is deployed by hand with no way to see whether it worked, so this
    comes before any new panel feature. Scope: Kiosk Satellite gaps 1, 2 and 10. Record: [Kiosk Satellite deep dive](research/kiosk-satellite-deep-dive-2026-12-01.md).
-5. **Updates.** Outcome: a clearly better llama.cpp, Node and panel browser, or no change. State: candidate llama.cpp build compared
+5. **Updates.** Outcome: a clearly better llama.cpp, Node and panel browser, or no change. State: the llama.cpp comparison is DONE (b13004 adopted 2026-12-05; the outcome is recorded in [CANONICAL](CANONICAL.md) and [the A/B record](knowledge/llama-cpp-bump-b13004-ab.md)); the Node and panel browser checks are not. The original plan was: candidate llama.cpp build compared
    against the current one with five Gemma checks (the drafter with fast attention on the Orin, draft length 2, 3 and 4, the chat
    template against the July one, the tool-call error rate, the compressed cache kept off). Keep the current version unless the candidate is clearly better. Records:
    the llama.cpp update prep and update sweep of 2026-11-30 (working notes, not in this repository yet).
