@@ -3302,6 +3302,15 @@ async def _execute_reminder_cancel_named(intent: Intent, user_id: str, *, stamps
     from reminder_service import SPOKEN, ReminderRefused, delete_reminder_record
 
     query = str((intent.slots or {}).get("query") or "").strip()
+    # This conversation has moved on to the reminder NAMED here, whatever happens next (cancelled, none found, several found,
+    # refused): its "the one I just set" note is stale, and left in place a following "cancel that" would delete the reminder
+    # made earlier (review 2026-12-08). Dropped at the START, so every outcome is covered. Only THIS conversation's note goes: a
+    # reminder set in another conversation is still "that" there. A caller that names no conversation changes NOTHING (main's
+    # behaviour): its notes are title-keyed and cannot be told apart, and a stale "that" there is the lesser harm against
+    # breaking "cancel that" in every other conversation.
+    conversation = str(getattr(intent, "conversation", "") or "")
+    if conversation:
+        _forget_reminder_just_set(user_id, "", conversation)
     if not _reminder_words(query):
         return "Which reminder should I cancel? Tell me what it's about."
     try:
@@ -3333,14 +3342,6 @@ async def _execute_reminder_cancel_named(intent: Intent, user_id: str, *, stamps
                         "Tell me a bit more of what it says. Nothing's cancelled yet.")
             row = hits[0]
             await delete_reminder_record(db, user, str(row["id"]), own_only=True, stamps_at=stamps_at)
-        # The reminder just talked about HERE is now the one cancelled by name, so this conversation's "the one I just set" note is
-        # stale: left in place, a following "cancel that" would delete the reminder made earlier (review 2026-12-08). Only THIS
-        # conversation's note goes: a reminder set in another conversation is still "that" there. A caller that names no
-        # conversation changes NOTHING (main's behaviour): its notes are title-keyed and cannot be told apart, and a stale
-        # "that" there is the lesser harm against breaking "cancel that" in every other conversation.
-        conversation = str(getattr(intent, "conversation", "") or "")
-        if conversation:
-            _forget_reminder_just_set(user_id, "", conversation)
         return SPOKEN["cancelled"].format(title=str(row.get("title") or "").strip())
     except ReminderRefused as exc:   # the Zoe OS kernel said no: final, nothing was cancelled
         return exc.line()

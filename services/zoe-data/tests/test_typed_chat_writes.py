@@ -271,6 +271,39 @@ async def test_a_named_cancel_drops_the_note_of_the_reminder_just_set(store):
     assert intent_router._reminder_just_set(UID, "Feed the cat", "conv-2") == "r-C"
 
 
+@pytest.mark.parametrize("outcome", ["none_found", "several_found", "refused", "no_words"])
+async def test_a_named_cancel_that_cancels_nothing_still_drops_this_conversations_note(store, monkeypatch, outcome):
+    """Review 2026-12-08: the note was dropped only after a SUCCESSFUL named cancel. Set A, then "cancel B" with no match, several
+    matches or a refusal, then "cancel that" still deleted A. The conversation has moved on to B whatever the outcome, so the
+    note goes at the start of every named-cancel attempt."""
+    import reminder_service
+
+    intent_router._JUST_SET_REMINDER.clear()
+    intent_router._note_reminder_just_set(UID, "r-A", "Water the ferns", "conv-1")
+    intent_router._note_reminder_just_set(UID, "r-C", "Feed the cat", "conv-2")
+    query = "call the plumber"
+    if outcome == "none_found":
+        store["rows"] = [{"id": "r-A", "title": "Water the ferns", "due_date": None, "due_time": None}]
+    elif outcome == "several_found":
+        store["rows"] = [{"id": "r-1", "title": "Call the plumber about the leak", "due_date": None, "due_time": None},
+                         {"id": "r-2", "title": "Call the plumber back", "due_date": None, "due_time": None}]
+        query = "plumber"
+    elif outcome == "refused":
+        store["rows"] = [{"id": "r-B", "title": "Call the plumber", "due_date": None, "due_time": None}]
+
+        async def refuse(*_a, **_k):
+            raise reminder_service.ReminderRefused("not_owner")
+        monkeypatch.setattr(reminder_service, "delete_reminder_record", refuse)
+    else:
+        query = "the"                                  # no meaningful word: "which reminder?"
+    intent = Intent("reminder_cancel", {"query": query, "named": True})
+    intent.conversation = "conv-1"
+    reply = await intent_router.execute_intent(intent, UID)
+    assert reply and store["deleted"] == []                                              # nothing was cancelled
+    assert intent_router._reminder_just_set(UID, "Water the ferns", "conv-1") is None     # ... and A is no longer "that" here
+    assert intent_router._reminder_just_set(UID, "Feed the cat", "conv-2") == "r-C"       # the other conversation is untouched
+
+
 async def test_the_expert_lane_tells_the_named_cancel_which_conversation_it_is_in(monkeypatch, store):
     """Review 2026-12-08: expert_dispatch built the Intent with no conversation, so a named cancel on the voice lane could not drop
     its own conversation's note (and, before, wiped every other conversation's). It now passes the session through; another
