@@ -19,6 +19,19 @@ _ACTIVE_FORMS: dict[str, dict] = {}
 # Forms auto-expire after 10 minutes of inactivity to prevent ghost state.
 _FORM_TTL_S: float = 600.0
 
+# panel_id -> generation: bumped by every change of WHICH form is open (a new form, a clear: cancel, close, save, drop). An async
+# step that acts on a form takes it before its first await and acts after an await only if it is unchanged (``generation``).
+# Re-registering the SAME live new-event card (its id in the new slots) is not a change and does not bump it.
+_GEN: dict[str, int] = {}
+
+
+def generation(panel_id: Optional[str]) -> int:
+    return _GEN.get(panel_id or "", 0)
+
+
+def _bump(panel_id: Optional[str]) -> None:
+    _GEN[panel_id or ""] = _GEN.get(panel_id or "", 0) + 1
+
 
 def set_active_form(
     panel_id: str,
@@ -58,8 +71,10 @@ def set_active_form(
     new_id = new_card.get("form_id") if isinstance(new_card, dict) else None
     if (prev is not None and prev.get("panel_type") == panel_type and now <= prev["expire_at"] and prev.get("form_id")
             and new_id == prev.get("form_id")):
-        for k in ("form_id", "auto_ok", "save_at", "paused"):
+        for k in ("form_id", "auto_ok", "save_at", "paused", "beat_at", "dismissed"):
             entry[k] = prev.get(k)
+    else:
+        _bump(panel_id)
     _ACTIVE_FORMS[panel_id] = entry
 
 
@@ -70,6 +85,7 @@ def get_active_form(panel_id: str) -> Optional[dict]:
         return None
     if time.monotonic() > entry["expire_at"]:
         del _ACTIVE_FORMS[panel_id]
+        _bump(panel_id)
         return None
     return entry
 
@@ -116,6 +132,7 @@ def caller_may_act(owner_user_id: Optional[str], caller_user_id: Optional[str]) 
 def clear_active_form(panel_id: str) -> None:
     """Remove the active form state for a panel (on confirm or cancel)."""
     _ACTIVE_FORMS.pop(panel_id, None)
+    _bump(panel_id)
 
 
 def is_form_active(panel_id: str) -> bool:

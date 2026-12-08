@@ -5206,6 +5206,8 @@
       if(/409/.test(String(err&&err.message)))return;      // this card is no longer the open one: nothing to close
       if(n+1<EVC_CLOSE_TRIES)setTimeout(function(){evcCloseSend(pid,fid,n+1);},Math.min(16000,1000*Math.pow(2,n)));});}
   function evcCancel(){var e=_evc;if(!e)return;evcStop();
+    // "Dismissed" first (best effort): the server stops its automatic save for THIS card even if the close below is lost.
+    if(e.fid)apiJson('POST','/api/ui/panel/form/card',{panel_id:e.pid,form_id:e.fid,beat:true,dismissed:true}).catch(function(){});
     evcCloseSend(e.pid,e.fid,0);
     evcFade(function(){if(!_evc)estClose();});}
   function evcAdd(){var e=_evc;if(!e||e.st==='saving'||e.st==='saved')return;
@@ -5252,6 +5254,7 @@
     else evcSend();}
   // Server pushes for the card: one field (a spoken edit), "_status" (a save that did not happen), and the close (saved / undone).
   function evcUpdate(p){var e=_evc;if(!e||!evcLive())return false;p=p||{};var f=String(p.field||'');
+    if(p.form_id&&e.fid&&p.form_id!==e.fid)return false;      // a push about another card (an older one) never touches this one
     if(f==='_status'){e.st=p.value==='error'?'error':e.st;e.line=String(p.line||'');e.auto=false;evcRender();return true;}
     if(!(f in e.draft))return false;
     e.hold=false;e.paused=false;e.draft[f]=p.value!=null?String(p.value):'';e.def=e.def.filter(function(x){return x!==f;});e.flash=f==='title'?'':f;

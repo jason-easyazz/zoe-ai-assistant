@@ -253,3 +253,33 @@ def test_a_spoken_title_keeps_its_capitals(card_world, monkeypatch):
     out = asyncio.run(_turn("Call it Piano Night at McKenzie Hall"))
     assert panel_form_state.get_active_form(PANEL)["slots"]["title"] == "Piano Night at McKenzie Hall"
     assert out["reply"] == "Title is now Piano Night at McKenzie Hall."
+
+
+@pytest.mark.parametrize("during", ["newer_card", "cancel"])
+def test_a_card_superseded_while_its_line_is_made_is_never_pushed(card_world, monkeypatch, during):
+    """Round 4 blocker 2: a newer card registered, or a cancel, while the first card's line is being synthesised. The first card
+    is not armed, not re-registered and not pushed, and its line is not said. Red control: the ``still_current`` check after
+    the synthesis removed -> the old card is pushed over the newer one / after the cancel."""
+    import asyncio
+
+    monkeypatch.setenv(pec.ENV, "1")
+    real = voice_tts.synthesize
+    newer = {}
+
+    async def _synth(payload, caller=None):
+        if str(payload.get("text") or "").endswith("unless you change it.") and not newer:
+            if during == "newer_card":
+                data = pec.build_card({"title": "Piano night"}, "2026-12-11", "17:00", date_said=True, time_said=True)
+                pec.register(PANEL, data, owner_user_id=OWNER)
+                newer["id"] = data["card"]["form_id"]
+            else:
+                panel_form_state.clear_active_form(PANEL)
+                newer["id"] = None
+        return await real(payload, caller=caller)
+
+    monkeypatch.setattr(voice_tts, "synthesize", _synth)
+    out = asyncio.run(_turn(f"{TRIGGER} please"))
+    assert card_world.pushed == [] and card_world.scheduled == []
+    assert out["reply"] == pec.CARD_SUPERSEDED_LINE
+    e = panel_form_state.get_active_form(PANEL)
+    assert (e or {}).get("form_id") == newer["id"]

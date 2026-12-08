@@ -334,7 +334,7 @@ async function check(name, fn) {
     await check('while the card is on screen it beats for ITS id about once a second; after Cancel it stops', async () => {
         const b = panel();
         b.card.open(PAYLOAD());
-        const beats = () => b.sent.filter((s) => s[2] && s[2].beat === true);
+        const beats = () => b.sent.filter((s) => s[2] && s[2].beat === true && !s[2].dismissed);
         for (let i = 0; i < 30; i++) { b.now += 100; vm.runInContext('evcTick()', b); await settle(); }
         assert(beats().length >= 3 && beats().length <= 4, 'beats in 3 s: ' + beats().length);
         assert(beats().every((s) => s[2].form_id === 'f1' && s[1] === '/api/ui/panel/form/card' && !s[2].field && s[2].paused === undefined));
@@ -351,6 +351,17 @@ async function check(name, fn) {
         const closes = b.sent.filter((s) => s[1] === '/api/ui/panel/form/close');
         assert.strictEqual(closes.length, 1);
         assert.strictEqual(closes[0][2].form_id, 'f1');
+    });
+
+    await check('Cancel tells the server "dismissed" for THIS card before the close; a push about another card is ignored', async () => {
+        const b = panel();
+        b.card.open(PAYLOAD());
+        assert.strictEqual(b.card.update({ field: 'title', value: 'Older card', form_id: 'f-older' }), false);
+        assert.strictEqual(b.modal.querySelector('.evt').textContent, 'Quiz night');
+        tapOn(b, btnX(b, 'cancel')); await settle();
+        const i = b.sent.findIndex((s) => s[2] && s[2].dismissed === true);
+        const j = b.sent.findIndex((s) => s[1] === '/api/ui/panel/form/close');
+        assert(i >= 0 && b.sent[i][2].form_id === 'f1' && b.sent[i][2].beat === true && i < j, JSON.stringify(b.sent));
     });
 
     // ── whole-page rules ──

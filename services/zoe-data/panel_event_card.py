@@ -218,7 +218,7 @@ def owner_allows(panel_id: Optional[str], form_id: Optional[str], caller_user_id
     e = _entry(panel_id, form_id) if form_id else None
     if e is None:
         return None
-    return caller_may_act(e.get("owner_user_id"), caller_user_id)
+    return caller_may_act(e.get("owner_user_id"), "guest" if _is_guest(caller_user_id) else caller_user_id)
 
 
 def register(panel_id: str, data: dict, *, owner_user_id: Optional[str]) -> None:
@@ -322,23 +322,22 @@ def schedule(panel_id: str, form_id: str) -> Optional[asyncio.Task]:
 # A panel with no live push socket this long has its card dropped (nothing saved): a reconnect blip is shorter than this.
 DISCONNECT_GRACE_S = 3.0
 # The page says "still showing" for the card's id about once a second while the card is on screen (``beat``). The deadline
-# saves only with a beat for THAT card inside BEAT_FRESH_S; a card that stopped beating this long is dropped, unsaved.
-BEAT_FRESH_S = 2.5
-BEAT_LOST_DROP_S = 10.0
+# saves only on a beat that ARRIVED AFTER the deadline moment itself; none within BEAT_AFTER_DEADLINE_S of it = dropped, unsaved.
+# A dismissed card stops beating (and says so once, ``dismissed``), so a Cancel whose close was lost can never become a save.
+BEAT_AFTER_DEADLINE_S = 1.5
 
 
-def beat(panel_id: Optional[str], form_id: Optional[str], *, now: Optional[float] = None) -> bool:
-    """The page is showing THIS card right now. Changes nothing else (not a touch: the wait is not restarted)."""
+def beat(panel_id: Optional[str], form_id: Optional[str], *, dismissed: bool = False, now: Optional[float] = None) -> bool:
+    """The page is showing THIS card right now (or, ``dismissed``, has just stopped showing it). Presence only: the wait is not
+    restarted and nothing else about the card changes."""
     e = _entry(panel_id, form_id) if form_id else None
     if e is None:
         return False
-    e["beat_at"] = time.monotonic() if now is None else now
+    if dismissed:
+        e["dismissed"], e["beat_at"] = True, None
+    elif not e.get("dismissed"):
+        e["beat_at"] = time.monotonic() if now is None else now
     return True
-
-
-def beating(e: Optional[dict], now: float) -> bool:
-    b = (e or {}).get("beat_at")
-    return b is not None and 0 <= now - b <= BEAT_FRESH_S
 
 
 def panel_connected(panel_id: Optional[str]) -> bool:
@@ -351,41 +350,61 @@ def panel_connected(panel_id: Optional[str]) -> bool:
         return False
 
 
+def still_current(panel_id: Optional[str], form_id: Optional[str], gen: int) -> bool:
+    """THE re-check after an await: the panel's open form is still THIS card, and nothing has changed which form is open since
+    ``gen`` was taken (``panel_form_state.generation``: bumped by every register, cancel, close, save and drop)."""
+    from panel_form_state import generation
+
+    return generation(panel_id) == gen and _entry(panel_id, form_id) is not None
+
+
+def _drop(panel_id: str, gen: int, why: str) -> None:
+    from panel_form_state import clear_active_form, generation
+
+    if generation(panel_id) == gen:
+        clear_active_form(panel_id)
+        logger.info("event card dropped: %s", why)
+
+
 @kernel_door.fresh
 async def _deadline(panel_id: str, form_id: str, *, sleep: Callable = asyncio.sleep, clock: Callable = time.monotonic) -> None:
-    """The card's own deadline: its OWN unit of work (``kernel_door.fresh``), acting as the card's owner. Saves only THIS card
-    (its id), only while the panel that shows it is still connected; a panel gone past the grace drops the card unsaved."""
+    """The card's own deadline: its OWN unit of work (``kernel_door.fresh``), acting as the card's owner. Takes the panel's form
+    generation before its first await and acts after every await only while the card is still current (``still_current``).
+    Saves only THIS card, only while its panel is connected, and only on a beat that arrived after the deadline moment."""
+    from panel_form_state import generation
+
+    gen = generation(panel_id)
     lost_at: Optional[float] = None
     while True:
+        if not still_current(panel_id, form_id, gen):
+            return              # saved, cancelled, closed, replaced, dropped or expired
         e = _entry(panel_id, form_id)
-        if e is None or not e.get("auto_ok"):
-            return              # saved, cancelled, replaced, expired, or a card that must wait for a person
+        if not e.get("auto_ok"):
+            return              # a card that must wait for a person
+        if e.get("dismissed"):
+            e["auto_ok"], e["save_at"] = False, None       # the page dismissed it: never an automatic save
+            logger.info("event card: dismissed on the page, no automatic save")
+            return
         now = clock()
         if not panel_connected(panel_id):
             lost_at = now if lost_at is None else lost_at
             if now - lost_at >= DISCONNECT_GRACE_S:
-                from panel_form_state import clear_active_form
-
-                clear_active_form(panel_id)
-                logger.info("event card dropped: the panel disconnected before it was added")
+                _drop(panel_id, gen, "the panel disconnected before it was added")
                 return
             await sleep(_POLL_S)
             continue
         lost_at = None
-        if due(e, now) and not beating(e, now):
+        if due(e, now):
             beat_at = e.get("beat_at")
-            if beat_at is not None and now - beat_at >= BEAT_LOST_DROP_S:
-                from panel_form_state import clear_active_form
-
-                clear_active_form(panel_id)      # the page stopped showing it (a dismissal whose close was lost): never a save
-                logger.info("event card dropped: the page stopped showing it")
+            if beat_at is not None and beat_at >= e["save_at"]:
+                kernel_door.note_actor(e.get("owner_user_id"))      # who is acting: the member the card was made for
+                await save_card(panel_id, form_id=form_id, user_id=e.get("owner_user_id"), via="auto")
+                return
+            if now - e["save_at"] >= BEAT_AFTER_DEADLINE_S:
+                _drop(panel_id, gen, "no beat from the page after its deadline")
                 return
             await sleep(_POLL_S)
             continue
-        if due(e, now):
-            kernel_door.note_actor(e.get("owner_user_id"))      # who is acting: the member the card was made for
-            await save_card(panel_id, form_id=form_id, user_id=e.get("owner_user_id"), via="auto")
-            return
         save_at = e.get("save_at") or now
         await sleep(min(_POLL_S, max(0.01, save_at - now)) if not e.get("paused") else _POLL_S)
 
@@ -437,9 +456,12 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
                     overrides: Optional[dict] = None, via: str = "tap") -> SaveResult:
     """Save the open card ONCE, through the same calendar_create executor the Confirm button and the spoken yes use (the create
     executor, the kernel door, the write receipt). A card already saved or discarded is a no-op (``already``)."""
+    from panel_form_state import generation, get_active_form
+
     e = _take(panel_id, form_id)
     if e is None:
         return SaveResult(saved=False, line="", already=True)
+    gen = generation(panel_id)      # after the take: anything that changes which form is open from here on moves it
     uid = str(user_id or e.get("owner_user_id") or "").strip()
     slots = _slots_for_save(e, overrides)
     line, event_id = "", ""
@@ -469,15 +491,18 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
         logger.warning("event card save failed: %s via=%s", type(exc).__name__, via)
         saved = False
     if not saved:
-        # Nothing was written (a bare title, the kernel said no, the store failed): the card stays open with the reason, and it
-        # never adds itself again - a person decides.
+        # Nothing was written (a bare title, the kernel said no, the store failed). The card comes back - never adding itself
+        # again, a person decides - ONLY if nothing has changed which form is open since the take (no cancel, no newer card);
+        # otherwise it stays gone. The panel is told either way, for THIS card id.
         from panel_form_state import set_active_form
 
-        set_active_form(panel_id, PANEL_TYPE, dict(e.get("slots") or {}), owner_user_id=e.get("owner_user_id"))
-        back = _entry(panel_id)
-        if back is not None:
-            back.update({"form_id": e.get("form_id"), "auto_ok": False, "save_at": None, "paused": False})
-        await _broadcast(panel_id, "panel_update_field", {"field": "_status", "value": "error", "line": line}, "err")
+        if get_active_form(panel_id) is None and generation(panel_id) == gen:
+            set_active_form(panel_id, PANEL_TYPE, dict(e.get("slots") or {}), owner_user_id=e.get("owner_user_id"))
+            back = _entry(panel_id)
+            if back is not None:
+                back.update({"form_id": e.get("form_id"), "auto_ok": False, "save_at": None, "paused": False})
+        await _broadcast(panel_id, "panel_update_field",
+                         {"field": "_status", "value": "error", "line": line, "form_id": e.get("form_id")}, "err")
         logger.info("event card not saved: via=%s fields=%s", via, sorted(k for k, v in slots.items() if v))
         return SaveResult(saved=False, line=line)
     if event_id:
@@ -569,15 +594,20 @@ async def undo_recent(panel_id: Optional[str], caller_user_id: Optional[str], *,
     r = recent(panel_id, now=now)
     if r is None or not undo_owner_ok(r.get("user_id"), caller_user_id):
         return False      # nothing to undo, or not theirs (owner-only): the save stays undoable by the one who added it
-    _RECENT.pop(panel_id or "", None)
     try:
+        from calendar_service import _changed
+
         async with _db_ctx() as db:
             row = await db.fetchrow("SELECT user_id, visibility FROM events WHERE id = $1 AND deleted = 0", r["event_id"])
             if not row or str(row["user_id"]) != r["user_id"]:
                 logger.info("event card undo refused: row gone or not the owner's")
                 return False
-            await spoken_delete_event_record(db, event_id=r["event_id"], user_id=r["user_id"], deleted_at=now_text(),
-                                             owner=row["user_id"], visibility=row["visibility"], stamps_at=stamps_at)
+            result = await spoken_delete_event_record(db, event_id=r["event_id"], user_id=r["user_id"], deleted_at=now_text(),
+                                                      owner=row["user_id"], visibility=row["visibility"], stamps_at=stamps_at)
+        if not _changed(result):
+            return False      # nothing was deleted: the window stays, a retry can still take it back
+        if _RECENT.get(panel_id or "") is r:      # consumed only after the delete landed (a transient failure keeps the retry)
+            _RECENT.pop(panel_id or "", None)
         await _broadcast(panel_id or "", "panel_close_action_form", {"undone": True}, "undone")
         return True
     except Exception as exc:  # noqa: BLE001
@@ -855,12 +885,19 @@ async def apply_spoken(panel_id: str, entry: dict, text: str, turn_key: str = ""
     if turn is None:
         return None
     if turn.updates:
+        from panel_form_state import generation
+
+        form_id = entry.get("form_id")
+        gen = generation(panel_id)                       # taken before the first await
         slots = entry.setdefault("slots", {})
-        st = touch(panel_id, entry.get("form_id"), paused=False) or {}      # heard: a held wait ("Say it") runs again
+        slots.update(turn.updates)                       # every state change happens before any await
+        st = touch(panel_id, form_id, paused=False) or {}      # heard: a held wait ("Say it") runs again
         for f, v in turn.updates.items():
-            slots[f] = v
+            if not still_current(panel_id, form_id, gen):
+                break                                    # the card changed while a push was in flight: say no more about it
             await _broadcast(panel_id, "panel_update_field",
-                             {"field": f, "value": v, "save_in_ms": st.get("save_in_ms"), "by": "voice"}, f"field_{f}")
+                             {"field": f, "value": v, "save_in_ms": st.get("save_in_ms"), "by": "voice", "form_id": form_id},
+                             f"field_{f}")
         logger.info("event card spoken edit: fields=%s lens=%s", sorted(turn.updates),
                     [len(str(v)) for v in turn.updates.values()])
     else:
@@ -887,3 +924,4 @@ UNDONE_LINE = "Okay, I've taken it off your calendar."
 NOT_UNDONE_LINE = "I couldn't take that one off, so it's still on your calendar."
 CARD_NOT_YOURS_LINE = "I can't change that card for you. Sign in on the panel, or ask the person it's for."
 UNDO_NOT_YOURS_LINE = "Only the person who added it can take it off."
+CARD_SUPERSEDED_LINE = "Okay, I've left that one."

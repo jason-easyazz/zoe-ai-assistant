@@ -606,19 +606,127 @@ def test_touch_edits_need_the_card_id_and_the_owner_rule(world):
 
 
 # ── round 3, blocker 2: the deadline needs the page to be showing THAT card ───────────────────────────────────────────────
-def test_no_heartbeat_no_save_and_a_card_that_stopped_beating_is_dropped(world):
-    """A dismissed card whose close was lost stops beating: never saved, then dropped. Red control: ``beating`` answering True
-    -> the deadline saves a card nobody is looking at."""
+def test_only_a_beat_after_the_deadline_saves(world):
+    """Round 4 blocker 1. A Cancel 1 s before the deadline whose close request is lost: the page stops beating, so no beat
+    arrives after the deadline -> dropped, nothing saved (even though a beat 1 s old exists). With the "dismissed" beat
+    received the card stops auto-adding at once. Red control: any beat counts (``beat_at is not None``) -> the dismissed card
+    is saved."""
     clock = _Clock()
     fid = _open(clock, speak_s=0.0)
-    assert asyncio.run(_run_until(fid, clock, clock.t + 60, showing=False)) is False and world.made == []
-    pec.beat(PANEL, fid, now=clock.t - pec.BEAT_FRESH_S - 0.5)   # it was shown, then the page stopped (a lost Cancel)
+    save_at = panel_form_state.get_active_form(PANEL)["save_at"]
+    pec.beat(PANEL, fid, now=save_at - 1.0)                 # shown until 1 s before the deadline, then Cancel; its close is lost
+    clock.t = save_at - 1.0
     assert asyncio.run(_run_until(fid, clock, clock.t + 60, showing=False)) is True
     assert world.made == [] and panel_form_state.get_active_form(PANEL) is None
-    # a beat for ANOTHER card id does not count
+    # the same, but the page's "dismissed" beat arrived: no automatic save, the card waits for a person
     fid2 = _open(clock, speak_s=0.0)
+    pec.beat(PANEL, fid2, now=clock.t)
+    assert pec.beat(PANEL, fid2, dismissed=True) is True
+    assert asyncio.run(_run_until(fid2, clock, clock.t + 60, showing=False)) is True
+    e = panel_form_state.get_active_form(PANEL)
+    assert world.made == [] and e is not None and e["auto_ok"] is False
+    assert pec.beat(PANEL, fid2, now=clock.t) is True and e["beat_at"] is None      # a dismissed card never beats again
+    # never shown at all: dropped at the deadline
+    fid3 = _open(clock, speak_s=0.0)
+    assert asyncio.run(_run_until(fid3, clock, clock.t + 60, showing=False)) is True and world.made == []
+    # a beat for ANOTHER card id does not count
+    _open(clock, speak_s=0.0)
     assert pec.beat(PANEL, "f-other", now=clock.t) is False
-    assert pec.beat(PANEL, fid2, now=clock.t) is True
+
+
+# ── round 4: one mechanism, the panel's form generation ──────────────────────────────────────────────────────────────────
+def test_the_generation_moves_on_every_change_of_open_form_and_not_on_the_same_card(world):
+    g0 = panel_form_state.generation(PANEL)
+    data = pec.build_card({"title": "Quiz night"}, "2026-12-10", "16:00", date_said=True, time_said=True)
+    pec.register(PANEL, data, owner_user_id=OWNER)
+    g1 = panel_form_state.generation(PANEL)
+    assert g1 > g0
+    panel_form_state.set_active_form(PANEL, pec.PANEL_TYPE, data, owner_user_id=OWNER)     # the same card re-registered
+    assert panel_form_state.generation(PANEL) == g1 and pec.still_current(PANEL, data["card"]["form_id"], g1)
+    panel_form_state.clear_active_form(PANEL)
+    assert panel_form_state.generation(PANEL) > g1 and not pec.still_current(PANEL, data["card"]["form_id"], g1)
+
+
+def _failing_save(world, monkeypatch, during):
+    """A save whose executor fails after ``during`` ran while it awaited."""
+    import intent_router
+
+    async def _execute_intent(intent, user_id):
+        during()
+        await asyncio.sleep(0)
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+
+
+def test_a_failed_save_never_resurrects_a_cancelled_card_or_replaces_a_newer_one(world, monkeypatch):
+    """Round 4 blocker 3. Red control: the restore made unconditional -> the cancelled card is back / the newer card replaced."""
+    clock = _Clock()
+    # cancelled while the save awaited: stays gone
+    fid = _open(clock)
+    _failing_save(world, monkeypatch, lambda: panel_form_state.clear_active_form(PANEL))
+    out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    assert not out.saved and panel_form_state.get_active_form(PANEL) is None
+    errs = [a for a in world.sent if a["payload"].get("field") == "_status"]
+    assert errs and errs[-1]["payload"]["form_id"] == fid                    # the panel is told, for THAT card
+    # a newer card arrived while the save awaited: it stays
+    fid_a = _open(clock)
+    newer = {}
+
+    def _newer():
+        newer["id"] = _open(clock)
+
+    _failing_save(world, monkeypatch, _newer)
+    asyncio.run(pec.save_card(PANEL, form_id=fid_a, user_id=OWNER))
+    assert panel_form_state.get_active_form(PANEL)["form_id"] == newer["id"]
+    # nothing changed while it awaited: the card comes back, never adding itself again
+    fid_b = _open(clock)
+    _failing_save(world, monkeypatch, lambda: None)
+    asyncio.run(pec.save_card(PANEL, form_id=fid_b, user_id=OWNER))
+    e = panel_form_state.get_active_form(PANEL)
+    assert e["form_id"] == fid_b and e["auto_ok"] is False
+
+
+def test_a_guest_cannot_cancel_a_members_card_by_its_id(world):
+    """Round 4 blocker 4. Red control: the owner check dropped from ``close_action_form`` -> the guest discards it."""
+    from fastapi import HTTPException
+
+    import routers.ui_actions as ui
+
+    clock = _Clock()
+    fid = _open(clock)
+    for guest in ({"user_id": "guest", "role": "guest"}, {"user_id": "guest-0001", "role": "guest"}):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user=guest, db=None))
+        assert e.value.status_code == 403 and panel_form_state.get_active_form(PANEL)["form_id"] == fid
+    asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": "member-other"}, db=None))
+    assert panel_form_state.get_active_form(PANEL) is None
+    # an old form (no id): main's close, for anyone, unchanged
+    panel_form_state.set_active_form(PANEL, "calendar_event", {"title": "x"}, owner_user_id=OWNER)
+    asyncio.run(ui.close_action_form(_Req({"panel_id": PANEL}), user={"user_id": "guest", "role": "guest"}, db=None))
+    assert panel_form_state.get_active_form(PANEL) is None
+
+
+def test_a_failed_undo_keeps_the_window_for_a_retry(world, monkeypatch):
+    """Round 4 cheap item. Red control: the receipt consumed before the delete -> the retry finds nothing to undo."""
+    import calendar_service
+
+    clock = _Clock()
+    fid = _open(clock)
+    asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    deleted = _undo_world(monkeypatch, {"ev-1": {"user_id": OWNER, "visibility": "family"}})
+    calls = {"n": 0}
+    real = calendar_service.spoken_delete_event_record
+
+    async def _flaky(db, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise ConnectionError("blip")
+        return await real(db, **kw)
+
+    monkeypatch.setattr(calendar_service, "spoken_delete_event_record", _flaky)
+    assert asyncio.run(pec.undo_recent(PANEL, OWNER)) is False and pec.recent(PANEL) is not None
+    assert asyncio.run(pec.undo_recent(PANEL, OWNER)) is True and deleted == [("ev-1", OWNER)] and pec.recent(PANEL) is None
 
 
 def test_beat_route_is_presence_only(world):

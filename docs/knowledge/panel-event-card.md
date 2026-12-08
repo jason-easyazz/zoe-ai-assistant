@@ -56,11 +56,18 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
   only while the active form carries that id. A new card cancels the old task, and `set_active_form` carries the card keys over
   only for a re-registration of the SAME card (its id in the new slots).
 - It saves only while the page is SHOWING that card: the page beats ("still showing", `beat: true` on `/panel/form/card`,
-  presence only: no owner rule, the wait is not restarted) about once a second, and the deadline needs a beat for THAT card id
-  inside `BEAT_FRESH_S` (2.5 s). A card that stopped beating for `BEAT_LOST_DROP_S` (10 s) is dropped unsaved, so a Cancel whose
-  close was lost can never become a save. A page that never beats (an old build's generic form) never auto-adds.
-- A close names its card (`form_id`): with the flag on, a close for a card that is not the open one is refused (409) and clears
-  nothing; a close with no id is main's, unchanged.
+  presence only: no owner rule, the wait is not restarted) about once a second, and the deadline saves only on a beat that
+  ARRIVED AFTER the deadline moment itself; none within `BEAT_AFTER_DEADLINE_S` (1.5 s) of it = dropped unsaved. On Cancel or
+  the backdrop the page first sends a `dismissed` beat for that card (best effort): the card then never auto-adds. So a Cancel
+  whose close was lost can never become a save. A page that never beats (an old build's generic form) never auto-adds.
+- A close names its card (`form_id`): with the flag on, a close for a card that is not the open one is refused (409), a guest
+  closing a member's card is refused (403, the Confirm rule), and nothing is cleared; a close with no id is main's, unchanged.
+- ONE mechanism against "an async step acting on state that changed while it awaited": the panel's form generation
+  (`panel_form_state.generation`), bumped by every change of WHICH form is open (register, cancel, close, save, drop, expiry;
+  re-registering the same live card does not bump it). Every async step on a card takes it before its first await and acts
+  after an await only while `panel_event_card.still_current(panel, card id, generation)`; no step restores or re-registers form
+  state unconditionally (a failed save comes back only if nothing changed; a superseded spoken create is never armed or pushed).
+- Undo consumes its window only after the delete landed: a transient failure keeps the retry.
 - The spoken create binds the panel's active form to the new card's id (`register`) BEFORE anything is awaited, then makes the
   audio, arms the deadline for that id, then pushes the card.
 - It saves only while the panel has a live push socket (`push.broadcaster.panel_subscriber_count`); a panel with none for

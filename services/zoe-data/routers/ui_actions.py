@@ -679,6 +679,9 @@ async def close_action_form(
             active = get_active_form(panel_id)
             if active is not None and active.get("form_id") != form_id:
                 raise HTTPException(status_code=409, detail="That card is not the open one")
+            if active is not None and not _pec.speaker_may_act(active, user.get("user_id")):
+                # the rule Confirm uses: a guest holding the card's id may not discard a member's card
+                raise HTTPException(status_code=403, detail="Sign in on the panel to cancel this")
 
     if panel_id:
         try:
@@ -873,7 +876,7 @@ async def event_card_touch(
     if body.get("beat") and not field and body.get("paused") is None:
         # "Still showing THIS card": presence, not an action on it (no owner rule, the wait is not restarted). The server's
         # auto-add needs a fresh one, so a card the page stopped showing - a Cancel whose close was lost - is never saved.
-        if not _pec.beat(panel_id, form_id):
+        if not _pec.beat(panel_id, form_id, dismissed=bool(body.get("dismissed"))):
             raise HTTPException(status_code=409, detail="The card is no longer open")
         return {"status": "ok", "beat": True}
     allowed = _pec.owner_allows(panel_id, form_id, user.get("user_id"))

@@ -4502,13 +4502,16 @@ async def voice_command(
             if _is_form_cancel_command(_lc_voice) or (_card_form and _pec.is_extra_cancel(text)):
                 # User said cancel — dismiss the panel
                 clear_active_form(panel_id)
+                _close_payload = {"panel_id": panel_id}
+                if _card_form and _active_form.get("form_id"):
+                    _close_payload["form_id"] = _active_form.get("form_id")      # the card closes only itself
                 try:
                     from push import broadcaster as _bc_af
                     await _bc_af.broadcast(_panel_channel(panel_id), "ui_action", {
                         "action": {
                             "id": f"voice_form_close_{panel_id}_{_turn_key}",
                             "action_type": "panel_close_action_form",
-                            "payload": {"panel_id": panel_id},
+                            "payload": _close_payload,
                         }
                     })
                 except Exception:
@@ -5504,19 +5507,29 @@ async def voice_command(
                         reply_text = _pec.card_reply(_card_data)
                         # Bound to THIS card's id before anything is awaited: an earlier card's deadline can never act on it.
                         _pec.register(panel_id, _card_data, owner_user_id=effective_user)
+                        from panel_form_state import generation as _card_generation
+
+                        _card_gen = _card_generation(panel_id)      # taken before the first await
+                        _card_id = _card_data["card"]["form_id"]
                         _cal_audio = await synthesize({"text": reply_text}, caller=caller)
                         _card_speak_s = _pec.speech_seconds(_cal_audio.body, _cal_audio.media_type, reply_text)
                         _card_data["card"]["speak_ms"] = int((_card_speak_s + _pec.SPEECH_MARGIN_S) * 1000)
-                        _pec.arm(panel_id, _card_data, speak_s=_card_speak_s)
-                        await _broadcast_action_form_panel(
-                            panel_id=panel_id,
-                            panel_type=_pec.PANEL_TYPE,
-                            data=_card_data,
-                            title="New event",
-                            turn_key=_turn_key,
-                            owner_user_id=effective_user,
-                            fields=_pec.old_panel_fields(),
-                        )
+                        if _pec.still_current(panel_id, _card_id, _card_gen):
+                            _pec.arm(panel_id, _card_data, speak_s=_card_speak_s)
+                            await _broadcast_action_form_panel(
+                                panel_id=panel_id,
+                                panel_type=_pec.PANEL_TYPE,
+                                data=_card_data,
+                                title="New event",
+                                turn_key=_turn_key,
+                                owner_user_id=effective_user,
+                                fields=_pec.old_panel_fields(),
+                            )
+                        else:
+                            # A newer card, a cancel or a close arrived while the line was being made: this card is NOT armed,
+                            # NOT re-registered and NOT pushed, and the line about it is not said.
+                            reply_text = _pec.CARD_SUPERSEDED_LINE
+                            _cal_audio = await synthesize({"text": reply_text}, caller=caller)
                     else:
                         if _form_live:   # dead panel: no form queued (the reply says nothing was saved)
                             await _broadcast_action_form_panel(
