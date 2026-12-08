@@ -453,6 +453,55 @@ async def test_a_failing_database_never_puts_the_members_words_in_the_log(monkey
     assert "zebra" not in caplog.text.lower()
 
 
+def test_no_log_call_in_the_intent_router_is_handed_an_exception():
+    """Review 2026-12-08 (privacy), the class pinned: inside every ``except ... as name`` in intent_router.py, a logger call may
+    use ``name`` only through ``_exc_tag(name)`` or ``type(name)``; no ``exc_info=`` and no ``logger.exception``. An exception's
+    message can quote the member's words (a database error carries its parameters)."""
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(intent_router.__file__).read_text(encoding="utf-8"))
+    bad = []
+    for h in ast.walk(tree):
+        if not isinstance(h, ast.ExceptHandler):
+            continue
+        for n in ast.walk(h):
+            if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name)
+                    and n.func.value.id == "logger"):
+                continue
+            if n.func.attr == "exception" or any(k.arg == "exc_info" for k in n.keywords):
+                bad.append(n.lineno)
+            if not h.name:
+                continue
+            for arg in list(n.args) + [k.value for k in n.keywords]:
+                uses = any(isinstance(x, ast.Name) and x.id == h.name for x in ast.walk(arg))
+                wrapped = any(isinstance(c, ast.Call) and isinstance(c.func, ast.Name) and c.func.id in ("_exc_tag", "type")
+                              for c in ast.walk(arg))
+                if uses and not wrapped:
+                    bad.append(n.lineno)
+    assert not bad, f"intent_router.py logs an exception's message at lines {sorted(set(bad))}: use _exc_tag(exc)"
+    assert sum(isinstance(h, ast.ExceptHandler) for h in ast.walk(tree)) > 50      # the scan saw the handlers (not vacuous)
+
+
+async def test_a_typed_timer_loads_the_timer_store_in_a_thread_not_on_the_loop(monkeypatch):
+    """Review 2026-12-08: with direct writes on, a typed timer reaches the executor on the event loop, and the timer store's
+    FIRST use reads its snapshot file synchronously. The typed path warms the store in a thread before it executes."""
+    import threading
+
+    import skybridge_service
+
+    seen = []
+    monkeypatch.setattr(skybridge_service, "warm_timer_store", lambda: seen.append(threading.get_ident()))
+    loop_thread = threading.get_ident()
+    text, executed, _comps = await _typed_turn(monkeypatch, Intent("timer_create", {"minutes": 7, "label": "eggs"}),
+                                               ui_forms=False, flag=True)
+    assert executed and executed[0][0] == "timer_create"
+    assert len(seen) == 1 and seen[0] != loop_thread                # warmed once, off the loop
+    seen.clear()
+    await _typed_turn(monkeypatch, _INTENTS["note"], ui_forms=False, flag=True)
+    assert seen == []                                               # only a timer needs it
+
+
 async def test_the_parsers_default_date_is_not_a_time_the_member_asked_for(monkeypatch):
     """Review 2026-12-08: the simple reminder parser fills in TODAY when no day was said, so "remind me to call the plumber" came
     out with a date and looked complete. With the flag on it must still ask when; a real other day, or a time, is complete."""

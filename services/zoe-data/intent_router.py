@@ -2713,7 +2713,7 @@ async def _detect_and_extract_intent(
         if _same is not None:
             return _same
     except Exception as _same_exc:  # never let the same-person path break routing
-        logger.debug("detect_and_extract_intent: same-person match failed: %s", _same_exc)
+        logger.debug("detect_and_extract_intent: same-person match failed: %s", _exc_tag(_same_exc))
     try:
         # a bare yes / no to "Did you also mean <spelling>?" (forget-alias sweep): bound only to the question just asked aloud
         import memory_forget_alias as _mfa
@@ -2722,7 +2722,7 @@ async def _detect_and_extract_intent(
             return Intent("pending_offer_accept" if _alias_reply[1] else "pending_offer_dismiss",
                           {"suggestion_id": _alias_reply[0], "forget_alias": True})
     except Exception as _alias_exc:  # never let the alias path break routing
-        logger.debug("detect_and_extract_intent: forget-alias reply match failed: %s", _alias_exc)
+        logger.debug("detect_and_extract_intent: forget-alias reply match failed: %s", _exc_tag(_alias_exc))
     try:
         # a bare yes / no to the anticipation offer Zoe just made ("By the way - want a reminder to leave by 7:10?"); off = None, no I/O
         import anticipation as _anticipation
@@ -2735,7 +2735,7 @@ async def _detect_and_extract_intent(
     try:
         _offer_reply = await _match_pending_offer_reply(text, user_id)
     except Exception as _offer_exc:  # never let the offer path break routing
-        logger.debug("detect_and_extract_intent: offer-reply match failed: %s", _offer_exc)
+        logger.debug("detect_and_extract_intent: offer-reply match failed: %s", _exc_tag(_offer_exc))
         _offer_reply = None
     if _offer_reply is not None:
         return _offer_reply
@@ -2743,7 +2743,7 @@ async def _detect_and_extract_intent(
     try:
         _rewritten = await reminder_offer_reply_text(text, user_id, session_id=session_id)
     except Exception as _rem_exc:  # never let the offer path break routing
-        logger.debug("detect_and_extract_intent: reminder-offer binding failed: %s", _rem_exc)
+        logger.debug("detect_and_extract_intent: reminder-offer binding failed: %s", _exc_tag(_rem_exc))
         _rewritten = None
     if _rewritten:
         logger.info("offer_followup: reply %s answers a pending reminder offer", _utt_tag(text or ""))
@@ -2838,7 +2838,7 @@ async def _detect_and_extract_intent(
             logger.warning(
                 "detect_and_extract_intent: nlu_extractor failed intent=%s err=%s",
                 intent.name,
-                _exc,
+                _exc_tag(_exc),
             )
         # Extraction failed — let Pi/Gemma classify the ambiguous utterance once before Zoe Agent fallback.
         extraction_failed_latency_ms = (time.perf_counter() - started) * 1000
@@ -3966,7 +3966,7 @@ async def _execute_note_create_direct(intent: Intent, user_id: str, *, stamps_at
                     "created",
                 )
             except Exception as mem_exc:  # noqa: BLE001 — memory mirror is advisory
-                logger.debug("note_create memory mirror skipped: %s", mem_exc)
+                logger.debug("note_create memory mirror skipped: %s", _exc_tag(mem_exc))
         import write_receipts
 
         write_receipts.record(user_id, "note", note_id, "note_create_direct")
@@ -4025,7 +4025,7 @@ async def _execute_journal_create_direct(intent: Intent, user_id: str, *, stamps
                     "created",
                 )
             except Exception as mem_exc:  # noqa: BLE001 — memory mirror is advisory
-                logger.debug("journal_create memory mirror skipped: %s", mem_exc)
+                logger.debug("journal_create memory mirror skipped: %s", _exc_tag(mem_exc))
         await _notify_ui_channel(
             "journal", "entry_created", {"id": entry_id, "title": title, "mood": mood},
         )
@@ -4121,7 +4121,7 @@ async def _execute_people_create_direct(intent: Intent, user_id: str, *, stamps_
                     "created",
                 )
             except Exception as mem_exc:  # noqa: BLE001 — memory mirror is advisory
-                logger.debug("people_create memory mirror skipped: %s", mem_exc)
+                logger.debug("people_create memory mirror skipped: %s", _exc_tag(mem_exc))
         await _notify_ui_channel(
             "all", "people:created",
             {"id": person_id, "name": name, "relationship": relationship},
@@ -5247,7 +5247,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             except Exception as exc:
                 plan.failed()
                 logger.warning("memory_forget_entity: archive failed id=%s: %s",
-                               r.id, exc)
+                               r.id, _exc_tag(exc))
         try:
             await _erase_named(archived_ids)
         except Exception:  # noqa: BLE001 - only an unconfirmed shadow erase stops the cascade
@@ -5795,7 +5795,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                     await client.attach_label(str(issue["id"]), "user-feedback")
                     return _random.choice(_acks)
         except Exception as _exc:
-            logger.warning("user_issue_report: Multica capture failed: %s", _exc)
+            logger.warning("user_issue_report: Multica capture failed: %s", _exc_tag(_exc))
         try:
             from evolution_notice import record_user_issue  # type: ignore[import]
             await record_user_issue(
@@ -5803,7 +5803,7 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
                 user_id=user_id,
             )
         except Exception as _exc:
-            logger.warning("user_issue_report: record failed: %s", _exc)
+            logger.warning("user_issue_report: record failed: %s", _exc_tag(_exc))
         return _random.choice(_acks)
 
     if intent.name == "portrait_reveal":
