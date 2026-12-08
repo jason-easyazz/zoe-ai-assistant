@@ -32,6 +32,8 @@ import wave
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
+import kernel_door
+
 logger = logging.getLogger(__name__)
 
 ENV = "ZOE_PANEL_EVENT_CARD"
@@ -203,9 +205,20 @@ def _entry(panel_id: Optional[str], form_id: Optional[str] = None) -> Optional[d
     e = get_active_form(panel_id) if panel_id else None
     if not e or e.get("panel_type") != PANEL_TYPE:
         return None
-    if form_id and e.get("form_id") and e.get("form_id") != form_id:
+    if form_id and e.get("form_id") != form_id:      # strict: a card not yet armed (no id) is not the card asked for
         return None
     return e
+
+
+def owner_allows(panel_id: Optional[str], form_id: Optional[str], caller_user_id: Optional[str]) -> Optional[bool]:
+    """Is ``caller_user_id`` allowed to act on THIS open card? ``panel_form_state.caller_may_act`` - the rule Confirm uses.
+    None when that card is not open."""
+    from panel_form_state import caller_may_act
+
+    e = _entry(panel_id, form_id) if form_id else None
+    if e is None:
+        return None
+    return caller_may_act(e.get("owner_user_id"), caller_user_id)
 
 
 def arm(panel_id: str, data: dict, *, speak_s: float, now: Optional[float] = None) -> Optional[float]:
@@ -215,6 +228,7 @@ def arm(panel_id: str, data: dict, *, speak_s: float, now: Optional[float] = Non
     card = (data or {}).get("card") or {}
     if e is None:
         return None
+    cancel_task(panel_id)      # a new card: the previous card's deadline never runs on it
     t = time.monotonic() if now is None else now
     e["form_id"] = card.get("form_id")
     e["auto_ok"] = bool(card.get("auto_ok"))
@@ -271,12 +285,16 @@ _TASKS: dict[str, asyncio.Task] = {}
 _POLL_S = 0.25
 
 
+def cancel_task(panel_id: str) -> None:
+    old = _TASKS.pop(panel_id, None)
+    if old is not None and not old.done():
+        old.cancel()
+
+
 def schedule(panel_id: str, form_id: str) -> Optional[asyncio.Task]:
-    """One deadline task per card; a new card on the same panel replaces the old task (whose form is gone anyway)."""
+    """One deadline task per card, bound to that card's id; a new card on the same panel cancels the old task."""
     try:
-        old = _TASKS.get(panel_id)
-        if old is not None and not old.done():
-            old.cancel()
+        cancel_task(panel_id)
         t = asyncio.ensure_future(_deadline(panel_id, form_id))
         _TASKS[panel_id] = t
         t.add_done_callback(lambda _t, p=panel_id: _TASKS.pop(p, None) if _TASKS.get(p) is _t else None)
@@ -286,13 +304,43 @@ def schedule(panel_id: str, form_id: str) -> Optional[asyncio.Task]:
         return None
 
 
+# A panel with no live push socket this long has its card dropped (nothing saved): a reconnect blip is shorter than this.
+DISCONNECT_GRACE_S = 3.0
+
+
+def panel_connected(panel_id: Optional[str]) -> bool:
+    """Has this panel a live push socket right now (``push.broadcaster.panel_subscriber_count``)? Fails closed."""
+    try:
+        from push import broadcaster
+
+        return int(broadcaster.panel_subscriber_count(str(panel_id or ""))) > 0
+    except Exception:  # noqa: BLE001 - cannot tell: treat as gone (no automatic save)
+        return False
+
+
+@kernel_door.fresh
 async def _deadline(panel_id: str, form_id: str, *, sleep: Callable = asyncio.sleep, clock: Callable = time.monotonic) -> None:
+    """The card's own deadline: its OWN unit of work (``kernel_door.fresh``), acting as the card's owner. Saves only THIS card
+    (its id), only while the panel that shows it is still connected; a panel gone past the grace drops the card unsaved."""
+    lost_at: Optional[float] = None
     while True:
         e = _entry(panel_id, form_id)
         if e is None or not e.get("auto_ok"):
             return              # saved, cancelled, replaced, expired, or a card that must wait for a person
         now = clock()
+        if not panel_connected(panel_id):
+            lost_at = now if lost_at is None else lost_at
+            if now - lost_at >= DISCONNECT_GRACE_S:
+                from panel_form_state import clear_active_form
+
+                clear_active_form(panel_id)
+                logger.info("event card dropped: the panel disconnected before it was added")
+                return
+            await sleep(_POLL_S)
+            continue
+        lost_at = None
         if due(e, now):
+            kernel_door.note_actor(e.get("owner_user_id"))      # who is acting: the member the card was made for
             await save_card(panel_id, form_id=form_id, user_id=e.get("owner_user_id"), source="auto")
             return
         save_at = e.get("save_at") or now
@@ -361,9 +409,16 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
             name: str
             slots: dict
 
-        t0 = write_receipts.now()
-        line = await execute_intent(_SynthIntent(name="calendar_create", slots=slots), uid) or ""
-        made = [r for r in write_receipts.since(uid, t0, ("calendar",), turn=None) if r.source == "create_event_record"]
+        # This save is its own turn for the write receipts: only a row written in THIS context can be taken as the card's, so an
+        # independent create landing during the await (same title or not) is never the one Undo later deletes.
+        was_turn = write_receipts._CURRENT_TURN.get()
+        started = write_receipts.begin()
+        try:
+            line = await execute_intent(_SynthIntent(name="calendar_create", slots=slots), uid) or ""
+        finally:
+            write_receipts._CURRENT_TURN.set(was_turn)
+        made = [r for r in write_receipts.since(uid, started, ("calendar",), turn=started.turn)
+                if r.turn == started.turn and r.source == "create_event_record"]
         if len(made) == 1:      # exactly the one row this save wrote; anything else and Undo is not offered
             event_id = made[0].row_id
         saved = bool(made)
@@ -401,37 +456,52 @@ def recent(panel_id: Optional[str], *, now: Optional[float] = None) -> Optional[
     return None
 
 
-def undo_applies(panel_id: Optional[str], text: str) -> bool:
-    """Is ``text`` an undo of the event this panel's card just added? Only inside the window, and never while another card is
-    open (then "no, cancel that" discards THAT card instead)."""
+def undo_allowed(panel_id: Optional[str], caller_user_id: Optional[str]) -> Optional[bool]:
+    """May ``caller_user_id`` take back the event the card just added on this panel? The SAME owner rule as Confirm
+    (``panel_form_state.caller_may_act`` with the save's owner): a signed-in member may, a guest only a guest's own save.
+    None when there is nothing to undo (no save, or the window has passed)."""
+    from panel_form_state import caller_may_act
+
+    r = recent(panel_id)
+    if r is None:
+        return None
+    return caller_may_act(r.get("user_id"), caller_user_id)
+
+
+def undo_applies(panel_id: Optional[str], text: str, caller_user_id: Optional[str]) -> bool:
+    """Is ``text`` an undo of the event this panel's card just added, said by someone the owner rule lets undo it? Only inside
+    the window, and never while another card is open (then "no, cancel that" discards THAT card instead)."""
     from panel_form_state import get_active_form
 
-    return bool(recent(panel_id) and is_undo(text) and not (panel_id and get_active_form(panel_id)))
+    return bool(is_undo(text) and undo_allowed(panel_id, caller_user_id) and not (panel_id and get_active_form(panel_id)))
 
 
-async def undo_recent(panel_id: Optional[str], *, now: Optional[float] = None) -> bool:
-    """Take back the event the card just added on this panel - that row only, and only inside the undo window. Through the
-    calendar door's spoken-delete statement: the owner's own, not-yet-deleted row, kernel-gated like every delete."""
+def _db_ctx():
+    from database import get_db_ctx
+
+    return get_db_ctx()
+
+
+async def undo_recent(panel_id: Optional[str], caller_user_id: Optional[str], *, now: Optional[float] = None) -> bool:
+    """Take back the event the card just added on this panel - BY ITS ID (the one row this save's own write receipt named),
+    only inside the undo window and only for a caller the owner rule allows (``undo_allowed``). Through the calendar door's
+    spoken-delete statement: the owner's own, not-yet-deleted row, kernel-gated like every delete."""
+    from calendar_service import now_text, spoken_delete_event_record, stamps_now
+    from panel_form_state import caller_may_act
+
+    stamps_at = stamps_now()
     r = recent(panel_id, now=now)
-    if r is None:
-        return False
+    if r is None or not caller_may_act(r.get("user_id"), caller_user_id):
+        return False      # nothing to undo, or not theirs to undo (the save stays undoable by someone who may)
     _RECENT.pop(panel_id or "", None)
     try:
-        from datetime import datetime, timezone
-
-        from calendar_service import spoken_delete_event_record, stamps_now
-        from database import get_db_ctx
-
-        stamps = stamps_now()
-        async with get_db_ctx() as db:
-            cur = await db.execute("SELECT user_id, visibility, title FROM events WHERE id = ? AND deleted = 0", (r["event_id"],))
-            row = await cur.fetchone()
-            if not row or str(row["user_id"]) != r["user_id"] or str(row["title"] or "") != str(r["title"] or ""):
-                logger.info("event card undo refused: row changed or gone")
+        async with _db_ctx() as db:
+            row = await db.fetchrow("SELECT user_id, visibility FROM events WHERE id = $1 AND deleted = 0", r["event_id"])
+            if not row or str(row["user_id"]) != r["user_id"]:
+                logger.info("event card undo refused: row gone or not the owner's")
                 return False
-            await spoken_delete_event_record(db, event_id=r["event_id"], user_id=r["user_id"],
-                                             deleted_at=datetime.now(timezone.utc).isoformat(),
-                                             owner=row["user_id"], visibility=row["visibility"], stamps_at=stamps)
+            await spoken_delete_event_record(db, event_id=r["event_id"], user_id=r["user_id"], deleted_at=now_text(),
+                                             owner=row["user_id"], visibility=row["visibility"], stamps_at=stamps_at)
         await _broadcast(panel_id or "", "panel_close_action_form", {"undone": True}, "undone")
         return True
     except Exception as exc:  # noqa: BLE001

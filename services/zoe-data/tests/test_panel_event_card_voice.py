@@ -137,15 +137,21 @@ def test_spoken_yes_saves_once_and_undo_takes_it_back(card_world, monkeypatch):
     again = asyncio.run(_turn("yes"))
     assert len(card_world.made) == 1 and again["reply"] != out["reply"]
 
+    deleted = _undo_db(monkeypatch)
+    assert pec.recent(PANEL)["event_id"] == "ev-1"           # the card's own save, read from its own turn's receipt
+    undo = asyncio.run(_turn("undo that"))
+    assert undo["reply"] == pec.UNDONE_LINE and deleted == ["ev-1"]
+
+
+def _undo_db(monkeypatch):
+    import calendar_service
+    from contextlib import asynccontextmanager
+
     deleted: list = []
 
-    class _Cur:
-        async def fetchone(self):
-            return {"user_id": OWNER, "visibility": "family", "title": "Quiz night"}
-
     class _Db:
-        async def execute(self, *_a):
-            return _Cur()
+        async def fetchrow(self, sql, event_id):
+            return {"user_id": OWNER, "visibility": "family"}
 
     @asynccontextmanager
     async def _ctx():
@@ -154,12 +160,30 @@ def test_spoken_yes_saves_once_and_undo_takes_it_back(card_world, monkeypatch):
     async def _spoken_delete(db, *, event_id, user_id, deleted_at, owner=None, visibility=None, stamps_at=None):
         deleted.append(event_id)
 
-    monkeypatch.setitem(sys.modules, "database", types.SimpleNamespace(get_db_ctx=_ctx))
+    monkeypatch.setattr(pec, "_db_ctx", _ctx)
     monkeypatch.setattr(calendar_service, "spoken_delete_event_record", _spoken_delete)
     monkeypatch.setattr(calendar_service, "stamps_now", lambda: None)
-    pec._RECENT[PANEL] = {"event_id": "ev-1", "user_id": OWNER, "title": "Quiz night", "until": 1e18}
-    undo = asyncio.run(_turn("undo that"))
-    assert undo["reply"] == pec.UNDONE_LINE and deleted == ["ev-1"]
+    return deleted
+
+
+def test_a_guest_voice_cannot_undo_a_members_save(card_world, monkeypatch):
+    """Blocker 1, by voice: the effective speaker must pass the Confirm owner rule. Red control: ``undo_applies`` ignoring the
+    caller -> the unidentified voice deletes the member's event."""
+    import asyncio
+
+    monkeypatch.setenv(pec.ENV, "1")
+    deleted = _undo_db(monkeypatch)
+    pec._RECENT[PANEL] = {"event_id": "ev-9", "user_id": OWNER, "title": "", "until": 1e18}
+    out = asyncio.run(say_as_guest("undo that"))
+    assert out.get("reply") != pec.UNDONE_LINE and deleted == []
+    assert pec.recent(PANEL) is not None
+
+
+async def say_as_guest(text):
+    try:
+        return await say(text, claim=None)
+    except BaseException as exc:      # went past the card (to the brain): not an undo
+        return {"reply": None, "exc": type(exc).__name__}
 
 
 def test_cancel_word_discards_the_card(card_world, monkeypatch):

@@ -834,12 +834,15 @@ async def confirm_action_form(
     return {"status": "ok", "panel_type": panel_type, "result": result_text}
 
 
+from panel_principal import require_member_or_panel  # noqa: E402 - the card's routes: a member or the panel, then the owner rule
+
+
 # ── The new-event card (ZOE_PANEL_EVENT_CARD; off = 404) ─────────────────────────────────────────────────────────────────────
 
 @router.post("/panel/form/card")
 async def event_card_touch(
     request: Request,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_member_or_panel),
 ):
     """A touch on the open new-event card: optionally ONE changed field (day, time, length, category - title, place and notes
     are said or done on the phone), and whether a stepper or chip row is open (``paused``). The server's auto-add wait starts
@@ -852,6 +855,13 @@ async def event_card_touch(
     panel_id = str(body.get("panel_id") or "").strip() or None
     form_id = str(body.get("form_id") or "").strip() or None
     field = str(body.get("field") or "").strip()
+    if not form_id:
+        raise HTTPException(status_code=400, detail="form_id is required")
+    allowed = _pec.owner_allows(panel_id, form_id, user.get("user_id"))
+    if allowed is None:
+        raise HTTPException(status_code=409, detail="The card is no longer open")
+    if not allowed:      # the rule Confirm uses (panel_form_state.caller_may_act): a guest may not change a member's card
+        raise HTTPException(status_code=403, detail="Sign in on the panel to change this")
     if field:
         if field not in _pec.TOUCH_FIELDS:
             raise HTTPException(status_code=400, detail="That field is not changed by touch")
@@ -868,7 +878,7 @@ async def event_card_touch(
 @router.post("/panel/form/undo")
 async def event_card_undo(
     request: Request,
-    user: dict = Depends(get_current_user),
+    user: dict = Depends(require_member_or_panel),
 ):
     """The "Undo" on the "Added to your calendar" strip: deletes the event the card just added on this panel, that row only,
     inside the undo window. Body: {panel_id}."""
@@ -878,7 +888,10 @@ async def event_card_undo(
         raise HTTPException(status_code=404, detail="Not found")
     body = await request.json()
     panel_id = str(body.get("panel_id") or "").strip() or None
-    ok = await _pec.undo_recent(panel_id)
+    allowed = _pec.undo_allowed(panel_id, user.get("user_id"))
+    if allowed is False:      # the rule Confirm uses: whoever could have confirmed this card may undo it, nobody else
+        raise HTTPException(status_code=403, detail="Sign in on the panel to undo this")
+    ok = await _pec.undo_recent(panel_id, user.get("user_id"))
     logger.info("panel/form/undo undone=%s", ok)
     if not ok:
         raise HTTPException(status_code=409, detail="Too late to undo")

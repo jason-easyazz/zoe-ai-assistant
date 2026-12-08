@@ -12,6 +12,11 @@ stranger, a fed read-only event, a missing one); the brain's ``calendar_create_e
 ``calendar_delete_event`` tools; the spoken create, move and delete (and their guest, read-only, repeating and not-yours answers);
 the spoken quick-add; an accepted suggestion; the pendant day review's event; an ``.ics`` import.
 
+Two entries were NOT captured from main, because main has no such entry point: ``event_card_undo_own`` and
+``event_card_undo_by_a_guest`` (the new-event card's Undo, ``panel_event_card.undo_recent``, flag-dark ``ZOE_PANEL_EVENT_CARD``)
+were recorded on the branch that added it (2026-12-08) by the same scenarios, so the card's delete statement and its owner rule
+are pinned from here on like every other caller of the door.
+
 Negative controls run (each broke the code, saw the named scenario fail, restored): ``updated_at = NOW()`` dropped from
 ``delete_event_record`` -> ``rest_delete_own``; ``AND user_id=?`` dropped from ``tool_update_event_record`` ->
 ``tool_update``; ``all_day = 0`` dropped from ``spoken_move_event_record`` -> ``spoken_move_own``; ``'family'`` made
@@ -52,6 +57,7 @@ RECORDED = {
     (_SKY, "_resolve_calendar_create", "spoken_create_event_record"): ("spoken_create", "spoken_create_all_day"),
     (_SKY, "_resolve_calendar_update_time", "spoken_move_event_record"): ("spoken_move_own", "spoken_move_own_from_the_card"),
     (_SKY, "_resolve_calendar_delete_event", "spoken_delete_event_record"): ("spoken_delete_own", "spoken_delete_the_households_event"),
+    ("panel_event_card.py", "undo_recent", "spoken_delete_event_record"): ("event_card_undo_own", "event_card_undo_by_a_guest"),
     ("intent_router.py", "_execute_calendar_create_direct", "create_event_record"): ("spoken_quick_add", "spoken_quick_add_today"),
     ("pending_suggestions.py", "_execute_action", "suggested_create_event_record"): ("suggestion_accepted",),
     ("omi_review_apply.py", "write_calendar_event", "create_event_record"): ("day_review_event",),

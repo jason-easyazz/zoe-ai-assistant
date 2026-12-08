@@ -53,7 +53,11 @@ def set_active_form(
     }
     # The new-event card (panel_event_card, flag-dark) binds its id + auto-add deadline to the live form; a re-registration of
     # the SAME live card (the panel's own /panel/form/open) keeps them. Only card entries carry these keys.
-    if prev is not None and prev.get("panel_type") == panel_type and now <= prev["expire_at"] and "form_id" in prev:
+    # ONLY the same card (its id in the new slots): a NEW card of the same type starts clean, so an old deadline cannot bleed in.
+    new_card = (slots or {}).get("card") if isinstance(slots, dict) else None
+    new_id = new_card.get("form_id") if isinstance(new_card, dict) else None
+    if (prev is not None and prev.get("panel_type") == panel_type and now <= prev["expire_at"] and prev.get("form_id")
+            and new_id == prev.get("form_id")):
         for k in ("form_id", "auto_ok", "save_at", "paused"):
             entry[k] = prev.get(k)
     _ACTIVE_FORMS[panel_id] = entry
@@ -96,11 +100,17 @@ def confirm_is_misattributed(panel_id: Optional[str], confirmer_user_id: Optiona
     otherwise land under ``guest`` while the panel says it saved. A signed-in member is
     authenticated and is never refused here, even for a form this process no longer knows.
     """
-    if str(confirmer_user_id or "").strip().lower() not in {"", "guest"}:
-        return False
     entry = get_active_form(panel_id) if panel_id else None
-    owner = str((entry or {}).get("owner_user_id") or "").strip().lower()
-    return owner != "guest"
+    return not caller_may_act((entry or {}).get("owner_user_id"), confirmer_user_id)
+
+
+def caller_may_act(owner_user_id: Optional[str], caller_user_id: Optional[str]) -> bool:
+    """THE owner rule for a panel form (and what was saved from it): a signed-in member may act; a guest (or no identity) may act
+    only on something whose bound owner is ``guest``. ``confirm_is_misattributed`` is this rule for a Confirm; the new-event
+    card's touch edits and Undo use the same one (``panel_event_card``)."""
+    if str(caller_user_id or "").strip().lower() not in {"", "guest"}:
+        return True
+    return str(owner_user_id or "").strip().lower() == "guest"
 
 
 def clear_active_form(panel_id: str) -> None:

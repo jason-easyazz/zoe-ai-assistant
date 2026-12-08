@@ -319,6 +319,18 @@ async function check(name, fn) {
         assert(c.sent.find((s) => s[1] === '/api/ui/panel/form/close'));
     });
 
+    await check('Cancel is retried until the server hears it (or its auto-add would save the card)', async () => {
+        let fails = 2;
+        const b = panel((m, url) => { if (url.endsWith('/form/close') && fails-- > 0) throw new Error('http 502'); return { status: 'ok' }; });
+        b.card.open(PAYLOAD());
+        tapOn(b, btnX(b, 'cancel')); await settle();
+        for (let i = 0; i < 6; i++) { b.runTimers(4000); await settle(); }
+        const closes = b.sent.filter((s) => s[1] === '/api/ui/panel/form/close');
+        assert.strictEqual(closes.length, 3, 'close sends: ' + closes.length);
+        b.runTimers(60000); await settle();
+        assert.strictEqual(b.sent.filter((s) => s[1] === '/api/ui/panel/form/close').length, 3, 'kept sending after it was heard');
+    });
+
     // ── whole-page rules ──
     await check('every card control is at least 48 px tall in the stylesheet', () => {
         const css = HOME.split('\n').filter((l) => /^\s*\.(?:evcard|evcstrip)\b[^{]*(?:button|\.evbtn|\.evlen|\.evchip|\.evsm)\s*\{/.test(l));

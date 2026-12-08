@@ -35,8 +35,26 @@ details and the option to edit it"; "I would want to ask Zoe to change the spell
    said no) puts the card back with the reason on its status line and never auto-adds again.
 6. After a save the panel shows "Added to your calendar" with **Undo** for `UNDO_WINDOW_S` (8 s; the server holds 4 s of
    grace). Undo (`POST /api/ui/panel/form/undo`, or "undo that" / "no, cancel that" while no other card is open) deletes the
-   event THIS save created - identified by its write receipt (exactly one, or no undo is offered) and re-checked by owner
-   and title - through `calendar_service.spoken_delete_event_record`.
+   event THIS save created - identified by the write receipt of the save's own turn (exactly one, or no undo is offered), by
+   id, re-checked by owner - through `calendar_service.spoken_delete_event_record`, for a caller the owner rule allows.
+
+## Who may act on a card (the owner rule)
+
+ONE rule, `panel_form_state.caller_may_act`, the same one Confirm enforces (`confirm_is_misattributed`): a signed-in member may
+act on any card or on what it saved; a guest (or a caller with no identity) only on a card whose bound owner is `guest`. It
+governs Confirm, every touch edit (`/panel/form/card`, which also requires the card's `form_id`), and Undo (the tap route and a
+spoken "undo that": the effective speaker). Both card routes also declare `panel_principal.require_member_or_panel`.
+
+## Safety rails on the automatic save
+
+- The deadline task (`_deadline`, `@kernel_door.fresh`, notes the card's owner as the actor) is bound to its card's id: it saves
+  only while the active form carries that id. A new card cancels the old task, and `set_active_form` carries the card keys over
+  only for a re-registration of the SAME card (its id in the new slots).
+- It saves only while the panel has a live push socket (`push.broadcaster.panel_subscriber_count`); a panel with none for
+  `DISCONNECT_GRACE_S` (3 s) has its card dropped, unsaved. The page retries its Cancel (`/panel/form/close`) with backoff until
+  the server answers.
+- The save is its own write-receipt turn (`write_receipts.begin` in that context): only the row written in THAT turn is the
+  card's, and Undo deletes it by id (owner and not-deleted re-checked), never by matching a title.
 
 ## Spoken edits while the card is open
 

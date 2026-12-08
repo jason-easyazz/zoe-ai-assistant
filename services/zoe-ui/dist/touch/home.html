@@ -5191,8 +5191,13 @@
     evcRender();}
   function evcFade(then){var m=document.getElementById('estModal'),c=m&&m.querySelector('.evcard');
     if(!c||RM){then();return;}c.classList.remove('in');c.classList.add('out');setTimeout(then,EVC_FADE_MS);}
+  // The server must hear a Cancel, or its auto-add would still save the card: retried with backoff until it answers.
+  var EVC_CLOSE_TRIES=8;
+  function evcCloseSend(pid,n){n=n||0;
+    return apiJson('POST','/api/ui/panel/form/close',{panel_id:pid}).catch(function(){
+      if(n+1<EVC_CLOSE_TRIES)setTimeout(function(){evcCloseSend(pid,n+1);},Math.min(16000,1000*Math.pow(2,n)));});}
   function evcCancel(){var e=_evc;if(!e)return;evcStop();
-    apiJson('POST','/api/ui/panel/form/close',{panel_id:e.pid}).catch(function(){});
+    evcCloseSend(e.pid,0);
     evcFade(function(){if(!_evc)estClose();});}
   function evcAdd(){var e=_evc;if(!e||e.st==='saving'||e.st==='saved')return;
     e.st='saving';e.line='';evcRender();

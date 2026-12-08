@@ -323,6 +323,20 @@ def scenarios() -> dict:
             return await w.sky._resolve_calendar_delete_event(intent, who, w.pg, await context(w))
         return run
 
+    def card_undo(event_id, owner=ANN, caller=ANN):
+        # the new-event card's Undo (panel_event_card.undo_recent, flag-dark): the row its save's write receipt named, by id
+        async def run(w):
+            import panel_event_card as pec
+
+            @contextlib.asynccontextmanager
+            async def raw():
+                yield w.pg
+
+            _set(pec, "_db_ctx", raw)
+            _set(pec, "_RECENT", {"panel-zed": {"event_id": event_id, "user_id": owner, "title": "", "until": float("inf")}})
+            return await pec.undo_recent("panel-zed", caller)
+        return run
+
     def quick_add(who=ANN, **slots):
         async def run(w):
             return await w.router._execute_calendar_create_direct(w.router.Intent("calendar_create", {"title": WORD, **slots}), who)
@@ -404,6 +418,8 @@ def scenarios() -> dict:
         "spoken_delete_the_households_event": said_delete("plover"),
         "spoken_delete_a_card_event_that_is_not_theirs_to_see": said_delete("zorb", context=card("ev-bob-private")),
         "spoken_delete_by_a_guest": said_delete("snark", "guest"),
+        "event_card_undo_own": card_undo("ev-ann-private"),
+        "event_card_undo_by_a_guest": card_undo("ev-ann-private", caller="guest"),
         "spoken_quick_add": quick_add(date=DAY, time="3pm"),
         "spoken_quick_add_today": quick_add(),
         "spoken_quick_add_a_health_event": quick_add(date=DAY, category="health"),

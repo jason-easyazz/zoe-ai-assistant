@@ -134,9 +134,14 @@ def world(monkeypatch):
     sent: list = []
     made: list = []
 
+    connected: dict = {}
+
     class _B:
         async def broadcast(self, channel, event, data):
             sent.append(data["action"])
+
+        def panel_subscriber_count(self, panel_id):
+            return connected.get(panel_id, 1)
 
     monkeypatch.setitem(sys.modules, "push", types.SimpleNamespace(broadcaster=_B(), panel_channel=lambda p: f"panel_{p}"))
 
@@ -151,7 +156,7 @@ def world(monkeypatch):
     import intent_router
 
     monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
-    return types.SimpleNamespace(sent=sent, made=made)
+    return types.SimpleNamespace(sent=sent, made=made, connected=connected)
 
 
 def _open(clock, *, auto=True, title="Quiz night", speak_s=2.0):
@@ -242,22 +247,14 @@ def test_a_refused_save_keeps_the_card_and_never_retries_by_itself(world):
     assert any(a["payload"].get("field") == "_status" for a in world.sent)
 
 
-class _Cur:
-    def __init__(self, row):
-        self.row = row
-
-    async def fetchone(self):
-        return self.row
-
-
 def _undo_world(monkeypatch, rows):
     import calendar_service
 
     deleted: list = []
 
     class _Db:
-        async def execute(self, sql, params):
-            return _Cur(rows.get(params[0]))
+        async def fetchrow(self, sql, event_id):
+            return rows.get(event_id)
 
     @asynccontextmanager
     async def _ctx():
@@ -266,7 +263,7 @@ def _undo_world(monkeypatch, rows):
     async def _spoken_delete(db, *, event_id, user_id, deleted_at, owner=None, visibility=None, stamps_at=None):
         deleted.append((event_id, user_id))
 
-    monkeypatch.setitem(sys.modules, "database", types.SimpleNamespace(get_db_ctx=_ctx))
+    monkeypatch.setattr(pec, "_db_ctx", _ctx)
     monkeypatch.setattr(calendar_service, "spoken_delete_event_record", _spoken_delete)
     monkeypatch.setattr(calendar_service, "stamps_now", lambda: None)
     return deleted
@@ -278,45 +275,227 @@ def test_undo_deletes_exactly_the_event_just_created(world, monkeypatch):
     write_receipts.record(OWNER, "calendar", "ev-older", "create_event_record")    # an earlier event: never touched
     out = asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
     assert out.saved and out.event_id == "ev-1"
-    rows = {"ev-1": {"user_id": OWNER, "visibility": "family", "title": "Quiz night"},
-            "ev-older": {"user_id": OWNER, "visibility": "family", "title": "Old"}}
+    rows = {"ev-1": {"user_id": OWNER, "visibility": "family"}, "ev-older": {"user_id": OWNER, "visibility": "family"}}
     deleted = _undo_world(monkeypatch, rows)
-    assert pec.undo_applies(PANEL, "undo that")
-    assert asyncio.run(pec.undo_recent(PANEL)) is True
+    assert pec.undo_applies(PANEL, "undo that", OWNER)
+    assert asyncio.run(pec.undo_recent(PANEL, OWNER)) is True
     assert deleted == [("ev-1", OWNER)]
-    assert asyncio.run(pec.undo_recent(PANEL)) is False and deleted == [("ev-1", OWNER)]     # once only
+    assert asyncio.run(pec.undo_recent(PANEL, OWNER)) is False and deleted == [("ev-1", OWNER)]     # once only
 
 
-def test_undo_window_and_changed_row_refuse(world, monkeypatch):
+def test_undo_window_and_a_row_not_the_owners_refuse(world, monkeypatch):
     clock = _Clock()
     fid = _open(clock)
     asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
-    deleted = _undo_world(monkeypatch, {"ev-1": {"user_id": OWNER, "visibility": "family", "title": "Quiz night"}})
+    deleted = _undo_world(monkeypatch, {"ev-1": {"user_id": OWNER, "visibility": "family"}})
     import time as _t
 
     late = _t.monotonic() + pec.UNDO_WINDOW_S + 60
-    assert asyncio.run(pec.undo_recent(PANEL, now=late)) is False and deleted == []
-    # a row whose title changed since (not the event the strip offered) is never deleted
+    assert asyncio.run(pec.undo_recent(PANEL, OWNER, now=late)) is False and deleted == []
     fid2 = _open(clock)
     asyncio.run(pec.save_card(PANEL, form_id=fid2, user_id=OWNER))
-    deleted2 = _undo_world(monkeypatch, {"ev-2": {"user_id": OWNER, "visibility": "family", "title": "Someone else's"}})
-    assert asyncio.run(pec.undo_recent(PANEL)) is False and deleted2 == []
+    deleted2 = _undo_world(monkeypatch, {"ev-2": {"user_id": "member-other", "visibility": "family"}})
+    assert asyncio.run(pec.undo_recent(PANEL, OWNER)) is False and deleted2 == []
+
+
+# ── blocker 1: Undo follows the Confirm owner rule ───────────────────────────────────────────────────────────────────────────
+def test_undo_follows_the_confirm_owner_rule(world, monkeypatch):
+    """A guest may not undo a member's save (by voice or tap); a signed-in member may; a guest may undo a guest's own save -
+    exactly who ``confirm_is_misattributed`` lets Confirm. Red control: ``undo_allowed`` / the check in ``undo_recent`` made to
+    allow everyone -> the guest deletes the member's event."""
+    from fastapi import HTTPException
+
+    import routers.ui_actions as ui
+
+    clock = _Clock()
+    fid = _open(clock)
+    asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
+    deleted = _undo_world(monkeypatch, {"ev-1": {"user_id": OWNER, "visibility": "family"}})
+    assert not pec.undo_applies(PANEL, "undo that", "guest")
+    assert asyncio.run(pec.undo_recent(PANEL, "guest")) is False and deleted == []
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(ui.event_card_undo(_Req({"panel_id": PANEL}), user={"user_id": "guest", "role": "guest"}))
+    assert e.value.status_code == 403 and deleted == []
+    assert pec.recent(PANEL) is not None                     # still undoable by someone who may
+    assert pec.undo_applies(PANEL, "undo that", "member-other")
+    out = asyncio.run(ui.event_card_undo(_Req({"panel_id": PANEL}), user={"user_id": "member-other", "role": "user"}))
+    assert out["undone"] is True and deleted == [("ev-1", OWNER)]
+    # a guest's own save: the guest may undo it
+    fid2 = _open(clock)
+    panel_form_state.get_active_form(PANEL)["owner_user_id"] = "guest"
+    asyncio.run(pec.save_card(PANEL, form_id=fid2, user_id="guest"))
+    deleted2 = _undo_world(monkeypatch, {"ev-2": {"user_id": "guest", "visibility": "family"}})
+    assert asyncio.run(pec.undo_recent(PANEL, "guest")) is True and deleted2 == [("ev-2", "guest")]
+
+
+# ── blocker 2: the card's row is the one its OWN turn wrote ─────────────────────────────────────────────────────────────────
+def test_an_independent_create_during_the_save_is_never_taken_as_the_cards(world, monkeypatch):
+    """Another create of the same title lands while the card's save awaits. Only the card's own turn's receipt is the card's,
+    so Undo targets the card's row by id. Red control: the receipt read with ``turn=None`` and no ``r.turn == started.turn``
+    -> two candidate rows, no event id, this fails."""
+    import intent_router
+
+    gate = asyncio.Event()
+
+    async def _other_create():
+        await gate.wait()
+        write_receipts.record(OWNER, "calendar", "ev-neighbour", "create_event_record")      # same member, same title, own context
+
+    async def _execute_intent(intent, user_id):
+        gate.set()
+        for _ in range(3):
+            await asyncio.sleep(0)                      # the other create lands during this await
+        write_receipts.record(user_id, "calendar", "ev-card", "create_event_record")
+        return "Added."
+
+    monkeypatch.setattr(intent_router, "execute_intent", _execute_intent)
+
+    async def scene():
+        other = asyncio.create_task(_other_create())     # started outside the card's save: it carries no card turn
+        clock = _Clock()
+        fid = _open(clock)
+        out = await pec.save_card(PANEL, form_id=fid, user_id=OWNER)
+        await other
+        return out
+
+    out = asyncio.run(scene())
+    assert out.saved and out.event_id == "ev-card"
+    assert pec.recent(PANEL)["event_id"] == "ev-card"
+
+
+def test_undo_on_the_real_sqlite_schema_soft_deletes_only_the_cards_row(world, monkeypatch, tmp_path):
+    """The REAL migrated ``events`` schema (calendar_scenarios: base DDL + alembic 0052), the REAL create executor and receipt,
+    the REAL spoken-delete statement: the card's row is soft-deleted, a neighbour row with the same title is untouched."""
+    import sqlite3
+
+    import calendar_scenarios as cs
+    import calendar_service
+    import database
+    import intent_router
+
+    path = str(tmp_path / "z.db")
+    cs._migrate(Path(__file__).resolve().parents[1], path)
+    con = sqlite3.connect(path, check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    con.create_function("NOW", 0, lambda: "now")
+    con.executescript(cs.SEED)
+    con.commit()
+    log: list = []
+    pooled, raw = cs._Pooled(con, log), cs._Raw(con, log)
+
+    @asynccontextmanager
+    async def _pooled():
+        yield pooled
+
+    @asynccontextmanager
+    async def _raw():
+        yield raw
+
+    async def _quiet(*_a, **_k):
+        return None
+
+    monkeypatch.setattr(database, "get_db_ctx", _pooled)
+    monkeypatch.setattr(pec, "_db_ctx", _raw)
+    monkeypatch.setattr(intent_router, "_notify_ui_channel", _quiet)
+    async def _real_create(intent, user_id):
+        return await intent_router._execute_calendar_create_direct(intent, user_id)
+
+    monkeypatch.setattr(intent_router, "execute_intent", _real_create)
+
+    async def scene():
+        async with _pooled() as db:      # the neighbour: same member, same title, made by another path
+            await calendar_service.create_event_record(db, user_id=cs.ANN, title="Quiz night", start_date="2099-06-16",
+                                                       start_time="16:00", actor=cs.ANN, stamps_at=None)
+        data = pec.build_card({"title": "Quiz night"}, "2099-06-16", "16:00", date_said=True, time_said=True)
+        panel_form_state.set_active_form(PANEL, pec.PANEL_TYPE, {k: v for k, v in data.items() if k != "card"},
+                                         owner_user_id=cs.ANN)
+        pec.arm(PANEL, data, speak_s=0.0)
+        out = await pec.save_card(PANEL, form_id=data["card"]["form_id"], user_id=cs.ANN)
+        assert out.saved and out.event_id
+        assert await pec.undo_recent(PANEL, cs.ANN) is True
+        return out.event_id
+
+    card_id = asyncio.run(scene())
+    rows = {r["id"]: dict(r) for r in con.execute("SELECT id, title, deleted FROM events WHERE title = 'Quiz night'")}
+    assert len(rows) == 2 and rows[card_id]["deleted"] == 1
+    assert [r["deleted"] for k, r in rows.items() if k != card_id] == [0]
+
+
+# ── blocker 3: no orphan save when the panel is gone ────────────────────────────────────────────────────────────────────────
+def test_a_disconnected_panel_drops_the_card_and_saves_nothing(world):
+    """Red control: ``panel_connected`` made to answer True -> the card is saved with nobody watching."""
+    world.connected[PANEL] = 0
+    clock = _Clock()
+    fid = _open(clock, speak_s=0.0)
+    assert asyncio.run(_run_until(fid, clock, clock.t + 60)) is True
+    assert world.made == [] and panel_form_state.get_active_form(PANEL) is None
+
+
+def test_a_short_reconnect_blip_still_saves_once(world):
+    clock = _Clock()
+    fid = _open(clock, speak_s=0.0)
+    world.connected[PANEL] = 0
+
+    async def scene():
+        async def _sleep(dt):
+            clock.t += dt
+            if clock.t > 1001.0:
+                world.connected[PANEL] = 1          # back inside the grace
+            if clock.t > 1100:
+                raise TimeoutError
+        await pec._deadline(PANEL, fid, sleep=_sleep, clock=clock)
+
+    asyncio.run(scene())
+    assert len(world.made) == 1
+
+
+# ── blocker 4: a new card never inherits the old card's id or deadline ──────────────────────────────────────────────────────
+def test_a_second_card_starts_clean_and_the_first_deadline_never_fires_on_it(world):
+    """Red control: ``set_active_form`` carrying the card keys over whenever the type matches (or ``_entry`` accepting an
+    unarmed card) -> the old deadline saves the new card."""
+    clock = _Clock()
+    fid_a = _open(clock, speak_s=0.0)
+    data_b = pec.build_card({"title": "Piano night"}, "2026-12-11", "17:00", date_said=True, time_said=True)
+    panel_form_state.set_active_form(PANEL, pec.PANEL_TYPE, data_b, owner_user_id=OWNER)     # pushed, not yet armed
+    e = panel_form_state.get_active_form(PANEL)
+    assert "form_id" not in e and "save_at" not in e
+    assert asyncio.run(_run_until(fid_a, clock, clock.t + 60)) is True and world.made == []
+    # the same card re-registered (an old build's /panel/form/open) keeps its own id and deadline
+    pec.arm(PANEL, data_b, speak_s=0.0, now=clock.t)
+    panel_form_state.set_active_form(PANEL, pec.PANEL_TYPE, data_b)
+    assert panel_form_state.get_active_form(PANEL)["form_id"] == data_b["card"]["form_id"]
+
+
+def test_registering_a_new_card_cancels_the_old_task(world, monkeypatch):
+    cancelled: list = []
+
+    class _T:
+        def done(self):
+            return False
+
+        def cancel(self):
+            cancelled.append(1)
+
+    monkeypatch.setitem(pec._TASKS, PANEL, _T())
+    _open(_Clock())
+    assert cancelled == [1] and PANEL not in pec._TASKS
 
 
 def test_undo_never_while_another_card_is_open(world):
     clock = _Clock()
     fid = _open(clock)
     asyncio.run(pec.save_card(PANEL, form_id=fid, user_id=OWNER))
-    assert pec.undo_applies(PANEL, "no, cancel that")
+    assert pec.undo_applies(PANEL, "no, cancel that", OWNER)
     _open(clock)
-    assert not pec.undo_applies(PANEL, "no, cancel that")
+    assert not pec.undo_applies(PANEL, "no, cancel that", OWNER)
 
 
 def test_open_route_re_registration_keeps_the_deadline(world):
     clock = _Clock()
     fid = _open(clock)
     save_at = panel_form_state.get_active_form(PANEL)["save_at"]
-    panel_form_state.set_active_form(PANEL, pec.PANEL_TYPE, {"title": "Quiz night"})     # the panel's own /panel/form/open
+    # the panel's own /panel/form/open posts the card's data back, its id included
+    panel_form_state.set_active_form(PANEL, pec.PANEL_TYPE, {"title": "Quiz night", "card": {"form_id": fid}})
     e = panel_form_state.get_active_form(PANEL)
     assert e["form_id"] == fid and e["save_at"] == save_at and e["owner_user_id"] == OWNER
     # control: an ordinary form carries no card keys at all
@@ -390,6 +569,38 @@ def test_touch_route_changes_one_field_and_restarts(world):
     with pytest.raises(HTTPException) as e:
         asyncio.run(ui.event_card_touch(_Req({"panel_id": PANEL, "form_id": fid}), user={"user_id": OWNER}))
     assert e.value.status_code == 409
+
+
+# ── blocker 5: a touch edit needs the card's id and the Confirm owner rule ──────────────────────────────────────────────────
+def test_touch_edits_need_the_card_id_and_the_owner_rule(world):
+    """Red control: the ``owner_allows`` check dropped from ``event_card_touch`` -> the guest changes the member's card."""
+    from fastapi import HTTPException
+
+    import routers.ui_actions as ui
+
+    clock = _Clock()
+    fid = _open(clock)                               # a member's card (owner = OWNER)
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(ui.event_card_touch(_Req({"panel_id": PANEL, "field": "duration", "value": "90"}), user={"user_id": OWNER}))
+    assert e.value.status_code == 400                # no card id: refused
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(ui.event_card_touch(_Req({"panel_id": PANEL, "form_id": fid, "field": "duration", "value": "90"}),
+                                        user={"user_id": "guest", "role": "guest"}))
+    assert e.value.status_code == 403 and panel_form_state.get_active_form(PANEL)["slots"].get("duration") != "90"
+    with pytest.raises(HTTPException) as e:          # another card's id
+        asyncio.run(ui.event_card_touch(_Req({"panel_id": PANEL, "form_id": "f-other", "field": "duration", "value": "90"}),
+                                        user={"user_id": OWNER}))
+    assert e.value.status_code == 409
+    out = asyncio.run(ui.event_card_touch(_Req({"panel_id": PANEL, "form_id": fid, "field": "duration", "value": "90"}),
+                                          user={"user_id": "member-other", "role": "user"}))       # a member may, as for Confirm
+    assert out["status"] == "ok"
+
+
+def test_the_owner_rule_is_the_confirm_rule():
+    from panel_form_state import caller_may_act
+
+    assert caller_may_act(OWNER, "member-other") and caller_may_act("guest", "guest")
+    assert not caller_may_act(OWNER, "guest") and not caller_may_act(None, "") and not caller_may_act(OWNER, None)
 
 
 def test_speech_seconds_reads_the_wav_length():

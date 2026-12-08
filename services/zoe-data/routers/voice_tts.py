@@ -4460,8 +4460,8 @@ async def voice_command(
 
     # ── The new-event card's undo window: "undo that" right after it added an event (ZOE_PANEL_EVENT_CARD; off = no read past
     # the flag) takes back THAT event only.
-    if _pec.enabled() and _pec.undo_applies(panel_id, text):
-        _undo_ok = await _pec.undo_recent(panel_id)
+    if _pec.enabled() and _pec.undo_applies(panel_id, text, effective_user):
+        _undo_ok = await _pec.undo_recent(panel_id, effective_user)
         _undo_reply = _pec.UNDONE_LINE if _undo_ok else _pec.NOT_UNDONE_LINE
         _undo_audio = await synthesize({"text": _undo_reply}, caller=caller)
         return {
