@@ -3268,6 +3268,13 @@ def _reminder_words(text: str) -> set[str]:
     return out
 
 
+# Word pairs that turn one reminder into its opposite. Some are filler ("on", "in"), so the word match alone cannot see them.
+_REMINDER_OPPOSITES = (
+    ("on", "off"), ("in", "out"), ("up", "down"), ("before", "after"), ("with", "without"), ("open", "close"),
+    ("start", "stop"), ("morning", "evening"), ("am", "pm"), ("buy", "sell"), ("pick", "drop"), ("inside", "outside"),
+)
+
+
 def _reminder_marks(text: str) -> set[str]:
     """The one-letter and number words of a title or a request ("vitamin B", "bin 2"): they tell two near-twins apart, and the
     filler list would drop some of them ("a", "i")."""
@@ -3279,7 +3286,18 @@ def _reminder_marks_differ(query: str, title: str) -> bool:
     reminder (review 2026-12-08: "a" is filler, so the words alone matched and the wrong reminder was deleted). A mark on one
     side only is no conflict ("take a nap" still finds "Take nap"; "the one I set about vitamin B" still finds "Take vitamin B")."""
     q, t = _reminder_marks(query), _reminder_marks(title)
-    return bool(q - t) and bool(t - q)
+    if (q - t) and (t - q):
+        return True
+    # ... and the same for a word and its opposite: "turn on the heater" is not the "Turn off the heater" reminder ("on" is
+    # filler, so {turn, heater} matched the opposite action; review 2026-12-08). Only when each side has one of the pair and
+    # not the other's.
+    qw = set(re.findall(r"[a-z0-9]+", str(query or "").casefold()))
+    tw = set(re.findall(r"[a-z0-9]+", str(title or "").casefold()))
+    for a, b in _REMINDER_OPPOSITES:
+        for x, y in ((a, b), (b, a)):
+            if x in qw and y in tw and x not in tw and y not in qw:
+                return True
+    return False
 
 
 def _named_reminder_matches(query: str, rows: list[dict]) -> list[dict]:

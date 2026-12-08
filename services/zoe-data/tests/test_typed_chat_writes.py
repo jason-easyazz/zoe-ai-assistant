@@ -623,3 +623,24 @@ def test_a_named_cancel_never_takes_the_near_twin_with_a_different_mark():
     assert intent_router._named_reminder_matches("take a nap", [nap]) == [nap]
     assert intent_router._named_reminder_matches("the one I set about vitamin B", [b]) == []      # extra words: no subset, as before
     assert intent_router._named_reminder_matches("vitamin", [b]) == [b]
+
+
+def test_a_named_cancel_never_takes_the_opposite_action():
+    """Review 2026-12-08: "cancel my reminder to turn on the heater" deleted "Turn off the heater" ("on" is filler). A title
+    holding the opposite of a word the request uses is not a match; the same word on both sides, or on one side only, is fine."""
+    off = {"id": "r-off", "title": "Turn off the heater"}
+    on = {"id": "r-on", "title": "Turn on the heater"}
+    assert intent_router._named_reminder_matches("turn on the heater", [off]) == []
+    assert intent_router._named_reminder_matches("my reminder to turn on the heater", [off]) == []
+    assert intent_router._named_reminder_matches("turn off the heater", [on]) == []
+    assert intent_router._named_reminder_matches("turn on the heater", [on, off]) == [on]
+    assert intent_router._named_reminder_matches("turn off the heater", [on, off]) == [off]
+    assert intent_router._named_reminder_matches("the heater", [off]) == [off]              # no side taken: found as before
+    bins_out = {"id": "r-out", "title": "Put the bins out"}
+    assert intent_router._named_reminder_matches("bring the bins in", [bins_out]) == []
+    assert intent_router._named_reminder_matches("put the bins out", [bins_out]) == [bins_out]
+    # a preposition that is not the opposite of anything in the title changes nothing
+    plumber = {"id": "r-p", "title": "Call the plumber at 5"}
+    assert intent_router._named_reminder_matches("my reminder to call the plumber", [plumber]) == [plumber]
+    both = {"id": "r-b", "title": "Turn the tap on and off"}
+    assert intent_router._named_reminder_matches("turn the tap on", [both]) == [both]
