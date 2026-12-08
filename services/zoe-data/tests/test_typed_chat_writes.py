@@ -483,23 +483,22 @@ def test_no_log_call_in_the_intent_router_is_handed_an_exception():
     assert sum(isinstance(h, ast.ExceptHandler) for h in ast.walk(tree)) > 50      # the scan saw the handlers (not vacuous)
 
 
-async def test_a_typed_timer_loads_the_timer_store_in_a_thread_not_on_the_loop(monkeypatch):
-    """Review 2026-12-08: with direct writes on, a typed timer reaches the executor on the event loop, and the timer store's
-    FIRST use reads its snapshot file synchronously. The typed path warms the store in a thread before it executes."""
-    import threading
+def test_the_timer_store_is_preloaded_off_the_loop_before_the_app_serves():
+    """Review 2026-12-08: a typed timer (direct writes on) reaches the executor on the event loop, and the timer store reads its
+    snapshot file on first use. That first read is already done at start-up, on a worker thread: main.py's lifespan awaits
+    ``skybridge_service.preload_timers``. Pinned here so the typed path can rely on it."""
+    import ast
+    import inspect
+    from pathlib import Path
 
     import skybridge_service
 
-    seen = []
-    monkeypatch.setattr(skybridge_service, "warm_timer_store", lambda: seen.append(threading.get_ident()))
-    loop_thread = threading.get_ident()
-    text, executed, _comps = await _typed_turn(monkeypatch, Intent("timer_create", {"minutes": 7, "label": "eggs"}),
-                                               ui_forms=False, flag=True)
-    assert executed and executed[0][0] == "timer_create"
-    assert len(seen) == 1 and seen[0] != loop_thread                # warmed once, off the loop
-    seen.clear()
-    await _typed_turn(monkeypatch, _INTENTS["note"], ui_forms=False, flag=True)
-    assert seen == []                                               # only a timer needs it
+    src = inspect.getsource(skybridge_service.preload_timers)
+    assert "asyncio.to_thread(_timers._load)" in src                       # the read happens in a thread
+    main_src = (Path(skybridge_service.__file__).parent / "main.py").read_text(encoding="utf-8")
+    awaited = [n for n in ast.walk(ast.parse(main_src)) if isinstance(n, ast.Await) and isinstance(n.value, ast.Call)
+               and isinstance(n.value.func, ast.Attribute) and n.value.func.attr == "preload_timers"]
+    assert len(awaited) == 1                                               # ... and the app awaits it while starting
 
 
 async def test_the_parsers_default_date_is_not_a_time_the_member_asked_for(monkeypatch):

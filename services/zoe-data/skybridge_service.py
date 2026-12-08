@@ -632,12 +632,6 @@ def cancel_timer_by_id(owner: str, timer_id: str) -> dict[str, Any] | None:
     return _timers.cancel_by_id(owner or "guest", timer_id)
 
 
-def warm_timer_store() -> None:
-    """Load the timer snapshot now (idempotent). The store reads its file on FIRST use, synchronously; a caller on the event
-    loop runs this in a thread first (``await asyncio.to_thread(warm_timer_store)``) so that first read never blocks the loop."""
-    _timers._load()
-
-
 def create_timer_direct(user_id: str, *, minutes: Any = 5, label: str = "") -> dict[str, Any]:
     """Create a real countdown timer from already-parsed slots (minutes/label).
 

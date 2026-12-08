@@ -1947,11 +1947,8 @@ async def chat_stream_generator(
                 # ZOE_CHAT_TYPED_DIRECT_WRITES: a complete create from a client with no form runs the executor below
                 # (execute_intent - the voice lane's executors and kernel doors), never a form nobody can confirm.
                 logger.info("intent_outcome=matched_direct_write intent=%s", intent.name)
-                if intent.name == "timer_create":
-                    # the timer store reads its snapshot file on first use: do that read in a thread, never on the loop
-                    import skybridge_service
-
-                    await asyncio.to_thread(skybridge_service.warm_timer_store)
+                # (a typed timer's store is already loaded: main.py's lifespan awaits skybridge_service.preload_timers(), which
+                # reads the snapshot on a worker thread before the app serves; nothing here reads a file on the loop)
             elif _shows_form(intent.name, slots):
                 logger.info("intent_outcome=matched_form intent=%s", intent.name)
                 _comp_name, _prop_builder = _FORM_COMPONENT_MAP[intent.name]
