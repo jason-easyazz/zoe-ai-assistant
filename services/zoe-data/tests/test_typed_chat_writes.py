@@ -644,3 +644,37 @@ def test_a_named_cancel_never_takes_the_opposite_action():
     assert intent_router._named_reminder_matches("my reminder to call the plumber", [plumber]) == [plumber]
     both = {"id": "r-b", "title": "Turn the tap on and off"}
     assert intent_router._named_reminder_matches("turn the tap on", [both]) == [both]
+
+
+def test_a_number_in_a_timer_name_is_not_a_length():
+    """Review 2026-12-08: "set a timer called room 2" counted the 2 as a said duration, so the parser's default 5 minutes
+    would have started. A length is a number next to a unit, or a bare number closing "for ..."."""
+    import routers.chat as chat
+
+    five = {"minutes": 5, "label": "Room 2"}
+    assert chat._form_needs("timer_create", five, "set a timer called room 2") == "how long the timer is for"
+    assert chat._form_needs("timer_create", five, "start timer 2") == "how long the timer is for"
+    assert chat._form_needs("timer_create", five, "set a timer for bay 3 please") == "how long the timer is for"
+    assert chat._form_needs("timer_create", {"minutes": 5}, "set a timer for 5 minutes") == ""
+    assert chat._form_needs("timer_create", {"minutes": 5}, "set a five-minute timer") == ""
+    assert chat._form_needs("timer_create", {"minutes": 2}, "set a 2 min timer called room 2") == ""
+    assert chat._form_needs("timer_create", {"minutes": 10}, "set a timer for ten") == ""
+    assert chat._form_needs("timer_create", {"minutes": 1}, "timer for 1 hour") == ""
+
+
+def test_a_day_named_another_way_that_is_today_was_said():
+    """Review 2026-12-08: "remind me to pay rent on the 21st", said ON the 21st, parses to today's date and was asked when."""
+    import routers.chat as chat
+
+    t = chat._today_iso()
+    rent = {"title": "pay rent", "date": t}
+    assert chat._form_needs("reminder_create", rent, "remind me to pay rent on the 21st") == ""
+    assert chat._form_needs("reminder_create", rent, "remind me on Friday to pay rent") == ""
+    assert chat._form_needs("reminder_create", rent, "remind me tonight to pay rent") == ""
+    assert chat._form_needs("reminder_create", rent, "remind me to pay rent") == "when to remind you"
+    # a day word inside the title is still not a day, nor is the possessive
+    assert chat._form_needs("reminder_create", {"title": "book the friday table", "date": t},
+                            "remind me to book the Friday table") == "when to remind you"
+    assert chat._form_needs("reminder_create", {"title": "review today's notes", "date": t},
+                            "remind me to review today's notes") == "when to remind you"
+    assert chat._form_needs("reminder_create", {"title": "ring May", "date": t}, "remind me to ring May") == "when to remind you"
