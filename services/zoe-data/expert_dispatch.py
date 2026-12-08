@@ -281,9 +281,13 @@ async def dispatch(domain: str, text: str, ctx: dict[str, Any], *, write_ok: boo
                     # This channel never binds the next turn ("yes") to a queued
                     # question, so the same-person handler must not ask one.
                     slots["no_followup"] = True
-            reply = await execute_intent(Intent(intent_name, slots), exec_user)
+            if intent_name == "reminder_cancel" and (slots or {}).get("named"):
+                # the named cancel drops THIS conversation's "the reminder just set" note, so it must know which one it is in
+                reply = await execute_intent(Intent(intent_name, slots, conversation=session_id), exec_user)
+            else:
+                reply = await execute_intent(Intent(intent_name, slots), exec_user)
     except Exception as exc:
-        logger.warning("expert_dispatch execute domain=%s intent=%s failed: %s", domain, intent_name, exc)
+        logger.warning("expert_dispatch execute domain=%s intent=%s failed: %s", domain, intent_name, type(exc).__name__)   # class only: the error can quote what was asked
         return None
 
     reply = (reply or "").strip()
@@ -463,6 +467,10 @@ def _plan(domain: str, text: str):
     # calendar / lists / reminders / timers — disambiguate SHOW (read, safe)
     # from CREATE (write) using a regex hit first, else the create-signal cue.
     det = detect_intent(text, log_miss=False)
+    if det is not None and det.name == "reminder_cancel" and (det.slots or {}).get("named"):
+        # "cancel my reminder to call the plumber": the named cancel (intent_router._execute_reminder_cancel_named, through the
+        # reminders door). Without this the table below defaulted the turn to a reminder CREATE (no show/create cue in the words).
+        return ("reminder_cancel", dict(det.slots), "direct")
     domain_intents = {
         "lists": ("list_show", "list_add"),
         "calendar": ("calendar_show", "calendar_create"),
