@@ -573,3 +573,34 @@ def test_no_form_reply_claims_or_promises_a_write(name, renders):
         reply = chat._form_reply(name, slots, renders_forms=renders)
         assert " yet" in reply, reply
         assert not any(p in reply.lower() for p in ("i'll", "i've", "i will", "saved your", "added")), reply
+
+
+def test_today_inside_the_reminder_title_is_not_a_day():
+    """Review 2026-12-08: "remind me to review today's notes" has no day; "today" in the title must not make it complete."""
+    import routers.chat as chat
+
+    today = {"title": "review today's notes", "date": chat._today_iso()}
+    assert chat._form_needs("reminder_create", today, "remind me to review today's notes") == "when to remind you"
+    plain = {"title": "plan today", "date": chat._today_iso()}
+    assert chat._form_needs("reminder_create", plain, "remind me to plan today") == "when to remind you"
+    # said outside the title: complete, even when the title also holds the word
+    assert chat._form_needs("reminder_create", today, "remind me today to review today's notes") == ""
+    assert chat._form_needs("reminder_create", {"title": "call the plumber", "date": chat._today_iso()},
+                            "Remind me TODAY to call the plumber") == ""
+
+
+def test_a_bare_set_a_timer_does_not_use_the_parsers_default_length():
+    """Review 2026-12-08: detect_intent fills minutes=5 when no length was said; a bare "set a timer" must go to the form."""
+    import routers.chat as chat
+
+    intent = intent_router.detect_intent("set a timer")
+    if intent is not None and intent.name == "timer_create":
+        assert chat._form_needs("timer_create", intent.slots, "set a timer") == "how long the timer is for"
+    assert chat._form_needs("timer_create", {"minutes": 5, "label": ""}, "set a timer") == "how long the timer is for"
+    assert chat._form_needs("timer_create", {"minutes": 5, "label": "Eggs"}, "start a timer for the eggs") == "how long the timer is for"
+    # a length that was said, as digits or as a spoken word, is complete
+    assert chat._form_needs("timer_create", {"minutes": 5}, "set a timer for 5 minutes") == ""
+    assert chat._form_needs("timer_create", {"minutes": 5}, "set a timer for five minutes") == ""
+    assert chat._form_needs("timer_create", {"minutes": 25}, "Set a Twenty Five minute timer") == ""
+    # no words to go by (a caller with slots only): the slot decides, as before
+    assert chat._form_needs("timer_create", {"minutes": 7}) == ""

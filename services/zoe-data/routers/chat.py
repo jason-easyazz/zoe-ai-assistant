@@ -502,11 +502,18 @@ def _form_needs(intent_name: str, slots: dict, said: str = "") -> str:
         if day and day != _today_iso():
             return ""
         # today's date: SAID ("remind me today to ...") or only the parser's default? The member's own word decides.
-        return "" if (day and re.search(r"\btoday\b", str(said or ""), flags=re.IGNORECASE)) else "when to remind you"
+        # ... and only OUTSIDE the thing to be reminded about: "remind me to review today's notes" names no day
+        # (review 2026-12-08), so the title's own words are set aside first, and a possessive "today's" never counts.
+        return "" if (day and _said_today(said, str(slots.get("title") or ""))) else "when to remind you"
     if intent_name == "timer_create":
         try:
             ok = float(slots.get("minutes") or slots.get("duration") or 0) > 0
         except (TypeError, ValueError):
+            ok = False
+        # The parser fills in 5 minutes when no length was said, and that default must not start a timer from a bare
+        # "set a timer" (review 2026-12-08, the same class as the default date above): with the member's words in hand,
+        # a length counts only if they said one.
+        if ok and str(said or "").strip() and not _said_a_length(said):
             ok = False
         return "" if ok else "how long the timer is for"
     if intent_name == "calendar_create":
@@ -514,6 +521,22 @@ def _form_needs(intent_name: str, slots: dict, said: str = "") -> str:
             return "what the event is"
         return "" if str(slots.get("date") or "").strip() else "which day it's on"
     return ""
+
+
+def _said_today(said: str, title: str = "") -> bool:
+    """Did the member say the reminder is for today? "today" (not the possessive "today's") outside the reminder's own title."""
+    words = str(said or "")
+    title = str(title or "").strip()
+    if title:
+        words = re.sub(re.escape(title), " ", words, flags=re.IGNORECASE)
+    return bool(re.search(r"\btoday\b(?!['\u2019]s)", words, flags=re.IGNORECASE))
+
+
+def _said_a_length(said: str) -> bool:
+    """Did the member say how long (a number, or one of the spoken number words the timer parser reads)?"""
+    from intent_router import _TIMER_MINUTES_PAT
+
+    return bool(re.search(r"(?<![A-Za-z])" + _TIMER_MINUTES_PAT + r"(?![A-Za-z])", str(said or ""), flags=re.IGNORECASE))
 
 
 def _today_iso() -> str:
