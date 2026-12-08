@@ -56,13 +56,11 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
 - The deadline task (`_deadline`, `@kernel_door.fresh`, notes the card's owner as the actor) is bound to its card's id: it saves
   only while the active form carries that id. A new card cancels the old task, and `set_active_form` carries the card keys over
   only for a re-registration of the SAME card (its id in the new slots).
-- It saves only while the page is SHOWING that card, and order on the wire cannot matter: every page beat carries the card id,
-  a page-side sequence number and a state (`showing` | `dismissed`, on `/panel/form/card`; presence only: no owner rule, the
-  wait is not restarted). A `dismissed` ever seen for the card is FINAL: it never auto-saves after that, whatever arrives
-  later. When the deadline begins waiting it notes the highest sequence seen so far; only a `showing` beat with a HIGHER
-  sequence counts, and none within `BEAT_AFTER_DEADLINE_S` (1.5 s) = dropped unsaved. So a Cancel whose close and dismissal
-  are both lost, or a showing beat delayed behind its own dismissal, can never become a save. A page that never beats (an old
-  build's generic form) never auto-adds.
+- It saves only on the page's answer to a DEADLINE TOKEN: when the deadline is reached the server mints a random token for
+  that card and pushes it (`_confirm_showing`); only a beat echoing it counts, and the page echoes it only while that card is
+  on screen and may still add itself. A beat sent before the page knew the token (a late pre-Cancel beat) can never carry it;
+  no echo within `BEAT_AFTER_DEADLINE_S` (1.5 s) = dropped unsaved. Beats still carry the card id, a sequence number and a
+  state; any `dismissed` is final. A page that never beats (an old build's generic form) never auto-adds.
 - A close names its card (`form_id`): with the flag on, a close for a card that is not the open one is refused (409), a guest
   closing a member's card is refused (403, the Confirm rule), and nothing is cleared; a close with no id is main's, unchanged.
 - ONE mechanism against "an async step acting on state that changed while it awaited": the panel's form generation
@@ -71,7 +69,8 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
   after an await only while `panel_event_card.still_current(panel, card id, generation)`; no step restores or re-registers form
   state unconditionally (a failed save comes back only if nothing changed; a superseded spoken create is never armed or pushed).
 - Undo consumes its window only after the delete landed: a transient failure keeps the retry.
-- The server is final on its own, independent of beats: a close request naming a card id, or any `dismissed` beat, puts that
+- The server is final on its own, independent of beats: an ACCEPTED close naming a card id (a refused one changes nothing),
+  or any `dismissed` beat, puts that
   id in a per-panel dismissed set (`mark_dismissed`, swept at the form TTL); the deadline never saves a dismissed card. A new
   card id is unaffected. The page sends the close FIRST, then the dismissed beat, then no more beats.
 - Confirm is decided by the SERVER's active form, never the client's claimed `panel_type`: with a card open, a Confirm naming
@@ -79,7 +78,8 @@ Undo is owner-only (owner decision 2026-12-08); Confirm/Cancel follow the existi
   "saved") unless that card is the panel's most recent save (`already`).
 - A forget or a member delete (`forget_redact.clear_calendar_memo`) also drops any OPEN card that member owns on any panel (its
   fields leave `panel_form_state`, the generation moves so its deadline dies, the panel is told to close it) and their
-  dismissed marks.
+  dismissed marks; it moves EVERY panel's generation and stamps the member forgotten, so a save in flight for them restores and
+  records nothing.
 - A touch edit or pause the server did not accept (anything but 409): the card stops beating (so it can never auto-add), marks
   the row "Check this", says the change did not reach Zoe, and keeps Add (which sends what is on screen).
 - The undo record is ONE per panel, the most recent save only: its event id, owner, card id and expiry, never a title or any

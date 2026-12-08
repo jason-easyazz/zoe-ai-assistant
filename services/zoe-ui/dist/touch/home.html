@@ -5263,6 +5263,11 @@
   function evcUpdate(p){var e=_evc;if(!e||!evcLive())return false;p=p||{};var f=String(p.field||'');
     if(p.form_id&&e.fid&&p.form_id!==e.fid)return false;      // a push about another card (an older one) never touches this one
     if(f==='_status'){e.st=p.value==='error'?'error':e.st;e.line=String(p.line||'');e.auto=false;evcRender();return true;}
+    if(f==='_confirm_showing'){   // the server's deadline token: echoed ONLY while this card is on screen and may still add itself
+      if(e.noAuto||e.st==='saving'||e.st==='saved'||!e.fid)return true;
+      e.seq=(e.seq||0)+1;
+      apiJson('POST','/api/ui/panel/form/card',{panel_id:e.pid,form_id:e.fid,beat:true,seq:e.seq,state:'showing',token:String(p.value||'')}).catch(function(){});
+      return true;}
     if(!(f in e.draft))return false;
     e.hold=false;e.paused=false;e.draft[f]=p.value!=null?String(p.value):'';e.def=e.def.filter(function(x){return x!==f;});e.flash=f==='title'?'':f;
     if(e.st==='error'){e.st='idle';e.line='';}

@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import difflib
 import io
+import secrets
 import logging
 import re
 import time
@@ -268,7 +269,7 @@ def touch(panel_id: Optional[str], form_id: Optional[str] = None, *, paused: Opt
         e["paused"] = bool(paused)
     if e.get("auto_ok"):
         e["save_at"] = t + AUTO_ADD_WAIT_S
-        e["wait_from_seq"] = None      # a new deadline: it takes its own "seen before" when it begins waiting
+        e["deadline_token"], e["token_ok"] = None, False      # a new deadline mints its own token when it is reached
     return state_of(e, now=t)
 
 
@@ -327,7 +328,7 @@ DISCONNECT_GRACE_S = 3.0
 BEAT_AFTER_DEADLINE_S = 1.5      # how long the deadline waits for a counting beat before it drops the card unsaved
 
 
-def beat(panel_id: Optional[str], form_id: Optional[str], seq: int, state: str = "showing") -> bool:
+def beat(panel_id: Optional[str], form_id: Optional[str], seq: int, state: str = "showing", token: Optional[str] = None) -> bool:
     """One page beat for THIS card: its page-side sequence number and its state, ``showing`` or ``dismissed``. Presence only (the
     wait is not restarted). Order on the wire cannot matter: a ``dismissed`` ever seen for the card is FINAL (it never auto-saves
     after that, whatever arrives later), and a ``showing`` beat counts for the deadline only if its sequence is higher than
@@ -342,6 +343,8 @@ def beat(panel_id: Optional[str], form_id: Optional[str], seq: int, state: str =
         mark_dismissed(panel_id, form_id, e.get("owner_user_id"))
     elif not e.get("dismissed"):
         e["showing_seq_max"] = max(int(e.get("showing_seq_max", -1)), seq)
+        if token and e.get("deadline_token") and token == e["deadline_token"]:
+            e["token_ok"] = True      # the page echoed THIS card's deadline token while showing it
     return True
 
 
@@ -376,9 +379,9 @@ def is_dismissed(panel_id: Optional[str], form_id: Optional[str]) -> bool:
 
 
 def _beat_counts(e: dict) -> bool:
-    """A showing beat newer than everything seen before the deadline began waiting, and never a dismissal."""
-    return (not e.get("dismissed") and e.get("wait_from_seq") is not None
-            and int(e.get("showing_seq_max", -1)) > int(e["wait_from_seq"]))
+    """The page echoed the deadline token minted for THIS card at its deadline (a beat sent before the page knew the token can
+    never carry it), and the card was never dismissed."""
+    return bool(not e.get("dismissed") and e.get("deadline_token") and e.get("token_ok"))
 
 
 def panel_connected(panel_id: Optional[str]) -> bool:
@@ -436,14 +439,21 @@ async def _deadline(panel_id: str, form_id: str, *, sleep: Callable = asyncio.sl
             continue
         lost_at = None
         if due(e, now):
-            if e.get("wait_from_seq") is None:
-                e["wait_from_seq"] = int(e.get("beat_seq_max", -1))      # what was seen before the deadline began waiting
+            if not e.get("deadline_token"):
+                # The deadline moment: mint a token for THIS card and ask the page to confirm it is still showing it. Only a beat
+                # echoing it counts; the page echoes only while the card is on screen and not dismissed.
+                e["deadline_token"], e["token_ok"] = secrets.token_hex(8), False
+                await _broadcast(panel_id, "panel_update_field",
+                                 {"field": "_confirm_showing", "value": e["deadline_token"], "form_id": form_id}, "confirm")
+                if not still_current(panel_id, form_id, gen):
+                    return
+                continue
             if _beat_counts(e) and not is_dismissed(panel_id, form_id):
                 kernel_door.note_actor(e.get("owner_user_id"))      # who is acting: the member the card was made for
                 await save_card(panel_id, form_id=form_id, user_id=e.get("owner_user_id"), via="auto")
                 return
             if now - e["save_at"] >= BEAT_AFTER_DEADLINE_S:
-                _drop(panel_id, gen, "no beat from the page after its deadline")
+                _drop(panel_id, gen, "the page did not confirm its deadline token")
                 return
             await sleep(_POLL_S)
             continue
@@ -502,6 +512,7 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
     executor, the kernel door, the write receipt). A card already saved or discarded is a no-op (``already``)."""
     from panel_form_state import generation, get_active_form
 
+    taken_at = time.monotonic()
     e = _take(panel_id, form_id)
     if e is None:
         return SaveResult(saved=False, line="", already=True)
@@ -540,7 +551,8 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
         # otherwise it stays gone. The panel is told either way, for THIS card id.
         from panel_form_state import set_active_form
 
-        if get_active_form(panel_id) is None and generation(panel_id) == gen:
+        if (get_active_form(panel_id) is None and generation(panel_id) == gen
+                and not forgotten_since(e.get("owner_user_id"), taken_at) and not forgotten_since(uid, taken_at)):
             set_active_form(panel_id, PANEL_TYPE, dict(e.get("slots") or {}), owner_user_id=e.get("owner_user_id"))
             back = _entry(panel_id)
             if back is not None:
@@ -549,7 +561,7 @@ async def save_card(panel_id: Optional[str], *, form_id: Optional[str] = None, u
                          {"field": "_status", "value": "error", "line": line, "form_id": e.get("form_id")}, "err")
         logger.info("event card not saved: via=%s fields=%s", via, sorted(k for k, v in slots.items() if v))
         return SaveResult(saved=False, line=line)
-    if event_id:
+    if event_id and not forgotten_since(uid, taken_at):      # a forget during the save: no record of theirs is kept
         _sweep()
         _RECENT[panel_id] = {"event_id": event_id, "user_id": uid, "form_id": e.get("form_id"),
                              "until": time.monotonic() + UNDO_WINDOW_S + _UNDO_GRACE_S}
@@ -573,6 +585,20 @@ def recent(panel_id: Optional[str], *, now: Optional[float] = None) -> Optional[
 
 
 _CLOSE_TASKS: set = set()
+_FORGOTTEN: dict[str, float] = {}      # member id -> when (monotonic) a forget / member delete ran: no id of theirs is kept beyond it
+
+
+def _any_open_card() -> bool:
+    try:
+        from panel_form_state import _ACTIVE_FORMS
+
+        return any(e.get("panel_type") == PANEL_TYPE for e in _ACTIVE_FORMS.values())
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def forgotten_since(user_id: Optional[str], since: float) -> bool:
+    return _FORGOTTEN.get(str(user_id or "").strip(), float("-inf")) >= since
 
 
 def forget_member(user_id: Optional[str]) -> int:
@@ -583,6 +609,16 @@ def forget_member(user_id: Optional[str]) -> int:
     uid = str(user_id or "").strip()
     if not uid:
         return 0
+    if not enabled() and not _RECENT and not _DISMISSED and not _any_open_card():
+        return 0      # flag off and nothing of the card's in process: main's forget, nothing more runs
+    _FORGOTTEN[uid] = time.monotonic()
+    try:   # EVERY panel's generation moves: a save in flight for them (its card already taken) can never restore what it held
+        import panel_form_state as _pfs
+
+        for pid in set(_pfs._GEN) | set(_pfs._ACTIVE_FORMS):
+            _pfs._bump(pid)
+    except Exception:  # noqa: BLE001
+        pass
     gone = [k for k, r in _RECENT.items() if r.get("user_id") == uid]
     for k in gone:
         _RECENT.pop(k, None)

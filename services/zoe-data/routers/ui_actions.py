@@ -677,13 +677,14 @@ async def close_action_form(
             from panel_form_state import get_active_form
 
             active = get_active_form(panel_id)
-            # The page dismissed THIS card: final on the server, whatever the close's own outcome or a late beat.
-            _pec.mark_dismissed(panel_id, form_id, (active or {}).get("owner_user_id") if (active or {}).get("form_id") == form_id else None)
             if active is not None and active.get("form_id") != form_id:
                 raise HTTPException(status_code=409, detail="That card is not the open one")
             if active is not None and not _pec.speaker_may_act(active, user.get("user_id")):
-                # the rule Confirm uses: a guest holding the card's id may not discard a member's card
+                # the rule Confirm uses: a guest holding the card's id may not discard a member's card. A refused close
+                # changes NOTHING (no dismissed mark: the member's card still adds itself as it would have).
                 raise HTTPException(status_code=403, detail="Sign in on the panel to cancel this")
+            # An accepted close: this card is dismissed-final on the server, whatever late beat arrives.
+            _pec.mark_dismissed(panel_id, form_id, (active or {}).get("owner_user_id"))
 
     if panel_id:
         try:
@@ -900,7 +901,7 @@ async def event_card_touch(
         except (TypeError, ValueError):
             raise HTTPException(status_code=400, detail="seq is required") from None
         state = "dismissed" if str(body.get("state") or "") == "dismissed" else "showing"
-        if not _pec.beat(panel_id, form_id, seq, state):
+        if not _pec.beat(panel_id, form_id, seq, state, token=str(body.get("token") or "") or None):
             raise HTTPException(status_code=409, detail="The card is no longer open")
         return {"status": "ok", "beat": True}
     allowed = _pec.owner_allows(panel_id, form_id, user.get("user_id"))

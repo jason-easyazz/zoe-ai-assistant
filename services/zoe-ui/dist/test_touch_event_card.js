@@ -386,6 +386,20 @@ async function check(name, fn) {
         assert(/Nothing was added/.test(b.modal.querySelector('.evcstat').textContent));
     });
 
+    await check('the deadline token is echoed only while this card is showing; never after Cancel or for another card', async () => {
+        const b = panel();
+        b.card.open(PAYLOAD());
+        const echoes = () => b.sent.filter((x) => x[2] && x[2].token);
+        assert.strictEqual(b.card.update({ field: '_confirm_showing', value: 'tok-1', form_id: 'f1' }), true); await settle();
+        assert.strictEqual(echoes().length, 1);
+        assert(echoes()[0][2].token === 'tok-1' && echoes()[0][2].form_id === 'f1' && echoes()[0][2].state === 'showing');
+        assert.strictEqual(b.card.update({ field: '_confirm_showing', value: 'tok-x', form_id: 'f-other' }), false); await settle();
+        assert.strictEqual(echoes().length, 1, 'echoed a token for another card');
+        tapOn(b, btnX(b, 'cancel')); await settle(); b.runTimers(500);
+        b.card.update({ field: '_confirm_showing', value: 'tok-2', form_id: 'f1' }); await settle();
+        assert.strictEqual(echoes().length, 1, 'echoed after Cancel');
+    });
+
     // ── whole-page rules ──
     await check('every card control is at least 48 px tall in the stylesheet', () => {
         const css = HOME.split('\n').filter((l) => /^\s*\.(?:evcard|evcstrip)\b[^{]*(?:button|\.evbtn|\.evlen|\.evchip|\.evsm)\s*\{/.test(l));
