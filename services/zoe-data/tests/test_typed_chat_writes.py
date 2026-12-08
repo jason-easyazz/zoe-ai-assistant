@@ -98,8 +98,9 @@ async def test_a_timer_that_could_not_be_registered_says_so(monkeypatch):
         raise RuntimeError("timer store unavailable")
     monkeypatch.setattr(skybridge_service, "create_timer_direct", boom)
     reply = await intent_router.execute_intent(Intent("timer_create", {"minutes": 7, "label": "eggs"}), UID)
-    assert "couldn't start" in reply and "7 minute timer for eggs" in reply and "Nothing is running" in reply
-    assert not reply.lower().startswith("starting")
+    assert reply == "I couldn't confirm that 7 minute timer for eggs started. Check your timers."
+    # never a promise, and never "nothing is running": the timer is created before its cards, so a late failure leaves one
+    assert not reply.lower().startswith("starting") and "nothing is running" not in reply.lower()
 
 
 def test_the_31st_skips_a_month_that_has_none():
@@ -135,7 +136,8 @@ async def test_an_unclear_day_is_asked_and_nothing_is_written(monkeypatch):
     monkeypatch.setattr(database, "get_db_ctx", no_db)
     reply = await intent_router._execute_reminder_create_direct(
         Intent("reminder_create", {"title": "post the parcel", "date_unclear": "the 3rd of December"}), UID)
-    assert "3rd of December has already gone this year" in reply and "haven't set" in reply and "next year" in reply
+    assert "3rd of December has just passed" in reply and "haven't set" in reply and "the next one" in reply
+    assert "this year" not in reply and "next year" not in reply      # true on the 2nd of January too (the day went LAST year)
 
 
 def test_an_unclear_day_skips_the_form():

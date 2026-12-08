@@ -3162,9 +3162,10 @@ async def _execute_reminder_create_direct(intent: Intent, user_id: str, *, stamp
     if not title:
         return None
     if slots.get("date_unclear"):
-        # "the 3rd of December" said on the 7th: this year's has just gone, and next year's is a guess. Ask; write nothing.
-        return (f"The {_spoken_day_words(slots['date_unclear'])} has already gone this year, so I haven't set that reminder. "
-                "Did you mean next year? Say it again with the year and I'll set it.")
+        # "the 3rd of December" said on the 7th: it has just gone, and the next one is a guess. Ask; write nothing. No "this year"
+        # / "next year" in the words: on the 2nd of January the 31st of December went LAST year and the coming one is THIS year.
+        return (f"The {_spoken_day_words(slots['date_unclear'])} has just passed, so I haven't set that reminder. "
+                "Did you mean the next one? Say it again with the year and I'll set it.")
     try:
         from reminder_service import ReminderRefused, create_reminder_record, stamps_now
     except Exception as exc:      # the door cannot load: main's answer (the generic handler below, None) - never an unbound name
@@ -5891,9 +5892,10 @@ async def execute_intent(intent: Intent, user_id: str = "guest", *, acting: "Opt
             if spoken:
                 return spoken
         except Exception as exc:
-            # Nothing was registered: never "Starting a timer" (a promise nobody keeps). Say it did not start.
+            # Never "Starting a timer" after a failure (a promise nobody keeps), and never "nothing is running" either: the
+            # timer is created before its cards are built, so a failure after that point leaves one running. Say what is known.
             logger.warning("timer_create: failed to register a real timer: %s", _exc_tag(exc))
-            return f"I couldn't start that {mins} minute timer{named} just now. Nothing is running."
+            return f"I couldn't confirm that {mins} minute timer{named} started. Check your timers."
         return f"Starting a {mins} minute timer{named}."
 
     # Route directly to the weather backend helpers for deterministic voice UX.
